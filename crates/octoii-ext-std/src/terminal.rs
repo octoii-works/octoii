@@ -2,15 +2,15 @@ use std::rc::Rc;
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::ViewMutation,
-    extension::{Registrar, SessionCleanup, ThreadCleanup},
-    view::{ViewPayload, ViewTarget},
-};
-use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
+};
+use octoii_core::{
+    extension::{Registrar, SessionCleanup, ThreadCleanup},
+    tool_contract::ViewMutation,
+    view::{ViewPayload, ViewTarget},
 };
 use octoii_sandbox::{Executor, PtySize};
 use serde_json::{Value, json};

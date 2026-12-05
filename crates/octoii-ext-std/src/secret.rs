@@ -2,11 +2,11 @@ use std::{collections::BTreeMap, rc::Rc};
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{SecretRequestArgs, SecretRequestMode, ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Registrar, Tool},
     permissions::Effect,
     secrets::SecretRefDescriptor,
+    tool_contract::{SecretRequestArgs, SecretRequestMode, ToolEffectInput, ToolEffectOutput},
 };
 use octoii_e2ee::DeviceId;
 use serde::{Deserialize, Serialize};

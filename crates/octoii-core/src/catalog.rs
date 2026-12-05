@@ -4,10 +4,8 @@ use bytes::Bytes;
 use octoii_ai::vocabulary::ReasoningEffort;
 use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Deserializer, Serialize, de};
-use siphon_db::{MergePolicies, MergePolicy};
 
 use crate::{
-    advisory::ADVISORIES,
     driver::HarnessInstanceRef,
     schema::{ThreadId, ThreadLineage, ViewId, WorkspaceId, device_id, hlc, named_key, scope_id},
 };
@@ -357,14 +355,6 @@ pub fn catalog_scope_id(authority: DeviceId) -> ScopeId {
 pub(crate) fn personal_scope_id(domain: &str, authority: DeviceId) -> ScopeId {
     let derived = blake3::derive_key(domain, &authority.0);
     ScopeId(*derived.first_chunk().expect("BLAKE3 output is 32 bytes"))
-}
-
-pub fn catalog_policies() -> MergePolicies {
-    let mut policies = MergePolicies::new(MergePolicy::LwwHlc);
-    for prefix in [WORKSPACES, ADVISORIES] {
-        policies.set_prefix(Bytes::from_static(prefix), MergePolicy::FencedOnly);
-    }
-    policies
 }
 
 pub fn thread_key(id: &str) -> Bytes {

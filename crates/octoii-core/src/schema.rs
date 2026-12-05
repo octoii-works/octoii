@@ -1,11 +1,10 @@
 use bytes::Bytes;
 use octoii_e2ee::{DeviceId, HlcTimestamp};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use siphon_db::{MergePolicies, MergePolicy};
 
 use crate::driver::DriverBinding;
 
-pub use siphon_durable::EVENT_PREFIX as EVENTS;
+pub const EVENTS: &[u8] = b"event/";
 
 pub type ThreadId = String;
 pub type WorkspaceId = String;
@@ -118,14 +117,6 @@ pub fn encode(value: &impl Serialize) -> serde_json::Result<Bytes> {
 
 pub fn decode<T: DeserializeOwned>(value: &[u8]) -> serde_json::Result<T> {
     serde_json::from_slice(value)
-}
-
-pub fn thread_policies() -> MergePolicies {
-    let mut policies = MergePolicies::new(MergePolicy::FencedOnly);
-    for key in [META, INBOX] {
-        policies.set_prefix(Bytes::from_static(key), MergePolicy::LwwHlc);
-    }
-    policies
 }
 
 pub fn event_key(seq: u64) -> Bytes {
@@ -277,29 +268,5 @@ mod tests {
             inbox_key(earlier, DeviceId([0; 32])),
             inbox_key(earlier, DeviceId([1; 32]))
         );
-    }
-
-    #[test]
-    fn only_public_input_and_metadata_auto_merge() {
-        let policies = thread_policies();
-        for key in [META, b"meta/title", INBOX] {
-            assert!(matches!(policies.policy(key), MergePolicy::LwwHlc));
-        }
-        for key in [
-            STATE,
-            VIEW_INDEX,
-            ARTIFACT_INDEX,
-            PROVIDER_HANDLE_CHAIN,
-            HANDOFF,
-            crate::advisory::ADVISORIES,
-            EVENTS,
-            b"script/",
-            b"v/",
-            b"a/",
-            b"m/",
-            b"\0siphon/",
-        ] {
-            assert!(matches!(policies.policy(key), MergePolicy::FencedOnly));
-        }
     }
 }

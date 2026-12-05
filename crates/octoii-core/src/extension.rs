@@ -1,9 +1,9 @@
 //! Product capabilities are composed here without concrete extension dependencies.
 use crate::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation},
     permissions::{Effect, Mode, ToolAccess, Writes},
     schema::Audience,
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use octoii_ai::models::Provider;
 use serde_json::Value;
@@ -419,7 +419,7 @@ fn describe_idempotency(schema: &mut Value) {
             .or_insert_with(|| Value::Object(serde_json::Map::new()))
             .as_object_mut()
     {
-        properties.insert(crate::agent::TOOL_IDEMPOTENCY_KEY.into(), serde_json::json!({
+        properties.insert(crate::tool_contract::TOOL_IDEMPOTENCY_KEY.into(), serde_json::json!({
             "type": "string", "minLength": 1, "maxLength": 256,
             "description": "Reuse the same key and arguments to retrieve an effectful call's durable receipt.",
         }));
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn exposure_and_mode_are_revalidated_at_effect_dispatch() {
-        use crate::{agent::Invocation, llm::ToolCall, routing::DeviceSelector};
+        use crate::{llm::ToolCall, routing::DeviceSelector, tool_contract::Invocation};
 
         let mut registrar = Registrar::default();
         registrar

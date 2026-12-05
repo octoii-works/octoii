@@ -4,8 +4,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ThreadEvent, ToolEffectOutput, ViewMutation},
     schema::decode,
+    tool_contract::{ThreadEvent, ToolEffectOutput, ViewMutation},
     view::{DurableView, ViewPayload, ViewTarget},
 };
 use octoii_e2ee::{ChunkCap, ChunkId, ChunkKey, ScopeId};
@@ -126,7 +126,7 @@ impl BlobStager {
         };
         output
             .artifacts
-            .push(octoii_core::agent::ArtifactMutation::Put(
+            .push(octoii_core::tool_contract::ArtifactMutation::Put(
                 octoii_core::view::ArtifactManifest {
                     id: artifact_id.clone(),
                     title: "Tool output".into(),

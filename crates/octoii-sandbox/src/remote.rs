@@ -85,6 +85,8 @@ use bytes::{Buf, Bytes};
 
 use crate::{CommandSpec, ProcessExit, ProcessIdentity, PtySize, Result, SandboxError};
 
+mod dispatch_log;
+pub use dispatch_log::DispatchLog;
 mod managed;
 mod output;
 pub use managed::{

@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput, ToolIdempotency},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput, ToolIdempotency},
 };
 use octoii_core::{
     extension::{Context, ContextContributor, Registrar, Section},

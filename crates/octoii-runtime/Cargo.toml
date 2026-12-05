@@ -4,54 +4,22 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Embeddable local Octoii node, sessions, sync and reactive projections."
+description = "Host identity and model resources for the Octoii Proc runtime."
 
 [dependencies]
-async-trait = "0.1"
-blake3.workspace = true
-bytes = { workspace = true, features = ["serde"] }
 ed25519-dalek.workspace = true
-futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
-octoii-ext-std.workspace = true
-octoii-storage.workspace = true
-octoii-tunnel.workspace = true
-postcard.workspace = true
+octoii-e2ee.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siphon-db = { workspace = true, features = ["gcs-index", "compact-leaf", "simd"] }
-siphon-hub.workspace = true
-siphon = { workspace = true, features = ["db", "kernel", "node", "pack-store", "sync-engine"] }
-siphon-node = { workspace = true, features = ["pack-gc", "sync-mux"] }
-siphon-net = { workspace = true, features = ["multipath", "transport"] }
-siphon-sync = { workspace = true, features = ["negentropy", "snap-sync"] }
-siphon-durable.workspace = true
-octoii-sandbox.workspace = true
-siphon-store = { workspace = true, features = ["lz4"] }
-siphon-tokio = { workspace = true, features = ["tunnel"] }
 tempfile = "3"
-thiserror.workspace = true
 tokio.workspace = true
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-tracing.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 zeroize = "1"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-siphon-net = { workspace = true, features = ["linux-gso", "linux-io-uring"] }
-siphon-store = { workspace = true, features = ["zstd", "tenant-namespace", "io-uring", "object-store"] }
-siphon-sync = { workspace = true, features = ["riblt"] }
-
-[dev-dependencies]
-siphon-store = { workspace = true, features = ["fault-inject"] }
-octoii-sandbox = { workspace = true, features = ["local"] }
-tokio = { workspace = true, features = ["test-util"] }
-http = "1"
 
 [lints]
 workspace = true

@@ -20,7 +20,7 @@ IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
 GPU_FALLBACKS = {"wgpu", "naga", "winit"}
 HARNESS_PACKAGES = {"octoii-harness", "agent-client-protocol"}
-HARNESS_CRATES = {f"octoii-harness-{suffix}" for suffix in ("core", "acp", "codex", "claude", "plugin")}
+HARNESS_CRATES = {f"octoii-harness-{suffix}" for suffix in ("core", "codex", "claude")}
 EDGE = "wasm32-unknown-unknown"
 HARNESS_SYMBOL = re.compile(r"octoii_harness|agent_client_protocol")
 

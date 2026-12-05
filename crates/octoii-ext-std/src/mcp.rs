@@ -9,13 +9,13 @@ use async_trait::async_trait;
 use futures_util::future::join_all;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{SECRET_REF_FORMAT, ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
     extension::{
         Extension, ExtensionRegistrar, LocalFuture, Registrar, SessionCleanup, ThreadCleanup, Tool,
         validate_extension_id,
     },
     permissions::Effect,
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use reqwest::{
     StatusCode,
@@ -1098,7 +1098,10 @@ done
         let error = client.call("disconnect", json!({})).await.unwrap_err();
         assert!(matches!(error, Error::OutcomeUnknown));
         let output = tool_result(Err(error));
-        assert_eq!(output.status, octoii_core::agent::ToolEffectStatus::Unknown);
+        assert_eq!(
+            output.status,
+            octoii_core::tool_contract::ToolEffectStatus::Unknown
+        );
         let restarted = client.call("inspect", json!({})).await.unwrap();
         assert_ne!(restarted["pid"], first["pid"]);
         assert_eq!(restarted["id"], 5);

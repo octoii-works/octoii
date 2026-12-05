@@ -1,16 +1,10 @@
-//! Execute runs deterministic JavaScript and yields calls to AgentMachine for authorization.
+//! Execute runs deterministic JavaScript and yields calls to the authorized tool host.
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use bytes::Bytes;
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{
-        Invocation, MAX_CODE_MODE_SOURCE, MAX_SCRIPT_HISTORY_BATCHES, ScriptAction, ScriptCall,
-        ScriptCheckpoint, ScriptEntry, ScriptHistory, ScriptLanguage, ScriptModule, ScriptProgram,
-        ScriptProgressEvent, ScriptState, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
-        ToolEffectOutput, script_call_id, script_key,
-    },
     declarations::{
         SECRET_REF_FORMAT, ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation,
         script_signature, search,
@@ -18,6 +12,12 @@ use octoii_core::{
     extension::{LocalFuture, Registrar, Tool},
     permissions::{Effect, ToolAccess},
     schema::Audience,
+    tool_contract::{
+        Invocation, MAX_SCRIPT_HISTORY_BATCHES, ScriptAction, ScriptCall, ScriptCheckpoint,
+        ScriptEntry, ScriptHistory, ScriptLanguage, ScriptModule, ScriptProgram,
+        ScriptProgressEvent, ScriptState, ScriptYield, SettledBatch, ThreadEvent, ToolEffectInput,
+        ToolEffectOutput, script_call_id, script_key,
+    },
 };
 use octoii_e2ee::ChunkCap;
 use octoii_script::{
@@ -34,6 +34,7 @@ use crate::{
     tool_schema::{native, object, text},
 };
 
+const MAX_CODE_MODE_SOURCE: usize = 64 * 1024;
 const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PENDING_CALLS: usize = 32;
 const MAX_EFFECT_BYTES: usize = 48 * 1024;

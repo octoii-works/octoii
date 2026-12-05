@@ -1,15 +1,11 @@
-use std::{io, path::Path, time::Duration};
-
-use octoii_client::ipc::{CodeModeProgress, CodeModeRequest, execute_code_mode_with_progress};
-use octoii_core::agent::CodeModeOperation;
+use octoii_client::proc_os::ProcClient;
+use octoii_core::proc_kernel::{Syscall, SyscallReply};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader},
-    time::{Instant, interval_at},
+use std::io;
+use tokio::io::{
+    AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
 };
-
-use super::{invocation_id, receipt_body};
 
 const MAX_INPUT: usize = 96 * 1024;
 const MAX_RESPONSE: usize = 24_000;
@@ -29,15 +25,12 @@ struct Request {
 struct Call {
     name: String,
     arguments: Value,
-    #[serde(rename = "_meta")]
-    metadata: Option<Value>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Execute {
     code: String,
-    idempotency_key: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -47,20 +40,10 @@ struct Secret {
     purpose: String,
     consumer: String,
     #[serde(default)]
-    mode: octoii_core::agent::SecretRequestMode,
-    idempotency_key: Option<String>,
+    mode: String,
 }
 
-pub(super) enum Backend<'a> {
-    Legacy {
-        directory: &'a Path,
-        token: &'a str,
-    },
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Proc(octoii_client::proc_os::ProcClient),
-}
-
-pub(super) async fn serve(backend: Backend<'_>) -> crate::Result<()> {
+pub(super) async fn serve(client: ProcClient) -> crate::Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut frame = Vec::new();
@@ -108,183 +91,66 @@ pub(super) async fn serve(backend: Backend<'_>) -> crate::Result<()> {
             }
             "ping" => success(id.clone(), json!({})),
             "tools/list" if initialized => success(id.clone(), schemas()),
-            "tools/call" if initialized => {
-                call(&backend, id.clone(), request.params, &mut output).await?
-            }
+            "tools/call" if initialized => call(&client, id.clone(), request.params).await,
             _ => failure(id.clone(), -32601, "Method unavailable"),
         };
         write(&mut output, capped(id, response)).await?;
     }
 }
 
-async fn call(
-    backend: &Backend<'_>,
-    id: Value,
-    params: Value,
-    output: &mut (impl AsyncWrite + Unpin),
-) -> io::Result<Value> {
+async fn call(client: &ProcClient, id: Value, params: Value) -> Value {
     let Ok(call) = serde_json::from_value::<Call>(params) else {
-        return Ok(failure(id, -32602, "Invalid tool call"));
+        return failure(id, -32602, "Invalid tool call");
     };
-    let Ok((operation, invocation)) = operation(&call.name, call.arguments) else {
-        return Ok(failure(id, -32602, "Unknown tool or invalid arguments"));
-    };
-    let invocation = invocation.unwrap_or_else(invocation_id);
-    let (directory, token) = match backend {
-        Backend::Legacy { directory, token } => (*directory, *token),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Backend::Proc(client) => return Ok(proc_call(client, id, operation).await),
-    };
-    let progress = call
-        .metadata
-        .as_ref()
-        .and_then(|meta| meta.get("progressToken"))
-        .filter(|token| rpc_id(token));
-    let mut heartbeat = interval_at(
-        Instant::now() + Duration::from_secs(1),
-        Duration::from_secs(1),
-    );
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut seq = 0u64;
-    let (send, mut events) = tokio::sync::mpsc::channel(32);
-    let result = execute_code_mode_with_progress(
-        directory,
-        CodeModeRequest {
-            token: token.into(),
-            idempotency_key: invocation.clone(),
-            operation,
-        },
-        move |event| {
-            let _ = send.try_send(event);
-        },
-    );
-    tokio::pin!(result);
-    let result = loop {
-        tokio::select! {
-            biased;
-            Some(update) = events.recv() => {
-                if let Some(progress) = progress {
-                    seq += 1;
-                    write_script_progress(output, progress, seq, update).await?;
-                }
-            }
-            result = &mut result => break result,
-            _ = heartbeat.tick(), if progress.is_some() => {
-                seq += 1;
-                write(output, progress_notification(progress.expect("tick requires a progress token"), seq, None)).await?;
-            }
-        }
-    };
-    if let Some(progress) = progress {
-        while let Ok(update) = events.try_recv() {
-            seq += 1;
-            write_script_progress(output, progress, seq, update).await?;
-        }
-    }
-    let body = match result {
-        Ok(receipt) => receipt_body(&invocation, receipt),
-        Err(error) => {
-            json!({"error":error.to_string(),"code":"CODEMODE_REJECTED","expected_signature":null,"did_you_mean":null,"line":null,"col":null,"is_error":true})
-        }
-    };
-    let is_error = !matches!(
-        body.get("status").and_then(Value::as_str),
-        Some("complete" | "pending")
-    ) || body["is_error"] == true;
-    Ok(success(
-        id,
-        json!({"content":[{"type":"text","text":"CodeMode result in structuredContent."}],"structuredContent":body,"isError":is_error}),
-    ))
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-async fn proc_call(
-    client: &octoii_client::proc_os::ProcClient,
-    id: Value,
-    operation: CodeModeOperation,
-) -> Value {
-    use octoii_core::proc_kernel::{Syscall, SyscallReply};
-    let CodeModeOperation::Execute { code } = operation else {
-        return tool_result(
-            id,
-            json!({"error":"This Proc has no registered vault consumer"}),
-            true,
-        );
-    };
-    match client.call(Syscall::ExecuteProc { code }).await {
-        Ok(SyscallReply::ToolValue { json }) => match serde_json::from_str::<Value>(&json) {
-            Ok(body) => tool_result(id, body, false),
-            Err(_) => failure(id, -32603, "Invalid Proc tool response"),
-        },
-        Err(error) => tool_result(id, json!({"error": error.to_string()}), true),
-        Ok(_) => failure(id, -32603, "Invalid Proc tool response"),
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn tool_result(id: Value, body: Value, is_error: bool) -> Value {
-    success(
-        id,
-        json!({
-            "content": [{"type": "text", "text": body.to_string()}],
-            "structuredContent": body,
-            "isError": is_error
-        }),
-    )
-}
-
-async fn write_script_progress(
-    output: &mut (impl AsyncWrite + Unpin),
-    token: &Value,
-    sequence: u64,
-    update: CodeModeProgress,
-) -> io::Result<()> {
-    let message = json!({"generation":update.generation,"event":update.event}).to_string();
-    let message = &message[..message.floor_char_boundary(512)];
-    write(
-        output,
-        progress_notification(token, sequence, Some(message)),
-    )
-    .await
-}
-
-fn progress_notification(token: &Value, sequence: u64, message: Option<&str>) -> Value {
-    let mut params = json!({"progressToken":token,"progress":sequence});
-    if let Some(message) = message {
-        params["message"] = Value::String(message.into());
-    }
-    json!({"jsonrpc":"2.0","method":"notifications/progress","params":params})
-}
-
-fn operation(name: &str, arguments: Value) -> Result<(CodeModeOperation, Option<String>), ()> {
-    match name {
+    let result = match call.name.as_str() {
         "octoii_execute" => {
-            let args: Execute = serde_json::from_value(arguments).map_err(|_| ())?;
-            Ok((
-                CodeModeOperation::Execute { code: args.code },
-                args.idempotency_key,
-            ))
+            let Ok(args) = serde_json::from_value::<Execute>(call.arguments) else {
+                return failure(id, -32602, "Invalid tool arguments");
+            };
+            match client.call(Syscall::ExecuteProc { code: args.code }).await {
+                Ok(SyscallReply::ToolValue { json }) => {
+                    match serde_json::from_str::<Value>(&json) {
+                        Ok(value) => Ok(value),
+                        Err(_) => return failure(id, -32603, "Invalid Proc tool response"),
+                    }
+                }
+                Err(error) => Err(error.to_string()),
+                Ok(_) => return failure(id, -32603, "Invalid Proc tool response"),
+            }
         }
         "octoii_request_secret" => {
-            let args: Secret = serde_json::from_value(arguments).map_err(|_| ())?;
-            Ok((
-                CodeModeOperation::RequestSecret {
-                    label: args.label,
-                    purpose: args.purpose,
-                    consumer: args.consumer,
-                    mode: args.mode,
-                },
-                args.idempotency_key,
-            ))
+            let Ok(Secret {
+                label,
+                purpose,
+                consumer,
+                mode,
+            }) = serde_json::from_value::<Secret>(call.arguments)
+            else {
+                return failure(id, -32602, "Invalid secret request");
+            };
+            if label.is_empty()
+                || purpose.is_empty()
+                || consumer.is_empty()
+                || !matches!(mode.as_str(), "" | "authorize_existing" | "collect_new")
+            {
+                return failure(id, -32602, "Invalid secret request");
+            }
+            Err("This Proc has no registered vault consumer".into())
         }
-        _ => Err(()),
-    }
+        _ => return failure(id, -32602, "Unknown tool"),
+    };
+    let is_error = result.is_err();
+    let body = result.unwrap_or_else(|error| json!({"error":error}));
+    success(
+        id,
+        json!({"content":[{"type":"text","text":body.to_string()}],"structuredContent":body,"isError":is_error}),
+    )
 }
 
 fn schemas() -> Value {
     json!({"tools":[
-        {"name":"octoii_execute","description":"Execute bounded CodeMode in the current conversation.","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"idempotency_key":{"type":"string"}},"required":["code"],"additionalProperties":false}},
-        {"name":"octoii_request_secret","description":"Request a one-use reference to a vault credential, or ask the user to enter a new credential securely. Use the exact consumer string from an eligible HTTPS tool description.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Vault key"},"purpose":{"type":"string","description":"Purpose approved for this use"},"consumer":{"type":"string","description":"Exact registered tool and HTTPS endpoint from its description"},"mode":{"type":"string","enum":["authorize_existing","collect_new"],"default":"authorize_existing"},"idempotency_key":{"type":"string"}},"required":["label","purpose","consumer"],"additionalProperties":false}}
+        {"name":"octoii_execute","description":"Execute bounded CodeMode in the current Proc.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}},
+        {"name":"octoii_request_secret","description":"Request a one-use reference to a vault credential, or ask the user to enter a new credential securely. Use the exact consumer string from an eligible HTTPS tool description.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Vault key"},"purpose":{"type":"string","description":"Purpose approved for this use"},"consumer":{"type":"string","description":"Exact registered tool and HTTPS endpoint from its description"},"mode":{"type":"string","enum":["authorize_existing","collect_new"],"default":"authorize_existing"}},"required":["label","purpose","consumer"],"additionalProperties":false}}
     ]})
 }
 
@@ -315,60 +181,4 @@ async fn write(output: &mut (impl AsyncWrite + Unpin), value: Value) -> io::Resu
     bytes.push(b'\n');
     output.write_all(&bytes).await?;
     output.flush().await
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_two_tools_and_no_nested_authority_arguments() {
-        let schemas = schemas();
-        assert_eq!(schemas["tools"].as_array().unwrap().len(), 2);
-        assert!(
-            operation(
-                "octoii_execute",
-                json!({"code":"return 1","thread":"other"})
-            )
-            .is_err()
-        );
-        assert!(operation("undeclared_tool", Value::Null).is_err());
-    }
-
-    #[test]
-    fn collect_new_is_a_typed_external_intent() {
-        use octoii_core::agent::SecretRequestMode;
-        let arguments = |mode| {
-            json!({
-                "label": "new", "purpose": "Publish", "consumer": "fixture.publish @ https://example.test",
-                "mode": mode, "idempotency_key": "same-request",
-            })
-        };
-        let (request, key) = operation("octoii_request_secret", arguments("collect_new")).unwrap();
-        assert_eq!(key.as_deref(), Some("same-request"));
-        assert!(matches!(
-            request,
-            CodeModeOperation::RequestSecret {
-                mode: SecretRequestMode::CollectNew,
-                ..
-            }
-        ));
-        let encoded = serde_json::to_value(&request).unwrap();
-        assert_eq!(encoded["mode"], "collect_new");
-        assert!(operation("octoii_request_secret", arguments("send_plaintext")).is_err());
-        let mut with_value = arguments("collect_new");
-        with_value["value"] = json!("fixture-sentinel");
-        assert!(operation("octoii_request_secret", with_value).is_err());
-    }
-
-    #[test]
-    fn wire_budget_counts_cjk_and_json_escape_overhead() {
-        let id = json!("call");
-        let normal = success(id.clone(), json!({"value":"汉".repeat(5000)}));
-        assert_eq!(capped(id.clone(), normal.clone()), normal);
-        let overflow = success(id.clone(), json!({"value":"汉\\".repeat(8000)}));
-        let result = capped(id, overflow);
-        assert!(result.get("error").is_some());
-        assert!(serde_json::to_vec(&result).unwrap().len() < MAX_RESPONSE);
-    }
 }

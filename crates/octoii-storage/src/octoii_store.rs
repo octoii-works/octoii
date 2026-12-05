@@ -275,6 +275,40 @@ impl<R> OctoiiStore<R, ReadOnlyEnvelope> {
     }
 }
 
+#[cfg(unix)]
+impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
+    /// Open a pack observer using the per-volume grants issued to this reader.
+    pub fn open_read_only(
+        library: &crate::native::NativeSiphon,
+        pack: &std::path::Path,
+        authority: HostId,
+        grants: Vec<(Volume, crate::native::VolumeReadAccess<'_>)>,
+    ) -> Result<Self, StoreError> {
+        for (volume, grant) in &grants {
+            if *volume == Volume::Secrets || grant.authority != authority.0 {
+                return Err(StoreError::Unauthorized);
+            }
+            if grant.volume != volume.id(authority) {
+                return Err(StoreError::IntegrityViolation(
+                    crate::IntegrityKind::CursorVolumeMismatch,
+                ));
+            }
+        }
+        let envelope = OctoiiStore::daemon_writer((), authority)
+            .read_only_envelope(grants.iter().map(|(volume, _)| *volume))?;
+        let native_error = |error: siphon_sdk::Error| StoreError::InvalidOperation {
+            reason: error.to_string(),
+        };
+        let engine = library.open_read_only(pack).map_err(native_error)?;
+        let mut store = crate::native::NativeVolumeStore::new(std::rc::Rc::new(engine))
+            .map_err(native_error)?;
+        for (volume, grant) in grants {
+            store.enroll(volume.spec(authority), grant, None)?;
+        }
+        Ok(Self::read_only(store, envelope))
+    }
+}
+
 impl<R: VolumeReader> VolumeReader for OctoiiStore<R, ReadOnlyEnvelope> {
     type View = R::View;
 

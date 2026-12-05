@@ -2,13 +2,10 @@ use std::{num::NonZeroU64, rc::Rc};
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{
-        AgentState, ToolEffectInput, ToolEffectOutput, WatchDirective, WatchRecord, WatchTrigger,
-    },
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Registrar, Tool},
     permissions::{Effect, ToolAccess},
-    schema::STATE,
+    tool_contract::{ToolEffectInput, ToolEffectOutput, WatchDirective, WatchRecord, WatchTrigger},
 };
 use octoii_e2ee::ScopeId;
 use serde::Deserialize;
@@ -137,8 +134,8 @@ impl ScheduleTool {
         output: &mut ToolEffectOutput,
     ) -> Result<Value> {
         let snapshot = self.storage.snapshot().await?;
-        let state: AgentState = snapshot.record(STATE).await?.unwrap_or_default();
-        let watches = state.active_watches;
+        let watches: std::collections::BTreeMap<String, WatchRecord> =
+            snapshot.record(b"watches/index").await?.unwrap_or_default();
         let find = |id: &str| watches.get(id).cloned().ok_or(Error::Missing("schedule"));
         let now = (self.clock)();
         let result = match self.operation {
@@ -184,7 +181,7 @@ impl ScheduleTool {
                     if let Some(automation) = record.automation.as_mut() {
                         automation.name = name;
                     } else {
-                        record.automation = Some(octoii_core::agent::Automation {
+                        record.automation = Some(octoii_core::tool_contract::Automation {
                             name,
                             last_run: None,
                         });
@@ -196,8 +193,8 @@ impl ScheduleTool {
                 }
                 if let Some(trigger) = trigger {
                     record.trigger = self.resolve_trigger(trigger, now).await?;
-                    if record.state == octoii_core::agent::AutomationState::Completed {
-                        record.state = octoii_core::agent::AutomationState::Scheduled;
+                    if record.state == octoii_core::tool_contract::AutomationState::Completed {
+                        record.state = octoii_core::tool_contract::AutomationState::Scheduled;
                     }
                 }
                 if let Some(notify) = notify_on_settle {

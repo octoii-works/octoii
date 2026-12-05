@@ -6,10 +6,10 @@ use bytes::Bytes;
 use image::ImageReader;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use octoii_sandbox::Executor;
 use serde::Deserialize;
@@ -435,8 +435,12 @@ pub(crate) async fn edit(
 const MAX_STEP_DIFF_LINES: usize = 24;
 const MAX_STEP_DIFF_LINE_CHARS: usize = 240;
 
-fn build_step_file_diff(path: &Path, old: &str, new: &str) -> octoii_core::agent::StepFileDiff {
-    use octoii_core::agent::{StepDiffLine, StepDiffLineKind, StepFileDiff};
+fn build_step_file_diff(
+    path: &Path,
+    old: &str,
+    new: &str,
+) -> octoii_core::tool_contract::StepFileDiff {
+    use octoii_core::tool_contract::{StepDiffLine, StepDiffLineKind, StepFileDiff};
 
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();

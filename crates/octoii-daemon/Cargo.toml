@@ -7,23 +7,15 @@ license.workspace = true
 description = "Octoii always-on headless execution node and RemoteExec host."
 
 [features]
-control-plane = ["dep:octoii-durable", "dep:octoii-e2ee"]
 harnesses = [
     "dep:agent-client-protocol",
     "dep:tokio-util",
     "dep:octoii-harness-core",
-    "dep:octoii-harness-acp",
     "dep:octoii-harness-codex",
     "dep:octoii-harness-claude",
-    "dep:octoii-harness-plugin",
 ]
-test-support = []
 
 [dependencies]
-axum = { version = "0.8", features = ["ws"] }
-clap.workspace = true
-url = "2.5"
-async-trait = "0.1"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
@@ -32,28 +24,15 @@ hex = "0.4"
 octoii-ai.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
-octoii-durable = { workspace = true, optional = true }
-octoii-e2ee = { workspace = true, optional = true }
 octoii-runtime.workspace = true
-octoii-ext-host.workspace = true
-octoii-ext-std.workspace = true
-octoii-tunnel.workspace = true
 rand.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siphon-db.workspace = true
-siphon-durable.workspace = true
-siphon-hub = { workspace = true, features = ["native"] }
-siphon-node.workspace = true
-octoii-sandbox = { workspace = true, features = ["local", "signed-approval"] }
-siphon-store.workspace = true
 thiserror.workspace = true
 subtle = "2.6"
 tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
-x25519-dalek = { version = "2", features = ["static_secrets"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 octoii-script.workspace = true
@@ -67,18 +46,10 @@ agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2"
 tokio-util = { version = "0.7", features = ["compat"], optional = true }
 nix = { version = "0.31", features = ["user"] }
 octoii-harness-core = { workspace = true, optional = true }
-octoii-harness-acp = { workspace = true, optional = true }
 octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
-octoii-harness-plugin = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-block2 = "0.6"
-objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSString"] }
 
 [dev-dependencies]
-http = "1"
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

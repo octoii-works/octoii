@@ -3,7 +3,6 @@
 use bytes::Bytes;
 use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Serialize};
-use siphon_db::{MergePolicies, MergePolicy};
 
 use crate::{
     catalog::personal_scope_id,
@@ -92,10 +91,6 @@ pub struct SecretRecord {
 
 pub fn secrets_scope_id(authority: DeviceId) -> ScopeId {
     personal_scope_id("Octoii v2 secrets scope", authority)
-}
-
-pub fn secrets_policies() -> MergePolicies {
-    MergePolicies::new(MergePolicy::LwwHlc)
 }
 
 /// Thread-scoped identity of a collected value. Reused UI request IDs have distinct digests.

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii v2 core: Scope schemas, AgentMachine (DurableHandler), View/ViewRef, LLM providers, and Capability routing."
+description = "Agent-OS Proc kernel, authorization, driver contracts and tool vocabulary."
 
 [dependencies]
 jiff = { version = "0.2", features = ["serde", "tzdb-bundle-always"] }
@@ -22,9 +22,6 @@ http = "1"
 globset = "0.4"
 serde.workspace = true
 serde_json.workspace = true
-siphon-db = { workspace = true, features = ["trigram-index", "gcs-index"] }
-siphon-durable.workspace = true
-siphon-store.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

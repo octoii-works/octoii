@@ -7,34 +7,21 @@ license.workspace = true
 description = "Read-only Octoii profile projections and runtime client."
 
 [dependencies]
-async-trait = "0.1"
 bytes.workspace = true
-ed25519-dalek.workspace = true
-futures-util.workspace = true
 hex = "0.4"
-octoii-ai.workspace = true
 octoii-core.workspace = true
 octoii-storage.workspace = true
 postcard.workspace = true
-rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-siphon-db = { workspace = true, features = ["trigram-index", "gcs-index"] }
-siphon-durable.workspace = true
-siphon-store = { workspace = true, features = ["lz4"] }
-siphon-tokio.workspace = true
 tempfile = "3"
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-url = "2.5"
-x25519-dalek = { version = "2", features = ["static_secrets"] }
-
-[target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["user"] }
 
 [lints]
 workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.31", features = ["user"] }
 plist = "1"

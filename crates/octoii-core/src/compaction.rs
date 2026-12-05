@@ -1,5 +1,5 @@
 //! Borrowed context windows. Compaction appends a recap and never edits history.
-use crate::agent::ThreadEvent;
+use crate::tool_contract::ThreadEvent;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, ops::Range};
 
@@ -231,8 +231,8 @@ fn cut_at(window: &Window<'_>, chosen: u64) -> Option<Cut> {
 mod tests {
     use super::*;
     use crate::{
-        agent::{MessagePart, UserMessage},
         llm::{LlmResponse, ToolCall, Usage},
+        tool_contract::{MessagePart, UserMessage},
     };
     use octoii_e2ee::DeviceId;
     use serde_json::json;

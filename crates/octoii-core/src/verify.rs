@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    agent::ThreadEvent,
     compaction::{Cut, Window},
     driver::ProviderHandleChain,
     permissions::Mode,
+    tool_contract::ThreadEvent,
 };
 
 pub struct StateVerifier;

@@ -1,10 +1,10 @@
-use octoii_core::agent::{ChoiceOption, ToolWait};
 use octoii_core::proc_kernel::DispatchId;
+use octoii_core::tool_contract::{ChoiceOption, ToolWait};
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

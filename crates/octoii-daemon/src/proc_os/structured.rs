@@ -1,6 +1,6 @@
 #[cfg(feature = "harnesses")]
 use std::path::Path;
-use std::{rc::Rc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
 use octoii_core::proc_kernel::{
     AccessMode, AccountSource, CallerPrincipal, DispatchId, DriverAdmission, DriverCaps,
@@ -9,7 +9,7 @@ use octoii_core::proc_kernel::{
 };
 use tokio::task::JoinHandle;
 
-use octoii_runtime::hosting::Node;
+use octoii_ai::models::Models;
 
 #[cfg(feature = "harnesses")]
 mod acp_stdio;
@@ -35,7 +35,7 @@ pub(super) const MAX_RUN_BYTES: usize = 512 * 1024;
 pub(super) const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
 pub(super) enum Launch {
-    Builtin(Rc<Node>),
+    Builtin(Option<(Arc<Models>, String)>),
     #[cfg(feature = "harnesses")]
     Acp,
     #[cfg(feature = "harnesses")]
@@ -62,7 +62,7 @@ pub(super) fn supports(driver: &DriverKind) -> bool {
 }
 
 pub(super) fn prepare(
-    node: Option<&Rc<Node>>,
+    models: Option<&(Arc<Models>, String)>,
     #[cfg(feature = "harnesses")] root: &Path,
     principal: &CallerPrincipal,
     request: &SpawnRequest,
@@ -91,9 +91,7 @@ pub(super) fn prepare(
         (DriverKind::Builtin, AccountSource::Default)
             if request.program.is_empty() && request.args.is_empty() =>
         {
-            Ok(Launch::Builtin(node.cloned().ok_or_else(|| {
-                GateError::Unsupported("Builtin model resolution is unavailable".into())
-            })?))
+            Ok(Launch::Builtin(models.cloned()))
         }
         #[cfg(feature = "harnesses")]
         (DriverKind::Acp { extension_id }, AccountSource::Default)
@@ -232,8 +230,8 @@ pub(super) fn start(
             return Err(GateError::StaleWorkspace.into());
         }
         match launch {
-            Launch::Builtin(node) => {
-                let session = tokio::time::timeout(SESSION_TIMEOUT, BuiltinSession::open(node))
+            Launch::Builtin(models) => {
+                let session = tokio::time::timeout(SESSION_TIMEOUT, BuiltinSession::open(models))
                     .await
                     .map_err(host_error)??;
                 Ok((Session::Builtin(session), BuiltinSession::caps()))

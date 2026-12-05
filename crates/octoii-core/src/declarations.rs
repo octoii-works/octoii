@@ -49,8 +49,8 @@ pub enum ToolInvocation {
 }
 
 impl ToolInvocation {
-    pub fn permits(self, invocation: crate::agent::Invocation) -> bool {
-        use crate::agent::Invocation;
+    pub fn permits(self, invocation: crate::tool_contract::Invocation) -> bool {
+        use crate::tool_contract::Invocation;
         matches!(
             (self, invocation),
             (Self::Both | Self::Direct, Invocation::Direct)
@@ -81,10 +81,10 @@ pub struct ToolDeclaration {
 pub fn script_tools(tools: &[ToolDeclaration]) -> String {
     let mut native = Vec::new();
     let mut mcp = Vec::new();
-    for tool in tools
-        .iter()
-        .filter(|tool| tool.invocation.permits(crate::agent::Invocation::Script))
-    {
+    for tool in tools.iter().filter(|tool| {
+        tool.invocation
+            .permits(crate::tool_contract::Invocation::Script)
+    }) {
         match tool.source {
             ToolSource::Native => native.push(tool),
             ToolSource::Mcp => mcp.push(tool),
@@ -127,7 +127,10 @@ pub fn search<'a>(
     let query = query.to_lowercase();
     let mut matches = tools
         .iter()
-        .filter(|tool| tool.invocation.permits(crate::agent::Invocation::Script))
+        .filter(|tool| {
+            tool.invocation
+                .permits(crate::tool_contract::Invocation::Script)
+        })
         .filter_map(|tool| {
             let name = tool.name.to_lowercase();
             let rank = if name == query {

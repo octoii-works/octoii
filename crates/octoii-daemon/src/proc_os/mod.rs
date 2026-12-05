@@ -48,13 +48,12 @@ pub(crate) struct ProcServer {
 }
 
 impl ProcServer {
-    pub(crate) async fn open(node: Rc<octoii_runtime::hosting::Node>) -> crate::Result<Self> {
-        let profile = node.profile();
+    pub(crate) async fn open(profile: &crate::LocalProfile) -> crate::Result<Self> {
         let directory = profile.directory().canonicalize()?;
         let socket = directory.join(SOCKET_NAME);
         let listener = LocalListener::bind(socket.clone()).await?;
         let runtime = Rc::new(
-            Runtime::open(profile, socket, Some(node.clone()))
+            Runtime::open(profile, socket, None)
                 .await
                 .map_err(service_error)?,
         );
@@ -118,7 +117,7 @@ impl ProcServer {
             log_connection(joined);
         }
         worker.await.map_err(io::Error::other)?;
-        Ok(result?)
+        result
     }
 }
 

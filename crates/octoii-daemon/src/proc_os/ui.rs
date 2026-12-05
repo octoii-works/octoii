@@ -117,7 +117,7 @@ impl UiServer {
         while let Some(result) = peers.join_next().await {
             log_peer(result);
         }
-        Ok(result?)
+        result
     }
 }
 

@@ -42,7 +42,7 @@ pub use workspace_tools::{WorkspaceHost, WorkspacePatch, WorkspaceRequest, Workt
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectOutput, ViewMutation},
+    tool_contract::{ToolEffectOutput, ViewMutation},
     view::{DurableView, ViewPayload},
 };
 use serde::de::DeserializeOwned;
@@ -100,9 +100,9 @@ fn with_result(mut output: ToolEffectOutput, result: Result<Value>) -> ToolEffec
 
 fn tool_error(error: Error) -> ToolEffectOutput {
     let status = if matches!(error, Error::OutcomeUnknown) {
-        octoii_core::agent::ToolEffectStatus::Unknown
+        octoii_core::tool_contract::ToolEffectStatus::Unknown
     } else {
-        octoii_core::agent::ToolEffectStatus::Confirmed
+        octoii_core::tool_contract::ToolEffectStatus::Confirmed
     };
     let result = match error {
         Error::OutcomeUnknown => json!({"error":error.to_string(),"status":"unknown"}),
@@ -157,14 +157,14 @@ mod tests {
     use octoii_core::routing::DeviceSelector;
     use octoii_core::schema::{artifact_key, encode, event_key};
     use octoii_core::{
-        agent::{
-            ArtifactMutation, Invocation, ScriptAction, ScriptCheckpoint, SettledBatch,
-            SettledCall, ThreadEvent, ToolEffectInput, script_key,
-        },
         declarations::{ToolCaller, ToolDeclaration, ToolExposure, ToolInvocation},
         extension::{Extension, ExtensionRegistrar, LocalFuture, Registrar, Tool},
         permissions::{Effect, Mode, ToolAccess},
         schema::Audience,
+        tool_contract::{
+            ArtifactMutation, Invocation, ScriptAction, ScriptCheckpoint, SettledBatch,
+            SettledCall, ThreadEvent, ToolEffectInput, script_key,
+        },
     };
     use octoii_e2ee::{ChunkCap, ChunkId, ScopeId};
     use octoii_sandbox::{LocalExecutor, PathPolicy, PlatformSandbox};

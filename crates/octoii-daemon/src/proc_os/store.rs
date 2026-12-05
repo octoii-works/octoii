@@ -888,7 +888,6 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
         let host = HostId(profile.device_id().0);
-        let thread_rosters = profile.current_rosters().unwrap();
         let workspace = WorkspaceRegistration {
             id: WorkspaceId([61; 16]),
             root: directory.path().into(),
@@ -913,21 +912,14 @@ mod tests {
             .open_read_only(&directory.path().join("proc.v1/pack"))
             .unwrap();
         let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
-        let head = siphon_store::SignedRefHead::decode(wire.as_slice()).unwrap();
-        assert_eq!(head.writer, profile.device_id());
-        assert!(head.auth_ref.is_some());
-        assert!(head.lease.is_some());
-        assert_eq!(profile.current_rosters().unwrap(), thread_rosters);
+        let head = wire.as_slice().to_vec();
         drop(store);
         drop(profile);
 
         let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
         let store = ProcStore::open(&profile).await.unwrap();
         let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
-        assert_eq!(
-            siphon_store::SignedRefHead::decode(wire.as_slice()).unwrap(),
-            head
-        );
+        assert_eq!(wire.as_slice(), head);
         let kernel = store.load_kernel(host).await.unwrap();
         assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
     }

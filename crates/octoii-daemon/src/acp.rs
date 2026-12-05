@@ -5,8 +5,7 @@ use std::{path::PathBuf, time::Duration};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, v1, v2};
 use octoii_core::proc_kernel::{
-    ContextBuilder, DispatchId, DriverAdmission, DriverCaps, DriverError, DriverRequirements,
-    ProcKind,
+    DispatchId, DriverAdmission, DriverCaps, DriverError, DriverRequirements,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
 
@@ -24,6 +23,7 @@ enum AcpConnection {
     V2(v2::ConnectionTo<Agent>),
 }
 
+#[cfg(test)]
 impl AcpConnection {
     fn protocol_version(&self) -> ProtocolVersion {
         match self {
@@ -48,6 +48,7 @@ pub struct AcpPeer {
 }
 
 impl AcpPeer {
+    #[cfg(test)]
     pub fn protocol_version(&self) -> ProtocolVersion {
         self.connection.protocol_version()
     }
@@ -56,11 +57,8 @@ impl AcpPeer {
         self.caps
     }
 
-    pub fn is_closed(&self) -> bool {
-        self.task.0.is_finished()
-    }
-
     /// Verify driver evidence before opening a session or accepting task input.
+    #[cfg(test)]
     pub async fn open_session(
         self,
         cwd: PathBuf,
@@ -179,19 +177,6 @@ pub enum AcpPromptOutcome {
 impl AcpSession {
     pub fn is_closed(&self) -> bool {
         self._task.0.is_finished()
-    }
-
-    pub async fn prompt_with_context(
-        &self,
-        context: &ContextBuilder<'_>,
-        input: &str,
-    ) -> Result<AcpPromptOutcome, DriverError> {
-        self.prompt(context.task_input(ProcKind::Agent, input))
-            .await
-    }
-
-    pub async fn prompt(&self, text: String) -> Result<AcpPromptOutcome, DriverError> {
-        self.protocol.prompt(None, text).await
     }
 }
 

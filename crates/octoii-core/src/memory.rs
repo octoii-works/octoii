@@ -1,7 +1,6 @@
 use bytes::Bytes;
 use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
 use serde::{Deserialize, Serialize};
-use siphon_db::{MergePolicies, MergePolicy};
 
 use crate::catalog::personal_scope_id;
 use crate::schema::{hlc, named_key};
@@ -100,8 +99,4 @@ pub fn memory_key(id: &str) -> Bytes {
 
 pub fn memory_scope_id(authority: DeviceId) -> ScopeId {
     personal_scope_id("Octoii v2 memory scope", authority)
-}
-
-pub fn memory_policies() -> MergePolicies {
-    MergePolicies::new(MergePolicy::LwwHlc)
 }

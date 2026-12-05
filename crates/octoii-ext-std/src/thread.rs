@@ -2,16 +2,16 @@ use std::{num::NonZeroU64, rc::Rc, time::Duration};
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{
-        ThreadChange, ThreadDispatch, ThreadDispatchAction, ThreadDispatchKind, ThreadOutput,
-        ToolEffectInput, ToolEffectOutput, ToolWait, WatchDirective, WatchRecord, WatchTrigger,
-    },
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     driver::DriverBinding,
     extension::{LocalFuture, Registrar, Tool},
     handoff::Handoff,
     permissions::{Effect, Mode, ToolAccess},
     schema::{Audience, artifact_key},
+    tool_contract::{
+        ThreadChange, ThreadDispatch, ThreadDispatchAction, ThreadDispatchKind, ThreadOutput,
+        ToolEffectInput, ToolEffectOutput, ToolWait, WatchDirective, WatchRecord, WatchTrigger,
+    },
     view::ArtifactManifest,
 };
 use octoii_e2ee::ScopeId;

@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use scraper::{Html, Node};

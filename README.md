@@ -1,46 +1,35 @@
 # Octoii
 
-Octoii is a local-first, end-to-end encrypted personal AI OS for native desktop and mobile. A personal thread starts as a simple conversation. The v4 workbench reveals workspace and coding Harness controls as they become relevant. The desktop app and CLI read durable state directly. A resident daemon owns execution and sync, so closing the desktop window leaves active work running.
+Octoii organizes work as Workspace → Session → Proc. The resident daemon owns
+execution and the display server projects it. A separate authenticated terminal
+holder keeps interactive processes alive across daemon restarts.
 
-## v4 architecture
+## Run locally
 
-| Dependency | Target version |
-| --- | --- |
-| Siphon from private Git `devxiyang/siphon` | Tag `v0.0.1` at `13c09cea87d3ec9a5b20ab1e8be12b1b264a8091` |
-| Octara from private Git `devxiyang/octara` | Tag `0.1.9` at `cb7d809c70abe2ff1c6a5cd26d834f2d66ff9703` |
-| `octoii-e2ee` and `octoii-durable` from crates.io | `0.0.1` |
-| `octoii-tunnel` from crates.io | `0.0.2` |
-| `octoii-ai` from crates.io | `0.0.2` |
-| QuickJS-NG in `octoii-script` | `v0.18.0` |
-
-- **Durable agent.** Siphon owns scope snapshots, leases, native event and inbox streams, checkpoint retention and sync. Octoii owns the conversation state machine, model context, tool policy and replayable scripts.
-- **Local-first reads.** The client keeps one bounded transcript projection per opened thread, pages older events without losing the reading position, and reads through `TokioPackReader`. The v4 target archives cold event ranges and advances hot snapshots incrementally across pack rollovers.
-- **Authenticated lanes.** `siphon/sync/v1` carries control, `siphon/sync-bulk/v1` carries credit-bound bulk data and `octoii/exec/v1` carries confined workspace and PTY operations.
-- **Privacy.** Secrets have a dedicated encrypted scope. The v4 host design adds secure device key custody, local biometric confirmation, and typed UI redaction.
-- **Native presentation.** Four shared UI crates compose Octara views. The v4 design uses Liquid Glass for chrome, solid reading surfaces, Fluent Kit controls and borrowed sources for large workspace views.
-- **External Harnesses.** The v4 design lets desktop and development hosts opt into the independent open-source `octoii-works/octoii-harness` adapters with `harnesses`. iOS, cloud nodes and edge Hubs default to off. Native and external agents share CodeMode through the execution surfaces in the tool contract.
-- **Tool microkernel.** Seven syscall families supply shared capabilities. First-party and community integrations use the same extension contract. `octoii-script` v2 runs CodeMode, durable workflows and script extensions on one metered VM and replay path.
-
-**Implementation status.** M3.5 aligns the native application with Siphon M10 and Octara `0.1.7`. M4A covers external Harnesses and CodeMode. M4B covers the workbench redesign. See the [architecture](docs/ARCHITECTURE.md#9-delivery-and-verification) for milestone gates.
-
-Rust edition 2024 and MSRV 1.100. The Apple deployment baselines are macOS 15.4 and iOS 18.4.
-
-## Optional daemon control plane
-
-Build with the `control-plane` feature and start a foreground daemon with an explicit loopback listener.
+The resident daemon loads a native Siphon library pinned by SHA-256. Put the
+audited `libsiphon.dylib` or `libsiphon.so` beside its `siphon-sdk.lock`, next to the
+executable. Development builds can point `OCTOII_SIPHON_LOCK` at the lock in a
+trusted deployment directory.
 
 ```sh
-cargo run -p octoii-cli --features control-plane -- daemon --control-plane-listen 127.0.0.1:7171
+python3 tools/siphon_sdk_lock.py "$ARTIFACT_DIR/libsiphon.dylib" > "$ARTIFACT_DIR/siphon-sdk.lock"
+export OCTOII_SIPHON_LOCK="$ARTIFACT_DIR/siphon-sdk.lock"
+cargo run -p octoii-cli -- init
+cargo run -p octoii-cli -- session create --workspace "$PWD" --title "Local work"
+cargo run -p octoii-cli -- proc ls
 ```
 
-The HTTP/1.1 service provides a capability manifest at `/.well-known/octoii-manifest.json`. Add `?thread=<thread-id>` to `/api/thread`, `/api/thread-events`, `/api/thread-events/stream`, and `/mcp`. Thread events use the native durable cursor. Pass `since=<cursor>` for the next batch of up to 64 events, or send `Last-Event-ID` to resume the SSE stream. MCP exposes the thread and event-batch reads as tools.
+Run `octoii --skill` for the process and display commands. The Builtin driver takes
+its default model from `OCTOII_MODEL` and reads the configured provider's credential
+from the resident host environment. The optional `harnesses` feature enables the
+structured ACP and Direct protocol drivers.
 
-Each thread request requires an `Authorization: Siphon <hex>` header containing an encoded `SignedRequest` from a device with `Read` permission in the current thread roster. Use action `1`, the thread's scope and current roster ID and key epoch, a fresh nonce, and a timestamp within 30 seconds. Compute the payload digest with BLAKE3 derive-key context `octoii/v2/control-plane`. In order, hash the daemon device ID bytes, HTTP method, exact path and query, `Last-Event-ID` header bytes, and raw request body. Prefix each field with its byte length as a little-endian `u64` and encode absent fields as empty. Sign the envelope with the device key. Resuming a stream requires a fresh signature for the new cursor.
+Rust edition 2024 and MSRV 1.100. The Apple deployment baselines are macOS 15.4
+and iOS 18.4.
 
-## Documentation
+## Specifications
 
-- [Octoii v4 architecture](docs/ARCHITECTURE.md) covers storage, deployment, peer lanes, Remote-SSH, platform boundaries and milestone gates.
-- [Harness architecture](docs/HARNESS.md) defines driver families, account isolation, continuation and durable delivery.
-- [Tools and extensions](docs/TOOLS.md) defines `Registrar`, CodeMode, credential references and community packages.
-- [Agent-OS ProcKernel](docs/rfcs/0001-agent-os-proc-kernel.md) defines Session and Proc admission and driver contracts.
-- [Octara Display Server](docs/rfcs/0004-octara-display-server.md) specifies the native Workbench, Stage, anchored drafts, and controlled capture.
+- [Agent-OS ProcKernel](docs/rfcs/0001-agent-os-proc-kernel.md)
+- [Siphon and the VolumeStore boundary](docs/rfcs/0002-siphon-slimming-and-state-store.md)
+- [Persistent terminal protocol](docs/rfcs/0003-octoii-term-spec.md)
+- [Octara Display Server](docs/rfcs/0004-octara-display-server.md)

@@ -3,10 +3,10 @@ use std::rc::Rc;
 use octoii_core::extension::LocalFuture;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::Tool,
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -57,13 +57,3 @@ impl HostClock {
         }
     }
 }
-
-impl siphon_durable::Clock for HostClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms()
-    }
-
-    async fn sleep_until(&self, at_ms: u64) {
-        self.sleep_until(at_ms).await;
-    }
-}

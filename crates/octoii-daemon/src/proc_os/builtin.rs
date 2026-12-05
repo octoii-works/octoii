@@ -1,5 +1,6 @@
-use std::{num::NonZeroUsize, rc::Rc};
+use std::{num::NonZeroUsize, sync::Arc};
 
+use octoii_ai::models::Models;
 use octoii_client::proc_os::ProcRpcError;
 use octoii_core::{
     llm::{InputContent, LlmMessage},
@@ -10,7 +11,7 @@ use octoii_core::{
     },
     stream::LiveEventBus,
 };
-use octoii_runtime::{BuiltinModel, hosting::Node};
+use octoii_runtime::BuiltinModel;
 
 use super::{
     runtime::tool_gateway::{self, ToolGateway},
@@ -21,14 +22,13 @@ const MAX_TOOL_ROUNDS: usize = 8;
 const MAX_TOOL_CALLS: usize = 16;
 
 pub(super) struct BuiltinSession {
-    node: Rc<Node>,
     model: BuiltinModel,
 }
 
 impl BuiltinSession {
-    pub(super) async fn open(node: Rc<Node>) -> Result<Self, ProcRpcError> {
-        let model = node.open_builtin_model().await.map_err(host_error)?;
-        Ok(Self { node, model })
+    pub(super) async fn open(models: Option<(Arc<Models>, String)>) -> Result<Self, ProcRpcError> {
+        let model = BuiltinModel::open(models).await.map_err(host_error)?;
+        Ok(Self { model })
     }
 
     pub(super) fn caps() -> DriverCaps {
@@ -93,7 +93,6 @@ impl BuiltinSession {
             let Ok(response) = self
                 .model
                 .complete(
-                    self.node.profile(),
                     "You are Octoii, a local-first personal assistant.".into(),
                     messages.clone(),
                     vec![tool_gateway::declaration()],

@@ -9,12 +9,16 @@ description = "Companion: Stateless OS sandbox, FD-safe PathPolicy, subprocess/P
 [features]
 default = ["local", "remote"]
 local = ["dep:globset", "dep:libc", "dep:memchr"]
-remote = ["dep:blake3"]
+remote = ["dep:blake3", "dep:hex", "dep:postcard", "dep:serde", "dep:tempfile"]
 signed-approval = ["remote", "dep:octoii-e2ee"]
 
 [dependencies]
 blake3 = { workspace = true, optional = true }
 bytes.workspace = true
+hex = { version = "0.4", optional = true }
+postcard = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+tempfile = { version = "3", optional = true }
 octoii-e2ee = { workspace = true, optional = true }
 thiserror.workspace = true
 

@@ -2,10 +2,10 @@ use std::{collections::BTreeMap, path::PathBuf, rc::Rc};
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Registrar, Tool},
     permissions::{Effect, ToolAccess, Writes},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};

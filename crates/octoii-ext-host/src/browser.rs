@@ -207,11 +207,11 @@ impl octoii_core::extension::Tool for BrowserExtension {
     fn exec<'a>(
         &'a self,
         id: octoii_core::proc_kernel::DispatchId,
-        input: octoii_core::agent::ToolEffectInput,
-    ) -> octoii_core::extension::LocalFuture<'a, octoii_core::agent::ToolEffectOutput> {
+        input: octoii_core::tool_contract::ToolEffectInput,
+    ) -> octoii_core::extension::LocalFuture<'a, octoii_core::tool_contract::ToolEffectOutput> {
         Box::pin(async move {
             use octoii_core::{
-                agent::{ToolEffectOutput, ViewMutation},
+                tool_contract::{ToolEffectOutput, ViewMutation},
                 view::{DurableView, ViewPayload, ViewTarget},
             };
             #[derive(serde::Deserialize)]
@@ -300,12 +300,12 @@ mod tests {
     #[tokio::test]
     async fn deleting_a_thread_closes_owned_browser_pages() {
         use octoii_core::{
-            agent::{Invocation, ToolEffectInput},
             extension::Registrar,
             llm::ToolCall,
             permissions::Writes,
             routing::DeviceSelector,
             schema::Audience,
+            tool_contract::{Invocation, ToolEffectInput},
         };
         struct Driver(std::cell::RefCell<Vec<String>>);
         #[async_trait(?Send)]

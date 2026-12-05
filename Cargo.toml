@@ -24,31 +24,17 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-# Siphon Slice 2 substrate
-siphon = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-store = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false, features = ["client-crypto"] }
-siphon-db = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-durable = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-tokio = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false, features = ["pack"] }
-siphon-hub = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-sync = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-node = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
-siphon-net = { git = "ssh://git@github.com/devxiyang/siphon.git", rev = "c6a3e8ad6fb32ef643654006e251fe4708e381da", default-features = false }
 
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"
 
 # Public provider adapters for opt-in daemon hosts
 octoii-harness-core = "0.0.2"
-octoii-harness-acp = "0.0.2"
 octoii-harness-codex = "0.0.2"
 octoii-harness-claude = "0.0.2"
-octoii-harness-plugin = "0.0.2"
 
 # Key-addressed peer transport
-octoii-tunnel = { version = "0.0.2", default-features = false, features = ["e2ee"] }
 octoii-e2ee = { version = "0.0.1", default-features = false }
-octoii-durable = { version = "0.0.1", default-features = false }
 
 # Platform-agnostic UI and native host
 octara = "0.4.0"
@@ -62,11 +48,9 @@ octara-modules = { version = "0.4.0", default-features = false }
 octoii-script = { path = "crates/octoii-script" }
 octoii-shell = { path = "crates/octoii-shell" }
 octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
-octoii-ext-host = { path = "crates/octoii-ext-host" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-storage = { path = "crates/octoii-storage" }
 octoii-term = { path = "../octoii-term", version = "0.0.1", features = ["ghostty-vt"] }
-octoii-ext-std = { path = "crates/octoii-ext-std" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }

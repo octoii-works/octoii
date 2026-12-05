@@ -2,10 +2,10 @@ use std::rc::Rc;
 
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::Effect,
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use octoii_sandbox::Executor;
 use serde_json::{Value, json};

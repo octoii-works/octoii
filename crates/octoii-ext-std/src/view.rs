@@ -1,15 +1,15 @@
 use std::path::Path;
 use std::rc::Rc;
 
-use octoii_core::agent::ViewMutation;
 use octoii_core::proc_kernel::DispatchId;
 use octoii_core::schema::{VIEW_INDEX, view_key};
+use octoii_core::tool_contract::ViewMutation;
 use octoii_core::view::{DurableView, ViewIndex, ViewPayload, ViewTarget};
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use octoii_sandbox::Executor;
 use serde::Deserialize;

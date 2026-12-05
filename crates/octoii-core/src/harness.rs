@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
-    agent::ApprovalDecision, driver::HarnessInstanceRef, llm::LlmResponse, schema::WorkspaceId,
+    driver::HarnessInstanceRef, llm::LlmResponse, schema::WorkspaceId,
+    tool_contract::ApprovalDecision,
 };
 
 pub const EFFECT_KIND: &[u8] = b"harness.dispatch";
@@ -156,8 +157,4 @@ pub enum HarnessUncertainty {
 pub struct HarnessReceipt {
     pub dispatch: HarnessDispatch,
     pub delivery: HarnessDelivery,
-}
-
-pub fn receipt_key(id: siphon_durable::EffectId) -> bytes::Bytes {
-    crate::schema::named_key("harness/dispatch/", &hex::encode(id.0))
 }

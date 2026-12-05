@@ -73,7 +73,7 @@ pub(crate) fn persist_host_secret(directory: &Path, name: &str, material: &[u8])
     persist_record(directory, name, material, Some(host_store()))
 }
 
-pub(super) fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> {
+pub fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> {
     let record = match fs::read(directory.join(name)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => return Err(Error::Uninitialized),

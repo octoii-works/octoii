@@ -4,14 +4,14 @@ use std::rc::Rc;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use octoii_core::agent::ArtifactMutation;
 use octoii_core::proc_kernel::DispatchId;
+use octoii_core::tool_contract::ArtifactMutation;
 use octoii_core::view::{ArtifactEntry, ArtifactIndex, ArtifactManifest, ViewPayload, ViewTarget};
 use octoii_core::{
-    agent::{ToolEffectInput, ToolEffectOutput},
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation},
     extension::{LocalFuture, Tool},
     permissions::{Effect, ToolAccess},
+    tool_contract::{ToolEffectInput, ToolEffectOutput},
 };
 use octoii_core::{
     memory::TextEdit,

@@ -731,7 +731,7 @@ pub(crate) async fn client(directory: &Path) -> Result<ProcClient> {
     )? {
         return Ok(client);
     }
-    let _daemon = crate::connect(directory).await?;
+    octoii_client::proc_os::ensure_daemon(directory, &crate::daemon::launcher()?).await?;
     let credential = load_credential(directory, CredentialKey::Host)?;
     Ok(ProcClient::new(
         directory.join(SOCKET_NAME),

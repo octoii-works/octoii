@@ -14,7 +14,7 @@ use octara::{
 };
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
-use octoii_client::{ReadProfile, RuntimeHandle};
+use octoii_client::proc_os::ensure_daemon;
 
 mod stage;
 
@@ -34,8 +34,6 @@ struct ConnectedDesktop {
     directory: PathBuf,
     daemon: PathBuf,
     display: octoii_ui::stage::DisplayMount,
-    runtime: RuntimeHandle,
-    executor: tokio::runtime::Runtime,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -44,8 +42,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         directory,
         daemon,
         display,
-        runtime,
-        executor,
     } = connect(Options::parse())?;
     let stage = stage::StageHost::new(directory.clone(), daemon, display);
     let memory = WindowMemory::for_launch(directory);
@@ -60,9 +56,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             stage,
         },
     );
-    let shutdown = executor.block_on(runtime.shutdown());
-    result?;
-    shutdown.map_err(Into::into)
+    result.map_err(Into::into)
 }
 
 /// Start the desktop from the environment of an Octara runner.
@@ -113,17 +107,10 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    open_profile(&executor, &data_dir, &daemon)
+    open_profile(&data_dir, &daemon)
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
-    let runtime = executor
-        .block_on(RuntimeHandle::connect_or_spawn_daemon(&directory, &daemon))
-        .map_err(|error| {
-            format!(
-                "cannot connect to the daemon for {}: {error}",
-                directory.display()
-            )
-        })?;
+    executor.block_on(ensure_daemon(&directory, &daemon))?;
     let display = octoii_ui::stage::DisplayMount::default();
     let application = octoii_ui::app_with_display(display.clone())
         .with_module(octara_modules::biometrics::module())
@@ -134,8 +121,6 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         directory,
         daemon,
         display,
-        runtime,
-        executor,
     })
 }
 
@@ -340,15 +325,15 @@ impl ShellHook for WindowHooks {
     }
 }
 
-fn open_profile(
-    tokio: &tokio::runtime::Runtime,
-    directory: &Path,
-    daemon: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    match tokio.block_on(ReadProfile::open(directory)) {
-        Ok(_) => return Ok(()),
-        Err(octoii_client::Error::Uninitialized) if empty_or_missing(directory)? => {}
-        Err(error) => return Err(error.into()),
+fn open_profile(directory: &Path, daemon: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if directory
+        .join(octoii_client::profile::IDENTITY_FILE)
+        .is_file()
+    {
+        return Ok(());
+    }
+    if !empty_or_missing(directory)? {
+        return Err(octoii_client::Error::Uninitialized.into());
     }
     let output = Command::new(daemon)
         .arg("--data-dir")
@@ -596,11 +581,7 @@ mod tests {
     fn startup_does_not_initialize_a_nonempty_unrecognized_directory() {
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("existing-data"), "keep").unwrap();
-        let tokio = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let error = open_profile(&tokio, directory.path(), Path::new("unused")).unwrap_err();
+        let error = open_profile(directory.path(), Path::new("unused")).unwrap_err();
         assert!(matches!(
             error.downcast_ref::<octoii_client::Error>(),
             Some(octoii_client::Error::Uninitialized)

@@ -7,6 +7,7 @@ use std::{
     time::Duration,
 };
 
+use octoii_ai::models::Models;
 use octoii_client::proc_os::{
     CredentialKey, ProcCredential, ProcRpcError, load_credential, persist_credential,
 };
@@ -21,11 +22,11 @@ use octoii_core::proc_kernel::{
     Syscall, SyscallReply, TerminalKey, ViewerId, ViewerRole, WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::HostClock;
-use octoii_runtime::hosting::Node;
 use octoii_term::{
     ControlPrincipal, HolderAuthToken, InjectorPrincipal, KeyInput, LaunchError, TermError,
     TermHandle, TermId, TermManager, TermState, TerminalAttachment as PtyAttachment,
 };
+use std::sync::Arc;
 use tokio::{
     sync::{Mutex, watch},
     time::sleep,
@@ -71,7 +72,7 @@ pub(super) struct ActiveTerminal {
 struct State {
     kernel: Kernel,
     profile_root: PathBuf,
-    product_node: Option<Rc<Node>>,
+    models: Option<(Arc<Models>, String)>,
     store: ProcStore,
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
@@ -119,7 +120,7 @@ impl Runtime {
     pub(super) async fn open(
         profile: &crate::LocalProfile,
         socket: PathBuf,
-        product_node: Option<Rc<Node>>,
+        models: Option<(Arc<Models>, String)>,
     ) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = HostId(profile.device_id().0);
@@ -131,7 +132,7 @@ impl Runtime {
             Mutex::new(State {
                 kernel,
                 profile_root: directory.clone(),
-                product_node,
+                models,
                 store,
                 pty,
                 terms: BTreeMap::new(),
@@ -1040,7 +1041,7 @@ impl State {
         )?;
         let launch = if structured::supports(&spec.driver) {
             Some(structured::prepare(
-                self.product_node.as_ref(),
+                self.models.as_ref(),
                 #[cfg(feature = "harnesses")]
                 &self.profile_root,
                 principal,
@@ -1095,11 +1096,10 @@ impl State {
         if let Some(launch) = launch {
             let registered = registered.clone();
             #[cfg(feature = "harnesses")]
-            let mcp = if self.product_node.is_some()
-                && matches!(
-                    request.driver,
-                    DriverKind::Acp { .. } | DriverKind::Direct { .. }
-                ) {
+            let mcp = if matches!(
+                request.driver,
+                DriverKind::Acp { .. } | DriverKind::Direct { .. }
+            ) {
                 let token = ProcToken::from_bytes(rand::random());
                 let claims =
                     ProcClaims::pty(instance, session, now_ms.saturating_add(TOKEN_TTL_MS));
@@ -1909,7 +1909,7 @@ for line in sys.stdin:
             assert len(servers) == 1 and servers[0]["name"] == "octoii"
             assert servers[0]["args"] == ["exec", "--proc-mcp"]
             values = {entry["name"]: entry["value"] for entry in servers[0]["env"]}
-            with os.fdopen(os.open("fixture-tool-token", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+            with os.fdopen(os.open("fixture-tool-token", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
                 out.write(values["OCTOII_TOKEN"])
         emit(id=req["id"], result=dict(sessionId="fixture"))
     elif method == "session/prompt":
@@ -1967,7 +1967,7 @@ for line in sys.stdin:
             assert params["sandbox"] == "workspace-write"
             result = dict(thread=dict(id="native", cwd=params["cwd"], status=dict(type="idle")))
         elif method == "mcpServerStatus/list":
-            result = dict(data=[], nextCursor=None)
+            result = dict(data=[dict(name="octoii", runtimeStatus="connected")], nextCursor=None)
         elif method == "turn/start":
             send(id=frame["id"], result=dict(turn=dict(id="turn", status="inProgress")))
             notification("item/agentMessage/delta", threadId="native", turnId="turn", delta="native output")
@@ -1980,8 +1980,11 @@ for line in sys.stdin:
         if request == "initialize":
             response = dict(claude_code_version="2.1.332", current_permission_mode="default",
                             account=dict(apiProvider="firstParty", apiKeySource="ANTHROPIC_API_KEY"))
+        elif request == "mcp_set_servers":
+            assert list(frame["request"]["servers"]) == ["octoii"]
+            response = dict(added=["octoii"], errors={})
         elif request == "mcp_status":
-            response = dict(mcpServers=[])
+            response = dict(mcpServers=[dict(name="octoii", status="connected")])
         send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response=response))
     elif frame["type"] == "user":
         session = frame["session_id"]
@@ -2063,18 +2066,9 @@ for line in sys.stdin:
                 let directory = tempfile::tempdir().unwrap();
                 let workspace = tempfile::tempdir().unwrap();
                 let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-                let node = Rc::new(Node::new(
-                    profile,
-                    octoii_runtime::NodeConfig::default(),
-                    Rc::new(crate::HostExecution::default()),
-                ));
-                let runtime = Runtime::open(
-                    node.profile(),
-                    directory.path().join("proc.sock"),
-                    Some(node.clone()),
-                )
-                .await
-                .unwrap();
+                let runtime = Runtime::open(&profile, directory.path().join("proc.sock"), None)
+                    .await
+                    .unwrap();
                 let session = workspace_session(&runtime, workspace.path()).await;
                 let other = workspace_session(&runtime, workspace.path()).await;
                 for version in [2, 1] {
@@ -2549,16 +2543,6 @@ for line in sys.stdin:
             .find(|model| model.provider == "openai")
             .unwrap()
             .reference();
-        profile
-            .set_catalog(
-                bytes::Bytes::from_static(octoii_core::catalog::PREFS),
-                &octoii_core::catalog::Preferences {
-                    default_model: Some(model),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
         let credentials = Arc::new(CredentialStore::default());
         credentials
             .keep(
@@ -2610,18 +2594,10 @@ for line in sys.stdin:
             vec![Provider::of(Arc::new(drivers::OPENAI))],
             catalogue,
         );
-        let node = Rc::new(
-            Node::new(
-                profile,
-                octoii_runtime::NodeConfig::default(),
-                Rc::new(crate::HostExecution::default()),
-            )
-            .with_models(Arc::new(models)),
-        );
         let runtime = Runtime::open(
-            node.profile(),
+            &profile,
             directory.path().join("proc.sock"),
-            Some(node.clone()),
+            Some((Arc::new(models), model)),
         )
         .await
         .unwrap();
