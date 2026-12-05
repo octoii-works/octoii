@@ -1,7 +1,7 @@
 # RFC-0004：Octara Display Server（`octoii ui`）与终端双向联动规格
 
 - **状态**：Proposed（Slice 3 冻结结构化事件形状，Slice 4 接入统一 Block 展示）
-- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。原生桌面接入了只读终端的授权重绘、实时输出与滚动历史分页，Transcript 支持实时增量以及已提交事件的去重收敛，已记录的 File/Diff 可在 Stage 划词提交带原始引用的评语。终端输入、Stage 通用布局放置及 Scene/Browser 尚待接入。
+- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Transcript 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04
 - **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
 - **原生渲染基线**：Octara `0.4.x`
@@ -90,6 +90,8 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | `octoii ui focus <block-id>` | 按 `BlockRef` 解析当前承载该内容的 Pane 并聚焦 | 仅人类 CLI 或用户显式指令触发 |
 | `octoii ui do <action> [json]` | 受控窗口/布局命令：`pane.split`、`pane.swap`、`pane.zoom`、`pane.close`、`pane.balance`、`stage.toggle`、`stage.follow` | `view:write`；Agent 调用默认 `focus = false` |
 | `octoii ui shot [path]` | 将冻结帧中的图层按 `BlockRef` 逐层授权并重合成 PNG；可指定单一 Block 或在 Slice 4 导出获权混合视图 | 见 3.2 节逐层权限交集规则；指定导出路径时另验输出路径写权限 |
+
+Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目录权限为 `0700`。记录为权限 `0600` 的 JSON 文件，文件名取该文件原始字节的 BLAKE3 十六进制摘要并加 `.json`。记录字段为 `session`、`proc`、`instance_gen`、`title`、`socket`、`content_blake3` 和可选的 `allow_capture`。前两个字段使用 Session 和 Proc 的完整十六进制 ID。宿主批准的同目录 Unix socket 在连接后发送一个大端 `u32` 长度及对应的 UTF-8 文档，最多 32 KiB。CLI 使用 `octoii ui open browser --session <id> --target <manifest-digest>`。打开时校验文档摘要和 `preview:read`，截屏还需记录允许与主体具备 `preview:capture`。移除记录即拒绝后续打开与截屏。
 
 ### 3.2 五条安全与体验硬约束
 

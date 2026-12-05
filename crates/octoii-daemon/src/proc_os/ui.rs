@@ -703,7 +703,11 @@ impl Service {
                 }
                 Ok(())
             }
-            BlockKind::Browser(_) => Err(UiError::UnknownBlock),
+            BlockKind::Browser(_) => {
+                self.runtime
+                    .authorize_preview_metadata(principal, pane)
+                    .await
+            }
             _ => {
                 self.runtime
                     .authorize_ui(principal, Operation::ReadProc(pane.owner))

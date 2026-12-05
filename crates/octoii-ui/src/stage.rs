@@ -378,7 +378,15 @@ fn block_content(
             .into(),
         BlockKind::Transcript(_) => workbench.transcript_block(b, &block.pane).into(),
         BlockKind::Scene(_) => crate::display_scene::render(block),
-        BlockKind::Browser(_) => text("Preview is unavailable").into(),
+        BlockKind::Browser(_) => vstack()
+            .grow(1.)
+            .basis(0)
+            .min_height(0)
+            .clipped()
+            .overflow_y(Overflow::Scroll)
+            .padding(Edges::xy(16, 12))
+            .child(text(block.text.clone().unwrap_or_default()).text_wrap(TextWrap::Words))
+            .into(),
         _ => vstack()
             .test_id(pane_test_id(PANE, &block.pane))
             .grow(1.)
@@ -787,7 +795,7 @@ pub fn active_terminal_pane(
     })
 }
 
-/// Returns the live, typed artifact subtree for this capture grant.
+/// Returns the live, typed Stage subtree for this capture grant.
 pub fn capture_pane(
     display: &DisplayMount,
     app: &mut OctaraApp,
@@ -797,11 +805,16 @@ pub fn capture_pane(
     let stage = display
         .stage(window_id)
         .ok_or(UiError::DisplayUnavailable)?;
-    let artifact = app
+    let (artifact, security_active) = app
         .update_window(window_id, |w| {
-            w.with(stage.state, |state| {
+            let artifact = w.with(stage.state, |state| {
                 state.visible().find(|block| &block.pane == pane).cloned()
-            })
+            });
+            let security_active = display
+                .workbench
+                .get(window_id)
+                .is_some_and(|workbench| workbench.has_security_surface(w));
+            (artifact, security_active)
         })
         .map_err(host_error)?;
     let artifact = artifact.ok_or(UiError::PaneChanged)?;
@@ -810,20 +823,37 @@ pub fn capture_pane(
         .window(window_id)
         .ok_or(UiError::DisplayUnavailable)?;
     let tree = window.tree();
-    if tree.front_modal().is_some() {
-        return Err(UiError::CaptureUnavailable);
-    }
+    let modal = match (security_active, tree.front_modal()) {
+        (false, None) => None,
+        (true, Some(modal)) if tree.modal_layers().count() == 1 => {
+            let [security] = tree.test_ids("host-security-surface") else {
+                return Err(UiError::CaptureUnavailable);
+            };
+            if !tree.subtree(modal).any(|node| node == *security) {
+                return Err(UiError::CaptureUnavailable);
+            }
+            Some(modal)
+        }
+        _ => return Err(UiError::CaptureUnavailable),
+    };
+    let safe = |node| {
+        tree.is_shown(node)
+            && modal.is_none_or(|modal| {
+                !tree.subtree(modal).any(|descendant| descendant == node)
+                    && !tree.subtree(node).any(|descendant| descendant == modal)
+            })
+    };
     if matches!(
         pane.kind,
-        BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Transcript(_)
+        BlockKind::Terminal(_)
+            | BlockKind::Scene(_)
+            | BlockKind::Transcript(_)
+            | BlockKind::Browser(_)
     ) {
         let [node] = tree.test_ids(&pane_test_id("stage-block", pane)) else {
             return Err(UiError::CaptureUnavailable);
         };
-        return tree
-            .is_shown(*node)
-            .then_some(*node)
-            .ok_or(UiError::PaneChanged);
+        return safe(*node).then_some(*node).ok_or(UiError::PaneChanged);
     }
     let [node] = tree.test_ids(&pane_test_id(PANE, pane)) else {
         return Err(UiError::CaptureUnavailable);
@@ -831,7 +861,7 @@ pub fn capture_pane(
     let [text] = tree.test_ids(&pane_test_id(CONTENT, pane)) else {
         return Err(UiError::CaptureUnavailable);
     };
-    if !tree.is_shown(*node)
+    if !safe(*node)
         || !tree.subtree(*node).any(|id| id == *text)
         || tree
             .text(*text)

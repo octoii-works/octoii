@@ -49,6 +49,8 @@ type Result<T> = std::result::Result<T, ProcRpcError>;
 mod delivery;
 #[path = "display_blocks.rs"]
 mod display_blocks;
+#[path = "display_previews.rs"]
+mod display_previews;
 #[path = "display_scenes.rs"]
 mod display_scenes;
 #[path = "tool_gateway.rs"]

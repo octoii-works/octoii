@@ -43,6 +43,8 @@ pub enum Capability {
     OpenView,
     CaptureView,
     CaptureTerminal,
+    ReadPreview,
+    CapturePreview,
     Spawn,
     SendInput,
     ControlTerminal,
@@ -172,6 +174,8 @@ pub enum Operation {
     UiOpen(SessionId),
     UiShot(SessionId),
     CaptureTerminal(SessionId, ProcInstance),
+    ReadPreview(SessionId, ProcInstance),
+    CapturePreview(SessionId, ProcInstance),
     ReadMemory,
 }
 
@@ -360,6 +364,12 @@ impl Gate {
             Operation::CaptureTerminal(session, target) => {
                 (Capability::CaptureTerminal, Some(target), Some(session))
             }
+            Operation::ReadPreview(session, target) => {
+                (Capability::ReadPreview, Some(target), Some(session))
+            }
+            Operation::CapturePreview(session, target) => {
+                (Capability::CapturePreview, Some(target), Some(session))
+            }
             Operation::ReadMemory => (Capability::ReadMemory, None, None),
             _ => return Err(GateError::Unauthorized),
         };
@@ -374,7 +384,10 @@ impl Gate {
             }
             if matches!(
                 capability,
-                Capability::ReadProcess | Capability::CaptureTerminal
+                Capability::ReadProcess
+                    | Capability::CaptureTerminal
+                    | Capability::ReadPreview
+                    | Capability::CapturePreview
             ) {
                 if target.id != actor.id && target.spawned_by != Some(actor.id) {
                     return Err(GateError::Unauthorized);

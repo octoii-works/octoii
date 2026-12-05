@@ -44,6 +44,9 @@ impl Runtime {
         session: SessionId,
         target: BlockTarget,
     ) -> Result<ControlledBlock> {
+        if let BlockTarget::Browser(id) = &target {
+            return self.open_preview(principal, session, id).await;
+        }
         let state = self.state.lock().await;
         state
             .kernel
@@ -113,8 +116,7 @@ impl Runtime {
                     .ok_or(UiError::UnknownBlock)
             }
             BlockTarget::Scene(id) => state.read_scene(principal, session, &id, self.now()).await,
-            // Browser requires a Session-bound handle from a controlled preview provider.
-            BlockTarget::Browser(_) => Err(UiError::UnknownBlock),
+            BlockTarget::Browser(_) => unreachable!("Browser is resolved outside the state lock"),
         }
     }
 
@@ -290,9 +292,11 @@ impl Runtime {
     ) -> Result<Option<WorkspaceRegistration>> {
         let session = pane.block.session_id;
         let state = self.state.lock().await;
-        state
-            .kernel
-            .authorize(principal, Operation::ReadArtifact(session), self.now())?;
+        if !matches!(pane.kind, BlockKind::Browser(_)) {
+            state
+                .kernel
+                .authorize(principal, Operation::ReadArtifact(session), self.now())?;
+        }
         state
             .kernel
             .authorize(principal, Operation::UiShot(session), self.now())?;
@@ -304,6 +308,9 @@ impl Runtime {
             | BlockKind::Diff(_)
             | BlockKind::File(_)
             | BlockKind::Scene(_) => {}
+            BlockKind::Browser(_) => {
+                state.authorize_preview_pane(principal, pane, true, self.now())?
+            }
             BlockKind::Transcript(_) => {
                 state
                     .kernel

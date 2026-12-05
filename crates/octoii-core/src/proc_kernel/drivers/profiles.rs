@@ -207,6 +207,8 @@ fn parse_requested_caps(list: &str) -> Result<BTreeSet<Capability>, AgentProfile
                 "ui.open" => Ok(Capability::OpenView),
                 "ui.shot" => Ok(Capability::CaptureView),
                 "terminal:capture" => Ok(Capability::CaptureTerminal),
+                "preview:read" => Ok(Capability::ReadPreview),
+                "preview:capture" => Ok(Capability::CapturePreview),
                 "memory.read" => Ok(Capability::ReadMemory),
                 "schedule.create" => Ok(Capability::Schedule),
                 _ => Err(invalid("requested_caps")),

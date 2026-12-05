@@ -76,9 +76,6 @@ pub(super) fn freeze(
     stamp: Option<FrameStamp>,
     panes: &[PaneRef],
 ) -> Result<Option<Frame>, UiError> {
-    if octoii_ui::workbench::security_active(display, app, window).map_err(unavailable)? {
-        return Err(capture_unavailable("security surface is active"));
-    }
     let roots = panes
         .iter()
         .map(|pane| {
@@ -582,22 +579,61 @@ mod tests {
     }
 
     #[test]
-    fn mixed_stage_png_contains_only_the_granted_scene_layers() {
+    fn cached_texture_disqualifies_its_block_without_sampled_pixels() {
+        let (mut source, selected, crop) = observed(false);
+        let texture_node = source.draws[1].node.unwrap();
+        let mut cached = source.draws[1];
+        cached.role = DrawRole::Image;
+        cached.item = DrawItem::new(
+            cached.item.bounds,
+            CLIP_ROOT,
+            0,
+            cached.item.color,
+            DrawPayload::Image(octara_render::frame::ImageDraw::default()),
+        );
+        let mut writer = RamFrameWriter::new([50., 50.], 1.);
+        writer.push_transform(Transform2D::IDENTITY).unwrap();
+        writer.push_draw(source.draws[0].item).unwrap();
+        writer.push_draw(cached.item).unwrap();
+        writer.push_pass_op(PassOp::DrawSpan(0..2)).unwrap();
+        source.frame = writer.finish().unwrap();
+        source.draws[1] = cached;
+        assert!(!can_recompose(&source, &HashSet::from([texture_node])).unwrap());
+        let allowed = HashSet::from([selected]);
+        assert!(can_recompose(&source, &allowed).unwrap());
+        let (composed, _) = compose(&source, &allowed, crop).unwrap();
+        assert_eq!(composed.view().streams.draws.len(), 1);
+    }
+
+    #[test]
+    fn mixed_stage_png_contains_only_granted_independent_layers() {
+        use octara::prelude::{Color, text, vstack};
         use octara_inspect::HeadlessDriver;
         use octoii_client::ui_os::{BlockPlacement, ControlledBlock, DisplayCommand};
-        use octoii_ui::stage::{DisplayMount, display_command};
+        use octoii_core::secrets::Redacted;
+        use octoii_ui::{
+            stage::{DisplayMount, display_command},
+            workbench::{HostSecuritySurface, mount_security_surface},
+        };
         use serde_json::json;
 
         let display = DisplayMount::default().with_terminal(|_, _| {
-            octara::prelude::vstack()
+            vstack()
                 .width(80.)
                 .height(80.)
-                .background(octara::prelude::Color::from_rgb8(255, 0, 0))
+                .background(Color::from_rgb8(255, 0, 0))
+        });
+        let app = octoii_ui::app_with_display(display.clone()).map_windows(|window| {
+            window.with_layer(|_| {
+                vstack()
+                    .absolute()
+                    .width(80.)
+                    .height(80.)
+                    .background(Color::from_rgb8(0, 255, 255))
+            })
         });
         let mut driver = HeadlessDriver::default();
-        let window = driver
-            .launch(octoii_ui::app_with_display(display.clone()))
-            .unwrap()[0];
+        let window = driver.launch(app).unwrap()[0];
         let mut grants = Vec::new();
         for (id, place, color, allowed) in [
             (1, BlockPlacement::Replace, [0, 255, 0, 255], true),
@@ -605,10 +641,18 @@ mod tests {
             (3, BlockPlacement::Down, [0, 0, 255, 255], true),
             (4, BlockPlacement::Peek, [255, 0, 255, 255], false),
         ] {
-            let kind = if id == 2 {
-                json!({"terminal": vec![id;16]})
+            let kind = match id {
+                2 => json!({"terminal": vec![id;16]}),
+                3 => json!({"browser": format!("{id:064x}")}),
+                _ => json!({"scene": format!("scene-{id}")}),
+            };
+            let body = if id == 3 {
+                "The approved Browser provider published this document.".to_owned()
             } else {
-                json!({"scene": format!("scene-{id}")})
+                json!({
+                    "format": "octara.scene/1",
+                    "nodes": [{"content": {"kind": "box"}, "style": {"width": 80, "height": 80, "background": color}}]
+                }).to_string()
             };
             let block: ControlledBlock = serde_json::from_value(json!({
                 "pane": {
@@ -618,10 +662,7 @@ mod tests {
                     "source_cursor": {"volume": vec![id;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![id;32]},
                 },
                 "title": format!("Layer {id}"),
-                "text": json!({
-                    "format": "octara.scene/1",
-                    "nodes": [{"content": {"kind": "box"}, "style": {"width": 80, "height": 80, "background": color}}]
-                }).to_string(),
+                "text": body,
             })).unwrap();
             if allowed {
                 grants.push(block.pane.clone());
@@ -639,26 +680,54 @@ mod tests {
             )
             .unwrap();
         }
-        let frame = freeze(&display, driver.app_mut(), window, None, &grants)
-            .unwrap()
-            .unwrap();
-        let DisplayReply::Capture { panes, png, .. } = frame.render().unwrap() else {
-            panic!("missing mixed capture");
+        let capture = |driver: &mut HeadlessDriver, panes: &[PaneRef]| {
+            let frame = freeze(&display, driver.app_mut(), window, None, panes)
+                .unwrap()
+                .unwrap();
+            let DisplayReply::Capture {
+                panes: captured,
+                png,
+                ..
+            } = frame.render().unwrap()
+            else {
+                panic!("missing mixed capture");
+            };
+            assert_eq!(captured, panes);
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
+            let info = decoder.next_frame(&mut pixels).unwrap();
+            pixels.truncate(info.buffer_size());
+            pixels
         };
-        assert_eq!(panes, grants);
-        let mut decoder = png::Decoder::new(std::io::Cursor::new(png))
-            .read_info()
-            .unwrap();
-        let mut pixels = vec![0; decoder.output_buffer_size().unwrap()];
-        let info = decoder.next_frame(&mut pixels).unwrap();
-        let pixels = &pixels[..info.buffer_size()];
-        for color in [[0, 255, 0, 255], [0, 0, 255, 255]] {
-            assert!(
-                pixels.chunks_exact(4).any(|pixel| pixel == color),
-                "missing {color:?}"
-            );
-        }
-        for color in [[255, 0, 0, 255], [255, 0, 255, 255]] {
+        let authorized = capture(&mut driver, &grants);
+        assert_ne!(authorized, capture(&mut driver, &grants[..1]));
+        let secret = Redacted::new("sentinel for host-only security");
+        mount_security_surface(
+            &display,
+            driver.app_mut(),
+            window,
+            Some(HostSecuritySurface::new(move |_| {
+                let label = secret.with(|value| (*value).to_owned());
+                text(label).background(Color::from_rgb8(255, 255, 0))
+            })),
+        )
+        .unwrap();
+
+        let pixels = capture(&mut driver, &grants);
+        assert_eq!(pixels, authorized);
+        assert!(
+            pixels
+                .chunks_exact(4)
+                .any(|pixel| pixel == [0, 255, 0, 255])
+        );
+        for color in [
+            [255, 0, 0, 255],
+            [255, 0, 255, 255],
+            [0, 255, 255, 255],
+            [255, 255, 0, 255],
+        ] {
             assert!(
                 !pixels.chunks_exact(4).any(|pixel| pixel == color),
                 "leaked {color:?}"

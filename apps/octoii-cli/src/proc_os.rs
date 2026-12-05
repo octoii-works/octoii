@@ -641,9 +641,10 @@ enum UiVerb {
         action: Option<String>,
         enabled: Option<bool>,
     },
-    /// Export the active authorized Artifact pane.
+    /// Export the authorized panes in the current Stage.
     Shot {
         path: Option<PathBuf>,
+        /// Request terminal pixels, subject to separate capture authorization.
         #[arg(long)]
         include_terminal: bool,
     },
