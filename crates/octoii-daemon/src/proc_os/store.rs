@@ -1,4 +1,10 @@
-use std::{collections::BTreeMap, io, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use octoii_client::ui_os::{ControlledBlock, PaneRef, RecordedFile};
@@ -1002,7 +1008,7 @@ impl ProcStore {
         })
     }
 
-    fn binding_path(&self, proc: ProcId) -> PathBuf {
+    pub(super) fn binding_path(&self, proc: ProcId) -> PathBuf {
         self.bindings.join(proc.to_string())
     }
 
@@ -1014,9 +1020,12 @@ impl ProcStore {
     }
 
     pub(super) fn write_binding(&self, binding: &LocalBinding) -> Result<()> {
+        Self::write_binding_at(&self.binding_path(binding.state.instance.proc_id), binding)
+    }
+
+    pub(super) fn write_binding_at(path: &Path, binding: &LocalBinding) -> Result<()> {
         let bytes = postcard::to_stdvec(binding).map_err(host_error)?;
-        files::publish(&self.binding_path(binding.state.instance.proc_id), &bytes)
-            .map_err(host_error)
+        files::publish(path, &bytes).map_err(host_error)
     }
 }
 

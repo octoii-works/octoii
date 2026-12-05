@@ -1,6 +1,12 @@
 //! Daemon-side authorization and routing for the active native display.
 
-use std::{cell::RefCell, io, path::PathBuf, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    io,
+    path::PathBuf,
+    rc::Rc,
+    time::Duration,
+};
 
 use octoii_client::{
     ipc::{read_frame, write_frame},
@@ -58,6 +64,7 @@ struct Peer {
     draft_token: [u8; 32],
     requests: mpsc::Sender<Call>,
     active: watch::Sender<()>,
+    follow: Rc<Cell<Option<bool>>>,
 }
 
 struct Call {
@@ -503,15 +510,17 @@ impl Service {
         }
         let (requests, mut calls) = mpsc::channel(DISPLAY_REQUESTS);
         let (active, _) = watch::channel(());
+        let follow = Rc::new(Cell::new(None));
         let draft_token = rand::random();
         *self.display.borrow_mut() = Some(Peer {
             draft_token,
             requests,
             active,
+            follow: follow.clone(),
         });
         let result = async {
             send(&mut stream, &UiFrame::DisplayAttached { draft_token }).await?;
-            serve_display(&mut stream, &mut calls, &mut closing).await
+            serve_display(&mut stream, &mut calls, &mut closing, &follow).await
         }
         .await;
         self.display.borrow_mut().take();
@@ -741,17 +750,30 @@ impl Service {
     }
 
     async fn follow(&self, active: Option<ActiveTerminal>) {
-        if self.display.borrow().is_none() {
+        let Some(active) = active else {
+            return;
+        };
+        let Some(follow) = self
+            .display
+            .borrow()
+            .as_ref()
+            .map(|peer| peer.follow.clone())
+        else {
+            return;
+        };
+        // A reconnected display may retain its Stage state. Learn it once;
+        // subsequent changes are tracked from the ordered display replies.
+        if follow.get().is_none() && self.status().await.is_err() {
             return;
         }
-        if let Some(active) = active
-            && let Ok(status) = self.status().await
-            && status.follow
+        if follow.get() == Some(true)
             && let Ok(block) = self.runtime.follow_block(active).await
-            && !status
-                .panes
-                .iter()
-                .any(|pane| pane.block == block.pane.block && pane.owner == block.pane.owner)
+            && *self.runtime.active_terminal().borrow() == Some(active)
+            && self
+                .display
+                .borrow()
+                .as_ref()
+                .is_some_and(|peer| Rc::ptr_eq(&peer.follow, &follow))
         {
             let _ = self.ack(DisplayCommand::FollowBlock(block)).await;
         }
@@ -762,6 +784,7 @@ async fn serve_display(
     stream: &mut UnixStream,
     calls: &mut mpsc::Receiver<Call>,
     closing: &mut watch::Receiver<()>,
+    follow: &Cell<Option<bool>>,
 ) -> io::Result<()> {
     let mut id = 0_u64;
     loop {
@@ -780,6 +803,10 @@ async fn serve_display(
         if result.is_closed() {
             continue;
         }
+        let follow_change = match &command {
+            DisplayCommand::StageFollow { enabled, .. } => Some(*enabled),
+            _ => None,
+        };
         id = id
             .checked_add(1)
             .ok_or_else(|| io::Error::other("display request sequence exhausted"))?;
@@ -804,6 +831,11 @@ async fn serve_display(
                 io::ErrorKind::InvalidData,
                 "display response sequence mismatch",
             ));
+        }
+        match &reply {
+            Ok(DisplayReply::Status(status)) => follow.set(Some(status.follow)),
+            Ok(DisplayReply::Ack) if follow_change.is_some() => follow.set(follow_change),
+            _ => {}
         }
         let _ = result.send(reply);
     }

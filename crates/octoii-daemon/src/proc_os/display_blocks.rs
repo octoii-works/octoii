@@ -139,49 +139,16 @@ impl Runtime {
     }
 
     pub(in crate::proc_os) async fn observe_pane(&self, pane: &PaneRef) -> Result<Attached> {
-        let BlockKind::Terminal(proc_id) = pane.kind else {
-            return Err(UiError::UnknownBlock);
-        };
-        let session = pane.block.session_id;
-        if proc_id != pane.owner.proc_id || pane.block != BlockRef::for_kind(session, &pane.kind) {
-            return Err(UiError::PaneChanged);
-        }
-        let block = self
-            .open_block(
-                &CallerPrincipal::human_root(),
-                session,
-                BlockTarget::Terminal(ProcRef::local(proc_id.to_string())),
-            )
-            .await?;
-        if block.pane.owner != pane.owner {
-            return Err(UiError::PaneChanged);
-        }
-        let attached = self
-            .attach(
-                CallerPrincipal::human_root(),
-                &ProcRef::local(proc_id.to_string()),
-                ViewerRole::Observer,
-            )
-            .await
-            .map_err(ui_error)?;
-        if attached.reply.target != pane.owner {
-            let _ = self
-                .detach(
-                    &attached.principal,
-                    attached.reply.target,
-                    attached.reply.viewer,
-                    attached.reply.attachment_gen,
-                )
-                .await;
-            return Err(UiError::PaneChanged);
-        }
-        Ok(attached)
+        self.attach_pane(pane, ViewerRole::Observer).await
     }
 
     pub(in crate::proc_os) async fn control_pane(&self, pane: &PaneRef) -> Result<Attached> {
+        self.attach_pane(pane, ViewerRole::Controller).await
+    }
+
+    async fn attach_pane(&self, pane: &PaneRef, role: ViewerRole) -> Result<Attached> {
         let principal = CallerPrincipal::human_root();
-        {
-            let state = self.state.lock().await;
+        self.attach_resolved(principal.clone(), role, |state, authorize| {
             let proc = state.kernel.proc(pane.owner)?;
             let kind = BlockKind::Terminal(proc.id);
             if !matches!(proc.driver, DriverKind::Pty { .. })
@@ -189,21 +156,21 @@ impl Runtime {
                 || pane.block != BlockRef::for_kind(proc.session_id, &kind)
                 || pane.recorded.is_some()
             {
-                return Err(UiError::PaneChanged);
+                return Err(GateError::InvalidProcRef.into());
             }
-        }
-        self.attach_resolved(
-            principal.clone(),
-            ViewerRole::Controller,
-            |state, authorize| {
-                state
-                    .kernel
-                    .authorize(&principal, authorize(pane.owner), self.now())?;
-                Ok(pane.owner)
-            },
-        )
+            state
+                .kernel
+                .authorize(&principal, authorize(pane.owner), self.now())?;
+            Ok(pane.owner)
+        })
         .await
-        .map_err(ui_error)
+        .map_err(|error| match error {
+            super::ProcRpcError::Gate(GateError::InvalidProcRef) => UiError::PaneChanged,
+            super::ProcRpcError::Gate(GateError::StaleInstance) if role == ViewerRole::Observer => {
+                UiError::PaneChanged
+            }
+            error => ui_error(error),
+        })
     }
 
     pub(in crate::proc_os) async fn send_anchored_draft(&self, draft: AnchoredDraft) -> Result<()> {

@@ -520,10 +520,9 @@ impl Runtime {
         target: &ProcRef,
         history_lines: usize,
     ) -> Result<SyscallReply> {
-        let mut state = self.state.lock().await;
+        let state = self.state.lock().await;
         let instance = state.resolve(principal, target, Operation::ReadProc, self.now())?;
         let screen = state.handle(instance)?.read_screen(history_lines.min(512));
-        state.checkpoint(instance)?;
         Ok(SyscallReply::Screen(terminal::screen(screen)))
     }
 
@@ -601,7 +600,6 @@ impl Runtime {
                 .kernel
                 .authorize(&principal, operation, self.now())
                 .map_err(ProcRpcError::Gate)
-                .and_then(|()| state.checkpoint(instance))
                 .map(|()| {
                     state.viewers.insert(
                         (instance, viewer.0),
@@ -694,16 +692,57 @@ impl Runtime {
 
         let ids = ids.chain(state.structured.keys().copied());
         let ids: Vec<_> = ids.collect();
+        let mut checkpoints = Vec::new();
         for instance in ids {
             if let Err(error) = state.refresh(instance, now_ms).await {
                 tracing::warn!(%error, "failed to reconcile native Proc");
                 break;
             }
-            if let Err(error) = state.checkpoint(instance) {
-                tracing::warn!(%error, "failed to save native Proc checkpoint");
-                break;
+            if let Some(terminal) = state.terms.get(&instance) {
+                let position = terminal.checkpoint_position();
+                if terminal.checkpoint_position != Some(position) {
+                    checkpoints.push((
+                        position,
+                        state.store.binding_path(instance.proc_id),
+                        terminal.handle.clone(),
+                        terminal.binding_record(),
+                    ));
+                }
             }
         }
+        drop(state);
+
+        if !checkpoints.is_empty() {
+            // The maintenance task waits for this batch before scheduling the next.
+            // Refresh and viewer authorization never wait on an 8 MiB recovery tape
+            // being encoded or synced to disk.
+            let completed = tokio::task::spawn_blocking(move || {
+                let mut completed = Vec::new();
+                for (position, path, handle, mut binding) in checkpoints {
+                    binding.parser = handle.checkpoint();
+                    match ProcStore::write_binding_at(&path, &binding) {
+                        Ok(()) => completed.push((binding.state.instance, position)),
+                        Err(error) => {
+                            tracing::warn!(%error, "failed to save native Proc checkpoint")
+                        }
+                    }
+                }
+                completed
+            })
+            .await;
+            match completed {
+                Ok(completed) => {
+                    let mut state = self.state.lock().await;
+                    for (instance, position) in completed {
+                        if let Some(terminal) = state.terms.get_mut(&instance) {
+                            terminal.checkpoint_position = Some(position);
+                        }
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "native Proc checkpoint task failed"),
+            }
+        }
+        let mut state = self.state.lock().await;
         state.poll_deliveries(now_ms).await;
         state.exec_receivers.refresh();
         let State {
@@ -1351,7 +1390,11 @@ impl State {
             credential,
             checkpoint_position: None,
         };
-        terminal.checkpoint(&self.store, Checkpoint::Force)?;
+        let position = terminal.checkpoint_position();
+        let mut binding = terminal.binding_record();
+        binding.parser = terminal.handle.checkpoint();
+        self.store.write_binding(&binding)?;
+        terminal.checkpoint_position = Some(position);
         if let Some(credential) = &terminal.credential {
             self.bearers
                 .insert(credential.digest, credential.claims.clone());
@@ -1766,13 +1809,6 @@ impl State {
         self.transition(instance, ProcState::Unknown, now_ms).await
     }
 
-    fn checkpoint(&mut self, instance: ProcInstance) -> Result<()> {
-        if let Some(terminal) = self.terms.get_mut(&instance) {
-            terminal.checkpoint(&self.store, Checkpoint::Changed)?;
-        }
-        Ok(())
-    }
-
     async fn refresh_index(&mut self) -> Result<()> {
         let Some((instance, after)) = self.index.next_stream() else {
             return Ok(());
@@ -1991,27 +2027,19 @@ impl Start {
     }
 }
 
-enum Checkpoint {
-    Changed,
-    Force,
-}
-
 impl HeldTerminal {
-    fn checkpoint(&mut self, store: &ProcStore, mode: Checkpoint) -> Result<()> {
+    fn checkpoint_position(&self) -> (u64, u64) {
         let info = self.handle.info();
-        let position = (info.raw_offset, info.layout_epoch);
-        if matches!(mode, Checkpoint::Changed) && self.checkpoint_position == Some(position) {
-            return Ok(());
-        }
-        let binding = LocalBinding {
+        (info.raw_offset, info.layout_epoch)
+    }
+
+    fn binding_record(&self) -> LocalBinding {
+        LocalBinding {
             state: self.binding.clone(),
             pgid: self.pgid,
             credential: self.credential.clone(),
-            parser: self.handle.checkpoint(),
-        };
-        store.write_binding(&binding)?;
-        self.checkpoint_position = Some(position);
-        Ok(())
+            parser: None,
+        }
     }
 }
 

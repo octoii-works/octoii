@@ -48,7 +48,7 @@ octoii-script = { path = "crates/octoii-script" }
 octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
 octoii-core = { path = "crates/octoii-core" }
 octoii-storage = { path = "crates/octoii-storage" }
-octoii-term = { path = "../octoii-term", version = "0.0.1", features = ["ghostty-vt"] }
+octoii-term = { version = "0.0.1", features = ["ghostty-vt"] }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }

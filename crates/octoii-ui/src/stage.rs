@@ -738,6 +738,10 @@ pub fn display_command(
                     || state
                         .follow_scope
                         .is_some_and(|scope| scope != artifact.pane.block.session_id)
+                    || state.visible().any(|block| {
+                        block.pane.block == artifact.pane.block
+                            && block.pane.owner == artifact.pane.owner
+                    })
                 {
                     return Ok((DisplayReply::Ack, false));
                 }

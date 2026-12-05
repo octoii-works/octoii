@@ -175,6 +175,15 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
    - 原生基线在 M4 MacBook Air 的 60 Hz 窗口会话上使用 `f480325`、Metal 4 和每组 40 次操作。桌面收到命令到实际 scanout 的 p95 为 Stage 空闲 70.48 ms、高刷 146.32 ms，Follow 空闲 134.82 ms、高刷 116.91 ms。显示回调到 scanout 的 p95 为 49.86–49.94 ms。并行编译造成了主机压力。稳定刷屏阶段的呈现速率为 38.05 FPS，随后 20 次重入中有 3 次等待首个实时 VT 超时。此基线未达到本门禁，终端切换优化需按同一口径复测。
    - Metal 3 对照试验的显示回调到 scanout 的 p95 为 49.83–49.92 ms。两种提交方式的显示目标时间均约领先回调 49.8 ms，实际呈现时间吻合该显示目标。高刷 Follow 样本有超时，短试验不用于比较两种后端的吞吐。
    - 画面合批和同步输出边界接入补齐后，120 Hz 名义刷屏短测的 9 次 feed open 均成功，p95 为 786 ms。每组 6 次操作的桌面命令到 scanout p95 为 Stage 69.98 ms、Follow 93.01 ms。显示回调到 scanout 仍约 50 ms。
+   - 发布前的软件 A/B 使用 crates.io 的 `octoii-term 0.0.1`，在同一台 60 Hz M4 MacBook Air 锁屏时顺序运行。120 Hz 名义刷屏下每组记录 36 次 feed open、24 次 Follow，均无超时。daemon 直接校验终端 Pane 的 Proc 实例，定期检查点在状态锁外写入，Follow 复用当前显示连接已确认的启用状态。
+
+     | 软件路径 p95 | 优化前 | 优化后 |
+     | --- | ---: | ---: |
+     | Feed open | 43.65 ms | 1.00 ms |
+     | Follow 的 CLI 启动到桌面收到命令 | 63.66 ms | 28.01 ms |
+     | Follow 的桌面收到命令到首个实时 VT 提交 | 50.86 ms | 10.93 ms |
+
+     本轮终点为软件提交。物理 scanout 沿用前述原生测量，20 ms 呈现门禁仍未通过。
 2. **混合窗口 `ui shot` 与 `init.ts` 权限隔离验收**：
    - 构造同时包含受控 `Browser`、未授 `terminal:capture` 的普通终端、另一 `Session` Pane、正在展示的 `SecuritySurface` 与 `Redacted<T>` 哨兵的混合窗口，明确断言每个获权 Pane 可出现的像素范围，验证未授权终端、未知图层与采样敏感背景的缓存纹理全部被排除；
    - 验证未经宿主授权的 `init.ts` 配置重载被拒绝，且脚本注册快捷键无法绕过 `Gate` 触发高权动作或替代生物审批。

@@ -720,7 +720,10 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         UiCommand, UiError, UiReply, command, send_draft,
     };
     use octoii_core::proc_kernel::BlockKind;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     let profile = Profile::initialize().await;
     let _daemon = profile.daemon().await;
@@ -748,9 +751,11 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         .unwrap();
     let visible = Arc::new(Mutex::new(None));
     let focus = Arc::new(Mutex::new(None));
+    let status_requests = Arc::new(AtomicUsize::new(0));
     let native = tokio::spawn({
         let visible = Arc::clone(&visible);
         let focus = Arc::clone(&focus);
+        let status_requests = Arc::clone(&status_requests);
         async move {
             let mut status = DisplayStatus {
                 mode: DisplayMode::Full,
@@ -760,7 +765,10 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
             };
             while let Ok(request) = display.next_request().await {
                 let reply = match request.command {
-                    DisplayCommand::Status => DisplayReply::Status(Box::new(status.clone())),
+                    DisplayCommand::Status => {
+                        status_requests.fetch_add(1, Ordering::Relaxed);
+                        DisplayReply::Status(Box::new(status.clone()))
+                    }
                     DisplayCommand::Open {
                         block,
                         focus: activate,
@@ -853,6 +861,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     let draft = AnchoredDraft::cite(&artifact, range).unwrap();
 
     profile.run(&["ui", "do", "stage.follow", "true"]).await;
+    let requests_before_attach = status_requests.load(Ordering::Relaxed);
     let controller = profile
         .cli()
         .args(["proc", "attach", "second-pane", "--json"])
@@ -871,6 +880,10 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     })
     .await
     .unwrap();
+    assert_eq!(
+        status_requests.load(Ordering::Relaxed),
+        requests_before_attach
+    );
     let pane = visible.lock().unwrap().as_ref().unwrap().pane.clone();
     let observer = TerminalFeed::open(&profile.directory, &draft_credential, pane.clone())
         .await
