@@ -28,7 +28,17 @@ pub struct DispatchLog {
     directory: PathBuf,
     capacity: NonZeroUsize,
     records: BTreeMap<[u8; 16], ManagedExecRecord>,
-    _lock: File,
+    _lock: WriterLock,
+}
+
+struct WriterLock(File);
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        // A concurrently forked child can hold this file description until exec.
+        // Release ownership immediately, including after a failed journal open.
+        let _ = self.0.unlock();
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -74,6 +84,7 @@ impl DispatchLog {
             .truncate(false)
             .open(directory.join("writer.lock"))?;
         lock.try_lock().map_err(io::Error::from)?;
+        let lock = WriterLock(lock);
         File::open(root)?.sync_all()?;
         let mut records = BTreeMap::new();
         for entry in fs::read_dir(&directory)? {
@@ -240,6 +251,30 @@ mod tests {
     use super::*;
     use crate::remote::{ManagedStatus, OutputWatermarks};
 
+    #[cfg(unix)]
+    #[test]
+    fn writer_unlocks_even_with_another_descriptor_for_the_same_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let scope = [1; 16];
+        let workspace = [2; 16];
+        let capacity = NonZeroUsize::MIN;
+        let journal = DispatchLog::open(directory.path(), scope, workspace, 1, capacity).unwrap();
+        let inherited = journal._lock.0.try_clone().unwrap();
+
+        assert!(matches!(
+            DispatchLog::open(directory.path(), scope, workspace, 1, capacity),
+            Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(journal);
+        let reopened = DispatchLog::open(directory.path(), scope, workspace, 1, capacity).unwrap();
+        drop(inherited);
+        assert!(matches!(
+            DispatchLog::open(directory.path(), scope, workspace, 1, capacity),
+            Err(SandboxError::Io(error)) if error.kind() == io::ErrorKind::WouldBlock
+        ));
+        drop(reopened);
+    }
+
     #[test]
     fn durable_reservation_survives_restart_and_fences_new_checkout() {
         let directory = tempfile::tempdir().unwrap();
@@ -264,7 +299,12 @@ mod tests {
         log.persist(&record).unwrap();
         assert!(DispatchLog::open(directory.path(), scope, workspace, 1, capacity).is_err());
         drop(log);
-        assert!(DispatchLog::open(directory.path(), scope, workspace, 2, capacity).is_err());
+        assert!(matches!(
+            DispatchLog::open(directory.path(), scope, workspace, 2, capacity),
+            Err(SandboxError::Invalid(
+                "checkout change is fenced by another generation's dispatch"
+            ))
+        ));
         let mut log = DispatchLog::open(directory.path(), scope, workspace, 1, capacity).unwrap();
         assert_eq!(log.records().collect::<Vec<_>>(), [record]);
         let mut conflict = record;
