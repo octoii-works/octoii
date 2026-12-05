@@ -12,11 +12,12 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
 octara.workspace = true
 octara-host-native.workspace = true
+octara-inspect.workspace = true
 octara-kit.workspace = true
-octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store"] }
+octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store", "webview", "notifications", "desktop-shell"] }
 octara-render-metal.workspace = true
-octara-pipeline = "0.4.0"
-octara-render = "0.4.0"
+octara-pipeline.workspace = true
+octara-render.workspace = true
 png = "0.18"
 octoii-client.workspace = true
 octoii-core.workspace = true
@@ -30,7 +31,6 @@ tempfile = "3"
 tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
-octara-inspect.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSRunningApplication", "NSWorkspace", "libc"] }
 

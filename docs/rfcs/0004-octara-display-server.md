@@ -4,7 +4,7 @@
 - **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04
 - **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
-- **原生渲染基线**：Octara `0.4.x`
+- **原生渲染基线**：Octara `0.6.1`。宿主为 SecuritySurface 标记敏感子树，使 `octara.semantic/1` 隐去内容。逐 Block 授权重合成完成后，`PaintedCapture` 只接收已筛选的帧。
 - **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md)
 
 ---
@@ -29,7 +29,7 @@
   5. **真交互 VT 终端窗格**（基于 `octoii-term`，与外部终端共享同一活进程）
   6. **宿主独占 `SecuritySurface`**（Touch ID / Face ID 生物审批与 `Redacted<T>` 凭证录入）
 
-原生 Workbench 与 Stage 使用 Octara 0.4 的系统主题、语义 Token、内置控件及其无障碍和动效设置。`octoii-ui` 组合只读客户端投影与本机显示状态，平台服务和 SecuritySurface 由宿主拥有。
+原生 Workbench 与 Stage 使用 Octara 0.6 的系统主题、语义 Token、内置控件及其无障碍和动效设置。`octoii-ui` 组合只读客户端投影与本机显示状态，平台服务和 SecuritySurface 由宿主拥有。
 
 ### 执行轴与展示轴
 
@@ -63,7 +63,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | `Artifact(ArtifactLink)` | 文档、图表、`ScenePacket` 或截图的紧凑引用卡 |
 | `Status(StatusEntry)` | `SubProc` 活卡片支持进入 Peek；`Notice` 呈现 `NeedsHandoff`、配额、`Unknown` 等状态边界 |
 
-每项按 `(proc_id, instance_gen, run_id, entry_id)` 寻址，执行关联通过可选 `dispatch_id` 表达。驱动为同一项复用稳定 ID，热流 `EntryDelta` 只修改临时投影，提交后的完整冷事件替换同一项。已提交项以首次出现的冷日志位置（`source_seq` 与同事件内顺序）排序，内容以最高已提交 revision 为准。晚到的热流不改动已提交项，重复回放不新增条目。热流的文本追加带字节偏移，遇缺口等待完整项或重同步。桌面和 iOS 使用 Octara 0.4 原生组件呈现以上语义，终端 watch 使用同一归约规则。
+每项按 `(proc_id, instance_gen, run_id, entry_id)` 寻址，执行关联通过可选 `dispatch_id` 表达。驱动为同一项复用稳定 ID，热流 `EntryDelta` 只修改临时投影，提交后的完整冷事件替换同一项。已提交项以首次出现的冷日志位置（`source_seq` 与同事件内顺序）排序，内容以最高已提交 revision 为准。晚到的热流不改动已提交项，重复回放不新增条目。热流的文本追加带字节偏移，遇缺口等待完整项或重同步。桌面和 iOS 使用 Octara 0.6 原生组件呈现以上语义，终端 watch 使用同一归约规则。
 
 ---
 
@@ -110,7 +110,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
    - **防止配置持久化提权**：严禁让“Agent 修改 `~/.config/octoii/init.ts` 注册快捷键 → 人类日后按键触发”变成持久化高权通道。每次脚本运行必须绑定明确的 **`principal`**、允许访问的模块目录、方法白名单、资源预算与持久化范围；每次 host call 重新过 `Gate`；
    - `init.ts` 的安装、变更与重载必须经**宿主显式授权**；UI 按键/输入事件仅是触发源，**绝不可充当生物审批或隐式高权许可**；
    - macOS 宿主通过 **Shortcuts → Review init.ts…** 预览并安装本窗口的快捷键。配置导出 `{ shortcuts: [{ chord: "mod+alt+w", action: "show_workbench" }] }`。配置 VM 不暴露宿主方法、模块或持久状态。当前动作仅限 `show_workbench` 和 `close_peek`，每次新开窗口须重新授权；
-   - Agent 与社区扩展的自定义视觉面板统一走声明式 **`ScenePacket`（`octara.scene/1`）**，严禁扩展覆盖 `SecuritySurface`。
+   - Agent 与社区扩展的自定义视觉面板统一走声明式 **`ScenePacket`（`octara.scene/1`）**，严禁扩展覆盖 `SecuritySurface`。Daemon 发布和宿主渲染使用同一 Octara 0.6 解析与视图构建校验，`role` 字段使用 `SemanticRole` 的值。
 5. **高敏输入源头隔离**：密码提示、密钥收集与 `SecuritySurface` 录入内容从源头禁止进入 `AnchoredDraft`、冷日志与本地全文索引。
 
 ---

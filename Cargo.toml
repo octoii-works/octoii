@@ -36,12 +36,17 @@ octoii-e2ee = { version = "0.0.1", default-features = false }
 octoii-tunnel = { version = "0.0.2", features = ["e2ee"] }
 
 # Platform-agnostic UI and native host
-octara = "0.4.0"
-octara-kit = "0.4.0"
-octara-host-native = "0.4.0"
-octara-inspect = "0.4.0"
-octara-render-metal = "0.4.0"
-octara-modules = { version = "0.4.0", default-features = false }
+octara = "=0.6.1"
+octara-kit = "=0.6.1"
+octara-host-native = "=0.6.1"
+octara-inspect = "=0.6.1"
+octara-render-metal = "=0.6.1"
+octara-modules = { version = "=0.6.1", default-features = false }
+octara-markdown = "=0.6.1"
+octara-pipeline = "=0.6.1"
+octara-render = "=0.6.1"
+octara-host-tui = "=0.6.1"
+octara-tui-kit = "=0.6.1"
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }

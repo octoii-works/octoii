@@ -1010,8 +1010,8 @@ mod tests {
             Some(window),
             AgentCommand::Act {
                 target,
-                action: AgentAction::Accessibility {
-                    action: A11yAction::Press,
+                action: AgentAction::Semantic {
+                    action: SemanticAction::Activate,
                 },
             },
         ));

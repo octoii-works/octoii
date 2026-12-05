@@ -1,6 +1,6 @@
 # Octoii Workbench and Stage
 
-[Display Server RFC](rfcs/0004-octara-display-server.md) defines the display contract. The shared UI lives in the single `octoii-ui` crate. It uses Octara 0.4 and Octara Kit’s default theme, tokens and controls. `apps/octoii-desktop` supplies the native window, the VT adapter and the Metal capture host.
+[Display Server RFC](rfcs/0004-octara-display-server.md) defines the display contract. The shared UI lives in the single `octoii-ui` crate. It uses Octara 0.6 and Octara Kit’s default theme, tokens and controls. `apps/octoii-desktop` supplies the native window, the VT adapter and the Metal capture host.
 
 ## Workbench
 
@@ -16,6 +16,6 @@ A citation carries the original Session, Proc instance, committed source and sel
 
 ## Host boundaries
 
-The native host owns `SecuritySurface`, the terminal controller and PNG recomposition. The export renderer selects authorized Block draws from one frame. A terminal requires a separate capture grant and an explicit capture request. A Browser snapshot requires the registered preview’s capture permission. Cached or dependent textures and host security content stay outside the exported draw set.
+Octara 0.6 supplies the shared controls and semantic model. The native host owns `SecuritySurface`, the terminal controller and PNG recomposition. The export renderer selects authorized Block draws from one frame before passing them to PaintedCapture. Sensitive host content is redacted in semantic observations and excluded from export. A terminal requires a separate capture grant and an explicit capture request. A Browser snapshot requires the registered preview’s capture permission. Cached or dependent textures and host security content stay outside the exported draw set.
 
 The macOS **Shortcuts → Review init.ts…** menu previews the exact bindings before installation. Reviewed bindings can close Peek or show the Workbench for the current window. The script has no privileged host methods and shortcuts carry no approval authority.

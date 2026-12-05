@@ -571,6 +571,8 @@ impl Workbench {
                     },
                 )
             })
+            .build()
+            .sensitive()
             .into_view()
     }
 }
@@ -742,7 +744,7 @@ mod tests {
         }
     }
 
-    fn action(driver: &mut HeadlessDriver, window: WindowId, id: &str, action: A11yAction) {
+    fn action(driver: &mut HeadlessDriver, window: WindowId, id: &str, action: AgentAction) {
         let tree = driver.app().runtime().window(window).unwrap().tree();
         let [node] = tree.test_ids(id) else {
             panic!("expected one node with test ID {id}");
@@ -750,10 +752,7 @@ mod tests {
         let target = tree.guard(*node);
         let receipt = driver.execute(AgentRequest::new(
             Some(window),
-            AgentCommand::Act {
-                target,
-                action: AgentAction::Accessibility { action },
-            },
+            AgentCommand::Act { target, action },
         ));
         assert!(receipt.ok, "{receipt:?}");
     }
@@ -919,13 +918,15 @@ mod tests {
             &mut driver,
             window,
             "entry-reasoning-trigger",
-            A11yAction::Focus,
+            AgentAction::Focus,
         );
         action(
             &mut driver,
             window,
             "entry-reasoning-trigger",
-            A11yAction::Press,
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
         );
         let tree = driver.app().runtime().window(window).unwrap().tree();
         let focus = tree.focus();
@@ -934,8 +935,8 @@ mod tests {
             Some(window),
             AgentCommand::Act {
                 target: explore,
-                action: AgentAction::Accessibility {
-                    action: A11yAction::Press,
+                action: AgentAction::Semantic {
+                    action: SemanticAction::Activate,
                 },
             },
         ));
@@ -1034,15 +1035,48 @@ mod tests {
             ),
         );
         update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
-        action(&mut driver, window, "entry-open-diff", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-open-diff",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         assert!(visible_text(&driver, window).contains("19 + let ready = true;"));
-        action(&mut driver, window, "entry-close-pane", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-close-pane",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         assert!(!visible_text(&driver, window).contains("let ready = true"));
 
-        action(&mut driver, window, "entry-subproc-peek", A11yAction::Focus);
-        action(&mut driver, window, "entry-subproc-peek", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-subproc-peek",
+            AgentAction::Focus,
+        );
+        action(
+            &mut driver,
+            window,
+            "entry-subproc-peek",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         assert!(visible_text(&driver, window).contains("Reviewing the widget"));
-        action(&mut driver, window, "entry-promote-peek", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-promote-peek",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         let tree = driver.app().runtime().window(window).unwrap().tree();
         assert_eq!(tree.test_ids("entry-secondary-pane").len(), 1);
         assert_eq!(tree.test_ids("entry-splitter").len(), 1);
@@ -1062,7 +1096,7 @@ mod tests {
             window.geometry(*pane).unwrap().rect.w
         };
         let before = pane_width(&driver);
-        action(&mut driver, window, "entry-splitter", A11yAction::Focus);
+        action(&mut driver, window, "entry-splitter", AgentAction::Focus);
         let receipt = driver
             .dispatch(
                 window,
@@ -1121,17 +1155,33 @@ mod tests {
         let other_session = snapshot.sessions[1].id;
         update(&display, driver.app_mut(), window, snapshot).unwrap();
 
-        action(&mut driver, window, "entry-open-diff", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-open-diff",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         assert_eq!(
             take_open_diff(&display, driver.app_mut(), window).unwrap(),
             None
         );
-        action(&mut driver, window, "entry-cite-diff", A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            "entry-cite-diff",
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         action(
             &mut driver,
             window,
             &format!("workbench-session-{other_session}"),
-            A11yAction::Press,
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
         );
         assert_eq!(
             selected_session(&display, driver.app_mut(), window).unwrap(),
@@ -1168,13 +1218,20 @@ mod tests {
         update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
         let selected = &snapshot.processes[1];
         let session_control = format!("workbench-session-{}", selected.session_id);
-        action(&mut driver, window, &session_control, A11yAction::Press);
+        action(
+            &mut driver,
+            window,
+            &session_control,
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
+        );
         assert_eq!(
             text_at(&driver, window, "workbench-session-title"),
             "Review"
         );
         assert_eq!(text_at(&driver, window, "workbench-process-name"), "p2");
-        action(&mut driver, window, &session_control, A11yAction::Focus);
+        action(&mut driver, window, &session_control, AgentAction::Focus);
         let focus = driver
             .app()
             .runtime()
@@ -1215,7 +1272,9 @@ mod tests {
             &mut driver,
             window,
             "workbench-open-report",
-            A11yAction::Press,
+            AgentAction::Semantic {
+                action: SemanticAction::Activate,
+            },
         );
         assert_eq!(
             take_open_report(&display, driver.app_mut(), window).unwrap(),
@@ -1282,7 +1341,32 @@ mod tests {
         assert!(security_active(&display, driver.app_mut(), window).unwrap());
         let tree = driver.app().runtime().window(window).unwrap().tree();
         assert!(tree.front_modal().is_some());
-        assert_eq!(tree.test_ids("test-security-content").len(), 1);
+        let [content] = tree.test_ids("test-security-content") else {
+            panic!("expected the security content in the modal");
+        };
+        assert!(tree.is_semantically_sensitive(*content));
+        assert_eq!(
+            tree.text(*content).unwrap().text.as_ref(),
+            "Host confirmation"
+        );
+        let receipt = driver.execute(AgentRequest::semantic(
+            Some(window.into()),
+            AgentCommand::Observe,
+        ));
+        assert!(receipt.ok && receipt.semantic.is_some(), "{receipt:?}");
+        let wire = serde_json::to_string(&receipt).unwrap();
+        assert!(!wire.contains("Host confirmation"));
+        assert!(!wire.contains("test-security-content"));
+        let inspection = driver.execute(AgentRequest::new(Some(window), AgentCommand::Observe));
+        assert!(
+            inspection.ok && inspection.snapshot.is_some(),
+            "{inspection:?}"
+        );
+        assert!(
+            !serde_json::to_string(&inspection)
+                .unwrap()
+                .contains("Host confirmation")
+        );
         mount_security_surface(&display, driver.app_mut(), window, None).unwrap();
         assert!(!security_active(&display, driver.app_mut(), window).unwrap());
     }

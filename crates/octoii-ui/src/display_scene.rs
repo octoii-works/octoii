@@ -64,7 +64,7 @@ mod tests {
                     .is_some_and(|text| text.text.as_ref() == "Deploys: 27")
                 && tree
                     .semantics(node)
-                    .is_some_and(|semantics| semantics.role == Some(Role::Heading))
+                    .is_some_and(|semantics| semantics.role == Some(SemanticRole::Heading))
         }));
         for injected in [r#""press":"approve""#, r#""test_id":"stage-exit""#] {
             block.text = Some(format!(

@@ -15,6 +15,7 @@ UI_STATE = {"octoii-client", "octoii-core"}
 IOS_LIBRARIES = ("octoii-client", "octoii-runtime", *UI_EDGES)
 CORE_PACKAGES = {"octoii-core", "octoii-shell", "octoii-ai", "octoii-e2ee"}
 HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-desktop"}
+OCTARA_HOST_PACKAGES = {"octara-host", "octara-modules", "octara-tui-kit"}
 MACOS = "aarch64-apple-darwin"
 IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
@@ -194,7 +195,7 @@ def check_workspace(errors, require_public_storage):
             if (in_family(dep["name"], {"octoii-ui"}) and dep["name"] not in allowed)
             or (dep["name"] in workspace and dep["name"] not in allowed)
             or in_family(dep["name"], OS_INTERFACES | HOST_PACKAGES | HARNESS_PACKAGES)
-            or dep["name"] == "octara-host-native"
+            or in_family(dep["name"], OCTARA_HOST_PACKAGES)
             or (in_family(dep["name"], {"octara"}) and "platform" in dep["features"])
         }
         reject(errors, f"{name} manifest", forbidden)
@@ -286,6 +287,10 @@ def check_graphs(errors):
         })
 
     for target, packages in ((MACOS, ()), (IOS, IOS_LIBRARIES)):
+        ui = tree(target, tuple(UI_EDGES))
+        reject(errors, f"{target} authored UI graph", {
+            package for package in ui if in_family(package, OCTARA_HOST_PACKAGES | {"portable-pty", "vt100"})
+        })
         default = tree(target, packages, edges="normal,build,dev")
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, GPU_FALLBACKS)
@@ -297,6 +302,9 @@ def check_graphs(errors):
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, HARNESS_PACKAGES)
         })
+
+    cli = tree(MACOS, ("octoii-cli",), features=("--all-features",))
+    reject(errors, "CLI terminal graph", cli & {"portable-pty", "vt100"})
 
     linux_default = tree(LINUX, ("octoii-daemon",))
     reject(errors, f"{LINUX} default graph", {

@@ -11,6 +11,7 @@ use octara::{
     runtime::WindowId,
     tree::NodeId,
 };
+use octara_inspect::driver::PaintedCapture;
 use octara_pipeline::{DrawRole, NativeEngine, ObservedFrame, SampleError, SampledFrame};
 use octara_render::frame::{
     CLIP_ROOT, ClipNode, CurveDraw, DrawItem, DrawPayload, FrameView, FrameWriter, NO_PARAM,
@@ -39,8 +40,13 @@ impl Frame {
             .map_err(|_| capture_unavailable("Metal context is unavailable"))?;
         let mut renderer = MetalFrameSession::new(context)
             .map_err(|_| capture_unavailable("Metal offscreen session is unavailable"))?;
-        let picture = renderer
-            .capture(self.frame.view(), &self.assets)
+        let mut capture = PaintedCapture::new(move |frame, assets| {
+            renderer
+                .capture(frame, assets)
+                .map_err(|error| error.to_string())
+        });
+        let picture = capture
+            .render(self.frame.view(), &self.assets)
             .map_err(|_| capture_unavailable("Metal readback did not complete"))?;
         let (width, height) = (picture.width(), picture.height());
         let mut png = Vec::new();
@@ -97,7 +103,7 @@ pub(super) fn freeze(
                         && latest.epoch == stamp.epoch
                 })
                 .map_or(now, |stamp| stamp.sample.sampled_at);
-            let sample = match engine.sample_capture(tree, latest.viewport, sampled_at) {
+            let sample = match engine.sample_capture(tree, latest.viewport.clone(), sampled_at) {
                 Ok(sample) => sample,
                 Err(
                     SampleError::Uncommitted
@@ -121,7 +127,9 @@ pub(super) fn freeze(
                 let nodes: HashSet<_> = tree.subtree(*root).collect();
                 if sample.visual_bounds(*root).is_none()
                     || nodes.is_empty()
-                    || nodes.iter().any(|&node| tree.native(node).is_some())
+                    || nodes.iter().any(|&node| {
+                        tree.native(node).is_some() || tree.is_semantically_sensitive(node)
+                    })
                     || !can_recompose(&observed, &nodes)?
                 {
                     continue;
@@ -622,6 +630,12 @@ mod tests {
                 .width(80.)
                 .height(80.)
                 .background(Color::from_rgb8(255, 0, 0))
+                .child(
+                    vstack()
+                        .sensitive()
+                        .size(30.)
+                        .background(Color::from_rgb8(255, 128, 0)),
+                )
         });
         let app = octoii_ui::app_with_display(display.clone()).map_windows(|window| {
             window.with_layer(|_| {
@@ -635,6 +649,7 @@ mod tests {
         let mut driver = HeadlessDriver::default();
         let window = driver.launch(app).unwrap()[0];
         let mut grants = Vec::new();
+        let mut sensitive_terminal = None;
         for (id, place, color, allowed) in [
             (1, BlockPlacement::Replace, [0, 255, 0, 255], true),
             (2, BlockPlacement::Right, [255, 0, 0, 255], false),
@@ -666,6 +681,9 @@ mod tests {
             })).unwrap();
             if allowed {
                 grants.push(block.pane.clone());
+            }
+            if id == 2 {
+                sensitive_terminal = Some(block.pane.clone());
             }
             display_command(
                 &display,
@@ -703,6 +721,14 @@ mod tests {
         };
         let authorized = capture(&mut driver, &grants);
         assert_ne!(authorized, capture(&mut driver, &grants[..1]));
+        let terminal = sensitive_terminal.unwrap();
+        assert!(
+            matches!(
+                freeze(&display, driver.app_mut(), window, None, &[terminal]),
+                Err(UiError::CaptureUnavailable)
+            ),
+            "sensitive subtree was granted capture"
+        );
         let secret = Redacted::new("sentinel for host-only security");
         mount_security_surface(
             &display,
@@ -725,6 +751,7 @@ mod tests {
             [255, 0, 255, 255],
             [0, 255, 255, 255],
             [255, 255, 0, 255],
+            [255, 128, 0, 255],
         ] {
             assert!(!pixels.contains(&color), "leaked {color:?}");
         }

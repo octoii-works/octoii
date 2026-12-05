@@ -644,7 +644,7 @@ mod tests {
     fn input_requires_explicit_control_and_focused_terminal() {
         use octara::Input;
         use octara::model::input::{HostReply, InteractionEvent, PasteEvent};
-        use octara::prelude::{A11yAction, AppDefinition, WindowDefinition, WindowOptions};
+        use octara::prelude::{AppDefinition, SemanticAction, WindowDefinition, WindowOptions};
         use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 
         let pane: octoii_client::ui_os::PaneRef = serde_json::from_value(serde_json::json!({
@@ -718,8 +718,8 @@ mod tests {
                         Some(window),
                         AgentCommand::Act {
                             target,
-                            action: AgentAction::Accessibility {
-                                action: A11yAction::Press
+                            action: AgentAction::Semantic {
+                                action: SemanticAction::Activate
                             },
                         },
                     ))

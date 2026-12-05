@@ -101,7 +101,11 @@ impl ApprovalMount {
             .padding(Edges::all(20.))
             .spacing(12.)
             .background(ColorToken::Canvas)
-            .child(text("Approvals").font(Font::Title2).role(Role::Heading))
+            .child(
+                text("Approvals")
+                    .font(Font::Title2)
+                    .semantic_role(SemanticRole::Heading),
+            )
             .child(
                 text(move |r: &mut ReadCx<'_>| {
                     r.with(state, |state| {
@@ -185,7 +189,7 @@ pub fn review_content(request: &ApprovalRequest) -> View {
         .child(
             text("Review Proc input")
                 .font(Font::Headline)
-                .role(Role::Heading),
+                .semantic_role(SemanticRole::Heading),
         )
         .child(
             text(format!(
@@ -200,7 +204,11 @@ pub fn review_content(request: &ApprovalRequest) -> View {
                 .min_height(0.)
                 .overflow_x(Overflow::Scroll)
                 .scroll(Axis::Vertical)
-                .child(text(request.text.clone()).test_id("mobile-approval-review-input")),
+                .child(
+                    text(request.text.clone())
+                        .sensitive()
+                        .test_id("mobile-approval-review-input"),
+                ),
         )
         .into_view()
 }
