@@ -1,6 +1,8 @@
 //! The native end of the resident display-server connection.
 
 mod capture;
+#[cfg(all(test, target_arch = "aarch64"))]
+mod frame_benchmark;
 
 use std::{
     io,

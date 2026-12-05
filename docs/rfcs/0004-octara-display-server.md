@@ -171,6 +171,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 
 ### Slice 4 退出门禁（统一 Block、内置真 VT、全混合图层与四步故障投影）
 1. **参考硬件渲染基准（区分默认参数与实测承诺）**：复用 M4B `FrameTelemetry`，在参考 Apple Silicon 桌面设备上验证 Stage 视图切换与 Follow 跟随 p95 < 20 ms，以及内置 VT 终端在高速刷屏基准（如 `cargo test` / spinner）下的流畅帧率与零 UI 阻塞。
+   - Apple Silicon 投影基线可用 `cargo test -p octoii-desktop --lib stage_frame_telemetry_under_terminal_output -- --ignored --nocapture` 复测。该测试测量无窗口 Stage、Follow 和 VT 到 UI 投影，记录 Octara 投影耗时。原生窗口呈现、显示器帧率和真实 PTY 持续负载仍需按本门禁单独验收。
 2. **混合窗口 `ui shot` 与 `init.ts` 权限隔离验收**：
    - 构造同时包含受控 `Browser`、未授 `terminal:capture` 的普通终端、另一 `Session` Pane、正在展示的 `SecuritySurface` 与 `Redacted<T>` 哨兵的混合窗口，明确断言每个获权 Pane 可出现的像素范围，验证未授权终端、未知图层与采样敏感背景的缓存纹理全部被排除；
    - 验证未经宿主授权的 `init.ts` 配置重载被拒绝，且脚本注册快捷键无法绕过 `Gate` 触发高权动作或替代生物审批。
