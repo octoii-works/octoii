@@ -246,6 +246,18 @@ pub struct TranscriptProjection {
 }
 
 impl TranscriptProjection {
+    /// Drop provisional items before applying a resynchronized live stream.
+    pub fn discard_live(&mut self) {
+        let entries = std::mem::take(&mut self.entries);
+        self.indices.clear();
+        self.committed.clear();
+        for entry in entries {
+            if entry.position.is_some() {
+                self.insert(entry.item, entry.position);
+            }
+        }
+    }
+
     pub fn items(&self) -> impl Iterator<Item = &TranscriptItem> {
         self.committed
             .values()
@@ -256,6 +268,13 @@ impl TranscriptProjection {
                     .filter(|entry| entry.position.is_none())
                     .map(|entry| &entry.item),
             )
+    }
+
+    pub fn provisional_items(&self) -> impl Iterator<Item = &TranscriptItem> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.position.is_none())
+            .map(|entry| &entry.item)
     }
 
     pub fn into_items(mut self) -> impl Iterator<Item = TranscriptItem> {
@@ -355,7 +374,7 @@ impl TranscriptProjection {
         self.entries.push(Entry { item, position });
     }
 
-    fn get(&self, key: &TranscriptKey) -> Option<&TranscriptItem> {
+    pub fn get(&self, key: &TranscriptKey) -> Option<&TranscriptItem> {
         self.indices
             .get(key)
             .map(|index| &self.entries[*index].item)

@@ -603,13 +603,29 @@ enum UiVerb {
     Ls,
     /// Show the current mode and Follow state.
     Status,
-    /// Open a controlled view.
+    /// Open a controlled Block.
     Open {
-        #[command(subcommand)]
-        target: UiTarget,
+        #[arg(value_enum)]
+        kind: UiKind,
+        #[arg(long)]
+        session: SessionId,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        focus: Option<bool>,
+        #[arg(long, value_enum, default_value = "replace")]
+        place: UiPlacement,
+        /// Committed transcript sequence for a recorded diff.
+        #[arg(long)]
+        seq: Option<u64>,
+        /// Recorded file path within the file-edit item.
+        #[arg(long)]
+        path: Option<String>,
     },
-    /// Focus an authorized pane.
-    Focus { pane: Option<String> },
+    /// Focus the pane containing this Block.
+    Focus {
+        block: octoii_core::proc_kernel::BlockRef,
+    },
     /// Change Stage mode or Follow.
     Do {
         action: Option<String>,
@@ -619,16 +635,23 @@ enum UiVerb {
     Shot { path: Option<PathBuf> },
 }
 
-#[derive(Subcommand)]
-enum UiTarget {
-    Artifact {
-        #[arg(long)]
-        session: Option<SessionId>,
-        #[arg(long)]
-        target: Option<String>,
-        #[arg(long)]
-        focus: Option<bool>,
-    },
+#[derive(Clone, Copy, ValueEnum)]
+enum UiKind {
+    Terminal,
+    Transcript,
+    Diff,
+    File,
+    Artifact,
+    Scene,
+    Browser,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum UiPlacement {
+    Replace,
+    Right,
+    Down,
+    Peek,
 }
 
 impl UiArgs {
@@ -651,7 +674,9 @@ impl UiArgs {
 
 Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect Stage.
 Open a Proc's host-generated report with ui open artifact --session ID --target PROC_ID.
-Use ui focus PANE, ui do stage.toggle, or ui do stage.follow true.
+Use ui open terminal or ui open transcript with the same session and target options.
+Use ui open diff or ui open file with --seq SEQUENCE and --path PATH for a recorded edit.
+Use ui focus SESSION/BLOCK, ui do stage.toggle, or ui do stage.follow true.
 Use ui shot [PATH] to export the active authorized Artifact pane.",
                 env!("CARGO_PKG_VERSION")
             );
@@ -664,21 +689,49 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
             UiVerb::Ls => UiCommand::List,
             UiVerb::Status => UiCommand::Status,
             UiVerb::Open {
-                target:
-                    UiTarget::Artifact {
-                        session,
-                        target,
-                        focus,
-                    },
-            } => UiCommand::OpenArtifact {
-                session: session
-                    .ok_or_else(|| ui_argument("ui open artifact requires --session"))?,
-                target: target.ok_or_else(|| ui_argument("ui open artifact requires --target"))?,
+                kind,
+                session,
+                target,
                 focus,
-            },
-            UiVerb::Focus { pane } => UiCommand::Focus {
-                pane: pane.ok_or_else(|| ui_argument("ui focus requires a pane ID"))?,
-            },
+                place,
+                seq,
+                path,
+            } => {
+                use octoii_client::ui_os::{BlockPlacement, BlockTarget, RecordedFile};
+                let target = match kind {
+                    UiKind::Terminal => BlockTarget::Terminal(target.parse()?),
+                    UiKind::Transcript => BlockTarget::Transcript(target.parse()?),
+                    UiKind::Diff | UiKind::File => {
+                        let file = RecordedFile {
+                            proc: target.parse()?,
+                            seq: seq
+                                .ok_or_else(|| ui_argument("a recorded file requires --seq"))?,
+                            path: path
+                                .ok_or_else(|| ui_argument("a recorded file requires --path"))?,
+                        };
+                        match kind {
+                            UiKind::Diff => BlockTarget::Diff(file),
+                            _ => BlockTarget::File(file),
+                        }
+                    }
+                    UiKind::Artifact => BlockTarget::Artifact(target),
+                    UiKind::Scene => BlockTarget::Scene(target),
+                    UiKind::Browser => BlockTarget::Browser(target),
+                };
+                let place = match place {
+                    UiPlacement::Replace => BlockPlacement::Replace,
+                    UiPlacement::Right => BlockPlacement::Right,
+                    UiPlacement::Down => BlockPlacement::Down,
+                    UiPlacement::Peek => BlockPlacement::Peek,
+                };
+                UiCommand::Open {
+                    session,
+                    target,
+                    place,
+                    focus,
+                }
+            }
+            UiVerb::Focus { block } => UiCommand::Focus { block },
             UiVerb::Do { action, enabled } => match (action.as_deref(), enabled) {
                 (Some("stage.toggle"), None) => UiCommand::ToggleStage,
                 (Some("stage.follow"), enabled) => UiCommand::StageFollow {

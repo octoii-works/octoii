@@ -23,14 +23,14 @@ pub fn app_with_display(display: stage::DisplayMount) -> octara::AppDefinition {
     };
     AppDefinition::new().window(WindowDefinition::new(options, move |b| {
         let stage = stage::StageView::bind(b, display.clone());
-        let workbench = workbench::mount(b, display.workbench);
+        let workbench = workbench::mount(b, display.workbench.clone());
         vstack()
             .fill()
             .child(show(
                 move |r| !stage.visible(r),
                 move |b| workbench.view(b, stage),
             ))
-            .child(stage.view())
+            .child(stage.view(display, workbench))
             .child(workbench.security_surface(b))
     }))
 }

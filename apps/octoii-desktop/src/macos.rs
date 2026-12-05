@@ -15,7 +15,9 @@ use octara::{
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 
+mod live_transcript;
 mod stage;
+mod terminal;
 
 #[derive(Default, Parser)]
 #[command(version, about = "Octoii desktop")]
@@ -33,6 +35,7 @@ struct ConnectedDesktop {
     directory: PathBuf,
     daemon: PathBuf,
     display: octoii_ui::stage::DisplayMount,
+    terminal: terminal::TerminalMount,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -41,8 +44,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         directory,
         daemon,
         display,
+        terminal,
     } = connect(Options::parse())?;
-    let stage = stage::StageHost::new(directory.clone(), daemon, display);
+    let stage = stage::StageHost::new(directory.clone(), daemon, display, terminal);
     let memory = WindowMemory::for_launch(directory);
     let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
@@ -106,7 +110,11 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
     open_profile(&data_dir, &daemon)
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
-    let display = octoii_ui::stage::DisplayMount::default();
+    let terminal = terminal::TerminalMount::default();
+    let display = octoii_ui::stage::DisplayMount::default().with_terminal({
+        let terminal = terminal.clone();
+        move |b, pane| terminal.mount(b, pane)
+    });
     let application = octoii_ui::app_with_display(display.clone())
         .with_module(octara_modules::biometrics::module())
         .with_module(octara_modules::haptics::module())
@@ -116,6 +124,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         directory,
         daemon,
         display,
+        terminal,
     })
 }
 

@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, io, path::PathBuf, rc::Rc, time::Duration};
 
 use bytes::Bytes;
-use octoii_client::ui_os::{ControlledArtifact, PaneRef};
+use octoii_client::ui_os::{ControlledBlock, PaneRef, RecordedFile};
 use octoii_client::{
     desktop_reader::{
         DesktopReadGrant, DesktopVolume, PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE,
@@ -9,8 +9,9 @@ use octoii_client::{
     proc_os::ProcRpcError,
 };
 use octoii_core::proc_kernel::{
-    HostId, Kernel, KernelSnapshot, LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy,
-    ProcRecord, SessionId, SessionRecord, TranscriptPage, WorkspaceRegistration,
+    BlockKind, BlockRef, DiffLineKind, DiffRef, HostId, Kernel, KernelSnapshot, LocalProcState,
+    ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId, SessionRecord,
+    TranscriptPage, WorkspaceRegistration,
 };
 use octoii_storage::{
     AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
@@ -432,7 +433,7 @@ impl ProcStore {
         &self,
         session_id: SessionId,
         artifact_id: &str,
-    ) -> Result<Option<ControlledArtifact>> {
+    ) -> Result<Option<ControlledBlock>> {
         let volume = Volume::Session(session_id.0);
         let view = self.volumes.open_view(volume).await?;
         let key = SessionKey::Artifact(artifact_id.as_bytes()).encode();
@@ -440,15 +441,126 @@ impl ProcStore {
             return Ok(None);
         };
         let row: HostArtifact = decode(&data)?;
-        Ok(Some(ControlledArtifact {
+        let kind = BlockKind::Artifact(artifact_id.into());
+        Ok(Some(ControlledBlock {
             pane: PaneRef {
-                artifact_id: artifact_id.into(),
-                session_id,
+                block: BlockRef::for_kind(session_id, &kind),
+                kind,
                 owner: row.owner,
                 source_cursor: view.cursor().clone(),
+                recorded: None,
             },
             title: row.title,
-            text: row.text,
+            text: Some(row.text),
+        }))
+    }
+
+    pub(super) async fn controlled_proc_block(
+        &self,
+        proc: &ProcRecord,
+        kind: BlockKind,
+    ) -> Result<ControlledBlock> {
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        Ok(ControlledBlock {
+            title: proc
+                .alias
+                .clone()
+                .unwrap_or_else(|| proc.display_ref.clone()),
+            pane: PaneRef {
+                block: BlockRef::for_kind(proc.session_id, &kind),
+                kind,
+                owner: proc.instance(),
+                source_cursor: view.cursor().clone(),
+                recorded: None,
+            },
+            text: None,
+        })
+    }
+
+    pub(super) async fn controlled_recording(
+        &self,
+        proc: &ProcRecord,
+        diff: &RecordedFile,
+        render_file: bool,
+    ) -> Result<Option<ControlledBlock>> {
+        use octoii_core::proc_kernel::WorkStep;
+        use std::fmt::Write;
+
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        let key = SessionKey::Log {
+            proc: proc.id.0,
+            seq: diff.seq,
+        }
+        .encode();
+        let Some(wire) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let item: TranscriptItem = decode(&wire)?;
+        let TranscriptContent::WorkStep(WorkStep::FileEdit { files, .. }) = item.content else {
+            return Ok(None);
+        };
+        let Some(file) = files.into_iter().find(|file| file.path == diff.path) else {
+            return Ok(None);
+        };
+        if render_file {
+            use octoii_core::proc_kernel::FileRef;
+            let Some(patch) = file.patch else {
+                return Ok(None);
+            };
+            let kind = BlockKind::File(FileRef {
+                path: file.path.clone(),
+                revision: Some(format!("{}:{}", proc.id, diff.seq)),
+            });
+            return Ok(Some(ControlledBlock {
+                pane: PaneRef {
+                    block: BlockRef::for_kind(proc.session_id, &kind),
+                    kind,
+                    owner: proc.instance(),
+                    source_cursor: view.cursor().clone(),
+                    recorded: Some(diff.clone()),
+                },
+                title: file.path,
+                text: Some(patch.after),
+            }));
+        }
+        let mut text = String::new();
+        for line in file.lines {
+            let prefix = match line.kind {
+                DiffLineKind::Added => '+',
+                DiffLineKind::Removed => '-',
+                DiffLineKind::Context => ' ',
+            };
+            writeln!(text, "{prefix}{}", line.text).expect("writing to String is infallible");
+        }
+        if text.is_empty()
+            && let Some(patch) = file.patch
+        {
+            text = patch.after;
+        }
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let kind = BlockKind::Diff(file.diff.unwrap_or_else(|| DiffRef {
+            path: file.path.clone(),
+            base_revision: None,
+            head_revision: None,
+        }));
+        Ok(Some(ControlledBlock {
+            pane: PaneRef {
+                block: BlockRef::recorded_diff(proc.session_id, proc.id, diff.seq, &diff.path),
+                kind,
+                owner: proc.instance(),
+                source_cursor: view.cursor().clone(),
+                recorded: Some(diff.clone()),
+            },
+            title: file.path,
+            text: Some(text),
         }))
     }
 
@@ -981,6 +1093,114 @@ mod tests {
     use octoii_client::desktop_reader::DesktopReader;
     use octoii_core::proc_kernel::{WorkspaceId, WorkspaceIdentity};
     use octoii_storage::{UnsupportedOperation, VolumeReader};
+
+    #[tokio::test]
+    async fn file_and_diff_bind_to_the_exact_committed_recording() {
+        use octoii_client::ui_os::{AnchoredDraft, CiteRange};
+        use octoii_core::proc_kernel::{
+            AccessMode, AccountSource, DiffLine, FileEdit, FilePatch, ItemId, ProcKind, ProcState,
+            RunId, StepState, TranscriptKey, WorkMode, WorkStep,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let mut store = ProcStore::open(&profile).await.unwrap();
+        let session = SessionId([8; 16]);
+        store
+            .write_session(&SessionRecord {
+                id: session,
+                workspace: WorkspaceId([7; 16]),
+                title: "Recording".into(),
+                created_ms: 1,
+            })
+            .await
+            .unwrap();
+        let proc = ProcRecord {
+            id: ProcId([6; 16]),
+            instance_gen: 2,
+            session_id: session,
+            display_ref: "p1".into(),
+            alias: None,
+            kind: ProcKind::Agent,
+            spawned_by: None,
+            host: HostId(profile.device_id().0),
+            driver: DriverKind::Builtin,
+            account_source: AccountSource::Default,
+            access_mode: AccessMode::Ask,
+            work_mode: WorkMode::Execute,
+            state: ProcState::Idle,
+            cwd_hint: String::new(),
+            created_ms: 1,
+            exited_ms: None,
+        };
+        let file = RecordedFile {
+            proc: proc.id,
+            seq: 1,
+            path: "src/widget.rs".into(),
+        };
+        let item = TranscriptItem {
+            key: TranscriptKey {
+                run_id: RunId("run".into()),
+                item_id: ItemId("edit".into()),
+            },
+            dispatch_id: None,
+            revision: 1,
+            content: TranscriptContent::WorkStep(WorkStep::FileEdit {
+                files: vec![FileEdit {
+                    path: file.path.clone(),
+                    previous_path: None,
+                    diff: None,
+                    patch: Some(FilePatch {
+                        before: Some("before".into()),
+                        after: "after\n".into(),
+                    }),
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Added,
+                        line: 1,
+                        text: "after".into(),
+                    }],
+                }],
+                state: StepState::Completed,
+                unified_patch: None,
+            }),
+        };
+        let key = SessionKey::Log {
+            proc: proc.id.0,
+            seq: file.seq,
+        }
+        .encode();
+        store
+            .commit(Volume::Session(session.0), vec![put(key, &item).unwrap()])
+            .await
+            .unwrap();
+        let diff = store
+            .controlled_recording(&proc, &file, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let contents = store
+            .controlled_recording(&proc, &file, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.text.as_deref(), Some("+after\n"));
+        assert_eq!(contents.text.as_deref(), Some("after\n"));
+        assert_ne!(contents.pane.block, diff.pane.block);
+        let draft = AnchoredDraft::cite(&diff, CiteRange { start: 1, end: 6 }).unwrap();
+        assert_eq!(draft.excerpt, "after");
+        assert_eq!(draft.pane.recorded.as_ref(), Some(&file));
+        let forged = RecordedFile {
+            path: "src/other.rs".into(),
+            ..file
+        };
+        assert!(
+            store
+                .controlled_recording(&proc, &forged, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {

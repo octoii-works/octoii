@@ -12,12 +12,15 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
 octara.workspace = true
 octara-host-native.workspace = true
+octara-kit.workspace = true
 octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store"] }
 octara-render-metal.workspace = true
 octara-pipeline = "0.4.0"
 octara-render = "0.4.0"
 png = "0.18"
 octoii-client.workspace = true
+octoii-core.workspace = true
+octoii-term.workspace = true
 octoii-ui.workspace = true
 serde_json.workspace = true
 tempfile = "3"

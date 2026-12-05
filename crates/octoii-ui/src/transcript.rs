@@ -1,12 +1,15 @@
 //! Native, read-only Transcript Blocks backed by verified Session tails.
 
-use std::{fmt, sync::Arc};
+use std::{collections::HashSet, fmt, sync::Arc};
 
 use octara::{prelude::*, view::IntoText};
 use octara_kit::{
     ButtonVariant, ControlSize, PopoverState, PopupOptions, button, disclosure, popover, splitter,
 };
-use octoii_client::{projection::ProcTranscript, ui_os::WorkbenchSnapshot};
+use octoii_client::{
+    projection::ProcTranscript,
+    ui_os::{RecordedFile, WorkbenchSnapshot},
+};
 use octoii_core::proc_kernel::{
     BlockRef, DiffLineKind, DriverKind, Exploration, FileEdit, InteractionKind, MessageRole,
     NoticeKind, ProcInstance, ProcRecord, SessionId, StepState, TranscriptContent, TranscriptKey,
@@ -21,6 +24,7 @@ pub(crate) struct TranscriptView {
     session: Signal<Option<SessionId>>,
     process: Signal<Option<ProcInstance>>,
     secondary: Signal<Option<Secondary>>,
+    open_diff: Signal<Option<(SessionId, RecordedFile)>>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -57,7 +61,10 @@ struct Secondary {
 #[derive(Clone, Eq, PartialEq)]
 enum SecondaryContent {
     Transcript(Target),
-    File(Arc<FileEdit>),
+    File {
+        file: Arc<FileEdit>,
+        citation: Option<RecordedFile>,
+    },
     Patch(Arc<str>),
 }
 
@@ -65,12 +72,22 @@ impl fmt::Display for Secondary {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.content {
             SecondaryContent::Transcript(target) => write!(f, "transcript/{target}"),
-            SecondaryContent::File(_) | SecondaryContent::Patch(_) => f.write_str("recorded-diff"),
+            SecondaryContent::File { .. } | SecondaryContent::Patch(_) => {
+                f.write_str("recorded-diff")
+            }
         }
     }
 }
 
 impl TranscriptView {
+    pub(crate) fn explicit_block(
+        self,
+        b: &mut BuildCx<'_>,
+        session: SessionId,
+        instance: ProcInstance,
+    ) -> El {
+        self.block(b, Target::new(session, instance), false)
+    }
     pub fn new(
         b: &mut BuildCx<'_>,
         snapshot: Signal<WorkbenchSnapshot>,
@@ -82,7 +99,14 @@ impl TranscriptView {
             session,
             process,
             secondary: b.signal(None),
+            open_diff: b.signal(None),
         }
+    }
+
+    pub(crate) fn take_open_diff(self, w: &mut WriteCx<'_>) -> Option<(SessionId, RecordedFile)> {
+        let request = w.get(self.open_diff);
+        w.set_if_changed(self.open_diff, None);
+        request
     }
 
     fn select(self, r: &mut ReadCx<'_>) -> Option<Target> {
@@ -102,7 +126,7 @@ impl TranscriptView {
             }
             r.with(self.snapshot, |snapshot| match pane.content {
                 SecondaryContent::Transcript(target) => record(snapshot, target).is_some(),
-                SecondaryContent::File(_) | SecondaryContent::Patch(_) => {
+                SecondaryContent::File { .. } | SecondaryContent::Patch(_) => {
                     tail(snapshot, pane.source).is_some()
                 }
             })
@@ -188,7 +212,19 @@ impl TranscriptView {
     ) -> El {
         let content = match &pane.content {
             SecondaryContent::Transcript(target) => self.block(b, *target, false),
-            SecondaryContent::File(file) => recorded_diff(file),
+            SecondaryContent::File { file, citation } => {
+                let cite = citation.as_ref().map(|diff| {
+                    let request = (pane.source.session(), diff.clone());
+                    button("Open for citation")
+                        .control_size(ControlSize::Small)
+                        .test_id("transcript-cite-diff")
+                        .on_tap(move |w| {
+                            w.set_if_changed(self.open_diff, Some(request.clone()));
+                        })
+                        .build()
+                });
+                recorded_diff(file, cite)
+            }
             SecondaryContent::Patch(patch) => vstack()
                 .spacing(spacing_steps(2.0))
                 .child(text("Recorded patch").font(Font::Headline).level(3))
@@ -331,7 +367,10 @@ impl TranscriptView {
                 .header(
                     text(move |r: &mut ReadCx<'_>| {
                         r.try_with(row, |row| match row {
-                            Row::Item(TranscriptContent::Reasoning { summary, .. }) => summary
+                            Row::Item {
+                                content: TranscriptContent::Reasoning { summary, .. },
+                                ..
+                            } => summary
                                 .as_deref()
                                 .and_then(|summary| {
                                     summary.lines().find(|line| !line.trim().is_empty())
@@ -349,9 +388,10 @@ impl TranscriptView {
                 .content(move |b| {
                     octara_markdown::markdown(b, move |r: &mut ReadCx<'_>| {
                         r.try_with(row, |row| match row {
-                            Row::Item(TranscriptContent::Reasoning { detail, .. }) => {
-                                detail.clone()
-                            }
+                            Row::Item {
+                                content: TranscriptContent::Reasoning { detail, .. },
+                                ..
+                            } => detail.clone(),
                             _ => String::new(),
                         })
                         .unwrap_or_default()
@@ -363,17 +403,24 @@ impl TranscriptView {
                 .spacing(spacing_steps(2.0))
                 .child(caption(move |r: &mut ReadCx<'_>| {
                     r.try_with(row, |row| match row {
-                        Row::Item(TranscriptContent::Message {
-                            role: MessageRole::User,
+                        Row::Item {
+                            content:
+                                TranscriptContent::Message {
+                                    role: MessageRole::User,
+                                    ..
+                                },
                             ..
-                        }) => "You",
+                        } => "You",
                         _ => "Assistant",
                     })
                     .unwrap_or_default()
                 }))
                 .child(octara_markdown::markdown(b, move |r: &mut ReadCx<'_>| {
                     r.try_with(row, |row| match row {
-                        Row::Item(TranscriptContent::Message { markdown, .. }) => markdown.clone(),
+                        Row::Item {
+                            content: TranscriptContent::Message { markdown, .. },
+                            ..
+                        } => markdown.clone(),
                         _ => String::new(),
                     })
                     .unwrap_or_default()
@@ -381,7 +428,9 @@ impl TranscriptView {
             RowKind::Other => vstack().child(keyed(
                 move |r| Content(r.try_get(row)),
                 move |b, Content(value)| match value {
-                    Some(Row::Item(content)) => self.item(b, target, content, actions),
+                    Some(Row::Item { seq, content }) => {
+                        self.item(b, target, *seq, content, actions)
+                    }
                     _ => hstack(),
                 },
             )),
@@ -392,11 +441,12 @@ impl TranscriptView {
         self,
         b: &mut BuildCx<'_>,
         target: Target,
+        seq: Option<u64>,
         content: &TranscriptContent,
         actions: bool,
     ) -> El {
         match content {
-            TranscriptContent::WorkStep(step) => self.work_step(target, step, actions),
+            TranscriptContent::WorkStep(step) => self.work_step(target, seq, step, actions),
             TranscriptContent::Plan(steps) => vstack()
                 .test_id("transcript-plan")
                 .spacing(spacing_steps(1.0))
@@ -449,7 +499,7 @@ impl TranscriptView {
         }
     }
 
-    fn work_step(self, target: Target, step: &WorkStep, actions: bool) -> El {
+    fn work_step(self, target: Target, seq: Option<u64>, step: &WorkStep, actions: bool) -> El {
         let row = vstack()
             .test_id("transcript-work-step")
             .spacing(spacing_steps(2.0));
@@ -467,32 +517,51 @@ impl TranscriptView {
                 files,
                 state,
                 unified_patch,
-            } => row
-                .child(step_title("File edits", *state))
-                .children(files.iter().map(|file| {
-                    if actions && (!file.lines.is_empty() || file.patch.is_some()) {
+            } => {
+                let mut paths = HashSet::new();
+                row.child(step_title("File edits", *state))
+                    .children(files.iter().map(|file| {
+                        if !actions {
+                            return text(file.path.clone());
+                        }
+                        // The daemon resolves the first exact path in this committed item.
+                        let first = paths.insert(&file.path);
+                        if file.lines.is_empty() && file.patch.is_none() {
+                            return text(file.path.clone());
+                        }
+                        let has_text = !file.lines.is_empty()
+                            || file
+                                .patch
+                                .as_ref()
+                                .is_some_and(|patch| !patch.after.is_empty());
+                        let citation = seq.filter(|_| first && has_text).map(|seq| RecordedFile {
+                            proc: target.instance.proc_id,
+                            seq,
+                            path: file.path.clone(),
+                        });
                         self.open_secondary(
                             target,
-                            SecondaryContent::File(Arc::new(file.clone())),
+                            SecondaryContent::File {
+                                file: Arc::new(file.clone()),
+                                citation,
+                            },
                             &file.path,
                         )
                         .test_id("transcript-open-diff")
-                    } else {
-                        text(file.path.clone())
-                    }
-                }))
-                .child(
-                    unified_patch
-                        .as_ref()
-                        .filter(|patch| !patch.is_empty() && actions)
-                        .map(|patch| {
-                            self.open_secondary(
-                                target,
-                                SecondaryContent::Patch(Arc::from(patch.as_str())),
-                                "View recorded patch",
-                            )
-                        }),
-                ),
+                    }))
+                    .child(
+                        unified_patch
+                            .as_ref()
+                            .filter(|patch| !patch.is_empty() && actions)
+                            .map(|patch| {
+                                self.open_secondary(
+                                    target,
+                                    SecondaryContent::Patch(Arc::from(patch.as_str())),
+                                    "View recorded patch",
+                                )
+                            }),
+                    )
+            }
             WorkStep::ToolCall {
                 name,
                 state,
@@ -622,7 +691,10 @@ impl<T: fmt::Display> fmt::Display for OptionalPane<T> {
 #[derive(Clone, PartialEq)]
 enum Row {
     Exploration(Vec<ExploreStep>),
-    Item(TranscriptContent),
+    Item {
+        seq: Option<u64>,
+        content: TranscriptContent,
+    },
 }
 
 #[derive(Clone, PartialEq)]
@@ -661,23 +733,34 @@ impl Row {
     fn kind(&self) -> RowKind {
         match self {
             Self::Exploration(_) => RowKind::Explore,
-            Self::Item(TranscriptContent::Reasoning { .. }) => RowKind::Reasoning,
-            Self::Item(TranscriptContent::Message { .. }) => RowKind::Message,
-            Self::Item(_) => RowKind::Other,
+            Self::Item {
+                content: TranscriptContent::Reasoning { .. },
+                ..
+            } => RowKind::Reasoning,
+            Self::Item {
+                content: TranscriptContent::Message { .. },
+                ..
+            } => RowKind::Message,
+            Self::Item { .. } => RowKind::Other,
         }
     }
 
     fn exploration(&self) -> &[ExploreStep] {
         match self {
             Self::Exploration(steps) => steps,
-            Self::Item(_) => &[],
+            Self::Item { .. } => &[],
         }
     }
 }
 
 fn rows(tail: &ProcTranscript) -> Vec<(RowKey, Row)> {
     let mut rows = Vec::new();
-    for (_, item) in &tail.items {
+    for (seq, item) in tail
+        .items
+        .iter()
+        .map(|(seq, item)| (Some(*seq), item))
+        .chain(tail.provisional.iter().map(|item| (None, item)))
+    {
         match &item.content {
             TranscriptContent::WorkStep(WorkStep::Explore { operations, state }) => {
                 let step = ExploreStep {
@@ -694,7 +777,10 @@ fn rows(tail: &ProcTranscript) -> Vec<(RowKey, Row)> {
                 }
             }
             content => {
-                let row = Row::Item(content.clone());
+                let row = Row::Item {
+                    seq,
+                    content: content.clone(),
+                };
                 rows.push((RowKey(item.key.clone(), row.kind()), row));
             }
         }
@@ -753,7 +839,7 @@ fn notice_label(kind: NoticeKind) -> &'static str {
     }
 }
 
-fn recorded_diff(file: &FileEdit) -> El {
+fn recorded_diff(file: &FileEdit, cite: Option<El>) -> El {
     let mut body = vstack()
         .test_id("transcript-recorded-diff")
         .spacing(spacing_steps(2.0))
@@ -763,7 +849,8 @@ fn recorded_diff(file: &FileEdit) -> El {
             file.previous_path
                 .as_ref()
                 .map(|path| caption(format!("Previously {path}"))),
-        );
+        )
+        .child(cite);
     if !file.lines.is_empty() {
         for line in &file.lines {
             let (mark, color) = match line.kind {

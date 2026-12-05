@@ -19,7 +19,7 @@ use octoii_harness_core::{
 };
 use serde_json::Value;
 
-use super::store::host_error;
+use super::{store::host_error, transcript::Publisher};
 use octoii_client::proc_os::ProcRpcError;
 
 pub(super) struct DirectSession {
@@ -96,6 +96,7 @@ impl DirectSession {
         id: RunId,
         dispatch: DispatchId,
         prompt: String,
+        live: &Publisher,
     ) -> FinishedTranscript {
         let correlation = TurnCorrelation {
             provider_handle: self.handle.clone(),
@@ -110,22 +111,24 @@ impl DirectSession {
             })
             .await
         {
-            Ok(()) => self.collect(&correlation, &mut run).await,
+            Ok(()) => self.collect(&correlation, &mut run, live).await,
             Err(_) => NoticeKind::Unknown,
         };
-        run.replace(
-            ItemId("outcome".into()),
-            TranscriptContent::Status(TranscriptStatus::Notice {
-                kind: status,
-                summary: match status {
-                    NoticeKind::Completed => "Provider completed the turn",
-                    NoticeKind::Cancelled => "Provider cancelled the turn",
-                    NoticeKind::Failed => "Provider reported a failed turn",
-                    NoticeKind::NeedsHandoff => "Provider interaction requires handoff",
-                    _ => "Provider outcome could not be verified",
-                }
-                .into(),
-            }),
+        live.emit(
+            run.replace(
+                ItemId("outcome".into()),
+                TranscriptContent::Status(TranscriptStatus::Notice {
+                    kind: status,
+                    summary: match status {
+                        NoticeKind::Completed => "Provider completed the turn",
+                        NoticeKind::Cancelled => "Provider cancelled the turn",
+                        NoticeKind::Failed => "Provider reported a failed turn",
+                        NoticeKind::NeedsHandoff => "Provider interaction requires handoff",
+                        _ => "Provider outcome could not be verified",
+                    }
+                    .into(),
+                }),
+            ),
         );
         FinishedTranscript {
             items: run.finish(),
@@ -133,7 +136,12 @@ impl DirectSession {
         }
     }
 
-    async fn collect(&self, correlation: &TurnCorrelation, run: &mut TranscriptRun) -> NoticeKind {
+    async fn collect(
+        &self,
+        correlation: &TurnCorrelation,
+        run: &mut TranscriptRun,
+        live: &Publisher,
+    ) -> NoticeKind {
         let mut tools = BTreeMap::new();
         let mut remaining = super::structured::MAX_RUN_BYTES;
         for _ in 0..8192 {
@@ -143,7 +151,7 @@ impl DirectSession {
             if &event.correlation != correlation {
                 break;
             }
-            match project(run, &mut tools, event.kind, &mut remaining) {
+            match project(run, &mut tools, event.kind, &mut remaining, live) {
                 Ok(Some(status)) => return status,
                 Ok(None) => {}
                 Err(()) => break,
@@ -158,20 +166,21 @@ fn project(
     tools: &mut BTreeMap<String, WorkStep>,
     event: TurnEventKind,
     remaining: &mut usize,
+    live: &Publisher,
 ) -> Result<Option<NoticeKind>, ()> {
     let update = match event {
         TurnEventKind::TextDelta { text } => {
             *remaining = remaining.checked_sub(text.len()).ok_or(())?;
-            run.append(
+            live.emit(run.append(
                 ItemId("message".into()),
                 TextKind::Message(MessageRole::Assistant),
                 text,
-            );
+            ));
             return Ok(None);
         }
         TurnEventKind::ThoughtDelta { text } => {
             *remaining = remaining.checked_sub(text.len()).ok_or(())?;
-            run.append(ItemId("reasoning".into()), TextKind::Reasoning, text);
+            live.emit(run.append(ItemId("reasoning".into()), TextKind::Reasoning, text));
             return Ok(None);
         }
         TurnEventKind::ToolCall {
@@ -212,21 +221,21 @@ fn project(
             return Ok(Some(NoticeKind::NeedsHandoff));
         }
         TurnEventKind::Approval { request_id, .. } => {
-            interaction(
+            live.emit(interaction(
                 run,
                 request_id,
                 InteractionKind::Approval,
                 "Provider requested approval",
-            );
+            ));
             return Ok(Some(NoticeKind::NeedsHandoff));
         }
         TurnEventKind::Question { request_id, .. } => {
-            interaction(
+            live.emit(interaction(
                 run,
                 request_id,
                 InteractionKind::Question,
                 "Provider requested user input",
-            );
+            ));
             return Ok(Some(NoticeKind::NeedsHandoff));
         }
         TurnEventKind::Completed => return Ok(Some(NoticeKind::Completed)),
@@ -238,11 +247,16 @@ fn project(
     };
     let size = postcard::to_stdvec(&update).map_err(|_| ())?.len();
     *remaining = remaining.checked_sub(size).ok_or(())?;
-    run.replace(ItemId(update.0), update.1);
+    live.emit(run.replace(ItemId(update.0), update.1));
     Ok(None)
 }
 
-fn interaction(run: &mut TranscriptRun, request_id: String, kind: InteractionKind, summary: &str) {
+fn interaction(
+    run: &mut TranscriptRun,
+    request_id: String,
+    kind: InteractionKind,
+    summary: &str,
+) -> Option<octoii_core::proc_kernel::LiveDelta> {
     run.replace(
         ItemId(format!("interaction/{request_id}")),
         TranscriptContent::Interaction(TranscriptInteraction {
@@ -250,7 +264,7 @@ fn interaction(run: &mut TranscriptRun, request_id: String, kind: InteractionKin
             kind,
             summary: summary.into(),
         }),
-    );
+    )
 }
 
 fn new_step(name: String, input: &Value) -> WorkStep {

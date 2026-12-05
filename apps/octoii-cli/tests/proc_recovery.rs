@@ -443,10 +443,11 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
 #[tokio::test]
 async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     use octoii_client::ui_os::{
-        AnchoredDraft, CiteRange, DisplayChannel, DisplayCommand, DisplayCredential, DisplayMode,
-        DisplayReply, DisplayResponse, DisplayStatus, UiCommand, UiError, UiReply, command,
-        send_draft,
+        AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, DisplayChannel, DisplayCommand,
+        DisplayCredential, DisplayMode, DisplayReply, DisplayResponse, DisplayStatus, TerminalFeed,
+        UiCommand, UiError, UiReply, command, send_draft,
     };
+    use octoii_core::proc_kernel::BlockKind;
     use std::sync::{Arc, Mutex};
 
     let profile = Profile::initialize().await;
@@ -488,20 +489,21 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                 let reply = match request.command {
                     DisplayCommand::Status => DisplayReply::Status(status.clone()),
                     DisplayCommand::Open {
-                        artifact,
+                        block,
                         focus: activate,
+                        ..
                     } => {
                         *focus.lock().unwrap() = Some(activate);
                         status.mode = DisplayMode::Stage;
-                        status.pane = Some(artifact.pane.clone());
-                        *visible.lock().unwrap() = Some(artifact);
+                        status.pane = Some(block.pane.clone());
+                        *visible.lock().unwrap() = Some(block);
                         DisplayReply::Ack
                     }
                     DisplayCommand::StageFollow { enabled, .. } => {
                         status.follow = enabled;
                         DisplayReply::Ack
                     }
-                    DisplayCommand::FollowArtifact(artifact) => {
+                    DisplayCommand::FollowBlock(artifact) => {
                         status.pane = Some(artifact.pane.clone());
                         *visible.lock().unwrap() = Some(artifact);
                         DisplayReply::Ack
@@ -558,10 +560,11 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     command(
         &profile.directory,
         credential.clone(),
-        UiCommand::OpenArtifact {
+        UiCommand::Open {
             session: a,
-            target: first,
+            target: BlockTarget::Artifact(first),
             focus: Some(true),
+            place: BlockPlacement::Replace,
         },
     )
     .await
@@ -570,7 +573,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     let artifact = visible.lock().unwrap().clone().unwrap();
     let range = CiteRange {
         start: 0,
-        end: artifact.text.find('\n').unwrap() as u32,
+        end: artifact.text.as_deref().unwrap().find('\n').unwrap() as u32,
     };
     let draft = AnchoredDraft::cite(&artifact, range).unwrap();
 
@@ -586,13 +589,26 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|artifact| artifact.pane.artifact_id == second)
+            .is_some_and(|block| block.pane.kind == BlockKind::Terminal(second.parse().unwrap()))
         {
             sleep(Duration::from_millis(15)).await;
         }
     })
     .await
     .unwrap();
+    let pane = visible.lock().unwrap().as_ref().unwrap().pane.clone();
+    let observer = TerminalFeed::open(&profile.directory, &draft_credential, pane.clone())
+        .await
+        .unwrap();
+    assert_eq!(observer.attachment.target, pane.owner);
+    assert!(observer.attachment.owner_epoch.is_none());
+    drop(observer);
+    assert!(
+        profile
+            .run(&["proc", "read", "second-pane"])
+            .await
+            .contains("ready")
+    );
     let UiReply::Panes(panes) = command(&profile.directory, credential.clone(), UiCommand::List)
         .await
         .unwrap()
@@ -610,8 +626,10 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         .is_err()
     );
     let mut forged = serde_json::to_value(&draft).unwrap();
-    let byte = forged["source_cursor"]["head_hash"][0].as_u64().unwrap();
-    forged["source_cursor"]["head_hash"][0] = serde_json::json!(byte ^ 1);
+    let byte = forged["pane"]["source_cursor"]["head_hash"][0]
+        .as_u64()
+        .unwrap();
+    forged["pane"]["source_cursor"]["head_hash"][0] = serde_json::json!(byte ^ 1);
     let forged = serde_json::from_value(forged).unwrap();
     assert!(
         send_draft(&profile.directory, &draft_credential, forged)
@@ -636,6 +654,24 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         Err(octoii_client::ui_os::UiClientError::Remote(error)) if *error == UiError::DraftTargetUnavailable)
     );
 
+    let denied = profile
+        .cli()
+        .args(["ui", "shot", "terminal.png"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!denied.status.success());
+    profile
+        .run(&[
+            "ui",
+            "open",
+            "artifact",
+            "--session",
+            &b.to_string(),
+            "--target",
+            &second,
+        ])
+        .await;
     let shot = profile.run(&["ui", "shot", "stage.png"]).await;
     let UiReply::Shot(shot) = serde_json::from_str::<UiReply>(&shot).unwrap() else {
         panic!("expected PNG receipt")

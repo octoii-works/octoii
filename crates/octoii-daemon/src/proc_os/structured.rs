@@ -25,6 +25,7 @@ use super::{
     runtime::ApprovalDispatchGate,
     runtime::tool_gateway::ToolGateway,
     store::{PendingDispatch, host_error},
+    transcript::{LiveRun, Publisher},
 };
 use octoii_client::proc_os::ProcRpcError;
 
@@ -138,17 +139,22 @@ impl Session {
         prompt: String,
         previous: Option<String>,
         tools: ToolGateway,
+        live: Publisher,
     ) -> FinishedTranscript {
         match self {
-            Self::Builtin(session) => session.run(id, dispatch, prompt, previous, &tools).await,
-            #[cfg(feature = "harnesses")]
-            Self::Acp(session) => {
+            Self::Builtin(session) => {
                 session
-                    .run_transcript(id, Some(dispatch), prompt, |_| {})
+                    .run(id, dispatch, prompt, previous, &tools, &live)
                     .await
             }
             #[cfg(feature = "harnesses")]
-            Self::Direct(session) => session.run(id, dispatch, prompt).await,
+            Self::Acp(session) => {
+                session
+                    .run_transcript(id, Some(dispatch), prompt, |delta| live.emit(Some(delta)))
+                    .await
+            }
+            #[cfg(feature = "harnesses")]
+            Self::Direct(session) => session.run(id, dispatch, prompt, &live).await,
         }
     }
 }
@@ -163,6 +169,7 @@ pub(super) enum StructuredProc {
     Running {
         task: Task<(Session, Option<FinishedTranscript>)>,
         dispatch: PendingDispatch,
+        live: LiveRun,
     },
 }
 
@@ -191,6 +198,7 @@ pub(super) fn start_run(
     previous: Option<String>,
     tools: ToolGateway,
     approval: Option<ApprovalDispatchGate>,
+    live: Publisher,
 ) -> Task<(Session, Option<FinishedTranscript>)> {
     let run = RunId(hex::encode(dispatch.0));
     Task(tokio::task::spawn_local(async move {
@@ -210,7 +218,7 @@ pub(super) fn start_run(
         // external effects happened. Do not reuse that session automatically.
         let result = tokio::time::timeout(
             RUN_TIMEOUT,
-            session.run(run, dispatch, prompt, previous, tools),
+            session.run(run, dispatch, prompt, previous, tools, live),
         )
         .await
         .ok()

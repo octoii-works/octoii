@@ -11,13 +11,14 @@ use octoii_ai::models::Models;
 use octoii_client::proc_os::{
     CredentialKey, ProcCredential, ProcRpcError, load_credential, persist_credential,
 };
-use octoii_client::ui_os::{AnchoredDraft, ControlledArtifact, PaneRef, UiError};
+use octoii_client::ui_os::UiError;
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
     DriverKind, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot,
     LocalProcState, Operation, ProcClaims, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef,
     ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord, SpawnRequest,
-    Syscall, SyscallReply, TerminalKey, ViewerId, ViewerRole, WorkspaceId, WorkspaceRegistration,
+    Syscall, SyscallReply, TerminalKey, TranscriptPage, ViewerId, ViewerRole, WorkspaceId,
+    WorkspaceRegistration,
 };
 use octoii_runtime::HostClock;
 use octoii_term::{
@@ -35,6 +36,7 @@ use super::{
     search::TranscriptIndex,
     store::{LocalBinding, PendingDispatch, ProcCredentialRecord, ProcStore, host_error},
     terminal,
+    transcript::{Sources, TranscriptTail},
 };
 
 use {
@@ -45,6 +47,8 @@ use {
 type Result<T> = std::result::Result<T, ProcRpcError>;
 #[path = "delivery.rs"]
 mod delivery;
+#[path = "display_blocks.rs"]
+mod display_blocks;
 #[path = "tool_gateway.rs"]
 pub(super) mod tool_gateway;
 use tool_gateway::ToolGateway;
@@ -104,6 +108,7 @@ struct State {
     clock: HostClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
+    transcripts: Sources,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
     next_viewer: u64,
@@ -127,6 +132,7 @@ struct ViewerGrant {
 pub(super) enum Dispatch {
     Reply(SyscallReply),
     Attached(Attached),
+    Transcript(TranscriptTail),
 }
 
 pub(super) struct Attached {
@@ -173,6 +179,7 @@ impl Runtime {
                 clock,
 
                 structured: BTreeMap::new(),
+                transcripts: Sources::default(),
                 bearers: BTreeMap::new(),
                 viewers: BTreeMap::new(),
                 next_viewer: 1,
@@ -234,135 +241,65 @@ impl Runtime {
             .map_err(UiError::Gate)
     }
 
-    pub(super) async fn open_artifact(
-        &self,
-        principal: &CallerPrincipal,
-        session: SessionId,
-        artifact_id: &str,
-    ) -> std::result::Result<ControlledArtifact, UiError> {
-        let state = self.state.lock().await;
-        state
-            .kernel
-            .authorize(principal, Operation::UiOpen(session), self.now())?;
-        state
-            .kernel
-            .authorize(principal, Operation::ReadArtifact(session), self.now())?;
-        state
-            .kernel
-            .session(session)
-            .ok_or(GateError::UnknownSession)?;
-        state
-            .store
-            .controlled_artifact(session, artifact_id)
-            .await
-            .map_err(ui_error)?
-            .ok_or(UiError::UnknownArtifact)
-    }
-
-    pub(super) async fn follow_artifact(
-        &self,
-        active: ActiveTerminal,
-    ) -> std::result::Result<ControlledArtifact, UiError> {
-        let state = self.state.lock().await;
-        let record = state.kernel.proc(active.owner)?;
-        state
-            .store
-            .controlled_artifact(record.session_id, &record.id.to_string())
-            .await
-            .map_err(ui_error)?
-            .ok_or(UiError::UnknownArtifact)
-    }
-
-    pub(super) async fn send_anchored_draft(
-        &self,
-        draft: AnchoredDraft,
-    ) -> std::result::Result<(), UiError> {
-        let instance = draft.owner();
-        let handle = {
-            let state = self.state.lock().await;
-            let record = state
-                .kernel
-                .proc(instance)
-                .map_err(|_| UiError::DraftTargetUnavailable)?;
-            if record.session_id != draft.session_id || !record.state.accepts_input() {
-                return Err(UiError::DraftTargetUnavailable);
-            }
-            state.kernel.authorize(
-                &CallerPrincipal::human_root(),
-                Operation::SendProc(instance),
-                self.now(),
-            )?;
-            let artifact = state
-                .store
-                .controlled_artifact(draft.session_id, &draft.artifact_id)
-                .await
-                .map_err(ui_error)?
-                .ok_or(UiError::UnknownArtifact)?;
-            let expected =
-                AnchoredDraft::cite(&artifact, draft.range).ok_or(UiError::UnknownArtifact)?;
-            if expected.owner() != instance
-                || expected.excerpt != draft.excerpt
-                || !state
-                    .store
-                    .verifies_cursor(draft.session_id, &draft.source_cursor)
-                    .await
-                    .map_err(ui_error)?
-            {
-                return Err(UiError::PaneChanged);
-            }
-            state
-                .handle(instance)
-                .map_err(|_| UiError::DraftTargetUnavailable)?
-        };
-        match deliver(&handle, &draft.excerpt).await.map_err(ui_error)? {
-            octoii_core::proc_kernel::SendReceipt::Written => Ok(()),
-            _ => Err(UiError::DraftTargetUnavailable),
-        }
-    }
-
-    pub(super) async fn capture_workspace(
-        &self,
-        principal: &CallerPrincipal,
-        pane: &PaneRef,
-    ) -> std::result::Result<Option<WorkspaceRegistration>, UiError> {
-        let state = self.state.lock().await;
-        state.kernel.authorize(
-            principal,
-            Operation::ReadArtifact(pane.session_id),
-            self.now(),
-        )?;
-        state
-            .kernel
-            .authorize(principal, Operation::UiShot(pane.session_id), self.now())?;
-        let proc = state.kernel.proc(pane.owner)?;
-        if proc.session_id != pane.session_id {
-            return Err(UiError::PaneChanged);
-        }
-        Ok(principal
-            .is_human()
-            .then(|| {
-                state
-                    .kernel
-                    .session(pane.session_id)
-                    .and_then(|session| state.kernel.workspace(session.workspace))
-                    .cloned()
-            })
-            .flatten())
-    }
-
     pub(super) async fn dispatch(
         &self,
         credential: ProcCredential,
         syscall: Syscall,
     ) -> Result<Dispatch> {
         let principal = self.principal(credential).await?;
-        if let Syscall::Attach { target, role } = syscall {
-            return self
+        match syscall {
+            Syscall::Attach { target, role } => self
                 .attach(principal, &target, role)
                 .await
-                .map(Dispatch::Attached);
+                .map(Dispatch::Attached),
+            Syscall::FollowTranscript { target, after } => self
+                .open_transcript(&principal, target, after)
+                .await
+                .map(Dispatch::Transcript),
+            syscall => self.call(&principal, syscall).await.map(Dispatch::Reply),
         }
-        self.call(&principal, syscall).await.map(Dispatch::Reply)
+    }
+
+    pub(super) async fn open_transcript(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        after: Option<u64>,
+    ) -> Result<TranscriptTail> {
+        let mut state = self.state.lock().await;
+        let record = state.transcript_proc(principal, target, self.now())?;
+        if matches!(record.driver, DriverKind::Pty { .. }) {
+            return Err(
+                GateError::Unsupported("use proc attach for a terminal process".into()).into(),
+            );
+        }
+        Ok(state
+            .transcripts
+            .subscribe(principal.clone(), target, after))
+    }
+
+    pub(super) async fn check_transcript(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+    ) -> Result<bool> {
+        let state = self.state.lock().await;
+        Ok(state
+            .transcript_proc(principal, target, self.now())?
+            .state
+            .is_terminal())
+    }
+
+    pub(super) async fn transcript_page(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        after: Option<u64>,
+    ) -> Result<(TranscriptPage, bool)> {
+        let state = self.state.lock().await;
+        let record = state.transcript_proc(principal, target, self.now())?;
+        let page = state.store.transcript(record, after).await?;
+        Ok((page, record.state.is_terminal()))
     }
 
     async fn call(&self, principal: &CallerPrincipal, syscall: Syscall) -> Result<SyscallReply> {
@@ -738,6 +675,17 @@ pub(super) fn ui_error(error: ProcRpcError) -> UiError {
 }
 
 impl State {
+    fn transcript_proc(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        now_ms: u64,
+    ) -> Result<&ProcRecord> {
+        self.kernel
+            .authorize(principal, Operation::ReadProc(target), now_ms)?;
+        Ok(self.kernel.proc(target)?)
+    }
+
     fn ensure_writer(&self) -> Result<()> {
         if self.read_only {
             Err(GateError::Persistence(
@@ -1397,6 +1345,7 @@ impl State {
         let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
             unreachable!("checked while holding the runtime lock");
         };
+        let live = self.transcripts.start(instance, dispatch.id);
         self.structured.insert(
             instance,
             StructuredProc::Running {
@@ -1407,8 +1356,10 @@ impl State {
                     previous,
                     tool_gateway,
                     approval,
+                    live.publisher(),
                 ),
                 dispatch,
+                live,
             },
         );
         Ok(())
@@ -1533,7 +1484,11 @@ impl State {
                     }
                 };
             }
-            StructuredProc::Running { task, mut dispatch } if task.is_finished() => {
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+            } if task.is_finished() => {
                 let finished = task.finish().await.ok();
                 let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
                 let (status, items) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
@@ -1554,6 +1509,7 @@ impl State {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
+                live.commit(items);
                 if matches!(
                     status,
                     NoticeKind::Completed | NoticeKind::Cancelled | NoticeKind::Expired
@@ -1572,14 +1528,24 @@ impl State {
                 };
                 return self.transition(instance, state, now_ms).await;
             }
-            StructuredProc::Running { task, mut dispatch } => {
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+            } => {
                 if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
                     drop(task);
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
-                self.structured
-                    .insert(instance, StructuredProc::Running { task, dispatch });
+                self.structured.insert(
+                    instance,
+                    StructuredProc::Running {
+                        task,
+                        dispatch,
+                        live,
+                    },
+                );
             }
             StructuredProc::Idle(session) if session.is_closed() => {
                 return self.transition(instance, ProcState::Unknown, now_ms).await;
@@ -1952,8 +1918,10 @@ mod tests {
     }
 
     use super::*;
+    use octoii_client::proc_os::TranscriptFrame;
     use octoii_core::proc_kernel::{
-        AccessMode, DirectProvider, DriverRequirements, TranscriptContent, TranscriptPage,
+        AccessMode, DirectProvider, DriverRequirements, TranscriptContent, TranscriptItem,
+        TranscriptPage, TranscriptPosition, TranscriptProjection,
     };
     use std::os::unix::fs::PermissionsExt;
 
@@ -1997,12 +1965,14 @@ for line in sys.stdin:
             with open("prompt-received", "w"):
                 pass
             continue
-        content = dict(type="text", text="durable answer")
+        chunks = ["x"] * 96 if text == "overflow" else ["durable answer"]
         if version == 2:
-            update(sessionUpdate="agent_message_chunk", messageId="answer", content=content)
+            for chunk in chunks:
+                update(sessionUpdate="agent_message_chunk", messageId="answer", content=dict(type="text", text=chunk))
             update(sessionUpdate="state_update", state="idle", stopReason="end_turn")
         else:
-            update(sessionUpdate="agent_message_chunk", content=content)
+            for chunk in chunks:
+                update(sessionUpdate="agent_message_chunk", content=dict(type="text", text=chunk))
             emit(id=req["id"], result=dict(stopReason="end_turn"))
 "#;
 
@@ -2315,6 +2285,66 @@ for line in sys.stdin:
         page
     }
 
+    async fn proc_record(runtime: &Runtime, target: &ProcRef) -> ProcRecord {
+        let SyscallReply::Process(record) = call(
+            runtime,
+            Syscall::Get {
+                target: target.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("expected a Proc");
+        };
+        record
+    }
+
+    async fn next_transcript(runtime: &Runtime, tail: &mut TranscriptTail) -> TranscriptFrame {
+        tokio::time::timeout(Duration::from_secs(5), tail.next(runtime))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn expect_live_message(
+        runtime: &Runtime,
+        tail: &mut TranscriptTail,
+        markdown: &str,
+    ) -> TranscriptProjection {
+        let mut projection = TranscriptProjection::default();
+        loop {
+            let TranscriptFrame::Live(delta) = next_transcript(runtime, tail).await else {
+                panic!("expected a live delta ahead of the committed log");
+            };
+            assert_eq!(
+                projection.apply_live(delta),
+                octoii_core::proc_kernel::TranscriptApply::Updated
+            );
+            if projection.items().any(|item| {
+                matches!(&item.content, TranscriptContent::Message { markdown: text, .. } if text == markdown)
+            }) {
+                return projection;
+            }
+        }
+    }
+
+    async fn committed_items(
+        runtime: &Runtime,
+        tail: &mut TranscriptTail,
+        count: usize,
+    ) -> Vec<(u64, TranscriptItem)> {
+        let mut got = Vec::new();
+        while got.len() < count {
+            match next_transcript(runtime, tail).await {
+                TranscriptFrame::Live(_) => {}
+                TranscriptFrame::Committed { seq, item } => got.push((seq, item)),
+                other => panic!("unexpected transcript frame {other:?}"),
+            }
+        }
+        got
+    }
+
     #[tokio::test]
     async fn acp_stdio_procs_commit_v2_and_v1_runs_and_reopen_the_transcript() {
         tokio::task::LocalSet::new()
@@ -2333,7 +2363,13 @@ for line in sys.stdin:
             let session = workspace_session(&runtime, workspace.path()).await;
             let target = spawn(&runtime, session, version).await;
             wait_idle(&runtime, &target).await;
-            for _ in 0..2 {
+            let proc = proc_record(&runtime, &target).await;
+            let host = CallerPrincipal::human_root();
+            let mut live = runtime
+                .open_transcript(&host, proc.instance(), None)
+                .await
+                .unwrap();
+            for run in 0..2 {
                 let reply = call(
                     &runtime,
                     Syscall::Send {
@@ -2344,10 +2380,19 @@ for line in sys.stdin:
                 )
                 .await;
                 assert_eq!(reply, SyscallReply::Sent(SendReceipt::Queued));
+                if run == 0 {
+                    expect_live_message(&runtime, &mut live, "durable answer").await;
+                    let mut joined = runtime
+                        .open_transcript(&host, proc.instance(), None)
+                        .await
+                        .unwrap();
+                    expect_live_message(&runtime, &mut joined, "durable answer").await;
+                }
                 wait_idle(&runtime, &target).await;
             }
             let page = transcript(&runtime, &target, None).await;
             assert!(!page.cold_gap);
+            assert_eq!(committed_items(&runtime, &mut live, 4).await, page.items);
             assert_eq!(
                 page.items.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
                 [1, 2, 3, 4]
@@ -2394,6 +2439,109 @@ for line in sys.stdin:
             .await,
             SyscallReply::TranscriptMatches(Vec::new())
         );
+    }
+
+    #[tokio::test]
+    async fn transcript_lag_replays_once_and_credentials_stay_bound_to_the_proc() {
+        tokio::task::LocalSet::new()
+            .run_until(transcript_lag_round_trip())
+            .await;
+    }
+
+    async fn transcript_lag_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let socket = directory.path().join("proc.sock");
+        let runtime = Rc::new(Runtime::open(&profile, socket.clone(), None).await.unwrap());
+        let session = workspace_session(&runtime, workspace.path()).await;
+        let target = spawn(&runtime, session, 2).await;
+        wait_idle(&runtime, &target).await;
+        let instance = proc_record(&runtime, &target).await.instance();
+        let other_session = workspace_session(&runtime, workspace.path()).await;
+        let other = spawn(&runtime, other_session, 2).await;
+        wait_idle(&runtime, &other).await;
+        let other = proc_record(&runtime, &other).await.instance();
+        let token = ProcToken::from_bytes([23; 32]);
+        runtime.state.lock().await.bearers.insert(
+            digest(&token),
+            ProcClaims::pty(instance, session, runtime.now() + 30_000),
+        );
+        let follow = |target| Syscall::FollowTranscript {
+            target,
+            after: None,
+        };
+        assert!(matches!(
+            runtime
+                .dispatch(ProcCredential::Host([0; 32]), follow(instance))
+                .await,
+            Err(ProcRpcError::Unauthorized)
+        ));
+        let credential = ProcCredential::Proc(token);
+        let stale = ProcInstance {
+            instance_gen: instance.instance_gen + 1,
+            ..instance
+        };
+        for denied in [other, stale] {
+            assert!(matches!(
+                runtime.dispatch(credential.clone(), follow(denied)).await,
+                Err(ProcRpcError::Gate(GateError::Unauthorized))
+            ));
+        }
+        let Dispatch::Transcript(mut slow) = runtime
+            .dispatch(credential.clone(), follow(instance))
+            .await
+            .unwrap()
+        else {
+            panic!("expected a tail");
+        };
+        for prompt in ["first", "overflow"] {
+            call(
+                &runtime,
+                Syscall::Send {
+                    target: target.clone(),
+                    text: prompt.into(),
+                    mode: DeliveryMode::Queue,
+                },
+            )
+            .await;
+            wait_idle(&runtime, &target).await;
+        }
+        let page = transcript(&runtime, &target, None).await;
+        assert_eq!(page.items.len(), 4);
+        assert_eq!(committed_items(&runtime, &mut slow, 4).await, page.items);
+        assert_eq!(
+            next_transcript(&runtime, &mut slow).await,
+            TranscriptFrame::ResyncRequired
+        );
+        assert!(slow.next(&runtime).await.unwrap().is_none());
+        assert!(
+            matches!(&page.items[2].1.content, TranscriptContent::Message { markdown, .. } if markdown == &"x".repeat(96))
+        );
+
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = octoii_client::proc_os::ProcClient::new(socket, credential);
+        let serve = async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (_closing, receiver) = watch::channel(());
+            super::super::connection(stream, runtime, receiver)
+                .await
+                .unwrap();
+        };
+        let replay = async {
+            let mut resumed = client.follow_transcript(instance, Some(2)).await.unwrap();
+            for (seq, item) in page.items.into_iter().skip(2) {
+                assert_eq!(
+                    resumed.next_frame().await.unwrap(),
+                    Some(TranscriptFrame::Committed { seq, item })
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(serve, replay);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2568,6 +2716,10 @@ for line in sys.stdin:
             };
             let target = proc.id.to_string().parse().unwrap();
             wait_idle(&runtime, &target).await;
+            let mut live = runtime
+                .open_transcript(&CallerPrincipal::human_root(), proc.instance(), None)
+                .await
+                .unwrap();
             call(
                 &runtime,
                 Syscall::Send {
@@ -2577,8 +2729,10 @@ for line in sys.stdin:
                 },
             )
             .await;
+            expect_live_message(&runtime, &mut live, "native output").await;
             wait_idle(&runtime, &target).await;
             let page = transcript(&runtime, &target, None).await;
+            assert_eq!(committed_items(&runtime, &mut live, 2).await, page.items);
             assert!(
                 matches!(&page.items[0].1.content, TranscriptContent::Message { markdown, .. } if markdown == "native output")
             );
@@ -2650,7 +2804,8 @@ for line in sys.stdin:
                 "type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":answer}]
             });
             let frames = [
-                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":message}),
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"message","role":"assistant","content":[]}}),
+                serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":answer}),
                 serde_json::json!({"type":"response.output_item.done","output_index":0,"item":message}),
                 serde_json::json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[message],"usage":{"input_tokens":100,"output_tokens":10}}}),
             ].into_iter().map(|frame| bytes::Bytes::from(format!("data: {frame}\n\n"))).collect();
@@ -2676,8 +2831,43 @@ for line in sys.stdin:
         let session = workspace_session(&runtime, workspace.path()).await;
         let first = spawn_builtin(&runtime, session).await;
         let sibling = spawn_builtin(&runtime, session).await;
-        send_builtin(&runtime, &first).await;
+        let first_instance = proc_record(&runtime, &first).await.instance();
+        let mut live = runtime
+            .open_transcript(&CallerPrincipal::human_root(), first_instance, None)
+            .await
+            .unwrap();
+        call(
+            &runtime,
+            Syscall::Send {
+                target: first.clone(),
+                text: "fixture prompt".into(),
+                mode: DeliveryMode::Queue,
+            },
+        )
+        .await;
+        let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
+        wait_idle(&runtime, &first).await;
         let page = transcript(&runtime, &first, None).await;
+        assert_eq!(
+            committed_items(&runtime, &mut live, page.items.len()).await,
+            page.items
+        );
+        for (source_seq, item) in page.items.iter().cloned() {
+            projection.apply_committed(
+                TranscriptPosition {
+                    source_seq,
+                    item_offset: 0,
+                },
+                item,
+            );
+        }
+        assert_eq!(
+            projection.into_items().collect::<Vec<_>>(),
+            page.items
+                .iter()
+                .map(|(_, item)| item.clone())
+                .collect::<Vec<_>>()
+        );
         let checkpoint = page.items.last().unwrap().0;
         send_builtin(&runtime, &first).await;
         send_builtin(&runtime, &sibling).await;

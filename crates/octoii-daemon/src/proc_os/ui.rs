@@ -53,6 +53,7 @@ struct Ticket {
 struct Peer {
     draft_token: [u8; 32],
     requests: mpsc::Sender<Call>,
+    active: watch::Sender<()>,
 }
 
 struct Call {
@@ -131,7 +132,10 @@ async fn connection(
         | UiRequest::IssueDisplayTicket { protocol, .. }
         | UiRequest::AttachDisplay { protocol, .. }
         | UiRequest::SendDraft { protocol, .. }
-        | UiRequest::OpenReport { protocol, .. } => protocol,
+        | UiRequest::OpenBlock { protocol, .. }
+        | UiRequest::ObserveTerminal { protocol, .. }
+        | UiRequest::ObserveTranscript { protocol, .. }
+        | UiRequest::TerminalHistory { protocol, .. } => protocol,
     };
     if protocol != PROTOCOL {
         return send(
@@ -164,23 +168,62 @@ async fn connection(
                 _ => UiFrame::reply(Err(UiError::Unauthorized)),
             }
         }
-        UiRequest::OpenReport {
+        UiRequest::OpenBlock {
             display_token,
             session,
             target,
+            place,
             ..
         } => {
             let result = if service.validate_display(&display_token) {
                 service
                     .command(
                         &CallerPrincipal::human_root(),
-                        UiCommand::OpenArtifact {
+                        UiCommand::Open {
                             session,
                             target,
+                            place,
                             focus: Some(false),
                         },
                     )
                     .await
+            } else {
+                Err(UiError::Unauthorized)
+            };
+            UiFrame::reply(result)
+        }
+        UiRequest::ObserveTerminal {
+            display_token,
+            pane,
+            ..
+        } => {
+            return service
+                .observe_terminal(stream, display_token, pane, closing)
+                .await;
+        }
+        UiRequest::ObserveTranscript {
+            display_token,
+            target,
+            after,
+            ..
+        } => {
+            return service
+                .observe_transcript(stream, display_token, target, after, closing)
+                .await;
+        }
+        UiRequest::TerminalHistory {
+            display_token,
+            pane,
+            before_line,
+            limit,
+            ..
+        } => {
+            let result = if service.validate_display(&display_token) {
+                service
+                    .runtime
+                    .terminal_history(&pane, before_line, limit)
+                    .await
+                    .map(UiReply::History)
             } else {
                 Err(UiError::Unauthorized)
             };
@@ -212,6 +255,77 @@ async fn connection(
 }
 
 impl Service {
+    fn viewer_lifetime(&self, token: &[u8; 32]) -> Option<watch::Receiver<()>> {
+        self.display
+            .borrow()
+            .as_ref()
+            .filter(|peer| bool::from(peer.draft_token.ct_eq(token)))
+            .map(|peer| peer.active.subscribe())
+    }
+
+    async fn observe_transcript(
+        &self,
+        mut stream: UnixStream,
+        token: [u8; 32],
+        target: octoii_core::proc_kernel::ProcInstance,
+        after: Option<u64>,
+        closing: watch::Receiver<()>,
+    ) -> io::Result<()> {
+        let Some(mut active) = self.viewer_lifetime(&token) else {
+            return send(&mut stream, &UiFrame::reply(Err(UiError::Unauthorized))).await;
+        };
+        let tail = match self
+            .runtime
+            .open_transcript(&CallerPrincipal::human_root(), target, after)
+            .await
+        {
+            Ok(tail) => tail,
+            Err(error) => return send(&mut stream, &UiFrame::reply(Err(ui_error(error)))).await,
+        };
+        tokio::select! {
+            biased;
+            _ = active.changed() => Ok(()),
+            result = async {
+                send(&mut stream, &UiFrame::TranscriptStream).await?;
+                super::transcript_socket::serve(&mut stream, &self.runtime, tail, closing).await
+            } => result,
+        }
+    }
+
+    async fn observe_terminal(
+        &self,
+        mut stream: UnixStream,
+        token: [u8; 32],
+        pane: PaneRef,
+        closing: watch::Receiver<()>,
+    ) -> io::Result<()> {
+        let Some(mut active) = self.viewer_lifetime(&token) else {
+            return send(&mut stream, &UiFrame::reply(Err(UiError::Unauthorized))).await;
+        };
+        let mut attached = match self.runtime.observe_pane(&pane).await {
+            Ok(attached) => attached,
+            Err(error) => return send(&mut stream, &UiFrame::reply(Err(error))).await,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = active.changed() => Ok(()),
+            result = async {
+                send(&mut stream, &UiFrame::TerminalStream).await?;
+                super::stream_attachment(&mut stream, &self.runtime, &mut attached, closing).await
+            } => result,
+        };
+        let _ = self
+            .runtime
+            .detach(
+                &attached.principal,
+                attached.reply.target,
+                attached.reply.viewer,
+                attached.reply.attachment_gen,
+            )
+            .await;
+        result
+    }
+
     fn validate_display(&self, key: &[u8; 32]) -> bool {
         self.display
             .borrow()
@@ -255,10 +369,12 @@ impl Service {
             return send(&mut stream, &UiFrame::reply(Err(error))).await;
         }
         let (requests, mut calls) = mpsc::channel(DISPLAY_REQUESTS);
+        let (active, _) = watch::channel(());
         let draft_token = rand::random();
         *self.display.borrow_mut() = Some(Peer {
             draft_token,
             requests,
+            active,
         });
         let result = async {
             send(&mut stream, &UiFrame::DisplayAttached { draft_token }).await?;
@@ -294,7 +410,7 @@ impl Service {
     }
 
     async fn pane(&self) -> Result<PaneRef> {
-        self.status().await?.pane.ok_or(UiError::UnknownArtifact)
+        self.status().await?.pane.ok_or(UiError::UnknownBlock)
     }
 
     async fn command(&self, principal: &CallerPrincipal, command: UiCommand) -> Result<UiReply> {
@@ -304,7 +420,15 @@ impl Service {
                 if let Some(pane) = &status.pane
                     && self
                         .runtime
-                        .authorize_ui(principal, Operation::ReadArtifact(pane.session_id))
+                        .authorize_ui(
+                            principal,
+                            match pane.kind {
+                                octoii_core::proc_kernel::BlockKind::Artifact(_) => {
+                                    Operation::ReadArtifact(pane.block.session_id)
+                                }
+                                _ => Operation::ReadProc(pane.owner),
+                            },
+                        )
                         .await
                         .is_err()
                 {
@@ -313,30 +437,31 @@ impl Service {
                 if command == UiCommand::List {
                     Ok(UiReply::Panes(status.pane.into_iter().collect()))
                 } else {
-                    Ok(UiReply::Status(status))
+                    Ok(UiReply::Status(Box::new(status)))
                 }
             }
-            UiCommand::OpenArtifact {
+            UiCommand::Open {
                 session,
                 target,
+                place,
                 focus,
             } => {
-                let artifact = self
-                    .runtime
-                    .open_artifact(principal, session, &target)
-                    .await?;
+                let block = self.runtime.open_block(principal, session, target).await?;
+                let id = block.pane.block;
                 self.ack(DisplayCommand::Open {
-                    artifact,
+                    block,
+                    place,
                     focus: principal.is_human() && focus.unwrap_or(true),
                 })
-                .await
+                .await?;
+                Ok(UiReply::Opened(id))
             }
-            UiCommand::Focus { pane } => {
+            UiCommand::Focus { block } => {
                 if !principal.is_human() {
                     return Err(UiError::Unauthorized);
                 }
                 let current = self.pane().await?;
-                if current.artifact_id != pane {
+                if current.block != block {
                     return Err(UiError::PaneChanged);
                 }
                 self.ack(DisplayCommand::Focus { pane: current }).await
@@ -435,9 +560,9 @@ impl Service {
         }
         if let Some(active) = active
             && self.status().await.is_ok_and(|status| status.follow)
-            && let Ok(artifact) = self.runtime.follow_artifact(active).await
+            && let Ok(block) = self.runtime.follow_block(active).await
         {
-            let _ = self.ack(DisplayCommand::FollowArtifact(artifact)).await;
+            let _ = self.ack(DisplayCommand::FollowBlock(block)).await;
         }
     }
 }

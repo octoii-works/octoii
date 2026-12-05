@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::live_transcript::{self, HotRows, Selection as LiveSelection};
+use super::terminal::{FrameOutcome, TerminalMount, TerminalPresentation, TerminalSnapshot};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use octara::{
@@ -20,8 +22,9 @@ use octara::{
 use octara_host_native::ShellFrames;
 use octoii_client::desktop_reader::DesktopReader;
 use octoii_client::ui_os::{
-    AnchoredDraft, DisplayChannel, DisplayCommand, DisplayCredential, DisplayReply, DisplayRequest,
-    DisplayResponse, PaneRef, SessionId, UiError, WorkbenchSnapshot, open_report, send_draft,
+    AnchoredDraft, BlockPlacement, BlockTarget, DisplayChannel, DisplayCommand, DisplayCredential,
+    DisplayReply, DisplayRequest, DisplayResponse, PaneRef, RecordedFile, SessionId, TerminalFeed,
+    TerminalHistory, UiError, WorkbenchSnapshot, open_block, send_draft,
 };
 use octoii_ui::stage::DisplayMount;
 use tokio::{
@@ -49,7 +52,7 @@ impl ModuleEvent for Wake {
 type Reply = oneshot::Sender<Result<PreparedReply, UiError>>;
 
 enum PreparedReply {
-    Wire(DisplayReply),
+    Wire(Box<DisplayReply>),
     Capture(Box<capture::Frame>),
 }
 
@@ -57,6 +60,19 @@ enum NativeEvent {
     Online,
     Offline,
     Volumes(WorkbenchSnapshot),
+    EarlierTerminal {
+        revision: u64,
+        pane: PaneRef,
+        before: u64,
+        history: TerminalHistory,
+    },
+    Terminal {
+        revision: u64,
+        pane: PaneRef,
+        snapshot: TerminalSnapshot,
+        history: Arc<[String]>,
+        next_before: Option<u64>,
+    },
     Command {
         command: DisplayCommand,
         reply: Reply,
@@ -66,14 +82,28 @@ enum NativeEvent {
 }
 
 enum UserAction {
+    EarlierTerminal {
+        revision: u64,
+        pane: PaneRef,
+        before: u64,
+    },
     SendDraft(Arc<AnchoredDraft>),
-    OpenReport { session: SessionId, target: String },
+    OpenReport {
+        session: SessionId,
+        target: String,
+    },
+    OpenDiff {
+        session: SessionId,
+        target: RecordedFile,
+    },
 }
 
 struct Worker {
     events: mpsc::Receiver<NativeEvent>,
     actions: mpsc::Sender<UserAction>,
     transcript_session: watch::Sender<Option<SessionId>>,
+    live_selection: watch::Sender<LiveSelection>,
+    terminal: watch::Sender<TerminalSelection>,
     stop: watch::Sender<()>,
 }
 
@@ -89,16 +119,29 @@ pub(super) struct StageHost {
     worker: Option<Worker>,
     connected: bool,
     pending_capture: Option<PendingCapture>,
+    terminal: TerminalMount,
+}
+
+#[derive(Clone, Default)]
+struct TerminalSelection {
+    revision: u64,
+    pane: Option<PaneRef>,
 }
 
 impl StageHost {
-    pub(super) fn new(directory: PathBuf, daemon: PathBuf, display: DisplayMount) -> Self {
+    pub(super) fn new(
+        directory: PathBuf,
+        daemon: PathBuf,
+        display: DisplayMount,
+        terminal: TerminalMount,
+    ) -> Self {
         Self {
             display,
             start: Some((directory, daemon)),
             worker: None,
             connected: false,
             pending_capture: None,
+            terminal,
         }
     }
 
@@ -130,6 +173,26 @@ impl StageHost {
             self.user_actions(app, window)?;
         }
         if let Some(worker) = &self.worker {
+            let live = octoii_ui::workbench::selected_transcript(&self.display, app, window)?;
+            worker.live_selection.send_if_modified(|current| {
+                if current.as_ref().map(|(instance, _)| instance)
+                    == live.as_ref().map(|(instance, _)| instance)
+                {
+                    return false;
+                }
+                *current = live;
+                true
+            });
+            let pane = octoii_ui::stage::active_terminal_pane(&self.display, app, window)?;
+            worker.terminal.send_if_modified(|current| {
+                let identity = |pane: &PaneRef| (pane.block, pane.owner);
+                if current.pane.as_ref().map(identity) == pane.as_ref().map(identity) {
+                    return false;
+                }
+                current.revision = current.revision.wrapping_add(1);
+                current.pane = pane;
+                true
+            });
             let session = octoii_ui::workbench::selected_session(&self.display, app, window)?;
             worker.transcript_session.send_if_modified(|current| {
                 let changed = *current != session;
@@ -189,6 +252,23 @@ impl StageHost {
                 Err(UiError::DisplayUnavailable.to_string()),
             )?;
         }
+        if let Some((session, target)) =
+            octoii_ui::workbench::take_open_diff(&self.display, app, window)?
+        {
+            let _ = self.enqueue(UserAction::OpenDiff { session, target });
+        }
+        if let Some(worker) = &self.worker {
+            let selection = worker.terminal.borrow().clone();
+            if let Some(pane) = selection.pane
+                && let Some(before) = self.terminal.take_earlier(app, window, &pane)?
+            {
+                let _ = self.enqueue(UserAction::EarlierTerminal {
+                    revision: selection.revision,
+                    pane,
+                    before,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -229,6 +309,37 @@ impl StageHost {
             NativeEvent::Volumes(snapshot) => {
                 octoii_ui::workbench::update(&self.display, app, window, snapshot)?;
             }
+            NativeEvent::EarlierTerminal {
+                revision,
+                pane,
+                before,
+                history,
+            } => {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.terminal.borrow().revision == revision)
+                {
+                    self.terminal
+                        .earlier_page(app, window, &pane, before, history)?;
+                }
+            }
+            NativeEvent::Terminal {
+                revision,
+                pane,
+                snapshot,
+                history,
+                next_before,
+            } => {
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| worker.terminal.borrow().revision == revision)
+                {
+                    self.terminal
+                        .update(app, window, &pane, snapshot, history, next_before)?;
+                }
+            }
             NativeEvent::Command { command, reply } => {
                 if reply.is_closed() {
                     return Ok(());
@@ -250,7 +361,7 @@ impl StageHost {
                                         native.unhide(None);
                                         native.activate();
                                     }
-                                    PreparedReply::Wire(result)
+                                    PreparedReply::Wire(Box::new(result))
                                 });
                         let _ = reply.send(result);
                     }
@@ -271,6 +382,8 @@ impl Worker {
         let (actions, submit) = mpsc::channel(2);
         let (stop, stopped) = watch::channel(());
         let (transcript_session, selection) = watch::channel(None);
+        let (live_selection, transcript) = watch::channel(None);
+        let (terminal, terminal_selection) = watch::channel(TerminalSelection::default());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -282,7 +395,11 @@ impl Worker {
                     daemon,
                     WakeSender { events, dispatcher },
                     submit,
-                    selection,
+                    Selections {
+                        session: selection,
+                        transcript,
+                        terminal: terminal_selection,
+                    },
                     stopped,
                 ));
             })?;
@@ -290,6 +407,8 @@ impl Worker {
             events: receive,
             actions,
             transcript_session,
+            live_selection,
+            terminal,
             stop,
         })
     }
@@ -324,13 +443,29 @@ async fn run(
     daemon: PathBuf,
     sender: WakeSender,
     actions: mpsc::Receiver<UserAction>,
-    selection: watch::Receiver<Option<SessionId>>,
+    selection: Selections,
     stop: watch::Receiver<()>,
 ) {
+    let (publish, rows) = watch::channel(None);
+    let live = LiveSession {
+        selection: selection.transcript,
+        publish,
+    };
     tokio::select! {
-        _ = read_volumes(&directory, &daemon, &sender, selection) => {},
-        _ = run_display(&directory, &daemon, &sender, actions, stop) => {},
+        _ = read_volumes(&directory, &daemon, &sender, selection.session, rows) => {},
+        _ = run_display(&directory, &daemon, &sender, actions, selection.terminal, live, stop) => {},
     }
+}
+
+struct Selections {
+    session: watch::Receiver<Option<SessionId>>,
+    transcript: watch::Receiver<LiveSelection>,
+    terminal: watch::Receiver<TerminalSelection>,
+}
+
+struct LiveSession {
+    selection: watch::Receiver<LiveSelection>,
+    publish: watch::Sender<Option<HotRows>>,
 }
 
 async fn read_volumes(
@@ -338,35 +473,44 @@ async fn read_volumes(
     daemon: &Path,
     sender: &WakeSender,
     mut selection: watch::Receiver<Option<SessionId>>,
+    mut hot: watch::Receiver<Option<HotRows>>,
 ) -> Result<(), UiError> {
     let mut tick = tokio::time::interval(VOLUME_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = None;
     let mut previous = WorkbenchSnapshot::default();
+    let mut baseline = WorkbenchSnapshot::default();
     loop {
-        tokio::select! {
-            _ = tick.tick() => {},
-            changed = selection.changed() => changed.map_err(|_| UiError::DisplayUnavailable)?,
-        }
-        let transcript_session = *selection.borrow_and_update();
-        let next = async {
-            if reader.is_none() {
-                reader = Some(DesktopReader::open_locked(directory, daemon)?);
+        let refresh = tokio::select! {
+            _ = tick.tick() => true,
+            changed = selection.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; true },
+            changed = hot.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; false },
+        };
+        if refresh {
+            let transcript_session = *selection.borrow_and_update();
+            baseline = async {
+                if reader.is_none() {
+                    reader = Some(DesktopReader::open_locked(directory, daemon)?);
+                }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |elapsed| elapsed.as_millis() as u64);
+                reader
+                    .as_ref()
+                    .expect("initialized reader")
+                    .workbench_with_transcripts(now, transcript_session)
+                    .await
             }
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis() as u64);
-            reader
-                .as_ref()
-                .expect("initialized reader")
-                .workbench_with_transcripts(now, transcript_session)
-                .await
+            .await
+            .unwrap_or_else(|_| WorkbenchSnapshot {
+                unavailable: true,
+                ..WorkbenchSnapshot::default()
+            });
         }
-        .await
-        .unwrap_or_else(|_| WorkbenchSnapshot {
-            unavailable: true,
-            ..WorkbenchSnapshot::default()
-        });
+        let mut next = baseline.clone();
+        if let Some(hot) = &*hot.borrow_and_update() {
+            hot.merge(&mut next);
+        }
         if next != previous {
             sender.send(NativeEvent::Volumes(next.clone())).await?;
             previous = next;
@@ -379,6 +523,8 @@ async fn run_display(
     daemon: &Path,
     sender: &WakeSender,
     mut actions: mpsc::Receiver<UserAction>,
+    mut terminal: watch::Receiver<TerminalSelection>,
+    mut live: LiveSession,
     mut stop: watch::Receiver<()>,
 ) {
     loop {
@@ -394,7 +540,10 @@ async fn run_display(
                 _ = stop.changed() => return,
                 _ = serve(channel, sender) => {},
                 _ = submit(directory, &credential, sender, &mut actions) => {},
+                _ = observe_terminal(directory, &credential, sender, &mut terminal) => {},
+                _ = live_transcript::follow(directory, &credential, &mut live.selection, &live.publish) => {},
             }
+            live.publish.send_replace(None);
             while actions.try_recv().is_ok() {}
             if sender.send(NativeEvent::Offline).await.is_err() {
                 return;
@@ -403,6 +552,91 @@ async fn run_display(
         tokio::select! {
             _ = stop.changed() => return,
             _ = tokio::time::sleep(RECONNECT_DELAY) => {},
+        }
+    }
+}
+
+async fn observe_terminal(
+    directory: &Path,
+    credential: &DisplayCredential,
+    sender: &WakeSender,
+    selection: &mut watch::Receiver<TerminalSelection>,
+) -> Result<(), UiError> {
+    loop {
+        let selected = selection.borrow_and_update().clone();
+        if let Some(pane) = selected.pane {
+            tokio::select! {
+                biased;
+                changed = selection.changed() => {
+                    changed.map_err(|_| UiError::DisplayUnavailable)?;
+                    continue;
+                }
+                _ = terminal_frames(directory, credential, sender, &pane, selected.revision) => {},
+            }
+            sender
+                .send(NativeEvent::Terminal {
+                    revision: selected.revision,
+                    pane,
+                    snapshot: TerminalSnapshot::NeedsRejoin,
+                    history: Arc::from([]),
+                    next_before: None,
+                })
+                .await?;
+            tokio::select! {
+                changed = selection.changed() => changed.map_err(|_| UiError::DisplayUnavailable)?,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+            }
+        } else {
+            selection
+                .changed()
+                .await
+                .map_err(|_| UiError::DisplayUnavailable)?;
+        }
+    }
+}
+
+async fn terminal_frames(
+    directory: &Path,
+    credential: &DisplayCredential,
+    sender: &WakeSender,
+    pane: &PaneRef,
+    revision: u64,
+) -> Result<(), UiError> {
+    let (history, next_before) =
+        TerminalFeed::history(directory, credential, pane.clone(), u64::MAX, 64)
+            .await
+            .map_or_else(
+                |_| (Vec::new(), None),
+                |page| (page.lines, page.next_before),
+            );
+    let mut feed = TerminalFeed::open(directory, credential, pane.clone())
+        .await
+        .map_err(|_| UiError::DisplayUnavailable)?;
+    let mut terminal =
+        TerminalPresentation::start(&feed.attachment).map_err(|_| UiError::DisplayUnavailable)?;
+    let fence = terminal.fence();
+    let mut render = tokio::time::interval(PRESENT_POLL);
+    render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut dirty = true;
+    loop {
+        tokio::select! {
+            _ = render.tick() => {
+                if dirty {
+                    let local = terminal.scrollback(u64::MAX, 128).into_iter()
+                        .flat_map(|page| page.lines).map(|line| line.text);
+                    let history: Arc<[_]> = history.iter().cloned().chain(local).collect();
+                    sender.send(NativeEvent::Terminal { revision, pane: pane.clone(), snapshot: terminal.snapshot(), history, next_before }).await?;
+                    dirty = false;
+                }
+            }
+            frame = feed.next() => {
+                let Some(frame) = frame.map_err(|_| UiError::DisplayUnavailable)? else { return Ok(()); };
+                match terminal.apply(&fence, &frame) {
+                    FrameOutcome::Applied => dirty = true,
+                    FrameOutcome::Stale => {},
+                    FrameOutcome::NeedsRejoin => return Ok(()),
+                }
+            }
         }
     }
 }
@@ -457,7 +691,7 @@ async fn serve(mut channel: DisplayChannel, sender: &WakeSender) -> Result<(), U
         let (reply, result) = oneshot::channel();
         sender.send(NativeEvent::Command { command, reply }).await?;
         let result = match timeout(REQUEST_TIMEOUT, result).await {
-            Ok(Ok(Ok(PreparedReply::Wire(reply)))) => Ok(reply),
+            Ok(Ok(Ok(PreparedReply::Wire(reply)))) => Ok(*reply),
             Ok(Ok(Ok(PreparedReply::Capture(frame)))) => {
                 tokio::task::spawn_blocking(move || frame.render())
                     .await
@@ -481,16 +715,55 @@ async fn submit(
 ) -> Result<(), UiError> {
     while let Some(action) = actions.recv().await {
         let result = match action {
+            UserAction::EarlierTerminal {
+                revision,
+                pane,
+                before,
+            } => {
+                if let Ok(history) =
+                    TerminalFeed::history(directory, credential, pane.clone(), before, 64).await
+                {
+                    sender
+                        .send(NativeEvent::EarlierTerminal {
+                            revision,
+                            pane,
+                            before,
+                            history,
+                        })
+                        .await?;
+                }
+                continue;
+            }
             UserAction::SendDraft(draft) => {
                 let result = send_draft(directory, credential, (*draft).clone())
                     .await
                     .map_err(|error| error.to_string());
                 NativeEvent::DraftFinished(result)
             }
+            UserAction::OpenDiff { session, target } => {
+                let result = open_block(
+                    directory,
+                    credential,
+                    session,
+                    BlockTarget::Diff(target),
+                    BlockPlacement::Replace,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+                NativeEvent::OpenReportFinished(result)
+            }
             UserAction::OpenReport { session, target } => {
-                let result = open_report(directory, credential, session, target)
-                    .await
-                    .map_err(|error| error.to_string());
+                let result = open_block(
+                    directory,
+                    credential,
+                    session,
+                    BlockTarget::Artifact(target),
+                    BlockPlacement::Replace,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string());
                 NativeEvent::OpenReportFinished(result)
             }
         };

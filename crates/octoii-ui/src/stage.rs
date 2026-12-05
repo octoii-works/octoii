@@ -3,11 +3,12 @@
 use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use octara::{App as OctaraApp, AppError, prelude::*, tree::NodeId};
-use octara_kit::{ControlSize, button};
+use octara_kit::{ControlSize, button, text_field};
 use octoii_client::ui_os::{
-    AnchoredDraft, CiteRange, ControlledArtifact, DisplayCommand, DisplayMode, DisplayReply,
-    DisplayStatus, PaneRef, SessionId, UiError,
+    AnchoredDraft, BlockPlacement, CiteRange, ControlledBlock, DisplayCommand, DisplayMode,
+    DisplayReply, DisplayStatus, PaneRef, SessionId, UiError,
 };
+use octoii_core::proc_kernel::BlockKind;
 
 const PANE: &str = "stage-artifact-pane";
 const REGION: &str = "stage-artifact-region";
@@ -18,7 +19,7 @@ struct State {
     mode: DisplayMode,
     follow: bool,
     follow_scope: Option<SessionId>,
-    artifact: Option<Arc<ControlledArtifact>>,
+    artifact: Option<Arc<ControlledBlock>>,
 }
 
 impl Default for State {
@@ -33,7 +34,7 @@ impl Default for State {
 }
 
 impl State {
-    fn visible_artifact(&self) -> Option<&Arc<ControlledArtifact>> {
+    fn visible_artifact(&self) -> Option<&Arc<ControlledBlock>> {
         (self.mode == DisplayMode::Stage)
             .then_some(self.artifact.as_ref())
             .flatten()
@@ -41,7 +42,7 @@ impl State {
 
     fn check_scope(&self, scope: Option<SessionId>) -> Result<(), UiError> {
         if let (Some(scope), Some(artifact)) = (scope, &self.artifact)
-            && artifact.pane.session_id != scope
+            && artifact.pane.block.session_id != scope
         {
             return Err(UiError::Unauthorized);
         }
@@ -71,6 +72,7 @@ struct Stage {
     state: Signal<State>,
     selection: Signal<Option<Selection>>,
     draft: Signal<Option<Arc<AnchoredDraft>>>,
+    comment: Signal<String>,
     submission: Signal<Submission>,
 }
 
@@ -97,9 +99,19 @@ pub(crate) struct StageView(Stage);
 pub struct DisplayMount {
     stage: Rc<Cell<Option<(WindowId, Stage)>>>,
     pub(crate) workbench: crate::workbench::WorkbenchMount,
+    terminal: Option<Rc<TerminalRenderer>>,
 }
 
+type TerminalRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El;
+
 impl DisplayMount {
+    pub fn with_terminal(
+        mut self,
+        renderer: impl for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El + 'static,
+    ) -> Self {
+        self.terminal = Some(Rc::new(renderer));
+        self
+    }
     fn stage(&self, window: WindowId) -> Option<Stage> {
         self.stage
             .get()
@@ -114,6 +126,7 @@ impl StageView {
             state: b.signal(State::default()),
             selection: b.signal(None),
             draft: b.signal(None),
+            comment: b.signal(String::new()),
             submission: b.signal(Submission::Idle),
         };
         let window = b.window();
@@ -139,7 +152,11 @@ impl StageView {
         r.with(self.0.state, |state| state.mode == DisplayMode::Stage)
     }
 
-    pub(crate) fn view(self) -> View {
+    pub(crate) fn view(
+        self,
+        display: DisplayMount,
+        workbench: crate::workbench::Workbench,
+    ) -> View {
         let stage = self.0;
         show(
             move |r| self.visible(r),
@@ -179,7 +196,7 @@ impl StageView {
                                 },
                             )),
                     )
-                    .child(artifact_view(stage))
+                    .child(artifact_view(stage, display.terminal.clone(), workbench))
                     .child(stage.toolbar())
                     .child(stage.draft_view())
             },
@@ -187,17 +204,30 @@ impl StageView {
     }
 }
 
-fn artifact_view(stage: Stage) -> View {
+fn artifact_view(
+    stage: Stage,
+    terminal: Option<Rc<TerminalRenderer>>,
+    workbench: crate::workbench::Workbench,
+) -> View {
     keyed(
         move |r| ArtifactView(r.with(stage.state, |state| state.visible_artifact().cloned())),
-        move |_, artifact| {
+        move |b, artifact| {
             let Some(artifact) = &artifact.0 else {
                 return vstack()
                     .grow(1.)
                     .distribute(Distribute::Center)
                     .align(Align::Center)
-                    .child(text("Open a Session artifact").foreground(ColorToken::LabelTertiary));
+                    .child(text("Open a Session block").foreground(ColorToken::LabelTertiary));
             };
+            if matches!(artifact.pane.kind, BlockKind::Terminal(_)) {
+                return terminal.as_ref().map_or_else(
+                    || vstack().child(text("Terminal display is unavailable")),
+                    |render| render(b, &artifact.pane),
+                );
+            }
+            if matches!(artifact.pane.kind, BlockKind::Transcript(_)) {
+                return workbench.transcript_block(b, &artifact.pane);
+            }
             let artifact = artifact.clone();
             vstack()
                 .test_id(PANE)
@@ -221,7 +251,7 @@ fn artifact_view(stage: Stage) -> View {
                         .overflow_y(Overflow::Scroll)
                         .selectable(true)
                         .child(
-                            text(artifact.text.clone())
+                            text(artifact.text.clone().unwrap_or_default())
                                 .test_id(CONTENT)
                                 .text_wrap(TextWrap::Words)
                                 .width(fraction(1.0))
@@ -233,7 +263,7 @@ fn artifact_view(stage: Stage) -> View {
     )
 }
 
-struct ArtifactView(Option<Arc<ControlledArtifact>>);
+struct ArtifactView(Option<Arc<ControlledBlock>>);
 
 impl PartialEq for ArtifactView {
     fn eq(&self, other: &Self) -> bool {
@@ -248,7 +278,7 @@ impl PartialEq for ArtifactView {
 impl std::fmt::Display for ArtifactView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
-            Some(artifact) => f.write_str(&artifact.pane.artifact_id),
+            Some(artifact) => write!(f, "{}", artifact.pane.block),
             None => f.write_str("no artifact"),
         }
     }
@@ -289,6 +319,7 @@ impl Stage {
                                         }
                                         if let Some(draft) = self.selected_draft(w) {
                                             w.set(self.draft, Some(Arc::new(draft)));
+                                            w.set(self.comment, String::new());
                                             w.set(self.submission, Submission::Idle);
                                             w.set(self.selection, None);
                                         }
@@ -357,10 +388,7 @@ impl Stage {
                                                 draft
                                                     .as_ref()
                                                     .map(|draft| {
-                                                        format!(
-                                                            "Citation for {}",
-                                                            draft.artifact_id
-                                                        )
+                                                        format!("Citation for {}", draft.pane.block)
                                                     })
                                                     .unwrap_or_default()
                                             })
@@ -402,10 +430,24 @@ impl Stage {
                                     })
                                     .on_tap(move |w| {
                                         if !w.with(self.submission, Submission::busy) {
+                                            if let Some(draft) = w.get(self.draft) {
+                                                let mut submitted = draft.as_ref().clone();
+                                                submitted.comment = w.get(self.comment);
+                                                w.set(self.draft, Some(Arc::new(submitted)));
+                                            }
                                             w.set(self.submission, Submission::Queued);
                                         }
                                     }),
                             ),
+                    )
+                    .child(
+                        text_field(self.comment.into())
+                            .label("Comment")
+                            .placeholder("Add a comment")
+                            .test_id("stage-draft-comment")
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                r.with(self.submission, Submission::busy)
+                            }),
                     )
                     .child(show(
                         move |r| {
@@ -449,9 +491,21 @@ pub fn display_command(
         let mut state = w.get(stage.state);
         let activate = match command {
             DisplayCommand::Status => return Ok((DisplayReply::Status(state.status()), false)),
-            DisplayCommand::Open { artifact, focus } => {
+            DisplayCommand::Open {
+                block,
+                place,
+                focus,
+            } => {
+                if place != BlockPlacement::Replace {
+                    return Err(UiError::UnsupportedPlacement);
+                }
+                if matches!(block.pane.kind, BlockKind::Transcript(_))
+                    && let Some(workbench) = display.workbench.get(window)
+                {
+                    workbench.select_block(w, &block.pane);
+                }
                 state.mode = DisplayMode::Stage;
-                state.artifact = Some(Arc::new(artifact));
+                state.artifact = Some(Arc::new(block));
                 focus
             }
             DisplayCommand::Focus { pane } => {
@@ -484,11 +538,11 @@ pub fn display_command(
                 state.follow_scope = if enabled { scope } else { None };
                 focus
             }
-            DisplayCommand::FollowArtifact(artifact) => {
+            DisplayCommand::FollowBlock(artifact) => {
                 if !state.follow
                     || state
                         .follow_scope
-                        .is_some_and(|scope| scope != artifact.pane.session_id)
+                        .is_some_and(|scope| scope != artifact.pane.block.session_id)
                 {
                     return Ok((DisplayReply::Ack, false));
                 }
@@ -507,6 +561,24 @@ pub fn display_command(
         Ok((DisplayReply::Ack, activate))
     })
     .map_err(host_error)?
+}
+
+pub fn active_terminal_pane(
+    display: &DisplayMount,
+    app: &mut OctaraApp,
+    window: WindowId,
+) -> Result<Option<PaneRef>, AppError> {
+    let Some(stage) = display.stage(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        w.with(stage.state, |state| {
+            state
+                .visible_artifact()
+                .filter(|block| matches!(block.pane.kind, BlockKind::Terminal(_)))
+                .map(|block| block.pane.clone())
+        })
+    })
 }
 
 /// Returns the live, typed artifact subtree for this capture grant.
@@ -545,7 +617,7 @@ pub fn capture_pane(
         || !tree.subtree(*node).any(|id| id == *text)
         || tree
             .text(*text)
-            .is_none_or(|rendered| rendered.text.as_ref() != artifact.text)
+            .is_none_or(|rendered| Some(rendered.text.as_ref()) != artifact.text.as_deref())
     {
         return Err(UiError::PaneChanged);
     }
@@ -602,6 +674,7 @@ pub fn sync_selection(
                 let artifact = state.visible_artifact()?;
                 if artifact
                     .text
+                    .as_deref()?
                     .get(range.start as usize..range.end as usize)?
                     != excerpt
                 {
@@ -673,11 +746,12 @@ mod tests {
     use octara::{model::input::HostReply, runtime::Input};
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 
-    fn artifact(id: u8, text: &str) -> ControlledArtifact {
+    fn artifact(id: u8, text: &str) -> ControlledBlock {
         serde_json::from_value(serde_json::json!({
             "pane": {
-                "artifact_id": format!("report-{id}"),
-                "session_id": vec![id;16],
+                "block": {"session_id": vec![id;16], "id": vec![id+1;16]},
+                "kind": {"artifact": format!("report-{id}")},
+                "recorded": null,
                 "owner": {"proc_id": vec![id;16], "instance_gen": 8},
                 "source_cursor": {"volume": vec![id;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![id;32]},
             },
@@ -705,6 +779,43 @@ mod tests {
     }
 
     #[test]
+    fn leaving_stage_clears_terminal_observation() {
+        let display = DisplayMount::default().with_terminal(|_, _| text("Terminal viewport"));
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut terminal = artifact(3, "");
+        terminal.pane.kind = BlockKind::Terminal(terminal.pane.owner.proc_id);
+        terminal.pane.block = octoii_core::proc_kernel::BlockRef::for_kind(
+            terminal.pane.block.session_id,
+            &terminal.pane.kind,
+        );
+        terminal.text = None;
+        let pane = terminal.pane.clone();
+        display_command(
+            &display,
+            driver.app_mut(),
+            window,
+            DisplayCommand::Open {
+                block: terminal,
+                place: BlockPlacement::Replace,
+                focus: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            active_terminal_pane(&display, driver.app_mut(), window).unwrap(),
+            Some(pane)
+        );
+        press(&mut driver, window, "stage-exit");
+        assert_eq!(
+            active_terminal_pane(&display, driver.app_mut(), window).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn cited_utf8_range_keeps_its_exact_origin_after_follow_and_failed_send() {
         let display = DisplayMount::default();
         let mut driver = HeadlessDriver::default();
@@ -718,7 +829,8 @@ mod tests {
             driver.app_mut(),
             window,
             DisplayCommand::Open {
-                artifact: origin.clone(),
+                block: origin.clone(),
+                place: BlockPlacement::Replace,
                 focus: false,
             },
         )
@@ -726,7 +838,7 @@ mod tests {
         assert!(!focus);
         assert!(capture_pane(&display, driver.app_mut(), window, &origin.pane).is_ok());
         let excerpt = "résumé 界面";
-        let start = origin.text.find(excerpt).unwrap();
+        let start = origin.text.as_deref().unwrap().find(excerpt).unwrap();
         let end = start + excerpt.len();
         let tree = driver.app().runtime().window(window).unwrap().tree();
         let [region] = tree.test_ids(REGION) else {
@@ -773,7 +885,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::FollowArtifact(following.clone()),
+            DisplayCommand::FollowBlock(following.clone()),
         )
         .unwrap();
         assert!(!focus);
@@ -787,8 +899,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(draft.owner(), origin.pane.owner);
-        assert_eq!(draft.session_id, origin.pane.session_id);
-        assert_eq!(draft.source_cursor, origin.pane.source_cursor);
+        assert_eq!(draft.pane.block.session_id, origin.pane.block.session_id);
+        assert_eq!(draft.pane.source_cursor, origin.pane.source_cursor);
         assert_eq!(draft.excerpt, excerpt);
         assert_eq!(
             draft.range,
@@ -820,13 +932,14 @@ mod tests {
             .unwrap()[0];
         let home = artifact(1, "Home Session");
         let foreign = artifact(2, "Foreign Session");
-        let scope = Some(home.pane.session_id);
+        let scope = Some(home.pane.block.session_id);
         display_command(
             &display,
             driver.app_mut(),
             window,
             DisplayCommand::Open {
-                artifact: foreign.clone(),
+                block: foreign.clone(),
+                place: BlockPlacement::Replace,
                 focus: false,
             },
         )
@@ -869,7 +982,8 @@ mod tests {
             driver.app_mut(),
             window,
             DisplayCommand::Open {
-                artifact: home.clone(),
+                block: home.clone(),
+                place: BlockPlacement::Replace,
                 focus: false,
             },
         )
@@ -889,7 +1003,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::FollowArtifact(foreign.clone()),
+            DisplayCommand::FollowBlock(foreign.clone()),
         )
         .unwrap();
         assert!(capture_pane(&display, driver.app_mut(), window, &home.pane).is_ok());

@@ -518,6 +518,10 @@ pub enum Syscall {
         approver: HostId,
         text: String,
     },
+    FollowTranscript {
+        target: ProcInstance,
+        after: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

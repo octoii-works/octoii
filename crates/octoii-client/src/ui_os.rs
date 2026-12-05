@@ -6,7 +6,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub use octoii_core::proc_kernel::SessionId;
-use octoii_core::proc_kernel::{GateError, ProcId, ProcInstance, ProcRecord, SessionRecord};
+use octoii_core::proc_kernel::{
+    BlockKind, BlockRef, GateError, ProcId, ProcInstance, ProcRecord, ProcRef, SessionRecord,
+};
+use octoii_core::proc_kernel::{SyscallReply, TerminalAttachment, TerminalFrame};
 use octoii_storage::{Cursor, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
@@ -21,17 +24,46 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PaneRef {
-    pub artifact_id: String,
-    pub session_id: SessionId,
+    pub block: BlockRef,
+    pub kind: BlockKind,
     pub owner: ProcInstance,
     pub source_cursor: Cursor,
+    pub recorded: Option<RecordedFile>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ControlledArtifact {
+pub struct ControlledBlock {
     pub pane: PaneRef,
     pub title: String,
-    pub text: String,
+    /// Static authorized content. Terminal and Transcript use their own feeds.
+    pub text: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordedFile {
+    pub proc: ProcId,
+    pub seq: u64,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BlockTarget {
+    Terminal(ProcRef),
+    Transcript(ProcRef),
+    Diff(RecordedFile),
+    File(RecordedFile),
+    Artifact(String),
+    Scene(String),
+    Browser(String),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BlockPlacement {
+    #[default]
+    Replace,
+    Right,
+    Down,
+    Peek,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -42,40 +74,31 @@ pub struct CiteRange {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnchoredDraft {
-    pub session_id: SessionId,
-    pub proc_id: ProcId,
-    pub instance_gen: u64,
-    pub source_cursor: Cursor,
-    pub artifact_id: String,
+    pub pane: PaneRef,
     pub range: CiteRange,
     pub excerpt: String,
+    pub comment: String,
 }
 
 impl AnchoredDraft {
-    pub fn cite(artifact: &ControlledArtifact, range: CiteRange) -> Option<Self> {
-        let excerpt = artifact
+    pub fn cite(block: &ControlledBlock, range: CiteRange) -> Option<Self> {
+        let excerpt = block
             .text
+            .as_deref()?
             .get(range.start as usize..range.end as usize)?;
         if excerpt.is_empty() {
             return None;
         }
-        let pane = &artifact.pane;
         Some(Self {
-            session_id: pane.session_id,
-            proc_id: pane.owner.proc_id,
-            instance_gen: pane.owner.instance_gen,
-            source_cursor: pane.source_cursor.clone(),
-            artifact_id: pane.artifact_id.clone(),
+            pane: block.pane.clone(),
             range,
             excerpt: excerpt.into(),
+            comment: String::new(),
         })
     }
 
     pub fn owner(&self) -> ProcInstance {
-        ProcInstance {
-            proc_id: self.proc_id,
-            instance_gen: self.instance_gen,
-        }
+        self.pane.owner
     }
 }
 
@@ -83,13 +106,14 @@ impl AnchoredDraft {
 pub enum UiCommand {
     List,
     Status,
-    OpenArtifact {
+    Open {
         session: SessionId,
-        target: String,
+        target: BlockTarget,
+        place: BlockPlacement,
         focus: Option<bool>,
     },
     Focus {
-        pane: String,
+        block: BlockRef,
     },
     ToggleStage,
     StageFollow {
@@ -134,10 +158,19 @@ pub struct Screenshot {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalHistory {
+    pub lines: Vec<String>,
+    pub next_before: Option<u64>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum UiReply {
     Panes(Vec<PaneRef>),
-    Status(DisplayStatus),
+    Status(Box<DisplayStatus>),
     Shot(Screenshot),
+    Opened(BlockRef),
+    History(TerminalHistory),
     Ack,
 }
 
@@ -151,9 +184,11 @@ pub enum UiError {
     DisplayUnavailable,
     #[error("this profile already has an active display connection")]
     DisplayOccupied,
-    #[error("the artifact is unavailable in the selected session")]
-    UnknownArtifact,
-    #[error("the selected artifact pane has changed")]
+    #[error("the block is unavailable in the selected session")]
+    UnknownBlock,
+    #[error("this display cannot open the block at the requested position")]
+    UnsupportedPlacement,
+    #[error("the selected pane has changed")]
     PaneChanged,
     #[error("this frame is unavailable for controlled capture")]
     CaptureUnavailable,
@@ -202,11 +237,30 @@ pub enum UiRequest {
         protocol: String,
         ticket: [u8; 32],
     },
-    OpenReport {
+    OpenBlock {
         protocol: String,
         display_token: [u8; 32],
         session: SessionId,
-        target: String,
+        target: BlockTarget,
+        place: BlockPlacement,
+    },
+    ObserveTerminal {
+        protocol: String,
+        display_token: [u8; 32],
+        pane: PaneRef,
+    },
+    ObserveTranscript {
+        protocol: String,
+        display_token: [u8; 32],
+        target: ProcInstance,
+        after: Option<u64>,
+    },
+    TerminalHistory {
+        protocol: String,
+        display_token: [u8; 32],
+        pane: PaneRef,
+        before_line: u64,
+        limit: u16,
     },
     SendDraft {
         protocol: String,
@@ -220,6 +274,8 @@ pub enum UiFrame {
     Reply(Box<Result<UiReply, UiError>>),
     Ticket([u8; 32]),
     DisplayAttached { draft_token: [u8; 32] },
+    TerminalStream,
+    TranscriptStream,
     DisplayRequest(Box<DisplayRequest>),
     DisplayResponse(Box<DisplayResponse>),
 }
@@ -240,7 +296,8 @@ pub struct DisplayRequest {
 pub enum DisplayCommand {
     Status,
     Open {
-        artifact: ControlledArtifact,
+        block: ControlledBlock,
+        place: BlockPlacement,
         focus: bool,
     },
     Focus {
@@ -255,7 +312,7 @@ pub enum DisplayCommand {
         focus: bool,
         scope: Option<SessionId>,
     },
-    FollowArtifact(ControlledArtifact),
+    FollowBlock(ControlledBlock),
     Capture {
         pane: PaneRef,
     },
@@ -346,30 +403,141 @@ pub async fn send_draft(
     }
 }
 
-pub async fn open_report(
+pub async fn open_block(
     directory: &Path,
     credential: &DisplayCredential,
     session: SessionId,
-    target: String,
-) -> Result<(), UiClientError> {
+    target: BlockTarget,
+    place: BlockPlacement,
+) -> Result<BlockRef, UiClientError> {
     let frame = exchange(
         directory,
-        UiRequest::OpenReport {
+        UiRequest::OpenBlock {
             protocol: PROTOCOL.into(),
             display_token: *credential.bytes(),
             session,
             target,
+            place,
         },
     )
     .await?;
     match receive_reply(frame)? {
-        UiReply::Ack => Ok(()),
+        UiReply::Opened(block) => Ok(block),
         _ => Err(UiClientError::InvalidReply),
     }
 }
 
 pub struct DisplayChannel {
     stream: UnixStream,
+}
+
+/// Dropping this connection detaches its observer. It never owns the process.
+pub struct TerminalFeed {
+    stream: UnixStream,
+    pub attachment: TerminalAttachment,
+}
+
+impl TerminalFeed {
+    pub async fn history(
+        directory: &Path,
+        credential: &DisplayCredential,
+        pane: PaneRef,
+        before_line: u64,
+        limit: u16,
+    ) -> Result<TerminalHistory, UiClientError> {
+        let reply = exchange(
+            directory,
+            UiRequest::TerminalHistory {
+                protocol: PROTOCOL.into(),
+                display_token: *credential.bytes(),
+                pane,
+                before_line,
+                limit,
+            },
+        )
+        .await?;
+        match receive_reply(reply)? {
+            UiReply::History(history) => Ok(history),
+            _ => Err(UiClientError::InvalidReply),
+        }
+    }
+
+    pub async fn open(
+        directory: &Path,
+        credential: &DisplayCredential,
+        pane: PaneRef,
+    ) -> Result<Self, UiClientError> {
+        use crate::proc_os::Frame;
+
+        let expected = pane.owner;
+        let (reply, mut stream) = exchange_stream(
+            directory,
+            UiRequest::ObserveTerminal {
+                protocol: PROTOCOL.into(),
+                display_token: *credential.bytes(),
+                pane,
+            },
+        )
+        .await?;
+        if !matches!(reply, UiFrame::TerminalStream) {
+            return Err(unexpected(reply));
+        }
+        let frame: Frame = timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
+            .await
+            .map_err(|_| UiClientError::Timeout)??;
+        let Frame::Reply(reply) = frame else {
+            return Err(UiClientError::InvalidReply);
+        };
+        let Ok(SyscallReply::Attached(attachment)) = *reply else {
+            return Err(UiClientError::InvalidReply);
+        };
+        if attachment.target != expected || attachment.owner_epoch.is_some() {
+            return Err(UiClientError::InvalidReply);
+        }
+        Ok(Self { stream, attachment })
+    }
+
+    pub async fn next(&mut self) -> Result<Option<TerminalFrame>, UiClientError> {
+        use crate::proc_os::Frame;
+
+        match read_frame(&mut self.stream).await {
+            Ok(Frame::Terminal(frame)) => Ok(Some(frame)),
+            Ok(_) => Err(UiClientError::InvalidReply),
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+pub async fn observe_transcript(
+    directory: &Path,
+    credential: &DisplayCredential,
+    target: ProcInstance,
+    after: Option<u64>,
+) -> Result<crate::proc_os::TranscriptFrames, UiClientError> {
+    use crate::proc_os::{Frame, TranscriptFrames};
+    let (reply, mut stream) = exchange_stream(
+        directory,
+        UiRequest::ObserveTranscript {
+            protocol: PROTOCOL.into(),
+            display_token: *credential.bytes(),
+            target,
+            after,
+        },
+    )
+    .await?;
+    if !matches!(reply, UiFrame::TranscriptStream) {
+        return Err(unexpected(reply));
+    }
+    let frame: Frame = timeout(REQUEST_TIMEOUT, read_frame(&mut stream))
+        .await
+        .map_err(|_| UiClientError::Timeout)??;
+    match frame {
+        Frame::Reply(reply) if matches!(*reply, Ok(SyscallReply::Ack)) => {
+            Ok(TranscriptFrames { stream })
+        }
+        _ => Err(UiClientError::InvalidReply),
+    }
 }
 
 impl DisplayChannel {

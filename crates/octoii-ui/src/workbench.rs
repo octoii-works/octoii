@@ -4,7 +4,10 @@ use std::{cell::Cell, rc::Rc};
 
 use octara::prelude::*;
 use octara_kit::{ControlSize, DialogState, alert_dialog, button, list, list_item};
-use octoii_client::{projection::PendingState, ui_os::WorkbenchSnapshot};
+use octoii_client::{
+    projection::PendingState,
+    ui_os::{RecordedFile, WorkbenchSnapshot},
+};
 use octoii_core::proc_kernel::{
     AccessMode, DriverKind, ProcInstance, ProcKind, ProcRecord, ProcState, SessionId,
 };
@@ -16,7 +19,7 @@ use crate::transcript::TranscriptView;
 pub(crate) struct WorkbenchMount(Rc<Cell<Option<(WindowId, Workbench)>>>);
 
 impl WorkbenchMount {
-    fn get(&self, window: WindowId) -> Option<Workbench> {
+    pub(crate) fn get(&self, window: WindowId) -> Option<Workbench> {
         self.0
             .get()
             .filter(|(mounted, _)| *mounted == window)
@@ -89,6 +92,34 @@ pub fn selected_session(
     }
 }
 
+pub fn selected_transcript(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<(ProcInstance, Option<u64>)>, AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        let instance = w.get(workbench.process)?;
+        w.with(workbench.snapshot, |snapshot| {
+            let proc = snapshot
+                .processes
+                .iter()
+                .find(|row| row.instance() == instance)?;
+            if matches!(proc.driver, DriverKind::Pty { .. }) {
+                return None;
+            }
+            let after = snapshot
+                .transcripts
+                .get(&instance)
+                .and_then(|tail| tail.items.last())
+                .map(|(seq, _)| *seq);
+            Some((instance, after))
+        })
+    })
+}
+
 /// Applies a verified volume snapshot without requesting window or keyboard focus.
 pub fn update(
     display: &DisplayMount,
@@ -131,6 +162,18 @@ fn selection(
     (session, selected.map(ProcRecord::instance))
 }
 
+/// Takes the pending recorded Diff request for the authenticated display host.
+pub fn take_open_diff(
+    display: &DisplayMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<(SessionId, RecordedFile)>, AppError> {
+    let Some(workbench) = display.workbench.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| workbench.transcript.take_open_diff(w))
+}
+
 /// Takes the pending report request for transmission by the authenticated display host.
 pub fn take_open_report(
     display: &DisplayMount,
@@ -171,6 +214,20 @@ pub fn complete_open_report(
 }
 
 impl Workbench {
+    pub(crate) fn select_block(self, w: &mut WriteCx<'_>, pane: &octoii_client::ui_os::PaneRef) {
+        w.set_if_changed(self.session, Some(pane.block.session_id));
+        w.set_if_changed(self.process, Some(pane.owner));
+        self.transcript.sync_selection(w);
+    }
+
+    pub(crate) fn transcript_block(
+        self,
+        b: &mut BuildCx<'_>,
+        pane: &octoii_client::ui_os::PaneRef,
+    ) -> El {
+        self.transcript
+            .explicit_block(b, pane.block.session_id, pane.owner)
+    }
     pub(crate) fn view(self, b: &mut BuildCx<'_>, stage: StageView) -> El {
         let compact = b.env().size_class;
         let sidebar = self.sessions(b);
@@ -734,6 +791,7 @@ mod tests {
             instance: proc.instance(),
             cold_gap: None,
             has_older_items: false,
+            provisional: Vec::new(),
             items: entries
                 .into_iter()
                 .enumerate()
@@ -905,6 +963,7 @@ mod tests {
             Arc::new(ProcTranscript {
                 instance: selected,
                 items,
+                provisional: Vec::new(),
                 cold_gap: None,
                 has_older_items: false,
             }),
@@ -1058,6 +1117,87 @@ mod tests {
         assert!(tree.test_ids("transcript-secondary-pane").is_empty());
         assert!(tree.test_ids("transcript-subproc-peek").is_empty());
         assert!(!visible_text(&driver, window).contains("Reviewing the widget"));
+    }
+
+    #[test]
+    fn diff_citation_keeps_the_selected_record_after_switching_sessions() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut snapshot = snapshot();
+        let proc = &mut snapshot.processes[0];
+        proc.driver = DriverKind::Builtin;
+        let source = proc.session_id;
+        let owner = proc.id;
+        let path = "src/./New Name.rs";
+        let seq = 87;
+        let mut transcript = tail(
+            proc,
+            [TranscriptContent::WorkStep(WorkStep::FileEdit {
+                files: vec![FileEdit {
+                    path: path.into(),
+                    previous_path: Some("src/old_name.rs".into()),
+                    diff: None,
+                    patch: None,
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Added,
+                        line: 3,
+                        text: "fn renamed() {}".into(),
+                    }],
+                }],
+                state: StepState::Completed,
+                unified_patch: None,
+            })],
+        );
+        Arc::get_mut(&mut transcript).unwrap().items[0].0 = seq;
+        snapshot.transcript_session = Some(source);
+        snapshot.transcripts.insert(proc.instance(), transcript);
+        let other_session = snapshot.sessions[1].id;
+        update(&display, driver.app_mut(), window, snapshot).unwrap();
+
+        action(
+            &mut driver,
+            window,
+            "transcript-open-diff",
+            A11yAction::Press,
+        );
+        assert_eq!(
+            take_open_diff(&display, driver.app_mut(), window).unwrap(),
+            None
+        );
+        action(
+            &mut driver,
+            window,
+            "transcript-cite-diff",
+            A11yAction::Press,
+        );
+        action(
+            &mut driver,
+            window,
+            &format!("workbench-session-{other_session}"),
+            A11yAction::Press,
+        );
+        assert_eq!(
+            selected_session(&display, driver.app_mut(), window).unwrap(),
+            Some(other_session),
+        );
+        assert_eq!(
+            take_open_diff(&display, driver.app_mut(), window).unwrap(),
+            Some((
+                source,
+                RecordedFile {
+                    proc: owner,
+                    seq,
+                    path: path.into()
+                }
+            )),
+        );
+        assert_eq!(
+            take_open_diff(&display, driver.app_mut(), window).unwrap(),
+            None
+        );
     }
 
     #[test]

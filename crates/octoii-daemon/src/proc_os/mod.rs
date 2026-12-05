@@ -11,6 +11,8 @@ mod search;
 mod store;
 mod structured;
 mod terminal;
+mod transcript;
+mod transcript_socket;
 mod ui;
 mod ui_output;
 
@@ -159,6 +161,9 @@ async fn connection(
     match result {
         Ok(Dispatch::Reply(reply)) => send_reply(&mut stream, Ok(reply)).await,
         Err(error) => send_reply(&mut stream, Err(error)).await,
+        Ok(Dispatch::Transcript(tail)) => {
+            transcript_socket::serve(&mut stream, &runtime, tail, closing).await
+        }
         Ok(Dispatch::Attached(mut attached)) => {
             let result = stream_attachment(&mut stream, &runtime, &mut attached, closing).await;
             let _ = runtime

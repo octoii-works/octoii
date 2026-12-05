@@ -3,19 +3,20 @@ use std::{num::NonZeroUsize, sync::Arc};
 use octoii_ai::models::Models;
 use octoii_client::proc_os::ProcRpcError;
 use octoii_core::{
-    llm::{InputContent, LlmMessage},
+    llm::{InputContent, LlmMessage, LlmResponse},
     proc_kernel::{
         ContextBuilder, DispatchId, DriverCaps, FinishedTranscript, ItemId, MessageRole,
         NoticeKind, ProcKind, RunId, StepState, TextKind, TranscriptContent, TranscriptRun,
         TranscriptStatus, WorkStep,
     },
-    stream::LiveEventBus,
+    stream::{LiveEvent, LiveEventBus, LiveReceiver, LiveRecvError},
 };
 use octoii_runtime::BuiltinModel;
 
 use super::{
     runtime::tool_gateway::{self, ToolGateway},
     store::host_error,
+    transcript::Publisher,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;
@@ -47,6 +48,7 @@ impl BuiltinSession {
         prompt: String,
         previous: Option<String>,
         tools: &ToolGateway,
+        live: &Publisher,
     ) -> FinishedTranscript {
         let context = ContextBuilder {
             os_prompt: None,
@@ -58,22 +60,23 @@ impl BuiltinSession {
         let mut messages = vec![LlmMessage::User(
             context.task_input(ProcKind::Agent, &prompt),
         )];
-        let live = LiveEventBus::new(NonZeroUsize::new(128).expect("nonzero capacity"));
         let mut run = TranscriptRun::new(id, Some(dispatch));
         let status = self
-            .complete_turn(tools, &mut messages, &live, &mut run)
+            .complete_turn(tools, &mut messages, live, &mut run)
             .await;
-        run.replace(
-            ItemId("outcome".into()),
-            TranscriptContent::Status(TranscriptStatus::Notice {
-                kind: status,
-                summary: match status {
-                    NoticeKind::Completed => "Model completed the turn",
-                    NoticeKind::NeedsHandoff => "Model requested an unavailable tool",
-                    _ => "Model outcome could not be verified",
-                }
-                .into(),
-            }),
+        live.emit(
+            run.replace(
+                ItemId("outcome".into()),
+                TranscriptContent::Status(TranscriptStatus::Notice {
+                    kind: status,
+                    summary: match status {
+                        NoticeKind::Completed => "Model completed the turn",
+                        NoticeKind::NeedsHandoff => "Model requested an unavailable tool",
+                        _ => "Model outcome could not be verified",
+                    }
+                    .into(),
+                }),
+            ),
         );
         FinishedTranscript {
             items: run.finish(),
@@ -85,39 +88,34 @@ impl BuiltinSession {
         &self,
         gateway: &ToolGateway,
         messages: &mut Vec<LlmMessage>,
-        live: &LiveEventBus,
+        live: &Publisher,
         run: &mut TranscriptRun,
     ) -> NoticeKind {
         let mut count = 0;
         for round in 0..=MAX_TOOL_ROUNDS {
-            let Ok(response) = self
-                .model
-                .complete(
-                    "You are Octoii, a local-first personal assistant.".into(),
-                    messages.clone(),
-                    vec![tool_gateway::declaration()],
-                    live,
-                )
-                .await
-            else {
+            let message = if round == 0 {
+                ItemId("message".into())
+            } else {
+                ItemId(format!("message-{round}"))
+            };
+            let reasoning = ItemId(format!("reasoning-{round}"));
+            // The final response determines the durable content and item order.
+            let output = ModelOutput {
+                live,
+                run: TranscriptRun::new(run.id.clone(), run.dispatch_id),
+                message: message.clone(),
+                reasoning: reasoning.clone(),
+            };
+            let Ok(response) = self.complete_model(messages.clone(), output).await else {
                 return NoticeKind::Unknown;
             };
-            let message_id = if round == 0 {
-                "message".into()
-            } else {
-                format!("message-{round}")
-            };
             run.append(
-                ItemId(message_id),
+                message,
                 TextKind::Message(MessageRole::Assistant),
                 response.text.clone(),
             );
-            if let Some(reasoning) = response.reasoning {
-                run.append(
-                    ItemId(format!("reasoning-{round}")),
-                    TextKind::Reasoning,
-                    reasoning,
-                );
+            if let Some(detail) = response.reasoning {
+                run.append(reasoning, TextKind::Reasoning, detail);
             }
             if response.tool_calls.is_empty() {
                 return NoticeKind::Completed;
@@ -155,14 +153,14 @@ impl BuiltinSession {
                 } else {
                     StepState::Completed
                 };
-                run.replace(
+                live.emit(run.replace(
                     ItemId(format!("tool/{round}/{index}")),
                     TranscriptContent::WorkStep(WorkStep::ToolCall {
                         name: "execute".into(),
                         state,
                         summary: None,
                     }),
-                );
+                ));
                 messages.push(LlmMessage::Tool {
                     call_id: call.id,
                     output: vec![InputContent::text(result.unwrap_or_else(|error| error))],
@@ -171,5 +169,88 @@ impl BuiltinSession {
             }
         }
         NoticeKind::NeedsHandoff
+    }
+
+    async fn complete_model(
+        &self,
+        messages: Vec<LlmMessage>,
+        mut output: ModelOutput<'_>,
+    ) -> octoii_runtime::Result<LlmResponse> {
+        let bus = LiveEventBus::new(NonZeroUsize::new(128).expect("nonzero capacity"));
+        let mut receiver = bus.subscribe();
+        let completion = self.model.complete(
+            "You are Octoii, a local-first personal assistant.".into(),
+            messages,
+            vec![tool_gateway::declaration()],
+            &bus,
+        );
+        tokio::pin!(completion);
+        let result = loop {
+            tokio::select! {
+                biased;
+                event = receiver.recv() => output.receive(event, &bus, &mut receiver),
+                result = &mut completion => break result,
+            }
+        };
+        loop {
+            match receiver.try_recv() {
+                Err(LiveRecvError::Empty | LiveRecvError::Closed) => break,
+                event => output.receive(event, &bus, &mut receiver),
+            }
+        }
+        result
+    }
+}
+
+struct ModelOutput<'a> {
+    live: &'a Publisher,
+    run: TranscriptRun,
+    message: ItemId,
+    reasoning: ItemId,
+}
+
+impl ModelOutput<'_> {
+    fn receive(
+        &mut self,
+        event: Result<LiveEvent, LiveRecvError>,
+        bus: &LiveEventBus,
+        receiver: &mut LiveReceiver,
+    ) {
+        match event {
+            Ok(LiveEvent::TokenDelta(text)) => self.live.emit(self.run.append(
+                self.message.clone(),
+                TextKind::Message(MessageRole::Assistant),
+                text,
+            )),
+            Ok(LiveEvent::ReasoningDelta(text)) => self.live.emit(self.run.append(
+                self.reasoning.clone(),
+                TextKind::Reasoning,
+                text,
+            )),
+            Err(LiveRecvError::Lagged(_)) => {
+                let subscription = bus.subscribe_with_snapshot();
+                *receiver = subscription.receiver;
+                if !subscription.snapshot.text.is_empty() {
+                    self.live.emit(self.run.replace(
+                        self.message.clone(),
+                        TranscriptContent::Message {
+                            role: MessageRole::Assistant,
+                            markdown: subscription.snapshot.text,
+                        },
+                    ));
+                }
+                if !subscription.snapshot.reasoning.is_empty() {
+                    self.live.emit(self.run.replace(
+                        self.reasoning.clone(),
+                        TranscriptContent::Reasoning {
+                            summary: None,
+                            detail: subscription.snapshot.reasoning,
+                        },
+                    ));
+                }
+            }
+            // Tool arguments, results and other provider events stay out of the live transcript.
+            _ => {}
+        }
     }
 }

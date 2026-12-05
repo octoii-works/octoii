@@ -529,7 +529,7 @@ mod tests {
     #[test]
     fn captures_a_committed_stage_before_any_presentation() {
         use octara_inspect::HeadlessDriver;
-        use octoii_client::ui_os::{ControlledArtifact, DisplayCommand};
+        use octoii_client::ui_os::{ControlledBlock, DisplayCommand};
         use octoii_ui::stage::{DisplayMount, display_command};
 
         let display = DisplayMount::default();
@@ -537,10 +537,11 @@ mod tests {
         let window = driver
             .launch(octoii_ui::app_with_display(display.clone()))
             .unwrap()[0];
-        let artifact: ControlledArtifact = serde_json::from_value(serde_json::json!({
+        let artifact: ControlledBlock = serde_json::from_value(serde_json::json!({
             "pane": {
-                "artifact_id": "report",
-                "session_id": vec![1;16],
+                "block": {"session_id": vec![1;16], "id": vec![2;16]},
+                "kind": {"artifact": "report"},
+                "recorded": null,
                 "owner": {"proc_id": vec![2;16], "instance_gen": 8},
                 "source_cursor": {"volume": vec![1;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![1;32]},
             },
@@ -553,7 +554,8 @@ mod tests {
             driver.app_mut(),
             window,
             DisplayCommand::Open {
-                artifact,
+                block: artifact,
+                place: octoii_client::ui_os::BlockPlacement::Replace,
                 focus: false,
             },
         )

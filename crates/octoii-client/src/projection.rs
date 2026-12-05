@@ -48,6 +48,7 @@ pub struct PendingIntent {
 pub struct ProcTranscript {
     pub instance: ProcInstance,
     pub items: Vec<(u64, TranscriptItem)>,
+    pub provisional: Vec<TranscriptItem>,
     pub cold_gap: Option<BlobRef>,
     /// The tail stopped at the read limit before reaching the oldest record.
     pub has_older_items: bool,
@@ -177,6 +178,7 @@ pub async fn read_session<R: VolumeReader>(
                 .into_items()
                 .map(|item| (positions[&item.key], item))
                 .collect(),
+            provisional: Vec::new(),
             cold_gap: page.cold_gap,
             has_older_items: page.next_cursor.is_some(),
         });

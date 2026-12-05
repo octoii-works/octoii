@@ -1,6 +1,7 @@
 # RFC-0004：Octara Display Server（`octoii ui`）与终端双向联动规格
 
 - **状态**：Proposed（Slice 3 冻结结构化事件形状，Slice 4 接入统一 Block 展示）
+- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。原生桌面接入了只读终端的授权重绘、实时输出与滚动历史分页，Transcript 支持实时增量以及已提交事件的去重收敛，已记录的 File/Diff 可在 Stage 划词提交带原始引用的评语。终端输入、Stage 通用布局放置及 Scene/Browser 尚待接入。
 - **日期**：2026-12-04
 - **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
 - **原生渲染基线**：Octara `0.4.x`
