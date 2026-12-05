@@ -35,6 +35,7 @@ impl ProcToken {
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+// Proc bindings persist these discriminants through Postcard. Append new grants.
 pub enum Capability {
     ReadProcess,
     ReadSession,
@@ -42,9 +43,6 @@ pub enum Capability {
     WriteArtifact,
     OpenView,
     CaptureView,
-    CaptureTerminal,
-    ReadPreview,
-    CapturePreview,
     Spawn,
     SendInput,
     ControlTerminal,
@@ -53,6 +51,9 @@ pub enum Capability {
     Configure,
     Schedule,
     ReadProfiles,
+    CaptureTerminal,
+    ReadPreview,
+    CapturePreview,
 }
 
 impl Capability {

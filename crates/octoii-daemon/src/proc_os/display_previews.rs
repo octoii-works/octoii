@@ -227,6 +227,23 @@ mod tests {
     use serde_json::json;
     use tokio::{io::AsyncWriteExt, net::UnixListener};
 
+    #[test]
+    fn preview_grants_do_not_reassign_stored_proc_capabilities() {
+        for (tag, capability) in [
+            (6, Capability::Spawn),
+            (7, Capability::SendInput),
+            (13, Capability::ReadProfiles),
+            (14, Capability::CaptureTerminal),
+            (15, Capability::ReadPreview),
+            (16, Capability::CapturePreview),
+        ] {
+            assert_eq!(
+                postcard::from_bytes::<Capability>(&[tag]).unwrap(),
+                capability
+            );
+        }
+    }
+
     #[tokio::test]
     async fn browser_reads_and_captures_only_the_approved_document_for_its_proc() {
         let temp = tempfile::tempdir().unwrap();
