@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use objc2::MainThreadMarker;
@@ -18,9 +18,11 @@ use octara::{
     runtime::WindowId,
 };
 use octara_host_native::ShellFrames;
+use octoii_client::desktop_reader::DesktopReader;
+use octoii_client::proc_os::ensure_daemon;
 use octoii_client::ui_os::{
     AnchoredDraft, DisplayChannel, DisplayCommand, DisplayCredential, DisplayReply, DisplayRequest,
-    DisplayResponse, PaneRef, SessionId, UiError, open_report, send_draft,
+    DisplayResponse, PaneRef, SessionId, UiError, WorkbenchSnapshot, open_report, send_draft,
 };
 use octoii_ui::stage::DisplayMount;
 use tokio::{
@@ -35,6 +37,7 @@ const WAIT_FOR_PRESENT: Duration = Duration::from_secs(2);
 const PRESENT_POLL: Duration = Duration::from_millis(16);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
+const VOLUME_REFRESH: Duration = Duration::from_millis(750);
 
 #[derive(Clone)]
 struct Wake;
@@ -54,6 +57,7 @@ enum PreparedReply {
 enum NativeEvent {
     Online,
     Offline,
+    Volumes(WorkbenchSnapshot),
     Command {
         command: DisplayCommand,
         reply: Reply,
@@ -214,6 +218,9 @@ impl StageHost {
             NativeEvent::OpenReportFinished(result) => {
                 octoii_ui::workbench::complete_open_report(&self.display, app, window, result)?
             }
+            NativeEvent::Volumes(snapshot) => {
+                octoii_ui::workbench::update(&self.display, app, window, snapshot)?;
+            }
             NativeEvent::Command { command, reply } => {
                 if reply.is_closed() {
                     return Ok(());
@@ -225,15 +232,6 @@ impl StageHost {
                             reply,
                             expires: Instant::now() + WAIT_FOR_PRESENT,
                         });
-                    }
-                    DisplayCommand::Workbench(snapshot) => {
-                        let result =
-                            octoii_ui::workbench::update(&self.display, app, window, snapshot)
-                                .map(|()| PreparedReply::Wire(DisplayReply::Ack))
-                                .map_err(|error| UiError::Host {
-                                    message: error.to_string(),
-                                });
-                        let _ = reply.send(result);
                     }
                     command => {
                         let result =
@@ -314,13 +312,58 @@ async fn run(
     directory: PathBuf,
     daemon: PathBuf,
     sender: WakeSender,
+    actions: mpsc::Receiver<UserAction>,
+    stop: watch::Receiver<()>,
+) {
+    tokio::select! {
+        _ = read_volumes(&directory, &daemon, &sender) => {},
+        _ = run_display(&directory, &daemon, &sender, actions, stop) => {},
+    }
+}
+
+async fn read_volumes(directory: &Path, daemon: &Path, sender: &WakeSender) -> Result<(), UiError> {
+    let mut tick = tokio::time::interval(VOLUME_REFRESH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut reader = None;
+    let mut previous = WorkbenchSnapshot::default();
+    loop {
+        tick.tick().await;
+        let next = async {
+            if reader.is_none() {
+                reader = Some(DesktopReader::open_locked(directory, daemon)?);
+            }
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_millis() as u64);
+            reader
+                .as_ref()
+                .expect("initialized reader")
+                .workbench(now)
+                .await
+        }
+        .await
+        .unwrap_or_else(|_| WorkbenchSnapshot {
+            unavailable: true,
+            ..WorkbenchSnapshot::default()
+        });
+        if next != previous {
+            sender.send(NativeEvent::Volumes(next.clone())).await?;
+            previous = next;
+        }
+    }
+}
+
+async fn run_display(
+    directory: &Path,
+    daemon: &Path,
+    sender: &WakeSender,
     mut actions: mpsc::Receiver<UserAction>,
     mut stop: watch::Receiver<()>,
 ) {
     loop {
         let connected = tokio::select! {
             _ = stop.changed() => return,
-            result = connect(&directory, &daemon) => result,
+            result = connect(directory, daemon) => result,
         };
         if let Ok((channel, credential)) = connected {
             if sender.send(NativeEvent::Online).await.is_err() {
@@ -328,8 +371,8 @@ async fn run(
             }
             tokio::select! {
                 _ = stop.changed() => return,
-                _ = serve(channel, &sender) => {},
-                _ = submit(&directory, &credential, &sender, &mut actions) => {},
+                _ = serve(channel, sender) => {},
+                _ = submit(directory, &credential, sender, &mut actions) => {},
             }
             while actions.try_recv().is_ok() {}
             if sender.send(NativeEvent::Offline).await.is_err() {
@@ -347,6 +390,9 @@ async fn connect(
     directory: &Path,
     daemon: &Path,
 ) -> Result<(DisplayChannel, DisplayCredential), UiError> {
+    ensure_daemon(directory, daemon)
+        .await
+        .map_err(|_| UiError::DisplayUnavailable)?;
     let ticket = timeout(REQUEST_TIMEOUT, read_ticket(directory, daemon))
         .await
         .map_err(|_| UiError::DisplayUnavailable)??;

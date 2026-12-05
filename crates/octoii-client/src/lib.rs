@@ -1,4 +1,6 @@
 //! Agent-OS client protocols and scoped read projections.
+#[cfg(unix)]
+pub mod desktop_reader;
 pub mod ipc;
 #[cfg(target_os = "macos")]
 pub mod launchd;

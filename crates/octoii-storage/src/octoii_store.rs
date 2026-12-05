@@ -23,6 +23,8 @@ const APPROVAL_REQUEST_PREFIX: &[u8] = b"approvals/req/";
 const APPROVAL_DECISION_PREFIX: &[u8] = b"approvals/dec/";
 const SEGMENT_MAX_BYTES: u32 = 64 * 1024 * 1024;
 
+pub const CATALOG_SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Volume {
     Catalog,
@@ -284,7 +286,33 @@ impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
         authority: HostId,
         grants: Vec<(Volume, crate::native::VolumeReadAccess<'_>)>,
     ) -> Result<Self, StoreError> {
-        for (volume, grant) in &grants {
+        let envelope = Self::check_grants(authority, &grants)?;
+        let engine = library
+            .open_read_only(pack)
+            .map_err(native_observer_error)?;
+        Self::enroll_grants(std::rc::Rc::new(engine), envelope, grants)
+    }
+
+    pub fn enroll_observer(
+        engine: std::rc::Rc<crate::native::Engine>,
+        authority: HostId,
+        grants: Vec<(Volume, crate::native::VolumeReadAccess<'_>)>,
+    ) -> Result<Self, StoreError> {
+        let envelope = Self::check_grants(authority, &grants)?;
+        if grants
+            .iter()
+            .any(|(_, grant)| grant.device != crate::native::VolumeReadAccess::DELEGATED_READER)
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        Self::enroll_grants(engine, envelope, grants)
+    }
+
+    fn check_grants(
+        authority: HostId,
+        grants: &[(Volume, crate::native::VolumeReadAccess<'_>)],
+    ) -> Result<ReadOnlyEnvelope, StoreError> {
+        for (volume, grant) in grants {
             if *volume == Volume::Secrets || grant.authority != authority.0 {
                 return Err(StoreError::Unauthorized);
             }
@@ -294,18 +322,28 @@ impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
                 ));
             }
         }
-        let envelope = OctoiiStore::daemon_writer((), authority)
-            .read_only_envelope(grants.iter().map(|(volume, _)| *volume))?;
-        let native_error = |error: siphon_sdk::Error| StoreError::InvalidOperation {
-            reason: error.to_string(),
-        };
-        let engine = library.open_read_only(pack).map_err(native_error)?;
-        let mut store = crate::native::NativeVolumeStore::new(std::rc::Rc::new(engine))
-            .map_err(native_error)?;
+        OctoiiStore::daemon_writer((), authority)
+            .read_only_envelope(grants.iter().map(|(volume, _)| *volume))
+    }
+
+    fn enroll_grants(
+        engine: std::rc::Rc<crate::native::Engine>,
+        envelope: ReadOnlyEnvelope,
+        grants: Vec<(Volume, crate::native::VolumeReadAccess<'_>)>,
+    ) -> Result<Self, StoreError> {
+        let mut store =
+            crate::native::NativeVolumeStore::new(engine).map_err(native_observer_error)?;
         for (volume, grant) in grants {
-            store.enroll(volume.spec(authority), grant, None)?;
+            store.enroll(volume.spec(envelope.authority), grant, None)?;
         }
         Ok(Self::read_only(store, envelope))
+    }
+}
+
+#[cfg(unix)]
+fn native_observer_error(error: siphon_sdk::Error) -> StoreError {
+    StoreError::InvalidOperation {
+        reason: error.to_string(),
     }
 }
 

@@ -98,6 +98,42 @@ impl LocalProfile {
         self.clock
     }
 
+    #[cfg(unix)]
+    pub fn desktop_read_issuer(
+        &self,
+        recipient: [u8; 32],
+    ) -> impl Fn(&ProcVolumeCredentials) -> Result<octoii_client::desktop_reader::DesktopReadGrant> + use<>
+    {
+        let authority = self.authority.clone();
+        let recipient = PublicKey::from(&StaticSecret::from(recipient));
+        move |writer| {
+            use octoii_client::desktop_reader::DesktopReadGrant;
+            let envelope = KeyEnvelope::decode(&writer.envelope).map_err(io::Error::other)?;
+            let key = envelope
+                .open(
+                    &StaticSecret::from(*writer.recipient_secret),
+                    &authority.verifying_key(),
+                )
+                .map_err(io::Error::other)?;
+            let delegation = KeyEnvelope::seal(
+                envelope.scope_id,
+                envelope.key_epoch,
+                &key,
+                &recipient,
+                &authority,
+                &mut OsRng,
+            )
+            .map_err(io::Error::other)?;
+            Ok(DesktopReadGrant {
+                authority: writer.authority,
+                volume: envelope.scope_id.0,
+                trusted_roster: writer.trusted_roster,
+                roster: writer.roster.clone(),
+                envelope: delegation.encode().into(),
+            })
+        }
+    }
+
     pub fn proc_native_enrollment(
         &self,
         directory: &Path,

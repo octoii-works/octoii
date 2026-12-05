@@ -495,7 +495,7 @@ pub fn display_command(
                 state.artifact = Some(Arc::new(artifact));
                 false
             }
-            DisplayCommand::Capture { .. } | DisplayCommand::Workbench(_) => {
+            DisplayCommand::Capture { .. } => {
                 return Err(UiError::CaptureUnavailable);
             }
         };

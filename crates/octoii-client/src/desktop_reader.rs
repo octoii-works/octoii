@@ -1,0 +1,208 @@
+//! Authority-issued pack access for the local desktop reader.
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    rc::Rc,
+};
+
+use octoii_core::proc_kernel::SessionId;
+use octoii_storage::{
+    CATALOG_SESSION_INDEX, HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume,
+    VolumeReader,
+    native::{Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{
+    projection::{decode, read_session},
+    ui_os::WorkbenchSnapshot,
+};
+
+pub const PROFILE_DIR: &str = "proc.v1";
+pub const PACK_DIR: &str = "pack";
+pub const READER_DIR: &str = "desktop-reader.v1";
+pub const RECIPIENT_FILE: &str = "recipient";
+const MAX_GRANT_BYTES: u64 = 1024 * 1024 + 1024;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DesktopVolume {
+    Catalog,
+    Memory,
+    Session(SessionId),
+}
+
+impl DesktopVolume {
+    pub fn volume(self) -> Volume {
+        match self {
+            Self::Catalog => Volume::Catalog,
+            Self::Memory => Volume::Memory,
+            Self::Session(id) => Volume::Session(id.0),
+        }
+    }
+
+    pub fn record(self) -> String {
+        match self {
+            Self::Catalog => "catalog".into(),
+            Self::Memory => "memory".into(),
+            Self::Session(id) => format!("session-{}", hex::encode(id.0)),
+        }
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+pub struct DesktopReadGrant {
+    pub authority: [u8; 32],
+    pub volume: [u8; 16],
+    pub trusted_roster: [u8; 32],
+    pub roster: Vec<u8>,
+    pub envelope: Vec<u8>,
+}
+
+pub type DesktopStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
+
+pub struct DesktopReader {
+    engine: Rc<Engine>,
+    grants: PathBuf,
+    authority: HostId,
+    recipient: Zeroizing<[u8; 32]>,
+    stores: RefCell<BTreeMap<String, (DesktopReadGrant, Rc<DesktopStore>)>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("invalid desktop read grant")]
+    Grant,
+}
+
+impl DesktopReader {
+    pub fn open_locked(profile: &Path, daemon: &Path) -> Result<Self, Error> {
+        let library = load_pack_library(daemon).map_err(io::Error::other)?;
+        Self::open(profile, library)
+    }
+
+    pub fn open(profile: &Path, library: NativeSiphon) -> Result<Self, Error> {
+        let private = profile.join(PROFILE_DIR);
+        let grants = private.join(READER_DIR);
+        let mut file = File::open(grants.join(RECIPIENT_FILE))?;
+        let mut authority = [0; 32];
+        file.read_exact(&mut authority)?;
+        let mut recipient = Zeroizing::new([0u8; 32]);
+        file.read_exact(recipient.as_mut())?;
+        if file.read(&mut [0u8; 1])? != 0 {
+            return Err(Error::Grant);
+        }
+        Ok(Self {
+            engine: Rc::new(
+                library
+                    .open_read_only(&private.join(PACK_DIR))
+                    .map_err(io::Error::other)?,
+            ),
+            grants,
+            authority: HostId(authority),
+            recipient,
+            stores: RefCell::default(),
+        })
+    }
+
+    pub fn open_volume(&self, target: DesktopVolume) -> Result<Rc<DesktopStore>, Error> {
+        let record = target.record();
+        let mut stores = self.stores.borrow_mut();
+        let grant = match self.grant(&record) {
+            Ok(grant) => grant,
+            Err(error) => {
+                stores.remove(&record);
+                return Err(error);
+            }
+        };
+        if let Some((previous, store)) = stores.get(&record)
+            && *previous == grant
+        {
+            return Ok(store.clone());
+        }
+        stores.remove(&record);
+        let store = Rc::new(self.open_grant(target, &grant)?);
+        stores.insert(record, (grant, store.clone()));
+        Ok(store)
+    }
+
+    fn grant(&self, key: &str) -> Result<DesktopReadGrant, Error> {
+        let file = File::open(self.grants.join(key))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_GRANT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_GRANT_BYTES {
+            return Err(Error::Grant);
+        }
+        let (grant, rest): (DesktopReadGrant, _) =
+            postcard::take_from_bytes(&bytes).map_err(|_| Error::Grant)?;
+        if !rest.is_empty() || grant.authority != self.authority.0 {
+            return Err(Error::Grant);
+        }
+        Ok(grant)
+    }
+
+    fn open_grant(
+        &self,
+        target: DesktopVolume,
+        grant: &DesktopReadGrant,
+    ) -> Result<DesktopStore, Error> {
+        let volume = target.volume();
+        let authority = HostId(grant.authority);
+        Ok(OctoiiStore::enroll_observer(
+            self.engine.clone(),
+            authority,
+            vec![(
+                volume,
+                VolumeReadAccess {
+                    volume: octoii_storage::VolumeId(grant.volume),
+                    authority: grant.authority,
+                    trusted_roster: grant.trusted_roster,
+                    device: VolumeReadAccess::DELEGATED_READER,
+                    recipient_secret: &self.recipient,
+                    roster: &grant.roster,
+                    envelope: &grant.envelope,
+                    strict: false,
+                },
+            )],
+        )?)
+    }
+
+    pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
+        let catalog = self.open_volume(DesktopVolume::Catalog)?;
+        let view = catalog
+            .open_view(catalog.volume_id(Volume::Catalog))
+            .await?;
+        let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
+            return Ok(WorkbenchSnapshot::default());
+        };
+        let sessions: Vec<SessionId> = decode(&sessions)?;
+        let mut snapshot = WorkbenchSnapshot::default();
+        for id in sessions {
+            let target = DesktopVolume::Session(id);
+            let store = match self.open_volume(target) {
+                Ok(store) => store,
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let projection = read_session(&store, id, 0, now_ms).await?;
+            snapshot.sessions.push(projection.session);
+            snapshot.processes.extend(projection.procs);
+            snapshot.pending.insert(
+                id,
+                projection
+                    .pending
+                    .into_iter()
+                    .map(|intent| intent.state)
+                    .collect(),
+            );
+        }
+        Ok(snapshot)
+    }
+}

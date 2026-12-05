@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use octara::prelude::*;
 use octara_kit::{ControlSize, DialogState, alert_dialog, button, list, list_item};
-use octoii_client::ui_os::WorkbenchSnapshot;
+use octoii_client::{projection::PendingState, ui_os::WorkbenchSnapshot};
 use octoii_core::proc_kernel::{
     AccessMode, DriverKind, ProcInstance, ProcKind, ProcRecord, ProcState, SessionId,
 };
@@ -52,10 +52,7 @@ impl Report {
 
 pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
     let workbench = Workbench {
-        snapshot: b.signal(WorkbenchSnapshot {
-            sessions: Vec::new(),
-            processes: Vec::new(),
-        }),
+        snapshot: b.signal(WorkbenchSnapshot::default()),
         session: b.signal(None),
         process: b.signal(None),
         report: b.signal(Report::Idle),
@@ -74,7 +71,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
     workbench
 }
 
-/// Applies a daemon snapshot without requesting window or keyboard focus.
+/// Applies a verified volume snapshot without requesting window or keyboard focus.
 pub fn update(
     display: &DisplayMount,
     app: &mut App,
@@ -224,7 +221,16 @@ impl Workbench {
             .scroll(Axis::Vertical)
             .shrink(0.0)
             .empty(bind(move |r: &mut ReadCx<'_>| r.keys(sessions).is_empty()))
-            .empty_view(text("No sessions yet").font(Font::Caption))
+            .empty_view(
+                text(move |r: &mut ReadCx<'_>| {
+                    if r.with(self.snapshot, |snapshot| snapshot.unavailable) {
+                        "Workspace data unavailable"
+                    } else {
+                        "No sessions yet"
+                    }
+                })
+                .font(Font::Caption),
+            )
             .child(each(sessions, move |b, &session, title| {
                 list_item(
                     text(move |r: &mut ReadCx<'_>| r.try_get(title).unwrap_or_default()).truncate(),
@@ -271,6 +277,23 @@ impl Workbench {
                     .cloned()
                     .map(|row| (format!("{}-{}", row.id, row.instance_gen), row))
                     .collect::<Vec<_>>()
+            })
+        });
+        let approvals = b.memo(move |r| {
+            let selected = r.get(self.session);
+            r.with(self.snapshot, |snapshot| {
+                let states = selected.and_then(|id| snapshot.pending.get(&id))?;
+                let pending = states
+                    .iter()
+                    .filter(|state| **state == PendingState::PendingHost)
+                    .count();
+                let expired = states.len() - pending;
+                match (pending, expired) {
+                    (0, 0) => None,
+                    (_, 0) => Some(format!("Pending host ({pending})")),
+                    (0, _) => Some(format!("Expired ({expired})")),
+                    (_, _) => Some(format!("Pending host ({pending}) · Expired ({expired})")),
+                }
             })
         });
         let list = list()
@@ -329,6 +352,14 @@ impl Workbench {
                     .test_id("workbench-session-title"),
             )
             .child(list)
+            .child(show(
+                move |r| r.with(approvals, Option::is_some),
+                move |_| {
+                    text(move |r: &mut ReadCx<'_>| r.get(approvals).unwrap_or_default())
+                        .test_id("workbench-inbox-status")
+                        .font(Font::Caption)
+                },
+            ))
             .child(self.process_detail(b))
     }
 
@@ -613,6 +644,7 @@ mod tests {
         WorkbenchSnapshot {
             sessions,
             processes,
+            ..WorkbenchSnapshot::default()
         }
     }
 
@@ -671,6 +703,10 @@ mod tests {
 
         let mut refreshed = snapshot.clone();
         refreshed.processes[1].state = ProcState::Idle;
+        refreshed.pending.insert(
+            selected.session_id,
+            vec![PendingState::PendingHost, PendingState::Expired],
+        );
         refreshed.sessions.reverse();
         update(&display, driver.app_mut(), window, refreshed).unwrap();
         assert_eq!(
@@ -678,6 +714,10 @@ mod tests {
             "Review"
         );
         assert!(focus.is_some());
+        assert_eq!(
+            text_at(&driver, window, "workbench-inbox-status"),
+            "Pending host (1) · Expired (1)"
+        );
         assert_eq!(
             driver
                 .app()

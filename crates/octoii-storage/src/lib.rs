@@ -19,7 +19,17 @@ pub use volume::*;
 
 #[cfg(unix)]
 pub mod native {
+    use std::path::{Path, PathBuf};
+
     pub use siphon_sdk::{
         Engine, NativeReadSnapshot, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
     };
+
+    pub fn load_pack_library(executable: &Path) -> Result<NativeSiphon, siphon_sdk::Error> {
+        let lock = std::env::var_os("OCTOII_SIPHON_LOCK").map_or_else(
+            || executable.with_file_name("siphon-sdk.lock"),
+            PathBuf::from,
+        );
+        NativeSiphon::load_locked(&lock)
+    }
 }

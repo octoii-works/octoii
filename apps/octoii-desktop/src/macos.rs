@@ -14,7 +14,6 @@ use octara::{
 };
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
-use octoii_client::proc_os::ensure_daemon;
 
 mod stage;
 
@@ -104,13 +103,9 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         })?;
     let data_dir = std::path::absolute(data_dir)?;
     let daemon = daemon_executable(options.daemon)?;
-    let executor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     open_profile(&data_dir, &daemon)
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
-    executor.block_on(ensure_daemon(&directory, &daemon))?;
     let display = octoii_ui::stage::DisplayMount::default();
     let application = octoii_ui::app_with_display(display.clone())
         .with_module(octara_modules::biometrics::module())

@@ -854,6 +854,33 @@ mod tests {
             pending.read_inbox_pending(1).unwrap().await.unwrap(),
             batches
         );
+        let desktop_key = StaticSecret::from([34; 32]);
+        let desktop_envelope = KeyEnvelope::seal(
+            scope,
+            0,
+            &ScopeKey([27; 32]),
+            &PublicKey::from(&desktop_key),
+            &authority,
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap()
+        .encode();
+        let desktop_secret = desktop_key.to_bytes();
+        let desktop = Rc::new(native.open_read_only(dir.path()).unwrap());
+        let desktop_view = desktop
+            .open_volume_view(VolumeReadAccess {
+                device: VolumeReadAccess::DELEGATED_READER,
+                recipient_secret: &desktop_secret,
+                envelope: &desktop_envelope,
+                ..access()
+            })
+            .unwrap();
+        assert_eq!(
+            desktop_view.read_inbox_pending(1).unwrap().await.unwrap(),
+            batches
+        );
+        drop(desktop_view);
+        drop(desktop);
         let ack = &batches[0];
         let ack_cursor = writer
             .commit(

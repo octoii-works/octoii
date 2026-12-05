@@ -1,7 +1,7 @@
 # RFC-0002：Siphon 瘦身与 `VolumeStore` / `OctoiiStore` 适配规格
 
 - **状态**：Proposed（面向 Slice 2–3 演进基线；待 Slice 3 最后一个旧消费者迁出后正式冻结 `siphon_abi_v1`）
-- **Slice 3 落地**：产品入口以 Proc 为主，原生 SDK 负责签名 pack 的读写。旧线程运行时、私有 Siphon 编译依赖和 `siphon-durable` 已退场。生产双端同步、读信封签发与四步故障验收仍阻塞 ABI 冻结。
+- **Slice 3 落地**：生产 Proc 入口通过 SDK 读写签名 pack。桌面通过宿主签发的信封直读 `Catalog`、`Memory` 和获准的 `Session`，并读取待处理 `Inbox`。独立 pack 已通过生产 SDK 从真 Blind Hub 拉取冷附件。生产写入经 Hub 仲裁、换钥历史装载与离线审批重基仍阻塞四步端到端验收和 ABI 冻结。
 - **执行边界**：本地隔离、旧受管进程的输出捕获和 `octoii/exec/v1` 由 `octoii-sandbox` 持有。持久 PTY holder 继续由 `octoii-term` 持有。标准工具通过 Octoii 的存储接口接收快照和 SDK Blob pin。
 - **日期**：2026-12-04
 - **实测基线**：Siphon `v0.0.1 @ 13c09cea87d3ec9a5b20ab1e8be12b1b264a8091`（12 crates，约 107.6K 行 Rust）
@@ -160,6 +160,10 @@
 > 4. **Blind Hub**：零明文、仅持密文块、签名头与 `BinaryFuse` 盲存储 GC 摘要。
 >
 > **跨 `Session` 全文搜索**：每台设备从本地已解密状态异步维护一份**本机派生只读全文索引**（不参与同步，源头排除高敏输入与 `Secrets`）。
+
+本机桌面信封由 daemon 针对独立的 X25519 接收密钥签发，并绑定卷、当前 `key_epoch` 与受信 roster 检查点。SDK 只在只读 pack 观察器接受这类委托。桌面从本地卷直接合并 `Inbox`，启动时无需等待 daemon 的 IPC 连接。
+
+只读副本拉取使用独立的 roster 设备签名和经过宿主认证的 Hub 传输。SDK 验证签名头和可达密文，持久写入并 pin 当前状态、保留根和附件后才发布本地 ref。这条路径覆盖从 Hub 到设备的读取。生产写入的 Hub CAS、历史密钥分发和离线重基仍需独立验收。
 
 ### 5.2 `Session` 卷键空间规范（权威分离、二进制编码与零冗余时间线）
 

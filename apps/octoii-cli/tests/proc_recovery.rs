@@ -6,6 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use octoii_client::{
+    desktop_reader::DesktopReader,
     ipc::{read_frame, write_frame},
     proc_os::{
         Frame, PROTOCOL_VERSION, ProcClient, ProcClientError, ProcCredential, ProcRpcError,
@@ -284,6 +285,18 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
         .trim();
     assert!(!pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
     first.kill().await.unwrap();
+    let reader = DesktopReader::open_locked(&profile.directory, Path::new(CLI)).unwrap();
+    let snapshot = reader.workbench(0).await.unwrap();
+    let session_id = session.parse::<SessionId>().unwrap();
+    assert!(
+        snapshot
+            .sessions
+            .iter()
+            .any(|record| record.id == session_id)
+    );
+    assert!(snapshot.processes.iter().any(|record| {
+        record.session_id == session_id && record.alias.as_deref() == Some("survivor")
+    }));
     fs::write(profile.workspace.join("resume"), []).unwrap();
     timeout(WAIT, async {
         while !profile.workspace.join("emitted").exists() {
@@ -474,7 +487,6 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
             while let Ok(request) = display.next_request().await {
                 let reply = match request.command {
                     DisplayCommand::Status => DisplayReply::Status(status.clone()),
-                    DisplayCommand::Workbench(_) => DisplayReply::Ack,
                     DisplayCommand::Open {
                         artifact,
                         focus: activate,

@@ -11,9 +11,7 @@ use octoii_ai::models::Models;
 use octoii_client::proc_os::{
     CredentialKey, ProcCredential, ProcRpcError, load_credential, persist_credential,
 };
-use octoii_client::ui_os::{
-    AnchoredDraft, ControlledArtifact, PaneRef, UiError, WorkbenchSnapshot,
-};
+use octoii_client::ui_os::{AnchoredDraft, ControlledArtifact, PaneRef, UiError};
 use octoii_core::proc_kernel::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
     DriverKind, ExecutorEntrance, ForkDestination, GateError, HostId, Kernel, KernelSnapshot,
@@ -184,14 +182,6 @@ impl Runtime {
                 }
                 Ok(CallerPrincipal::from_proc_claims(claims.clone()))
             }
-        }
-    }
-
-    pub(super) async fn workbench_snapshot(&self) -> WorkbenchSnapshot {
-        let state = self.state.lock().await;
-        WorkbenchSnapshot {
-            sessions: state.kernel.sessions().cloned().collect(),
-            processes: state.kernel.processes().cloned().collect(),
         }
     }
 

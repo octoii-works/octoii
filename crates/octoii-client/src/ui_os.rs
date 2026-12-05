@@ -113,10 +113,12 @@ pub struct DisplayStatus {
     pub pane: Option<PaneRef>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkbenchSnapshot {
     pub sessions: Vec<SessionRecord>,
     pub processes: Vec<ProcRecord>,
+    pub pending: std::collections::BTreeMap<SessionId, Vec<crate::projection::PendingState>>,
+    pub unavailable: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -231,7 +233,6 @@ pub struct DisplayRequest {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum DisplayCommand {
-    Workbench(WorkbenchSnapshot),
     Status,
     Open {
         artifact: ControlledArtifact,

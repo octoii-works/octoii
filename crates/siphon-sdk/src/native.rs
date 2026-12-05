@@ -37,6 +37,9 @@ pub use sync::SyncTransport;
 mod inbox;
 #[path = "native_ops.rs"]
 mod ops;
+#[path = "native_replica.rs"]
+mod replica;
+pub use replica::AuthenticatedHubTransport;
 #[path = "native_store.rs"]
 mod store;
 pub use store::{NativeReadSnapshot, NativeVolumeStore};
@@ -157,11 +160,16 @@ pub struct VolumeReadAccess<'a> {
     pub volume: VolumeId,
     pub authority: [u8; 32],
     pub trusted_roster: [u8; 32],
+    /// A roster member, or `DELEGATED_READER` for an authority-sealed observer.
     pub device: [u8; 32],
     pub recipient_secret: &'a [u8; 32],
     pub roster: &'a [u8],
     pub envelope: &'a [u8],
     pub strict: bool,
+}
+
+impl VolumeReadAccess<'_> {
+    pub const DELEGATED_READER: [u8; 32] = [0; 32];
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -214,6 +222,7 @@ struct Abi {
     inbox: Option<inbox::InboxApi>,
     admin: Option<admin::AdminApi>,
     sync: Option<sync::SyncApi>,
+    replica_pull: Option<replica::ReplicaPull>,
     operations: Option<ops::OperationsApi>,
     _library: Library,
     _directory: tempfile::TempDir,
@@ -299,6 +308,7 @@ impl NativeSiphon {
             let inbox = inbox::InboxApi::load(&library, capabilities)?;
             let admin = admin::AdminApi::load(&library, capabilities)?;
             let sync = sync::SyncApi::load(&library, capabilities)?;
+            let replica_pull = replica::load(&library, capabilities)?;
             let operations = ops::OperationsApi::load(&library, capabilities)?;
             Ok(Self(Arc::new(Abi {
                 open: *library.get(b"siphon_engine_open")?,
@@ -320,6 +330,7 @@ impl NativeSiphon {
                 inbox,
                 admin,
                 sync,
+                replica_pull,
                 operations,
                 _library: library,
                 _directory: directory,

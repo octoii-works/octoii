@@ -6,7 +6,7 @@ use octoii_client::{
     ipc::{read_frame, write_frame},
     ui_os::{
         DisplayCommand, DisplayReply, DisplayRequest, DisplayResponse, DisplayStatus, PROTOCOL,
-        PaneRef, SOCKET_NAME, UiCommand, UiError, UiFrame, UiReply, UiRequest, WorkbenchSnapshot,
+        PaneRef, SOCKET_NAME, UiCommand, UiError, UiFrame, UiReply, UiRequest,
     },
 };
 use octoii_core::proc_kernel::{CallerPrincipal, Operation, SessionId};
@@ -83,13 +83,9 @@ impl UiServer {
         let mut active = follower.runtime.active_terminal();
         let mut follow_closing = closing.clone();
         peers.spawn_local(async move {
-            let mut projection = tokio::time::interval(Duration::from_millis(250));
-            projection.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut last_projection = None;
             loop {
                 tokio::select! {
                     _ = follow_closing.changed() => break,
-                    _ = projection.tick() => follower.update_workbench(&mut last_projection).await,
                     changed = active.changed() => {
                         changed.map_err(io::Error::other)?;
                         let current = *active.borrow_and_update();
@@ -221,30 +217,6 @@ impl Service {
             .borrow()
             .as_ref()
             .is_some_and(|display| bool::from(display.draft_token.ct_eq(key)))
-    }
-
-    async fn update_workbench(&self, previous: &mut Option<([u8; 32], WorkbenchSnapshot)>) {
-        let peer = self.display.borrow().as_ref().map(|peer| peer.draft_token);
-        let Some(key) = peer else {
-            previous.take();
-            return;
-        };
-        let snapshot = self.runtime.workbench_snapshot().await;
-        if previous
-            .as_ref()
-            .is_some_and(|(previous_key, previous_snapshot)| {
-                *previous_key == key && *previous_snapshot == snapshot
-            })
-        {
-            return;
-        }
-        if self
-            .ack(DisplayCommand::Workbench(snapshot.clone()))
-            .await
-            .is_ok()
-        {
-            *previous = Some((key, snapshot));
-        }
     }
 
     fn issue(&self) -> Result<[u8; 32]> {

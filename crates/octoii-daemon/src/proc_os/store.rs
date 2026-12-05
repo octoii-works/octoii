@@ -1,16 +1,22 @@
 use std::{collections::BTreeMap, io, path::PathBuf, rc::Rc, time::Duration};
 
 use bytes::Bytes;
-use octoii_client::proc_os::ProcRpcError;
 use octoii_client::ui_os::{ControlledArtifact, PaneRef};
+use octoii_client::{
+    desktop_reader::{
+        DesktopReadGrant, DesktopVolume, PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE,
+    },
+    proc_os::ProcRpcError,
+};
 use octoii_core::proc_kernel::{
     HostId, Kernel, KernelSnapshot, LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy,
     ProcRecord, SessionId, SessionRecord, TranscriptPage, WorkspaceRegistration,
 };
 use octoii_storage::{
-    AdvanceOutcome, Alarm, Cursor, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView,
-    ScanOrder, ScanPage, SessionKey, StoreError, Volume, VolumePrivacy, WriteOp,
-    native::{NativeSiphon, NativeVolumeStore, VolumeReadAccess},
+    AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
+    OutboxMessage, ReadView, ScanOrder, ScanPage, SessionKey, StoreError, Volume, VolumePrivacy,
+    WriteOp,
+    native::{NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -24,7 +30,6 @@ use {
     octoii_storage::{FenceState, LeaseGuard},
 };
 
-const SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
 const ADMISSION_KEY: &[u8] = b"native-admission";
 const WORKSPACES_FILE: &str = "workspace-registrations.json";
 const LEASE_MS: u64 = Duration::from_secs(30).as_millis() as u64;
@@ -35,11 +40,13 @@ const PAGE: usize = 256;
 type Result<T> = std::result::Result<T, ProcRpcError>;
 type NativeOpener =
     dyn Fn([u8; 16]) -> octoii_runtime::Result<octoii_runtime::ProcVolumeCredentials>;
+type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<DesktopReadGrant>;
 
 pub(super) struct ProcStore {
     volumes: OctoiiStore<NativeVolumeStore>,
     open_scope: Box<NativeOpener>,
-    catalog_open: bool,
+    issue_desktop_read: Box<ReadIssuer>,
+    desktop_grants: PathBuf,
     private: PathBuf,
     bindings: PathBuf,
 }
@@ -60,7 +67,7 @@ pub(super) struct LocalBinding {
 
 impl ProcStore {
     pub(super) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
-        let private = profile.directory().join("proc.v1");
+        let private = profile.directory().join(PROFILE_DIR);
         files::private_directory(&private).map_err(host_error)?;
         if private
             .join("volumes/volumes.v1")
@@ -74,48 +81,54 @@ impl ProcStore {
         let native = configured_native_library()?;
         let bindings = private.join("pty");
         files::private_directory(&bindings).map_err(host_error)?;
-        let pack_path = private.join("pack");
+        let pack_path = private.join(PACK_DIR);
         files::private_directory(&pack_path).map_err(host_error)?;
         let authority = StoreHostId(profile.authority_id().0);
         let engine = Rc::new(native.open(&pack_path).map_err(host_error)?);
-        let backend = NativeVolumeStore::new(engine.clone()).map_err(host_error)?;
+        let backend = NativeVolumeStore::new(engine).map_err(host_error)?;
         let open_scope = Box::new(
             profile
                 .proc_native_enrollment(&private)
                 .map_err(host_error)?,
         );
+        let desktop_grants = private.join(READER_DIR);
+        files::private_directory(&desktop_grants).map_err(host_error)?;
+        let recipient_path = desktop_grants.join(RECIPIENT_FILE);
+        let read_recipient = match files::read(&recipient_path, 64).map_err(host_error)? {
+            Some(record) => {
+                let ([owner, recipient], []) = record.as_chunks::<32>() else {
+                    return Err(invalid_store("invalid desktop reader identity"));
+                };
+                if owner != &authority.0 {
+                    return Err(ProcRpcError::Unauthorized);
+                }
+                *recipient
+            }
+            None => {
+                let recipient = rand::random::<[u8; 32]>();
+                files::publish(&recipient_path, &[authority.0, recipient].concat())
+                    .map_err(host_error)?;
+                recipient
+            }
+        };
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
             open_scope,
-            catalog_open: false,
+            issue_desktop_read: Box::new(profile.desktop_read_issuer(read_recipient)),
+            desktop_grants,
             private,
             bindings,
         };
-        let catalog = store.volumes.volume_id(Volume::Catalog);
-        if engine
-            .head(catalog.0)
-            .map_err(host_error)?
-            .await
-            .map_err(host_error)?
-            .is_some()
-        {
-            store.open_catalog().await?;
-        }
+        store.enroll(DesktopVolume::Catalog).await?;
+        store.enroll(DesktopVolume::Memory).await?;
         for session in store.load_session_index().await? {
-            store.enroll(Volume::Session(session.0)).await?;
+            store.enroll(DesktopVolume::Session(session)).await?;
         }
         Ok(store)
     }
 
-    async fn open_catalog(&mut self) -> Result<()> {
-        if !self.catalog_open {
-            self.enroll(Volume::Catalog).await?;
-            self.catalog_open = true;
-        }
-        Ok(())
-    }
-
-    async fn enroll(&mut self, volume: Volume) -> Result<()> {
+    async fn enroll(&mut self, desktop_volume: DesktopVolume) -> Result<()> {
+        let volume = desktop_volume.volume();
         let id = self.volumes.volume_id(volume);
         let grant = (self.open_scope)(id.0).map_err(host_error)?;
         let spec = volume.spec(StoreHostId(grant.authority));
@@ -135,6 +148,10 @@ impl ProcStore {
             Some(&grant.signer),
         )?;
         self.volumes.open_volume(volume).await?;
+        let delegation = (self.issue_desktop_read)(&grant).map_err(host_error)?;
+        let bytes = postcard::to_stdvec(&delegation).map_err(host_error)?;
+        files::publish(&self.desktop_grants.join(desktop_volume.record()), &bytes)
+            .map_err(host_error)?;
         Ok(())
     }
 
@@ -152,16 +169,13 @@ impl ProcStore {
     }
 
     pub(super) async fn load_session_index(&self) -> Result<Vec<SessionId>> {
-        if !self.catalog_open {
-            return Ok(Vec::new());
-        }
         let catalog = self
             .volumes
             .open_view(Volume::Catalog)
             .await
             .map_err(ProcRpcError::Store)?;
         catalog
-            .get(SESSION_INDEX)
+            .get(CATALOG_SESSION_INDEX)
             .await
             .map_err(ProcRpcError::Store)?
             .map(|bytes| decode(&bytes))
@@ -269,8 +283,7 @@ impl ProcStore {
 
     pub(super) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
         let volume = Volume::Session(session.id.0);
-        self.open_catalog().await?;
-        self.enroll(volume).await?;
+        self.enroll(DesktopVolume::Session(session.id)).await?;
         self.commit(volume, vec![put(SessionKey::Meta.encode(), session)?])
             .await?;
         let mut ids = self.load_session_index().await?;
@@ -278,7 +291,7 @@ impl ProcStore {
             ids.push(session.id);
             self.commit(
                 Volume::Catalog,
-                vec![put(Bytes::from_static(SESSION_INDEX), &ids)?],
+                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &ids)?],
             )
             .await?;
         }
@@ -789,18 +802,8 @@ impl ProcStore {
 }
 
 fn configured_native_library() -> Result<NativeSiphon> {
-    let lock = match std::env::var_os("OCTOII_SIPHON_LOCK") {
-        Some(path) => PathBuf::from(path),
-        None => std::env::current_exe()
-            .map_err(host_error)?
-            .with_file_name("siphon-sdk.lock"),
-    };
-    NativeSiphon::load_locked(&lock).map_err(|error| {
-        host_error(format_args!(
-            "cannot load Siphon from {}: {error}",
-            lock.display()
-        ))
-    })
+    load_pack_library(&std::env::current_exe().map_err(host_error)?)
+        .map_err(|error| host_error(format_args!("cannot load pinned Siphon library: {error}")))
 }
 
 pub(super) struct PendingDispatch {
@@ -922,6 +925,44 @@ mod tests {
         assert_eq!(wire.as_slice(), head);
         let kernel = store.load_kernel(host).await.unwrap();
         assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
+        drop(store);
+
+        use octoii_client::desktop_reader::DesktopReader;
+        use octoii_storage::VolumeReader;
+        let reader =
+            DesktopReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
+        let snapshot = reader.workbench(profile.clock().now_ms()).await.unwrap();
+        assert_eq!(snapshot.sessions, std::slice::from_ref(&session));
+        assert!(snapshot.pending[&session.id].is_empty());
+        let authorized = reader
+            .open_volume(DesktopVolume::Session(session.id))
+            .unwrap();
+        assert!(reader.open_volume(DesktopVolume::Memory).is_ok());
+        assert!(matches!(
+            authorized
+                .open_view(authorized.volume_id(Volume::Secrets))
+                .await,
+            Err(StoreError::Unauthorized)
+        ));
+        assert!(
+            reader
+                .open_volume(DesktopVolume::Session(SessionId([99; 16])))
+                .is_err()
+        );
+        let grants = directory.path().join(PROFILE_DIR).join(READER_DIR);
+        assert!(!grants.join("secrets").exists());
+        let valid = grants.join(DesktopVolume::Session(session.id).record());
+        files::publish(
+            &valid,
+            &std::fs::read(grants.join(DesktopVolume::Catalog.record())).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.open_volume(DesktopVolume::Session(session.id)),
+            Err(octoii_client::desktop_reader::Error::Store(
+                StoreError::IntegrityViolation(_)
+            ))
+        ));
     }
 
     #[tokio::test]

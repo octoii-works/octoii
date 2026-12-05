@@ -111,7 +111,7 @@ pub async fn read_session<R: VolumeReader>(
         after = Some(next);
     }
     let mut transcripts = Vec::with_capacity(procs.len());
-    for proc in &procs {
+    for proc in procs.iter().filter(|_| tail_per_proc != 0) {
         let page = view
             .scan_prefix(
                 &SessionKey::log_prefix(proc.id.0),
@@ -184,7 +184,7 @@ fn invalid(reason: &str) -> StoreError {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, StoreError> {
+pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, StoreError> {
     let (row, rest) =
         postcard::take_from_bytes(value).map_err(|_| invalid("invalid Proc projection record"))?;
     if !rest.is_empty() {
