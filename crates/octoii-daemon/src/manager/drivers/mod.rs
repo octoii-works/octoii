@@ -1,0 +1,356 @@
+#[cfg(feature = "harnesses")]
+mod acp;
+mod builtin;
+#[cfg(feature = "harnesses")]
+mod direct;
+pub(crate) mod profiles;
+pub(crate) mod pty;
+mod remote_origin;
+pub(super) mod remote_receiver;
+pub(crate) mod terminal;
+pub use pty::run_term_holder_entry;
+#[cfg(feature = "harnesses")]
+use std::path::Path;
+use std::{sync::Arc, time::Duration};
+
+use octoii_core::{
+    AccessMode, AccountSource, CallerPrincipal, DispatchId, DriverAdmission, DriverCaps,
+    DriverKind, FinishedRun, GateError, NoticeKind, ProcEntry, ProcKind, RunId, SkillPrompt,
+    SpawnRequest, WorkMode, WorkspaceRegistration,
+};
+use tokio::task::JoinHandle;
+
+use octoii_ai::models::Models;
+
+#[cfg(feature = "harnesses")]
+mod acp_stdio;
+#[cfg(feature = "harnesses")]
+use {
+    self::acp::AcpSession,
+    self::direct::{DirectAccount, DirectSession},
+};
+
+use self::builtin::BuiltinSession;
+use crate::{
+    hub::entry_stream::{LiveRun, Publisher},
+    ledger::{PendingDispatch, host_error},
+    manager::{ApprovalDispatchGate, tool_gateway::ToolGateway},
+};
+use octoii_client::rpc::RpcError;
+use octoii_core::{ProcDriver, ProcFuture, StructuredSurface};
+
+type Result<T> = std::result::Result<T, RpcError>;
+
+const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
+const RUN_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const MAX_RUN_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_PROMPT_BYTES: usize = 128 * 1024;
+
+pub(crate) enum Launch {
+    Builtin(Option<(Arc<Models>, String)>),
+    #[cfg(feature = "harnesses")]
+    Acp,
+    #[cfg(feature = "harnesses")]
+    Direct(DirectAccount),
+}
+
+impl Launch {
+    pub(crate) fn initial_caps(&self) -> DriverCaps {
+        match self {
+            Self::Builtin(_) => BuiltinSession::caps(),
+            #[cfg(feature = "harnesses")]
+            Self::Acp | Self::Direct(_) => DriverCaps::default(),
+        }
+    }
+}
+
+pub(crate) fn supports(driver: &DriverKind) -> bool {
+    match driver {
+        DriverKind::Builtin => true,
+        #[cfg(feature = "harnesses")]
+        DriverKind::Acp { .. } | DriverKind::Direct { .. } => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn prepare(
+    models: Option<&(Arc<Models>, String)>,
+    #[cfg(feature = "harnesses")] root: &Path,
+    principal: &CallerPrincipal,
+    request: &SpawnRequest,
+) -> Result<Launch> {
+    if !principal.is_human() {
+        return Err(GateError::Unauthorized.into());
+    }
+    if request.kind != ProcKind::Agent
+        || (request.driver != DriverKind::Builtin && request.access_mode != AccessMode::Full)
+        || request.work_mode != WorkMode::Execute
+        || request.initial_pty_size.is_some()
+        || !request.env_overrides.is_empty()
+        || !request.granted_caps.is_empty()
+        || matches!(request.skill_prompt, SkillPrompt::Custom(_))
+    {
+        return Err(GateError::Unsupported("structured driver launch policy".into()).into());
+    }
+    if request
+        .initial_input
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_PROMPT_BYTES)
+    {
+        return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
+    }
+    match (&request.driver, &request.account_source) {
+        (DriverKind::Builtin, AccountSource::Default)
+            if request.program.is_empty() && request.args.is_empty() =>
+        {
+            Ok(Launch::Builtin(models.cloned()))
+        }
+        #[cfg(feature = "harnesses")]
+        (DriverKind::Acp { extension_id }, AccountSource::Default)
+            if extension_id == "stdio" && Path::new(&request.program).is_absolute() =>
+        {
+            Ok(Launch::Acp)
+        }
+        #[cfg(feature = "harnesses")]
+        (DriverKind::Direct { provider }, AccountSource::Isolated(account))
+            if request.program.is_empty() && request.args.is_empty() =>
+        {
+            Ok(Launch::Direct(DirectAccount::load(
+                root, *provider, account,
+            )?))
+        }
+        _ => {
+            Err(GateError::InvalidRequest("invalid structured executable or account".into()).into())
+        }
+    }
+}
+
+pub(crate) struct Turn {
+    id: RunId,
+    dispatch: DispatchId,
+    prompt: String,
+    previous: Option<String>,
+    tools: ToolGateway,
+    live: Publisher,
+}
+
+pub(crate) type Session = Box<dyn StructuredSurface<Turn = Turn>>;
+
+impl StructuredSurface for BuiltinSession {
+    type Turn = Turn;
+
+    fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
+        Box::pin(async move {
+            BuiltinSession::run(
+                self,
+                turn.id,
+                turn.dispatch,
+                turn.prompt,
+                turn.previous,
+                &turn.tools,
+                &turn.live,
+            )
+            .await
+        })
+    }
+}
+
+#[cfg(feature = "harnesses")]
+impl StructuredSurface for AcpSession {
+    type Turn = Turn;
+
+    fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
+        Box::pin(async move {
+            self.run_entries(turn.id, Some(turn.dispatch), turn.prompt, |delta| {
+                turn.live.emit(Some(delta))
+            })
+            .await
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        AcpSession::is_closed(self)
+    }
+}
+
+#[cfg(feature = "harnesses")]
+impl StructuredSurface for DirectSession {
+    type Turn = Turn;
+
+    fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
+        Box::pin(async move {
+            DirectSession::run(self, turn.id, turn.dispatch, turn.prompt, &turn.live).await
+        })
+    }
+}
+
+pub(crate) enum StructuredProc {
+    Starting {
+        task: Task<Result<(Session, DriverCaps)>>,
+        admission: DriverAdmission,
+        input: Option<String>,
+    },
+    Idle(Session),
+    Running {
+        task: Task<(Session, Option<FinishedRun>)>,
+        dispatch: PendingDispatch,
+        live: LiveRun,
+    },
+}
+
+pub(crate) struct Task<T>(JoinHandle<T>);
+
+impl<T> Task<T> {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.0.is_finished()
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<T> {
+        (&mut self.0).await.map_err(host_error)
+    }
+}
+
+impl<T> Drop for Task<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+pub(crate) fn start_run(
+    mut session: Session,
+    dispatch: DispatchId,
+    prompt: String,
+    previous: Option<String>,
+    tools: ToolGateway,
+    approval: Option<ApprovalDispatchGate>,
+    live: Publisher,
+) -> Task<(Session, Option<FinishedRun>)> {
+    let run = RunId(hex::encode(dispatch.0));
+    Task(tokio::task::spawn_local(async move {
+        if let Some(approval) = approval
+            && let Err(error) = approval.verify().await
+        {
+            tracing::debug!(%error, "Mobile approval lost permission before provider submission");
+            return (
+                session,
+                Some(FinishedRun {
+                    entries: Vec::new(),
+                    status: NoticeKind::Expired,
+                }),
+            );
+        }
+        // A failed dispatch or disconnected peer says nothing about whether
+        // external effects happened. Do not reuse that session automatically.
+        let result = tokio::time::timeout(
+            RUN_TIMEOUT,
+            session.run(Turn {
+                id: run,
+                dispatch,
+                prompt,
+                previous,
+                tools,
+                live,
+            }),
+        )
+        .await
+        .ok()
+        .filter(|run| fits_cold_log(&run.entries));
+        (session, result)
+    }))
+}
+
+fn fits_cold_log(entries: &[ProcEntry]) -> bool {
+    let mut size = 0;
+    entries.iter().all(|item| {
+        if let Ok(wire) = postcard::to_stdvec(item) {
+            size += wire.len();
+            size <= MAX_RUN_BYTES
+        } else {
+            false
+        }
+    })
+}
+
+pub(crate) struct StructuredLaunch {
+    request: SpawnRequest,
+    workspace: WorkspaceRegistration,
+    #[cfg(feature = "harnesses")]
+    admission: DriverAdmission,
+    #[cfg(feature = "harnesses")]
+    mcp: Option<octoii_harness_core::McpStdio>,
+}
+
+impl ProcDriver for Launch {
+    type Launch = StructuredLaunch;
+    type Handle = (Session, DriverCaps);
+    type Error = RpcError;
+
+    async fn spawn(self, launch: StructuredLaunch) -> Result<Self::Handle> {
+        let StructuredLaunch {
+            request: _request,
+            workspace,
+            #[cfg(feature = "harnesses")]
+            admission,
+            #[cfg(feature = "harnesses")]
+            mcp,
+        } = launch;
+        if pty::workspace_identity(&workspace.root).map_err(host_error)? != workspace.identity {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        match self {
+            Launch::Builtin(models) => {
+                let session = tokio::time::timeout(SESSION_TIMEOUT, BuiltinSession::open(models))
+                    .await
+                    .map_err(host_error)??;
+                Ok((Box::new(session) as Session, BuiltinSession::caps()))
+            }
+            #[cfg(feature = "harnesses")]
+            Launch::Acp => acp_stdio::open(&_request, &workspace, admission, mcp)
+                .await
+                .map(|(session, caps)| (Box::new(session) as Session, caps)),
+            #[cfg(feature = "harnesses")]
+            Launch::Direct(account) => {
+                let session = tokio::time::timeout(
+                    SESSION_TIMEOUT,
+                    DirectSession::open(account, &workspace.root, mcp),
+                )
+                .await
+                .map_err(host_error)??;
+                Ok((
+                    Box::new(session) as Session,
+                    DriverCaps {
+                        structured_events: true,
+                        ..DriverCaps::default()
+                    },
+                ))
+            }
+        }
+    }
+}
+
+pub(crate) fn start(
+    launch: Launch,
+    mut request: SpawnRequest,
+    workspace: WorkspaceRegistration,
+    admission: DriverAdmission,
+    #[cfg(feature = "harnesses")] mcp: Option<octoii_harness_core::McpStdio>,
+) -> StructuredProc {
+    let input = request.initial_input.take();
+    let task = Task(tokio::task::spawn_local(async move {
+        launch
+            .spawn(StructuredLaunch {
+                request,
+                workspace,
+                #[cfg(feature = "harnesses")]
+                admission,
+                #[cfg(feature = "harnesses")]
+                mcp,
+            })
+            .await
+    }));
+    StructuredProc::Starting {
+        task,
+        admission,
+        input,
+    }
+}

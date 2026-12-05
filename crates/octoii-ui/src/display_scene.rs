@@ -1,15 +1,15 @@
 use octara::{declarative::ScenePacket, prelude::*};
-use octoii_client::ui_os::{ControlledBlock, scene::check_static_packet};
-use octoii_core::proc_kernel::BlockKind;
+use octoii_client::rpc::{MountedBlock, scene::check_static_packet};
+use octoii_core::BlockKind;
 
-pub(super) fn render(block: &ControlledBlock) -> View {
+pub(super) fn render(block: &MountedBlock) -> View {
     match scene_view(block) {
         Some(scene) => vstack().expand().clipped().child(scene).into_view(),
         None => text("Scene unavailable").into_view(),
     }
 }
 
-fn scene_view(block: &ControlledBlock) -> Option<View> {
+fn scene_view(block: &MountedBlock) -> Option<View> {
     if !matches!(block.pane.kind, BlockKind::Scene(_)) {
         return None;
     }
@@ -24,12 +24,12 @@ fn scene_view(block: &ControlledBlock) -> Option<View> {
 mod tests {
     use super::*;
     use octara_inspect::HeadlessDriver;
-    use octoii_client::ui_os::{BlockPlacement, DisplayCommand};
+    use octoii_client::rpc::{BlockPlacement, WindowCommand};
     use serde_json::json;
 
     #[test]
     fn mounts_native_scene_nodes_and_rejects_untrusted_host_bindings() {
-        let mut block: ControlledBlock = serde_json::from_value(json!({
+        let mut block: MountedBlock = serde_json::from_value(json!({
             "pane": {
                 "block": { "session_id": vec![0; 16], "id": vec![0; 16] },
                 "kind": { "scene": "metrics" },
@@ -39,7 +39,7 @@ mod tests {
             "title": "Metrics",
             "text": r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"box"},"style":{"direction":"column","padding":8,"background":[18,45,89,255]},"children":[{"content":{"kind":"text","value":"Deploys: 27"},"role":"heading"}]}]}"#,
         })).unwrap();
-        let display = crate::stage::DisplayMount::default();
+        let display = crate::stage::WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -48,7 +48,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: block.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,

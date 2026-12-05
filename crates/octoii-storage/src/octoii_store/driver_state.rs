@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{DaemonWriter, OctoiiStore, SessionKey, Volume, invalid_operation};
+use super::{DaemonWriter, OctoiiStore, StoreKey, Volume, invalid_operation};
 use crate::{
     BlobAttach, BlobRef, Cursor, LeaseGuard, ReadView, ScanOrder, StoreError, VolumeReader,
     VolumeWriter, WriteOp,
@@ -155,7 +155,7 @@ fn checkpoint_ops(
 }
 
 fn driver_key(proc: [u8; 16], key: &[u8]) -> Bytes {
-    SessionKey::Driver { proc, key }.encode()
+    StoreKey::Driver { proc, key }.encode()
 }
 
 fn checkpoint_key(proc: [u8; 16], turn: u64) -> Bytes {
@@ -215,9 +215,9 @@ mod tests {
         let state = driver_key(first, b"state/context");
         let fresh = driver_key(first, b"state/temporary");
         let sibling_state = driver_key(sibling, b"state/context");
-        let artifact = SessionKey::Artifact(b"sibling").encode();
-        let decision = SessionKey::ApprovalDecision(b"sibling").encode();
-        let dispatch = SessionKey::Dispatch([55; 16]).encode();
+        let artifact = StoreKey::Artifact(b"sibling").encode();
+        let decision = StoreKey::ApprovalDecision(b"sibling").encode();
+        let dispatch = StoreKey::Dispatch([55; 16]).encode();
         let attachment = store
             .stage_blob(volume, Bytes::from_static(b"original context"))
             .await

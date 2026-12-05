@@ -9,9 +9,7 @@ mod window;
 #[cfg(test)]
 mod tests;
 
-use octoii_core::proc_kernel::{
-    AccessMode, BlockKind, BlockRef, HostId, ProcInstance, SessionId, WorkMode,
-};
+use octoii_core::{AccessMode, BlockKind, BlockRef, HostId, ProcInstance, SessionId, WorkMode};
 
 pub use command::{
     ACTIONS, Action, ActionMeta, PeekTarget, Shortcut, action_for_shortcut, search_actions,

@@ -2,7 +2,7 @@
 mod stdio;
 
 use clap::Args;
-use octoii_core::proc_kernel::{Syscall, SyscallReply};
+use octoii_core::{Syscall, SyscallReply};
 
 #[derive(Args)]
 pub(crate) struct Exec {
@@ -18,12 +18,12 @@ pub(crate) struct Exec {
 
 impl Exec {
     pub(crate) async fn run(self) -> crate::Result<()> {
-        let client = crate::proc_os::managed_only_client()?;
+        let client = crate::commands::managed_only_client()?;
         if self.proc_mcp {
             return stdio::serve(client).await;
         }
         let code = self.code.expect("Clap requires script source");
-        match client.call(Syscall::ExecuteProc { code }).await? {
+        match client.call_syscall(Syscall::ExecuteProc { code }).await? {
             SyscallReply::ToolValue { json } => {
                 println!("{json}");
                 Ok(())

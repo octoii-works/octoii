@@ -1,9 +1,9 @@
-//! Resident owner of the Proc and display sockets.
+//! Resident owner of the local control socket.
 use octoii_tunnel::RelayEndpoint;
 use std::future::Future;
 use tokio::{sync::watch, task::LocalSet};
 
-use crate::{LocalProfile, Result, proc_os::ProcServer};
+use crate::{LocalProfile, Result, rpc::RpcServer};
 
 pub struct Daemon {
     profile: LocalProfile,
@@ -38,7 +38,7 @@ impl Daemon {
     pub async fn run_until(&self, shutdown: impl Future<Output = ()>) -> Result<()> {
         LocalSet::new()
             .run_until(async {
-                let server = ProcServer::open(&self.profile, self.exec_relays.clone()).await?;
+                let server = RpcServer::open(&self.profile, self.exec_relays.clone()).await?;
                 let (stop, stopping) = watch::channel(());
                 let service = server.serve(stopping);
                 tokio::pin!(service);

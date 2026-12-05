@@ -1,14 +1,14 @@
 //! Session data from a single verified read-only volume snapshot.
 use std::{cmp::Reverse, collections::BinaryHeap, fmt};
 
-use octoii_core::proc_kernel::{
+use octoii_core::{
     ApprovalReceipt, ApprovalStatus, DispatchId, DriverKind, EntryPosition, EntryProjection,
     HostId, ProcEntry, ProcInstance, ProcRecord, PtySnapshot, PtySnapshotPage, SessionId,
     SessionRecord, is_approval_intent,
 };
 use octoii_storage::{
-    BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, SessionKey,
-    StoreError, Volume, VolumeReader,
+    BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError,
+    StoreKey, Volume, VolumeReader,
 };
 
 const PROC_PAGE: usize = 64;
@@ -144,9 +144,7 @@ pub async fn read_session<R: VolumeReader>(
             .await?;
         for (key, value) in page.entries {
             let proc: ProcRecord = decode(&value)?;
-            if proc.session_id != id
-                || SessionKey::decode(&key) != Some(SessionKey::Proc(proc.id.0))
-            {
+            if proc.session_id != id || StoreKey::decode(&key) != Some(StoreKey::Proc(proc.id.0)) {
                 return Err(invalid("Proc record is outside its Session or key"));
             }
             procs.push(proc);
@@ -164,7 +162,7 @@ pub async fn read_session<R: VolumeReader>(
     {
         let page = view
             .scan_prefix(
-                &SessionKey::log_prefix(proc.id.0),
+                &StoreKey::log_prefix(proc.id.0),
                 ScanOrder::Desc,
                 None,
                 tail_per_proc.min(4096),
@@ -173,10 +171,10 @@ pub async fn read_session<R: VolumeReader>(
         let mut fold = EntryProjection::default();
         let mut positions = std::collections::BTreeMap::new();
         for (key, value) in page.entries {
-            let Some(SessionKey::Log {
+            let Some(StoreKey::Log {
                 proc: log_proc,
                 seq,
-            }) = SessionKey::decode(&key)
+            }) = StoreKey::decode(&key)
             else {
                 return Err(invalid("invalid entry key"));
             };
@@ -294,8 +292,7 @@ async fn read_approvals(
     }
     let mut receipts = Vec::with_capacity(page.entries.len());
     for (key, value) in page.entries {
-        let Some(SessionKey::ApprovalReceiptIndex { sender, id, .. }) = SessionKey::decode(&key)
-        else {
+        let Some(StoreKey::ApprovalReceiptIndex { sender, id, .. }) = StoreKey::decode(&key) else {
             return Err(invalid("invalid approval receipt index key"));
         };
         if !value.is_empty() {
@@ -343,7 +340,7 @@ async fn read_receipt(
     sender: [u8; 32],
     id: [u8; 16],
 ) -> Result<Option<ApprovalReceipt>, StoreError> {
-    let key = SessionKey::ApprovalReceipt { sender, id }.encode();
+    let key = StoreKey::ApprovalReceipt { sender, id }.encode();
     view.get(&key)
         .await?
         .map(|value| decode_receipt(&key, &value))
@@ -352,8 +349,8 @@ async fn read_receipt(
 
 fn decode_receipt(key: &[u8], value: &[u8]) -> Result<ApprovalReceipt, StoreError> {
     let receipt: ApprovalReceipt = decode(value)?;
-    if SessionKey::decode(key)
-        != Some(SessionKey::ApprovalReceipt {
+    if StoreKey::decode(key)
+        != Some(StoreKey::ApprovalReceipt {
             sender: receipt.sender.0,
             id: receipt.id.0,
         })
@@ -376,7 +373,7 @@ pub async fn read_pty_snapshots(
     instance: ProcInstance,
     after: Option<u64>,
 ) -> Result<PtySnapshotPage, StoreError> {
-    let key = SessionKey::Proc(instance.proc_id.0).encode();
+    let key = StoreKey::Proc(instance.proc_id.0).encode();
     let proc: ProcRecord = decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
     if proc.session_id != session
         || proc.instance() != instance
@@ -384,9 +381,9 @@ pub async fn read_pty_snapshots(
     {
         return Err(StoreError::Unauthorized);
     }
-    let prefix = SessionKey::log_prefix(instance.proc_id.0);
+    let prefix = StoreKey::log_prefix(instance.proc_id.0);
     let after = after.map(|seq| {
-        SessionKey::Log {
+        StoreKey::Log {
             proc: instance.proc_id.0,
             seq,
         }
@@ -398,7 +395,7 @@ pub async fn read_pty_snapshots(
     let mut snapshots = Vec::with_capacity(page.entries.len());
     let mut scanned = None;
     for (key, value) in page.entries {
-        let Some(SessionKey::Log { proc, seq }) = SessionKey::decode(&key) else {
+        let Some(StoreKey::Log { proc, seq }) = StoreKey::decode(&key) else {
             return Err(invalid("invalid settled PTY snapshot key"));
         };
         let row: PtySnapshot = decode(&value)?;
@@ -437,7 +434,7 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, 
 mod tests {
     use super::*;
     use bytes::Bytes;
-    use octoii_core::proc_kernel::{
+    use octoii_core::{
         AccessMode, AccountSource, DispatchId, EntryBody, EntryId, EntryKey, HostId as ProcHost,
         MessageRole, ProcId, ProcKind, ProcState, PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
     };
@@ -463,13 +460,13 @@ mod tests {
         let volume = Volume::Session(session.id.0);
         writer.open_volume(volume).await.unwrap();
         let lease = writer.acquire_lease(volume, 50).await.unwrap();
-        let put = |key: SessionKey<'_>, value: Bytes| WriteOp::Put {
+        let put = |key: StoreKey<'_>, value: Bytes| WriteOp::Put {
             key: key.encode(),
             value,
             blobs: Vec::new(),
         };
         let encode = |row: &SessionRecord| Bytes::from(postcard::to_stdvec(row).unwrap());
-        let mut writes = vec![put(SessionKey::Meta, encode(&session))];
+        let mut writes = vec![put(StoreKey::Meta, encode(&session))];
         let key = EntryKey {
             run_id: RunId("one".into()),
             entry_id: EntryId("answer".into()),
@@ -498,7 +495,7 @@ mod tests {
                 exited_ms: None,
             };
             writes.push(put(
-                SessionKey::Proc(proc.id.0),
+                StoreKey::Proc(proc.id.0),
                 Bytes::from(postcard::to_stdvec(&proc).unwrap()),
             ));
             if number == 8 {
@@ -508,7 +505,7 @@ mod tests {
                     visible_text: "offline screen".into(),
                 };
                 writes.push(put(
-                    SessionKey::Log {
+                    StoreKey::Log {
                         proc: proc.id.0,
                         seq: 1,
                     },
@@ -527,7 +524,7 @@ mod tests {
                     },
                 };
                 writes.push(put(
-                    SessionKey::Log {
+                    StoreKey::Log {
                         proc: proc.id.0,
                         seq: revision,
                     },
@@ -610,7 +607,7 @@ mod tests {
                 &lease,
                 None,
                 vec![WriteOp::Put {
-                    key: SessionKey::Meta.encode(),
+                    key: StoreKey::Meta.encode(),
                     value: postcard::to_stdvec(&session).unwrap().into(),
                     blobs: Vec::new(),
                 }],
@@ -755,7 +752,7 @@ mod tests {
         };
         let value = postcard::to_stdvec(&receipt).unwrap();
         for (sender, id) in [([3; 32], receipt.id.0), (receipt.sender.0, [4; 16])] {
-            let key = SessionKey::ApprovalReceipt { sender, id }.encode();
+            let key = StoreKey::ApprovalReceipt { sender, id }.encode();
             assert!(matches!(
                 decode_receipt(&key, &value),
                 Err(StoreError::InvalidOperation { .. })
@@ -765,7 +762,7 @@ mod tests {
 
     fn put_receipt(receipt: &ApprovalReceipt) -> WriteOp {
         WriteOp::Put {
-            key: SessionKey::ApprovalReceipt {
+            key: StoreKey::ApprovalReceipt {
                 sender: receipt.sender.0,
                 id: receipt.id.0,
             }
@@ -777,7 +774,7 @@ mod tests {
 
     fn put_receipt_index(receipt: &ApprovalReceipt, time_ms: u64) -> WriteOp {
         WriteOp::Put {
-            key: SessionKey::ApprovalReceiptIndex {
+            key: StoreKey::ApprovalReceiptIndex {
                 time_ms,
                 sender: receipt.sender.0,
                 id: receipt.id.0,

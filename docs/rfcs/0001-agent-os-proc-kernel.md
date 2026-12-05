@@ -10,7 +10,7 @@
 
 Octoii 在 [ARCHITECTURE.md](../ARCHITECTURE.md) 中将自身定位为 **local-first, end-to-end encrypted personal AI OS**，并在 M1–M4B 建立了扎实的基础设施：Siphon 加密同步底座、安全围栏（`ToolAccess` / `Secrets` / `SignedApproval` / `SecuritySurface`）、Octara 120Hz Metal GUI（`Changes` / `Files` / `Artifact` / `Browser`）以及 `octoii-harness` 适配器。
 
-但在真实使用与调研 Herdr（`herdr-core` + `herdr-app`）及 Rex 后，v4 内核暴露出三个根本性的结构摩擦：
+但在真实使用与调研外部终端复用方案后，v4 内核暴露出三个根本性的结构摩擦：
 
 1. **内核抽象倒置（ReAct 循环绑架了 OS）**：v4 以 `AgentMachine`（自研 Durable ReAct 循环）作为内核中心，再把 `codex app-server`、`claude stream-json`、`agy acp`、`opencode` 等外部 Agent 塞成 `StepDriver`。而这些工具本身就是自带账号配置、自带上下文与工具循环的**完整自治进程**，强行纳入统一 ReAct 状态机造成极高阻抗，同时把 shell、构建服务、裸跑的 CLI/TUI Agent 排除在内核一等公民之外。
 2. **Siphon 职责过载且与产品概念双向渗透**：当前 [Cargo.toml](../../Cargo.toml) 引入了 11 个 Siphon crate，让存储与同步底座背负了 `siphon-durable`（LLM Turn 状态机）、`siphon-sandbox`（RE v3 进程执行，与 `octoii-term` / `remote_exec` 重复）、`siphon-node`（MLFQ Actor 调度）和 `siphon-octoii-bridge`（产品桥接）。同时，`siphon_store::ScopeId` 直接渗透进 `octoii-core` 多个领域模块，产品层的 `Scope` 概念与底层存储边界耦合过紧。
@@ -545,85 +545,27 @@ pub struct AgentInjection {
 }
 
 pub trait ProcDriver {
-    fn id(&self) -> &str; // "pty" | "acp" | "codex" | "claude" | "builtin"
-    fn kind(&self) -> DriverKind;
-    fn declared_caps(&self) -> DriverCaps;
-
-    fn spawn(&self, spec: ProcSpawnSpec)
-        -> LocalFuture<'_, Result<Box<dyn ProcHandle>, DriverError>>;
-
-    /// daemon 重启后认领活着的 holder 或按原生句柄恢复；绝不静默重发未确认的外部副作用
-    fn reclaim(&self, record: &ProcRecord, local: Option<&LocalProcState>)
-        -> LocalFuture<'_, Result<ReclaimOutcome, DriverError>>;
+    type Launch;
+    type Handle;
+    type Error;
+    fn spawn(self, launch: Self::Launch)
+        -> impl Future<Output = Result<Self::Handle, Self::Error>>;
 }
 
-pub enum ReclaimOutcome {
-    Reattached(Box<dyn ProcHandle>),
-    AlreadyExited { code: Option<i32>, final_snapshot: Option<String> },
-    /// 无法证明崩溃瞬间外部副作用是否已发生时诚实标 Unknown，进入对账而非盲重发
-    Unknown { reason: String },
-    Lost { reason: String },
-}
-
-pub trait ProcHandle {
-    fn caps(&self) -> &DriverCaps;
-    /// 所有程序化投递均携带调用主体（principal）与目标代次，在效果边界过 Gate
-    fn send(&self, caller: CallerPrincipal, input: ProcInput, mode: DeliveryMode)
-        -> LocalFuture<'_, Result<SendReceipt, DriverError>>;
-    fn interrupt(&self, caller: CallerPrincipal) -> LocalFuture<'_, Result<(), DriverError>>;
-    fn kill(&self, caller: CallerPrincipal, reason: KillReason)
-        -> LocalFuture<'_, Result<(), DriverError>>;
-    fn events(&self) -> ProcEventStream;
-
-    fn as_terminal(&self) -> Option<&dyn TerminalSurface> { None }
-    fn as_structured(&self) -> Option<&dyn StructuredSurface> { None }
-}
-
-/// Pty（octoii-term 引擎 + 单控源 holder）及交互式终端驱动实现；
-/// 四项能力分离：Observer（授权） / Controller（独占输入与尺寸，按 owner_epoch 排序） / Injector（程序化投递） / Kill（独立终止权）
 pub trait TerminalSurface {
+    type Attachment;
+    type Error;
     fn attach(&self, viewer: ViewerId, role: ViewerRole)
-        -> LocalFuture<'_, Result<TerminalAttachment, DriverError>>;
-    /// 按连接代次（attachment_gen）脱离：防止同一 ViewerId 重连后旧连接迟到 detach 误踢新连接
+        -> impl Future<Output = Result<Self::Attachment, Self::Error>>;
     fn detach(&self, viewer: ViewerId, attachment_gen: u64)
-        -> LocalFuture<'_, Result<(), DriverError>>;
-    /// 须经 Gate 鉴权（向更高权限 Proc 接管 PTY 须重新裁决）；返回新 owner_epoch
-    fn set_owner(&self, viewer: ViewerId, attachment_gen: u64)
-        -> LocalFuture<'_, Result<u64, DriverError>>;
-    fn resize(&self, viewer: ViewerId, attachment_gen: u64, owner_epoch: u64, size: PtySize)
-        -> LocalFuture<'_, Result<(), DriverError>>;
-    /// 写入 PTY 瞬间原子校验 (attachment_gen, owner_epoch)；切换 Owner 时立即取消滞留按键
-    fn send_keys(
-        &self,
-        viewer: ViewerId,
-        attachment_gen: u64,
-        owner_epoch: u64,
-        keys: &[KeyInput],
-    ) -> LocalFuture<'_, Result<(), DriverError>>;
-    fn read_screen(&self, tail_lines: usize)
-        -> LocalFuture<'_, Result<ScreenSnapshot, DriverError>>;
+        -> impl Future<Output = Result<(), Self::Error>>;
+    fn read_screen(&self, history_lines: usize) -> ScreenSnapshot;
 }
 
-/// Acp / Direct / Builtin 实现
 pub trait StructuredSurface {
-    fn resolve_interaction(&self, resolution: InteractionResolution)
-        -> LocalFuture<'_, Result<(), DriverError>>;
-    /// 驱动私有配置变更仍须过 Gate，严禁借 extra 参数暗度陈仓扩权
-    fn configure(&self, patch: DriverConfigPatch) -> LocalFuture<'_, Result<(), DriverError>>;
-    fn rewind(&self, target_seq: u64) -> LocalFuture<'_, Result<(), DriverError>> {
-        Err(DriverError::Unsupported("rewind"))
-    }
-}
-
-pub enum ProcEvent {
-    StateChanged(ProcState),
-    EntryDelta(EntryDelta),            // ProcEntry 的热增量，仅走 Live Bus
-    EntryCommitted { position: EntryPosition, entry: ProcEntry },
-    DurableEvent(ProcLogEntry),         // 写 Session Volume log/<proc_id_16B>/<seq_be64>
-    InteractionRequested(PendingInteraction),
-    /// 纯观测配额上报（协议事件 / 响应头 / 429 错误），由非热路径 QuotaTracker 消费
-    QuotaObserved(QuotaObservation),
-    Exited { code: Option<i32>, final_snapshot: Option<String> },
+    type Turn;
+    fn run(&mut self, turn: Self::Turn) -> ProcFuture<'_, FinishedRun>;
+    fn is_closed(&self) -> bool;
 }
 ```
 

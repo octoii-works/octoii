@@ -1,11 +1,13 @@
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod commands;
 mod daemon;
 #[cfg(unix)]
 mod exec;
 mod init;
+#[cfg(target_os = "macos")]
+mod launchd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod peer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod proc_os;
 #[cfg(target_os = "macos")]
 mod profile_keychain;
 
@@ -41,16 +43,16 @@ enum Command {
     Peer(peer::PeerArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Proc(proc_os::ProcArgs),
+    Proc(commands::ProcArgs),
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Session(proc_os::SessionArgs),
+    Session(commands::SessionArgs),
     /// Control the running Octara Display Server.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Ui(proc_os::UiArgs),
+    Ui(commands::UiArgs),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[command(name = "__ui-display-ticket", hide = true)]
-    UiDisplayTicket,
+    #[command(name = "__window-ticket", hide = true)]
+    WindowTicket,
 }
 
 fn main() {
@@ -65,7 +67,7 @@ fn main() {
                 return;
             }
             if first == "--skill" && args.next().is_none() {
-                proc_os::print_skill();
+                commands::print_skill();
                 return;
             }
         }
@@ -115,7 +117,7 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Ui(_) => unreachable!("display commands are handled before profile startup"),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::UiDisplayTicket => proc_os::issue_display_ticket(&directory).await,
+        Command::WindowTicket => commands::issue_window_ticket(&directory).await,
     }
 }
 

@@ -22,7 +22,7 @@ use octara_render::frame::{
     },
 };
 use octara_render_metal::{GpuContext, MetalFrameSession};
-use octoii_client::ui_os::{DisplayReply, PaneRef, UiError};
+use octoii_client::rpc::{PaneRef, WindowError, WindowReply};
 
 const MAX_SIDE: f32 = 4096.0;
 const MAX_PIXELS: f32 = 8_000_000.0;
@@ -35,7 +35,7 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub(super) fn render(self) -> Result<DisplayReply, UiError> {
+    pub(super) fn render(self) -> Result<WindowReply, WindowError> {
         let context = GpuContext::system_default_frame()
             .map_err(|_| capture_unavailable("Metal context is unavailable"))?;
         let mut renderer = MetalFrameSession::new(context)
@@ -66,7 +66,7 @@ impl Frame {
                 "PNG exceeds the capture response bound",
             ));
         }
-        Ok(DisplayReply::Capture {
+        Ok(WindowReply::Capture {
             panes: self.panes,
             width,
             height,
@@ -76,12 +76,12 @@ impl Frame {
 }
 
 pub(super) fn freeze(
-    display: &octoii_ui::stage::DisplayMount,
+    display: &octoii_ui::stage::WindowMount,
     app: &mut App,
     window: WindowId,
     stamp: Option<FrameStamp>,
     panes: &[PaneRef],
-) -> Result<Option<Frame>, UiError> {
+) -> Result<Option<Frame>, WindowError> {
     let roots = panes
         .iter()
         .map(|pane| {
@@ -151,7 +151,7 @@ pub(super) fn freeze(
         .ok_or_else(|| capture_unavailable("native render engine is unavailable"))?
 }
 
-fn observe_outlines(sample: &SampledFrame<'_>) -> Result<ObservedFrame, UiError> {
+fn observe_outlines(sample: &SampledFrame<'_>) -> Result<ObservedFrame, WindowError> {
     let mut writer = RamFrameWriter::new(sample.viewport_px(), sample.viewport.scale);
     let mut assets = OutlineAssets::default();
     let mut draws = Vec::new();
@@ -204,7 +204,7 @@ struct Crop {
 }
 
 impl Crop {
-    fn new(bounds: Rect, scale: f32) -> Result<Self, UiError> {
+    fn new(bounds: Rect, scale: f32) -> Result<Self, WindowError> {
         let start = [(bounds.x * scale).floor(), (bounds.y * scale).floor()];
         let end = [
             (bounds.right() * scale).ceil(),
@@ -231,7 +231,7 @@ impl Crop {
     }
 }
 
-fn can_recompose(observed: &ObservedFrame, nodes: &HashSet<NodeId>) -> Result<bool, UiError> {
+fn can_recompose(observed: &ObservedFrame, nodes: &HashSet<NodeId>) -> Result<bool, WindowError> {
     let mut group_depth = 0usize;
     let mut found = false;
     for pass in observed.view().streams.pass_ops {
@@ -240,14 +240,14 @@ fn can_recompose(observed: &ObservedFrame, nodes: &HashSet<NodeId>) -> Result<bo
             PassOp::EndGroup => {
                 group_depth = group_depth
                     .checked_sub(1)
-                    .ok_or(UiError::CaptureUnavailable)?;
+                    .ok_or(WindowError::CaptureUnavailable)?;
             }
             PassOp::DrawSpan(span) => {
                 for index in span.clone() {
                     let draw = observed
                         .draws
                         .get(index as usize)
-                        .ok_or(UiError::CaptureUnavailable)?;
+                        .ok_or(WindowError::CaptureUnavailable)?;
                     if draw.node.is_some_and(|node| nodes.contains(&node)) {
                         if group_depth != 0 || !is_independent(draw.item, draw.role) {
                             return Ok(false);
@@ -278,7 +278,7 @@ fn compose(
     observed: &ObservedFrame,
     nodes: &HashSet<NodeId>,
     crop: Crop,
-) -> Result<(RamFrame, FrameAssets), UiError> {
+) -> Result<(RamFrame, FrameAssets), WindowError> {
     let source = observed.view();
     if observed.draws.len() != source.streams.draws.len() {
         return Err(capture_unavailable(
@@ -302,18 +302,18 @@ fn compose(
             PassOp::EndGroup => {
                 group_depth = group_depth
                     .checked_sub(1)
-                    .ok_or(UiError::CaptureUnavailable)?
+                    .ok_or(WindowError::CaptureUnavailable)?
             }
             PassOp::DrawSpan(span) => {
                 for index in span.clone() {
                     let draw = observed
                         .draws
                         .get(index as usize)
-                        .ok_or(UiError::CaptureUnavailable)?;
+                        .ok_or(WindowError::CaptureUnavailable)?;
                     if draw.index != index
                         || source.streams.draws.get(index as usize) != Some(&draw.item)
                     {
-                        return Err(UiError::CaptureUnavailable);
+                        return Err(WindowError::CaptureUnavailable);
                     }
                     if draw.node.is_some_and(|node| nodes.contains(&node)) {
                         if group_depth != 0 {
@@ -353,7 +353,7 @@ struct Painter<'a> {
 }
 
 impl Painter<'_> {
-    fn draw(&mut self, item: DrawItem, role: DrawRole) -> Result<(), UiError> {
+    fn draw(&mut self, item: DrawItem, role: DrawRole) -> Result<(), WindowError> {
         let payload = match (item.decoded_payload(), role) {
             (
                 Some(DrawPayload::Quad(quad)),
@@ -366,7 +366,7 @@ impl Painter<'_> {
                     .source_assets
                     .curve(curve.curve_space_id)
                     .cloned()
-                    .ok_or(UiError::CaptureUnavailable)?;
+                    .ok_or(WindowError::CaptureUnavailable)?;
                 let remapped = self
                     .target_assets
                     .resolve_curve(chunk)
@@ -383,12 +383,12 @@ impl Painter<'_> {
                     .source_assets
                     .image(image.texture_slot)
                     .filter(|image| matches!(image, ImageBindingSource::Pixels(_)))
-                    .ok_or(UiError::CaptureUnavailable)?;
+                    .ok_or(WindowError::CaptureUnavailable)?;
                 let slot = self
                     .target_assets
                     .resolve_image(binding)
                     .map_err(unavailable)?
-                    .ok_or(UiError::CaptureUnavailable)?;
+                    .ok_or(WindowError::CaptureUnavailable)?;
                 DrawPayload::Image(octara_render::frame::ImageDraw {
                     texture_slot: slot,
                     ..image
@@ -427,7 +427,7 @@ impl Painter<'_> {
         Ok(())
     }
 
-    fn transform(&mut self, index: u32) -> Result<u32, UiError> {
+    fn transform(&mut self, index: u32) -> Result<u32, WindowError> {
         if let Some(&id) = self.transforms.get(&index) {
             return Ok(id);
         }
@@ -436,7 +436,7 @@ impl Painter<'_> {
             .streams
             .transforms
             .get(index as usize)
-            .ok_or(UiError::CaptureUnavailable)?;
+            .ok_or(WindowError::CaptureUnavailable)?;
         value.m[4] -= self.crop.origin[0];
         value.m[5] -= self.crop.origin[1];
         let id = self.target.push_transform(value).map_err(unavailable)?;
@@ -444,7 +444,7 @@ impl Painter<'_> {
         Ok(id)
     }
 
-    fn clip(&mut self, index: u32) -> Result<u32, UiError> {
+    fn clip(&mut self, index: u32) -> Result<u32, WindowError> {
         let mut current = index;
         let mut ancestry = Vec::new();
         while current != CLIP_ROOT && !self.clips.contains_key(&current) {
@@ -453,9 +453,9 @@ impl Painter<'_> {
                 .streams
                 .clip_nodes
                 .get(current as usize)
-                .ok_or(UiError::CaptureUnavailable)?;
+                .ok_or(WindowError::CaptureUnavailable)?;
             if value.parent_id != CLIP_ROOT && value.parent_id >= current {
-                return Err(UiError::CaptureUnavailable);
+                return Err(WindowError::CaptureUnavailable);
             }
             ancestry.push((current, value));
             current = value.parent_id;
@@ -467,7 +467,7 @@ impl Painter<'_> {
                 .streams
                 .clip_shapes
                 .get(value.shape_id as usize)
-                .ok_or(UiError::CaptureUnavailable)?;
+                .ok_or(WindowError::CaptureUnavailable)?;
             let shape = self.target.push_clip_shape(shape).map_err(unavailable)?;
             let transform = self.transform(value.transform_id)?;
             parent = self
@@ -491,13 +491,13 @@ fn trace(reason: &str) {
     }
 }
 
-fn capture_unavailable(reason: &str) -> UiError {
+fn capture_unavailable(reason: &str) -> WindowError {
     trace(reason);
-    UiError::CaptureUnavailable
+    WindowError::CaptureUnavailable
 }
 
-fn unavailable(_: impl std::fmt::Display) -> UiError {
-    UiError::CaptureUnavailable
+fn unavailable(_: impl std::fmt::Display) -> WindowError {
+    WindowError::CaptureUnavailable
 }
 
 #[cfg(test)]
@@ -582,7 +582,7 @@ mod tests {
         let (source, selected, crop) = observed(true);
         assert!(matches!(
             compose(&source, &HashSet::from([selected]), crop),
-            Err(UiError::CaptureUnavailable)
+            Err(WindowError::CaptureUnavailable)
         ));
     }
 
@@ -617,15 +617,15 @@ mod tests {
     fn mixed_stage_png_contains_only_granted_independent_layers() {
         use octara::prelude::{Color, text, vstack};
         use octara_inspect::HeadlessDriver;
-        use octoii_client::ui_os::{BlockPlacement, ControlledBlock, DisplayCommand};
+        use octoii_client::rpc::{BlockPlacement, MountedBlock, WindowCommand};
         use octoii_core::secrets::Redacted;
         use octoii_ui::{
-            stage::{DisplayMount, display_command},
+            stage::{WindowMount, display_command},
             workbench::{HostSecuritySurface, mount_security_surface},
         };
         use serde_json::json;
 
-        let display = DisplayMount::default().with_terminal(|_, _| {
+        let display = WindowMount::default().with_terminal(|_, _| {
             vstack()
                 .width(80.)
                 .height(80.)
@@ -669,7 +669,7 @@ mod tests {
                     "nodes": [{"content": {"kind": "box"}, "style": {"width": 80, "height": 80, "background": color}}]
                 }).to_string()
             };
-            let block: ControlledBlock = serde_json::from_value(json!({
+            let block: MountedBlock = serde_json::from_value(json!({
                 "pane": {
                     "block": {"session_id": vec![id;16], "id": vec![id;16]},
                     "kind": kind,
@@ -689,7 +689,7 @@ mod tests {
                 &display,
                 driver.app_mut(),
                 window,
-                DisplayCommand::Open {
+                WindowCommand::Open {
                     block,
                     place,
                     focus: false,
@@ -702,7 +702,7 @@ mod tests {
             let frame = freeze(&display, driver.app_mut(), window, None, panes)
                 .unwrap()
                 .unwrap();
-            let DisplayReply::Capture {
+            let WindowReply::Capture {
                 panes: captured,
                 png,
                 ..
@@ -725,7 +725,7 @@ mod tests {
         assert!(
             matches!(
                 freeze(&display, driver.app_mut(), window, None, &[terminal]),
-                Err(UiError::CaptureUnavailable)
+                Err(WindowError::CaptureUnavailable)
             ),
             "sensitive subtree was granted capture"
         );
@@ -760,15 +760,15 @@ mod tests {
     #[test]
     fn captures_a_committed_stage_before_any_presentation() {
         use octara_inspect::HeadlessDriver;
-        use octoii_client::ui_os::{ControlledBlock, DisplayCommand};
-        use octoii_ui::stage::{DisplayMount, display_command};
+        use octoii_client::rpc::{MountedBlock, WindowCommand};
+        use octoii_ui::stage::{WindowMount, display_command};
 
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(octoii_ui::app_with_display(display.clone()))
             .unwrap()[0];
-        let artifact: ControlledBlock = serde_json::from_value(serde_json::json!({
+        let artifact: MountedBlock = serde_json::from_value(serde_json::json!({
             "pane": {
                 "block": {"session_id": vec![1;16], "id": vec![2;16]},
                 "kind": {"artifact": "report"},
@@ -784,9 +784,9 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: artifact,
-                place: octoii_client::ui_os::BlockPlacement::Replace,
+                place: octoii_client::rpc::BlockPlacement::Replace,
                 focus: false,
                 scope: None,
             },
@@ -796,7 +796,7 @@ mod tests {
         let frame = freeze(&display, driver.app_mut(), window, None, &[pane])
             .unwrap()
             .unwrap();
-        let DisplayReply::Capture {
+        let WindowReply::Capture {
             width, height, png, ..
         } = frame.render().unwrap()
         else {

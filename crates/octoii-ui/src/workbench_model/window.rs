@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
-use octoii_core::proc_kernel::{BlockKind, HostId, ProcHost, ProcKind, SessionId, WorkspaceId};
+use octoii_core::{BlockKind, HostId, ProcHost, ProcKind, SessionAddr, SessionId, WorkspaceId};
 
 use super::{
     Action, ActionError, AgentModePreset, CLOSED_HISTORY_LIMIT, Catalog, ChromeMode,
@@ -43,7 +43,7 @@ pub struct WindowState {
     overlay: Option<Overlay>,
     tabs: Vec<Tab>,
     active: Option<TabId>,
-    empty_session: Option<(HostId, SessionId)>,
+    empty_session: Option<SessionAddr>,
     zoom: Option<PaneId>,
     peek: Option<Peek>,
     closed_history: VecDeque<ClosedPane>,
@@ -76,9 +76,9 @@ impl WindowState {
         self.closed_history.len()
     }
 
-    pub fn selected_session(&self) -> Option<(HostId, SessionId)> {
+    pub fn selected_session(&self) -> Option<SessionAddr> {
         self.active_tab()
-            .map(|tab| (tab.host, tab.session))
+            .map(|tab| SessionAddr::new(tab.host, tab.session))
             .or(self.empty_session)
     }
 
@@ -107,7 +107,7 @@ impl WindowState {
     ) -> Option<String> {
         let pane = self
             .focused_pane()
-            .filter(|_| self.selected_session() == Some((host, session)));
+            .filter(|_| self.selected_session() == Some(SessionAddr::new(host, session)));
         pane.and_then(|pane| {
             pane.content
                 .instance
@@ -224,7 +224,7 @@ impl WindowState {
             return self.focus(tab.id, tab.focused).map(Some);
         }
         self.active = None;
-        self.empty_session = Some((host, session));
+        self.empty_session = Some(SessionAddr::new(host, session));
         self.overlay = None;
         self.peek = None;
         self.zoom = None;
@@ -293,9 +293,11 @@ impl WindowState {
     ) -> Result<Option<HostEffect>, ActionError> {
         match target {
             PeekTarget::Block(block) => {
-                let selected = self
-                    .selected_session()
-                    .and_then(|(host, _)| catalog.session(host, block.session_id).map(|_| host));
+                let selected = self.selected_session().and_then(|address| {
+                    catalog
+                        .session(address.host, block.session_id)
+                        .map(|_| address.host)
+                });
                 let host = match selected {
                     Some(host) => host,
                     None => only(catalog.hosts.iter().filter_map(|(host, _)| {
@@ -339,7 +341,11 @@ impl WindowState {
                             .filter(|(_, label)| label == name)
                             .map(|(id, _)| *id),
                     )?,
-                    None => self.selected_session().ok_or(ActionError::NoSelection)?.0,
+                    None => {
+                        self.selected_session()
+                            .ok_or(ActionError::NoSelection)?
+                            .host
+                    }
                 };
                 let current = catalog.current_procs();
                 let matches = || {
@@ -351,11 +357,12 @@ impl WindowState {
                     })
                 };
                 let local = if reference.host.is_none() {
-                    self.selected_session().and_then(|(_, session)| {
-                        matches()
-                            .any(|proc| proc.session_id == session)
-                            .then_some(session)
-                    })
+                    self.selected_session()
+                        .and_then(|SessionAddr { session, .. }| {
+                            matches()
+                                .any(|proc| proc.session_id == session)
+                                .then_some(session)
+                        })
                 } else {
                     None
                 };
@@ -517,7 +524,7 @@ impl WindowState {
             self.empty_session = self
                 .active
                 .is_none()
-                .then_some((closed.host, closed.session));
+                .then_some(SessionAddr::new(closed.host, closed.session));
         }
         self.closed_history.push_front(closed);
         self.closed_history.truncate(CLOSED_HISTORY_LIMIT);
@@ -663,7 +670,8 @@ impl WindowState {
             }
             Action::Activate { target } => return self.activate(catalog, target),
             Action::NewTab => {
-                let (host, session) = self.selected_session().ok_or(ActionError::NoSelection)?;
+                let SessionAddr { host, session } =
+                    self.selected_session().ok_or(ActionError::NoSelection)?;
                 let workspace = catalog
                     .session(host, session)
                     .ok_or(ActionError::UnknownTarget)?
@@ -720,7 +728,8 @@ impl WindowState {
                 None
             }
             Action::ModeCycle | Action::ModeSelect(_) => {
-                let (host, session) = self.selected_session().ok_or(ActionError::NoSelection)?;
+                let SessionAddr { host, session } =
+                    self.selected_session().ok_or(ActionError::NoSelection)?;
                 let workspace = catalog
                     .session(host, session)
                     .ok_or(ActionError::UnknownTarget)?

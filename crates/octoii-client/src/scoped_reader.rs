@@ -1,0 +1,229 @@
+//! Authority-issued pack access for the local desktop reader.
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs::File,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+use octoii_core::SessionId;
+use octoii_storage::{
+    CATALOG_SESSION_INDEX, HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume,
+    VolumeReader,
+    native::{Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
+};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{
+    projection::{decode, read_session},
+    rpc::WorkbenchSnapshot,
+};
+
+pub const PROFILE_DIR: &str = "proc.v1";
+pub const PACK_DIR: &str = "pack";
+pub const READER_DIR: &str = "desktop-reader.v1";
+pub const RECIPIENT_FILE: &str = "recipient";
+const MAX_GRANT_BYTES: u64 = 2 * 1024 * 1024;
+const ENTRY_TAIL: usize = 128;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScopedVolume {
+    Catalog,
+    Memory,
+    Session(SessionId),
+}
+
+impl ScopedVolume {
+    pub fn volume(self) -> Volume {
+        match self {
+            Self::Catalog => Volume::Catalog,
+            Self::Memory => Volume::Memory,
+            Self::Session(id) => Volume::Session(id.0),
+        }
+    }
+
+    pub fn record(self) -> String {
+        match self {
+            Self::Catalog => "catalog".into(),
+            Self::Memory => "memory".into(),
+            Self::Session(id) => format!("session-{}", hex::encode(id.0)),
+        }
+    }
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+pub struct ReadGrant {
+    pub authority: [u8; 32],
+    pub volume: [u8; 16],
+    pub trusted_roster: [u8; 32],
+    pub rosters: Vec<Vec<u8>>,
+    pub envelopes: Vec<Vec<u8>>,
+}
+
+pub type ScopedStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
+
+pub struct ScopedReader {
+    engine: Rc<Engine>,
+    grants: PathBuf,
+    authority: HostId,
+    recipient: Zeroizing<[u8; 32]>,
+    stores: RefCell<BTreeMap<String, (ReadGrant, Rc<ScopedStore>)>>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error(transparent)]
+    Io(#[from] io::Error),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("invalid desktop read grant")]
+    Grant,
+}
+
+impl ScopedReader {
+    pub fn open_locked(profile: &Path, daemon: &Path) -> Result<Self, Error> {
+        let library = load_pack_library(daemon).map_err(io::Error::other)?;
+        Self::open(profile, library)
+    }
+
+    pub fn open(profile: &Path, library: NativeSiphon) -> Result<Self, Error> {
+        let private = profile.join(PROFILE_DIR);
+        let grants = private.join(READER_DIR);
+        let mut file = File::open(grants.join(RECIPIENT_FILE))?;
+        let mut authority = [0; 32];
+        file.read_exact(&mut authority)?;
+        let mut recipient = Zeroizing::new([0u8; 32]);
+        file.read_exact(recipient.as_mut())?;
+        if file.read(&mut [0u8; 1])? != 0 {
+            return Err(Error::Grant);
+        }
+        Ok(Self {
+            engine: Rc::new(
+                library
+                    .open_read_only(&private.join(PACK_DIR))
+                    .map_err(io::Error::other)?,
+            ),
+            grants,
+            authority: HostId(authority),
+            recipient,
+            stores: RefCell::default(),
+        })
+    }
+
+    pub fn open_volume(&self, target: ScopedVolume) -> Result<Rc<ScopedStore>, Error> {
+        let record = target.record();
+        let mut stores = self.stores.borrow_mut();
+        let grant = match self.grant(&record) {
+            Ok(grant) => grant,
+            Err(error) => {
+                stores.remove(&record);
+                return Err(error);
+            }
+        };
+        if let Some((previous, store)) = stores.get(&record)
+            && *previous == grant
+        {
+            return Ok(store.clone());
+        }
+        stores.remove(&record);
+        let store = Rc::new(self.open_grant(target, &grant)?);
+        stores.insert(record, (grant, store.clone()));
+        Ok(store)
+    }
+
+    fn grant(&self, key: &str) -> Result<ReadGrant, Error> {
+        let file = File::open(self.grants.join(key))?;
+        let mut bytes = Vec::new();
+        file.take(MAX_GRANT_BYTES + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_GRANT_BYTES {
+            return Err(Error::Grant);
+        }
+        let (grant, rest): (ReadGrant, _) =
+            postcard::take_from_bytes(&bytes).map_err(|_| Error::Grant)?;
+        if !rest.is_empty() || grant.authority != self.authority.0 {
+            return Err(Error::Grant);
+        }
+        Ok(grant)
+    }
+
+    fn open_grant(&self, target: ScopedVolume, grant: &ReadGrant) -> Result<ScopedStore, Error> {
+        let volume = target.volume();
+        let authority = HostId(grant.authority);
+        Ok(OctoiiStore::enroll_observer(
+            self.engine.clone(),
+            authority,
+            vec![(
+                volume,
+                VolumeReadAccess {
+                    volume: octoii_storage::VolumeId(grant.volume),
+                    authority: grant.authority,
+                    trusted_roster: grant.trusted_roster,
+                    device: VolumeReadAccess::DELEGATED_READER,
+                    recipient_secret: &self.recipient,
+                    rosters: &grant.rosters,
+                    envelopes: &grant.envelopes,
+                    strict: false,
+                },
+            )],
+        )?)
+    }
+
+    pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
+        self.workbench_with_entries(now_ms, &Default::default())
+            .await
+    }
+
+    pub async fn workbench_with_entries(
+        &self,
+        now_ms: u64,
+        agent_sessions: &std::collections::BTreeSet<SessionId>,
+    ) -> Result<WorkbenchSnapshot, Error> {
+        let catalog = self.open_volume(ScopedVolume::Catalog)?;
+        let view = catalog
+            .open_view(catalog.volume_id(Volume::Catalog))
+            .await?;
+        let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
+            return Ok(WorkbenchSnapshot::default());
+        };
+        let sessions: Vec<SessionId> = decode(&sessions)?;
+        let mut snapshot = WorkbenchSnapshot::default();
+        for id in sessions {
+            let target = ScopedVolume::Session(id);
+            let store = match self.open_volume(target) {
+                Ok(store) => store,
+                Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            let projection = if agent_sessions.contains(&id) {
+                snapshot.agent_sessions.insert(id);
+                match read_session(&store, id, ENTRY_TAIL, now_ms).await {
+                    Ok(projection) => projection,
+                    // A failed entry read should still leave verified navigation and Inbox data.
+                    Err(_) => read_session(&store, id, 0, now_ms).await?,
+                }
+            } else {
+                read_session(&store, id, 0, now_ms).await?
+            };
+            snapshot.pending.insert(
+                id,
+                projection
+                    .approval_activity()
+                    .map(|approval| approval.state)
+                    .collect(),
+            );
+            snapshot.sessions.push(projection.session);
+            snapshot.processes.extend(projection.procs);
+            snapshot.proc_entries.extend(
+                projection
+                    .proc_entries
+                    .into_iter()
+                    .map(|tail| (tail.instance, Arc::new(tail))),
+            );
+        }
+        Ok(snapshot)
+    }
+}

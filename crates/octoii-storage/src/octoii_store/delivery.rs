@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-use super::{DaemonWriter, OctoiiStore, SessionKey, Volume, invalid_operation};
+use super::{DaemonWriter, OctoiiStore, StoreKey, Volume, invalid_operation};
 use crate::{HlcTimestamp, LeaseGuard, ReadView, StoreError, VolumeReader, VolumeWriter, WriteOp};
 
 /// A durable cross-Session message. Receipt of this record is not execution.
@@ -36,9 +36,9 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.insert_message(
             lease,
             Volume::Session(message.source),
-            SessionKey::Outbox(message.dispatch_id).encode(),
+            StoreKey::Outbox(message.dispatch_id).encode(),
             wire,
-            Some((SessionKey::OutboxAck(message.dispatch_id).encode(), digest)),
+            Some((StoreKey::OutboxAck(message.dispatch_id).encode(), digest)),
             None,
         )
         .await
@@ -55,7 +55,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
     ) -> Result<bool, StoreError> {
         let source_volume = Volume::Session(source);
         self.require_volume_lease(source_volume, source_lease)?;
-        let source_key = SessionKey::Outbox(dispatch_id).encode();
+        let source_key = StoreKey::Outbox(dispatch_id).encode();
         let view = self.open_view(source_volume).await?;
         let Some(wire) = view.get(&source_key).await? else {
             return Ok(false);
@@ -73,7 +73,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.insert_message(
             target_lease,
             Volume::Session(message.target),
-            SessionKey::Delivery(dispatch_id).encode(),
+            StoreKey::Delivery(dispatch_id).encode(),
             wire.clone(),
             None,
             Some(dispatch_id),
@@ -86,7 +86,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             vec![
                 expect_value(source_key.clone(), &wire),
                 WriteOp::Put {
-                    key: SessionKey::OutboxAck(dispatch_id).encode(),
+                    key: StoreKey::OutboxAck(dispatch_id).encode(),
                     value: Bytes::copy_from_slice(blake3::hash(&wire).as_bytes()),
                     blobs: Vec::new(),
                 },
@@ -105,7 +105,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         let message = &alarm.message;
         let acknowledgement = if message.target == message.source {
             Some((
-                SessionKey::Delivery(message.dispatch_id).encode(),
+                StoreKey::Delivery(message.dispatch_id).encode(),
                 encode(message)?,
             ))
         } else {
@@ -114,7 +114,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.insert_message(
             lease,
             Volume::Session(message.source),
-            SessionKey::Alarm(message.dispatch_id).encode(),
+            StoreKey::Alarm(message.dispatch_id).encode(),
             encode(alarm)?,
             acknowledgement,
             None,
@@ -134,7 +134,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.require_volume_lease(volume, lease)?;
         let now = self.substrate.lease_time(lease).await?;
         let view = self.open_view(volume).await?;
-        let key = SessionKey::Alarm(dispatch_id).encode();
+        let key = StoreKey::Alarm(dispatch_id).encode();
         let Some(wire) = view.get(&key).await? else {
             return Ok(false);
         };
@@ -146,9 +146,9 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             return Ok(false);
         }
         let destination = if alarm.message.target == session {
-            SessionKey::Delivery(dispatch_id)
+            StoreKey::Delivery(dispatch_id)
         } else {
-            SessionKey::Outbox(dispatch_id)
+            StoreKey::Outbox(dispatch_id)
         }
         .encode();
         let value = encode(&alarm.message)?;
@@ -229,7 +229,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
 }
 
 fn enqueue_ready(id: [u8; 16], value: Bytes, writes: &mut Vec<WriteOp>) {
-    let key = SessionKey::ReadyDelivery(id).encode();
+    let key = StoreKey::ReadyDelivery(id).encode();
     writes.push(WriteOp::ExpectAbsent { key: key.clone() });
     writes.push(WriteOp::Put {
         key,
@@ -310,7 +310,7 @@ mod tests {
             .await
             .unwrap();
         let message = message(TARGET);
-        let receipt = SessionKey::Delivery(ID).encode();
+        let receipt = StoreKey::Delivery(ID).encode();
         let wire = encode(&message).unwrap();
         store.enqueue_outbox(&source, &message).await.unwrap();
         // Model the last durable state after a crash between target receipt and source acknowledgement.
@@ -379,7 +379,7 @@ mod tests {
         assert!(!store.fire_alarm(SOURCE, ID, &replacement).await.unwrap());
         let view = store.open_view(volume).await.unwrap();
         assert_eq!(
-            view.get(&SessionKey::Delivery(ID).encode()).await.unwrap(),
+            view.get(&StoreKey::Delivery(ID).encode()).await.unwrap(),
             Some(encode(&message(SOURCE)).unwrap())
         );
     }

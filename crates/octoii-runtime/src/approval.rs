@@ -1,8 +1,8 @@
 use ed25519_dalek::SigningKey;
 use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
-use octoii_core::proc_kernel::{ApprovalRequest, DispatchId, SessionId};
+use octoii_core::{ApprovalRequest, DispatchId, HostId as DeviceHostId, SessionId};
 use octoii_storage::{
-    Cursor, HostId, InboxEntry, InboxStore, ReadView, SessionKey, StoreError, Volume,
+    Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, StoreKey, Volume,
 };
 
 /// A paired device's signing identity, supplied by the mobile host's secure UI.
@@ -32,14 +32,14 @@ impl DeviceApprover {
         session: SessionId,
         now_ms: u64,
     ) -> Result<ApprovalSnapshot, StoreError> {
-        let device = self.0.verifying_key().to_bytes();
-        if view.cursor().volume() != Volume::Session(session.0).id(HostId(device)) {
+        let device = DeviceHostId::from_verifying_key(&self.0.verifying_key());
+        if view.cursor().volume() != Volume::Session(session.0).id(HostId(device.0)) {
             return Err(StoreError::Unauthorized);
         }
         let mut snapshot = read_approval_activity(view, session, now_ms).await?;
         snapshot
             .activity
-            .retain(|approval| approval.key.sender.0 == device);
+            .retain(|approval| approval.key.sender == device);
         Ok(snapshot)
     }
 
@@ -55,7 +55,7 @@ impl DeviceApprover {
         if now_ms >= request.ticket.expires_ms || cursor.epoch() != request.ticket.lease_epoch {
             return Err(StoreError::Expired);
         }
-        let receipt = SessionKey::ApprovalReceipt {
+        let receipt = StoreKey::ApprovalReceipt {
             sender: request.ticket.approver.0,
             id: id.0,
         };
@@ -84,7 +84,9 @@ impl DeviceApprover {
         session: SessionId,
         cutoff_ms: u64,
     ) -> Result<(), StoreError> {
-        let volume = Volume::Session(session.0).id(HostId(self.0.verifying_key().to_bytes()));
+        let volume = Volume::Session(session.0).id(HostId(
+            DeviceHostId::from_verifying_key(&self.0.verifying_key()).0,
+        ));
         store.refresh_hub(volume).await?;
         store.rebase_inbox(volume, cutoff_ms).await
     }
@@ -96,7 +98,7 @@ impl DeviceApprover {
         id: DispatchId,
     ) -> Result<ApprovalRequest, StoreError> {
         let wire = view
-            .get(&SessionKey::ApprovalRequest(&id.0).encode())
+            .get(&StoreKey::ApprovalRequest(&id.0).encode())
             .await?
             .ok_or(StoreError::Unauthorized)?;
         let (request, trailing): (ApprovalRequest, _) =
@@ -147,7 +149,9 @@ impl DeviceApprover {
     fn check_request(&self, request: &ApprovalRequest, from: &Cursor) -> Result<(), StoreError> {
         let ticket = &request.ticket;
         let volume = Volume::Session(ticket.session.0).id(HostId(ticket.writer.0));
-        if self.0.verifying_key().to_bytes() != ticket.approver.0
+        if !ticket
+            .approver
+            .matches_verifying_key(&self.0.verifying_key())
             || volume.0 != ticket.volume
             || from.volume() != volume
             || !request.matches_ticket()

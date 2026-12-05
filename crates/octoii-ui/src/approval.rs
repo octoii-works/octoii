@@ -4,7 +4,7 @@ use std::{cell::Cell, rc::Rc};
 
 use octara::prelude::*;
 use octoii_client::projection::{ApprovalActivity, ApprovalSnapshot, PendingState};
-use octoii_core::proc_kernel::{ApprovalRequest, SessionId};
+use octoii_core::{ApprovalRequest, SessionId};
 
 /// The iOS host provides verified reads and reports when it is using its local replica.
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -263,7 +263,7 @@ fn approval_detail(approval: ApprovalActivity) -> &'static str {
 mod tests {
     use octara_inspect::HeadlessDriver;
     use octoii_client::projection::ApprovalKey;
-    use octoii_core::proc_kernel::{DispatchId, HostId, SessionRecord, WorkspaceId};
+    use octoii_core::{DispatchId, HostId, SessionRecord, WorkspaceId};
 
     use super::*;
 

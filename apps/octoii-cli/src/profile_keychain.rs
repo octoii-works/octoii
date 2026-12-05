@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 
-use octoii_client::profile::{ProfileRootStore, install_profile_root_store};
+use octoii_runtime::profile::{ProfileRootStore, install_profile_root_store};
 use security_framework::{base::Error, os::macos::keychain::SecKeychain};
 
 const SERVICE: &str = "com.octoii.profile-authority";

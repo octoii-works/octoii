@@ -6,14 +6,14 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use octoii_client::{
-    desktop_reader::DesktopReader,
     ipc::{read_frame, write_frame},
-    proc_os::{
-        Frame, PROTOCOL_VERSION, ProcClient, ProcClientError, ProcCredential, ProcRpcError,
-        Request, SOCKET_NAME,
+    rpc::{
+        OctoiiClient, RpcCall, RpcClientError, RpcCredential, RpcError, RpcFrame, RpcReply,
+        RpcRequest, SOCKET_NAME, TerminalTarget,
     },
+    scoped_reader::ScopedReader,
 };
-use octoii_core::proc_kernel::{
+use octoii_core::{
     GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger,
     ScheduleRequest, SessionId, SpawnRequest, Syscall, SyscallReply,
 };
@@ -480,11 +480,10 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
     let mut same_uid = UnixStream::connect(&socket).await.unwrap();
     write_frame(
         &mut same_uid,
-        &Request {
-            protocol_version: PROTOCOL_VERSION,
-            credential: ProcCredential::Host([0; 32]),
-            syscall: Syscall::SessionList,
-        },
+        &RpcRequest::new(
+            RpcCredential::Host([0; 32]),
+            RpcCall::Syscall(Syscall::SessionList),
+        ),
     )
     .await
     .unwrap();
@@ -493,7 +492,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
             .await
             .unwrap()
             .unwrap(),
-        Frame::Reply(reply) if matches!(*reply, Err(ProcRpcError::Unauthorized))
+        RpcFrame::Reply(reply) if matches!(*reply, Err(RpcError::Unauthorized))
     ));
 
     let session = profile
@@ -540,7 +539,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
         .trim();
     assert!(!pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
     first.kill().await.unwrap();
-    let reader = DesktopReader::open_locked(&profile.directory, Path::new(CLI)).unwrap();
+    let reader = ScopedReader::open_locked(&profile.directory, Path::new(CLI)).unwrap();
     let snapshot = reader.workbench(0).await.unwrap();
     let session_id = session.parse::<SessionId>().unwrap();
     assert!(
@@ -617,13 +616,13 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
     .expect("derived process did not start with its scoped credential");
     let token = ProcToken::parse_env(&fs::read_to_string(&credential).unwrap()).unwrap();
     fs::remove_file(credential).unwrap();
-    let client = ProcClient::new(
+    let client = OctoiiClient::new(
         profile.directory.join(SOCKET_NAME),
-        ProcCredential::Proc(token),
+        RpcCredential::Proc(token),
     );
     let target = ProcRef::local("depth-one");
     let SyscallReply::Process(record) = client
-        .call(Syscall::Get {
+        .call_syscall(Syscall::Get {
             target: target.clone(),
         })
         .await
@@ -644,14 +643,16 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
         },
     ] {
         assert!(matches!(
-            client.call(request).await,
-            Err(ProcClientError::Remote(error))
-                if matches!(*error, ProcRpcError::Gate(GateError::Unauthorized))
+            client.call_syscall(request).await,
+            Err(RpcClientError::Remote(error))
+                if matches!(*error, RpcError::Gate(GateError::Unauthorized))
         ));
     }
     let session = session.parse::<SessionId>().unwrap();
-    let SyscallReply::Session(record) =
-        client.call(Syscall::SessionRead { session }).await.unwrap()
+    let SyscallReply::Session(record) = client
+        .call_syscall(Syscall::SessionRead { session })
+        .await
+        .unwrap()
     else {
         panic!("missing scoped session record")
     };
@@ -702,11 +703,11 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
             },
         },
     ] {
-        let Err(ProcClientError::Remote(error)) = client.call(request).await else {
+        let Err(RpcClientError::Remote(error)) = client.call_syscall(request).await else {
             panic!("derived process reached an executor creation path")
         };
         assert!(
-            matches!(*error, ProcRpcError::Gate(GateError::DelegationDepth)),
+            matches!(*error, RpcError::Gate(GateError::DelegationDepth)),
             "unexpected rejection: {error}"
         );
     }
@@ -714,12 +715,12 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
 
 #[tokio::test]
 async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
-    use octoii_client::ui_os::{
-        AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, DisplayChannel, DisplayCommand,
-        DisplayCredential, DisplayMode, DisplayReply, DisplayResponse, DisplayStatus, TerminalFeed,
-        UiCommand, UiError, UiReply, command, send_draft,
+    use octoii_client::rpc::{
+        AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, WindowAction, WindowCommand,
+        WindowCredential, WindowError, WindowMode, WindowReply, WindowResponse, WindowResult,
+        WindowStatus,
     };
-    use octoii_core::proc_kernel::BlockKind;
+    use octoii_core::BlockKind;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -733,20 +734,16 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     let second = profile.spawn_echo(b, "second-pane").await;
     profile.screen_containing("first-pane", "ready").await;
     profile.screen_containing("second-pane", "ready").await;
-    let ticket = profile
-        .cli()
-        .arg("__ui-display-ticket")
-        .output()
-        .await
-        .unwrap();
+    let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
     assert!(ticket.status.success());
-    let ticket = DisplayCredential::new(
+    let ticket = WindowCredential::new(
         ticket
             .stdout
             .try_into()
             .expect("private display bootstrap length"),
     );
-    let (mut display, draft_credential) = DisplayChannel::attach(&profile.directory, ticket)
+    let (mut display, draft_credential) = OctoiiClient::window(&profile.directory, &ticket)
+        .attach_window()
         .await
         .unwrap();
     let visible = Arc::new(Mutex::new(None));
@@ -757,41 +754,41 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         let focus = Arc::clone(&focus);
         let status_requests = Arc::clone(&status_requests);
         async move {
-            let mut status = DisplayStatus {
-                mode: DisplayMode::Full,
+            let mut status = WindowStatus {
+                mode: WindowMode::Full,
                 follow: false,
                 pane: None,
                 panes: Vec::new(),
             };
             while let Ok(request) = display.next_request().await {
                 let reply = match request.command {
-                    DisplayCommand::Status => {
+                    WindowCommand::Status => {
                         status_requests.fetch_add(1, Ordering::Relaxed);
-                        DisplayReply::Status(Box::new(status.clone()))
+                        WindowReply::Status(Box::new(status.clone()))
                     }
-                    DisplayCommand::Open {
+                    WindowCommand::Open {
                         block,
                         focus: activate,
                         ..
                     } => {
                         *focus.lock().unwrap() = Some(activate);
-                        status.mode = DisplayMode::Stage;
+                        status.mode = WindowMode::Stage;
                         status.panes = vec![block.pane.clone()];
                         status.pane = Some(block.pane.clone());
                         *visible.lock().unwrap() = Some(block);
-                        DisplayReply::Ack
+                        WindowReply::Ack
                     }
-                    DisplayCommand::StageFollow { enabled, .. } => {
+                    WindowCommand::StageFollow { enabled, .. } => {
                         status.follow = enabled;
-                        DisplayReply::Ack
+                        WindowReply::Ack
                     }
-                    DisplayCommand::FollowBlock(artifact) => {
+                    WindowCommand::FollowBlock(artifact) => {
                         status.panes = vec![artifact.pane.clone()];
                         status.pane = Some(artifact.pane.clone());
                         *visible.lock().unwrap() = Some(artifact);
-                        DisplayReply::Ack
+                        WindowReply::Ack
                     }
-                    DisplayCommand::Capture { panes } => DisplayReply::Capture {
+                    WindowCommand::Capture { panes } => WindowReply::Capture {
                         panes,
                         width: 1,
                         height: 1,
@@ -800,7 +797,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                     other => panic!("unexpected display command {other:?}"),
                 };
                 display
-                    .respond(DisplayResponse {
+                    .respond(WindowResponse {
                         id: request.id,
                         result: Ok(reply),
                     })
@@ -836,22 +833,19 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         .await;
     let agent_key = profile.workspace.join("stage.credential");
     wait_file(&agent_key).await;
-    let credential = ProcCredential::Proc(
+    let credential = RpcCredential::Proc(
         ProcToken::parse_env(&fs::read_to_string(&agent_key).unwrap()).unwrap(),
     );
     fs::remove_file(agent_key).unwrap();
-    command(
-        &profile.directory,
-        credential.clone(),
-        UiCommand::Open {
+    OctoiiClient::new(profile.directory.join(SOCKET_NAME), credential.clone())
+        .window_action(WindowAction::Open {
             session: a,
             target: BlockTarget::Artifact(first),
             focus: Some(true),
             place: BlockPlacement::Replace,
-        },
-    )
-    .await
-    .unwrap();
+        })
+        .await
+        .unwrap();
     assert_eq!(*focus.lock().unwrap(), Some(false));
     let artifact = visible.lock().unwrap().clone().unwrap();
     let range = CiteRange {
@@ -885,7 +879,8 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         requests_before_attach
     );
     let pane = visible.lock().unwrap().as_ref().unwrap().pane.clone();
-    let observer = TerminalFeed::open(&profile.directory, &draft_credential, pane.clone())
+    let observer = OctoiiClient::window(&profile.directory, &draft_credential)
+        .observe_terminal(TerminalTarget::Pane(pane.clone()))
         .await
         .unwrap();
     assert_eq!(observer.attachment.target, pane.owner);
@@ -897,24 +892,23 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
             .await
             .contains("ready")
     );
-    let UiReply::Panes(panes) = command(&profile.directory, credential.clone(), UiCommand::List)
-        .await
-        .unwrap()
+    let WindowResult::Panes(panes) =
+        OctoiiClient::new(profile.directory.join(SOCKET_NAME), credential.clone())
+            .window_action(WindowAction::List)
+            .await
+            .unwrap()
     else {
         panic!("expected scoped pane list")
     };
     assert!(panes.is_empty());
     assert!(
-        command(
-            &profile.directory,
-            credential,
-            UiCommand::Shot {
+        OctoiiClient::new(profile.directory.join(SOCKET_NAME), credential)
+            .window_action(WindowAction::Shot {
                 path: None,
                 include_terminal: false
-            }
-        )
-        .await
-        .is_err()
+            })
+            .await
+            .is_err()
     );
     let mut forged = serde_json::to_value(&draft).unwrap();
     let byte = forged["pane"]["source_cursor"]["head_hash"][0]
@@ -923,11 +917,13 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     forged["pane"]["source_cursor"]["head_hash"][0] = serde_json::json!(byte ^ 1);
     let forged = serde_json::from_value(forged).unwrap();
     assert!(
-        send_draft(&profile.directory, &draft_credential, forged)
+        OctoiiClient::window(&profile.directory, &draft_credential)
+            .send_draft(forged)
             .await
             .is_err()
     );
-    send_draft(&profile.directory, &draft_credential, draft.clone())
+    OctoiiClient::window(&profile.directory, &draft_credential)
+        .send_draft(draft.clone())
         .await
         .unwrap();
     profile
@@ -941,8 +937,8 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     );
     profile.run(&["proc", "wait", "first-pane"]).await;
     assert!(
-        matches!(send_draft(&profile.directory, &draft_credential, draft).await,
-        Err(octoii_client::ui_os::UiClientError::Remote(error)) if *error == UiError::DraftTargetUnavailable)
+        matches!(OctoiiClient::window(&profile.directory, &draft_credential).send_draft( draft).await,
+        Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::DraftTargetUnavailable)))
     );
 
     let denied = profile
@@ -964,7 +960,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         ])
         .await;
     let shot = profile.run(&["ui", "shot", "stage.png"]).await;
-    let UiReply::Shot(shot) = serde_json::from_str::<UiReply>(&shot).unwrap() else {
+    let WindowResult::Shot(shot) = serde_json::from_str::<WindowResult>(&shot).unwrap() else {
         panic!("expected PNG receipt")
     };
     assert_eq!(fs::read(shot.path).unwrap(), fixture_png());
@@ -1000,45 +996,39 @@ fn fixture_png() -> Vec<u8> {
 
 #[tokio::test]
 async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc() {
-    use octoii_client::ui_os::{
-        BlockPlacement, BlockTarget, DisplayChannel, DisplayCommand, DisplayCredential,
-        DisplayReply, DisplayResponse, PROTOCOL, PaneRef, TerminalController, TerminalFeed,
-        TerminalInput, UiClientError, UiError, UiFrame, UiReply, UiRequest, open_block,
+    use octoii_client::rpc::{
+        BlockPlacement, BlockTarget, PaneRef, RpcClientError, TerminalInput, WindowChannel,
+        WindowCommand, WindowCredential, WindowError, WindowReply, WindowResponse, WindowResult,
     };
-    use octoii_core::proc_kernel::{BlockKind, BlockRef, TerminalKey};
+    use octoii_core::{BlockKind, BlockRef, TerminalKey};
 
-    async fn display(profile: &Profile) -> (DisplayChannel, DisplayCredential) {
-        let ticket = profile
-            .cli()
-            .arg("__ui-display-ticket")
-            .output()
-            .await
-            .unwrap();
+    async fn display(profile: &Profile) -> (WindowChannel, WindowCredential) {
+        let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
         assert!(ticket.status.success());
-        DisplayChannel::attach(
+        OctoiiClient::window(
             &profile.directory,
-            DisplayCredential::new(ticket.stdout.try_into().unwrap()),
+            &WindowCredential::new(ticket.stdout.try_into().unwrap()),
         )
+        .attach_window()
         .await
         .unwrap()
     }
 
     async fn connect(
         profile: &Profile,
-        token: &DisplayCredential,
+        token: &WindowCredential,
         pane: &PaneRef,
-    ) -> (UnixStream, UiFrame) {
+    ) -> (UnixStream, RpcFrame) {
         let mut socket =
-            UnixStream::connect(profile.directory.join(octoii_client::ui_os::SOCKET_NAME))
+            UnixStream::connect(profile.directory.join(octoii_client::rpc::SOCKET_NAME))
                 .await
                 .unwrap();
         write_frame(
             &mut socket,
-            &UiRequest::ControlTerminal {
-                protocol: PROTOCOL.into(),
-                display_token: *token.bytes(),
-                pane: pane.clone(),
-            },
+            &RpcRequest::new(
+                RpcCredential::Window(*token.bytes()),
+                RpcCall::WindowControlTerminal { pane: pane.clone() },
+            ),
         )
         .await
         .unwrap();
@@ -1049,13 +1039,29 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
         (socket, reply)
     }
 
-    async fn send(socket: &mut UnixStream, input: TerminalInput) -> Result<UiReply, UiError> {
-        write_frame(socket, &input).await.unwrap();
-        let UiFrame::Reply(reply) = timeout(WAIT, read_frame(socket)).await.unwrap().unwrap()
+    async fn send(
+        socket: &mut UnixStream,
+        token: &WindowCredential,
+        input: TerminalInput,
+    ) -> Result<WindowResult, WindowError> {
+        write_frame(
+            socket,
+            &RpcRequest::new(
+                RpcCredential::Window(*token.bytes()),
+                RpcCall::WindowTerminalInput(input),
+            ),
+        )
+        .await
+        .unwrap();
+        let RpcFrame::Reply(reply) = timeout(WAIT, read_frame(socket)).await.unwrap().unwrap()
         else {
             panic!("expected terminal input reply");
         };
-        *reply
+        match *reply {
+            Ok(RpcReply::Window(reply)) => Ok(reply),
+            Err(RpcError::Window(error)) => Err(error),
+            _ => panic!("unexpected input response"),
+        }
     }
 
     let profile = Profile::initialize().await;
@@ -1064,23 +1070,24 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     let proc = profile.spawn_echo(session, "control-pane").await;
     profile.screen_containing("control-pane", "ready").await;
     let (mut native, token) = display(&profile).await;
+    let window = OctoiiClient::window(&profile.directory, &token);
+    assert!(matches!(window.call_syscall(Syscall::SessionList).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)));
     let (opened, pane) = tokio::join!(
-        open_block(
-            &profile.directory,
-            &token,
+        window.open_block(
             session,
             BlockTarget::Terminal(ProcRef::local(proc.clone())),
             BlockPlacement::Replace
         ),
         async {
             let request = native.next_request().await.unwrap();
-            let DisplayCommand::Open { block, .. } = request.command else {
+            let WindowCommand::Open { block, .. } = request.command else {
                 panic!("expected terminal open");
             };
             native
-                .respond(DisplayResponse {
+                .respond(WindowResponse {
                     id: request.id,
-                    result: Ok(DisplayReply::Ack),
+                    result: Ok(WindowReply::Ack),
                 })
                 .await
                 .unwrap();
@@ -1088,66 +1095,72 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
         },
     );
     assert_eq!(opened.unwrap(), pane.block);
-    let unauthorized = DisplayCredential::new([0; 32]);
+    let unauthorized = WindowCredential::new([0; 32]);
     assert!(matches!(
-        TerminalController::open(&profile.directory, &unauthorized, pane.clone()).await,
-        Err(UiClientError::Remote(error)) if *error == UiError::Unauthorized
+        OctoiiClient::window(&profile.directory, &unauthorized).control_terminal( pane.clone()).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::Unauthorized))
     ));
     let mut forged_pane = pane.clone();
     forged_pane.block = BlockRef::for_kind(session, &BlockKind::Artifact("forged".into()));
     assert!(matches!(
-        TerminalController::open(&profile.directory, &token, forged_pane).await,
-        Err(UiClientError::Remote(error)) if *error == UiError::PaneChanged
+        OctoiiClient::window(&profile.directory, &token).control_terminal( forged_pane).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::PaneChanged))
     ));
     let mut stale_pane = pane.clone();
     stale_pane.owner.instance_gen += 1;
     assert!(matches!(
-        TerminalController::open(&profile.directory, &token, stale_pane).await,
-        Err(UiClientError::Remote(error)) if *error == UiError::Gate(GateError::StaleInstance)
+        OctoiiClient::window(&profile.directory, &token).control_terminal( stale_pane).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::Gate(GateError::StaleInstance)))
     ));
 
-    let mut observer = TerminalFeed::open(&profile.directory, &token, pane.clone())
+    let mut observer = OctoiiClient::window(&profile.directory, &token)
+        .observe_terminal(TerminalTarget::Pane(pane.clone()))
         .await
         .unwrap();
     assert!(observer.attachment.owner_epoch.is_none());
-    let (mut first, UiFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
+    let (mut first, RpcFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
         panic!("expected a controller grant");
     };
-    let UiReply::TerminalControl(old) = reply.unwrap() else {
+    let RpcReply::Window(WindowResult::TerminalControl(old)) = reply.unwrap() else {
         panic!("expected a terminal controller");
     };
     assert_ne!(old.viewer, observer.attachment.viewer);
     assert!(matches!(
-        TerminalController::open(&profile.directory, &token, pane.clone()).await,
-        Err(UiClientError::Remote(error)) if *error == UiError::TerminalOccupied
+        OctoiiClient::window(&profile.directory, &token).control_terminal( pane.clone()).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::TerminalOccupied))
     ));
     assert_eq!(
         send(
             &mut first,
+            &token,
             TerminalInput {
                 control: old,
                 keys: vec![TerminalKey::Bytes(b"hello".to_vec())],
             }
         )
         .await,
-        Ok(UiReply::Ack)
+        Ok(WindowResult::Ack)
     );
-    let frame = timeout(WAIT, observer.next()).await.unwrap().unwrap();
+    let frame = timeout(WAIT, observer.next_frame()).await.unwrap().unwrap();
     assert!(matches!(
         frame,
-        Some(octoii_core::proc_kernel::TerminalFrame::Data { .. })
+        Some(octoii_core::TerminalFrame::Data { .. })
     ));
     drop(first);
 
     // Opening a second controller can race with cleanup of the old socket.
     let (mut second, current) = timeout(WAIT, async {
         loop {
-            let (socket, UiFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
+            let (socket, RpcFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
                 panic!("expected a controller grant");
             };
             match *reply {
-                Ok(UiReply::TerminalControl(current)) => break (socket, current),
-                Err(UiError::TerminalOccupied) => sleep(Duration::from_millis(15)).await,
+                Ok(RpcReply::Window(WindowResult::TerminalControl(current))) => {
+                    break (socket, current);
+                }
+                Err(RpcError::Window(WindowError::TerminalOccupied)) => {
+                    sleep(Duration::from_millis(15)).await
+                }
                 _ => panic!("unexpected controller result"),
             }
         }
@@ -1158,20 +1171,26 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     assert_eq!(
         send(
             &mut second,
+            &token,
             TerminalInput {
                 control: old,
                 keys: vec![TerminalKey::Bytes(b"forged".to_vec()), TerminalKey::Enter],
             }
         )
         .await,
-        Err(UiError::Unauthorized)
+        Err(WindowError::Unauthorized)
     );
 
     let mut controlled = timeout(WAIT, async {
         loop {
-            match TerminalController::open(&profile.directory, &token, pane.clone()).await {
+            match OctoiiClient::window(&profile.directory, &token)
+                .control_terminal(pane.clone())
+                .await
+            {
                 Ok(controlled) => break controlled,
-                Err(UiClientError::Remote(error)) if *error == UiError::TerminalOccupied => {
+                Err(RpcClientError::Remote(error))
+                    if matches!(*error, RpcError::Window(WindowError::TerminalOccupied)) =>
+                {
                     sleep(Duration::from_millis(15)).await;
                 }
                 Err(error) => panic!("unexpected controller result: {error}"),
@@ -1183,8 +1202,8 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     drop(native);
     timeout(WAIT, controlled.closed()).await.unwrap().unwrap();
     assert!(matches!(
-        TerminalController::open(&profile.directory, &token, pane.clone()).await,
-        Err(UiClientError::Remote(error)) if *error == UiError::Unauthorized
+        OctoiiClient::window(&profile.directory, &token).control_terminal( pane.clone()).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::Unauthorized))
     ));
     assert!(
         profile
@@ -1194,7 +1213,8 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     );
 
     let (_native, token) = display(&profile).await;
-    let mut controlled = TerminalController::open(&profile.directory, &token, pane)
+    let mut controlled = OctoiiClient::window(&profile.directory, &token)
+        .control_terminal(pane)
         .await
         .unwrap();
     controlled

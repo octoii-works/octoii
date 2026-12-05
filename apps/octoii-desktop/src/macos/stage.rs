@@ -25,15 +25,15 @@ use octara::{
     runtime::WindowId,
 };
 use octara_host_native::ShellFrames;
-use octoii_client::desktop_reader::DesktopReader;
-use octoii_client::ui_os::{
-    AnchoredDraft, BlockPlacement, BlockTarget, DisplayChannel, DisplayCommand, DisplayCredential,
-    DisplayReply, DisplayRequest, DisplayResponse, PaneRef, RecordedFile, SessionId,
-    TerminalController, TerminalFeed, TerminalHistory, UiClientError, UiError, WorkbenchSnapshot,
-    open_block, send_draft,
+use octoii_client::rpc::{
+    AnchoredDraft, BlockPlacement, BlockTarget, OctoiiClient, PaneRef, RecordedFile,
+    RpcClientError, RpcError, SessionId, TerminalHistory, TerminalTarget, WindowChannel,
+    WindowCommand, WindowCredential, WindowError, WindowReply, WindowRequest, WindowResponse,
+    WorkbenchSnapshot,
 };
-use octoii_core::proc_kernel::TerminalKey;
-use octoii_ui::stage::DisplayMount;
+use octoii_client::scoped_reader::ScopedReader;
+use octoii_core::TerminalKey;
+use octoii_ui::stage::WindowMount;
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -56,10 +56,10 @@ impl ModuleEvent for Wake {
     const EVENT: &'static str = "wake";
 }
 
-type Reply = oneshot::Sender<Result<PreparedReply, UiError>>;
+type Reply = oneshot::Sender<Result<PreparedReply, WindowError>>;
 
 enum PreparedReply {
-    Wire(Box<DisplayReply>),
+    Wire(Box<WindowReply>),
     Capture(Box<capture::Frame>),
 }
 
@@ -82,7 +82,7 @@ enum NativeEvent {
         state: ControlState,
     },
     Command {
-        command: DisplayCommand,
+        command: WindowCommand,
         reply: Reply,
     },
     DraftFinished(Result<(), String>),
@@ -133,7 +133,7 @@ struct PendingCapture {
 }
 
 pub(super) struct StageHost {
-    display: DisplayMount,
+    display: WindowMount,
     start: Option<(PathBuf, PathBuf)>,
     worker: Option<Worker>,
     connected: bool,
@@ -168,7 +168,7 @@ impl StageHost {
     pub(super) fn new(
         directory: PathBuf,
         daemon: PathBuf,
-        display: DisplayMount,
+        display: WindowMount,
         terminal: TerminalMount,
     ) -> Self {
         Self {
@@ -300,7 +300,7 @@ impl StageHost {
                             "octoii-desktop: Stage capture: no committed pane frame became available"
                         );
                     }
-                    let _ = pending.reply.send(Err(UiError::CaptureUnavailable));
+                    let _ = pending.reply.send(Err(WindowError::CaptureUnavailable));
                 }
                 Err(error) => {
                     let _ = pending.reply.send(Err(error));
@@ -347,7 +347,7 @@ impl StageHost {
                         app,
                         window,
                         mount,
-                        ControlState::Failed(UiError::DisplayUnavailable.to_string()),
+                        ControlState::Failed(WindowError::WindowUnavailable.to_string()),
                     )?;
                 }
             }
@@ -361,7 +361,7 @@ impl StageHost {
                     let message = match error {
                         mpsc::error::TrySendError::Full(_) => "Terminal input queue is full".into(),
                         mpsc::error::TrySendError::Closed(_) => {
-                            UiError::TerminalControlLost.to_string()
+                            WindowError::TerminalControlLost.to_string()
                         }
                     };
                     self.terminal.control_state(
@@ -385,7 +385,7 @@ impl StageHost {
                 &self.display,
                 app,
                 window,
-                Err(UiError::DisplayUnavailable.to_string()),
+                Err(WindowError::WindowUnavailable.to_string()),
             )?;
         }
         if let Some((session, target)) =
@@ -396,7 +396,7 @@ impl StageHost {
                 &self.display,
                 app,
                 window,
-                Err(UiError::DisplayUnavailable.to_string()),
+                Err(WindowError::WindowUnavailable.to_string()),
             )?;
         }
         if let Some((session, target)) =
@@ -442,11 +442,11 @@ impl StageHost {
                         app,
                         window,
                         control.mount,
-                        ControlState::Failed(UiError::DisplayUnavailable.to_string()),
+                        ControlState::Failed(WindowError::WindowUnavailable.to_string()),
                     )?;
                 }
                 self.pending_capture = None;
-                let error = UiError::DisplayUnavailable.to_string();
+                let error = WindowError::WindowUnavailable.to_string();
                 octoii_ui::stage::complete_submission(
                     &self.display,
                     app,
@@ -507,7 +507,7 @@ impl StageHost {
                     return Ok(());
                 }
                 match command {
-                    DisplayCommand::Capture { panes } => {
+                    WindowCommand::Capture { panes } => {
                         self.pending_capture = Some(PendingCapture {
                             panes,
                             reply,
@@ -555,7 +555,7 @@ impl StageHost {
                 app,
                 window,
                 control.mount,
-                ControlState::Failed(UiError::TerminalControlLost.to_string()),
+                ControlState::Failed(WindowError::TerminalControlLost.to_string()),
             )?;
         }
         self.terminal.update(
@@ -635,25 +635,25 @@ struct WakeSender {
 }
 
 impl WakeSender {
-    async fn send(&self, event: NativeEvent) -> Result<(), UiError> {
+    async fn send(&self, event: NativeEvent) -> Result<(), WindowError> {
         self.events
             .send(event)
             .await
-            .map_err(|_| UiError::DisplayUnavailable)?;
+            .map_err(|_| WindowError::WindowUnavailable)?;
         if let Err(octara::module::ModuleError::Cancelled) = self.dispatcher.emit(Wake) {
-            return Err(UiError::DisplayUnavailable);
+            return Err(WindowError::WindowUnavailable);
         }
         Ok(())
     }
 
-    fn publish_terminal(&self, update: TerminalUpdate) -> Result<(), UiError> {
+    fn publish_terminal(&self, update: TerminalUpdate) -> Result<(), WindowError> {
         // A painted grid replaces its predecessor. Keep it out of the reliable
         // command queue so a busy window cannot stall the VT socket decoder.
         self.terminal_updates
             .send(Some(update))
-            .map_err(|_| UiError::DisplayUnavailable)?;
+            .map_err(|_| WindowError::WindowUnavailable)?;
         if let Err(octara::module::ModuleError::Cancelled) = self.dispatcher.emit(Wake) {
-            return Err(UiError::DisplayUnavailable);
+            return Err(WindowError::WindowUnavailable);
         }
         Ok(())
     }
@@ -700,7 +700,7 @@ async fn read_volumes(
     sender: &WakeSender,
     mut selection: watch::Receiver<std::collections::BTreeSet<SessionId>>,
     mut hot: watch::Receiver<Option<HotRows>>,
-) -> Result<(), UiError> {
+) -> Result<(), WindowError> {
     let mut tick = tokio::time::interval(VOLUME_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = None;
@@ -709,14 +709,14 @@ async fn read_volumes(
     loop {
         let refresh = tokio::select! {
             _ = tick.tick() => true,
-            changed = selection.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; true },
-            changed = hot.changed() => { changed.map_err(|_| UiError::DisplayUnavailable)?; false },
+            changed = selection.changed() => { changed.map_err(|_| WindowError::WindowUnavailable)?; true },
+            changed = hot.changed() => { changed.map_err(|_| WindowError::WindowUnavailable)?; false },
         };
         if refresh {
             let agent_sessions = selection.borrow_and_update().clone();
             baseline = async {
                 if reader.is_none() {
-                    reader = Some(DesktopReader::open_locked(directory, daemon)?);
+                    reader = Some(ScopedReader::open_locked(directory, daemon)?);
                 }
                 let now = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -786,10 +786,10 @@ async fn run_display(
 
 async fn control_terminal(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     sender: &WakeSender,
     requests: &mut mpsc::Receiver<ControlRequest>,
-) -> Result<(), UiError> {
+) -> Result<(), WindowError> {
     while let Some(ControlRequest {
         id,
         pane,
@@ -801,16 +801,16 @@ async fn control_terminal(
             biased;
             _ = &mut stop => continue,
             result = async {
-                let mut controller = TerminalController::open(directory, credential, pane).await?;
+                let mut controller = OctoiiClient::window(directory, credential).control_terminal( pane).await?;
                 sender.send(NativeEvent::TerminalControl { id, state: ControlState::Active })
                     .await
-                    .map_err(|_| UiClientError::Remote(Box::new(UiError::DisplayUnavailable)))?;
+                    .map_err(|_| RpcClientError::Remote(Box::new(RpcError::Window(WindowError::WindowUnavailable))))?;
                 loop {
                     tokio::select! {
                         biased;
                         result = controller.closed() => {
                             result?;
-                            return Err(UiClientError::Remote(Box::new(UiError::TerminalControlLost)));
+                            return Err(RpcClientError::Remote(Box::new(RpcError::Window(WindowError::TerminalControlLost))));
                         }
                         batch = keys.recv() => {
                             let Some(batch) = batch else { return Ok(()); };
@@ -834,17 +834,17 @@ async fn control_terminal(
 
 async fn observe_terminal(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     sender: &WakeSender,
     selection: &mut watch::Receiver<TerminalSelection>,
-) -> Result<(), UiError> {
+) -> Result<(), WindowError> {
     loop {
         let selected = selection.borrow_and_update().clone();
         if let Some(pane) = selected.pane {
             tokio::select! {
                 biased;
                 changed = selection.changed() => {
-                    changed.map_err(|_| UiError::DisplayUnavailable)?;
+                    changed.map_err(|_| WindowError::WindowUnavailable)?;
                     continue;
                 }
                 _ = terminal_frames(directory, credential, sender, &pane, selected.revision) => {},
@@ -857,30 +857,31 @@ async fn observe_terminal(
                 })
                 .await?;
             tokio::select! {
-                changed = selection.changed() => changed.map_err(|_| UiError::DisplayUnavailable)?,
+                changed = selection.changed() => changed.map_err(|_| WindowError::WindowUnavailable)?,
                 _ = tokio::time::sleep(Duration::from_millis(500)) => {},
             }
         } else {
             selection
                 .changed()
                 .await
-                .map_err(|_| UiError::DisplayUnavailable)?;
+                .map_err(|_| WindowError::WindowUnavailable)?;
         }
     }
 }
 
 async fn terminal_frames(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     sender: &WakeSender,
     pane: &PaneRef,
     revision: u64,
-) -> Result<(), UiError> {
-    let mut feed = TerminalFeed::open(directory, credential, pane.clone())
+) -> Result<(), WindowError> {
+    let mut feed = OctoiiClient::window(directory, credential)
+        .observe_terminal(TerminalTarget::Pane(pane.clone()))
         .await
-        .map_err(|_| UiError::DisplayUnavailable)?;
-    let mut terminal =
-        TerminalPresentation::start(&feed.attachment).map_err(|_| UiError::DisplayUnavailable)?;
+        .map_err(|_| WindowError::WindowUnavailable)?;
+    let mut terminal = TerminalPresentation::start(&feed.attachment)
+        .map_err(|_| WindowError::WindowUnavailable)?;
     let fence = terminal.fence();
     sender.publish_terminal(TerminalUpdate {
         revision,
@@ -889,7 +890,8 @@ async fn terminal_frames(
         history: Arc::from([]),
         next_before: None,
     })?;
-    let scrollback = TerminalFeed::history(directory, credential, pane.clone(), u64::MAX, 64);
+    let client = OctoiiClient::window(directory, credential);
+    let scrollback = client.terminal_history(pane.clone(), u64::MAX, 64);
     tokio::pin!(scrollback);
     let mut history = Vec::new();
     let mut next_before = None;
@@ -898,7 +900,7 @@ async fn terminal_frames(
     render.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut dirty = false;
     loop {
-        let frame = feed.next();
+        let frame = feed.next_frame();
         tokio::pin!(frame);
         // Keep the in-progress socket read across paint ticks. A frame can
         // arrive in multiple chunks.
@@ -924,7 +926,7 @@ async fn terminal_frames(
                 frame = &mut frame => break frame,
             }
         };
-        let Some(frame) = frame.map_err(|_| UiError::DisplayUnavailable)? else {
+        let Some(frame) = frame.map_err(|_| WindowError::WindowUnavailable)? else {
             return Ok(());
         };
         match terminal.apply(&fence, &frame) {
@@ -938,50 +940,53 @@ async fn terminal_frames(
 async fn connect(
     directory: &Path,
     daemon: &Path,
-) -> Result<(DisplayChannel, DisplayCredential), UiError> {
+) -> Result<(WindowChannel, WindowCredential), WindowError> {
     let ticket = timeout(REQUEST_TIMEOUT, read_ticket(directory, daemon))
         .await
-        .map_err(|_| UiError::DisplayUnavailable)??;
-    DisplayChannel::attach(directory, ticket)
+        .map_err(|_| WindowError::WindowUnavailable)??;
+    OctoiiClient::window(directory, &ticket)
+        .attach_window()
         .await
-        .map_err(|_| UiError::DisplayUnavailable)
+        .map_err(|_| WindowError::WindowUnavailable)
 }
 
-async fn read_ticket(directory: &Path, daemon: &Path) -> Result<DisplayCredential, UiError> {
+async fn read_ticket(directory: &Path, daemon: &Path) -> Result<WindowCredential, WindowError> {
     let mut child = Command::new(daemon)
         .arg("--data-dir")
         .arg(directory)
-        .arg("__ui-display-ticket")
+        .arg("__window-ticket")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
         .spawn()
-        .map_err(|_| UiError::DisplayUnavailable)?;
+        .map_err(|_| WindowError::WindowUnavailable)?;
     let mut output = child
         .stdout
         .take()
-        .ok_or(UiError::DisplayUnavailable)?
+        .ok_or(WindowError::WindowUnavailable)?
         .take(33);
     let mut bytes = Vec::with_capacity(33);
     output
         .read_to_end(&mut bytes)
         .await
-        .map_err(|_| UiError::DisplayUnavailable)?;
+        .map_err(|_| WindowError::WindowUnavailable)?;
     let success = child.wait().await.is_ok_and(|status| status.success());
     if !success {
-        return Err(UiError::DisplayUnavailable);
+        return Err(WindowError::WindowUnavailable);
     }
-    let bytes = bytes.try_into().map_err(|_| UiError::DisplayUnavailable)?;
-    Ok(DisplayCredential::new(bytes))
+    let bytes = bytes
+        .try_into()
+        .map_err(|_| WindowError::WindowUnavailable)?;
+    Ok(WindowCredential::new(bytes))
 }
 
-async fn serve(mut channel: DisplayChannel, sender: &WakeSender) -> Result<(), UiError> {
+async fn serve(mut channel: WindowChannel, sender: &WakeSender) -> Result<(), WindowError> {
     loop {
-        let DisplayRequest { id, command } = channel
+        let WindowRequest { id, command } = channel
             .next_request()
             .await
-            .map_err(|_| UiError::DisplayUnavailable)?;
+            .map_err(|_| WindowError::WindowUnavailable)?;
         let (reply, result) = oneshot::channel();
         sender.send(NativeEvent::Command { command, reply }).await?;
         let result = match timeout(REQUEST_TIMEOUT, result).await {
@@ -989,24 +994,24 @@ async fn serve(mut channel: DisplayChannel, sender: &WakeSender) -> Result<(), U
             Ok(Ok(Ok(PreparedReply::Capture(frame)))) => {
                 tokio::task::spawn_blocking(move || frame.render())
                     .await
-                    .unwrap_or(Err(UiError::CaptureUnavailable))
+                    .unwrap_or(Err(WindowError::CaptureUnavailable))
             }
             Ok(Ok(Err(error))) => Err(error),
-            _ => Err(UiError::DisplayUnavailable),
+            _ => Err(WindowError::WindowUnavailable),
         };
         channel
-            .respond(DisplayResponse { id, result })
+            .respond(WindowResponse { id, result })
             .await
-            .map_err(|_| UiError::DisplayUnavailable)?;
+            .map_err(|_| WindowError::WindowUnavailable)?;
     }
 }
 
 async fn submit(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     sender: &WakeSender,
     actions: &mut mpsc::Receiver<UserAction>,
-) -> Result<(), UiError> {
+) -> Result<(), WindowError> {
     while let Some(action) = actions.recv().await {
         let result = match action {
             UserAction::EarlierTerminal {
@@ -1014,8 +1019,9 @@ async fn submit(
                 pane,
                 before,
             } => {
-                if let Ok(history) =
-                    TerminalFeed::history(directory, credential, pane.clone(), before, 64).await
+                if let Ok(history) = OctoiiClient::window(directory, credential)
+                    .terminal_history(pane.clone(), before, 64)
+                    .await
                 {
                     sender
                         .send(NativeEvent::EarlierTerminal {
@@ -1029,35 +1035,30 @@ async fn submit(
                 continue;
             }
             UserAction::SendDraft(draft) => {
-                let result = send_draft(directory, credential, (*draft).clone())
+                let result = OctoiiClient::window(directory, credential)
+                    .send_draft((*draft).clone())
                     .await
                     .map_err(|error| error.to_string());
                 NativeEvent::DraftFinished(result)
             }
             UserAction::OpenDiff { session, target } => {
-                let result = open_block(
-                    directory,
-                    credential,
-                    session,
-                    BlockTarget::Diff(target),
-                    BlockPlacement::Replace,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string());
+                let result = OctoiiClient::window(directory, credential)
+                    .open_block(session, BlockTarget::Diff(target), BlockPlacement::Replace)
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
                 NativeEvent::OpenReportFinished(result)
             }
             UserAction::OpenReport { session, target } => {
-                let result = open_block(
-                    directory,
-                    credential,
-                    session,
-                    BlockTarget::Artifact(target),
-                    BlockPlacement::Replace,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string());
+                let result = OctoiiClient::window(directory, credential)
+                    .open_block(
+                        session,
+                        BlockTarget::Artifact(target),
+                        BlockPlacement::Replace,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
                 NativeEvent::OpenReportFinished(result)
             }
         };

@@ -7,12 +7,12 @@ use octoii_ai::{
     transport::Network,
 };
 use octoii_core::{
+    TextKind,
     declarations::ToolDeclaration,
     llm::{
-        AiProvider, Credential, CredentialStore, Credentials, LlmMessage, LlmProvider, LlmRequest,
-        LlmResponse,
+        Credential, CredentialStore, Credentials, LlmMessage, LlmRequest, LlmResponse,
+        ModelProvider,
     },
-    stream::LiveEventBus,
 };
 
 use crate::{HostClock, Result};
@@ -21,7 +21,7 @@ const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 
 /// An authorized model connection for one Builtin Proc.
 pub struct BuiltinModel {
-    ai: AiProvider,
+    ai: ModelProvider,
     model: String,
 }
 
@@ -81,7 +81,7 @@ impl BuiltinModel {
             ));
         }
         Ok(Self {
-            ai: AiProvider {
+            ai: ModelProvider {
                 models,
                 files: None,
             },
@@ -94,7 +94,7 @@ impl BuiltinModel {
         system: String,
         messages: Vec<LlmMessage>,
         tools: Vec<ToolDeclaration>,
-        live: &LiveEventBus,
+        on_text: impl FnMut(TextKind, String),
     ) -> Result<LlmResponse> {
         self.ai
             .complete_turn(
@@ -106,7 +106,7 @@ impl BuiltinModel {
                     tools,
                     max_output_tokens: 4096,
                 },
-                live,
+                on_text,
             )
             .await
             .map_err(io::Error::other)

@@ -39,7 +39,7 @@ impl DaemonArgs {
             }
             Some(DaemonCommand::Status) => {
                 match tokio::net::UnixStream::connect(
-                    directory.join(octoii_client::proc_os::SOCKET_NAME),
+                    directory.join(octoii_client::rpc::SOCKET_NAME),
                 )
                 .await
                 {
@@ -58,10 +58,10 @@ impl DaemonArgs {
             #[cfg(target_os = "macos")]
             Some(DaemonCommand::Install) => {
                 octoii_runtime::LocalProfile::open(directory).await?;
-                octoii_client::launchd::install(directory, &launcher()?)?;
+                crate::launchd::install(directory, &launcher()?)?;
             }
             #[cfg(target_os = "macos")]
-            Some(DaemonCommand::Uninstall) => octoii_client::launchd::uninstall()?,
+            Some(DaemonCommand::Uninstall) => crate::launchd::uninstall()?,
         }
         Ok(())
     }

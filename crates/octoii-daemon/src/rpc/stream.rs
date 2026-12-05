@@ -1,0 +1,98 @@
+use std::io;
+
+use octoii_client::{
+    ipc::write_frame,
+    rpc::{EntryFrame, RpcError, RpcFrame},
+};
+use octoii_core::{SyscallReply, TerminalFrame};
+use octoii_term::{AttachFrame, TermState};
+use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch};
+
+use super::{ATTACH_CHECK, IO_DEADLINE};
+use crate::{
+    hub::entry_stream::EntryTail,
+    manager::{Attached, ProcManager, drivers::terminal as term},
+};
+use tokio::time::{self, timeout};
+
+pub(super) async fn entries(
+    stream: &mut UnixStream,
+    runtime: &ProcManager,
+    mut tail: EntryTail,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    send_reply(stream, Ok(SyscallReply::Ack)).await?;
+    let mut inbound = [0; 1];
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            _ = stream.read(&mut inbound) => return Ok(()),
+            next = tail.next(runtime) => next,
+        };
+        match next {
+            Ok(Some(frame)) => {
+                let terminal = matches!(
+                    frame,
+                    EntryFrame::ResyncRequired | EntryFrame::ColdGap | EntryFrame::Ended
+                );
+                send(stream, &RpcFrame::Entry(frame)).await?;
+                if terminal {
+                    return Ok(());
+                }
+            }
+            Ok(None) => return Ok(()),
+            Err(error) => return send_reply(stream, Err(error)).await,
+        }
+    }
+}
+
+pub(super) async fn send_reply(
+    stream: &mut UnixStream,
+    reply: Result<SyscallReply, RpcError>,
+) -> io::Result<()> {
+    send(stream, &RpcFrame::syscall(reply)).await
+}
+
+pub(super) async fn terminal(
+    stream: &mut UnixStream,
+    runtime: &ProcManager,
+    attached: &mut Attached,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    send(
+        stream,
+        &RpcFrame::syscall(Ok(SyscallReply::Attached(attached.reply.clone()))),
+    )
+    .await?;
+    let mut check = time::interval(ATTACH_CHECK);
+    check.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut inbound = [0; 1];
+    loop {
+        tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            _ = stream.read(&mut inbound) => return Ok(()),
+            frame = attached.terminal.next_frame() => {
+                let Some(frame) = frame else { return Ok(()); };
+                if !runtime.can_stream(attached).await {
+                    return Ok(());
+                }
+                if frame == AttachFrame::ResyncRequired {
+                    let _ = runtime.detach(&attached.principal, attached.reply.target, attached.reply.viewer, attached.reply.attachment_gen).await;
+                    return send(stream, &RpcFrame::Terminal(TerminalFrame::ResyncRequired)).await;
+                }
+                send(stream, &RpcFrame::Terminal(term::frame(frame))).await?;
+            }
+            _ = check.tick() => {
+                if attached.handle.info().state != TermState::Running || !runtime.can_stream(attached).await {
+                    return Ok(());
+                }
+            }
+        }
+    }
+}
+
+pub(super) async fn send(stream: &mut UnixStream, frame: &RpcFrame) -> io::Result<()> {
+    timeout(IO_DEADLINE, write_frame(stream, frame)).await?
+}

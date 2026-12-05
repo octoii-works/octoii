@@ -2,8 +2,6 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -19,8 +17,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
+    MessageRole, TextKind,
     declarations::{ToolDeclaration, ToolInvocation, script_tools},
-    stream::{LiveEvent, LiveEventBus},
 };
 
 pub use octoii_ai::{
@@ -161,30 +159,6 @@ pub struct LlmResponse {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub context_tokens: Option<u64>,
-    pub live_watermark: Option<u64>,
-    pub generation: Option<u64>,
-    /// The kernel-owned initiating event, shared by every response in the turn.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub thinking_ms: Option<u64>,
-}
-
-impl LlmResponse {
-    /// Project the durable assistant output at the same identity as its live generation.
-    pub fn proc_entries(&self, source_seq: u64) -> Vec<crate::proc_kernel::ProcEntry> {
-        crate::proc_kernel::assistant_items(
-            self.generation
-                .unwrap_or_else(|| source_seq.saturating_sub(1)),
-            source_seq,
-            &self.text,
-            self.reasoning.as_deref().unwrap_or_default(),
-        )
-    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -197,94 +171,79 @@ pub enum LlmError {
     Provider(String),
     #[error("model context overflow")]
     ContextOverflow,
-    #[error("mock provider has no scripted reply")]
-    MockExhausted,
 }
 
-pub type Completion<'a> = Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>>;
-
-pub trait LlmProvider: Send + Sync {
-    fn model(&self, _reference: &str) -> Option<Model> {
-        None
-    }
-    fn complete_turn<'a>(&'a self, request: LlmRequest, live: &'a LiveEventBus) -> Completion<'a>;
-}
-
-/// The same driver path is used with Network or a deterministic Transport.
-pub struct AiProvider {
+/// The same provider path is used with Network or a deterministic Transport.
+pub struct ModelProvider {
     pub models: Arc<Models>,
     pub files: Option<Arc<dyn Files>>,
 }
 
-impl LlmProvider for AiProvider {
-    fn model(&self, reference: &str) -> Option<Model> {
-        self.models.model(reference)
-    }
-
-    fn complete_turn<'a>(&'a self, request: LlmRequest, live: &'a LiveEventBus) -> Completion<'a> {
-        Box::pin(async move {
-            let mut stream = self
-                .models
-                .text(&request.vocabulary(), self.files.clone())
-                .await;
-            while let Some(event) = stream.next().await {
-                match event {
-                    Event::Delta {
-                        part: Part::Text | Part::Refusal,
-                        text,
-                        ..
-                    } => live.publish(LiveEvent::TokenDelta(text)),
-                    Event::Delta {
-                        part: Part::Reasoning | Part::Summary,
-                        text,
-                        ..
-                    } => live.publish(LiveEvent::ReasoningDelta(text)),
-                    Event::Finished(response) => {
-                        if let Some(failure) = response.failure {
-                            return Err(if failure.kind == FailureKind::ContextOverflow {
-                                LlmError::ContextOverflow
-                            } else {
-                                LlmError::Provider(failure.message)
-                            });
-                        }
-                        let mut result = LlmResponse {
-                            text: response.words(),
-                            usage: response.usage.unwrap_or_default(),
-                            context_tokens: response.context_tokens,
-                            live_watermark: Some(live.watermark()),
-                            generation: live.generation(),
-                            ..Default::default()
-                        };
-                        for item in response.output {
-                            match item {
-                                Item::FunctionCall(call) => result.tool_calls.push(ToolCall {
-                                    id: call.call_id,
-                                    name: if call.name == "octoii_request_secret" {
-                                        "secret.request".into()
-                                    } else {
-                                        call.name
-                                    },
-                                    arguments: serde_json::from_str(&call.arguments)?,
-                                }),
-                                Item::Reasoning(reasoning) => {
-                                    result.reasoning.get_or_insert_with(String::new).push_str(
-                                        &reasoning
-                                            .summary
-                                            .into_iter()
-                                            .chain(reasoning.content)
-                                            .collect::<String>(),
-                                    )
-                                }
-                                _ => {}
-                            }
-                        }
-                        return Ok(result);
+impl ModelProvider {
+    pub async fn complete_turn(
+        &self,
+        request: LlmRequest,
+        mut on_text: impl FnMut(TextKind, String),
+    ) -> Result<LlmResponse, LlmError> {
+        let mut stream = self
+            .models
+            .text(&request.vocabulary(), self.files.clone())
+            .await;
+        while let Some(event) = stream.next().await {
+            match event {
+                Event::Delta {
+                    part: Part::Text | Part::Refusal,
+                    text,
+                    ..
+                } => on_text(TextKind::Message(MessageRole::Assistant), text),
+                Event::Delta {
+                    part: Part::Reasoning | Part::Summary,
+                    text,
+                    ..
+                } => on_text(TextKind::Reasoning, text),
+                Event::Finished(response) => {
+                    if let Some(failure) = response.failure {
+                        return Err(if failure.kind == FailureKind::ContextOverflow {
+                            LlmError::ContextOverflow
+                        } else {
+                            LlmError::Provider(failure.message)
+                        });
                     }
-                    _ => {}
+                    let mut result = LlmResponse {
+                        text: response.words(),
+                        usage: response.usage.unwrap_or_default(),
+                        context_tokens: response.context_tokens,
+                        ..Default::default()
+                    };
+                    for item in response.output {
+                        match item {
+                            Item::FunctionCall(call) => result.tool_calls.push(ToolCall {
+                                id: call.call_id,
+                                name: if call.name == "octoii_request_secret" {
+                                    "secret.request".into()
+                                } else {
+                                    call.name
+                                },
+                                arguments: serde_json::from_str(&call.arguments)?,
+                            }),
+                            Item::Reasoning(reasoning) => {
+                                result.reasoning.get_or_insert_with(String::new).push_str(
+                                    &reasoning
+                                        .summary
+                                        .into_iter()
+                                        .chain(reasoning.content)
+                                        .collect::<String>(),
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(result);
                 }
+                _ => {}
             }
-            Err(LlmError::Protocol("stream ended without a response"))
-        })
+        }
+        Err(LlmError::Protocol("stream ended without a response"))
     }
 }
 
@@ -313,40 +272,6 @@ impl Credentials for CredentialStore {
             .map_err(|_| Unavailable("credential lock poisoned".into()))?
             .remove(provider);
         Ok(())
-    }
-}
-
-pub struct MockLlmProvider {
-    replies: Mutex<VecDeque<Result<LlmResponse, LlmError>>>,
-}
-
-impl MockLlmProvider {
-    pub fn new(replies: impl IntoIterator<Item = Result<LlmResponse, LlmError>>) -> Self {
-        Self {
-            replies: Mutex::new(replies.into_iter().collect()),
-        }
-    }
-}
-
-impl LlmProvider for MockLlmProvider {
-    fn complete_turn<'a>(&'a self, _request: LlmRequest, live: &'a LiveEventBus) -> Completion<'a> {
-        Box::pin(async move {
-            let mut reply = self
-                .replies
-                .lock()
-                .map_err(|_| LlmError::Protocol("mock queue poisoned"))?
-                .pop_front()
-                .ok_or(LlmError::MockExhausted)??;
-            if let Some(reasoning) = &reply.reasoning {
-                live.publish(LiveEvent::ReasoningDelta(reasoning.clone()));
-            }
-            if !reply.text.is_empty() {
-                live.publish(LiveEvent::TokenDelta(reply.text.clone()));
-            }
-            reply.live_watermark = Some(live.watermark());
-            reply.generation = live.generation();
-            Ok(reply)
-        })
     }
 }
 
@@ -392,7 +317,6 @@ mod tests {
         models::{Host, Provider},
     };
     use serde_json::json;
-    use std::num::NonZeroUsize;
 
     #[tokio::test]
     async fn multimodal_vocabulary_catalogue_and_streaming_transport() {
@@ -423,12 +347,11 @@ mod tests {
             .find(|m| m.reads_images && m.reads_files)
             .unwrap();
         assert!(model.context_length.is_some());
-        let provider = AiProvider {
+        let provider = ModelProvider {
             models,
             files: Some(Arc::new(TestFiles)),
         };
-        let live = LiveEventBus::new(NonZeroUsize::new(16).unwrap());
-        let mut receiver = live.subscribe();
+        let mut deltas = Vec::new();
         let file = FileRef {
             reference: "sha256:fixture".into(),
             media_type: "image/png".into(),
@@ -448,12 +371,15 @@ mod tests {
             tools: vec![],
             max_output_tokens: 128,
         };
-        let result = provider.complete_turn(request, &live).await.unwrap();
+        let result = provider
+            .complete_turn(request, |kind, text| deltas.push((kind, text)))
+            .await
+            .unwrap();
         assert_eq!(result.text, "Hello");
         assert_eq!(result.usage.input_tokens, 20);
         assert_eq!(
-            receiver.try_recv().unwrap(),
-            LiveEvent::TokenDelta("Hello".into())
+            deltas,
+            [(TextKind::Message(MessageRole::Assistant), "Hello".into())]
         );
         let requests = transport.requests.lock().unwrap();
         let body: Value = serde_json::from_slice(requests[0].body()).unwrap();

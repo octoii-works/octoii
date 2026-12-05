@@ -8,10 +8,10 @@ use octara_kit::{
 };
 use octoii_client::{
     projection::ProcEntries,
-    ui_os::{RecordedFile, WorkbenchSnapshot},
+    rpc::{RecordedFile, WorkbenchSnapshot},
 };
-use octoii_core::proc_kernel::{
-    BlockRef, DiffLineKind, EntryBody, EntryKey, ExecState, Exploration, FileEdit, InteractionKind,
+use octoii_core::{
+    BlockRef, DiffLineKind, EntryBody, EntryKey, ExecState, FileEdit, InspectOp, InteractionKind,
     MessageRole, NoticeKind, ProcAction, ProcInstance, ProcRecord, SessionId, StatusEntry,
 };
 
@@ -316,9 +316,9 @@ impl EntryView {
                     r.try_with(row, |row| {
                         let count = row.exploration().len();
                         if count == 1 {
-                            "Exploration · 1 step".to_owned()
+                            "InspectOp · 1 step".to_owned()
                         } else {
-                            format!("Exploration · {count} steps")
+                            format!("InspectOp · {count} steps")
                         }
                     })
                     .unwrap_or_default()
@@ -333,10 +333,10 @@ impl EntryView {
                                         .spacing(spacing_steps(1.0))
                                         .child(step_title("Explore", step.state))
                                         .children(step.operations.iter().map(|op| match op {
-                                            Exploration::Read { path } => {
+                                            InspectOp::Read { path } => {
                                                 text(format!("Read {path}"))
                                             }
-                                            Exploration::Search { query, label } => {
+                                            InspectOp::Search { query, label } => {
                                                 let terms = query.as_deref().or(label.as_deref());
                                                 text(terms.map_or_else(
                                                     || "Search".to_owned(),
@@ -673,13 +673,13 @@ impl<T: fmt::Display> fmt::Display for OptionalPane<T> {
 
 #[derive(Clone, PartialEq)]
 enum Row {
-    Exploration(Vec<ExploreStep>),
+    InspectOp(Vec<ExploreStep>),
     Item { seq: Option<u64>, body: EntryBody },
 }
 
 #[derive(Clone, PartialEq)]
 struct ExploreStep {
-    operations: Vec<Exploration>,
+    operations: Vec<InspectOp>,
     state: ExecState,
 }
 
@@ -712,7 +712,7 @@ impl fmt::Display for RowKey {
 impl Row {
     fn kind(&self) -> RowKind {
         match self {
-            Self::Exploration(_) => RowKind::Explore,
+            Self::InspectOp(_) => RowKind::Explore,
             Self::Item {
                 body: EntryBody::Reasoning { .. },
                 ..
@@ -727,7 +727,7 @@ impl Row {
 
     fn exploration(&self) -> &[ExploreStep] {
         match self {
-            Self::Exploration(steps) => steps,
+            Self::InspectOp(steps) => steps,
             Self::Item { .. } => &[],
         }
     }
@@ -747,12 +747,12 @@ fn rows(tail: &ProcEntries) -> Vec<(RowKey, Row)> {
                     operations: operations.clone(),
                     state: *state,
                 };
-                if let Some((_, Row::Exploration(steps))) = rows.last_mut() {
+                if let Some((_, Row::InspectOp(steps))) = rows.last_mut() {
                     steps.push(step);
                 } else {
                     rows.push((
                         RowKey(item.key.clone(), RowKind::Explore),
-                        Row::Exploration(vec![step]),
+                        Row::InspectOp(vec![step]),
                     ));
                 }
             }

@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_util::future::BoxFuture;
-use octoii_core::proc_kernel::{AccessMode, HostId, WorkspaceId};
+use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_e2ee::Permission;
 use octoii_runtime::{ExecPeerGrants, VerifiedExecPeer};
 use octoii_tunnel::{
@@ -317,7 +317,7 @@ struct InboundGrant {
 
 impl ExecConnection {
     pub fn peer(&self) -> HostId {
-        HostId(*self.session.peer().as_bytes())
+        HostId::from_verification_bytes(*self.session.peer().as_bytes())
     }
 
     pub fn challenge(&self) -> [u8; 32] {
@@ -383,7 +383,9 @@ struct ExecAdmission(ExecPeerGrants);
 impl AdmissionPolicy for ExecAdmission {
     fn authorize(&self, peer: PeerId, alpn: &[u8]) -> AuthDecision {
         if alpn == ALPN
-            && let Ok(Some(verified)) = self.0.load(HostId(*peer.as_bytes()))
+            && let Ok(Some(verified)) = self
+                .0
+                .load(HostId::from_verification_bytes(*peer.as_bytes()))
             && let Ok(policy) = E2eeAuthorizer::new(
                 verified.roster().clone(),
                 self.0.authority(),
@@ -410,7 +412,7 @@ impl ProtocolHandler for Incoming {
         Box::pin(async move {
             let result = timeout(HANDSHAKE_TIMEOUT, async {
                 let permit = permit.map_err(|_| ExecPeerError::Closed)?;
-                let peer = HostId(*session.peer().as_bytes());
+                let peer = HostId::from_verification_bytes(*session.peer().as_bytes());
                 let verified = grants.load(peer)?.ok_or(ExecPeerError::Unauthorized)?;
                 let (mut send, mut recv) = session.accept_bi().await?;
                 let mut hello = [0; HELLO.len()];

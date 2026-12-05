@@ -1,6 +1,6 @@
 //! Validation for host-local Direct accounts.
 use crate::Result;
-use octoii_core::proc_kernel::DirectProvider;
+use octoii_core::DirectProvider;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,

@@ -1,0 +1,632 @@
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
+
+use bytes::Bytes;
+use octoii_client::rpc::{MountedBlock, PaneRef, RecordedFile};
+use octoii_client::{
+    rpc::RpcError,
+    scoped_reader::{PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume},
+};
+use octoii_core::{
+    BlockKind, BlockRef, DiffLineKind, DiffRef, EntryPage, HostId, Kernel, KernelSnapshot,
+    LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId,
+    SessionRecord, WorkspaceRegistration,
+};
+use octoii_storage::{
+    AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
+    OutboxMessage, ReadView, ScanOrder, ScanPage, StoreError, StoreKey, Volume, VolumeId,
+    VolumePrivacy, WriteOp,
+    native::{
+        AuthenticatedHubTransport, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
+        load_pack_library,
+    },
+};
+use octoii_term::TermCheckpoint;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+pub(crate) mod files;
+use hub_endpoints::HubEndpoints;
+
+mod approvals;
+mod entries;
+mod exec_receipts;
+mod sessions;
+mod window_scenes;
+pub(crate) use exec_receipts::RemoteExitProjection;
+mod exec_authority;
+pub(crate) use exec_authority::ExecOrigin;
+mod pty_snapshots;
+
+type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
+
+pub(crate) struct HubTransport(pub(crate) Box<dyn AuthenticatedHubTransport>);
+
+impl AuthenticatedHubTransport for HubTransport {
+    fn exchange(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.exchange(request)
+    }
+}
+mod hub_endpoints;
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct QueuedInput {
+    pub(crate) target: ProcInstance,
+    pub(crate) text: Option<String>,
+}
+
+use {
+    octoii_core::{DispatchId, DriverKind, EntryBody, MessageRole, NoticeKind, ProcEntry},
+    octoii_storage::{FenceState, LeaseGuard},
+};
+
+const ADMISSION_KEY: &[u8] = b"native-admission";
+const WORKSPACES_FILE: &str = "workspace-registrations.json";
+const LEASE_MS: u64 = Duration::from_secs(30).as_millis() as u64;
+const WORKSPACE_RECORD_LIMIT: usize = 8 * 1024 * 1024;
+const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
+const PAGE: usize = 256;
+
+type Result<T> = std::result::Result<T, RpcError>;
+type NativeOpener =
+    dyn Fn([u8; 16]) -> octoii_runtime::Result<octoii_runtime::ProcVolumeCredentials>;
+type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<ReadGrant>;
+
+pub(crate) struct SessionLedger {
+    volumes: OctoiiStore<NativeVolumeStore>,
+    exec_replicas: Option<exec_authority::ExecReplicas>,
+    hub_route: Box<HubRoute>,
+    hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
+    open_scope: Box<NativeOpener>,
+    issue_desktop_read: Box<ReadIssuer>,
+    read_grants: PathBuf,
+    private: PathBuf,
+    bindings: PathBuf,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct ProcCredentialRecord {
+    pub(crate) digest: [u8; 32],
+    pub(crate) claims: ProcClaims,
+}
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct LocalBinding {
+    pub(crate) state: LocalProcState,
+    pub(crate) pgid: i32,
+    pub(crate) credential: Option<ProcCredentialRecord>,
+    pub(crate) parser: Option<TermCheckpoint>,
+}
+
+impl SessionLedger {
+    pub(crate) async fn controlled_artifact(
+        &self,
+        session_id: SessionId,
+        artifact_id: &str,
+    ) -> Result<Option<MountedBlock>> {
+        let volume = Volume::Session(session_id.0);
+        let view = self.volumes.open_view(volume).await?;
+        let key = StoreKey::Artifact(artifact_id.as_bytes()).encode();
+        let Some(data) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let row: HostArtifact = decode(&data)?;
+        let kind = BlockKind::Artifact(artifact_id.into());
+        Ok(Some(MountedBlock {
+            pane: PaneRef {
+                block: BlockRef::for_kind(session_id, &kind),
+                kind,
+                owner: row.owner,
+                source_cursor: view.cursor().clone(),
+                recorded: None,
+            },
+            title: row.title,
+            text: Some(row.text),
+        }))
+    }
+
+    pub(crate) async fn controlled_proc_block(
+        &self,
+        proc: &ProcRecord,
+        kind: BlockKind,
+    ) -> Result<MountedBlock> {
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        Ok(MountedBlock {
+            title: proc
+                .alias
+                .clone()
+                .unwrap_or_else(|| proc.display_ref.clone()),
+            pane: PaneRef {
+                block: BlockRef::for_kind(proc.session_id, &kind),
+                kind,
+                owner: proc.instance(),
+                source_cursor: view.cursor().clone(),
+                recorded: None,
+            },
+            text: None,
+        })
+    }
+
+    pub(crate) async fn controlled_recording(
+        &self,
+        proc: &ProcRecord,
+        diff: &RecordedFile,
+        render_file: bool,
+    ) -> Result<Option<MountedBlock>> {
+        use octoii_core::ProcAction;
+        use std::fmt::Write;
+
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        let key = StoreKey::Log {
+            proc: proc.id.0,
+            seq: diff.seq,
+        }
+        .encode();
+        let Some(wire) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let item: ProcEntry = decode(&wire)?;
+        let EntryBody::Action(ProcAction::FileEdit { files, .. }) = item.body else {
+            return Ok(None);
+        };
+        let Some(file) = files.into_iter().find(|file| file.path == diff.path) else {
+            return Ok(None);
+        };
+        if render_file {
+            use octoii_core::FileRef;
+            let Some(patch) = file.patch else {
+                return Ok(None);
+            };
+            let kind = BlockKind::File(FileRef {
+                path: file.path.clone(),
+                revision: Some(format!("{}:{}", proc.id, diff.seq)),
+            });
+            return Ok(Some(MountedBlock {
+                pane: PaneRef {
+                    block: BlockRef::for_kind(proc.session_id, &kind),
+                    kind,
+                    owner: proc.instance(),
+                    source_cursor: view.cursor().clone(),
+                    recorded: Some(diff.clone()),
+                },
+                title: file.path,
+                text: Some(patch.after),
+            }));
+        }
+        let mut text = String::new();
+        for line in file.lines {
+            let prefix = match line.kind {
+                DiffLineKind::Added => '+',
+                DiffLineKind::Removed => '-',
+                DiffLineKind::Context => ' ',
+            };
+            writeln!(text, "{prefix}{}", line.text).expect("writing to String is infallible");
+        }
+        if text.is_empty()
+            && let Some(patch) = file.patch
+        {
+            text = patch.after;
+        }
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let kind = BlockKind::Diff(file.diff.unwrap_or_else(|| DiffRef {
+            path: file.path.clone(),
+            base_revision: None,
+            head_revision: None,
+        }));
+        Ok(Some(MountedBlock {
+            pane: PaneRef {
+                block: BlockRef::recorded_diff(proc.session_id, proc.id, diff.seq, &diff.path),
+                kind,
+                owner: proc.instance(),
+                source_cursor: view.cursor().clone(),
+                recorded: Some(diff.clone()),
+            },
+            title: file.path,
+            text: Some(text),
+        }))
+    }
+
+    pub(crate) async fn verifies_cursor(&self, session: SessionId, from: &Cursor) -> Result<bool> {
+        let advanced = self
+            .volumes
+            .advance(Volume::Session(session.0), from)
+            .await?;
+        Ok(matches!(
+            advanced,
+            AdvanceOutcome::UpToDate | AdvanceOutcome::Advanced(_)
+        ))
+    }
+
+    async fn commit(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<()> {
+        let lease = self
+            .volumes
+            .acquire_lease(volume, LEASE_MS)
+            .await
+            .map_err(RpcError::Store)?;
+        let view = self
+            .volumes
+            .open_view(volume)
+            .await
+            .map_err(RpcError::Store)?;
+        self.volumes
+            .commit(volume, &lease, Some(view.cursor()), writes)
+            .await
+            .map_err(RpcError::Store)?;
+        Ok(())
+    }
+
+    pub(crate) fn binding_path(&self, proc: ProcId) -> PathBuf {
+        self.bindings.join(proc.to_string())
+    }
+
+    pub(crate) fn load_binding(&self, proc: ProcId) -> Result<Option<LocalBinding>> {
+        files::read(&self.binding_path(proc), BINDING_RECORD_LIMIT)
+            .map_err(host_error)?
+            .map(|bytes| decode(&bytes))
+            .transpose()
+    }
+
+    pub(crate) fn write_binding(&self, binding: &LocalBinding) -> Result<()> {
+        Self::write_binding_at(&self.binding_path(binding.state.instance.proc_id), binding)
+    }
+
+    pub(crate) fn write_binding_at(path: &Path, binding: &LocalBinding) -> Result<()> {
+        let bytes = postcard::to_stdvec(binding).map_err(host_error)?;
+        files::publish(path, &bytes).map_err(host_error)
+    }
+}
+
+fn configured_native_library() -> Result<NativeSiphon> {
+    load_pack_library(&std::env::current_exe().map_err(host_error)?)
+        .map_err(|error| host_error(format_args!("cannot load pinned Siphon library: {error}")))
+}
+
+#[derive(Clone)]
+pub(crate) struct PendingDispatch {
+    pub(crate) id: DispatchId,
+    lease: LeaseGuard,
+    pub(crate) approved_until: Option<u64>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct DispatchRecord {
+    owner: ProcInstance,
+    digest: [u8; 32],
+    epoch: u64,
+    status: Option<NoticeKind>,
+}
+
+fn pending_key(proc: ProcId) -> Bytes {
+    StoreKey::Driver {
+        proc: proc.0,
+        key: b"pending-dispatch",
+    }
+    .encode()
+}
+
+#[derive(Deserialize, Serialize)]
+struct HostArtifact {
+    owner: ProcInstance,
+    title: String,
+    text: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredAdmission {
+    policy: ProcPolicy,
+    stopping: bool,
+}
+
+fn policies(snapshot: &KernelSnapshot) -> BTreeMap<ProcInstance, &ProcPolicy> {
+    snapshot
+        .policies
+        .iter()
+        .map(|policy| (policy.instance, policy))
+        .collect()
+}
+
+fn put(key: Bytes, value: &impl Serialize) -> Result<WriteOp> {
+    let value = postcard::to_stdvec(value).map_err(host_error)?;
+    Ok(WriteOp::Put {
+        key,
+        value: Bytes::from(value),
+        blobs: Vec::new(),
+    })
+}
+
+pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let (value, remaining) = postcard::take_from_bytes(bytes).map_err(host_error)?;
+    if !remaining.is_empty() {
+        return Err(invalid_store("unexpected trailing Proc data"));
+    }
+    Ok(value)
+}
+
+fn invalid_store(reason: &str) -> RpcError {
+    RpcError::Store(StoreError::InvalidOperation {
+        reason: reason.into(),
+    })
+}
+
+pub(crate) fn host_error(error: impl std::fmt::Display) -> RpcError {
+    RpcError::Host {
+        message: error.to_string(),
+    }
+}
+
+pub(crate) fn service_error(error: RpcError) -> io::Error {
+    io::Error::other(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use super::*;
+    use octoii_client::scoped_reader::ScopedReader;
+    use octoii_core::{WorkspaceId, WorkspaceIdentity};
+    use octoii_storage::{UnsupportedOperation, VolumeReader};
+
+    #[tokio::test]
+    async fn file_and_diff_bind_to_the_exact_committed_recording() {
+        use octoii_client::rpc::{AnchoredDraft, CiteRange};
+        use octoii_core::{
+            AccessMode, AccountSource, DiffLine, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
+            ProcAction, ProcKind, ProcState, RunId, WorkMode,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let mut store = SessionLedger::open(&profile).await.unwrap();
+        let session = SessionId([8; 16]);
+        store
+            .write_session(&SessionRecord {
+                id: session,
+                workspace: WorkspaceId([7; 16]),
+                title: "Recording".into(),
+                created_ms: 1,
+            })
+            .await
+            .unwrap();
+        let proc = ProcRecord {
+            id: ProcId([6; 16]),
+            instance_gen: 2,
+            session_id: session,
+            display_ref: "p1".into(),
+            alias: None,
+            kind: ProcKind::Agent,
+            spawned_by: None,
+            host: profile.host_id(),
+            driver: DriverKind::Builtin,
+            account_source: AccountSource::Default,
+            access_mode: AccessMode::Ask,
+            work_mode: WorkMode::Execute,
+            state: ProcState::Idle,
+            cwd_hint: String::new(),
+            created_ms: 1,
+            exited_ms: None,
+        };
+        let file = RecordedFile {
+            proc: proc.id,
+            seq: 1,
+            path: "src/widget.rs".into(),
+        };
+        let item = ProcEntry {
+            key: EntryKey {
+                run_id: RunId("run".into()),
+                entry_id: EntryId("edit".into()),
+            },
+            dispatch_id: None,
+            revision: 1,
+            body: EntryBody::Action(ProcAction::FileEdit {
+                files: vec![FileEdit {
+                    path: file.path.clone(),
+                    previous_path: None,
+                    diff: None,
+                    patch: Some(FilePatch {
+                        before: Some("before".into()),
+                        after: "after\n".into(),
+                    }),
+                    lines: vec![DiffLine {
+                        kind: DiffLineKind::Added,
+                        line: 1,
+                        text: "after".into(),
+                    }],
+                }],
+                state: ExecState::Completed,
+                unified_patch: None,
+            }),
+        };
+        let key = StoreKey::Log {
+            proc: proc.id.0,
+            seq: file.seq,
+        }
+        .encode();
+        store
+            .commit(Volume::Session(session.0), vec![put(key, &item).unwrap()])
+            .await
+            .unwrap();
+        let diff = store
+            .controlled_recording(&proc, &file, false)
+            .await
+            .unwrap()
+            .unwrap();
+        let contents = store
+            .controlled_recording(&proc, &file, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(diff.text.as_deref(), Some("+after\n"));
+        assert_eq!(contents.text.as_deref(), Some("after\n"));
+        assert_ne!(contents.pane.block, diff.pane.block);
+        let draft = AnchoredDraft::cite(&diff, CiteRange { start: 1, end: 6 }).unwrap();
+        assert_eq!(draft.excerpt, "after");
+        assert_eq!(draft.pane.recorded.as_ref(), Some(&file));
+        let forged = RecordedFile {
+            path: "src/other.rs".into(),
+            ..file
+        };
+        assert!(
+            store
+                .controlled_recording(&proc, &forged, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let host = profile.host_id();
+        let workspace = WorkspaceRegistration {
+            id: WorkspaceId([61; 16]),
+            root: directory.path().into(),
+            generation: 1,
+            identity: WorkspaceIdentity {
+                device: 1,
+                inode: 2,
+            },
+        };
+        let session = SessionRecord {
+            id: SessionId([67; 16]),
+            workspace: workspace.id,
+            title: "Restart".into(),
+            created_ms: 1,
+        };
+        let mut store = SessionLedger::open(&profile).await.unwrap();
+        store.write_workspaces(&[workspace]).unwrap();
+        store.write_session(&session).await.unwrap();
+        let scope = store.volumes.volume_id(Volume::Session(session.id.0));
+        let observer = configured_native_library()
+            .unwrap()
+            .open_read_only(&directory.path().join("proc.v1/pack"))
+            .unwrap();
+        let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
+        let head = wire.as_slice().to_vec();
+        drop(store);
+        drop(profile);
+
+        let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
+        let store = SessionLedger::open(&profile).await.unwrap();
+        let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
+        assert_eq!(wire.as_slice(), head);
+        let kernel = store.load_kernel(host).await.unwrap();
+        assert_eq!(kernel.sessions().collect::<Vec<_>>(), [&session]);
+        drop(store);
+
+        let reader =
+            ScopedReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
+        let snapshot = reader.workbench(profile.clock().now_ms()).await.unwrap();
+        assert_eq!(snapshot.sessions, std::slice::from_ref(&session));
+        assert!(snapshot.pending[&session.id].is_empty());
+        let authorized = reader
+            .open_volume(ScopedVolume::Session(session.id))
+            .unwrap();
+        assert!(reader.open_volume(ScopedVolume::Memory).is_ok());
+        assert!(matches!(
+            authorized
+                .open_view(authorized.volume_id(Volume::Secrets))
+                .await,
+            Err(StoreError::Unauthorized)
+        ));
+        assert!(
+            reader
+                .open_volume(ScopedVolume::Session(SessionId([99; 16])))
+                .is_err()
+        );
+        let grants = directory.path().join(PROFILE_DIR).join(READER_DIR);
+        assert!(!grants.join("secrets").exists());
+        let valid = grants.join(ScopedVolume::Session(session.id).record());
+        files::publish(
+            &valid,
+            &std::fs::read(grants.join(ScopedVolume::Catalog.record())).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            reader.open_volume(ScopedVolume::Session(session.id)),
+            Err(octoii_client::scoped_reader::Error::Store(
+                StoreError::IntegrityViolation(_)
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn unavailable_hub_blocks_daemon_open_but_cached_desktop_grant_still_reads() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let store = SessionLedger::open(&profile).await.unwrap();
+        let catalog = store.volumes.volume_id(Volume::Catalog);
+        let sessions = Vec::<SessionId>::new();
+        store
+            .commit(
+                Volume::Catalog,
+                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &sessions).unwrap()],
+            )
+            .await
+            .unwrap();
+        drop(store);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = format!(
+            r#"{{"{}":"https://{address}/sync"}}"#,
+            hex::encode(catalog.0)
+        );
+        files::publish(
+            &directory
+                .path()
+                .join(PROFILE_DIR)
+                .join("hub-endpoints.json"),
+            config.as_bytes(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            SessionLedger::open(&profile).await,
+            Err(RpcError::Store(StoreError::Unsupported {
+                operation: UnsupportedOperation::Sync,
+            }))
+        ));
+        let reader =
+            ScopedReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
+        let cache = reader.open_volume(ScopedVolume::Catalog).unwrap();
+        let view = cache.open_view(catalog).await.unwrap();
+        let value = view.get(CATALOG_SESSION_INDEX).await.unwrap().unwrap();
+        assert_eq!(decode::<Vec<SessionId>>(&value).unwrap(), sessions);
+    }
+
+    #[tokio::test]
+    async fn opening_with_a_local_volume_image_preserves_it_and_requires_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let private = profile.directory().join("proc.v1");
+        let local_image_dir = private.join("volumes");
+        files::private_directory(&private).unwrap();
+        files::private_directory(&local_image_dir).unwrap();
+        let image = local_image_dir.join("volumes.v1");
+        std::fs::write(&image, b"existing image").unwrap();
+
+        assert!(matches!(
+            SessionLedger::open(&profile).await,
+            Err(RpcError::Store(StoreError::InvalidOperation { reason }))
+                if reason.contains("requires migration")
+        ));
+        assert_eq!(std::fs::read(image).unwrap(), b"existing image");
+        assert!(!private.join("pack").exists());
+    }
+}

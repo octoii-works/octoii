@@ -4,7 +4,7 @@
 
 ## Proc tool gateway
 
-Agents invoke bounded CodeMode through the daemon. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
+Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` transport. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
 
 | Method | Purpose |
 | --- | --- |

@@ -7,7 +7,6 @@ license.workspace = true
 description = "Agent-OS Proc kernel, authorization, driver contracts and tool vocabulary."
 
 [dependencies]
-crossbeam-queue = "0.3"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use octoii_core::proc_kernel::{
+use octoii_core::{
     BlockReason, DriverKind, ProcId, ProcKind, ProcRecord, ProcState, SessionRecord, WorkspaceId,
 };
 

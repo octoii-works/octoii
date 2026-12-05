@@ -4,7 +4,7 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
-use octoii_core::proc_kernel::{AccessMode, HostId, WorkspaceId};
+use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_daemon::exec_peer;
 use octoii_runtime::{ExecPeerGrant, LocalProfile};
 
@@ -73,7 +73,7 @@ impl PeerArgs {
         }
         let profile = LocalProfile::open(directory).await?;
         match self.command {
-            PeerCommand::Identity => println!("{}", HostId(profile.device_id().0)),
+            PeerCommand::Identity => println!("{}", profile.host_id()),
             PeerCommand::Address => {
                 println!(
                     "{}",

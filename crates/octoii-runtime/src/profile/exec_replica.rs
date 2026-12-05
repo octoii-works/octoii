@@ -1,5 +1,5 @@
 use ed25519_dalek::VerifyingKey;
-use octoii_core::proc_kernel::SessionId;
+use octoii_core::SessionId;
 use octoii_e2ee::{DeviceRoster, KeyEnvelope, Permission, ScopeId};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::PublicKey;

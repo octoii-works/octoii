@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use octoii_core::proc_kernel::{BlockRef, HostId, ProcRef, SessionId};
+use octoii_core::{BlockRef, HostId, ProcRef, SessionId};
 
 use super::{ActionError, AgentModePreset, ChromeMode, NavTarget, PaneContent, PaneId, SplitRatio};
 

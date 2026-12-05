@@ -35,7 +35,7 @@ struct ConnectedDesktop {
     application: AppDefinition,
     directory: PathBuf,
     daemon: PathBuf,
-    display: octoii_ui::stage::DisplayMount,
+    display: octoii_ui::stage::WindowMount,
     terminal: terminal::TerminalMount,
 }
 
@@ -112,7 +112,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
     let terminal = terminal::TerminalMount::default();
-    let display = octoii_ui::stage::DisplayMount::default().with_terminal({
+    let display = octoii_ui::stage::WindowMount::default().with_terminal({
         let terminal = terminal.clone();
         move |b, pane| terminal.mount(b, pane)
     });
@@ -328,13 +328,13 @@ impl ShellHook for WindowHooks {
 
 fn open_profile(directory: &Path, daemon: &Path) -> Result<(), Box<dyn std::error::Error>> {
     if directory
-        .join(octoii_client::profile::IDENTITY_FILE)
+        .join(octoii_runtime::profile::IDENTITY_FILE)
         .is_file()
     {
         return Ok(());
     }
     if !empty_or_missing(directory)? {
-        return Err(octoii_client::Error::Uninitialized.into());
+        return Err(octoii_runtime::profile::UninitializedProfile.into());
     }
     let output = Command::new(daemon)
         .arg("--data-dir")
@@ -584,8 +584,8 @@ mod tests {
         fs::write(directory.path().join("existing-data"), "keep").unwrap();
         let error = open_profile(directory.path(), Path::new("unused")).unwrap_err();
         assert!(matches!(
-            error.downcast_ref::<octoii_client::Error>(),
-            Some(octoii_client::Error::Uninitialized)
+            error.downcast_ref::<octoii_runtime::profile::UninitializedProfile>(),
+            Some(octoii_runtime::profile::UninitializedProfile)
         ));
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
     }

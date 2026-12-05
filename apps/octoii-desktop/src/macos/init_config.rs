@@ -10,7 +10,7 @@ use std::{
 
 use octara::{AppDefinition, prelude::*};
 use octoii_script::{EntryPoint, Host, Limits, Progress, RunOptions, Script, SourceFormat};
-use octoii_ui::stage::{DisplayMount, LayoutShortcut, apply_layout_shortcut};
+use octoii_ui::stage::{LayoutShortcut, WindowMount, apply_layout_shortcut};
 use serde::Deserialize;
 
 const REVIEW_COMMAND: &str = "octoii.desktop.review-init";
@@ -78,12 +78,12 @@ impl fmt::Display for Installed {
     }
 }
 
-pub(super) fn add_menu(app: AppDefinition, display: &DisplayMount) -> AppDefinition {
+pub(super) fn add_menu(app: AppDefinition, display: &WindowMount) -> AppDefinition {
     let path = std::env::home_dir().map(|home| home.join(".config/octoii/init.ts"));
     with_menu(app, display, path)
 }
 
-fn with_menu(app: AppDefinition, display: &DisplayMount, path: Option<PathBuf>) -> AppDefinition {
+fn with_menu(app: AppDefinition, display: &WindowMount, path: Option<PathBuf>) -> AppDefinition {
     app.map_windows({
         let display = display.clone();
         move |window| {
@@ -94,7 +94,7 @@ fn with_menu(app: AppDefinition, display: &DisplayMount, path: Option<PathBuf>) 
     })
 }
 
-fn mount(b: &mut BuildCx<'_>, display: DisplayMount, path: Option<PathBuf>) -> El {
+fn mount(b: &mut BuildCx<'_>, display: WindowMount, path: Option<PathBuf>) -> El {
     let window = b.window();
     let installed = b.signal(Installed::default());
     let revision = b.signal(0_u64);
@@ -273,7 +273,7 @@ mod tests {
             runtime::{HostCommand, Input},
         };
         use octara_inspect::HeadlessDriver;
-        use octoii_client::ui_os::{DisplayCommand, DisplayMode, DisplayReply};
+        use octoii_client::rpc::{WindowCommand, WindowMode, WindowReply};
         use octoii_ui::stage::display_command;
 
         let directory = tempfile::tempdir().unwrap();
@@ -285,7 +285,7 @@ mod tests {
         ] }"#,
         )
         .unwrap();
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(with_menu(
@@ -298,16 +298,15 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::ToggleStage {
+            WindowCommand::ToggleStage {
                 scope: None,
                 focus: false,
             },
         )
         .unwrap();
         let mode = |driver: &mut HeadlessDriver| {
-            let (DisplayReply::Status(status), _) =
-                display_command(&display, driver.app_mut(), window, DisplayCommand::Status)
-                    .unwrap()
+            let (WindowReply::Status(status), _) =
+                display_command(&display, driver.app_mut(), window, WindowCommand::Status).unwrap()
             else {
                 panic!("missing status");
             };
@@ -326,7 +325,7 @@ mod tests {
         };
 
         key(&mut driver);
-        assert_eq!(mode(&mut driver), DisplayMode::Stage);
+        assert_eq!(mode(&mut driver), WindowMode::Stage);
         driver
             .dispatch(
                 window,
@@ -350,7 +349,7 @@ mod tests {
             .expect("native confirmation was requested");
         std::fs::write(path, r#"export default { shortcuts: [] }"#).unwrap();
         key(&mut driver);
-        assert_eq!(mode(&mut driver), DisplayMode::Stage);
+        assert_eq!(mode(&mut driver), WindowMode::Stage);
 
         driver
             .dispatch(
@@ -362,7 +361,7 @@ mod tests {
             )
             .unwrap();
         key(&mut driver);
-        assert_eq!(mode(&mut driver), DisplayMode::Full);
+        assert_eq!(mode(&mut driver), WindowMode::Full);
     }
 
     #[test]

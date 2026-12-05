@@ -1,6 +1,6 @@
 # Provider adapters
 
-The daemon supports `Direct`, `Acp`, and `Builtin` structured drivers. All three publish normalized Proc entries. A native terminal tool can instead run inside a `Pty` Proc and attach through the terminal protocol. [Proc kernel RFC](rfcs/0001-agent-os-proc-kernel.md)
+The daemon starts the structured adapters through the `ProcDriver` contract. It supports `Direct`, `Acp`, and `Builtin` structured drivers. All three publish normalized Proc entries. A native terminal tool can instead run inside a `Pty` Proc and attach through the terminal protocol. [Proc kernel RFC](rfcs/0001-agent-os-proc-kernel.md)
 
 ## Direct and ACP
 

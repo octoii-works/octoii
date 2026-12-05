@@ -1,8 +1,8 @@
 //! Proc-bound request authentication for `octoii/exec/v1`.
 
 use bytes::Bytes;
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use octoii_core::proc_kernel::{AccessMode, HostId, ProcInstance, SessionId, WorkspaceId};
+use ed25519_dalek::{Signature, Signer, SigningKey};
+use octoii_core::{AccessMode, HostId, ProcInstance, SessionId, WorkspaceId};
 use octoii_sandbox::remote::{MAX_REMOTE_FRAME_LEN, RemoteEffectKey, RemoteFrame};
 use serde::{Deserialize, Serialize};
 
@@ -86,7 +86,11 @@ impl ExecRequest {
         signer: &SigningKey,
         frame: &RemoteFrame,
     ) -> Result<Self, ExecProtocolError> {
-        if fence.authority.writer.0 != signer.verifying_key().to_bytes() {
+        if !fence
+            .authority
+            .writer
+            .matches_verifying_key(&signer.verifying_key())
+        {
             return Err(ExecProtocolError::InvalidSignature);
         }
         let mut request = Self {
@@ -136,8 +140,9 @@ impl ExecRequest {
         if self.fence.authority.writer != peer {
             return Err(ExecProtocolError::InvalidSignature);
         }
-        let verifier =
-            VerifyingKey::from_bytes(&peer.0).map_err(|_| ExecProtocolError::InvalidSignature)?;
+        let verifier = peer
+            .verifying_key()
+            .map_err(|_| ExecProtocolError::InvalidSignature)?;
         let signature = Signature::from_slice(self.signature.as_flattened())
             .map_err(|_| ExecProtocolError::InvalidSignature)?;
         verifier
@@ -181,7 +186,11 @@ impl ExecExit {
     }
 
     pub fn sign(&self, signer: &SigningKey) -> Result<Bytes, ExecProtocolError> {
-        if signer.verifying_key().to_bytes() != self.target.executor.0 {
+        if !self
+            .target
+            .executor
+            .matches_verifying_key(&signer.verifying_key())
+        {
             return Err(ExecProtocolError::InvalidSignature);
         }
         let mut wire = EXIT_TAG.to_vec();
@@ -199,8 +208,9 @@ impl ExecExit {
         let (signed, signature) = payload
             .split_last_chunk::<64>()
             .ok_or(ExecProtocolError::InvalidEnvelope)?;
-        let verifier =
-            VerifyingKey::from_bytes(&sender.0).map_err(|_| ExecProtocolError::InvalidSignature)?;
+        let verifier = sender
+            .verifying_key()
+            .map_err(|_| ExecProtocolError::InvalidSignature)?;
         verifier
             .verify_strict(signed, &Signature::from_bytes(signature))
             .map_err(|_| ExecProtocolError::InvalidSignature)?;
@@ -219,13 +229,13 @@ impl ExecExit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::ProcId;
+    use octoii_core::ProcId;
     use octoii_sandbox::remote::RemoteRequest;
 
     #[test]
     fn rejects_replayed_and_tampered_origin_fences() {
         let key = SigningKey::from_bytes(&[1; 32]);
-        let peer = HostId(key.verifying_key().to_bytes());
+        let peer = HostId::from_verifying_key(&key.verifying_key());
         let target = ExecTarget {
             executor: HostId([2; 32]),
             session: SessionId([3; 16]),
@@ -301,7 +311,7 @@ mod tests {
         ));
 
         let executor = SigningKey::from_bytes(&[2; 32]);
-        let receiver = HostId(executor.verifying_key().to_bytes());
+        let receiver = HostId::from_verifying_key(&executor.verifying_key());
         let exit = ExecExit {
             target: ExecTarget {
                 executor: receiver,

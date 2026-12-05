@@ -4,8 +4,12 @@ mod approval;
 mod builtin_model;
 mod clock;
 #[cfg(unix)]
+mod daemon_launch;
+#[cfg(unix)]
 mod hub_transport;
-mod profile;
+pub mod profile;
+#[cfg(unix)]
+pub use daemon_launch::ensure_daemon;
 
 #[cfg(unix)]
 pub use approval::{ApprovalReview, DeviceApprover};

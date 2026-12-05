@@ -4,11 +4,11 @@ use std::{cell::Cell, rc::Rc, sync::Arc};
 
 use octara::{App as OctaraApp, AppError, prelude::*, tree::NodeId};
 use octara_kit::{ControlSize, button, text_field};
-use octoii_client::ui_os::{
-    AnchoredDraft, BlockPlacement, CiteRange, ControlledBlock, DisplayCommand, DisplayMode,
-    DisplayReply, DisplayStatus, PaneRef, SessionId, UiError,
+use octoii_client::rpc::{
+    AnchoredDraft, BlockPlacement, CiteRange, MountedBlock, PaneRef, SessionId, WindowCommand,
+    WindowError, WindowMode, WindowReply, WindowStatus,
 };
-use octoii_core::proc_kernel::{BlockKind, BlockRef};
+use octoii_core::{BlockKind, BlockRef};
 
 const PANE: &str = "stage-artifact-pane";
 const REGION: &str = "stage-artifact-region";
@@ -16,17 +16,17 @@ const CONTENT: &str = "stage-artifact-text";
 
 #[derive(Clone, PartialEq)]
 struct State {
-    mode: DisplayMode,
+    mode: WindowMode,
     follow: bool,
     follow_scope: Option<SessionId>,
-    blocks: [Option<Arc<ControlledBlock>>; 4],
+    blocks: [Option<Arc<MountedBlock>>; 4],
     focused: Option<BlockRef>,
 }
 
 impl Default for State {
     fn default() -> Self {
         Self {
-            mode: DisplayMode::Full,
+            mode: WindowMode::Full,
             follow: false,
             follow_scope: None,
             blocks: Default::default(),
@@ -36,14 +36,14 @@ impl Default for State {
 }
 
 impl State {
-    fn visible(&self) -> impl Iterator<Item = &Arc<ControlledBlock>> {
+    fn visible(&self) -> impl Iterator<Item = &Arc<MountedBlock>> {
         self.blocks
             .iter()
             .flatten()
-            .filter(|_| self.mode == DisplayMode::Stage)
+            .filter(|_| self.mode == WindowMode::Stage)
     }
 
-    fn check_scope(&self, scope: Option<SessionId>) -> Result<(), UiError> {
+    fn check_scope(&self, scope: Option<SessionId>) -> Result<(), WindowError> {
         if let Some(scope) = scope
             && self
                 .blocks
@@ -51,12 +51,12 @@ impl State {
                 .flatten()
                 .any(|block| block.pane.block.session_id != scope)
         {
-            return Err(UiError::Unauthorized);
+            return Err(WindowError::Unauthorized);
         }
         Ok(())
     }
 
-    fn put(&mut self, block: ControlledBlock, place: BlockPlacement, focus: bool) {
+    fn put(&mut self, block: MountedBlock, place: BlockPlacement, focus: bool) {
         let index = slot(place);
         let id = block.pane.block;
         let terminal = matches!(block.pane.kind, BlockKind::Terminal(_));
@@ -82,14 +82,14 @@ impl State {
         }
     }
 
-    fn status(&self) -> DisplayStatus {
+    fn status(&self) -> WindowStatus {
         let panes: Vec<_> = self.visible().map(|block| block.pane.clone()).collect();
         let pane = panes
             .iter()
             .find(|pane| Some(pane.block) == self.focused)
             .or_else(|| panes.first())
             .cloned();
-        DisplayStatus {
+        WindowStatus {
             mode: self.mode,
             follow: self.follow,
             pane,
@@ -147,7 +147,7 @@ pub(crate) struct StageView(Stage);
 
 /// Main-thread binding shared by the native host and the mounted Stage root.
 #[derive(Clone, Default)]
-pub struct DisplayMount {
+pub struct WindowMount {
     stage: Rc<Cell<Option<(WindowId, Stage)>>>,
     pub(crate) workbench: crate::workbench::WorkbenchMount,
     terminal: Option<Rc<TerminalRenderer>>,
@@ -155,7 +155,7 @@ pub struct DisplayMount {
 
 type TerminalRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El;
 
-impl DisplayMount {
+impl WindowMount {
     pub fn with_terminal(
         mut self,
         renderer: impl for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El + 'static,
@@ -172,7 +172,7 @@ impl DisplayMount {
 }
 
 impl StageView {
-    pub(crate) fn bind(b: &mut BuildCx<'_>, display: DisplayMount) -> Self {
+    pub(crate) fn bind(b: &mut BuildCx<'_>, display: WindowMount) -> Self {
         let stage = Stage {
             state: b.signal(State::default()),
             selection: b.signal(None),
@@ -195,19 +195,15 @@ impl StageView {
 
     pub(crate) fn open(self, w: &mut WriteCx<'_>) {
         let mut state = w.get(self.0.state);
-        state.mode = DisplayMode::Stage;
+        state.mode = WindowMode::Stage;
         w.set_if_changed(self.0.state, state);
     }
 
     pub(crate) fn visible(self, r: &mut ReadCx<'_>) -> bool {
-        r.with(self.0.state, |state| state.mode == DisplayMode::Stage)
+        r.with(self.0.state, |state| state.mode == WindowMode::Stage)
     }
 
-    pub(crate) fn view(
-        self,
-        display: DisplayMount,
-        workbench: crate::workbench::Workbench,
-    ) -> View {
+    pub(crate) fn view(self, display: WindowMount, workbench: crate::workbench::Workbench) -> View {
         let stage = self.0;
         show(
             move |r| self.visible(r),
@@ -232,7 +228,7 @@ impl StageView {
                                     .test_id("stage-exit")
                                     .on_tap(move |w| {
                                         let mut state = w.get(stage.state);
-                                        state.mode = DisplayMode::Full;
+                                        state.mode = WindowMode::Full;
                                         w.set_if_changed(stage.state, state);
                                         w.set_if_changed(stage.selection, None);
                                     }),
@@ -365,7 +361,7 @@ fn block_view(
 
 fn block_content(
     b: &mut BuildCx<'_>,
-    block: &ControlledBlock,
+    block: &MountedBlock,
     terminal: Option<&Rc<TerminalRenderer>>,
     workbench: crate::workbench::Workbench,
 ) -> View {
@@ -416,7 +412,7 @@ fn block_content(
     }
 }
 
-struct ArtifactView(Option<Arc<ControlledBlock>>);
+struct ArtifactView(Option<Arc<MountedBlock>>);
 
 impl PartialEq for ArtifactView {
     fn eq(&self, other: &Self) -> bool {
@@ -626,8 +622,8 @@ impl Stage {
     }
 }
 
-fn host_error(error: AppError) -> UiError {
-    UiError::Host {
+fn host_error(error: AppError) -> WindowError {
+    WindowError::Host {
         message: error.to_string(),
     }
 }
@@ -640,7 +636,7 @@ pub enum LayoutShortcut {
 }
 
 pub fn apply_layout_shortcut(
-    display: &DisplayMount,
+    display: &WindowMount,
     w: &mut WriteCx<'_>,
     window: WindowId,
     action: LayoutShortcut,
@@ -658,7 +654,7 @@ pub fn apply_layout_shortcut(
     let mut state = w.get(stage.state);
     match action {
         LayoutShortcut::ClosePeek => state.blocks[slot(BlockPlacement::Peek)] = None,
-        LayoutShortcut::ShowWorkbench => state.mode = DisplayMode::Full,
+        LayoutShortcut::ShowWorkbench => state.mode = WindowMode::Full,
     }
     w.set_if_changed(stage.state, state);
     w.set_if_changed(stage.selection, None);
@@ -666,19 +662,21 @@ pub fn apply_layout_shortcut(
 
 /// Applies an authorized display command and returns whether it requests native focus.
 pub fn display_command(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window: WindowId,
-    command: DisplayCommand,
-) -> Result<(DisplayReply, bool), UiError> {
-    let stage = display.stage(window).ok_or(UiError::DisplayUnavailable)?;
+    command: WindowCommand,
+) -> Result<(WindowReply, bool), WindowError> {
+    let stage = display
+        .stage(window)
+        .ok_or(WindowError::WindowUnavailable)?;
     app.update_window(window, |w| {
         let mut state = w.get(stage.state);
         let activate = match command {
-            DisplayCommand::Status => {
-                return Ok((DisplayReply::Status(Box::new(state.status())), false));
+            WindowCommand::Status => {
+                return Ok((WindowReply::Status(Box::new(state.status())), false));
             }
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block,
                 place,
                 focus,
@@ -686,7 +684,7 @@ pub fn display_command(
             } => {
                 let pane = block.pane.clone();
                 state.put(block, place, focus);
-                if state.mode == DisplayMode::Full {
+                if state.mode == WindowMode::Full {
                     state.check_scope(scope)?;
                 }
                 if matches!(pane.kind, BlockKind::Agent(_))
@@ -694,12 +692,12 @@ pub fn display_command(
                 {
                     workbench.select_block(w, &pane);
                 }
-                state.mode = DisplayMode::Stage;
+                state.mode = WindowMode::Stage;
                 focus
             }
-            DisplayCommand::Focus { pane } => {
+            WindowCommand::Focus { pane } => {
                 if !state.visible().any(|block| block.pane == pane) {
-                    return Err(UiError::PaneChanged);
+                    return Err(WindowError::PaneChanged);
                 }
                 state.focused = Some(pane.block);
                 if matches!(pane.kind, BlockKind::Agent(_))
@@ -709,21 +707,21 @@ pub fn display_command(
                 }
                 true
             }
-            DisplayCommand::ToggleStage { scope, focus } => {
+            WindowCommand::ToggleStage { scope, focus } => {
                 state.check_scope(scope)?;
                 if state.follow
                     && let Some(session) = scope
                 {
                     state.follow_scope = Some(session);
                 }
-                state.mode = if state.mode == DisplayMode::Stage {
-                    DisplayMode::Full
+                state.mode = if state.mode == WindowMode::Stage {
+                    WindowMode::Full
                 } else {
-                    DisplayMode::Stage
+                    WindowMode::Stage
                 };
                 focus
             }
-            DisplayCommand::StageFollow {
+            WindowCommand::StageFollow {
                 enabled,
                 scope,
                 focus,
@@ -733,7 +731,7 @@ pub fn display_command(
                 state.follow_scope = if enabled { scope } else { None };
                 focus
             }
-            DisplayCommand::FollowBlock(artifact) => {
+            WindowCommand::FollowBlock(artifact) => {
                 if !state.follow
                     || state
                         .follow_scope
@@ -743,13 +741,13 @@ pub fn display_command(
                             && block.pane.owner == artifact.pane.owner
                     })
                 {
-                    return Ok((DisplayReply::Ack, false));
+                    return Ok((WindowReply::Ack, false));
                 }
                 state.put(artifact, BlockPlacement::Replace, false);
                 false
             }
-            DisplayCommand::Capture { .. } => {
-                return Err(UiError::CaptureUnavailable);
+            WindowCommand::Capture { .. } => {
+                return Err(WindowError::CaptureUnavailable);
             }
         };
         w.set_if_changed(stage.state, state);
@@ -757,13 +755,13 @@ pub fn display_command(
         if activate {
             w.focus_window(window);
         }
-        Ok((DisplayReply::Ack, activate))
+        Ok((WindowReply::Ack, activate))
     })
     .map_err(host_error)?
 }
 
 pub fn agent_sessions(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window: WindowId,
 ) -> Result<std::collections::BTreeSet<SessionId>, AppError> {
@@ -782,7 +780,7 @@ pub fn agent_sessions(
 }
 
 pub fn active_terminal_pane(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window: WindowId,
 ) -> Result<Option<PaneRef>, AppError> {
@@ -801,14 +799,14 @@ pub fn active_terminal_pane(
 
 /// Returns the live, typed Stage subtree for this capture grant.
 pub fn capture_pane(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window_id: WindowId,
     pane: &PaneRef,
-) -> Result<NodeId, UiError> {
+) -> Result<NodeId, WindowError> {
     let stage = display
         .stage(window_id)
-        .ok_or(UiError::DisplayUnavailable)?;
+        .ok_or(WindowError::WindowUnavailable)?;
     let (artifact, security_active) = app
         .update_window(window_id, |w| {
             let artifact = w.with(stage.state, |state| {
@@ -821,24 +819,24 @@ pub fn capture_pane(
             (artifact, security_active)
         })
         .map_err(host_error)?;
-    let artifact = artifact.ok_or(UiError::PaneChanged)?;
+    let artifact = artifact.ok_or(WindowError::PaneChanged)?;
     let runtime = app.runtime();
     let window = runtime
         .window(window_id)
-        .ok_or(UiError::DisplayUnavailable)?;
+        .ok_or(WindowError::WindowUnavailable)?;
     let tree = window.tree();
     let modal = match (security_active, tree.front_modal()) {
         (false, None) => None,
         (true, Some(modal)) if tree.modal_layers().count() == 1 => {
             let [security] = tree.test_ids("host-security-surface") else {
-                return Err(UiError::CaptureUnavailable);
+                return Err(WindowError::CaptureUnavailable);
             };
             if !tree.subtree(modal).any(|node| node == *security) {
-                return Err(UiError::CaptureUnavailable);
+                return Err(WindowError::CaptureUnavailable);
             }
             Some(modal)
         }
-        _ => return Err(UiError::CaptureUnavailable),
+        _ => return Err(WindowError::CaptureUnavailable),
     };
     let safe = |node| {
         tree.is_shown(node)
@@ -852,15 +850,15 @@ pub fn capture_pane(
         BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Agent(_) | BlockKind::Browser(_)
     ) {
         let [node] = tree.test_ids(&pane_test_id("stage-block", pane)) else {
-            return Err(UiError::CaptureUnavailable);
+            return Err(WindowError::CaptureUnavailable);
         };
-        return safe(*node).then_some(*node).ok_or(UiError::PaneChanged);
+        return safe(*node).then_some(*node).ok_or(WindowError::PaneChanged);
     }
     let [node] = tree.test_ids(&pane_test_id(PANE, pane)) else {
-        return Err(UiError::CaptureUnavailable);
+        return Err(WindowError::CaptureUnavailable);
     };
     let [text] = tree.test_ids(&pane_test_id(CONTENT, pane)) else {
-        return Err(UiError::CaptureUnavailable);
+        return Err(WindowError::CaptureUnavailable);
     };
     if !safe(*node)
         || !tree.subtree(*node).any(|id| id == *text)
@@ -868,13 +866,13 @@ pub fn capture_pane(
             .text(*text)
             .is_none_or(|rendered| Some(rendered.text.as_ref()) != artifact.text.as_deref())
     {
-        return Err(UiError::PaneChanged);
+        return Err(WindowError::PaneChanged);
     }
     Ok(*node)
 }
 
 pub fn sync_selection(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window_id: WindowId,
 ) -> Result<(), AppError> {
@@ -933,7 +931,7 @@ pub fn sync_selection(
 }
 
 pub fn take_submission(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window: WindowId,
 ) -> Result<Option<Arc<AnchoredDraft>>, AppError> {
@@ -958,7 +956,7 @@ pub fn take_submission(
 }
 
 pub fn complete_submission(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut OctaraApp,
     window: WindowId,
     outcome: Result<(), String>,
@@ -986,7 +984,7 @@ mod tests {
     use octara::{model::input::HostReply, runtime::Input};
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 
-    fn artifact(id: u8, text: &str) -> ControlledBlock {
+    fn artifact(id: u8, text: &str) -> MountedBlock {
         serde_json::from_value(serde_json::json!({
             "pane": {
                 "block": {"session_id": vec![id;16], "id": vec![id+1;16]},
@@ -1020,24 +1018,22 @@ mod tests {
 
     #[test]
     fn leaving_stage_clears_terminal_observation() {
-        let display = DisplayMount::default().with_terminal(|_, _| text("Terminal viewport"));
+        let display = WindowMount::default().with_terminal(|_, _| text("Terminal viewport"));
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
             .unwrap()[0];
         let mut terminal = artifact(3, "");
         terminal.pane.kind = BlockKind::Terminal(terminal.pane.owner.proc_id);
-        terminal.pane.block = octoii_core::proc_kernel::BlockRef::for_kind(
-            terminal.pane.block.session_id,
-            &terminal.pane.kind,
-        );
+        terminal.pane.block =
+            octoii_core::BlockRef::for_kind(terminal.pane.block.session_id, &terminal.pane.kind);
         terminal.text = None;
         let pane = terminal.pane.clone();
         display_command(
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: terminal,
                 place: BlockPlacement::Replace,
                 focus: false,
@@ -1058,7 +1054,7 @@ mod tests {
 
     #[test]
     fn cited_utf8_range_keeps_its_exact_origin_after_follow_and_failed_send() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1069,7 +1065,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: origin.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
@@ -1116,7 +1112,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::StageFollow {
+            WindowCommand::StageFollow {
                 enabled: true,
                 scope: None,
                 focus: false,
@@ -1127,13 +1123,13 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::FollowBlock(following.clone()),
+            WindowCommand::FollowBlock(following.clone()),
         )
         .unwrap();
         assert!(!focus);
         assert!(matches!(
             capture_pane(&display, driver.app_mut(), window, &origin.pane),
-            Err(UiError::PaneChanged)
+            Err(WindowError::PaneChanged)
         ));
         assert!(capture_pane(&display, driver.app_mut(), window, &following.pane).is_ok());
         press(&mut driver, window, "stage-send-draft");
@@ -1167,7 +1163,7 @@ mod tests {
 
     #[test]
     fn stage_places_static_blocks_and_passive_opens_keep_the_focused_block() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1183,7 +1179,7 @@ mod tests {
                 &display,
                 driver.app_mut(),
                 window,
-                DisplayCommand::Open {
+                WindowCommand::Open {
                     block: block.clone(),
                     place: *place,
                     focus: false,
@@ -1193,8 +1189,8 @@ mod tests {
             .unwrap();
             assert!(!focused);
         }
-        let (DisplayReply::Status(status), _) =
-            display_command(&display, driver.app_mut(), window, DisplayCommand::Status).unwrap()
+        let (WindowReply::Status(status), _) =
+            display_command(&display, driver.app_mut(), window, WindowCommand::Status).unwrap()
         else {
             panic!("missing status")
         };
@@ -1209,7 +1205,7 @@ mod tests {
                 &display,
                 driver.app_mut(),
                 window,
-                DisplayCommand::Focus { pane: pane.clone() }
+                WindowCommand::Focus { pane: pane.clone() }
             )
             .unwrap()
             .1
@@ -1217,13 +1213,13 @@ mod tests {
         press(&mut driver, window, &pane_test_id("stage-close", pane));
         assert!(matches!(
             capture_pane(&display, driver.app_mut(), window, pane),
-            Err(UiError::PaneChanged)
+            Err(WindowError::PaneChanged)
         ));
     }
 
     #[test]
     fn scoped_controls_cannot_reveal_a_hidden_foreign_pane_or_follow_outside_scope() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1235,7 +1231,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: foreign.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
@@ -1247,25 +1243,25 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::ToggleStage {
+            WindowCommand::ToggleStage {
                 scope: None,
                 focus: false,
             },
         )
         .unwrap();
-        let (DisplayReply::Status(status), _) =
-            display_command(&display, driver.app_mut(), window, DisplayCommand::Status).unwrap()
+        let (WindowReply::Status(status), _) =
+            display_command(&display, driver.app_mut(), window, WindowCommand::Status).unwrap()
         else {
             panic!("missing status")
         };
-        assert_eq!(status.mode, DisplayMode::Full);
+        assert_eq!(status.mode, WindowMode::Full);
         assert!(status.pane.is_none());
         for command in [
-            DisplayCommand::ToggleStage {
+            WindowCommand::ToggleStage {
                 scope,
                 focus: false,
             },
-            DisplayCommand::StageFollow {
+            WindowCommand::StageFollow {
                 enabled: true,
                 scope,
                 focus: false,
@@ -1273,7 +1269,7 @@ mod tests {
         ] {
             assert!(matches!(
                 display_command(&display, driver.app_mut(), window, command),
-                Err(UiError::Unauthorized)
+                Err(WindowError::Unauthorized)
             ));
         }
         assert!(matches!(
@@ -1281,20 +1277,20 @@ mod tests {
                 &display,
                 driver.app_mut(),
                 window,
-                DisplayCommand::Open {
+                WindowCommand::Open {
                     block: home.clone(),
                     place: BlockPlacement::Right,
                     focus: false,
                     scope,
                 }
             ),
-            Err(UiError::Unauthorized)
+            Err(WindowError::Unauthorized)
         ));
         display_command(
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::Open {
+            WindowCommand::Open {
                 block: home.clone(),
                 place: BlockPlacement::Replace,
                 focus: false,
@@ -1306,7 +1302,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::StageFollow {
+            WindowCommand::StageFollow {
                 enabled: true,
                 scope,
                 focus: false,
@@ -1317,13 +1313,13 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::FollowBlock(foreign.clone()),
+            WindowCommand::FollowBlock(foreign.clone()),
         )
         .unwrap();
         assert!(capture_pane(&display, driver.app_mut(), window, &home.pane).is_ok());
         assert!(matches!(
             capture_pane(&display, driver.app_mut(), window, &foreign.pane),
-            Err(UiError::PaneChanged)
+            Err(WindowError::PaneChanged)
         ));
     }
 }

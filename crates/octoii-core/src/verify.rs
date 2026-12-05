@@ -11,9 +11,7 @@ pub enum VerificationError {
 }
 
 impl StateVerifier {
-    pub fn proc_kernel(
-        kernel: &crate::proc_kernel::Kernel,
-    ) -> Result<(), crate::proc_kernel::GateError> {
+    pub fn kernel(kernel: &crate::Kernel) -> Result<(), crate::GateError> {
         kernel.verify()
     }
 

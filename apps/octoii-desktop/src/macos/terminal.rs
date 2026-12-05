@@ -7,7 +7,7 @@ use octara::prelude::{
     Key, KeyEvent, LineHeight, Modifiers, Overflow, Rect, Signal, Styled, WriteCx, bind, canvas,
     hstack, keyed, text, vstack,
 };
-use octoii_core::proc_kernel::{TerminalAttachment, TerminalFrame, TerminalKey};
+use octoii_core::{TerminalAttachment, TerminalFrame, TerminalKey};
 use octoii_term::{
     PtySize,
     vt::{
@@ -409,7 +409,7 @@ fn ui_color([red, green, blue]: [u8; 3]) -> UiColor {
 #[cfg(test)]
 mod tests {
     use octara::prelude::CanvasOp;
-    use octoii_core::proc_kernel::{ProcId, ProcInstance, PtySize as ProcessSize, ViewerId};
+    use octoii_core::{ProcId, ProcInstance, PtySize as ProcessSize, ViewerId};
 
     use super::*;
 
@@ -647,7 +647,7 @@ mod tests {
         use octara::prelude::{AppDefinition, SemanticAction, WindowDefinition, WindowOptions};
         use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 
-        let pane: octoii_client::ui_os::PaneRef = serde_json::from_value(serde_json::json!({
+        let pane: octoii_client::rpc::PaneRef = serde_json::from_value(serde_json::json!({
             "block": {"session_id": vec![1; 16], "id": vec![2; 16]},
             "kind": {"terminal": vec![1; 16]},
             "owner": {"proc_id": vec![1; 16], "instance_gen": 1},
@@ -770,8 +770,8 @@ pub(super) struct TerminalMount {
 struct Mounted {
     id: u64,
     window: octara::runtime::WindowId,
-    block: octoii_core::proc_kernel::BlockRef,
-    owner: octoii_core::proc_kernel::ProcInstance,
+    block: octoii_core::BlockRef,
+    owner: octoii_core::ProcInstance,
     frame: Signal<Presented>,
     earlier: Signal<Option<u64>>,
     control: Signal<ControlState>,
@@ -990,7 +990,7 @@ impl std::fmt::Display for Presented {
 }
 
 impl TerminalMount {
-    pub(super) fn mount(&self, b: &mut BuildCx<'_>, pane: &octoii_client::ui_os::PaneRef) -> El {
+    pub(super) fn mount(&self, b: &mut BuildCx<'_>, pane: &octoii_client::rpc::PaneRef) -> El {
         let id = self.next_id.get().wrapping_add(1);
         self.next_id.set(id);
         let mounted = Mounted {
@@ -1090,7 +1090,7 @@ impl TerminalMount {
     pub(super) fn id(
         &self,
         window: octara::runtime::WindowId,
-        pane: &octoii_client::ui_os::PaneRef,
+        pane: &octoii_client::rpc::PaneRef,
     ) -> Option<u64> {
         self.mounted
             .get()
@@ -1147,7 +1147,7 @@ impl TerminalMount {
         &self,
         app: &mut octara::App,
         window: octara::runtime::WindowId,
-        pane: &octoii_client::ui_os::PaneRef,
+        pane: &octoii_client::rpc::PaneRef,
     ) -> Result<Option<u64>, octara::AppError> {
         let Some(mounted) = self.mounted.get().filter(|mounted| {
             mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
@@ -1167,9 +1167,9 @@ impl TerminalMount {
         &self,
         app: &mut octara::App,
         window: octara::runtime::WindowId,
-        pane: &octoii_client::ui_os::PaneRef,
+        pane: &octoii_client::rpc::PaneRef,
         before: u64,
-        mut page: octoii_client::ui_os::TerminalHistory,
+        mut page: octoii_client::rpc::TerminalHistory,
     ) -> Result<(), octara::AppError> {
         let Some(mounted) = self.mounted.get().filter(|mounted| {
             mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
@@ -1194,7 +1194,7 @@ impl TerminalMount {
         &self,
         app: &mut octara::App,
         window: octara::runtime::WindowId,
-        pane: &octoii_client::ui_os::PaneRef,
+        pane: &octoii_client::rpc::PaneRef,
         snapshot: TerminalSnapshot,
         history: Arc<[String]>,
         next_before: Option<u64>,

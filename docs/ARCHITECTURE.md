@@ -9,10 +9,10 @@ The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use 
 | Component | Responsibility |
 | --- | --- |
 | `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed Proc entries and Block identity. |
-| `octoii-daemon` | Resident runtime, authenticated IPC, leases, approval consumption and driver lifetimes. |
-| `octoii-storage` and `siphon-sdk` | Typed volume operations backed by the pinned Siphon C ABI. |
-| `octoii-runtime` | Embedded runtime and platform bindings for profiles, models and synchronization. |
-| `octoii-client` | Authenticated control calls and read-only volume projections. |
+| `octoii-daemon` | Resident `manager`, `ledger`, `hub` and `rpc` for driver lifetimes, fenced storage, subscriptions and authenticated local control. |
+| `octoii-storage` and `siphon-sdk` | Typed volume operations and `StoreKey` backed by the pinned Siphon C ABI. |
+| `octoii-runtime` | Embedded runtime and sole owner of profile credentials, model connections and synchronization. |
+| `octoii-client` | `OctoiiClient` for the `octoii/v1` socket and `ScopedReader` for read-only volume projections. |
 | `octoii-ui` | Shared Octara Workbench and Stage in one crate. |
 | `octoii-desktop` | Native window, Metal export, terminal rendering and trusted UI. |
 | `octoii-term` | PTY and terminal engine with an independently resident holder. |

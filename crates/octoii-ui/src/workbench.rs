@@ -6,15 +6,15 @@ use octara::prelude::*;
 use octara_kit::{ControlSize, DialogState, alert_dialog, button, list, list_item};
 use octoii_client::{
     projection::PendingState,
-    ui_os::{RecordedFile, WorkbenchSnapshot},
+    rpc::{RecordedFile, WorkbenchSnapshot},
 };
-use octoii_core::proc_kernel::{
+use octoii_core::{
     AccessMode, DriverKind, ProcInstance, ProcKind, ProcRecord, ProcState, SessionId,
 };
 
 use crate::approval::{APPROVAL_STATES, approval_label};
 use crate::entry_view::EntryView;
-use crate::stage::{DisplayMount, StageView};
+use crate::stage::{StageView, WindowMount};
 
 #[derive(Clone, Default)]
 pub(crate) struct WorkbenchMount(Rc<Cell<Option<(WindowId, Workbench)>>>);
@@ -83,7 +83,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WorkbenchMount) -> Workbench {
 
 /// Returns the Workbench selection for the background volume reader.
 pub fn selected_session(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
 ) -> Result<Option<SessionId>, AppError> {
@@ -94,7 +94,7 @@ pub fn selected_session(
 }
 
 pub fn selected_entries(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
 ) -> Result<Option<(ProcInstance, Option<u64>)>, AppError> {
@@ -123,7 +123,7 @@ pub fn selected_entries(
 
 /// Applies a verified volume snapshot without requesting window or keyboard focus.
 pub fn update(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
     snapshot: WorkbenchSnapshot,
@@ -165,7 +165,7 @@ fn selection(
 
 /// Takes the pending recorded Diff request for the authenticated display host.
 pub fn take_open_diff(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
 ) -> Result<Option<(SessionId, RecordedFile)>, AppError> {
@@ -177,7 +177,7 @@ pub fn take_open_diff(
 
 /// Takes the pending report request for transmission by the authenticated display host.
 pub fn take_open_report(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
 ) -> Result<Option<(SessionId, String)>, AppError> {
@@ -196,7 +196,7 @@ pub fn take_open_report(
 
 /// Records the host's result and clears the busy state.
 pub fn complete_open_report(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
     result: Result<(), String>,
@@ -219,17 +219,13 @@ impl Workbench {
         w.with(self.security, Option::is_some)
     }
 
-    pub(crate) fn select_block(self, w: &mut WriteCx<'_>, pane: &octoii_client::ui_os::PaneRef) {
+    pub(crate) fn select_block(self, w: &mut WriteCx<'_>, pane: &octoii_client::rpc::PaneRef) {
         w.set_if_changed(self.session, Some(pane.block.session_id));
         w.set_if_changed(self.process, Some(pane.owner));
         self.entry_view.sync_selection(w);
     }
 
-    pub(crate) fn agent_block(
-        self,
-        b: &mut BuildCx<'_>,
-        pane: &octoii_client::ui_os::PaneRef,
-    ) -> El {
+    pub(crate) fn agent_block(self, b: &mut BuildCx<'_>, pane: &octoii_client::rpc::PaneRef) -> El {
         self.entry_view
             .explicit_block(b, pane.block.session_id, pane.owner)
     }
@@ -666,7 +662,7 @@ impl std::fmt::Display for SecurityContent {
 
 /// Mounts or dismisses a security dialog via the trusted in-process host.
 pub fn mount_security_surface(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
     surface: Option<HostSecuritySurface>,
@@ -681,7 +677,7 @@ pub fn mount_security_surface(
 
 /// Whether a capture must be refused because security UI is active or the mount is absent.
 pub fn security_active(
-    display: &DisplayMount,
+    display: &WindowMount,
     app: &mut App,
     window: WindowId,
 ) -> Result<bool, AppError> {
@@ -695,9 +691,9 @@ pub fn security_active(
 mod tests {
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
     use octoii_client::projection::ProcEntries;
-    use octoii_core::proc_kernel::{
+    use octoii_core::{
         AccountSource, ArtifactLink, BlockId, BlockRef, DiffLine, DiffLineKind, EntryBody, EntryId,
-        EntryKey, ExecState, Exploration, FileEdit, HostId, InteractionKind, InteractionPrompt,
+        EntryKey, ExecState, FileEdit, HostId, InspectOp, InteractionKind, InteractionPrompt,
         MessageRole, NoticeKind, PlanStep, ProcAction, ProcEntry, ProcId, RunId, SessionRecord,
         StatusEntry, WorkMode, WorkspaceId,
     };
@@ -808,7 +804,7 @@ mod tests {
 
     #[test]
     fn agent_renders_typed_entries_and_retains_exploration_and_reasoning_folds() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -829,10 +825,10 @@ mod tests {
             tail(
                 proc,
                 [
-                    explore(Exploration::Read {
+                    explore(InspectOp::Read {
                         path: "src/only_when_expanded.rs".into(),
                     }),
-                    explore(Exploration::Search {
+                    explore(InspectOp::Search {
                         query: Some("ready-check".into()),
                         label: None,
                     }),
@@ -840,7 +836,7 @@ mod tests {
                         role: MessageRole::Assistant,
                         markdown: "**Built the widget**".into(),
                     },
-                    explore(Exploration::Read {
+                    explore(InspectOp::Read {
                         path: "src/later.rs".into(),
                     }),
                     EntryBody::Reasoning {
@@ -884,8 +880,8 @@ mod tests {
         update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
         let content = visible_text(&driver, window);
         for expected in [
-            "Exploration · 2 steps",
-            "Exploration · 1 step",
+            "InspectOp · 2 steps",
+            "InspectOp · 1 step",
             "Built the widget",
             "Reasoning · Check conditions",
             "Exit code 7",
@@ -982,7 +978,7 @@ mod tests {
 
     #[test]
     fn agent_peek_promotes_a_verified_child_and_file_edit_shows_recorded_diff() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1119,7 +1115,7 @@ mod tests {
 
     #[test]
     fn diff_citation_keeps_the_selected_record_after_switching_sessions() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1206,7 +1202,7 @@ mod tests {
 
     #[test]
     fn report_uses_selected_session_and_proc_and_refresh_stays_passive() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let [window] = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1299,7 +1295,7 @@ mod tests {
 
     #[test]
     fn approval_summary_distinguishes_acceptance_from_execution() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))
@@ -1323,7 +1319,7 @@ mod tests {
 
     #[test]
     fn trusted_security_content_occupies_the_modal_and_requires_capture_refusal() {
-        let display = DisplayMount::default();
+        let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(crate::app_with_display(display.clone()))

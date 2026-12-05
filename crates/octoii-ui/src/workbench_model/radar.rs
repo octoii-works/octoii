@@ -3,9 +3,9 @@ use std::{
     str::FromStr,
 };
 
-use octoii_core::proc_kernel::{
+use octoii_core::{
     BlockKind, BlockRef, DriverKind, HostId, ProcId, ProcInstance, ProcRecord, ProcState,
-    SessionId, SessionRecord, WorkspaceId,
+    SessionAddr, SessionId, SessionRecord, WorkspaceId,
 };
 
 use super::{
@@ -186,7 +186,7 @@ impl<'a> Catalog<'a> {
     fn session_directories(
         &self,
         processes: impl Iterator<Item = &'a ProcRecord>,
-    ) -> BTreeMap<(HostId, SessionId), &'a str> {
+    ) -> BTreeMap<SessionAddr, &'a str> {
         let mut directories = BTreeMap::<_, ((u64, ProcId), &str)>::new();
         for proc in processes.filter(|proc| {
             live(proc)
@@ -197,7 +197,7 @@ impl<'a> Catalog<'a> {
             };
             let order = (proc.created_ms, proc.id);
             let entry = directories
-                .entry((proc.host, proc.session_id))
+                .entry(SessionAddr::new(proc.host, proc.session_id))
                 .or_insert((order, cwd));
             if order < entry.0 {
                 *entry = (order, cwd);
@@ -216,7 +216,7 @@ impl<'a> Catalog<'a> {
                 .into_values()
                 .filter(|proc| proc.host == host && proc.session_id == session),
         )
-        .get(&(host, session))
+        .get(&SessionAddr::new(host, session))
         .copied()
         .or_else(|| nonempty(self.workspace(host, record.workspace)?.cwd))
     }
@@ -414,7 +414,9 @@ impl WindowState {
             let session_title = session_label(
                 session,
                 workspace,
-                directories.get(&(tab.host, tab.session)).copied(),
+                directories
+                    .get(&SessionAddr::new(tab.host, tab.session))
+                    .copied(),
             );
             let title = tab.title.as_deref().unwrap_or(&tab.focused().content.title);
             let mut attention = None;
@@ -487,7 +489,9 @@ impl WindowState {
                     session_label(
                         session,
                         workspace,
-                        directories.get(&(proc.host, proc.session_id)).copied(),
+                        directories
+                            .get(&SessionAddr::new(proc.host, proc.session_id))
+                            .copied(),
                     ),
                     title,
                     &proc.display_ref,

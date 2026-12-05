@@ -5,8 +5,8 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::proc_os::{EntryFrame, ProcClient};
-use octoii_core::proc_kernel::{
+use octoii_client::rpc::{EntryFrame, OctoiiClient};
+use octoii_core::{
     DriverKind, EntryApply, EntryBody, EntryDelta, EntryKey, EntryPosition, EntryProjection,
     MessageRole, ProcAction, ProcEntry, ProcRef, StatusEntry, Syscall, SyscallReply,
 };
@@ -17,7 +17,7 @@ use super::{Result, invalid_reply};
 const RETRY: Duration = Duration::from_millis(250);
 
 pub(super) async fn run(
-    client: &ProcClient,
+    client: &OctoiiClient,
     target: ProcRef,
     after: Option<u64>,
     json: bool,
@@ -35,13 +35,13 @@ pub(super) async fn run(
 }
 
 async fn follow(
-    client: &ProcClient,
+    client: &OctoiiClient,
     target: ProcRef,
     mut after: Option<u64>,
     json: bool,
     output: &mut impl Write,
 ) -> Result<()> {
-    let SyscallReply::Process(proc) = client.call(Syscall::Get { target }).await? else {
+    let SyscallReply::Process(proc) = client.call_syscall(Syscall::Get { target }).await? else {
         return Err(invalid_reply());
     };
     if matches!(proc.driver, DriverKind::Pty { .. }) {
@@ -54,12 +54,12 @@ async fn follow(
     let mut projection = EntryProjection::default();
     let mut renderer = Renderer::default();
     loop {
-        let mut frames = client.follow_entries(proc.instance(), after).await?;
+        let mut frames = client.observe_entries(proc.instance(), after).await?;
         loop {
             match frames.next_frame().await? {
                 Some(EntryFrame::Live(delta)) => match projection.apply_live(delta.clone()) {
                     EntryApply::Updated if json => {
-                        write_json_line(output, &LiveEvent { live: &delta })?;
+                        write_json_line(output, &LiveEntry { live: &delta })?;
                     }
                     EntryApply::Updated => {
                         if let Some(item) = projection.get(&delta.key) {
@@ -133,7 +133,7 @@ struct Event<'a> {
 }
 
 #[derive(Serialize)]
-struct LiveEvent<'a> {
+struct LiveEntry<'a> {
     live: &'a EntryDelta,
 }
 
@@ -227,7 +227,7 @@ impl Renderer {
     fn flush_exploration(&mut self, output: &mut impl Write) -> io::Result<()> {
         let count = std::mem::take(&mut self.exploration);
         if count != 0 {
-            writeln!(output, "Exploration steps: {count}")?;
+            writeln!(output, "InspectOp steps: {count}")?;
         }
         Ok(())
     }
@@ -290,14 +290,14 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::{EntryId, EntryKey, ExecState, Exploration, MessageRole, RunId};
+    use octoii_core::{EntryId, EntryKey, ExecState, InspectOp, MessageRole, RunId};
 
     #[test]
     fn batches_exploration_and_never_emits_terminal_controls_in_text() {
         let mut renderer = Renderer::default();
         let mut output = Vec::new();
         let read = EntryBody::Action(ProcAction::Explore {
-            operations: vec![Exploration::Read {
+            operations: vec![InspectOp::Read {
                 path: "README.md".into(),
             }],
             state: ExecState::Completed,
@@ -316,7 +316,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Exploration steps: 2\n# Result\n[?1049h\n"
+            "InspectOp steps: 2\n# Result\n[?1049h\n"
         );
     }
 
@@ -378,9 +378,9 @@ mod tests {
     async fn follows_live_updates_and_replays_committed_items_after_lag() {
         use octoii_client::{
             ipc::{read_frame, write_frame},
-            proc_os::{Frame, ProcCredential, Request},
+            rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
         };
-        use octoii_core::proc_kernel::{
+        use octoii_core::{
             AccessMode, AccountSource, EntryPatch, HostId, ProcId, ProcKind, ProcRecord, ProcState,
             SessionId, WorkMode,
         };
@@ -388,7 +388,7 @@ mod tests {
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let socket = directory.path().join("p.sock");
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let client = ProcClient::new(socket, ProcCredential::Host([7; 32]));
+        let client = OctoiiClient::new(socket, RpcCredential::Host([7; 32]));
         let proc = ProcRecord {
             id: ProcId([1; 16]),
             instance_gen: 4,
@@ -431,14 +431,14 @@ mod tests {
         let responses = async {
             for (expected, reply, frames) in [
                 (
-                    Syscall::Get {
+                    RpcCall::Syscall(Syscall::Get {
                         target: alias.clone(),
-                    },
+                    }),
                     SyscallReply::Process(proc),
                     Vec::new(),
                 ),
                 (
-                    Syscall::FollowEntries {
+                    RpcCall::ObserveEntries {
                         target,
                         after: Some(5),
                     },
@@ -453,7 +453,7 @@ mod tests {
                     ],
                 ),
                 (
-                    Syscall::FollowEntries {
+                    RpcCall::ObserveEntries {
                         target,
                         after: Some(6),
                     },
@@ -473,13 +473,13 @@ mod tests {
                 ),
             ] {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let request: Request = read_frame(&mut stream).await.unwrap();
-                assert_eq!(request.syscall, expected);
-                write_frame(&mut stream, &Frame::reply(Ok(reply)))
+                let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+                assert!(request.call == expected);
+                write_frame(&mut stream, &RpcFrame::syscall(Ok(reply)))
                     .await
                     .unwrap();
                 for frame in frames {
-                    write_frame(&mut stream, &Frame::Entry(frame))
+                    write_frame(&mut stream, &RpcFrame::Entry(frame))
                         .await
                         .unwrap();
                 }

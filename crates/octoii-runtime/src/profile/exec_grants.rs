@@ -8,7 +8,7 @@ use std::{
 };
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
-use octoii_core::proc_kernel::{AccessMode, HostId, WorkspaceId};
+use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_e2ee::{DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode};
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -70,14 +70,14 @@ impl LocalProfile {
     pub fn exec_peer_grants(&self) -> ExecPeerGrants {
         ExecPeerGrants {
             directory: self.directory.join("exec-grants"),
-            receiver: HostId(self.device_id().0),
+            receiver: self.host_id(),
             authority: self.authority.verifying_key(),
         }
     }
 
     pub fn grant_exec_peer(&self, peer: HostId, grant: ExecPeerGrant) -> io::Result<()> {
-        if peer == HostId(self.device_id().0)
-            || VerifyingKey::from_bytes(&peer.0).map_or(true, |key| key.is_weak())
+        if peer == self.host_id()
+            || peer.verifying_key().map_or(true, |key| key.is_weak())
             || grant.generation == 0
         {
             return Err(io::Error::new(

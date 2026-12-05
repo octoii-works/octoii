@@ -6,13 +6,11 @@ use std::{
 };
 
 use octoii_client::{
-    proc_os::EntryFrame,
     projection::ProcEntries,
-    ui_os::{DisplayCredential, UiError, WorkbenchSnapshot, observe_entries},
+    rpc::EntryFrame,
+    rpc::{OctoiiClient, WindowCredential, WindowError, WorkbenchSnapshot},
 };
-use octoii_core::proc_kernel::{
-    EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
-};
+use octoii_core::{EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance};
 use tokio::sync::watch;
 
 pub(super) type Selection = Option<(ProcInstance, Option<u64>)>;
@@ -67,24 +65,24 @@ impl HotRows {
 
 pub(super) async fn follow(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     selection: &mut watch::Receiver<Selection>,
     overlay: &watch::Sender<Option<HotRows>>,
-) -> Result<(), UiError> {
+) -> Result<(), WindowError> {
     loop {
         overlay.send_replace(None);
         let Some((target, after)) = *selection.borrow_and_update() else {
             selection
                 .changed()
                 .await
-                .map_err(|_| UiError::DisplayUnavailable)?;
+                .map_err(|_| WindowError::WindowUnavailable)?;
             continue;
         };
         tokio::select! {
             biased;
-            changed = selection.changed() => changed.map_err(|_| UiError::DisplayUnavailable)?,
+            changed = selection.changed() => changed.map_err(|_| WindowError::WindowUnavailable)?,
             _ = follow_proc(directory, credential, target, after, overlay) => {
-                selection.changed().await.map_err(|_| UiError::DisplayUnavailable)?;
+                selection.changed().await.map_err(|_| WindowError::WindowUnavailable)?;
             }
         }
     }
@@ -92,7 +90,7 @@ pub(super) async fn follow(
 
 async fn follow_proc(
     directory: &Path,
-    credential: &DisplayCredential,
+    credential: &WindowCredential,
     target: ProcInstance,
     mut after: Option<u64>,
     overlay: &watch::Sender<Option<HotRows>>,
@@ -100,7 +98,10 @@ async fn follow_proc(
     let mut committed: VecDeque<(u64, ProcEntry)> = VecDeque::new();
     loop {
         let mut projection = EntryProjection::default();
-        let Ok(mut feed) = observe_entries(directory, credential, target, after).await else {
+        let Ok(mut feed) = OctoiiClient::window(directory, credential)
+            .observe_entries(target, after)
+            .await
+        else {
             return;
         };
         for (seq, item) in &committed {
@@ -161,11 +162,11 @@ async fn follow_proc(
                     );
                 }
                 for item in &waiting {
-                    projection.apply_live(octoii_core::proc_kernel::EntryDelta {
+                    projection.apply_live(octoii_core::EntryDelta {
                         key: item.key.clone(),
                         dispatch_id: item.dispatch_id,
                         revision: item.revision,
-                        update: octoii_core::proc_kernel::EntryPatch::Replace(item.body.clone()),
+                        update: octoii_core::EntryPatch::Replace(item.body.clone()),
                     });
                 }
             }
@@ -192,7 +193,7 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::proc_kernel::{EntryBody, EntryId, EntryKey, MessageRole, ProcId, RunId};
+    use octoii_core::{EntryBody, EntryId, EntryKey, MessageRole, ProcId, RunId};
 
     fn message(id: &str, text: &str) -> ProcEntry {
         ProcEntry {

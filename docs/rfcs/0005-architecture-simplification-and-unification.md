@@ -12,7 +12,7 @@
 Octoii 当前处于 `0.0.1` 架构定型期。本 RFC 旨在面向长期演进，一次性把前四轮切片累积的套娃目录、双轨流、重复协议、上帝文件与不一致命名彻底收口，为 M3A–M4 及后续跨端扩展奠定极简且高弹性的长期底座。
 
 **严格执行以下三条铁律（重复强调三次，不得打折）：**
-1. **零兼容、零遗留、零垫片**：不得为了减少改动量而保留 `#[deprecated]` 过渡类型、`pub use New as Old` 别名垫片或 `legacy` 分支。
+1. **零兼容、零遗留、零垫片**：禁止过渡类型、兼容别名和双轨分支。
 2. **零兼容、零遗留、零垫片**：旧模块、旧协议路径、旧转译桥与未接入模块树的死代码必须直接删除，并在全仓一次性切换所有调用方、测试与文档。
 3. **零兼容、零遗留、零垫片**：每个概念在全仓只允许存在**唯一真源**与**唯一规范名称**；安全与分层红线（`check_layers.py --slice3-exit`、Zone A–C、`Gate`、`SecuritySurface` + `.sensitive()`、`PaintedCapture`、持久化键语义）不得有任何降级。
 
@@ -42,62 +42,29 @@ Layer 1 · 无头常驻内核与基础库
 
 ---
 
-## 2. 全仓命名与模块树收口清单
+## 2. 规范模块与命名
 
-### 2.1 `octoii-core`：取消 `proc_kernel/` 套娃、消灭 `stream.rs` 双轨
+### 2.1 核心领域
 
-- **模块扁平化**：移除 `crates/octoii-core/src/proc_kernel/` 嵌套目录，将核心领域模块直接平铺到 `crates/octoii-core/src/`：
-  - `approval.rs`、`block.rs`、`driver.rs`（含 `driver/context.rs`、`driver/profiles.rs`）、`entry.rs`、`gate.rs`、`kernel.rs`、`remote.rs`、`syscall.rs`、`llm.rs`、`secrets.rs`、`declarations.rs`、`verify.rs`。
-  - 根模块不再存在 `octoii_core::proc_kernel::*` 路径，全仓统一通过 `octoii_core::{kernel, entry, block, driver, gate, approval, syscall, llm, secrets, ...}` 或根重导出访问。
-- **彻底删除旧聊天流转译桥 `crates/octoii-core/src/stream.rs`**：
-  - 删除 `LiveEvent`、`LiveSnapshot`、`LiveSubscription`、`LiveEventBus`、`LiveEnvelope`、`LiveReceiver`、`LiveRecvError`；
-  - `octoii-runtime/src/builtin_model.rs` 与 `Builtin` 驱动不再经由 `LiveSnapshot` 中转，直接通过 `RunBuffer` 输出 `EntryDelta` 与 `ProcEntry`，与 `Direct` / `Acp` 走 100% 同一条结构化条目管线。
-- **合并双份 LLM Provider trait**：
-  - `crates/octoii-core/src/llm.rs` 中同义并存的 `AiProvider` 与 `LlmProvider` 收口为唯一 **`ModelProvider`**（同步清理冗余转接层）。
-- **细粒度领域词统一**：
-  - `entry::Exploration` → **`InspectOp`**（`Read` / `Search`，与 `Command` / `FileEdit` / `ToolCall` 画风一致）；
-  - 逻辑会话定位类型统一命名为 **`SessionAddr { host: HostId, session: SessionId }`**（同步用于 `octoii-ui::workbench_model` 及需要跨机定位会话之处）。
+`octoii-core` 在 crate 根直接提供 `approval`、`block`、`driver`、`entry`、`gate`、`kernel`、`syscall`、`llm`、`secrets`、`declarations` 和 `verify`。驱动配置与上下文组装归属 `driver`。远端状态转换由内核负责。
 
-### 2.2 `octoii-storage`：`SessionKey` → `StoreKey`
+`ModelProvider` 将模型文本增量交给 Builtin 轮次的 `RunBuffer`。Builtin、Direct、ACP 的实时输出均为 `EntryDelta`，提交记录均为 `ProcEntry`。探索操作使用 `InspectOp`（`Read` / `Search`）。
 
-- 将 [crates/octoii-storage/src/octoii_store.rs](../../crates/octoii-storage/src/octoii_store.rs) 中的 `pub enum SessionKey` 更名为 **`pub enum StoreKey`**，彻底消除与逻辑会话定位的撞名。
-- **持久化字节前缀保持完全不变**（仅改 Rust 符号名，确保存储键编码与既有金标准校验不发生静默漂移）。
+跨主机的逻辑会话位置由 `SessionAddr { host: HostId, session: SessionId }` 表达。`octoii-storage::StoreKey` 负责持久键编码，所有既有前缀和二进制字段布局保持原样。
 
-### 2.3 `octoii-client` 与 `octoii-runtime` 职责清晰分治
+### 2.2 客户端、嵌入式运行时与 CLI
 
-| 改动项 | 当前位置 / 名称 | 收口目标位置 / 名称 | 理由 |
-|---|---|---|---|
-| 端无关只读读取器 | `octoii-client/src/desktop_reader.rs`<br>`DesktopReader` / `DesktopVolume` / `DesktopReadGrant` | `octoii-client/src/scoped_reader.rs`<br>**`ScopedReader`** / **`ScopedVolume`** / **`ReadGrant`** | 桌面、CLI、iOS 共用，消除端型绑定 |
-| 唯一 Profile 真源 | `octoii-client/src/profile.rs` + `profile/keys.rs`（`ProfileRootStore`）与 `octoii-runtime/src/profile.rs` 割裂 | 统一迁入 **`octoii-runtime/src/profile/`**（删除 `octoii-client/src/profile*`） | `Profile` 只保留一份真源 |
-| macOS 服务管理 | `octoii-client/src/launchd.rs` | 迁入 **`apps/octoii-cli/src/launchd.rs`** | `octoii-client` 保持纯轻客户端，不含 OS 守护管理 |
-| 未接入死代码 | `crates/octoii-client/src/reactive/`（`entry.rs`, `events.rs`） | **直接删除** | 旧模型残留死代码，零保留 |
-
-### 2.4 Window 主链命名收口（对齐 `Workspace → Session → Proc → Block → Pane → Window`）
-
-| 旧名字 | 新名字 | 位置 |
-|---|---|---|
-| `DisplayMode` | **`WindowMode`** | `octoii-client::rpc` / `octoii-ui` / `octoii-daemon` |
-| `DisplayStatus` | **`WindowStatus`** | 同上 |
-| `DisplayMount` | **`WindowMount`** | `octoii-ui` / `octoii-desktop` |
-| `ControlledBlock` | **`MountedBlock`** | `octoii-client::rpc` / `octoii-ui` / `octoii-daemon` |
-| `DisplayCredential` | **`WindowCredential`** | `octoii-client::rpc` / `octoii-desktop` |
-| `DisplayRequest` / `DisplayResponse` / `DisplayCommand` | **`WindowRequest`** / **`WindowResponse`** / **`WindowCommand`** | `octoii-client::rpc` / `octoii-daemon` / `octoii-desktop` |
-| `ui_os::UiCommand` | **`WindowAction`**（与 `workbench_model::Action` 语义对齐） | `octoii-client::rpc` / `octoii-daemon` / `octoii-cli` |
-| `display_blocks.rs` / `display_previews.rs` / `display_scenes.rs` | **`window_blocks.rs`** / **`window_previews.rs`** / **`window_scenes.rs`** | `octoii-daemon/src/rpc/` |
-
-### 2.5 历史 RFC 清理（全仓零参考产品名）
-
-- 清理 [RFC-0001](0001-agent-os-proc-kernel.md)、[RFC-0003](0003-octoii-term-spec.md)、[RFC-0004](0004-octara-display-server.md) 中残留的 3 处参考产品名称，替换为中性技术表述（如“三层增量接入调度”“外部终端复用方案”）。
+- `octoii-client::rpc` 持有本地协议和客户端。`scoped_reader` 提供端无关的 `ScopedReader`、`ScopedVolume` 与 `ReadGrant`。
+- `octoii-runtime::profile` 持有 Profile 初始化、根密钥保管和宿主凭证。运行时提供 daemon 启动辅助、设备签批、模型连接和 HTTPS Hub 传输。
+- `octoii-cli` 持有 macOS LaunchAgent 安装管理和本地命令入口。
+- Window 主链使用 `WindowMode`、`WindowStatus`、`WindowMount`、`MountedBlock`、`WindowCredential`、`WindowRequest`、`WindowResponse`、`WindowCommand` 与 `WindowAction`。后者是远程控制面，`workbench_model::Action` 是窗口内的本地操作。
 
 ---
 
-## 3. 统一单协议 `octoii/v1`（彻底合并 `proc_os` 与 `ui_os`）
+## 3. 统一单协议 `octoii/v1`
 
-### 3.1 现状问题
-`octoii-client` 存在 `proc_os.rs`（`Request / Frame`）与 `ui_os.rs`（`UiRequest / UiFrame`）两套独立 UDS 协议，各自重复包装连接握手、错误编解码、`ObserveTerminal`、`ObserveEntries` 与帧转发。
-
-### 3.2 统一契约（`octoii-client/src/rpc.rs` + `octoii-daemon/src/rpc/`）
-在单一本地 UDS 协议 `octoii/v1` 下只保留 **1 套请求信封 + 1 套响应/流帧**，彻底删除 `proc_os.rs`、`ui_os.rs` 与双套帧包装：
+### 3.1 统一契约（`octoii-client/src/rpc.rs` + `octoii-daemon/src/rpc/`）
+在本地 `octoii.sock` 的单一协议 `octoii/v1` 下只保留 **1 套请求信封 + 1 套响应/流帧**：
 
 1. **凭证枚举 `RpcCredential`**（严守原有权限隔离，绝不混用）：
    ```rust
@@ -125,7 +92,7 @@ Layer 1 · 无头常驻内核与基础库
    - `WindowOpenBlock { session, target, place }`
    - `WindowSendDraft { draft }`
    - `WindowControlTerminal { pane }` / `WindowTerminalHistory { pane, before_line, limit }`
-   - `ObserveTerminal { pane }` / `ObserveEntries { target, after }`（**唯一**终端与条目观察入口，客户端与窗口共用同一套流实现）
+   - `ObserveTerminal { target }` / `ObserveEntries { target, after }`。终端目标为获准 Proc 引用或窗口 Pane，引入输入控制须另过当前所有者校验。客户端与窗口共用同一套流实现。
 3. **统一帧 `RpcFrame`**：
    ```rust
    pub enum RpcFrame {
@@ -137,28 +104,18 @@ Layer 1 · 无头常驻内核与基础库
        Entry(EntryFrame),
    }
    ```
-4. **客户端入口 `OctoiiClient`**（取代旧 `ProcClient` + `ui_os` 零散自由函数）：
+4. **客户端入口 `OctoiiClient`**：
    - 统一封装 `call_syscall(...)`、`window_action(...)`、`attach_window(...)`、`observe_terminal(...)`、`observe_entries(...)`；
    - 远端执行协议 `octoii/exec/v1`（`exec_protocol.rs` / `exec_peer.rs`）保留其密码学围栏（`OriginFence` + `RemoteEffectKey`），并与统一凭证/错误边界对齐，供后续跨主机透明路由演进。
 
 ---
 
-## 4. `octoii-daemon` 架构拆解与统一 `ProcDriver`
+## 4. Daemon 子系统
 
-彻底移除 `crates/octoii-daemon/src/proc_os/` 嵌套目录，将 3,167 行的 `runtime.rs` 与 1,369 行的 `store.rs` 按正交职责拆解为 4 个清晰子系统，单文件控制可读体量：
-
-1. **`manager/`（`ProcManager` + `drivers/`）**
-   - 统一驱动目录：`drivers/{direct.rs, acp.rs, acp_entry.rs, builtin.rs, pty.rs, remote_origin.rs, remote_receiver.rs, profiles.rs}`；
-   - 所有执行后端统一经 `octoii_core::driver::ProcDriver`（及 `StructuredSurface` / `TerminalSurface`）契约接入 `ProcManager`，消除 `runtime.rs` 中庞大的按驱动硬编码分支；
-   - 保持 `octoii-term` 独立驻留、`Gate` 鉴权、派发预留（dispatch reservation）与 `Unknown` 诚实状态语义不降级。
-2. **`ledger/`（`SessionLedger`）**
-   - 拆分 `store.rs` 与其子模块为高内聚文件：`ledger/{mod.rs, sessions.rs, entries.rs, approvals.rs, pty_snapshots.rs, exec_authority.rs, exec_receipts.rs, hub_endpoints.rs, relocate_workspace.rs, window_scenes.rs}`；
-   - 唯一持有 Siphon 写权、Lease 围栏、Approval 消费与冷日志归档。
-3. **`hub/`（`EventHub`）**
-   - 聚合 `entry_stream.rs`（`Sources / EntryTail / Publisher`）、`search.rs`（`EntryIndex`）与实时事件扇出，统一服务本地订阅与 Window 观察流。
-4. **`rpc/`（`octoii/v1` 服务端 + Window 桥接）**
-   - `rpc/{mod.rs, dispatch.rs, stream.rs, window.rs, window_blocks.rs, window_previews.rs, window_scenes.rs, tool_gateway.rs}`；
-   - 保持 `octoii/ui` 全部安全硬约束：Agent `focus = false`、`ui shot` 逐 Block 权限交集 + `PaintedCapture`、Browser `preview:capture` 核验、`SecuritySurface` 严禁导出。
+- `manager` 持有 `ProcManager`、内核状态迁移和签批执行边界。`manager/drivers` 通过 `ProcDriver` 执行已获准的启动请求，通过 `StructuredSurface` 驱动结构化轮次，通过 `TerminalSurface` 操作已通过校验的持有器句柄。
+- `ledger` 持有 `SessionLedger`。Session 名册、目录与卷授权，冷条目与派发预留，签批、终端快照和远端回执归属各自文件。Siphon 写权、围栏和归档集中于此。
+- `hub` 持有 `EventHub` 与本地 `EntryIndex`。实时流和已提交条目投影按实例授权。
+- `rpc` 持有单 socket 服务、统一请求分派、订阅转发、窗口连接及受控工具入口。Agent 打开窗口保持 `focus = false`。捕获按 Block 做权限交集，终端和 Browser 分别检查专用授权，采样敏感背景及 `SecuritySurface` 排除在 `PaintedCapture` 之外。
 
 ---
 
@@ -186,12 +143,10 @@ Layer 1 · 无头常驻内核与基础库
 
 ## 7. M2.5 验收门禁
 
-1. **零兼容、零遗留、零垫片核验**（排除 `vendor/` 与 `target/`）：
-   - `crates/octoii-core/src/proc_kernel/`、`crates/octoii-core/src/stream.rs`、`crates/octoii-client/src/reactive/`、`crates/octoii-client/src/profile*`、`crates/octoii-client/src/launchd.rs`、`crates/octoii-client/src/proc_os.rs`、`crates/octoii-client/src/ui_os.rs`、`crates/octoii-client/src/desktop_reader.rs`、`crates/octoii-daemon/src/proc_os/` 全部移除；
-   - 全仓源码与文档扫描不再残留旧符号：`proc_kernel`、`proc_os`、`ui_os`、`DesktopReader`、`DesktopVolume`、`DesktopReadGrant`、`SessionKey`、`AiProvider`、`LlmProvider`、`LiveSnapshot`、`LiveEventBus`、`DisplayMode`、`DisplayStatus`、`DisplayMount`、`ControlledBlock`、`Exploration`（作 `ProcAction` 子项）；
-   - `docs/rfcs/0001`、`0003`、`0004` 残留的 3 处参考产品词清零；
-   - 无 `#[deprecated]`、无 `pub use New as Old` 兼容垫片；
-   - `octoii-daemon` 不再存在单文件超 1,500 行的 `runtime.rs` / `store.rs`。
+1. **源码与结构核验**（排除 `vendor/` 与 `target/`）：
+   - 以 RFC 获准版本所在提交 `4799283` 为移除清单基线。检查过渡目录、旧协议、旧符号和参考产品名称在源码与文档中均无残留。
+   - 每个领域类型只保留一份定义，无过渡别名或双轨入口。
+   - Daemon 的管理、存储、订阅和控制文件按职责拆分，单文件不超过 1,500 行。
 2. **全量构建与测试全绿**：
    - `cargo test --workspace --locked` 与 `cargo test --workspace --all-features` 全绿；
    - 两种真实 Hub 签批重连顺序测试通过；

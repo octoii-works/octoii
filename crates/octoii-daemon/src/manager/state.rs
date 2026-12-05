@@ -1,0 +1,1208 @@
+//! Kernel transitions, launch admission and recovery.
+use super::*;
+
+impl State {
+    pub(super) fn agent_proc(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        now_ms: u64,
+    ) -> Result<&ProcRecord> {
+        self.kernel
+            .authorize(principal, Operation::ReadProc(target), now_ms)?;
+        Ok(self.kernel.proc(target)?)
+    }
+
+    pub(super) fn ensure_writer(&self) -> Result<()> {
+        if self.read_only {
+            Err(GateError::Persistence(
+                "a partial local publication requires daemon recovery".into(),
+            )
+            .into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(super) fn handle(&self, instance: ProcInstance) -> Result<TermHandle> {
+        self.kernel.proc(instance)?;
+        Ok(self
+            .terms
+            .get(&instance)
+            .ok_or_else(|| GateError::Driver("this Proc has no live terminal binding".into()))?
+            .handle
+            .clone())
+    }
+
+    pub(super) fn viewer(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        viewer: ViewerId,
+        generation: u64,
+    ) -> Result<()> {
+        let matches = self
+            .viewers
+            .get(&(target, viewer.0))
+            .is_some_and(|grant| grant.generation == generation && grant.principal == *principal);
+        if matches {
+            Ok(())
+        } else {
+            Err(GateError::Unauthorized.into())
+        }
+    }
+
+    pub(super) fn resolve(
+        &self,
+        principal: &CallerPrincipal,
+        target: &ProcRef,
+        operation: fn(ProcInstance) -> Operation,
+        now_ms: u64,
+    ) -> Result<ProcInstance> {
+        let resolved = match &target.host {
+            Some(ProcHost::Name(name)) => crate::exec_peer::resolve_route(&self.profile_root, name)
+                .map_err(|_| GateError::UnknownHost)
+                .and_then(|host| self.kernel.resolve_at(host, &target.handle)),
+            _ => self.kernel.resolve(target),
+        };
+        let record = resolved.map_err(|error| {
+            if principal.is_human() {
+                error
+            } else {
+                GateError::Unauthorized
+            }
+        })?;
+        let instance = record.instance();
+        let operation = operation(instance);
+        self.kernel.authorize(principal, operation, now_ms)?;
+        if record.host != self.kernel.host() && !matches!(operation, Operation::ReadProc(_)) {
+            return Err(GateError::Unsupported(
+                "remote control requires an exec connection".into(),
+            )
+            .into());
+        }
+        Ok(instance)
+    }
+
+    pub(super) async fn call(
+        &mut self,
+        principal: &CallerPrincipal,
+        syscall: Syscall,
+        socket: &Path,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        match syscall {
+            Syscall::WorkspaceRegister { path, id } => self.register(principal, &path, id, now_ms),
+            Syscall::WorkspaceRelocate {
+                workspace,
+                destination,
+            } => self.relocate_workspace(principal, workspace, destination, now_ms),
+            Syscall::RequestApproval {
+                target,
+                approver,
+                text,
+            } => {
+                self.ensure_writer()?;
+                if !principal.is_human() {
+                    return Err(GateError::Unauthorized.into());
+                }
+                if text.is_empty() || text.len() > drivers::MAX_PROMPT_BYTES {
+                    return Err(GateError::InvalidRequest(
+                        "approval input is empty or exceeds its budget".into(),
+                    )
+                    .into());
+                }
+                let instance = self.resolve(principal, &target, Operation::SendProc, now_ms)?;
+                let session = self.delivery_target(instance)?;
+                let record = self.kernel.proc(instance)?;
+                let ticket = self
+                    .store
+                    .request_approval(record, approver, self.checkout_generation(session)?, text)
+                    .await?;
+                Ok(SyscallReply::Approval(ticket))
+            }
+            Syscall::SessionCreate { workspace, title } => {
+                self.create_session(principal, workspace, title, now_ms)
+                    .await
+            }
+            Syscall::Spawn { session, spec } => {
+                self.spawn(
+                    principal,
+                    Start::Existing(ExecutorEntrance::Spawn(session)),
+                    spec,
+                    socket,
+                    now_ms,
+                )
+                .await
+            }
+            Syscall::SpawnRemote { .. } | Syscall::RefreshRemote { .. } => {
+                Err(GateError::Unauthorized.into())
+            }
+            Syscall::SpawnWithPtySnapshots { session, spec } => {
+                self.spawn(
+                    principal,
+                    Start::SpawnWithPtySnapshots(session),
+                    spec,
+                    socket,
+                    now_ms,
+                )
+                .await
+            }
+            Syscall::PublishPtySnapshot { target } => {
+                self.publish_pty_snapshot(principal, target, now_ms).await
+            }
+            Syscall::PtySnapshots { target, after } => {
+                self.kernel
+                    .authorize(principal, Operation::ReadProc(target), now_ms)?;
+                let record = self.kernel.proc(target)?;
+                Ok(SyscallReply::PtySnapshots(
+                    self.store.pty_snapshots(record, after).await?,
+                ))
+            }
+            Syscall::Kill { target, cascade } => {
+                self.stop(principal, &target, cascade, now_ms).await
+            }
+            Syscall::ReadEntries { target, after } => {
+                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
+                let record = self.kernel.proc(instance)?;
+                Ok(SyscallReply::Entries(
+                    self.store.entries(record, after).await?,
+                ))
+            }
+            Syscall::SearchEntries { query } => {
+                self.search_entries(principal, &query, now_ms).await
+            }
+            Syscall::RewindBuiltin { target, checkpoint } => {
+                self.ensure_writer()?;
+                let instance =
+                    self.resolve(principal, &target, Operation::ConfigureProc, now_ms)?;
+                let record = self.kernel.proc(instance)?;
+                if record.driver != DriverKind::Builtin || record.state != ProcState::Idle {
+                    return Err(GateError::Unsupported(
+                        "rewind requires an idle Builtin Proc".into(),
+                    )
+                    .into());
+                }
+                self.store.rewind_builtin(record, checkpoint).await?;
+                Ok(SyscallReply::Ack)
+            }
+            Syscall::List { session } => {
+                self.kernel
+                    .authorize(principal, Operation::ListProcesses, now_ms)?;
+                Ok(SyscallReply::Processes(
+                    self.kernel
+                        .processes()
+                        .filter(|record| session.is_none_or(|session| session == record.session_id))
+                        .filter(|record| {
+                            self.kernel
+                                .authorize(
+                                    principal,
+                                    Operation::ReadProc(record.instance()),
+                                    now_ms,
+                                )
+                                .is_ok()
+                        })
+                        .cloned()
+                        .collect(),
+                ))
+            }
+            Syscall::Get { target } => {
+                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
+                self.refresh(instance, now_ms).await?;
+                Ok(SyscallReply::Process(self.kernel.proc(instance)?.clone()))
+            }
+            Syscall::SessionList => {
+                self.kernel
+                    .authorize(principal, Operation::ListSessions, now_ms)?;
+                Ok(SyscallReply::Sessions(
+                    self.kernel
+                        .sessions()
+                        .filter(|row| {
+                            self.kernel
+                                .authorize(principal, Operation::ReadSession(row.id), now_ms)
+                                .is_ok()
+                        })
+                        .cloned()
+                        .collect(),
+                ))
+            }
+            Syscall::SessionRead { session } => {
+                self.kernel
+                    .authorize(principal, Operation::ReadSession(session), now_ms)?;
+                Ok(SyscallReply::Session(
+                    self.kernel
+                        .session(session)
+                        .ok_or(GateError::UnknownSession)?
+                        .clone(),
+                ))
+            }
+            Syscall::Agents => {
+                self.kernel
+                    .authorize(principal, Operation::ReadProfiles, now_ms)?;
+                let summaries = super::profiles::list()?;
+                Ok(SyscallReply::Profiles(summaries))
+            }
+            Syscall::SessionFork {
+                session,
+                title,
+                spec,
+            } => {
+                let entry = ExecutorEntrance::Fork(session);
+                self.kernel
+                    .authorize(principal, Operation::CreateExecutor(entry), now_ms)?;
+                let workspace = self
+                    .kernel
+                    .session(session)
+                    .ok_or(GateError::UnknownSession)?
+                    .workspace;
+                let destination = SessionRecord {
+                    id: SessionId(rand::random()),
+                    workspace,
+                    title,
+                    created_ms: now_ms,
+                };
+                self.spawn(
+                    principal,
+                    Start::Fork(ForkDestination {
+                        source: session,
+                        session: destination,
+                    }),
+                    spec,
+                    socket,
+                    now_ms,
+                )
+                .await
+            }
+            Syscall::SessionHandoff { target, spec } => {
+                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
+                if self.kernel.proc(instance)?.host != self.kernel.host() {
+                    return Err(GateError::Unsupported(
+                        "remote handoff requires an exec connection".into(),
+                    )
+                    .into());
+                }
+                self.spawn(
+                    principal,
+                    Start::Existing(ExecutorEntrance::Handoff(instance)),
+                    spec,
+                    socket,
+                    now_ms,
+                )
+                .await
+            }
+            Syscall::ScheduleCreate { schedule } => {
+                let operation = match schedule {
+                    ScheduleRequest::Wake { target, at_ms } => {
+                        return self.schedule_wake(principal, target, at_ms, now_ms).await;
+                    }
+                    ScheduleRequest::Independent { session, .. } => {
+                        Operation::CreateExecutor(ExecutorEntrance::IndependentSchedule(session))
+                    }
+                };
+                self.unsupported(principal, operation, now_ms)
+            }
+            Syscall::EnqueueInput {
+                source,
+                target,
+                id,
+                text,
+            } => {
+                self.enqueue_input(principal, source, &target, id, text, now_ms)
+                    .await
+            }
+            _ => Err(GateError::InvalidRequest("unexpected Proc request routing".into()).into()),
+        }
+    }
+
+    pub(super) fn unsupported(
+        &self,
+        principal: &CallerPrincipal,
+        operation: Operation,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.kernel.authorize(principal, operation, now_ms)?;
+        Err(GateError::Unsupported(
+            "independent scheduled launches are not available for Proc".into(),
+        )
+        .into())
+    }
+
+    pub(super) fn register(
+        &mut self,
+        principal: &CallerPrincipal,
+        path: &Path,
+        id: Option<WorkspaceId>,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.ensure_writer()?;
+        self.kernel
+            .authorize(principal, Operation::RegisterWorkspace, now_ms)?;
+        let root = path.canonicalize().map_err(host_error)?;
+        if root.starts_with(&self.profile_root) {
+            return Err(
+                GateError::InvalidRequest("workspace is inside the daemon profile".into()).into(),
+            );
+        }
+        let identity = pty::workspace_identity(&root).map_err(host_error)?;
+        if let Some(existing) = self.kernel.workspaces().find(|row| row.root == root) {
+            if existing.identity != identity || id.is_some_and(|id| id != existing.id) {
+                return Err(GateError::StaleWorkspace.into());
+            }
+            return Ok(SyscallReply::Workspace(existing.clone()));
+        }
+        let row = WorkspaceRegistration {
+            id: id.unwrap_or_else(|| WorkspaceId(rand::random())),
+            root,
+            identity,
+            generation: 1,
+        };
+        let mut next = Kernel::rehydrate(self.kernel.snapshot())?;
+        next.register_workspace(principal, row.clone())?;
+        if let Err(error) = self.store.write_workspaces(&next.snapshot().workspaces) {
+            self.read_only = true;
+            return Err(error);
+        }
+        self.kernel = next;
+        Ok(SyscallReply::Workspace(row))
+    }
+
+    pub(super) async fn create_session(
+        &mut self,
+        principal: &CallerPrincipal,
+        workspace: WorkspaceId,
+        title: String,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.ensure_writer()?;
+        let row = SessionRecord {
+            id: SessionId(rand::random()),
+            workspace,
+            title,
+            created_ms: now_ms,
+        };
+        let mut next = Kernel::rehydrate(self.kernel.snapshot())?;
+        next.create_session(principal, row.clone(), now_ms)?;
+        if let Err(error) = self.store.write_session(&row).await {
+            self.read_only = true;
+            return Err(error);
+        }
+        self.kernel = next;
+        Ok(SyscallReply::Session(row))
+    }
+
+    pub(super) async fn spawn(
+        &mut self,
+        principal: &CallerPrincipal,
+        entry: Start,
+        spec: SpawnRequest,
+        socket: &Path,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.ensure_writer()?;
+        let sync_snapshots = matches!(entry, Start::SpawnWithPtySnapshots(_));
+        if sync_snapshots
+            && (!principal.is_human() || !matches!(spec.driver, DriverKind::Pty { .. }))
+        {
+            return Err(GateError::Unauthorized.into());
+        }
+        self.kernel.authorize(
+            principal,
+            Operation::CreateExecutor(entry.entrance()),
+            now_ms,
+        )?;
+        let launch = if drivers::supports(&spec.driver) {
+            Some(drivers::prepare(
+                self.models.as_ref(),
+                #[cfg(feature = "harnesses")]
+                &self.profile_root,
+                principal,
+                &spec,
+            )?)
+        } else {
+            None
+        };
+        let (spec, offered, admission) = if let Some(launch) = &launch {
+            (
+                spec,
+                None,
+                DriverAdmission {
+                    account_authorized: true,
+                    caps: launch.initial_caps(),
+                    ..DriverAdmission::default()
+                },
+            )
+        } else {
+            let (spec, offered) = super::profiles::prepare(spec)?;
+            let mut admission = DriverAdmission::native_pty();
+            admission.account_authorized = matches!(spec.account_source, AccountSource::Default);
+            (spec, offered, admission)
+        };
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        let proc_id = ProcId(rand::random());
+        let new_session = match &entry {
+            Start::Fork(destination) => Some(destination.session.clone()),
+            Start::Existing(_) | Start::SpawnWithPtySnapshots(_) => None,
+        };
+        let staged = match entry {
+            Start::Existing(entrance) => {
+                next.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
+            }
+            Start::SpawnWithPtySnapshots(session) => next.begin_execution(
+                principal,
+                ExecutorEntrance::Spawn(session),
+                spec,
+                admission,
+                proc_id,
+                now_ms,
+            )?,
+            Start::Fork(destination) => {
+                next.begin_fork(principal, destination, spec, admission, proc_id, now_ms)?
+            }
+        };
+        let instance = staged.instance;
+        let session = staged.session_id;
+        let request = staged.request;
+        let registered = next
+            .workspace(staged.workspace_id)
+            .ok_or(GateError::UnknownWorkspace)?;
+        if registered.generation != staged.checkout_generation
+            || pty::workspace_identity(&registered.root).map_err(host_error)? != registered.identity
+        {
+            return Err(GateError::StaleWorkspace.into());
+        }
+
+        if let Some(launch) = launch {
+            let registered = registered.clone();
+            #[cfg(feature = "harnesses")]
+            let mcp = if matches!(
+                request.driver,
+                DriverKind::Acp { .. } | DriverKind::Direct { .. }
+            ) {
+                let token = ProcToken::from_bytes(rand::random());
+                let claims =
+                    ProcClaims::pty(instance, session, now_ms.saturating_add(TOKEN_TTL_MS));
+                let program = std::env::current_exe().map_err(host_error)?;
+                let socket = socket.to_str().ok_or_else(|| {
+                    GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
+                })?;
+                let server = octoii_harness_core::McpStdio {
+                    name: "octoii".into(),
+                    command: program,
+                    args: vec!["exec".into(), "--proc-mcp".into()],
+                    environment: BTreeMap::from([
+                        ("OCTOII_SOCK".into(), socket.into()),
+                        ("OCTOII_TOKEN".into(), token.encode_env().with(Clone::clone)),
+                    ]),
+                };
+                Some((digest(&token), claims, server))
+            } else {
+                None
+            };
+            self.persist_start(&old, next, new_session).await?;
+            #[cfg(feature = "harnesses")]
+            let mcp = mcp.map(|(digest, claims, server)| {
+                self.bearers.insert(digest, claims);
+                server
+            });
+            self.structured.insert(
+                instance,
+                drivers::start(
+                    launch,
+                    request,
+                    registered,
+                    admission,
+                    #[cfg(feature = "harnesses")]
+                    mcp,
+                ),
+            );
+            self.index.register(instance);
+            return Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()));
+        }
+        let mut launch = pty::spawn_spec(
+            &request.program,
+            &request.args,
+            registered,
+            request.initial_pty_size,
+            &request.env_overrides,
+        )
+        .map_err(host_error)?;
+        let record = next.proc(instance)?.clone();
+        if sync_snapshots {
+            pty_snapshots::authorize(&request, offered.as_ref(), &launch)?;
+        }
+        launch
+            .env
+            .insert("OCTOII_PROC_ID".into(), record.id.to_string().into());
+        launch
+            .env
+            .insert("OCTOII_SESSION_ID".into(), session.to_string().into());
+        let credential = if sync_snapshots {
+            // No managed credentials may reach a program whose display is published.
+            None
+        } else {
+            make_injection(
+                principal,
+                &record,
+                &request,
+                offered,
+                socket,
+                now_ms,
+                &mut launch,
+            )?
+        };
+        self.persist_start(&old, next, new_session).await?;
+        let pty::SpawnedPty {
+            manager,
+            handle,
+            id,
+        } = match (&mut self.pty)
+            .spawn(pty::PtyLaunch {
+                spec: launch,
+                sync_snapshots,
+            })
+            .await
+        {
+            Ok(spawned) => spawned,
+            Err(failure) => {
+                self.transition(instance, failure.state, now_ms).await?;
+                return Err(failure.error);
+            }
+        };
+        let info = handle.info();
+        let state = LocalProcState {
+            instance,
+            pid: info.identity.pid,
+            start_time: info.identity.start_time,
+            holder_gen: manager.holder_generation(),
+            holder_socket_path: self.pty.socket(manager.holder_generation()),
+            terminal_id: id.0,
+            provider_session_id: None,
+        };
+        let mut terminal = HeldTerminal {
+            handle,
+            binding: state,
+            pgid: info.identity.pgid,
+            credential,
+            checkpoint_position: None,
+        };
+        let position = terminal.checkpoint_position();
+        let mut binding = terminal.binding_record();
+        binding.parser = terminal.handle.checkpoint();
+        self.store.write_binding(&binding)?;
+        terminal.checkpoint_position = Some(position);
+        if let Some(credential) = &terminal.credential {
+            self.bearers
+                .insert(credential.digest, credential.claims.clone());
+        }
+        self.terms.insert(instance, terminal);
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        next.complete_start(instance, admission, now_ms)?;
+        self.publish(&old, next).await?;
+        if let Some(input) = &request.initial_input {
+            let receipt = self
+                .handle(instance)?
+                .send_injected(
+                    InjectorPrincipal::authorized_by_host(),
+                    input,
+                    octoii_term::DeliveryMode::PasteAndEnter {
+                        paste_gap: Duration::from_millis(80),
+                    },
+                )
+                .await;
+            if !matches!(receipt, Ok(octoii_term::SendOutcome::Written)) {
+                return Err(GateError::Driver(format!(
+                    "Proc {} started but initial input was not confirmed",
+                    record.display_ref
+                ))
+                .into());
+            }
+        }
+        self.refresh(instance, now_ms).await?;
+        Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()))
+    }
+
+    pub(super) async fn persist_start(
+        &mut self,
+        old: &KernelSnapshot,
+        next: Kernel,
+        session: Option<SessionRecord>,
+    ) -> Result<()> {
+        if let Some(session) = session
+            && let Err(error) = self.store.write_session(&session).await
+        {
+            self.read_only = true;
+            return Err(error);
+        }
+        self.publish(old, next).await
+    }
+
+    pub(super) async fn complete_structured_start(
+        &mut self,
+        instance: ProcInstance,
+        session: drivers::Session,
+        admission: DriverAdmission,
+        input: Option<String>,
+        now_ms: u64,
+    ) -> Result<()> {
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        next.complete_start(instance, admission, now_ms)?;
+        next.transition(instance, ProcState::Idle, now_ms)?;
+        self.publish(&old, next).await?;
+        self.structured
+            .insert(instance, StructuredProc::Idle(session));
+        if let Some(input) = input {
+            self.start_structured_run(instance, &input, now_ms).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn start_structured_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.start_queued_run(instance, text, now_ms, None).await
+    }
+
+    pub(super) async fn start_queued_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+        delivery: Option<&octoii_storage::OutboxMessage>,
+    ) -> Result<()> {
+        self.ensure_writer()?;
+        if text.len() > drivers::MAX_PROMPT_BYTES {
+            return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
+        }
+        if !matches!(
+            self.structured.get(&instance),
+            Some(StructuredProc::Idle(_))
+        ) {
+            return Err(
+                GateError::Unsupported("structured session is busy or unavailable".into()).into(),
+            );
+        }
+        let record = self.kernel.proc(instance)?;
+        let previous = if record.driver == DriverKind::Builtin {
+            self.store.builtin_context(record).await?
+        } else {
+            None
+        };
+        let session_id = record.session_id;
+        let generation = self.checkout_generation(session_id)?;
+        let dispatch = self
+            .store
+            .reserve_dispatch(record, text, delivery, generation)
+            .await?;
+        let tool_gateway = ToolGateway {
+            state: self.tool_state.clone(),
+            principal: CallerPrincipal::from_proc_claims(ProcClaims::pty(
+                instance,
+                record.session_id,
+                now_ms.saturating_add(5 * 60 * 1000),
+            )),
+            socket: self.tool_socket.clone(),
+            clock: self.clock,
+        };
+        self.transition(instance, ProcState::Running, now_ms)
+            .await?;
+        let approval = dispatch.approved_until.map(|_| ApprovalDispatchGate {
+            state: self.tool_state.clone(),
+            session: session_id,
+            instance,
+            generation,
+            dispatch: dispatch.clone(),
+        });
+        let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
+            unreachable!("checked while holding the runtime lock");
+        };
+        let live = self.entry_sources.start(instance, dispatch.id);
+        self.structured.insert(
+            instance,
+            StructuredProc::Running {
+                task: drivers::start_run(
+                    session,
+                    dispatch.id,
+                    text.to_owned(),
+                    previous,
+                    tool_gateway,
+                    approval,
+                    live.publisher(),
+                ),
+                dispatch,
+                live,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) async fn stop(
+        &mut self,
+        principal: &CallerPrincipal,
+        target: &ProcRef,
+        cascade: Cascade,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.ensure_writer()?;
+        let instance = self.resolve(principal, target, Operation::KillProc, now_ms)?;
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        let accepted = next.begin_stop(principal, instance, cascade, now_ms)?;
+        for target in &accepted {
+            if next.proc(*target)?.host != self.kernel.host() {
+                return Err(GateError::Unsupported(
+                    "remote stop requires an exec connection".into(),
+                )
+                .into());
+            }
+        }
+        self.publish(&old, next).await?;
+        let mut stopped = Vec::new();
+        for instance in accepted {
+            if let Some(session) = self.structured.remove(&instance) {
+                drop(session);
+                self.store
+                    .reconcile_dispatch(self.kernel.proc(instance)?)
+                    .await?;
+                self.transition(instance, ProcState::Unknown, now_ms)
+                    .await?;
+                continue;
+            }
+            if let Some(term) = self.terms.get(&instance) {
+                let receipt = term
+                    .handle
+                    .kill(
+                        ControlPrincipal::authorized_by_host(),
+                        Duration::from_secs(1),
+                    )
+                    .await;
+                match receipt {
+                    Ok(receipt) => {
+                        self.transition(
+                            instance,
+                            ProcState::Exited {
+                                code: receipt.exit.code,
+                            },
+                            now_ms,
+                        )
+                        .await?;
+                        stopped.push(instance);
+                    }
+                    Err(error) => {
+                        self.transition(instance, ProcState::Unknown, now_ms)
+                            .await?;
+                        return Err(host_error(error));
+                    }
+                }
+            }
+        }
+        Ok(SyscallReply::Stopped(stopped))
+    }
+
+    pub(super) async fn publish(&mut self, old: &KernelSnapshot, next: Kernel) -> Result<()> {
+        if let Err(error) = self.store.write_procs(old, &next.snapshot()).await {
+            self.read_only = true;
+            return Err(error);
+        }
+        self.kernel = next;
+        Ok(())
+    }
+
+    pub(super) async fn transition(
+        &mut self,
+        instance: ProcInstance,
+        status: ProcState,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.ensure_writer()?;
+        if self.kernel.proc(instance)?.state == status {
+            return Ok(());
+        }
+        let old = self.kernel.snapshot();
+        let mut next = Kernel::rehydrate(old.clone())?;
+        next.transition(instance, status, now_ms)?;
+        self.publish(&old, next).await
+    }
+
+    pub(super) async fn refresh(&mut self, instance: ProcInstance, now_ms: u64) -> Result<()> {
+        if let Some(proc) = self.structured.remove(&instance) {
+            return self.refresh_structured(instance, proc, now_ms).await;
+        }
+        let record = self.kernel.proc(instance)?;
+        if !self.read_only
+            && let Some(term) = self.terms.get(&instance)
+        {
+            while let Some(screen) = term.handle.screen_observation() {
+                if let Some(trigger) = pty_snapshots::trigger(screen.boundary)
+                    && let Err(error) = self
+                        .store
+                        .append_pty_snapshot(record, trigger, screen.text.clone())
+                        .await
+                {
+                    tracing::warn!(proc = %record.id, %error, "could not publish settled PTY snapshot");
+                    break;
+                }
+                term.handle.acknowledge_screen_observation(&screen);
+            }
+        }
+        if !record.state.is_terminal()
+            && let Some(term) = self.terms.get(&instance)
+            && let Some(status) = terminal::process_state(term.handle.info().state)
+        {
+            self.transition(instance, status, now_ms).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn publish_pty_snapshot(
+        &mut self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        use octoii_core::PtySnapshotReceipt;
+
+        self.ensure_writer()?;
+        if !principal.is_human() {
+            return Err(GateError::Unauthorized.into());
+        }
+        self.refresh(target, now_ms).await?;
+        let record = self.kernel.proc(target)?;
+        let text = if let Some(term) = self.terms.get(&target) {
+            term.handle.observe_screen_now().await.map_err(host_error)?
+        } else {
+            None
+        };
+        let receipt = if let Some(text) = text {
+            self.store
+                .append_pty_snapshot(record, pty_snapshots::Trigger::Manual, text)
+                .await?
+        } else {
+            PtySnapshotReceipt::Unavailable
+        };
+        Ok(SyscallReply::PtySnapshotPublished(receipt))
+    }
+
+    pub(super) async fn refresh_structured(
+        &mut self,
+        instance: ProcInstance,
+        proc: StructuredProc,
+        now_ms: u64,
+    ) -> Result<()> {
+        match proc {
+            StructuredProc::Starting {
+                task,
+                mut admission,
+                input,
+            } if task.is_finished() => {
+                return match task.finish().await.and_then(|result| result) {
+                    Ok((session, caps)) => {
+                        admission.caps = caps;
+                        self.complete_structured_start(instance, session, admission, input, now_ms)
+                            .await
+                    }
+                    Err(error) => {
+                        self.transition(instance, ProcState::Unknown, now_ms)
+                            .await?;
+                        Err(error)
+                    }
+                };
+            }
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+            } if task.is_finished() => {
+                let finished = task.finish().await.ok();
+                let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
+                let (status, entries) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
+                    (run.status, run.entries.as_slice())
+                });
+                if status != NoticeKind::Expired
+                    && let Err(error) = self.store.maintain_dispatch(&mut dispatch).await
+                {
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                let record = self.kernel.proc(instance)?;
+                if let Err(error) = self
+                    .store
+                    .finish_dispatch(record, &dispatch, status, entries)
+                    .await
+                {
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                live.commit(entries);
+                if matches!(
+                    status,
+                    NoticeKind::Completed | NoticeKind::Cancelled | NoticeKind::Expired
+                ) && let Some((session, _)) = finished
+                {
+                    self.transition(instance, ProcState::Idle, now_ms).await?;
+                    self.structured
+                        .insert(instance, StructuredProc::Idle(session));
+                    return Ok(());
+                }
+                let state = match status {
+                    NoticeKind::NeedsHandoff => ProcState::NeedsHandoff {
+                        reason: "Provider interaction requires handoff".into(),
+                    },
+                    _ => ProcState::Unknown,
+                };
+                return self.transition(instance, state, now_ms).await;
+            }
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+            } => {
+                if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
+                    drop(task);
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                self.structured.insert(
+                    instance,
+                    StructuredProc::Running {
+                        task,
+                        dispatch,
+                        live,
+                    },
+                );
+            }
+            StructuredProc::Idle(session) if session.is_closed() => {
+                return self.transition(instance, ProcState::Unknown, now_ms).await;
+            }
+            proc => {
+                self.structured.insert(instance, proc);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn abandon_structured(
+        &mut self,
+        instance: ProcInstance,
+        error: &RpcError,
+        now_ms: u64,
+    ) -> Result<()> {
+        if matches!(
+            error,
+            RpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+        ) {
+            // The signed Session state belongs to the current writer. Stop
+            // advertising this host's old execution while leaving that state alone.
+            return Ok(self
+                .kernel
+                .transition(instance, ProcState::Unknown, now_ms)?);
+        }
+        self.transition(instance, ProcState::Unknown, now_ms).await
+    }
+
+    pub(super) async fn refresh_index(&mut self) -> Result<()> {
+        let Some((instance, after)) = self.index.next_stream() else {
+            return Ok(());
+        };
+        let Ok(record) = self.kernel.proc(instance) else {
+            self.index.remove(instance);
+            return Ok(());
+        };
+        let page = match self.store.entries(record, after).await {
+            Ok(page) => page,
+            Err(RpcError::Store(
+                octoii_storage::StoreError::Unauthorized
+                | octoii_storage::StoreError::VolumeTombstoned,
+            )) => {
+                self.index.remove(instance);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        self.index.apply(instance, page);
+        Ok(())
+    }
+
+    pub(super) async fn search_entries(
+        &self,
+        principal: &CallerPrincipal,
+        query: &str,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.kernel
+            .authorize(principal, Operation::ListProcesses, now_ms)?;
+        let query = EntryIndex::query(query)
+            .ok_or_else(|| GateError::InvalidRequest("invalid entry search text".into()))?;
+        let records = self.kernel.processes().filter(|record| {
+            self.kernel
+                .authorize(principal, Operation::ReadProc(record.instance()), now_ms)
+                .is_ok()
+        });
+        let mut hits = Vec::new();
+        let mut readable = BTreeMap::new();
+        for entry in self.index.matches(records, &query) {
+            let granted = match readable.get(&entry.session) {
+                Some(granted) => *granted,
+                None => {
+                    let granted = self.store.can_read_session(entry.session).await;
+                    readable.insert(entry.session, granted);
+                    granted
+                }
+            };
+            if granted {
+                hits.push(entry);
+                if hits.len() == 50 {
+                    break;
+                }
+            }
+        }
+        Ok(SyscallReply::EntryMatches(hits))
+    }
+
+    pub(super) async fn recover(&mut self, now_ms: u64) -> Result<()> {
+        self.recover_workspace_relocation(now_ms)?;
+        let records: Vec<_> = self.kernel.processes().cloned().collect();
+        let mut groups = BTreeMap::<u64, Vec<(ProcRecord, LocalBinding)>>::new();
+        for record in records {
+            let instance = record.instance();
+            if record.driver.has_entries() {
+                self.index.register(instance);
+            }
+            if record.host != self.kernel.host() {
+                if record.driver == DriverKind::RemoteCommand
+                    && record.state == ProcState::Starting
+                    && let Err(error) = self.transition(instance, ProcState::Unknown, now_ms).await
+                {
+                    tracing::warn!(%error, proc = %record.id, "interrupted remote launch could not be projected");
+                }
+                continue;
+            }
+
+            if matches!(
+                record.driver,
+                DriverKind::Acp { .. } | DriverKind::Direct { .. } | DriverKind::Builtin
+            ) && let Err(error) = self.store.reconcile_dispatch(&record).await
+            {
+                if matches!(
+                    error,
+                    RpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+                ) {
+                    if !record.state.is_terminal() {
+                        self.abandon_structured(instance, &error, now_ms).await?;
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+            if let Some(binding) = self.store.load_binding(instance.proc_id)? {
+                if binding.state.instance != instance
+                    || binding.state.holder_socket_path != self.pty.socket(binding.state.holder_gen)
+                {
+                    if !record.state.is_terminal() {
+                        self.transition(instance, ProcState::Unknown, now_ms)
+                            .await?;
+                    }
+                    continue;
+                }
+                groups
+                    .entry(binding.state.holder_gen)
+                    .or_default()
+                    .push((record, binding));
+            } else if !record.state.is_terminal() {
+                self.transition(instance, ProcState::Unknown, now_ms)
+                    .await?;
+            }
+        }
+        let current = self.pty.current_generation().map_err(host_error)?;
+        for (generation, mut rows) in groups {
+            let checkpoints = rows
+                .iter_mut()
+                .filter_map(|(_, binding)| binding.parser.take())
+                .collect();
+            match self.pty.reclaim(generation, current, checkpoints).await {
+                Ok(manager) => {
+                    for (record, binding) in rows {
+                        self.recover_term(&manager, record, binding, now_ms).await?;
+                    }
+                }
+                Err(error) => {
+                    let status = launch_failure(&error);
+                    for (record, _) in rows {
+                        if !record.state.is_terminal() {
+                            self.transition(record.instance(), status.clone(), now_ms)
+                                .await?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn recover_term(
+        &mut self,
+        manager: &TermManager,
+        record: ProcRecord,
+        binding: LocalBinding,
+        now_ms: u64,
+    ) -> Result<()> {
+        let instance = record.instance();
+        let Some(handle) = manager.get(TermId(binding.state.terminal_id)) else {
+            if !record.state.is_terminal() {
+                self.transition(instance, ProcState::Lost, now_ms).await?;
+            }
+            return Ok(());
+        };
+        let info = handle.info();
+        if info.identity.pid != binding.state.pid
+            || info.identity.start_time != binding.state.start_time
+            || info.identity.pgid != binding.pgid
+        {
+            if !record.state.is_terminal() {
+                self.transition(instance, ProcState::Unknown, now_ms)
+                    .await?;
+            }
+            return Ok(());
+        }
+        if !record.state.is_terminal() {
+            if let Some(status) = terminal::process_state(info.state) {
+                self.transition(instance, status, now_ms).await?;
+            } else if matches!(record.state, ProcState::Starting | ProcState::Unknown)
+                && !self.kernel.is_stopping(instance)
+            {
+                let old = self.kernel.snapshot();
+                let mut next = Kernel::rehydrate(old.clone())?;
+                next.complete_start(instance, DriverAdmission::native_pty(), now_ms)?;
+                self.publish(&old, next).await?;
+            }
+        }
+        if let Some(credential) = &binding.credential
+            && credential.claims.instance == instance
+            && credential.claims.session == record.session_id
+            && record.kind == ProcKind::Agent
+            && credential.claims.expires_ms > now_ms
+            && info.state == TermState::Running
+            && !self.kernel.is_stopping(instance)
+            && self.kernel.proc(instance)?.state.accepts_input()
+        {
+            self.bearers
+                .insert(credential.digest, credential.claims.clone());
+        }
+        self.terms.insert(
+            instance,
+            HeldTerminal {
+                handle,
+                binding: binding.state,
+                pgid: binding.pgid,
+                credential: binding.credential,
+                checkpoint_position: None,
+            },
+        );
+        Ok(())
+    }
+}

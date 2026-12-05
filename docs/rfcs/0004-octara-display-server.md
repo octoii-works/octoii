@@ -1,9 +1,9 @@
 # RFC-0004：Octara Display Server（`octoii ui`）与终端双向联动规格
 
 - **状态**：Proposed（Slice 3 冻结结构化事件形状，Slice 4 接入统一 Block 展示）
-- **4A 进展**：`octoii/ui/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
+- **4A 进展**：`octoii/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04
-- **协议基线**：`octoii/ui/v1`（零历史包袱，全套初始化 `v1` 基线）
+- **协议基线**：`octoii/v1`（零历史包袱，全套初始化 `v1` 基线）
 - **原生渲染基线**：Octara `0.6.1`。宿主为 SecuritySurface 标记敏感子树，使 `octara.semantic/1` 隐去内容。逐 Block 授权重合成完成后，`PaintedCapture` 只接收已筛选的帧。
 - **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md)
 
@@ -78,7 +78,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 
 ---
 
-## 3. 受控 Display Server 命令面（`octoii ui`，协议 `octoii/ui/v1`）
+## 3. 受控 Display Server 命令面（`octoii ui`，协议 `octoii/v1`）
 
 命令通过受鉴权的本地 UDS（`0600` + 能力校验）路由至当前运行的 Octara 宿主实例（绝不重复拉起新进程），并统一经过 `Syscall` + `Gate` 校验 `ProcToken` 与权限边界。
 
@@ -140,7 +140,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 在原生 Workbench 中加入可交互的终端窗格：
 
 1. **共享同一套受鉴权 `octoii-term` 底座**：GUI 终端窗格作为 `octoii-term` 的普通受控 `Viewer`，与外部 Ghostty 的 `octoii proc attach` 共享同一个 `octoii-term-holder` 进程，遵循完整的 `Observer`/`Controller` 与 `(attachment_gen, owner_epoch)` 写入校验。
-2. **零拷贝 GPU 渲染**：消费 `octoii-term` 的 Rex 三层接入（首屏快照 + 经 OSC 52 过滤的实时字节流 + 后台 scrollback 分页），经 Octara `ExternalTextSource` / `ExternalExtentSource` 零拷贝送入 Metal 渲染，各窗格独立保有滚动位置与文本选区。
+2. **零拷贝 GPU 渲染**：消费 `octoii-term` 的 三层增量接入（首屏快照 + 经 OSC 52 过滤的实时字节流 + 后台 scrollback 分页），经 Octara `ExternalTextSource` / `ExternalExtentSource` 零拷贝送入 Metal 渲染，各窗格独立保有滚动位置与文本选区。
 3. **Peek 浮层与无损脱离**：
    - 点击侧栏中后台子 `Proc` 先在轻量 **Peek 浮层**中即时打开查看/交互，按一键晋升为正式 Split Pane；
    - 关闭 Pane 或切换 Tab 仅触发 `octoii-term::detach(viewer_id, attachment_gen)`（绝不杀进程），结束进程永远是显式的 `Kill`。

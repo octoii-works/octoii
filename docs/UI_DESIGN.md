@@ -10,7 +10,7 @@ All structured drivers publish the same seven kinds of Proc entries. The Stage r
 
 ## Stage
 
-Stage opens authorized Blocks through `octoii/ui/v1`. A Block keeps its identity as its pane moves. Agent opens stay passive. A human can explicitly focus a Block or take control of a Terminal. Native terminal input requires both focus and a valid controller grant. Closing the pane detaches the viewer and leaves the PTY running.
+Stage opens authorized Blocks through `octoii/v1`. A Block keeps its identity as its pane moves. Agent opens stay passive. A human can explicitly focus a Block or take control of a Terminal. Native terminal input requires both focus and a valid controller grant. Closing the pane detaches the viewer and leaves the PTY running.
 
 A citation carries the original Session, Proc instance, committed source and selected range. Sending it revalidates that source through the daemon. Switching the viewed Block leaves the draft anchored to its original source.
 

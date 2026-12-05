@@ -1,5 +1,5 @@
-use octoii_client::proc_os::ProcClient;
-use octoii_core::proc_kernel::{Syscall, SyscallReply};
+use octoii_client::rpc::OctoiiClient;
+use octoii_core::{Syscall, SyscallReply};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;
@@ -43,7 +43,7 @@ struct Secret {
     mode: String,
 }
 
-pub(super) async fn serve(client: ProcClient) -> crate::Result<()> {
+pub(super) async fn serve(client: OctoiiClient) -> crate::Result<()> {
     let mut input = BufReader::new(tokio::io::stdin());
     let mut output = tokio::io::stdout();
     let mut frame = Vec::new();
@@ -98,7 +98,7 @@ pub(super) async fn serve(client: ProcClient) -> crate::Result<()> {
     }
 }
 
-async fn call(client: &ProcClient, id: Value, params: Value) -> Value {
+async fn call(client: &OctoiiClient, id: Value, params: Value) -> Value {
     let Ok(call) = serde_json::from_value::<Call>(params) else {
         return failure(id, -32602, "Invalid tool call");
     };
@@ -107,7 +107,10 @@ async fn call(client: &ProcClient, id: Value, params: Value) -> Value {
             let Ok(args) = serde_json::from_value::<Execute>(call.arguments) else {
                 return failure(id, -32602, "Invalid tool arguments");
             };
-            match client.call(Syscall::ExecuteProc { code: args.code }).await {
+            match client
+                .call_syscall(Syscall::ExecuteProc { code: args.code })
+                .await
+            {
                 Ok(SyscallReply::ToolValue { json }) => {
                     match serde_json::from_str::<Value>(&json) {
                         Ok(value) => Ok(value),

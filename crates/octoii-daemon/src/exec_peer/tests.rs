@@ -1,6 +1,6 @@
 use super::*;
 use crate::exec_protocol::{ExecAuthority, ExecRequest, ExecTarget, OriginFence};
-use octoii_core::proc_kernel::{ProcId, ProcInstance, SessionId};
+use octoii_core::{ProcId, ProcInstance, SessionId};
 use octoii_runtime::ExecPeerGrant;
 use octoii_sandbox::remote::{RemoteFrame, RemoteRequest, RemoteResponse};
 use octoii_tunnel::Via;
@@ -13,7 +13,7 @@ async fn profile(root: &Path, name: &str) -> LocalProfile {
 }
 
 fn id(profile: &LocalProfile) -> HostId {
-    HostId(profile.device_id().0)
+    profile.host_id()
 }
 
 fn grant(receiver: &LocalProfile, caller: &LocalProfile, ceiling: AccessMode) {

@@ -21,6 +21,7 @@ octara-render.workspace = true
 png = "0.18"
 octoii-client.workspace = true
 octoii-core.workspace = true
+octoii-runtime.workspace = true
 octoii-script.workspace = true
 octoii-term.workspace = true
 octoii-ui.workspace = true

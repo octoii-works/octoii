@@ -6,20 +6,20 @@ use std::{
 
 use octara::prelude::*;
 use octara_inspect::HeadlessDriver;
-use octoii_client::ui_os::{BlockPlacement, ControlledBlock, DisplayCommand, PaneRef};
-use octoii_core::proc_kernel::{
+use octoii_client::rpc::{BlockPlacement, MountedBlock, PaneRef, WindowCommand};
+use octoii_core::{
     BlockKind, BlockRef, ProcId, ProcInstance, PtySize, SessionId, TerminalAttachment,
     TerminalFrame, ViewerId,
 };
-use octoii_ui::stage::{DisplayMount, display_command};
+use octoii_ui::stage::{WindowMount, display_command};
 
 use super::super::terminal::{FrameOutcome, TerminalPresentation, TerminalSnapshot};
 
-fn terminal(id: u8) -> ControlledBlock {
+fn terminal(id: u8) -> MountedBlock {
     let session = SessionId([1; 16]);
     let proc_id = ProcId([id; 16]);
     let kind = BlockKind::Terminal(proc_id);
-    ControlledBlock {
+    MountedBlock {
         pane: PaneRef {
             block: BlockRef::for_kind(session, &kind),
             kind,
@@ -59,7 +59,7 @@ fn stage_frame_telemetry_under_terminal_output() {
     })
     .unwrap();
     let signal = Rc::new(Cell::<Option<Signal<TerminalSnapshot>>>::new(None));
-    let display = DisplayMount::default().with_terminal({
+    let display = WindowMount::default().with_terminal({
         let signal = signal.clone();
         let initial = presentation.snapshot();
         move |b, _| {
@@ -80,7 +80,7 @@ fn stage_frame_telemetry_under_terminal_output() {
         &display,
         driver.app_mut(),
         window,
-        DisplayCommand::Open {
+        WindowCommand::Open {
             block: first.clone(),
             place: BlockPlacement::Replace,
             scope: None,
@@ -92,7 +92,7 @@ fn stage_frame_telemetry_under_terminal_output() {
         &display,
         driver.app_mut(),
         window,
-        DisplayCommand::StageFollow {
+        WindowCommand::StageFollow {
             enabled: true,
             scope: None,
             focus: false,
@@ -133,7 +133,7 @@ fn stage_frame_telemetry_under_terminal_output() {
             &display,
             driver.app_mut(),
             window,
-            DisplayCommand::FollowBlock(block),
+            WindowCommand::FollowBlock(block),
         )
         .unwrap();
         follow.push(started.elapsed());
@@ -159,7 +159,7 @@ fn stage_frame_telemetry_under_terminal_output() {
                 &display,
                 driver.app_mut(),
                 window,
-                DisplayCommand::ToggleStage {
+                WindowCommand::ToggleStage {
                     scope: None,
                     focus: false,
                 },

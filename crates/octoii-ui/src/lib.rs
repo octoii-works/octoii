@@ -14,7 +14,7 @@ pub mod workbench_model;
 
 /// Builds one native window for the daemon-backed display host.
 #[cfg(unix)]
-pub fn app_with_display(display: stage::DisplayMount) -> octara::AppDefinition {
+pub fn app_with_display(display: stage::WindowMount) -> octara::AppDefinition {
     use octara::prelude::*;
 
     let options = WindowOptions {

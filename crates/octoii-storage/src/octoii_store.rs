@@ -57,7 +57,7 @@ impl Volume {
             Self::Session(_) => (VolumePrivacy::Standard, MergeRule::Fenced),
         };
         let archive_policies = match self {
-            Self::Session(_) => vec![SessionKey::log_archive_policy()],
+            Self::Session(_) => vec![StoreKey::log_archive_policy()],
             _ => Vec::new(),
         };
         VolumeSpec {
@@ -71,7 +71,7 @@ impl Volume {
 
 /// The synchronized keys permitted in a Session. Detached Inbox keys belong to `InboxStore`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SessionKey<'a> {
+pub enum StoreKey<'a> {
     Authority,
     Meta,
     Proc([u8; PROC_ID_LEN]),
@@ -109,7 +109,7 @@ pub enum SessionKey<'a> {
     },
 }
 
-impl<'a> SessionKey<'a> {
+impl<'a> StoreKey<'a> {
     pub fn encode(self) -> Bytes {
         match self {
             Self::Authority => Bytes::from_static(b"authority"),
@@ -569,19 +569,19 @@ fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<Write
             WriteOp::AckInboxHead { .. } => None,
         };
         if let Some(key) = key {
-            match (SessionKey::decode(key), &op) {
+            match (StoreKey::decode(key), &op) {
                 (None, _) => return Err(invalid_operation("invalid Session key")),
-                (Some(SessionKey::Authority), WriteOp::Put { .. } | WriteOp::Delete { .. })
+                (Some(StoreKey::Authority), WriteOp::Put { .. } | WriteOp::Delete { .. })
                     if expected.is_none() =>
                 {
                     return Err(invalid_operation(
                         "writing Session authority requires a head cursor",
                     ));
                 }
-                (Some(SessionKey::ApprovalDecision(_)), WriteOp::Delete { .. }) => {
+                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Delete { .. }) => {
                     return Err(invalid_operation("approval decisions cannot be deleted"));
                 }
-                (Some(SessionKey::ApprovalDecision(_)), WriteOp::Put { .. }) => {
+                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Put { .. }) => {
                     if !decisions.insert(key.clone()) {
                         return Err(invalid_operation(
                             "duplicate approval decision in one commit",
@@ -650,26 +650,26 @@ mod tests {
         );
         assert_eq!(
             Volume::Session(session).spec(authority).archive_policies,
-            vec![SessionKey::log_archive_policy()]
+            vec![StoreKey::log_archive_policy()]
         );
     }
 
     #[test]
     fn encodes_exact_session_keys() {
         let proc = *b"id/with/slashes\0";
-        let log = SessionKey::Log {
+        let log = StoreKey::Log {
             proc,
             seq: 0x202f62,
         };
-        let driver = SessionKey::Driver {
+        let driver = StoreKey::Driver {
             proc,
             key: b"ckpt/turn",
         };
         let keys = [
-            (SessionKey::Authority, Bytes::from_static(b"authority")),
-            (SessionKey::Meta, Bytes::from_static(b"meta")),
+            (StoreKey::Authority, Bytes::from_static(b"authority")),
+            (StoreKey::Meta, Bytes::from_static(b"meta")),
             (
-                SessionKey::Proc(proc),
+                StoreKey::Proc(proc),
                 [b"procs/".as_slice(), proc.as_slice()].concat().into(),
             ),
             (
@@ -679,35 +679,32 @@ mod tests {
                     .into(),
             ),
             (
-                SessionKey::ApprovalRequest(b"req"),
+                StoreKey::ApprovalRequest(b"req"),
                 Bytes::from_static(b"approvals/req/req"),
             ),
             (
-                SessionKey::ApprovalDecision(b"req"),
+                StoreKey::ApprovalDecision(b"req"),
                 Bytes::from_static(b"approvals/dec/req"),
             ),
             (
-                SessionKey::Dispatch([0x2f; 16]),
+                StoreKey::Dispatch([0x2f; 16]),
                 Bytes::from_static(b"dispatches/////////////////"),
             ),
             (
-                SessionKey::Outbox(proc),
+                StoreKey::Outbox(proc),
                 [b"outbox/".as_slice(), proc.as_slice()].concat().into(),
             ),
             (
-                SessionKey::Alarm(proc),
+                StoreKey::Alarm(proc),
                 [b"alarms/".as_slice(), proc.as_slice()].concat().into(),
             ),
             (
-                SessionKey::Artifact(b"one"),
+                StoreKey::Artifact(b"one"),
                 Bytes::from_static(b"artifacts/one"),
             ),
+            (StoreKey::View(b"first"), Bytes::from_static(b"views/first")),
             (
-                SessionKey::View(b"first"),
-                Bytes::from_static(b"views/first"),
-            ),
-            (
-                SessionKey::Scratch(b"draft"),
+                StoreKey::Scratch(b"draft"),
                 Bytes::from_static(b"scratch/draft"),
             ),
             (
@@ -719,25 +716,25 @@ mod tests {
         ];
         for (key, encoded) in keys {
             assert_eq!(key.encode(), encoded);
-            assert_eq!(SessionKey::decode(&encoded), Some(key));
+            assert_eq!(StoreKey::decode(&encoded), Some(key));
         }
-        assert_eq!(SessionKey::decode(b"timeline/1"), None);
-        assert_eq!(SessionKey::decode(b"_inbox/my_entry"), None);
-        assert_eq!(SessionKey::Authority.merge_rule(), MergeRule::Fenced);
-        assert_eq!(SessionKey::Meta.merge_rule(), MergeRule::LastWriteWins);
+        assert_eq!(StoreKey::decode(b"timeline/1"), None);
+        assert_eq!(StoreKey::decode(b"_inbox/my_entry"), None);
+        assert_eq!(StoreKey::Authority.merge_rule(), MergeRule::Fenced);
+        assert_eq!(StoreKey::Meta.merge_rule(), MergeRule::LastWriteWins);
     }
 
     #[test]
     fn archive_stream_identity_uses_the_full_fixed_width_proc_id() {
         let first = *b"proc/alpha/beta!";
         let second = *b"proc/alpha/beta?";
-        let policy = SessionKey::log_archive_policy();
-        let left = SessionKey::Log {
+        let policy = StoreKey::log_archive_policy();
+        let left = StoreKey::Log {
             proc: first,
             seq: 0x2f,
         }
         .encode();
-        let right = SessionKey::Log {
+        let right = StoreKey::Log {
             proc: second,
             seq: 0x2f,
         }
@@ -752,15 +749,15 @@ mod tests {
             [policy.prefix.as_ref(), second.as_slice()].concat()
         );
         assert_ne!(&left[..stream_end], &right[..stream_end]);
-        assert!(left.starts_with(&SessionKey::log_prefix(first)));
-        assert!(!right.starts_with(&SessionKey::log_prefix(first)));
+        assert!(left.starts_with(&StoreKey::log_prefix(first)));
+        assert!(!right.starts_with(&StoreKey::log_prefix(first)));
         assert!(
-            SessionKey::Log {
+            StoreKey::Log {
                 proc: first,
                 seq: 255
             }
             .encode()
-                < SessionKey::Log {
+                < StoreKey::Log {
                     proc: first,
                     seq: 256
                 }
@@ -789,8 +786,8 @@ mod tests {
 
     #[test]
     fn session_decisions_are_conditionally_inserted_under_their_own_key() {
-        let req = SessionKey::ApprovalRequest(b"same").encode();
-        let dec = SessionKey::ApprovalDecision(b"same").encode();
+        let req = StoreKey::ApprovalRequest(b"same").encode();
+        let dec = StoreKey::ApprovalDecision(b"same").encode();
         let put = |key| WriteOp::Put {
             key,
             value: Bytes::new(),
@@ -830,8 +827,8 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let request = SessionKey::ApprovalRequest(b"request").encode();
-        let decision = SessionKey::ApprovalDecision(b"request").encode();
+        let request = StoreKey::ApprovalRequest(b"request").encode();
+        let decision = StoreKey::ApprovalDecision(b"request").encode();
         let put = |key, value: &'static [u8]| WriteOp::Put {
             key,
             value: Bytes::from_static(value),
@@ -931,7 +928,7 @@ mod tests {
         let store = OctoiiStore::daemon_writer(backend, host);
         let lease = store.acquire_lease(volume, 300).await.unwrap();
         let streams = [*b"proc/alpha/beta!", *b"proc/alpha/beta?"];
-        let keys = |proc| (0x2f..=0x30).map(move |seq| SessionKey::Log { proc, seq }.encode());
+        let keys = |proc| (0x2f..=0x30).map(move |seq| StoreKey::Log { proc, seq }.encode());
         let ops = streams
             .into_iter()
             .flat_map(|proc| {
@@ -946,7 +943,7 @@ mod tests {
         let view = store.open_view(volume).await.unwrap();
         for proc in streams {
             let result = view
-                .scan_prefix(&SessionKey::log_prefix(proc), ScanOrder::Asc, None, 4)
+                .scan_prefix(&StoreKey::log_prefix(proc), ScanOrder::Asc, None, 4)
                 .await
                 .unwrap();
             let expected: Vec<_> = keys(proc)

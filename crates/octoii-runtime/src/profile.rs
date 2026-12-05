@@ -8,9 +8,6 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
-use octoii_client::profile::{
-    AUTHORITY_FILE, IDENTITY_FILE, persist_profile_key, read_profile_key,
-};
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, KeyError, MasterRootKey, Permission, PersonalVerifier,
     RosterDevice, ScopeId, ScopeKeyMode,
@@ -21,6 +18,29 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::{HostClock, Result};
+
+#[cfg(unix)]
+mod credentials;
+mod keys;
+#[cfg(unix)]
+pub use credentials::{CredentialKey, load_credential, persist_credential};
+pub use keys::{
+    ProfileRootStore, install_profile_root_store, persist_profile_key, read_profile_key,
+};
+
+pub const IDENTITY_FILE: &str = "identity";
+pub const AUTHORITY_FILE: &str = "authority";
+
+#[derive(Debug)]
+pub struct UninitializedProfile;
+
+impl std::fmt::Display for UninitializedProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("initialize a local profile with octoii init")
+    }
+}
+
+impl std::error::Error for UninitializedProfile {}
 
 #[cfg(unix)]
 mod exec_grants;
@@ -92,7 +112,7 @@ impl LocalProfile {
         for slot in [IDENTITY_FILE, AUTHORITY_FILE] {
             let mut key = Zeroizing::new([0u8; 64]);
             OsRng.fill_bytes(key.as_mut());
-            persist_profile_key(directory, slot, key.as_ref()).map_err(io::Error::other)?;
+            persist_profile_key(directory, slot, key.as_ref())?;
         }
         Self::open(directory).await
     }
@@ -115,6 +135,10 @@ impl LocalProfile {
         &self.directory
     }
 
+    pub fn host_id(&self) -> octoii_core::HostId {
+        octoii_core::HostId::from_verifying_key(&self.identity.verifying_key())
+    }
+
     pub fn device_id(&self) -> DeviceId {
         DeviceId(self.identity.verifying_key().to_bytes())
     }
@@ -131,12 +155,12 @@ impl LocalProfile {
     pub fn desktop_read_issuer(
         &self,
         recipient: [u8; 32],
-    ) -> impl Fn(&ProcVolumeCredentials) -> Result<octoii_client::desktop_reader::DesktopReadGrant> + use<>
+    ) -> impl Fn(&ProcVolumeCredentials) -> Result<octoii_client::scoped_reader::ReadGrant> + use<>
     {
         let authority = self.authority.clone();
         let recipient = PublicKey::from(&StaticSecret::from(recipient));
         move |writer| {
-            use octoii_client::desktop_reader::DesktopReadGrant;
+            use octoii_client::scoped_reader::ReadGrant;
             let writer_secret = StaticSecret::from(*writer.recipient_secret);
             let delegates = writer
                 .envelopes
@@ -158,7 +182,7 @@ impl LocalProfile {
                     Ok(delegation.encode().to_vec())
                 })
                 .collect::<Result<Vec<_>>>()?;
-            Ok(DesktopReadGrant {
+            Ok(ReadGrant {
                 authority: writer.authority,
                 volume: writer.volume,
                 trusted_roster: writer.trusted_roster,
@@ -325,7 +349,7 @@ fn read_pair(directory: &Path, slot: &str) -> Result<[[u8; 32]; 2]> {
             ));
         }
     }
-    let material = Zeroizing::new(read_profile_key(directory, slot).map_err(io::Error::other)?);
+    let material = Zeroizing::new(read_profile_key(directory, slot)?);
     let ([left, right], []) = material.as_chunks::<32>() else {
         return Err(invalid("invalid profile key material"));
     };
