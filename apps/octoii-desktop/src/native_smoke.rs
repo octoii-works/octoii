@@ -87,14 +87,14 @@ impl Fixture {
             .env("CFFIXED_USER_HOME", self.scratch.path())
             .env("OCTOII_PROFILE_KEYCHAIN", &self.keychain)
             .stdin(Stdio::null());
+        if let Some(lock) = std::env::var_os("OCTOII_SIPHON_LOCK") {
+            command.env("OCTOII_SIPHON_LOCK", lock);
+        }
         command
     }
 
     fn cli(&self) -> Command {
         let mut command = self.process(&self.cli);
-        if let Some(lock) = std::env::var_os("OCTOII_SIPHON_LOCK") {
-            command.env("OCTOII_SIPHON_LOCK", lock);
-        }
         command.arg("--data-dir").arg(&self.profile);
         command
     }
