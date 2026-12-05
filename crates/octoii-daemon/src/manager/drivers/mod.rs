@@ -33,8 +33,8 @@ use {
 use self::builtin::BuiltinSession;
 use crate::{
     hub::entry_stream::{LiveRun, Publisher},
-    ledger::{PendingDispatch, host_error},
     manager::{ApprovalDispatchGate, tool_gateway::ToolGateway},
+    state::{PendingDispatch, host_error},
 };
 use octoii_client::rpc::RpcError;
 use octoii_core::{ProcDriver, ProcFuture, StructuredSurface};

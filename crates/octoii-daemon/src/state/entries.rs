@@ -1,7 +1,7 @@
 //! Fenced dispatch reservations, entries and delivery records.
 use super::*;
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn reserve_dispatch(
         &self,
         proc: &ProcRecord,

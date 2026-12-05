@@ -17,8 +17,8 @@ use x25519_dalek::PublicKey;
 use crate::{
     exec_peer::{ExecEndpoint, set_route},
     exec_protocol::ExecExit,
-    ledger::{HubTransport, files},
     manager::test_hub::{Loopback, open_device, profile_pair, serve_hub},
+    state::{HubTransport, files},
 };
 
 use super::*;
@@ -139,7 +139,7 @@ async fn exec_journey() {
         }
     };
 
-    let mut origin_store = SessionLedger::open_with_hub_route(&origin, Box::new(route))
+    let mut origin_store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
     let origin_socket = origin.directory().join(octoii_client::rpc::SOCKET_NAME);
@@ -149,7 +149,7 @@ async fn exec_journey() {
             .unwrap();
     register(&registration, origin_workspace, workspace).await;
     drop(registration);
-    origin_store = SessionLedger::open_with_hub_route(&origin, Box::new(route))
+    origin_store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
     origin_store
@@ -166,7 +166,7 @@ async fn exec_journey() {
             .await
             .unwrap();
 
-    let receiver_store = SessionLedger::open_with_hub_route(&receiver, Box::new(route))
+    let receiver_store = StateStore::open_with_hub_route(&receiver, Box::new(route))
         .await
         .unwrap();
     let receiver_runtime = Rc::new(
@@ -267,7 +267,7 @@ async fn exec_journey() {
     let signed_exit = loop {
         receiver_runtime.tick().await;
         let view = probe.open_view(volume).await.unwrap();
-        let authoritative: ProcRecord = crate::ledger::decode(
+        let authoritative: ProcRecord = crate::state::decode(
             &view
                 .get(&StoreKey::Proc(proc.id.0).encode())
                 .await
@@ -291,7 +291,7 @@ async fn exec_journey() {
     assert_eq!(signed_exit.authority.writer, origin_id);
     assert_eq!(signed_exit.code, Some(37));
 
-    let store = SessionLedger::open_with_hub_route(&origin, Box::new(route))
+    let store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
     let restarted = ProcManager::open_with_store(&origin, origin_socket, None, store)

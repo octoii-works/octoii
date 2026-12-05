@@ -9,7 +9,7 @@ use nix::{libc, unistd::geteuid};
 use octoii_client::rpc::RpcError;
 use octoii_core::{AgentProfile, AgentSummary, DriverKind, GateError, ProcKind, SpawnRequest};
 
-use crate::ledger::host_error;
+use crate::state::host_error;
 
 const PROFILE_LIMIT: u64 = 128 * 1024;
 

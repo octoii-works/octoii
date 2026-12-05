@@ -1,7 +1,7 @@
 //! Session catalog, enrollment and authoritative Proc records.
 use super::*;
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
         let endpoints =
             HubEndpoints::load(&profile.directory().join(PROFILE_DIR)).map_err(host_error)?;

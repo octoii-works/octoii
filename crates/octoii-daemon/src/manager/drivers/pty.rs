@@ -210,7 +210,7 @@ impl PtyDriver {
     }
 
     pub(crate) async fn primary(&mut self) -> Result<TermManager, RpcError> {
-        use crate::ledger::host_error;
+        use crate::state::host_error;
         if let Some(manager) = &self.active {
             match tokio::time::timeout(std::time::Duration::from_secs(5), manager.holder_stats())
                 .await
@@ -257,7 +257,7 @@ impl octoii_core::ProcDriver for &mut PtyDriver {
     type Error = PtyLaunchFailure;
 
     async fn spawn(self, launch: PtyLaunch) -> Result<SpawnedPty, PtyLaunchFailure> {
-        use crate::ledger::host_error;
+        use crate::state::host_error;
         use octoii_core::{GateError, ProcState};
 
         let manager = self.primary().await.map_err(|error| PtyLaunchFailure {

@@ -11,8 +11,8 @@ use crate::exec_protocol::{ExecAuthority, ExecExit, ExecTarget};
 
 use super::{
     ADMISSION_KEY, FenceState, HubRoute, LEASE_MS, LeaseGuard, NativeSiphon, NativeVolumeStore,
-    Result, SessionLedger, StoreHostId, StoredAdmission, VolumeReadAccess, decode, files,
-    host_error, invalid_store, put,
+    Result, StateStore, StoreHostId, StoredAdmission, VolumeReadAccess, decode, files, host_error,
+    invalid_store, put,
 };
 
 const REPLICA_CONFIG: &str = "exec-replicas.json";
@@ -97,7 +97,7 @@ pub(crate) struct ExecOrigin {
     pub(crate) action_digest: [u8; 32],
 }
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn publish_exec_exit(
         &self,
         exit: ExecExit,

@@ -34,7 +34,7 @@ use octoii_ui::{
 };
 use x25519_dalek::{PublicKey, StaticSecret};
 
-use crate::ledger::HubTransport;
+use crate::state::HubTransport;
 use crate::manager::{
     test_hub::{Loopback, open_device, profile_pair, serve_hub},
 };
@@ -133,7 +133,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let resident_envelopes = [envelope(&resident_public)];
     let mobile_envelopes = [envelope(&mobile_public)];
     let private = profile.directory().join(PROFILE_DIR);
-    crate::ledger::files::private_directory(&private).unwrap();
+    crate::state::files::private_directory(&private).unwrap();
     fs::write(
         private.join("membership.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -200,7 +200,7 @@ async fn approval_journey(order: ReconnectOrder) {
     drop(registration_runtime);
     // Bootstrap the chosen Session ID because SessionCreate generates a new ID.
     // The Hub roster must already trust the resulting Session volume.
-    let mut store = SessionLedger::open_with_hub_route(
+    let mut store = StateStore::open_with_hub_route(
         &profile,
         Box::new(move |id| {
             if id == volume {

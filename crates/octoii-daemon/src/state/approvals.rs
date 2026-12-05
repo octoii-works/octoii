@@ -7,12 +7,12 @@ use octoii_core::{
 };
 use octoii_storage::{BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreKey, Volume, WriteOp};
 
-use super::{LEASE_MS, QueuedInput, Result, SessionLedger, decode, host_error, invalid_store, put};
+use super::{LEASE_MS, QueuedInput, Result, StateStore, decode, host_error, invalid_store, put};
 
 const HEADS: usize = 16;
 const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn request_approval(
         &self,
         target: &ProcRecord,

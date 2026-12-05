@@ -4,9 +4,9 @@ use octoii_core::{
 };
 use octoii_storage::{ReadView, ScanOrder, StoreError, StoreKey, Volume, WriteOp};
 
-use super::{LEASE_MS, Result, SessionLedger, decode, invalid_store, put};
+use super::{LEASE_MS, Result, StateStore, decode, invalid_store, put};
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn append_pty_snapshot(
         &self,
         proc: &ProcRecord,

@@ -35,7 +35,7 @@ Layer 2 · 纯轻客户端与嵌入式运行时（严格分治）
 
 Layer 1 · 无头常驻内核与基础库
   ├── octoii-core   （平铺领域原语：kernel / entry / block / driver / gate / approval / syscall / llm）
-  ├── octoii-daemon （平铺四子系统：manager(统一 ProcDriver) · ledger · hub · rpc）
+  ├── octoii-daemon （平铺四子系统：manager(统一 ProcDriver) · state · hub · rpc）
   ├── octoii-storage（Siphon 卷适配，StoreKey）
   └── octoii-term / octoii-sandbox / octoii-script / siphon-sdk
 ```
@@ -113,7 +113,7 @@ Layer 1 · 无头常驻内核与基础库
 ## 4. Daemon 子系统
 
 - `manager` 持有 `ProcManager`、内核状态迁移和签批执行边界。`manager/drivers` 通过 `ProcDriver` 执行已获准的启动请求，通过 `StructuredSurface` 驱动结构化轮次，通过 `TerminalSurface` 操作已通过校验的持有器句柄。
-- `ledger` 持有 `SessionLedger`。Session 名册、目录与卷授权，冷条目与派发预留，签批、终端快照和远端回执归属各自文件。Siphon 写权、围栏和归档集中于此。
+- `state` 持有 `StateStore`。Session 名册、目录与卷授权，冷条目与派发预留，签批、终端快照和远端回执归属各自文件。Siphon 写权、围栏和归档集中于此。
 - `hub` 持有 `EventHub` 与本地 `EntryIndex`。实时流和已提交条目投影按实例授权。
 - `rpc` 持有单 socket 服务、统一请求分派、订阅转发、窗口连接及受控工具入口。Agent 打开窗口保持 `focus = false`。捕获按 Block 做权限交集，终端和 Browser 分别检查专用授权，采样敏感背景及 `SecuritySurface` 排除在 `PaintedCapture` 之外。
 

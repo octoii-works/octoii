@@ -76,7 +76,7 @@ type NativeOpener =
     dyn Fn([u8; 16]) -> octoii_runtime::Result<octoii_runtime::ProcVolumeCredentials>;
 type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<ReadGrant>;
 
-pub(crate) struct SessionLedger {
+pub(crate) struct StateStore {
     volumes: OctoiiStore<NativeVolumeStore>,
     exec_replicas: Option<exec_authority::ExecReplicas>,
     hub_route: Box<HubRoute>,
@@ -102,7 +102,7 @@ pub(crate) struct LocalBinding {
     pub(crate) parser: Option<TermCheckpoint>,
 }
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn controlled_artifact(
         &self,
         session_id: SessionId,
@@ -389,7 +389,7 @@ mod tests {
 
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-        let mut store = SessionLedger::open(&profile).await.unwrap();
+        let mut store = StateStore::open(&profile).await.unwrap();
         let session = SessionId([8; 16]);
         store
             .write_session(&SessionRecord {
@@ -507,7 +507,7 @@ mod tests {
             title: "Restart".into(),
             created_ms: 1,
         };
-        let mut store = SessionLedger::open(&profile).await.unwrap();
+        let mut store = StateStore::open(&profile).await.unwrap();
         store.write_workspaces(&[workspace]).unwrap();
         store.write_session(&session).await.unwrap();
         let scope = store.volumes.volume_id(Volume::Session(session.id.0));
@@ -521,7 +521,7 @@ mod tests {
         drop(profile);
 
         let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
-        let store = SessionLedger::open(&profile).await.unwrap();
+        let store = StateStore::open(&profile).await.unwrap();
         let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
         assert_eq!(wire.as_slice(), head);
         let kernel = store.load_kernel(host).await.unwrap();
@@ -568,7 +568,7 @@ mod tests {
     async fn unavailable_hub_blocks_daemon_open_but_cached_desktop_grant_still_reads() {
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-        let store = SessionLedger::open(&profile).await.unwrap();
+        let store = StateStore::open(&profile).await.unwrap();
         let catalog = store.volumes.volume_id(Volume::Catalog);
         let sessions = Vec::<SessionId>::new();
         store
@@ -597,7 +597,7 @@ mod tests {
         .unwrap();
 
         assert!(matches!(
-            SessionLedger::open(&profile).await,
+            StateStore::open(&profile).await,
             Err(RpcError::Store(StoreError::Unsupported {
                 operation: UnsupportedOperation::Sync,
             }))
@@ -622,7 +622,7 @@ mod tests {
         std::fs::write(&image, b"existing image").unwrap();
 
         assert!(matches!(
-            SessionLedger::open(&profile).await,
+            StateStore::open(&profile).await,
             Err(RpcError::Store(StoreError::InvalidOperation { reason }))
                 if reason.contains("requires migration")
         ));

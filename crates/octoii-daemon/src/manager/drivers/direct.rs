@@ -16,7 +16,7 @@ use octoii_harness_core::{
 };
 use serde_json::Value;
 
-use crate::{hub::entry_stream::Publisher, ledger::host_error};
+use crate::{hub::entry_stream::Publisher, state::host_error};
 use octoii_client::rpc::RpcError;
 
 pub(crate) struct DirectSession {

@@ -13,8 +13,8 @@ use octoii_runtime::BuiltinModel;
 
 use crate::{
     hub::entry_stream::Publisher,
-    ledger::host_error,
     manager::tool_gateway::{self, ToolGateway},
+    state::host_error,
 };
 
 const MAX_TOOL_ROUNDS: usize = 8;

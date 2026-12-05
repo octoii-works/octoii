@@ -8,7 +8,7 @@ use octoii_core::{
 use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, StoreKey};
 
 use super::{Result, State, StructuredProc, drivers, host_error};
-use crate::ledger::{QueuedInput, decode};
+use crate::state::{QueuedInput, decode};
 
 const WAKE_INPUT: &str =
     "The scheduled wake for this process fired. Continue the work associated with the wake.";

@@ -37,7 +37,7 @@ use crate::{
         entry_stream::{EntryTail, EventHub},
         search::EntryIndex,
     },
-    ledger::{LocalBinding, PendingDispatch, ProcCredentialRecord, SessionLedger, host_error},
+    state::{LocalBinding, PendingDispatch, ProcCredentialRecord, StateStore, host_error},
 };
 pub(crate) mod drivers;
 mod pty_snapshots;
@@ -59,7 +59,7 @@ mod exec_exits;
 #[cfg(test)]
 #[path = "exec_golden.rs"]
 mod exec_golden;
-#[path = "../ledger/relocate_workspace.rs"]
+#[path = "../state/relocate_workspace.rs"]
 mod relocate_workspace;
 #[path = "../rpc/tool_gateway.rs"]
 pub(crate) mod tool_gateway;
@@ -117,7 +117,7 @@ struct State {
     kernel: Kernel,
     profile_root: PathBuf,
     models: Option<(Arc<Models>, String)>,
-    store: SessionLedger,
+    store: StateStore,
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
     index: EntryIndex,
@@ -164,7 +164,7 @@ impl ProcManager {
         socket: PathBuf,
         models: Option<(Arc<Models>, String)>,
     ) -> Result<Self> {
-        let store = SessionLedger::open(profile).await?;
+        let store = StateStore::open(profile).await?;
         Self::open_with_store(profile, socket, models, store).await
     }
 
@@ -172,7 +172,7 @@ impl ProcManager {
         profile: &crate::LocalProfile,
         socket: PathBuf,
         models: Option<(Arc<Models>, String)>,
-        store: SessionLedger,
+        store: StateStore,
     ) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = profile.host_id();
@@ -699,7 +699,7 @@ impl ProcManager {
                 let mut completed = Vec::new();
                 for (position, path, handle, mut binding) in checkpoints {
                     binding.parser = handle.checkpoint();
-                    match SessionLedger::write_binding_at(&path, &binding) {
+                    match StateStore::write_binding_at(&path, &binding) {
                         Ok(()) => completed.push((binding.state.instance, position)),
                         Err(error) => {
                             tracing::warn!(%error, "failed to save native Proc checkpoint")

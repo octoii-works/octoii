@@ -11,7 +11,7 @@ use octoii_client::rpc::SOCKET_NAME;
 use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
-    exec_peer::ExecEndpoint, ipc::LocalListener, ledger::service_error, manager::ProcManager,
+    exec_peer::ExecEndpoint, ipc::LocalListener, manager::ProcManager, state::service_error,
 };
 use window::WindowService;
 

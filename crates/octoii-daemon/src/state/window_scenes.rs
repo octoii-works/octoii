@@ -3,7 +3,7 @@ use octoii_core::{BlockKind, BlockRef, ProcInstance, ProcRecord, SessionId};
 use octoii_storage::{ReadView, StoreKey, Volume, WriteOp};
 use serde::{Deserialize, Serialize};
 
-use super::{Result, SessionLedger, decode, put};
+use super::{Result, StateStore, decode, put};
 
 #[derive(Deserialize, Serialize)]
 struct HostScene {
@@ -12,7 +12,7 @@ struct HostScene {
     packet: String,
 }
 
-impl SessionLedger {
+impl StateStore {
     pub(crate) async fn write_scene(
         &self,
         proc: &ProcRecord,

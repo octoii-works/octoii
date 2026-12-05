@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     exec_protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
-    ledger::{SessionLedger, files},
+    state::{StateStore, files},
 };
 
 const LIMIT: usize = super::drivers::remote_receiver::MAX_SCOPES
@@ -124,7 +124,7 @@ impl ExecExits {
         Ok(())
     }
 
-    pub(super) async fn reconcile(&mut self, store: &SessionLedger, now_ms: u64) {
+    pub(super) async fn reconcile(&mut self, store: &StateStore, now_ms: u64) {
         let start = self.after.map_or(Bound::Unbounded, Bound::Excluded);
         let ids: Vec<_> = self
             .pending
@@ -140,12 +140,7 @@ impl ExecExits {
         }
     }
 
-    async fn publish(
-        &mut self,
-        store: &SessionLedger,
-        id: [u8; 16],
-        now_ms: u64,
-    ) -> io::Result<()> {
+    async fn publish(&mut self, store: &StateStore, id: [u8; 16], now_ms: u64) -> io::Result<()> {
         let mut record = self.pending[&id];
         let path = self.path(id);
         let exit = if let Some(exit) = record.exit {

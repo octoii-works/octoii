@@ -3,7 +3,7 @@ use octoii_core::{DriverKind, GateError, HostId, ProcInstance, ProcRecord, ProcS
 use octoii_storage::{InboxEntry, LeaseGuard, ReadView, StoreKey, Volume, WriteOp};
 use serde::{Deserialize, Serialize};
 
-use super::{ADMISSION_KEY, Result, SessionLedger, StoredAdmission, decode, put};
+use super::{ADMISSION_KEY, Result, StateStore, StoredAdmission, decode, put};
 use crate::exec_protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ fn exit_key(target: ExecTarget) -> Bytes {
     .encode()
 }
 
-impl SessionLedger {
+impl StateStore {
     /// Reserve the exact outbound action while its canonical Proc and writer epoch agree.
     pub(crate) async fn reserve_remote_launch(
         &self,
