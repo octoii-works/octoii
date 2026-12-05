@@ -14,9 +14,12 @@ use octoii_core::proc_kernel::{
 };
 use octoii_storage::{
     AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
-    OutboxMessage, ReadView, ScanOrder, ScanPage, SessionKey, StoreError, Volume, VolumePrivacy,
-    WriteOp,
-    native::{NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
+    OutboxMessage, ReadView, ScanOrder, ScanPage, SessionKey, StoreError, Volume, VolumeId,
+    VolumePrivacy, WriteOp,
+    native::{
+        AuthenticatedHubTransport, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
+        load_pack_library,
+    },
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -24,7 +27,24 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::files;
 use hub_endpoints::HubEndpoints;
 
+mod approvals;
+
+type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
+
+pub(super) struct HubTransport(pub(super) Box<dyn AuthenticatedHubTransport>);
+
+impl AuthenticatedHubTransport for HubTransport {
+    fn exchange(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        self.0.exchange(request)
+    }
+}
 mod hub_endpoints;
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct QueuedInput {
+    pub(super) target: ProcInstance,
+    pub(super) text: Option<String>,
+}
 
 use {
     octoii_core::proc_kernel::{
@@ -47,7 +67,8 @@ type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<D
 
 pub(super) struct ProcStore {
     volumes: OctoiiStore<NativeVolumeStore>,
-    hub_endpoints: HubEndpoints,
+    hub_route: Box<HubRoute>,
+    hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     open_scope: Box<NativeOpener>,
     issue_desktop_read: Box<ReadIssuer>,
     desktop_grants: PathBuf,
@@ -71,6 +92,23 @@ pub(super) struct LocalBinding {
 
 impl ProcStore {
     pub(super) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
+        let endpoints =
+            HubEndpoints::load(&profile.directory().join(PROFILE_DIR)).map_err(host_error)?;
+        Self::open_with_hub_route(
+            profile,
+            Box::new(move |id| {
+                endpoints
+                    .transport(id)
+                    .map(|route| route.map(|transport| HubTransport(Box::new(transport))))
+            }),
+        )
+        .await
+    }
+
+    pub(super) async fn open_with_hub_route(
+        profile: &crate::LocalProfile,
+        hub_route: Box<HubRoute>,
+    ) -> Result<Self> {
         let private = profile.directory().join(PROFILE_DIR);
         files::private_directory(&private).map_err(host_error)?;
         if private
@@ -82,7 +120,6 @@ impl ProcStore {
                 "the local Proc volume image requires migration before opening the Siphon backend",
             ));
         }
-        let hub_endpoints = HubEndpoints::load(&private).map_err(host_error)?;
         let native = configured_native_library()?;
         let bindings = private.join("pty");
         files::private_directory(&bindings).map_err(host_error)?;
@@ -118,7 +155,8 @@ impl ProcStore {
         };
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
-            hub_endpoints,
+            hub_route,
+            hub_approvers: BTreeMap::new(),
             open_scope,
             issue_desktop_read: Box::new(profile.desktop_read_issuer(read_recipient)),
             desktop_grants,
@@ -149,8 +187,14 @@ impl ProcStore {
             strict: spec.privacy == VolumePrivacy::Strict,
         };
         let backend = self.volumes.substrate_mut();
-        match self.hub_endpoints.transport(id).map_err(host_error)? {
-            Some(transport) => backend.enroll_hub_writer(spec, access, &grant.signer, transport)?,
+        match (self.hub_route)(id).map_err(host_error)? {
+            Some(transport) => {
+                backend.enroll_hub_writer(spec, access, &grant.signer, transport)?;
+                if let DesktopVolume::Session(session) = desktop_volume {
+                    self.hub_approvers
+                        .insert(session, grant.inbox_signers().map_err(host_error)?);
+                }
+            }
             None => backend.enroll(spec, access, Some(&grant.signer))?,
         }
         // Opening a Hub writer's volume refreshes its verified replica first.
@@ -442,6 +486,7 @@ impl ProcStore {
         proc: &ProcRecord,
         prompt: &str,
         delivery: Option<&OutboxMessage>,
+        checkout_generation: u64,
     ) -> Result<PendingDispatch> {
         let id = delivery.map_or_else(
             || DispatchId(rand::random()),
@@ -450,6 +495,19 @@ impl ProcStore {
         let volume = Volume::Session(proc.session_id.0);
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
+        let approved_until = if let Some(delivery) = delivery {
+            self.verify_approved_dispatch(
+                delivery,
+                prompt,
+                proc,
+                checkout_generation,
+                &lease,
+                &view,
+            )
+            .await?
+        } else {
+            None
+        };
         let record = DispatchRecord {
             owner: proc.instance(),
             digest: *blake3::hash(prompt.as_bytes()).as_bytes(),
@@ -483,7 +541,11 @@ impl ProcStore {
         self.volumes
             .commit(volume, &lease, Some(view.cursor()), writes)
             .await?;
-        Ok(PendingDispatch { id, lease })
+        Ok(PendingDispatch {
+            id,
+            lease,
+            approved_until,
+        })
     }
 
     pub(super) async fn enqueue_input(&self, message: &OutboxMessage) -> Result<()> {
@@ -566,6 +628,16 @@ impl ProcStore {
         Ok(())
     }
 
+    pub(super) async fn check_dispatch_start(&self, dispatch: &mut PendingDispatch) -> Result<()> {
+        if let Some(deadline) = dispatch.approved_until {
+            self.maintain_dispatch(dispatch).await?;
+            if self.volumes.lease_time(&dispatch.lease).await?.physical_ms >= deadline {
+                return Err(octoii_core::proc_kernel::GateError::Expired.into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn finish_dispatch(
         &self,
         proc: &ProcRecord,
@@ -574,6 +646,14 @@ impl ProcStore {
         items: &[TranscriptItem],
     ) -> Result<()> {
         let volume = Volume::Session(proc.session_id.0);
+        if status == NoticeKind::Expired {
+            let mut expired = dispatch.clone();
+            expired.lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+            let view = self.volumes.open_view(volume).await?;
+            return self
+                .close_dispatch(proc, &expired, status, items, &view)
+                .await;
+        }
         let view = self.volumes.open_view(volume).await?;
         self.close_dispatch(proc, dispatch, status, items, &view)
             .await
@@ -591,6 +671,7 @@ impl ProcStore {
             &PendingDispatch {
                 id: decode(&id)?,
                 lease,
+                approved_until: None,
             },
             NoticeKind::Unknown,
             &[],
@@ -615,7 +696,8 @@ impl ProcStore {
         let mut record: DispatchRecord = decode(&wire)?;
         if record.owner != proc.instance()
             || record.status.is_some()
-            || (record.epoch != dispatch.lease.epoch && status != NoticeKind::Unknown)
+            || (record.epoch != dispatch.lease.epoch
+                && !matches!(status, NoticeKind::Unknown | NoticeKind::Expired))
         {
             return Err(invalid_store(
                 "Proc dispatch reservation does not authorize this outcome",
@@ -635,6 +717,7 @@ impl ProcStore {
             WriteOp::Delete { key: pending },
             put(key, &record)?,
         ];
+        writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
         let mut transcript_end = None;
         if !items.is_empty() {
             let last_seq =
@@ -813,9 +896,11 @@ fn configured_native_library() -> Result<NativeSiphon> {
         .map_err(|error| host_error(format_args!("cannot load pinned Siphon library: {error}")))
 }
 
+#[derive(Clone)]
 pub(super) struct PendingDispatch {
     pub(super) id: DispatchId,
     lease: LeaseGuard,
+    pub(super) approved_until: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]

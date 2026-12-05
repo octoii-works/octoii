@@ -283,17 +283,7 @@ impl Workbench {
             let selected = r.get(self.session);
             r.with(self.snapshot, |snapshot| {
                 let states = selected.and_then(|id| snapshot.pending.get(&id))?;
-                let pending = states
-                    .iter()
-                    .filter(|state| **state == PendingState::PendingHost)
-                    .count();
-                let expired = states.len() - pending;
-                match (pending, expired) {
-                    (0, 0) => None,
-                    (_, 0) => Some(format!("Pending host ({pending})")),
-                    (0, _) => Some(format!("Expired ({expired})")),
-                    (_, _) => Some(format!("Pending host ({pending}) · Expired ({expired})")),
-                }
+                approval_summary(states)
             })
         });
         let list = list()
@@ -517,6 +507,26 @@ fn process_status(state: &ProcState) -> &'static str {
         ProcState::Lost => "Lost",
         ProcState::Unknown => "Unknown",
     }
+}
+
+fn approval_summary(states: &[PendingState]) -> Option<String> {
+    let groups = [
+        (PendingState::PendingHost, "Pending host"),
+        (PendingState::Expired, "Expired"),
+        (PendingState::Accepted, "Accepted"),
+        (PendingState::Rejected, "Rejected"),
+        (PendingState::Executed, "Executed"),
+        (PendingState::Failed, "Failed"),
+        (PendingState::Unknown, "Unknown"),
+    ];
+    let labels: Vec<_> = groups
+        .into_iter()
+        .filter_map(|(state, label)| {
+            let count = states.iter().filter(|&&observed| observed == state).count();
+            (count > 0).then(|| format!("{label} ({count})"))
+        })
+        .collect();
+    (!labels.is_empty()).then(|| labels.join(" · "))
 }
 
 fn process_details(process: &ProcRecord) -> String {
@@ -754,6 +764,30 @@ mod tests {
             text_at(&driver, window, "workbench-report-error"),
             "Report is unavailable"
         );
+    }
+
+    #[test]
+    fn approval_summary_distinguishes_acceptance_from_execution() {
+        let display = DisplayMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(crate::app_with_display(display.clone()))
+            .unwrap()[0];
+        let mut snapshot = snapshot();
+        let session = snapshot.sessions[0].id;
+        for (state, label) in [
+            (PendingState::PendingHost, "Pending host (1)"),
+            (PendingState::Accepted, "Accepted (1)"),
+            (PendingState::Executed, "Executed (1)"),
+            (PendingState::Expired, "Expired (1)"),
+            (PendingState::Rejected, "Rejected (1)"),
+            (PendingState::Failed, "Failed (1)"),
+            (PendingState::Unknown, "Unknown (1)"),
+        ] {
+            snapshot.pending.insert(session, vec![state]);
+            update(&display, driver.app_mut(), window, snapshot.clone()).unwrap();
+            assert_eq!(text_at(&driver, window, "workbench-inbox-status"), label);
+        }
     }
 
     #[test]

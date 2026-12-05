@@ -3793,6 +3793,7 @@ dependencies = [
  "octoii-ai",
  "octoii-client",
  "octoii-core",
+ "octoii-e2ee",
  "octoii-harness-claude",
  "octoii-harness-codex",
  "octoii-harness-core",
@@ -3811,6 +3812,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "x25519-dalek",
 ]
 
 [[package]]
@@ -3953,6 +3955,7 @@ dependencies = [
  "octoii-core",
  "octoii-e2ee",
  "octoii-storage",
+ "postcard",
  "rand 0.8.8",
  "serde",
  "serde_json",

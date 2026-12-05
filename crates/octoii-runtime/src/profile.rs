@@ -44,6 +44,25 @@ pub struct ProcVolumeCredentials {
     pub signer: Zeroizing<[u8; 32]>,
 }
 
+impl ProcVolumeCredentials {
+    pub fn inbox_signers(&self) -> Result<Vec<[u8; 32]>> {
+        let wire = self
+            .rosters
+            .last()
+            .ok_or_else(|| invalid("missing current volume roster"))?;
+        let roster = DeviceRoster::decode(wire).map_err(io::Error::other)?;
+        Ok(roster
+            .devices
+            .into_iter()
+            .filter_map(|(id, member)| {
+                (member.permissions.contains(&Permission::Read)
+                    && member.permissions.contains(&Permission::Write))
+                .then_some(id.0)
+            })
+            .collect())
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct VolumeGrants {

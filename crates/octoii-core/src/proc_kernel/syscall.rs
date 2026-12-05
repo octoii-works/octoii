@@ -513,6 +513,11 @@ pub enum Syscall {
     ExecuteProc {
         code: String,
     },
+    RequestMobileApproval {
+        target: ProcRef,
+        approver: HostId,
+        text: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -533,6 +538,7 @@ pub enum SyscallReply {
     Transcript(TranscriptPage),
     TranscriptMatches(Vec<TranscriptMatch>),
     ToolValue { json: String },
+    MobileApproval(super::MobileApprovalTicket),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

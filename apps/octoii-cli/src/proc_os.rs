@@ -21,9 +21,9 @@ use octoii_client::proc_os::{
 };
 use octoii_core::proc_kernel::{
     AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DispatchId,
-    DriverKind, DriverRequirements, GateError, ProcId, ProcInstance, ProcKind, ProcRef, ProcToken,
-    PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt, SpawnRequest, Syscall,
-    SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole,
+    DriverKind, DriverRequirements, GateError, HostId, ProcId, ProcInstance, ProcKind, ProcRef,
+    ProcToken, PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt, SpawnRequest,
+    Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole,
     WorkspaceId,
 };
 use serde::Serialize;
@@ -61,6 +61,15 @@ enum ProcCommand {
         text: String,
         #[arg(long, value_enum, default_value = "queue")]
         mode: SendMode,
+    },
+    /// Request mobile approval to deliver text to a process. Prints the ticket as JSON.
+    RequestApproval {
+        #[arg(value_name = "PROC")]
+        target: ProcRef,
+        /// The approver's 64-digit hexadecimal host ID.
+        #[arg(long, value_name = "HOST_ID")]
+        approver: HostId,
+        text: String,
     },
     /// Persist input for a local structured process in another Session.
     Enqueue {
@@ -338,6 +347,18 @@ impl ProcArgs {
                 },
                 false,
             ),
+            ProcCommand::RequestApproval {
+                target,
+                approver,
+                text,
+            } => (
+                Syscall::RequestMobileApproval {
+                    target,
+                    approver,
+                    text,
+                },
+                false,
+            ),
             ProcCommand::Enqueue {
                 target,
                 text,
@@ -430,6 +451,7 @@ impl ProcArgs {
             SyscallReply::Process(record) => print_json(&record)?,
             SyscallReply::Transcript(page) => print_json(&page)?,
             SyscallReply::TranscriptMatches(hits) => print_json(&hits)?,
+            SyscallReply::MobileApproval(ticket) => print_json(&ticket)?,
             SyscallReply::Sent(receipt) => {
                 print_json(&receipt)?;
                 require_delivery(receipt)?;
@@ -1158,6 +1180,35 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn request_approval_parses_process_approver_and_text() {
+        let host = HostId([9; 32]);
+        let cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "request-approval",
+            "p1",
+            "--approver",
+            &host.to_string(),
+            "Continue the review",
+        ])
+        .unwrap();
+        let Command::Proc(ProcArgs {
+            command:
+                ProcCommand::RequestApproval {
+                    target,
+                    approver,
+                    text,
+                },
+        }) = cli.command
+        else {
+            panic!("expected proc request-approval");
+        };
+        assert_eq!(target, ProcRef::local("p1"));
+        assert_eq!(approver, host);
+        assert_eq!(text, "Continue the review");
     }
 
     #[test]

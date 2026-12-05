@@ -33,7 +33,7 @@ use tokio::{
 use super::{
     pty,
     search::TranscriptIndex,
-    store::{LocalBinding, ProcCredentialRecord, ProcStore, host_error},
+    store::{LocalBinding, PendingDispatch, ProcCredentialRecord, ProcStore, host_error},
     terminal,
 };
 
@@ -58,6 +58,29 @@ pub(super) struct Runtime {
     host_secret: HolderAuthToken,
     socket: PathBuf,
     active_terminal: watch::Sender<Option<ActiveTerminal>>,
+}
+
+pub(super) struct ApprovalDispatchGate {
+    state: Weak<Mutex<State>>,
+    session: SessionId,
+    instance: ProcInstance,
+    generation: u64,
+    dispatch: PendingDispatch,
+}
+
+impl ApprovalDispatchGate {
+    pub(super) async fn verify(mut self) -> Result<()> {
+        let state = self.state.upgrade().ok_or(GateError::Stopping)?;
+        let state = state.lock().await;
+        state.ensure_writer()?;
+        if state.kernel.proc(self.instance)?.state != ProcState::Running
+            || state.checkout_generation(self.session)? != self.generation
+            || state.kernel.is_stopping(self.instance)
+        {
+            return Err(GateError::Expired.into());
+        }
+        state.store.check_dispatch_start(&mut self.dispatch).await
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,9 +143,18 @@ impl Runtime {
         socket: PathBuf,
         models: Option<(Arc<Models>, String)>,
     ) -> Result<Self> {
+        let store = ProcStore::open(profile).await?;
+        Self::open_with_store(profile, socket, models, store).await
+    }
+
+    async fn open_with_store(
+        profile: &crate::LocalProfile,
+        socket: PathBuf,
+        models: Option<(Arc<Models>, String)>,
+        store: ProcStore,
+    ) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = HostId(profile.device_id().0);
-        let store = ProcStore::open(profile).await?;
         let kernel = store.load_kernel(host).await?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
         let clock = profile.clock();
@@ -777,6 +809,35 @@ impl State {
     ) -> Result<SyscallReply> {
         match syscall {
             Syscall::WorkspaceRegister { path } => self.register(principal, &path, now_ms),
+            Syscall::RequestMobileApproval {
+                target,
+                approver,
+                text,
+            } => {
+                self.ensure_writer()?;
+                if !principal.is_human() {
+                    return Err(GateError::Unauthorized.into());
+                }
+                if text.is_empty() || text.len() > structured::MAX_PROMPT_BYTES {
+                    return Err(GateError::InvalidRequest(
+                        "approval input is empty or exceeds its budget".into(),
+                    )
+                    .into());
+                }
+                let instance = self.resolve(principal, &target, Operation::SendProc, now_ms)?;
+                let session = self.delivery_target(instance)?;
+                let record = self.kernel.proc(instance)?;
+                let ticket = self
+                    .store
+                    .request_mobile_approval(
+                        record,
+                        approver,
+                        self.checkout_generation(session)?,
+                        text,
+                    )
+                    .await?;
+                Ok(SyscallReply::MobileApproval(ticket))
+            }
             Syscall::SessionCreate { workspace, title } => {
                 self.create_session(principal, workspace, title, now_ms)
                     .await
@@ -1308,7 +1369,12 @@ impl State {
         } else {
             None
         };
-        let dispatch = self.store.reserve_dispatch(record, text, delivery).await?;
+        let session_id = record.session_id;
+        let generation = self.checkout_generation(session_id)?;
+        let dispatch = self
+            .store
+            .reserve_dispatch(record, text, delivery, generation)
+            .await?;
         let tool_gateway = ToolGateway {
             state: self.tool_state.clone(),
             principal: CallerPrincipal::from_proc_claims(ProcClaims::pty(
@@ -1321,6 +1387,13 @@ impl State {
         };
         self.transition(instance, ProcState::Running, now_ms)
             .await?;
+        let approval = dispatch.approved_until.map(|_| ApprovalDispatchGate {
+            state: self.tool_state.clone(),
+            session: session_id,
+            instance,
+            generation,
+            dispatch: dispatch.clone(),
+        });
         let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
             unreachable!("checked while holding the runtime lock");
         };
@@ -1333,6 +1406,7 @@ impl State {
                     text.to_owned(),
                     previous,
                     tool_gateway,
+                    approval,
                 ),
                 dispatch,
             },
@@ -1465,7 +1539,9 @@ impl State {
                 let (status, items) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
                     (run.status, run.items.as_slice())
                 });
-                if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
+                if status != NoticeKind::Expired
+                    && let Err(error) = self.store.maintain_dispatch(&mut dispatch).await
+                {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
@@ -1478,8 +1554,10 @@ impl State {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
-                if matches!(status, NoticeKind::Completed | NoticeKind::Cancelled)
-                    && let Some((session, _)) = finished
+                if matches!(
+                    status,
+                    NoticeKind::Completed | NoticeKind::Cancelled | NoticeKind::Expired
+                ) && let Some((session, _)) = finished
                 {
                     self.transition(instance, ProcState::Idle, now_ms).await?;
                     self.structured
@@ -1869,6 +1947,10 @@ fn term_key(key: TerminalKey) -> KeyInput {
 
 #[cfg(all(test, feature = "harnesses"))]
 mod tests {
+    mod mobile_approval_golden {
+        include!("mobile_approval_golden.rs");
+    }
+
     use super::*;
     use octoii_core::proc_kernel::{
         AccessMode, DirectProvider, DriverRequirements, TranscriptContent, TranscriptPage,

@@ -50,6 +50,8 @@ octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
 
 [dev-dependencies]
+octoii-e2ee.workspace = true
+x25519-dalek = { version = "2", features = ["static_secrets"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

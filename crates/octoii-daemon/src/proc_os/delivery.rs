@@ -6,19 +6,12 @@ use octoii_core::proc_kernel::{
     SyscallReply,
 };
 use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, SessionKey};
-use serde::{Deserialize, Serialize};
 
 use super::{Result, State, StructuredProc, host_error, structured};
-use crate::proc_os::store::decode;
+use crate::proc_os::store::{QueuedInput, decode};
 
 const WAKE_INPUT: &str =
     "The scheduled wake for this process fired. Continue the work associated with the wake.";
-
-#[derive(Deserialize, Serialize)]
-struct Input {
-    target: ProcInstance,
-    text: Option<String>,
-}
 
 #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Queue {
@@ -85,7 +78,7 @@ impl State {
             id,
             source,
             destination,
-            Input {
+            QueuedInput {
                 target,
                 text: Some(text),
             },
@@ -115,13 +108,13 @@ impl State {
                     logical: 0,
                     node_id: 0,
                 },
-                message: message(id, session, session, Input { target, text: None })?,
+                message: message(id, session, session, QueuedInput { target, text: None })?,
             })
             .await?;
         Ok(SyscallReply::Ack)
     }
 
-    fn delivery_target(&self, instance: ProcInstance) -> Result<SessionId> {
+    pub(super) fn delivery_target(&self, instance: ProcInstance) -> Result<SessionId> {
         let proc = self.kernel.proc(instance)?;
         if proc.host != self.kernel.host() || !structured::supports(&proc.driver) {
             return Err(GateError::Unsupported(
@@ -133,6 +126,23 @@ impl State {
             return Err(GateError::InvalidTransition.into());
         }
         Ok(proc.session_id)
+    }
+
+    pub(super) fn checkout_generation(&self, session: SessionId) -> Result<u64> {
+        let session = self
+            .kernel
+            .session(session)
+            .ok_or(GateError::UnknownSession)?;
+        let workspace = self
+            .kernel
+            .workspace(session.workspace)
+            .ok_or(GateError::UnknownWorkspace)?;
+        if super::pty::workspace_identity(&workspace.root).map_err(host_error)?
+            != workspace.identity
+        {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        Ok(workspace.generation)
     }
 
     pub(super) async fn poll_deliveries(&mut self, now_ms: u64) {
@@ -153,6 +163,19 @@ impl State {
             return;
         };
         self.delivery.session = Some(session);
+        if let Err(error) = self
+            .store
+            .consume_mobile_approvals(session, |ticket| {
+                self.delivery_target(ticket.target)
+                    .is_ok_and(|target| target == session)
+                    && self
+                        .checkout_generation(session)
+                        .is_ok_and(|generation| generation == ticket.checkout_generation)
+            })
+            .await
+        {
+            tracing::debug!(%error, "Mobile approval Inbox could not advance");
+        }
         for queue in [Queue::Alarms, Queue::Outbox, Queue::Ready] {
             if let Err(error) = self.poll_queue(session, queue, now_ms).await {
                 tracing::debug!(%error, "Proc delivery queue could not advance");
@@ -215,17 +238,26 @@ impl State {
             }
             Queue::Ready => {
                 let message: OutboxMessage = decode(value)?;
-                let input: Input = decode(&message.payload)?;
-                if message.target == session.0
-                    && message.dispatch_id == id
-                    && input.target.proc_id.0 == message.recipient
-                    && matches!(
-                        self.structured.get(&input.target),
-                        Some(StructuredProc::Idle(_))
-                    )
-                    && self
-                        .delivery_target(input.target)
-                        .is_ok_and(|target| target == session)
+                let input: QueuedInput = decode(&message.payload)?;
+                if message.target != session.0
+                    || message.dispatch_id != id
+                    || input.target.proc_id.0 != message.recipient
+                {
+                    return Ok(());
+                }
+                if self
+                    .store
+                    .expire_ready_approval(&message, self.checkout_generation(session).ok(), now_ms)
+                    .await?
+                {
+                    return Ok(());
+                }
+                if matches!(
+                    self.structured.get(&input.target),
+                    Some(StructuredProc::Idle(_))
+                ) && self
+                    .delivery_target(input.target)
+                    .is_ok_and(|target| target == session)
                     && self.kernel.proc(input.target)?.state == ProcState::Idle
                 {
                     let text = input.text.as_deref().unwrap_or(WAKE_INPUT);
@@ -242,7 +274,7 @@ fn message(
     id: DispatchId,
     source: SessionId,
     target: SessionId,
-    input: Input,
+    input: QueuedInput,
 ) -> Result<OutboxMessage> {
     Ok(OutboxMessage {
         dispatch_id: id.0,

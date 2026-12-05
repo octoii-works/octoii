@@ -1,0 +1,743 @@
+use super::*;
+
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{SocketAddr, TcpStream},
+    process::{Child, Command},
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+use ed25519_dalek::SigningKey;
+use octoii_client::{
+    desktop_reader::{DesktopReader, DesktopVolume, PROFILE_DIR},
+    profile::{AUTHORITY_FILE, IDENTITY_FILE, read_profile_key},
+    projection::{PendingState, read_session},
+};
+use octoii_core::proc_kernel::{
+    MessageRole, MobileApprovalReceipt, MobileApprovalStatus, MobileApprovalTicket,
+    TranscriptStatus,
+};
+use octoii_e2ee::{
+    DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
+};
+use octoii_runtime::MobileApprover;
+use octoii_storage::{
+    FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
+    ReadView, SessionKey, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
+    native::{
+        AuthenticatedHubTransport, Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
+        load_pack_library,
+    },
+};
+use x25519_dalek::{PublicKey, StaticSecret};
+
+use crate::proc_os::store::HubTransport;
+
+enum ReconnectOrder {
+    MobileFirst,
+    ResidentFirst,
+}
+
+#[tokio::test]
+#[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
+async fn mobile_approval_reconnects_before_resident_after_hub_gc() {
+    tokio::task::LocalSet::new()
+        .run_until(tokio::time::timeout(
+            Duration::from_secs(75),
+            approval_journey(ReconnectOrder::MobileFirst),
+        ))
+        .await
+        .expect("mobile-first approval journey timed out");
+}
+
+#[tokio::test]
+#[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
+async fn mobile_approval_reconnects_after_resident_after_hub_gc() {
+    tokio::task::LocalSet::new()
+        .run_until(tokio::time::timeout(
+            Duration::from_secs(75),
+            approval_journey(ReconnectOrder::ResidentFirst),
+        ))
+        .await
+        .expect("resident-first approval journey timed out");
+}
+
+async fn approval_journey(order: ReconnectOrder) {
+    let profile_root = tempfile::tempdir().unwrap();
+    let profile = crate::LocalProfile::init(profile_root.path())
+        .await
+        .unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mobile_pack = tempfile::tempdir().unwrap();
+    let resident_probe_pack = tempfile::tempdir().unwrap();
+    let hub_pack = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let native = load_pack_library(&executable).unwrap();
+    let session = SessionId([57; 16]);
+    let scope = Volume::Session(session.0);
+    let authority = StoreHostId(profile.authority_id().0);
+    let volume = scope.id(authority);
+    let mobile_key = SigningKey::from_bytes(&[82; 32]);
+    let mobile_id = HostId(mobile_key.verifying_key().to_bytes());
+    let approver = MobileApprover::new(mobile_key.clone());
+    let mobile_secret = [83; 32];
+
+    let [resident_seed, resident_secret] = profile_pair(&profile, IDENTITY_FILE);
+    let [authority_seed, _] = profile_pair(&profile, AUTHORITY_FILE);
+    let authority_key = SigningKey::from_bytes(&authority_seed);
+    let resident = profile.device_id();
+    let resident_public = PublicKey::from(&StaticSecret::from(resident_secret));
+    let mobile_public = PublicKey::from(&StaticSecret::from(mobile_secret));
+    let mut roster = DeviceRoster::new(ScopeId(volume.0), 0, 0, ScopeKeyMode::Enveloped);
+    roster.devices.insert(
+        resident,
+        RosterDevice {
+            agreement_key: resident_public.to_bytes(),
+            permissions: [
+                Permission::Read,
+                Permission::Write,
+                Permission::AcquireLease,
+                Permission::Admin,
+            ]
+            .into(),
+        },
+    );
+    roster.devices.insert(
+        DeviceId(mobile_id.0),
+        RosterDevice {
+            agreement_key: mobile_public.to_bytes(),
+            permissions: [Permission::Read, Permission::Write].into(),
+        },
+    );
+    roster.sign(&authority_key).unwrap();
+    let rosters = [roster.encode().unwrap()];
+    let envelope = |recipient| {
+        KeyEnvelope::seal(
+            roster.scope_id,
+            0,
+            &ScopeKey([84; 32]),
+            recipient,
+            &authority_key,
+            &mut rand::rngs::OsRng,
+        )
+        .unwrap()
+        .encode()
+        .to_vec()
+    };
+    let resident_envelopes = [envelope(&resident_public)];
+    let mobile_envelopes = [envelope(&mobile_public)];
+    let private = profile.directory().join(PROFILE_DIR);
+    crate::proc_os::files::private_directory(&private).unwrap();
+    fs::write(
+        private.join("membership.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "authority": hex::encode(authority.0),
+            "scopes": [{
+                "rosters": [hex::encode(&rosters[0])],
+                "envelopes": [hex::encode(&resident_envelopes[0]), hex::encode(&mobile_envelopes[0])],
+            }],
+        })).unwrap(),
+    ).unwrap();
+
+    let roster_path = hub_pack.path().join("bootstrap.roster");
+    fs::write(&roster_path, &rosters[0]).unwrap();
+    let (_hub, address) = serve_hub(hub_pack.path(), authority, &roster_path).await;
+    let trusted_roster = roster.id().unwrap().0;
+    let resident_access = VolumeReadAccess {
+        volume,
+        authority: authority.0,
+        trusted_roster,
+        device: resident.0,
+        recipient_secret: &resident_secret,
+        rosters: &rosters,
+        envelopes: &resident_envelopes,
+        strict: false,
+    };
+    let mobile_access = VolumeReadAccess {
+        device: mobile_id.0,
+        recipient_secret: &mobile_secret,
+        envelopes: &mobile_envelopes,
+        ..resident_access
+    };
+    // Lease probes and the GC mark use the resident identity in a separate pack.
+    // Runtime owns the Session writes, Inbox acknowledgements, and ACP dispatch.
+    let (_, resident_probe) = open_device(
+        &native,
+        resident_probe_pack.path(),
+        scope,
+        resident_access,
+        &resident_seed,
+        Loopback::connect(address, None).unwrap(),
+    );
+    let online = Arc::new(AtomicBool::new(true));
+    let (mobile_engine, mobile) = open_device(
+        &native,
+        mobile_pack.path(),
+        scope,
+        mobile_access,
+        &mobile_key.to_bytes(),
+        Loopback::connect(address, Some(online.clone())).unwrap(),
+    );
+    let socket = profile.directory().join("proc.sock");
+    let registration_runtime = Runtime::open(&profile, socket.clone(), None).await.unwrap();
+    let SyscallReply::Workspace(registration) = call(
+        &registration_runtime,
+        Syscall::WorkspaceRegister {
+            path: workspace.path().to_owned(),
+        },
+    )
+    .await
+    else {
+        panic!("expected a registered workspace");
+    };
+    drop(registration_runtime);
+    // Bootstrap the chosen Session ID because SessionCreate generates a new ID.
+    // The Hub roster must already trust the resulting Session volume.
+    let mut store = ProcStore::open_with_hub_route(
+        &profile,
+        Box::new(move |id| {
+            if id == volume {
+                Ok(Some(HubTransport(Box::new(Loopback::connect(
+                    address, None,
+                )?))))
+            } else {
+                Ok(None)
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    store
+        .write_session(&SessionRecord {
+            id: session,
+            workspace: registration.id,
+            title: "Mobile approval fixture".into(),
+            created_ms: profile.clock().now_ms(),
+        })
+        .await
+        .unwrap();
+    let runtime = Runtime::open_with_store(&profile, socket, None, store)
+        .await
+        .unwrap();
+    let mut spec = acp_spec(2);
+    // Make the agent report the exact prompt it received through ACP.
+    spec.args[2] = ACP_AGENT.replace(
+        r#"text="durable answer""#,
+        r#"text="ACP received: " + text"#,
+    );
+    let SyscallReply::Spawned(spawned) = call(&runtime, Syscall::Spawn { session, spec }).await
+    else {
+        panic!("expected a spawned ACP Proc");
+    };
+    let target = spawned.id.to_string().parse().unwrap();
+    wait_idle(&runtime, &target).await;
+    let SyscallReply::Process(proc) = call(
+        &runtime,
+        Syscall::Get {
+            target: target.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected the idle ACP Proc");
+    };
+    let desktop = DesktopReader::open_locked(profile.directory(), &executable).unwrap();
+    let desktop_store = desktop
+        .open_volume(DesktopVolume::Session(session))
+        .unwrap();
+
+    let stale_text = "offline input from an earlier lease";
+    let stale = request_ticket(&runtime, &target, mobile_id, stale_text).await;
+    assert_eq!(stale.target, proc.instance());
+    assert_eq!(stale.checkout_generation, registration.generation);
+    assert_eq!(stale.writer, HostId(resident.0));
+    let old_lease = resident_probe.acquire_lease(volume, 30_000).await.unwrap();
+    assert_eq!(old_lease.epoch, stale.lease_epoch);
+    let view = mobile.open_view(volume).await.unwrap();
+    let request = approver.request(&view, stale.id).await.unwrap();
+    assert_eq!(request.ticket, stale);
+    assert_eq!(request.text, stale_text);
+    let now = resident_probe
+        .lease_time(&old_lease)
+        .await
+        .unwrap()
+        .physical_ms;
+    online.store(false, Ordering::SeqCst);
+    assert!(mobile.refresh_hub(volume).await.is_err());
+    approver
+        .approve(&mobile, &request, view.cursor(), now)
+        .await
+        .unwrap();
+    let offline_view = mobile_engine.open_volume_view(mobile_access).unwrap();
+    let offline = offline_view.read_inbox_pending(2).unwrap().await.unwrap();
+    let [detached] = offline.as_slice() else {
+        panic!("expected one durable offline Inbox head");
+    };
+    let signed = stale.sign(&mobile_key, now).unwrap();
+    let stale_entry = InboxEntry {
+        id: stale.id.0,
+        sender: StoreHostId(mobile_id.0),
+        hlc_ms: now,
+        base_cursor: Some(view.cursor().clone()),
+        expires_ms: Some(stale.expires_ms),
+        payload: signed.clone().into(),
+        blobs: Vec::new(),
+    };
+    assert_eq!(detached.entries, std::slice::from_ref(&stale_entry));
+    drop((view, offline_view));
+
+    // The service clock runs independently of Tokio time.
+    sleep(Duration::from_millis(
+        old_lease.expires_hlc.physical_ms - now,
+    ))
+    .await;
+    loop {
+        match resident_probe.lease_time(&old_lease).await {
+            Ok(_) => sleep(Duration::from_millis(20)).await,
+            Err(StoreError::EpochFenced(FenceState::NoLease {
+                observed_epoch: Some(epoch),
+            })) if epoch == stale.lease_epoch => break,
+            result => panic!("waiting for the resident lease to expire: {result:?}"),
+        }
+    }
+    resident_probe.prepare_hub_gc(volume).await.unwrap();
+    let cutoff = gc_cutoff(hub_pack.path(), volume).await;
+    assert!(cutoff > old_lease.expires_hlc.physical_ms);
+    assert!(
+        matches!(resident_probe.acquire_lease(volume, 30_000).await,
+            Err(StoreError::GcPublicationFenced { cutoff_ms }) if cutoff_ms == cutoff),
+        "the Hub must fence resident publication while GC is pending",
+    );
+
+    let reconnect_mobile = async || {
+        online.store(true, Ordering::SeqCst);
+        after_gc(cutoff, || approver.reconnect(&mobile, session, cutoff)).await;
+    };
+    let acquire_resident = || after_gc(cutoff, || resident_probe.acquire_lease(volume, 30_000));
+    let new_lease = match order {
+        ReconnectOrder::MobileFirst => {
+            reconnect_mobile().await;
+            acquire_resident().await
+        }
+        ReconnectOrder::ResidentFirst => {
+            let lease = acquire_resident().await;
+            assert!(
+                resident_probe
+                    .peek_heads(&lease, 2)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            reconnect_mobile().await;
+            lease
+        }
+    };
+    assert!(new_lease.epoch > stale.lease_epoch);
+    let now = resident_probe
+        .lease_time(&new_lease)
+        .await
+        .unwrap()
+        .physical_ms;
+    // The old approval is still within its signed TTL. Its lease is the fence.
+    stale.verify(&signed, now).unwrap();
+    let rebased = resident_probe.peek_heads(&new_lease, 2).await.unwrap();
+    let [batch] = rebased.as_slice() else {
+        panic!("expected one rebased Inbox head");
+    };
+    assert_eq!(batch.writer, stale_entry.sender);
+    assert_ne!(batch.head_hash, detached.head_hash);
+    assert_eq!(batch.entries, [stale_entry]);
+    assert_old_lease_fenced(&resident_probe, &old_lease, &new_lease, batch).await;
+
+    runtime.tick().await;
+    let expired = MobileApprovalReceipt {
+        sender: mobile_id,
+        id: stale.id,
+        status: MobileApprovalStatus::Expired,
+        signed,
+    };
+    let snapshot = read_session(&desktop_store, session, 8, runtime.now())
+        .await
+        .unwrap();
+    assert_eq!(snapshot.approval_receipts, std::slice::from_ref(&expired));
+    assert!(snapshot.pending.is_empty());
+    assert!(snapshot.transcripts[0].items.is_empty());
+    assert!(
+        mobile
+            .open_view(volume)
+            .await
+            .unwrap()
+            .read_inbox_pending(2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let approved_text = "run only this approved input";
+    let valid = request_ticket(&runtime, &target, mobile_id, approved_text).await;
+    let altered = request_ticket(
+        &runtime,
+        &target,
+        mobile_id,
+        "input with an altered approval",
+    )
+    .await;
+    assert_eq!(valid.lease_epoch, new_lease.epoch);
+    let view = mobile.open_view(volume).await.unwrap();
+    let request = approver.request(&view, valid.id).await.unwrap();
+    assert_eq!(request.ticket, valid);
+    assert_eq!(request.text, approved_text);
+    let mut forged = approver.request(&view, altered.id).await.unwrap();
+    // A paired signer can produce a valid signature over different request coordinates.
+    forged.ticket.checkout_generation += 1;
+    let now = runtime.now();
+    approver
+        .approve(&mobile, &request, view.cursor(), now)
+        .await
+        .expect("the same mobile pack must accept fresh input after the stale approval is drained");
+    approver
+        .approve(&mobile, &forged, view.cursor(), now)
+        .await
+        .unwrap();
+    let unknown = InboxEntry {
+        id: [0xed; 16],
+        sender: StoreHostId(mobile_id.0),
+        hlc_ms: now,
+        base_cursor: Some(view.cursor().clone()),
+        expires_ms: None,
+        payload: bytes::Bytes::from_static(b"a proposal this resident does not recognize"),
+        blobs: Vec::new(),
+    };
+    mobile
+        .enqueue(volume, unknown.clone(), Vec::new())
+        .await
+        .unwrap();
+    drop(view);
+    let signed_valid = valid.sign(&mobile_key, now).unwrap();
+    let signed_forgery = forged.ticket.sign(&mobile_key, now).unwrap();
+    assert!(altered.verify_intent(&signed_forgery).is_err());
+    reconnect_mobile().await;
+    runtime
+        .state
+        .lock()
+        .await
+        .store
+        .scan_delivery_queue(session, b"ready-deliveries/", None)
+        .await
+        .unwrap();
+    let waiting = desktop.workbench(runtime.now()).await.unwrap();
+    assert!(waiting.pending[&session].contains(&PendingState::PendingHost));
+    assert!(!waiting.pending[&session].contains(&PendingState::Executed));
+
+    runtime.tick().await;
+    let mut expected = vec![
+        expired,
+        MobileApprovalReceipt {
+            sender: mobile_id,
+            id: altered.id,
+            status: MobileApprovalStatus::Rejected,
+            signed: signed_forgery,
+        },
+        MobileApprovalReceipt {
+            sender: mobile_id,
+            id: valid.id,
+            status: MobileApprovalStatus::Accepted,
+            signed: signed_valid,
+        },
+    ];
+    expected.sort_by_key(|receipt| receipt.id);
+    let mut accepted = read_session(&desktop_store, session, 8, runtime.now())
+        .await
+        .unwrap();
+    accepted.approval_receipts.sort_by_key(|receipt| receipt.id);
+    assert_eq!(accepted.approval_receipts, expected);
+    assert!(accepted.pending.is_empty());
+    let view = desktop_store.open_view(volume).await.unwrap();
+    let retained = view
+        .get(
+            &SessionKey::InboxQuarantine {
+                sender: unknown.sender.0,
+                id: unknown.id,
+            }
+            .encode(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        postcard::from_bytes::<InboxEntry>(&retained).unwrap(),
+        unknown
+    );
+
+    wait_idle(&runtime, &target).await;
+    expected
+        .iter_mut()
+        .find(|receipt| receipt.id == valid.id)
+        .unwrap()
+        .status = MobileApprovalStatus::Executed;
+    reconnect_mobile().await;
+    runtime.tick().await;
+    wait_idle(&runtime, &target).await;
+    let mut executed = read_session(&desktop_store, session, 8, runtime.now())
+        .await
+        .unwrap();
+    let receipt_order = executed
+        .approval_receipts
+        .iter()
+        .map(|receipt| PendingState::from(receipt.status))
+        .collect::<Vec<_>>();
+    executed.approval_receipts.sort_by_key(|receipt| receipt.id);
+    assert_eq!(executed.approval_receipts, expected);
+    assert!(executed.pending.is_empty());
+    assert!(
+        mobile
+            .open_view(volume)
+            .await
+            .unwrap()
+            .read_inbox_pending(2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(executed.procs.len(), 1);
+    assert_eq!(executed.procs[0].instance(), proc.instance());
+    let [transcript] = executed.transcripts.as_slice() else {
+        panic!("expected one ACP Proc transcript");
+    };
+    assert_eq!(transcript.instance, proc.instance());
+    assert!(transcript.cold_gap.is_none());
+    assert_eq!(transcript.items.len(), 2);
+    let expected_answer = format!("ACP received: {approved_text}");
+    assert!(
+        transcript
+            .items
+            .iter()
+            .all(|(_, item)| item.dispatch_id == Some(valid.id))
+    );
+    assert!(transcript.items.iter().any(|(_, item)| matches!(
+        &item.content,
+        TranscriptContent::Message { role: MessageRole::Assistant, markdown } if markdown == &expected_answer
+    )));
+    assert!(transcript.items.iter().any(|(_, item)| matches!(
+        &item.content,
+        TranscriptContent::Status(TranscriptStatus::Notice {
+            kind: NoticeKind::Completed,
+            ..
+        })
+    )));
+    let workbench = desktop.workbench(runtime.now()).await.unwrap();
+    assert_eq!(workbench.pending[&session], receipt_order);
+}
+
+async fn request_ticket(
+    runtime: &Runtime,
+    target: &ProcRef,
+    approver: HostId,
+    text: &str,
+) -> MobileApprovalTicket {
+    let SyscallReply::MobileApproval(ticket) = call(
+        runtime,
+        Syscall::RequestMobileApproval {
+            target: target.clone(),
+            approver,
+            text: text.into(),
+        },
+    )
+    .await
+    else {
+        panic!("expected a Mobile approval ticket");
+    };
+    ticket
+}
+
+async fn assert_old_lease_fenced(
+    store: &NativeVolumeStore,
+    old: &LeaseGuard,
+    current: &LeaseGuard,
+    batch: &InboxHeadBatch,
+) {
+    let view = store.open_view(current.volume).await.unwrap();
+    let result = store
+        .commit(
+            old,
+            Some(view.cursor()),
+            vec![WriteOp::AckInboxHead {
+                writer: batch.writer,
+                head_hash: batch.head_hash,
+                batch_digest: batch.batch_digest,
+            }],
+        )
+        .await;
+    assert!(
+        matches!(result, Err(StoreError::EpochFenced(FenceState::Held { epoch, holder, .. }))
+            if epoch == current.epoch && holder == current.holder),
+        "old resident lease could acknowledge the Inbox head: {result:?}",
+    );
+}
+
+fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 32]; 2] {
+    let key = read_profile_key(profile.directory(), name).unwrap();
+    let ([first, second], []) = key.as_chunks::<32>() else {
+        panic!("invalid fixture profile key width");
+    };
+    [*first, *second]
+}
+
+fn open_device(
+    native: &NativeSiphon,
+    directory: &Path,
+    scope: Volume,
+    access: VolumeReadAccess<'_>,
+    seed: &[u8; 32],
+    transport: Loopback,
+) -> (Rc<Engine>, NativeVolumeStore) {
+    let engine = Rc::new(native.open(directory).unwrap());
+    let mut store = NativeVolumeStore::new(engine.clone()).unwrap();
+    store
+        .enroll_hub_writer(
+            scope.spec(StoreHostId(access.authority)),
+            access,
+            seed,
+            transport,
+        )
+        .unwrap();
+    (engine, store)
+}
+
+async fn after_gc<T>(
+    cutoff: u64,
+    mut operation: impl AsyncFnMut() -> std::result::Result<T, StoreError>,
+) -> T {
+    loop {
+        match operation().await {
+            Ok(value) => return value,
+            Err(StoreError::GcPublicationFenced { cutoff_ms }) if cutoff_ms == cutoff => {
+                sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("publishing after Hub GC cutoff {cutoff}: {error}"),
+        }
+    }
+}
+
+async fn gc_cutoff(root: &Path, volume: VolumeId) -> u64 {
+    let checkpoint = root
+        .join("rosters")
+        .join(format!("{}.gc", hex::encode(volume.0)));
+    loop {
+        match fs::read(&checkpoint) {
+            Ok(wire) => {
+                let wire: [u8; 28] = wire.try_into().unwrap();
+                assert_eq!(&wire[..4], b"OGC\x01");
+                assert_eq!(&wire[4..20], &volume.0);
+                return u64::from_le_bytes(wire[20..].try_into().unwrap());
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                sleep(Duration::from_millis(20)).await
+            }
+            Err(error) => panic!("reading Hub GC checkpoint: {error}"),
+        }
+    }
+}
+
+struct LocalHub(Child);
+
+impl Drop for LocalHub {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn serve_hub(root: &Path, authority: StoreHostId, roster: &Path) -> (LocalHub, SocketAddr) {
+    let binary = std::env::var_os("SIPHON_HUB_TEST_BINARY")
+        .expect("set SIPHON_HUB_TEST_BINARY to the built siphon-hub-service");
+    let log = root.join("hub.log");
+    let mut hub = LocalHub(
+        Command::new(binary)
+            .arg("--pack")
+            .arg(root)
+            .arg("--roster")
+            .arg(roster)
+            .arg("--authority")
+            .arg(hex::encode(authority.0))
+            .args([
+                "--listen",
+                "127.0.0.1:0",
+                "--transport",
+                "tcp",
+                "--max-clock-skew-ms",
+                "1500",
+                "--gc-grace-ms",
+                "2000",
+            ])
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let address = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let output = fs::read_to_string(&log).unwrap();
+            if let Some(address) = output.split_inclusive('\n').find_map(|line| {
+                line.strip_suffix('\n')?
+                    .strip_prefix("Siphon sync hub listening on ")
+            }) {
+                let address: SocketAddr = address.parse().unwrap();
+                assert!(address.ip().is_loopback());
+                return address;
+            }
+            assert!(hub.0.try_wait().unwrap().is_none(), "{output}");
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the Hub did not open its loopback listener");
+    (hub, address)
+}
+
+// This transport is scoped to the test-owned Hub process.
+struct Loopback {
+    stream: TcpStream,
+    online: Option<Arc<AtomicBool>>,
+}
+
+impl Loopback {
+    fn connect(address: SocketAddr, online: Option<Arc<AtomicBool>>) -> io::Result<Self> {
+        let timeout = Duration::from_secs(2);
+        let stream = TcpStream::connect_timeout(&address, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_nodelay(true)?;
+        Ok(Self { stream, online })
+    }
+}
+
+impl AuthenticatedHubTransport for Loopback {
+    fn exchange(&mut self, request: &[u8]) -> io::Result<Vec<u8>> {
+        if self
+            .online
+            .as_ref()
+            .is_some_and(|online| !online.load(Ordering::SeqCst))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "mobile is offline",
+            ));
+        }
+        let size = u32::try_from(request.len()).map_err(io::Error::other)?;
+        self.stream.write_all(&size.to_be_bytes())?;
+        self.stream.write_all(request)?;
+        let mut size = [0; 4];
+        self.stream.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        if size > 34 * 1024 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Hub frame size",
+            ));
+        }
+        let mut reply = vec![0; size];
+        self.stream.read_exact(&mut reply)?;
+        Ok(reply)
+    }
+}

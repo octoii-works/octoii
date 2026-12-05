@@ -21,6 +21,8 @@ const LOG_PREFIX: &[u8] = b"log/";
 const DRIVER_PREFIX: &[u8] = b"driver/";
 const APPROVAL_REQUEST_PREFIX: &[u8] = b"approvals/req/";
 const APPROVAL_DECISION_PREFIX: &[u8] = b"approvals/dec/";
+const APPROVAL_RECEIPT_PREFIX: &[u8] = b"approvals/receipt/";
+const APPROVAL_RECENT_PREFIX: &[u8] = b"approvals/recent/";
 const SEGMENT_MAX_BYTES: u32 = 64 * 1024 * 1024;
 
 pub const CATALOG_SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
@@ -79,6 +81,19 @@ pub enum SessionKey<'a> {
     },
     ApprovalRequest(&'a [u8]),
     ApprovalDecision(&'a [u8]),
+    ApprovalReceipt {
+        sender: [u8; 32],
+        id: [u8; 16],
+    },
+    ApprovalReceiptIndex {
+        time_ms: u64,
+        sender: [u8; 32],
+        id: [u8; 16],
+    },
+    InboxQuarantine {
+        sender: [u8; 32],
+        id: [u8; 16],
+    },
     Dispatch([u8; 16]),
     Outbox([u8; 16]),
     OutboxAck([u8; 16]),
@@ -103,6 +118,22 @@ impl<'a> SessionKey<'a> {
             Self::Log { proc, seq } => proc_key(LOG_PREFIX, proc, &seq.to_be_bytes()),
             Self::ApprovalRequest(id) => prefixed(APPROVAL_REQUEST_PREFIX, id),
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
+            Self::ApprovalReceipt { sender, id } => {
+                coordinate_key(APPROVAL_RECEIPT_PREFIX, &sender, &id)
+            }
+            Self::ApprovalReceiptIndex {
+                time_ms,
+                sender,
+                id,
+            } => {
+                let mut prefix = Vec::with_capacity(APPROVAL_RECENT_PREFIX.len() + 8);
+                prefix.extend_from_slice(APPROVAL_RECENT_PREFIX);
+                prefix.extend_from_slice(&time_ms.to_be_bytes());
+                coordinate_key(&prefix, &sender, &id)
+            }
+            Self::InboxQuarantine { sender, id } => {
+                coordinate_key(b"inbox-quarantine/", &sender, &id)
+            }
             Self::Dispatch(id) => prefixed(b"dispatches/", &id),
             Self::Outbox(id) => prefixed(b"outbox/", &id),
             Self::OutboxAck(id) => prefixed(b"outbox-acks/", &id),
@@ -140,8 +171,25 @@ impl<'a> SessionKey<'a> {
                     (_, []) => None,
                     (b"req", id) => Some(Self::ApprovalRequest(id)),
                     (b"dec", id) => Some(Self::ApprovalDecision(id)),
+                    (b"receipt", coordinate) => {
+                        let (sender, id) = split_coordinate(coordinate)?;
+                        Some(Self::ApprovalReceipt { sender, id })
+                    }
+                    (b"recent", coordinate) => {
+                        let (time, rest) = coordinate.split_first_chunk::<8>()?;
+                        let (sender, id) = split_coordinate(rest)?;
+                        Some(Self::ApprovalReceiptIndex {
+                            time_ms: u64::from_be_bytes(*time),
+                            sender,
+                            id,
+                        })
+                    }
                     _ => None,
                 }
+            }
+            b"inbox-quarantine" => {
+                let (sender, id) = split_coordinate(suffix)?;
+                Some(Self::InboxQuarantine { sender, id })
             }
             b"dispatches" => Some(Self::Dispatch(suffix.try_into().ok()?)),
             b"outbox" => Some(Self::Outbox(suffix.try_into().ok()?)),
@@ -191,6 +239,19 @@ fn prefixed(prefix: &[u8], suffix: &[u8]) -> Bytes {
     key.extend_from_slice(prefix);
     key.extend_from_slice(suffix);
     key.into()
+}
+
+fn coordinate_key(prefix: &[u8], sender: &[u8; 32], id: &[u8; 16]) -> Bytes {
+    let mut key = Vec::with_capacity(prefix.len() + 48);
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(sender);
+    key.extend_from_slice(id);
+    key.into()
+}
+
+fn split_coordinate(coordinate: &[u8]) -> Option<([u8; 32], [u8; 16])> {
+    let (sender, id) = coordinate.split_first_chunk::<32>()?;
+    Some((*sender, id.try_into().ok()?))
 }
 
 fn proc_key(prefix: &[u8], proc: [u8; PROC_ID_LEN], suffix: &[u8]) -> Bytes {

@@ -2,8 +2,8 @@
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 use octoii_core::proc_kernel::{
-    ProcInstance, ProcRecord, SessionId, SessionRecord, TranscriptItem, TranscriptPosition,
-    TranscriptProjection,
+    MobileApprovalReceipt, MobileApprovalStatus, ProcInstance, ProcRecord, SessionId,
+    SessionRecord, TranscriptItem, TranscriptPosition, TranscriptProjection,
 };
 use octoii_storage::{
     BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, SessionKey,
@@ -12,11 +12,31 @@ use octoii_storage::{
 
 const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
+const APPROVAL_RECEIPT_LIMIT: usize = 64;
 
+/// Inbox and approval-receipt states displayed by Workbench.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PendingState {
     PendingHost,
     Expired,
+    Accepted,
+    Rejected,
+    Executed,
+    Failed,
+    Unknown,
+}
+
+impl From<MobileApprovalStatus> for PendingState {
+    fn from(status: MobileApprovalStatus) -> Self {
+        match status {
+            MobileApprovalStatus::Accepted => Self::Accepted,
+            MobileApprovalStatus::Expired => Self::Expired,
+            MobileApprovalStatus::Rejected => Self::Rejected,
+            MobileApprovalStatus::Executed => Self::Executed,
+            MobileApprovalStatus::Failed => Self::Failed,
+            MobileApprovalStatus::Unknown => Self::Unknown,
+        }
+    }
 }
 
 pub struct PendingIntent {
@@ -36,6 +56,8 @@ pub struct SessionProjection {
     pub procs: Vec<ProcRecord>,
     pub transcripts: Vec<ProcTranscript>,
     pub pending: Vec<PendingIntent>,
+    /// The most recently consumed approvals, with their current receipt status.
+    pub approval_receipts: Vec<MobileApprovalReceipt>,
 }
 
 impl SessionProjection {
@@ -155,27 +177,101 @@ pub async fn read_session<R: VolumeReader>(
             cold_gap: page.cold_gap,
         });
     }
-    let pending = view
-        .read_inbox_pending(INBOX_HEAD_LIMIT)
-        .await?
-        .into_iter()
-        .flat_map(|batch| batch.entries)
-        .map(|intent| PendingIntent {
-            state: if intent.expires_ms.is_some_and(|expiry| expiry <= now_ms) {
-                PendingState::Expired
-            } else {
-                PendingState::PendingHost
-            },
-            intent,
-        })
-        .collect();
+    let (pending, approval_receipts) = read_approvals(&view, now_ms).await?;
     Ok(SessionProjection {
         session,
         cursor: view.cursor().clone(),
         procs,
         transcripts,
         pending,
+        approval_receipts,
     })
+}
+
+async fn read_approvals(
+    view: &impl ReadView,
+    now_ms: u64,
+) -> Result<(Vec<PendingIntent>, Vec<MobileApprovalReceipt>), StoreError> {
+    let page = view
+        .scan_prefix(
+            b"approvals/recent/",
+            ScanOrder::Desc,
+            None,
+            APPROVAL_RECEIPT_LIMIT,
+        )
+        .await?;
+    if let Some(blob) = page.cold_gap {
+        return Err(StoreError::ColdSegmentUnavailable { blob });
+    }
+    let mut receipts = Vec::with_capacity(page.entries.len());
+    for (key, value) in page.entries {
+        let Some(SessionKey::ApprovalReceiptIndex { sender, id, .. }) = SessionKey::decode(&key)
+        else {
+            return Err(invalid("invalid approval receipt index key"));
+        };
+        if !value.is_empty() {
+            return Err(invalid("nonempty approval receipt index value"));
+        }
+        let receipt = read_receipt(view, sender, id)
+            .await?
+            .ok_or_else(|| invalid("approval receipt index is missing its receipt"))?;
+        receipts.push(receipt);
+    }
+
+    let mut pending = Vec::new();
+    let intents = view
+        .read_inbox_pending(INBOX_HEAD_LIMIT)
+        .await?
+        .into_iter()
+        .flat_map(|batch| batch.entries);
+    for intent in intents {
+        let sender = intent.sender.0;
+        let id = intent.id;
+        if receipts
+            .iter()
+            .any(|receipt| receipt.sender.0 == sender && receipt.id.0 == id)
+        {
+            continue;
+        }
+        // A receipt outside the recent index page still supersedes its detached proposal.
+        if read_receipt(view, sender, id).await?.is_some() {
+            continue;
+        }
+        pending.push(PendingIntent {
+            state: if intent.expires_ms.is_some_and(|expiry| expiry <= now_ms) {
+                PendingState::Expired
+            } else {
+                PendingState::PendingHost
+            },
+            intent,
+        });
+    }
+    Ok((pending, receipts))
+}
+
+async fn read_receipt(
+    view: &impl ReadView,
+    sender: [u8; 32],
+    id: [u8; 16],
+) -> Result<Option<MobileApprovalReceipt>, StoreError> {
+    let key = SessionKey::ApprovalReceipt { sender, id }.encode();
+    view.get(&key)
+        .await?
+        .map(|value| decode_receipt(&key, &value))
+        .transpose()
+}
+
+fn decode_receipt(key: &[u8], value: &[u8]) -> Result<MobileApprovalReceipt, StoreError> {
+    let receipt: MobileApprovalReceipt = decode(value)?;
+    if SessionKey::decode(key)
+        != Some(SessionKey::ApprovalReceipt {
+            sender: receipt.sender.0,
+            id: receipt.id.0,
+        })
+    {
+        return Err(invalid("approval receipt does not match its Session key"));
+    }
+    Ok(receipt)
 }
 
 fn invalid(reason: &str) -> StoreError {
@@ -198,8 +294,9 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use octoii_core::proc_kernel::{
-        AccessMode, AccountSource, DriverKind, HostId as ProcHost, ItemId, MessageRole, ProcId,
-        ProcKind, ProcState, RunId, TranscriptContent, TranscriptKey, WorkMode, WorkspaceId,
+        AccessMode, AccountSource, DispatchId, DriverKind, HostId as ProcHost, ItemId, MessageRole,
+        ProcId, ProcKind, ProcState, RunId, TranscriptContent, TranscriptKey, WorkMode,
+        WorkspaceId,
     };
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
 
@@ -307,9 +404,215 @@ mod tests {
         assert_eq!(view.pending.len(), 1);
         assert_eq!(view.pending[0].state, PendingState::Expired);
         assert_eq!(view.pending[0].intent.payload.as_ref(), b"offline request");
+        assert!(view.approval_receipts.is_empty());
         assert!(matches!(
             reader.open_view(reader.volume_id(Volume::Secrets)).await,
             Err(StoreError::Unauthorized)
         ));
+    }
+
+    #[tokio::test]
+    async fn recent_receipts_use_consumption_order_and_all_receipts_supersede_pending_intents() {
+        let host = HostId([1; 32]);
+        let mobile = HostId([2; 32]);
+        let other_mobile = HostId([3; 32]);
+        let clock = || HlcTimestamp {
+            physical_ms: 10,
+            logical: 0,
+            node_id: 1,
+        };
+        let memory = MemVolumeStore::new(host, clock);
+        let writer = OctoiiStore::daemon_writer(memory.clone(), host);
+        let session = SessionRecord {
+            id: SessionId([3; 16]),
+            workspace: WorkspaceId([4; 16]),
+            title: "Approvals".into(),
+            created_ms: 10,
+        };
+        let volume = Volume::Session(session.id.0);
+        writer.open_volume(volume).await.unwrap();
+        let lease = writer.acquire_lease(volume, 50).await.unwrap();
+        let head = writer
+            .commit(
+                volume,
+                &lease,
+                None,
+                vec![WriteOp::Put {
+                    key: SessionKey::Meta.encode(),
+                    value: postcard::to_stdvec(&session).unwrap().into(),
+                    blobs: Vec::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        for (sender, id) in [
+            (mobile, [0; 16]),
+            (mobile, [u8::MAX; 16]),
+            (other_mobile, [0; 16]),
+        ] {
+            let peer = OctoiiStore::daemon_writer(memory.for_host(sender, clock), host);
+            peer.enqueue(
+                volume,
+                InboxEntry {
+                    id,
+                    sender,
+                    hlc_ms: 10,
+                    base_cursor: Some(head.clone()),
+                    expires_ms: Some(12),
+                    payload: Bytes::from_static(b"offline request"),
+                    blobs: Vec::new(),
+                },
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+        }
+        let reader = OctoiiStore::read_only(memory, writer.read_only_envelope([volume]).unwrap());
+        let projection = read_session(&reader, session.id, 0, 11).await.unwrap();
+        assert!(projection.approval_receipts.is_empty());
+        assert_eq!(projection.pending.len(), 3);
+        assert!(
+            projection
+                .pending
+                .iter()
+                .all(|intent| intent.state == PendingState::PendingHost)
+        );
+
+        let receipt = |id, status| MobileApprovalReceipt {
+            sender: ProcHost(mobile.0),
+            id: DispatchId(id),
+            status,
+            signed: vec![1, 2, 3],
+        };
+        let oldest = receipt([0; 16], MobileApprovalStatus::Expired);
+        let head = writer
+            .commit(volume, &lease, Some(&head), vec![put_receipt(&oldest)])
+            .await
+            .unwrap();
+        let projection = read_session(&reader, session.id, 0, 11).await.unwrap();
+        assert!(projection.approval_receipts.is_empty());
+        assert_eq!(projection.pending.len(), 2);
+        assert!(
+            projection
+                .pending
+                .iter()
+                .all(|pending| (pending.intent.sender, pending.intent.id) != (mobile, [0; 16]))
+        );
+
+        let mut writes = vec![put_receipt_index(&oldest, 255)];
+        for number in 1..APPROVAL_RECEIPT_LIMIT as u8 {
+            let filler = receipt([number; 16], MobileApprovalStatus::Rejected);
+            writes.push(put_receipt(&filler));
+            writes.push(put_receipt_index(&filler, 512 - u64::from(number)));
+        }
+        let newest = receipt([u8::MAX; 16], MobileApprovalStatus::Accepted);
+        writes.push(put_receipt(&newest));
+        writes.push(put_receipt_index(&newest, 512));
+        let head = writer
+            .commit(volume, &lease, Some(&head), writes)
+            .await
+            .unwrap();
+        let projection = read_session(&reader, session.id, 0, 12).await.unwrap();
+        assert_eq!(projection.approval_receipts.len(), APPROVAL_RECEIPT_LIMIT);
+        let accepted = &projection.approval_receipts[0];
+        assert_eq!(accepted, &newest);
+        assert_eq!(PendingState::from(accepted.status), PendingState::Accepted);
+        assert_eq!(projection.approval_receipts[1].id, DispatchId([1; 16]));
+        assert!(!projection.approval_receipts.contains(&oldest));
+        assert_eq!(projection.pending.len(), 1);
+        assert_eq!(projection.pending[0].intent.sender, other_mobile);
+        assert_eq!(projection.pending[0].intent.id, [0; 16]);
+        assert_eq!(projection.pending[0].state, PendingState::Expired);
+
+        writer
+            .commit(
+                volume,
+                &lease,
+                Some(&head),
+                vec![put_receipt(&receipt(
+                    [u8::MAX; 16],
+                    MobileApprovalStatus::Executed,
+                ))],
+            )
+            .await
+            .unwrap();
+        let projection = read_session(&reader, session.id, 0, 13).await.unwrap();
+        assert_eq!(
+            PendingState::from(projection.approval_receipts[0].status),
+            PendingState::Executed,
+        );
+        assert_eq!(projection.pending.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn recent_receipt_index_rejects_a_missing_canonical_receipt() {
+        let host = HostId([1; 32]);
+        let memory = MemVolumeStore::new(host, || HlcTimestamp {
+            physical_ms: 10,
+            logical: 0,
+            node_id: 1,
+        });
+        let writer = OctoiiStore::daemon_writer(memory, host);
+        let volume = Volume::Session([2; 16]);
+        writer.open_volume(volume).await.unwrap();
+        let lease = writer.acquire_lease(volume, 50).await.unwrap();
+        let receipt = MobileApprovalReceipt {
+            sender: ProcHost([3; 32]),
+            id: DispatchId([4; 16]),
+            status: MobileApprovalStatus::Accepted,
+            signed: vec![1, 2, 3],
+        };
+        writer
+            .commit(volume, &lease, None, vec![put_receipt_index(&receipt, 10)])
+            .await
+            .unwrap();
+        let view = writer.open_view(volume).await.unwrap();
+        assert!(matches!(
+            read_approvals(&view, 10).await,
+            Err(StoreError::InvalidOperation { .. })
+        ));
+    }
+
+    #[test]
+    fn receipt_rejects_a_mismatched_sender_or_dispatch_id() {
+        let receipt = MobileApprovalReceipt {
+            sender: ProcHost([1; 32]),
+            id: DispatchId([2; 16]),
+            status: MobileApprovalStatus::Executed,
+            signed: vec![1, 2, 3],
+        };
+        let value = postcard::to_stdvec(&receipt).unwrap();
+        for (sender, id) in [([3; 32], receipt.id.0), (receipt.sender.0, [4; 16])] {
+            let key = SessionKey::ApprovalReceipt { sender, id }.encode();
+            assert!(matches!(
+                decode_receipt(&key, &value),
+                Err(StoreError::InvalidOperation { .. })
+            ));
+        }
+    }
+
+    fn put_receipt(receipt: &MobileApprovalReceipt) -> WriteOp {
+        WriteOp::Put {
+            key: SessionKey::ApprovalReceipt {
+                sender: receipt.sender.0,
+                id: receipt.id.0,
+            }
+            .encode(),
+            value: postcard::to_stdvec(receipt).unwrap().into(),
+            blobs: Vec::new(),
+        }
+    }
+
+    fn put_receipt_index(receipt: &MobileApprovalReceipt, time_ms: u64) -> WriteOp {
+        WriteOp::Put {
+            key: SessionKey::ApprovalReceiptIndex {
+                time_ms,
+                sender: receipt.sender.0,
+                id: receipt.id.0,
+            }
+            .encode(),
+            value: Bytes::new(),
+            blobs: Vec::new(),
+        }
     }
 }

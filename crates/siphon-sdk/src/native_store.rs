@@ -126,6 +126,22 @@ impl NativeVolumeStore {
             .map_err(storage_error)
     }
 
+    pub async fn rebase_inbox(&self, volume: VolumeId, cutoff_ms: u64) -> Result<(), StoreError> {
+        self.writer(volume)?
+            .rebase_inbox(cutoff_ms)
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)
+    }
+
+    pub async fn prepare_hub_gc(&self, volume: VolumeId) -> Result<(), StoreError> {
+        self.writer(volume)?
+            .prepare_hub_gc()
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)
+    }
+
     fn enroll_with(
         &mut self,
         spec: VolumeSpec,

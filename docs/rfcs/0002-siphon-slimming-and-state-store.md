@@ -1,7 +1,7 @@
 # RFC-0002：Siphon 瘦身与 `VolumeStore` / `OctoiiStore` 适配规格
 
-- **状态**：Proposed（面向 Slice 2–3 演进基线；待 Slice 3 最后一个旧消费者迁出后正式冻结 `siphon_abi_v1`）
-- **Slice 3 落地**：已配置的 daemon 卷经 SDK 使用 Blind Hub 租约、可信时钟和 CAS。真实 Hub 测试已跑通历史信封装载、换钥 GC 后冷附件复读，以及两个重连顺序的离线 `Inbox` 重基。移动签批入口、daemon 审批消费与 UI 执行回执的产品端到端验收仍阻塞 ABI 冻结。
+- **状态**：Accepted。`siphon_abi_v1` 已在 Slice 3 退出时冻结。
+- **Slice 3 落地**：已配置的 daemon 卷经 SDK 使用 Blind Hub 租约、可信时钟和 CAS。真实 Hub 验收覆盖历史信封、换钥 GC 后冷附件复读，以及从嵌入式移动签批入口经 daemon 到桌面投影的两种重连顺序。失效签批保留原始签名且不会派发，合法签批完成后才投影为 `Executed`。
 - **执行边界**：本地隔离、旧受管进程的输出捕获和 `octoii/exec/v1` 由 `octoii-sandbox` 持有。持久 PTY holder 继续由 `octoii-term` 持有。标准工具通过 Octoii 的存储接口接收快照和 SDK Blob pin。
 - **日期**：2026-12-04
 - **实测基线**：Siphon `v0.0.1 @ 13c09cea87d3ec9a5b20ab1e8be12b1b264a8091`（12 crates，约 107.6K 行 Rust）
@@ -177,6 +177,7 @@ daemon 对已预置名册的卷读取 `proc.v1/hub-endpoints.json`。文件由 d
 | `log/<proc_id_16B>/<seq_be64>` | `Fenced` + `ArchivePolicy`（`stream_prefix_len = 16`） | 单 `Proc` 严格连续事件流（含 `run_id`/`item_id`/`dispatch_id`）；定长 16B 二进制 `ProcId` 彻底避免 `/` 碰撞 |
 | `approvals/req/<approval_id>` | `Fenced` | 待处理审批请求（含目标 `proc_id`/`instance_gen`/`checkout_generation`/`action_digest`/`expires_ms`） |
 | `approvals/dec/<approval_id>` | `Fenced` | 唯一胜出裁决（通过 **`ExpectAbsent`** 保证唯一胜出；请求与决议分键彻底消除同键写冲突） |
+| `approvals/receipt/<sender_32B><approval_id_16B>` | `Fenced` | 保存移动端签名原意和主控裁决。整头确认只产生 `Accepted`、`Expired` 或 `Rejected`。`Executed` 与 Proc 的持久完成回执在同一笔提交中写入。 |
 | `dispatches/<dispatch_id>` | `Fenced` | 执行宿主持久化 journal 的投影与对账视图（实际派发预留与跨 `fencing_epoch` 围栏由执行宿主负责，证不明标 `Unknown`） |
 | `outbox/<msg_id_16B>` | `Fenced` | 跨 `Session` 持久出站队列（与目标端幂等去重收敛） |
 | `deliveries/<dispatch_id_16B>` | `Fenced` | 目标卷先以唯一派发 ID 记录已送达消息，源端再确认移除出站记录。送达只证明目标收到了消息。 |

@@ -185,6 +185,7 @@ pub enum NoticeKind {
     Completed,
     Cancelled,
     Failed,
+    Expired,
     NeedsHandoff,
     Quota,
     Unknown,

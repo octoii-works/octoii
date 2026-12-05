@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use octoii_core::proc_kernel::{
     AccessMode, AccountSource, CallerPrincipal, DispatchId, DriverAdmission, DriverCaps,
-    DriverKind, FinishedTranscript, GateError, ProcKind, RunId, SkillPrompt, SpawnRequest,
-    TranscriptItem, WorkMode, WorkspaceRegistration,
+    DriverKind, FinishedTranscript, GateError, NoticeKind, ProcKind, RunId, SkillPrompt,
+    SpawnRequest, TranscriptItem, WorkMode, WorkspaceRegistration,
 };
 use tokio::task::JoinHandle;
 
@@ -22,6 +22,7 @@ use {
 use super::{
     builtin::BuiltinSession,
     pty,
+    runtime::ApprovalDispatchGate,
     runtime::tool_gateway::ToolGateway,
     store::{PendingDispatch, host_error},
 };
@@ -189,9 +190,22 @@ pub(super) fn start_run(
     prompt: String,
     previous: Option<String>,
     tools: ToolGateway,
+    approval: Option<ApprovalDispatchGate>,
 ) -> Task<(Session, Option<FinishedTranscript>)> {
     let run = RunId(hex::encode(dispatch.0));
     Task(tokio::task::spawn_local(async move {
+        if let Some(approval) = approval
+            && let Err(error) = approval.verify().await
+        {
+            tracing::debug!(%error, "Mobile approval lost permission before provider submission");
+            return (
+                session,
+                Some(FinishedTranscript {
+                    items: Vec::new(),
+                    status: NoticeKind::Expired,
+                }),
+            );
+        }
         // A failed dispatch or disconnected peer says nothing about whether
         // external effects happened. Do not reuse that session automatically.
         let result = tokio::time::timeout(
