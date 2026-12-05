@@ -1966,6 +1966,8 @@ for line in sys.stdin:
                 pass
             continue
         chunks = ["x"] * 96 if text == "overflow" else ["durable answer"]
+        if "--echo-prompt" in sys.argv[2:]:
+            chunks = ["ACP received: " + text]
         if version == 2:
             for chunk in chunks:
                 update(sessionUpdate="agent_message_chunk", messageId="answer", content=dict(type="text", text=chunk))

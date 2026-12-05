@@ -222,10 +222,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     let mut spec = acp_spec(2);
     // Make the agent report the exact prompt it received through ACP.
-    spec.args[2] = ACP_AGENT.replace(
-        r#"text="durable answer""#,
-        r#"text="ACP received: " + text"#,
-    );
+    spec.args.push("--echo-prompt".into());
     let SyscallReply::Spawned(spawned) = call(&runtime, Syscall::Spawn { session, spec }).await
     else {
         panic!("expected a spawned ACP Proc");
