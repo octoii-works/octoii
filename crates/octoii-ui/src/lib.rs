@@ -6,6 +6,7 @@ pub mod approval;
 mod display_scene;
 #[cfg(unix)]
 mod entry_view;
+pub mod rex_state;
 #[cfg(unix)]
 pub mod stage;
 #[cfg(unix)]
