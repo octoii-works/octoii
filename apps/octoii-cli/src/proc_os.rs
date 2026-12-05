@@ -761,6 +761,7 @@ Create a session with octoii session create --workspace PATH.
 Run a command with octoii proc spawn --session SESSION -- PROGRAM [ARGS].
 Use proc ls, get, read and wait to inspect work. Send text with proc send,
 interrupt a running process with proc interrupt, or terminate it with proc kill.
+Use proc watch to follow a structured transcript. Add --json for one JSON event per line.
 Use --cascade to terminate spawned agents as well.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
 Use proc attach --json to get a controller receipt for proc keys or proc detach.

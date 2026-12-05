@@ -21,7 +21,7 @@ pub(super) async fn run(
     after: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    match follow(client, target, after, json).await {
+    match follow(client, target, after, json, &mut io::stdout()).await {
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
@@ -38,6 +38,7 @@ async fn follow(
     target: ProcRef,
     mut after: Option<u64>,
     json: bool,
+    output: &mut impl Write,
 ) -> Result<()> {
     let mut current = process(client, &target).await?;
     if matches!(current.driver, DriverKind::Pty { .. }) {
@@ -64,7 +65,6 @@ async fn follow(
             return Err(invalid_reply());
         };
         {
-            let mut output = io::stdout().lock();
             for (seq, item) in page.items {
                 if after.is_some_and(|last| seq <= last) {
                     return Err(io::Error::new(
@@ -74,14 +74,14 @@ async fn follow(
                     .into());
                 }
                 if json {
-                    write_json(&mut output, seq, &item)?;
+                    write_json(output, seq, &item)?;
                 } else {
-                    renderer.write_item(&mut output, &item.content)?;
+                    renderer.write_item(output, &item.content)?;
                 }
                 after = Some(seq);
             }
             if page.next_after.is_none() || page.cold_gap {
-                renderer.flush_exploration(&mut output)?;
+                renderer.flush_exploration(output)?;
             }
             output.flush()?;
         }
@@ -280,5 +280,127 @@ mod tests {
         let decoded: serde_json::Value = serde_json::from_str(line).unwrap();
         assert_eq!(decoded["seq"], 7);
         assert_eq!(decoded["item"], serde_json::to_value(item).unwrap());
+    }
+
+    #[tokio::test]
+    async fn follows_pages_and_drains_the_last_events_after_exit() {
+        use octoii_client::{
+            ipc::{read_frame, write_frame},
+            proc_os::{Frame, ProcCredential, Request},
+        };
+        use octoii_core::proc_kernel::{
+            AccessMode, AccountSource, HostId, ProcId, ProcKind, ProcState, SessionId,
+            TranscriptPage, WorkMode,
+        };
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("p.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = ProcClient::new(socket, ProcCredential::Host([7; 32]));
+        let proc = ProcRecord {
+            id: ProcId([1; 16]),
+            instance_gen: 4,
+            display_ref: "p1".into(),
+            alias: Some("agent".into()),
+            session_id: SessionId([2; 16]),
+            kind: ProcKind::Agent,
+            spawned_by: None,
+            host: HostId([3; 32]),
+            driver: DriverKind::Builtin,
+            account_source: AccountSource::Default,
+            access_mode: AccessMode::Ask,
+            work_mode: WorkMode::Execute,
+            state: ProcState::Idle,
+            cwd_hint: String::new(),
+            created_ms: 1,
+            exited_ms: None,
+        };
+        let alias = ProcRef::local("agent");
+        let target = ProcRef::local(proc.id.to_string());
+        let terminal = ProcRecord {
+            state: ProcState::Exited { code: Some(0) },
+            ..proc.clone()
+        };
+        let page = |items, next_after| {
+            SyscallReply::Transcript(TranscriptPage {
+                items,
+                next_after,
+                cold_gap: false,
+            })
+        };
+        let item = |id: &str| TranscriptItem {
+            key: TranscriptKey {
+                run_id: RunId("run".into()),
+                item_id: ItemId(id.into()),
+            },
+            dispatch_id: None,
+            revision: 1,
+            content: TranscriptContent::Message {
+                role: MessageRole::Assistant,
+                markdown: id.into(),
+            },
+        };
+        let mut output = Vec::new();
+        let responses = async {
+            for (expected, reply) in [
+                (
+                    Syscall::Get {
+                        target: alias.clone(),
+                    },
+                    SyscallReply::Process(proc),
+                ),
+                (
+                    Syscall::Transcript {
+                        target: target.clone(),
+                        after: Some(5),
+                    },
+                    page(vec![(6, item("one"))], Some(6)),
+                ),
+                (
+                    Syscall::Transcript {
+                        target: target.clone(),
+                        after: Some(6),
+                    },
+                    page(vec![], None),
+                ),
+                (
+                    Syscall::Get {
+                        target: target.clone(),
+                    },
+                    SyscallReply::Process(terminal),
+                ),
+                (
+                    Syscall::Transcript {
+                        target,
+                        after: Some(6),
+                    },
+                    page(vec![(7, item("tail"))], None),
+                ),
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request: Request = read_frame(&mut stream).await.unwrap();
+                assert_eq!(request.syscall, expected);
+                write_frame(&mut stream, &Frame::reply(Ok(reply)))
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (_, result) = tokio::join!(
+                responses,
+                follow(&client, alias.clone(), Some(5), true, &mut output)
+            );
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        let records: Vec<serde_json::Value> = std::str::from_utf8(&output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["seq"], 6);
+        assert_eq!(records[1]["seq"], 7);
     }
 }
