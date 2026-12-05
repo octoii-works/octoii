@@ -651,14 +651,16 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
             },
             UiVerb::Shot { path } => UiCommand::Shot { path },
         };
-        let (directory, credential) = display_origin(directory)?;
+        let (directory, credential) = display_origin(directory, false).await?;
         let reply = octoii_client::ui_os::command(&directory, credential, command).await?;
         print_json(&reply)
     }
 }
 
 pub(crate) async fn issue_display_ticket(directory: &Path) -> Result<()> {
-    let (directory, credential) = display_origin(directory).map_err(structured_ui_error)?;
+    let (directory, credential) = display_origin(directory, true)
+        .await
+        .map_err(structured_ui_error)?;
     let ticket = octoii_client::ui_os::issue_display_ticket(&directory, credential)
         .await
         .map_err(|error| structured_ui_error(Box::new(error)))?;
@@ -668,7 +670,10 @@ pub(crate) async fn issue_display_ticket(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-fn display_origin(directory: &Path) -> Result<(PathBuf, ProcCredential)> {
+async fn display_origin(
+    directory: &Path,
+    launch_daemon: bool,
+) -> Result<(PathBuf, ProcCredential)> {
     if let Some((socket, credential)) = managed_origin(
         env::var_os("OCTOII_SOCK"),
         env::var_os("OCTOII_TOKEN"),
@@ -680,6 +685,9 @@ fn display_origin(directory: &Path) -> Result<(PathBuf, ProcCredential)> {
         let directory = socket.parent().ok_or(GateError::Unauthorized)?.to_owned();
         Ok((directory, credential))
     } else {
+        if launch_daemon {
+            octoii_client::proc_os::ensure_daemon(directory, &crate::daemon::launcher()?).await?;
+        }
         let credential = load_credential(directory, CredentialKey::Host)?;
         Ok((directory.to_owned(), ProcCredential::Host(credential)))
     }

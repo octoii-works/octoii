@@ -19,7 +19,6 @@ use octara::{
 };
 use octara_host_native::ShellFrames;
 use octoii_client::desktop_reader::DesktopReader;
-use octoii_client::proc_os::ensure_daemon;
 use octoii_client::ui_os::{
     AnchoredDraft, DisplayChannel, DisplayCommand, DisplayCredential, DisplayReply, DisplayRequest,
     DisplayResponse, PaneRef, SessionId, UiError, WorkbenchSnapshot, open_report, send_draft,
@@ -390,9 +389,6 @@ async fn connect(
     directory: &Path,
     daemon: &Path,
 ) -> Result<(DisplayChannel, DisplayCredential), UiError> {
-    ensure_daemon(directory, daemon)
-        .await
-        .map_err(|_| UiError::DisplayUnavailable)?;
     let ticket = timeout(REQUEST_TIMEOUT, read_ticket(directory, daemon))
         .await
         .map_err(|_| UiError::DisplayUnavailable)??;
