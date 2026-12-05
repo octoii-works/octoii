@@ -7,8 +7,6 @@ members = [
     "crates/octoii-sandbox",
     "crates/octoii-core",
     "crates/octoii-storage",
-    "crates/octoii-ext-std",
-    "crates/octoii-ext-host",
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
@@ -62,10 +60,8 @@ bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 futures-util = "0.3"
-lopdf = "0.34"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rand = "0.8"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

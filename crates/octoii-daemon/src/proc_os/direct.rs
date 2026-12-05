@@ -3,13 +3,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use octoii_core::{
-    driver::HarnessDriverKind,
-    proc_kernel::{
-        DirectProvider, DispatchId, Exploration, FileEdit, FilePatch, FinishedTranscript,
-        InteractionKind, ItemId, MessageRole, NoticeKind, PlanStep, RunId, StepState, TextKind,
-        TranscriptContent, TranscriptInteraction, TranscriptRun, TranscriptStatus, WorkStep,
-    },
+use octoii_core::proc_kernel::{
+    DirectProvider, DispatchId, Exploration, FileEdit, FilePatch, FinishedTranscript,
+    InteractionKind, ItemId, MessageRole, NoticeKind, PlanStep, RunId, StepState, TextKind,
+    TranscriptContent, TranscriptInteraction, TranscriptRun, TranscriptStatus, WorkStep,
 };
 use octoii_harness_claude::ClaudeAdapter;
 use octoii_harness_codex::CodexAdapter;
@@ -39,12 +36,8 @@ impl DirectAccount {
         provider: DirectProvider,
         account: &str,
     ) -> Result<Self, ProcRpcError> {
-        let driver = match provider {
-            DirectProvider::Codex => HarnessDriverKind::Codex,
-            DirectProvider::Claude => HarnessDriverKind::Claude,
-        };
         let (executable, profile) =
-            crate::harness::direct_account(root, driver, account).map_err(host_error)?;
+            crate::harness::direct_account(root, provider, account).map_err(host_error)?;
         Ok(Self {
             provider,
             executable,

@@ -1,28 +1,6 @@
-//! Records stored in the account's Secrets scope.
+//! Sensitive values with explicit local access and redacted output.
 
-use bytes::Bytes;
-use octoii_e2ee::{DeviceId, HlcTimestamp, ScopeId};
-use serde::{Deserialize, Serialize};
-
-use crate::{
-    catalog::personal_scope_id,
-    schema::{hlc, named_key},
-};
-
-pub const SECRET_NAMES: &[u8] = b"secret-name/";
-
-pub fn secret_name_key(name: &str) -> Bytes {
-    named_key("secret-name/", name)
-}
-
-pub const SECRETS: &[u8] = b"secret/";
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SecretRefDescriptor {
-    pub id: String,
-    pub label: String,
-}
+use serde::Serialize;
 
 #[derive(Clone, Default, Eq, PartialEq)]
 pub struct Redacted<T> {
@@ -36,23 +14,6 @@ impl<T> Redacted<T> {
 
     pub fn with<R>(&self, destination: impl FnOnce(&T) -> R) -> R {
         destination(&self.value)
-    }
-}
-
-/// Plaintext encoding for the private local vault command and encrypted vault row only.
-pub mod vault_value {
-    use super::Redacted;
-    use serde::{Deserialize, Deserializer, Serializer};
-    pub fn serialize<S: Serializer>(
-        value: &Redacted<String>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value.with(|raw| serializer.serialize_str(raw))
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Redacted<String>, D::Error> {
-        String::deserialize(deserializer).map(Redacted::new)
     }
 }
 
@@ -77,31 +38,4 @@ impl<T> Serialize for Redacted<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str("[redacted]")
     }
-}
-
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SecretRecord {
-    #[serde(with = "vault_value")]
-    pub value: Redacted<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub collection: Option<[u8; 32]>,
-    #[serde(with = "hlc")]
-    pub updated_hlc: HlcTimestamp,
-}
-
-pub fn secrets_scope_id(authority: DeviceId) -> ScopeId {
-    personal_scope_id("Octoii v2 secrets scope", authority)
-}
-
-/// Thread-scoped identity of a collected value. Reused UI request IDs have distinct digests.
-pub fn collection_id(thread: ScopeId, request_digest: [u8; 32], signer: DeviceId) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new_derive_key("Octoii collected credential v1");
-    hash.update(&thread.0);
-    hash.update(&request_digest);
-    hash.update(&signer.0);
-    *hash.finalize().as_bytes()
-}
-
-pub fn secret_key(key_id: &str) -> Bytes {
-    named_key("secret/", key_id)
 }

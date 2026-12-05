@@ -694,7 +694,7 @@ pub enum ProcEvent {
    - **`ui`**（合并原 `view`）：`ls`、`status`、`open`、`focus`、`do`、`send_to_user`、`shot`
    - **`secret` & `schedule`**：`secret.list` / `secret.request`（直连宿主 `SecuritySurface`）；`schedule.*`
 3. **`ToolExposure::Extension`（一次配置，全 OS 所有 Agent 共用）**：
-   - **Class A（宿主原生扩展，`octoii-ext-host`）**：`preview`、`device`、`notify`、`ssh`；
+   - **Class A（宿主原生扩展）**：`preview`、`device`、`notify`、`ssh`；
    - **Class B（开源标准扩展与统一托管 MCP）**：`forge`、`issues`、`workflows` 及用户在 Octoii 中托管的外部 MCP Server（统一走 `Gate` + `SecretRef` 零明文代理）。
 
 ### 6.2 面向所有 `ProcKind::Agent` 的统一自动注入与 `Pty` 进程树安全边界
@@ -760,7 +760,7 @@ pub enum ProcEvent {
 | **开源层（MIT OR Apache-2.0）** | `octoii-extensions` + `agents/*.md` 角色库 + `--skill` 规范 | 社区扩展与统一角色库（可选同步开源 `octoii-script` 沙盒层） |
 | **闭源层（核心护城河）** | **Siphon**（瘦身聚焦后的加密 `Volume` 状态与 E2EE 同步引擎 + Blind Hub） | 本地段式 `PackStore`、FastCDC Blob、自动 `Archive`、多卷 `siphon-node`、SY v2 同步、盲中继 GC 与离线 `Backup` |
 | **闭源层（商业产品）** | **Octoii 产品内核集成**（`ProcKernel` + `octoii-storage::OctoiiStore` + `Gate` + `octoii-daemon`） | 单仓演进，面向 `VolumeStore` 编程，保留本地无同步开源出口 |
-| **闭源层（商业产品）** | **Octara Display Server（macOS + iOS）** & `octoii-ext-host` | 120Hz Metal Glass 视觉工作台、iOS 口袋控制塔、Touch ID / Face ID `SecuritySurface` |
+| **闭源层（商业产品）** | **Octara Display Server（macOS + iOS）** | 120Hz Metal Glass 视觉工作台、iOS 口袋控制塔、Touch ID / Face ID `SecuritySurface` |
 | **闭源层（商业服务）** | **Cloud Sync / Blind Relay / Cloud Node / 团队 Roster** | 托管 SaaS 服务 |
 
 **依赖方向硬不变量**：开源 crate 严禁反向依赖闭源组件；`ProcKernel` 通过 `OctoiiStore` → `VolumeStore` 接缝隔离 Siphon。

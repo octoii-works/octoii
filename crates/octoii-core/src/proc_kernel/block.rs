@@ -91,7 +91,7 @@ pub enum BlockKind {
     Transcript(ProcId),
     Diff(DiffRef),
     File(FileRef),
-    Artifact(crate::schema::ArtifactId),
+    Artifact(String),
     Scene(String),
     Browser(String),
 }

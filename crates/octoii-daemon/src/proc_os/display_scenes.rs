@@ -1,9 +1,6 @@
 use octara::{WriteCx, declarative::ScenePacket};
 use octoii_client::ui_os::{ControlledBlock, UiError, scene::check_static_packet};
-use octoii_core::{
-    proc_kernel::{CallerPrincipal, GateError, Operation, SessionId},
-    view::ViewTarget,
-};
+use octoii_core::proc_kernel::{CallerPrincipal, GateError, Operation, SessionId};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -13,7 +10,13 @@ use super::{Result, State, host_error, ui_error};
 #[serde(deny_unknown_fields)]
 struct ViewOpen {
     title: String,
-    content: ViewTarget,
+    content: SceneContent,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SceneContent {
+    Scene { packet: String },
 }
 
 fn check_scene(title: &str, packet: &str) -> std::result::Result<(), GateError> {
@@ -42,11 +45,7 @@ impl State {
         self.ensure_writer()?;
         let args: ViewOpen = serde_json::from_str(arguments)
             .map_err(|_| GateError::InvalidRequest("invalid view.open arguments".into()))?;
-        let ViewTarget::Scene { packet } = args.content else {
-            return Err(
-                GateError::InvalidRequest("view.open requires a Scene target".into()).into(),
-            );
-        };
+        let SceneContent::Scene { packet } = args.content;
         check_scene(&args.title, &packet)?;
         let owner = self.kernel.proc(claims.instance)?;
         let id = self.store.write_scene(owner, args.title, packet).await?;

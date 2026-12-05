@@ -1,6 +1,6 @@
 //! Validation for host-local Direct accounts.
 use crate::Result;
-use octoii_core::driver::HarnessDriverKind;
+use octoii_core::proc_kernel::DirectProvider;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -43,7 +43,7 @@ fn private_path(path: &Path, kind: PathKind) -> Result<PathBuf> {
 
 fn registered_account(
     root: &Path,
-    driver: HarnessDriverKind,
+    provider: DirectProvider,
     id: &str,
 ) -> Result<(AccountConfig, PathBuf)> {
     if id.is_empty()
@@ -55,7 +55,11 @@ fn registered_account(
     {
         return Err(io::Error::other("invalid external account instance ID"));
     }
-    let path = root.join("harness").join(driver.as_str()).join(id);
+    let provider_dir = match provider {
+        DirectProvider::Codex => "codex",
+        DirectProvider::Claude => "claude",
+    };
+    let path = root.join("harness").join(provider_dir).join(id);
     let profile = path.join("profile");
     let config = path.join("instance.json");
     if private_path(&path, PathKind::Directory)? != path
@@ -94,10 +98,10 @@ fn verify_credentials(profile: &Path, files: &[String]) -> Result<()> {
 
 pub(crate) fn direct_account(
     root: &Path,
-    driver: HarnessDriverKind,
+    provider: DirectProvider,
     id: &str,
 ) -> Result<(PathBuf, PathBuf)> {
-    let (config, profile) = registered_account(root, driver, id)?;
+    let (config, profile) = registered_account(root, provider, id)?;
     if config.credential_files.is_empty() || !config.secret_refs.is_empty() {
         return Err(io::Error::other(
             "Direct requires a private file-backed account",

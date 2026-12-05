@@ -1,5 +1,4 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
     future::poll_fn,
     num::NonZeroUsize,
     sync::{
@@ -13,69 +12,11 @@ use crossbeam_queue::ArrayQueue;
 use futures_util::task::AtomicWaker;
 use serde::{Deserialize, Serialize};
 
-use crate::schema::ViewId;
-
-pub const TERMINAL_BUFFER_LIMIT: usize = 256 * 1024;
-/// The reconnect preview keeps at most 4 MiB of output per thread.
-pub const RECENT_TERMINALS: usize = 16;
-pub const MAX_TERMINAL_ID_BYTES: usize = 256;
-
-pub fn append_terminal_bytes(bytes: &mut VecDeque<u8>, end: &mut u64, offset: u64, data: &[u8]) {
-    let next = offset.saturating_add(data.len() as u64);
-    if next <= *end {
-        return;
-    }
-    if offset > *end {
-        bytes.clear();
-    }
-    let unseen = &data[end.saturating_sub(offset) as usize..];
-    let tail = &unseen[unseen.len().saturating_sub(TERMINAL_BUFFER_LIMIT)..];
-    let discard = (bytes.len() + tail.len()).saturating_sub(TERMINAL_BUFFER_LIMIT);
-    bytes.drain(..discard);
-    bytes.extend(tail);
-    *end = next;
-}
-
-/// The `through_seq` shared by a Reason effect's live stream and durable reply.
-/// Item IDs are scoped to a thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AssistantItemId(pub u64);
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub enum LiveEvent {
     TokenDelta(String),
     ReasoningDelta(String),
-    ToolProgress {
-        call_id: String,
-        message: String,
-    },
-    TerminalChunk {
-        terminal: String,
-        offset: u64,
-        data: Vec<u8>,
-    },
-    ViewTouched {
-        id: ViewId,
-        revision: u64,
-    },
-    ArtifactTouched {
-        id: crate::schema::ArtifactId,
-        revision: u64,
-        updating: bool,
-    },
-    TurnStateChanged {
-        phase: String,
-    },
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TerminalTail {
-    /// Last live sequence that touched this tail, used to restore eviction order.
-    pub last_sequence: u64,
-    /// Total bytes received, including the prefix discarded from the tail.
-    pub offset: u64,
-    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,8 +27,6 @@ pub struct LiveSnapshot {
     pub committed_generation: Option<u64>,
     pub text: String,
     pub reasoning: String,
-    pub tools: BTreeMap<String, String>,
-    pub terminals: BTreeMap<String, TerminalTail>,
 }
 
 impl LiveSnapshot {
@@ -135,17 +74,8 @@ struct LiveState {
     last_turn_sequence: u64,
     text: String,
     reasoning: String,
-    tools: BTreeMap<String, String>,
-    terminals: BTreeMap<String, TerminalBuffer>,
     subscribers: Vec<Weak<Mailbox>>,
     next_delivery: usize,
-}
-
-#[derive(Default)]
-struct TerminalBuffer {
-    last_sequence: u64,
-    offset: u64,
-    bytes: VecDeque<u8>,
 }
 
 #[derive(Clone)]
@@ -220,7 +150,7 @@ impl LiveEventBus {
         live.sequence = live.sequence.max(watermark);
     }
 
-    /// Retire covered turn progress while keeping terminal tails available.
+    /// Retire provisional output covered by the committed turn.
     pub fn commit_turn(&self, generation: Option<u64>, watermark: u64) {
         let mut live = self.state.live.lock().unwrap();
         live.committed_watermark = live.committed_watermark.max(watermark);
@@ -233,7 +163,6 @@ impl LiveEventBus {
             live.active_generation = None;
             live.text.clear();
             live.reasoning.clear();
-            live.tools.clear();
         }
     }
 
@@ -293,63 +222,27 @@ impl LiveState {
     }
 
     fn apply(&mut self, envelope: &LiveEnvelope) {
-        if matches!(
-            envelope.event,
-            LiveEvent::TokenDelta(_)
-                | LiveEvent::ReasoningDelta(_)
-                | LiveEvent::ToolProgress { .. }
-                | LiveEvent::TurnStateChanged { .. }
-        ) {
-            if envelope.sequence <= self.committed_watermark
-                || matches!(
-                    (envelope.generation, self.committed_generation),
-                    (Some(generation), Some(committed)) if generation <= committed
-                )
-                || matches!(
-                    (envelope.generation, self.active_generation),
-                    (Some(generation), Some(active)) if generation < active
-                )
-            {
-                return;
-            }
-            self.last_turn_sequence = envelope.sequence;
-            self.active_generation = self.active_generation.max(envelope.generation);
+        if envelope.sequence <= self.committed_watermark
+            || matches!(
+                (envelope.generation, self.committed_generation),
+                (Some(generation), Some(committed)) if generation <= committed
+            )
+            || matches!(
+                (envelope.generation, self.active_generation),
+                (Some(generation), Some(active)) if generation < active
+            )
+        {
+            return;
         }
+        if envelope.generation > self.active_generation {
+            self.active_generation = envelope.generation;
+            self.text.clear();
+            self.reasoning.clear();
+        }
+        self.last_turn_sequence = envelope.sequence;
         match &envelope.event {
             LiveEvent::TokenDelta(text) => self.text.push_str(text),
             LiveEvent::ReasoningDelta(text) => self.reasoning.push_str(text),
-            LiveEvent::ToolProgress { call_id, message } => {
-                self.tools.insert(call_id.clone(), message.clone());
-            }
-            LiveEvent::TerminalChunk {
-                terminal,
-                offset,
-                data,
-            } => {
-                if terminal.len() > MAX_TERMINAL_ID_BYTES || data.is_empty() {
-                    return;
-                }
-                if self.terminals.len() == RECENT_TERMINALS
-                    && !self.terminals.contains_key(terminal)
-                    && let Some((oldest, _)) = self
-                        .terminals
-                        .iter()
-                        .min_by_key(|(_, tail)| tail.last_sequence)
-                {
-                    self.terminals.remove(&oldest.clone());
-                }
-                let tail = self.terminals.entry(terminal.clone()).or_default();
-                tail.last_sequence = envelope.sequence;
-                append_terminal_bytes(&mut tail.bytes, &mut tail.offset, *offset, data);
-            }
-            LiveEvent::TurnStateChanged { phase } if phase == "running_llm" => {
-                self.active_generation = envelope.generation;
-                self.text.clear();
-                self.reasoning.clear();
-            }
-            LiveEvent::ViewTouched { .. }
-            | LiveEvent::ArtifactTouched { .. }
-            | LiveEvent::TurnStateChanged { .. } => {}
         }
     }
 
@@ -361,21 +254,6 @@ impl LiveState {
             committed_generation: self.committed_generation,
             text: self.text.clone(),
             reasoning: self.reasoning.clone(),
-            tools: self.tools.clone(),
-            terminals: self
-                .terminals
-                .iter()
-                .map(|(terminal, buffer)| {
-                    (
-                        terminal.clone(),
-                        TerminalTail {
-                            last_sequence: buffer.last_sequence,
-                            offset: buffer.offset,
-                            bytes: buffer.bytes.iter().copied().collect(),
-                        },
-                    )
-                })
-                .collect(),
         }
     }
 }
@@ -544,114 +422,23 @@ mod tests {
     }
 
     #[test]
-    fn late_join_keeps_only_the_latest_terminal_bytes_with_their_end_offset() {
-        let bus = LiveEventBus::new(NonZeroUsize::MIN);
-        let publish = |terminal: &str, offset, data: Vec<u8>| {
-            bus.publish(LiveEvent::TerminalChunk {
-                terminal: terminal.into(),
-                offset,
-                data,
-            });
-        };
-        publish("first", 0, vec![1; TERMINAL_BUFFER_LIMIT + 11]);
-        publish("second", 0, vec![3]);
-        publish("first", (TERMINAL_BUFFER_LIMIT + 11) as u64, vec![2; 42]);
-
-        let LiveSubscription {
-            snapshot,
-            mut receiver,
-        } = bus.subscribe_with_snapshot();
-        let first = &snapshot.terminals["first"];
-        assert_eq!(first.offset, (TERMINAL_BUFFER_LIMIT + 53) as u64);
-        assert_eq!(first.bytes.len(), TERMINAL_BUFFER_LIMIT);
-        assert!(
-            first.bytes[..TERMINAL_BUFFER_LIMIT - 42]
-                .iter()
-                .all(|&byte| byte == 1)
-        );
-        assert_eq!(first.bytes[TERMINAL_BUFFER_LIMIT - 42..], [2; 42]);
-        assert_eq!(snapshot.terminals["second"].bytes, [3]);
-        assert_eq!(receiver.try_recv(), Err(LiveRecvError::Empty));
-        publish("first", first.offset, vec![4]);
-        assert_eq!(
-            receiver.try_recv_envelope().unwrap(),
-            LiveEnvelope {
-                sequence: snapshot.sequence + 1,
-                generation: None,
-                event: LiveEvent::TerminalChunk {
-                    terminal: "first".into(),
-                    offset: first.offset,
-                    data: vec![4]
-                },
-            }
-        );
-    }
-
-    #[test]
-    fn reconnect_preview_evicts_old_terminals_and_preserves_absolute_offsets() {
-        let bus = LiveEventBus::new(NonZeroUsize::MIN);
-        for i in 0..70 {
-            bus.publish(LiveEvent::TerminalChunk {
-                terminal: i.to_string(),
-                offset: 0,
-                data: vec![0; TERMINAL_BUFFER_LIMIT],
-            });
-        }
-        let preview = bus.subscribe_with_snapshot().snapshot;
-        assert_eq!(preview.terminals.len(), RECENT_TERMINALS);
-        assert!(!preview.terminals.contains_key("0"));
-        let retained: usize = preview.terminals.values().map(|t| t.bytes.len()).sum();
-        assert_eq!(retained, RECENT_TERMINALS * TERMINAL_BUFFER_LIMIT);
-        bus.publish(LiveEvent::TerminalChunk {
-            terminal: "0".into(),
-            offset: 1_000_000,
-            data: b"resumed".to_vec(),
-        });
-        let tail = &bus.subscribe_with_snapshot().snapshot.terminals["0"];
-        assert_eq!(tail.offset, 1_000_007);
-        assert_eq!(tail.bytes, b"resumed");
-    }
-
-    #[test]
-    fn commits_prune_turn_progress_and_keep_terminals_and_newer_generations() {
+    fn commits_prune_turn_progress_and_preserve_newer_generations() {
         let bus = LiveEventBus::new(NonZeroUsize::MIN);
         let old = bus.for_generation(7);
         old.publish(LiveEvent::TokenDelta("old".into()));
         let old_watermark = old.watermark();
 
         let current = bus.for_generation(8);
-        current.publish(LiveEvent::TurnStateChanged {
-            phase: "running_llm".into(),
-        });
         current.publish(LiveEvent::TokenDelta("current".into()));
         current.publish(LiveEvent::ReasoningDelta("reasoning".into()));
         let current_watermark = current.watermark();
         old.publish(LiveEvent::TokenDelta("stale before commit".into()));
-        old.publish(LiveEvent::ToolProgress {
-            call_id: "stale".into(),
-            message: "ignored".into(),
-        });
-        bus.publish(LiveEvent::ToolProgress {
-            call_id: "call".into(),
-            message: "working".into(),
-        });
-        bus.publish(LiveEvent::TerminalChunk {
-            terminal: "pty".into(),
-            offset: 0,
-            data: vec![1],
-        });
-
         bus.commit_turn(old.generation(), old_watermark);
-        old.publish(LiveEvent::TurnStateChanged {
-            phase: "running_llm".into(),
-        });
         old.publish(LiveEvent::TokenDelta("stale".into()));
         let snapshot = bus.subscribe_with_snapshot().snapshot;
         assert_eq!(snapshot.generation, Some(8));
         assert_eq!(snapshot.text, "current");
         assert_eq!(snapshot.reasoning, "reasoning");
-        assert_eq!(snapshot.tools["call"], "working");
-        assert!(!snapshot.tools.contains_key("stale"));
 
         bus.commit_turn(current.generation(), current_watermark);
         bus.commit_turn(old.generation(), old_watermark);
@@ -662,8 +449,6 @@ mod tests {
         assert_eq!(committed.committed_watermark, current_watermark);
         assert!(committed.text.is_empty());
         assert!(committed.reasoning.is_empty());
-        assert!(committed.tools.is_empty());
-        assert_eq!(committed.terminals, snapshot.terminals);
     }
 
     #[test]

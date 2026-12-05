@@ -17,28 +17,6 @@ pub enum ToolExposure {
     NativeDefault,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolCaller {
-    OctoiiNative,
-    ExternalHarness,
-}
-
-impl From<&crate::driver::DriverBinding> for ToolCaller {
-    fn from(binding: &crate::driver::DriverBinding) -> Self {
-        match binding {
-            crate::driver::DriverBinding::OctoiiNative => Self::OctoiiNative,
-            crate::driver::DriverBinding::External { .. } => Self::ExternalHarness,
-        }
-    }
-}
-
-impl ToolExposure {
-    pub fn admits(self, caller: ToolCaller) -> bool {
-        self == Self::Platform || caller == ToolCaller::OctoiiNative
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolInvocation {
@@ -49,14 +27,8 @@ pub enum ToolInvocation {
 }
 
 impl ToolInvocation {
-    pub fn permits(self, invocation: crate::tool_contract::Invocation) -> bool {
-        use crate::tool_contract::Invocation;
-        matches!(
-            (self, invocation),
-            (Self::Both | Self::Direct, Invocation::Direct)
-                | (Self::Both | Self::Script, Invocation::Script)
-                | (Self::Host, Invocation::Host)
-        )
+    fn script_visible(self) -> bool {
+        matches!(self, Self::Both | Self::Script)
     }
 }
 
@@ -81,10 +53,7 @@ pub struct ToolDeclaration {
 pub fn script_tools(tools: &[ToolDeclaration]) -> String {
     let mut native = Vec::new();
     let mut mcp = Vec::new();
-    for tool in tools.iter().filter(|tool| {
-        tool.invocation
-            .permits(crate::tool_contract::Invocation::Script)
-    }) {
+    for tool in tools.iter().filter(|tool| tool.invocation.script_visible()) {
         match tool.source {
             ToolSource::Native => native.push(tool),
             ToolSource::Mcp => mcp.push(tool),
@@ -127,10 +96,7 @@ pub fn search<'a>(
     let query = query.to_lowercase();
     let mut matches = tools
         .iter()
-        .filter(|tool| {
-            tool.invocation
-                .permits(crate::tool_contract::Invocation::Script)
-        })
+        .filter(|tool| tool.invocation.script_visible())
         .filter_map(|tool| {
             let name = tool.name.to_lowercase();
             let rank = if name == query {
