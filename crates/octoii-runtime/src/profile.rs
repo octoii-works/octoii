@@ -10,11 +10,10 @@ use std::{
 use ed25519_dalek::SigningKey;
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, KeyError, MasterRootKey, Permission, PersonalVerifier,
-    RosterDevice, ScopeId, ScopeKeyMode,
+    RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey, XWingSecretKey,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::{HostClock, Result};
@@ -51,12 +50,13 @@ pub use exec_grants::{ExecPeerGrant, ExecPeerGrants, VerifiedExecPeer};
 #[cfg(unix)]
 pub use exec_replica::ExecReplicaGrant;
 
+const IDENTITY_VERSION: u8 = 2;
 const MEMBERSHIP: &str = "membership.json";
 
 pub struct LocalProfile {
     directory: PathBuf,
     identity: SigningKey,
-    recipient: StaticSecret,
+    recipient: XWingSecretKey,
     authority: SigningKey,
     root: MasterRootKey,
     clock: HostClock,
@@ -69,7 +69,7 @@ pub struct ProcVolumeCredentials {
     pub trusted_roster: [u8; 32],
     pub rosters: Vec<Vec<u8>>,
     pub envelopes: Vec<Vec<u8>>,
-    pub recipient_secret: Zeroizing<[u8; 32]>,
+    pub recipient_seed: Zeroizing<[u8; 32]>,
     pub signer: Zeroizing<[u8; 32]>,
 }
 
@@ -86,7 +86,7 @@ impl ProcVolumeCredentials {
             .filter_map(|(id, member)| {
                 (member.permissions.contains(&Permission::Read)
                     && member.permissions.contains(&Permission::Write))
-                .then_some(id.0)
+                .then_some(id.to_ed25519_bytes())
             })
             .collect())
     }
@@ -109,22 +109,40 @@ struct VolumeGrant {
 impl LocalProfile {
     pub async fn init(directory: &Path) -> Result<Self> {
         create_private_directory(directory)?;
-        for slot in [IDENTITY_FILE, AUTHORITY_FILE] {
-            let mut key = Zeroizing::new([0u8; 64]);
-            OsRng.fill_bytes(key.as_mut());
-            persist_profile_key(directory, slot, key.as_ref())?;
+        let identity_file = directory.join(IDENTITY_FILE);
+        match identity_file.symlink_metadata() {
+            Ok(_) => {
+                read_identity(directory)?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let identity = SigningKey::generate(&mut OsRng);
+                let recipient = XWingSecretKey::generate(&mut OsRng).map_err(io::Error::other)?;
+                let public = recipient.public_key();
+                let mut record = Zeroizing::new(Vec::with_capacity(
+                    1 + 32 + XWingSecretKey::SEED_LEN + XWingPublicKey::ENCODED_LEN,
+                ));
+                record.push(IDENTITY_VERSION);
+                record.extend_from_slice(identity.as_bytes());
+                record.extend_from_slice(recipient.as_seed());
+                record.extend_from_slice(public.as_bytes());
+                persist_profile_key(directory, IDENTITY_FILE, &record)?;
+            }
+            Err(error) => return Err(error),
         }
+        let mut key = Zeroizing::new([0u8; 64]);
+        OsRng.fill_bytes(key.as_mut());
+        persist_profile_key(directory, AUTHORITY_FILE, key.as_ref())?;
         Self::open(directory).await
     }
 
     pub async fn open(directory: &Path) -> Result<Self> {
         let directory = directory.canonicalize()?;
-        let [identity, secret] = read_pair(&directory, IDENTITY_FILE)?;
+        let (identity, recipient) = read_identity(&directory)?;
         let [authority, root] = read_pair(&directory, AUTHORITY_FILE)?;
         Ok(Self {
             directory,
-            identity: SigningKey::from_bytes(&identity),
-            recipient: StaticSecret::from(secret),
+            identity,
+            recipient,
             authority: SigningKey::from_bytes(&authority),
             root: MasterRootKey(root),
             clock: HostClock::new(),
@@ -140,11 +158,11 @@ impl LocalProfile {
     }
 
     pub fn device_id(&self) -> DeviceId {
-        DeviceId(self.identity.verifying_key().to_bytes())
+        DeviceId::from_ed25519_key(&self.identity.verifying_key())
     }
 
     pub fn authority_id(&self) -> DeviceId {
-        DeviceId(self.authority.verifying_key().to_bytes())
+        DeviceId::from_ed25519_key(&self.authority.verifying_key())
     }
 
     pub fn clock(&self) -> HostClock {
@@ -154,14 +172,14 @@ impl LocalProfile {
     #[cfg(unix)]
     pub fn desktop_read_issuer(
         &self,
-        recipient: [u8; 32],
+        recipient: XWingPublicKey,
     ) -> impl Fn(&ProcVolumeCredentials) -> Result<octoii_client::scoped_reader::ReadGrant> + use<>
     {
         let authority = self.authority.clone();
-        let recipient = PublicKey::from(&StaticSecret::from(recipient));
         move |writer| {
             use octoii_client::scoped_reader::ReadGrant;
-            let writer_secret = StaticSecret::from(*writer.recipient_secret);
+            let writer_secret =
+                XWingSecretKey::from_seed(&writer.recipient_seed).map_err(io::Error::other)?;
             let delegates = writer
                 .envelopes
                 .iter()
@@ -200,12 +218,13 @@ impl LocalProfile {
         let authority = self.authority.clone();
         let device = self.device_id();
         let signer = Zeroizing::new(self.identity.to_bytes());
-        let recipient = self.recipient.clone();
+        let recipient =
+            XWingSecretKey::from_seed(xwing_seed(&self.recipient)).map_err(io::Error::other)?;
         let root = MasterRootKey(self.root.0);
         let mut volumes = BTreeMap::new();
         let mut verifier = PersonalVerifier::new(authority.verifying_key());
         if let Some(grants) = read_grants(&directory)? {
-            if grants.authority != hex::encode(self.authority_id().0) {
+            if grants.authority != hex::encode(self.authority_id().to_ed25519_bytes()) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "volume grants belong to another authority",
@@ -232,12 +251,12 @@ impl LocalProfile {
             let scope = ScopeId(volume);
             let mut volumes = volumes.borrow_mut();
             if let Entry::Vacant(entry) = volumes.entry(scope) {
-                let public = PublicKey::from(&recipient);
+                let public = recipient.public_key();
                 let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
                 roster.devices.insert(
                     device,
                     RosterDevice {
-                        agreement_key: public.to_bytes(),
+                        agreement_key: public.clone(),
                         permissions: [
                             Permission::Read,
                             Permission::Write,
@@ -274,7 +293,7 @@ impl LocalProfile {
                     .last()
                     .ok_or_else(|| invalid("empty volume roster chain"))?,
             )?;
-            let agreement = PublicKey::from(&recipient).to_bytes();
+            let agreement = recipient.public_key();
             if !roster.devices.get(&device).is_some_and(|member| {
                 member.agreement_key == agreement
                     && member.permissions.contains(&Permission::Read)
@@ -314,11 +333,11 @@ impl LocalProfile {
             Ok(ProcVolumeCredentials {
                 volume: scope.0,
                 authority: authority.verifying_key().to_bytes(),
-                device: device.0,
+                device: device.to_ed25519_bytes(),
                 trusted_roster: roster.id().map_err(io::Error::other)?.0,
                 rosters,
                 envelopes: envelopes.into_values().collect(),
-                recipient_secret: Zeroizing::new(recipient.to_bytes()),
+                recipient_seed: Zeroizing::new(*xwing_seed(&recipient)),
                 signer: signer.clone(),
             })
         })
@@ -334,7 +353,39 @@ fn decode_roster(encoded: &str) -> Result<DeviceRoster> {
     DeviceRoster::decode(&bytes).map_err(io::Error::other)
 }
 
+fn xwing_seed(recipient: &XWingSecretKey) -> &[u8; XWingSecretKey::SEED_LEN] {
+    recipient.as_seed().try_into().expect("X-Wing seed width")
+}
+
+fn read_identity(directory: &Path) -> Result<(SigningKey, XWingSecretKey)> {
+    let material = read_private_material(directory, IDENTITY_FILE)?;
+    let invalid_identity = || invalid("profile requires a v2 X-Wing device identity");
+    let material = material
+        .strip_prefix(&[IDENTITY_VERSION])
+        .ok_or_else(invalid_identity)?;
+    let (signer, material) = material
+        .split_first_chunk::<32>()
+        .ok_or_else(invalid_identity)?;
+    let (seed, public) = material
+        .split_first_chunk::<{ XWingSecretKey::SEED_LEN }>()
+        .ok_or_else(invalid_identity)?;
+    let recipient = XWingSecretKey::from_seed(seed).map_err(io::Error::other)?;
+    let public = XWingPublicKey::decode(public).map_err(io::Error::other)?;
+    if recipient.public_key() != public {
+        return Err(invalid_identity());
+    }
+    Ok((SigningKey::from_bytes(signer), recipient))
+}
+
 fn read_pair(directory: &Path, slot: &str) -> Result<[[u8; 32]; 2]> {
+    let material = read_private_material(directory, slot)?;
+    let ([left, right], []) = material.as_chunks::<32>() else {
+        return Err(invalid("invalid profile key material"));
+    };
+    Ok([*left, *right])
+}
+
+fn read_private_material(directory: &Path, slot: &str) -> Result<Zeroizing<Vec<u8>>> {
     let metadata = directory.join(slot).symlink_metadata()?;
     if !metadata.is_file() {
         return Err(invalid("profile key must be a regular file"));
@@ -349,11 +400,7 @@ fn read_pair(directory: &Path, slot: &str) -> Result<[[u8; 32]; 2]> {
             ));
         }
     }
-    let material = Zeroizing::new(read_profile_key(directory, slot)?);
-    let ([left, right], []) = material.as_chunks::<32>() else {
-        return Err(invalid("invalid profile key material"));
-    };
-    Ok([*left, *right])
+    Ok(Zeroizing::new(read_profile_key(directory, slot)?))
 }
 
 fn read_grants(directory: &Path) -> Result<Option<VolumeGrants>> {
@@ -415,4 +462,42 @@ fn create_private_directory(directory: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn profile_persists_a_fresh_xwing_seed_and_checks_the_public_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let a = LocalProfile::init(&directory.path().join("a"))
+            .await
+            .unwrap();
+        let b = LocalProfile::init(&directory.path().join("b"))
+            .await
+            .unwrap();
+        assert_ne!(a.recipient.public_key(), b.recipient.public_key());
+        let reopened = LocalProfile::init(a.directory()).await.unwrap();
+        assert_eq!(reopened.host_id(), a.host_id());
+        assert_eq!(reopened.recipient.public_key(), a.recipient.public_key());
+        let mut material = read_private_material(a.directory(), IDENTITY_FILE).unwrap();
+        let public = b.recipient.public_key();
+        material[1 + 32 + XWingSecretKey::SEED_LEN..].copy_from_slice(public.as_bytes());
+        fs::write(a.directory().join(IDENTITY_FILE), &*material).unwrap();
+        assert!(LocalProfile::open(a.directory()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn initialization_rejects_unversioned_device_material_without_rewriting_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let old_material = [7; 64];
+        persist_profile_key(directory.path(), IDENTITY_FILE, &old_material).unwrap();
+        assert!(LocalProfile::init(directory.path()).await.is_err());
+        assert_eq!(
+            read_profile_key(directory.path(), IDENTITY_FILE).unwrap(),
+            old_material
+        );
+        assert!(!directory.path().join(AUTHORITY_FILE).exists());
+    }
 }

@@ -16,7 +16,8 @@ use super::{
 };
 
 const REPLICA_CONFIG: &str = "exec-replicas.json";
-const CONFIG_LIMIT: usize = 4 * 1024 * 1024;
+// Allow a full v2 roster and envelope chain with hex and JSON overhead.
+const CONFIG_LIMIT: usize = 6 * 1024 * 1024;
 const MAX_REPLICAS: usize = 32;
 
 pub(crate) struct ExecReplicas {
@@ -65,7 +66,7 @@ impl ExecReplicas {
                 authority: grant.authority,
                 trusted_roster: grant.trusted_roster,
                 device: grant.device,
-                recipient_secret: &grant.recipient_secret,
+                recipient_seed: &grant.recipient_seed,
                 rosters: &grant.rosters,
                 envelopes: &grant.envelopes,
                 strict: false,

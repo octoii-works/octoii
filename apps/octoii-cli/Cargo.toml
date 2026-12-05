@@ -18,6 +18,7 @@ hex = "0.4"
 octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-daemon.workspace = true
+octoii-e2ee.workspace = true
 octoii-runtime.workspace = true
 rand.workspace = true
 serde.workspace = true

@@ -150,11 +150,11 @@ mod tests {
 
     use bytes::Bytes;
     use ed25519_dalek::SigningKey;
+    use octoii_e2ee::XWingSecretKey;
     use octoii_e2ee::{
         DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey,
         ScopeKeyMode,
     };
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     use super::*;
     use crate::{
@@ -271,13 +271,17 @@ mod tests {
             .to_bytes();
         let source_secret = [4; 32];
         let replica_secret = [5; 32];
-        let source_public = PublicKey::from(&StaticSecret::from(source_secret));
-        let replica_public = PublicKey::from(&StaticSecret::from(replica_secret));
+        let source_public = XWingSecretKey::from_seed(&source_secret)
+            .unwrap()
+            .public_key();
+        let replica_public = XWingSecretKey::from_seed(&replica_secret)
+            .unwrap()
+            .public_key();
         let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
         roster.devices.insert(
-            DeviceId(source_device),
+            DeviceId::from_ed25519_bytes(source_device),
             RosterDevice {
-                agreement_key: source_public.to_bytes(),
+                agreement_key: source_public.clone(),
                 permissions: [
                     Permission::Read,
                     Permission::Write,
@@ -288,9 +292,9 @@ mod tests {
             },
         );
         roster.devices.insert(
-            DeviceId(replica_device),
+            DeviceId::from_ed25519_bytes(replica_device),
             RosterDevice {
-                agreement_key: replica_public.to_bytes(),
+                agreement_key: replica_public.clone(),
                 permissions: [Permission::Read].into(),
             },
         );
@@ -325,7 +329,7 @@ mod tests {
             authority: authority.verifying_key().to_bytes(),
             trusted_roster: genesis_id.0,
             device: source_device,
-            recipient_secret: &source_secret,
+            recipient_seed: &source_secret,
             rosters: &genesis_rosters,
             envelopes: &source_envelopes[..1],
             strict: false,
@@ -338,7 +342,7 @@ mod tests {
         };
         let replica_access = || VolumeReadAccess {
             device: replica_device,
-            recipient_secret: &replica_secret,
+            recipient_seed: &replica_secret,
             envelopes: &replica_envelopes,
             ..rotated_access()
         };

@@ -1644,7 +1644,7 @@ mod tests {
             let paths = crate::PathPolicy::new([root.clone()]).unwrap();
             let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
             let human = SigningKey::from_bytes(&[0x27; 32]);
-            let writer = DeviceId(human.verifying_key().to_bytes());
+            let writer = DeviceId::from_ed25519_key(&human.verifying_key());
             let mut launch = launch();
             launch.command.cwd = Some(root);
             let mut approval = SignedApproval {
@@ -1745,7 +1745,7 @@ mod tests {
             let paths = crate::PathPolicy::new([cwd.clone()]).unwrap();
             let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
             let approver = SigningKey::from_bytes(&[0x31; 32]);
-            let writer = DeviceId(approver.verifying_key().to_bytes());
+            let writer = DeviceId::from_ed25519_key(&approver.verifying_key());
             let launch = ManagedLaunch::pty(CommandSpec {
                 program: "/bin/sh".into(),
                 args: vec![
@@ -1934,7 +1934,7 @@ mod tests {
             let paths = crate::PathPolicy::new([root.clone()]).unwrap();
             let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
             let human = SigningKey::from_bytes(&[0x45; 32]);
-            let writer = DeviceId(human.verifying_key().to_bytes());
+            let writer = DeviceId::from_ed25519_key(&human.verifying_key());
             let launch = ManagedLaunch::pipes(CommandSpec {
                 program: "/bin/sh".into(),
                 args: vec![

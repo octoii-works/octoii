@@ -119,7 +119,7 @@ impl ProcManager {
                 effect_id: key.effect_id,
                 action_digest: managed_action_digest(&key, &launch).map_err(host_error)?,
                 expires_at: fence.expires_ms,
-                writer: DeviceId(signer.verifying_key().to_bytes()),
+                writer: DeviceId::from_ed25519_key(&signer.verifying_key()),
                 signature: [0; 64],
             };
             approval.sign(signer).map_err(host_error)?;

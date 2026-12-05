@@ -6,6 +6,8 @@ The current contracts are defined in [Proc kernel RFC](rfcs/0001-agent-os-proc-k
 
 The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use `octara* 0.6.1` from `crates.io`. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
 
+Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `octoii-e2ee 0.0.2`. Native Exec peers use `octoii-tunnel 0.0.3` and require TLS 1.3 `X25519MLKEM768` before the Exec challenge. Ed25519 remains the peer and signing identity. Siphon still reports C ABI major 1 and takes a 32-byte X-Wing `recipient_seed`.
+
 | Component | Responsibility |
 | --- | --- |
 | `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed Proc entries and Block identity. |

@@ -759,12 +759,12 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
+    use octoii_e2ee::XWingSecretKey;
     use octoii_e2ee::{
         DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey,
         ScopeKeyMode,
     };
     use sha2::{Digest, Sha256};
-    use x25519_dalek::{PublicKey, StaticSecret};
 
     use super::*;
     use crate::{
@@ -801,23 +801,24 @@ mod tests {
         let authority = SigningKey::from_bytes(&[17; 32]);
         let signer_seed = [18; 32];
         let signer = SigningKey::from_bytes(&signer_seed);
-        let device = DeviceId(signer.verifying_key().to_bytes());
+        let device = DeviceId::from_ed25519_key(&signer.verifying_key());
         let peer_seed = [19; 32];
-        let peer_device = DeviceId(
-            SigningKey::from_bytes(&peer_seed)
-                .verifying_key()
-                .to_bytes(),
-        );
-        let peer_recipient_secret = [33; 32];
-        let peer_recipient = PublicKey::from(&StaticSecret::from(peer_recipient_secret));
+        let peer_device =
+            DeviceId::from_ed25519_key(&SigningKey::from_bytes(&peer_seed).verifying_key());
+        let peer_recipient_seed = [33; 32];
+        let peer_recipient = XWingSecretKey::from_seed(&peer_recipient_seed)
+            .unwrap()
+            .public_key();
         let scope = ScopeId([91; 16]);
-        let recipient_secret = [32; 32];
-        let recipient = PublicKey::from(&StaticSecret::from(recipient_secret));
+        let recipient_seed = [32; 32];
+        let recipient = XWingSecretKey::from_seed(&recipient_seed)
+            .unwrap()
+            .public_key();
         let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
         roster.devices.insert(
             device,
             RosterDevice {
-                agreement_key: recipient.to_bytes(),
+                agreement_key: recipient.clone(),
                 permissions: [
                     Permission::Read,
                     Permission::Write,
@@ -831,7 +832,7 @@ mod tests {
         roster.devices.insert(
             peer_device,
             RosterDevice {
-                agreement_key: peer_recipient.to_bytes(),
+                agreement_key: peer_recipient.clone(),
                 permissions: [Permission::Read, Permission::Write].into(),
             },
         );
@@ -864,8 +865,8 @@ mod tests {
             volume: VolumeId(scope.0),
             authority: authority.verifying_key().to_bytes(),
             trusted_roster,
-            device: device.0,
-            recipient_secret: &recipient_secret,
+            device: device.to_ed25519_bytes(),
+            recipient_seed: &recipient_seed,
             rosters: &rosters,
             envelopes: &envelopes,
             strict: true,
@@ -981,7 +982,7 @@ mod tests {
             .unwrap();
         let payload = InboxEntry {
             id: [42; 16],
-            sender: HostId(peer_device.0),
+            sender: HostId(peer_device.to_ed25519_bytes()),
             hlc_ms: 1,
             base_cursor: Some(expected),
             expires_ms: None,
@@ -991,8 +992,8 @@ mod tests {
         let peer = engine
             .open_volume_writer(
                 VolumeReadAccess {
-                    device: peer_device.0,
-                    recipient_secret: &peer_recipient_secret,
+                    device: peer_device.to_ed25519_bytes(),
+                    recipient_seed: &peer_recipient_seed,
                     envelopes: &peer_envelopes,
                     ..access()
                 },
@@ -1013,23 +1014,23 @@ mod tests {
             pending.read_inbox_pending(1).unwrap().await.unwrap(),
             batches
         );
-        let desktop_key = StaticSecret::from([34; 32]);
+        let desktop_key = XWingSecretKey::from_seed(&[34; 32]).unwrap();
         let desktop_envelope = KeyEnvelope::seal(
             scope,
             0,
             &ScopeKey([27; 32]),
-            &PublicKey::from(&desktop_key),
+            &desktop_key.public_key(),
             &authority,
             &mut rand::rngs::OsRng,
         )
         .unwrap()
         .encode();
-        let desktop_secret = desktop_key.to_bytes();
+        let desktop_secret = desktop_key.as_seed().try_into().unwrap();
         let desktop = Rc::new(native.open_read_only(dir.path()).unwrap());
         let desktop_view = desktop
             .open_volume_view(VolumeReadAccess {
                 device: VolumeReadAccess::DELEGATED_READER,
-                recipient_secret: &desktop_secret,
+                recipient_seed: &desktop_secret,
                 envelopes: &[desktop_envelope.to_vec()],
                 ..access()
             })
@@ -1088,13 +1089,13 @@ mod tests {
         store.open_volume(spec.clone()).await.unwrap();
         store
             .configure_sync(SyncConfig {
-                peers: vec![HostId(device.0)],
+                peers: vec![HostId(device.to_ed25519_bytes())],
             })
             .await
             .unwrap();
         assert_eq!(
             store.sync_status().await.unwrap().connected,
-            [HostId(device.0)]
+            [HostId(device.to_ed25519_bytes())]
         );
         assert_eq!(store.metrics_snapshot().await.unwrap().rows, 1);
         let backup = dir.path().join("recovery.siphon");

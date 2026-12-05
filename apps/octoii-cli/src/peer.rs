@@ -6,6 +6,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_daemon::exec_peer;
+use octoii_e2ee::XWingPublicKey;
 use octoii_runtime::{ExecPeerGrant, LocalProfile};
 
 #[derive(Args)]
@@ -18,6 +19,8 @@ pub(crate) struct PeerArgs {
 enum PeerCommand {
     /// Print this host's public identity to verify out of band.
     Identity,
+    /// Print the public X-Wing recipient key as hex for peer grants.
+    AgreementKey,
     /// Export the local daemon's published tunnel contact as JSON.
     Address,
     /// Save a target's contact JSON and optionally give it a local name.
@@ -32,6 +35,9 @@ enum PeerCommand {
         host: HostId,
         workspace: WorkspaceId,
         generation: u64,
+        /// Enrolled X-Wing public key printed by the peer.
+        #[arg(long, value_parser = parse_agreement_key)]
+        agreement_key: Box<XWingPublicKey>,
         #[arg(long, value_enum)]
         ceiling: Ceiling,
     },
@@ -74,6 +80,9 @@ impl PeerArgs {
         let profile = LocalProfile::open(directory).await?;
         match self.command {
             PeerCommand::Identity => println!("{}", profile.host_id()),
+            PeerCommand::AgreementKey => {
+                println!("{}", hex::encode(profile.exec_agreement_key().as_bytes()))
+            }
             PeerCommand::Address => {
                 println!(
                     "{}",
@@ -91,10 +100,12 @@ impl PeerArgs {
                 host,
                 workspace,
                 generation,
+                agreement_key,
                 ceiling,
             } => {
                 profile.grant_exec_peer(
                     host,
+                    *agreement_key,
                     ExecPeerGrant {
                         workspace,
                         generation,
@@ -106,4 +117,14 @@ impl PeerArgs {
         }
         Ok(())
     }
+}
+
+fn parse_agreement_key(value: &str) -> Result<Box<XWingPublicKey>, String> {
+    if value.len() != XWingPublicKey::ENCODED_LEN * 2 {
+        return Err("incorrect X-Wing public key length".into());
+    }
+    let bytes = hex::decode(value).map_err(|error| error.to_string())?;
+    XWingPublicKey::decode(&bytes)
+        .map(Box::new)
+        .map_err(|error| error.to_string())
 }

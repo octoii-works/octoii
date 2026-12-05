@@ -1,5 +1,8 @@
 //! Session catalog, enrollment and authoritative Proc records.
 use super::*;
+use octoii_client::scoped_reader::ScopedRecipient;
+use octoii_e2ee::XWingSecretKey;
+use zeroize::Zeroizing;
 
 impl StateStore {
     pub(crate) async fn open(profile: &crate::LocalProfile) -> Result<Self> {
@@ -36,7 +39,7 @@ impl StateStore {
         files::private_directory(&bindings).map_err(host_error)?;
         let pack_path = private.join(PACK_DIR);
         files::private_directory(&pack_path).map_err(host_error)?;
-        let authority = StoreHostId(profile.authority_id().0);
+        let authority = StoreHostId(profile.authority_id().to_ed25519_bytes());
         let engine = Rc::new(native.open(&pack_path).map_err(host_error)?);
         let backend = NativeVolumeStore::new(engine).map_err(host_error)?;
         let exec_replicas =
@@ -49,30 +52,34 @@ impl StateStore {
         let read_grants = private.join(READER_DIR);
         files::private_directory(&read_grants).map_err(host_error)?;
         let recipient_path = read_grants.join(RECIPIENT_FILE);
-        let read_recipient = match files::read(&recipient_path, 64).map_err(host_error)? {
-            Some(record) => {
-                let ([owner, recipient], []) = record.as_chunks::<32>() else {
-                    return Err(invalid_store("invalid desktop reader identity"));
-                };
-                if owner != &authority.0 {
-                    return Err(RpcError::Unauthorized);
-                }
-                *recipient
-            }
+        let read_recipient = match files::read(&recipient_path, ScopedRecipient::ENCODED_LEN)
+            .map_err(host_error)?
+        {
+            Some(record) => ScopedRecipient::decode(&Zeroizing::new(record)).map_err(host_error)?,
             None => {
-                let recipient = rand::random::<[u8; 32]>();
-                files::publish(&recipient_path, &[authority.0, recipient].concat())
+                let key = XWingSecretKey::generate(&mut rand::rngs::OsRng).map_err(host_error)?;
+                let read_recipient = ScopedRecipient {
+                    authority: authority.0,
+                    seed: Zeroizing::new(key.as_seed().try_into().expect("X-Wing seed width")),
+                };
+                files::publish(&recipient_path, read_recipient.encode().as_ref())
                     .map_err(host_error)?;
-                recipient
+                read_recipient
             }
         };
+        if read_recipient.authority != authority.0 {
+            return Err(RpcError::Unauthorized);
+        }
+        let read_public = XWingSecretKey::from_seed(&read_recipient.seed)
+            .map_err(host_error)?
+            .public_key();
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
             exec_replicas,
             hub_route,
             hub_approvers: BTreeMap::new(),
             open_scope,
-            issue_desktop_read: Box::new(profile.desktop_read_issuer(read_recipient)),
+            issue_desktop_read: Box::new(profile.desktop_read_issuer(read_public)),
             read_grants,
             private,
             bindings,
@@ -95,7 +102,7 @@ impl StateStore {
             authority: grant.authority,
             trusted_roster: grant.trusted_roster,
             device: grant.device,
-            recipient_secret: &grant.recipient_secret,
+            recipient_seed: &grant.recipient_seed,
             rosters: &grant.rosters,
             envelopes: &grant.envelopes,
             strict: spec.privacy == VolumePrivacy::Strict,

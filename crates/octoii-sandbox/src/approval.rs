@@ -83,7 +83,7 @@ mod tests {
     }
 
     fn device(key: &SigningKey) -> DeviceId {
-        DeviceId(key.verifying_key().to_bytes())
+        DeviceId::from_ed25519_key(&key.verifying_key())
     }
 
     fn signed_approval(

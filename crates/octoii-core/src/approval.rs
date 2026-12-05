@@ -48,7 +48,7 @@ impl ApprovalTicket {
             epoch: self.lease_epoch,
             effect_id: self.id.0,
             action_digest: *digest.finalize().as_bytes(),
-            signer: DeviceId(self.approver.0),
+            signer: DeviceId::from_ed25519_bytes(self.approver.0),
         }
     }
 

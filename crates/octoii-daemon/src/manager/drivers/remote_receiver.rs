@@ -124,8 +124,11 @@ impl ProcManager {
             if digest != origin.action_digest {
                 return Err(RemoteError::Unauthorized);
             }
-            ApprovalGate::new(ScopeId(target.volume), DeviceId(fence.authority.writer.0))
-                .authorize(key, digest, approval, self.now())?;
+            ApprovalGate::new(
+                ScopeId(target.volume),
+                DeviceId::from_ed25519_bytes(fence.authority.writer.0),
+            )
+            .authorize(key, digest, approval, self.now())?;
             state
                 .exec_exits
                 .register(fence)
@@ -286,7 +289,8 @@ impl ExecReceivers {
                 max_records: MAX_RECORDS,
                 output_capacity: OUTPUT_BYTES,
             };
-            let authorization = ApprovalGate::new(ScopeId(scope), DeviceId(writer.0));
+            let authorization =
+                ApprovalGate::new(ScopeId(scope), DeviceId::from_ed25519_bytes(writer.0));
             let server = ManagedExecServer::restore(config, executor, authorization, log, records)?;
             self.0.insert(
                 scope,

@@ -27,8 +27,39 @@ pub const PROFILE_DIR: &str = "proc.v1";
 pub const PACK_DIR: &str = "pack";
 pub const READER_DIR: &str = "desktop-reader.v1";
 pub const RECIPIENT_FILE: &str = "recipient";
-const MAX_GRANT_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GRANT_BYTES: u64 = 3 * 1024 * 1024;
 const ENTRY_TAIL: usize = 128;
+const RECIPIENT_HEADER: [u8; 2] = [2, 1];
+
+/// The scoped reader's private recipient record. The version identifies the
+/// key material format independently of the native library's C ABI.
+pub struct ScopedRecipient {
+    pub authority: [u8; 32],
+    pub seed: Zeroizing<[u8; 32]>,
+}
+
+impl ScopedRecipient {
+    pub const ENCODED_LEN: usize = 2 + 32 + 32;
+
+    pub fn encode(&self) -> Zeroizing<[u8; Self::ENCODED_LEN]> {
+        let mut record = Zeroizing::new([0; Self::ENCODED_LEN]);
+        record[..2].copy_from_slice(&RECIPIENT_HEADER);
+        record[2..34].copy_from_slice(&self.authority);
+        record[34..].copy_from_slice(self.seed.as_ref());
+        record
+    }
+
+    pub fn decode(record: &[u8]) -> Result<Self, Error> {
+        let record = record.strip_prefix(&RECIPIENT_HEADER).ok_or(Error::Grant)?;
+        let ([authority, seed], []) = record.as_chunks::<32>() else {
+            return Err(Error::Grant);
+        };
+        Ok(Self {
+            authority: *authority,
+            seed: Zeroizing::new(*seed),
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScopedVolume {
@@ -94,13 +125,12 @@ impl ScopedReader {
         let private = profile.join(PROFILE_DIR);
         let grants = private.join(READER_DIR);
         let mut file = File::open(grants.join(RECIPIENT_FILE))?;
-        let mut authority = [0; 32];
-        file.read_exact(&mut authority)?;
-        let mut recipient = Zeroizing::new([0u8; 32]);
-        file.read_exact(recipient.as_mut())?;
+        let mut record = Zeroizing::new([0; ScopedRecipient::ENCODED_LEN]);
+        file.read_exact(record.as_mut())?;
         if file.read(&mut [0u8; 1])? != 0 {
             return Err(Error::Grant);
         }
+        let ScopedRecipient { authority, seed } = ScopedRecipient::decode(record.as_ref())?;
         Ok(Self {
             engine: Rc::new(
                 library
@@ -109,7 +139,7 @@ impl ScopedReader {
             ),
             grants,
             authority: HostId(authority),
-            recipient,
+            recipient: seed,
             stores: RefCell::default(),
         })
     }
@@ -163,7 +193,7 @@ impl ScopedReader {
                     authority: grant.authority,
                     trusted_roster: grant.trusted_roster,
                     device: VolumeReadAccess::DELEGATED_READER,
-                    recipient_secret: &self.recipient,
+                    recipient_seed: &self.recipient,
                     rosters: &grant.rosters,
                     envelopes: &grant.envelopes,
                     strict: false,

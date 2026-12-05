@@ -32,8 +32,8 @@ octoii-harness-codex = "0.0.2"
 octoii-harness-claude = "0.0.2"
 
 # Key-addressed peer transport
-octoii-e2ee = { version = "0.0.1", default-features = false }
-octoii-tunnel = { version = "0.0.2", features = ["e2ee"] }
+octoii-e2ee = { version = "0.0.2", default-features = false }
+octoii-tunnel = { version = "0.0.3", features = ["e2ee", "h3-transport"] }
 
 # Platform-agnostic UI and native host
 octara = "=0.6.1"

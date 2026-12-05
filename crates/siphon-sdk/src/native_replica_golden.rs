@@ -56,22 +56,19 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
     let authority_id = authority.verifying_key().to_bytes();
     let owner_seed = [2; 32];
     let mobile_seed = [3; 32];
-    let owner_id = DeviceId(
-        SigningKey::from_bytes(&owner_seed)
-            .verifying_key()
-            .to_bytes(),
-    );
+    let owner_id = DeviceId::from_ed25519_key(&SigningKey::from_bytes(&owner_seed)
+            .verifying_key());
     let mobile_key = SigningKey::from_bytes(&mobile_seed);
-    let mobile_id = DeviceId(mobile_key.verifying_key().to_bytes());
+    let mobile_id = DeviceId::from_ed25519_key(&mobile_key.verifying_key());
     let owner_secret = [4; 32];
     let mobile_secret = [5; 32];
-    let owner_public = PublicKey::from(&StaticSecret::from(owner_secret));
-    let mobile_public = PublicKey::from(&StaticSecret::from(mobile_secret));
+    let owner_public = XWingSecretKey::from_seed(&owner_secret).unwrap().public_key();
+    let mobile_public = XWingSecretKey::from_seed(&mobile_secret).unwrap().public_key();
     let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         owner_id,
         RosterDevice {
-            agreement_key: owner_public.to_bytes(),
+            agreement_key: owner_public.clone(),
             permissions: [
                 Permission::Read,
                 Permission::Write,
@@ -84,7 +81,7 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
     roster.devices.insert(
         mobile_id,
         RosterDevice {
-            agreement_key: mobile_public.to_bytes(),
+            agreement_key: mobile_public.clone(),
             permissions: [Permission::Read, Permission::Write].into(),
         },
     );
@@ -110,15 +107,15 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
         volume: VolumeId(scope.0),
         authority: authority_id,
         trusted_roster: roster_id.0,
-        device: owner_id.0,
-        recipient_secret: &owner_secret,
+        device: owner_id.to_ed25519_bytes(),
+        recipient_seed: &owner_secret,
         rosters: &rosters,
         envelopes: &owner_envelopes,
         strict: false,
     };
     let mobile_access = || VolumeReadAccess {
-        device: mobile_id.0,
-        recipient_secret: &mobile_secret,
+        device: mobile_id.to_ed25519_bytes(),
+        recipient_seed: &mobile_secret,
         envelopes: &mobile_envelopes,
         ..owner_access()
     };
@@ -186,7 +183,7 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
         approval.verify(&expected, queued_at.physical_ms).unwrap();
         InboxEntry {
             id,
-            sender: HostId(mobile_id.0),
+            sender: HostId(mobile_id.to_ed25519_bytes()),
             hlc_ms: queued_at.physical_ms,
             base_cursor: Some(baseline.clone()),
             expires_ms: None,
@@ -272,7 +269,7 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
         .unwrap();
     assert_eq!(pending.len(), 1);
     let batch = &pending[0];
-    assert_eq!(batch.writer, HostId(mobile_id.0));
+    assert_eq!(batch.writer, HostId(mobile_id.to_ed25519_bytes()));
     assert_ne!(batch.head_hash, offline[0].head_hash);
     assert_eq!(batch.entries, entries);
     let mobile_view = mobile.open_volume_view(mobile_access()).unwrap();

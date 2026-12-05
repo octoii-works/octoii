@@ -1,8 +1,7 @@
 use ed25519_dalek::VerifyingKey;
 use octoii_core::SessionId;
-use octoii_e2ee::{DeviceRoster, KeyEnvelope, Permission, ScopeId};
+use octoii_e2ee::{DeviceRoster, KeyEnvelope, Permission, ScopeId, XWingPublicKey};
 use serde::{Deserialize, Serialize};
-use x25519_dalek::PublicKey;
 use zeroize::Zeroizing;
 
 use super::{LocalProfile, ProcVolumeCredentials, invalid};
@@ -19,8 +18,8 @@ pub struct ExecReplicaGrant {
 }
 
 impl LocalProfile {
-    pub fn exec_agreement_key(&self) -> [u8; 32] {
-        PublicKey::from(&self.recipient).to_bytes()
+    pub fn exec_agreement_key(&self) -> XWingPublicKey {
+        self.recipient.public_key()
     }
 
     pub fn exec_replica_credentials(
@@ -77,11 +76,11 @@ impl LocalProfile {
         Ok(ProcVolumeCredentials {
             volume,
             authority,
-            device: device.0,
+            device: device.to_ed25519_bytes(),
             trusted_roster: roster.id().map_err(std::io::Error::other)?.0,
             rosters,
             envelopes: envelopes.into_values().collect(),
-            recipient_secret: Zeroizing::new(self.recipient.to_bytes()),
+            recipient_seed: Zeroizing::new(*super::xwing_seed(&self.recipient)),
             signer: Zeroizing::new(self.identity.to_bytes()),
         })
     }
@@ -116,7 +115,12 @@ mod tests {
                 profile.exec_agreement_key(),
                 vec![Permission::Read, Permission::Write, Permission::Admin],
             ),
-            ([4; 32], vec![Permission::Read, Permission::Write]),
+            (
+                octoii_e2ee::XWingSecretKey::from_seed(&[4; 32])
+                    .unwrap()
+                    .public_key(),
+                vec![Permission::Read, Permission::Write],
+            ),
         ] {
             roster.devices.insert(
                 profile.device_id(),

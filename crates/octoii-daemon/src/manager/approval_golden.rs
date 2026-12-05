@@ -1,4 +1,4 @@
-use octoii_runtime::profile::{AUTHORITY_FILE, IDENTITY_FILE};
+use octoii_runtime::profile::AUTHORITY_FILE;
 use super::*;
 
 use std::{
@@ -32,11 +32,11 @@ use octoii_ui::{
     approval::{self, ApprovalMount, ApprovalPresentation},
     stage::WindowMount,
 };
-use x25519_dalek::{PublicKey, StaticSecret};
+use octoii_e2ee::XWingSecretKey;
 
 use crate::state::HubTransport;
 use crate::manager::{
-    test_hub::{Loopback, open_device, profile_pair, serve_hub},
+    test_hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
 };
 
 enum ReconnectOrder {
@@ -81,24 +81,25 @@ async fn approval_journey(order: ReconnectOrder) {
     let native = load_pack_library(&executable).unwrap();
     let session = SessionId([57; 16]);
     let scope = Volume::Session(session.0);
-    let authority = StoreHostId(profile.authority_id().0);
+    let authority = StoreHostId(profile.authority_id().to_ed25519_bytes());
     let volume = scope.id(authority);
     let mobile_key = SigningKey::from_bytes(&[82; 32]);
     let mobile_id = HostId::from_verifying_key(&mobile_key.verifying_key());
     let approver = DeviceApprover::new(mobile_key.clone());
     let mobile_secret = [83; 32];
 
-    let [resident_seed, resident_secret] = profile_pair(&profile, IDENTITY_FILE);
+    let resident_seed = profile.exec_device_signer().to_bytes();
+    let resident_secret = profile_recipient_seed(&profile);
     let [authority_seed, _] = profile_pair(&profile, AUTHORITY_FILE);
     let authority_key = SigningKey::from_bytes(&authority_seed);
     let resident = profile.device_id();
-    let resident_public = PublicKey::from(&StaticSecret::from(resident_secret));
-    let mobile_public = PublicKey::from(&StaticSecret::from(mobile_secret));
+    let resident_public = profile.exec_agreement_key();
+    let mobile_public = XWingSecretKey::from_seed(&mobile_secret).unwrap().public_key();
     let mut roster = DeviceRoster::new(ScopeId(volume.0), 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         resident,
         RosterDevice {
-            agreement_key: resident_public.to_bytes(),
+            agreement_key: resident_public.clone(),
             permissions: [
                 Permission::Read,
                 Permission::Write,
@@ -109,9 +110,9 @@ async fn approval_journey(order: ReconnectOrder) {
         },
     );
     roster.devices.insert(
-        DeviceId(mobile_id.0),
+        DeviceId::from_ed25519_bytes(mobile_id.0),
         RosterDevice {
-            agreement_key: mobile_public.to_bytes(),
+            agreement_key: mobile_public.clone(),
             permissions: [Permission::Read, Permission::Write].into(),
         },
     );
@@ -153,15 +154,15 @@ async fn approval_journey(order: ReconnectOrder) {
         volume,
         authority: authority.0,
         trusted_roster,
-        device: resident.0,
-        recipient_secret: &resident_secret,
+        device: resident.to_ed25519_bytes(),
+        recipient_seed: &resident_secret,
         rosters: &rosters,
         envelopes: &resident_envelopes,
         strict: false,
     };
     let mobile_access = VolumeReadAccess {
         device: mobile_id.0,
-        recipient_secret: &mobile_secret,
+        recipient_seed: &mobile_secret,
         envelopes: &mobile_envelopes,
         ..resident_access
     };
@@ -255,7 +256,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let stale = request_ticket(&runtime, &target, mobile_id, stale_text).await;
     assert_eq!(stale.target, proc.instance());
     assert_eq!(stale.checkout_generation, registration.generation);
-    assert_eq!(stale.writer, HostId(resident.0));
+    assert_eq!(stale.writer, HostId(resident.to_ed25519_bytes()));
     let old_lease = resident_probe.acquire_lease(volume, 30_000).await.unwrap();
     assert_eq!(old_lease.epoch, stale.lease_epoch);
     mobile.open_view(volume).await.unwrap();

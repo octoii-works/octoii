@@ -44,6 +44,9 @@ octoii-term.workspace = true
 octoii-tunnel.workspace = true
 postcard.workspace = true
 png = "0.18"
+noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
+rustls = { version = "0.23.48", default-features = false }
+zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2"], optional = true }
@@ -54,10 +57,10 @@ octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
 
 [dev-dependencies]
+iroh = { package = "octoii-net", version = "=1.5.0", default-features = false }
 octara-inspect.workspace = true
 octoii-e2ee.workspace = true
 octoii-ui.workspace = true
-x25519-dalek = { version = "2", features = ["static_secrets"] }
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

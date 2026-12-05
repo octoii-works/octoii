@@ -1,4 +1,4 @@
-use octoii_runtime::profile::{AUTHORITY_FILE, IDENTITY_FILE};
+use octoii_runtime::profile::AUTHORITY_FILE;
 use std::fs;
 
 use ed25519_dalek::SigningKey;
@@ -12,12 +12,11 @@ use octoii_storage::{
     HostId as StoreHostId, ReadView, StoreKey, Volume, VolumeReader,
     native::{VolumeReadAccess, load_pack_library},
 };
-use x25519_dalek::PublicKey;
 
 use crate::{
     exec_peer::{ExecEndpoint, set_route},
     exec_protocol::ExecExit,
-    manager::test_hub::{Loopback, open_device, profile_pair, serve_hub},
+    manager::test_hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
     state::{HubTransport, files},
 };
 
@@ -55,17 +54,17 @@ async fn exec_journey() {
     let workspace = WorkspaceId([44; 16]);
     let session = SessionId([45; 16]);
     let scope = Volume::Session(session.0);
-    let authority = StoreHostId(origin.authority_id().0);
+    let authority = StoreHostId(origin.authority_id().to_ed25519_bytes());
     let volume = scope.id(authority);
     let [authority_seed, _] = profile_pair(&origin, AUTHORITY_FILE);
     let authority_key = SigningKey::from_bytes(&authority_seed);
-    let origin_public = PublicKey::from(origin.exec_agreement_key());
-    let receiver_public = PublicKey::from(receiver.exec_agreement_key());
+    let origin_public = origin.exec_agreement_key();
+    let receiver_public = receiver.exec_agreement_key();
     let mut roster = DeviceRoster::new(ScopeId(volume.0), 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         origin.device_id(),
         RosterDevice {
-            agreement_key: origin_public.to_bytes(),
+            agreement_key: origin_public.clone(),
             permissions: [
                 Permission::Read,
                 Permission::Write,
@@ -78,13 +77,13 @@ async fn exec_journey() {
     roster.devices.insert(
         receiver.device_id(),
         RosterDevice {
-            agreement_key: receiver_public.to_bytes(),
+            agreement_key: receiver_public.clone(),
             permissions: [Permission::Read, Permission::Write].into(),
         },
     );
     roster.sign(&authority_key).unwrap();
     let roster_wire = roster.encode().unwrap();
-    let envelope = |recipient: &PublicKey| {
+    let envelope = |recipient: &octoii_e2ee::XWingPublicKey| {
         KeyEnvelope::seal(
             roster.scope_id,
             0,
@@ -183,6 +182,7 @@ async fn exec_journey() {
     receiver
         .grant_exec_peer(
             origin_id,
+            origin.exec_agreement_key(),
             ExecPeerGrant {
                 workspace,
                 generation: 1,
@@ -241,7 +241,8 @@ async fn exec_journey() {
     // This second pack is a read probe. It never obtains or renews the lease.
     let probe_root = root.path().join("probe");
     fs::create_dir(&probe_root).unwrap();
-    let [origin_seed, origin_secret] = profile_pair(&origin, IDENTITY_FILE);
+    let origin_seed = origin.exec_device_signer().to_bytes();
+    let origin_secret = profile_recipient_seed(&origin);
     let native = load_pack_library(&std::env::current_exe().unwrap()).unwrap();
     let (_probe_engine, probe) = open_device(
         &native,
@@ -252,7 +253,7 @@ async fn exec_journey() {
             authority: authority.0,
             trusted_roster: roster.id().unwrap().0,
             device: origin_id.0,
-            recipient_secret: &origin_secret,
+            recipient_seed: &origin_secret,
             rosters: &[roster_wire],
             envelopes: &[origin_envelope],
             strict: false,

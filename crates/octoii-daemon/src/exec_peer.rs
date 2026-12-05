@@ -163,6 +163,7 @@ impl ExecEndpoint {
             session.close(UNAUTHORIZED_CODE, b"unexpected exec peer");
             return Err(ExecPeerError::WrongPeer);
         }
+        require_hybrid(&session)?;
         let result = timeout(HANDSHAKE_TIMEOUT, async {
             let (mut send, mut recv) = session.open_bi().await?;
             send.write_all(HELLO).await?;
@@ -264,7 +265,7 @@ fn route_label(name: &str) -> io::Result<String> {
 
 pub fn published_address(profile: &LocalProfile) -> io::Result<PeerAddr> {
     let address = read_address(&profile.directory().join(ADDRESS_FILE))?;
-    if address.peer.as_bytes() != &profile.device_id().0 {
+    if address.peer.as_bytes() != &profile.device_id().to_ed25519_bytes() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "exec contact belongs to another profile",
@@ -378,6 +379,20 @@ impl ExecConnection {
     }
 }
 
+/// Exec sessions authenticate a peer only after a hybrid TLS establishment.
+fn require_hybrid(session: &Session) -> Result<(), ExecPeerError> {
+    let group = session
+        .iroh_connection()
+        .handshake_data()
+        .and_then(|data| data.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+        .and_then(|data| data.negotiated_key_exchange_group);
+    if group != Some(rustls::NamedGroup::X25519MLKEM768) {
+        session.close(UNAUTHORIZED_CODE, b"exec needs hybrid key exchange");
+        return Err(ExecPeerError::Unauthorized);
+    }
+    Ok(())
+}
+
 struct ExecAdmission(ExecPeerGrants);
 
 impl AdmissionPolicy for ExecAdmission {
@@ -412,6 +427,7 @@ impl ProtocolHandler for Incoming {
         Box::pin(async move {
             let result = timeout(HANDSHAKE_TIMEOUT, async {
                 let permit = permit.map_err(|_| ExecPeerError::Closed)?;
+                require_hybrid(&session)?;
                 let peer = HostId::from_verification_bytes(*session.peer().as_bytes());
                 let verified = grants.load(peer)?.ok_or(ExecPeerError::Unauthorized)?;
                 let (mut send, mut recv) = session.accept_bi().await?;

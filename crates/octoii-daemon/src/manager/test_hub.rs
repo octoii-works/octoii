@@ -31,6 +31,15 @@ pub(super) fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 3
     [*first, *second]
 }
 
+pub(super) fn profile_recipient_seed(
+    profile: &crate::LocalProfile,
+) -> zeroize::Zeroizing<[u8; 32]> {
+    let directory = tempfile::tempdir().unwrap();
+    profile.proc_native_enrollment(directory.path()).unwrap()([17; 16])
+        .unwrap()
+        .recipient_seed
+}
+
 pub(super) fn open_device(
     native: &NativeSiphon,
     directory: &Path,

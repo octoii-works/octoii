@@ -354,6 +354,8 @@ impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
         Self::enroll_grants(std::rc::Rc::new(engine), envelope, grants)
     }
 
+    /// Install authority-issued X-Wing grants on an existing read-only engine.
+    /// The SDK and native engine validate the v2 material before enrollment succeeds.
     pub fn enroll_observer(
         engine: std::rc::Rc<crate::native::Engine>,
         authority: HostId,

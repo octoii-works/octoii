@@ -119,18 +119,14 @@ Layer 1 · 无头常驻内核与基础库
 
 ---
 
-## 5. 后量子密码（Post-Quantum）长期演进契约
+## 5. 后量子密钥封装与传输
 
-本轮不更换 `octoii-e2ee 0.0.1` 与 `octoii-tunnel 0.0.2` 既有线协议（避免无故破坏已发布的独立 crate ABI），但确立以下长期演进架构并落好上层边界：
+- **卷密钥封装**：`octoii-e2ee 0.0.2` 使用纯 Rust X-Wing Hybrid KEM，roster 与信封只接收 v2 / suite 1。设备 Profile 持久化新鲜的 32 字节接收种子和对应公钥，读取时核对两者。桌面只读授予使用独立 X-Wing 种子，Scopes 权限与 Secrets 隔离由现有规则约束。
+- **远端执行**：原生 `octoii-tunnel 0.0.3` 提供混合 QUIC/TLS 1.3。Exec 在收发会话挑战前确认实际协商组为 `X25519MLKEM768`。准入 roster 绑定经宿主确认的 Ed25519 身份和 X-Wing 公钥。
+- **Siphon FFI**：`siphon_abi_version()` 仍返回 1。卷访问结构中的 32 字节 `recipient_seed` 接收 X-Wing 原始种子。SDK 按 v2 roster 和定长信封编帧。加载产物由 `siphon-sdk.lock` 固定实际 SHA-256。
+- **更新部署**：在原有信任边界内导出需要保留的范围和密钥代次。为每个接收端生成新鲜 X-Wing 种子，向信任方提供公钥并签发 v2 roster 链，重新封装所有仍需读取的代次。重新签发绑定旧 roster ID 的凭证，并为新写入轮换密钥代次。随新版本部署配对后的受信材料和用新格式重建的 Siphon pack。未标版本的设备记录会被拒绝。
 
-1. **分层演进路线**：
-   - **对称层**（`AES-256-GCM-SIV` / `ChaCha20-Poly1305` / `BLAKE3`）：256-bit 天生抗量子，保持不变；
-   - **密钥封装与传输层（最高优先，防“先截获后解密”）**：后续在独立仓升级 `octoii-tunnel` 启用 TLS 1.3 **`X25519MLKEM768`**，`octoii-e2ee` 升级 `ScopeKey` 信封至 **Hybrid KEM `X-Wing`（X25519 + ML-KEM-768）**；
-   - **身份与签名层**：后续通过协议套件版本号支持 `Ed25519 + ML-DSA-65` 混合签名。
-2. **本轮（M2.5）上层解耦纪律**：
-   - 在 `octoii-core` 中集中提供 `HostId` 的身份校验/构造抽象方法（如 `HostId::from_verifying_key` / `HostId::matches_verifying_key`），**禁止在 `daemon` / `client` / `runtime` 业务代码里四处散落 `.0 == key.verifying_key().to_bytes()` 裸字节比对**；
-   - 这样未来将 `HostId` 升级为定长 32 字节公钥包指纹（`BLAKE3("octoii/v1/host-id", pubkey_bundle)`）时，所有数据库索引、路由表、Approval 键与 UI 层均保持定长 32 字节、零破坏迁移。
-
+Ed25519 签名和现有块密码套件继续参与这套协议。业务代码通过 `HostId` 的验证密钥方法和 `DeviceId` 的显式 Ed25519 转换接入身份。签名层的混合签名演进可在后续独立升级。
 ---
 
 ## 6. 与 M3A–M3B（原生单壳 UI）的无缝衔接

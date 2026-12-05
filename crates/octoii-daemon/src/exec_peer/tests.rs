@@ -20,6 +20,7 @@ fn grant(receiver: &LocalProfile, caller: &LocalProfile, ceiling: AccessMode) {
     receiver
         .grant_exec_peer(
             id(caller),
+            caller.exec_agreement_key(),
             ExecPeerGrant {
                 workspace: WORKSPACE,
                 generation: GENERATION,
@@ -214,4 +215,61 @@ async fn exact_peer_pinning_and_admission_reject_wrong_identities() {
     let receiver = right.accept().await.unwrap();
     assert_eq!(caller.peer(), id(&expected));
     assert_eq!(receiver.peer(), id(&origin));
+}
+
+#[tokio::test]
+async fn exec_rejects_an_enrolled_peer_that_only_offers_classical_key_exchange() {
+    use iroh::{Endpoint, EndpointAddr, PublicKey, RelayMode, SecretKey, endpoint::presets};
+    use rustls::NamedGroup;
+
+    let root = tempfile::tempdir().unwrap();
+    let origin = profile(root.path(), "classical-origin").await;
+    let receiver = profile(root.path(), "receiver").await;
+    grant(&receiver, &origin, AccessMode::Full);
+    let right = ExecEndpoint::bind(&receiver, vec![]).await.unwrap();
+
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == NamedGroup::X25519);
+    let classical = Endpoint::builder(presets::Empty)
+        .crypto_provider(Arc::new(provider))
+        .secret_key(SecretKey::from_bytes(
+            &origin.exec_device_signer().to_bytes(),
+        ))
+        .relay_mode(RelayMode::Disabled)
+        .bind()
+        .await
+        .unwrap();
+    let address = direct(&right);
+    let target = EndpointAddr::new(PublicKey::from_bytes(address.peer.as_bytes()).unwrap())
+        .with_ip_addr(address.direct[0]);
+    let connection = timeout(DIAL_TIMEOUT, classical.connect(target, ALPN))
+        .await
+        .unwrap()
+        .unwrap();
+    let handshake = connection
+        .handshake_data()
+        .unwrap()
+        .downcast::<noq::crypto::rustls::HandshakeData>()
+        .unwrap();
+    assert_eq!(
+        handshake.negotiated_key_exchange_group,
+        Some(NamedGroup::X25519)
+    );
+
+    let error = timeout(HANDSHAKE_TIMEOUT, connection.closed())
+        .await
+        .unwrap();
+    assert!(
+        matches!(error, noq::ConnectionError::ApplicationClosed(close)
+        if close.error_code.into_inner() == u64::from(UNAUTHORIZED_CODE))
+    );
+    assert!(
+        timeout(Duration::from_millis(50), right.accept())
+            .await
+            .is_err()
+    );
+    classical.close().await;
+    right.close().await;
 }

@@ -9,7 +9,9 @@ use std::{
 
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 use octoii_core::{AccessMode, HostId, WorkspaceId};
-use octoii_e2ee::{DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode};
+use octoii_e2ee::{
+    DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey,
+};
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
@@ -75,7 +77,12 @@ impl LocalProfile {
         }
     }
 
-    pub fn grant_exec_peer(&self, peer: HostId, grant: ExecPeerGrant) -> io::Result<()> {
+    pub fn grant_exec_peer(
+        &self,
+        peer: HostId,
+        agreement_key: XWingPublicKey,
+        grant: ExecPeerGrant,
+    ) -> io::Result<()> {
         if peer == self.host_id()
             || peer.verifying_key().map_or(true, |key| key.is_weak())
             || grant.generation == 0
@@ -85,13 +92,13 @@ impl LocalProfile {
                 "invalid exec peer grant",
             ));
         }
-        self.update_exec_grants(peer, |grants| {
+        self.update_exec_grants(peer, Some(agreement_key), |grants| {
             grants.insert(grant.workspace, grant);
         })
     }
 
     pub fn revoke_exec_peer(&self, peer: HostId, workspace: Option<WorkspaceId>) -> io::Result<()> {
-        self.update_exec_grants(peer, |grants| match workspace {
+        self.update_exec_grants(peer, None, |grants| match workspace {
             Some(workspace) => {
                 grants.remove(&workspace);
             }
@@ -102,6 +109,7 @@ impl LocalProfile {
     fn update_exec_grants(
         &self,
         peer: HostId,
+        agreement_key: Option<XWingPublicKey>,
         update: impl FnOnce(&mut BTreeMap<WorkspaceId, ExecPeerGrant>),
     ) -> io::Result<()> {
         let store = self.exec_peer_grants();
@@ -112,9 +120,18 @@ impl LocalProfile {
             .write(true)
             .open(store.directory.join("lock"))?;
         lock.lock()?;
-        let mut workspaces = store
-            .load(peer)?
-            .map_or_else(BTreeMap::new, |verified| verified.record.workspaces);
+        let device = DeviceId::from_ed25519_bytes(peer.0);
+        let previous = store.load(peer)?;
+        let agreement_key = agreement_key.or_else(|| {
+            previous
+                .as_ref()?
+                .roster
+                .devices
+                .get(&device)
+                .map(|member| member.agreement_key.clone())
+        });
+        let mut workspaces =
+            previous.map_or_else(BTreeMap::new, |verified| verified.record.workspaces);
         update(&mut workspaces);
         let path = store.path(peer);
         if workspaces.is_empty() {
@@ -127,13 +144,13 @@ impl LocalProfile {
 
         let mut revision = [0; 16];
         OsRng.fill_bytes(&mut revision);
-        // This roster authorizes tunnel admission only. It carries no volume key
-        // agreement material and is never used to open Siphon volumes.
+        // The enrolled public key is bound to the peer in the admission roster.
+        // This roster authorizes tunnel admission only.
         let mut roster = DeviceRoster::new(ScopeId(revision), 0, 0, ScopeKeyMode::Enveloped);
         roster.devices.insert(
-            DeviceId(peer.0),
+            device,
             RosterDevice {
-                agreement_key: [0; 32],
+                agreement_key: agreement_key.ok_or_else(invalid_grant)?,
                 permissions: [Permission::Read].into(),
             },
         );
@@ -197,7 +214,9 @@ impl ExecPeerGrants {
             || record.workspaces.is_empty()
             || roster.scope_id != ScopeId(record.revision)
             || roster.devices.len() != 1
-            || !roster.devices.contains_key(&DeviceId(peer.0))
+            || !roster
+                .devices
+                .contains_key(&DeviceId::from_ed25519_bytes(peer.0))
             || record
                 .workspaces
                 .iter()

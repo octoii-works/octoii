@@ -192,7 +192,7 @@ fn signed_managed_output_survives_disconnect_and_fences_the_old_epoch() {
             cwd: Some(cwd.clone()),
         });
         let human = SigningKey::from_bytes(&[45; 32]);
-        let writer = DeviceId(human.verifying_key().to_bytes());
+        let writer = DeviceId::from_ed25519_key(&human.verifying_key());
         let scope = ScopeId(KEY.scope_id);
         let mut approval = SignedApproval {
             version: SignedApproval::VERSION,

@@ -2,6 +2,7 @@
 //!
 //! Engine handles and their request futures are executor-local.
 
+use octoii_e2ee::{DeviceId, DeviceRoster, KeyEnvelope, XWingSecretKey};
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
@@ -83,8 +84,8 @@ struct VolumeReadAccessWire {
     scope: [u8; 16],
     authority: [u8; 32],
     trusted_roster: [u8; 32],
-    device: [u8; 32],
-    recipient_secret: [u8; 32],
+    device: [u8; DeviceId::ED25519_LEN],
+    recipient_seed: [u8; XWingSecretKey::SEED_LEN],
     roster: *const u8,
     roster_len: usize,
     envelope: *const u8,
@@ -94,7 +95,7 @@ struct VolumeReadAccessWire {
 
 impl Drop for VolumeReadAccessWire {
     fn drop(&mut self) {
-        self.recipient_secret.zeroize();
+        self.recipient_seed.zeroize();
     }
 }
 
@@ -109,7 +110,7 @@ impl EncodedAccess {
         const MAX_MATERIAL: usize = 1024 * 1024;
         let invalid = || {
             Error::Store(crate::StoreError::InvalidOperation {
-                reason: "invalid volume roster or envelope chain size".into(),
+                reason: "invalid v2 X-Wing roster or envelope chain".into(),
             })
         };
         if !(1..=1024).contains(&access.rosters.len())
@@ -119,15 +120,18 @@ impl EncodedAccess {
         }
         let mut rosters = Vec::new();
         for roster in access.rosters {
-            if roster.is_empty() || roster.len() > MAX_MATERIAL.saturating_sub(rosters.len() + 4) {
+            if !roster.starts_with(&[DeviceRoster::VERSION, DeviceRoster::SUITE as u8])
+                || roster.len() > MAX_MATERIAL.saturating_sub(rosters.len() + 4)
+            {
                 return Err(invalid());
             }
             rosters.extend_from_slice(&(roster.len() as u32).to_le_bytes());
             rosters.extend_from_slice(roster);
         }
-        let mut envelopes = Vec::new();
+        let mut envelopes = Vec::with_capacity(access.envelopes.len() * KeyEnvelope::ENCODED_LEN);
         for envelope in access.envelopes {
-            if envelope.is_empty() || envelope.len() > MAX_MATERIAL.saturating_sub(envelopes.len())
+            if envelope.len() != KeyEnvelope::ENCODED_LEN
+                || !envelope.starts_with(&[KeyEnvelope::VERSION, KeyEnvelope::SUITE as u8])
             {
                 return Err(invalid());
             }
@@ -138,7 +142,7 @@ impl EncodedAccess {
             authority: access.authority,
             trusted_roster: access.trusted_roster,
             device: access.device,
-            recipient_secret: *access.recipient_secret,
+            recipient_seed: *access.recipient_seed,
             roster: rosters.as_ptr(),
             roster_len: rosters.len(),
             envelope: envelopes.as_ptr(),
@@ -201,17 +205,17 @@ pub struct VolumeReadAccess<'a> {
     pub authority: [u8; 32],
     pub trusted_roster: [u8; 32],
     /// A roster member, or `DELEGATED_READER` for an authority-sealed observer.
-    pub device: [u8; 32],
-    pub recipient_secret: &'a [u8; 32],
+    pub device: [u8; DeviceId::ED25519_LEN],
+    pub recipient_seed: &'a [u8; XWingSecretKey::SEED_LEN],
     /// An authority-signed contiguous chain, oldest first, ending at `trusted_roster`.
     pub rosters: &'a [Vec<u8>],
-    /// Sealed to `recipient_secret` in increasing epoch order, with the current epoch last.
+    /// Sealed to `recipient_seed` in increasing epoch order, with the current epoch last.
     pub envelopes: &'a [Vec<u8>],
     pub strict: bool,
 }
 
 impl VolumeReadAccess<'_> {
-    pub const DELEGATED_READER: [u8; 32] = [0; 32];
+    pub const DELEGATED_READER: [u8; DeviceId::ED25519_LEN] = [0; DeviceId::ED25519_LEN];
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -974,6 +978,54 @@ unsafe extern "C" fn watch_update(context: *mut c_void, _id: u64, status: u32, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_access_frames_only_v2_rosters_and_complete_xwing_envelopes() {
+        let roster = vec![DeviceRoster::VERSION, DeviceRoster::SUITE as u8];
+        let mut envelope = vec![0; KeyEnvelope::ENCODED_LEN];
+        envelope[..2].copy_from_slice(&[KeyEnvelope::VERSION, KeyEnvelope::SUITE as u8]);
+        let access = VolumeReadAccess {
+            volume: VolumeId([1; 16]),
+            authority: [2; 32],
+            trusted_roster: [3; 32],
+            device: [4; DeviceId::ED25519_LEN],
+            recipient_seed: &[5; XWingSecretKey::SEED_LEN],
+            rosters: core::slice::from_ref(&roster),
+            envelopes: core::slice::from_ref(&envelope),
+            strict: true,
+        };
+        let encoded = EncodedAccess::new(&access).unwrap();
+        assert_eq!(
+            encoded._rosters,
+            [2, 0, 0, 0, DeviceRoster::VERSION, DeviceRoster::SUITE as u8]
+        );
+        assert_eq!(encoded._envelopes, envelope);
+        let old_roster = vec![1, 1];
+        assert!(
+            EncodedAccess::new(&VolumeReadAccess {
+                rosters: &[old_roster],
+                ..access
+            })
+            .is_err()
+        );
+        let truncated = envelope[..envelope.len() - 1].to_vec();
+        assert!(
+            EncodedAccess::new(&VolumeReadAccess {
+                envelopes: &[truncated],
+                ..access
+            })
+            .is_err()
+        );
+        let mut old_envelope = envelope.clone();
+        old_envelope[0] = 1;
+        assert!(
+            EncodedAccess::new(&VolumeReadAccess {
+                envelopes: &[old_envelope],
+                ..access
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn artifact_lock_accepts_only_one_v1_sha256_pin() {

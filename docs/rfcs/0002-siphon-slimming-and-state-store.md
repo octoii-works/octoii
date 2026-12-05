@@ -161,7 +161,7 @@
 >
 > **跨 `Session` 全文搜索**：每台设备从本地已解密状态异步维护一份**本机派生只读全文索引**（不参与同步，源头排除高敏输入与 `Secrets`）。
 
-本机桌面信封由 daemon 针对独立的 X25519 接收密钥签发，并绑定卷、当前 `key_epoch` 与受信 roster 检查点。SDK 只在只读 pack 观察器接受这类委托。桌面从本地卷直接合并 `Inbox`，启动时无需等待 daemon 的 IPC 连接。
+本机桌面信封由 daemon 针对独立的 X-Wing 接收密钥签发，并绑定卷、当前 `key_epoch` 与受信 roster 检查点。SDK 只在只读 pack 观察器接受这类委托。桌面从本地卷直接合并 `Inbox`，启动时无需等待 daemon 的 IPC 连接。
 
 只读副本拉取使用独立的 roster 设备签名和经过宿主认证的 Hub 传输。SDK 接收按 revision 连续的签名名册链，以调用方信任的最新名册 hash 为锚，并装载该接收者获准的历史 epoch 信封。历史信封用于解密保留根和旧附件，当前写权限以最新名册为准。SDK 验证并持久写入可达密文后才发布本地 ref。
 
@@ -223,6 +223,8 @@ Siphon 私有仓库
 6. **ABI 强握手与全平台交付**：导出 `siphon_abi_version() -> u32` 与 `siphon_capabilities() -> u64`（主版本不匹配 Fail-Closed）；开发期支持动态链接 `libsiphon.dylib/.so`，发布版静态链接 `libsiphon.a` / `Siphon.xcframework` 并以 `siphon-sdk.lock` 校验 SHA-256。
 
 Proc daemon 默认从可执行文件所在目录加载 `siphon-sdk.lock`，开发和测试可以用 `OCTOII_SIPHON_LOCK` 指向可信部署目录中的锁文件。锁的两行分别为 `siphon_abi_v1` 和 `sha256 <64 位十六进制摘要>`。SDK 校验与锁同目录的 `libsiphon.dylib` 或 `libsiphon.so`，再从私有副本握手并加载。缺少锁、摘要不符或能力不足时，daemon 启动失败。
+
+PQC-3 保留 C ABI 主版本 1，卷访问字段 `recipient_seed` 传入 32 字节 X-Wing 原始种子。SDK 对 v2 / suite 1 的 roster 按长度前缀拼接，信封以 `KeyEnvelope::ENCODED_LEN` 定长拼接。可信部署须固定支持该格式的 Siphon 产物。部署前重建旧格式的 pack，并重新签发与新 roster 绑定的材料。
 
 Session 卷的键由 `octoii_storage::StoreKey` 编码，键前缀独立于 Rust 类型名称。
 
