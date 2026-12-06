@@ -23,7 +23,7 @@ const APPROVAL_REQUEST_PREFIX: &[u8] = b"approvals/req/";
 const APPROVAL_DECISION_PREFIX: &[u8] = b"approvals/dec/";
 const APPROVAL_RECEIPT_PREFIX: &[u8] = b"approvals/receipt/";
 const APPROVAL_RECENT_PREFIX: &[u8] = b"approvals/recent/";
-const PEER_APPROVAL_PREFIX: &[u8] = b"approvals/peer/";
+const OPERATOR_APPROVAL_PREFIX: &[u8] = b"approvals/peer/";
 const SEGMENT_MAX_BYTES: u32 = 64 * 1024 * 1024;
 
 pub const CATALOG_SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
@@ -82,7 +82,7 @@ pub enum StoreKey<'a> {
     },
     ApprovalRequest(&'a [u8]),
     ApprovalDecision(&'a [u8]),
-    PeerApproval([u8; 16]),
+    OperatorApproval([u8; 16]),
     ApprovalReceipt {
         sender: [u8; 32],
         id: [u8; 16],
@@ -102,6 +102,8 @@ pub enum StoreKey<'a> {
     Delivery([u8; 16]),
     ReadyDelivery([u8; 16]),
     Alarm([u8; 16]),
+    Schedule([u8; 16]),
+    ScheduleDelivery([u8; 16]),
     Artifact(&'a [u8]),
     ArtifactManifest([u8; 32]),
     View(&'a [u8]),
@@ -121,7 +123,7 @@ impl<'a> StoreKey<'a> {
             Self::Log { proc, seq } => proc_key(LOG_PREFIX, proc, &seq.to_be_bytes()),
             Self::ApprovalRequest(id) => prefixed(APPROVAL_REQUEST_PREFIX, id),
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
-            Self::PeerApproval(id) => prefixed(PEER_APPROVAL_PREFIX, &id),
+            Self::OperatorApproval(id) => prefixed(OPERATOR_APPROVAL_PREFIX, &id),
             Self::ApprovalReceipt { sender, id } => {
                 coordinate_key(APPROVAL_RECEIPT_PREFIX, &sender, &id)
             }
@@ -144,6 +146,8 @@ impl<'a> StoreKey<'a> {
             Self::Delivery(id) => prefixed(b"deliveries/", &id),
             Self::ReadyDelivery(id) => prefixed(b"ready-deliveries/", &id),
             Self::Alarm(id) => prefixed(b"alarms/", &id),
+            Self::Schedule(id) => prefixed(b"schedules/", &id),
+            Self::ScheduleDelivery(id) => prefixed(b"schedule-deliveries/", &id),
             Self::Artifact(id) => prefixed(b"artifacts/", id),
             Self::ArtifactManifest(digest) => prefixed(b"artifact-manifests/", &digest),
             Self::View(id) => prefixed(b"views/", id),
@@ -176,7 +180,7 @@ impl<'a> StoreKey<'a> {
                     (_, []) => None,
                     (b"req", id) => Some(Self::ApprovalRequest(id)),
                     (b"dec", id) => Some(Self::ApprovalDecision(id)),
-                    (b"peer", id) => Some(Self::PeerApproval(id.try_into().ok()?)),
+                    (b"peer", id) => Some(Self::OperatorApproval(id.try_into().ok()?)),
                     (b"receipt", coordinate) => {
                         let (sender, id) = split_coordinate(coordinate)?;
                         Some(Self::ApprovalReceipt { sender, id })
@@ -203,6 +207,8 @@ impl<'a> StoreKey<'a> {
             b"deliveries" => Some(Self::Delivery(suffix.try_into().ok()?)),
             b"ready-deliveries" => Some(Self::ReadyDelivery(suffix.try_into().ok()?)),
             b"alarms" => Some(Self::Alarm(suffix.try_into().ok()?)),
+            b"schedules" => Some(Self::Schedule(suffix.try_into().ok()?)),
+            b"schedule-deliveries" => Some(Self::ScheduleDelivery(suffix.try_into().ok()?)),
             b"artifacts" => Some(Self::Artifact(suffix)),
             b"artifact-manifests" => Some(Self::ArtifactManifest(suffix.try_into().ok()?)),
             b"views" => Some(Self::View(suffix)),

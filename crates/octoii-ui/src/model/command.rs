@@ -94,7 +94,10 @@ macro_rules! actions {
 actions! {
     QuickSwitch => ("picker.sessions", "Switch Session", "Navigation", "workspace jump", "⌘K") = Self::QuickSwitch;
     GoToAnything => ("picker.go_to", "Go to Anything", "Navigation", "target search", "⌘P") = Self::GoToAnything;
-    Palette => ("picker.actions", "Open Command Palette", "Navigation", "actions search", "⇧⌘P") = Self::Palette;
+    Palette => ("picker.actions", "Open Command Palette", "Navigation", "actions search", "⇧⌘K") = Self::Palette;
+    OpenSchedules => ("schedule.open", "Schedules", "Navigation", "reminders recurring tasks", "⇧⌘P") = Self::OpenSchedules;
+    NewSchedule => ("schedule.new", "New Schedule", "Schedule", "reminder recurring task") = Self::NewSchedule;
+    OpenMemory => ("memory.open", "Memory", "Navigation", "notes knowledge markdown") = Self::OpenMemory;
     AllTabs => ("session.overview", "Show All Tabs", "Navigation", "toolbar navigator") = Self::AllTabs;
     RadarToggle => ("radar.toggle", "Toggle Radar", "Navigation", "activity blocked error working done", "⌘.") = Self::RadarToggle;
     SidebarToggle => ("chrome.sidebar", "Toggle Sidebar", "Layout", "collapse tree", "⌘/") = Self::SidebarToggle;

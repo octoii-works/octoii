@@ -40,11 +40,17 @@ struct Selection {
 }
 
 impl BuiltinModel {
-    pub async fn open(configured: Option<(Arc<Models>, String)>) -> Result<Self> {
-        let (models, model) = if let Some(configuration) = configured {
-            configuration
+    pub async fn open(
+        configured: Option<(Arc<Models>, String)>,
+        preferred: Option<String>,
+        role_model: Option<&str>,
+    ) -> Result<Self> {
+        let (models, model) = if let Some((models, model)) = configured {
+            (models, preferred.unwrap_or(model))
         } else {
-            let model = std::env::var("OCTOII_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
+            let model = preferred
+                .or_else(|| std::env::var("OCTOII_MODEL").ok())
+                .unwrap_or_else(|| DEFAULT_MODEL.into());
             let (name, _) =
                 split_reference(&model).ok_or_else(|| invalid("model must be provider/name"))?;
             let driver = builtin_driver(name).ok_or_else(|| invalid("unknown Builtin provider"))?;
@@ -86,6 +92,18 @@ impl BuiltinModel {
                 models.refresh().await;
             }
             (models, model)
+        };
+        let model = if let Some(role) = role_model {
+            let allowed = split_reference(&model).map(|(provider, _)| provider);
+            let selected = split_reference(role).map(|(provider, _)| provider);
+            if selected.is_none() || selected != allowed {
+                return Err(invalid(
+                    "an Agent role may select only a model of its authorized provider",
+                ));
+            }
+            role.to_owned()
+        } else {
+            model
         };
         let model_entry = models.model(&model).ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, format!("unknown model {model}"))

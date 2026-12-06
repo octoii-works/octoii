@@ -154,17 +154,17 @@ struct SpawnArgs {
     #[arg(long, value_enum, default_value = "command")]
     kind: SpawnKind,
     #[arg(long)]
-    agent: Option<String>,
-    /// Start an ACP stdio agent by absolute path. Requires --kind agent --access full.
-    #[arg(long, conflicts_with = "agent")]
+    profile: Option<String>,
+    /// Start an ACP stdio profile by absolute path. Requires --kind agent --access full.
+    #[arg(long, conflicts_with = "profile")]
     acp: bool,
     /// Start the Builtin driver with the profile's default model.
-    #[arg(long, conflicts_with_all = ["acp", "direct", "agent", "command"])]
+    #[arg(long, conflicts_with_all = ["acp", "direct", "profile", "command"])]
     builtin: bool,
     /// Start a native provider using a registered host-local account.
-    #[arg(long, value_enum, conflicts_with_all = ["acp", "agent", "command"], requires = "account")]
+    #[arg(long, value_enum, conflicts_with_all = ["acp", "profile", "command"], requires = "account")]
     direct: Option<SpawnProvider>,
-    #[arg(long, requires = "direct")]
+    #[arg(long)]
     account: Option<String>,
     #[arg(long)]
     name: Option<String>,
@@ -210,7 +210,7 @@ struct SpawnArgs {
     /// Require the driver to verify precise native-subagent budgeting.
     #[arg(long)]
     precise_subagent_budget: bool,
-    /// Authorize this agent to spawn within its Proc budget.
+    /// Authorize this profile to spawn within its Proc budget.
     #[arg(long)]
     grant_spawn: bool,
     /// Authorize sending ordinary input to owned descendants.
@@ -219,13 +219,25 @@ struct SpawnArgs {
     /// Authorize stopping owned descendants.
     #[arg(long)]
     grant_stop: bool,
-    /// Allow this agent to request human approval for peer changes.
+    /// Allow this profile to request human approval for peer changes.
     #[arg(long)]
     grant_peer_changes: bool,
-    /// Allow a managed terminal agent to publish Scene blocks in its Session.
+    /// Request human approval for extension script edits.
+    #[arg(long)]
+    grant_script_changes: bool,
+    /// Allow this Agent to create schedules within its existing budget.
+    #[arg(long)]
+    grant_schedule: bool,
+    /// Allow a managed terminal profile to publish Scene blocks in its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
-    /// Allow eligible visible screens from this PTY agent to sync with its Session.
+    /// Allow this managed Agent to read authorized Memory scopes.
+    #[arg(long, conflicts_with = "sync_snapshot")]
+    grant_memory_read: bool,
+    /// Allow this managed Agent to change authorized Memory scopes.
+    #[arg(long, conflicts_with = "sync_snapshot")]
+    grant_memory_write: bool,
+    /// Allow eligible visible screens from this PTY profile to sync with its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct", "initial_input", "skill_prompt"])]
     sync_snapshot: bool,
     #[arg(long)]
@@ -235,7 +247,7 @@ struct SpawnArgs {
     #[arg(long)]
     skill_prompt: Option<String>,
     #[arg(
-        required_unless_present_any = ["direct", "builtin", "agent"],
+        required_unless_present_any = ["direct", "builtin", "profile"],
         trailing_var_arg = true,
         value_name = "PROGRAM [ARGS]"
     )]
@@ -277,7 +289,7 @@ impl SpawnArgs {
         let Self {
             session,
             kind,
-            agent,
+            profile,
             acp,
             builtin,
             direct,
@@ -305,7 +317,11 @@ impl SpawnArgs {
             grant_send,
             grant_stop,
             grant_peer_changes,
+            grant_script_changes,
+            grant_schedule,
             grant_artifact_write,
+            grant_memory_read,
+            grant_memory_write,
             sync_snapshot,
             initial_input,
             no_skill_prompt,
@@ -346,7 +362,7 @@ impl SpawnArgs {
                 || acp
                 || builtin
                 || direct.is_some()
-                || agent.is_some()
+                || profile.is_some()
                 || matches!(access, Some(value) if !matches!(value, SpawnAccess::Full))
                 || block_native_subagents
                 || precise_subagent_budget
@@ -354,7 +370,11 @@ impl SpawnArgs {
                 || grant_send
                 || grant_stop
                 || grant_peer_changes
+                || grant_script_changes
+                || grant_schedule
                 || grant_artifact_write
+                || grant_memory_read
+                || grant_memory_write
                 || sync_snapshot
                 || no_skill_prompt
                 || skill_prompt.is_some()
@@ -375,9 +395,9 @@ impl SpawnArgs {
                 sync_dirty,
             }));
         }
-        let kind = match kind {
-            SpawnKind::Command => ProcKind::Command,
-            SpawnKind::Agent => ProcKind::Agent,
+        let kind = match (kind, profile.is_some()) {
+            (SpawnKind::Command, false) => ProcKind::Command,
+            _ => ProcKind::Agent,
         };
         if plan && (!builtin || !command.is_empty()) {
             return Err(io::Error::new(
@@ -387,7 +407,7 @@ impl SpawnArgs {
             .into());
         }
         if kind == ProcKind::Command
-            && (agent.is_some()
+            && (profile.is_some()
                 || acp
                 || builtin
                 || direct.is_some()
@@ -395,7 +415,11 @@ impl SpawnArgs {
                 || grant_send
                 || grant_stop
                 || grant_peer_changes
+                || grant_script_changes
+                || grant_schedule
                 || grant_artifact_write
+                || grant_memory_read
+                || grant_memory_write
                 || sync_snapshot)
         {
             return Err(io::Error::new(
@@ -424,7 +448,7 @@ impl SpawnArgs {
                 extension_id: "stdio".into(),
             },
             None if builtin => DriverKind::Builtin,
-            None => DriverKind::Pty { agent },
+            None => DriverKind::Pty { agent: None },
         };
         let skill_prompt = match skill_prompt {
             Some(prompt) => SkillPrompt::Custom(prompt),
@@ -436,12 +460,14 @@ impl SpawnArgs {
             args: command.collect(),
             kind,
             name,
-            budget: budget.unwrap_or_default(),
+            budget,
             isolation,
             context,
             work_mode,
             access_mode,
             driver,
+            profile,
+            inherit_access: access.is_none(),
             account_source: account.map(AccountSource::Isolated).unwrap_or_default(),
             requirements: DriverRequirements {
                 blocks_native_subagents: block_native_subagents,
@@ -456,7 +482,11 @@ impl SpawnArgs {
                 .chain(grant_send.then_some(Capability::SendInput))
                 .chain(grant_stop.then_some(Capability::KillProcess))
                 .chain(grant_peer_changes.then_some(Capability::RequestPeerChange))
+                .chain(grant_script_changes.then_some(Capability::RequestScriptChange))
+                .chain(grant_schedule.then_some(Capability::Schedule))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
+                .chain(grant_memory_read.then_some(Capability::ReadMemory))
+                .chain(grant_memory_write.then_some(Capability::WriteMemory))
                 .collect(),
             ..SpawnRequest::default()
         };
@@ -770,21 +800,42 @@ fn read_input() -> Result<String> {
 }
 
 async fn decide(client: &OctoiiClient, ticket: String, approved: bool) -> Result<()> {
-    let SyscallReply::ApprovalReview(review) = client
+    let (review, script) = match client
         .call_syscall(Syscall::ReviewApproval {
             ticket: ticket.clone(),
         })
         .await?
-    else {
-        return Err(invalid_reply());
+    {
+        SyscallReply::ApprovalReview(review) => (review, false),
+        SyscallReply::ScriptApprovalReview(review) => (review, true),
+        _ => return Err(invalid_reply()),
     };
     let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
     let decision = if approved { "approve" } else { "deny" };
-    writeln!(
-        tty,
-        "Ticket {ticket} for {:?}\nInput: {:?}\nType {decision} to sign:",
-        review.ticket.target, review.text
-    )?;
+    writeln!(tty, "Ticket {ticket} for {:?}", review.ticket.target)?;
+    if script {
+        for line in review.text.lines() {
+            let color = match line.as_bytes().first() {
+                Some(b'+') => "\x1b[32m",
+                Some(b'-') => "\x1b[31m",
+                _ => "",
+            };
+            let mut escaped = String::new();
+            for ch in line.chars() {
+                if ch.is_control()
+                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                {
+                    escaped.extend(ch.escape_default());
+                } else {
+                    escaped.push(ch);
+                }
+            }
+            writeln!(tty, "{color}{escaped}\x1b[0m")?;
+        }
+    } else {
+        writeln!(tty, "Input: {:?}", review.text)?;
+    }
+    writeln!(tty, "Type {decision} to sign:")?;
     tty.flush()?;
     let mut confirmation = String::new();
     io::BufRead::read_line(&mut io::BufReader::new(tty), &mut confirmation)?;
@@ -1180,6 +1231,11 @@ Use proc watch to open the Inline companion for a structured Proc.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
 Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
 Authorized agents can use peer list and peer status. Peer changes require explicit human approval.
+Use memory list or memory search QUERY to find scoped notes, then memory get ID for the body.
+Use memory set ID --scope SCOPE --title TITLE --stdin to share durable knowledge. Keep credentials out of Memory.
+Use proc spawn --profile NAME to load a declared Agent role within the current access and budget.
+Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
+Use config edit FILE.ts --stdin to request a reviewed script change. A separate human signs the exact diff.
 Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",
@@ -1588,7 +1644,7 @@ mod tests {
             &session,
             "--kind",
             "agent",
-            "--agent",
+            "--profile",
             "reviewer",
             "--grant-spawn",
             "--grant-artifact-write",
@@ -1611,12 +1667,7 @@ mod tests {
         assert_eq!(spec.kind, ProcKind::Agent);
         assert_eq!(spec.program, "review");
         assert_eq!(spec.args, ["--version"]);
-        assert_eq!(
-            spec.driver,
-            DriverKind::Pty {
-                agent: Some("reviewer".into())
-            }
-        );
+        assert_eq!(spec.driver, DriverKind::Pty { agent: None });
         assert!(spec.granted_caps.contains(&Capability::Spawn));
         assert!(spec.granted_caps.contains(&Capability::WriteArtifact));
         assert_eq!(spec.skill_prompt, SkillPrompt::Disabled);

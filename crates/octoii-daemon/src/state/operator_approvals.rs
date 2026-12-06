@@ -1,4 +1,4 @@
-//! Durable, one-use local approval records for exact peer changes.
+//! Durable, one-use local approval records for exact operator changes.
 
 use octoii_core::{
     ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
@@ -7,18 +7,20 @@ use octoii_core::{
 use octoii_storage::{ReadView, StoreKey, Volume, WriteOp};
 use serde::{Deserialize, Serialize};
 
-use crate::{manager::peer_management::PreparedChange, peer_pairing::TTL_MS};
+use crate::manager::peer_management::PreparedChange;
 
 use super::{LEASE_MS, Result, StateStore, decode, host_error, put};
 
+const REVIEW_TTL_MS: u64 = 5 * 60 * 1_000;
+
 #[derive(Serialize, Deserialize)]
-pub(crate) struct PeerApproval {
+pub(crate) struct OperatorApproval {
     pub(crate) review: ApprovalRequest,
     pub(crate) action: PreparedChange,
     receipt: Option<ApprovalReceipt>,
 }
 
-impl PeerApproval {
+impl OperatorApproval {
     fn validate(&self, host: HostId, volume: [u8; 16], now_ms: u64) -> Result<()> {
         let ticket = &self.review.ticket;
         if ticket.approver != host
@@ -40,7 +42,7 @@ impl PeerApproval {
 }
 
 impl StateStore {
-    pub(crate) async fn request_peer_approval(
+    pub(crate) async fn request_operator_approval(
         &self,
         host: HostId,
         claims: &ProcClaims,
@@ -54,7 +56,7 @@ impl StateStore {
             return Err(GateError::Unauthorized.into());
         }
         let expires_ms = now_ms
-            .checked_add(TTL_MS)
+            .checked_add(REVIEW_TTL_MS)
             .ok_or(GateError::Expired)?
             .min(claims.expires_ms);
         if expires_ms <= now_ms {
@@ -73,9 +75,9 @@ impl StateStore {
             expires_ms,
             input_digest: ApprovalRequest::digest(&text),
         };
-        let key = StoreKey::PeerApproval(ticket.id.0).encode();
+        let key = StoreKey::OperatorApproval(ticket.id.0).encode();
         let view = self.volumes.open_view(volume).await?;
-        let record = PeerApproval {
+        let record = OperatorApproval {
             review: ApprovalRequest {
                 ticket: ticket.clone(),
                 text,
@@ -97,20 +99,20 @@ impl StateStore {
         Ok(ticket)
     }
 
-    pub(crate) async fn peer_approval(
+    pub(crate) async fn operator_approval(
         &self,
         host: HostId,
         session: SessionId,
         id: DispatchId,
         now_ms: u64,
-    ) -> Result<Option<PeerApproval>> {
+    ) -> Result<Option<OperatorApproval>> {
         let volume = Volume::Session(session.0);
         let view = self.volumes.open_view(volume).await?;
-        let key = StoreKey::PeerApproval(id.0).encode();
+        let key = StoreKey::OperatorApproval(id.0).encode();
         let Some(bytes) = view.get(&key).await? else {
             return Ok(None);
         };
-        let record: PeerApproval = decode(&bytes)?;
+        let record: OperatorApproval = decode(&bytes)?;
         record.validate(host, self.volumes.volume_id(volume).0, now_ms)?;
         if record.review.ticket.id != id || record.review.ticket.session != session {
             return Err(GateError::Unauthorized.into());
@@ -118,7 +120,7 @@ impl StateStore {
         Ok(Some(record))
     }
 
-    pub(crate) async fn decide_peer_approval(
+    pub(crate) async fn decide_operator_effect(
         &self,
         host: HostId,
         ticket: &ApprovalTicket,
@@ -132,9 +134,9 @@ impl StateStore {
             return Err(GateError::Expired.into());
         }
         let view = self.volumes.open_view(volume).await?;
-        let key = StoreKey::PeerApproval(ticket.id.0).encode();
+        let key = StoreKey::OperatorApproval(ticket.id.0).encode();
         let bytes = view.get(&key).await?.ok_or(GateError::Unauthorized)?;
-        let mut row: PeerApproval = decode(&bytes)?;
+        let mut row: OperatorApproval = decode(&bytes)?;
         row.validate(host, self.volumes.volume_id(volume).0, now_ms)?;
         if &row.review.ticket != ticket || ticket.review_digest() != review_digest {
             return Err(GateError::Unauthorized.into());

@@ -5,7 +5,7 @@ use octoii_core::{
     CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, ProcState, SessionId,
     SyscallReply,
 };
-use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, StoreKey};
+use octoii_storage::{Alarm, OutboxMessage, StoreKey};
 
 use super::{Result, State, StructuredProc, drivers, host_error};
 use crate::state::{QueuedInput, decode};
@@ -84,33 +84,6 @@ impl State {
             },
         )?;
         self.store.enqueue_input(&message).await?;
-        Ok(SyscallReply::Ack)
-    }
-
-    pub(super) async fn schedule_wake(
-        &self,
-        principal: &CallerPrincipal,
-        target: ProcInstance,
-        at_ms: u64,
-        now_ms: u64,
-    ) -> Result<SyscallReply> {
-        self.ensure_writer()?;
-        self.kernel
-            .authorize(principal, Operation::Wake(target), now_ms)?;
-        let session = self.delivery_target(target)?;
-        let wire = postcard::to_stdvec(&(session, target, at_ms)).map_err(host_error)?;
-        let digest = blake3::derive_key("octoii/v1/proc-scheduled-wake", &wire);
-        let id = DispatchId(*digest.first_chunk().expect("digest contains an ID"));
-        self.store
-            .schedule_wake(&Alarm {
-                due: HlcTimestamp {
-                    physical_ms: at_ms,
-                    logical: 0,
-                    node_id: 0,
-                },
-                message: message(id, session, session, QueuedInput { target, text: None })?,
-            })
-            .await?;
         Ok(SyscallReply::Ack)
     }
 
@@ -196,6 +169,9 @@ impl State {
         if let Err(error) = result {
             tracing::debug!(%error, "Session Inbox could not advance");
         }
+        if let Err(error) = self.poll_schedules(session, now_ms).await {
+            tracing::debug!(%error, "Session schedules could not advance");
+        }
         for queue in [Queue::Alarms, Queue::Outbox, Queue::Ready] {
             if let Err(error) = self.poll_queue(session, queue, now_ms).await {
                 tracing::debug!(%error, "Proc delivery queue could not advance");
@@ -280,8 +256,14 @@ impl State {
                     .is_ok_and(|target| target == session)
                     && self.kernel.proc(input.target)?.state == ProcState::Idle
                 {
+                    let Some(fresh) = self
+                        .scheduled_input_fresh(session, DispatchId(id), &input, now_ms)
+                        .await?
+                    else {
+                        return Ok(());
+                    };
                     let text = input.text.as_deref().unwrap_or(WAKE_INPUT);
-                    self.start_queued_run(input.target, text, now_ms, Some(&message), false)
+                    self.start_queued_run(input.target, text, now_ms, Some(&message), fresh)
                         .await?;
                 }
             }

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{Capability, DirectProvider, DriverKind};
-use crate::AccessMode;
+use crate::{AccessMode, ProcBudget, ProcIsolation};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SubmitMode {
@@ -27,6 +27,11 @@ pub struct AgentProfile {
     pub stop: StopMode,
     pub requested_caps: BTreeSet<Capability>,
     pub sync_snapshot: bool,
+    pub model: Option<String>,
+    pub access_mode: Option<AccessMode>,
+    pub budget: Option<ProcBudget>,
+    pub isolation: Option<ProcIsolation>,
+    pub tags: Vec<String>,
     pub prompt: String,
 }
 
@@ -91,6 +96,44 @@ impl AgentProfile {
             .map(|list| parse_requested_caps(&list))
             .transpose()?
             .unwrap_or_default();
+        let model = fields
+            .remove("model")
+            .map(|value| scalar("model", &value))
+            .transpose()?;
+        if model.as_deref().is_some_and(|value| {
+            value.len() > 160
+                || value
+                    .chars()
+                    .any(|ch| ch.is_control() || ch.is_whitespace())
+                || value
+                    .split_once('/')
+                    .is_none_or(|(provider, name)| provider.is_empty() || name.is_empty())
+        }) {
+            return Err(invalid("model"));
+        }
+        let access_mode = match fields.remove("access_mode").as_deref() {
+            None => None,
+            Some("read-only" | "read_only") => Some(AccessMode::ReadOnly),
+            Some("ask") => Some(AccessMode::Ask),
+            Some("auto") => Some(AccessMode::Auto),
+            Some("full") => Some(AccessMode::Full),
+            _ => return Err(invalid("access_mode")),
+        };
+        let budget = fields
+            .remove("budget")
+            .map(|value| parse_budget(&value))
+            .transpose()?;
+        let isolation = match fields.remove("isolation").as_deref() {
+            None => None,
+            Some("shared") => Some(ProcIsolation::Shared),
+            Some("worktree") => Some(ProcIsolation::Worktree { base_ref: None }),
+            _ => return Err(invalid("isolation")),
+        };
+        let tags = fields
+            .remove("tags")
+            .map(|value| parse_tags(&value))
+            .transpose()?
+            .unwrap_or_default();
         if let Some((unexpected, _)) = fields.first_key_value() {
             return Err(invalid(unexpected));
         }
@@ -103,6 +146,11 @@ impl AgentProfile {
             stop,
             requested_caps,
             sync_snapshot,
+            model,
+            access_mode,
+            budget,
+            isolation,
+            tags,
             prompt: prompt.into(),
         })
     }
@@ -141,30 +189,83 @@ fn split_frontmatter(text: &str) -> Result<(&str, &str), AgentProfileError> {
 
 fn parse_fields(frontmatter: &str) -> Result<BTreeMap<String, String>, AgentProfileError> {
     let mut fields: BTreeMap<String, String> = BTreeMap::new();
-    let mut in_capability_list = false;
-    for line in frontmatter.lines().map(str::trim) {
+    let mut section = None;
+    for raw in frontmatter.lines() {
+        let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if in_capability_list && let Some(item) = line.strip_prefix("- ") {
-            let list = fields
-                .get_mut("requested_caps")
-                .ok_or_else(|| invalid("requested_caps"))?;
-            if !list.is_empty() {
-                list.push(',');
+        if let Some(key) = section {
+            if matches!(key, "requested_caps" | "tags")
+                && let Some(item) = line.strip_prefix("- ")
+            {
+                let list = fields.get_mut(key).ok_or_else(|| invalid(key))?;
+                if !list.is_empty() {
+                    list.push(',');
+                }
+                list.push_str(item.trim());
+                continue;
             }
-            list.push_str(item.trim());
-            continue;
+            if key == "budget" && raw.starts_with(char::is_whitespace) {
+                let budget = fields.get_mut(key).ok_or_else(|| invalid(key))?;
+                budget.push_str(line);
+                budget.push('\n');
+                continue;
+            }
         }
         let (key, value) = line.split_once(':').ok_or_else(|| invalid(line))?;
         let key = key.trim();
         let value = value.trim();
-        in_capability_list = key == "requested_caps" && value.is_empty();
+        section = (matches!(key, "budget" | "requested_caps" | "tags") && value.is_empty())
+            .then_some(key);
         if fields.insert(key.into(), value.into()).is_some() {
             return Err(invalid(key));
         }
     }
     Ok(fields)
+}
+
+fn parse_budget(text: &str) -> Result<ProcBudget, AgentProfileError> {
+    let budget: ProcBudget = if text.starts_with('{') {
+        serde_json::from_str(text).map_err(|_| invalid("budget"))?
+    } else {
+        let mut object = serde_json::Map::new();
+        for row in text.lines() {
+            let (key, value) = row.split_once(':').ok_or_else(|| invalid("budget"))?;
+            let value = serde_json::from_str(value.trim()).map_err(|_| invalid("budget"))?;
+            if object.insert(key.trim().into(), value).is_some() {
+                return Err(invalid("budget"));
+            }
+        }
+        serde_json::from_value(serde_json::Value::Object(object)).map_err(|_| invalid("budget"))?
+    };
+    if budget.max_depth > ProcBudget::DEPTH_LIMIT {
+        return Err(invalid("budget.max_depth"));
+    }
+    Ok(budget)
+}
+
+fn parse_tags(text: &str) -> Result<Vec<String>, AgentProfileError> {
+    let text = if let Some(rest) = text.strip_prefix('[') {
+        rest.strip_suffix(']').ok_or_else(|| invalid("tags"))?
+    } else {
+        text
+    };
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let tags = text
+        .split(',')
+        .map(|tag| scalar("tags", tag.trim()))
+        .collect::<Result<Vec<_>, _>>()?;
+    if tags.len() > 16
+        || tags
+            .iter()
+            .any(|tag| tag.is_empty() || tag.len() > 48 || tag.chars().any(char::is_control))
+    {
+        return Err(invalid("tags"));
+    }
+    Ok(tags)
 }
 
 fn scalar(field: &str, value: &str) -> Result<String, AgentProfileError> {
@@ -210,7 +311,9 @@ fn parse_requested_caps(list: &str) -> Result<BTreeSet<Capability>, AgentProfile
                 "preview:read" => Ok(Capability::ReadPreview),
                 "preview:capture" => Ok(Capability::CapturePreview),
                 "memory.read" => Ok(Capability::ReadMemory),
+                "memory.write" => Ok(Capability::WriteMemory),
                 "schedule.create" => Ok(Capability::Schedule),
+                "script.change" => Ok(Capability::RequestScriptChange),
                 _ => Err(invalid("requested_caps")),
             }
         })

@@ -4835,6 +4835,7 @@ dependencies = [
  "octoii-daemon",
  "octoii-e2ee",
  "octoii-runtime",
+ "octoii-script",
  "octoii-term",
  "octoii-ui",
  "plist",
@@ -4878,6 +4879,8 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "jiff 0.2.42",
+ "jiff-tzdb 0.1.9",
  "octoii-ai",
  "octoii-e2ee",
  "serde",
@@ -5119,9 +5122,13 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "cc",
+ "octoii-core",
+ "rustix 1.1.6",
+ "serde",
  "serde_json",
  "swc_common",
  "swc_ts_fast_strip",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

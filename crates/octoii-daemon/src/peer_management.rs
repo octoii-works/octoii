@@ -67,6 +67,7 @@ pub(crate) enum PreparedChange {
         revision: Option<[u8; 16]>,
     },
     Bootstrap(BootstrapPlan),
+    Script(super::script_approval::ScriptChange),
 }
 
 impl PreparedChange {
@@ -87,6 +88,7 @@ impl PreparedChange {
             lines
         };
         let summary = match self {
+            Self::Script(change) => change.review_text(),
             Self::Upgrade { releases } => {
                 use std::fmt::Write as _;
                 let mut review =
@@ -210,7 +212,7 @@ impl State {
         let generation = self.checkout_generation(claims.session)?;
         let ticket = self
             .store
-            .request_peer_approval(self.kernel.host(), claims, generation, prepared, now_ms)
+            .request_operator_approval(self.kernel.host(), claims, generation, prepared, now_ms)
             .await?;
         Err(GateError::ProcBlocked {
             ticket_id: Some(format!("{}/{}", ticket.session, hex::encode(ticket.id.0))),
@@ -361,6 +363,11 @@ impl ProcManager {
         // Serialize transcript transitions and peer membership updates.
         let mut pairing = self.peers.pairing.lock().await;
         let reply = match change {
+            PreparedChange::Script(change) => {
+                drop(pairing);
+                return self.apply_script_change(change).await;
+            }
+
             PreparedChange::Bootstrap(plan) => {
                 drop(pairing);
                 let releases = {
@@ -501,10 +508,14 @@ impl ProcManager {
         if state.kernel.session(session).is_some()
             && let Some(pending) = state
                 .store
-                .peer_approval(state.kernel.host(), session, id, self.now())
+                .operator_approval(state.kernel.host(), session, id, self.now())
                 .await?
         {
-            return Ok(SyscallReply::ApprovalReview(pending.review));
+            return Ok(if matches!(pending.action, PreparedChange::Script(_)) {
+                SyscallReply::ScriptApprovalReview(pending.review)
+            } else {
+                SyscallReply::ApprovalReview(pending.review)
+            });
         }
         state.review_approval(principal, locator).await
     }
@@ -522,7 +533,10 @@ impl ProcManager {
             let host = state.kernel.host();
             let now = self.now();
             let pending = if state.kernel.session(session).is_some() {
-                state.store.peer_approval(host, session, id, now).await?
+                state
+                    .store
+                    .operator_approval(host, session, id, now)
+                    .await?
             } else {
                 None
             };
@@ -546,24 +560,24 @@ impl ProcManager {
                 let requester = CallerPrincipal::from_proc_claims(
                     state.kernel.proc_claims(ticket.target, ticket.expires_ms)?,
                 );
-                state
-                    .kernel
-                    .authorize(&requester, Operation::RequestPeerChange, now)?;
+                let operation = if matches!(pending.action, PreparedChange::Script(_)) {
+                    Operation::RequestScriptChange
+                } else {
+                    Operation::RequestPeerChange
+                };
+                state.kernel.authorize(&requester, operation, now)?;
             }
             let choice = if approved {
                 ApprovalChoice::Approve
             } else {
                 ApprovalChoice::Deny
             };
-            let endpoint = self.exec_endpoint().ok_or_else(|| {
-                GateError::Unsupported("Host mesh endpoint is unavailable".into())
-            })?;
             let signed = ticket
-                .sign(endpoint.signer(), choice, now)
+                .sign(&self.operator_signer, choice, now)
                 .map_err(host_error)?;
             state
                 .store
-                .decide_peer_approval(host, ticket, signed, review_digest, now)
+                .decide_operator_effect(host, ticket, signed, review_digest, now)
                 .await?
         };
         match action {

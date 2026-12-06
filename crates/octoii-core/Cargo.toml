@@ -15,6 +15,8 @@ hex = "0.4"
 octoii-ai.workspace = true
 octoii-e2ee.workspace = true
 http = "1"
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff-tzdb = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

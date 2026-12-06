@@ -1,5 +1,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod commands;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod config;
 mod daemon;
 #[cfg(unix)]
 mod exec;
@@ -7,9 +9,15 @@ mod init;
 #[cfg(target_os = "macos")]
 mod launchd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod memory;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod peer;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod preferences;
 #[cfg(target_os = "macos")]
 mod profile_keychain;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod schedule;
 
 use std::{io, path::PathBuf};
 
@@ -34,6 +42,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Check the script configuration or submit an edit for review.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Config(config::ConfigArgs),
     /// Initialize your local identity and encrypted store.
     Init {
         /// Read the 64-hex-digit Linux profile key from standard input.
@@ -56,6 +67,15 @@ enum Command {
     /// Configure authenticated cross-machine execution peers.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Peer(peer::PeerArgs),
+    /// Create and manage durable Session schedules.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Schedule(schedule::ScheduleArgs),
+    /// Read and edit long-term, scoped Memory.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Memory(memory::MemoryArgs),
+    /// Read or replace encrypted profile preferences.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Preferences(preferences::PreferencesArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(commands::ProcArgs),
@@ -130,6 +150,8 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Config(args) => args.run(&directory).await,
         Command::Init {
             #[cfg(target_os = "linux")]
             unlock_key_stdin,
@@ -161,7 +183,13 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Schedule(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Memory(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Proc(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Preferences(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

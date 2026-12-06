@@ -723,6 +723,7 @@ impl WindowState {
                 self.overlay = Some(Overlay::Palette);
                 None
             }
+            Action::OpenSchedules | Action::NewSchedule | Action::OpenMemory => return Ok(None),
             Action::AllTabs => {
                 self.overlay = Some(Overlay::AllTabs);
                 None

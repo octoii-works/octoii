@@ -33,11 +33,15 @@ pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
 
 mod approvals;
+mod schedules;
+pub(crate) use schedules::{ActiveScheduleRun, SESSION_SCHEDULE_LIMIT, StoredSchedule};
 mod artifacts;
 mod entries;
 mod exec_receipts;
 mod host_catalog;
-mod peer_approvals;
+mod memory;
+mod operator_approvals;
+mod preferences;
 mod roster_revocation;
 mod sessions;
 mod window_scenes;
@@ -63,6 +67,12 @@ pub(crate) struct QueuedInput {
     pub(crate) text: Option<String>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ScheduledInput {
+    pub(crate) id: octoii_core::schedule::ScheduleId,
+    pub(crate) fresh: bool,
+}
+
 use {
     octoii_core::{DispatchId, DriverKind, EntryBody, MessageRole, NoticeKind, ProcEntry},
     octoii_storage::{FenceState, LeaseGuard},
@@ -85,6 +95,7 @@ pub(crate) struct StateStore {
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     enrollment: octoii_runtime::profile::NativeEnrollment,
     roster_retry_ms: u64,
+    memory: memory::MemoryMaintenance,
     issue_desktop_read: Box<ReadIssuer>,
     read_grants: PathBuf,
     private: PathBuf,

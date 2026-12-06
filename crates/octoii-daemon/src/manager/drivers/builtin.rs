@@ -5,8 +5,8 @@ use octoii_client::rpc::RpcError;
 use octoii_core::{
     llm::{InputContent, LlmMessage},
     {
-        ContextBuilder, DispatchId, DriverCaps, EntryBody, EntryId, ExecState, FinishedRun,
-        MessageRole, NoticeKind, ProcAction, ProcKind, RunBuffer, RunId, StatusEntry, TextKind,
+        DispatchId, DriverCaps, EntryBody, EntryId, ExecState, FinishedRun, MessageRole,
+        NoticeKind, ProcAction, RunBuffer, RunId, StatusEntry, TextKind,
     },
 };
 use octoii_runtime::BuiltinModel;
@@ -25,8 +25,14 @@ pub(crate) struct BuiltinSession {
 }
 
 impl BuiltinSession {
-    pub(crate) async fn open(models: Option<(Arc<Models>, String)>) -> Result<Self, RpcError> {
-        let model = BuiltinModel::open(models).await.map_err(host_error)?;
+    pub(crate) async fn open(
+        models: Option<(Arc<Models>, String)>,
+        default_model: Option<String>,
+        role_model: Option<&str>,
+    ) -> Result<Self, RpcError> {
+        let model = BuiltinModel::open(models, default_model, role_model)
+            .await
+            .map_err(host_error)?;
         Ok(Self { model })
     }
 
@@ -48,20 +54,10 @@ impl BuiltinSession {
         id: RunId,
         dispatch: DispatchId,
         prompt: String,
-        previous: Option<String>,
         tools: &ToolGateway,
         live: &Publisher,
     ) -> FinishedRun {
-        let context = ContextBuilder {
-            os_prompt: None,
-            project: &[],
-            native_context_files: &[],
-            role: None,
-            handoff: previous.as_deref(),
-        };
-        let mut messages = vec![LlmMessage::User(
-            context.task_input(ProcKind::Agent, &prompt),
-        )];
+        let mut messages = vec![LlmMessage::User(prompt)];
         let mut run = RunBuffer::new(id, Some(dispatch));
         let status = self
             .complete_turn(tools, &mut messages, live, &mut run)

@@ -29,6 +29,7 @@ pub(crate) struct DirectAccount {
     provider: DirectProvider,
     executable: PathBuf,
     profile: PathBuf,
+    model: Option<String>,
 }
 
 impl DirectAccount {
@@ -36,13 +37,33 @@ impl DirectAccount {
         root: &Path,
         provider: DirectProvider,
         account: &str,
+        model: Option<&str>,
+        preferred: Option<&str>,
     ) -> Result<Self, RpcError> {
         let (executable, profile) =
             crate::harness::direct_account(root, provider, account).map_err(host_error)?;
+        let name = match provider {
+            DirectProvider::Codex => "openai",
+            DirectProvider::Claude => "anthropic",
+        };
+        let local_model = |reference: &str| {
+            let (provider, model) = reference.split_once('/')?;
+            (provider == name && !model.is_empty()).then(|| model.to_owned())
+        };
+        let model = if let Some(reference) = model {
+            Some(local_model(reference).ok_or_else(|| {
+                octoii_core::GateError::InvalidRequest(
+                    "the role model must use the authorized account's provider".into(),
+                )
+            })?)
+        } else {
+            preferred.and_then(local_model)
+        };
         Ok(Self {
             provider,
             executable,
             profile,
+            model,
         })
     }
 }
@@ -58,6 +79,7 @@ impl DirectSession {
             provider,
             executable,
             profile,
+            model,
         } = account;
         let mode = match provider {
             DirectProvider::Codex => "workspace-write",
@@ -79,7 +101,7 @@ impl DirectSession {
                 continuation: resume.map_or(SessionContinuation::Create, |provider_handle| {
                     SessionContinuation::Resume { provider_handle }
                 }),
-                model: None,
+                model,
                 permission_mode: Some(mode.into()),
                 mcp_servers: mcp.into_iter().collect(),
             })

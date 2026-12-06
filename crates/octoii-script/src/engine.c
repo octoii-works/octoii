@@ -41,6 +41,7 @@ typedef SearchStatus EngineSearchFn(const void *binding, const char *query, size
                                     EngineTextFn *receive, void *to);
 typedef bool EngineModuleFn(const void *binding, const char *name, size_t name_len,
                             EngineTextFn *receive, void *to);
+typedef bool EngineNormalizeModuleFn(EngineName base, EngineName name, EngineTextFn *receive, void *to);
 
 /* Bytes the engine owns, ended by a NUL. */
 typedef struct Text {
@@ -62,6 +63,7 @@ typedef struct Call {
   int reported;
   uint32_t line;
   uint32_t col;
+  Text source_file;
   struct Call *next;
 } Call;
 
@@ -92,6 +94,7 @@ typedef struct Engine {
   EngineSearchFn *search;
   const void *search_binding;
   EngineModuleFn *module;
+  EngineNormalizeModuleFn *normalize_module;
   const void *module_binding;
   /* The calls it waits on, oldest first. */
   Call *calls;
@@ -130,6 +133,7 @@ static void free_call(Engine *engine, Call *call) {
   JS_FreeValue(engine->context, call->resolve);
   JS_FreeValue(engine->context, call->reject);
   js_free_rt(engine->runtime, call->arguments.bytes);
+  free(call->source_file.bytes);
   js_free_rt(engine->runtime, call);
 }
 
@@ -197,9 +201,29 @@ static void compile_module(void *to, const char *bytes, size_t len) {
   js_free(context, terminated);
 }
 
+typedef struct ModuleNameResult {
+  JSContext *context;
+  char *name;
+} ModuleNameResult;
+
+static void receive_module_name(void *to, const char *bytes, size_t len) {
+  ModuleNameResult *result = to;
+  result->name = js_malloc(result->context, len + 1);
+  if (result->name) {
+    memcpy(result->name, bytes, len);
+    result->name[len] = 0;
+  }
+}
+
 static char *module_name(JSContext *context, const char *base, const char *name, void *opaque) {
-  (void)base;
-  (void)opaque;
+  Engine *engine = opaque;
+  if (engine->normalize_module) {
+    ModuleNameResult result = {context, NULL};
+    if (base && name && engine->normalize_module((EngineName){base, strlen(base)}, (EngineName){name, strlen(name)},
+                                                 receive_module_name, &result)) return result.name;
+    JS_ThrowReferenceError(context, "script imports must be relative TypeScript paths within scripts/");
+    return NULL;
+  }
   if (strlen(name) != 71 || memcmp(name, "blake3:", 7)) goto invalid;
   for (const char *hex = name + 7; *hex; hex++) {
     if (!(*hex >= '0' && *hex <= '9') && !(*hex >= 'a' && *hex <= 'f')) goto invalid;
@@ -214,7 +238,7 @@ static JSModuleDef *load_module(JSContext *context, const char *name, void *opaq
   Engine *engine = opaque;
   ModuleResult result = {context, name, JS_EXCEPTION};
   if (!engine->module_binding || !engine->module(engine->module_binding, name, strlen(name), compile_module, &result)) {
-    JS_ThrowReferenceError(context, "module is not in the frozen module catalog");
+    JS_ThrowReferenceError(context, "module is not in the frozen module catalog: %s", name);
     return NULL;
   }
   if (JS_IsException(result.value)) return NULL;
@@ -486,6 +510,28 @@ static void note_location(Engine *engine, JSValueConst stack, uint32_t *line, ui
   JS_FreeCString(engine->context, text);
 }
 
+static void note_config_location(Engine *engine, JSValueConst stack, Call *call) {
+  if (!JS_IsString(stack)) return;
+  const char *text = JS_ToCString(engine->context, stack);
+  if (!text) return;
+  const char *start = strstr(text, "scripts/");
+  if (start) {
+    const char *line_start = strchr(start, ':');
+    if (line_start && line_start - start < 256) {
+      char *end;
+      unsigned long line = strtoul(line_start + 1, &end, 10);
+      if (*end == ':' && line > 0 && line <= UINT32_MAX) {
+        unsigned long col = strtoul(end + 1, NULL, 10);
+        if (col <= UINT32_MAX && !text_of(&call->source_file, start, line_start - start)) {
+          call->line = (uint32_t)line;
+          call->col = col ? (uint32_t)col : 1;
+        }
+      }
+    }
+  }
+  JS_FreeCString(engine->context, text);
+}
+
 static JSValue note_missing(JSContext *context, JSValueConst this_value, int argc, JSValueConst *argv) {
   (void)this_value;
   if (argc != 2 || !JS_IsString(argv[0])) return JS_UNDEFINED;
@@ -543,7 +589,10 @@ static JSValue call_function(JSContext *context, JSValueConst this_value, int ar
   call->arguments = (Text){copy, len};
   call->resolve = resolving[0];
   call->reject = resolving[1];
-  if (argc > 1) note_location(engine, argv[1], &call->line, &call->col);
+  if (argc > 1) {
+    if (engine->normalize_module) note_config_location(engine, argv[1], call);
+    else note_location(engine, argv[1], &call->line, &call->col);
+  }
   JSValue pair = JS_NewArray(context);
   JSValue call_id = JS_NewUint32(context, call->id);
   JSValue cancel = JS_NewCFunctionData(context, cancel_function, 0, 0, 1, &call_id);
@@ -752,7 +801,8 @@ void engine_free(Engine *engine);
    binding. NULL with no memory. */
 Engine *engine_new(EngineName namespace_name, const EngineName *functions, size_t function_count, size_t memory_max,
                    uint64_t steps_max, uint64_t seed, EngineSearchFn *search, const void *search_binding,
-                   EngineModuleFn *module, const void *module_binding, EngineName host_tools) {
+                   EngineModuleFn *module, const void *module_binding, EngineNormalizeModuleFn *normalize_module,
+                   EngineName host_tools) {
   Engine *engine = calloc(1, sizeof(Engine));
   if (!engine) return NULL;
   engine->body = JS_UNDEFINED;
@@ -764,6 +814,7 @@ Engine *engine_new(EngineName namespace_name, const EngineName *functions, size_
   engine->search_binding = search_binding;
   engine->module = module;
   engine->module_binding = module_binding;
+  engine->normalize_module = normalize_module;
   seed_random(engine, seed);
   engine->namespace_name = copied(namespace_name);
   engine->functions = calloc(function_count ? function_count : 1, sizeof(char *));
@@ -892,7 +943,8 @@ static const char closing[] = "\n})";
 static const char first_line[] = "script.js:1:";
 
 /* Runs `source`, JavaScript, from its start, its clock telling `time`, as engine_step runs it on. */
-int engine_run(Engine *engine, EngineName source, bool module, EngineName state, int64_t time, uint32_t call_base) {
+int engine_run(Engine *engine, EngineName source, bool module, const char *filename, EngineName state, int64_t time,
+               uint32_t call_base) {
   JS_UpdateStackTop(engine->runtime);
   engine->now = time;
   engine->next_id = call_base;
@@ -904,7 +956,7 @@ int engine_run(Engine *engine, EngineName source, bool module, EngineName state,
   JS_FreeValue(context, global);
   if (installed < 0) return failed(engine);
   if (module) {
-    ModuleResult result = {context, "script.js", JS_EXCEPTION};
+    ModuleResult result = {context, filename, JS_EXCEPTION};
     compile_module(&result, source.bytes, source.len);
     if (JS_IsException(result.value)) return failed(engine);
     engine->entry = JS_DupValue(context, result.value);
@@ -959,6 +1011,15 @@ bool engine_call_location(const Engine *engine, uint32_t id, uint32_t *line, uin
     }
   }
   return false;
+}
+
+void engine_call_source(const Engine *engine, uint32_t id, EngineTextFn *receive, void *to) {
+  for (const Call *call = engine->calls; call; call = call->next) {
+    if (call->id == id && call->source_file.bytes) {
+      receive(to, call->source_file.bytes, call->source_file.len);
+      return;
+    }
+  }
 }
 
 /* Settles call `id`: with JSON `text` when fulfilled, else rejected with an Error whose message is `text`. 0, or -1

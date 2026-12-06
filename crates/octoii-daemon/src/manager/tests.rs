@@ -10,6 +10,7 @@ use octoii_client::rpc::{EntryFrame, OctoiiClient, RpcClientError};
 use octoii_core::{
     AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody, EntryPage,
     EntryPosition, EntryProjection, ProcEntry, WorkMode,
+    schedule::{ScheduleReply, ScheduleRequest, ScheduleSpec, ScheduleTarget, Trigger},
 };
 use std::os::unix::fs::PermissionsExt;
 use tokio::time::sleep;
@@ -322,18 +323,40 @@ fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
             id,
             text: "durably queued".into(),
         };
-        let wake = Syscall::ScheduleCreate {
-            schedule: ScheduleRequest::Wake {
-                target: record.instance(),
-                at_ms: runtime.now(),
+        let wake = Syscall::Schedule {
+            request: ScheduleRequest::Create {
+                schedule: ScheduleSpec {
+                    session: destination,
+                    host: None,
+                    title: "Durable wake".into(),
+                    trigger: Trigger::Once {
+                        at_ms: runtime.now(),
+                    },
+                    target: ScheduleTarget::Wake {
+                        target: record.instance(),
+                        message: None,
+                        fresh: false,
+                    },
+                    policy: Default::default(),
+                },
             },
         };
         for (expected, count) in [(&outbox, 2), (&wake, 4)] {
-            assert_eq!(call(&runtime, expected.clone()).await, SyscallReply::Ack);
+            assert!(matches!(
+                call(&runtime, expected.clone()).await,
+                SyscallReply::Ack | SyscallReply::Schedule(ScheduleReply::Item(_))
+            ));
             tokio::time::timeout(Duration::from_secs(8), async {
                 loop {
                     runtime.tick().await;
-                    if read_entries(&runtime, &target, None).await.entries.len() == count {
+                    if read_entries(&runtime, &target, None)
+                        .await
+                        .entries
+                        .iter()
+                        .filter(|(_, entry)| entry.dispatch_id.is_some())
+                        .count()
+                        == count
+                    {
                         break;
                     }
                     sleep(Duration::from_millis(20)).await;
@@ -341,13 +364,21 @@ fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
             })
             .await
             .unwrap();
-            assert_eq!(call(&runtime, expected.clone()).await, SyscallReply::Ack);
+            assert!(matches!(
+                call(&runtime, expected.clone()).await,
+                SyscallReply::Ack | SyscallReply::Schedule(ScheduleReply::Item(_))
+            ));
         }
         for _ in 0..12 {
             runtime.tick().await;
             sleep(Duration::from_millis(20)).await;
         }
-        let entries = read_entries(&runtime, &target, None).await.entries;
+        let entries: Vec<_> = read_entries(&runtime, &target, None)
+            .await
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| entry.dispatch_id.is_some())
+            .collect();
         assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].1.dispatch_id, Some(id));
         assert_eq!(entries[1].1.dispatch_id, Some(id));
@@ -1019,6 +1050,7 @@ async fn builtin_round_trip() {
         models::{Host, Models, Provider},
     };
     use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
+    use octoii_core::memory::{MemoryDraft, MemoryRequest, MemoryScope};
     use std::sync::Arc;
     const PROMPT_TOKENS: u64 = 50_000;
 
@@ -1097,6 +1129,40 @@ async fn builtin_round_trip() {
         .unwrap(),
     );
     let session = workspace_session(&runtime, workspace.path()).await;
+    for (id, title, body, pinned) in [
+        (
+            "test.pinned",
+            "Pinned fixture note",
+            "pinned Markdown fixture",
+            true,
+        ),
+        (
+            "test.index",
+            "Indexed fixture note",
+            "unrequested fixture body",
+            false,
+        ),
+    ] {
+        assert!(matches!(
+            call(
+                &runtime,
+                Syscall::Memory {
+                    request: MemoryRequest::Set {
+                        note: MemoryDraft {
+                            id: id.into(),
+                            title: title.into(),
+                            body: body.into(),
+                            scope: MemoryScope::Global,
+                            pinned,
+                            tags: Vec::new(),
+                        },
+                    },
+                }
+            )
+            .await,
+            SyscallReply::Memory(_)
+        ));
+    }
     let first = spawn_builtin(
         &runtime,
         session,
@@ -1481,6 +1547,12 @@ async fn builtin_round_trip() {
             if summary.contains("child prior context") && !summary.contains("child fresh answer")
     ));
     let requests = transport.requests.lock().unwrap();
+    let startup = std::str::from_utf8(requests[0].body()).unwrap();
+    assert!(startup.contains("pinned Markdown fixture"));
+    assert!(startup.contains("Indexed fixture note"));
+    assert!(!startup.contains("unrequested fixture body"));
+    let followup = std::str::from_utf8(requests[2].body()).unwrap();
+    assert!(!followup.contains("pinned Markdown fixture"));
     let first = serde_json::from_slice::<serde_json::Value>(requests[0].body()).unwrap();
     let intended = models.model(&selected.reference).unwrap();
     assert_eq!(first["model"], intended.id);
@@ -1502,6 +1574,7 @@ async fn builtin_round_trip() {
         .find(|request| request.contains("Independent task"))
         .unwrap();
     assert!(!fresh.contains("child prior context"));
+    assert!(fresh.contains("pinned Markdown fixture"));
 }
 
 async fn spawn_builtin(

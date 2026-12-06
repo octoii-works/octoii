@@ -14,17 +14,106 @@ use octoii_client::{
     scoped_reader::ScopedReader,
 };
 use octoii_core::{
-    GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger,
-    ScheduleRequest, SessionId, SpawnRequest, Syscall, SyscallReply,
+    GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger, SessionId,
+    SpawnRequest, Syscall, SyscallReply,
+    schedule::{
+        ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec,
+        ScheduleTarget, Trigger,
+    },
 };
 use tempfile::TempDir;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 const CLI: &str = env!("CARGO_BIN_EXE_octoii");
 const WAIT: Duration = Duration::from_secs(20);
+
+#[tokio::test]
+async fn memory_and_schedule_commands_use_the_resident_store() {
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile.create_session("Reminder source").await;
+    let preferences = octoii_core::Preferences {
+        default_proc_budget: octoii_core::ProcBudget {
+            max_depth: 0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut set = profile
+        .cli()
+        .args(["preferences", "set", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    set.stdin
+        .take()
+        .unwrap()
+        .write_all(&serde_json::to_vec(&preferences).unwrap())
+        .await
+        .unwrap();
+    assert!(timeout(WAIT, set.wait()).await.unwrap().unwrap().success());
+    let reloaded: octoii_core::Preferences =
+        serde_json::from_str(&profile.run(&["preferences", "get"]).await).unwrap();
+    assert_eq!(reloaded, preferences);
+    profile
+        .run(&[
+            "memory",
+            "set",
+            "build",
+            "--scope",
+            "global",
+            "--title",
+            "Build tips",
+            "--body",
+            "Use the locked build.",
+        ])
+        .await;
+    let body = profile.run(&["memory", "get", "build"]).await;
+    assert_eq!(body.trim(), "Use the locked build.");
+
+    let spec = ScheduleSpec {
+        session,
+        title: "Review next build".into(),
+        host: None,
+        trigger: Trigger::Interval { every_ms: 60_000 },
+        target: ScheduleTarget::Notify {
+            title: "Build".into(),
+            body: body.trim().into(),
+        },
+        policy: Default::default(),
+    };
+    let path = profile.home.path().join("schedule.json");
+    fs::write(&path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let reply = profile
+        .run(&["schedule", "create", path.to_str().unwrap(), "--json"])
+        .await;
+    let ScheduleReply::Item(item) = serde_json::from_str(&reply).unwrap() else {
+        panic!("expected created Schedule")
+    };
+    let id = item.schedule.id.to_string();
+    let session = session.to_string();
+    profile
+        .run(&["schedule", "run", &id, "--session", &session])
+        .await;
+    let history = profile
+        .run(&["schedule", "history", &id, "--session", &session, "--json"])
+        .await;
+    let runs: Vec<ScheduleRun> = serde_json::from_str(&history).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0].status, ScheduleRunStatus::Done);
+    let sessions: Vec<octoii_core::SessionRecord> =
+        serde_json::from_str(&profile.run(&["session", "list"]).await).unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "a reminder must use its existing Session"
+    );
+    daemon.kill().await.unwrap();
+}
 
 struct Profile {
     home: TempDir,
@@ -358,7 +447,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
         .create_session("Private PTY screens")
         .await
         .to_string();
-    let dir = profile.home.path().join(".config/octoii/agents");
+    let dir = profile.directory.join("agents");
     fs::create_dir_all(&dir).unwrap();
     fs::write(
         dir.join("asks-for-sync.md"),
@@ -373,7 +462,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
             &session,
             "--kind",
             "agent",
-            "--agent",
+            "--profile",
             "asks-for-sync",
             "--name",
             "profile-only",
@@ -711,11 +800,20 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
             target,
             spec: spec.clone(),
         },
-        Syscall::ScheduleCreate {
-            schedule: ScheduleRequest::Independent {
-                session: cross,
-                spec: Box::new(spec),
-                at_ms: u64::MAX - 1,
+        Syscall::Schedule {
+            request: ScheduleRequest::Create {
+                schedule: ScheduleSpec {
+                    session: cross,
+                    host: None,
+                    title: "Forbidden".into(),
+                    trigger: Trigger::Once {
+                        at_ms: u64::MAX - 1,
+                    },
+                    target: ScheduleTarget::Spawn {
+                        spec: Box::new(spec),
+                    },
+                    policy: Default::default(),
+                },
             },
         },
     ] {

@@ -29,6 +29,12 @@ impl Name {
             len: text.len(),
         }
     }
+
+    /// The caller owns the bytes for the duration of the borrow.
+    pub(crate) unsafe fn as_str(&self) -> Option<&str> {
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.cast::<u8>(), self.len) };
+        str::from_utf8(bytes).ok()
+    }
 }
 
 pub(crate) type TextFn = unsafe extern "C" fn(to: *mut c_void, bytes: *const c_char, len: usize);
@@ -70,6 +76,8 @@ pub(crate) type ModuleFn = unsafe extern "C" fn(
     receive: TextFn,
     to: *mut c_void,
 ) -> bool;
+pub(crate) type NormalizeModuleFn =
+    unsafe extern "C" fn(base: Name, name: Name, receive: TextFn, to: *mut c_void) -> bool;
 pub(crate) type ProgressFn =
     unsafe extern "C" fn(to: *mut c_void, id: u32, bytes: *const c_char, len: usize);
 pub(crate) type IdFn = unsafe extern "C" fn(to: *mut c_void, id: u32);
@@ -95,12 +103,14 @@ unsafe extern "C" {
         search_binding: *const c_void,
         module: ModuleFn,
         module_binding: *const c_void,
+        normalize_module: Option<NormalizeModuleFn>,
         host_tools: Name,
     ) -> *mut Engine;
     pub(crate) fn engine_run(
         engine: *mut Engine,
         source: Name,
         module: bool,
+        filename: *const c_char,
         state: Name,
         time: i64,
         call_base: u32,
@@ -115,6 +125,13 @@ unsafe extern "C" {
         line: *mut u32,
         col: *mut u32,
     ) -> bool;
+    #[cfg(unix)]
+    pub(crate) fn engine_call_source(
+        engine: *const Engine,
+        id: u32,
+        receive: TextFn,
+        to: *mut c_void,
+    );
     pub(crate) fn engine_settle(
         engine: *mut Engine,
         id: u32,

@@ -135,7 +135,9 @@ impl State {
         now_ms: u64,
     ) -> Result<SyscallReply> {
         match syscall {
-            Syscall::WorkspaceRegister { path, id } => self.register(principal, &path, id, now_ms),
+            Syscall::WorkspaceRegister { path, id } => {
+                self.register(principal, &path, id, now_ms).await
+            }
             Syscall::WorkspaceRelocate {
                 workspace,
                 destination,
@@ -297,7 +299,7 @@ impl State {
             Syscall::Agents => {
                 self.kernel
                     .authorize(principal, Operation::ReadProfiles, now_ms)?;
-                let summaries = super::profiles::list()?;
+                let summaries = super::profiles::list(&self.profile_root)?;
                 Ok(SyscallReply::Profiles(summaries))
             }
             Syscall::SessionFork {
@@ -348,16 +350,8 @@ impl State {
                 )
                 .await
             }
-            Syscall::ScheduleCreate { schedule } => {
-                let operation = match schedule {
-                    ScheduleRequest::Wake { target, at_ms } => {
-                        return self.schedule_wake(principal, target, at_ms, now_ms).await;
-                    }
-                    ScheduleRequest::Independent { session, .. } => {
-                        Operation::CreateExecutor(ExecutorEntrance::IndependentSchedule(session))
-                    }
-                };
-                self.unsupported(principal, operation, now_ms)
+            Syscall::Schedule { request } => {
+                self.schedule_command(principal, request, now_ms).await
             }
             Syscall::EnqueueInput {
                 source,
@@ -372,20 +366,7 @@ impl State {
         }
     }
 
-    pub(super) fn unsupported(
-        &self,
-        principal: &CallerPrincipal,
-        operation: Operation,
-        now_ms: u64,
-    ) -> Result<SyscallReply> {
-        self.kernel.authorize(principal, operation, now_ms)?;
-        Err(GateError::Unsupported(
-            "independent scheduled launches are not available for Proc".into(),
-        )
-        .into())
-    }
-
-    pub(super) fn register(
+    pub(super) async fn register(
         &mut self,
         principal: &CallerPrincipal,
         path: &Path,
@@ -402,11 +383,17 @@ impl State {
             );
         }
         let identity = pty::workspace_identity(&root).map_err(host_error)?;
-        if let Some(existing) = self.kernel.workspaces().find(|row| row.root == root) {
+        let existing = self
+            .kernel
+            .workspaces()
+            .find(|row| row.root == root)
+            .cloned();
+        if let Some(existing) = existing {
             if existing.identity != identity || id.is_some_and(|id| id != existing.id) {
                 return Err(GateError::StaleWorkspace.into());
             }
-            return Ok(SyscallReply::Workspace(existing.clone()));
+            self.pin_memory_repo(&existing).await?;
+            return Ok(SyscallReply::Workspace(existing));
         }
         let row = WorkspaceRegistration {
             id: id.unwrap_or_else(|| WorkspaceId(rand::random())),
@@ -416,6 +403,7 @@ impl State {
         };
         let mut next = Kernel::rehydrate(self.kernel.snapshot())?;
         next.register_workspace(principal, row.clone())?;
+        self.pin_memory_repo(&row).await?;
         if let Err(error) = self.store.write_workspaces(&next.snapshot().workspaces) {
             self.read_only = true;
             return Err(error);
@@ -431,21 +419,31 @@ impl State {
         title: String,
         now_ms: u64,
     ) -> Result<SyscallReply> {
-        self.ensure_writer()?;
         let row = SessionRecord {
             id: SessionId(rand::random()),
             workspace,
             title,
             created_ms: now_ms,
         };
+        self.persist_new_session(principal, &row, now_ms).await?;
+        Ok(SyscallReply::Session(row))
+    }
+
+    pub(super) async fn persist_new_session(
+        &mut self,
+        principal: &CallerPrincipal,
+        row: &SessionRecord,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.ensure_writer()?;
         let mut next = Kernel::rehydrate(self.kernel.snapshot())?;
         next.create_session(principal, row.clone(), now_ms)?;
-        if let Err(error) = self.store.write_session(&row).await {
+        if let Err(error) = self.store.write_session(row).await {
             self.read_only = true;
             return Err(error);
         }
         self.kernel = next;
-        Ok(SyscallReply::Session(row))
+        Ok(())
     }
 
     pub(super) async fn spawn(
@@ -468,6 +466,40 @@ impl State {
             Operation::CreateExecutor(entry.entrance()),
             now_ms,
         )?;
+        let preferences = self.store.preferences().await?;
+        let workspace_id = match &entry {
+            Start::Fork(destination) => destination.session.workspace,
+            _ => {
+                let session = match entry.entrance() {
+                    ExecutorEntrance::Spawn(session)
+                    | ExecutorEntrance::IndependentSchedule(session) => session,
+                    ExecutorEntrance::Handoff(target) => self.kernel.proc(target)?.session_id,
+                    _ => return Err(GateError::UnknownSession.into()),
+                };
+                self.kernel
+                    .session(session)
+                    .ok_or(GateError::UnknownSession)?
+                    .workspace
+            }
+        };
+        let workspace = self
+            .kernel
+            .workspace(workspace_id)
+            .ok_or(GateError::UnknownWorkspace)?;
+        if pty::workspace_identity(&workspace.root).map_err(host_error)? != workspace.identity {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        let mut spec = spec;
+        spec.budget.get_or_insert(preferences.default_proc_budget);
+        let spec = super::profiles::resolve(
+            &self.profile_root,
+            &workspace.root,
+            principal.is_human(),
+            spec,
+        )?;
+        if sync_snapshots && !matches!(spec.driver, DriverKind::Pty { .. }) {
+            return Err(GateError::Unauthorized.into());
+        }
         let launch = if drivers::supports(&spec.driver) {
             Some(drivers::prepare(
                 self.models.as_ref(),
@@ -475,14 +507,19 @@ impl State {
                 &self.profile_root,
                 principal,
                 &spec,
+                preferences.default_model,
             )?)
         } else {
             None
         };
-        let (spec, offered, admission) = if let Some(launch) = &launch {
+        let (spec, admission) = if let Some(launch) = &launch {
+            let mut spec = spec;
+            if principal.is_human() {
+                spec.granted_caps
+                    .insert(octoii_core::Capability::ReadMemory);
+            }
             (
                 spec,
-                None,
                 DriverAdmission {
                     account_authorized: true,
                     caps: launch.initial_caps(),
@@ -490,10 +527,9 @@ impl State {
                 },
             )
         } else {
-            let (spec, offered) = super::profiles::prepare(spec)?;
             let mut admission = DriverAdmission::native_pty();
             admission.account_authorized = matches!(spec.account_source, AccountSource::Default);
-            (spec, offered, admission)
+            (spec, admission)
         };
         let old = self.kernel.snapshot();
         let mut next = Kernel::rehydrate(old.clone())?;
@@ -602,7 +638,7 @@ impl State {
         .map_err(host_error)?;
         let record = next.proc(instance)?.clone();
         if sync_snapshots {
-            pty_snapshots::authorize(&request, offered.as_ref(), &launch)?;
+            pty_snapshots::authorize(&request, request.resolved_role.as_deref(), &launch)?;
         }
         launch
             .env
@@ -614,15 +650,7 @@ impl State {
             // No managed credentials may reach a program whose display is published.
             None
         } else {
-            make_injection(
-                principal,
-                &record,
-                &request,
-                offered,
-                socket,
-                now_ms,
-                &mut launch,
-            )?
+            make_injection(principal, &record, &request, socket, now_ms, &mut launch)?
         };
         self.persist_start(&old, next, new_session).await?;
         let pty::SpawnedPty {
@@ -868,14 +896,12 @@ impl State {
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
         }
-        if !matches!(
-            self.structured.get(&instance),
-            Some(StructuredProc::Idle(_))
-        ) {
+        let Some(StructuredProc::Idle(driver_session)) = self.structured.get(&instance) else {
             return Err(
                 GateError::Unsupported("structured session is busy or unavailable".into()).into(),
             );
-        }
+        };
+        let inject_memory = driver_session.first_turn || fresh;
         let record = self.kernel.proc(instance)?;
         if fresh
             && (record.spawned_by.is_none()
@@ -900,7 +926,30 @@ impl State {
         }
         let session_id = record.session_id;
         let generation = self.checkout_generation(session_id)?;
+        let memory = if inject_memory
+            && self
+                .kernel
+                .proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?
+                .capabilities
+                .contains(&octoii_core::Capability::ReadMemory)
+        {
+            let workspace = self
+                .kernel
+                .session(session_id)
+                .ok_or(GateError::UnknownSession)?
+                .workspace;
+            match self.launch_memory(workspace).await {
+                Ok(memory) => memory,
+                Err(error) => {
+                    tracing::debug!(%error, "Memory context unavailable for the provider turn");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if fresh {
+            let record = self.kernel.proc(instance)?;
             let binding = self.store.reset_context(record, String::new()).await?;
             self.kernel.set_provider_binding(instance, binding)?;
             self.entry_sources.publish_checkpoint(instance);
@@ -957,6 +1006,7 @@ impl State {
                         prompt: text.to_owned(),
                         previous,
                         fresh,
+                        memory,
                     },
                     tool_gateway,
                     approval,

@@ -51,7 +51,10 @@ pub(crate) const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]
 pub(crate) enum Launch {
-    Builtin(Option<(Arc<Models>, String)>),
+    Builtin {
+        models: Option<(Arc<Models>, String)>,
+        default_model: Option<String>,
+    },
     #[cfg(feature = "harnesses")]
     Acp,
     #[cfg(feature = "harnesses")]
@@ -61,7 +64,7 @@ pub(crate) enum Launch {
 impl Launch {
     pub(crate) fn initial_caps(&self) -> DriverCaps {
         match self {
-            Self::Builtin(_) => BuiltinSession::caps(),
+            Self::Builtin { .. } => BuiltinSession::caps(),
             #[cfg(feature = "harnesses")]
             Self::Acp | Self::Direct(_) => DriverCaps::default(),
         }
@@ -82,6 +85,7 @@ pub(crate) fn prepare(
     #[cfg(feature = "harnesses")] root: &Path,
     principal: &CallerPrincipal,
     request: &SpawnRequest,
+    default_model: Option<String>,
 ) -> Result<Launch> {
     if !principal.is_human() && request.driver != DriverKind::Builtin {
         return Err(GateError::Unauthorized.into());
@@ -91,7 +95,16 @@ pub(crate) fn prepare(
             && (request.access_mode != AccessMode::Full || request.work_mode != WorkMode::Execute))
         || request.initial_pty_size.is_some()
         || !request.env_overrides.is_empty()
-        || (request.driver != DriverKind::Builtin && !request.granted_caps.is_empty())
+        || (request.driver != DriverKind::Builtin
+            && request.granted_caps.iter().any(|capability| {
+                !matches!(
+                    capability,
+                    octoii_core::Capability::ReadMemory
+                        | octoii_core::Capability::WriteMemory
+                        | octoii_core::Capability::RequestScriptChange
+                        | octoii_core::Capability::Schedule
+                )
+            }))
         || matches!(request.skill_prompt, SkillPrompt::Custom(_))
     {
         return Err(GateError::Unsupported("structured driver launch policy".into()).into());
@@ -103,6 +116,21 @@ pub(crate) fn prepare(
     {
         return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
     }
+    let role_model = request
+        .resolved_role
+        .as_ref()
+        .and_then(|role| role.model.as_deref());
+    if role_model.is_some()
+        && !matches!(
+            request.driver,
+            DriverKind::Builtin | DriverKind::Direct { .. }
+        )
+    {
+        return Err(GateError::Unsupported(
+            "the selected driver does not accept a model override".into(),
+        )
+        .into());
+    }
     match (&request.driver, &request.account_source) {
         (DriverKind::Builtin, AccountSource::Default)
             if request.program.is_empty() && request.args.is_empty() =>
@@ -110,7 +138,10 @@ pub(crate) fn prepare(
             request
                 .work_mode
                 .validate_builtin_access(request.access_mode)?;
-            Ok(Launch::Builtin(models.cloned()))
+            Ok(Launch::Builtin {
+                models: models.cloned(),
+                default_model,
+            })
         }
         #[cfg(feature = "harnesses")]
         (DriverKind::Acp { extension_id }, AccountSource::Default)
@@ -123,7 +154,11 @@ pub(crate) fn prepare(
             if request.program.is_empty() && request.args.is_empty() =>
         {
             Ok(Launch::Direct(DirectAccount::load(
-                root, *provider, account,
+                root,
+                *provider,
+                account,
+                role_model,
+                default_model.as_deref(),
             )?))
         }
         _ => {
@@ -136,7 +171,6 @@ pub(crate) struct Turn {
     id: RunId,
     dispatch: DispatchId,
     prompt: String,
-    previous: Option<String>,
     tools: ToolGateway,
     live: Publisher,
 }
@@ -146,6 +180,8 @@ pub(crate) struct Session {
     pub(super) model: Option<BuiltinModel>,
     pub(super) native_session_id: Option<String>,
     pub(super) handoff: Option<String>,
+    pub(super) first_turn: bool,
+    role_prompt: Option<String>,
     #[cfg(feature = "harnesses")]
     restart: Option<Box<(Launch, StructuredLaunch)>>,
 }
@@ -189,7 +225,6 @@ impl StructuredSurface for BuiltinSession {
                 turn.id,
                 turn.dispatch,
                 turn.prompt,
-                turn.previous,
                 &turn.tools,
                 &turn.live,
             )
@@ -269,6 +304,7 @@ pub(super) struct RunInput {
     pub(super) prompt: String,
     pub(super) previous: Option<String>,
     pub(super) fresh: bool,
+    pub(super) memory: Option<String>,
 }
 
 pub(super) fn start_run(
@@ -302,15 +338,32 @@ pub(super) fn start_run(
                 }
             };
         }
-        let prompt = match session.handoff.take() {
-            Some(context) if session.model.is_none() => {
-                format!(
-                    "Previous task handoff:\n{context}\n\nCurrent task:\n{}",
-                    input.prompt
-                )
-            }
-            _ => input.prompt,
+        let role = if session.first_turn || input.fresh {
+            session.role_prompt.as_deref()
+        } else {
+            None
         };
+        session.first_turn = false;
+        let project = input
+            .memory
+            .as_deref()
+            .map(|text| octoii_core::ProjectContext { path: None, text });
+        let handoff = if session.model.is_none() {
+            session
+                .handoff
+                .take()
+                .map(|text| format!("Previous task handoff:\n{text}\n\nCurrent task:"))
+        } else {
+            input.previous
+        };
+        let context = octoii_core::ContextBuilder {
+            os_prompt: None,
+            project: project.as_slice(),
+            native_context_files: &[],
+            role,
+            handoff: handoff.as_deref(),
+        };
+        let prompt = context.task_input(ProcKind::Agent, &input.prompt);
         // A failed dispatch or disconnected peer says nothing about whether
         // external effects happened. Do not reuse that session automatically.
         let result = tokio::time::timeout(
@@ -319,7 +372,6 @@ pub(super) fn start_run(
                 id: run,
                 dispatch,
                 prompt,
-                previous: input.previous,
                 tools,
                 live,
             }),
@@ -376,7 +428,7 @@ impl ProcDriver for Launch {
             .into());
         }
         #[cfg(feature = "harnesses")]
-        let restart = (!matches!(self, Self::Builtin(_))).then(|| {
+        let restart = (!matches!(self, Self::Builtin { .. })).then(|| {
             Box::new((
                 self.clone(),
                 StructuredLaunch {
@@ -386,7 +438,7 @@ impl ProcDriver for Launch {
             ))
         });
         let StructuredLaunch {
-            request: _request,
+            request,
             workspace,
             continuation,
             #[cfg(feature = "harnesses")]
@@ -397,11 +449,22 @@ impl ProcDriver for Launch {
         if pty::workspace_identity(&workspace.root).map_err(host_error)? != workspace.identity {
             return Err(GateError::StaleWorkspace.into());
         }
+        let role = request.resolved_role.as_deref();
+        let role_model = role.and_then(|role| role.model.as_deref());
+        let role_prompt = role
+            .filter(|role| !role.prompt.is_empty())
+            .map(|role| role.prompt.clone());
         match self {
-            Launch::Builtin(models) => {
-                let session = tokio::time::timeout(SESSION_TIMEOUT, BuiltinSession::open(models))
-                    .await
-                    .map_err(host_error)??;
+            Launch::Builtin {
+                models,
+                default_model,
+            } => {
+                let session = tokio::time::timeout(
+                    SESSION_TIMEOUT,
+                    BuiltinSession::open(models, default_model, role_model),
+                )
+                .await
+                .map_err(host_error)??;
                 let model = Some(session.model());
                 Ok((
                     Session {
@@ -409,6 +472,8 @@ impl ProcDriver for Launch {
                         model,
                         native_session_id: None,
                         handoff: continuation.handoff,
+                        first_turn: true,
+                        role_prompt,
                         #[cfg(feature = "harnesses")]
                         restart: None,
                     },
@@ -416,7 +481,7 @@ impl ProcDriver for Launch {
                 ))
             }
             #[cfg(feature = "harnesses")]
-            Launch::Acp => acp_stdio::open(&_request, &workspace, admission, mcp)
+            Launch::Acp => acp_stdio::open(&request, &workspace, admission, mcp)
                 .await
                 .map(|(session, caps)| {
                     let native_session_id = Some(session.native_session_id());
@@ -426,6 +491,8 @@ impl ProcDriver for Launch {
                             model: None,
                             native_session_id,
                             handoff: continuation.handoff,
+                            first_turn: true,
+                            role_prompt,
                             restart,
                         },
                         caps,
@@ -449,6 +516,8 @@ impl ProcDriver for Launch {
                         model: None,
                         native_session_id,
                         handoff,
+                        first_turn: true,
+                        role_prompt,
                         restart,
                     },
                     DriverCaps {

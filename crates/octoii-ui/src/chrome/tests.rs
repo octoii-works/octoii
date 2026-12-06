@@ -35,6 +35,260 @@ fn press(driver: &mut HeadlessDriver, window: WindowId, id: &str) {
 }
 
 #[test]
+fn schedule_anchor_appears_only_for_a_catalog_and_peek_pins_into_the_canvas() {
+    use octoii_core::schedule::{
+        Schedule, ScheduleId, ScheduleSource, ScheduleTarget, ScheduleView, Trigger,
+    };
+
+    let display = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    driver
+        .app_mut()
+        .update_window(window, |w| {
+            dispatch_action(
+                &display,
+                w,
+                window,
+                Action::SetChrome {
+                    mode: ChromeMode::Sidebar {
+                        collapsed: false,
+                        radar_only: false,
+                    },
+                },
+            );
+        })
+        .unwrap();
+    let ids = |driver: &HeadlessDriver, id: &str| {
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids(id)
+            .len()
+    };
+    assert_eq!(ids(&driver, "schedules-sidebar-anchor"), 0);
+    let rows = vec![ScheduleView {
+        schedule: Schedule {
+            id: ScheduleId([7; 16]),
+            session: SessionId([6; 16]),
+            title: "Reminder".into(),
+            host: display.host,
+            trigger: Trigger::Once { at_ms: 60_000 },
+            target: ScheduleTarget::Notify {
+                title: "Reminder".into(),
+                body: "Check reports".into(),
+            },
+            policy: Default::default(),
+            source: ScheduleSource::User,
+            enabled: true,
+        },
+        next_at_ms: Some(60_000),
+        runs: 0,
+        recent: Vec::new(),
+    }];
+    publish_schedules(&display, driver.app_mut(), window, rows, 1).unwrap();
+    assert_eq!(ids(&driver, "schedules-sidebar-anchor"), 1);
+    press(&mut driver, window, "schedules-sidebar-anchor");
+    assert_eq!(ids(&driver, "schedule-list"), 1);
+    press(&mut driver, window, "workspace-tool-pin");
+    assert_eq!(ids(&driver, "workspace-tool-pane"), 1);
+    assert_eq!(ids(&driver, "schedule-list"), 1);
+    press(&mut driver, window, "schedule-new");
+    assert_eq!(ids(&driver, "schedule-form"), 1);
+    publish_schedules(&display, driver.app_mut(), window, Vec::new(), 2).unwrap();
+    assert_eq!(ids(&driver, "schedules-sidebar-anchor"), 0);
+}
+
+#[test]
+fn memory_docblock_reads_and_saves_the_exact_note_identity_and_metadata() {
+    use octoii_core::{
+        Syscall, SyscallReply,
+        memory::{MemoryNote, MemoryReply, MemoryRequest, MemoryScope, MemorySummary, NoteAuthor},
+    };
+
+    let display = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    driver
+        .app_mut()
+        .update_window(window, |w| {
+            dispatch_action(&display, w, window, Action::OpenMemory)
+        })
+        .unwrap();
+    let call = |driver: &mut HeadlessDriver| {
+        let Some(Intent::Tool(call)) = take_intent(&display, driver.app_mut(), window).unwrap()
+        else {
+            panic!("missing tool request")
+        };
+        (call.id, call.into_syscall(1))
+    };
+    let (list, request) = call(&mut driver);
+    assert!(matches!(
+        request,
+        Syscall::Memory {
+            request: MemoryRequest::List { .. }
+        }
+    ));
+    let note = MemoryNote {
+        id: "notes.fixture".into(),
+        scope: MemoryScope::Global,
+        pinned: true,
+        title: "Fixture".into(),
+        body: "**Authoritative** Markdown".into(),
+        tags: vec!["docs".into(), "work".into()],
+        updated_by: NoteAuthor::Human,
+        updated_at_ms: 4,
+        last_hit_at_ms: 5,
+    };
+    complete_tool(
+        &display,
+        driver.app_mut(),
+        window,
+        list,
+        Ok(SyscallReply::Memory(MemoryReply::Notes(vec![
+            MemorySummary {
+                id: note.id.clone(),
+                scope: note.scope,
+                pinned: note.pinned,
+                title: note.title.clone(),
+                tags: note.tags.clone(),
+                updated_by: note.updated_by,
+                updated_at_ms: note.updated_at_ms,
+                last_hit_at_ms: note.last_hit_at_ms,
+                archived_at_ms: None,
+            },
+        ]))),
+    )
+    .unwrap();
+    press(&mut driver, window, "memory-note-open");
+    let (get, request) = call(&mut driver);
+    assert!(
+        matches!(request, Syscall::Memory { request: MemoryRequest::Get { context, id } } if context.scope == Some(note.scope) && id == note.id)
+    );
+    complete_tool(
+        &display,
+        driver.app_mut(),
+        window,
+        get,
+        Ok(SyscallReply::Memory(MemoryReply::Note {
+            note: note.clone(),
+            archived_at_ms: None,
+        })),
+    )
+    .unwrap();
+    assert_eq!(
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids("memory-doc-block")
+            .len(),
+        1
+    );
+    press(&mut driver, window, "memory-note-edit");
+    press(&mut driver, window, "memory-note-save");
+    let (_, request) = call(&mut driver);
+    let Syscall::Memory {
+        request: MemoryRequest::Set { note: draft },
+    } = request
+    else {
+        panic!("missing memory save")
+    };
+    assert_eq!(
+        (draft.id, draft.scope, draft.body, draft.tags, draft.pinned),
+        (note.id, note.scope, note.body, note.tags, note.pinned)
+    );
+}
+
+#[test]
+fn new_memory_note_can_choose_an_empty_repository_scope() {
+    use octoii_core::{
+        SessionRecord, Syscall, SyscallReply,
+        memory::{MemoryReply, MemoryRequest, MemoryScope, RepoFingerprint},
+    };
+
+    let display = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    let shell = display.get(window).unwrap();
+    let session = SessionId([4; 16]);
+    let workspace = WorkspaceId([5; 16]);
+    driver
+        .app_mut()
+        .update_window(window, |w| {
+            let mut state = w.get(shell.state);
+            state.window.activate_session(display.host, session);
+            w.set(shell.state, state);
+            w.set(
+                shell.snapshot,
+                WindowSnapshot {
+                    sessions: vec![SessionRecord {
+                        id: session,
+                        workspace,
+                        title: "Repository session".into(),
+                        created_ms: 1,
+                    }],
+                    ..WindowSnapshot::default()
+                },
+            );
+            dispatch_action(&display, w, window, Action::OpenMemory)
+        })
+        .unwrap();
+    let Some(Intent::Tool(list)) = take_intent(&display, driver.app_mut(), window).unwrap() else {
+        panic!("missing memory list")
+    };
+    complete_tool(
+        &display,
+        driver.app_mut(),
+        window,
+        list.id,
+        Ok(SyscallReply::Memory(MemoryReply::Notes(Vec::new()))),
+    )
+    .unwrap();
+    press(&mut driver, window, "memory-note-new");
+    let Some(Intent::Tool(scopes)) = take_intent(&display, driver.app_mut(), window).unwrap()
+    else {
+        panic!("missing scope lookup")
+    };
+    let id = scopes.id;
+    assert!(matches!(
+        scopes.into_syscall(1),
+        Syscall::Memory {
+            request: MemoryRequest::Scopes { workspace: Some(requested) }
+        } if requested == workspace
+    ));
+    complete_tool(
+        &display,
+        driver.app_mut(),
+        window,
+        id,
+        Ok(SyscallReply::Memory(MemoryReply::Scopes(vec![
+            MemoryScope::Workspace(workspace),
+            MemoryScope::Repo(RepoFingerprint([7; 32])),
+            MemoryScope::Global,
+        ]))),
+    )
+    .unwrap();
+    press(&mut driver, window, "memory-scope-repository");
+    assert_eq!(
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids("memory-markdown-editor")
+            .len(),
+        1
+    );
+}
+
+#[test]
 fn cited_utf8_range_keeps_its_exact_origin_after_follow_and_failed_send() {
     let display = WindowMount::default();
     let mut driver = HeadlessDriver::default();

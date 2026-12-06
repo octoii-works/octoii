@@ -120,15 +120,6 @@ impl StateStore {
         Ok(())
     }
 
-    pub(crate) async fn schedule_wake(&self, alarm: &Alarm) -> Result<()> {
-        let lease = self
-            .volumes
-            .acquire_lease(Volume::Session(alarm.message.source), LEASE_MS)
-            .await?;
-        self.volumes.schedule_alarm(&lease, alarm).await?;
-        Ok(())
-    }
-
     pub(crate) async fn fire_alarm(&self, alarm: &Alarm) -> Result<()> {
         let source = alarm.message.source;
         let lease = self
@@ -366,7 +357,7 @@ impl StateStore {
         Ok(binding)
     }
 
-    async fn append_entries(
+    pub(super) async fn append_entries(
         &self,
         proc: &ProcRecord,
         id: Option<DispatchId>,

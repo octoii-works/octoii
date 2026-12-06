@@ -43,17 +43,18 @@ struct ConnectedDesktop {
     daemon: PathBuf,
     display: octoii_ui::chrome::WindowMount,
     terminal: terminal::TerminalMount,
+    require_biometrics: bool,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let options = Options::parse();
-    let require_biometrics = options.require_biometrics;
     let ConnectedDesktop {
         application,
         directory,
         daemon,
         display,
         terminal,
+        require_biometrics,
     } = connect(options)?;
     let desktop = window::DesktopHost::new(
         directory.clone(),
@@ -127,6 +128,11 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
     let host = profile_host(&directory, &daemon)?;
+    let require_biometrics = options.require_biometrics
+        || profile_preferences(&directory, &daemon)?
+            .security
+            .require_biometrics;
+
     let terminal = terminal::TerminalMount::default();
     let display = octoii_ui::chrome::WindowMount::default()
         .with_host(host)
@@ -135,18 +141,24 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
             move |b, pane| terminal.mount(b, pane)
         })
         .with_browser(browser::view);
-    let application = init_config::add_menu(octoii_ui::app(display.clone()), &display)
-        .with_module(octara_modules::biometrics::module())
-        .with_module(octara_modules::haptics::module())
-        .with_module(octara_modules::webview::module())
-        .with_module(octara_modules::notifications::module())
-        .with_module(desktop_secure_store());
+    let application = init_config::add_menu(
+        octoii_ui::app(display.clone()),
+        &display,
+        &directory,
+        &daemon,
+    )
+    .with_module(octara_modules::biometrics::module())
+    .with_module(octara_modules::haptics::module())
+    .with_module(octara_modules::webview::module())
+    .with_module(octara_modules::notifications::module())
+    .with_module(desktop_secure_store());
     Ok(ConnectedDesktop {
         application,
         directory,
         daemon,
         display,
         terminal,
+        require_biometrics,
     })
 }
 
@@ -383,6 +395,22 @@ fn open_profile(directory: &Path, daemon: &Path) -> Result<(), Box<dyn std::erro
         return Err(format!("octoii init failed ({}): {}", output.status, detail.trim()).into());
     }
     Ok(())
+}
+
+fn profile_preferences(
+    directory: &Path,
+    daemon: &Path,
+) -> Result<octoii_core::Preferences, Box<dyn std::error::Error>> {
+    let output = Command::new(daemon)
+        .arg("--data-dir")
+        .arg(directory)
+        .args(["preferences", "get"])
+        .output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("cannot read profile preferences: {}", detail.trim()).into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
 }
 
 fn profile_host(

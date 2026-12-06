@@ -331,6 +331,39 @@ impl HostSecuritySurface {
         )
     }
 
+    /// Review a canonical script edit inside the same protected confirmation surface.
+    pub fn script_ticket(
+        request: &ApprovalRequest,
+        confirm: impl Fn(&mut WriteCx<'_>) + 'static,
+    ) -> Self {
+        let mut text = String::with_capacity(request.text.len());
+        for ch in request.text.chars() {
+            if ch != '\n'
+                && (ch.is_control()
+                    || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            {
+                text.extend(ch.escape_default());
+            } else {
+                text.push(ch);
+            }
+        }
+        Self::confirmation_content(
+            move || {
+                vstack()
+                    .child(octara::prelude::text("Review Agent script edit").font(Font::Headline))
+                    .child(
+                        vstack().height(320.).scroll(Axis::Vertical).child(
+                            crate::surface::doc::DocBlock::diff_content(&text)
+                                .text_wrap(TextWrap::Words)
+                                .selectable(true)
+                                .test_id("script-ticket-diff"),
+                        ),
+                    )
+            },
+            confirm,
+        )
+    }
+
     fn confirmation_content<V: IntoView>(
         content: impl Fn() -> V + 'static,
         confirm: impl Fn(&mut WriteCx<'_>) + 'static,
@@ -431,6 +464,30 @@ pub fn mount_security_surface(
     })
 }
 
+/// Open a trusted confirmation from a window handler without replacing another review.
+pub fn begin_security_surface(
+    mount: &crate::WindowMount,
+    w: &mut WriteCx<'_>,
+    window: WindowId,
+    surface: HostSecuritySurface,
+) -> bool {
+    let Some(shell) = mount.get(window) else {
+        return false;
+    };
+    if w.with(shell.security, Option::is_some) {
+        return false;
+    }
+    w.set_if_changed(shell.security, Some(surface));
+    true
+}
+
+/// Dismiss the confirmation from its submit handler.
+pub fn dismiss_security_surface(mount: &crate::WindowMount, w: &mut WriteCx<'_>, window: WindowId) {
+    if let Some(shell) = mount.get(window) {
+        w.set_if_changed(shell.security, None);
+    }
+}
+
 pub fn security_active(
     mount: &crate::WindowMount,
     app: &mut App,
@@ -466,6 +523,41 @@ mod tests {
 
     #[test]
     fn sensitive_confirmation_ignores_bare_activation_keys() {
+        assert_explicit_confirmation(|counter| {
+            HostSecuritySurface::confirmation("Review the exact request".into(), move |_| {
+                counter.set(counter.get() + 1)
+            })
+        });
+    }
+
+    #[test]
+    fn script_diff_requires_an_explicit_gesture() {
+        use octoii_core::{ApprovalTicket, ProcId, ProcInstance};
+        let text = "--- current\n-old\n+++ proposed\n+new".to_string();
+        let request = ApprovalRequest {
+            ticket: ApprovalTicket {
+                id: DispatchId([1; 16]),
+                session: SessionId([2; 16]),
+                volume: [3; 16],
+                target: ProcInstance {
+                    proc_id: ProcId([4; 16]),
+                    instance_gen: 5,
+                },
+                approver: HostId([6; 32]),
+                writer: HostId([6; 32]),
+                lease_epoch: 7,
+                checkout_generation: 8,
+                expires_ms: 9,
+                input_digest: ApprovalRequest::digest(&text),
+            },
+            text,
+        };
+        assert_explicit_confirmation(|counter| {
+            HostSecuritySurface::script_ticket(&request, move |_| counter.set(counter.get() + 1))
+        });
+    }
+
+    fn assert_explicit_confirmation(make: impl FnOnce(Rc<Cell<u32>>) -> HostSecuritySurface) {
         use octara::{
             model::input::{InteractionEvent, Key, KeyEvent, Modifiers},
             runtime::Input,
@@ -474,11 +566,7 @@ mod tests {
         let mut driver = octara_inspect::HeadlessDriver::default();
         let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
         let confirmed = Rc::new(Cell::new(0));
-        let counter = confirmed.clone();
-        let confirmation =
-            HostSecuritySurface::confirmation("Review the exact request".into(), move |_| {
-                counter.set(counter.get() + 1)
-            });
+        let confirmation = make(confirmed.clone());
         mount_security_surface(&mount, driver.app_mut(), window, Some(confirmation)).unwrap();
         driver
             .app_mut()

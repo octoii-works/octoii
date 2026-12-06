@@ -7,8 +7,8 @@ use octoii_core::{HostId, ProcInstance, SessionId, WorkspaceId};
 use crate::{
     chrome::Shell,
     model::{
-        Action, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus, WindowState,
-        search_actions,
+        Action, BindingSource, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus,
+        WindowState, search_actions,
     },
 };
 
@@ -16,7 +16,7 @@ use crate::{
 enum Target {
     Session(SessionId),
     Proc(ProcInstance),
-    Action(&'static str),
+    Action(Action),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -204,25 +204,110 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
     if shell.overlay(r) != Some(Overlay::Palette) {
         return shell.navigation(r, query);
     }
-    let items = search_actions(&query)
-        .into_iter()
-        .filter_map(|meta| {
-            meta.id.parse::<Action>().ok()?;
-            Some(Item {
-                title: meta.title.into(),
-                detail: meta
-                    .shortcut
-                    .map_or_else(String::new, |key| key.sequence.join(" ")),
-                target: Target::Action(meta.id),
+    let items = r.with(shell.script_shortcuts, |shortcuts| {
+        search_actions(&query)
+            .into_iter()
+            .filter_map(|meta| {
+                let action = meta.id.parse::<Action>().ok()?;
+                let user: Vec<_> = shortcuts
+                    .iter()
+                    .filter(|shortcut| shortcut.action == action)
+                    .filter_map(|shortcut| match shortcut.metadata().source {
+                        BindingSource::UserConfig { line } => {
+                            Some(format!("{} · Script line {line}", shortcut.chord))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Some(Item {
+                    title: meta.title.into(),
+                    detail: if user.is_empty() {
+                        meta.shortcut
+                            .map_or_else(String::new, |key| key.sequence.join(" "))
+                    } else {
+                        user.join(" · ")
+                    },
+                    target: Target::Action(action),
+                })
             })
-        })
-        .collect();
-    vec![Group {
+            .collect()
+    });
+    let mut groups = vec![Group {
         host: None,
         workspace: None,
         heading: String::new(),
         items,
-    }]
+    }];
+    let query = query.to_lowercase();
+    groups.extend(r.with(shell.script_pickers, |pickers| {
+        pickers
+            .iter()
+            .filter_map(|picker| {
+                let items: Vec<_> = picker
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        let label = format!(
+                            "{} {} {} {}",
+                            picker.id,
+                            picker.title,
+                            item.label,
+                            item.action.id()
+                        )
+                        .to_lowercase();
+                        query.split_whitespace().all(|word| label.contains(word))
+                    })
+                    .map(|item| Item {
+                        title: item.label.clone(),
+                        detail: format!("Script · line {}", picker.line),
+                        target: Target::Action(item.action.clone()),
+                    })
+                    .collect();
+                (!items.is_empty()).then(|| Group {
+                    host: None,
+                    workspace: None,
+                    heading: picker.title.clone(),
+                    items,
+                })
+            })
+            .collect::<Vec<_>>()
+    }));
+    groups
+}
+
+#[cfg(test)]
+#[test]
+fn approved_shortcut_uses_one_palette_row_with_its_user_line_and_chord() {
+    use crate::chrome::{ConfiguredShortcut, WindowMount, dispatch_action, set_script_shortcuts};
+
+    let mount = WindowMount::default();
+    let mut driver = octara_inspect::HeadlessDriver::default();
+    let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+    let shell = mount.get(window).unwrap();
+    let configured = ConfiguredShortcut {
+        action: Action::OpenSchedules,
+        chord: "mod+shift+y".into(),
+        line: 12,
+    };
+    assert_eq!(
+        configured.metadata().source,
+        BindingSource::UserConfig { line: 12 }
+    );
+    driver
+        .app_mut()
+        .update_window(window, |w| {
+            set_script_shortcuts(&mount, w, window, vec![configured]);
+            dispatch_action(&mount, w, window, Action::Palette);
+            let hits = w
+                .read(|r| results(shell, r))
+                .into_iter()
+                .flat_map(|group| group.items)
+                .filter(|item| item.target == Target::Action(Action::OpenSchedules))
+                .collect::<Vec<_>>();
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0].detail, "mod+shift+y · Script line 12");
+        })
+        .unwrap();
 }
 
 fn picker(b: &mut BuildCx<'_>, shell: Shell) -> El {
@@ -410,9 +495,7 @@ fn activate(shell: Shell, w: &mut WriteCx<'_>, target: Target) {
         }
         Target::Action(action) => {
             shell.close_overlay(w);
-            if let Ok(action) = action.parse() {
-                shell.run(w, action);
-            }
+            shell.run(w, action);
         }
     }
 }

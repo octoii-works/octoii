@@ -562,6 +562,7 @@ impl AgentDocument {
             EntryBody::Status(StatusEntry::SubProc { instance, label }) => {
                 self.subproc(b, target, shell, *instance, label)
             }
+            EntryBody::Status(StatusEntry::Schedule(notice)) => shell.schedule_card(notice),
             EntryBody::Checkpoint { summary, .. } => caption(if summary.is_empty() {
                 "Context reset"
             } else {
@@ -1078,7 +1079,7 @@ fn message(
     )
 }
 
-fn card() -> El {
+pub(crate) fn card() -> El {
     vstack()
         .min_width(0)
         .fill_width()
@@ -1087,7 +1088,7 @@ fn card() -> El {
         .spacing(spacing_steps(1.0))
 }
 
-fn caption(label: impl IntoText) -> El {
+pub(crate) fn caption(label: impl IntoText) -> El {
     text(label)
         .font(Font::Caption)
         .foreground(ColorToken::LabelSecondary)
@@ -1136,6 +1137,16 @@ fn notice_label(kind: NoticeKind) -> &'static str {
 pub(crate) struct DocBlock;
 
 impl DocBlock {
+    pub(crate) fn memory(b: &mut BuildCx<'_>, source: &str) -> El {
+        vstack()
+            .grow(1.)
+            .min_height(0)
+            .fill_width()
+            .scroll(Axis::Vertical)
+            .selectable(true)
+            .test_id("memory-doc-block")
+            .child(octara_markdown::markdown(b, source.to_owned()))
+    }
     pub(crate) fn mounted(_b: &mut BuildCx<'_>, block: &MountedBlock) -> El {
         let kind = &block.pane.kind;
         if matches!(kind, BlockKind::Scene(_)) {

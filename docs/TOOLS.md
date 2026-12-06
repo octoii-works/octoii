@@ -16,6 +16,9 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
 | `tools.peer.list`, `tools.peer.status` | Read authorized Host profiles and authenticated connectivity. |
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
+| `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
+| `tools.schedule.request` | Inspect or manage authorized Session schedules. |
+| `tools.script.edit` | Submit a confined TypeScript edit for exact human review. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
 Scene publication takes `{ title, content: { kind: "scene", packet } }`. The returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
@@ -27,3 +30,11 @@ A Proc token binds one instance and Session with finite lifetime and scoped capa
 A host collects protected input outside CodeMode. `octoii proc send <proc> --approval-for <device> <text>` issues an `ApprovalTicket` for the exact input. The paired device reviews and signs the exact intent with `octoii proc approve <session>/<ticket>` or `octoii proc deny <session>/<ticket>`. Both decisions are appended to the Session Inbox. An intent remains pending until the daemon validates the current lease, exact action and checkout before acknowledging or executing it. The resulting `ApprovalReceipt` carries the authoritative `ApprovalStatus`.
 
 Peer discovery is read-only for authorized Procs. A peer mutation submitted by an eligible Proc creates a blocked approval ticket. The approval digest binds the verb, target, requested ceiling and endpoint policy. A separate human principal must approve that exact digest before the daemon executes the mutation.
+
+## Memory, roles, and extensions
+
+Use `octoii memory list`, `search`, and `get` to find durable knowledge available to the current workspace. `octoii memory scopes` shows the exact scope selectors. To share a note, use `octoii memory set <id> --scope <scope> --title <title> --stdin`. Scopes are `global`, `repo:<fingerprint>`, and `workspace:<id>`. The Gate checks write access and the daemon scans proposed content for likely credentials before storing it. Put secrets in `Volume::Secrets` and temporary drafts in Session storage.
+
+Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
+
+`octoii config check` validates the profile’s `scripts/` graph in the bounded TypeScript VM. `octoii config edit <path> --stdin` and `octoii config remove <path>` submit changes from an eligible Proc for review. The operator reviews the exact diff from the desktop’s Scripts menu or with `octoii proc approve <session>/<ticket>`. The daemon verifies the signed approval and checks the file and graph again before activating the reviewed snapshot. A failed check leaves the last approved config active.

@@ -11,12 +11,12 @@ use octoii_ai::models::Models;
 use octoii_client::rpc::WindowError;
 use octoii_client::rpc::{ModelChoice, ModelInfo, ModelSelection, RpcCredential, RpcError};
 use octoii_core::{
-    AccountSource, AgentProfile, CallerPrincipal, Cascade, DriverAdmission, DriverKind, EntryPage,
+    AccountSource, CallerPrincipal, Cascade, DriverAdmission, DriverKind, EntryPage,
     ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, LocalProcState,
     Operation, ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
-    ProcRef, ProcState, ProcTarget, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord,
-    SpawnRequest, Syscall, SyscallReply, TerminalKey, TerminalSurface, ViewerId, ViewerRole,
-    WaitMode, WorkspaceId, WorkspaceRegistration,
+    ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SessionId, SessionRecord, SpawnRequest,
+    Syscall, SyscallReply, TerminalKey, TerminalSurface, ViewerId, ViewerRole, WaitMode,
+    WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::{
     BuiltinModel, HostClock,
@@ -41,10 +41,14 @@ mod artifacts;
 pub(crate) mod drivers;
 mod host_catalog;
 mod idle;
+mod memory;
 mod operations;
 #[path = "../peer_management.rs"]
 pub(crate) mod peer_management;
 mod pty_snapshots;
+mod repo_fingerprint;
+mod schedule;
+mod script_approval;
 mod state;
 mod terminal_activity;
 #[cfg(test)]
@@ -87,6 +91,7 @@ pub(crate) struct ProcManager {
     state: Rc<Mutex<State>>,
     clock: HostClock,
     host_secret: HolderAuthToken,
+    operator_signer: ed25519_dalek::SigningKey,
     peers: peer_management::PeerManager,
     socket: PathBuf,
     active_terminal: watch::Sender<Option<ActiveTerminal>>,
@@ -131,6 +136,8 @@ struct State {
     mesh_endpoint: Option<crate::exec_peer::ExecEndpoint>,
     peer_grants: octoii_runtime::ExecPeerGrants,
     profile_root: PathBuf,
+    applied_script_graph: Option<[u8; 32]>,
+    script_retry_ms: u64,
     models: Option<(Arc<Models>, String)>,
     store: StateStore,
     pty: pty::PtyDriver,
@@ -211,6 +218,8 @@ impl ProcManager {
             Mutex::new(State {
                 kernel,
                 profile_root: directory.clone(),
+                applied_script_graph: None,
+                script_retry_ms: 0,
                 host_directory,
                 mesh_endpoint: None,
                 peer_grants: profile.exec_peer_grants(),
@@ -245,6 +254,7 @@ impl ProcManager {
             state,
             clock,
             host_secret: host_secret(&directory)?,
+            operator_signer: profile.exec_device_signer(),
             peers: peer_management::PeerManager::new(profile),
             socket,
             active_terminal: watch::channel(None).0,
@@ -433,6 +443,44 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::Preferences => {
+                let state = self.state.lock().await;
+                state
+                    .kernel
+                    .authorize(principal, Operation::ListSessions, self.now())?;
+                Ok(SyscallReply::Preferences(state.store.preferences().await?))
+            }
+            Syscall::SetPreferences(preferences) => {
+                if !principal.is_human() {
+                    return Err(GateError::Unauthorized.into());
+                }
+                let state = self.state.lock().await;
+                state.ensure_writer()?;
+                state.store.set_preferences(&preferences).await?;
+                Ok(SyscallReply::Preferences(preferences))
+            }
+            Syscall::ScriptEdit { path, contents } => {
+                self.state
+                    .lock()
+                    .await
+                    .request_script_edit(principal, path, contents, self.now())
+                    .await
+            }
+            Syscall::ApprovedConfig => {
+                if !principal.is_human() {
+                    return Err(GateError::Unauthorized.into());
+                }
+                let config = self.state.lock().await.store.approved_config().await?;
+                let response = config
+                    .as_ref()
+                    .map(serde_json::to_vec)
+                    .transpose()
+                    .map_err(host_error)?;
+                Ok(SyscallReply::ApprovedConfig(response))
+            }
+            Syscall::ApproveConfig { digest } => {
+                self.approve_script_config(principal, digest).await
+            }
             Syscall::HostStatus => {
                 let state = self.state.lock().await;
                 state
@@ -452,6 +500,15 @@ impl ProcManager {
                 }))
             }
             Syscall::Peer { request } => self.peer(principal, request).await,
+            Syscall::Memory { request } => {
+                let reply = self
+                    .state
+                    .lock()
+                    .await
+                    .memory(principal, request, self.now())
+                    .await?;
+                Ok(SyscallReply::Memory(reply))
+            }
             Syscall::ReviewApproval { ticket } => {
                 self.review_operator_approval(principal, &ticket).await
             }
@@ -884,6 +941,12 @@ impl ProcManager {
         }
         let mut state = self.state.lock().await;
         state.store.retry_pending_rosters(now_ms).await;
+        if state.ensure_writer().is_ok() {
+            state.store.maintain_memory(now_ms).await;
+            if let Err(error) = state.refresh_script_schedules(now_ms).await {
+                tracing::warn!(%error, "approved script schedule reconciliation deferred");
+            }
+        }
         state.poll_deliveries(now_ms).await;
         state.reap_idle_children(now_ms).await;
         state.exec_receivers.refresh();
@@ -970,7 +1033,6 @@ fn make_injection(
     principal: &CallerPrincipal,
     record: &ProcRecord,
     request: &SpawnRequest,
-    offered: Option<AgentProfile>,
     socket: &Path,
     now_ms: u64,
     launch: &mut octoii_term::TermSpawnSpec,
@@ -987,13 +1049,10 @@ fn make_injection(
     // A role adds no authorizations. When a role declares its desired capabilities, use that
     // declaration only to restrict explicitly granted capabilities.
     let additions = request.granted_caps.iter().copied().filter(|capability| {
-        offered
-            .as_ref()
-            .is_none_or(|profile| profile.requested_caps.contains(capability))
-            && (principal.is_human()
-                || principal
-                    .proc_claims()
-                    .is_some_and(|actor| actor.capabilities.contains(capability)))
+        principal.is_human()
+            || principal
+                .proc_claims()
+                .is_some_and(|actor| actor.capabilities.contains(capability))
     });
     claims.attenuate(record, additions);
     launch
@@ -1005,7 +1064,20 @@ fn make_injection(
             .encode_env()
             .with(|value| OsString::from(value.as_str())),
     );
-    if let Some(prompt) = request.skill_prompt.assemble(&record.budget) {
+    let skill = request.skill_prompt.assemble(&record.budget);
+    let role_prompt = request
+        .resolved_role
+        .as_ref()
+        .map(|role| role.prompt.as_str());
+    let prompt = [
+        skill.as_deref(),
+        role_prompt.filter(|prompt| !prompt.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join("\n\n");
+    if !prompt.is_empty() {
         launch
             .env
             .insert("OCTOII_SKILL_PROMPT".into(), prompt.into());

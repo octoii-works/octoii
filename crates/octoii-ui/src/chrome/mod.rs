@@ -26,9 +26,12 @@ use crate::{
     picker,
     surface::{
         self,
-        doc::{self, AgentDocument},
+        doc::{self, AgentDocument, caption, card},
     },
 };
+
+mod tools;
+pub use tools::{ToolCall, complete_tool, disconnect_tools, publish_schedules};
 
 pub(crate) const PANE: &str = "document-pane";
 pub(crate) const REGION: &str = "document-region";
@@ -176,9 +179,44 @@ pub(crate) struct Shell {
     submission: Signal<Submission>,
     intent: Signal<Option<Intent>>,
     notice: Signal<Option<String>>,
+    script_diagnostic: Signal<Option<String>>,
+    pub(crate) script_pickers: Signal<Vec<ConfiguredPicker>>,
+    pub(crate) script_shortcuts: Signal<Vec<ConfiguredShortcut>>,
+    tools: Signal<tools::Tools>,
     notifications: Signal<VecDeque<activity::Notification>>,
     placement: Signal<Option<BlockPlacement>>,
     host: HostId,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfiguredPicker {
+    pub id: String,
+    pub title: String,
+    pub items: Vec<ConfiguredPickerItem>,
+    pub line: usize,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfiguredPickerItem {
+    pub label: String,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfiguredShortcut {
+    pub action: Action,
+    pub chord: String,
+    pub line: usize,
+}
+
+impl ConfiguredShortcut {
+    pub fn metadata(&self) -> crate::model::ActionMeta {
+        crate::model::ActionMeta {
+            source: crate::model::BindingSource::UserConfig { line: self.line },
+            shortcut: None,
+            ..*self.action.meta()
+        }
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -199,6 +237,7 @@ impl Submission {
 /// Explicit user gestures consumed by the authenticated native host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    Tool(ToolCall),
     Open {
         session: SessionId,
         target: BlockTarget,
@@ -306,6 +345,10 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         submission: b.signal(Submission::Idle),
         intent,
         notice: b.signal(None),
+        script_diagnostic: b.signal(None),
+        script_pickers: b.signal(Vec::new()),
+        script_shortcuts: b.signal(Vec::new()),
+        tools: b.signal(tools::Tools::default()),
         notifications: b.signal(VecDeque::new()),
         placement: b.signal(None),
         host: mount.host,
@@ -322,8 +365,9 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
     shell.bind_shortcuts(b);
     let peek_open = b.binding(
         move |r| {
+            let tools = r.with(shell.tools, tools::Tools::in_peek);
             r.with(shell.state, |state| {
-                state.peek_open() && state.window.overlay().is_none()
+                (tools || state.peek_open()) && state.window.overlay().is_none()
             })
         },
         move |w, open| {
@@ -345,11 +389,25 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
                 .min_height(0)
                 .min_width(0)
                 .child(shell.sidebar())
-                .child(shell.canvas(mount.clone())),
+                .child(
+                    vstack()
+                        .grow(1.)
+                        .min_width(0)
+                        .min_height(0)
+                        .child(shell.canvas(mount.clone())),
+                )
+                .child(shell.tool_pane()),
         )
         .child(shell.approval_status(b))
         .child(shell.citation_actions())
         .child(shell.draft_view())
+        .child(
+            caption(move |r: &mut ReadCx<'_>| r.get(shell.script_diagnostic).unwrap_or_default())
+                .test_id("script-config-diagnostic")
+                .visible_when(move |r: &mut ReadCx<'_>| {
+                    r.with(shell.script_diagnostic, Option::is_some)
+                }),
+        )
         .child(
             text(move |r: &mut ReadCx<'_>| r.get(shell.notice).unwrap_or_default())
                 .visible_when(move |r: &mut ReadCx<'_>| r.with(shell.notice, Option::is_some)),
@@ -358,7 +416,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         picker::attach(root, b, shell).edge_sheet(peek_open, SheetEdge::Trailing, move |sheet| {
             sheet
                 .title("Peek")
-                .content(move |_| shell.peek_view(mount.clone()))
+                .content(move |_| shell.peek_content(mount.clone()))
         });
     approval::security_sheet(root, b, shell.security)
 }
@@ -485,6 +543,7 @@ impl Shell {
         {
             return;
         }
+        self.close_tool_peek(w);
         let mut state = w.get(self.state);
         state.window.close_overlay();
         state.window.set_peek(None);
@@ -612,6 +671,12 @@ impl Shell {
     pub(crate) fn run(self, w: &mut WriteCx<'_>, action: Action) {
         if w.with(self.security, Option::is_some) {
             return;
+        }
+        if self.run_tool_action(w, &action) {
+            return;
+        }
+        if matches!(action, Action::OpenPeek { .. }) {
+            self.close_tool_peek(w);
         }
         let mut state = w.get(self.state);
         if state.inline_diff.is_some()
@@ -821,6 +886,39 @@ pub fn dispatch_action(mount: &WindowMount, w: &mut WriteCx<'_>, window: WindowI
     }
 }
 
+pub fn set_script_diagnostic(
+    mount: &WindowMount,
+    w: &mut WriteCx<'_>,
+    window: WindowId,
+    diagnostic: Option<String>,
+) {
+    if let Some(shell) = mount.get(window) {
+        w.set_if_changed(shell.script_diagnostic, diagnostic);
+    }
+}
+
+pub fn set_script_pickers(
+    mount: &WindowMount,
+    w: &mut WriteCx<'_>,
+    window: WindowId,
+    pickers: Vec<ConfiguredPicker>,
+) {
+    if let Some(shell) = mount.get(window) {
+        w.set_if_changed(shell.script_pickers, pickers);
+    }
+}
+
+pub fn set_script_shortcuts(
+    mount: &WindowMount,
+    w: &mut WriteCx<'_>,
+    window: WindowId,
+    shortcuts: Vec<ConfiguredShortcut>,
+) {
+    if let Some(shell) = mount.get(window) {
+        w.set_if_changed(shell.script_shortcuts, shortcuts);
+    }
+}
+
 /// Applies a command authorized by the daemon. Focus effects stay window-local.
 pub fn display_command(
     mount: &WindowMount,
@@ -847,6 +945,9 @@ pub fn display_command(
                 }
                 state.put(block, place, focus, shell.host)?;
                 state.check_scope(scope)?;
+                if place == BlockPlacement::Peek {
+                    shell.close_tool_peek(w);
+                }
                 focus
             }
             WindowCommand::Focus { pane } => {
@@ -1093,7 +1194,10 @@ pub fn take_intent(
             w.set(shell.intent, None);
             return Some(intent);
         }
-        shell.take_notification(w)
+        shell
+            .take_tool(w)
+            .map(Intent::Tool)
+            .or_else(|| shell.take_notification(w))
     })
 }
 

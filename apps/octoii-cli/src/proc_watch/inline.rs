@@ -194,6 +194,13 @@ fn committed_view(entry: &ProcEntry, session: SessionId, records: &Arc<[ProcReco
         EntryBody::Status(StatusEntry::Notice { kind, summary }) => {
             format!("{kind:?} · {}", single_line(summary))
         }
+        EntryBody::Status(StatusEntry::Schedule(notice)) => {
+            format!(
+                "Schedule · {} · {:?}",
+                single_line(&notice.title),
+                notice.kind
+            )
+        }
         EntryBody::Checkpoint { summary, .. } if summary.is_empty() => "Context reset".into(),
         EntryBody::Checkpoint { .. } => "Context checkpoint".into(),
     };

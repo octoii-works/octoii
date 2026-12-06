@@ -35,6 +35,18 @@ When a Proc entry or tool response spills to a large artifact, the signed Sessio
 
 Authorized agents can read host profiles with `octoii peer list --json` and inspect peer status. A peer change requested by an authorized agent returns a ticket and exit code 2, including in Auto and Full mode. A human reviews the exact operation, target and authorization parameters in the host confirmation surface or with `octoii proc approve <ticket>`. Pairing still requires an SAS check. Install and upgrade verify both the release signature and the binary digest.
 
+## Memory and scheduled work
+
+Builtin, Direct, and ACP receive bounded contextual Memory at turn startup. Pinned notes provide context and the remaining notes appear in a title index for later lookup. Repository scope is bound to the fingerprint captured at human workspace registration. Re-register an existing checkout to enroll its verified repository identity. Driver adapters use the Proc’s own context handoff and leave provider configuration files alone.
+
+`octoii schedule list --json` shows Session tasks and recent runs. Pass a specification file to `octoii schedule create`, or use `-` to read it from stdin. `pause`, `resume`, `run`, `history`, and `rm` take the schedule ID and `--session`. The `--grant-schedule` launch flag authorizes the Agent to request schedules. A periodic Agent schedule requires root Proc depth, at least 60 seconds between runs, and a bounded run budget or expiry. `octoii schedule webhook` accepts a signed envelope bound to the exact task. The scheduler deduplicates authenticated events and keeps the payload digest out of the task’s executable input.
+
+The local resident executes schedules under the source workspace’s authority. Recurring human-owned Spawn tasks and Script tasks that launch a Proc reuse a dedicated Session. Agent-owned tasks retain their source Session and ancestry. A Notify run records its receipt in the source Session and can raise a silent reminder in the connected desktop. Remote placement requires an enrolled scheduler authority.
+
+A scheduled TypeScript preflight can call `tools.proc.status` with an exact local Proc instance in the source Session. It can return quietly or call `tools.proc.spawn` once. Quiet runs record history without creating a Session or raising a notification.
+
+Profile scripts declare shortcuts, picker data, and schedules through the generated `octoii.d.ts`. Use `octoii config check` to evaluate the confined graph before approval. Disk edits take effect after the host reviews the checked graph. A Proc needs `RequestScriptChange` to propose a source change, and a separate human signs its exact diff in Auto and Full mode alike.
+
 ## Signed headless releases
 
 Place each package at `<profile>/releases/<arch>-<os>/octoii` with its signed `manifest.json`. The release build links the SHA-256-pinned Siphon archive supplied through `OCTOII_STATIC_SIPHON_ARCHIVE` and `OCTOII_STATIC_SIPHON_SHA256`. `OCTOII_BUILD_RELEASE_VERSION` sets the version reported by that executable. Use `tools/sign_release.swift` on the signing host to sign the built binary with the publisher key in its Keychain. The verifier contains the matching public key.

@@ -415,10 +415,15 @@ pub struct LocalProcState {
 #[serde(default)]
 pub struct SpawnRequest {
     pub program: String,
+    pub profile: Option<String>,
+    pub inherit_access: bool,
+    /// Resolved by the resident from the chosen role before driver admission.
+    #[serde(skip)]
+    pub resolved_role: Option<Box<AgentProfile>>,
     pub args: Vec<String>,
     pub kind: ProcKind,
     pub name: Option<String>,
-    pub budget: ProcBudget,
+    pub budget: Option<ProcBudget>,
     pub isolation: ProcIsolation,
     pub driver: DriverKind,
     pub context: ContextMode,
@@ -438,19 +443,6 @@ pub enum Cascade {
     #[default]
     No,
     All,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ScheduleRequest {
-    Wake {
-        target: ProcInstance,
-        at_ms: u64,
-    },
-    Independent {
-        session: SessionId,
-        spec: Box<SpawnRequest>,
-        at_ms: u64,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -741,6 +733,17 @@ pub struct WorktreeDiff {
 /// Local callers share these authenticated operation envelopes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Syscall {
+    Preferences,
+    SetPreferences(crate::Preferences),
+    ScriptEdit {
+        path: String,
+        contents: Option<String>,
+    },
+    ApprovedConfig,
+    ApproveConfig {
+        digest: [u8; 32],
+    },
+
     WorkspaceRegister {
         path: PathBuf,
         #[serde(default)]
@@ -822,8 +825,8 @@ pub enum Syscall {
         target: ProcRef,
         spec: SpawnRequest,
     },
-    ScheduleCreate {
-        schedule: ScheduleRequest,
+    Schedule {
+        request: crate::schedule::ScheduleRequest,
     },
     SearchEntries {
         query: String,
@@ -889,6 +892,9 @@ pub enum Syscall {
     Peer {
         request: super::peer::PeerRequest,
     },
+    Memory {
+        request: super::memory::MemoryRequest,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -899,6 +905,10 @@ pub struct HostStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SyscallReply {
+    Schedule(crate::schedule::ScheduleReply),
+    Preferences(crate::Preferences),
+    ApprovedConfig(Option<Vec<u8>>),
+
     HostStatus(HostStatus),
     ArtifactData(Vec<u8>),
     WorktreeDiff(WorktreeDiff),
@@ -921,10 +931,12 @@ pub enum SyscallReply {
     ToolValue { json: String },
     Approval(super::ApprovalTicket),
     ApprovalReview(super::ApprovalRequest),
+    ScriptApprovalReview(super::ApprovalRequest),
     PtySnapshotPublished(PtySnapshotReceipt),
     PtySnapshots(PtySnapshotPage),
     Waited(ProcWait),
     Peer(super::peer::PeerReply),
+    Memory(super::memory::MemoryReply),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

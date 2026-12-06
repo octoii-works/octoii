@@ -56,6 +56,8 @@ pub enum Capability {
     ReadPreview,
     CapturePreview,
     RequestPeerChange,
+    RequestScriptChange,
+    WriteMemory,
 }
 
 impl Capability {
@@ -70,6 +72,8 @@ impl Capability {
                 | Self::Configure
                 | Self::Schedule
                 | Self::RequestPeerChange
+                | Self::RequestScriptChange
+                | Self::WriteMemory
         )
     }
 }
@@ -163,6 +167,7 @@ pub enum ExecutorEntrance {
 pub enum Operation {
     ReadPeers,
     RequestPeerChange,
+    RequestScriptChange,
     RegisterWorkspace,
     CreateExecutor(ExecutorEntrance),
     ListProcesses,
@@ -174,6 +179,7 @@ pub enum Operation {
     ControlProc(ProcInstance),
     KillProc(ProcInstance),
     Wake(ProcInstance),
+    ScheduleSession(SessionId),
     ConfigureProc(ProcInstance),
     ReadArtifact(SessionId),
     WriteArtifact(SessionId),
@@ -183,6 +189,7 @@ pub enum Operation {
     ReadPreview(SessionId, ProcInstance),
     CapturePreview(SessionId, ProcInstance),
     ReadMemory,
+    WriteMemory,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -367,6 +374,7 @@ impl Gate {
         let (capability, target, session) = match operation {
             Operation::ReadPeers => (Capability::ReadSession, None, None),
             Operation::RequestPeerChange => (Capability::RequestPeerChange, None, None),
+            Operation::RequestScriptChange => (Capability::RequestScriptChange, None, None),
             Operation::ListProcesses => (Capability::ReadProcess, None, None),
             Operation::ListSessions => (Capability::ReadSession, None, None),
             Operation::ReadProfiles => (Capability::ReadProfiles, None, None),
@@ -376,6 +384,7 @@ impl Gate {
             Operation::ControlProc(target) => (Capability::ControlTerminal, Some(target), None),
             Operation::KillProc(target) => (Capability::KillProcess, Some(target), None),
             Operation::Wake(target) => (Capability::Schedule, Some(target), None),
+            Operation::ScheduleSession(session) => (Capability::Schedule, None, Some(session)),
             Operation::ConfigureProc(target) => (Capability::Configure, Some(target), None),
             Operation::ReadArtifact(session) => (Capability::ReadArtifact, None, Some(session)),
             Operation::WriteArtifact(session) => (Capability::WriteArtifact, None, Some(session)),
@@ -391,6 +400,7 @@ impl Gate {
                 (Capability::CapturePreview, Some(target), Some(session))
             }
             Operation::ReadMemory => (Capability::ReadMemory, None, None),
+            Operation::WriteMemory => (Capability::WriteMemory, None, None),
             _ => return Err(GateError::Unauthorized),
         };
         Self::require(actor, claims, capability)?;

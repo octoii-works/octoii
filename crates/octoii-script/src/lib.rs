@@ -4,6 +4,8 @@
 //! steps and memory; its clock and its random numbers the host's. Given the same times, seed, search binding and
 //! settlements, a script runs alike, as a host that replays it needs. A script stays on the thread it was started on.
 
+#[cfg(unix)]
+pub mod config;
 mod engine;
 mod typescript;
 
@@ -54,12 +56,16 @@ pub enum EntryPoint {
 
 /// Pinned ES modules keyed by the BLAKE3 digest of their original bytes.
 #[derive(Debug, Default)]
-pub struct ModuleCatalog(BTreeMap<String, String>);
+pub struct ModuleCatalog {
+    sources: BTreeMap<String, String>,
+    relative: bool,
+}
 
 impl ModuleCatalog {
     pub fn insert(&mut self, source: &str, format: SourceFormat) -> Result<String, Thrown> {
         let specifier = format!("blake3:{}", blake3::hash(source.as_bytes()));
-        let std::collections::btree_map::Entry::Vacant(entry) = self.0.entry(specifier.clone())
+        let std::collections::btree_map::Entry::Vacant(entry) =
+            self.sources.entry(specifier.clone())
         else {
             return Err(Thrown {
                 name: "ModuleError".into(),
@@ -227,7 +233,21 @@ impl<'a> Script<'a> {
         if host.limits.memory_max == 0 {
             return (empty, out_of_memory());
         }
-        let source = match prepare(source, options.format, options.entry, "script.js") {
+        let relative = options
+            .modules
+            .as_ref()
+            .is_some_and(|modules| modules.relative);
+        let filename = if relative {
+            c"scripts/init.ts"
+        } else {
+            c"script.js"
+        };
+        let source = match prepare(
+            source,
+            options.format,
+            options.entry,
+            filename.to_str().expect("ASCII entry name"),
+        ) {
             Ok(source) => source,
             Err(error) => return (empty, Progress::Threw(error)),
         };
@@ -258,6 +278,7 @@ impl<'a> Script<'a> {
                 binding,
                 load_module,
                 module_binding,
+                relative.then_some(normalize_module),
                 engine::Name::of(&HOST_TOOLS[..HOST_TOOLS.len() - 1]),
             )
         };
@@ -275,6 +296,7 @@ impl<'a> Script<'a> {
                 engine.as_ptr(),
                 engine::Name::of(&source),
                 options.entry == EntryPoint::Module,
+                filename.as_ptr(),
                 engine::Name::of(options.state.unwrap_or_default()),
                 time_ms,
                 options.call_base,
@@ -342,6 +364,17 @@ impl<'a> Script<'a> {
         // SAFETY: the engine and output slots are live for this call.
         unsafe { engine::engine_call_location(engine.as_ptr(), id, &raw mut line, &raw mut col) }
             .then_some((line, col))
+    }
+
+    #[cfg(unix)]
+    fn call_source(&self, id: u32) -> Option<String> {
+        let engine = self.engine?;
+        let mut source = Vec::new();
+        // SAFETY: the engine and destination outlive the callback.
+        unsafe {
+            engine::engine_call_source(engine.as_ptr(), id, push_text, (&raw mut source).cast())
+        };
+        source.pop()
     }
 
     /// Settles call `id`: with the JSON `Ok` holds, or rejected with an Error whose message `Err` holds. JSON that does
@@ -569,12 +602,62 @@ unsafe extern "C" fn load_module(
     else {
         return false;
     };
-    let Some(source) = catalog.0.get(name) else {
+    let Some(source) = catalog.sources.get(name) else {
         return false;
     };
     // SAFETY: the engine copies module bytes during the callback.
     unsafe { receive(to, source.as_ptr().cast(), source.len()) };
     true
+}
+
+unsafe extern "C" fn normalize_module(
+    base: engine::Name,
+    name: engine::Name,
+    receive: engine::TextFn,
+    to: *mut c_void,
+) -> bool {
+    // SAFETY: the host owns both C strings for this call.
+    let (Some(base), Some(name)) = (unsafe { base.as_str() }, unsafe { name.as_str() }) else {
+        return false;
+    };
+    if !(name.starts_with("./") || name.starts_with("../")) || name.len() > 240 {
+        return false;
+    }
+    let Some(base) = base.strip_prefix("scripts/") else {
+        return false;
+    };
+    let base = base.rsplit_once('/').map_or("", |(parent, _)| parent);
+    let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
+    for part in name.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.pop().is_some() => {}
+            part if valid_module_component(part) => parts.push(part),
+            _ => return false,
+        }
+    }
+    let Some(file) = parts.last() else {
+        return false;
+    };
+    if !file.ends_with(".ts") || file.ends_with(".d.ts") {
+        return false;
+    }
+    let normalized = format!("scripts/{}", parts.join("/"));
+    if normalized.len() >= 256 {
+        return false;
+    }
+    // SAFETY: the engine copies these bytes during the callback.
+    unsafe { receive(to, normalized.as_ptr().cast(), normalized.len()) };
+    true
+}
+
+fn valid_module_component(part: &str) -> bool {
+    !part.is_empty()
+        && part != "."
+        && part != ".."
+        && part
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
 /// The text of `len` bytes at `bytes`, as UTF-8, what is not read as U+FFFD.

@@ -193,6 +193,7 @@ pub enum StatusEntry {
         kind: NoticeKind,
         summary: String,
     },
+    Schedule(crate::schedule::ScheduleNotice),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

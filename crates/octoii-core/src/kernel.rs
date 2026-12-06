@@ -628,12 +628,16 @@ impl Kernel {
         let parent = claims
             .map(|claims| self.proc(claims.instance))
             .transpose()?;
-        if let Some(parent) = parent {
+        let requested = request.budget.take().unwrap_or_default();
+        let budget = if let Some(parent) = parent {
             if request.access_mode > parent.access_mode {
                 return Err(GateError::AccessEscalation);
             }
-            request.budget = self.delegated_budget(parent, &request.budget)?;
-        }
+            self.delegated_budget(parent, &requested)?
+        } else {
+            requested
+        };
+        request.budget = Some(budget.clone());
         if request.kind != ProcKind::Agent {
             request.granted_caps.clear();
         } else if let Some(claims) = claims {
@@ -642,10 +646,16 @@ impl Kernel {
                 Capability::Spawn,
                 Capability::SendInput,
                 Capability::KillProcess,
+                Capability::ReadMemory,
             ]
             .into_iter()
             .filter(|cap| claims.capabilities.contains(cap) && ceiling.contains(cap))
             .collect();
+        }
+        if let Some(role) = &request.resolved_role {
+            request
+                .granted_caps
+                .retain(|capability| role.requested_caps.contains(capability));
         }
         if self.procs.records.contains_key(&id)
             || request.name.as_deref().is_some_and(|name| {
@@ -685,7 +695,7 @@ impl Kernel {
             kind: request.kind,
             spawned_by,
             depth: parent.map_or(0, |row| row.depth() + 1),
-            budget: request.budget.clone(),
+            budget,
             isolation: request.isolation.clone(),
             host,
             driver: request.driver.clone(),
@@ -964,7 +974,10 @@ impl Kernel {
                 || policy.granted_caps.iter().any(|cap| {
                     !matches!(
                         cap,
-                        Capability::Spawn | Capability::SendInput | Capability::KillProcess
+                        Capability::Spawn
+                            | Capability::SendInput
+                            | Capability::KillProcess
+                            | Capability::ReadMemory
                     )
                 })
                 || parent.kind != ProcKind::Agent
@@ -1017,7 +1030,12 @@ fn validate_spawn(request: &SpawnRequest) -> Result<(), GateError> {
     {
         return Err(GateError::InvalidProcRef);
     }
-    if !valid_budget(&request.budget) || !valid_isolation(&request.isolation) {
+    if request
+        .budget
+        .as_ref()
+        .is_some_and(|budget| !valid_budget(budget))
+        || !valid_isolation(&request.isolation)
+    {
         return Err(GateError::InvalidRequest(
             "invalid process budget or isolation".into(),
         ));
@@ -1574,12 +1592,12 @@ mod tests {
             &human,
             HOME,
             SpawnRequest {
-                budget: ProcBudget {
+                budget: Some(ProcBudget {
                     max_concurrent_children: 2,
                     max_depth: 2,
                     max_total_spawns: 3,
                     idle_ttl_secs: Some(90),
-                },
+                }),
                 granted_caps: [
                     Capability::Spawn,
                     Capability::SendInput,
@@ -1593,11 +1611,11 @@ mod tests {
         .unwrap();
         let parent_caller = durable_principal(&kernel, parent);
         let child_request = SpawnRequest {
-            budget: ProcBudget {
+            budget: Some(ProcBudget {
                 max_depth: 3,
                 idle_ttl_secs: Some(120),
                 ..ProcBudget::default()
-            },
+            }),
             ..request(ProcKind::Agent, AccessMode::Ask)
         };
         let first =
@@ -1677,10 +1695,10 @@ mod tests {
             HOME,
             SpawnRequest {
                 granted_caps: caps.into(),
-                budget: ProcBudget {
+                budget: Some(ProcBudget {
                     max_depth: 3,
                     ..ProcBudget::default()
-                },
+                }),
                 ..request(ProcKind::Agent, AccessMode::Auto)
             },
             10,
@@ -1692,10 +1710,10 @@ mod tests {
             &root_caller,
             HOME,
             SpawnRequest {
-                budget: ProcBudget {
+                budget: Some(ProcBudget {
                     max_depth: 2,
                     ..ProcBudget::default()
-                },
+                }),
                 ..request(ProcKind::Agent, AccessMode::Auto)
             },
             11,

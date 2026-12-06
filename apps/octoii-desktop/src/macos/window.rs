@@ -6,6 +6,7 @@ mod frame_benchmark;
 
 use std::{
     cell::RefCell,
+    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -39,14 +40,15 @@ use octoii_client::rpc::{
 };
 use octoii_client::scoped_reader::ScopedReader;
 use octoii_core::{
-    DriverKind, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalActivityFrame, TerminalKey,
-    WorkspaceId,
+    DispatchId, DriverKind, ProcInstance, ProcRecord, ProcRef, SendReceipt, Syscall, SyscallReply,
+    TerminalActivityFrame, TerminalKey, WorkspaceId,
+    schedule::{ScheduleReply, ScheduleRequest, ScheduleRunStatus, ScheduleTarget, ScheduleView},
 };
 use octoii_ui::{
     approval::{
         HostSecuritySurface, mount_security_surface, security_active, security_surface_matches,
     },
-    chrome::{self, Intent, WindowMount},
+    chrome::{self, Intent, ToolCall, WindowMount},
     model::{NewPaneKind, RunMode, WorkspacePrefs},
 };
 use tokio::{
@@ -63,6 +65,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const VOLUME_REFRESH: Duration = Duration::from_millis(750);
 const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_REMINDER_RUNS: usize = 4096;
+const REMINDER_NOTIFICATION_ID: &str = "schedule-reminders";
 
 #[derive(Clone)]
 struct Wake;
@@ -82,6 +86,16 @@ enum PreparedReply {
 enum NativeEvent {
     Online,
     Offline,
+    ToolFinished {
+        window: WindowId,
+        id: u64,
+        result: Result<SyscallReply, String>,
+    },
+    Schedules {
+        rows: Vec<ScheduleView>,
+        now_ms: u64,
+        reminders: Option<ReminderBatch>,
+    },
     TerminalActivity {
         lease: Arc<AtomicBool>,
         frame: TerminalActivityFrame,
@@ -136,6 +150,10 @@ struct TerminalUpdate {
 }
 
 enum UserAction {
+    Tool {
+        window: WindowId,
+        call: ToolCall,
+    },
     EarlierTerminal {
         revision: u64,
         pane: PaneRef,
@@ -203,6 +221,8 @@ pub(super) struct DesktopHost {
     foreground: bool,
     activity: Option<Arc<AtomicBool>>,
     next_notification: Duration,
+    next_reminder: Duration,
+    pending_reminders: Option<ReminderBatch>,
     pending_capture: Option<PendingCapture>,
     pending_send: Option<(WindowId, ProcInstance)>,
     pending_configure: Option<(WindowId, ProcInstance, RunMode)>,
@@ -252,6 +272,8 @@ impl DesktopHost {
             foreground: false,
             activity: None,
             next_notification: Duration::ZERO,
+            next_reminder: Duration::ZERO,
+            pending_reminders: None,
             pending_capture: None,
             pending_send: None,
             pending_configure: None,
@@ -277,6 +299,7 @@ impl DesktopHost {
         } else {
             self.connected = false;
             self.activity = None;
+            self.pending_reminders = None;
             self.control = None;
             self.pending_capture = None;
             self.pending_send = None;
@@ -382,9 +405,10 @@ impl DesktopHost {
         } else if activity_wake {
             self.intent_actions(app, window)?;
         }
+        let reminder_wake = self.deliver_schedule_reminders(app, window)?;
         if let Some(pending) = self.pending_capture.take() {
             if pending.reply.is_closed() {
-                return Ok(None);
+                return Ok(reminder_wake);
             }
             let stamp = frames.presented(window).map(|frame| frame.stamp);
             match capture::freeze(&self.display, app, window, stamp, &pending.panes) {
@@ -409,7 +433,10 @@ impl DesktopHost {
                 }
             }
         }
-        Ok(self.pending_capture.is_some().then_some(PRESENT_POLL))
+        Ok(reminder_wake
+            .into_iter()
+            .chain(self.pending_capture.is_some().then_some(PRESENT_POLL))
+            .min())
     }
 
     fn terminal_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
@@ -509,6 +536,19 @@ impl DesktopHost {
     fn intent_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
         while let Some(intent) = chrome::take_intent(&self.display, app, window)? {
             let action = match intent {
+                Intent::Tool(call) => {
+                    let id = call.id;
+                    if !self.connected || !self.enqueue(UserAction::Tool { window, call }) {
+                        chrome::complete_tool(
+                            &self.display,
+                            app,
+                            window,
+                            id,
+                            Err(WindowError::WindowUnavailable.to_string()),
+                        )?;
+                    }
+                    continue;
+                }
                 Intent::Open {
                     session,
                     target,
@@ -645,6 +685,33 @@ impl DesktopHost {
         })?;
         self.next_notification = now + NOTIFICATION_INTERVAL;
         Ok(())
+    }
+
+    fn deliver_schedule_reminders(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+    ) -> Result<Option<Duration>, AppError> {
+        let Some(batch) = self.pending_reminders else {
+            return Ok(None);
+        };
+        if !self.connected
+            || self.window != Some(window)
+            || security_active(&self.display, app, window)?
+        {
+            self.pending_reminders = None;
+            return Ok(None);
+        }
+        let now = app.runtime().now();
+        if now < self.next_reminder {
+            return Ok(Some(self.next_reminder - now));
+        }
+        self.pending_reminders = None;
+        app.update_window(window, |w| {
+            w.notify_module(ScheduleNotification(batch.notification()))
+        })?;
+        self.next_reminder = now + NOTIFICATION_INTERVAL;
+        Ok(None)
     }
 
     fn confirm_full(
@@ -838,6 +905,8 @@ impl DesktopHost {
             NativeEvent::Online => self.connected = true,
             NativeEvent::Offline => {
                 self.connected = false;
+                self.pending_reminders = None;
+                chrome::disconnect_tools(&self.display, app, window)?;
                 self.clear_activity(app, window)?;
                 if let Some(pending) = self.full_confirmation.take()
                     && app.runtime().window(pending.window).is_some()
@@ -924,6 +993,35 @@ impl DesktopHost {
             }
             NativeEvent::DraftFinished(result) => {
                 octoii_ui::chrome::complete_submission(&self.display, app, window, result)?
+            }
+            NativeEvent::ToolFinished {
+                window: target,
+                id,
+                result,
+            } => {
+                if self.window == Some(target) && app.runtime().window(target).is_some() {
+                    chrome::complete_tool(&self.display, app, target, id, result)?;
+                }
+            }
+            NativeEvent::Schedules {
+                rows,
+                now_ms,
+                reminders,
+            } => {
+                chrome::publish_schedules(&self.display, app, window, rows, now_ms)?;
+                if let Some(batch) = reminders {
+                    if self.connected
+                        && self.window == Some(window)
+                        && !security_active(&self.display, app, window)?
+                    {
+                        self.pending_reminders = Some(match self.pending_reminders {
+                            Some(_) => ReminderBatch::Several,
+                            None => batch,
+                        });
+                    } else {
+                        self.pending_reminders = None;
+                    }
+                }
             }
             NativeEvent::SendFinished { instance, result } => {
                 if self
@@ -1306,6 +1404,7 @@ async fn run_display(
                 _ = serve(channel, sender) => {},
                 _ = submit(directory, daemon, &credential, sender, &mut actions.queued) => {},
                 _ = sync_follow(directory, &credential, sender, &mut actions.follow) => {},
+                _ = observe_schedules(directory, &credential, sender) => {},
                 _ = observe_terminal(directory, &credential, sender, &mut terminal.selection) => {},
                 _ = observe_terminal_activity(directory, &credential, sender) => {},
                 _ = control_terminal(directory, &credential, sender, &mut terminal.controls) => {},
@@ -1323,6 +1422,118 @@ async fn run_display(
             _ = tokio::time::sleep(RECONNECT_DELAY) => {},
         }
     }
+}
+
+async fn observe_schedules(
+    directory: &Path,
+    credential: &WindowCredential,
+    sender: &WakeSender,
+) -> Result<(), WindowError> {
+    let client = OctoiiClient::window(directory, credential);
+    let mut interval = tokio::time::interval(Duration::from_secs(3));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = None;
+    let mut edges = ReminderEdges::default();
+    loop {
+        interval.tick().await;
+        let request = Syscall::Schedule {
+            request: ScheduleRequest::List { session: None },
+        };
+        if let Ok(Ok(SyscallReply::Schedule(ScheduleReply::List(rows)))) =
+            timeout(REQUEST_TIMEOUT, client.call_syscall(request)).await
+        {
+            let reminders = edges.observe(&rows);
+            let now_ms = wall_now_ms();
+            let minute = now_ms / 60_000;
+            if reminders.is_some()
+                || previous
+                    .as_ref()
+                    .is_none_or(|(old, time)| old != &rows || *time != minute)
+            {
+                previous = Some((rows.clone(), minute));
+                sender
+                    .send(NativeEvent::Schedules {
+                        rows,
+                        now_ms,
+                        reminders,
+                    })
+                    .await?;
+            }
+        } else {
+            edges = ReminderEdges::default();
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReminderBatch {
+    One,
+    Several,
+}
+
+impl ReminderBatch {
+    fn notification(self) -> LocalNotification {
+        let mut notification = LocalNotification::new(REMINDER_NOTIFICATION_ID, "Octoii");
+        notification.body = Some(
+            match self {
+                Self::One => "A scheduled reminder is due.",
+                Self::Several => "Several scheduled reminders are due.",
+            }
+            .into(),
+        );
+        notification.sound = NotificationSound::Silent;
+        notification
+    }
+}
+
+#[derive(Default)]
+struct ReminderEdges {
+    observed: Option<BTreeSet<DispatchId>>,
+}
+
+impl ReminderEdges {
+    fn observe(&mut self, rows: &[ScheduleView]) -> Option<ReminderBatch> {
+        let mut done = BTreeSet::new();
+        let mut batch = None;
+        for row in rows {
+            let notify = matches!(row.schedule.target, ScheduleTarget::Notify { .. });
+            for run in row
+                .recent
+                .iter()
+                .filter(|run| run.status == ScheduleRunStatus::Done)
+            {
+                if !done.insert(run.id) {
+                    continue;
+                }
+                if done.len() > MAX_REMINDER_RUNS {
+                    // An incomplete baseline would cause replay on the next poll.
+                    self.observed = None;
+                    return None;
+                }
+                if notify
+                    && self
+                        .observed
+                        .as_ref()
+                        .is_some_and(|observed| !observed.contains(&run.id))
+                {
+                    batch = Some(match batch {
+                        None => ReminderBatch::One,
+                        Some(_) => ReminderBatch::Several,
+                    });
+                }
+            }
+        }
+        self.observed = Some(done);
+        batch
+    }
+}
+
+fn wall_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or_default()
 }
 
 struct ActivityLease(Arc<AtomicBool>);
@@ -1625,6 +1836,22 @@ async fn submit(
     let client = OctoiiClient::window(directory, credential);
     while let Some(action) = actions.recv().await {
         let result = match action {
+            UserAction::Tool { window, call } => {
+                let id = call.id;
+                let result = match timeout(
+                    REQUEST_TIMEOUT,
+                    client.call_syscall(call.into_syscall(wall_now_ms())),
+                )
+                .await
+                {
+                    Ok(result) => result.map_err(|error| error.to_string()),
+                    Err(_) => Err("The daemon did not reply.".into()),
+                };
+                sender
+                    .send(NativeEvent::ToolFinished { window, id, result })
+                    .await?;
+                continue;
+            }
             UserAction::EarlierTerminal {
                 revision,
                 pane,
@@ -1881,7 +2108,7 @@ async fn cli_output(directory: &Path, daemon: &Path, args: &[&str]) -> Result<Ve
 mod tests {
     use super::*;
     use octara_inspect::HeadlessDriver;
-    use octara_modules::notifications::{self, PermissionStatus};
+    use octara_modules::notifications::{self, CancelNotification, PermissionStatus};
     use octoii_core::{
         HostId, ProcId, ProcState, SessionRecord, TerminalActivity, TerminalMetadata,
         TerminalNotice, TerminalProgramState, TerminalProgramStatus,
@@ -1896,6 +2123,152 @@ mod tests {
 
     fn notification_id(target: ProcInstance) -> String {
         format!("proc-{}-{}", target.proc_id, target.instance_gen)
+    }
+
+    #[test]
+    fn schedule_reminder_edges_require_a_new_done_notify_dispatch() {
+        use octoii_core::schedule::{Schedule, ScheduleId, ScheduleRun, ScheduleSource, Trigger};
+
+        let row = |id, target, runs| ScheduleView {
+            schedule: Schedule {
+                id: ScheduleId([id; 16]),
+                session: SessionId([1; 16]),
+                title: "Fixture".into(),
+                host: HostId([1; 32]),
+                trigger: Trigger::Once { at_ms: 1 },
+                target,
+                policy: Default::default(),
+                source: ScheduleSource::User,
+                enabled: true,
+            },
+            next_at_ms: None,
+            runs: 0,
+            recent: runs,
+        };
+        let run = |id, status| ScheduleRun {
+            id: DispatchId([id; 16]),
+            scheduled_ms: 1,
+            observed_ms: 2,
+            status,
+        };
+        let mut rows = vec![
+            row(
+                1,
+                ScheduleTarget::Notify {
+                    title: "private title".into(),
+                    body: "private body".into(),
+                },
+                vec![
+                    run(1, ScheduleRunStatus::Done),
+                    run(2, ScheduleRunStatus::Queued),
+                ],
+            ),
+            row(
+                2,
+                ScheduleTarget::Script {
+                    source: "() => {}".into(),
+                },
+                Vec::new(),
+            ),
+        ];
+        let mut edges = ReminderEdges::default();
+        assert_eq!(edges.observe(&rows), None);
+        rows[1].recent.push(run(3, ScheduleRunStatus::Done));
+        assert_eq!(edges.observe(&rows), None);
+        rows[1].schedule.target = rows[0].schedule.target.clone();
+        assert_eq!(edges.observe(&rows), None);
+        rows[0].recent[1].status = ScheduleRunStatus::Done;
+        rows[0].recent.push(run(2, ScheduleRunStatus::Done));
+        assert_eq!(edges.observe(&rows), Some(ReminderBatch::One));
+        assert_eq!(edges.observe(&rows), None);
+        rows[0].recent.extend([
+            run(4, ScheduleRunStatus::Done),
+            run(5, ScheduleRunStatus::Done),
+        ]);
+        assert_eq!(edges.observe(&rows), Some(ReminderBatch::Several));
+        assert_eq!(ReminderEdges::default().observe(&rows), None);
+        assert_eq!(
+            ReminderBatch::One.notification().sound,
+            NotificationSound::Silent
+        );
+    }
+
+    #[test]
+    fn native_schedule_delivery_coalesces_and_drops_reminders_under_security() {
+        let display = WindowMount::default();
+        let notifications = notifications::mock();
+        notifications.set_permission(PermissionStatus::Granted);
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(octoii_ui::app(display.clone()).with_module(notifications.clone()))
+            .unwrap()[0];
+        let mut host = DesktopHost::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            display.clone(),
+            TerminalMount::default(),
+            false,
+        );
+        host.window = Some(window);
+        host.event(driver.app_mut(), window, NativeEvent::Online)
+            .unwrap();
+        let publish = |host: &mut DesktopHost, driver: &mut HeadlessDriver| {
+            host.event(
+                driver.app_mut(),
+                window,
+                NativeEvent::Schedules {
+                    rows: Vec::new(),
+                    now_ms: 0,
+                    reminders: Some(ReminderBatch::One),
+                },
+            )
+            .unwrap();
+        };
+        let secure = |driver: &mut HeadlessDriver, enabled: bool| {
+            let surface =
+                enabled.then(|| HostSecuritySurface::new(|_| octara::prelude::text("Approval")));
+            mount_security_surface(&display, driver.app_mut(), window, surface).unwrap();
+        };
+
+        secure(&mut driver, true);
+        publish(&mut host, &mut driver);
+        secure(&mut driver, false);
+        assert_eq!(
+            host.deliver_schedule_reminders(driver.app_mut(), window)
+                .unwrap(),
+            None
+        );
+        assert!(!notifications.delivered(REMINDER_NOTIFICATION_ID));
+
+        publish(&mut host, &mut driver);
+        publish(&mut host, &mut driver);
+        assert_eq!(host.pending_reminders, Some(ReminderBatch::Several));
+        host.deliver_schedule_reminders(driver.app_mut(), window)
+            .unwrap();
+        assert!(notifications.delivered(REMINDER_NOTIFICATION_ID));
+        driver
+            .app_mut()
+            .update_window(window, |w| {
+                w.notify_module(CancelNotification {
+                    id: REMINDER_NOTIFICATION_ID.into(),
+                })
+            })
+            .unwrap();
+
+        publish(&mut host, &mut driver);
+        assert_eq!(
+            host.deliver_schedule_reminders(driver.app_mut(), window)
+                .unwrap(),
+            Some(NOTIFICATION_INTERVAL)
+        );
+        secure(&mut driver, true);
+        driver.advance_to(NOTIFICATION_INTERVAL).unwrap();
+        host.deliver_schedule_reminders(driver.app_mut(), window)
+            .unwrap();
+        secure(&mut driver, false);
+        host.deliver_schedule_reminders(driver.app_mut(), window)
+            .unwrap();
+        assert!(!notifications.delivered(REMINDER_NOTIFICATION_ID));
     }
 
     #[test]

@@ -9,8 +9,11 @@ pub mod gate;
 mod host_contact;
 pub mod kernel;
 pub mod llm;
+pub mod memory;
 pub mod peer;
+pub mod preferences;
 mod remote;
+pub mod schedule;
 pub mod secrets;
 pub mod syscall;
 pub mod verify;
@@ -23,3 +26,5 @@ pub use gate::*;
 pub use host_contact::{EndpointCandidate, HostContact, HostContactError, HostProfile};
 pub use kernel::*;
 pub use syscall::*;
+
+pub use preferences::{Preferences, SecurityPreferences};

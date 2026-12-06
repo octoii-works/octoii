@@ -113,7 +113,7 @@ impl Shell {
             .child(
                 button("Commands")
                     .ghost()
-                    .tooltip("Command palette · ⇧⌘P")
+                    .tooltip("Command palette · ⇧⌘K")
                     .on_tap(move |w| self.run(w, Action::Palette))
                     .build()
                     .visible_when(move |r: &mut ReadCx<'_>| {
@@ -182,10 +182,12 @@ impl Shell {
                 )
             },
             move |b| {
-                picker::navigation(b, self)
+                vstack()
                     .fill_height()
                     .width(240)
                     .test_id("session-sidebar")
+                    .child(picker::navigation(b, self).grow(1.).min_height(0))
+                    .child(self.tools_anchor())
             },
         )
     }
@@ -647,11 +649,12 @@ impl Shell {
             ))
             .child(show(
                 move |r| {
-                    r.with(self.state, |state| {
-                        state.window.zoomed_pane().is_some()
-                            || state.peek_open()
-                            || state.window.overlay().is_some()
-                    })
+                    r.with(self.tools, tools::Tools::in_peek)
+                        || r.with(self.state, |state| {
+                            state.window.zoomed_pane().is_some()
+                                || state.peek_open()
+                                || state.window.overlay().is_some()
+                        })
                 },
                 move |b| {
                     b.on_chord(

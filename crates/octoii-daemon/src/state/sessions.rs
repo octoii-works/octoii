@@ -25,6 +25,7 @@ impl StateStore {
     ) -> Result<Self> {
         let private = profile.directory().join(PROFILE_DIR);
         files::private_directory(&private).map_err(host_error)?;
+        files::private_directory(&profile.directory().join("scripts")).map_err(host_error)?;
         if private
             .join("volumes/volumes.v1")
             .try_exists()
@@ -78,6 +79,7 @@ impl StateStore {
             hub_approvers: BTreeMap::new(),
             enrollment,
             roster_retry_ms: 0,
+            memory: super::memory::MemoryMaintenance::new(profile.host_id()),
             issue_desktop_read: Box::new(profile.desktop_read_issuer(read_public)),
             read_grants,
             private,

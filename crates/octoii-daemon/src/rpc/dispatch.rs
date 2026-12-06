@@ -35,6 +35,24 @@ pub(crate) async fn connection(
                 .observe_terminal_activity(wire, credential, closing)
                 .await
         }
+        RpcCall::Syscall(call)
+            if matches!(credential, RpcCredential::Window(_)) && display_tool(&call) =>
+        {
+            let RpcCredential::Window(token) = credential else {
+                unreachable!()
+            };
+            let Some(mut active) = window.viewer_lifetime(&token) else {
+                return stream::send_reply(&mut wire, Err(RpcError::Unauthorized)).await;
+            };
+            let principal = CallerPrincipal::human_root();
+            let result = tokio::select! {
+                biased;
+                _ = closing.changed() => return Ok(()),
+                _ = active.changed() => return Ok(()),
+                result = manager.call(&principal, call) => result,
+            };
+            stream::send_reply(&mut wire, result).await
+        }
         RpcCall::Syscall(call) => {
             let cancel_on_disconnect = matches!(call, Syscall::Wait { .. });
             let result = tokio::select! {
@@ -133,6 +151,41 @@ pub(crate) async fn connection(
         }
         call => window.dispatch(wire, credential, call, closing).await,
     }
+}
+
+fn display_tool(call: &Syscall) -> bool {
+    use octoii_core::schedule::ScheduleRequest;
+
+    matches!(
+        call,
+        Syscall::Memory { .. }
+            | Syscall::Preferences
+            | Syscall::ApprovedConfig
+            | Syscall::ApproveConfig { .. }
+            | Syscall::Schedule {
+                request: ScheduleRequest::List { .. }
+                    | ScheduleRequest::Create { .. }
+                    | ScheduleRequest::SetEnabled { .. }
+                    | ScheduleRequest::Run { .. }
+                    | ScheduleRequest::Remove { .. }
+            }
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn display_tool_allowlist_excludes_other_host_authority() {
+    use octoii_core::schedule::ScheduleRequest;
+
+    assert!(display_tool(&Syscall::Schedule {
+        request: ScheduleRequest::List { session: None }
+    }));
+    assert!(display_tool(&Syscall::ApproveConfig { digest: [0; 32] }));
+    assert!(!display_tool(&Syscall::SetPreferences(Default::default())));
+    assert!(!display_tool(&Syscall::ScriptEdit {
+        path: "init.ts".into(),
+        contents: None
+    }));
 }
 
 async fn remote_terminal(

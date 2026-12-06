@@ -441,7 +441,7 @@ async fn verify_source(source: &WorkspaceRegistration) -> io::Result<WorkspaceId
     Ok(identity)
 }
 
-fn git(directory: &Path, args: &[&str]) -> Command {
+pub(super) fn git(directory: &Path, args: &[&str]) -> Command {
     let mut command = Command::new("git");
     command
         .env_clear()

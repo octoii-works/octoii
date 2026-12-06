@@ -478,7 +478,7 @@ pub struct ProcRecord {
 
 | 驱动类别 | 定位与代表 | 维护主体 | 接入形态 |
 | --- | --- | --- | --- |
-| **`Pty`** | 任意 CLI/TUI Agent（`pi`、`aider`、新出的任意 CLI）、`zsh`、`nvim`、dev server、调试器 | **零代码，开箱即用** | 直接命令，或 `~/.config/octoii/agents/<name>.md`（frontmatter 声明 `command`、`description`、`submit`、`stop`、`requested_caps`；正文为开场指令） |
+| **`Pty`** | 任意 CLI/TUI Agent（`pi`、`aider`、新出的任意 CLI）、`zsh`、`nvim`、dev server、调试器 | **零代码，开箱即用** | 直接命令，或 `~/.octoii/agents/<name>.md`（frontmatter 声明 `command`、`description`、`submit`、`stop`、`requested_caps`；正文为开场指令） |
 | **`Acp`** | `agy acp`、`opencode`、`gemini`、`goose`、`kimi`、`kiro` 及社区自研 Agent | **官方内置方言 + 开源社区共建**（`octoii-harness-acp` / `octoii-extensions`） | `AcpDialect` / `driver.toml` 清单 + **ACP v2 优先协商，兼容稳定 ACP v1**（stdio；首个 `initialize` 请求发送 `protocolVersion = 2`，按对端确认版本选用类型化会话。仅在明确返回 v1 时降级，拒绝未知版本） |
 | **`Direct`** | **Codex (`app-server`)**、**Claude Code (`stream-json`)** | **官方深度定制（严格控制在 2 个专有协议）** | 专有协议深度集成：多路复用、原生 `steer`/队列、精确步骤 Diff、跨 Host `Handoff` |
 | **`Builtin`** | **`BuiltinAgentDriver`**（内置 ReAct 驱动） | **官方内置核心** | 进程内直连 `Syscall`，提供确定性 `Checkpoint`/`Rewind` 与 `octoii-script` 多天耐久工作流 |
@@ -571,7 +571,7 @@ pub trait StructuredSurface {
 
 ### 5.4 统一角色文件（`agents/*.md`）、精简配置轴、引导词装配与双层权限交集
 
-1. **全 OS 唯一角色文件（`~/.config/octoii/agents/<name>.md`）**：
+1. **角色文件（用户级 `~/.octoii/agents/<name>.md` 与注册仓库的 `.octoii/agents/<name>.md`）**：
    - frontmatter 写 `command:` 即为 `Pty` 角色（可附 `submit` / `stop` / `sync_snapshot`），写 `driver: codex | claude | builtin | acp:<id>`（如 `acp:agy`、`acp:opencode`）即为结构化角色；正文即角色开场/追加指令。
    - **声明与授权分离**：角色文件里的 `requested_caps` / `sync_snapshot` **仅为能力请求声明**，实际生效的能力边界必须来自**宿主机显式授权与当前 `AccessMode` 交集**（防止仓库/第三方角色文件自授高权）。
 2. **4 个核心旋钮 + 极简 `extra` 透传**：
