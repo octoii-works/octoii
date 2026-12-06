@@ -1,5 +1,8 @@
 use octara::{WriteCx, declarative::ScenePacket};
-use octoii_client::rpc::{MountedBlock, WindowError, scene::check_static_packet};
+use octoii_client::{
+    rpc::{MountedBlock, WindowError},
+    scene::check_static_packet,
+};
 use octoii_core::{CallerPrincipal, GateError, Operation, SessionId};
 use serde::Deserialize;
 use serde_json::json;

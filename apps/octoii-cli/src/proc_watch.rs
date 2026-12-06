@@ -1,20 +1,45 @@
 use std::{
-    collections::BTreeMap,
     fmt::Write as _,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
+    sync::Arc,
     time::Duration,
 };
 
 use octoii_client::rpc::{EntryFrame, OctoiiClient};
 use octoii_core::{
-    DriverKind, EntryApply, EntryBody, EntryDelta, EntryKey, EntryPosition, EntryProjection,
-    MessageRole, ProcAction, ProcEntry, ProcRef, StatusEntry, Syscall, SyscallReply,
+    EntryApply, EntryDelta, EntryPosition, EntryProjection, ProcEntry, ProcInstance, ProcRecord,
+    ProcRef, SendReceipt, Syscall, SyscallReply,
 };
 use serde::Serialize;
+use tokio::sync::mpsc;
 
 use super::{Result, invalid_reply};
 
+#[path = "proc_watch/directives.rs"]
+mod directives;
+#[path = "proc_watch/inline.rs"]
+mod inline;
+
 const RETRY: Duration = Duration::from_millis(250);
+
+pub(super) enum Update {
+    Committed(ProcEntry),
+    Live(Vec<ProcEntry>),
+    Procs(Arc<[ProcRecord]>),
+    Status(String),
+    Receipt(std::result::Result<(), String>),
+    End,
+}
+
+pub(super) enum Command {
+    Send(String),
+}
+
+enum Event {
+    Live(EntryDelta),
+    Committed { seq: u64, item: ProcEntry },
+    Resync,
+}
 
 pub(super) async fn run(
     client: &OctoiiClient,
@@ -22,7 +47,12 @@ pub(super) async fn run(
     after: Option<u64>,
     json: bool,
 ) -> Result<()> {
-    match follow(client, target, after, json, &mut io::stdout()).await {
+    let outcome = if !json && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        interactive(client, target, after).await
+    } else {
+        machine(client, target, after, &mut io::stdout()).await
+    };
+    match outcome {
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
@@ -30,42 +60,38 @@ pub(super) async fn run(
         {
             Ok(())
         }
-        result => result,
+        Err(error) => Err(io::Error::other(clean(&error.to_string())).into()),
+        Ok(()) => Ok(()),
     }
+}
+
+async fn watched_proc(client: &OctoiiClient, target: ProcRef) -> Result<ProcRecord> {
+    let SyscallReply::Process(proc) = client.call_syscall(Syscall::Get { target }).await? else {
+        return Err(invalid_reply());
+    };
+    if !proc.driver.has_entries() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "proc watch requires a structured process. For a PTY use proc attach.",
+        )
+        .into());
+    }
+    Ok(proc)
 }
 
 async fn follow(
     client: &OctoiiClient,
-    target: ProcRef,
+    instance: ProcInstance,
     mut after: Option<u64>,
-    json: bool,
-    output: &mut impl Write,
+    mut emit: impl AsyncFnMut(Event, &EntryProjection) -> Result<()>,
 ) -> Result<()> {
-    let SyscallReply::Process(proc) = client.call_syscall(Syscall::Get { target }).await? else {
-        return Err(invalid_reply());
-    };
-    if matches!(proc.driver, DriverKind::Pty { .. }) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Use proc attach to watch a terminal process",
-        )
-        .into());
-    }
     let mut projection = EntryProjection::default();
-    let mut renderer = Renderer::default();
     loop {
-        let mut frames = client.observe_entries(proc.instance(), after).await?;
+        let mut frames = client.observe_entries(instance, after).await?;
         loop {
             match frames.next_frame().await? {
                 Some(EntryFrame::Live(delta)) => match projection.apply_live(delta.clone()) {
-                    EntryApply::Updated if json => {
-                        write_json_line(output, &LiveEntry { live: &delta })?;
-                    }
-                    EntryApply::Updated => {
-                        if let Some(item) = projection.get(&delta.key) {
-                            renderer.write_live(output, item)?;
-                        }
-                    }
+                    EntryApply::Updated => emit(Event::Live(delta), &projection).await?,
                     EntryApply::Unchanged => {}
                     EntryApply::Gap => break,
                 },
@@ -79,29 +105,17 @@ async fn follow(
                         entry_offset: 0,
                     };
                     if projection.apply_committed(position, item.clone()) == EntryApply::Updated {
-                        if json {
-                            write_json(output, seq, &item)?;
-                        } else {
-                            renderer.write_committed(output, &item)?;
-                        }
+                        emit(Event::Committed { seq, item }, &projection).await?;
                     }
                 }
                 Some(EntryFrame::ResyncRequired) => break,
-                Some(frame @ (EntryFrame::ColdGap | EntryFrame::Ended)) => {
-                    renderer.finish_line(output)?;
-                    renderer.flush_exploration(output)?;
-                    output.flush()?;
-                    if frame == EntryFrame::ColdGap {
-                        return Err(io::Error::other(
-                            "Older entries is unavailable in this snapshot",
-                        )
-                        .into());
-                    }
-                    return Ok(());
+                Some(EntryFrame::Ended) => return Ok(()),
+                Some(EntryFrame::ColdGap) => {
+                    return Err(
+                        io::Error::other("Older entries are unavailable in this snapshot").into(),
+                    );
                 }
                 None => {
-                    renderer.finish_line(output)?;
-                    output.flush()?;
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "The entry stream ended before final delivery",
@@ -109,25 +123,155 @@ async fn follow(
                     .into());
                 }
             }
-            output.flush()?;
         }
         projection.discard_live();
-        renderer.finish_line(output)?;
-        if json {
-            write_json_line(
-                output,
-                &ResyncEvent {
-                    resync_required: true,
-                },
-            )?;
-        }
-        output.flush()?;
+        emit(Event::Resync, &projection).await?;
         tokio::time::sleep(RETRY).await;
     }
 }
 
+async fn machine(
+    client: &OctoiiClient,
+    target: ProcRef,
+    after: Option<u64>,
+    output: &mut impl Write,
+) -> Result<()> {
+    let proc = watched_proc(client, target).await?;
+    follow(client, proc.instance(), after, async |event, _| {
+        match event {
+            Event::Live(delta) => write_json_line(output, &LiveEntry { live: &delta })?,
+            Event::Committed { seq, item } => write_json(output, seq, &item)?,
+            Event::Resync => write_json_line(
+                output,
+                &ResyncEvent {
+                    resync_required: true,
+                },
+            )?,
+        }
+        output.flush()?;
+        Ok(())
+    })
+    .await
+}
+
+async fn interactive(client: &OctoiiClient, target: ProcRef, after: Option<u64>) -> Result<()> {
+    let proc = watched_proc(client, target).await?;
+    let instance = proc.instance();
+    let host_proc = proc.clone();
+    let (updates, incoming) = mpsc::channel(32);
+    let (commands, outgoing) = mpsc::channel(8);
+    send_update(&updates, Update::Procs(Arc::from([proc.clone()]))).await?;
+    let mut host = tokio::task::spawn_blocking(move || inline::run(host_proc, incoming, commands));
+
+    let stream = async {
+        let result = follow(client, instance, after, async |event, projection| {
+            let update = match event {
+                Event::Committed { item, .. } => Update::Committed(item),
+                Event::Live(_) => {
+                    // Only the newest items belong in a small live zone. The
+                    // full entries still go to native history after commit.
+                    let entries: Vec<_> = projection.provisional_entries().collect();
+                    let start = entries.len().saturating_sub(12);
+                    Update::Live(
+                        entries[start..]
+                            .iter()
+                            .map(|entry| (*entry).clone())
+                            .collect(),
+                    )
+                }
+                Event::Resync => Update::Live(Vec::new()),
+            };
+            send_update(&updates, update).await
+        })
+        .await;
+        if let Err(error) = &result {
+            let _ = send_update(&updates, Update::Status(clean(&error.to_string()))).await;
+        }
+        let _ = send_update(&updates, Update::End).await;
+        result
+    };
+    let input = handle_commands(client, instance, outgoing, &updates);
+    let status = track_procs(client, proc, &updates);
+    tokio::pin!(stream, input, status);
+    // The stream owns its partial reads. Other input and polling futures can
+    // run while it is quiet without cancelling a frame read.
+    tokio::select! {
+        biased;
+        result = &mut stream => {
+            host.await??;
+            result
+        }
+        result = &mut host => Ok(result??),
+        () = &mut input => Ok(host.await??),
+        () = &mut status => Ok(host.await??),
+    }
+}
+
+async fn send_update(channel: &mpsc::Sender<Update>, update: Update) -> Result<()> {
+    channel.send(update).await.map_err(|_| {
+        io::Error::new(io::ErrorKind::BrokenPipe, "Terminal companion has closed").into()
+    })
+}
+
+async fn handle_commands(
+    client: &OctoiiClient,
+    instance: ProcInstance,
+    mut commands: mpsc::Receiver<Command>,
+    updates: &mpsc::Sender<Update>,
+) {
+    while let Some(Command::Send(text)) = commands.recv().await {
+        let receipt = match client
+            .call_syscall(Syscall::SendExact {
+                target: instance,
+                text,
+            })
+            .await
+        {
+            Ok(SyscallReply::Sent(SendReceipt::Queued)) => Ok(()),
+            Ok(_) => Err("The process did not queue the input".into()),
+            Err(error) => Err(clean(&error.to_string())),
+        };
+        if send_update(updates, Update::Receipt(receipt))
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+async fn track_procs(client: &OctoiiClient, proc: ProcRecord, updates: &mpsc::Sender<Update>) {
+    let mut previous = vec![proc.clone()];
+    let mut poll = tokio::time::interval(Duration::from_secs(1));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        poll.tick().await;
+        let reply = client
+            .call_syscall(Syscall::List {
+                session: Some(proc.session_id),
+            })
+            .await;
+        let Ok(SyscallReply::Processes(records)) = reply else {
+            continue;
+        };
+        let records: Vec<_> = records
+            .into_iter()
+            .filter(|record| record.session_id == proc.session_id)
+            .collect();
+        if records != previous {
+            if send_update(updates, Update::Procs(Arc::from(records.clone())))
+                .await
+                .is_err()
+            {
+                return;
+            }
+            previous = records;
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct Event<'a> {
+struct CommittedEntry<'a> {
     seq: u64,
     item: &'a ProcEntry,
 }
@@ -143,7 +287,7 @@ struct ResyncEvent {
 }
 
 fn write_json(output: &mut impl Write, seq: u64, item: &ProcEntry) -> Result<()> {
-    write_json_line(output, &Event { seq, item })
+    write_json_line(output, &CommittedEntry { seq, item })
 }
 
 fn write_json_line(output: &mut impl Write, event: &impl Serialize) -> Result<()> {
@@ -160,127 +304,6 @@ fn write_json_line(output: &mut impl Write, event: &impl Serialize) -> Result<()
     Ok(())
 }
 
-#[derive(Default)]
-struct Renderer {
-    exploration: usize,
-    printed: BTreeMap<EntryKey, String>,
-    line: Option<EntryKey>,
-}
-
-impl Renderer {
-    fn write_live(&mut self, output: &mut impl Write, item: &ProcEntry) -> io::Result<()> {
-        let EntryBody::Message {
-            role: MessageRole::Assistant,
-            markdown,
-        } = &item.body
-        else {
-            return Ok(());
-        };
-        self.printed.retain(|key, _| key.run_id == item.key.run_id);
-        let prefix = self.printed.get(&item.key).map_or("", String::as_str);
-        let Some(suffix) = markdown
-            .strip_prefix(prefix)
-            .filter(|suffix| !suffix.is_empty())
-        else {
-            return Ok(());
-        };
-        if self.line.as_ref() != Some(&item.key) {
-            self.finish_line(output)?;
-            self.flush_exploration(output)?;
-            self.line = Some(item.key.clone());
-        }
-        write!(output, "{}", clean(suffix))?;
-        self.printed
-            .entry(item.key.clone())
-            .or_default()
-            .push_str(suffix);
-        Ok(())
-    }
-
-    fn write_committed(&mut self, output: &mut impl Write, item: &ProcEntry) -> io::Result<()> {
-        if let Some(prefix) = self.printed.remove(&item.key)
-            && let EntryBody::Message { markdown, .. } = &item.body
-            && let Some(suffix) = markdown.strip_prefix(&prefix)
-        {
-            if !suffix.is_empty() {
-                if self.line.as_ref() != Some(&item.key) {
-                    self.finish_line(output)?;
-                }
-                writeln!(output, "{}", clean(suffix))?;
-                self.line = None;
-            } else if self.line.as_ref() == Some(&item.key) {
-                self.finish_line(output)?;
-            }
-            return Ok(());
-        }
-        self.finish_line(output)?;
-        self.write_body(output, &item.body)
-    }
-
-    fn finish_line(&mut self, output: &mut impl Write) -> io::Result<()> {
-        if self.line.take().is_some() {
-            writeln!(output)?;
-        }
-        Ok(())
-    }
-
-    fn flush_exploration(&mut self, output: &mut impl Write) -> io::Result<()> {
-        let count = std::mem::take(&mut self.exploration);
-        if count != 0 {
-            writeln!(output, "InspectOp steps: {count}")?;
-        }
-        Ok(())
-    }
-
-    fn write_body(&mut self, output: &mut impl Write, body: &EntryBody) -> io::Result<()> {
-        if let EntryBody::Action(ProcAction::Explore { operations, .. }) = body {
-            self.exploration += operations.len().max(1);
-            return Ok(());
-        }
-        self.flush_exploration(output)?;
-        match body {
-            EntryBody::Message { markdown, .. } => writeln!(output, "{}", clean(markdown)),
-            EntryBody::Reasoning { summary, .. } => {
-                if let Some(summary) = summary.as_deref().and_then(|text| text.lines().next()) {
-                    writeln!(output, "Reasoning · {}", clean(summary))?;
-                }
-                Ok(())
-            }
-            EntryBody::Plan(steps) => {
-                for step in steps {
-                    writeln!(output, "- {:?} · {}", step.state, clean(&step.label))?;
-                }
-                Ok(())
-            }
-            EntryBody::Action(ProcAction::Command { label, state, .. }) => {
-                writeln!(output, "Command · {:?} · {}", state, clean(label))
-            }
-            EntryBody::Action(ProcAction::ToolCall { name, state, .. }) => {
-                writeln!(output, "Tool · {:?} · {}", state, clean(name))
-            }
-            EntryBody::Action(ProcAction::FileEdit { files, state, .. }) => {
-                for file in files {
-                    writeln!(output, "Edit · {:?} · {}", state, clean(&file.path))?;
-                }
-                Ok(())
-            }
-            EntryBody::Action(ProcAction::Explore { .. }) => unreachable!("batched above"),
-            EntryBody::Interaction(request) => {
-                writeln!(output, "{:?} · {}", request.kind, clean(&request.summary))
-            }
-            EntryBody::Artifact(artifact) => {
-                writeln!(output, "Artifact · {}", clean(&artifact.title))
-            }
-            EntryBody::Status(StatusEntry::SubProc { label, .. }) => {
-                writeln!(output, "Subprocess · {}", clean(label))
-            }
-            EntryBody::Status(StatusEntry::Notice { kind, summary }) => {
-                writeln!(output, "{:?} · {}", kind, clean(summary))
-            }
-        }
-    }
-}
-
 fn clean(text: &str) -> String {
     text.chars()
         .filter(|ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
@@ -290,36 +313,7 @@ fn clean(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::{EntryId, EntryKey, ExecState, InspectOp, MessageRole, RunId};
-
-    #[test]
-    fn batches_exploration_and_never_emits_terminal_controls_in_text() {
-        let mut renderer = Renderer::default();
-        let mut output = Vec::new();
-        let read = EntryBody::Action(ProcAction::Explore {
-            operations: vec![InspectOp::Read {
-                path: "README.md".into(),
-            }],
-            state: ExecState::Completed,
-        });
-        renderer.write_body(&mut output, &read).unwrap();
-        renderer.write_body(&mut output, &read).unwrap();
-        assert!(output.is_empty());
-        renderer
-            .write_body(
-                &mut output,
-                &EntryBody::Message {
-                    role: MessageRole::Assistant,
-                    markdown: "# Result\n\x1b[?1049h\u{009d}".into(),
-                },
-            )
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "InspectOp steps: 2\n# Result\n[?1049h\n"
-        );
-    }
-
+    use octoii_core::{DriverKind, EntryBody, EntryId, EntryKey, MessageRole, RunId};
     #[test]
     fn json_preserves_the_event_without_writing_raw_terminal_controls() {
         let item = ProcEntry {
@@ -348,30 +342,59 @@ mod tests {
         assert_eq!(decoded["item"], serde_json::to_value(item).unwrap());
     }
 
-    #[test]
-    fn renders_the_live_prefix_and_committed_suffix_once() {
-        let mut item = ProcEntry {
-            key: EntryKey {
-                run_id: RunId("run".into()),
-                entry_id: EntryId("message".into()),
-            },
-            dispatch_id: None,
-            revision: 1,
-            body: EntryBody::Message {
-                role: MessageRole::Assistant,
-                markdown: "Live \u{1b}".into(),
-            },
+    #[tokio::test]
+    async fn composer_delivers_to_the_watched_generation_and_accepts_only_a_queued_receipt() {
+        use octoii_client::{
+            ipc::{read_frame, write_frame},
+            rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
         };
-        let mut output = Vec::new();
-        let mut renderer = Renderer::default();
-        renderer.write_live(&mut output, &item).unwrap();
-        renderer.write_live(&mut output, &item).unwrap();
-        assert_eq!(output, b"Live ");
-        if let EntryBody::Message { markdown, .. } = &mut item.body {
-            markdown.push_str("answer");
-        }
-        renderer.write_committed(&mut output, &item).unwrap();
-        assert_eq!(output, b"Live answer\n");
+        use octoii_core::ProcId;
+
+        let directory = tempfile::tempdir_in("/tmp").unwrap();
+        let socket = directory.path().join("p.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let client = OctoiiClient::new(socket, RpcCredential::Host([7; 32]));
+        let instance = ProcInstance {
+            proc_id: ProcId([9; 16]),
+            instance_gen: 8,
+        };
+        let (commands, incoming) = mpsc::channel(2);
+        let (updates, mut outgoing) = mpsc::channel(2);
+        let request = "Choice branch: [review]";
+        commands.send(Command::Send(request.into())).await.unwrap();
+        commands.send(Command::Send(request.into())).await.unwrap();
+        drop(commands);
+        let daemon = async {
+            for receipt in [SendReceipt::Written, SendReceipt::Queued] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let received: RpcRequest = read_frame(&mut stream).await.unwrap();
+                assert!(
+                    received.call
+                        == RpcCall::Syscall(Syscall::SendExact {
+                            target: instance,
+                            text: request.into(),
+                        })
+                );
+                write_frame(
+                    &mut stream,
+                    &RpcFrame::syscall(Ok(SyscallReply::Sent(receipt))),
+                )
+                .await
+                .unwrap();
+            }
+        };
+        tokio::join!(
+            handle_commands(&client, instance, incoming, &updates),
+            daemon
+        );
+        assert!(matches!(
+            outgoing.recv().await,
+            Some(Update::Receipt(Err(_)))
+        ));
+        assert!(matches!(
+            outgoing.recv().await,
+            Some(Update::Receipt(Ok(())))
+        ));
     }
 
     #[tokio::test]
@@ -488,7 +511,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), async {
             let (_, result) = tokio::join!(
                 responses,
-                follow(&client, alias.clone(), Some(5), true, &mut output)
+                machine(&client, alias.clone(), Some(5), &mut output)
             );
             result.unwrap();
         })

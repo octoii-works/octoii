@@ -2,21 +2,21 @@
 
 use octara::prelude::*;
 
-pub(super) fn metrics(lines: &str) -> Option<El> {
-    let mut grid = hstack()
+use crate::directives::{Chart, ChartKind, Metric, MetricStatus};
+
+pub(super) fn metrics(metrics: &[Metric]) -> El {
+    hstack()
         .fill_width()
         .min_width(0)
         .wrap(FlexWrap::Wrap)
-        .spacing(spacing_steps(2.0));
-    for row in rows(lines) {
-        let [label, value, detail] = row?;
-        let status_color = match detail.to_ascii_lowercase().as_str() {
-            "success" => ColorToken::Success,
-            "warning" => ColorToken::Warning,
-            "error" => ColorToken::Danger,
-            _ => ColorToken::LabelSecondary,
-        };
-        grid = grid.child(
+        .spacing(spacing_steps(2.0))
+        .children(metrics.iter().map(|metric| {
+            let status_color = match metric.status() {
+                Some(MetricStatus::Success) => ColorToken::Success,
+                Some(MetricStatus::Warning) => ColorToken::Warning,
+                Some(MetricStatus::Error) => ColorToken::Danger,
+                None => ColorToken::LabelSecondary,
+            };
             vstack()
                 .basis(spacing_steps(24.0))
                 .grow(1.0)
@@ -25,40 +25,30 @@ pub(super) fn metrics(lines: &str) -> Option<El> {
                 .spacing(spacing_steps(1.0))
                 .background(ColorToken::Surface)
                 .corner_radius(RadiusToken::Medium)
-                .child(wrapped_text(label.to_owned(), ColorToken::LabelSecondary))
-                .child(wrapped_text(value.to_owned(), ColorToken::Label))
-                .child(wrapped_text(detail.to_owned(), status_color)),
-        );
-    }
-    Some(grid)
+                .child(wrapped_text(
+                    metric.label.clone(),
+                    ColorToken::LabelSecondary,
+                ))
+                .child(wrapped_text(metric.value.clone(), ColorToken::Label))
+                .child(wrapped_text(metric.detail.clone(), status_color))
+        }))
 }
 
-pub(super) fn chart(kind: &str, title: Option<&str>, lines: &str) -> Option<El> {
-    let kind = match kind {
-        "bar" => ChartKind::Bar,
-        "line" => ChartKind::Line,
-        "spark" => ChartKind::Spark,
-        _ => return None,
-    };
-    let mut numbers = Vec::new();
-    let mut labels = Vec::new();
-    for row in rows(lines) {
-        let [label, number] = row?;
-        let value = number
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite())?;
-        numbers.push(value);
-        labels.push(format!("{label}, {number}"));
-    }
+pub(super) fn chart(chart: &Chart) -> El {
+    let kind = chart.kind;
+    let labels = chart
+        .points
+        .iter()
+        .map(|point| format!("{}, {}", point.label, point.number))
+        .collect::<Vec<_>>();
     let mut view = vstack()
         .min_width(0)
         .fill_width()
         .spacing(spacing_steps(1.0));
     let Some(first) = labels.first() else {
-        return Some(view);
+        return view;
     };
-    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    let title = chart.title.as_deref();
     if let Some(title) = title {
         view = view.child(wrapped_text(title.to_owned(), ColorToken::Label));
     }
@@ -71,36 +61,25 @@ pub(super) fn chart(kind: &str, title: Option<&str>, lines: &str) -> Option<El> 
     if let Some(last) = labels.last().filter(|_| labels.len() > 1) {
         captions = captions.child(wrapped_text(last.clone(), ColorToken::LabelSecondary));
     }
+    let numbers = chart
+        .points
+        .iter()
+        .map(|point| point.value)
+        .collect::<Vec<_>>();
     let (values, baseline) = scale(kind, &numbers);
-    Some(
-        view.child(
-            canvas(move |_, canvas| plot(canvas, kind, &values, baseline))
-                .semantic_role(SemanticRole::Media)
-                .label(description)
-                .fill_width()
-                .min_width(0)
-                .height(spacing_steps(if kind == ChartKind::Spark {
-                    8.0
-                } else {
-                    24.0
-                })),
-        )
-        .child(captions),
+    view.child(
+        canvas(move |_, canvas| plot(canvas, kind, &values, baseline))
+            .semantic_role(SemanticRole::Media)
+            .label(description)
+            .fill_width()
+            .min_width(0)
+            .height(spacing_steps(if kind == ChartKind::Spark {
+                8.0
+            } else {
+                24.0
+            })),
     )
-}
-
-fn rows<const N: usize>(lines: &str) -> impl Iterator<Item = Option<[&str; N]>> {
-    lines
-        .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            let mut fields = line.split('|').map(str::trim);
-            let mut row = [""; N];
-            for field in &mut row {
-                *field = fields.next().filter(|value| !value.is_empty())?;
-            }
-            fields.next().is_none().then_some(row)
-        })
+    .child(captions)
 }
 
 fn wrapped_text(value: String, color: ColorToken) -> El {
@@ -108,23 +87,6 @@ fn wrapped_text(value: String, color: ColorToken) -> El {
         .min_width(0)
         .text_wrap(TextWrap::Words)
         .foreground(color)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChartKind {
-    Bar,
-    Line,
-    Spark,
-}
-
-impl ChartKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Bar => "Bar chart",
-            Self::Line => "Line chart",
-            Self::Spark => "Sparkline",
-        }
-    }
 }
 
 fn scale(kind: ChartKind, numbers: &[f64]) -> (Vec<f32>, Option<f32>) {
@@ -216,43 +178,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn metrics_require_three_nonempty_fields_per_row() {
-        assert!(metrics(" \n").is_some());
-        assert!(metrics(" Uptime | 99.9% | +0.5% \r\n\nService | API | warning").is_some());
-        for body in ["A | B", "A | | C", "A | B | C | D", "a|b|c\ninvalid"] {
-            assert!(metrics(body).is_none(), "accepted {body:?}");
-        }
-    }
-
-    #[test]
-    fn charts_accept_only_known_kinds_and_finite_numbers() {
-        for kind in ["bar", "line", "spark"] {
-            assert!(chart(kind, None, "").is_some());
-            assert!(chart(kind, Some("Balance"), "α | -1.25\nβ | 2e6").is_some());
-        }
-        assert!(chart("pie", None, "A | 2").is_none());
-        for body in [
-            "A | NaN",
-            "A | -inf",
-            "A | 1e999",
-            " | 2",
-            "A | 2 | 3",
-            "A | 2\nB | x",
-        ] {
-            assert!(chart("line", None, body).is_none(), "accepted {body:?}");
-        }
-    }
-
-    #[test]
     fn native_chart_exposes_all_sample_labels_and_draws_vectors() {
         let mut driver = octara_inspect::HeadlessDriver::default();
         let window = driver
-            .launch(
-                AppDefinition::new()
-                    .window(WindowDefinition::new(WindowOptions::default(), |_| {
-                        chart("line", Some("Queue depth"), "Mon | 1.0\nTue | 7\nWed | 2").unwrap()
-                    })),
-            )
+            .launch(AppDefinition::new().window(WindowDefinition::new(
+                WindowOptions::default(),
+                |_| {
+                    let attrs = [
+                        ("kind".into(), "line".into()),
+                        ("title".into(), "Queue depth".into()),
+                    ]
+                    .into();
+                    let crate::directives::Directive::Chart(data) = crate::directives::parse(
+                        "chart",
+                        &attrs,
+                        "Mon | 1.0\nTue | 7\nWed | 2",
+                        true,
+                        true,
+                    ) else {
+                        panic!("expected a parsed chart")
+                    };
+                    chart(&data)
+                },
+            )))
             .unwrap()[0];
         let snapshot = driver.app_mut().semantic_snapshot(window).unwrap();
         let media = snapshot

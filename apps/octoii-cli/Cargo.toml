@@ -10,7 +10,8 @@ description = "Octoii CLI for the resident daemon and local read-only profile."
 harnesses = ["octoii-daemon/harnesses"]
 
 [dependencies]
-# The inline terminal renderer is wired in Phase 5A M4.
+octara.workspace = true
+octara-markdown.workspace = true
 octara-host-tui.workspace = true
 octara-tui-kit = { workspace = true, features = ["markdown", "syntax-highlight"] }
 clap.workspace = true
@@ -39,6 +40,7 @@ plist = "1"
 
 [dev-dependencies]
 octoii-ai.workspace = true
+octoii-term.workspace = true
 
 [[bin]]
 name = "octoii"

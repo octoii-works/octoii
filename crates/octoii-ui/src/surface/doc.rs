@@ -168,7 +168,7 @@ impl AgentDocument {
         if w.read(|r| self.choice_status(r, &key)) != ChoiceStatus::Open {
             return false;
         }
-        let text = directives::choice_reply(&key.id, &options, note);
+        let text = crate::directives::choice_reply(&key.id, &options, note);
         self.send(w, target, shell, text, PendingSend::Choice { key, options })
     }
 

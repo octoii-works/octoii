@@ -46,6 +46,26 @@ pub(crate) struct ProcArgs {
     command: ProcCommand,
 }
 
+#[derive(Args)]
+pub(crate) struct WatchArgs {
+    target: ProcRef,
+    #[arg(long)]
+    after: Option<u64>,
+    /// Emit newline-delimited JSON even on a terminal.
+    #[arg(long)]
+    json: bool,
+}
+
+impl WatchArgs {
+    pub(crate) async fn run(self, directory: &Path) -> Result<()> {
+        self.follow(&client(directory).await?).await
+    }
+
+    async fn follow(self, client: &OctoiiClient) -> Result<()> {
+        watch::run(client, self.target, self.after, self.json).await
+    }
+}
+
 #[derive(Subcommand)]
 enum ProcCommand {
     /// Start a command or agent in a session. Prints its process ID.
@@ -74,15 +94,8 @@ enum ProcCommand {
     },
     /// Inspect a process.
     Get { target: ProcRef },
-    /// Follow committed events from a structured process.
-    Watch {
-        target: ProcRef,
-        #[arg(long)]
-        after: Option<u64>,
-        /// Emit one JSON object per event.
-        #[arg(long)]
-        json: bool,
-    },
+    /// Follow structured entries and open the Inline companion on a terminal.
+    Watch(WatchArgs),
     /// Deliver text to a process.
     Send {
         target: ProcRef,
@@ -409,13 +422,7 @@ impl ProcArgs {
             ProcCommand::RefreshRemote { target } => (Syscall::RefreshRemote { target }, false),
             ProcCommand::Ls { session } => (Syscall::List { session }, false),
             ProcCommand::Get { target } => (Syscall::Get { target }, false),
-            ProcCommand::Watch {
-                target,
-                after,
-                json,
-            } => {
-                return watch::run(&client, target, after, json).await;
-            }
+            ProcCommand::Watch(args) => return args.follow(&client).await,
             ProcCommand::Entries { target, after } => {
                 (Syscall::ReadEntries { target, after }, false)
             }
@@ -960,7 +967,8 @@ Create a session with octoii session create --workspace PATH.
 Run a command with octoii proc spawn --session SESSION -- PROGRAM [ARGS].
 Use proc ls, get, read and wait to inspect work. Send text with proc send,
 interrupt a running process with proc interrupt, or terminate it with proc kill.
-Use proc watch to follow structured Proc entries. Add --json for one JSON event per line.
+Use proc watch or agent to open the Inline companion for a structured Proc.
+Use --json for one JSON event per line on a terminal. Redirected output uses the same JSON stream.
 Use --cascade to terminate spawned agents as well.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
 Use proc attach --json to get a controller receipt for proc keys or proc detach.

@@ -44,6 +44,9 @@ enum Command {
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(commands::ProcArgs),
+    /// Open the Inline companion for an existing structured process.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Agent(commands::WatchArgs),
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Session(commands::SessionArgs),
@@ -87,6 +90,7 @@ async fn run_cli() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_writer(io::stderr)
+        .with_ansi(false)
         .init();
     #[cfg(target_os = "macos")]
     profile_keychain::install()?;
@@ -112,6 +116,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Proc(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Agent(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

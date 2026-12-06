@@ -1,5 +1,5 @@
 use octara::{declarative::ScenePacket, prelude::*};
-use octoii_client::rpc::{MountedBlock, scene::check_static_packet};
+use octoii_client::{rpc::MountedBlock, scene::check_static_packet};
 use octoii_core::BlockKind;
 
 pub(super) fn render(block: &MountedBlock) -> View {

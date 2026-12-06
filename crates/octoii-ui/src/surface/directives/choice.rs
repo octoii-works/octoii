@@ -1,254 +1,189 @@
-//! Parses choice options and collects an ordinary user reply.
+//! Native choice cards and ordinary reply controls.
 
 use std::{collections::BTreeSet, rc::Rc};
 
 use octara::prelude::*;
 use octara_kit::{button, text_field};
 
+use crate::directives::{Choice, ChoiceMode, ChoiceOption};
+
 use super::ChoiceStatus;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Mode {
-    Single,
-    Multi,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct OptionRow {
-    id: String,
-    label: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Choice {
-    mode: Mode,
-    title: Option<String>,
-    options: Vec<OptionRow>,
-}
-
-impl Choice {
-    pub(super) fn parse(mode: &str, title: Option<&str>, lines: &str) -> Option<Self> {
-        let mode = match mode {
-            "single" => Mode::Single,
-            "multi" => Mode::Multi,
-            _ => return None,
-        };
-        let mut seen = BTreeSet::new();
-        let mut options = Vec::new();
-        for line in lines.lines().map(str::trim).filter(|line| !line.is_empty()) {
-            let (id, label) = line.strip_prefix("- [")?.split_once("] ")?;
-            let label = label.trim();
-            if id.is_empty()
-                || id.contains(['[', ']'])
-                || id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-                || label.is_empty()
-                || !seen.insert(id)
-            {
-                return None;
+pub(super) fn view(
+    b: &mut BuildCx<'_>,
+    choice: &Choice,
+    enabled: ReadSignal<bool>,
+    status: ReadSignal<ChoiceStatus>,
+    send: impl Fn(&mut WriteCx<'_>, Vec<String>, String) -> bool + 'static,
+) -> El {
+    let complete = choice.complete;
+    let options: Rc<[ChoiceOption]> = Rc::from(choice.options.clone());
+    let summary_options = options.clone();
+    let selected = b.signal(BTreeSet::<usize>::new());
+    let note = b.signal(String::new());
+    let editable = b.memo(move |r| {
+        complete && r.get(enabled) && r.with(status, |status| matches!(status, ChoiceStatus::Open))
+    });
+    let pending = b.memo(move |r| r.with(status, |status| matches!(status, ChoiceStatus::Pending)));
+    let mode = choice.mode;
+    let send = Rc::new(send);
+    let controls = show(
+        move |r| {
+            r.with(status, |status| {
+                !matches!(status, ChoiceStatus::Selected(_))
+            })
+        },
+        move |_| {
+            let rows = vstack().spacing(spacing_steps(1.0)).min_width(0);
+            if !complete {
+                return rows.children(
+                    options
+                        .iter()
+                        .map(|option| text(option.label.clone()).text_wrap(TextWrap::Words)),
+                );
             }
-            options.push(OptionRow {
-                id: id.into(),
-                label: label.into(),
-            });
-        }
-        (!options.is_empty()).then(|| Self {
-            mode,
-            title: title
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_owned),
-            options,
-        })
-    }
-
-    pub(super) fn accepts(&self, ids: &[String]) -> bool {
-        !ids.is_empty()
-            && (self.mode == Mode::Multi || ids.len() == 1)
-            && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
-            && ids
-                .iter()
-                .all(|id| self.options.iter().any(|row| row.id == *id))
-    }
-
-    pub(super) fn view(
-        &self,
-        b: &mut BuildCx<'_>,
-        complete: bool,
-        enabled: ReadSignal<bool>,
-        status: ReadSignal<ChoiceStatus>,
-        send: impl Fn(&mut WriteCx<'_>, Vec<String>, String) -> bool + 'static,
-    ) -> El {
-        let options: Rc<[OptionRow]> = Rc::from(self.options.clone());
-        let summary_options = options.clone();
-        let selected = b.signal(BTreeSet::<usize>::new());
-        let note = b.signal(String::new());
-        let editable = b.memo(move |r| {
-            complete
-                && r.get(enabled)
-                && r.with(status, |status| matches!(status, ChoiceStatus::Open))
-        });
-        let pending =
-            b.memo(move |r| r.with(status, |status| matches!(status, ChoiceStatus::Pending)));
-        let mode = self.mode;
-        let send = Rc::new(send);
-        let controls = show(
-            move |r| {
-                r.with(status, |status| {
-                    !matches!(status, ChoiceStatus::Selected(_))
-                })
-            },
-            move |_| {
-                let rows = vstack().spacing(spacing_steps(1.0)).min_width(0);
-                if !complete {
-                    return rows.children(
-                        options
+            let submit = {
+                let options = options.clone();
+                let send = send.clone();
+                Rc::new(move |w: &mut WriteCx<'_>| {
+                    if !w.get(editable) {
+                        return;
+                    }
+                    let ids: Vec<_> = w.with(selected, |selected| {
+                        selected
                             .iter()
-                            .map(|option| text(option.label.clone()).text_wrap(TextWrap::Words)),
-                    );
-                }
-                let submit = {
-                    let options = options.clone();
-                    let send = send.clone();
-                    Rc::new(move |w: &mut WriteCx<'_>| {
+                            .map(|&index| options[index].id.clone())
+                            .collect()
+                    });
+                    if !ids.is_empty() {
+                        let note = w.get(note);
+                        send(w, ids, note);
+                    }
+                })
+            };
+            let rows = rows.children(options.iter().enumerate().map(|(index, option)| {
+                let checked = move |r: &mut ReadCx<'_>| {
+                    r.with(selected, |selected| selected.contains(&index))
+                };
+                let row = button(option.label.clone())
+                    .test_id(format!("directive-choice-option-{index}"))
+                    .style_label(|style| style.text_wrap(TextWrap::Words))
+                    .leading(text("✓").opacity(
+                        move |r: &mut ReadCx<'_>| {
+                            if checked(r) { 1.0_f32 } else { 0.0 }
+                        },
+                    ))
+                    .selected(checked)
+                    .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
+                    .on_tap(move |w| {
                         if !w.get(editable) {
                             return;
                         }
-                        let ids: Vec<_> = w.with(selected, |selected| {
-                            selected
-                                .iter()
-                                .map(|&index| options[index].id.clone())
-                                .collect()
-                        });
-                        if !ids.is_empty() {
-                            let note = w.get(note);
-                            send(w, ids, note);
+                        match mode {
+                            ChoiceMode::Single => {
+                                w.set_if_changed(selected, [index].into());
+                            }
+                            ChoiceMode::Multi => {
+                                let mut choices = w.get(selected);
+                                if !choices.insert(index) {
+                                    choices.remove(&index);
+                                }
+                                w.set(selected, choices);
+                            }
+                        }
+                    });
+                let row = if mode == ChoiceMode::Single {
+                    let submit = submit.clone();
+                    row.on_double_press(move |w| {
+                        if w.get(editable) {
+                            w.set_if_changed(selected, [index].into());
+                            submit(w);
                         }
                     })
+                } else {
+                    row
                 };
-                let rows = rows.children(options.iter().enumerate().map(|(index, option)| {
-                    let checked = move |r: &mut ReadCx<'_>| {
-                        r.with(selected, |selected| selected.contains(&index))
-                    };
-                    let row = button(option.label.clone())
-                        .test_id(format!("directive-choice-option-{index}"))
-                        .style_label(|style| style.text_wrap(TextWrap::Words))
-                        .leading(text("✓").opacity(
-                            move |r: &mut ReadCx<'_>| {
-                                if checked(r) { 1.0_f32 } else { 0.0 }
-                            },
-                        ))
-                        .selected(checked)
-                        .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
-                        .on_tap(move |w| {
-                            if !w.get(editable) {
-                                return;
-                            }
-                            match mode {
-                                Mode::Single => {
-                                    w.set_if_changed(selected, [index].into());
-                                }
-                                Mode::Multi => {
-                                    let mut choices = w.get(selected);
-                                    if !choices.insert(index) {
-                                        choices.remove(&index);
-                                    }
-                                    w.set(selected, choices);
-                                }
-                            }
-                        });
-                    let row = if mode == Mode::Single {
-                        let submit = submit.clone();
-                        row.on_double_press(move |w| {
-                            if w.get(editable) {
-                                w.set_if_changed(selected, [index].into());
-                                submit(w);
-                            }
-                        })
-                    } else {
-                        row
-                    };
-                    row.build().fill_width().distribute(Distribute::Start)
-                }));
-                let submit_note = submit.clone();
-                rows.child(
-                    hstack()
-                        .align(Align::Center)
-                        .min_width(0)
-                        .spacing(spacing_steps(2.0))
-                        .child(
-                            text_field(note.into())
-                                .label("Optional note")
-                                .placeholder("Optional note")
-                                .test_id("directive-choice-note")
-                                .min_width(0)
-                                .grow(1.0)
-                                .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
-                                .submit_on_enter()
-                                .on_submit(move |w| submit_note(w)),
-                        )
-                        .child(
-                            button("Send choice")
-                                .primary()
-                                .test_id("directive-choice-send")
-                                .loading(pending)
-                                .disabled(move |r: &mut ReadCx<'_>| {
-                                    !r.get(editable) || r.with(selected, BTreeSet::is_empty)
-                                })
-                                .on_tap(move |w| submit(w)),
-                        ),
-                )
-            },
-        );
-        let receipt = show(
-            move |r| r.with(status, |status| matches!(status, ChoiceStatus::Selected(_))),
-            move |_| {
-                let options = summary_options.clone();
-                vstack()
+                row.build().fill_width().distribute(Distribute::Start)
+            }));
+            let submit_note = submit.clone();
+            rows.child(
+                hstack()
+                    .align(Align::Center)
                     .min_width(0)
-                    .spacing(spacing_steps(1.0))
-                    .test_id("directive-choice-selected")
+                    .spacing(spacing_steps(2.0))
                     .child(
-                        text("✓ Selected")
-                            .font(Font::Caption)
-                            .foreground(ColorToken::Success)
-                            .semantic_role(SemanticRole::Status),
+                        text_field(note.into())
+                            .label("Optional note")
+                            .placeholder("Optional note")
+                            .test_id("directive-choice-note")
+                            .min_width(0)
+                            .grow(1.0)
+                            .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
+                            .submit_on_enter()
+                            .on_submit(move |w| submit_note(w)),
                     )
                     .child(
-                        text(move |r: &mut ReadCx<'_>| {
-                            r.with(status, |status| match status {
-                                ChoiceStatus::Selected(ids) => ids
-                                    .iter()
-                                    .map(|id| {
-                                        options
-                                            .iter()
-                                            .find(|row| row.id == *id)
-                                            .map_or(id.as_str(), |row| row.label.as_str())
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join(", "),
-                                _ => String::new(),
+                        button("Send choice")
+                            .primary()
+                            .test_id("directive-choice-send")
+                            .loading(pending)
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                !r.get(editable) || r.with(selected, BTreeSet::is_empty)
                             })
+                            .on_tap(move |w| submit(w)),
+                    ),
+            )
+        },
+    );
+    let receipt = show(
+        move |r| r.with(status, |status| matches!(status, ChoiceStatus::Selected(_))),
+        move |_| {
+            let options = summary_options.clone();
+            vstack()
+                .min_width(0)
+                .spacing(spacing_steps(1.0))
+                .test_id("directive-choice-selected")
+                .child(
+                    text("✓ Selected")
+                        .font(Font::Caption)
+                        .foreground(ColorToken::Success)
+                        .semantic_role(SemanticRole::Status),
+                )
+                .child(
+                    text(move |r: &mut ReadCx<'_>| {
+                        r.with(status, |status| match status {
+                            ChoiceStatus::Selected(ids) => ids
+                                .iter()
+                                .map(|id| {
+                                    options
+                                        .iter()
+                                        .find(|row| row.id == *id)
+                                        .map_or(id.as_str(), |row| row.label.as_str())
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            _ => String::new(),
                         })
-                        .text_wrap(TextWrap::Words),
-                    )
-            },
-        );
-        vstack()
-            .test_id("directive-choice")
-            .min_width(0)
-            .fill_width()
-            .background(ColorToken::Surface)
-            .padding(spacing_steps(2.0))
-            .spacing(spacing_steps(2.0))
-            .child(self.title.as_ref().map(|title| {
-                text(title.clone())
-                    .font(Font::Headline)
-                    .level(3)
-                    .text_wrap(TextWrap::Words)
-            }))
-            .child(controls)
-            .child(receipt)
-    }
+                    })
+                    .text_wrap(TextWrap::Words),
+                )
+        },
+    );
+    vstack()
+        .test_id("directive-choice")
+        .min_width(0)
+        .fill_width()
+        .background(ColorToken::Surface)
+        .padding(spacing_steps(2.0))
+        .spacing(spacing_steps(2.0))
+        .child(choice.title.as_ref().map(|title| {
+            text(title.clone())
+                .font(Font::Headline)
+                .level(3)
+                .text_wrap(TextWrap::Words)
+        }))
+        .child(controls)
+        .child(receipt)
 }
 
 #[cfg(test)]
@@ -264,33 +199,6 @@ mod tests {
     const NOTE: &str = "directive-choice-note";
     const FIRST: &str = "directive-choice-option-0";
     const SECOND: &str = "directive-choice-option-1";
-
-    #[test]
-    fn validates_exact_ids_cardinality_and_option_syntax() {
-        let single = Choice::parse("single", Some(" Review "), BODY).unwrap();
-        let multi = Choice::parse("multi", None, BODY).unwrap();
-        assert_eq!(single.title.as_deref(), Some("Review"));
-        assert!(single.accepts(&["第二".into()]));
-        assert!(multi.accepts(&["第二".into(), "first".into()]));
-        assert!(!single.accepts(&["first".into(), "第二".into()]));
-        assert!(!multi.accepts(&[]));
-        assert!(!multi.accepts(&["FIRST".into()]));
-        assert!(!multi.accepts(&["first".into(), "first".into()]));
-        for invalid in [
-            "",
-            "- [] Label",
-            "- [bad key] Label",
-            "- [missing] ",
-            "- [same] One\n- [same] Two",
-            "unexpected\n- [valid] Label",
-        ] {
-            assert!(
-                Choice::parse("single", None, invalid).is_none(),
-                "{invalid}"
-            );
-        }
-        assert!(Choice::parse("multiple", None, BODY).is_none());
-    }
 
     #[test]
     fn incomplete_choices_have_no_send_or_edit_controls() {
@@ -401,13 +309,22 @@ mod tests {
                     )
                 })
                 .unwrap();
-            let choice = Choice::parse(mode, None, BODY).unwrap();
+            let attrs = [
+                ("id".into(), "example".into()),
+                ("mode".into(), mode.into()),
+            ]
+            .into();
+            let crate::directives::Directive::Choice(choice) =
+                crate::directives::parse("choice", &attrs, &format!("{BODY}\n"), complete, true)
+            else {
+                panic!("expected a parsed choice")
+            };
             let window = driver
                 .app_mut()
                 .open_window(WindowOptions::default(), move |b| {
-                    choice.view(
+                    view(
                         b,
-                        complete,
+                        &choice,
                         enabled.read_only(),
                         status.read_only(),
                         move |w, ids, note| {

@@ -3,28 +3,20 @@
 mod choice;
 mod visuals;
 
-use std::{collections::BTreeSet, fmt, sync::Arc};
+use std::{fmt, sync::Arc};
 
 use octara::{prelude::*, runtime::graph::text_buf::TextBuffer};
 use octara_kit::button;
-use octara_markdown::{
-    BlockSlot, BlockSlotRenderer, BlockSlotRendererKey, DirectiveAttrs, DocumentStore,
-    ParseOptions, SlotContent, SlotId,
-};
+use octara_markdown::{BlockSlot, BlockSlotRenderer, BlockSlotRendererKey, DirectiveAttrs, SlotId};
 use octoii_core::{EntryKey, ProcInstance};
 
 use crate::{
     chrome::Shell,
-    model::{PeekTarget, RadarStatus},
+    directives::{Choice, Diff, Directive, DirectiveIndex, Reference},
+    model::RadarStatus,
 };
 
-use super::{
-    doc::{AgentDocument, DocBlock, Target},
-    scene,
-};
-
-const MAX_DIRECTIVES: usize = 8;
-const MAX_BYTES: usize = 16 * 1024;
+use super::doc::{AgentDocument, DocBlock, Target};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ChoiceKey {
@@ -40,50 +32,6 @@ pub(super) enum ChoiceStatus {
     Selected(Vec<String>),
 }
 
-pub(super) fn choice_reply(id: &str, options: &[String], note: &str) -> String {
-    let options = options
-        .iter()
-        .map(|option| format!("[{option}]"))
-        .collect::<Vec<_>>();
-    let mut reply = format!("Choice {id}: {}", options.join(", "));
-    if !note.is_empty() {
-        reply.push_str("\n\n");
-        reply.push_str(note);
-    }
-    reply
-}
-
-#[derive(Default, PartialEq)]
-struct DirectiveIndex {
-    allowed: Vec<SlotId>,
-    repeated_choices: BTreeSet<Arc<str>>,
-}
-
-impl DirectiveIndex {
-    fn read(store: &DocumentStore) -> Self {
-        let mut index = Self::default();
-        let mut seen = BTreeSet::new();
-        for slot in store.snapshot().collected.slots.iter() {
-            if let SlotContent::Directive { name, attrs, .. } = &slot.content {
-                if index.allowed.len() < MAX_DIRECTIVES {
-                    index.allowed.push(slot.id.clone());
-                }
-                if name.as_ref() == "choice"
-                    && let Some(id) = attribute(attrs, "id")
-                    && !seen.insert(id)
-                {
-                    index.repeated_choices.insert(Arc::from(id));
-                }
-            }
-        }
-        index
-    }
-
-    fn allows(&self, slot: &SlotId, choice: Option<&str>) -> bool {
-        self.allowed.contains(slot) && choice.is_none_or(|id| !self.repeated_choices.contains(id))
-    }
-}
-
 pub(super) fn install(
     b: &mut BuildCx<'_>,
     document: AgentDocument,
@@ -93,19 +41,9 @@ pub(super) fn install(
     buffer: TextBuffer,
     finished: ReadSignal<bool>,
 ) {
-    let mut indexer = DocumentStore::new(true, ParseOptions::default());
-    let index = b.memo(move |r| {
+    let index = b.memo_with(DirectiveIndex::new(), move |r, index| {
         let finished = r.get(finished);
-        r.with_text(buffer, |source| {
-            if !source.contains(":::") {
-                return DirectiveIndex::default();
-            }
-            // Use Octara's document-order index so fenced code, nested Markdown,
-            // replacements and streaming closures share its slot identities.
-            indexer.update(source);
-            indexer.set_finished(finished);
-            DirectiveIndex::read(&indexer)
-        })
+        r.with_text(buffer, |source| index.update(source, finished))
     });
     b.provide_env::<BlockSlotRendererKey>(Arc::new(EntrySlots {
         document,
@@ -159,47 +97,14 @@ impl BlockSlotRenderer for EntrySlots {
         let source = slot.clone();
         let index = self.index;
         Some(vstack().min_width(0).child(keyed(
-            move |r| {
-                let full = r.get(source.body);
-                let allowed = r.with(index, |index| index.allows(&source.id, source.choice_id()));
-                let complete = r.get(source.complete);
-                let accepted = allowed && source.valid_size(&full);
-                let body = if accepted
-                    && !complete
-                    && source.name.as_ref() == "scene"
-                    && source.has_attrs(&["title"])
-                {
-                    Arc::from("")
-                } else if accepted && !complete && source.line_based() {
-                    Arc::from(complete_lines(&full))
-                } else {
-                    bounded_body(full)
-                };
-                SlotBody {
-                    body,
-                    complete,
-                    accepted,
-                }
-            },
-            move |b, body| {
-                if body.accepted
-                    && let Some(view) = renderer.view(b, &slot, body)
-                {
-                    view
-                } else {
-                    fallback(&slot.name, &body.body)
-                }
-            },
+            move |r| SlotBody(source.parse(r, index)),
+            move |b, body| renderer.view(b, &slot, &body.0),
         )))
     }
 }
 
 #[derive(PartialEq)]
-struct SlotBody {
-    body: Arc<str>,
-    complete: bool,
-    accepted: bool,
-}
+struct SlotBody(Directive);
 
 impl fmt::Display for SlotBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -208,91 +113,47 @@ impl fmt::Display for SlotBody {
 }
 
 impl Slot {
-    fn choice_id(&self) -> Option<&str> {
-        (self.name.as_ref() == "choice")
-            .then(|| attribute(&self.attrs, "id"))
-            .flatten()
-    }
-
-    fn line_based(&self) -> bool {
-        matches!(self.name.as_ref(), "metrics" | "chart" | "diff" | "choice")
-    }
-
-    fn valid_size(&self, body: &str) -> bool {
-        self.attrs.iter().fold(
-            self.name.len().saturating_add(body.len()),
-            |bytes, (key, value)| bytes.saturating_add(key.len()).saturating_add(value.len()),
-        ) <= MAX_BYTES
-    }
-
-    fn has_attrs(&self, names: &[&str]) -> bool {
-        let mut seen = BTreeSet::new();
-        self.attrs.iter().all(|(key, value)| {
-            names.contains(&key.as_ref())
-                && seen.insert(key.as_ref())
-                && !value.trim().is_empty()
-                && !value.chars().any(char::is_control)
+    fn parse(&self, r: &mut ReadCx<'_>, index: ReadSignal<DirectiveIndex>) -> Directive {
+        let body = r.get(self.body);
+        let complete = r.get(self.complete);
+        r.with(index, |index| {
+            index.parse_slot(&self.id, &self.name, &self.attrs, &body, complete)
         })
     }
 }
 
 impl EntrySlots {
-    fn view(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, value: &SlotBody) -> Option<El> {
-        let lines = value.body.as_ref();
-        let title = || attribute(&slot.attrs, "title");
-        match slot.name.as_ref() {
-            "metrics" if slot.has_attrs(&[]) => {
-                if lines.trim().is_empty() {
-                    (!value.complete).then(|| placeholder("Waiting for metrics…"))
-                } else {
-                    visuals::metrics(lines)
-                }
-            }
-            "chart" if slot.has_attrs(&["kind", "title"]) => {
-                let kind = attribute(&slot.attrs, "kind")?;
-                if !matches!(kind, "bar" | "line" | "spark") {
-                    return None;
-                }
-                if lines.trim().is_empty() {
-                    (!value.complete).then(|| placeholder("Waiting for chart data…"))
-                } else {
-                    visuals::chart(kind, title(), lines)
-                }
-            }
-            "diff" if slot.has_attrs(&["path"]) => {
-                let path = attribute(&slot.attrs, "path")?;
-                if lines.is_empty() {
-                    return (!value.complete).then(|| placeholder("Waiting for diff…"));
-                }
-                valid_diff(lines, value.complete).then(|| self.diff(path, value))
-            }
-            "ref" if slot.has_attrs(&["proc", "block"]) && lines.trim().is_empty() => {
-                self.reference(slot)
-            }
-            "choice" if slot.has_attrs(&["id", "mode", "title"]) => self.choice(b, slot, value),
-            "scene" if slot.has_attrs(&["title"]) => {
-                if !value.complete {
-                    Some(placeholder("Waiting for scene…"))
-                } else {
-                    let view = scene::packet_view(lines)?;
-                    Some(
+    fn view(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, value: &Directive) -> El {
+        match value {
+            Directive::Metrics(metrics) => visuals::metrics(metrics),
+            Directive::Chart(chart) => visuals::chart(chart),
+            Directive::Diff(diff) => self.diff(diff),
+            Directive::Ref(reference) => self.reference(reference),
+            Directive::Choice(choice) => self.choice(b, slot, choice),
+            Directive::Scene(scene) => scene
+                .decoded
+                .clone()
+                .into_view::<fn(&mut WriteCx<'_>)>(|_| None)
+                .map_or_else(
+                    |_| fallback("scene", scene.packet()),
+                    |view| {
                         vstack()
                             .test_id("directive-scene")
                             .min_width(0)
-                            .child(title().map(|title| text(title.to_owned())))
-                            .child(view),
-                    )
-                }
-            }
-            _ => None,
+                            .child(scene.title.as_ref().map(|title| text(title.clone())))
+                            .child(view)
+                    },
+                ),
+            Directive::Pending(message) => placeholder(message),
+            Directive::Code { name, body } => fallback(name, body),
         }
     }
 
-    fn diff(&self, path: &str, value: &SlotBody) -> El {
+    fn diff(&self, value: &Diff) -> El {
         let shell = self.shell;
         let target = self.target;
-        let path: Arc<str> = Arc::from(path);
-        let patch = value.body.clone();
+        let path: Arc<str> = Arc::from(value.path.as_str());
+        let patch: Arc<str> = Arc::from(value.patch.as_str());
         let title = button(path.to_string())
             .ghost()
             .label("Open diff in Peek")
@@ -312,68 +173,50 @@ impl EntrySlots {
             .min_width(0)
             .child(title)
             .child(
-                DocBlock::diff_content(&value.body)
+                DocBlock::diff_content(&value.patch)
                     .text_wrap(TextWrap::Words)
                     .selectable(true),
             )
     }
 
-    fn reference(&self, slot: &Slot) -> Option<El> {
-        let (target, label) = match (
-            attribute(&slot.attrs, "proc"),
-            attribute(&slot.attrs, "block"),
-        ) {
-            (Some(proc), None) => (PeekTarget::Proc(proc.parse().ok()?), proc),
-            (None, Some(block)) => (PeekTarget::Block(block.parse().ok()?), block),
-            _ => return None,
-        };
-        let label = label.to_owned();
+    fn reference(&self, value: &Reference) -> El {
+        let label = value.label.clone();
+        let target = value.target.clone();
         let shell = self.shell;
         let session = self.target.session;
         let reference = target.clone();
         let status = move |r: &mut ReadCx<'_>| shell.directive_status(r, session, &reference);
         let disabled = status.clone();
         let dot = status.clone();
-        Some(
-            button(move |r: &mut ReadCx<'_>| {
-                format!(
-                    "{label} · {}",
-                    status(r).map_or("Unavailable", RadarStatus::label)
-                )
-            })
-            .pill()
-            .ghost()
-            .test_id("directive-ref")
-            .leading(
-                text("●")
-                    .foreground(move |r: &mut ReadCx<'_>| match dot(r) {
-                        Some(RadarStatus::Blocked) => ColorToken::Warning,
-                        Some(RadarStatus::Error) => ColorToken::Danger,
-                        Some(RadarStatus::Done) => ColorToken::Success,
-                        _ => ColorToken::LabelSecondary,
-                    })
-                    .decorative(),
+        button(move |r: &mut ReadCx<'_>| {
+            format!(
+                "{label} · {}",
+                status(r).map_or("Unavailable", RadarStatus::label)
             )
-            .disabled(move |r: &mut ReadCx<'_>| disabled(r).is_none())
-            .on_tap(move |w| shell.open_directive_reference(w, session, &target))
-            .build(),
+        })
+        .pill()
+        .ghost()
+        .test_id("directive-ref")
+        .leading(
+            text("●")
+                .foreground(move |r: &mut ReadCx<'_>| match dot(r) {
+                    Some(RadarStatus::Blocked) => ColorToken::Warning,
+                    Some(RadarStatus::Error) => ColorToken::Danger,
+                    Some(RadarStatus::Done) => ColorToken::Success,
+                    _ => ColorToken::LabelSecondary,
+                })
+                .decorative(),
         )
+        .disabled(move |r: &mut ReadCx<'_>| disabled(r).is_none())
+        .on_tap(move |w| shell.open_directive_reference(w, session, &target))
+        .build()
     }
 
-    fn choice(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, value: &SlotBody) -> Option<El> {
-        let id = slot.choice_id().filter(|id| valid_id(id))?;
-        let mode = attribute(&slot.attrs, "mode")?;
-        if !matches!(mode, "single" | "multi") {
-            return None;
-        }
-        if value.body.trim().is_empty() {
-            return (!value.complete).then(|| placeholder("Waiting for options…"));
-        }
-        let choice = choice::Choice::parse(mode, attribute(&slot.attrs, "title"), &value.body)?;
+    fn choice(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, choice: &Choice) -> El {
         let key = ChoiceKey {
             instance: self.target.instance,
             entry: self.entry.clone(),
-            id: Arc::from(id),
+            id: Arc::from(choice.id.as_str()),
         };
         let state_key = key.clone();
         let document = self.document;
@@ -384,59 +227,14 @@ impl EntrySlots {
         let slot = slot.clone();
         let status = b.memo(move |r| document.choice_status(r, &state_key));
         let enabled = b.memo(move |r| r.get(finished) && document.choice_enabled(r, target, shell));
-        Some(choice.view(
-            b,
-            value.complete,
-            enabled,
-            status,
-            move |w, options, note| {
-                let current = w.read(|r| {
-                    if !r.get(enabled)
-                        || !r.get(slot.complete)
-                        || !r.with(index, |index| index.allows(&slot.id, slot.choice_id()))
-                    {
-                        return None;
-                    }
-                    r.with(slot.body, |body| {
-                        if !slot.valid_size(body) {
-                            return None;
-                        }
-                        choice::Choice::parse(
-                            attribute(&slot.attrs, "mode")?,
-                            attribute(&slot.attrs, "title"),
-                            body,
-                        )
-                    })
-                });
-                current.is_some_and(|current| current.accepts(&options))
-                    && document.send_choice(w, target, shell, key.clone(), options, &note)
-            },
-        ))
-    }
-}
-
-fn attribute<'a>(attrs: &'a DirectiveAttrs, name: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find_map(|(key, value)| (key.as_ref() == name).then_some(value.as_ref()))
-}
-
-fn valid_id(id: &str) -> bool {
-    (1..=64).contains(&id.len())
-        && id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-}
-
-fn complete_lines(body: &str) -> &str {
-    body.rfind(['\n', '\r']).map_or("", |end| &body[..=end])
-}
-
-fn bounded_body(body: Arc<str>) -> Arc<str> {
-    if body.len() <= MAX_BYTES {
-        body
-    } else {
-        Arc::from(&body[..body.floor_char_boundary(MAX_BYTES)])
+        choice::view(b, choice, enabled, status, move |w, options, note| {
+            let valid = w.read(|r| {
+                r.get(enabled)
+                    && matches!(slot.parse(r, index), Directive::Choice(current)
+                        if current.id == key.id.as_ref() && current.accepts(&options))
+            });
+            valid && document.send_choice(w, target, shell, key.clone(), options, &note)
+        })
     }
 }
 
@@ -451,78 +249,13 @@ fn fallback(name: &str, body: &str) -> El {
         .min_width(0)
         .test_id("directive-code")
         .semantic_role(SemanticRole::Code)
-        .child(text(format!(
-            ":::{}",
-            &name[..name.floor_char_boundary(160)]
-        )))
+        .child(text(format!(":::{name}")))
         .child(
             text(body.to_owned())
                 .monospaced()
                 .text_wrap(TextWrap::Words)
                 .selectable(true),
         )
-}
-
-fn valid_diff(patch: &str, complete: bool) -> bool {
-    let mut remaining = None;
-    for line in patch.lines() {
-        if let Some(header) = line.strip_prefix("@@ ") {
-            if remaining.is_some_and(|counts| counts != (0, 0)) {
-                return false;
-            }
-            let Some((ranges, _section)) = header.split_once(" @@") else {
-                return false;
-            };
-            let Some((old, new)) = ranges.split_once(' ') else {
-                return false;
-            };
-            remaining = diff_count(old, '-').zip(diff_count(new, '+'));
-            if remaining.is_none() {
-                return false;
-            }
-        } else if line == "\\ No newline at end of file" && remaining.is_some() {
-            continue;
-        } else if let Some((old, new)) = &mut remaining
-            && (*old != 0 || *new != 0)
-        {
-            let (from_old, from_new) = match line.as_bytes().first() {
-                Some(b' ') => (1, 1),
-                Some(b'-') => (1, 0),
-                Some(b'+') => (0, 1),
-                _ => return false,
-            };
-            if *old < from_old || *new < from_new {
-                return false;
-            }
-            *old -= from_old;
-            *new -= from_new;
-        } else if ![
-            "diff --git ",
-            "index ",
-            "new file mode ",
-            "deleted file mode ",
-            "old mode ",
-            "new mode ",
-            "similarity index ",
-            "rename from ",
-            "rename to ",
-            "--- ",
-            "+++ ",
-        ]
-        .iter()
-        .any(|prefix| line.starts_with(prefix))
-        {
-            return false;
-        }
-    }
-    !complete || remaining == Some((0, 0))
-}
-
-fn diff_count(range: &str, sign: char) -> Option<u64> {
-    let range = range.strip_prefix(sign)?;
-    let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-    start.parse::<u64>().ok()?;
-    count.parse().ok()
 }
 
 #[cfg(test)]

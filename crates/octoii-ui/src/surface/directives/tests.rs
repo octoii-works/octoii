@@ -9,6 +9,7 @@ use crate::surface::doc::tests::{agent_snapshot, semantic};
 use crate::{
     WindowMount,
     chrome::{self, Intent},
+    directives::{MAX_BYTES, MAX_DIRECTIVES},
 };
 
 struct Document {

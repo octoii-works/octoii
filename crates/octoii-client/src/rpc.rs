@@ -21,8 +21,6 @@ use octoii_core::ProcRecord;
 use octoii_core::SessionRecord;
 use std::sync::Arc;
 
-pub mod scene;
-
 pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
