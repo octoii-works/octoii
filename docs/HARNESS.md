@@ -39,7 +39,15 @@ Authorized agents can read host profiles with `octoii peer list --json` and insp
 
 On the receiver, create a private `browser-ports.json` at the profile root with mode `0600`. Its array entries have `peer` (origin Host ID), `workspace` (Workspace ID), `generation`, and `port`. The receiver also requires the origin’s live workspace execution grant. Use `octoii browser open --client --session <id> --target-host <host> --port 3000 --path /` to open the preview. Closing the pane or losing the authenticated Window connection cancels the lease.
 
-HostPort serves passive GET and HEAD requests to the receiver’s `127.0.0.1`. Relative resources under the authorized path can load. Scripts, redirects, cookies, and authorization headers are excluded from this path. Ordinary Client URLs retain site behavior within the native origin policy. `BrowserLocation::Host` returns an unsupported error until the Host driver ships.
+Client HostPort serves passive GET and HEAD requests to the receiver’s `127.0.0.1`. Relative resources under the authorized path can load. Scripts, redirects, cookies, and authorization headers are excluded from that Client path. Ordinary Client URLs retain site behavior within the native origin policy.
+
+## Run headless Browser checks on a Host
+
+Install system Chrome or Chromium on the executor. The daemon looks on PATH and the standard macOS app paths. `OCTOII_CHROME_BIN` accepts a trusted absolute executable path. Hosts with a discovered executable advertise `chromium` in their signed profile.
+
+A peer Host Browser requires a live Full workspace execution grant and an exact receiver `browser-ports.json` publication. The isolated Chromium proxy connects to the approved numeric loopback service. Browser sessions are ephemeral and scoped to the origin Session, current checkout generation, and Agent owner when present. Close a handle explicitly after verifying the page. The daemon also reaps expired and disconnected leases.
+
+`browser observe <handle> --screenshot --json` returns the screenshot's Artifact pointer. Download remotely with `proc read <origin>/artifact:<digest>`. The origin Session signs the evidence, and the executor keeps the PNG in its bounded Artifact cache. Use `browser handoff <block>` for a reviewed Client opening of the recorded URL or HostPort.
 
 ## Memory and scheduled work
 

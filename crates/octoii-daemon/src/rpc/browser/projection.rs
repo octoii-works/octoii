@@ -13,7 +13,7 @@ const ELEMENTS: usize = 256;
 const DIAGNOSTICS: usize = 64;
 const TEXT: usize = 1024;
 
-pub(super) fn initial_state(target: &BrowserTarget) -> PageState {
+pub(crate) fn initial_state(target: &BrowserTarget) -> PageState {
     let state = PageState {
         loading: true,
         ..PageState::default()
@@ -21,7 +21,7 @@ pub(super) fn initial_state(target: &BrowserTarget) -> PageState {
     safe_state(state, target)
 }
 
-pub(super) fn safe_target(target: &BrowserTarget) -> BrowserTarget {
+pub(crate) fn safe_target(target: &BrowserTarget) -> BrowserTarget {
     match target {
         BrowserTarget::Url(url) => BrowserTarget::Url(public_url(url)),
         BrowserTarget::HostPort { host, port, path } => BrowserTarget::HostPort {
@@ -32,7 +32,7 @@ pub(super) fn safe_target(target: &BrowserTarget) -> BrowserTarget {
     }
 }
 
-pub(super) fn safe_state(mut state: PageState, target: &BrowserTarget) -> PageState {
+pub(crate) fn safe_state(mut state: PageState, target: &BrowserTarget) -> PageState {
     state.url = match safe_target(target) {
         BrowserTarget::Url(configured) => {
             // A private address may only exist in the native transport DTO.
@@ -64,7 +64,7 @@ fn public_url(value: &str) -> String {
     scrub(url.as_str(), 2048)
 }
 
-pub(super) fn sanitize_view(view: &mut PageView, target: &BrowserTarget) {
+pub(crate) fn sanitize_view(view: &mut PageView, target: &BrowserTarget) {
     view.state = safe_state(std::mem::take(&mut view.state), target);
     view.elements.truncate(ELEMENTS);
     view.elements
@@ -132,7 +132,7 @@ fn scrub(value: &str, limit: usize) -> String {
     output
 }
 
-pub(super) fn cite_text(cite: BrowserCitation) -> Result<String> {
+pub(crate) fn cite_text(cite: BrowserCitation) -> Result<String> {
     use std::fmt::Write;
 
     let selector = scrub(&cite.selector, 512);
@@ -152,7 +152,7 @@ pub(super) fn cite_text(cite: BrowserCitation) -> Result<String> {
     Ok(text)
 }
 
-pub(super) fn evaluate(view: Box<PageView>, expression: &str) -> Result<PageState> {
+pub(crate) fn evaluate(view: Box<PageView>, expression: &str) -> Result<PageState> {
     let mut state = view.state.clone();
     let view = serde_json::to_string(&view).map_err(|_| {
         GateError::Browser(BrowserError::Driver(

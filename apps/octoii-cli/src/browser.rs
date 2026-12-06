@@ -6,7 +6,7 @@ use std::{
 use clap::{Args, Subcommand, ValueEnum};
 use octoii_client::rpc::{OctoiiClient, RpcClientError, RpcError};
 use octoii_core::{
-    GateError, HostId, ProcHost, SessionId, Syscall, SyscallReply,
+    BlockRef, GateError, HostId, ProcHost, SessionId, Syscall, SyscallReply,
     browser::{
         BrowserColorScheme, BrowserError, BrowserHandle, BrowserLocation, BrowserModifier,
         BrowserOp, BrowserProfile, BrowserReply, BrowserRequest, BrowserTarget, BrowserViewport,
@@ -27,6 +27,8 @@ pub(crate) struct BrowserArgs {
 enum Command {
     /// Open a page on a Host or in the attached Client window.
     Open(OpenArgs),
+    /// Open verified Host browser evidence in this device's temporary browser profile.
+    Handoff { block: BlockRef },
     /// Inspect the page, element refs, and incremental diagnostics.
     Observe {
         handle: BrowserHandle,
@@ -328,6 +330,7 @@ impl BrowserArgs {
                     viewport: args.viewport.viewport()?,
                 }
             }
+            Command::Handoff { block } => BrowserRequest::Handoff { block },
             Command::Observe {
                 handle,
                 screenshot,
@@ -464,6 +467,34 @@ mod tests {
     struct BrowserCli {
         #[command(flatten)]
         args: BrowserArgs,
+    }
+
+    #[test]
+    fn browser_handoff_requires_an_exact_artifact_coordinate() {
+        let block = BlockRef::for_kind(
+            SessionId([1; 16]),
+            &octoii_core::BlockKind::Artifact("screenshot".into()),
+        );
+        let parsed =
+            BrowserCli::try_parse_from(["browser", "handoff", &block.to_string(), "--json"])
+                .unwrap();
+        assert!(parsed.args.json);
+        assert!(
+            matches!(parsed.args.command, Command::Handoff { block: selected } if selected == block)
+        );
+        assert!(
+            BrowserCli::try_parse_from(["browser", "handoff", "https://example.test"]).is_err()
+        );
+        assert!(
+            BrowserCli::try_parse_from([
+                "browser",
+                "handoff",
+                &block.to_string(),
+                "--persistent",
+                "personal"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

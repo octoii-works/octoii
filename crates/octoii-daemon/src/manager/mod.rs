@@ -39,9 +39,13 @@ use crate::{
 mod approval_commands;
 mod artifacts;
 mod browser_auth;
+mod browser_evidence;
 pub(crate) mod browser_port;
 pub(crate) mod drivers;
+pub(crate) mod host_browser;
 mod host_catalog;
+pub(crate) mod host_chrome;
+mod host_chrome_cleanup;
 mod idle;
 mod memory;
 mod operations;
@@ -90,6 +94,7 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct ProcManager {
     state: Rc<Mutex<State>>,
+    host_browsers: host_browser::HostBrowsers,
     clock: HostClock,
     host_secret: HolderAuthToken,
     operator_signer: ed25519_dalek::SigningKey,
@@ -133,6 +138,8 @@ pub(crate) struct ActiveTerminal {
 
 struct State {
     kernel: Kernel,
+    manager: Weak<ProcManager>,
+    browser_cleanup_at_ms: u64,
     window: Weak<crate::rpc::window::WindowService>,
     host_directory: crate::exec_peer::HostDirectory,
     mesh_endpoint: Option<crate::exec_peer::ExecEndpoint>,
@@ -219,6 +226,8 @@ impl ProcManager {
         let state = Rc::new_cyclic(|weak| {
             Mutex::new(State {
                 kernel,
+                manager: Weak::new(),
+                browser_cleanup_at_ms: 0,
                 window: Weak::new(),
                 profile_root: directory.clone(),
                 applied_script_graph: None,
@@ -255,6 +264,7 @@ impl ProcManager {
         state.lock().await.recover(clock.now_ms()).await?;
         Ok(Self {
             state,
+            host_browsers: host_browser::HostBrowsers::default(),
             clock,
             host_secret: host_secret(&directory)?,
             operator_signer: profile.exec_device_signer(),
@@ -271,8 +281,13 @@ impl ProcManager {
         self.exec_endpoint.as_ref()
     }
 
-    pub(crate) async fn install_window(&self, window: &Rc<crate::rpc::window::WindowService>) {
-        self.state.lock().await.window = Rc::downgrade(window);
+    pub(crate) async fn install_window(
+        self: &Rc<Self>,
+        window: &Rc<crate::rpc::window::WindowService>,
+    ) {
+        let mut state = self.state.lock().await;
+        state.manager = Rc::downgrade(self);
+        state.window = Rc::downgrade(window);
     }
 
     fn now(&self) -> u64 {
@@ -450,19 +465,9 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
-            Syscall::Browser { request } => {
-                let window = self
-                    .state
-                    .lock()
-                    .await
-                    .window
-                    .upgrade()
-                    .ok_or_else(browser_unavailable)?;
-                window
-                    .browser(principal, request)
-                    .await
-                    .map(SyscallReply::Browser)
-            }
+            Syscall::Browser { request } => Box::pin(self.browser_request(principal, request))
+                .await
+                .map(SyscallReply::Browser),
             Syscall::Preferences => {
                 let state = self.state.lock().await;
                 state
@@ -979,7 +984,19 @@ impl ProcManager {
             tracing::debug!(%error, "entry index could not advance");
         }
         let cleanups = state.worktree_cleanup(now_ms);
+        let prune_chrome = now_ms >= state.browser_cleanup_at_ms;
+        if prune_chrome {
+            state.browser_cleanup_at_ms = now_ms.saturating_add(30_000);
+        }
         drop(state);
+        self.reap_host_browsers().await;
+        if prune_chrome {
+            match tokio::task::spawn_blocking(host_chrome_cleanup::prune_stale).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(%error, "could not clean stale Chromium profiles"),
+                Err(error) => tracing::warn!(%error, "Chromium profile cleanup worker stopped"),
+            }
+        }
         for cleanup in cleanups {
             let instance = cleanup.instance();
             match cleanup.reap().await {

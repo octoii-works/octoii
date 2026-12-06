@@ -188,6 +188,11 @@ fn committed_view(entry: &ProcEntry, session: SessionId, records: &Arc<[ProcReco
             format!("{:?} · {}", prompt.kind, single_line(&prompt.summary))
         }
         EntryBody::Artifact(artifact) => format!("Artifact · {}", single_line(&artifact.title)),
+        EntryBody::BrowserEvidence(evidence) => format!(
+            "Browser evidence · {} · {}",
+            single_line(&evidence.artifact.title),
+            evidence.artifact.block,
+        ),
         EntryBody::Status(StatusEntry::SubProc { label, .. }) => {
             format!("Subprocess · {}", single_line(label))
         }

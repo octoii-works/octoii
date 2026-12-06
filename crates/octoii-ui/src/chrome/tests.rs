@@ -14,7 +14,71 @@ fn artifact(id: u8, text: &str) -> MountedBlock {
             "title": format!("Report {id}"),
             "text": text,
             "browser": null,
+            "browser_evidence": null,
         })).unwrap()
+}
+
+#[test]
+fn browser_handoff_controls_stay_outside_the_painted_artifact() {
+    use octoii_core::{
+        ArtifactLink, ArtifactPointer, BrowserEvidence, SessionRecord, browser::BrowserTarget,
+    };
+
+    let display = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    let mut mounted = artifact(6, "Authorized artifact contents");
+    let pane = mounted.pane.clone();
+    let session = pane.block.session_id;
+    mounted.browser_evidence = Some(Box::new(BrowserEvidence {
+        artifact: ArtifactLink {
+            block: pane.block,
+            title: "Host browser screenshot".into(),
+            content: ArtifactPointer {
+                origin: HostId([9; 32]),
+                digest: [8; 32],
+                size: 32,
+            },
+        },
+        target: BrowserTarget::Url("https://preview.example.test/".into()),
+    }));
+    update(
+        &display,
+        driver.app_mut(),
+        window,
+        WindowSnapshot {
+            sessions: vec![SessionRecord {
+                id: session,
+                workspace: WorkspaceId([3; 16]),
+                title: "Evidence".into(),
+                created_ms: 0,
+            }],
+            ..WindowSnapshot::default()
+        },
+    )
+    .unwrap();
+    display_command(
+        &display,
+        driver.app_mut(),
+        window,
+        WindowCommand::Open {
+            block: mounted,
+            place: BlockPlacement::Replace,
+            scope: Some(session),
+            focus: false,
+        },
+    )
+    .unwrap();
+    let painted = capture_pane(&display, driver.app_mut(), window, &pane).unwrap();
+    let tree = driver.app().runtime().window(window).unwrap().tree();
+    let [handoff] = tree.test_ids("browser-evidence-open") else {
+        panic!("missing handoff CTA")
+    };
+    assert!(!tree.subtree(painted).any(|node| node == *handoff));
+    assert!(tree.subtree(painted).any(|node| {
+        tree.text(node)
+            .is_some_and(|text| &*text.text == "Authorized artifact contents")
+    }));
 }
 
 fn press(driver: &mut HeadlessDriver, window: WindowId, id: &str) {

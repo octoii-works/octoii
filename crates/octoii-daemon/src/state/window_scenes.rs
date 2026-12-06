@@ -61,6 +61,7 @@ impl StateStore {
             title,
             text: Some(packet),
             browser: None,
+            browser_evidence: None,
             pane: PaneRef {
                 block: BlockRef::for_kind(session, &kind),
                 kind,

@@ -54,6 +54,7 @@ pub enum EntryBody {
         summary: String,
         covers_up_to_seq: u64,
     },
+    BrowserEvidence(Box<BrowserEvidence>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -168,6 +169,13 @@ pub struct ArtifactLink {
     pub block: BlockRef,
     pub title: String,
     pub content: ArtifactPointer,
+}
+
+/// Signed provenance for an ordinary out-of-line Browser Artifact.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct BrowserEvidence {
+    pub artifact: ArtifactLink,
+    pub target: crate::browser::BrowserTarget,
 }
 
 /// The synchronized address of an artifact whose bytes remain on its origin.

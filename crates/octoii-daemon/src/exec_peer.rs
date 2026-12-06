@@ -264,6 +264,9 @@ impl ExecEndpoint {
             updated_at_ms: 0,
         };
         self.0.publication.apply(&mut profile);
+        if crate::manager::host_chrome::available() {
+            profile.tags.push("chromium".into());
+        }
         profile
     }
 

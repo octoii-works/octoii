@@ -36,6 +36,8 @@ mod approvals;
 mod schedules;
 pub(crate) use schedules::{ActiveScheduleRun, SESSION_SCHEDULE_LIMIT, StoredSchedule};
 mod artifacts;
+mod browser_evidence;
+pub(crate) use browser_evidence::CaptureProvenance;
 mod entries;
 mod exec_receipts;
 mod host_catalog;
@@ -136,6 +138,7 @@ impl StateStore {
             title: "Browser".into(),
             text: None,
             browser: Some(Box::new(browser)),
+            browser_evidence: None,
         })
     }
 
@@ -199,9 +202,11 @@ impl StateStore {
             (manifest.owner, title, text)
         };
         let kind = BlockKind::Artifact(artifact_id.into());
+        let block = BlockRef::for_kind(session_id, &kind);
+        let browser_evidence = self.browser_evidence(block).await?.map(Box::new);
         Ok(Some(MountedBlock {
             pane: PaneRef {
-                block: BlockRef::for_kind(session_id, &kind),
+                block,
                 kind,
                 owner,
                 source_cursor: view.cursor().clone(),
@@ -210,6 +215,7 @@ impl StateStore {
             title,
             text: Some(text),
             browser: None,
+            browser_evidence,
         }))
     }
 
@@ -236,6 +242,7 @@ impl StateStore {
             },
             text: None,
             browser: None,
+            browser_evidence: None,
         })
     }
 
@@ -311,6 +318,7 @@ impl StateStore {
                 title: file.path,
                 text: Some(patch.after),
                 browser: None,
+                browser_evidence: None,
             }));
         }
         let mut text = String::new();
@@ -346,6 +354,7 @@ impl StateStore {
             title: file.path,
             text: Some(text),
             browser: None,
+            browser_evidence: None,
         }))
     }
 

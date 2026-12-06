@@ -19,9 +19,9 @@ use octoii_client::{
     rpc::{BlockPlacement, BlockTarget, MountedBlock, RecordedFile, WindowSnapshot},
 };
 use octoii_core::{
-    BlockKind, DiffLineKind, DirectProvider, DriverKind, EntryBody, EntryKey, ExecState, FileEdit,
-    InspectOp, InteractionKind, MessageRole, NoticeKind, ProcAction, ProcInstance, ProcKind,
-    ProcRecord, ProcState, SessionId, StatusEntry,
+    BlockKind, BrowserEvidence, DiffLineKind, DirectProvider, DriverKind, EntryBody, EntryKey,
+    ExecState, FileEdit, InspectOp, InteractionKind, MessageRole, NoticeKind, ProcAction,
+    ProcInstance, ProcKind, ProcRecord, ProcState, SessionId, StatusEntry,
 };
 
 use super::directives::{self, ChoiceKey, ChoiceStatus};
@@ -555,6 +555,13 @@ impl AgentDocument {
                     .child(text(summary))
             }
             EntryBody::Artifact(artifact) => DocBlock::reference(&artifact.title),
+            EntryBody::BrowserEvidence(evidence) => {
+                if seq.is_some() && evidence.artifact.block.session_id == target.session {
+                    DocBlock::browser_evidence(evidence, shell)
+                } else {
+                    DocBlock::reference(&evidence.artifact.title)
+                }
+            }
             EntryBody::Status(StatusEntry::Notice { kind, summary }) => card()
                 .test_id("entry-notice")
                 .child(caption(notice_label(*kind)))
@@ -1147,7 +1154,7 @@ impl DocBlock {
             .test_id("memory-doc-block")
             .child(octara_markdown::markdown(b, source.to_owned()))
     }
-    pub(crate) fn mounted(_b: &mut BuildCx<'_>, block: &MountedBlock) -> El {
+    pub(crate) fn mounted(block: &MountedBlock, shell: Shell) -> El {
         let kind = &block.pane.kind;
         if matches!(kind, BlockKind::Scene(_)) {
             return vstack()
@@ -1156,8 +1163,14 @@ impl DocBlock {
                 .min_height(0)
                 .child(super::scene::render(block));
         }
+        let evidence = block.browser_evidence.as_deref().filter(|evidence| {
+            matches!(kind, BlockKind::Artifact(_)) && evidence.artifact.block == block.pane.block
+        });
         let Some(value) = block.text.as_deref() else {
-            return vstack().child(text("Content unavailable"));
+            return evidence.map_or_else(
+                || vstack().child(text("Content unavailable")),
+                |evidence| Self::browser_evidence(evidence, shell),
+            );
         };
         // Keep one text node containing the authorized UTF-8 source used by
         // selection, capture, and the daemon's AnchoredDraft verification.
@@ -1170,7 +1183,7 @@ impl DocBlock {
         .test_id(chrome::pane_test_id(chrome::CONTENT, &block.pane))
         .text_wrap(TextWrap::Words)
         .fill_width();
-        vstack()
+        let document = vstack()
             .test_id(chrome::pane_test_id(chrome::PANE, &block.pane))
             .grow(1.0)
             .basis(0)
@@ -1187,7 +1200,16 @@ impl DocBlock {
                     .selectable(true)
                     .padding(spacing_steps(3.0))
                     .child(content),
-            )
+            );
+        if let Some(evidence) = evidence {
+            vstack()
+                .min_height(0.)
+                .grow(1.)
+                .child(Self::browser_evidence(evidence, shell))
+                .child(document)
+        } else {
+            document
+        }
     }
 
     fn diff(header: El, previous_path: Option<&str>, source: &DiffSource<'_>) -> El {
@@ -1242,6 +1264,23 @@ impl DocBlock {
             .test_id("entry-artifact")
             .child(caption("Artifact"))
             .child(text(title.to_owned()))
+    }
+
+    fn browser_evidence(evidence: &BrowserEvidence, shell: Shell) -> El {
+        let block = evidence.artifact.block;
+        let address = chrome::browser_target_label(&evidence.target);
+        card()
+            .test_id("entry-browser-evidence")
+            .child(caption("Browser evidence"))
+            .child(text(evidence.artifact.title.clone()).text_wrap(TextWrap::Words))
+            .child(caption(address).truncate())
+            .child(
+                button("Open in browser")
+                    .control_size(ControlSize::Small)
+                    .test_id("browser-evidence-open")
+                    .disabled(move |r: &mut ReadCx<'_>| shell.browser_evidence(r, block).is_none())
+                    .on_tap(move |w| shell.open_browser_evidence(w, block)),
+            )
     }
 }
 
@@ -1446,6 +1485,7 @@ pub(super) mod tests {
             title: path.into(),
             text: Some("+fn 日本語() {}\n".into()),
             browser: None,
+            browser_evidence: None,
         };
         chrome::display_command(
             &mount,

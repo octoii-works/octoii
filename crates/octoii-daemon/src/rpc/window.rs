@@ -32,6 +32,8 @@ use tokio::{
 use super::window_output;
 #[path = "browser.rs"]
 mod browser;
+#[path = "browser/projection.rs"]
+pub(crate) mod browser_projection;
 use crate::{
     manager::{ActiveTerminal, ProcManager, window_error},
     state::files,

@@ -20,7 +20,7 @@ use tokio::{
 use super::*;
 use crate::LocalProfile;
 
-const WORKSPACE: WorkspaceId = WorkspaceId([0x72; 16]);
+pub(in crate::manager) const WORKSPACE: WorkspaceId = WorkspaceId([0x72; 16]);
 const OTHER: WorkspaceId = WorkspaceId([0x73; 16]);
 
 #[test]
@@ -363,7 +363,10 @@ async fn verify_port() {
     web.abort();
 }
 
-async fn browser_agent(daemon: &ProcManager, session: SessionId) -> CallerPrincipal {
+pub(in crate::manager) async fn browser_agent(
+    daemon: &ProcManager,
+    session: SessionId,
+) -> CallerPrincipal {
     let SyscallReply::Spawned(agent) = daemon
         .call(
             &CallerPrincipal::human_root(),
@@ -403,7 +406,10 @@ async fn browser_agent(daemon: &ProcManager, session: SessionId) -> CallerPrinci
     CallerPrincipal::from_proc_claims(claims)
 }
 
-async fn node(root: &Path, label: &str) -> (LocalProfile, ProcManager, ExecEndpoint) {
+pub(in crate::manager) async fn node(
+    root: &Path,
+    label: &str,
+) -> (LocalProfile, ProcManager, ExecEndpoint) {
     let profile = LocalProfile::init(&root.join(label)).await.unwrap();
     let endpoint = ExecEndpoint::bind(&profile, vec![]).await.unwrap();
     let catalogue = octoii_ai::catalogue::bundled();
@@ -446,7 +452,7 @@ async fn node(root: &Path, label: &str) -> (LocalProfile, ProcManager, ExecEndpo
     (profile, daemon, endpoint)
 }
 
-async fn register(daemon: &ProcManager, path: PathBuf, id: WorkspaceId) {
+pub(in crate::manager) async fn register(daemon: &ProcManager, path: PathBuf, id: WorkspaceId) {
     std::fs::create_dir(&path).unwrap();
     daemon
         .call(

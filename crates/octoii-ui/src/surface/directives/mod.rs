@@ -128,7 +128,7 @@ impl EntrySlots {
             Directive::Metrics(metrics) => visuals::metrics(metrics),
             Directive::Chart(chart) => visuals::chart(chart),
             Directive::Diff(diff) => self.diff(diff),
-            Directive::Ref(reference) => self.reference(reference),
+            Directive::Ref(reference) => self.reference(b, reference),
             Directive::Choice(choice) => self.choice(b, slot, choice),
             Directive::Scene(scene) => scene
                 .decoded
@@ -179,16 +179,33 @@ impl EntrySlots {
             )
     }
 
-    fn reference(&self, value: &Reference) -> El {
+    fn reference(&self, b: &mut BuildCx<'_>, value: &Reference) -> El {
         let label = value.label.clone();
         let target = value.target.clone();
         let shell = self.shell;
         let session = self.target.session;
+        let block = match target {
+            crate::model::PeekTarget::Block(block) if block.session_id == session => Some(block),
+            _ => None,
+        };
+        let finished = self.finished;
+        let evidence = b.memo(move |r| {
+            let block = block?;
+            if !r.get(finished) {
+                return None;
+            }
+            shell
+                .browser_evidence(r, block)
+                .map(|record| crate::chrome::browser_target_label(&record.target))
+        });
         let reference = target.clone();
         let status = move |r: &mut ReadCx<'_>| shell.directive_status(r, session, &reference);
         let disabled = status.clone();
         let dot = status.clone();
         button(move |r: &mut ReadCx<'_>| {
+            if let Some(address) = r.get(evidence) {
+                return format!("Open in browser · {address}");
+            }
             format!(
                 "{label} · {}",
                 status(r).map_or("Unavailable", RadarStatus::label)
@@ -199,16 +216,31 @@ impl EntrySlots {
         .test_id("directive-ref")
         .leading(
             text("●")
-                .foreground(move |r: &mut ReadCx<'_>| match dot(r) {
-                    Some(RadarStatus::Blocked) => ColorToken::Warning,
-                    Some(RadarStatus::Error) => ColorToken::Danger,
-                    Some(RadarStatus::Done) => ColorToken::Success,
-                    _ => ColorToken::LabelSecondary,
+                .foreground(move |r: &mut ReadCx<'_>| {
+                    if r.with(evidence, Option::is_some) {
+                        return ColorToken::Success;
+                    }
+                    match dot(r) {
+                        Some(RadarStatus::Blocked) => ColorToken::Warning,
+                        Some(RadarStatus::Error) => ColorToken::Danger,
+                        Some(RadarStatus::Done) => ColorToken::Success,
+                        _ => ColorToken::LabelSecondary,
+                    }
                 })
                 .decorative(),
         )
-        .disabled(move |r: &mut ReadCx<'_>| disabled(r).is_none())
-        .on_tap(move |w| shell.open_directive_reference(w, session, &target))
+        .disabled(move |r: &mut ReadCx<'_>| {
+            r.with(evidence, Option::is_none) && disabled(r).is_none()
+        })
+        .on_tap(move |w| {
+            if let Some(block) = block
+                && w.with(evidence, Option::is_some)
+            {
+                shell.open_browser_evidence(w, block);
+            } else {
+                shell.open_directive_reference(w, session, &target);
+            }
+        })
         .build()
     }
 

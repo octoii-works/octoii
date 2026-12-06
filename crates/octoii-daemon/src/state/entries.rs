@@ -593,6 +593,11 @@ impl StateStore {
                 EntryBody::Artifact(artifact) if include_artifacts && references.len() < 8 => {
                     references.push(artifact.block.to_string());
                 }
+                EntryBody::BrowserEvidence(evidence)
+                    if include_artifacts && references.len() < 8 =>
+                {
+                    references.push(evidence.artifact.block.to_string());
+                }
                 EntryBody::Action(octoii_core::ProcAction::FileEdit { files, .. })
                     if include_artifacts =>
                 {

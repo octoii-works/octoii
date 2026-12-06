@@ -112,6 +112,105 @@ fn entry(id: &str, markdown: &str) -> ProcEntry {
     }
 }
 
+fn browser_evidence(session: SessionId) -> octoii_core::BrowserEvidence {
+    octoii_core::BrowserEvidence {
+        artifact: octoii_core::ArtifactLink {
+            block: BlockRef::for_kind(session, &BlockKind::Artifact("host-page".into())),
+            title: "Host page screenshot".into(),
+            content: octoii_core::ArtifactPointer {
+                origin: octoii_core::HostId([2; 32]),
+                digest: [3; 32],
+                size: 1024,
+            },
+        },
+        target: octoii_core::browser::BrowserTarget::Url(
+            "https://example.test/check?secret=query#hidden".into(),
+        ),
+    }
+}
+
+#[test]
+fn browser_handoff_uses_committed_evidence_in_the_document_reference_and_palette() {
+    let mut doc = Document::new();
+    let evidence = browser_evidence(doc.session);
+    let block = evidence.artifact.block;
+    let mut proof = entry("proof", "");
+    proof.body = EntryBody::BrowserEvidence(Box::new(evidence));
+    let reference = entry("reference", &format!(":::ref block=\"{block}\"\n:::"));
+    doc.update(ProcEntries {
+        instance: doc.instance,
+        entries: vec![(1, proof), (2, reference)],
+        provisional: Vec::new(),
+        cold_gap: None,
+        has_older_items: false,
+    });
+    assert_eq!(doc.count("browser-evidence-open"), 1);
+    assert!(doc.contains("Open in browser · https://example.test/check"));
+    assert!(!doc.contains("secret=query"));
+    doc.activate("browser-evidence-open");
+    assert_eq!(
+        doc.take_intent(),
+        Some(Intent::OpenBrowserEvidence { block })
+    );
+    doc.activate("directive-ref");
+    assert_eq!(
+        doc.take_intent(),
+        Some(Intent::OpenBrowserEvidence { block })
+    );
+
+    doc.driver
+        .app_mut()
+        .update_window(doc.window, |w| {
+            chrome::dispatch_action(&doc.mount, w, doc.window, crate::model::Action::Palette);
+        })
+        .unwrap();
+    assert!(doc.contains("Open in browser · Host page screenshot"));
+}
+
+#[test]
+fn browser_handoff_rejects_uncommitted_and_cross_session_evidence() {
+    let mut doc = Document::new();
+    let evidence = browser_evidence(doc.session);
+    let foreign = browser_evidence(SessionId([91; 16]));
+    let block = evidence.artifact.block;
+    let mut artifact = entry("ordinary", "");
+    artifact.body = EntryBody::Artifact(evidence.artifact.clone());
+    let mut speculative = entry("provisional", "");
+    speculative.body = EntryBody::BrowserEvidence(Box::new(evidence));
+    let mut other = entry("other", "");
+    let foreign_block = foreign.artifact.block;
+    other.body = EntryBody::BrowserEvidence(Box::new(foreign));
+    doc.update(ProcEntries {
+        instance: doc.instance,
+        entries: vec![
+            (1, artifact),
+            (2, other),
+            (3, entry("bad-links", &format!(
+                    ":::ref block=\"{block}\"\n:::\n\n:::ref block=\"{foreign_block}\"\n:::\n\n:::ref block=\"{block}\" target=\"https://spoof.test/\"\n:::"
+            ))),
+        ],
+        provisional: vec![speculative],
+        cold_gap: None,
+        has_older_items: false,
+    });
+    assert_eq!(doc.count("browser-evidence-open"), 0);
+    assert!(!doc.contains("Open in browser"));
+    for block in [block, foreign_block] {
+        doc.driver
+            .app_mut()
+            .update_window(doc.window, |w| {
+                chrome::dispatch_action(
+                    &doc.mount,
+                    w,
+                    doc.window,
+                    crate::model::Action::OpenBrowserEvidence { block },
+                );
+            })
+            .unwrap();
+        assert!(doc.take_intent().is_none());
+    }
+}
+
 #[test]
 fn authored_slots_grow_from_complete_lines_and_wait_for_the_scene_fence() {
     let mut doc = Document::new();

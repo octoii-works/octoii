@@ -25,7 +25,7 @@ pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
 // This byte occupies the old credential tag position. A peer using the
 // previous layout rejects it before interpreting any operation.
-const FRAME_REVISION: u8 = 8;
+const FRAME_REVISION: u8 = 9;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -81,6 +81,7 @@ pub struct MountedBlock {
     /// Terminal and Agent Blocks use their own feeds.
     pub text: Option<String>,
     pub browser: Option<Box<crate::browser::BrowserPane>>,
+    pub browser_evidence: Option<Box<octoii_core::entry::BrowserEvidence>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

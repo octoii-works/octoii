@@ -68,6 +68,12 @@ impl ProcManager {
                 return Ok(());
             };
             if last_request == 0
+                && let Some(query) =
+                    wire.strip_prefix(crate::manager::host_browser::HOST_BROWSER_TAG)
+            {
+                return self.serve_host_browser(connection, query).await;
+            }
+            if last_request == 0
                 && let Some(query) = wire.strip_prefix(crate::manager::browser_port::HOST_PORT_TAG)
             {
                 return self.serve_browser_port(connection, query).await;

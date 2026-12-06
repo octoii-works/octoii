@@ -9,6 +9,7 @@
 //! revoke that port. The service address is always IPv4 127.0.0.1.
 
 use std::{
+    collections::BTreeSet,
     convert::Infallible,
     io,
     net::{Ipv4Addr, SocketAddrV4},
@@ -311,7 +312,13 @@ impl ProcManager {
         };
         workspace.generation == scope.generation
             && pty::workspace_identity(&workspace.root).ok() == Some(workspace.identity)
-            && permits(&state.profile_root, connection.peer(), scope)
+            && permits_browser_port(
+                &state.profile_root,
+                connection.peer(),
+                scope.workspace,
+                scope.generation,
+                scope.port,
+            )
     }
 }
 
@@ -333,21 +340,39 @@ fn authorize_local(
     Ok((workspace, state.checkout_generation(session)?))
 }
 
-fn permits(profile_root: &Path, peer: HostId, scope: Scope) -> bool {
-    let Ok(Some(bytes)) = files::read(&profile_root.join(POLICY_FILE), MAX_POLICY_BYTES) else {
-        return false;
-    };
-    let Ok(rules) = serde_json::from_slice::<Vec<PublishedPort>>(&bytes) else {
-        return false;
-    };
+pub(super) fn permits_browser_port(
+    profile_root: &Path,
+    peer: HostId,
+    workspace: WorkspaceId,
+    generation: u64,
+    port: u16,
+) -> bool {
+    published_browser_ports(profile_root, peer, workspace, generation)
+        .is_some_and(|ports| ports.contains(&port))
+}
+
+pub(super) fn published_browser_ports(
+    profile_root: &Path,
+    peer: HostId,
+    workspace: WorkspaceId,
+    generation: u64,
+) -> Option<BTreeSet<u16>> {
+    let bytes = files::read(&profile_root.join(POLICY_FILE), MAX_POLICY_BYTES).ok()??;
+    let rules: Vec<PublishedPort> = serde_json::from_slice(&bytes).ok()?;
     let peer = peer.to_string();
-    let workspace = scope.workspace.to_string();
-    rules.iter().any(|rule| {
-        rule.peer == peer
-            && rule.workspace == workspace
-            && rule.generation == scope.generation
-            && rule.port == scope.port
-    })
+    let workspace = workspace.to_string();
+    Some(
+        rules
+            .into_iter()
+            .filter_map(|rule| {
+                (rule.peer == peer
+                    && rule.workspace == workspace
+                    && rule.generation == generation
+                    && rule.port != 0)
+                    .then_some(rule.port)
+            })
+            .collect(),
+    )
 }
 
 async fn exchange(endpoint: &ExecEndpoint, scope: Scope, request: PortRequest) -> Result<Reply> {
@@ -629,4 +654,4 @@ fn invalid(message: &'static str) -> io::Error {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::manager) mod tests;

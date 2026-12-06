@@ -40,6 +40,8 @@ pub use browser::{
     BrowserAction, BrowserPresentation, complete_browser_cite, mounted_browsers,
     remove_browser_pane, update_browser_pane, update_browser_presentation,
 };
+mod evidence;
+pub(crate) use evidence::target_label as browser_target_label;
 
 pub(crate) const PANE: &str = "document-pane";
 pub(crate) const REGION: &str = "document-region";
@@ -250,6 +252,9 @@ impl Submission {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     Tool(ToolCall),
+    OpenBrowserEvidence {
+        block: BlockRef,
+    },
     Browser {
         pane: PaneRef,
         handle: BrowserHandle,
@@ -692,6 +697,10 @@ impl Shell {
 
     pub(crate) fn run(self, w: &mut WriteCx<'_>, action: Action) {
         if w.with(self.security, Option::is_some) {
+            return;
+        }
+        if let Action::OpenBrowserEvidence { block } = action {
+            self.open_browser_evidence(w, block);
             return;
         }
         if self.run_tool_action(w, &action) {

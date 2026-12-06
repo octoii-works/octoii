@@ -132,6 +132,12 @@ impl ProcManager {
         connection: &ExecConnection,
         request: Request,
     ) -> Result<Vec<u8>> {
+        if let Some(bytes) = self
+            .browser_capture_for_peer(connection, request.session, request.digest)
+            .await?
+        {
+            return Ok(bytes);
+        }
         let state = self.state.lock().await;
         let workspace = state
             .kernel

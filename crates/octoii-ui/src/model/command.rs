@@ -120,6 +120,7 @@ actions! {
     FocusNext => ("pane.focus_next", "Focus Next Pane", "Layout", "cycle") = Self::FocusNext;
     FocusPrevious => ("pane.focus_prev", "Focus Previous Pane", "Layout", "cycle") = Self::FocusPrevious;
     OpenPeek { target: PeekTarget } => ("peek.open", "Open Peek", "Navigation", "preview block process");
+    OpenBrowserEvidence { block: BlockRef } => ("browser.handoff", "Open browser evidence", "Navigation", "browser client artifact");
     PromoteSplit => ("peek.promote_split", "Promote Peek to Split", "Layout", "pin preview pane") = Self::PromoteSplit;
     PromoteTab => ("peek.promote_tab", "Promote Peek to Tab", "Layout", "pin preview tab") = Self::PromoteTab;
     ClosePeek => ("peek.close", "Close Peek", "Navigation", "dismiss preview") = Self::ClosePeek;

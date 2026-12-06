@@ -1,7 +1,6 @@
 //! Browser handles are bound to an exact authenticated desktop connection.
 
-#[path = "browser/projection.rs"]
-mod projection;
+use super::browser_projection as projection;
 
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 
@@ -65,6 +64,18 @@ impl WindowService {
             }
             BrowserRequest::List { session } => {
                 return self.list_browsers(principal, session).await;
+            }
+            BrowserRequest::Handoff { block } => {
+                let target = self.runtime.browser_handoff(principal, block).await?;
+                return self
+                    .open_browser(
+                        principal,
+                        block.session_id,
+                        target,
+                        BrowserProfile::Ephemeral,
+                        None,
+                    )
+                    .await;
             }
             _ => {}
         }

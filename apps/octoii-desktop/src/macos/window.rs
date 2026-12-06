@@ -44,6 +44,7 @@ use octoii_client::scoped_reader::ScopedReader;
 use octoii_core::{
     DispatchId, DriverKind, ProcInstance, ProcRecord, ProcRef, SendReceipt, Syscall, SyscallReply,
     TerminalActivityFrame, TerminalKey, WorkspaceId,
+    browser::BrowserRequest,
     schedule::{ScheduleReply, ScheduleRequest, ScheduleRunStatus, ScheduleTarget, ScheduleView},
 };
 use octoii_ui::{
@@ -158,7 +159,7 @@ struct TerminalUpdate {
 }
 
 enum UserAction {
-    Browser(octoii_core::browser::BrowserRequest),
+    Browser(BrowserRequest),
     BrowserCite {
         pane: PaneRef,
         handle: octoii_core::browser::BrowserHandle,
@@ -581,6 +582,12 @@ impl DesktopHost {
                 } => {
                     self.browser_action(app, window, pane, handle, revision, action)?;
                     continue;
+                }
+                Intent::OpenBrowserEvidence { block } => {
+                    if security_active(&self.display, app, window)? {
+                        continue;
+                    }
+                    UserAction::Browser(BrowserRequest::Handoff { block })
                 }
                 Intent::Open {
                     session,
@@ -2198,6 +2205,135 @@ mod tests {
             proc_id: ProcId([id; 16]),
             instance_gen: 1,
         }
+    }
+
+    #[test]
+    fn native_browser_handoff_routes_the_verified_artifact_identity() {
+        use octara::model::semantic::SemanticAction;
+        use octara_inspect::{AgentAction, AgentCommand, AgentRequest};
+        use octoii_client::rpc::MountedBlock;
+        use octoii_core::{
+            ArtifactLink, ArtifactPointer, BlockKind, BlockRef, BrowserEvidence,
+            browser::BrowserTarget,
+        };
+
+        let (display, mut driver) = (WindowMount::default(), HeadlessDriver::default());
+        let window = driver.launch(octoii_ui::app(display.clone())).unwrap()[0];
+        let mut host = DesktopHost::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            display.clone(),
+            TerminalMount::default(),
+            BrowserMount::default(),
+            false,
+        );
+        let (actions, mut queued) = mpsc::channel(1);
+        host.worker = Some(Worker {
+            events: mpsc::channel(1).1,
+            terminal_updates: watch::channel(None).1,
+            actions,
+            follow: watch::channel(false).0,
+            agent_sessions: watch::channel(Default::default()).0,
+            live_selection: watch::channel(Default::default()).0,
+            terminal: watch::channel(Default::default()).0,
+            controls: mpsc::channel(1).0,
+            stop: watch::channel(()).0,
+        });
+        host.connected = true;
+        let session = SessionId([30; 16]);
+        chrome::update(
+            &display,
+            driver.app_mut(),
+            window,
+            WindowSnapshot {
+                sessions: vec![SessionRecord {
+                    id: session,
+                    workspace: WorkspaceId([31; 16]),
+                    title: "Handoff".into(),
+                    created_ms: 0,
+                }],
+                ..WindowSnapshot::default()
+            },
+        )
+        .unwrap();
+        let kind = BlockKind::Artifact("host-screenshot".into());
+        let block = BlockRef::for_kind(session, &kind);
+        let mounted = MountedBlock {
+            pane: PaneRef {
+                block,
+                kind,
+                owner: instance(36),
+                recorded: None,
+                source_cursor: serde_json::from_value(serde_json::json!({
+                    "volume": vec![0; 16], "epoch": 1, "seq": 1,
+                    "key_epoch": 0, "head_hash": vec![0; 32],
+                }))
+                .unwrap(),
+            },
+            title: "Host screenshot".into(),
+            text: None,
+            browser: None,
+            browser_evidence: Some(Box::new(BrowserEvidence {
+                artifact: ArtifactLink {
+                    block,
+                    title: "Host screenshot".into(),
+                    content: ArtifactPointer {
+                        origin: HostId([34; 32]),
+                        digest: [35; 32],
+                        size: 1800,
+                    },
+                },
+                target: BrowserTarget::HostPort {
+                    host: HostId([34; 32]),
+                    port: 8080,
+                    path: "/app".into(),
+                },
+            })),
+        };
+        chrome::display_command(
+            &display,
+            driver.app_mut(),
+            window,
+            WindowCommand::Open {
+                block: mounted,
+                place: BlockPlacement::Replace,
+                scope: Some(session),
+                focus: false,
+            },
+        )
+        .unwrap();
+        let activate = |driver: &mut HeadlessDriver| {
+            let tree = driver.app().runtime().window(window).unwrap().tree();
+            let [button] = tree.test_ids("browser-evidence-open") else {
+                panic!("missing Browser Artifact CTA")
+            };
+            let target = tree.guard(*button);
+            assert!(
+                driver
+                    .execute(AgentRequest::new(
+                        Some(window),
+                        AgentCommand::Act {
+                            target,
+                            action: AgentAction::Semantic {
+                                action: SemanticAction::Activate
+                            },
+                        }
+                    ))
+                    .ok
+            );
+        };
+        activate(&mut driver);
+        host.intent_actions(driver.app_mut(), window).unwrap();
+        assert!(
+            matches!(queued.try_recv().unwrap(), UserAction::Browser(BrowserRequest::Handoff { block: selected }) if selected == block)
+        );
+        assert!(queued.try_recv().is_err());
+
+        activate(&mut driver);
+        let protected = HostSecuritySurface::new(|_| octara::prelude::text("Review policy change"));
+        mount_security_surface(&display, driver.app_mut(), window, Some(protected)).unwrap();
+        host.intent_actions(driver.app_mut(), window).unwrap();
+        assert!(queued.try_recv().is_err());
     }
 
     fn notification_id(target: ProcInstance) -> String {

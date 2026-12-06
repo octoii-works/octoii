@@ -35,7 +35,7 @@ pub(crate) fn render(
         BlockKind::Browser(_) => browser::view(b, shell, mounted, host.browser()),
         _ => mounted.map_or_else(
             || text("Block unavailable"),
-            |block| doc::DocBlock::mounted(b, block),
+            |block| doc::DocBlock::mounted(block, shell),
         ),
     }
 }

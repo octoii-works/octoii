@@ -106,6 +106,7 @@ pub enum StoreKey<'a> {
     ScheduleDelivery([u8; 16]),
     Artifact(&'a [u8]),
     ArtifactManifest([u8; 32]),
+    BrowserEvidence([u8; 16]),
     View(&'a [u8]),
     Scratch(&'a [u8]),
     Driver {
@@ -150,6 +151,7 @@ impl<'a> StoreKey<'a> {
             Self::ScheduleDelivery(id) => prefixed(b"schedule-deliveries/", &id),
             Self::Artifact(id) => prefixed(b"artifacts/", id),
             Self::ArtifactManifest(digest) => prefixed(b"artifact-manifests/", &digest),
+            Self::BrowserEvidence(id) => prefixed(b"browser-evidence/", &id),
             Self::View(id) => prefixed(b"views/", id),
             Self::Scratch(key) => prefixed(b"scratch/", key),
             Self::Driver { proc, key } => proc_key(DRIVER_PREFIX, proc, key),
@@ -211,6 +213,7 @@ impl<'a> StoreKey<'a> {
             b"schedule-deliveries" => Some(Self::ScheduleDelivery(suffix.try_into().ok()?)),
             b"artifacts" => Some(Self::Artifact(suffix)),
             b"artifact-manifests" => Some(Self::ArtifactManifest(suffix.try_into().ok()?)),
+            b"browser-evidence" => Some(Self::BrowserEvidence(suffix.try_into().ok()?)),
             b"views" => Some(Self::View(suffix)),
             b"scratch" => Some(Self::Scratch(suffix)),
             b"driver" => {

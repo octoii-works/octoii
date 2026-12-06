@@ -239,6 +239,34 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
         items,
     }];
     let query = query.to_lowercase();
+    let evidence: Vec<_> = shell
+        .browser_evidence_palette(r)
+        .into_iter()
+        .filter_map(|evidence| {
+            let address = crate::chrome::browser_target_label(&evidence.target);
+            let title = format!("Open in browser · {}", evidence.artifact.title);
+            let search =
+                format!("{title} {address} {} handoff", evidence.artifact.block).to_lowercase();
+            query
+                .split_whitespace()
+                .all(|term| search.contains(term))
+                .then_some(Item {
+                    title,
+                    detail: address,
+                    target: Target::Action(Action::OpenBrowserEvidence {
+                        block: evidence.artifact.block,
+                    }),
+                })
+        })
+        .collect();
+    if !evidence.is_empty() {
+        groups.push(Group {
+            host: None,
+            workspace: None,
+            heading: "Browser evidence".into(),
+            items: evidence,
+        });
+    }
     groups.extend(r.with(shell.script_pickers, |pickers| {
         pickers
             .iter()

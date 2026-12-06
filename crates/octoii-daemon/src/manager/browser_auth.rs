@@ -12,7 +12,7 @@ use octoii_client::{
 };
 use octoii_core::{
     BlockKind,
-    browser::{BrowserError, BrowserOwner},
+    browser::{BrowserError, BrowserLocation, BrowserOwner, BrowserReply, BrowserRequest},
 };
 
 use super::*;
@@ -22,6 +22,61 @@ pub(super) fn browser_unavailable() -> RpcError {
 }
 
 impl ProcManager {
+    pub(crate) async fn browser_request(
+        &self,
+        principal: &CallerPrincipal,
+        request: BrowserRequest,
+    ) -> Result<BrowserReply> {
+        request.validate().map_err(GateError::Browser)?;
+        let handle = match &request {
+            BrowserRequest::Open {
+                location: BrowserLocation::Host(_),
+                ..
+            } => {
+                return self.host_browser(principal, request).await;
+            }
+            BrowserRequest::Observe { handle, .. }
+            | BrowserRequest::Act { handle, .. }
+            | BrowserRequest::Close { handle }
+            | BrowserRequest::TakeControl { handle }
+            | BrowserRequest::Release { handle }
+            | BrowserRequest::SetProfile { handle, .. }
+            | BrowserRequest::ApproveEval { handle, .. } => Some(*handle),
+            _ => None,
+        };
+        if handle.is_some_and(|handle| self.host_browsers.contains(handle)) {
+            return self.host_browser(principal, request).await;
+        }
+        let window = self.state.lock().await.window.upgrade();
+        if let BrowserRequest::List { session } = request {
+            let BrowserReply::Listed(mut rows) = self
+                .host_browser(principal, BrowserRequest::List { session })
+                .await?
+            else {
+                return Err(browser_unavailable());
+            };
+            if let Some(window) = window {
+                let BrowserReply::Listed(mut client) = window
+                    .browser(principal, BrowserRequest::List { session })
+                    .await?
+                else {
+                    return Err(browser_unavailable());
+                };
+                rows.append(&mut client);
+            }
+            rows.sort_unstable_by_key(|row| row.handle);
+            return Ok(BrowserReply::Listed(rows));
+        }
+        let window = window.ok_or_else(|| {
+            if handle.is_some() {
+                GateError::Browser(BrowserError::UnknownHandle).into()
+            } else {
+                browser_unavailable()
+            }
+        })?;
+        window.browser(principal, request).await
+    }
+
     pub(crate) async fn browser_authorize(
         &self,
         principal: &CallerPrincipal,
@@ -119,7 +174,7 @@ impl ProcManager {
     }
 }
 
-fn confined_uploads(
+pub(super) fn confined_uploads(
     workspace: &WorkspaceRegistration,
     paths: &[String],
 ) -> Result<Vec<BrowserUpload>> {

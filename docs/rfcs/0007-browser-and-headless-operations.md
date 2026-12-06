@@ -23,7 +23,7 @@
 | 维度 | `BrowserLocation::Host`（Server 无头） | `BrowserLocation::Client`（端上原生） |
 |---|---|---|
 | **运行位置与所有权** | 目标 `Host` 的 `octoii-daemon` 侧（**Daemon-owned**），随 `Session / Proc` 生命周期自动回收，无孤儿浏览器进程 | 桌面/移动端 `octara-modules 0.7.0::webview`（macOS/iOS `WKWebView`、Linux `WebKitGTK`，**Client-local**），随窗口 Pane 存在 |
-| **驱动实现** | 纯 Rust 极薄 CDP WebSocket 客户端（直连本机/VPS 系统 `chrome / chromium`，未来可无感替换其他 CDP 引擎） | `octara-modules 0.7.0::webview`（`NativeSlot::Underlay` + `DocumentStart` 桥接脚本 + 类型化 `Rpc`） |
+| **驱动实现** | 纯 Rust CDP JSON 客户端，通过私有调试管道连接本机或 VPS 系统 `chrome / chromium` | `octara-modules 0.7.0::webview`（`NativeSlot::Underlay` + `DocumentStart` 桥接脚本 + 类型化 `Rpc`） |
 | **网络与身份视界** | 目标机沙箱视界：直连远端 `127.0.0.1:<port>`，默认 `Ephemeral`，**绝不触碰用户本机 Cookie/登录态** | 用户真实视界：支持命名 `Persistent(name)` Profile（用户手动登录）；访问远端 Host 端口经 **`octoii-tunnel`（`X25519MLKEM768`）** 按需拉起加密回环穿透 |
 | **核心场景** | Agent 自主验证、远端无 GUI Linux VPS、笔记本合盖后后台跑完闭环、跨源 iframe 深度自动化 | 人眼实时看 Dev Server 效果、真实登录态调试、**Element Picker（`Cite → AnchoredDraft`）** 给 Agent 指问题 |
 
@@ -36,7 +36,7 @@
    - `profile`：默认 `Ephemeral`；仅 `Client` 允许选用用户显式创建的命名 `Persistent(String)`。
 2. **`browser.observe(handle, opts) -> PageView`**（唯一只读入口）
    - 一次往返聚合返回：`url`、`title`、`loading`、精简可访问性/交互元素树（含稳定 `ref`）、增量诊断（`console`、`pageerror`、失败的 `fetch/xhr` 请求）；
-   - `opts.screenshot = true` 时按需附带截图，强制走 `preview:capture` 权限与 RFC-0004 `PaintedCapture` 逐 Block 权限交集校验。
+   - `opts.screenshot = true` 需要 `preview:capture`。Host 用 CDP 抓取有界 PNG，Session 签名保存制品地址与交接目标。Client 截图继续受 RFC-0004 `PaintedCapture` 逐 Block 权限交集约束。
 3. **`browser.act(handle, op) -> PageState`**（唯一写入口，单关口过 `Gate` 与人机所有权锁）
    - `op` 为封闭枚举：`Navigate` / `Back` / `Forward` / `Reload` / `Click { target }` / `Type { target, text, clear }` / `Press { key, modifiers }` / `Select { target, values }` / `Hover { target }` / `Scroll { target?, dx, dy }` / `Upload { target, paths }` / `Resize { preset | width, height, color_scheme? }` / `Dialog { accept, prompt_text? }` / `Eval { expr }`（`Eval` 需独立高权许可）。
 4. **`browser.close(handle)`**：显式释放目标会话或交还托管权。
@@ -51,7 +51,7 @@
    - `Client` Browser Pane 头栏提供 `Cite` 拾取按钮：点选网页任意元素，提取 `selector + 精简 outerHTML + bounding rect + 最近 console 报错 + 可选裁切截图（受 `preview:capture` 校验）`，封装为 `AnchoredDraft` 塞入当前 `BlockKind::Agent` Composer。
 4. **轻量跨端交接（不引入重型视频串流）**：
    - `Host` 无头页面验收完成后，将关键截图与目标地址落成标准 `Artifact` 附在 `ProcEntry` 中；
-   - 用户想亲自交互时，点击 `:::ref` 或地址胶囊，直接在端上 `Client` `WKWebView` 打开同一 `Url / HostPort`（远端端口自动走 `octoii-tunnel`）；未来仅在确有强需求时再按需评估 CDP screencast。
+   - 用户想亲自交互时，点击引用或证据卡的「在端上打开」。daemon 按确切 Block 从签名 Session 解析记录的 `Url / HostPort`，再以人控 `Client` 窗格打开。远端 HostPort 继续走 `octoii-tunnel`。
 
 ---
 

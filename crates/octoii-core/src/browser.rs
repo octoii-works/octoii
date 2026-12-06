@@ -448,6 +448,9 @@ pub enum BrowserRequest {
         handle: BrowserHandle,
         digest: [u8; 32],
     },
+    Handoff {
+        block: crate::BlockRef,
+    },
 }
 
 impl BrowserRequest {
@@ -532,7 +535,7 @@ pub struct BrowserDiagnostic {
 pub struct BrowserScreenshot {
     pub width: u32,
     pub height: u32,
-    pub png: Vec<u8>,
+    pub evidence: crate::entry::BrowserEvidence,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

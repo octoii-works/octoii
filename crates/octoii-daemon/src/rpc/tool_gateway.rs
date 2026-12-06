@@ -206,13 +206,13 @@ impl ToolGateway {
                 args,
             )])))
             .map_err(host_error)?;
-            let window = state
+            let manager = state
                 .lock()
                 .await
-                .window
+                .manager
                 .upgrade()
                 .ok_or_else(super::browser_unavailable)?;
-            let result = Box::pin(window.browser(&self.principal, request)).await?;
+            let result = Box::pin(manager.browser_request(&self.principal, request)).await?;
             return serde_json::to_string(&result).map_err(host_error);
         }
         if function == "view.open" {

@@ -114,8 +114,9 @@ impl Fixture {
         let output = self.output(args);
         assert!(
             output.status.success(),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            "{args:?}: {} {}",
+            String::from_utf8_lossy(&output.stderr),
+            String::from_utf8_lossy(&output.stdout)
         );
         String::from_utf8(output.stdout).unwrap()
     }
@@ -587,6 +588,172 @@ fn frontmost_pid() -> i32 {
         .frontmostApplication()
         .expect("a native smoke test requires a foreground application")
         .processIdentifier()
+}
+
+#[test]
+#[ignore = "runs system Chrome and hands its signed evidence to a native Window"]
+fn host_browser_evidence_hands_off_to_human_controlled_webkit() {
+    use octoii_core::browser::{BrowserHandle, BrowserLocation, BrowserOwner, BrowserReply};
+
+    let _gui = GUI.lock().unwrap_or_else(|error| error.into_inner());
+    let fixture = Fixture::initialize();
+    let server = BrowserFixture::serve();
+    let _daemon = Process(
+        fixture
+            .cli()
+            .args(["daemon", "--no-relay"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.wait_success(&["proc", "list"]);
+    let session = fixture.run(&[
+        "session",
+        "create",
+        "--workspace",
+        fixture.workspace.to_str().unwrap(),
+        "--title",
+        "Browser handoff",
+    ]);
+    let session = session.trim();
+    let source: BrowserHandle = fixture
+        .run(&[
+            "browser",
+            "open",
+            "--session",
+            session,
+            "--width",
+            "640",
+            "--height",
+            "480",
+            &server.url,
+        ])
+        .trim()
+        .parse()
+        .unwrap();
+    let source = source.to_string();
+    let deadline = Instant::now() + WAIT;
+    let file_input = loop {
+        let output = fixture.output(&["browser", "observe", &source, "--json"]);
+        if let Ok(BrowserReply::Observed(view)) = serde_json::from_slice(&output.stdout)
+            && !view.state.loading
+            && view.elements.iter().any(|node| node.name == "Run fixture")
+            && let Some(input) = view.elements.iter().find(|node| node.role == "file-input")
+        {
+            break input.reference.clone();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Host Browser did not render fixture: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    fs::write(
+        fixture.workspace.join("host-upload.txt"),
+        "Host upload verified",
+    )
+    .unwrap();
+    fixture.run(&[
+        "browser",
+        "act",
+        &source,
+        "upload",
+        &file_input,
+        "host-upload.txt",
+    ]);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let reply = fixture.run(&["browser", "observe", &source, "--json"]);
+        if let BrowserReply::Observed(view) = serde_json::from_str(&reply).unwrap()
+            && view
+                .elements
+                .iter()
+                .any(|node| node.name == "Host upload verified")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Host upload did not reach the exact file input"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    let raw = fixture.run(&["browser", "observe", &source, "--screenshot", "--json"]);
+    let BrowserReply::Observed(view) = serde_json::from_str(&raw).unwrap() else {
+        panic!("missing Host Browser capture")
+    };
+    let shot = view
+        .screenshot
+        .expect("missing signed screenshot reference");
+    let pointer = shot.evidence.artifact.content;
+    let digest: String = pointer
+        .digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let output = fixture.output(&[
+        "proc",
+        "read",
+        &format!("{}/artifact:{digest}", pointer.origin),
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let image = image::load_from_memory(&output.stdout).unwrap();
+    assert_eq!((image.width(), image.height()), (shot.width, shot.height));
+    // The captured evidence outlives its headless Browser lease.
+    fixture.run(&["browser", "close", &source]);
+
+    let _desktop = Process(
+        fixture
+            .process(DESKTOP)
+            .arg("--data-dir")
+            .arg(&fixture.profile)
+            .arg("--daemon")
+            .arg(&fixture.cli)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    fixture.wait_success(&["ui", "status"]);
+    let target: BrowserHandle = fixture
+        .run(&[
+            "browser",
+            "handoff",
+            &shot.evidence.artifact.block.to_string(),
+        ])
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let response = fixture.output(&["browser", "observe", &target.to_string(), "--json"]);
+        if let Ok(BrowserReply::Observed(view)) = serde_json::from_slice(&response.stdout)
+            && !view.state.loading
+            && view.elements.iter().any(|node| node.name == "Run fixture")
+        {
+            assert_eq!(view.state.url, server.url);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Client Browser did not load the verified evidence target"
+        );
+        thread::sleep(Duration::from_millis(30));
+    }
+    let BrowserReply::Listed(rows) =
+        serde_json::from_str(&fixture.run(&["browser", "list", "--json"])).unwrap()
+    else {
+        panic!("missing Browser list")
+    };
+    assert!(rows.iter().any(|row| row.handle == target
+        && row.location == BrowserLocation::Client
+        && row.controlled_by == BrowserOwner::Human));
+    fixture.run(&["browser", "close", &target.to_string()]);
 }
 
 #[test]

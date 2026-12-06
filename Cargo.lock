@@ -4895,6 +4895,7 @@ name = "octoii-daemon"
 version = "0.0.1"
 dependencies = [
  "agent-client-protocol",
+ "base64 0.22.1",
  "blake3",
  "bytes",
  "ed25519-dalek 2.2.0",
