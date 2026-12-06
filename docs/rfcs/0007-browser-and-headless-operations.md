@@ -1,6 +1,6 @@
-# RFC-0007：双端协作浏览器、常驻无头运维与轻量授权规格（Phase 5B）
+# RFC-0007：双端协作浏览器、常驻无头运维与 Proc 弹性编排规格（Phase 5B）
 
-- **状态**：Draft（与用户架构对齐完成，待 M3B / M4 收口后分里程碑落地）
+- **状态**：Draft（架构对齐中，待 M3B / M4 收口后分里程碑落地）
 - **日期**：2026-12-06
 - **前置基线**：`main` `2a11590`（PQC-3 + M3A `octara 0.7.0` 单壳）
 - **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0004](0004-octara-display-server.md) · [RFC-0005](0005-architecture-simplification-and-unification.md) · [RFC-0006](0006-unified-shell-and-directives.md)
@@ -111,12 +111,58 @@
 
 ---
 
-## 5. 分步实施里程碑（排在 Phase 5A M3B / M4 之后）
+## 5. `Proc` 编排、易读短名与弹性配额（彻底解耦计算与屏幕布局）
 
-- **5B-1（VPS 常驻托管 + 合盖唤醒 + CLI 管道契约）**：
-  - Linux `systemd --user` + `linger` installer 与 `systemd-creds / daemon unlock`；
-  - macOS 插电 `IOPMAssertion` + Wake/网络变更快连 + 无人看守反压限额；
-  - `octoii proc` `--stdin / --since / --wait / --json / exit 2 / attach / approve` 全量闭环。
+Octoii 不另造重型 DAG/YAML 工作流引擎：让授权 Agent 通过 `Proc` 自己操作自己，并配合 `octoii exec`（QuickJS-NG + Stripped TS）实现任意口头或确定性工作流编排。核心原则是**后台计算（`Proc`）与屏幕布局（`Pane`）彻底解耦**——AI 编排子进程无需先切分屏格子，子进程默认静默跑在本地或远端 Host 的 `octoii-daemon` 中，在侧栏/雷达中以 `← parent` 轻角标呈现，用户按需点开 `Peek` 查看。
+
+### 5.1 唯一 1 组 5 个正交编排动词（`octoii proc`）
+无论目标是 Structured Agent（`Direct / Acp / Builtin`）、PTY 终端、远端 VPS（`vps/reviewer`）还是 Host 无头浏览器，全部走同一套 5 动词：
+
+1. **`spawn`（零 UI 耦合创建）**：
+   - 支持同 Session 内唯一的**易读短名**（`--name reviewer`，匹配 `[a-z][a-z0-9_-]{0,31}`，同时支持 `host/name` 跨机寻址）；
+   - 默认无头后台运行（`focus = false`，不切分屏；显式 `--show` 才挂载分屏）；
+   - 原生支持隔离参数 `--isolation shared | worktree` 与弹性预算 `--budget ...`。
+2. **`send`（精确 Turn 发送与阻塞保护）**：
+   - 精确绑定当前 Turn / `seq`，`--wait` 准确等待本轮进入 `Done` 或 `Blocked`（绝不靠屏幕启发式猜测）；
+   - 若目标正处于 `Blocked`（等待审批/人工提问），内核直接返回 `ProcBlocked { ticket_id }` 拒绝写入，防止提示词误覆写审批上下文；
+   - 支持 `--stdin` 与引用附件。
+3. **`wait`（多进程跨机事件汇聚）**：
+   - `octoii proc wait <ref...> --any | --all [--timeout <ms>]`；
+   - 基于内核事件零轮询唤醒，支持同时汇聚本机与多台 VPS 上的子 `Proc`，彻底消灭 Agent 写 `sleep` 轮询循环。
+4. **`read`（结构化增量读取）**：
+   - `octoii proc read <ref> --since <seq> [--json]`；
+   - Structured Agent 返回完整 `ProcEntry`（含 Reasoning / Action / Diff / Artifact / 完整回复，永不按屏幕行数截断、无需临时文件中转）；PTY 返回干净快照、OSC 状态与新增输出片段（可选 `--match`）。
+5. **`stop`（血缘约束清理）**：
+   - `octoii proc stop <ref> [--cascade]`；
+   - `Gate` 强制校验血缘所有权：Agent 默认仅允许停止自己派生的子孙树，禁止关闭人类或其他根进程的工作；`--cascade` 沿 `spawned_by` 祖先链递归清理全部活跃子孙进程（不再写死仅限 `depth == 0`）。
+
+### 5.2 两个内核值对象：`ProcBudget` 与 `ProcIsolation`
+1. **`ProcBudget`（替代硬编码 `depth <= 1`，受 `Gate` 单调衰减约束）**：
+   ```rust
+   pub struct ProcBudget {
+       pub max_concurrent_children: u16, // 默认 4；0 表示禁止派生
+       pub max_depth: u8,                // 默认 1（保持扁平）；用户可放宽至 2，内核硬天花板 3
+       pub max_total_spawns: u32,        // 默认 24（父树累计上限，防无限建短命子 Proc）
+       pub idle_ttl_secs: Option<u64>,   // 空闲子 Proc 自动回收 TTL（可选）
+   }
+   ```
+   - **单调衰减铁律**：子 Proc 继承的剩余预算强制取 `min(parent_remaining, requested)`，绝不允许自我扩容，同时封死纵向与横向 Fork Bomb；
+   - **机制倒逼复用**：当达到并发或总量上限时，`Gate` 返回结构化错误 **`ChildQuotaExceeded { active, limit, reusable_idle: Vec<ProcRef> }`**，引导编排方直接 `octoii proc send <reusable>` 复用已有空闲子 Proc。
+2. **`ProcIsolation`（并发写代码零踩踏）**：
+   - `Shared`（默认，适合只读研究、审查、跑测）；
+   - `Worktree { base_ref: Option<String> }`（由宿主创建并随进程生命周期回收独立 Git Worktree，避免并发写任务互相踩踏工作区）。
+
+### 5.3 与 `octoii exec` 的自然组合
+- 简单编排：Agent 直接在会话中调用上述 5 个 `octoii proc` 命令；
+- 复杂多阶段/扇出重试流水线：Agent 通过现有 `octoii exec`（QuickJS-NG + `swc_ts_fast_strip`）运行简短 Stripped TS 脚本调用同一组 `proc.*` 原语，兼具代码确定性与零新引擎负担。
+
+---
+
+## 6. 分步实施里程碑（排在 Phase 5A M3B / M4 之后）
+
+- **5B-1（`Proc` 编排原语 + VPS 常驻托管 + 合盖唤醒 + CLI 管道契约）**：
+  - `octoii-core` 落地 `ProcBudget`（含 `ChildQuotaExceeded { reusable_idle }`）、`ProcIsolation`、易读短名、祖先链递归 `Cascade` 与血缘停止校验；
+  - `octoii-daemon` + `octoii-cli` 落地统一 5 动词（含 `wait --any|--all`、`read --since`、`--stdin / --json / exit 2 / attach / approve`）、Linux `systemd --user` + `linger` + `systemd-creds / daemon unlock`、macOS 插电 `IOPMAssertion` + Wake 快连 + 无人看守反压限额。
 - **5B-2（端上协作浏览器 `Client` 完整能力）**：
   - 基于 `octara-modules 0.7.0::webview` 落地 `octoii-browser-bridge.js`（`observe` 交互 ref 树 + `console/fetch` 诊断 + `act` + `Cite` Element Picker → `AnchoredDraft`）+ 命名 `Persistent` Profile + 人机所有权锁 + `octoii-tunnel` 远端端口穿透。
 - **5B-3（Server 无头浏览器 `Host` 纯 Rust CDP）**：
