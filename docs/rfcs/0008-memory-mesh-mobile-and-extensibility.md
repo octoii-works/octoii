@@ -1,6 +1,6 @@
 # RFC-0008：跨 Agent 记忆、零心智多机网状互联、移动端与统一扩展面规格（Phase 5B–5C）
 
-- **状态**：Draft（架构对齐中，§4 定时任务 `Schedule` 细节待进一步定稿）
+- **状态**：Accepted（Phase 5B–5C 架构总纲）
 - **日期**：2026-12-06
 - **前置基线**：`main` `ede80a8`（PQC-3 + M3A `octara 0.7.0` 单壳 + RFC-0006 + RFC-0007）
 - **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0006](0006-unified-shell-and-directives.md) · [RFC-0007](0007-browser-and-headless-operations.md)
@@ -116,15 +116,43 @@ pub struct HostContact {
 
 ---
 
-## 4. 统一可编程扩展面（`agents/*.md` + `init.ts` + `Schedule`）
+## 4. 统一可编程扩展面（3 分层结构 + 模块化 `scripts/` + `Schedule`）
 
-全系统只保留 **2 种扩展文件 + 1 个有界沙箱引擎**（复用现有 `octoii-script` QuickJS-NG + `swc_ts_fast_strip`），绝不引入多套配置 DSL 或重型插件市场：
+全系统按“谁读写、是否跨设备同步”切为极简 **3 层**，普通用户甚至无需编写一行 TS；所有编程扩展统一跑在现有 `octoii-script`（QuickJS-NG + `swc_ts_fast_strip`）有界沙箱内，绝不引入多套配置 DSL 或重型插件市场：
 
-1. **静态角色声明 `~/.octoii/agents/*.md`**（沿用现有 `AgentProfile`）：
-   - Frontmatter 声明 `driver / model / access_mode / budget / isolation / tags`，正文为自然 Markdown 指令，经 `octoii proc spawn --profile <name>` 调用。
-2. **统一动态脚本 `~/.octoii/init.ts`**（自动生成 `~/.octoii/octoii.d.ts`）：
-   - 统一承接自定义 `ActionMeta`（带 `BindingSource::UserConfig { line }`，自动进 Command Palette / CLI / `octoii keymap`）、受控原生 `octoii.ui.pick(...)`、以及定时/事件触发器；
-   - 严格执行 **Check-then-Swap Last-Known-Good** 热重载与 `octoii config check`；
-   - **安全底线**：跑在有界 QuickJS-NG 沙箱内，一切宿主动作经 `Gate` 校验；Agent 默认无权静默修改用户 `~/.octoii/init.ts`（防 Prompt Injection 持久化后门）。
-3. **定时与事件触发器（`Schedule`，待细化）**：
-   - 依托 `Capability::Schedule` 与 `octoii-daemon` 托管调度（支持在 VPS 上 7×24 触发），完整触发模型、去重、错峰与容错契约待下一轮专项定稿后补全本节。
+### 4.1 极简 3 分层（告别千行单文件 `init.ts`）
+| 层级 | 内容 | 存储位置 | 变更与同步方式 |
+|---|---|---|---|
+| **1. 数据与状态（默认 95% 场景）** | 基础偏好（默认模型、默认 `ProcBudget`、`require_biometrics`）、**日常动态 `Schedule`**、Host Mesh、`Memory` | **`StateStore`（Siphon 加密卷）** | 桌面 UI / iOS 手机 / CLI 随时安全读写，**自动跨设备 E2EE 同步** |
+| **2. 声明式角色（一角色一文件）** | 可复用 Agent 人设（Frontmatter 含 `driver / model / access_mode / budget / isolation / tags`，正文为 Markdown 指令） | `~/.octoii/agents/*.md`（及仓库内 `.octoii/agents/*.md` 只读角色） | 人类 / Git 团队共享，经 `octoii proc spawn --profile <name>` 调用 |
+| **3. 编程式扩展（模块化按需拆分）** | 自定义 `ActionMeta`（带 `BindingSource::UserConfig { line }`）、自定义 `QuickPicker`、复杂快捷键编排、复杂 0-Token 预检脚本 | **`~/.octoii/scripts/init.ts`** + 自动生成 `octoii.d.ts` | 支持标准相对路径 ES `import './*.ts'`（严格限定在 `scripts/` 内，逐个过 `swc_ts_fast_strip`，零 npm / 零打包器） |
+
+### 4.2 Agent 自主维护脚本与热重载安全闭环
+- **Octoii Agent 可以自己编写和修改 `~/.octoii/scripts/*.ts`**（如用户口头要求“帮我加个快捷键”或“写个夜间 VPS 巡检预检脚本”）；
+- **双保险安全闭环**：
+  1. **轻量 Diff 显式确认**：修改 `~/.octoii/scripts/*.ts` 走标准轻量 `ApprovalAuth::Confirm`（展示红绿 Diff 后人类一键/⌘↩放行，既让用户指挥 Agent 改配置无比顺滑，又彻底挡住恶意仓库 Prompt Injection 静默埋持久化后门）；
+  2. **Check-then-Swap Last-Known-Good**：任何修改生效前先经 `octoii config check`（`swc_ts_fast_strip` + 沙箱干跑校验），失败则保留上一份可用配置运行并展示非阻断诊断条，绝不使壳子或 daemon 失效。
+
+### 4.3 定时与事件触发器（`Schedule`）
+依托现有事务型闹钟底座（`StoreKey::Alarm → Outbox → ReadyDelivery` + `Capability::Schedule`），将日常提醒、周期巡检、Agent 自动等待与 Webhook 统一为单一模型：
+
+```rust
+pub struct Schedule {
+    pub id: ScheduleId,
+    pub title: String,
+    pub enabled: bool,
+    pub host: HostId,           // 执行机（不依赖本机目录的 24x7 任务默认路由至在线 24x7 VPS）
+    pub trigger: Trigger,       // Once | Interval | Calendar(含时区/兼容5段Cron) | Event(ProcDone/Blocked/Webhook)
+    pub target: ScheduleTarget, // Notify(0-Token) | Wake(ProcRef, fresh) | Spawn / Script(ts_source)
+    pub policy: SchedulePolicy, // Misfire + Overlap + max_runs/TTL 配额
+}
+```
+1. **3 档轻重目标（拒绝简单提醒烧 Token）**：
+   - **`Notify { title, body }`（0 Token）**：纯日程提醒直推本地通知与手机零明文 APNs，零 LLM 成本；
+   - **`Wake { target: ProcRef, message, fresh }`**：唤醒已有 `Proc`（或加 `fresh: true` 原地清上下文复用槽位）；
+   - **`Spawn / Script`**：支持先跑 **0 Token 的 Stripped TS 预检脚本**检查健康/接口/diff，**仅在真发现异常时才在脚本内调 `proc.spawn` 唤醒 LLM**。
+2. **`SchedulePolicy` 工程护栏**：
+   - **合盖/离线补发（`MisfirePolicy`）**：`Interval` 默认 `Skip`（不积压连发）、`Calendar` 默认 `CoalesceOnce { max_age_ms }`、`Once` 提醒默认 `FireImmediately`；若 Mesh 内有 `24x7` VPS，默认托管至 VPS 执行以彻底免疫笔记本合盖；
+   - **防叠罗汉（`OverlapPolicy`）**：默认 `SkipIfRunning`，可选 `QueueOne` / `CancelPrevious`；
+   - **防 AI 永动机失控**：子 Proc 默认禁止创建周期定时任务；根 Agent 创建的周期任务默认受最小间隔地板（≥ 60s）、`max_runs / TTL` 与 `ProcBudget` 约束；Webhook 载荷强标为不可信输入并配去重/合并窗口；
+   - **静态与动态统一管理**：无论存放在 `StateStore`（经对话/CLI `octoii schedule create`）还是声明在 `scripts/`（带 `source: Script` 标记），均在同一 `octoii-daemon` 调度循环运行，并统一支持 `octoii schedule list / pause / run / rm`。
