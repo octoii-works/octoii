@@ -61,7 +61,9 @@ impl State {
         now_ms: u64,
     ) -> Result<ProcInstance> {
         let host = match &target.host {
-            Some(ProcHost::Name(name)) => crate::exec_peer::resolve_route(&self.profile_root, name)
+            Some(ProcHost::Name(name)) => self
+                .host_directory
+                .resolve(name)
                 .map_err(|_| GateError::UnknownHost),
             Some(ProcHost::Id(host)) => Ok(*host),
             None => Ok(self.kernel.host()),
@@ -184,15 +186,6 @@ impl State {
                     .await?;
                 Ok(SyscallReply::Approval(ticket))
             }
-            Syscall::ReviewApproval { ticket } => self.review_approval(principal, &ticket).await,
-            Syscall::DecideApproval {
-                ticket,
-                approved,
-                review_digest,
-            } => {
-                self.decide_approval(principal, &ticket, approved, review_digest)
-                    .await
-            }
             Syscall::SessionCreate { workspace, title } => {
                 self.create_session(principal, workspace, title, now_ms)
                     .await
@@ -207,7 +200,9 @@ impl State {
                 )
                 .await
             }
-            Syscall::SpawnRemote(_) => Err(GateError::Unauthorized.into()),
+            Syscall::SpawnRemote(_) | Syscall::ReadWorktreeDiff { .. } => {
+                Err(GateError::Unauthorized.into())
+            }
             Syscall::SpawnWithPtySnapshots { session, spec } => {
                 self.spawn(
                     principal,
@@ -936,7 +931,7 @@ impl State {
                     .proc_claims(instance, now_ms.saturating_add(5 * 60 * 1000))?,
             ),
             socket: self.tool_socket.clone(),
-            clock: self.clock,
+            clock: self.clock.clone(),
         };
         self.transition(instance, ProcState::Running, now_ms)
             .await?;
@@ -1121,11 +1116,13 @@ impl State {
         if !self.read_only
             && let Some(term) = self.terms.get(&instance)
         {
+            let background_at =
+                (!self.viewers.keys().any(|(target, _)| *target == instance)).then_some(now_ms);
             while let Some(screen) = term.handle.screen_observation() {
                 if let Some(trigger) = pty_snapshots::trigger(screen.boundary)
                     && let Err(error) = self
                         .store
-                        .append_pty_snapshot(record, trigger, screen.text.clone())
+                        .append_pty_snapshot(record, trigger, screen.text.clone(), background_at)
                         .await
                 {
                     tracing::warn!(proc = %record.id, %error, "could not publish settled PTY snapshot");
@@ -1164,7 +1161,7 @@ impl State {
         };
         let receipt = if let Some(text) = text {
             self.store
-                .append_pty_snapshot(record, pty_snapshots::Trigger::Manual, text)
+                .append_pty_snapshot(record, pty_snapshots::Trigger::Manual, text, None)
                 .await?
         } else {
             PtySnapshotReceipt::Unavailable

@@ -60,7 +60,7 @@ fn exit_key(target: ExecTarget) -> Bytes {
 }
 
 impl StateStore {
-    pub(crate) async fn remote_launch_for_stop(
+    pub(crate) async fn reserved_remote_launch(
         &self,
         fence: OriginFence,
     ) -> Result<(u64, [u8; 32])> {

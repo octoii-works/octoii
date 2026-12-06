@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::{BlockRef, DiffRef, ProcInstance};
+use super::{BlockRef, DiffRef, HostId, ProcInstance};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct RunId(pub String);
@@ -167,6 +167,19 @@ pub enum InteractionKind {
 pub struct ArtifactLink {
     pub block: BlockRef,
     pub title: String,
+    pub content: ArtifactPointer,
+}
+
+/// The synchronized address of an artifact whose bytes remain on its origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ArtifactPointer {
+    pub origin: HostId,
+    pub digest: [u8; 32],
+    pub size: u32,
+}
+
+impl ArtifactPointer {
+    pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

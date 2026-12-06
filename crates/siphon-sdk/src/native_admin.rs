@@ -74,11 +74,11 @@ impl AdminApi {
         // SAFETY: The caller verified the pinned v1 binary and negotiated this capability.
         unsafe {
             Ok(Some(Self {
-                gc: library.get(b"siphon_volume_gc")?,
-                metrics: library.get(b"siphon_volume_metrics")?,
-                export: library.get(b"siphon_volume_export_backup")?,
-                restore: library.get(b"siphon_volume_restore_backup")?,
-                open_restored: library.get(b"siphon_engine_open_restored")?,
+                gc: native_symbol!(library, siphon_volume_gc)?,
+                metrics: native_symbol!(library, siphon_volume_metrics)?,
+                export: native_symbol!(library, siphon_volume_export_backup)?,
+                restore: native_symbol!(library, siphon_volume_restore_backup)?,
+                open_restored: native_symbol!(library, siphon_engine_open_restored)?,
             }))
         }
     }

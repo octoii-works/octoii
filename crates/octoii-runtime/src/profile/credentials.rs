@@ -19,6 +19,10 @@ impl CredentialKey {
 
 /// The profile's host-installed credential store opens this private record.
 pub fn load_credential(directory: &Path, key: CredentialKey) -> io::Result<[u8; 32]> {
+    #[cfg(target_os = "linux")]
+    if key == CredentialKey::Host && super::linux::enabled() {
+        return super::linux::load_rpc_credential(directory, &key.filename());
+    }
     load_host_secret(directory, &key.filename())?
         .try_into()
         .map_err(|_| {
@@ -35,5 +39,9 @@ pub fn persist_credential(
     key: CredentialKey,
     material: &[u8; 32],
 ) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    if key == CredentialKey::Host && super::linux::enabled() {
+        return super::linux::persist_rpc_credential(directory, &key.filename(), material);
+    }
     persist_host_secret(directory, &key.filename(), material)
 }

@@ -1,0 +1,171 @@
+//! Durable, one-use local approval records for exact peer changes.
+
+use octoii_core::{
+    ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
+    GateError, HostId, ProcClaims, SessionId,
+};
+use octoii_storage::{ReadView, StoreKey, Volume, WriteOp};
+use serde::{Deserialize, Serialize};
+
+use crate::{manager::peer_management::PreparedChange, peer_pairing::TTL_MS};
+
+use super::{LEASE_MS, Result, StateStore, decode, host_error, put};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PeerApproval {
+    pub(crate) review: ApprovalRequest,
+    pub(crate) action: PreparedChange,
+    receipt: Option<ApprovalReceipt>,
+}
+
+impl PeerApproval {
+    fn validate(&self, host: HostId, volume: [u8; 16], now_ms: u64) -> Result<()> {
+        let ticket = &self.review.ticket;
+        if ticket.approver != host
+            || ticket.writer != host
+            || ticket.volume != volume
+            || !self.review.matches_ticket()
+            || self.review.text != self.action.review_text()?
+        {
+            return Err(GateError::Unauthorized.into());
+        }
+        if self.receipt.is_some() {
+            return Err(GateError::AlreadyExists.into());
+        }
+        if now_ms >= ticket.expires_ms {
+            return Err(GateError::Expired.into());
+        }
+        Ok(())
+    }
+}
+
+impl StateStore {
+    pub(crate) async fn request_peer_approval(
+        &self,
+        host: HostId,
+        claims: &ProcClaims,
+        checkout_generation: u64,
+        action: PreparedChange,
+        now_ms: u64,
+    ) -> Result<ApprovalTicket> {
+        let volume = Volume::Session(claims.session.0);
+        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+        if lease.holder.0 != host.0 {
+            return Err(GateError::Unauthorized.into());
+        }
+        let expires_ms = now_ms
+            .checked_add(TTL_MS)
+            .ok_or(GateError::Expired)?
+            .min(claims.expires_ms);
+        if expires_ms <= now_ms {
+            return Err(GateError::Expired.into());
+        }
+        let text = action.review_text()?;
+        let ticket = ApprovalTicket {
+            id: DispatchId(rand::random()),
+            session: claims.session,
+            volume: self.volumes.volume_id(volume).0,
+            target: claims.instance,
+            approver: host,
+            writer: host,
+            lease_epoch: lease.epoch,
+            checkout_generation,
+            expires_ms,
+            input_digest: ApprovalRequest::digest(&text),
+        };
+        let key = StoreKey::PeerApproval(ticket.id.0).encode();
+        let view = self.volumes.open_view(volume).await?;
+        let record = PeerApproval {
+            review: ApprovalRequest {
+                ticket: ticket.clone(),
+                text,
+            },
+            action,
+            receipt: None,
+        };
+        self.volumes
+            .commit(
+                volume,
+                &lease,
+                Some(view.cursor()),
+                vec![
+                    WriteOp::ExpectAbsent { key: key.clone() },
+                    put(key, &record)?,
+                ],
+            )
+            .await?;
+        Ok(ticket)
+    }
+
+    pub(crate) async fn peer_approval(
+        &self,
+        host: HostId,
+        session: SessionId,
+        id: DispatchId,
+        now_ms: u64,
+    ) -> Result<Option<PeerApproval>> {
+        let volume = Volume::Session(session.0);
+        let view = self.volumes.open_view(volume).await?;
+        let key = StoreKey::PeerApproval(id.0).encode();
+        let Some(bytes) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let record: PeerApproval = decode(&bytes)?;
+        record.validate(host, self.volumes.volume_id(volume).0, now_ms)?;
+        if record.review.ticket.id != id || record.review.ticket.session != session {
+            return Err(GateError::Unauthorized.into());
+        }
+        Ok(Some(record))
+    }
+
+    pub(crate) async fn decide_peer_approval(
+        &self,
+        host: HostId,
+        ticket: &ApprovalTicket,
+        signed: Vec<u8>,
+        review_digest: [u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<PreparedChange>> {
+        let volume = Volume::Session(ticket.session.0);
+        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+        if lease.holder.0 != host.0 || lease.epoch != ticket.lease_epoch {
+            return Err(GateError::Expired.into());
+        }
+        let view = self.volumes.open_view(volume).await?;
+        let key = StoreKey::PeerApproval(ticket.id.0).encode();
+        let bytes = view.get(&key).await?.ok_or(GateError::Unauthorized)?;
+        let mut row: PeerApproval = decode(&bytes)?;
+        row.validate(host, self.volumes.volume_id(volume).0, now_ms)?;
+        if &row.review.ticket != ticket || ticket.review_digest() != review_digest {
+            return Err(GateError::Unauthorized.into());
+        }
+        let choice = ticket.verify(&signed, now_ms).map_err(host_error)?;
+        let approved = choice == ApprovalChoice::Approve;
+        // Consume the exact signed approval before invoking the effect.
+        row.receipt = Some(ApprovalReceipt {
+            sender: host,
+            id: ticket.id,
+            status: if approved {
+                ApprovalStatus::Accepted
+            } else {
+                ApprovalStatus::Rejected
+            },
+            signed,
+        });
+        self.volumes
+            .commit(
+                volume,
+                &lease,
+                Some(view.cursor()),
+                vec![
+                    WriteOp::ExpectHash {
+                        key: key.clone(),
+                        blake3: *blake3::hash(&bytes).as_bytes(),
+                    },
+                    put(key, &row)?,
+                ],
+            )
+            .await?;
+        Ok(approved.then_some(row.action))
+    }
+}

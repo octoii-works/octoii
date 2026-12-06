@@ -62,9 +62,9 @@ impl SyncApi {
         // SAFETY: The caller verified the pinned v1 library and sync capability.
         unsafe {
             Ok(Some(Self {
-                bind: library.get(b"siphon_engine_bind_sync")?,
-                configure: library.get(b"siphon_volume_configure_sync")?,
-                status: library.get(b"siphon_volume_sync_status")?,
+                bind: native_symbol!(library, siphon_engine_bind_sync)?,
+                configure: native_symbol!(library, siphon_volume_configure_sync)?,
+                status: native_symbol!(library, siphon_volume_sync_status)?,
             }))
         }
     }

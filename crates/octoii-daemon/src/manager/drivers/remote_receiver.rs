@@ -3,14 +3,16 @@ use std::{
     time::Duration,
 };
 
-use octoii_core::{AccessMode, DriverKind, Gate, HostId, WorkspaceRegistration};
+use octoii_core::{
+    AccessMode, DriverKind, Gate, HostId, ProcIsolation, ProcState, WorkspaceRegistration,
+};
 use octoii_e2ee::{DeviceId, ScopeId};
 use octoii_sandbox::{
     LocalExecutor, PathPolicy, PlatformSandbox,
     approval::ApprovalGate,
     remote::{
         AuthenticatedExecSession, DispatchLog, LaunchMode, ManagedExecConfig, ManagedExecServer,
-        OutputStream, RemoteError, RemoteExecConnection, RemoteFrame, RemoteRequest,
+        ManagedState, OutputStream, RemoteError, RemoteExecConnection, RemoteFrame, RemoteRequest,
         RemoteResponse, StartAuthorization, managed_action_digest,
     },
 };
@@ -21,7 +23,7 @@ use crate::{
     state::{ExecOrigin, files},
 };
 
-use crate::manager::ProcManager;
+use crate::manager::{ProcManager, worktrees::RemoteWorktree};
 
 type Server = ManagedExecServer<LocalExecutor, ApprovalGate, DispatchLog>;
 pub(crate) const MAX_SCOPES: usize = 32;
@@ -59,6 +61,16 @@ impl ProcManager {
             let Some(wire) = wire.map_err(io::Error::other)? else {
                 return Ok(());
             };
+            if last_request == 0
+                && let Some(request) = wire.strip_prefix(crate::manager::upgrade::RELEASE_TAG)
+            {
+                return self.serve_release(connection, request).await;
+            }
+            if last_request == 0
+                && let Some(query) = wire.strip_prefix(crate::manager::artifacts::FETCH_TAG)
+            {
+                return self.serve_artifact(connection, query).await;
+            }
             let (fence, frame) = ExecRequest::decode(&wire)
                 .and_then(|request| request.verify(peer, &challenge, self.now()))
                 .map_err(|error| match error {
@@ -159,13 +171,51 @@ impl ProcManager {
             })?;
         let journal_root = state.profile_root.join("exec-dispatches");
         verify_effect(&fence, &workspace, &origin, &request, self.now())?;
+        if !allows_exec_workspace(&workspace.root, &state.profile_root) {
+            return Err(RemoteError::Unauthorized);
+        }
         if super::pty::workspace_identity(&workspace.root).ok() != Some(workspace.identity) {
             return Err(RemoteError::Unauthorized);
         }
         connection
             .authorize(workspace.id, workspace.generation, AccessMode::Full)
             .map_err(|_| RemoteError::Unauthorized)?;
+        if let RemoteRequest::ReadWorktreeDiff { key, action_digest } = &request {
+            let receipt = DispatchLog::read_receipt(
+                &journal_root,
+                target.volume,
+                target.workspace.0,
+                target.checkout_generation,
+                key.effect_id,
+            )
+            .map_err(|error| RemoteError::from(&error))?
+            .ok_or(RemoteError::UnknownEffect)?;
+            if receipt.key != *key
+                || receipt.action_digest != *action_digest
+                || !matches!(receipt.status.state, ManagedState::Exited { .. })
+            {
+                return Err(RemoteError::Unauthorized);
+            }
+            let diff = state
+                .worktrees
+                .remote_diff(target.instance, key.effect_id, *action_digest)
+                .await
+                .map_err(|error| RemoteError::from(&error.into()))?;
+            if self.now() >= fence.expires_ms {
+                return Err(RemoteError::Unauthorized);
+            }
+            connection
+                .authorize(workspace.id, workspace.generation, AccessMode::Full)
+                .map_err(|_| RemoteError::Unauthorized)?;
+            let bytes = postcard::to_stdvec(&diff)
+                .map_err(|_| RemoteError::Invalid("invalid Worktree diff".into()))?;
+            return Ok(RemoteFrame::Response {
+                id,
+                response: RemoteResponse::WorktreeDiff(bytes.into()),
+            });
+        }
         let epoch = fence.authority.lease_epoch;
+        let mut managed_directory = None;
         if let RemoteRequest::StartManaged {
             key,
             launch,
@@ -182,6 +232,23 @@ impl ProcManager {
                 DeviceId::from_ed25519_bytes(fence.authority.writer.0),
             )
             .authorize(key, digest, approval, self.now())?;
+            if !launch.context.is_empty() {
+                let snapshot = RemoteWorktree::decode(&launch.context)
+                    .map_err(|error| RemoteError::from(&error.into()))?;
+                let (root, directory) = state
+                    .worktrees
+                    .prepare_remote(
+                        target.instance,
+                        &workspace,
+                        &snapshot,
+                        key.effect_id,
+                        digest,
+                    )
+                    .await
+                    .map_err(|error| RemoteError::from(&error.into()))?;
+                managed_directory =
+                    Some((*blake3::hash(&launch.context).as_bytes(), root, directory));
+            }
             state
                 .exec_exits
                 .register(fence)
@@ -212,10 +279,46 @@ impl ProcManager {
         // The inner sandbox checks the exact launch digest and signed approval
         // before making the durable reservation and spawning the child.
         server
+            .executor_mut()
+            .set_managed_directory(managed_directory);
+        let reply = server
             .handle(managed, RemoteFrame::Request { id, request }, now)
             .await
-            .map_err(|error| RemoteError::from(&error))
+            .map_err(|error| RemoteError::from(&error));
+        server.executor_mut().set_managed_directory(None);
+        reply
     }
+}
+
+fn allows_exec_workspace(root: &Path, profile: &Path) -> bool {
+    let uid = nix::unistd::geteuid();
+    if uid.is_root() || root.starts_with(profile) || profile.starts_with(root) {
+        return false;
+    }
+    let Ok(Some(user)) = nix::unistd::User::from_uid(uid) else {
+        return false;
+    };
+    let Ok(home) = user.dir.canonicalize() else {
+        return false;
+    };
+    if home.starts_with(root) {
+        return false;
+    }
+    !root.components().any(|component| {
+        let part = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        matches!(
+            part.as_str(),
+            ".ssh"
+                | ".gnupg"
+                | ".aws"
+                | ".kube"
+                | ".config"
+                | ".secrets"
+                | ".octoii"
+                | "keychains"
+                | "credentials"
+        )
+    })
 }
 
 fn verify_effect(
@@ -234,6 +337,8 @@ fn verify_effect(
         ..
     } = fence.target;
     let stopping = matches!(request, RemoteRequest::Stop { .. });
+    let worktree_diff = matches!(request, RemoteRequest::ReadWorktreeDiff { .. });
+    let worktree = matches!(origin.proc.isolation, ProcIsolation::Worktree { .. });
     if origin.authority != fence.authority
         || fence.authority.writer_generation == 0
         || fence.authority.lease_epoch == 0
@@ -249,7 +354,7 @@ fn verify_effect(
         || origin.policy.instance != instance
         || origin.policy.checkout_generation != checkout_generation
         || origin.stopping != stopping
-        || (!stopping && origin.launch_epoch != fence.authority.lease_epoch)
+        || (!stopping && !worktree_diff && origin.launch_epoch != fence.authority.lease_epoch)
     {
         return Err(RemoteError::Unauthorized);
     }
@@ -262,12 +367,21 @@ fn verify_effect(
                     LaunchMode::Pipes => true,
                 }
                 && launch.command.program.is_absolute()
+                && launch.command.env.is_empty()
+                && worktree != launch.context.is_empty()
                 && launch.command.cwd.as_ref() == Some(&workspace.root) =>
         {
             key
         }
         RemoteRequest::Attach { key } | RemoteRequest::Poll { key } => key,
         RemoteRequest::Stop { key, action_digest } if *action_digest == origin.action_digest => key,
+        RemoteRequest::ReadWorktreeDiff { key, action_digest }
+            if worktree
+                && matches!(origin.proc.state, ProcState::Exited { .. })
+                && *action_digest == origin.action_digest =>
+        {
+            key
+        }
         RemoteRequest::ReadOutput { key, stream, .. }
             if (*stream == OutputStream::Terminal) == terminal =>
         {
@@ -375,7 +489,12 @@ impl ExecReceivers {
                     MAX_RECORDS,
                 )?;
                 let records: Vec<_> = log.records().collect();
-                let executor = LocalExecutor::new(paths, PlatformSandbox::None);
+                let executor = LocalExecutor::new(
+                    paths,
+                    PlatformSandbox::Workspace {
+                        root: workspace.root.clone(),
+                    },
+                );
                 Ok((executor, log, records))
             };
             let (executor, log, records) = opened().map_err(|error| RemoteError::from(&error))?;

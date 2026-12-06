@@ -23,6 +23,8 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
         Err(error) => return Err(error),
     };
     if !listening {
+        #[cfg(target_os = "linux")]
+        check_linux_unlock(directory).await?;
         let mut child = std::process::Command::new(executable)
             .arg("--data-dir")
             .arg(directory)
@@ -47,7 +49,11 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
                     if matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                    ) => {}
+                    ) =>
+                {
+                    #[cfg(target_os = "linux")]
+                    check_linux_unlock(directory).await?;
+                }
                 Err(error) => return Err(error),
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -55,4 +61,16 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon did not start"))?
+}
+
+#[cfg(target_os = "linux")]
+async fn check_linux_unlock(directory: &Path) -> io::Result<()> {
+    let socket = directory.join(crate::profile::linux::UNLOCK_SOCKET);
+    if UnixStream::connect(socket).await.is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "daemon is awaiting the local profile key; run octoii daemon unlock",
+        ));
+    }
+    Ok(())
 }

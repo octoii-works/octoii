@@ -35,7 +35,7 @@ impl StateStore {
         id: DispatchId,
         clock: HostClock,
     ) -> Result<ApprovalRequest> {
-        let approval = self.device_approval(session, id, clock).await?;
+        let approval = self.device_approval(session, id, clock.clone()).await?;
         if approval.pending.is_some() {
             return Err(GateError::AlreadyExists.into());
         }
@@ -50,7 +50,7 @@ impl StateStore {
         choice: ApprovalChoice,
         clock: HostClock,
     ) -> Result<()> {
-        let approval = self.device_approval(session, id, clock).await?;
+        let approval = self.device_approval(session, id, clock.clone()).await?;
         if approval.request.ticket.review_digest() != review_digest {
             return Err(GateError::Unauthorized.into());
         }

@@ -55,6 +55,7 @@ pub enum Capability {
     CaptureTerminal,
     ReadPreview,
     CapturePreview,
+    RequestPeerChange,
 }
 
 impl Capability {
@@ -68,6 +69,7 @@ impl Capability {
                 | Self::KillProcess
                 | Self::Configure
                 | Self::Schedule
+                | Self::RequestPeerChange
         )
     }
 }
@@ -159,6 +161,8 @@ pub enum ExecutorEntrance {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Operation {
+    ReadPeers,
+    RequestPeerChange,
     RegisterWorkspace,
     CreateExecutor(ExecutorEntrance),
     ListProcesses,
@@ -361,6 +365,8 @@ impl Gate {
         operation: Operation,
     ) -> Result<(), GateError> {
         let (capability, target, session) = match operation {
+            Operation::ReadPeers => (Capability::ReadSession, None, None),
+            Operation::RequestPeerChange => (Capability::RequestPeerChange, None, None),
             Operation::ListProcesses => (Capability::ReadProcess, None, None),
             Operation::ListSessions => (Capability::ReadSession, None, None),
             Operation::ReadProfiles => (Capability::ReadProfiles, None, None),

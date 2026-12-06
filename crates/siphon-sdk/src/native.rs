@@ -29,6 +29,29 @@ use zeroize::Zeroize;
 
 use crate::volume::{BlobRef, Cursor, VolumeId};
 
+// Resolve each symbol through the same typed v1 table in all deployment modes.
+// In packaged builds the direct address also keeps the archive member linked.
+#[cfg(siphon_packaged_static)]
+macro_rules! native_symbol {
+    ($library:expr, $symbol:ident) => {{
+        unsafe extern "C" {
+            // Used only for the address. The lookup supplies the actual type.
+            fn $symbol();
+        }
+        $library.get(
+            stringify!($symbol).as_bytes(),
+            $symbol as *const std::ffi::c_void,
+        )
+    }};
+}
+
+#[cfg(not(siphon_packaged_static))]
+macro_rules! native_symbol {
+    ($library:expr, $symbol:ident) => {
+        $library.get(stringify!($symbol).as_bytes())
+    };
+}
+
 #[path = "native_admin.rs"]
 mod admin;
 #[path = "native_sync.rs"]
@@ -228,7 +251,7 @@ pub enum Error {
     ArtifactLock,
     #[error("cannot load the Siphon library: {0}")]
     Load(#[from] libloading::Error),
-    #[cfg(target_vendor = "apple")]
+    #[cfg(any(target_vendor = "apple", siphon_packaged_static))]
     #[error("the linked executable does not export {0}")]
     LinkedSymbol(String),
     #[error("unsupported Siphon ABI version {0}")]
@@ -281,36 +304,68 @@ enum NativeLibrary {
         library: Library,
         _directory: tempfile::TempDir,
     },
-    #[cfg(target_vendor = "apple")]
+    #[cfg(all(target_vendor = "apple", not(siphon_packaged_static)))]
     MainImage,
+    #[cfg(siphon_packaged_static)]
+    Linked,
 }
 
 impl NativeLibrary {
     /// The caller must use the exact C ABI function-pointer type for the symbol.
-    unsafe fn get<T: Copy>(&self, name: &[u8]) -> Result<T, Error> {
+    unsafe fn get<T: Copy>(
+        &self,
+        name: &[u8],
+        #[cfg(siphon_packaged_static)] linked: *const c_void,
+    ) -> Result<T, Error> {
         match self {
             Self::Verified { library, .. } => Ok(*unsafe { library.get(name)? }),
-            #[cfg(target_vendor = "apple")]
+            #[cfg(all(target_vendor = "apple", not(siphon_packaged_static)))]
             Self::MainImage => {
-                let name = CString::new(name).map_err(|_| Error::Path)?;
+                let symbol = CString::new(name).map_err(|_| Error::Path)?;
                 // SAFETY: Look up SDK constants in the linked executable only. The
                 // calling table supplies the correct C ABI pointer type for each name.
-                let pointer = unsafe { libc::dlsym(libc::RTLD_MAIN_ONLY, name.as_ptr()) };
-                if pointer.is_null() || std::mem::size_of::<T>() != std::mem::size_of_val(&pointer)
-                {
-                    return Err(Error::LinkedSymbol(name.to_string_lossy().into_owned()));
-                }
-                // SAFETY: The checked non-null address has pointer size and T is
-                // the exact function-pointer type from the v1 symbol table.
-                Ok(unsafe { std::mem::transmute_copy(&pointer) })
+                let pointer = unsafe { libc::dlsym(libc::RTLD_MAIN_ONLY, symbol.as_ptr()) };
+                unsafe { linked_symbol(name, pointer) }
             }
+            #[cfg(siphon_packaged_static)]
+            Self::Linked => unsafe { linked_symbol(name, linked) },
         }
     }
+}
+
+#[cfg(any(target_vendor = "apple", siphon_packaged_static))]
+unsafe fn linked_symbol<T: Copy>(name: &[u8], pointer: *const c_void) -> Result<T, Error> {
+    if pointer.is_null() || std::mem::size_of::<T>() != std::mem::size_of_val(&pointer) {
+        return Err(Error::LinkedSymbol(
+            String::from_utf8_lossy(name).into_owned(),
+        ));
+    }
+    // SAFETY: This address has pointer size and T is the exact C function type.
+    Ok(unsafe { std::mem::transmute_copy(&pointer) })
 }
 
 pub struct NativeSiphon(Arc<Abi>);
 
 impl NativeSiphon {
+    /// Load the library selected by the host's build and deployment.
+    /// Packaged Linux and macOS builds use `OCTOII_STATIC_SIPHON_ARCHIVE` and
+    /// `OCTOII_STATIC_SIPHON_SHA256` at build time. They require no sidecar.
+    pub fn load_packaged(executable: &Path) -> Result<Self, Error> {
+        #[cfg(any(target_os = "ios", siphon_packaged_static))]
+        {
+            let _ = executable;
+            Self::load_linked()
+        }
+        #[cfg(not(any(target_os = "ios", siphon_packaged_static)))]
+        {
+            let lock = std::env::var_os("OCTOII_SIPHON_LOCK").map_or_else(
+                || executable.with_file_name("siphon-sdk.lock"),
+                std::path::PathBuf::from,
+            );
+            Self::load_locked(&lock)
+        }
+    }
+
     /// Load the native artifact beside a trusted deployment lock file.
     pub fn load_locked(lock: &Path) -> Result<Self, Error> {
         let mut contents = String::new();
@@ -358,41 +413,46 @@ impl NativeSiphon {
         })
     }
 
-    /// Use Siphon v1 statically linked into the signed Apple host executable.
-    /// The host build must verify the static archive's SHA-256 pin before linking.
-    #[cfg(target_vendor = "apple")]
+    /// Use Siphon v1 linked into the executable from a verified static archive.
+    /// For Apple hosts without packaged linkage, the host verifies the archive pin.
+    #[cfg(any(target_vendor = "apple", siphon_packaged_static))]
     pub fn load_linked() -> Result<Self, Error> {
-        Self::from_library(NativeLibrary::MainImage)
+        #[cfg(siphon_packaged_static)]
+        let library = NativeLibrary::Linked;
+        #[cfg(not(siphon_packaged_static))]
+        let library = NativeLibrary::MainImage;
+        Self::from_library(library)
     }
 
     fn from_library(library: NativeLibrary) -> Result<Self, Error> {
         // SAFETY: Both entry points load only the host's trusted ABI. The
         // table's C declarations match the frozen v1 header.
         unsafe {
-            let version: unsafe extern "C" fn() -> u32 = library.get(b"siphon_abi_version")?;
+            let version: unsafe extern "C" fn() -> u32 =
+                native_symbol!(library, siphon_abi_version)?;
             let version = version();
             if version != ABI_VERSION {
                 return Err(Error::AbiVersion(version));
             }
             let capabilities: unsafe extern "C" fn() -> u64 =
-                library.get(b"siphon_capabilities")?;
+                native_symbol!(library, siphon_capabilities)?;
             let capabilities = capabilities();
             if capabilities & REQUIRED_CAPABILITIES != REQUIRED_CAPABILITIES {
                 return Err(Error::MissingCapabilities);
             }
             let open_read_only = if capabilities & READ_ONLY_HEAD == READ_ONLY_HEAD {
-                Some(library.get(b"siphon_engine_open_read_only")?)
+                Some(native_symbol!(library, siphon_engine_open_read_only)?)
             } else {
                 None
             };
             let volume_read = if capabilities & VOLUME_POINT_READ == VOLUME_POINT_READ {
                 Some(VolumeReadApi {
-                    open: library.get(b"siphon_read_view_open")?,
-                    cursor: library.get(b"siphon_read_view_cursor")?,
-                    get: library.get(b"siphon_read_view_get")?,
-                    row_blobs: library.get(b"siphon_read_view_row_blobs")?,
-                    blob: library.get(b"siphon_read_view_blob")?,
-                    free: library.get(b"siphon_read_view_free")?,
+                    open: native_symbol!(library, siphon_read_view_open)?,
+                    cursor: native_symbol!(library, siphon_read_view_cursor)?,
+                    get: native_symbol!(library, siphon_read_view_get)?,
+                    row_blobs: native_symbol!(library, siphon_read_view_row_blobs)?,
+                    blob: native_symbol!(library, siphon_read_view_blob)?,
+                    free: native_symbol!(library, siphon_read_view_free)?,
                 })
             } else {
                 None
@@ -406,18 +466,18 @@ impl NativeSiphon {
             let replica_pull = replica::load(&library, capabilities)?;
             let operations = ops::OperationsApi::load(&library, capabilities)?;
             Ok(Self(Arc::new(Abi {
-                open: library.get(b"siphon_engine_open")?,
+                open: native_symbol!(library, siphon_engine_open)?,
                 open_read_only,
-                head: library.get(b"siphon_engine_head")?,
-                watch: library.get(b"siphon_watch_open")?,
-                watch_close: library.get(b"siphon_watch_close")?,
-                close: library.get(b"siphon_engine_close")?,
-                engine_free: library.get(b"siphon_engine_free")?,
-                bytes_data: library.get(b"siphon_bytes_data")?,
-                bytes_free: library.get(b"siphon_bytes_free")?,
-                view_open: library.get(b"siphon_head_view_open")?,
-                view_read: library.get(b"siphon_head_view_read")?,
-                view_free: library.get(b"siphon_head_view_free")?,
+                head: native_symbol!(library, siphon_engine_head)?,
+                watch: native_symbol!(library, siphon_watch_open)?,
+                watch_close: native_symbol!(library, siphon_watch_close)?,
+                close: native_symbol!(library, siphon_engine_close)?,
+                engine_free: native_symbol!(library, siphon_engine_free)?,
+                bytes_data: native_symbol!(library, siphon_bytes_data)?,
+                bytes_free: native_symbol!(library, siphon_bytes_free)?,
+                view_open: native_symbol!(library, siphon_head_view_open)?,
+                view_read: native_symbol!(library, siphon_head_view_read)?,
+                view_free: native_symbol!(library, siphon_head_view_free)?,
                 volume_read,
                 volume_write,
                 volume_scan,
@@ -1042,6 +1102,16 @@ mod tests {
                 Err(Error::ArtifactLock)
             ));
         }
+    }
+
+    #[cfg(siphon_packaged_static)]
+    #[tokio::test]
+    async fn packaged_archive_opens_without_a_sidecar() {
+        let directory = tempfile::tempdir().unwrap();
+        let native = NativeSiphon::load_packaged(&directory.path().join("octoii")).unwrap();
+        let engine = native.open(directory.path()).unwrap();
+        assert!(engine.head([46; 16]).unwrap().await.unwrap().is_none());
+        engine.close().unwrap().await.unwrap();
     }
 
     #[tokio::test]

@@ -442,9 +442,6 @@ impl Kernel {
         {
             return Err(GateError::Unauthorized);
         }
-        if request.isolation != ProcIsolation::Shared {
-            return Err(GateError::IsolationUnavailable);
-        }
         Gate::executor(self, principal, ExecutorEntrance::Spawn(session), now_ms)?;
         let pending = self.build_spawn(
             SessionAddr::new(executor, session),

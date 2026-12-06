@@ -3,7 +3,7 @@ use std::fs;
 
 use ed25519_dalek::SigningKey;
 use octoii_client::scoped_reader::PROFILE_DIR;
-use octoii_core::{AccessMode, ProcHost};
+use octoii_core::{AccessMode, ProcHost, ProcIsolation};
 use octoii_e2ee::{
     DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
@@ -14,7 +14,7 @@ use octoii_storage::{
 };
 
 use crate::{
-    exec_peer::{ExecEndpoint, set_route},
+    exec_peer::ExecEndpoint,
     exec_protocol::ExecExit,
     manager::test_hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
     state::{HubTransport, files},
@@ -22,19 +22,30 @@ use crate::{
 
 use super::*;
 
-#[tokio::test]
+#[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
-async fn authenticated_remote_exit_converges_after_origin_restart() {
-    tokio::task::LocalSet::new()
-        .run_until(tokio::time::timeout(
-            Duration::from_secs(45),
-            Box::pin(exec_journey()),
-        ))
-        .await
-        .expect("remote exec journey timed out");
+fn authenticated_remote_exit_converges_after_origin_restart() {
+    run_exec_journey(false);
 }
 
-async fn exec_journey() {
+#[test]
+#[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
+fn authenticated_dirty_worktree_returns_reviewable_diff() {
+    run_exec_journey(true);
+}
+
+fn run_exec_journey(worktree_only: bool) {
+    super::test_hub::run_native_fixture(move || async move {
+        tokio::time::timeout(
+            Duration::from_secs(45),
+            Box::pin(exec_journey(worktree_only)),
+        )
+        .await
+        .expect("remote exec journey timed out");
+    });
+}
+
+async fn exec_journey(worktree_only: bool) {
     let root = tempfile::tempdir().unwrap();
     let origin = crate::LocalProfile::init(&root.path().join("origin"))
         .await
@@ -51,6 +62,33 @@ async fn exec_journey() {
     fs::create_dir(&origin_workspace).unwrap();
     fs::create_dir(&receiver_workspace).unwrap();
     let receiver_workspace = receiver_workspace.canonicalize().unwrap();
+    git_fixture(&origin_workspace, &["init", "--quiet"]);
+    fs::write(origin_workspace.join("task.txt"), "base\n").unwrap();
+    git_fixture(&origin_workspace, &["add", "--", "task.txt"]);
+    git_fixture(
+        &origin_workspace,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "base",
+        ],
+    );
+    git_fixture(
+        &origin_workspace,
+        &[
+            "clone",
+            "--quiet",
+            "--local",
+            "--",
+            ".",
+            receiver_workspace.to_str().unwrap(),
+        ],
+    );
     let workspace = WorkspaceId([44; 16]);
     let session = SessionId([45; 16]);
     let scope = Volume::Session(session.0);
@@ -146,7 +184,7 @@ async fn exec_journey() {
         ProcManager::open_with_store(&origin, origin_socket.clone(), None, origin_store)
             .await
             .unwrap();
-    register(&registration, origin_workspace, workspace).await;
+    register(&registration, origin_workspace.clone(), workspace).await;
     drop(registration);
     origin_store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
@@ -168,16 +206,14 @@ async fn exec_journey() {
     let receiver_store = StateStore::open_with_hub_route(&receiver, Box::new(route))
         .await
         .unwrap();
-    let receiver_runtime = Rc::new(
-        ProcManager::open_with_store(
-            &receiver,
-            receiver.directory().join(octoii_client::rpc::SOCKET_NAME),
-            None,
-            receiver_store,
-        )
-        .await
-        .unwrap(),
-    );
+    let mut receiver_runtime = ProcManager::open_with_store(
+        &receiver,
+        receiver.directory().join(octoii_client::rpc::SOCKET_NAME),
+        None,
+        receiver_store,
+    )
+    .await
+    .unwrap();
     register(&receiver_runtime, receiver_workspace.clone(), workspace).await;
     receiver
         .grant_exec_peer(
@@ -190,17 +226,57 @@ async fn exec_journey() {
             },
         )
         .unwrap();
+    origin
+        .grant_exec_peer(
+            receiver_id,
+            receiver.exec_agreement_key(),
+            ExecPeerGrant {
+                workspace,
+                generation: 1,
+                ceiling: AccessMode::ReadOnly,
+            },
+        )
+        .unwrap();
     let inbound = ExecEndpoint::bind(&receiver, vec![]).await.unwrap();
-    let contact = root.path().join("receiver.addr.json");
-    let contact_data = inbound.address();
-    assert!(
-        !contact_data.direct.is_empty(),
-        "the receiver must expose a real UDP contact"
-    );
-    fs::write(&contact, serde_json::to_vec(&contact_data).unwrap()).unwrap();
-    set_route(&origin, receiver_id, &contact, Some("vps")).unwrap();
     let outbound = ExecEndpoint::bind(&origin, vec![]).await.unwrap();
-    origin_runtime.install_exec_endpoint(outbound.clone());
+    origin_runtime
+        .install_exec_endpoint(outbound.clone())
+        .await
+        .unwrap();
+    let mut advertised = inbound.default_profile();
+    advertised.name = "vps".into();
+    let contact = inbound
+        .signed_contact(advertised, None, origin.clock().now_ms())
+        .unwrap();
+    assert!(!contact.endpoints.is_empty());
+    origin_runtime
+        .accept_host_contact(receiver_id, contact)
+        .await
+        .unwrap();
+    receiver_runtime
+        .install_exec_endpoint(inbound.clone())
+        .await
+        .unwrap();
+    let mut origin_contact = outbound.default_profile();
+    origin_contact.name = "artifact-origin".into();
+    let origin_contact = outbound
+        .signed_contact(origin_contact, None, origin.clock().now_ms())
+        .unwrap();
+    receiver_runtime
+        .accept_host_contact(origin_id, origin_contact)
+        .await
+        .unwrap();
+    let origin_runtime = Rc::new(origin_runtime);
+    let receiver_runtime = Rc::new(receiver_runtime);
+    if !worktree_only {
+        Box::pin(super::artifacts::tests::verified_peer_transfer(
+            &origin_runtime,
+            &receiver_runtime,
+            &outbound,
+            session,
+        ))
+        .await;
+    }
     let listener = tokio::task::spawn_local({
         let inbound = inbound.clone();
         let receiver_runtime = receiver_runtime.clone();
@@ -219,6 +295,21 @@ async fn exec_journey() {
         }
     });
 
+    if worktree_only {
+        Box::pin(verify_dirty_worktree(
+            &origin_runtime,
+            &receiver_runtime,
+            session,
+            &origin_workspace,
+            &receiver_workspace,
+        ))
+        .await;
+        outbound.close().await;
+        inbound.close().await;
+        listener.abort();
+        return;
+    }
+
     let SyscallReply::Spawned(proc) = call(
         &origin_runtime,
         Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
@@ -227,6 +318,8 @@ async fn exec_journey() {
             checkout: receiver_workspace.clone(),
             name: Some("receiver".into()),
             initial_pty_size: None,
+            isolation: ProcIsolation::Shared,
+            sync_dirty: false,
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
@@ -356,8 +449,19 @@ async fn exec_journey() {
             .is_empty()
     );
     let outbound = ExecEndpoint::bind(&origin, vec![]).await.unwrap();
-    restarted.install_exec_endpoint(outbound.clone());
+    restarted
+        .install_exec_endpoint(outbound.clone())
+        .await
+        .unwrap();
     verify_pipe_and_pty_stop(&restarted, session, &receiver_workspace).await;
+    Box::pin(verify_dirty_worktree(
+        &restarted,
+        &receiver_runtime,
+        session,
+        &origin_workspace,
+        &receiver_workspace,
+    ))
+    .await;
     super::remote_terminal_golden::exercise(
         &restarted,
         &origin,
@@ -370,6 +474,97 @@ async fn exec_journey() {
     outbound.close().await;
     inbound.close().await;
     listener.abort();
+}
+
+fn git_fixture(root: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .arg("-C")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn verify_dirty_worktree(
+    origin: &ProcManager,
+    receiver: &ProcManager,
+    session: SessionId,
+    origin_workspace: &Path,
+    receiver_workspace: &Path,
+) {
+    let sibling = receiver_workspace
+        .parent()
+        .unwrap()
+        .join("outside-receiver.txt");
+    let outside_write = sibling.with_extension("write");
+    fs::write(&sibling, "synthetic private fixture\n").unwrap();
+    fs::write(origin_workspace.join("task.txt"), "origin dirty\n").unwrap();
+    fs::write(origin_workspace.join("added.txt"), "staged input\n").unwrap();
+    git_fixture(origin_workspace, &["add", "--", "added.txt"]);
+    let SyscallReply::Spawned(proc) = call(origin, Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+        session,
+        executor: ProcHost::Name("vps".into()),
+        checkout: receiver_workspace.to_owned(),
+        name: Some("dirty-worktree".into()),
+        command: vec![
+            "/bin/sh".into(), "-c".into(),
+            "test \"$(/bin/cat task.txt)\" = 'origin dirty' && test \"$(/bin/cat added.txt)\" = 'staged input' || exit 17; if /bin/cat \"$1\" || /bin/cat \"$2\" || (printf forbidden > \"$3\"); then exit 18; fi; printf 'remote edit\\n' >> task.txt".into(),
+            "workspace-test".into(), sibling.to_string_lossy().into_owned(),
+            receiver_workspace.join("task.txt").to_string_lossy().into_owned(),
+            outside_write.to_string_lossy().into_owned(),
+        ],
+        initial_pty_size: None,
+        isolation: ProcIsolation::Worktree { base_ref: None },
+        sync_dirty: true,
+    })).await else { panic!("expected remote Worktree Proc") };
+    let target: ProcRef = "vps/dirty-worktree".parse().unwrap();
+    let exited = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            receiver.tick().await;
+            origin.tick().await;
+            let record = get(origin, target.clone()).await;
+            if record.state.is_terminal() {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("remote Worktree exit must reach origin");
+    assert_eq!(exited.instance(), proc.instance());
+    assert_eq!(exited.state, ProcState::Exited { code: Some(0) });
+    let SyscallReply::WorktreeDiff(diff) = call(origin, Syscall::ReadWorktreeDiff { target }).await
+    else {
+        panic!("expected an authenticated Worktree diff")
+    };
+    assert!(
+        diff.patch.contains("-base\n+origin dirty\n+remote edit\n"),
+        "{diff:?}"
+    );
+    assert!(diff.patch.contains("+staged input\n"));
+    assert_eq!(
+        fs::read_to_string(origin_workspace.join("task.txt")).unwrap(),
+        "origin dirty\n"
+    );
+    assert_eq!(
+        fs::read_to_string(receiver_workspace.join("task.txt")).unwrap(),
+        "base\n"
+    );
+    assert!(!receiver_workspace.join("added.txt").exists());
+    assert_eq!(
+        fs::read_to_string(sibling).unwrap(),
+        "synthetic private fixture\n"
+    );
+    assert!(!outside_write.exists());
 }
 
 async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, checkout: &Path) {
@@ -395,6 +590,8 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
                 checkout: checkout.to_owned(),
                 name: Some(name.into()),
                 initial_pty_size,
+                isolation: ProcIsolation::Shared,
+                sync_dirty: false,
                 command,
             }),
         )
@@ -461,8 +658,7 @@ async fn get(runtime: &ProcManager, target: ProcRef) -> ProcRecord {
 }
 
 async fn call(runtime: &ProcManager, syscall: Syscall) -> SyscallReply {
-    runtime
-        .call(&CallerPrincipal::human_root(), syscall)
+    Box::pin(runtime.call(&CallerPrincipal::human_root(), syscall))
         .await
         .unwrap()
 }

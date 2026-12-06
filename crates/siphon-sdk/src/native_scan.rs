@@ -70,11 +70,11 @@ impl ScanApi {
         // SAFETY: The caller verified the pinned v1 binary and queried its scan capability.
         unsafe {
             Ok(Some(Self {
-                open: library.get(b"siphon_read_view_open_archived")?,
-                prefix: library.get(b"siphon_read_view_scan_prefix")?,
-                range: library.get(b"siphon_read_view_scan_range")?,
+                open: native_symbol!(library, siphon_read_view_open_archived)?,
+                prefix: native_symbol!(library, siphon_read_view_scan_prefix)?,
+                range: native_symbol!(library, siphon_read_view_scan_range)?,
                 open_async: if capabilities & CAP_VOLUME_ASYNC_OPEN != 0 {
-                    Some(library.get(b"siphon_read_view_open_async")?)
+                    Some(native_symbol!(library, siphon_read_view_open_async)?)
                 } else {
                     None
                 },

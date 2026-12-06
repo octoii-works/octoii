@@ -260,7 +260,14 @@ pub(super) async fn send_remote(
     if let Some(completion) = completion
         && receipt == SendReceipt::Written
     {
-        return finish_wait(&runtime.state, principal, completion, None, runtime.clock).await;
+        return finish_wait(
+            &runtime.state,
+            principal,
+            completion,
+            None,
+            runtime.clock.clone(),
+        )
+        .await;
     }
     Ok(SyscallReply::Sent(receipt))
 }

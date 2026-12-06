@@ -6,6 +6,8 @@ use std::path::PathBuf;
 pub enum PlatformSandbox {
     /// Run with process-group isolation and the caller's OS privileges.
     None,
+    /// Limit a managed command to its exact working directory and system runtime files.
+    Workspace { root: PathBuf },
     /// Run through the system Seatbelt launcher on macOS.
     Seatbelt { profile: String },
     /// Apply both policies on Linux. Landlock requires ABI 3 or later.

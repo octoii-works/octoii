@@ -183,24 +183,24 @@ impl WriteApi {
         // SAFETY: The caller verified the pinned v1 library and queried its writer capability.
         unsafe {
             Ok(Some(Self {
-                open: library.get(b"siphon_volume_writer_open")?,
+                open: native_symbol!(library, siphon_volume_writer_open)?,
                 hub: if capabilities & CAP_HUB_WRITE != 0 {
                     Some(HubWriteApi {
-                        open: library.get(b"siphon_volume_hub_writer_open")?,
-                        publish_roster: library.get(b"siphon_volume_hub_publish_roster")?,
-                        prepare_gc: library.get(b"siphon_volume_hub_prepare_gc")?,
-                        refresh: library.get(b"siphon_volume_hub_refresh")?,
+                        open: native_symbol!(library, siphon_volume_hub_writer_open)?,
+                        publish_roster: native_symbol!(library, siphon_volume_hub_publish_roster)?,
+                        prepare_gc: native_symbol!(library, siphon_volume_hub_prepare_gc)?,
+                        refresh: native_symbol!(library, siphon_volume_hub_refresh)?,
                     })
                 } else {
                     None
                 },
-                free: library.get(b"siphon_volume_writer_free")?,
-                lease: library.get(b"siphon_volume_lease")?,
-                commit: library.get(b"siphon_volume_commit")?,
-                tombstone: library.get(b"siphon_volume_tombstone")?,
-                stage: library.get(b"siphon_volume_stage_blob")?,
-                reference: library.get(b"siphon_staged_blob_ref")?,
-                free_blob: library.get(b"siphon_staged_blob_free")?,
+                free: native_symbol!(library, siphon_volume_writer_free)?,
+                lease: native_symbol!(library, siphon_volume_lease)?,
+                commit: native_symbol!(library, siphon_volume_commit)?,
+                tombstone: native_symbol!(library, siphon_volume_tombstone)?,
+                stage: native_symbol!(library, siphon_volume_stage_blob)?,
+                reference: native_symbol!(library, siphon_staged_blob_ref)?,
+                free_blob: native_symbol!(library, siphon_staged_blob_free)?,
             }))
         }
     }

@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
 
@@ -207,7 +208,7 @@ pub(crate) fn spawn_cmd(
     cwd: Option<File>,
     sandbox: &PlatformSandbox,
 ) -> Result<LocalProcess> {
-    let command = prepare_command(spec, cwd, sandbox, Terminal::None)?;
+    let command = prepare_command(spec, cwd, sandbox, None)?;
     LocalProcess::spawn(command, None)
 }
 
@@ -242,7 +243,7 @@ fn spawn_pipes(
     output: crate::remote::ProcessOutput,
 ) -> Result<LocalProcess> {
     use std::process::Stdio;
-    let mut command = prepare_command(spec, cwd, sandbox, Terminal::None)?;
+    let mut command = prepare_command(spec, cwd, sandbox, None)?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -265,19 +266,33 @@ fn reap_terminated(child: &mut Child, terminal: Option<&PtyTerminal>) -> Result<
     Ok(child.wait()?)
 }
 
-#[derive(Clone, Copy)]
-enum Terminal {
-    None,
-    Controlling,
-}
-
 fn prepare_command(
     spec: CommandSpec,
     cwd: Option<File>,
     sandbox: &PlatformSandbox,
-    terminal: Terminal,
+    tty: Option<&File>,
 ) -> Result<Command> {
-    let (mut command, isolation) = platform::prepare(spec.program, &spec.env, sandbox)?;
+    if let PlatformSandbox::Workspace { root } = sandbox {
+        let directory = cwd.as_ref().ok_or(SandboxError::Invalid(
+            "workspace confinement requires a pinned cwd",
+        ))?;
+        let target = directory.metadata()?;
+        let root_meta = root.symlink_metadata()?;
+        if !root.is_absolute()
+            || !root_meta.is_dir()
+            || !target.is_dir()
+            || root_meta.dev() != target.dev()
+            || root_meta.ino() != target.ino()
+            || root.canonicalize()? != *root
+        {
+            return Err(SandboxError::Invalid(
+                "workspace confinement root does not match the cwd",
+            ));
+        }
+    }
+    let (mut command, isolation) =
+        platform::prepare(spec.program, &spec.env, sandbox, cwd.as_ref(), tty)?;
+    let controlling_terminal = tty.is_some();
     command.args(spec.args).env_clear().envs(spec.env);
     let cwd = cwd.map(above_stdio).transpose()?;
     // SAFETY: the closure owns every descriptor and policy it uses. In the
@@ -287,12 +302,11 @@ fn prepare_command(
             if let Some(dir) = &cwd {
                 check(libc::fchdir(dir.as_raw_fd()))?;
             }
-            match terminal {
-                Terminal::None => check(libc::setpgid(0, 0))?,
-                Terminal::Controlling => {
-                    check(libc::setsid())?;
-                    check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))?;
-                }
+            if controlling_terminal {
+                check(libc::setsid())?;
+                check(libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY as _, 0))?;
+            } else {
+                check(libc::setpgid(0, 0))?;
             }
             isolation.apply()
         });

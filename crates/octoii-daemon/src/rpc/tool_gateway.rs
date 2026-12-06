@@ -5,9 +5,10 @@ use std::{
 
 use octoii_core::{
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
+    peer::{PeerChange, PeerReply},
     {
-        CallerPrincipal, Cascade, GateError, Operation, ProcInstance, ProcRef, ProcTarget,
-        SessionId, SpawnRequest, Syscall, WaitMode,
+        CallerPrincipal, Cascade, GateError, Operation, ProcHost, ProcInstance, ProcRef,
+        ProcTarget, SessionId, SpawnRequest, Syscall, SyscallReply, WaitMode,
     },
 };
 use octoii_runtime::HostClock;
@@ -27,6 +28,9 @@ const FUNCTIONS: &[&str] = &[
     "proc.wait",
     "proc.read",
     "proc.stop",
+    "peer.list",
+    "peer.status",
+    "peer.request",
     "session.list",
     "session.read",
     "view.open",
@@ -35,7 +39,7 @@ const FUNCTIONS: &[&str] = &[
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read tools.peer.list, tools.peer.status, tools.peer.request and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -101,8 +105,10 @@ impl ToolGateway {
                         match Box::pin(self.invoke(&state, owner, &call.function, &call.arguments))
                             .await
                         {
-                            Ok(json) if json.len() <= MAX_RESULT => Ok(json),
-                            Ok(_) => Err("Tool result exceeded its byte budget".into()),
+                            Ok(json) => self
+                                .bound_result(&state, owner, json)
+                                .await
+                                .map_err(|error| error.to_string()),
                             Err(octoii_client::rpc::RpcError::Gate(error)) => {
                                 Err(serde_json::to_string(&error)
                                     .unwrap_or_else(|_| error.to_string()))
@@ -126,26 +132,20 @@ impl ToolGateway {
                 }
                 Progress::Returned(result) => {
                     let result = result.as_deref().unwrap_or("null");
-                    if result.len() > MAX_RESULT {
-                        return Err(GateError::InvalidRequest(
-                            "script result exceeded its byte budget".into(),
-                        )
-                        .into());
-                    }
                     state.lock().await.kernel.authorize(
                         &self.principal,
                         Operation::ReadProc(owner),
                         self.clock.now_ms(),
                     )?;
                     let value = serde_json::from_str::<Value>(result).map_err(host_error)?;
-                    let result = json!({"value": value, "console": script.output()});
-                    if result.to_string().len() > MAX_RESULT {
-                        return Err(GateError::InvalidRequest(
-                            "script output exceeded its byte budget".into(),
-                        )
-                        .into());
+                    let output = json!({"value": value, "console": script.output()});
+                    let encoded = output.to_string();
+                    if encoded.len() <= MAX_RESULT {
+                        return Ok(output);
                     }
-                    return Ok(result);
+                    let pointer = self.bound_result(&state, owner, encoded).await?;
+                    let pointer = serde_json::from_str::<Value>(&pointer).map_err(host_error)?;
+                    return Ok(json!({"value": pointer, "console": []}));
                 }
                 Progress::Threw(error) => return Err(GateError::Driver(error.message).into()),
                 _ => {
@@ -156,6 +156,26 @@ impl ToolGateway {
                 }
             }
         }
+    }
+
+    async fn bound_result(
+        &self,
+        state: &Rc<Mutex<State>>,
+        owner: ProcInstance,
+        encoded: String,
+    ) -> Result<String> {
+        if encoded.len() <= MAX_RESULT {
+            return Ok(encoded);
+        }
+        let state = state.lock().await;
+        state.kernel.authorize(
+            &self.principal,
+            Operation::ReadProc(owner),
+            self.clock.now_ms(),
+        )?;
+        let record = state.kernel.proc(owner)?;
+        let artifact = state.store.save_tool_artifact(record, &encoded).await?;
+        Ok(json!({"artifact": artifact}).to_string())
     }
 
     async fn invoke(
@@ -178,6 +198,48 @@ impl ToolGateway {
                 .publish_scene(&self.principal, args, now_ms)
                 .await;
         }
+        if matches!(function, "peer.list" | "peer.status" | "peer.request") {
+            let state = state.lock().await;
+            let reply = match function {
+                "peer.request" => {
+                    let change: PeerChange = serde_json::from_str(args).map_err(host_error)?;
+                    state.agent_peer(&self.principal, change, now_ms).await?
+                }
+                _ => {
+                    state
+                        .kernel
+                        .authorize(&self.principal, Operation::ReadPeers, now_ms)?;
+                    let mut profiles = state.host_profiles().await?;
+                    if function == "peer.status" {
+                        #[derive(Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Target {
+                            host: Option<String>,
+                        }
+                        let selected: Target = serde_json::from_str(args).map_err(host_error)?;
+                        let id = match selected
+                            .host
+                            .as_deref()
+                            .map(str::parse::<ProcHost>)
+                            .transpose()?
+                        {
+                            Some(ProcHost::Id(host)) => host,
+                            Some(ProcHost::Name(name)) => state
+                                .host_directory
+                                .resolve(&name)
+                                .map_err(|_| GateError::UnknownHost)?,
+                            None => state.kernel.host(),
+                        };
+                        profiles.retain(|item| item.host_id == id);
+                        if profiles.is_empty() {
+                            return Err(GateError::UnknownHost.into());
+                        }
+                    }
+                    SyscallReply::Peer(PeerReply::Hosts(profiles))
+                }
+            };
+            return serde_json::to_string(&reply).map_err(host_error);
+        }
         let syscall = to_syscall(
             function,
             args,
@@ -198,7 +260,7 @@ impl ToolGateway {
                     &text,
                     &artifacts,
                     (fresh, wait),
-                    self.clock,
+                    self.clock.clone(),
                 )
                 .await?
             }
@@ -213,7 +275,7 @@ impl ToolGateway {
                     &targets,
                     mode,
                     timeout_ms,
-                    self.clock,
+                    self.clock.clone(),
                 )
                 .await?
             }

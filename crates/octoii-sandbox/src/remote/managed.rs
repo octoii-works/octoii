@@ -259,6 +259,10 @@ where
         self
     }
 
+    pub fn executor_mut(&mut self) -> &mut E {
+        &mut self.executor
+    }
+
     /// Reconcile completion from the host's maintenance loop without a client.
     /// A completed process is recorded before callers publish its receipt.
     pub fn refresh_owned(&mut self) -> RemoteResult<()> {
@@ -429,6 +433,9 @@ where
                 entry.stop_owned()?;
                 entry.flush(journal).map(RemoteResponse::Managed)
             }
+            RemoteRequest::ReadWorktreeDiff { .. } => Err(RemoteError::Unsupported(
+                "worktree diff requires host authorization".into(),
+            )),
             RemoteRequest::WriteStdin { key, data } => {
                 let (child, terminal) = self.terminal(&key)?;
                 if !connection.controls(key, terminal) {

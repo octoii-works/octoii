@@ -284,8 +284,9 @@ impl StateStore {
         writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
         let mut entries_end = None;
         if !entries.is_empty() {
-            let mut last_seq =
-                Self::append_entries(proc, Some(dispatch.id), entries, view, &mut writes).await?;
+            let mut last_seq = self
+                .append_entries(proc, Some(dispatch.id), entries, view, &mut writes)
+                .await?;
             entries_end = Some(last_seq);
             if proc.driver == DriverKind::Builtin && status == NoticeKind::Completed {
                 let answer = entries
@@ -366,6 +367,7 @@ impl StateStore {
     }
 
     async fn append_entries(
+        &self,
         proc: &ProcRecord,
         id: Option<DispatchId>,
         entries: &[ProcEntry],
@@ -380,14 +382,30 @@ impl StateStore {
             seq = seq
                 .checked_add(1)
                 .ok_or_else(|| invalid_store("Proc log sequence exhausted"))?;
-            writes.push(put(
-                StoreKey::Log {
-                    proc: proc.id.0,
-                    seq,
-                }
-                .encode(),
-                item,
-            )?);
+            let key = StoreKey::Log {
+                proc: proc.id.0,
+                seq,
+            }
+            .encode();
+            let encoded = postcard::to_stdvec(item).map_err(host_error)?;
+            if encoded.len() <= super::artifacts::INLINE_ENTRY_BYTES {
+                writes.push(WriteOp::Put {
+                    key,
+                    value: encoded.into(),
+                    blobs: Vec::new(),
+                });
+            } else {
+                let content = serde_json::to_string(item).map_err(host_error)?;
+                let title = super::artifacts::artifact_title("Proc entry", &content);
+                let artifact = self.stage_artifact(proc, content.as_bytes(), title, writes)?;
+                let mut summary = item.clone();
+                summary.revision = summary
+                    .revision
+                    .checked_add(1)
+                    .ok_or_else(|| invalid_store("Proc entry revision exhausted"))?;
+                summary.body = EntryBody::Artifact(artifact);
+                writes.push(put(key, &summary)?);
+            }
         }
         Ok(seq)
     }

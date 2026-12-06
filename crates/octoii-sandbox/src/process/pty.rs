@@ -13,8 +13,7 @@ use crate::{
 };
 
 use super::{
-    LocalProcess, PlatformSandbox, Terminal, above_stdio, check, owned_file, platform,
-    prepare_command,
+    LocalProcess, PlatformSandbox, above_stdio, check, owned_file, platform, prepare_command,
 };
 
 /// Local output half of a controlling terminal on Linux and macOS.
@@ -277,7 +276,7 @@ pub(super) fn launch_terminal(
         wake,
     };
 
-    let mut command = prepare_command(spec, cwd, sandbox, Terminal::Controlling)?;
+    let mut command = prepare_command(spec, cwd, sandbox, Some(&slave))?;
     command
         .stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))

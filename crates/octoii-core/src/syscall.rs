@@ -728,6 +728,14 @@ pub struct RemoteSpawnRequest {
     pub name: Option<String>,
     pub command: Vec<String>,
     pub initial_pty_size: Option<PtySize>,
+    pub isolation: ProcIsolation,
+    pub sync_dirty: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeDiff {
+    pub base: String,
+    pub patch: String,
 }
 
 /// Local callers share these authenticated operation envelopes.
@@ -859,6 +867,9 @@ pub enum Syscall {
         after: Option<u64>,
     },
     SpawnRemote(RemoteSpawnRequest),
+    ReadWorktreeDiff {
+        target: ProcRef,
+    },
     WorkspaceRelocate {
         workspace: WorkspaceId,
         destination: PathBuf,
@@ -869,10 +880,28 @@ pub enum Syscall {
         work_mode: WorkMode,
         access_mode: AccessMode,
     },
+    HostStatus,
+    ReadArtifact {
+        session: Option<SessionId>,
+        host: Option<ProcHost>,
+        digest: [u8; 32],
+    },
+    Peer {
+        request: super::peer::PeerRequest,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub working: u32,
+    pub peers: Vec<crate::HostProfile>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SyscallReply {
+    HostStatus(HostStatus),
+    ArtifactData(Vec<u8>),
+    WorktreeDiff(WorktreeDiff),
     Workspace(WorkspaceRegistration),
     Spawned(ProcRecord),
     Processes(Vec<ProcRecord>),
@@ -895,6 +924,7 @@ pub enum SyscallReply {
     PtySnapshotPublished(PtySnapshotReceipt),
     PtySnapshots(PtySnapshotPage),
     Waited(ProcWait),
+    Peer(super::peer::PeerReply),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

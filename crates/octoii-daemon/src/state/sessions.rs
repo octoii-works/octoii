@@ -44,11 +44,9 @@ impl StateStore {
         let backend = NativeVolumeStore::new(engine).map_err(host_error)?;
         let exec_replicas =
             exec_authority::ExecReplicas::open(profile, &native, &private, &*hub_route)?;
-        let open_scope = Box::new(
-            profile
-                .proc_native_enrollment(&private)
-                .map_err(host_error)?,
-        );
+        let enrollment = profile
+            .proc_native_enrollment(&private)
+            .map_err(host_error)?;
         let read_grants = private.join(READER_DIR);
         files::private_directory(&read_grants).map_err(host_error)?;
         let recipient_path = read_grants.join(RECIPIENT_FILE);
@@ -78,12 +76,14 @@ impl StateStore {
             exec_replicas,
             hub_route,
             hub_approvers: BTreeMap::new(),
-            open_scope,
+            enrollment,
+            roster_retry_ms: 0,
             issue_desktop_read: Box::new(profile.desktop_read_issuer(read_public)),
             read_grants,
             private,
             bindings,
         };
+        store.recover_pending_rosters().await?;
         store.enroll(ScopedVolume::Catalog).await?;
         store.enroll(ScopedVolume::Memory).await?;
         for session in store.load_session_index().await? {
@@ -95,7 +95,7 @@ impl StateStore {
     pub(super) async fn enroll(&mut self, scoped_volume: ScopedVolume) -> Result<()> {
         let volume = scoped_volume.volume();
         let id = self.volumes.volume_id(volume);
-        let grant = (self.open_scope)(id.0).map_err(host_error)?;
+        let grant = self.enrollment.credentials(id.0).map_err(host_error)?;
         let spec = volume.spec(StoreHostId(grant.authority));
         let access = VolumeReadAccess {
             volume: id,
@@ -110,7 +110,9 @@ impl StateStore {
         let backend = self.volumes.substrate_mut();
         match (self.hub_route)(id).map_err(host_error)? {
             Some(transport) => {
-                backend.enroll_hub_writer(spec, access, &grant.signer, transport)?;
+                if !backend.is_enrolled(id) {
+                    backend.enroll_hub_writer(spec, access, &grant.signer, transport)?;
+                }
                 if let ScopedVolume::Session(session) = scoped_volume {
                     self.hub_approvers
                         .insert(session, grant.inbox_signers().map_err(host_error)?);

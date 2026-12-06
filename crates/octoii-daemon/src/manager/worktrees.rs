@@ -20,6 +20,9 @@ use tokio::{process::Command, time::timeout};
 use super::{Result, State, drivers::pty, host_error};
 use crate::state::files;
 
+mod patch;
+pub(in crate::manager) use patch::RemoteWorktree;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const CHECK_INTERVAL_MS: u64 = 5_000;
 const RECORD_LIMIT: usize = 64 * 1024;
@@ -38,6 +41,14 @@ struct Checkout {
     git_identity: WorkspaceIdentity,
     base: String,
     identity: Option<WorkspaceIdentity>,
+    remote: Option<RemoteCheckout>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct RemoteCheckout {
+    effect_id: [u8; 16],
+    action_digest: [u8; 32],
+    ready: bool,
 }
 
 impl Worktrees {
@@ -75,6 +86,16 @@ impl Worktrees {
         source: &WorkspaceRegistration,
         base_ref: Option<&str>,
     ) -> io::Result<WorkspaceRegistration> {
+        self.create_checkout(instance, source, base_ref, None).await
+    }
+
+    async fn create_checkout(
+        &mut self,
+        instance: ProcInstance,
+        source: &WorkspaceRegistration,
+        base_ref: Option<&str>,
+        remote: Option<RemoteCheckout>,
+    ) -> io::Result<WorkspaceRegistration> {
         let reference = base_ref.unwrap_or("HEAD");
         if !valid_ref(reference) {
             return Err(io::Error::new(
@@ -109,6 +130,7 @@ impl Worktrees {
             git_identity,
             base,
             identity: None,
+            remote,
         };
         save(&record, &checkout)?;
         self.entries.insert(instance, checkout.clone());
@@ -307,7 +329,10 @@ impl State {
         self.worktrees
             .entries
             .iter()
-            .filter(|&(&instance, _)| {
+            .filter(|&(&instance, checkout)| {
+                if checkout.remote.is_some() {
+                    return false;
+                }
                 if let Ok(record) = self.kernel.proc(instance) {
                     // Lost and Unknown do not prove that a native process stopped.
                     // An external structured driver has no confirmed reap receipt.
@@ -425,6 +450,8 @@ fn git(directory: &Path, args: &[&str]) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -579,6 +606,37 @@ mod tests {
         assert!(!checkout.root.exists());
         assert!(restored.entries.is_empty());
         assert!(source.root.join("content").exists());
+    }
+
+    #[tokio::test]
+    async fn remote_worktree_patch_and_diff_stay_bound_to_the_reserved_effect() {
+        let (_temporary, profile, source) = fixture().await;
+        fs::write(source.root.join("content"), "origin dirty\n").unwrap();
+        let snapshot = RemoteWorktree::capture(&source, None, true).await.unwrap();
+        let snapshot = RemoteWorktree::decode(&snapshot).unwrap();
+        let mut worktrees = Worktrees::open(&profile).unwrap();
+        let proc = instance(7);
+        let effect = [8; 16];
+        let action = [9; 32];
+        worktrees
+            .prepare_remote(proc, &source, &snapshot, effect, action)
+            .await
+            .unwrap();
+        let root = worktrees.directory.join(key(proc));
+        assert_eq!(
+            fs::read_to_string(root.join("content")).unwrap(),
+            "origin dirty\n"
+        );
+        fs::write(root.join("content"), "remote edit\n").unwrap();
+        assert!(worktrees.remote_diff(proc, [3; 16], action).await.is_err());
+        assert!(worktrees.remote_diff(proc, effect, [3; 32]).await.is_err());
+        let diff = worktrees.remote_diff(proc, effect, action).await.unwrap();
+        assert_eq!(diff.base, snapshot.base);
+        assert!(diff.patch.contains("-base\n+remote edit\n"));
+        assert_eq!(
+            fs::read_to_string(source.root.join("content")).unwrap(),
+            "origin dirty\n"
+        );
     }
 
     #[tokio::test]

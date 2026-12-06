@@ -3,8 +3,35 @@ use octoii_core::{
     PtySnapshotTrigger,
 };
 use octoii_storage::{ReadView, ScanOrder, StoreError, StoreKey, Volume, WriteOp};
+use serde::{Deserialize, Serialize};
 
 use super::{LEASE_MS, Result, StateStore, decode, invalid_store, put};
+
+const SNAPSHOT_LIMIT: u64 = 512;
+const BACKGROUND_WINDOW_MS: u64 = 60_000;
+const BACKGROUND_BURST: u8 = 12;
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct BackgroundWindow {
+    start_ms: u64,
+    count: u8,
+}
+
+impl BackgroundWindow {
+    fn charge(mut self, now_ms: u64) -> Option<Self> {
+        if now_ms.saturating_sub(self.start_ms) >= BACKGROUND_WINDOW_MS {
+            self = Self {
+                start_ms: now_ms,
+                count: 0,
+            };
+        }
+        if self.count >= BACKGROUND_BURST {
+            return None;
+        }
+        self.count += 1;
+        Some(self)
+    }
+}
 
 impl StateStore {
     pub(crate) async fn append_pty_snapshot(
@@ -12,6 +39,7 @@ impl StateStore {
         proc: &ProcRecord,
         trigger: PtySnapshotTrigger,
         visible_text: String,
+        background_at_ms: Option<u64>,
     ) -> Result<PtySnapshotReceipt> {
         require_pty(proc)?;
         if !PtySnapshot::valid_text(&visible_text) {
@@ -50,6 +78,30 @@ impl StateStore {
             .entries
             .first()
             .map_or(Ok(0), |(key, _)| log_sequence(proc, key))?;
+        let exit = trigger == PtySnapshotTrigger::Exit;
+        if last >= SNAPSHOT_LIMIT - u64::from(!exit) {
+            return Ok(PtySnapshotReceipt::Unavailable);
+        }
+        let rate = if let Some(now_ms) = background_at_ms.filter(|_| !exit) {
+            let key = StoreKey::Driver {
+                proc: proc.id.0,
+                key: b"pty-snapshot-window",
+            }
+            .encode();
+            let current = view
+                .get(&key)
+                .await?
+                .as_deref()
+                .map(decode::<BackgroundWindow>)
+                .transpose()?
+                .unwrap_or_default();
+            let Some(next) = current.charge(now_ms) else {
+                return Ok(PtySnapshotReceipt::Unavailable);
+            };
+            Some(put(key, &next)?)
+        } else {
+            None
+        };
         let seq = last
             .checked_add(1)
             .ok_or_else(|| invalid_store("Proc log sequence exhausted"))?;
@@ -63,20 +115,17 @@ impl StateStore {
             seq,
         }
         .encode();
+        let mut writes = vec![
+            WriteOp::ExpectAbsent { key: key.clone() },
+            put(key, &row)?,
+            WriteOp::ExpectAbsent {
+                key: digest_key.clone(),
+            },
+            put(digest_key, &seq)?,
+        ];
+        writes.extend(rate);
         self.volumes
-            .commit(
-                volume,
-                &lease,
-                Some(view.cursor()),
-                vec![
-                    WriteOp::ExpectAbsent { key: key.clone() },
-                    put(key, &row)?,
-                    WriteOp::ExpectAbsent {
-                        key: digest_key.clone(),
-                    },
-                    put(digest_key, &seq)?,
-                ],
-            )
+            .commit(volume, &lease, Some(view.cursor()), writes)
             .await?;
         if seq > u64::from(StoreKey::log_archive_policy().hot_tail_keys)
             && let Err(error) = self
@@ -121,5 +170,23 @@ fn log_sequence(proc: &ProcRecord, key: &[u8]) -> Result<u64> {
     match StoreKey::decode(key) {
         Some(StoreKey::Log { proc: id, seq }) if id == proc.id.0 => Ok(seq),
         _ => Err(invalid_store("invalid settled PTY snapshot key")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unattended_snapshots_cannot_exceed_the_durable_window() {
+        let mut window = BackgroundWindow::default();
+        for _ in 0..BACKGROUND_BURST {
+            window = window.charge(100_000).unwrap();
+        }
+        let bytes = postcard::to_stdvec(&window).unwrap();
+        let window = postcard::from_bytes::<BackgroundWindow>(&bytes).unwrap();
+        assert!(window.charge(159_999).is_none());
+        assert!(window.charge(160_000).is_some());
+        assert!(window.charge(90_000).is_none());
     }
 }

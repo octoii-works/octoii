@@ -4,6 +4,7 @@ use octoii_core::{ProcId, ProcInstance, SessionId};
 use octoii_runtime::ExecPeerGrant;
 use octoii_sandbox::remote::{RemoteFrame, RemoteRequest, RemoteResponse};
 use octoii_tunnel::Via;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 const WORKSPACE: WorkspaceId = WorkspaceId([0x24; 16]);
 const GENERATION: u64 = 7;
@@ -31,7 +32,7 @@ fn grant(receiver: &LocalProfile, caller: &LocalProfile, ceiling: AccessMode) {
 }
 
 fn direct(endpoint: &ExecEndpoint) -> PeerAddr {
-    let address = endpoint.address();
+    let address = endpoint.0.tunnel.addr();
     let socket = address
         .direct
         .iter()
@@ -43,22 +44,33 @@ fn direct(endpoint: &ExecEndpoint) -> PeerAddr {
     PeerAddr::new(address.peer).with_direct(socket)
 }
 
+fn contact(endpoint: &ExecEndpoint, name: &str) -> HostContact {
+    let mut profile = endpoint.default_profile();
+    profile.name = name.into();
+    endpoint.signed_contact(profile, None, 10).unwrap()
+}
+
 #[tokio::test]
 async fn independent_profiles_exchange_exec_frames_and_revalidate_live_grants() {
     let root = tempfile::tempdir().unwrap();
     let origin = profile(root.path(), "origin").await;
     let receiver = profile(root.path(), "receiver").await;
+    let publication = receiver.directory().join("host-publication.json");
+    fs::write(&publication, br#"{"name":"vps","ceiling":"Auto"}"#).unwrap();
+    fs::set_permissions(&publication, fs::Permissions::from_mode(0o600)).unwrap();
     let left = ExecEndpoint::bind(&origin, vec![]).await.unwrap();
     let right = ExecEndpoint::bind(&receiver, vec![]).await.unwrap();
-    grant(&receiver, &origin, AccessMode::Auto);
-    right.publish_address(&direct(&right)).unwrap();
-    set_route(
-        &origin,
-        id(&receiver),
-        &receiver.directory().join(ADDRESS_FILE),
-        Some("vps"),
-    )
-    .unwrap();
+    // Even a previously issued, wider grant is bounded by the loaded ceiling.
+    grant(&receiver, &origin, AccessMode::Full);
+    let published = contact(&right, "fixture");
+    assert_eq!(published.profile.name, "vps");
+    assert_eq!(published.profile.ceiling, AccessMode::Auto);
+    left.replace_contacts(vec![published]).unwrap();
+    assert!(matches!(
+        left.dial(id(&receiver)).await,
+        Err(ExecPeerError::Unauthorized)
+    ));
+    grant(&origin, &receiver, AccessMode::ReadOnly);
     let resolved = left.resolve("vps").unwrap();
     assert_eq!(resolved, id(&receiver));
 
@@ -144,7 +156,7 @@ async fn independent_profiles_exchange_exec_frames_and_revalidate_live_grants() 
     let (closed, ()) = tokio::join!(timeout(Duration::from_secs(3), incoming.recv()), async {
         tokio::task::yield_now().await;
         receiver.revoke_exec_peer(id(&origin), None).unwrap();
-        grant(&receiver, &origin, AccessMode::Auto);
+        grant(&receiver, &origin, AccessMode::Full);
     },);
     assert!(matches!(closed, Ok(Err(ExecPeerError::Unauthorized))));
     let renewed = left.dial(resolved).await.unwrap();
@@ -157,6 +169,11 @@ async fn independent_profiles_exchange_exec_frames_and_revalidate_live_grants() 
             .verify(second_server.peer(), &second_server.challenge(), 1)
             .is_err()
     );
+    origin.revoke_exec_peer(id(&receiver), None).unwrap();
+    assert!(matches!(
+        renewed.current_grants(),
+        Err(ExecPeerError::Unauthorized)
+    ));
 }
 
 #[tokio::test]
@@ -172,22 +189,27 @@ async fn exact_peer_pinning_and_admission_reject_wrong_identities() {
     let bad_route_dialer = ExecEndpoint::bind(&misrouted, vec![]).await.unwrap();
     grant(&impostor, &misrouted, AccessMode::Auto);
 
-    let actual = direct(&wrong);
+    let mut forged = contact(&wrong, "expected");
+    forged.host_id = id(&expected);
     assert!(matches!(
-        bad_route_dialer
-            .dial_at(id(&expected), actual.clone())
-            .await,
-        Err(ExecPeerError::WrongPeer)
+        bad_route_dialer.dial_contact(&forged).await,
+        Err(ExecPeerError::Contact(_))
     ));
-    let forged = PeerAddr {
-        peer: right.address().peer,
-        ..actual
-    };
-    // Route claims the right identity, but the UDP listener owns a different key.
+    grant(&misrouted, &expected, AccessMode::ReadOnly);
+    let wrong_addr = direct(&wrong).direct[0];
+    let signed_but_wrong_address = HostContact::sign(
+        right.default_profile(),
+        vec![EndpointCandidate::direct(wrong_addr)],
+        Some(wrong_addr.to_string()),
+        false,
+        10,
+        right.signer(),
+    )
+    .unwrap();
     assert!(!matches!(
         timeout(
             Duration::from_secs(2),
-            bad_route_dialer.dial_at(id(&expected), forged)
+            bad_route_dialer.dial_contact(&signed_but_wrong_address)
         )
         .await,
         Ok(Ok(_))
@@ -211,7 +233,10 @@ async fn exact_peer_pinning_and_admission_reject_wrong_identities() {
     );
 
     grant(&expected, &origin, AccessMode::Auto);
-    let caller = left.dial_at(id(&expected), address).await.unwrap();
+    grant(&origin, &expected, AccessMode::ReadOnly);
+    left.replace_contacts(vec![contact(&right, "expected")])
+        .unwrap();
+    let caller = left.dial(id(&expected)).await.unwrap();
     let receiver = right.accept().await.unwrap();
     assert_eq!(caller.peer(), id(&expected));
     assert_eq!(receiver.peer(), id(&origin));
@@ -272,4 +297,60 @@ async fn exec_rejects_an_enrolled_peer_that_only_offers_classical_key_exchange()
     );
     classical.close().await;
     right.close().await;
+}
+
+#[tokio::test]
+async fn no_relay_filters_relay_candidates_and_resolves_tailnet_pins_without_dns() {
+    let key = SigningKey::from_bytes(&[18; 32]);
+    let id = HostId::from_verifying_key(&key.verifying_key());
+    let lan: SocketAddr = "192.168.1.3:4182".parse().unwrap();
+    let tailnet: SocketAddr = "100.87.99.5:4182".parse().unwrap();
+    let public: SocketAddr = "192.0.2.7:4182".parse().unwrap();
+    let contact = HostContact::sign(
+        HostProfile {
+            host_id: id,
+            name: "workstation".into(),
+            os: "linux".into(),
+            arch: "aarch64".into(),
+            tags: vec![],
+            repos: vec![],
+            online: true,
+            ceiling: AccessMode::ReadOnly,
+            updated_at_ms: 0,
+        },
+        vec![
+            EndpointCandidate::Lan(lan),
+            EndpointCandidate::Tailnet(tailnet),
+            EndpointCandidate::Public(public),
+            EndpointCandidate::Relay("https://relay.example/".into()),
+        ],
+        None,
+        true,
+        10,
+        &key,
+    )
+    .unwrap();
+    let peer = PeerId::from_bytes(id.0).unwrap();
+    let (lan_group, public_group, relay_group) = route_candidates(&contact, peer, false, vec![]);
+    assert_eq!(
+        lan_group.direct,
+        [lan, tailnet]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(public_group.direct, [public]);
+    assert!(relay_group.relays.is_empty());
+    assert_eq!(
+        pinned_addresses(&contact, "workstation.tailnet.ts.net:41642", false, &[])
+            .await
+            .unwrap(),
+        ["100.87.99.5:41642".parse::<SocketAddr>().unwrap()]
+    );
+    assert!(
+        pinned_addresses(&contact, "unresolved.example:41642", false, &[])
+            .await
+            .is_err()
+    );
 }

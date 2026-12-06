@@ -51,6 +51,24 @@ impl ActivityHub {
         }
     }
 
+    pub(super) fn working(&self, target: ProcInstance) -> Option<bool> {
+        let tracked = self.rows.get(&target)?;
+        let activity = &tracked.activity;
+        if let Some(status) = &activity.metadata.status {
+            return Some(status.state == octoii_core::TerminalProgramState::Working);
+        }
+        if let Some(progress) = &activity.metadata.progress {
+            use octoii_core::TerminalProgressState;
+            return Some(matches!(
+                progress.state,
+                TerminalProgressState::Normal | TerminalProgressState::Indeterminate
+            ));
+        }
+        activity
+            .boundary
+            .map(|boundary| boundary == TerminalShellBoundary::CommandExecuted)
+    }
+
     fn metadata(&mut self, target: ProcInstance, metadata: TerminalMetadata, reset_boundary: bool) {
         if let Some(row) = self.rows.get_mut(&target)
             && (row.activity.metadata != metadata

@@ -392,13 +392,19 @@ fn profile_host(
     let output = Command::new(daemon)
         .arg("--data-dir")
         .arg(directory)
-        .args(["peer", "identity"])
+        .args(["peer", "status"])
         .output()?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
         return Err(format!("cannot read profile host identity: {}", detail.trim()).into());
     }
-    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
+    let octoii_core::peer::PeerReply::Hosts(hosts) = serde_json::from_slice(&output.stdout)? else {
+        return Err(io::Error::other("unexpected profile status reply").into());
+    };
+    let [host] = hosts.as_slice() else {
+        return Err(io::Error::other("profile status has no exact local Host").into());
+    };
+    Ok(host.host_id)
 }
 
 fn empty_or_missing(directory: &Path) -> io::Result<bool> {

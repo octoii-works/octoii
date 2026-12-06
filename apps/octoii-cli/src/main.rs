@@ -18,7 +18,9 @@ use clap::{Parser, Subcommand};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
-#[command(version, about = "Local-first personal assistant")]
+#[command(about = "Local-first personal assistant")]
+#[cfg_attr(any(target_os = "macos", target_os = "linux"), command(version = octoii_daemon::release::BUILD_VERSION))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), command(version))]
 #[cfg_attr(
     any(target_os = "macos", target_os = "linux"),
     command(after_help = "Run octoii --skill for the Agent-OS command guide.")
@@ -33,7 +35,20 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Initialize your local identity and encrypted store.
-    Init,
+    Init {
+        /// Read the 64-hex-digit Linux profile key from standard input.
+        #[cfg(target_os = "linux")]
+        #[arg(long)]
+        unlock_key_stdin: bool,
+        /// Stage the systemd-wrapped key before provisioning a new Linux profile.
+        #[cfg(target_os = "linux")]
+        #[arg(long, hide = true, requires = "unlock_key_stdin")]
+        seal_service_key: bool,
+        /// Read the reviewed Host publication line from standard input before the unlock key.
+        #[cfg(target_os = "linux")]
+        #[arg(long, hide = true, requires = "unlock_key_stdin")]
+        host_publication_stdin: bool,
+    },
     /// Execute a bounded script as the current Proc.
     Exec(exec::Exec),
     /// Run the local daemon or manage its resident service.
@@ -98,6 +113,8 @@ async fn run_cli() -> Result<()> {
         .init();
     #[cfg(target_os = "macos")]
     profile_keychain::install()?;
+    #[cfg(target_os = "linux")]
+    octoii_runtime::profile::linux::install()?;
     run(Cli::parse()).await
 }
 
@@ -113,7 +130,32 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
-        Command::Init => init::run(&directory).await,
+        Command::Init {
+            #[cfg(target_os = "linux")]
+            unlock_key_stdin,
+            #[cfg(target_os = "linux")]
+            seal_service_key,
+            #[cfg(target_os = "linux")]
+            host_publication_stdin,
+        } => {
+            #[cfg(target_os = "linux")]
+            {
+                use octoii_daemon::bootstrap::HostPublication;
+
+                let publication = host_publication_stdin
+                    .then(|| HostPublication::read_bootstrap(std::io::stdin().lock()))
+                    .transpose()?;
+                let key = daemon::input_key(unlock_key_stdin)?;
+                if let Some(publication) = publication {
+                    publication.install(&directory)?;
+                }
+                if seal_service_key {
+                    daemon::stage_linux_service_key(&directory, &key)?;
+                }
+                octoii_runtime::profile::linux::unlock(key)?;
+            }
+            init::run(&directory).await
+        }
         Command::Exec(args) => args.run().await,
         Command::Daemon(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

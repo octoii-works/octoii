@@ -3,7 +3,8 @@ use std::{path::PathBuf, time::Duration};
 use bytes::Bytes;
 use octoii_core::{
     AccessMode, CallerPrincipal, DriverAdmission, DriverKind, GateError, Operation, PipeChunk,
-    PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcState, SpawnRequest, SyscallReply,
+    PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcIsolation, ProcRef, ProcState,
+    SpawnRequest, SyscallReply, WorktreeDiff,
 };
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
 use octoii_sandbox::{
@@ -19,7 +20,7 @@ use crate::{
     exec_protocol::{ExecRequest, ExecTarget, OriginFence},
 };
 
-use crate::manager::{ProcManager, Result, State, host_error};
+use crate::manager::{ProcManager, Result, State, host_error, worktrees::RemoteWorktree};
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(8);
 const FENCE_AGE_MS: u64 = 15_000;
@@ -37,9 +38,17 @@ impl ProcManager {
             name,
             command,
             initial_pty_size,
+            isolation,
+            sync_dirty,
         } = spec;
         if !principal.is_human() {
             return Err(GateError::Unauthorized.into());
+        }
+        if sync_dirty && !matches!(isolation, ProcIsolation::Worktree { .. }) {
+            return Err(GateError::InvalidRequest(
+                "dirty synchronization requires Worktree isolation".into(),
+            )
+            .into());
         }
         let endpoint = self.exec_endpoint().ok_or_else(exec_unavailable)?;
         let executor = match executor {
@@ -63,7 +72,7 @@ impl ProcManager {
             env: Default::default(),
             cwd: Some(checkout),
         };
-        let (launch, driver) = match initial_pty_size {
+        let (mut launch, driver) = match initial_pty_size {
             Some(size) => (
                 ManagedLaunch::pty(
                     command,
@@ -80,6 +89,20 @@ impl ProcManager {
         let fence = {
             let mut state = self.state.lock().await;
             state.ensure_writer()?;
+            if let ProcIsolation::Worktree { base_ref } = &isolation {
+                let workspace = state
+                    .kernel
+                    .session(session)
+                    .ok_or(GateError::UnknownSession)?
+                    .workspace;
+                let source = state
+                    .kernel
+                    .workspace(workspace)
+                    .ok_or(GateError::UnknownWorkspace)?;
+                launch.context = RemoteWorktree::capture(source, base_ref.as_deref(), sync_dirty)
+                    .await
+                    .map_err(host_error)?;
+            }
             let now = self.now();
             let old = state.kernel.snapshot();
             let mut next = state.kernel.clone();
@@ -95,6 +118,7 @@ impl ProcManager {
                     name,
                     access_mode: AccessMode::Full,
                     driver,
+                    isolation,
                     initial_pty_size,
                     ..Default::default()
                 },
@@ -174,6 +198,50 @@ impl ProcManager {
             .publish_remote_state(fence.target, observed, self.now())
             .await?;
         Ok(SyscallReply::Spawned(state.kernel.proc(instance)?.clone()))
+    }
+
+    pub(crate) async fn read_remote_worktree_diff(
+        &self,
+        principal: &CallerPrincipal,
+        target: &ProcRef,
+    ) -> Result<SyscallReply> {
+        let endpoint = self.exec_endpoint().ok_or_else(exec_unavailable)?;
+        let (fence, key, action_digest) = {
+            let state = self.state.lock().await;
+            let now = self.now();
+            let instance = state.resolve(principal, target, Operation::ReadProc, now)?;
+            let record = state.kernel.proc(instance)?;
+            if !record.driver.is_remote()
+                || !matches!(record.isolation, ProcIsolation::Worktree { .. })
+                || !matches!(record.state, ProcState::Exited { .. })
+            {
+                return Err(GateError::InvalidTransition.into());
+            }
+            let fence = state.remote_fence(instance, now).await?;
+            let (epoch, action_digest) = state.store.reserved_remote_launch(fence).await?;
+            (fence, fence.target.effect_key(epoch), action_digest)
+        };
+        let mut connection = endpoint
+            .dial(fence.target.executor)
+            .await
+            .map_err(host_error)?;
+        let RemoteResponse::WorktreeDiff(bytes) = exchange_reply(
+            endpoint,
+            &mut connection,
+            fence,
+            1,
+            RemoteRequest::ReadWorktreeDiff { key, action_digest },
+        )
+        .await?
+        else {
+            return Err(host_error("invalid remote Worktree response"));
+        };
+        let (diff, trailing): (WorktreeDiff, _) =
+            postcard::take_from_bytes(&bytes).map_err(host_error)?;
+        if !trailing.is_empty() {
+            return Err(host_error("remote Worktree response has trailing data"));
+        }
+        Ok(SyscallReply::WorktreeDiff(diff))
     }
 
     pub(crate) async fn read_remote_command(

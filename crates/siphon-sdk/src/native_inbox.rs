@@ -70,10 +70,10 @@ impl InboxApi {
         // SAFETY: The caller verified the pinned v1 binary and negotiated Inbox support.
         unsafe {
             Ok(Some(Self {
-                pending: library.get(b"siphon_read_view_inbox_pending")?,
-                peek: library.get(b"siphon_inbox_peek_heads")?,
-                enqueue: library.get(b"siphon_inbox_enqueue")?,
-                rebase: library.get(b"siphon_inbox_rebase")?,
+                pending: native_symbol!(library, siphon_read_view_inbox_pending)?,
+                peek: native_symbol!(library, siphon_inbox_peek_heads)?,
+                enqueue: native_symbol!(library, siphon_inbox_enqueue)?,
+                rebase: native_symbol!(library, siphon_inbox_rebase)?,
             }))
         }
     }

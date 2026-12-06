@@ -60,6 +60,10 @@ fn host_store() -> &'static dyn ProfileRootStore {
 }
 
 fn root_store(name: &str) -> Option<&'static dyn ProfileRootStore> {
+    #[cfg(target_os = "linux")]
+    if name == super::IDENTITY_FILE && super::linux::enabled() {
+        return Some(host_store());
+    }
     (name == AUTHORITY_FILE).then(host_store)
 }
 
@@ -71,6 +75,11 @@ pub(crate) fn load_host_secret(directory: &Path, name: &str) -> io::Result<Vec<u
 #[cfg(unix)]
 pub(crate) fn persist_host_secret(directory: &Path, name: &str, material: &[u8]) -> io::Result<()> {
     persist_record(directory, name, material, Some(host_store()))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn persist_sealed(directory: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
+    persist_record(directory, name, sealed, None)
 }
 
 pub fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> {

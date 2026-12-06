@@ -44,6 +44,12 @@ pub struct ExecPeerGrants {
     authority: VerifyingKey,
 }
 
+/// The resident holds these signing rights after its profile has opened.
+pub struct ExecPeerAdministrator {
+    store: ExecPeerGrants,
+    authority: SigningKey,
+}
+
 pub struct VerifiedExecPeer {
     record: GrantRecord,
     roster: DeviceRoster,
@@ -77,42 +83,107 @@ impl LocalProfile {
         }
     }
 
+    pub fn exec_peer_administrator(&self) -> ExecPeerAdministrator {
+        ExecPeerAdministrator {
+            store: self.exec_peer_grants(),
+            authority: self.authority.clone(),
+        }
+    }
+
     pub fn grant_exec_peer(
         &self,
         peer: HostId,
         agreement_key: XWingPublicKey,
         grant: ExecPeerGrant,
     ) -> io::Result<()> {
-        if peer == self.host_id()
-            || peer.verifying_key().map_or(true, |key| key.is_weak())
-            || grant.generation == 0
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid exec peer grant",
-            ));
-        }
-        self.update_exec_grants(peer, Some(agreement_key), |grants| {
-            grants.insert(grant.workspace, grant);
-        })
+        self.exec_peer_administrator()
+            .update(peer, Some(agreement_key), |_, grants| {
+                grants.insert(grant.workspace, grant);
+                Ok(true)
+            })
     }
 
     pub fn revoke_exec_peer(&self, peer: HostId, workspace: Option<WorkspaceId>) -> io::Result<()> {
-        self.update_exec_grants(peer, None, |grants| match workspace {
-            Some(workspace) => {
-                grants.remove(&workspace);
+        self.exec_peer_administrator()
+            .update(peer, None, |revision, grants| {
+                if let Some(workspace) = workspace
+                    && revision.is_some()
+                {
+                    grants.remove(&workspace);
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+    }
+}
+
+impl ExecPeerAdministrator {
+    pub fn grants(&self) -> &ExecPeerGrants {
+        &self.store
+    }
+
+    pub fn enroll(
+        &self,
+        peer: HostId,
+        key: XWingPublicKey,
+        grants: Vec<ExecPeerGrant>,
+    ) -> io::Result<()> {
+        self.update(peer, Some(key), |revision, workspaces| {
+            if revision.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "peer is already enrolled",
+                ));
             }
-            None => grants.clear(),
+            for grant in grants {
+                if workspaces.insert(grant.workspace, grant).is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate workspace grant",
+                    ));
+                }
+            }
+            Ok(true)
         })
     }
 
-    fn update_exec_grants(
+    pub fn grant(
+        &self,
+        peer: HostId,
+        grant: ExecPeerGrant,
+        expected_revision: [u8; 16],
+    ) -> io::Result<()> {
+        self.update(peer, None, |revision, workspaces| {
+            if revision != Some(expected_revision) {
+                return Err(invalid_grant());
+            }
+            workspaces.insert(grant.workspace, grant);
+            Ok(true)
+        })
+    }
+
+    pub fn revoke(&self, peer: HostId, expected_revision: Option<[u8; 16]>) -> io::Result<()> {
+        self.update(peer, None, |revision, _| {
+            if revision != expected_revision {
+                return Err(invalid_grant());
+            }
+            Ok(false)
+        })
+    }
+
+    fn update(
         &self,
         peer: HostId,
         agreement_key: Option<XWingPublicKey>,
-        update: impl FnOnce(&mut BTreeMap<WorkspaceId, ExecPeerGrant>),
+        update: impl FnOnce(
+            Option<[u8; 16]>,
+            &mut BTreeMap<WorkspaceId, ExecPeerGrant>,
+        ) -> io::Result<bool>,
     ) -> io::Result<()> {
-        let store = self.exec_peer_grants();
+        let store = &self.store;
+        if peer == store.receiver || peer.verifying_key().map_or(true, |key| key.is_weak()) {
+            return Err(invalid_grant());
+        }
         create_private_directory(&store.directory)?;
         let lock = File::options()
             .create(true)
@@ -122,24 +193,35 @@ impl LocalProfile {
         lock.lock()?;
         let device = DeviceId::from_ed25519_bytes(peer.0);
         let previous = store.load(peer)?;
-        let agreement_key = agreement_key.or_else(|| {
+        let enrolled_key = (|| {
             previous
                 .as_ref()?
                 .roster
                 .devices
                 .get(&device)
                 .map(|member| member.agreement_key.clone())
-        });
+        })();
+        if enrolled_key
+            .as_ref()
+            .is_some_and(|old| agreement_key.as_ref().is_some_and(|new| old != new))
+        {
+            return Err(invalid_grant());
+        }
+        let agreement_key = agreement_key.or(enrolled_key);
+        let revision = previous.as_ref().map(VerifiedExecPeer::revision);
         let mut workspaces =
             previous.map_or_else(BTreeMap::new, |verified| verified.record.workspaces);
-        update(&mut workspaces);
+        let keep = update(revision, &mut workspaces)?;
         let path = store.path(peer);
-        if workspaces.is_empty() {
+        if !keep {
             match fs::remove_file(path) {
                 Ok(()) => return File::open(&store.directory)?.sync_all(),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(error),
             }
+        }
+        if workspaces.values().any(|grant| grant.generation == 0) {
+            return Err(invalid_grant());
         }
 
         let mut revision = [0; 16];
@@ -211,7 +293,6 @@ impl ExecPeerGrants {
         if !rest.is_empty()
             || record.receiver != self.receiver
             || record.peer != peer
-            || record.workspaces.is_empty()
             || roster.scope_id != ScopeId(record.revision)
             || roster.devices.len() != 1
             || !roster
@@ -240,4 +321,39 @@ fn invalid_grant() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "invalid signed exec peer grant",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_e2ee::XWingSecretKey;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn enrollment_and_revision_fences_are_independent_of_workspace_grants() {
+        let directory = tempfile::tempdir().unwrap();
+        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let peer = HostId::from_verifying_key(&SigningKey::from_bytes(&[4; 32]).verifying_key());
+        let key = XWingSecretKey::from_seed(&[8; 32]).unwrap().public_key();
+        let administrator = profile.exec_peer_administrator();
+        let workspace = WorkspaceId([7; 16]);
+        administrator.enroll(peer, key, vec![]).unwrap();
+        let enrolled = administrator.grants().load(peer).unwrap().unwrap();
+        assert!(enrolled.grant(workspace).is_none());
+        let revision = enrolled.revision();
+        let grant = ExecPeerGrant {
+            workspace,
+            generation: 3,
+            ceiling: AccessMode::Ask,
+        };
+        administrator.grant(peer, grant, revision).unwrap();
+        let granted = administrator.grants().load(peer).unwrap().unwrap();
+        assert_ne!(granted.revision(), revision);
+        assert_eq!(granted.grant(workspace), Some(grant));
+        assert!(administrator.revoke(peer, Some(revision)).is_err());
+        administrator
+            .revoke(peer, Some(granted.revision()))
+            .unwrap();
+        assert!(administrator.grants().load(peer).unwrap().is_none());
+    }
 }

@@ -1691,7 +1691,7 @@ async fn codemode_uses_the_same_scoped_proc_verbs() {
         profile
             .cli()
             .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))
-            .env("OCTOII_TOKEN", token)
+            .env("OCTOII_TOKEN", &token)
             .args(["exec", script])
             .output(),
     )
@@ -1721,6 +1721,28 @@ async fn codemode_uses_the_same_scoped_proc_verbs() {
             .len(),
         1
     );
+    let oversized = profile
+        .cli()
+        .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))
+        .env("OCTOII_TOKEN", &token)
+        .args(["exec", "return 'spill'.repeat(12000)"])
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        oversized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&oversized.stderr)
+    );
+    assert!(oversized.stdout.len() < 4096);
+    let reply: serde_json::Value = serde_json::from_slice(&oversized.stdout).unwrap();
+    let pointer: octoii_core::ArtifactPointer =
+        serde_json::from_value(reply["value"]["artifact"]["content"].clone()).unwrap();
+    let address = format!("artifact:{}", hex::encode(pointer.digest));
+    let fetched = profile.run(&["proc", "read", &address]).await;
+    assert_eq!(fetched.len(), pointer.size as usize);
+    let output: serde_json::Value = serde_json::from_str(&fetched).unwrap();
+    assert_eq!(output["value"], "spill".repeat(12000));
     profile
         .run(&["proc", "stop", "orchestrator", "--cascade"])
         .await;

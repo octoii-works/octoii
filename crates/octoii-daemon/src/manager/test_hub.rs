@@ -23,7 +23,7 @@ use octoii_storage::{
 };
 use tokio::time::sleep;
 
-pub(super) fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 32]; 2] {
+pub(crate) fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 32]; 2] {
     let key = read_profile_key(profile.directory(), name).unwrap();
     let ([first, second], []) = key.as_chunks::<32>() else {
         panic!("invalid fixture profile key width");
@@ -31,11 +31,14 @@ pub(super) fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 3
     [*first, *second]
 }
 
-pub(super) fn profile_recipient_seed(
+pub(crate) fn profile_recipient_seed(
     profile: &crate::LocalProfile,
 ) -> zeroize::Zeroizing<[u8; 32]> {
     let directory = tempfile::tempdir().unwrap();
-    profile.proc_native_enrollment(directory.path()).unwrap()([17; 16])
+    profile
+        .proc_native_enrollment(directory.path())
+        .unwrap()
+        .credentials([17; 16])
         .unwrap()
         .recipient_seed
 }
@@ -61,7 +64,7 @@ pub(super) fn open_device(
     (engine, store)
 }
 
-pub(super) struct LocalHub(Child);
+pub(crate) struct LocalHub(Child);
 
 impl Drop for LocalHub {
     fn drop(&mut self) {
@@ -70,7 +73,7 @@ impl Drop for LocalHub {
     }
 }
 
-pub(super) async fn serve_hub(
+pub(crate) async fn serve_hub(
     root: &Path,
     authority: StoreHostId,
     roster: &Path,
@@ -121,13 +124,13 @@ pub(super) async fn serve_hub(
 }
 
 // This transport is scoped to the test-owned Hub process.
-pub(super) struct Loopback {
+pub(crate) struct Loopback {
     stream: TcpStream,
     online: Option<Arc<AtomicBool>>,
 }
 
 impl Loopback {
-    pub(super) fn connect(
+    pub(crate) fn connect(
         address: SocketAddr,
         online: Option<Arc<AtomicBool>>,
     ) -> io::Result<Self> {
@@ -168,4 +171,24 @@ impl AuthenticatedHubTransport for Loopback {
         self.stream.read_exact(&mut reply)?;
         Ok(reply)
     }
+}
+
+/// Run fixtures that combine resident futures and the native engine outside the
+/// default two-megabyte libtest worker stack. Production runtime stacks are unchanged.
+pub(super) fn run_native_fixture<F>(fixture: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    std::thread::Builder::new()
+        .stack_size(12 * 1024 * 1024)
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(tokio::task::LocalSet::new().run_until(Box::pin(fixture())));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }

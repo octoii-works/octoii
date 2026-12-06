@@ -1,6 +1,7 @@
 //! Agent-OS process service hosted by the resident daemon.
 
 pub(crate) mod dispatch;
+mod network;
 mod stream;
 pub(crate) mod window;
 mod window_output;
@@ -31,6 +32,7 @@ impl RpcServer {
     pub(crate) async fn open(
         profile: &crate::LocalProfile,
         relays: Vec<octoii_tunnel::RelayEndpoint>,
+        publish_pin: Option<String>,
     ) -> crate::Result<Self> {
         let directory = profile.directory().canonicalize()?;
         let socket = directory.join(SOCKET_NAME);
@@ -41,8 +43,14 @@ impl RpcServer {
         let exec = ExecEndpoint::bind(profile, relays)
             .await
             .map_err(io::Error::other)?;
-        exec.publish_address(&exec.address())?;
-        runtime.install_exec_endpoint(exec.clone());
+        let exec = match publish_pin {
+            Some(pin) => exec.with_publish_pin(pin),
+            None => exec,
+        };
+        runtime
+            .install_exec_endpoint(exec.clone())
+            .await
+            .map_err(service_error)?;
         let runtime = Rc::new(runtime);
         let window = Rc::new(WindowService::open(directory, runtime.clone())?);
         Ok(Self {
@@ -51,6 +59,10 @@ impl RpcServer {
             window,
             exec,
         })
+    }
+
+    pub(crate) fn release_restart(&self) -> watch::Receiver<()> {
+        self.runtime.release_restart()
     }
 
     pub(crate) async fn serve(self, stopping: watch::Receiver<()>) -> crate::Result<()> {
@@ -74,21 +86,59 @@ impl RpcServer {
         mut stopping: watch::Receiver<()>,
     ) -> crate::Result<()> {
         let mut sessions = JoinSet::new();
-        let mut published = None;
-        let mut addresses = time::interval(RECONCILE_INTERVAL);
+        let mut wake_sample = network::Tracker::default();
+        let mut lifecycle = octoii_runtime::lifecycle::Lifecycle::start()
+            .map_err(|error| {
+                tracing::warn!(%error, "native lifecycle observation is unavailable");
+            })
+            .ok();
+        let mut native_wake = lifecycle
+            .as_ref()
+            .map(octoii_runtime::lifecycle::Lifecycle::subscribe);
+        let mut wake_tick = time::interval(RECONCILE_INTERVAL);
+        wake_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut recovery: Option<tokio::task::AbortHandle> = None;
+        let mut addresses = time::interval(std::time::Duration::from_secs(5));
         addresses.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut contact_refresh: Option<tokio::task::AbortHandle> = None;
         loop {
             tokio::select! {
                 biased;
                 _ = stopping.changed() => break,
                 Some(joined) = sessions.join_next() => log_connection(joined),
-                _ = addresses.tick() => {
-                    let address = endpoint.address();
-                    if published.as_ref() != Some(&address) {
-                        match endpoint.publish_address(&address) {
-                            Ok(()) => published = Some(address),
-                            Err(error) => tracing::warn!(%error, "could not update exec contact"),
+                native_resume = network::wait_sample(&mut wake_tick, &mut native_wake) => {
+                    if let Some(lifecycle) = &mut lifecycle
+                        && let Err(error) = lifecycle.set_working(runtime.local_working())
+                    {
+                        tracing::debug!(%error, "could not update power assertion");
+                    }
+                    if let Some(change) = wake_sample.observe(
+                        std::time::SystemTime::now(), time::Instant::now(), endpoint.interface_addrs(),
+                        native_resume,
+                    ) {
+                        if let Some(previous) = recovery.take() {
+                            previous.abort();
                         }
+                        let endpoint = endpoint.clone();
+                        let runtime = runtime.clone();
+                        recovery = Some(sessions.spawn_local(async move {
+                            tokio::join!(
+                                endpoint.reconnect_known(),
+                                runtime.recover_network(change.resumed, change.suspend_gap),
+                            );
+                            Ok(())
+                        }));
+                    }
+                }
+                _ = addresses.tick() => {
+                    if contact_refresh.as_ref().is_none_or(tokio::task::AbortHandle::is_finished) {
+                        let runtime = runtime.clone();
+                        contact_refresh = Some(sessions.spawn_local(async move {
+                            if let Err(error) = runtime.refresh_host_contacts().await {
+                                tracing::warn!(%error, "could not update Host contact");
+                            }
+                            Ok(())
+                        }));
                     }
                 }
                 connection = endpoint.accept() => {

@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
@@ -66,6 +66,8 @@ pub(super) fn prepare(
     program: PathBuf,
     _env: &BTreeMap<String, String>,
     sandbox: &PlatformSandbox,
+    cwd: Option<&File>,
+    _tty: Option<&File>,
 ) -> Result<(Command, Isolation)> {
     let isolation = match sandbox {
         PlatformSandbox::None => Isolation::None,
@@ -73,11 +75,134 @@ pub(super) fn prepare(
             filter: seccomp_filter(seccomp)?,
             ruleset: landlock_ruleset(landlock)?,
         },
+        PlatformSandbox::Workspace { .. } => workspace_isolation(cwd)?,
         PlatformSandbox::Seatbelt { .. } => {
             return Err(SandboxError::Unsupported("macOS Seatbelt on Linux"));
         }
     };
     Ok((Command::new(program), isolation))
+}
+
+fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
+    let cwd = cwd.ok_or(SandboxError::Invalid(
+        "workspace confinement requires a pinned cwd",
+    ))?;
+    let mut runtime = Vec::new();
+    for (paths, access) in [
+        (
+            &[
+                "/bin",
+                "/usr/bin",
+                "/lib",
+                "/lib64",
+                "/usr/lib",
+                "/usr/lib64",
+            ][..],
+            LandlockAccess::ReadExecute,
+        ),
+        (
+            &[
+                "/etc/ld.so.cache",
+                "/usr/share/terminfo",
+                "/usr/share/locale",
+                "/usr/share/zoneinfo",
+            ][..],
+            LandlockAccess::Read,
+        ),
+    ] {
+        for path in paths {
+            match fs::metadata(path) {
+                Ok(_) => runtime.push(LandlockRule {
+                    path: PathBuf::from(path),
+                    access,
+                }),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let ruleset = landlock_ruleset(&runtime)?;
+    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false)?;
+    let null = File::open("/dev/null")?;
+    if !null.metadata()?.file_type().is_char_device() {
+        return Err(SandboxError::Invalid("expected the system null device"));
+    }
+    add_landlock_fd(&ruleset, &null, LandlockAccess::ReadWrite, true)?;
+    // These Linux syscall numbers are shared by the seccomp architectures
+    // below. libc does not expose all of them on each of those targets.
+    const FCHMODAT2: libc::c_long = 452;
+    const SETXATTRAT: libc::c_long = 463;
+    const REMOVEXATTRAT: libc::c_long = 466;
+    let filter = seccomp_filter(&SeccompPolicy {
+        denied_syscalls: vec![
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_pidfd_getfd,
+            libc::SYS_pidfd_send_signal,
+            libc::SYS_open_by_handle_at,
+            libc::SYS_io_uring_setup,
+            libc::SYS_bpf,
+            libc::SYS_perf_event_open,
+            libc::SYS_kill,
+            libc::SYS_tkill,
+            libc::SYS_tgkill,
+            libc::SYS_rt_sigqueueinfo,
+            libc::SYS_rt_tgsigqueueinfo,
+            libc::SYS_shmget,
+            libc::SYS_shmat,
+            libc::SYS_shmctl,
+            libc::SYS_msgget,
+            libc::SYS_msgsnd,
+            libc::SYS_msgrcv,
+            libc::SYS_msgctl,
+            libc::SYS_semget,
+            libc::SYS_semop,
+            libc::SYS_semtimedop,
+            libc::SYS_semctl,
+            libc::SYS_mount,
+            libc::SYS_umount2,
+            libc::SYS_open_tree,
+            libc::SYS_move_mount,
+            libc::SYS_fsopen,
+            libc::SYS_fsconfig,
+            libc::SYS_fsmount,
+            libc::SYS_mount_setattr,
+            libc::SYS_pivot_root,
+            libc::SYS_setns,
+            libc::SYS_unshare,
+            // Landlock file-content rules do not restrict these metadata operations.
+            libc::SYS_fchmod,
+            libc::SYS_fchmodat,
+            FCHMODAT2,
+            libc::SYS_fchown,
+            libc::SYS_fchownat,
+            libc::SYS_utimensat,
+            libc::SYS_setxattr,
+            libc::SYS_lsetxattr,
+            libc::SYS_fsetxattr,
+            libc::SYS_removexattr,
+            libc::SYS_lremovexattr,
+            libc::SYS_fremovexattr,
+            SETXATTRAT,
+            REMOVEXATTRAT,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chmod,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_chown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_lchown,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utime,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_utimes,
+            #[cfg(target_arch = "x86_64")]
+            libc::SYS_futimesat,
+        ],
+    })?;
+    Ok(Isolation::LandlockSeccomp { ruleset, filter })
 }
 
 pub(super) fn open_pty_slave(master: RawFd) -> io::Result<File> {
@@ -237,7 +362,6 @@ fn landlock_ruleset(rules: &[LandlockRule]) -> Result<File> {
 }
 
 fn add_landlock_rule(ruleset: &File, rule: &LandlockRule) -> Result<()> {
-    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     if !rule.path.is_absolute() {
         return Err(SandboxError::Invalid("Landlock paths must be absolute"));
     }
@@ -246,8 +370,21 @@ fn add_landlock_rule(ruleset: &File, rule: &LandlockRule) -> Result<()> {
     // SAFETY: path is a valid C string and O_PATH opens an inode reference
     // without opening a device or blocking on a FIFO.
     let parent = owned_file(unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) })?;
+    add_landlock_fd(ruleset, &parent, rule.access, false)
+}
+
+fn add_landlock_fd(
+    ruleset: &File,
+    parent: &File,
+    access: LandlockAccess,
+    null_device: bool,
+) -> Result<()> {
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     let metadata = parent.metadata()?;
-    if !metadata.is_file() && !metadata.is_dir() {
+    if !metadata.is_file()
+        && !metadata.is_dir()
+        && !(null_device && metadata.file_type().is_char_device())
+    {
         return Err(SandboxError::Invalid(
             "Landlock path must be a file or directory",
         ));
@@ -267,7 +404,7 @@ fn add_landlock_rule(ruleset: &File, rule: &LandlockRule) -> Result<()> {
         } else {
             0
         };
-    let allowed_access = match rule.access {
+    let allowed_access = match access {
         LandlockAccess::Read => read,
         LandlockAccess::ReadExecute => read | EXECUTE,
         LandlockAccess::ReadWrite => read | write,

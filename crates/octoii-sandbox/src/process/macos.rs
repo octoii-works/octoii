@@ -3,7 +3,7 @@ use std::fs::File;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::thread;
@@ -32,7 +32,18 @@ pub(super) fn prepare(
     program: PathBuf,
     env: &BTreeMap<String, String>,
     sandbox: &PlatformSandbox,
+    _cwd: Option<&File>,
+    tty: Option<&File>,
 ) -> Result<(Command, Isolation)> {
+    let workspace;
+    let sandbox = if let PlatformSandbox::Workspace { root } = sandbox {
+        workspace = PlatformSandbox::Seatbelt {
+            profile: workspace_profile(root, tty)?,
+        };
+        &workspace
+    } else {
+        sandbox
+    };
     match sandbox {
         PlatformSandbox::None => Ok((Command::new(program), Isolation::None)),
         PlatformSandbox::Seatbelt { profile } => {
@@ -64,7 +75,64 @@ pub(super) fn prepare(
             Ok((command, Isolation::Seatbelt))
         }
         PlatformSandbox::Linux { .. } => Err(SandboxError::Unsupported("Linux sandbox on macOS")),
+        PlatformSandbox::Workspace { .. } => unreachable!("workspace policy was materialized"),
     }
+}
+
+fn workspace_profile(root: &Path, tty: Option<&File>) -> Result<String> {
+    let root = root
+        .to_str()
+        .filter(|path| !path.chars().any(char::is_control))
+        .ok_or(SandboxError::Invalid(
+            "unsupported workspace path for Seatbelt",
+        ))?;
+    let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+    let terminal_rule = tty
+        .map(terminal_ioctl_rule)
+        .transpose()?
+        .unwrap_or_default();
+    // Import only the OS loader bootstrap rules. The more general system
+    // profile would also admit system IPC and broader filesystem paths.
+    Ok(format!(
+        r#"(version 1)
+(deny default)
+(import "dyld-support.sb")
+(deny network*)
+(deny mach-lookup)
+(allow sysctl-read)
+(allow process-info* (target self))
+(allow process-fork)
+(allow process-exec (subpath "/bin") (subpath "/usr/bin") (subpath "{root}"))
+(allow file-read-metadata file-test-existence (path-ancestors "{root}"))
+(allow file-read* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
+    (subpath "/System/Library") (literal "/private/var/select/sh")
+    (literal "/dev/null") (literal "/dev/urandom") (subpath "{root}"))
+(allow file-map-executable (subpath "/bin") (subpath "/usr/bin")
+    (subpath "/usr/lib") (subpath "/System/Library") (subpath "{root}"))
+(allow file-write* (literal "/dev/null") (subpath "{root}"))
+{terminal_rule}
+"#
+    ))
+}
+
+fn terminal_ioctl_rule(tty: &File) -> Result<String> {
+    let mut path = [0 as libc::c_char; libc::PATH_MAX as usize];
+    // SAFETY: the terminal descriptor is open and the output buffer is writable.
+    let status = unsafe { libc::ttyname_r(tty.as_raw_fd(), path.as_mut_ptr(), path.len()) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status).into());
+    }
+    // SAFETY: ttyname_r returned a NUL-terminated name in the initialized buffer.
+    let device = unsafe { std::ffi::CStr::from_ptr(path.as_ptr()) }
+        .to_str()
+        .map_err(|_| SandboxError::Invalid("invalid terminal device path"))?;
+    let number = device
+        .strip_prefix("/dev/ttys")
+        .filter(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()));
+    if number.is_none() {
+        return Err(SandboxError::Invalid("unexpected terminal device path"));
+    }
+    Ok(format!(r#"(allow file-ioctl (literal "{device}"))"#))
 }
 
 fn mark_close_on_exec() -> io::Result<()> {

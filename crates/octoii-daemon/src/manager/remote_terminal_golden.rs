@@ -21,6 +21,8 @@ pub(super) async fn exercise(
     let SyscallReply::Spawned(proc) = runtime.call(
         &principal,
         Syscall::SpawnRemote(RemoteSpawnRequest {
+            isolation: octoii_core::ProcIsolation::Shared,
+            sync_dirty: false,
             session,
             executor: ProcHost::Name("vps".into()),
             checkout: checkout.to_owned(),

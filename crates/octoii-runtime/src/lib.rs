@@ -7,6 +7,7 @@ mod clock;
 mod daemon_launch;
 #[cfg(unix)]
 mod hub_transport;
+pub mod lifecycle;
 pub mod profile;
 #[cfg(unix)]
 pub use daemon_launch::ensure_daemon;
@@ -18,7 +19,9 @@ pub use clock::HostClock;
 #[cfg(unix)]
 pub use hub_transport::HttpsHub;
 #[cfg(unix)]
-pub use profile::{ExecPeerGrant, ExecPeerGrants, ExecReplicaGrant, VerifiedExecPeer};
+pub use profile::{
+    ExecPeerAdministrator, ExecPeerGrant, ExecPeerGrants, ExecReplicaGrant, VerifiedExecPeer,
+};
 pub use profile::{LocalProfile, ProcVolumeCredentials};
 
 pub type Error = std::io::Error;

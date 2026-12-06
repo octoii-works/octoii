@@ -36,6 +36,7 @@ tracing.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 octara.workspace = true
+mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
 octoii-e2ee.workspace = true
 octoii-sandbox = { workspace = true, features = ["local", "signed-approval"] }
 octoii-script.workspace = true
@@ -43,6 +44,7 @@ octoii-storage.workspace = true
 octoii-term.workspace = true
 octoii-tunnel.workspace = true
 postcard.workspace = true
+sha2 = "0.10"
 png = "0.18"
 noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
 rustls = { version = "0.23.48", default-features = false }

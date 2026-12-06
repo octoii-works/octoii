@@ -47,7 +47,7 @@ impl WatchApi {
         }
         // SAFETY: The caller verified the pinned binary and negotiated the volume watch capability.
         Ok(Some(Self(unsafe {
-            library.get(b"siphon_volume_watch_open")?
+            native_symbol!(library, siphon_volume_watch_open)?
         })))
     }
 }

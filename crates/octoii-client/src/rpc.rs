@@ -25,7 +25,7 @@ pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
 // This byte occupies the old credential tag position. A peer using the
 // previous layout rejects it before interpreting any operation.
-const FRAME_REVISION: u8 = 5;
+const FRAME_REVISION: u8 = 6;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 

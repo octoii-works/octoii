@@ -112,6 +112,9 @@ enum ProcCommand {
         /// Request a settled PTY snapshot now.
         #[arg(long, conflicts_with = "snapshots")]
         capture: bool,
+        /// Read the finished remote Worktree diff without applying it.
+        #[arg(long, conflicts_with_all = ["since", "history", "snapshots", "capture"])]
+        diff: bool,
     },
     /// Stop the target and optionally its entire descendant tree.
     Stop {
@@ -169,6 +172,9 @@ struct SpawnArgs {
     isolation: Isolation,
     #[arg(long)]
     base_ref: Option<String>,
+    /// Send reviewed tracked text changes to the remote Worktree.
+    #[arg(long, requires = "host")]
+    sync_dirty: bool,
     /// JSON object containing the requested ProcBudget.
     #[arg(long, value_parser = parse_budget)]
     budget: Option<ProcBudget>,
@@ -213,6 +219,9 @@ struct SpawnArgs {
     /// Authorize stopping owned descendants.
     #[arg(long)]
     grant_stop: bool,
+    /// Allow this agent to request human approval for peer changes.
+    #[arg(long)]
+    grant_peer_changes: bool,
     /// Allow a managed terminal agent to publish Scene blocks in its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
@@ -276,6 +285,7 @@ impl SpawnArgs {
             name,
             isolation,
             base_ref,
+            sync_dirty,
             budget,
             resume,
             fork,
@@ -294,6 +304,7 @@ impl SpawnArgs {
             grant_spawn,
             grant_send,
             grant_stop,
+            grant_peer_changes,
             grant_artifact_write,
             sync_snapshot,
             initial_input,
@@ -320,9 +331,14 @@ impl SpawnArgs {
             },
             _ => ContextMode::Fresh,
         };
+        if sync_dirty && (host.is_none() || !matches!(isolation, ProcIsolation::Worktree { .. })) {
+            return Err(GateError::InvalidRequest(
+                "--sync-dirty requires --host and --isolation worktree".into(),
+            )
+            .into());
+        }
         if let (Some(executor), Some(checkout)) = (host, checkout) {
             if !matches!(kind, SpawnKind::Command)
-                || isolation != ProcIsolation::Shared
                 || context != ContextMode::Fresh
                 || budget.is_some()
                 || initial_input.is_some()
@@ -337,13 +353,14 @@ impl SpawnArgs {
                 || grant_spawn
                 || grant_send
                 || grant_stop
+                || grant_peer_changes
                 || grant_artifact_write
                 || sync_snapshot
                 || no_skill_prompt
                 || skill_prompt.is_some()
             {
                 return Err(GateError::Unsupported(
-                    "this peer route supports host-native commands with shared isolation".into(),
+                    "this peer route supports host-native commands".into(),
                 )
                 .into());
             }
@@ -354,6 +371,8 @@ impl SpawnArgs {
                 name,
                 command,
                 initial_pty_size: pty.then(PtySize::default),
+                isolation,
+                sync_dirty,
             }));
         }
         let kind = match kind {
@@ -375,6 +394,7 @@ impl SpawnArgs {
                 || grant_spawn
                 || grant_send
                 || grant_stop
+                || grant_peer_changes
                 || grant_artifact_write
                 || sync_snapshot)
         {
@@ -435,6 +455,7 @@ impl SpawnArgs {
                 .into_iter()
                 .chain(grant_send.then_some(Capability::SendInput))
                 .chain(grant_stop.then_some(Capability::KillProcess))
+                .chain(grant_peer_changes.then_some(Capability::RequestPeerChange))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                 .collect(),
             ..SpawnRequest::default()
@@ -548,8 +569,25 @@ impl ProcArgs {
                 json,
                 snapshots,
                 capture,
+                diff,
             } => {
-                let call = if snapshots || capture {
+                let call = if let Some(hash) = target.handle.strip_prefix("artifact:") {
+                    if since.is_some() || history != 0 || snapshots || capture || diff {
+                        return Err(GateError::InvalidRequest(
+                            "artifact reads do not accept terminal options".into(),
+                        )
+                        .into());
+                    }
+                    let mut digest = [0; 32];
+                    hex::decode_to_slice(hash, &mut digest)?;
+                    Syscall::ReadArtifact {
+                        session: None,
+                        host: target.host,
+                        digest,
+                    }
+                } else if diff {
+                    Syscall::ReadWorktreeDiff { target }
+                } else if snapshots || capture {
                     let target = proc_instance(client, target).await?;
                     if snapshots {
                         Syscall::PtySnapshots {
@@ -629,6 +667,14 @@ impl ProcArgs {
             }
             SyscallReply::Processes(records) => print_json(&records)?,
             SyscallReply::Entries(page) => print_json(&page)?,
+            SyscallReply::ArtifactData(bytes) => {
+                if json {
+                    print_json(&bytes)?;
+                } else {
+                    io::stdout().write_all(&bytes)?;
+                }
+            }
+
             SyscallReply::PtySnapshots(page) => print_json(&page)?,
             SyscallReply::PtySnapshotPublished(receipt) => print_json(&receipt)?,
             SyscallReply::Approval(ticket) => {
@@ -674,6 +720,8 @@ impl ProcArgs {
                 }
             }
             SyscallReply::Pipe(read) => print_json(&read)?,
+            SyscallReply::WorktreeDiff(diff) if json => print_json(&diff)?,
+            SyscallReply::WorktreeDiff(diff) => print!("{}", diff.patch),
             SyscallReply::Terminal(read) if json => print_json(&read)?,
             SyscallReply::Terminal(read) => {
                 let screen = read.screen;
@@ -753,6 +801,7 @@ async fn decide(client: &OctoiiClient, ticket: String, approved: bool) -> Result
         .await?
     {
         SyscallReply::Ack => println!("Submitted for settlement"),
+        SyscallReply::Peer(reply) => print_json(&reply)?,
         _ => return Err(invalid_reply()),
     }
     Ok(())
@@ -1130,6 +1179,7 @@ Use proc stop REF --cascade to stop the entire descendant tree.
 Use proc watch to open the Inline companion for a structured Proc.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
 Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
+Authorized agents can use peer list and peer status. Peer changes require explicit human approval.
 Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",
@@ -1138,14 +1188,26 @@ Managed calls use the supplied Proc credential and are checked by the local daem
 }
 
 pub(crate) async fn client(directory: &Path) -> Result<OctoiiClient> {
-    if let Some(client) = managed_client(
-        env::var_os("OCTOII_SOCK"),
-        env::var_os("OCTOII_TOKEN"),
-        env::var_os("OCTOII_PROC_ID").is_some() || env::var_os("OCTOII_SESSION_ID").is_some(),
-    )? {
+    if let Some(client) = managed_environment()? {
         return Ok(client);
     }
     octoii_runtime::ensure_daemon(directory, &crate::daemon::launcher()?).await?;
+    host_client(directory)
+}
+
+pub(crate) fn existing_client(directory: &Path) -> Result<OctoiiClient> {
+    managed_environment()?.map_or_else(|| host_client(directory), Ok)
+}
+
+fn managed_environment() -> Result<Option<OctoiiClient>> {
+    managed_client(
+        env::var_os("OCTOII_SOCK"),
+        env::var_os("OCTOII_TOKEN"),
+        env::var_os("OCTOII_PROC_ID").is_some() || env::var_os("OCTOII_SESSION_ID").is_some(),
+    )
+}
+
+fn host_client(directory: &Path) -> Result<OctoiiClient> {
     let credential = load_credential(directory, CredentialKey::Host)?;
     Ok(OctoiiClient::new(
         directory.join(SOCKET_NAME),
@@ -1624,7 +1686,11 @@ mod tests {
     #[test]
     fn remote_spawn_rejects_unsupported_access_and_grants() {
         let session = SessionId([3; 16]).to_string();
-        for options in [&["--access", "read-only"][..], &["--grant-spawn"][..]] {
+        for options in [
+            &["--access", "read-only"][..],
+            &["--grant-spawn"][..],
+            &["--sync-dirty"][..],
+        ] {
             let command = [
                 "octoii",
                 "proc",
@@ -1648,6 +1714,52 @@ mod tests {
             };
             assert!(args.into_syscall().is_err());
         }
+    }
+
+    #[test]
+    fn remote_spawn_carries_explicit_worktree_and_dirty_transfer() {
+        let session = SessionId([3; 16]).to_string();
+        let cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--host",
+            "vps",
+            "--checkout",
+            "/repo",
+            "--isolation",
+            "worktree",
+            "--sync-dirty",
+            "--base-ref",
+            "main",
+            "--",
+            "/bin/sh",
+        ])
+        .unwrap();
+        let Command::Proc(ProcArgs {
+            command: ProcCommand::Spawn(args),
+        }) = cli.command
+        else {
+            panic!("expected remote spawn");
+        };
+        let Syscall::SpawnRemote(request) = args.into_syscall().unwrap() else {
+            panic!("expected remote request");
+        };
+        assert!(request.sync_dirty);
+        assert_eq!(
+            request.isolation,
+            ProcIsolation::Worktree {
+                base_ref: Some("main".into())
+            }
+        );
+        assert!(
+            Cli::try_parse_from([
+                "octoii", "proc", "read", "vps/task", "--diff", "--since", "1"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

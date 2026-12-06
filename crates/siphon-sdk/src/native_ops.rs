@@ -62,11 +62,11 @@ impl OperationsApi {
         // SAFETY: The caller verified the pinned v1 library and operations capability.
         unsafe {
             Ok(Some(Self {
-                stage: library.get(b"siphon_volume_stage_blob_async")?,
-                lease_time: library.get(b"siphon_volume_lease_time")?,
-                advance: library.get(b"siphon_read_view_advance")?,
+                stage: native_symbol!(library, siphon_volume_stage_blob_async)?,
+                lease_time: native_symbol!(library, siphon_volume_lease_time)?,
+                advance: native_symbol!(library, siphon_read_view_advance)?,
                 archive: if capabilities & CAP_VOLUME_ARCHIVE != 0 {
-                    Some(library.get(b"siphon_volume_archive_stream")?)
+                    Some(native_symbol!(library, siphon_volume_archive_stream)?)
                 } else {
                     None
                 },

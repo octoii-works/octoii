@@ -84,6 +84,16 @@ impl ExecReplicas {
         }))
     }
 
+    pub(super) async fn refresh_session(&self, session: SessionId) -> Result<()> {
+        let (volume, store, _) = self.approval_scope(session)?;
+        store.refresh_hub(volume).await?;
+        Ok(())
+    }
+
+    pub(super) fn session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
+        self.volumes.keys().copied()
+    }
+
     pub(super) fn approval_scope(
         &self,
         session: SessionId,

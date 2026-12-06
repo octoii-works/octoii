@@ -25,6 +25,11 @@ futures-util.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
+[build-dependencies]
+hex = "0.4"
+sha2 = "0.10"
+tempfile = "3"
+
 [dev-dependencies]
 ed25519-dalek.workspace = true
 postcard.workspace = true

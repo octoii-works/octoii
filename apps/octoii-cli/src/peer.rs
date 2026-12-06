@@ -1,13 +1,11 @@
-use std::{
-    env, io,
-    path::{Path, PathBuf},
-};
+use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
-use octoii_core::{AccessMode, HostId, WorkspaceId};
-use octoii_daemon::exec_peer;
-use octoii_e2ee::XWingPublicKey;
-use octoii_runtime::{ExecPeerGrant, LocalProfile};
+use octoii_client::rpc::{RpcClientError, RpcError};
+use octoii_core::{
+    AccessMode, GateError, ProcHost, Syscall, SyscallReply, WorkspaceId,
+    peer::{PeerChange, PeerReply, PeerRequest, PeerScope},
+};
 
 #[derive(Args)]
 pub(crate) struct PeerArgs {
@@ -17,36 +15,77 @@ pub(crate) struct PeerArgs {
 
 #[derive(Subcommand)]
 enum PeerCommand {
-    /// Print this host's public identity to verify out of band.
-    Identity,
-    /// Print the public X-Wing recipient key as hex for peer grants.
-    AgreementKey,
-    /// Export the local daemon's published tunnel contact as JSON.
-    Address,
-    /// Save a target's contact JSON and optionally give it a local name.
-    Route {
-        host: HostId,
-        contact: PathBuf,
+    /// Install a signed release over SSH and return the Host's enrollment invitation.
+    Bootstrap {
+        target: String,
+        /// Name published in the new Host's signed contact.
         #[arg(long)]
         name: Option<String>,
+        /// Maximum access for explicitly granted workspaces on the new Host.
+        #[arg(long, value_enum)]
+        ceiling: Option<Ceiling>,
+        /// Use an ephemeral SSH unlock key for this daemon run. Restart leaves it locked.
+        #[arg(long)]
+        manual_unlock: bool,
     },
-    /// Authorize a peer for an exact local workspace registration.
+    /// Create a signed invitation valid for five minutes.
+    Invite(GrantScope),
+    /// Advance enrollment using a signed token supplied by the other operator.
+    Join {
+        token: String,
+        /// Authentication code compared on the two Hosts.
+        #[arg(long)]
+        sas: Option<String>,
+        #[command(flatten)]
+        scope: GrantScope,
+    },
+    /// List enrolled and connected Hosts.
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show the local Host, or an exact enrolled Host.
+    Status { host: Option<ProcHost> },
+    /// Set the execution ceiling for one workspace on an enrolled peer.
     Grant {
-        host: HostId,
+        host: ProcHost,
         workspace: WorkspaceId,
-        generation: u64,
-        /// Enrolled X-Wing public key printed by the peer.
-        #[arg(long, value_parser = parse_agreement_key)]
-        agreement_key: Box<XWingPublicKey>,
         #[arg(long, value_enum)]
         ceiling: Ceiling,
     },
-    /// End authorization for a workspace or for every workspace on this peer.
-    Revoke {
-        host: HostId,
-        #[arg(long)]
-        workspace: Option<WorkspaceId>,
+    /// Replace an enrolled Host's signed contact using hex-encoded bytes.
+    Route {
+        host: ProcHost,
+        #[arg(value_parser = contact_bytes)]
+        contact: SignedContact,
     },
+    /// Install a publisher-signed newer release on enrolled Hosts.
+    Upgrade {
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        host: Option<ProcHost>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke all execution grants and disconnect the peer.
+    Revoke { host: ProcHost },
+}
+
+#[derive(Args)]
+struct GrantScope {
+    /// Exact workspace allowed to accept execution from this peer. Repeat to grant more.
+    #[arg(long = "workspace")]
+    workspaces: Vec<WorkspaceId>,
+    #[arg(long, value_enum, default_value = "ask")]
+    ceiling: Ceiling,
+}
+
+impl From<GrantScope> for PeerScope {
+    fn from(scope: GrantScope) -> Self {
+        Self {
+            workspaces: scope.workspaces,
+            ceiling: scope.ceiling.into(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -70,61 +109,116 @@ impl From<Ceiling> for AccessMode {
 
 impl PeerArgs {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
-        if env::var_os("OCTOII_TOKEN").is_some() || env::var_os("OCTOII_SOCK").is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer management requires a local operator",
-            )
-            .into());
-        }
-        let profile = LocalProfile::open(directory).await?;
-        match self.command {
-            PeerCommand::Identity => println!("{}", profile.host_id()),
-            PeerCommand::AgreementKey => {
-                println!("{}", hex::encode(profile.exec_agreement_key().as_bytes()))
-            }
-            PeerCommand::Address => {
-                println!(
-                    "{}",
-                    serde_json::to_string(&exec_peer::published_address(&profile)?)?
-                );
-            }
-            PeerCommand::Route {
-                host,
-                contact,
+        let plain_list = matches!(&self.command, PeerCommand::List { json: false });
+        let request = match self.command {
+            PeerCommand::Bootstrap {
+                target,
+                manual_unlock,
                 name,
-            } => {
-                exec_peer::set_route(&profile, host, &contact, name.as_deref())?;
-            }
+                ceiling,
+            } => PeerRequest::Change(PeerChange::Bootstrap {
+                target,
+                manual_unlock,
+                name,
+                ceiling: ceiling.map(Into::into),
+            }),
+            PeerCommand::Invite(scope) => PeerRequest::Change(PeerChange::Invite {
+                scope: scope.into(),
+            }),
+            PeerCommand::Join { token, sas, scope } => PeerRequest::Change(PeerChange::Join {
+                token,
+                sas,
+                scope: scope.into(),
+            }),
+            PeerCommand::List { .. } => PeerRequest::List,
+            PeerCommand::Status { host } => PeerRequest::Status { host },
             PeerCommand::Grant {
                 host,
                 workspace,
-                generation,
-                agreement_key,
                 ceiling,
-            } => {
-                profile.grant_exec_peer(
-                    host,
-                    *agreement_key,
-                    ExecPeerGrant {
-                        workspace,
-                        generation,
-                        ceiling: ceiling.into(),
-                    },
-                )?;
+            } => PeerRequest::Change(PeerChange::Grant {
+                host,
+                workspace,
+                ceiling: ceiling.into(),
+            }),
+            PeerCommand::Route { host, contact } => PeerRequest::Change(PeerChange::Route {
+                host,
+                contact: contact.0,
+            }),
+            PeerCommand::Upgrade { host, all: _ } => {
+                PeerRequest::Change(PeerChange::Upgrade { host })
             }
-            PeerCommand::Revoke { host, workspace } => profile.revoke_exec_peer(host, workspace)?,
+            PeerCommand::Revoke { host } => PeerRequest::Change(PeerChange::Revoke { host }),
+        };
+        let client = crate::commands::client(directory).await?;
+        match client.call_syscall(Syscall::Peer { request }).await {
+            Ok(SyscallReply::Peer(PeerReply::Hosts(profiles))) if plain_list => {
+                for profile in profiles {
+                    println!(
+                        "{}\t{}\t{}",
+                        profile.name,
+                        profile.host_id,
+                        if profile.online { "online" } else { "offline" },
+                    );
+                }
+            }
+            Ok(SyscallReply::Peer(reply)) => println!("{}", serde_json::to_string(&reply)?),
+            Ok(_) => return Err(std::io::Error::other("unexpected peer reply").into()),
+            Err(RpcClientError::Remote(error)) => match *error {
+                RpcError::Gate(GateError::ProcBlocked {
+                    ticket_id: Some(ticket),
+                }) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({"state": "blocked", "ticket_id": ticket})
+                    );
+                    return Err(crate::CommandExit(2).into());
+                }
+                error => return Err(error.into()),
+            },
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
 }
 
-fn parse_agreement_key(value: &str) -> Result<Box<XWingPublicKey>, String> {
-    if value.len() != XWingPublicKey::ENCODED_LEN * 2 {
-        return Err("incorrect X-Wing public key length".into());
+#[derive(Clone)]
+struct SignedContact(Vec<u8>);
+
+fn contact_bytes(value: &str) -> Result<SignedContact, String> {
+    if value.len() > 32 * 1024 {
+        return Err("signed contact is too large".into());
     }
-    let bytes = hex::decode(value).map_err(|error| error.to_string())?;
-    XWingPublicKey::decode(&bytes)
-        .map(Box::new)
+    hex::decode(value)
+        .map(SignedContact)
         .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    #[test]
+    fn bootstrap_accepts_an_explicit_ssh_destination() {
+        assert!(
+            crate::Cli::try_parse_from([
+                "octoii",
+                "peer",
+                "bootstrap",
+                "ssh://operator@test.invalid:2202",
+                "--name",
+                "vps-tokyo",
+                "--ceiling",
+                "auto",
+                "--manual-unlock",
+            ])
+            .is_ok()
+        );
+        assert!(crate::Cli::try_parse_from(["octoii", "peer", "bootstrap"]).is_err());
+    }
+
+    #[test]
+    fn peer_list_accepts_explicit_json_output() {
+        assert!(crate::Cli::try_parse_from(["octoii", "peer", "list", "--json"]).is_ok());
+    }
 }

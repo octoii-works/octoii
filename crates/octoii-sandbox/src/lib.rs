@@ -331,12 +331,25 @@ impl Executor for DynExecutor {
 pub struct LocalExecutor {
     paths: PathPolicy,
     sandbox: PlatformSandbox,
+    #[cfg(feature = "remote")]
+    managed_directory: Option<([u8; 32], PathBuf, std::fs::File)>,
 }
 
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 impl LocalExecutor {
     pub fn new(paths: PathPolicy, sandbox: PlatformSandbox) -> Self {
-        Self { paths, sandbox }
+        Self {
+            paths,
+            sandbox,
+            #[cfg(feature = "remote")]
+            managed_directory: None,
+        }
+    }
+
+    /// Pin the host-prepared cwd to the exact signed launch context.
+    #[cfg(feature = "remote")]
+    pub fn set_managed_directory(&mut self, directory: Option<([u8; 32], PathBuf, std::fs::File)>) {
+        self.managed_directory = directory;
     }
 
     fn open_cwd(&self, command: &CommandSpec) -> Result<Option<std::fs::File>> {
@@ -365,8 +378,26 @@ impl Executor for LocalExecutor {
         launch: remote::ManagedLaunch,
         output: remote::ProcessOutput,
     ) -> Result<Self::Process> {
-        let cwd = self.open_cwd(&launch.command)?;
-        process::spawn_managed(launch, cwd, &self.sandbox, output)
+        let workspace_policy;
+        let (cwd, sandbox) = if launch.context.is_empty() {
+            (self.open_cwd(&launch.command)?, &self.sandbox)
+        } else {
+            let (_, root, directory) = self
+                .managed_directory
+                .as_ref()
+                .filter(|(digest, _, _)| *digest == *blake3::hash(&launch.context).as_bytes())
+                .ok_or(SandboxError::Invalid(
+                    "managed checkout is not authorized for this launch",
+                ))?;
+            let sandbox = if matches!(self.sandbox, PlatformSandbox::Workspace { .. }) {
+                workspace_policy = PlatformSandbox::Workspace { root: root.clone() };
+                &workspace_policy
+            } else {
+                &self.sandbox
+            };
+            (Some(directory.try_clone()?), sandbox)
+        };
+        process::spawn_managed(launch, cwd, sandbox, output)
     }
 
     async fn open_pty(
@@ -400,6 +431,234 @@ mod tests {
     use futures_executor::block_on;
 
     use super::*;
+
+    #[test]
+    fn workspace_sandbox_rejects_sibling_reads_and_writes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().canonicalize().unwrap();
+            let root = parent.join("workspace \"owned\"");
+            let sibling = parent.join("private.txt");
+            let new_file = parent.join("unauthorized-write");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(&sibling, b"private").unwrap();
+            std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::os::unix::fs::symlink(&sibling, root.join("link")).unwrap();
+            let executor = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::Workspace { root: root.clone() },
+            );
+            let mut process = executor.spawn_cmd(CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "if /bin/cat \"$1\" || /bin/cat link; then exit 21; fi; if (printf outside > \"$1\") || (printf outside > \"$2\") || /bin/chmod 600 \"$1\"; then exit 22; fi; printf inside > result".into(),
+                    "workspace-test".into(), sibling.to_string_lossy().into_owned(), new_file.to_string_lossy().into_owned(),
+                ],
+                env: BTreeMap::new(), cwd: Some(root.clone()),
+            }).await.unwrap();
+            assert_eq!(process.wait().unwrap().code, Some(0));
+            assert_eq!(std::fs::read(root.join("result")).unwrap(), b"inside");
+            assert_eq!(std::fs::read(&sibling).unwrap(), b"private");
+            assert_eq!(
+                sibling.metadata().unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+            assert!(!new_file.exists());
+        });
+    }
+
+    #[test]
+    fn workspace_sandbox_fails_closed_on_a_mismatched_directory() {
+        block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().canonicalize().unwrap();
+            let root = parent.join("registered");
+            std::fs::create_dir(&root).unwrap();
+            let executor = LocalExecutor::new(
+                PathPolicy::new([parent.clone()]).unwrap(),
+                PlatformSandbox::Workspace { root },
+            );
+            let result = executor
+                .spawn_cmd(CommandSpec {
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "printf uncaged > marker".into()],
+                    env: BTreeMap::new(),
+                    cwd: Some(parent.clone()),
+                })
+                .await;
+            assert!(matches!(
+                result,
+                Err(SandboxError::Invalid(
+                    "workspace confinement root does not match the cwd"
+                ))
+            ));
+            assert!(!parent.join("marker").exists());
+        });
+    }
+
+    #[test]
+    fn workspace_sandbox_rejects_unix_ipc_even_inside_the_root() {
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        const SOCKET_ENV: &str = "OCTOII_SANDBOX_TEST_SOCKET";
+        if let Some(socket) = std::env::var_os(SOCKET_ENV) {
+            let error = UnixStream::connect(socket).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            return;
+        }
+        block_on(async {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let socket = root.join("host.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let program = root.join("ipc-probe");
+            std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            let executor = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::Workspace { root: root.clone() },
+            );
+            let mut child = executor
+                .spawn_cmd(CommandSpec {
+                    program,
+                    args: vec![
+                        "--exact".into(),
+                        "tests::workspace_sandbox_rejects_unix_ipc_even_inside_the_root".into(),
+                    ],
+                    env: [(SOCKET_ENV.into(), socket.to_string_lossy().into_owned())].into(),
+                    cwd: Some(root),
+                })
+                .await
+                .unwrap();
+            assert_eq!(child.wait().unwrap().code, Some(0));
+            assert_eq!(
+                listener.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        });
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn workspace_sandbox_allows_configuration_of_the_managed_pty() {
+        use crate::remote::{ManagedLaunch, OutputStream, ProcessOutput};
+        use std::num::NonZeroUsize;
+
+        block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let executor = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::Workspace { root: root.clone() },
+            );
+            let stty = ["/bin/stty", "/usr/bin/stty"]
+                .into_iter()
+                .find(|path| Path::new(path).is_file())
+                .unwrap();
+            let launch = ManagedLaunch::pty(
+                CommandSpec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "\"$1\" -echo && \"$1\" echo && printf configured > marker".into(),
+                        "pty-test".into(),
+                        stty.into(),
+                    ],
+                    env: BTreeMap::new(),
+                    cwd: Some(root.clone()),
+                },
+                PtySize { rows: 24, cols: 80 },
+            );
+            let output = ProcessOutput::open(NonZeroUsize::new(1024).unwrap(), launch.mode);
+            let mut child = executor
+                .spawn_managed(launch, output.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                child.wait().unwrap().code,
+                Some(0),
+                "{}",
+                String::from_utf8_lossy(
+                    &output.read(OutputStream::Terminal, 0, 1024).unwrap().data
+                )
+            );
+            assert_eq!(std::fs::read(root.join("marker")).unwrap(), b"configured");
+        });
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn managed_context_binds_the_host_pinned_working_directory() {
+        use crate::remote::{
+            LaunchMode, ManagedLaunch, ProcessOutput, RemoteEffectKey, managed_action_digest,
+        };
+        use std::num::NonZeroUsize;
+
+        block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let parent = root.path().canonicalize().unwrap();
+            let root = parent.join("shared");
+            let checkout = parent.join("checkout");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::create_dir(&checkout).unwrap();
+            let shared_file = root.join("shared-file");
+            std::fs::write(&shared_file, b"shared").unwrap();
+            let mut executor = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::Workspace { root: root.clone() },
+            );
+            let mut launch = ManagedLaunch::pipes(CommandSpec {
+                program: "/bin/sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "if /bin/cat \"$1\"; then exit 21; fi; printf ready > marker".into(),
+                    "workspace-test".into(),
+                    shared_file.to_string_lossy().into_owned(),
+                ],
+                env: BTreeMap::new(),
+                cwd: Some(root.clone()),
+            });
+            let key = RemoteEffectKey {
+                scope_id: [1; 16],
+                effect_id: [2; 16],
+                idempotency_key: [3; 16],
+                fencing_epoch: 1,
+            };
+            let plain = managed_action_digest(&key, &launch).unwrap();
+            launch.context = Bytes::from_static(b"expected worktree");
+            assert_ne!(managed_action_digest(&key, &launch).unwrap(), plain);
+            let output = || ProcessOutput::open(NonZeroUsize::new(512).unwrap(), LaunchMode::Pipes);
+            assert!(
+                executor
+                    .spawn_managed(launch.clone(), output())
+                    .await
+                    .is_err()
+            );
+            executor.set_managed_directory(Some((
+                *blake3::hash(b"different worktree").as_bytes(),
+                checkout.clone(),
+                std::fs::File::open(&checkout).unwrap(),
+            )));
+            assert!(
+                executor
+                    .spawn_managed(launch.clone(), output())
+                    .await
+                    .is_err()
+            );
+            executor.set_managed_directory(Some((
+                *blake3::hash(&launch.context).as_bytes(),
+                checkout.clone(),
+                std::fs::File::open(&checkout).unwrap(),
+            )));
+            let mut child = executor.spawn_managed(launch, output()).await.unwrap();
+            assert_eq!(child.wait().unwrap().code, Some(0));
+            assert_eq!(std::fs::read(checkout.join("marker")).unwrap(), b"ready");
+            assert!(!root.join("marker").exists());
+        });
+    }
 
     #[test]
     fn erased_executor_keeps_files_and_child_cwd_under_policy() {

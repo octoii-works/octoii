@@ -1,19 +1,21 @@
 //! Authenticated `octoii/exec/v1` sessions over the key-addressed QUIC tunnel.
 
 use std::{
-    fs::File,
-    io::{self, Read as _},
-    path::{Path, PathBuf},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::{Arc, Mutex as SyncMutex, RwLock},
     time::Duration,
 };
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use futures_util::future::BoxFuture;
-use octoii_core::{AccessMode, HostId, WorkspaceId};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use octoii_core::{
+    AccessMode, EndpointCandidate, HostContact, HostContactError, HostId, HostProfile, WorkspaceId,
+};
 use octoii_e2ee::Permission;
-use octoii_runtime::{ExecPeerGrants, VerifiedExecPeer};
+use octoii_runtime::{ExecPeerGrants, HostClock, VerifiedExecPeer};
 use octoii_tunnel::{
     AdmissionPolicy, AuthDecision, E2eeAuthorizer, FramedStream, Keypair, PeerAddr, PeerId,
     ProtocolHandler, RelayEndpoint, Router, Session, Tunnel, UNAUTHORIZED_CODE,
@@ -26,7 +28,7 @@ use tokio::{
     time::timeout,
 };
 
-use crate::LocalProfile;
+use crate::{LocalProfile, host_publication::HostPublication};
 
 pub const ALPN: &[u8] = b"octoii/exec/v1";
 const HELLO: &[u8] = b"octoii/exec/v1\0";
@@ -34,8 +36,13 @@ const MAX_SESSIONS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 const GRANT_RECHECK: Duration = Duration::from_secs(1);
-const ADDRESS_FILE: &str = "exec-address.json";
-const MAX_ADDRESS_BYTES: usize = 16 * 1024;
+const PUBLIC_DELAY: Duration = Duration::from_millis(150);
+const RELAY_DELAY: Duration = Duration::from_millis(350);
+const DNS_TIMEOUT: Duration = Duration::from_secs(2);
+const WAKE_RECONNECT_LIMIT: Duration = Duration::from_secs(20);
+const RECENT_HOST_MS: u64 = 30_000;
+
+mod discovery;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ExecPeerError {
@@ -49,6 +56,10 @@ pub enum ExecPeerError {
     Timeout,
     #[error("exec tunnel is closed")]
     Closed,
+    #[error("no permitted route to the enrolled Host")]
+    RouteUnavailable,
+    #[error(transparent)]
+    Contact(#[from] HostContactError),
     #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
@@ -60,14 +71,79 @@ pub enum ExecPeerError {
 }
 
 #[derive(Clone)]
-pub struct ExecEndpoint(Arc<Endpoint>);
+pub struct ExecEndpoint(Arc<Endpoint>, Option<Arc<str>>);
 
 struct Endpoint {
     tunnel: Tunnel,
+    direct_dialer: Option<Tunnel>,
     signer: SigningKey,
-    profile_root: PathBuf,
+    identity: HostId,
+    grants: ExecPeerGrants,
+    publication: HostPublication,
+    directory: HostDirectory,
+    clock: HostClock,
+    recently_verified: SyncMutex<BTreeMap<HostId, u64>>,
+    discovery: Option<discovery::Discovery>,
     incoming: Mutex<mpsc::Receiver<ExecConnection>>,
     server: JoinHandle<()>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct HostDirectory(Arc<RwLock<BTreeMap<HostId, HostContact>>>);
+
+impl HostDirectory {
+    pub(crate) fn get(&self, id: HostId) -> Option<HostContact> {
+        self.0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&id)
+            .cloned()
+    }
+
+    pub(crate) fn contains(&self, id: HostId) -> bool {
+        self.0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .contains_key(&id)
+    }
+
+    fn contacts(&self) -> Vec<HostContact> {
+        self.0
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub(crate) fn resolve(&self, name: &str) -> io::Result<HostId> {
+        let contacts = self.0.read().unwrap_or_else(|error| error.into_inner());
+        let mut names = contacts
+            .values()
+            .filter(|contact| contact.profile.name.eq_ignore_ascii_case(name));
+        let contact = names
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown Host name"))?;
+        if names.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ambiguous Host name",
+            ));
+        }
+        Ok(contact.host_id)
+    }
+
+    pub(crate) fn replace(&self, contacts: Vec<HostContact>) -> Result<(), HostContactError> {
+        let mut verified = BTreeMap::new();
+        for contact in contacts {
+            contact.verify()?;
+            if verified.insert(contact.host_id, contact).is_some() {
+                return Err(HostContactError::Invalid);
+            }
+        }
+        *self.0.write().unwrap_or_else(|error| error.into_inner()) = verified;
+        Ok(())
+    }
 }
 
 impl Drop for Endpoint {
@@ -82,81 +158,300 @@ impl ExecEndpoint {
         relays: Vec<RelayEndpoint>,
     ) -> Result<Self, ExecPeerError> {
         let grants = profile.exec_peer_grants();
+        let publication = HostPublication::load(profile.directory())?;
         let (sessions, incoming) = mpsc::channel(MAX_SESSIONS);
         let router = Router::builder()
             .admission_policy(ExecAdmission(grants.clone()))
             .route(
                 ALPN,
                 Incoming {
-                    grants,
+                    grants: grants.clone(),
+                    grant_ceiling: publication.ceiling,
                     sessions,
                     permits: Arc::new(Semaphore::new(MAX_SESSIONS)),
                 },
             )
             .build();
         let signer = profile.exec_device_signer();
-        let key = Keypair::from_bytes(signer.to_bytes());
-        let tunnel = Tunnel::builder(key)
-            .without_ice()
-            .relays(relays)
-            .router(&router)
-            .bind()
-            .await?;
+        let relayed = !relays.is_empty();
+        let builder = Tunnel::builder(Keypair::from_bytes(signer.to_bytes())).router(&router);
+        let tunnel = if relayed {
+            // Configured relays are the only cloud dependencies. Avoid default
+            // public STUN even on this explicitly relay-enabled transport.
+            builder.stun(Vec::new()).relays(relays).bind().await?
+        } else {
+            builder.without_ice().relays(Vec::new()).bind().await?
+        };
+        let direct_dialer = if relayed {
+            // Keep learned relay routes out of direct-only dials, even when a
+            // relay-enabled transport has previously connected to that peer.
+            Some(
+                Tunnel::builder(Keypair::from_bytes(signer.to_bytes()))
+                    .without_ice()
+                    .relays(Vec::new())
+                    .bind()
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let identity = profile.host_id();
+        let directory = HostDirectory::default();
+        let discovery = discovery::Discovery::start(identity, directory.clone())
+            .inspect_err(|error| tracing::debug!(%error, "LAN host discovery unavailable"))
+            .ok();
         let server = tokio::spawn({
             let tunnel = tunnel.clone();
             async move { tunnel.serve(router).await }
         });
-        Ok(Self(Arc::new(Endpoint {
-            tunnel,
-            signer,
-            profile_root: profile.directory().to_owned(),
-            incoming: Mutex::new(incoming),
-            server,
-        })))
+        Ok(Self(
+            Arc::new(Endpoint {
+                tunnel,
+                direct_dialer,
+                signer,
+                identity,
+                grants,
+                publication,
+                directory,
+                clock: profile.clock(),
+                recently_verified: SyncMutex::default(),
+                discovery,
+                incoming: Mutex::new(incoming),
+                server,
+            }),
+            None,
+        ))
     }
 
-    pub fn address(&self) -> PeerAddr {
-        let mut address = self.0.tunnel.addr();
-        for relay in &mut address.relays {
-            relay.admission_token = None;
-        }
-        address
+    fn direct(&self) -> &Tunnel {
+        self.0.direct_dialer.as_ref().unwrap_or(&self.0.tunnel)
+    }
+
+    pub fn with_publish_pin(mut self, pin: String) -> Self {
+        self.1 = Some(pin.into());
+        self
     }
 
     pub(crate) fn signer(&self) -> &SigningKey {
         &self.0.signer
     }
 
-    /// Publish direct and relay contact hints for an operator to share with peers.
-    pub(crate) fn publish_address(&self, address: &PeerAddr) -> io::Result<()> {
-        write_address(&self.0.profile_root, Path::new(ADDRESS_FILE), address)
+    pub(crate) fn directory(&self) -> HostDirectory {
+        self.0.directory.clone()
+    }
+
+    pub fn replace_contacts(&self, contacts: Vec<HostContact>) -> Result<(), HostContactError> {
+        self.0.directory.replace(contacts)?;
+        self.0
+            .recently_verified
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|&host, _| self.0.directory.contains(host));
+        Ok(())
+    }
+
+    pub fn default_profile(&self) -> HostProfile {
+        let id = self.0.identity.to_string();
+        let mut profile = HostProfile {
+            host_id: self.0.identity,
+            name: format!("host-{}", &id[..12]),
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
+            tags: Vec::new(),
+            repos: Vec::new(),
+            online: true,
+            ceiling: AccessMode::ReadOnly,
+            updated_at_ms: 0,
+        };
+        self.0.publication.apply(&mut profile);
+        profile
+    }
+
+    pub(crate) fn grant_ceiling(&self) -> Option<AccessMode> {
+        self.0.publication.ceiling
+    }
+
+    pub(crate) fn interface_addrs(&self) -> BTreeSet<IpAddr> {
+        self.0
+            .tunnel
+            .addr()
+            .direct
+            .into_iter()
+            .map(|addr| addr.ip())
+            .collect()
+    }
+
+    pub fn signed_contact(
+        &self,
+        mut profile: HostProfile,
+        pinned_endpoint: Option<String>,
+        issued_ms: u64,
+    ) -> Result<HostContact, HostContactError> {
+        self.0.publication.apply(&mut profile);
+        let online = self.0.tunnel.addr();
+        let allow_relay = self.0.direct_dialer.is_some();
+        if let Some(discovery) = &self.0.discovery {
+            discovery.announce(&online.direct);
+        }
+        let mut endpoints = online
+            .direct
+            .into_iter()
+            .chain(self.0.tunnel.seen_from_outside())
+            .filter(
+                |addr| !matches!(addr, SocketAddr::V6(addr) if addr.ip().is_unicast_link_local()),
+            )
+            .map(EndpointCandidate::direct)
+            .collect::<BTreeSet<_>>();
+        if allow_relay {
+            endpoints.extend(
+                online
+                    .relays
+                    .into_iter()
+                    .map(|relay| EndpointCandidate::Relay(relay.url.to_string())),
+            );
+        }
+        HostContact::sign(
+            profile,
+            endpoints.into_iter().take(32).collect(),
+            self.1.as_deref().map(str::to_owned).or(pinned_endpoint),
+            allow_relay,
+            issued_ms,
+            &self.0.signer,
+        )
+    }
+
+    pub(crate) fn enrolled(&self, id: HostId) -> bool {
+        self.0.grants.load(id).is_ok_and(|record| record.is_some())
+    }
+
+    pub(crate) fn connected(&self, id: HostId) -> bool {
+        let Ok(peer) = PeerId::from_bytes(id.0) else {
+            return false;
+        };
+        let connected =
+            |tunnel: &Tunnel| tunnel.connected_peers().iter().any(|(id, _)| *id == peer);
+        connected(&self.0.tunnel)
+            || self.0.direct_dialer.as_ref().is_some_and(connected)
+            || self
+                .0
+                .recently_verified
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .get(&id)
+                .is_some_and(|seen| self.0.clock.now_ms().saturating_sub(*seen) <= RECENT_HOST_MS)
+    }
+
+    pub async fn reconnect_known(&self) {
+        let known: Vec<_> = self
+            .0
+            .directory
+            .contacts()
+            .into_iter()
+            .filter(|contact| contact.host_id != self.0.identity && self.enrolled(contact.host_id))
+            .collect();
+        for contact in &known {
+            self.disconnect_peer(contact.host_id);
+        }
+        let probes =
+            futures_util::stream::iter(known.into_iter().map(|contact| self.dial(contact.host_id)))
+                .buffer_unordered(4)
+                .for_each(|_| async {});
+        let _ = timeout(WAKE_RECONNECT_LIMIT, probes).await;
+    }
+
+    pub fn disconnect_peer(&self, id: HostId) {
+        if let Ok(peer) = PeerId::from_bytes(id.0) {
+            self.0.tunnel.disconnect(peer);
+            if let Some(direct) = &self.0.direct_dialer {
+                direct.disconnect(peer);
+            }
+        }
+        self.0
+            .recently_verified
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&id);
     }
 
     pub async fn dial(&self, target: HostId) -> Result<ExecConnection, ExecPeerError> {
-        let route = read_address(
+        self.dial_contact(
             &self
                 .0
-                .profile_root
-                .join("exec-routes")
-                .join(target.to_string()),
-        )?;
-        self.dial_at(target, route).await
+                .directory
+                .get(target)
+                .ok_or(ExecPeerError::RouteUnavailable)?,
+        )
+        .await
     }
 
     pub fn resolve(&self, name: &str) -> io::Result<HostId> {
-        resolve_route(&self.0.profile_root, name)
+        self.0.directory.resolve(name)
     }
 
-    pub async fn dial_at(
+    pub async fn dial_contact(
         &self,
+        contact: &HostContact,
+    ) -> Result<ExecConnection, ExecPeerError> {
+        contact.verify()?;
+        if !self.enrolled(contact.host_id) {
+            return Err(ExecPeerError::Unauthorized);
+        }
+        let host = contact.host_id;
+        let peer = PeerId::from_bytes(host.0).map_err(|_| ExecPeerError::WrongPeer)?;
+        let allow_relay = contact.allow_relay && self.0.direct_dialer.is_some();
+        let lan_hints = self
+            .0
+            .discovery
+            .as_ref()
+            .map_or_else(Vec::new, |discovery| discovery.candidates(host));
+        if let Some(pin) = &contact.pinned_endpoint {
+            let mut address = PeerAddr::new(peer);
+            address.direct = pinned_addresses(contact, pin, allow_relay, &lan_hints).await?;
+            return self.dial_at(self.direct(), host, address).await;
+        }
+        let (lan, public, relay) = route_candidates(contact, peer, allow_relay, lan_hints);
+        let mut candidates = FuturesUnordered::new();
+        for (address, delay, tunnel) in [
+            (lan, Duration::ZERO, self.direct()),
+            (public, PUBLIC_DELAY, self.direct()),
+            (relay, RELAY_DELAY, &self.0.tunnel),
+        ] {
+            if address.direct.is_empty() && address.relays.is_empty() {
+                continue;
+            }
+            candidates.push(async move {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                self.dial_at(tunnel, host, address).await
+            });
+        }
+        let mut unavailable = ExecPeerError::RouteUnavailable;
+        while let Some(result) = candidates.next().await {
+            match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) => unavailable = error,
+            }
+        }
+        Err(unavailable)
+    }
+
+    async fn dial_at(
+        &self,
+        tunnel: &Tunnel,
         target: HostId,
         address: PeerAddr,
     ) -> Result<ExecConnection, ExecPeerError> {
         let expected = PeerId::from_bytes(target.0).map_err(|_| ExecPeerError::WrongPeer)?;
-        if address.peer != expected || expected == self.0.tunnel.peer_id() {
+        if address.peer != expected || expected == tunnel.peer_id() {
             return Err(ExecPeerError::WrongPeer);
         }
-        let session = timeout(DIAL_TIMEOUT, self.0.tunnel.connect(address, ALPN))
+        let grants = self.0.grants.clone();
+        let revision = grants
+            .load(target)?
+            .ok_or(ExecPeerError::Unauthorized)?
+            .revision();
+        let session = timeout(DIAL_TIMEOUT, tunnel.connect(address, ALPN))
             .await
             .map_err(|_| ExecPeerError::Timeout)??;
         if session.peer() != expected || session.alpn() != ALPN {
@@ -180,12 +475,26 @@ impl ExecEndpoint {
         .map_err(|_| ExecPeerError::Timeout)
         .flatten();
         match result {
-            Ok((stream, challenge)) => Ok(ExecConnection {
-                session,
-                stream,
-                challenge,
-                inbound: None,
-            }),
+            Ok((stream, challenge)) => {
+                let connection = ExecConnection {
+                    session,
+                    stream,
+                    challenge,
+                    grants,
+                    revision,
+                    grant_ceiling: None,
+                    inbound_permit: None,
+                };
+                connection.current_grants()?;
+                if self.0.directory.contains(target) {
+                    self.0
+                        .recently_verified
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .insert(target, self.0.clock.now_ms());
+                }
+                Ok(connection)
+            }
             Err(error) => {
                 session.close(UNAUTHORIZED_CODE, b"exec handshake failed");
                 Err(error)
@@ -205,115 +514,107 @@ impl ExecEndpoint {
 
     pub async fn close(&self) {
         self.0.server.abort();
+        if let Some(discovery) = &self.0.discovery {
+            discovery.close();
+        }
         self.0.tunnel.close().await;
+        if let Some(direct) = &self.0.direct_dialer {
+            direct.close().await;
+        }
         self.0.incoming.lock().await.close();
     }
 }
 
-pub(crate) fn resolve_route(profile_root: &Path, name: &str) -> io::Result<HostId> {
-    let path = profile_root.join("exec-routes").join(route_label(name)?);
-    let mut value = String::new();
-    File::open(path)?.take(65).read_to_string(&mut value)?;
-    value.parse().map_err(io::Error::other)
+fn route_candidates(
+    contact: &HostContact,
+    peer: PeerId,
+    allow_relay: bool,
+    hints: Vec<SocketAddr>,
+) -> (PeerAddr, PeerAddr, PeerAddr) {
+    let mut lan = PeerAddr::new(peer);
+    let mut public = PeerAddr::new(peer);
+    let mut relay = PeerAddr::new(peer);
+    lan.direct = hints;
+    for candidate in &contact.endpoints {
+        match candidate {
+            EndpointCandidate::Lan(addr) | EndpointCandidate::Tailnet(addr) => {
+                lan.direct.push(*addr)
+            }
+            EndpointCandidate::Public(addr) => public.direct.push(*addr),
+            EndpointCandidate::Relay(url) if allow_relay => {
+                if let Ok(endpoint) = url.parse() {
+                    relay.relays.push(endpoint);
+                }
+            }
+            EndpointCandidate::Relay(_) => {}
+        }
+    }
+    lan.direct.sort_unstable();
+    lan.direct.dedup();
+    (lan, public, relay)
 }
 
-/// A route is only a locator. Dials always pin the destination's Ed25519 identity.
-pub fn set_route(
-    profile: &LocalProfile,
-    target: HostId,
-    contact: &Path,
-    name: Option<&str>,
-) -> io::Result<()> {
-    let label = name.map(route_label).transpose()?;
-    let mut address = read_address(contact)?;
-    if address.peer.as_bytes() != &target.0
-        || (address.direct.is_empty() && address.relays.is_empty())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "exec route must name the exact target and a reachable address",
-        ));
+async fn pinned_addresses(
+    contact: &HostContact,
+    pin: &str,
+    allow_dns: bool,
+    hints: &[SocketAddr],
+) -> Result<Vec<SocketAddr>, ExecPeerError> {
+    if let Ok(addr) = pin.parse() {
+        return Ok(vec![addr]);
     }
-    for relay in &mut address.relays {
-        relay.admission_token = None;
+    let (hostname, port) = pin
+        .rsplit_once(':')
+        .ok_or(ExecPeerError::RouteUnavailable)?;
+    let port = port.parse().map_err(|_| ExecPeerError::RouteUnavailable)?;
+    if allow_dns {
+        let addrs = timeout(DNS_TIMEOUT, tokio::net::lookup_host((hostname, port)))
+            .await
+            .map_err(|_| ExecPeerError::Timeout)??;
+        let addrs: Vec<_> = addrs.take(32).collect();
+        if !addrs.is_empty() {
+            return Ok(addrs);
+        }
     }
-    let directory = profile.directory().join("exec-routes");
-    let mut builder = std::fs::DirBuilder::new();
-    use std::os::unix::fs::DirBuilderExt as _;
-    builder.recursive(true).mode(0o700).create(&directory)?;
-    write_address(&directory, Path::new(&target.to_string()), &address)?;
-    if let Some(label) = label {
-        write_route_file(&directory, Path::new(&label), target.to_string().as_bytes())?;
+    // No external resolver in direct-only mode. Named pins are usable from
+    // the Host's signed Tailnet candidates or local discovery of that identity.
+    let (name, domain) = hostname
+        .split_once('.')
+        .ok_or(ExecPeerError::RouteUnavailable)?;
+    if !name.eq_ignore_ascii_case(&contact.profile.name) {
+        return Err(ExecPeerError::RouteUnavailable);
     }
-    Ok(())
-}
-
-fn route_label(name: &str) -> io::Result<String> {
-    if name.is_empty()
-        || name.len() > 63
-        || !name
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid exec route name",
-        ));
+    let addrs: Vec<_> = if domain.eq_ignore_ascii_case("local") {
+        hints
+            .iter()
+            .map(|addr| SocketAddr::new(addr.ip(), port))
+            .collect()
+    } else if domain.to_ascii_lowercase().ends_with(".ts.net") {
+        contact
+            .endpoints
+            .iter()
+            .filter_map(|candidate| match candidate {
+                EndpointCandidate::Tailnet(addr) => Some(SocketAddr::new(addr.ip(), port)),
+                _ => None,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if addrs.is_empty() {
+        return Err(ExecPeerError::RouteUnavailable);
     }
-    Ok(format!("label-{}", name.to_ascii_lowercase()))
-}
-
-pub fn published_address(profile: &LocalProfile) -> io::Result<PeerAddr> {
-    let address = read_address(&profile.directory().join(ADDRESS_FILE))?;
-    if address.peer.as_bytes() != &profile.device_id().to_ed25519_bytes() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "exec contact belongs to another profile",
-        ));
-    }
-    Ok(address)
-}
-
-fn write_address(directory: &Path, filename: &Path, address: &PeerAddr) -> io::Result<()> {
-    let bytes = serde_json::to_vec(address).map_err(io::Error::other)?;
-    write_route_file(directory, filename, &bytes)
-}
-
-fn write_route_file(directory: &Path, filename: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-    let file = tempfile::NamedTempFile::new_in(directory)?;
-    file.as_file().write_all(bytes)?;
-    file.as_file().sync_all()?;
-    file.persist(directory.join(filename))
-        .map_err(|error| error.error)?;
-    File::open(directory)?.sync_all()
-}
-
-fn read_address(path: &Path) -> io::Result<PeerAddr> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_ADDRESS_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_ADDRESS_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "exec contact is too large",
-        ));
-    }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(addrs)
 }
 
 pub struct ExecConnection {
     session: Session,
     stream: FramedStream,
     challenge: [u8; 32],
-    inbound: Option<InboundGrant>,
-}
-
-struct InboundGrant {
     grants: ExecPeerGrants,
     revision: [u8; 16],
-    _permit: OwnedSemaphorePermit,
+    grant_ceiling: Option<AccessMode>,
+    inbound_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl ExecConnection {
@@ -333,13 +634,19 @@ impl ExecConnection {
         generation: u64,
         mode: AccessMode,
     ) -> Result<(), ExecPeerError> {
-        let grant = self
-            .current_grants()?
-            .and_then(|grants| grants.grant(workspace));
+        if self.inbound_permit.is_none() || self.grant_ceiling.is_some_and(|ceiling| mode > ceiling)
+        {
+            return Err(ExecPeerError::Unauthorized);
+        }
+        let grant = self.current_grants()?.grant(workspace);
         if !grant.is_some_and(|grant| grant.generation == generation && mode <= grant.ceiling) {
             return Err(ExecPeerError::Unauthorized);
         }
         Ok(())
+    }
+
+    pub(crate) fn verify_active_grant(&self) -> Result<(), ExecPeerError> {
+        self.current_grants().map(drop)
     }
 
     pub async fn send(&mut self, frame: Bytes) -> Result<(), ExecPeerError> {
@@ -348,13 +655,6 @@ impl ExecConnection {
     }
 
     pub async fn recv(&mut self) -> Result<Option<Bytes>, ExecPeerError> {
-        if self.inbound.is_none() {
-            return Ok(self
-                .stream
-                .recv()
-                .await?
-                .map(octoii_tunnel::Frame::into_bytes));
-        }
         loop {
             self.current_grants()?;
             if let Ok(frame) = timeout(GRANT_RECHECK, self.stream.recv()).await {
@@ -364,12 +664,9 @@ impl ExecConnection {
         }
     }
 
-    fn current_grants(&self) -> Result<Option<VerifiedExecPeer>, ExecPeerError> {
-        let Some(inbound) = &self.inbound else {
-            return Ok(None);
-        };
-        match inbound.grants.load(self.peer()) {
-            Ok(Some(grants)) if grants.revision() == inbound.revision => Ok(Some(grants)),
+    fn current_grants(&self) -> Result<VerifiedExecPeer, ExecPeerError> {
+        match self.grants.load(self.peer()) {
+            Ok(Some(grants)) if grants.revision() == self.revision => Ok(grants),
             _ => {
                 self.session
                     .close(UNAUTHORIZED_CODE, b"exec grants changed");
@@ -415,6 +712,7 @@ impl AdmissionPolicy for ExecAdmission {
 
 struct Incoming {
     grants: ExecPeerGrants,
+    grant_ceiling: Option<AccessMode>,
     sessions: mpsc::Sender<ExecConnection>,
     permits: Arc<Semaphore>,
 }
@@ -422,6 +720,7 @@ struct Incoming {
 impl ProtocolHandler for Incoming {
     fn handle(&self, session: Session) -> BoxFuture<'static, ()> {
         let grants = self.grants.clone();
+        let grant_ceiling = self.grant_ceiling;
         let output = self.sessions.clone();
         let permit = self.permits.clone().try_acquire_owned();
         Box::pin(async move {
@@ -454,11 +753,10 @@ impl ProtocolHandler for Incoming {
                     session: session.clone(),
                     stream,
                     challenge,
-                    inbound: Some(InboundGrant {
-                        grants,
-                        revision: verified.revision(),
-                        _permit: permit,
-                    }),
+                    grants,
+                    revision: verified.revision(),
+                    grant_ceiling,
+                    inbound_permit: Some(permit),
                 };
                 connection.current_grants()?;
                 output

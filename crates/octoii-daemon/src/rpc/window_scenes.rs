@@ -204,7 +204,7 @@ mod tests {
             state: Rc::downgrade(&runtime.state),
             principal: baseline.clone(),
             socket: socket.clone(),
-            clock: runtime.clock,
+            clock: runtime.clock.clone(),
         };
         assert!(matches!(
             gateway.execute(&script).await,

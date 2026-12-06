@@ -37,14 +37,20 @@ use crate::{
     state::{LocalBinding, PendingDispatch, ProcCredentialRecord, StateStore, host_error},
 };
 mod approval_commands;
+mod artifacts;
 pub(crate) mod drivers;
+mod host_catalog;
 mod idle;
 mod operations;
+#[path = "../peer_management.rs"]
+pub(crate) mod peer_management;
 mod pty_snapshots;
 mod state;
 mod terminal_activity;
 #[cfg(test)]
-mod test_hub;
+pub(crate) mod test_hub;
+mod upgrade;
+mod wake;
 mod worktrees;
 use drivers::{profiles, pty, remote_receiver, terminal};
 
@@ -81,8 +87,11 @@ pub(crate) struct ProcManager {
     state: Rc<Mutex<State>>,
     clock: HostClock,
     host_secret: HolderAuthToken,
+    peers: peer_management::PeerManager,
     socket: PathBuf,
     active_terminal: watch::Sender<Option<ActiveTerminal>>,
+    release_restart: watch::Sender<()>,
+    release_install: Mutex<()>,
     exec_endpoint: Option<crate::exec_peer::ExecEndpoint>,
 }
 
@@ -118,6 +127,9 @@ pub(crate) struct ActiveTerminal {
 
 struct State {
     kernel: Kernel,
+    host_directory: crate::exec_peer::HostDirectory,
+    mesh_endpoint: Option<crate::exec_peer::ExecEndpoint>,
+    peer_grants: octoii_runtime::ExecPeerGrants,
     profile_root: PathBuf,
     models: Option<(Arc<Models>, String)>,
     store: StateStore,
@@ -141,6 +153,7 @@ struct State {
     remote_terminals: BTreeMap<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
     next_viewer: u64,
     read_only: bool,
+    interrupted: std::collections::BTreeSet<ProcInstance>,
     changes: broadcast::Sender<ProcRecord>,
 }
 
@@ -185,6 +198,10 @@ impl ProcManager {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = profile.host_id();
         let kernel = store.load_kernel(host).await?;
+        let host_directory = crate::exec_peer::HostDirectory::default();
+        host_directory
+            .replace(store.host_contacts().await?)
+            .map_err(host_error)?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
         let worktrees = worktrees::Worktrees::open(&directory).map_err(host_error)?;
         let exec_exits = exec_exits::ExecExits::open(&directory, profile.exec_device_signer())
@@ -194,6 +211,9 @@ impl ProcManager {
             Mutex::new(State {
                 kernel,
                 profile_root: directory.clone(),
+                host_directory,
+                mesh_endpoint: None,
+                peer_grants: profile.exec_peer_grants(),
                 models,
                 store,
                 pty,
@@ -205,7 +225,7 @@ impl ProcManager {
                 exec_exits,
                 tool_state: weak.clone(),
                 tool_socket: socket.clone(),
-                clock,
+                clock: clock.clone(),
 
                 structured: BTreeMap::new(),
                 worktrees,
@@ -216,6 +236,7 @@ impl ProcManager {
                 remote_terminals: BTreeMap::new(),
                 next_viewer: 1,
                 read_only: false,
+                interrupted: std::collections::BTreeSet::new(),
                 changes: broadcast::channel(256).0,
             })
         });
@@ -224,14 +245,13 @@ impl ProcManager {
             state,
             clock,
             host_secret: host_secret(&directory)?,
+            peers: peer_management::PeerManager::new(profile),
             socket,
             active_terminal: watch::channel(None).0,
+            release_restart: watch::channel(()).0,
+            release_install: Mutex::new(()),
             exec_endpoint: None,
         })
-    }
-
-    pub(crate) fn install_exec_endpoint(&mut self, endpoint: crate::exec_peer::ExecEndpoint) {
-        self.exec_endpoint = Some(endpoint);
     }
 
     pub(crate) fn exec_endpoint(&self) -> Option<&crate::exec_peer::ExecEndpoint> {
@@ -404,14 +424,55 @@ impl ProcManager {
         principal: &CallerPrincipal,
         syscall: Syscall,
     ) -> Result<SyscallReply> {
+        Box::pin(self.dispatch_syscall(principal, syscall)).await
+    }
+
+    async fn dispatch_syscall(
+        &self,
+        principal: &CallerPrincipal,
+        syscall: Syscall,
+    ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::HostStatus => {
+                let state = self.state.lock().await;
+                state
+                    .kernel
+                    .authorize(principal, Operation::ReadPeers, self.now())?;
+                let working = state.working_count();
+                let local = state.kernel.host();
+                let peers = state
+                    .host_profiles()
+                    .await?
+                    .into_iter()
+                    .filter(|profile| profile.host_id != local)
+                    .collect();
+                Ok(SyscallReply::HostStatus(octoii_core::HostStatus {
+                    working,
+                    peers,
+                }))
+            }
+            Syscall::Peer { request } => self.peer(principal, request).await,
+            Syscall::ReviewApproval { ticket } => {
+                self.review_operator_approval(principal, &ticket).await
+            }
+            Syscall::DecideApproval {
+                ticket,
+                approved,
+                review_digest,
+            } => {
+                self.decide_operator_approval(principal, &ticket, approved, review_digest)
+                    .await
+            }
             Syscall::SpawnRemote(spec) => self.spawn_remote_command(principal, spec).await,
+            Syscall::ReadWorktreeDiff { target } => {
+                self.read_remote_worktree_diff(principal, &target).await
+            }
             Syscall::ExecuteProc { code } => {
                 let gateway = ToolGateway {
                     state: Rc::downgrade(&self.state),
                     principal: principal.clone(),
                     socket: self.socket.clone(),
-                    clock: self.clock,
+                    clock: self.clock.clone(),
                 };
                 let json = gateway.execute(&code).await?.to_string();
                 Ok(SyscallReply::ToolValue { json })
@@ -427,11 +488,16 @@ impl ProcManager {
                     &targets,
                     mode,
                     timeout_ms,
-                    self.clock,
+                    self.clock.clone(),
                 )
                 .await
             }
             Syscall::Stop { target, cascade } => self.stop_proc(principal, &target, cascade).await,
+            Syscall::ReadArtifact {
+                session,
+                host,
+                digest,
+            } => self.read_artifact(principal, session, host, digest).await,
             Syscall::Read {
                 target,
                 since,
@@ -492,7 +558,7 @@ impl ProcManager {
                     &text,
                     &artifacts,
                     (fresh, wait),
-                    self.clock,
+                    self.clock.clone(),
                 )
                 .await
             }
@@ -761,6 +827,7 @@ impl ProcManager {
     pub(crate) async fn tick(&self) {
         let mut state = self.state.lock().await;
         let now_ms = self.now();
+        state.reconcile_interrupted(now_ms).await;
         let ids = state.terms.keys().copied();
 
         let ids = ids.chain(state.structured.keys().copied());
@@ -816,6 +883,7 @@ impl ProcManager {
             }
         }
         let mut state = self.state.lock().await;
+        state.store.retry_pending_rosters(now_ms).await;
         state.poll_deliveries(now_ms).await;
         state.reap_idle_children(now_ms).await;
         state.exec_receivers.refresh();

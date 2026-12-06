@@ -126,6 +126,68 @@ impl NativeVolumeStore {
             .map_err(storage_error)
     }
 
+    pub fn is_enrolled(&self, volume: VolumeId) -> bool {
+        self.volumes.contains_key(&volume)
+    }
+
+    pub async fn publish_hub_roster(
+        &self,
+        volume: VolumeId,
+        roster: &[u8],
+    ) -> Result<(), StoreError> {
+        self.writer(volume)?
+            .publish_hub_roster(roster)
+            .map_err(storage_error)?
+            .await
+            .map_err(storage_error)
+    }
+
+    /// Verify the enrolled successor against the authoritative Hub before
+    /// switching this store's writer or its local read credentials.
+    pub async fn replace_verified_hub_writer(
+        &mut self,
+        spec: VolumeSpec,
+        access: VolumeReadAccess<'_>,
+        signer: &[u8; 32],
+        transport: impl super::AuthenticatedHubTransport,
+        transition_lease_ms: u64,
+    ) -> Result<(), StoreError> {
+        if spec.id != access.volume
+            || access.strict != (spec.privacy == VolumePrivacy::Strict)
+            || self.volumes.get(&spec.id).is_some_and(|previous| {
+                !previous.hub_authority
+                    || previous.spec != spec
+                    || previous.authority != access.authority
+                    || previous.device != access.device
+            })
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        let writer = self
+            .engine
+            .open_hub_volume_writer(access, signer, &spec.archive_policies, transport)
+            .map_err(storage_error)?;
+        if writer.refresh_hub().map_err(storage_error)?.await.is_err() {
+            // The Hub may already authorize the successor while its last
+            // committed ref still authenticates against the predecessor.
+            // Native lease acquisition advances that ref through the verified
+            // roster transition, preserving its historical data and fencing.
+            writer
+                .lease(None, transition_lease_ms)
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)?;
+            writer
+                .refresh_hub()
+                .map_err(storage_error)?
+                .await
+                .map_err(storage_error)?;
+        }
+        self.volumes
+            .insert(spec.id, stored_volume(spec, access, Some(writer), true));
+        Ok(())
+    }
+
     /// Open the verified local replica, including its detached Inbox, without Hub I/O.
     pub async fn open_cached_view(
         &self,
@@ -187,18 +249,7 @@ impl NativeVolumeStore {
                 .open_volume_view_with_archive(access, &spec.archive_policies)
                 .map_err(storage_error)?;
         }
-        let volume = Volume {
-            spec,
-            authority: access.authority,
-            trusted_roster: access.trusted_roster,
-            device: access.device,
-            recipient_seed: Zeroizing::new(*access.recipient_seed),
-            rosters: access.rosters.to_vec(),
-            envelopes: access.envelopes.to_vec(),
-            writer,
-            hub_authority,
-        };
-        slot.insert(volume);
+        slot.insert(stored_volume(spec, access, writer, hub_authority));
         Ok(())
     }
 
@@ -236,6 +287,25 @@ impl NativeVolumeStore {
 
     fn administrator(&self) -> Result<&NativeVolumeWriter, StoreError> {
         self.writer(self.admin.ok_or(StoreError::Unauthorized)?)
+    }
+}
+
+fn stored_volume(
+    spec: VolumeSpec,
+    access: VolumeReadAccess<'_>,
+    writer: Option<NativeVolumeWriter>,
+    hub_authority: bool,
+) -> Volume {
+    Volume {
+        spec,
+        authority: access.authority,
+        trusted_roster: access.trusted_roster,
+        device: access.device,
+        recipient_seed: Zeroizing::new(*access.recipient_seed),
+        rosters: access.rosters.to_vec(),
+        envelopes: access.envelopes.to_vec(),
+        writer,
+        hub_authority,
     }
 }
 

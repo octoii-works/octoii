@@ -62,7 +62,9 @@ pub(super) unsafe fn load(
         return Ok(None);
     }
     // SAFETY: The caller verified the binary and advertised replica capability.
-    Ok(Some(unsafe { library.get(b"siphon_volume_replica_pull") }?))
+    Ok(Some(unsafe {
+        native_symbol!(library, siphon_volume_replica_pull)
+    }?))
 }
 
 /// A bounded round trip to an authenticated Blind Hub. Implementations verify

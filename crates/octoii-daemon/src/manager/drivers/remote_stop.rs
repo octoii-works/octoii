@@ -53,7 +53,7 @@ impl ProcManager {
                 return Err(GateError::InvalidTransition.into());
             }
             let fence = state.remote_fence(instance, self.now()).await?;
-            let (epoch, action_digest) = state.store.remote_launch_for_stop(fence).await?;
+            let (epoch, action_digest) = state.store.reserved_remote_launch(fence).await?;
             let request = RemoteRequest::Stop {
                 key: fence.target.effect_key(epoch),
                 action_digest,

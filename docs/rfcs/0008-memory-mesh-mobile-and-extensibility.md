@@ -63,7 +63,9 @@ pub struct MemoryNote {
 2. **其他个人 PC（Mac / Windows / Linux）与 iOS**：
    - `octoii peer invite` 生成 5 分钟过期一次性短码（iOS 扫二维码；未装 `octoii` 的 PC 一键复制验签安装+`join` 单行命令），双端核对 6 位 SAS 短码即入网；
    - 面向用户的常用命令收口为 `bootstrap / invite / join / list / status / upgrade / revoke`；
-   - **安全铁律**：全部 `peer` 管理命令严格仅限本机人类操作员执行，Agent `Proc` 永远无权调用。
+   - **只读访问**：具备授权的 Agent 可查询 `peer list`、`peer status` 和在线 `HostProfile`。
+   - **变更授权**：本机人类可直接发起变更，配对保留 6 位 SAS，安装与升级校验发布签名和 SHA-256。具备管理资格的 Agent 发起 `bootstrap / invite / join / grant / route / upgrade / revoke` 时，Gate 返回带 `ticket_id` 的 `Blocked`（CLI 退出码 2）。`ApprovalTicket.review_digest` 绑定操作、目标和全部授权参数。`Auto` 与 `Full` 也需要审批，只读和无管理资格的 Proc 直接拒绝。
+   - **审批主体**：仅人类通过宿主 `SecuritySurface` 或独立终端 `octoii proc approve <ticket>` 签发 `ApprovalReceipt`。宿主默认使用显式确认，开启生物识别时按 [RFC-0007 §2](0007-browser-and-headless-operations.md#2-轻量分层授权模型默认关闭生物识别) 验证。Agent 无签批权限。
 3. **显式一键热升级 & 原子吊销**：
    - `octoii peer upgrade [host | --all]` 经已认证隧道验签替换二进制并优雅重启 `octoii-daemon`（依赖独立 `__term-holder`，活 PTY 任务不断；默认绝不后台静默偷升）；
    - `octoii peer revoke <host>` 原子撤销全部 `ExecPeerGrant`、切断活跃连接，并从 Siphon Roster 移除触发卷 `epoch` 轮换（前向保密）。

@@ -14,7 +14,7 @@ impl Gate {
         {
             return Err(GateError::Unauthorized);
         }
-        // Managed processes currently run with the executor's native privileges.
+        // Full authorizes a native command within the executor's workspace policy.
         if proc.access_mode != AccessMode::Full || proc.access_mode > caller_ceiling {
             return Err(GateError::AccessEscalation);
         }

@@ -33,8 +33,12 @@ pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
 
 mod approvals;
+mod artifacts;
 mod entries;
 mod exec_receipts;
+mod host_catalog;
+mod peer_approvals;
+mod roster_revocation;
 mod sessions;
 mod window_scenes;
 pub(crate) use exec_receipts::RemoteExitProjection;
@@ -72,8 +76,6 @@ const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const PAGE: usize = 256;
 
 type Result<T> = std::result::Result<T, RpcError>;
-type NativeOpener =
-    dyn Fn([u8; 16]) -> octoii_runtime::Result<octoii_runtime::ProcVolumeCredentials>;
 type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<ReadGrant>;
 
 pub(crate) struct StateStore {
@@ -81,7 +83,8 @@ pub(crate) struct StateStore {
     exec_replicas: Option<exec_authority::ExecReplicas>,
     hub_route: Box<HubRoute>,
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
-    open_scope: Box<NativeOpener>,
+    enrollment: octoii_runtime::profile::NativeEnrollment,
+    roster_retry_ms: u64,
     issue_desktop_read: Box<ReadIssuer>,
     read_grants: PathBuf,
     private: PathBuf,
@@ -111,21 +114,36 @@ impl StateStore {
         let volume = Volume::Session(session_id.0);
         let view = self.volumes.open_view(volume).await?;
         let key = StoreKey::Artifact(artifact_id.as_bytes()).encode();
-        let Some(data) = view.get(&key).await? else {
-            return Ok(None);
+        let (owner, title, text) = if let Some(data) = view.get(&key).await? {
+            let row: HostArtifact = decode(&data)?;
+            (row.owner, row.title, row.text)
+        } else {
+            let mut digest = [0; 32];
+            if hex::decode_to_slice(artifact_id, &mut digest).is_err() {
+                return Ok(None);
+            }
+            let Some(manifest) = self.artifact_manifest(session_id, digest, false).await? else {
+                return Ok(None);
+            };
+            let title = format!("Artifact · {} bytes", manifest.pointer.size);
+            let text = format!(
+                "octoii proc read {}/artifact:{}",
+                manifest.pointer.origin,
+                hex::encode(manifest.pointer.digest),
+            );
+            (manifest.owner, title, text)
         };
-        let row: HostArtifact = decode(&data)?;
         let kind = BlockKind::Artifact(artifact_id.into());
         Ok(Some(MountedBlock {
             pane: PaneRef {
                 block: BlockRef::for_kind(session_id, &kind),
                 kind,
-                owner: row.owner,
+                owner,
                 source_cursor: view.cursor().clone(),
                 recorded: None,
             },
-            title: row.title,
-            text: Some(row.text),
+            title,
+            text: Some(text),
         }))
     }
 
@@ -260,6 +278,36 @@ impl StateStore {
             title: file.path,
             text: Some(text),
         }))
+    }
+
+    pub(crate) fn hub_sessions(&self) -> impl Iterator<Item = (SessionId, bool)> + '_ {
+        self.hub_approvers
+            .keys()
+            .copied()
+            .map(|session| (session, false))
+            .chain(
+                self.exec_replicas
+                    .iter()
+                    .flat_map(|replicas| replicas.session_ids().map(|session| (session, true))),
+            )
+    }
+
+    pub(crate) async fn refresh_hub_session(
+        &self,
+        session: SessionId,
+        replica: bool,
+    ) -> Result<()> {
+        if replica {
+            self.exec_replicas
+                .as_ref()
+                .ok_or_else(|| invalid_store("missing Session replica"))?
+                .refresh_session(session)
+                .await?;
+        } else {
+            // An enrolled Hub writer refreshes and verifies before opening its ReadView.
+            self.volumes.open_view(Volume::Session(session.0)).await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn verifies_cursor(&self, session: SessionId, from: &Cursor) -> Result<bool> {

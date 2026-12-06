@@ -1,7 +1,6 @@
 //! Host identity and authenticated volume grants for the resident and embedded runtimes.
 use std::{
-    cell::RefCell,
-    collections::{BTreeMap, btree_map::Entry},
+    collections::BTreeMap,
     fs::{self, File},
     io,
     path::{Path, PathBuf},
@@ -9,8 +8,8 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use octoii_e2ee::{
-    DeviceId, DeviceRoster, KeyEnvelope, KeyError, MasterRootKey, Permission, PersonalVerifier,
-    RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey, XWingSecretKey,
+    DeviceId, DeviceRoster, KeyEnvelope, MasterRootKey, Permission, ScopeId, XWingPublicKey,
+    XWingSecretKey,
 };
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
@@ -21,6 +20,10 @@ use crate::{HostClock, Result};
 #[cfg(unix)]
 mod credentials;
 mod keys;
+mod volume_roster;
+pub use volume_roster::{NativeEnrollment, RosterRotation};
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(unix)]
 pub use credentials::{CredentialKey, load_credential, persist_credential};
 pub use keys::{
@@ -46,7 +49,7 @@ mod exec_grants;
 #[cfg(unix)]
 mod exec_replica;
 #[cfg(unix)]
-pub use exec_grants::{ExecPeerGrant, ExecPeerGrants, VerifiedExecPeer};
+pub use exec_grants::{ExecPeerAdministrator, ExecPeerGrant, ExecPeerGrants, VerifiedExecPeer};
 #[cfg(unix)]
 pub use exec_replica::ExecReplicaGrant;
 
@@ -157,6 +160,25 @@ impl LocalProfile {
         octoii_core::HostId::from_verifying_key(&self.identity.verifying_key())
     }
 
+    pub fn sign_host_contact(
+        &self,
+        profile: octoii_core::HostProfile,
+        endpoints: Vec<octoii_core::EndpointCandidate>,
+        pinned_endpoint: Option<String>,
+        allow_relay: bool,
+        issued_ms: u64,
+    ) -> Result<octoii_core::HostContact> {
+        octoii_core::HostContact::sign(
+            profile,
+            endpoints,
+            pinned_endpoint,
+            allow_relay,
+            issued_ms,
+            &self.identity,
+        )
+        .map_err(io::Error::other)
+    }
+
     pub fn device_id(&self) -> DeviceId {
         DeviceId::from_ed25519_key(&self.identity.verifying_key())
     }
@@ -166,7 +188,7 @@ impl LocalProfile {
     }
 
     pub fn clock(&self) -> HostClock {
-        self.clock
+        self.clock.clone()
     }
 
     #[cfg(unix)]
@@ -210,137 +232,8 @@ impl LocalProfile {
         }
     }
 
-    pub fn proc_native_enrollment(
-        &self,
-        directory: &Path,
-    ) -> Result<impl Fn([u8; 16]) -> Result<ProcVolumeCredentials> + use<>> {
-        let directory = directory.to_owned();
-        let authority = self.authority.clone();
-        let device = self.device_id();
-        let signer = Zeroizing::new(self.identity.to_bytes());
-        let recipient =
-            XWingSecretKey::from_seed(xwing_seed(&self.recipient)).map_err(io::Error::other)?;
-        let root = MasterRootKey(self.root.0);
-        let mut volumes = BTreeMap::new();
-        let mut verifier = PersonalVerifier::new(authority.verifying_key());
-        if let Some(grants) = read_grants(&directory)? {
-            if grants.authority != hex::encode(self.authority_id().to_ed25519_bytes()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "volume grants belong to another authority",
-                ));
-            }
-            for grant in grants.scopes {
-                let mut scope = None;
-                for encoded in &grant.rosters {
-                    let roster = decode_roster(encoded)?;
-                    if scope.is_some_and(|previous| previous != roster.scope_id) {
-                        return Err(invalid("roster chain spans multiple volumes"));
-                    }
-                    scope = Some(roster.scope_id);
-                    verifier.install_roster(roster).map_err(io::Error::other)?;
-                }
-                let scope = scope.ok_or_else(|| invalid("empty volume roster chain"))?;
-                if volumes.insert(scope, grant).is_some() {
-                    return Err(invalid("duplicate volume grant"));
-                }
-            }
-        }
-        let volumes = RefCell::new(volumes);
-        Ok(move |volume| {
-            let scope = ScopeId(volume);
-            let mut volumes = volumes.borrow_mut();
-            if let Entry::Vacant(entry) = volumes.entry(scope) {
-                let public = recipient.public_key();
-                let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
-                roster.devices.insert(
-                    device,
-                    RosterDevice {
-                        agreement_key: public.clone(),
-                        permissions: [
-                            Permission::Read,
-                            Permission::Write,
-                            Permission::AcquireLease,
-                            Permission::Admin,
-                        ]
-                        .into(),
-                    },
-                );
-                roster.sign(&authority).map_err(io::Error::other)?;
-                let envelope = KeyEnvelope::seal(
-                    scope,
-                    0,
-                    &root.derive_scope_key(scope, 0),
-                    &public,
-                    &authority,
-                    &mut OsRng,
-                )
-                .map_err(io::Error::other)?;
-                let grant = VolumeGrant {
-                    rosters: vec![hex::encode(roster.encode().map_err(io::Error::other)?)],
-                    envelopes: vec![hex::encode(envelope.encode())],
-                };
-                entry.insert(grant);
-                if let Err(error) = publish_grants(&directory, &authority, &volumes) {
-                    volumes.remove(&scope);
-                    return Err(error);
-                }
-            }
-            let grant = &volumes[&scope];
-            let roster = decode_roster(
-                grant
-                    .rosters
-                    .last()
-                    .ok_or_else(|| invalid("empty volume roster chain"))?,
-            )?;
-            let agreement = recipient.public_key();
-            if !roster.devices.get(&device).is_some_and(|member| {
-                member.agreement_key == agreement
-                    && member.permissions.contains(&Permission::Read)
-                    && member.permissions.contains(&Permission::Write)
-            }) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "device is not a volume writer",
-                ));
-            }
-            let mut envelopes = BTreeMap::new();
-            for value in &grant.envelopes {
-                let bytes = hex::decode(value).map_err(io::Error::other)?;
-                let candidate = KeyEnvelope::decode(&bytes).map_err(io::Error::other)?;
-                if candidate.scope_id != scope || candidate.key_epoch > roster.key_epoch {
-                    return Err(invalid("envelope outside its volume or trusted epoch"));
-                }
-                match candidate.open(&recipient, &authority.verifying_key()) {
-                    Ok(_) => {
-                        if envelopes.insert(candidate.key_epoch, bytes).is_some() {
-                            return Err(invalid("multiple envelopes for one device and epoch"));
-                        }
-                    }
-                    Err(KeyError::RecipientMismatch) => {}
-                    Err(error) => return Err(io::Error::other(error)),
-                }
-            }
-            if !envelopes.contains_key(&roster.key_epoch) {
-                return Err(invalid("missing current volume envelope"));
-            }
-            let rosters = grant
-                .rosters
-                .iter()
-                .map(hex::decode)
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(io::Error::other)?;
-            Ok(ProcVolumeCredentials {
-                volume: scope.0,
-                authority: authority.verifying_key().to_bytes(),
-                device: device.to_ed25519_bytes(),
-                trusted_roster: roster.id().map_err(io::Error::other)?.0,
-                rosters,
-                envelopes: envelopes.into_values().collect(),
-                recipient_seed: Zeroizing::new(*xwing_seed(&recipient)),
-                signer: signer.clone(),
-            })
-        })
+    pub fn proc_native_enrollment(&self, directory: &Path) -> Result<NativeEnrollment> {
+        NativeEnrollment::open(self, directory)
     }
 }
 

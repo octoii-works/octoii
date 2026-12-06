@@ -13,7 +13,7 @@ impl State {
         let (session, id) = ticket_locator(principal, locator)?;
         let request = self
             .store
-            .review_device_approval(session, id, self.clock)
+            .review_device_approval(session, id, self.clock.clone())
             .await?;
         Ok(SyscallReply::ApprovalReview(request))
     }
@@ -33,13 +33,16 @@ impl State {
             ApprovalChoice::Deny
         };
         self.store
-            .submit_device_approval(session, id, review_digest, choice, self.clock)
+            .submit_device_approval(session, id, review_digest, choice, self.clock.clone())
             .await?;
         Ok(SyscallReply::Ack)
     }
 }
 
-fn ticket_locator(principal: &CallerPrincipal, locator: &str) -> Result<(SessionId, DispatchId)> {
+pub(super) fn ticket_locator(
+    principal: &CallerPrincipal,
+    locator: &str,
+) -> Result<(SessionId, DispatchId)> {
     if !principal.is_human() {
         return Err(GateError::Unauthorized.into());
     }

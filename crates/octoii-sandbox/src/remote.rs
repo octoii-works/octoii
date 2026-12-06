@@ -112,6 +112,7 @@ pub const MAX_REMOTE_ITEMS: usize = 16_384;
 
 /// Maximum size of a managed-start authorization envelope.
 pub const MAX_APPROVAL_LEN: usize = 1024;
+pub const MAX_EXEC_CONTEXT_BYTES: usize = 1024 * 1024;
 /// Maximum data bytes in one output frame.
 pub const MAX_OUTPUT_CHUNK_BYTES: u32 = 64 * 1024;
 /// Maximum input data bytes in one PTY write.
@@ -140,6 +141,7 @@ pub enum LaunchMode {
 pub struct ManagedLaunch {
     pub command: CommandSpec,
     pub mode: LaunchMode,
+    pub context: Bytes,
 }
 
 impl ManagedLaunch {
@@ -147,6 +149,7 @@ impl ManagedLaunch {
         Self {
             command,
             mode: LaunchMode::Pipes,
+            context: Bytes::new(),
         }
     }
 
@@ -154,6 +157,7 @@ impl ManagedLaunch {
         Self {
             command,
             mode: LaunchMode::Pty(size),
+            context: Bytes::new(),
         }
     }
 }
@@ -346,6 +350,10 @@ pub enum RemoteRequest {
         key: RemoteEffectKey,
         action_digest: [u8; 32],
     },
+    ReadWorktreeDiff {
+        key: RemoteEffectKey,
+        action_digest: [u8; 32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -356,6 +364,7 @@ pub enum RemoteResponse {
     Ack,
     InputWritten(u32),
     TerminalAttached(PtySize),
+    WorktreeDiff(Bytes),
 }
 
 /// A failure reported by the remote executor.
@@ -614,6 +623,11 @@ impl RemoteRequest {
                 out.fixed(action_digest)?;
                 28
             }
+            Self::ReadWorktreeDiff { key, action_digest } => {
+                out.effect_key(key)?;
+                out.fixed(action_digest)?;
+                30
+            }
         })
     }
 
@@ -681,6 +695,10 @@ impl RemoteRequest {
                 key: body.effect_key()?,
                 action_digest: body.array()?,
             },
+            30 => Self::ReadWorktreeDiff {
+                key: body.effect_key()?,
+                action_digest: body.array()?,
+            },
             _ => return Err(SandboxError::Invalid("unknown remote request opcode")),
         };
         request.validate()?;
@@ -717,6 +735,13 @@ impl RemoteResponse {
                 out.pty_size(*size)?;
                 27
             }
+            Self::WorktreeDiff(bytes) => {
+                if bytes.len() > MAX_EXEC_CONTEXT_BYTES {
+                    return Err(SandboxError::Overflow);
+                }
+                out.bytes(bytes)?;
+                31
+            }
         })
     }
 
@@ -742,6 +767,13 @@ impl RemoteResponse {
                 let size = body.pty_size()?;
                 validate_pty_size(size)?;
                 Self::TerminalAttached(size)
+            }
+            31 => {
+                let bytes = body.bytes()?;
+                if bytes.len() > MAX_EXEC_CONTEXT_BYTES {
+                    return Err(SandboxError::Overflow);
+                }
+                Self::WorktreeDiff(bytes)
             }
             _ => return Err(SandboxError::Invalid("unknown remote response opcode")),
         })
@@ -949,7 +981,11 @@ impl Encoder {
                 self.pty_size(size)?;
             }
         }
-        self.command(&launch.command)
+        if launch.context.len() > MAX_EXEC_CONTEXT_BYTES {
+            return Err(SandboxError::Overflow);
+        }
+        self.command(&launch.command)?;
+        self.bytes(&launch.context)
     }
 
     fn process(&mut self, process: &ProcessIdentity) -> Result<()> {
@@ -1126,7 +1162,15 @@ impl Decoder {
             _ => return Err(SandboxError::Invalid("unknown managed launch mode")),
         };
         let command = self.command()?;
-        Ok(ManagedLaunch { command, mode })
+        let context = self.bytes()?;
+        if context.len() > MAX_EXEC_CONTEXT_BYTES {
+            return Err(SandboxError::Overflow);
+        }
+        Ok(ManagedLaunch {
+            command,
+            mode,
+            context,
+        })
     }
 
     fn process(&mut self) -> Result<ProcessIdentity> {

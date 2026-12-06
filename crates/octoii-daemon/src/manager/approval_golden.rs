@@ -44,28 +44,24 @@ enum ReconnectOrder {
     ResidentFirst,
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
-async fn approver_reconnects_before_resident_after_hub_gc() {
-    tokio::task::LocalSet::new()
-        .run_until(tokio::time::timeout(
-            Duration::from_secs(75),
-            Box::pin(approval_journey(ReconnectOrder::MobileFirst)),
-        ))
-        .await
-        .expect("mobile-first approval journey timed out");
+fn approver_reconnects_before_resident_after_hub_gc() {
+    run_approval_journey(ReconnectOrder::MobileFirst);
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
-async fn approver_reconnects_after_resident_after_hub_gc() {
-    tokio::task::LocalSet::new()
-        .run_until(tokio::time::timeout(
-            Duration::from_secs(75),
-            Box::pin(approval_journey(ReconnectOrder::ResidentFirst)),
-        ))
-        .await
-        .expect("resident-first approval journey timed out");
+fn approver_reconnects_after_resident_after_hub_gc() {
+    run_approval_journey(ReconnectOrder::ResidentFirst);
+}
+
+fn run_approval_journey(order: ReconnectOrder) {
+    crate::manager::test_hub::run_native_fixture(move || async move {
+        tokio::time::timeout(Duration::from_secs(75), Box::pin(approval_journey(order)))
+            .await
+            .expect("approval journey timed out");
+    });
 }
 
 async fn approval_journey(order: ReconnectOrder) {
