@@ -85,9 +85,31 @@ pub(crate) const BADGE_COLORS: [(ColorToken, Color); 8] = [
     (ColorToken::custom("octoii.badge.orange"), rgb(0xa24e16)),
     (ColorToken::custom("octoii.badge.red"), rgb(0xbc2e39)),
 ];
-/// Tint the native underlay to keep the chrome legible over changing desktop backgrounds.
+/// Reactive window backdrop: reveals native macOS vibrancy in Glass mode
+/// (with a calibrated semantic tint so L0 vs L1 contrast stays crisp in both
+/// Dark and Light appearances) and falls back to opaque L0 in Classic or
+/// Reduce Transparency mode.
 pub fn window_canvas() -> octara::ColorValue {
-    ColorToken::Canvas.alpha(0.96)
+    ColorToken::Canvas.alpha(0.48)
+}
+
+pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> El<C> {
+    let material = b.window_material();
+    let reduce = b.env().reduce_transparency;
+    let scheme = b.env().color_scheme;
+    root.background(
+        move |r: &mut octara::prelude::ReadCx<'_>| -> octara::ColorValue {
+            if matches!(r.get(material), WindowMaterial::Vibrancy(_)) && !r.get(reduce) {
+                let alpha = match r.get(scheme) {
+                    ColorScheme::Dark => 0.46,
+                    ColorScheme::Light => 0.74,
+                };
+                ColorToken::Canvas.alpha(alpha)
+            } else {
+                ColorToken::Canvas.into()
+            }
+        },
+    )
 }
 
 pub(crate) const GROUPED_RULE: ColorToken = ColorToken::custom("octoii.grouped.rule");
@@ -128,9 +150,7 @@ impl DesignTheme {
     pub const fn window_material(self) -> WindowMaterial {
         match self.style {
             InterfaceStyle::Classic => WindowMaterial::Opaque,
-            InterfaceStyle::Glass => {
-                WindowMaterial::Vibrancy(VibrancyMaterial::UnderWindowBackground)
-            }
+            InterfaceStyle::Glass => WindowMaterial::Vibrancy(VibrancyMaterial::Sidebar),
         }
     }
 
@@ -232,7 +252,7 @@ impl ThemePack for OctoiiThemePack {
         let rim = if self.style == InterfaceStyle::Glass {
             Some(
                 Color::WHITE
-                    .with_alpha(if design.is_dark() { 0.008 } else { 0.16 })
+                    .with_alpha(if design.is_dark() { 0.065 } else { 0.22 })
                     .into(),
             )
         } else {
@@ -257,7 +277,7 @@ impl ThemePack for OctoiiThemePack {
                 for (token, color) in [
                     (
                         GROUPED_RULE,
-                        p.l1.lerp_rect(p.text, if design.is_dark() { 0.007 } else { 0.021 }),
+                        p.l1.lerp_rect(p.text, if design.is_dark() { 0.065 } else { 0.055 }),
                     ),
                     (ColorToken::Canvas, p.l0),
                     (ColorToken::Surface, p.l1),

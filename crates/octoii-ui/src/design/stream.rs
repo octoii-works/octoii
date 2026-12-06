@@ -12,7 +12,36 @@ use crate::{
     model::PeekTarget,
 };
 
-use super::controls::{ActionTone, action_button, action_target, keycap};
+use super::{
+    controls::{ActionTone, action_button, action_target, keycap},
+    theme::GROUPED_RULE,
+};
+
+/// Apple-editorial Markdown theme for Agent stream replies (Zero-Line Glass Calm).
+pub(crate) fn markdown_config() -> octara_markdown::MarkdownConfig {
+    let mut theme = octara_markdown::MarkdownTheme::chat();
+    theme.block_gap = spacing_steps(2.5);
+    theme.line_height = Some(LineHeight::Relative(1.52));
+    theme.code_block.background = ColorToken::Elevated.into();
+    theme.code_block.header_background = ColorToken::Elevated.into();
+    theme.code_block.border_color = Color::TRANSPARENT.into();
+    theme.code_block.radius = Radius::from(10.0);
+    theme.code_block.padding = spacing_steps(3.0);
+    theme.inline_code.background = Some(ColorToken::Elevated.into());
+    theme.inline_code.radius = 6.0;
+    theme.inline_code.padding_x = 6.0;
+    theme.inline_code.padding_y = 2.0;
+    theme.quote.bar_width = logical_pixels(2.0);
+    theme.quote.bar_color = ColorToken::LabelTertiary.into();
+    theme.rule.color = GROUPED_RULE.into();
+    theme.table.border_color = GROUPED_RULE.into();
+    theme.table.header_background = ColorToken::Elevated.into();
+    theme.table.row_background = ColorToken::Surface.into();
+    theme.table.radius = Radius::from(10.0);
+    theme.link.color = Some(ColorToken::Accent.into());
+    theme.link.underline = false;
+    octara_markdown::MarkdownConfig::chat().theme(theme)
+}
 
 #[ui]
 pub fn centered_reading_axis(content: impl IntoView) -> El {
@@ -180,6 +209,71 @@ pub fn frameless_inline_diff(
 }
 
 #[ui]
+pub(crate) fn diff_header(
+    title: &str,
+    added: usize,
+    removed: usize,
+    trigger_id: &str,
+    enabled: bool,
+    on_open: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    let label = format!("{title}, {added} additions, {removed} deletions");
+    let header_row = hstack()
+        .fill_width()
+        .min_width(0)
+        .min_height(28)
+        .align(Align::Center)
+        .spacing(8)
+        .child(
+            icon(FILE_CODE.to_icon())
+                .test_id("inline-diff-icon")
+                .size(16)
+                .fixed()
+                .foreground(ColorToken::LabelSecondary)
+                .decorative(),
+        )
+        .child(
+            text(title.to_owned())
+                .test_id("inline-diff-title")
+                .min_width(0)
+                .truncate()
+                .decorative(),
+        )
+        .child((added > 0 || removed > 0).then(|| {
+            hstack()
+                .test_id("inline-diff-stats")
+                .fixed()
+                .spacing(6)
+                .foreground(ColorToken::LabelSecondary)
+                .decorative()
+                .child((
+                    text(format!("+{added}"))
+                        .font(Font::Caption)
+                        .foreground(ColorToken::Success)
+                        .monospaced_digits(true),
+                    text(format!("−{removed}"))
+                        .font(Font::Caption)
+                        .foreground(ColorToken::Danger)
+                        .monospaced_digits(true),
+                ))
+        }))
+        .child(hstack().expand())
+        .child(enabled.then(|| {
+            icon(ARROW_UP_RIGHT.to_icon())
+                .test_id("inline-diff-link")
+                .size(12)
+                .fixed()
+                .foreground(ColorToken::LabelSecondary)
+                .decorative()
+        }));
+    if enabled {
+        action_target(trigger_id, &label, header_row, on_open).cursor(CursorStyle::PointingHand)
+    } else {
+        header_row.test_id(trigger_id.to_owned()).select_none()
+    }
+}
+
+#[ui]
 pub(crate) fn inline_diff(
     title: &str,
     patch: &str,
@@ -193,68 +287,23 @@ pub(crate) fn inline_diff(
             Some(('-', _)) => (added, removed + 1),
             _ => (added, removed),
         });
-    let label = format!("{title}, {added} additions, {removed} deletions");
     vstack()
         .fill_width()
         .min_width(0)
         .spacing(4)
         .test_id("inline-diff")
-        .child(
-            action_target(
-                trigger_id,
-                &label,
-                hstack()
-                    .fill_width()
-                    .min_width(0)
-                    .min_height(28)
-                    .align(Align::Center)
-                    .spacing(8)
-                    .child(
-                        icon(FILE_CODE.to_icon())
-                            .test_id("inline-diff-icon")
-                            .size(16)
-                            .fixed()
-                            .foreground(ColorToken::LabelSecondary)
-                            .decorative(),
-                    )
-                    .child(
-                        text(title.to_owned())
-                            .test_id("inline-diff-title")
-                            .min_width(0)
-                            .truncate()
-                            .decorative(),
-                    )
-                    .child(
-                        hstack()
-                            .test_id("inline-diff-stats")
-                            .fixed()
-                            .spacing(6)
-                            .foreground(ColorToken::LabelSecondary)
-                            .decorative()
-                            .child((
-                                text(format!("+{added}"))
-                                    .font(Font::Caption)
-                                    .monospaced_digits(true),
-                                text(format!("−{removed}"))
-                                    .font(Font::Caption)
-                                    .monospaced_digits(true),
-                            )),
-                    )
-                    .child(hstack().expand())
-                    .child(
-                        icon(ARROW_UP_RIGHT.to_icon())
-                            .test_id("inline-diff-link")
-                            .size(12)
-                            .fixed()
-                            .foreground(ColorToken::LabelSecondary)
-                            .decorative(),
-                    ),
-                on_open,
-            )
-            .cursor(CursorStyle::PointingHand)
-            .disabled(!enabled),
-        )
+        .child(diff_header(
+            title, added, removed, trigger_id, enabled, on_open,
+        ))
         .child(diff_body(title, patch))
+}
+
+pub(crate) fn diff_counts<'a>(lines: impl Iterator<Item = &'a str>) -> (usize, usize) {
+    lines.fold((0, 0), |(added, removed), line| match diff_line(line).0 {
+        Some(('+', _)) => (added + 1, removed),
+        Some(('-', _)) => (added, removed + 1),
+        _ => (added, removed),
+    })
 }
 
 #[ui]

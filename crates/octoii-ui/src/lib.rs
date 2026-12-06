@@ -45,6 +45,7 @@ pub fn desktop_app(
         ..WindowOptions::default()
     };
     AppDefinition::new().window(WindowDefinition::new(options, move |b| {
-        chrome::mount(b, mount.clone()).background(design::theme::window_canvas())
+        let root = chrome::mount(b, mount.clone());
+        design::theme::window_backdrop(b, root)
     }))
 }

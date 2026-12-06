@@ -33,6 +33,7 @@ struct Item {
     detail: String,
     target: Target,
     tile: Option<SessionTile>,
+    status: Option<DeckStatus>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -163,6 +164,13 @@ pub(crate) fn groups(
                         }
                         _ => return None,
                     };
+                    let status = match item.status {
+                        RadarStatus::Blocked => Some(DeckStatus::Blocked),
+                        RadarStatus::Error => Some(DeckStatus::Error),
+                        RadarStatus::Working => Some(DeckStatus::Working),
+                        RadarStatus::Done => Some(DeckStatus::Done),
+                        RadarStatus::Idle => None,
+                    };
                     Some(Item {
                         title: item.title,
                         detail: item.summary,
@@ -170,6 +178,7 @@ pub(crate) fn groups(
                             Target::Session(session) => tiles.get(&session).cloned(),
                             _ => None,
                         },
+                        status,
                         target,
                     })
                 })
@@ -223,6 +232,7 @@ pub(crate) fn groups(
                 detail: String::new(),
                 target: Target::Session(row.id),
                 tile: tiles.get(&row.id).cloned(),
+                status: None,
             };
             if let Some(group) = groups.iter_mut().find(|group| {
                 group.workspace == Some(workspace.id)
@@ -335,6 +345,7 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                     },
                     target,
                     tile: None,
+                    status: None,
                 })
             })
             .collect()
@@ -364,6 +375,7 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                         block: evidence.artifact.block,
                     }),
                     tile: None,
+                    status: None,
                 })
         })
         .collect();
@@ -398,6 +410,7 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                         detail: format!("Script · line {}", picker.line),
                         target: Target::Action(item.action.clone()),
                         tile: None,
+                        status: None,
                     })
                     .collect();
                 (!items.is_empty()).then(|| Group {
@@ -766,10 +779,20 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
 #[ui]
 fn result_row(shell: Shell, item: &Item, index: usize, overlay: bool) -> El {
     let target = item.target.clone();
+    let is_sidebar_proc = !overlay && matches!(item.target, Target::Proc(_, _));
     let row = hstack()
         .test_id(format!("picker-result-{index}"))
-        .min_height(32)
-        .padding(Edges::xy(12, 4))
+        .min_height(if is_sidebar_proc { 28 } else { 32 })
+        .padding(if is_sidebar_proc {
+            Edges {
+                left: Some(20.into()),
+                right: Some(12.into()),
+                top: Some(4.into()),
+                bottom: Some(4.into()),
+            }
+        } else {
+            Edges::xy(12, 4)
+        })
         .spacing(8)
         .align(Align::Center)
         .shape(Shape::Capsule)
@@ -804,7 +827,33 @@ fn result_row(shell: Shell, item: &Item, index: usize, overlay: bool) -> El {
     } else {
         row
     };
-    row.child(text(item.title.clone()).grow(1.).min_width(0).truncate())
+    let dot = is_sidebar_proc.then(|| {
+        let tone = match item.status {
+            Some(DeckStatus::Blocked) => ColorToken::Warning,
+            Some(DeckStatus::Error) => ColorToken::Danger,
+            Some(DeckStatus::Working) => ColorToken::Accent,
+            Some(DeckStatus::Done) => ColorToken::Success,
+            None => ColorToken::LabelTertiary,
+        };
+        hstack()
+            .size(6)
+            .fixed()
+            .shape(Shape::Circle)
+            .background(tone)
+            .decorative()
+    });
+    let title = if is_sidebar_proc {
+        text(item.title.clone())
+            .font(Font::Caption)
+            .foreground(ColorToken::LabelSecondary)
+            .grow(1.)
+            .min_width(0)
+            .truncate()
+    } else {
+        text(item.title.clone()).grow(1.).min_width(0).truncate()
+    };
+    row.child(dot)
+        .child(title)
         .child((overlay && !item.detail.is_empty()).then(|| {
             text(item.detail.clone())
                 .font(Font::Caption)

@@ -8,7 +8,7 @@ use crate::design::{
     },
     controls::{ActionTone, Segment, inline_stepper, segmented_pill, toggle_switch},
     navigation::{ThemeSwatch, VisualPreview, theme_swatch_card, visual_option_card},
-    theme::DesignTheme,
+    theme::{DesignTheme, GROUPED_RULE},
     tokens::{SPACE_6, SPACE_8, SPACE_12, SPACE_16},
 };
 
@@ -108,7 +108,8 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
             [
                 hstack()
                     .wrap(FlexWrap::Wrap)
-                    .spacing(SPACE_12)
+                    .align(Align::Center)
+                    .spacing(SPACE_16)
                     .padding(Edges::xy(SPACE_16, SPACE_12))
                     .child(visual_options(
                         "settings-color-scheme",
@@ -120,6 +121,14 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                             ("Dark", VisualPreview::Dark, ColorSchemePref::Dark),
                         ],
                     ))
+                    .child(
+                        hstack()
+                            .width(1)
+                            .height(64)
+                            .fixed()
+                            .background(GROUPED_RULE)
+                            .decorative(),
+                    )
                     .child(visual_options(
                         "settings-interface-style",
                         "Interface style",
@@ -164,19 +173,19 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                     &[
                         Segment {
                             label: "Above",
-                            icon: Some(icons::ARROW_LINE_UP),
+                            icon: Some(icons::ALIGN_TOP_SIMPLE),
                         },
                         Segment {
                             label: "Left",
-                            icon: Some(icons::ARROW_LINE_LEFT),
+                            icon: Some(icons::ALIGN_LEFT_SIMPLE),
                         },
                         Segment {
                             label: "Right",
-                            icon: Some(icons::ARROW_LINE_RIGHT),
+                            icon: Some(icons::ALIGN_RIGHT_SIMPLE),
                         },
                         Segment {
                             label: "Below",
-                            icon: Some(icons::ARROW_LINE_DOWN),
+                            icon: Some(icons::ALIGN_BOTTOM_SIMPLE),
                         },
                     ],
                 ),

@@ -10,7 +10,7 @@ use crate::design::{
     icons::BadgeTone,
     navigation::{DaemonStatus, daemon_status_card, settings_nav_row},
     surfaces::{grouped_card, grouped_row},
-    theme::BADGE_COLORS,
+    theme::{BADGE_COLORS, GROUPED_RULE, window_backdrop},
     tokens::{SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, SPACE_24},
 };
 
@@ -188,7 +188,7 @@ pub fn mount_settings(
                 .semantic_role(SemanticRole::Heading)
                 .select_none(),
         );
-    hstack()
+    let root = hstack()
         .fill()
         .test_id("settings-window")
         .style_with(move |r, style| {
@@ -249,7 +249,8 @@ pub fn mount_settings(
                     (row.y - view.y + current.y - SPACE_12 as f32).max(0.)
                 });
             w.scroll_to(port, Vec2::new(0., offset));
-        })
+        });
+    window_backdrop(b, root)
 }
 
 #[ui]
@@ -257,6 +258,7 @@ fn history_buttons(nav: Navigation) -> El {
     hstack()
         .shape(Shape::Capsule)
         .background(ColorToken::Elevated)
+        .align(Align::Center)
         .padding(2)
         .child((
             icon_action(
@@ -267,6 +269,12 @@ fn history_buttons(nav: Navigation) -> El {
                 move |w| nav.step(w, -1),
             )
             .disabled(move |r: &mut ReadCx<'_>| !r.with(nav.history, |h| h.can_move(-1))),
+            hstack()
+                .width(1)
+                .height(14)
+                .fixed()
+                .background(GROUPED_RULE)
+                .decorative(),
             icon_action(
                 "settings-forward",
                 "Forward",

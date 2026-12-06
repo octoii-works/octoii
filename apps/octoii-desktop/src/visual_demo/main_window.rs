@@ -388,7 +388,7 @@ fn transcript() -> Vec<(u64, ProcEntry)> {
         })),
         (6, "summary", Message {
             role: MessageRole::Assistant,
-            markdown: "Clearing the search now keeps the selected filters. The results update immediately, and all four filter checks pass.".into(),
+            markdown: "Clearing the search now preserves the active filters.\n\n- Kept active filter chips intact inside `clear_search()`.\n- Verified `empty query`, `case-insensitive match`, `combined filters`, and `clear search`.\n\n```rust\nself.query.clear();\nself.refresh_results();\n```".into(),
         }),
     ]
     .into_iter()

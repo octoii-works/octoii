@@ -218,12 +218,15 @@ pub fn daemon_status_card(
     activate: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
     let (state, color) = match status {
-        DaemonStatus::Running => ("Running · Unlocked", ColorToken::Success),
+        DaemonStatus::Running => ("Running", ColorToken::Success),
         DaemonStatus::Locked => ("Locked", ColorToken::Warning),
         DaemonStatus::Stopped => ("Stopped", ColorToken::LabelTertiary),
     };
     let detail = if detail.is_empty() {
-        state.to_owned()
+        match status {
+            DaemonStatus::Running => "Running · Unlocked".to_owned(),
+            _ => state.to_owned(),
+        }
     } else {
         format!("{state} · {detail}")
     };
@@ -271,7 +274,7 @@ pub fn daemon_status_card(
                     text(detail.clone())
                         .font(Font::Caption)
                         .foreground(ColorToken::LabelSecondary)
-                        .text_wrap(TextWrap::Words)
+                        .truncate()
                         .decorative(),
                 ),
         )

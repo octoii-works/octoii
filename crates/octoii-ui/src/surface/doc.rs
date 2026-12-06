@@ -628,11 +628,15 @@ impl AgentDocument {
                 })
             })
         });
-        let isolation_context =
-            caption(move |r: &mut ReadCx<'_>| r.get(isolation).unwrap_or_default())
-                .tooltip("Checkout isolation")
-                .test_id("agent-isolation")
-                .visible_when(move |r: &mut ReadCx<'_>| r.get(isolation).is_some());
+        let isolation_context = hstack()
+            .min_height(24)
+            .align(Align::Center)
+            .test_id("agent-isolation")
+            .tooltip("Checkout isolation")
+            .visible_when(move |r: &mut ReadCx<'_>| r.get(isolation).is_some())
+            .child(caption(move |r: &mut ReadCx<'_>| {
+                r.get(isolation).unwrap_or_default()
+            }));
         let attachments = self.attachments;
         composer_surface("agent-composer")
             .child((!peek).then(|| shell.citation_composer_tray(target.session, instance)))
@@ -770,10 +774,23 @@ impl AgentDocument {
                     DocBlock::reference(&evidence.artifact.title)
                 }
             }
-            EntryBody::Status(StatusEntry::Notice { kind, summary }) => card()
-                .test_id("entry-notice")
-                .child(caption(notice_label(*kind)))
-                .child(text(summary.clone())),
+            EntryBody::Status(StatusEntry::Notice { kind, summary }) => {
+                if *kind == NoticeKind::Completed {
+                    hstack()
+                        .test_id("entry-notice")
+                        .fill_width()
+                        .min_width(0)
+                        .align(Align::Center)
+                        .spacing(6)
+                        .padding(Edges::vertical(2))
+                        .child(caption(format!("{} · {}", notice_label(*kind), summary)))
+                } else {
+                    card()
+                        .test_id("entry-notice")
+                        .child(caption(notice_label(*kind)))
+                        .child(text(summary.clone()))
+                }
+            }
             EntryBody::Status(StatusEntry::SubProc { instance, label }) => {
                 self.subproc(b, target, shell, *instance, label)
             }
@@ -867,14 +884,21 @@ impl AgentDocument {
                         );
                         continue;
                     }
-                    let header = recorded.map_or_else(
-                        || text(file.path.clone()).text_wrap(TextWrap::Words),
-                        |file| {
-                            button(file.path.clone())
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .test_id("entry-open-diff")
-                                .on_tap(move |w| {
+                    let (added, removed) = match &diff {
+                        DiffSource::Lines(value) => stream::diff_counts(value.lines()),
+                        DiffSource::Unified(value) => stream::diff_counts(value.lines()),
+                        _ => (0, 0),
+                    };
+                    let header = match recorded {
+                        Some(file) => {
+                            let path = file.path.clone();
+                            stream::diff_header(
+                                &path,
+                                added,
+                                removed,
+                                "entry-open-diff",
+                                true,
+                                move |w| {
                                     shell.post(
                                         w,
                                         Intent::Open {
@@ -883,10 +907,18 @@ impl AgentDocument {
                                             place: BlockPlacement::Peek,
                                         },
                                     );
-                                })
-                                .build()
-                        },
-                    );
+                                },
+                            )
+                        }
+                        None => stream::diff_header(
+                            &file.path,
+                            added,
+                            removed,
+                            "entry-diff-heading",
+                            false,
+                            |_| {},
+                        ),
+                    };
                     edits.push(DocBlock::diff(
                         header,
                         &file.path,
@@ -1247,48 +1279,58 @@ fn rows(tail: &ProcEntries) -> Vec<(RowKey, Row)> {
 fn exploration(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
     disclosure(false)
         .id("entry-exploration")
-        .style_trigger(|style| style.distribute(Distribute::Start).padding(Edges::xy(0, 4)))
-        .header(text(move |r: &mut ReadCx<'_>| {
-            r.try_with(row, |row| {
-                let steps = row.exploration();
-                let mut paths = HashSet::new();
-                let mut searches = 0;
-                for operation in steps.iter().flat_map(|step| &step.operations) {
-                    match operation {
-                        InspectOp::Read { path } => {
-                            paths.insert(path);
+        .style_trigger(|style| {
+            style
+                .distribute(Distribute::Start)
+                .padding(Edges::xy(0, 4))
+                .border(0)
+        })
+        .header(
+            text(move |r: &mut ReadCx<'_>| {
+                r.try_with(row, |row| {
+                    let steps = row.exploration();
+                    let mut paths = HashSet::new();
+                    let mut searches = 0;
+                    for operation in steps.iter().flat_map(|step| &step.operations) {
+                        match operation {
+                            InspectOp::Read { path } => {
+                                paths.insert(path);
+                            }
+                            InspectOp::Search { .. } => searches += 1,
                         }
-                        InspectOp::Search { .. } => searches += 1,
                     }
-                }
-                let reading = match paths.len() {
-                    0 => String::new(),
-                    1 => "1 file".into(),
-                    count => format!("{count} files"),
-                };
-                let searching = match searches {
-                    0 => String::new(),
-                    1 => "1 search".into(),
-                    count => format!("{count} searches"),
-                };
-                let activity = match (paths.is_empty(), searches == 0) {
-                    (false, false) => format!("{reading} · {searching}"),
-                    (true, false) => searching,
-                    (false, true) => reading,
-                    (true, true) => return "Exploration".into(),
-                };
-                let verb = if steps
-                    .iter()
-                    .any(|step| matches!(step.state, ExecState::Running | ExecState::Pending))
-                {
-                    "Exploring"
-                } else {
-                    "Explored"
-                };
-                format!("{verb} {activity}")
+                    let reading = match paths.len() {
+                        0 => String::new(),
+                        1 => "1 file".into(),
+                        count => format!("{count} files"),
+                    };
+                    let searching = match searches {
+                        0 => String::new(),
+                        1 => "1 search".into(),
+                        count => format!("{count} searches"),
+                    };
+                    let activity = match (paths.is_empty(), searches == 0) {
+                        (false, false) => format!("{reading} · {searching}"),
+                        (true, false) => searching,
+                        (false, true) => reading,
+                        (true, true) => return "Exploration".into(),
+                    };
+                    let verb = if steps
+                        .iter()
+                        .any(|step| matches!(step.state, ExecState::Running | ExecState::Pending))
+                    {
+                        "Exploring"
+                    } else {
+                        "Explored"
+                    };
+                    format!("{verb} {activity}")
+                })
+                .unwrap_or_default()
             })
-            .unwrap_or_default()
-        }))
+            .font(Font::Caption)
+            .foreground(ColorToken::LabelSecondary)
+            .select_none(),
+        )
         .content(move |_| {
             keyed(
                 move |r| Content(r.try_get(row)),
@@ -1313,6 +1355,8 @@ fn exploration(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
             )
         })
         .build(b)
+        .fill_width()
+        .min_width(0)
 }
 
 fn reasoning(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
@@ -1404,10 +1448,21 @@ fn message(
             .map(|seq| message_test_id(target.session, target.instance, seq));
         Arc::<str>::from(id.unwrap_or_default())
     };
-    let message = vstack().test_id("entry-message").min_width(0);
+    #[allow(clippy::arc_with_non_send_sync)]
+    let markdown_renderer: Arc<dyn octara_markdown::MarkdownRenderer> =
+        Arc::new(stream::markdown_config());
+    b.provide_env::<octara_markdown::MarkdownRendererKey>(markdown_renderer);
+    let message = vstack()
+        .test_id("entry-message")
+        .fill_width()
+        .min_width(0)
+        .align(Align::Start);
     let Some((document, shell, entry)) = assistant else {
         return message.child(stream::user_bubble_content(
-            octara_markdown::markdown(b, source).test_id(source_id),
+            octara_markdown::markdown(b, source)
+                .fill_width()
+                .min_width(0)
+                .test_id(source_id),
         ));
     };
     let initial = b.read(source);
@@ -1443,6 +1498,8 @@ fn message(
                 ..Default::default()
             },
         )
+        .fill_width()
+        .min_width(0)
         .test_id(source_id),
     )
 }
