@@ -72,6 +72,43 @@ impl ProcManager {
             .map_err(host_error)
     }
 
+    pub(super) async fn set_local_host_label(&self, label: String) -> Result<()> {
+        let endpoint = self.exec_endpoint().ok_or_else(unavailable)?;
+        if !endpoint.can_edit_name() {
+            return Err(GateError::Unsupported(
+                "Host name is set in its provisioned configuration".into(),
+            )
+            .into());
+        }
+        if !HostProfile::valid_name(&label) {
+            return Err(GateError::InvalidRequest(
+                "Use 1–63 ASCII letters, digits, hyphens or underscores. Start with a letter or digit.".into(),
+            ).into());
+        }
+        let state = self.state.lock().await;
+        state.ensure_writer()?;
+        let previous = state.local_host_contact()?;
+        if previous.profile.name == label {
+            return Ok(());
+        }
+        let mut contacts = state.store.host_contacts().await?;
+        if contacts.iter().any(|contact| {
+            contact.host_id != previous.host_id && contact.profile.name.eq_ignore_ascii_case(&label)
+        }) {
+            return Err(GateError::AlreadyExists.into());
+        }
+        let mut profile = previous.profile;
+        profile.name = label;
+        let issued_ms = self.now().max(previous.issued_ms.saturating_add(1));
+        let updated = endpoint
+            .signed_contact(profile, previous.pinned_endpoint, issued_ms)
+            .map_err(host_error)?;
+        state.store.put_host_contact(&updated).await?;
+        contacts.retain(|contact| contact.host_id != updated.host_id);
+        contacts.push(updated);
+        endpoint.replace_contacts(contacts).map_err(host_error)
+    }
+
     pub(crate) async fn remove_host_contact(&self, host: HostId) -> Result<()> {
         let endpoint = self.exec_endpoint().ok_or_else(unavailable)?;
         let state = self.state.lock().await;

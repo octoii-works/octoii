@@ -11,7 +11,7 @@ use octoii_ai::models::Models;
 use octoii_client::rpc::WindowError;
 use octoii_client::rpc::{ModelChoice, ModelInfo, ModelSelection, RpcCredential, RpcError};
 use octoii_core::{
-    AccountSource, CallerPrincipal, Cascade, DriverAdmission, DriverKind, EntryPage,
+    AccountSource, CallerPrincipal, Cascade, DispatchId, DriverAdmission, DriverKind, EntryPage,
     ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, LocalProcState,
     Operation, ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
     ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SessionId, SessionRecord, SpawnRequest,
@@ -38,6 +38,7 @@ use crate::{
 };
 mod approval_commands;
 mod artifacts;
+mod attachments;
 mod browser_auth;
 mod browser_evidence;
 pub(crate) mod browser_port;
@@ -55,6 +56,7 @@ mod pty_snapshots;
 mod repo_fingerprint;
 mod schedule;
 mod script_approval;
+mod settings;
 mod state;
 mod terminal_activity;
 #[cfg(test)]
@@ -104,6 +106,7 @@ pub(crate) struct ProcManager {
     release_restart: watch::Sender<()>,
     release_install: Mutex<()>,
     exec_endpoint: Option<crate::exec_peer::ExecEndpoint>,
+    started: std::time::Instant,
 }
 
 pub(crate) struct ApprovalDispatchGate {
@@ -274,6 +277,7 @@ impl ProcManager {
             release_restart: watch::channel(()).0,
             release_install: Mutex::new(()),
             exec_endpoint: None,
+            started: std::time::Instant::now(),
         })
     }
 
@@ -451,6 +455,43 @@ impl ProcManager {
         }))
     }
 
+    pub(crate) async fn window_cancel_turn(
+        &self,
+        target: ProcInstance,
+        dispatch: DispatchId,
+        active_window: watch::Receiver<()>,
+    ) -> Result<SyscallReply> {
+        let state = self.state.lock().await;
+        if active_window.has_changed().unwrap_or(true) {
+            return Err(RpcError::Unauthorized);
+        }
+        state.ensure_writer()?;
+        state.authorize_composer(
+            &CallerPrincipal::human_root(),
+            target,
+            Operation::KillProc,
+            self.now(),
+        )?;
+        let record = state.kernel.proc(target)?;
+        state.checkout_generation(record.session_id)?;
+        let Some(StructuredProc::Running {
+            task,
+            dispatch: active,
+            cancel: Some(cancel),
+            ..
+        }) = state.structured.get(&target)
+        else {
+            return Err(GateError::InvalidTransition.into());
+        };
+        if active.id != dispatch || task.is_finished() || state.kernel.is_stopping(target) {
+            return Err(GateError::InvalidTransition.into());
+        }
+        cancel
+            .send(true)
+            .map_err(|_| GateError::InvalidTransition)?;
+        Ok(SyscallReply::Ack)
+    }
+
     pub(crate) async fn call(
         &self,
         principal: &CallerPrincipal,
@@ -484,6 +525,7 @@ impl ProcManager {
                 state.store.set_preferences(&preferences).await?;
                 Ok(SyscallReply::Preferences(preferences))
             }
+            Syscall::Settings { request } => self.settings(principal, request).await,
             Syscall::ScriptEdit { path, contents } => {
                 self.state
                     .lock()

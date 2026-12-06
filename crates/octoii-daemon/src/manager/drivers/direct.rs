@@ -4,20 +4,23 @@ use std::{
 };
 
 use octoii_core::{
-    DirectProvider, DispatchId, EntryBody, EntryId, ExecState, FileEdit, FilePatch, FinishedRun,
-    InspectOp, InteractionKind, InteractionPrompt, MessageRole, NoticeKind, PlanStep, ProcAction,
-    RunBuffer, RunId, StatusEntry, TextKind,
+    DirectProvider, EntryBody, EntryId, ExecState, FileEdit, FilePatch, FinishedRun, InspectOp,
+    InteractionKind, InteractionPrompt, MessageRole, NoticeKind, PlanStep, ProcAction, RunBuffer,
+    StatusEntry, TextKind,
 };
 use octoii_harness_claude::ClaudeAdapter;
 use octoii_harness_codex::CodexAdapter;
 use octoii_harness_core::{
-    AccountStatus, HarnessAdapter, McpStdio, OpenSession, SessionContinuation, StartTurn,
-    TurnCorrelation, TurnEventKind,
+    AccountStatus, Control, ControlRequest, HarnessAdapter, HarnessControl, McpStdio, OpenSession,
+    SessionContinuation, StartTurn, TurnCorrelation, TurnEventKind,
 };
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::{hub::entry_stream::Publisher, state::host_error};
 use octoii_client::rpc::RpcError;
+
+use super::Turn;
 
 pub(crate) struct DirectSession {
     adapter: Box<dyn HarnessAdapter>,
@@ -114,13 +117,22 @@ impl DirectSession {
         self.handle.clone()
     }
 
-    pub(crate) async fn run(
-        &self,
-        id: RunId,
-        dispatch: DispatchId,
-        prompt: String,
-        live: &Publisher,
-    ) -> FinishedRun {
+    pub(super) fn can_interrupt(&self) -> bool {
+        self.adapter
+            .capabilities()
+            .controls
+            .contains(&HarnessControl::Interrupt)
+    }
+
+    pub(super) async fn run_turn(&self, turn: Turn) -> FinishedRun {
+        let Turn {
+            id,
+            dispatch,
+            prompt,
+            live,
+            cancel,
+            ..
+        } = turn;
         let correlation = TurnCorrelation {
             provider_handle: self.handle.clone(),
             logical_turn_id: id.0.clone(),
@@ -134,7 +146,7 @@ impl DirectSession {
             })
             .await
         {
-            Ok(()) => self.collect(&correlation, &mut run, live).await,
+            Ok(()) => self.collect(&correlation, &mut run, &live, cancel).await,
             Err(_) => NoticeKind::Unknown,
         };
         live.emit(
@@ -160,6 +172,41 @@ impl DirectSession {
     }
 
     async fn collect(
+        &self,
+        correlation: &TurnCorrelation,
+        run: &mut RunBuffer,
+        live: &Publisher,
+        cancel: Option<watch::Receiver<bool>>,
+    ) -> NoticeKind {
+        let events = self.collect_events(correlation, run, live);
+        let Some(mut cancel) = cancel else {
+            return events.await;
+        };
+        tokio::pin!(events);
+        tokio::select! {
+            biased;
+            status = &mut events => status,
+            requested = async { cancel.wait_for(|requested| *requested).await.is_ok() } => {
+                if !requested {
+                    return events.await;
+                }
+                // Keep polling the same stream to the provider's terminal event.
+                let (status, result) = tokio::join!(
+                    events,
+                    self.adapter.control(ControlRequest {
+                        correlation: correlation.clone(),
+                        control: Control::Interrupt,
+                    }),
+                );
+                if let Err(error) = result {
+                    tracing::debug!(%error, "Direct turn interrupt was not confirmed");
+                }
+                status
+            }
+        }
+    }
+
+    async fn collect_events(
         &self,
         correlation: &TurnCorrelation,
         run: &mut RunBuffer,

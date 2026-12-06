@@ -200,6 +200,26 @@ impl WindowService {
                     )
                     .await,
             ),
+            RpcCall::WindowSendAttachments {
+                target,
+                text,
+                attachments,
+            } if window.is_some() => RpcFrame::syscall(
+                self.runtime
+                    .send_attachments(&CallerPrincipal::human_root(), target, text, attachments)
+                    .await,
+            ),
+            RpcCall::WindowCancelTurn { target, dispatch } => {
+                let result = match window.and_then(|token| self.viewer_lifetime(&token)) {
+                    Some(active) => {
+                        self.runtime
+                            .window_cancel_turn(target, dispatch, active)
+                            .await
+                    }
+                    None => Err(RpcError::Unauthorized),
+                };
+                RpcFrame::syscall(result)
+            }
             RpcCall::WindowConfigure {
                 target,
                 work_mode,

@@ -10,12 +10,12 @@ description = "Octoii's native macOS desktop app."
 [target.'cfg(target_os = "macos")'.dependencies]
 clap.workspace = true
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSApplication", "NSWindow"] }
 octara.workspace = true
 octara-host-native.workspace = true
 octara-inspect.workspace = true
 octara-kit.workspace = true
-octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store", "webview", "notifications", "desktop-shell"] }
+octara-modules = { workspace = true, features = ["platform", "biometrics", "haptics", "secure-store", "webview", "notifications", "desktop-shell", "picker"] }
 octara-render-metal.workspace = true
 octara-pipeline.workspace = true
 octara-render.workspace = true
@@ -42,3 +42,6 @@ path = "src/native_smoke.rs"
 
 [lints]
 workspace = true
+
+[package.metadata.octara]
+entry = "octoii_desktop::startup"

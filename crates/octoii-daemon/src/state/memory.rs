@@ -459,6 +459,52 @@ impl StateStore {
         }
     }
 
+    pub(crate) async fn archive_unused_memory(
+        &mut self,
+        scopes: &[MemoryScope],
+        now_ms: u64,
+    ) -> Result<u32> {
+        const LIMIT: u32 = 256;
+        let volume = Volume::Memory;
+        let view = self.volumes.open_view(volume).await?;
+        let mut writes = Vec::new();
+        let mut archived = 0;
+        'scopes: for &scope in scopes {
+            for mut row in scan_scope(&view, self.memory.host, scope).await? {
+                let note = &mut row.summary;
+                if note.pinned
+                    || note.archived_at_ms.is_some()
+                    || note.last_hit_at_ms != 0
+                    || now_ms.saturating_sub(note.updated_at_ms) < ARCHIVE_AGE_MS
+                {
+                    continue;
+                }
+                let index = key(INDEX, self.memory.host, scope, &note.id);
+                if self
+                    .memory
+                    .hits
+                    .get(&index)
+                    .is_some_and(|hit| hit.revision == note.updated_at_ms)
+                {
+                    continue;
+                }
+                note.archived_at_ms = Some(now_ms);
+                writes.push(put(index, &row)?);
+                archived += 1;
+                if archived == LIMIT {
+                    break 'scopes;
+                }
+            }
+        }
+        if archived > 0 {
+            let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+            self.volumes
+                .commit(volume, &lease, Some(view.cursor()), writes)
+                .await?;
+        }
+        Ok(archived)
+    }
+
     async fn maintain_memory_page(&mut self, now_ms: u64) -> Result<()> {
         let volume = Volume::Memory;
         let view = self.volumes.open_view(volume).await?;

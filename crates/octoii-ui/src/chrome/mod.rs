@@ -16,16 +16,21 @@ use octoii_client::rpc::{
     PaneRef, WindowCommand, WindowError, WindowMode, WindowReply, WindowSnapshot, WindowStatus,
 };
 use octoii_core::browser::BrowserHandle;
-use octoii_core::{BlockKind, BlockRef, HostId, ProcInstance, ProcRecord, SessionId, WorkspaceId};
+use octoii_core::{
+    BlockKind, BlockRef, DispatchId, HostId, ProcInstance, ProcRecord, SessionAddr, SessionId,
+    WorkspaceId,
+};
 
 use crate::{
     approval::{self, HostSecuritySurface},
+    design::appearance::{ClientAppearancePrefs, ToolbarLayout},
     model::{
         Action, Catalog, ChromeMode, HostEffect, Overlay, Pane, PaneContent, Peek, RadarFilter,
         RadarStatus, RunMode, SplitAxis, SplitTree, TerminalPresentation, WindowState, Workspace,
         WorkspacePrefs,
     },
     picker,
+    settings::SettingsPage,
     surface::{
         self,
         doc::{self, AgentDocument, caption, card},
@@ -33,6 +38,7 @@ use crate::{
 };
 
 mod tools;
+pub(crate) use tools::ComposerMemoryScope;
 pub use tools::{ToolCall, complete_tool, disconnect_tools, publish_schedules};
 mod browser;
 pub(crate) use browser::may_release;
@@ -185,6 +191,9 @@ pub(crate) struct Shell {
     pub(crate) query: Signal<String>,
     pub(crate) filter: Signal<RadarFilter>,
     pub(crate) picker_selection: Signal<usize>,
+    pub(crate) appearance: Signal<ClientAppearancePrefs>,
+    pub(crate) sidebar_filter: Signal<bool>,
+    sidebar_width_changed: Signal<Option<u16>>,
     document: AgentDocument,
     selection: Signal<Option<AnchoredDraft>>,
     pub(crate) browser_ui: Signal<browser::BrowserUi>,
@@ -228,6 +237,7 @@ impl ConfiguredShortcut {
         crate::model::ActionMeta {
             source: crate::model::BindingSource::UserConfig { line: self.line },
             shortcut: None,
+            shortcut_aliases: &[],
             ..*self.action.meta()
         }
     }
@@ -251,6 +261,16 @@ impl Submission {
 /// Explicit user gestures consumed by the authenticated native host.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
+    AddWorkspace,
+    SetToolbarLayout {
+        layout: ToolbarLayout,
+    },
+    SetSidebarWidth {
+        width: u16,
+    },
+    OpenSettings {
+        page: SettingsPage,
+    },
     Tool(ToolCall),
     OpenBrowserEvidence {
         block: BlockRef,
@@ -274,6 +294,14 @@ pub enum Intent {
     Send {
         instance: ProcInstance,
         text: String,
+        attachments: Vec<octoii_client::rpc::ComposerAttachment>,
+    },
+    PickAttachments {
+        instance: ProcInstance,
+    },
+    CancelTurn {
+        instance: ProcInstance,
+        dispatch: DispatchId,
     },
     Configure {
         instance: ProcInstance,
@@ -301,6 +329,7 @@ pub struct WindowMount {
     terminal: Option<Rc<TerminalRenderer>>,
     browser: Option<Rc<BrowserRenderer>>,
     host: HostId,
+    appearance: ClientAppearancePrefs,
 }
 
 pub(crate) type TerminalRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El;
@@ -313,11 +342,17 @@ impl Default for WindowMount {
             terminal: None,
             browser: None,
             host: HostId::from_verification_bytes([0; 32]),
+            appearance: ClientAppearancePrefs::default(),
         }
     }
 }
 
 impl WindowMount {
+    pub fn with_appearance(mut self, prefs: ClientAppearancePrefs) -> Self {
+        self.appearance = prefs;
+        self
+    }
+
     pub fn with_terminal(
         mut self,
         renderer: impl for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El + 'static,
@@ -355,8 +390,12 @@ impl WindowMount {
 pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
     let snapshot = b.signal(WindowSnapshot::default());
     let intent = b.signal(None);
+    let mut state = State::default();
+    state
+        .window
+        .set_navigation_mode(navigation_mode(mount.appearance.toolbar_layout));
     let shell = Shell {
-        state: b.signal(State::default()),
+        state: b.signal(state),
         terminals: b.signal(BTreeMap::new()),
         models: b.signal(BTreeMap::new()),
         snapshot,
@@ -364,6 +403,9 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         query: b.signal(String::new()),
         filter: b.signal(RadarFilter::default()),
         picker_selection: b.signal(0),
+        appearance: b.signal(mount.appearance.clone()),
+        sidebar_filter: b.signal(false),
+        sidebar_width_changed: b.signal(None),
         document: AgentDocument::new(b, snapshot, intent),
         selection: b.signal(None),
         browser_ui: b.signal(browser::BrowserUi::default()),
@@ -409,22 +451,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         .min_height(0)
         .test_id("octoii-window")
         .child(shell.context_shortcuts())
-        .child(shell.titlebar(b))
-        .child(
-            hstack()
-                .grow(1.)
-                .min_height(0)
-                .min_width(0)
-                .child(shell.sidebar())
-                .child(
-                    vstack()
-                        .grow(1.)
-                        .min_width(0)
-                        .min_height(0)
-                        .child(shell.canvas(mount.clone())),
-                )
-                .child(shell.tool_pane()),
-        )
+        .child(shell.workspace(b, mount.clone()))
         .child(shell.approval_status(b))
         .child(shell.citation_actions())
         .child(shell.draft_view())
@@ -448,6 +475,28 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
     approval::security_sheet(root, b, shell.security)
 }
 
+fn navigation_mode(layout: ToolbarLayout) -> ChromeMode {
+    match layout {
+        ToolbarLayout::Left | ToolbarLayout::Right => ChromeMode::Sidebar {
+            collapsed: false,
+            radar_only: false,
+        },
+        ToolbarLayout::Above | ToolbarLayout::Below => ChromeMode::TopTabs,
+    }
+}
+
+pub fn update_appearance(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    prefs: ClientAppearancePrefs,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| shell.apply_appearance(w, prefs))
+}
+
 /// Builds grouping metadata on demand. Process and Session rows are borrowed from
 /// the verified read view, and there is no mirror of this catalog in the window.
 fn catalog<T>(
@@ -456,7 +505,7 @@ fn catalog<T>(
     local: HostId,
     f: impl FnOnce(Catalog<'_>) -> T,
 ) -> T {
-    let mut hosts = BTreeMap::from([(local, "This Mac")]);
+    let mut hosts = BTreeMap::from([(local, "This device")]);
     let mut workspaces = BTreeMap::new();
     for session in &snapshot.sessions {
         let mut has_proc = false;
@@ -509,6 +558,36 @@ fn catalog<T>(
 }
 
 impl Shell {
+    fn apply_appearance(self, w: &mut WriteCx<'_>, mut prefs: ClientAppearancePrefs) {
+        prefs.normalize();
+        if w.with(self.appearance, |old| {
+            old.toolbar_layout != prefs.toolbar_layout
+        }) {
+            let mut state = w.get(self.state);
+            state
+                .window
+                .set_navigation_mode(navigation_mode(prefs.toolbar_layout));
+            w.set_if_changed(self.state, state);
+        }
+        w.set_if_changed(self.appearance, prefs);
+    }
+
+    fn set_toolbar_layout(self, w: &mut WriteCx<'_>, layout: ToolbarLayout) {
+        self.close_overlay(w);
+        if self.post(w, Intent::SetToolbarLayout { layout }) {
+            let mut prefs = w.get(self.appearance);
+            prefs.toolbar_layout = layout;
+            let mut state = w.get(self.state);
+            state.window.set_navigation_mode(navigation_mode(layout));
+            w.set_if_changed(self.state, state);
+            w.set_if_changed(self.appearance, prefs);
+        }
+    }
+
+    pub(crate) fn host(self) -> HostId {
+        self.host
+    }
+
     pub(crate) fn post(self, w: &mut WriteCx<'_>, intent: Intent) -> bool {
         if w.with(self.security, Option::is_some) || w.with(self.intent, Option::is_some) {
             return false;
@@ -548,7 +627,15 @@ impl Shell {
     pub(crate) fn close_overlay(self, w: &mut WriteCx<'_>) {
         let mut state = w.get(self.state);
         state.window.close_overlay();
+        w.set_if_changed(self.placement, None);
         w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn open_settings(self, w: &mut WriteCx<'_>, page: SettingsPage) {
+        if !w.with(self.security, Option::is_some) {
+            self.close_overlay(w);
+            self.post(w, Intent::OpenSettings { page });
+        }
     }
 
     pub(crate) fn open_directive_diff(
@@ -699,6 +786,21 @@ impl Shell {
         if w.with(self.security, Option::is_some) {
             return;
         }
+        match action {
+            Action::OpenSettings => return self.open_settings(w, SettingsPage::General),
+            Action::InterfaceSettings => return self.open_settings(w, SettingsPage::Interface),
+            Action::RemoteHosts => return self.open_settings(w, SettingsPage::RemoteHosts),
+            Action::AddWorkspace => {
+                self.close_overlay(w);
+                self.post(w, Intent::AddWorkspace);
+                return;
+            }
+            Action::ToolbarAbove => return self.set_toolbar_layout(w, ToolbarLayout::Above),
+            Action::ToolbarLeft => return self.set_toolbar_layout(w, ToolbarLayout::Left),
+            Action::ToolbarRight => return self.set_toolbar_layout(w, ToolbarLayout::Right),
+            Action::ToolbarBelow => return self.set_toolbar_layout(w, ToolbarLayout::Below),
+            _ => {}
+        }
         if let Action::OpenBrowserEvidence { block } = action {
             self.open_browser_evidence(w, block);
             return;
@@ -784,10 +886,46 @@ impl Shell {
             w.set(self.query, String::new());
             w.set(self.picker_selection, 0);
         }
+        if state.window.overlay() != Some(Overlay::GoToAnything) {
+            w.set_if_changed(self.placement, None);
+        }
         w.set_if_changed(self.state, state);
     }
 
+    pub(crate) fn choose_published_proc(
+        self,
+        w: &mut WriteCx<'_>,
+        addr: SessionAddr,
+        instance: ProcInstance,
+    ) {
+        let proc = w.with(self.snapshot, |snapshot| {
+            if snapshot.unavailable || !snapshot.sessions.iter().any(|row| row.id == addr.session) {
+                return None;
+            }
+            let records = || {
+                snapshot
+                    .processes
+                    .iter()
+                    .filter(|proc| proc.host == addr.host && proc.id == instance.proc_id)
+            };
+            let proc = records().max_by_key(|proc| proc.instance_gen)?;
+            (proc.instance() == instance
+                && proc.session_id == addr.session
+                && records()
+                    .filter(|proc| proc.instance() == instance)
+                    .nth(1)
+                    .is_none())
+            .then(|| proc.clone())
+        });
+        if let Some(proc) = proc {
+            self.choose_proc(w, &proc);
+        }
+    }
+
     pub(crate) fn choose_proc(self, w: &mut WriteCx<'_>, proc: &ProcRecord) {
+        if w.with(self.security, Option::is_some) {
+            return;
+        }
         let mut state = w.get(self.state);
         let place = w.get(self.placement);
         w.set_if_changed(self.placement, None);
@@ -821,13 +959,18 @@ impl Shell {
                 .window
                 .layouts()
                 .iter()
+                .filter(|layout| layout.host == proc.host)
                 .flat_map(|layout| layout.tree.panes())
-                .find(|pane| pane.content.instance == Some(proc.instance()))
+                .find(|pane| {
+                    pane.content.block.session_id == proc.session_id
+                        && pane.content.instance == Some(proc.instance())
+                })
                 .map(|pane| pane.id);
             if let Some(id) = id {
                 state.window.activate_session(proc.host, proc.session_id);
                 state.window.focus_local(id);
             } else {
+                self.close_tool_peek(w);
                 state.inline_diff = None;
                 state.window.set_peek(Some(Peek {
                     host: proc.host,
@@ -840,6 +983,13 @@ impl Shell {
     }
 
     pub(crate) fn choose_session(self, w: &mut WriteCx<'_>, session: SessionId) {
+        if w.with(self.security, Option::is_some)
+            || !w.with(self.snapshot, |snapshot| {
+                !snapshot.unavailable && snapshot.sessions.iter().any(|row| row.id == session)
+            })
+        {
+            return;
+        }
         let mut state = w.get(self.state);
         let primary = w.with(self.snapshot, |snapshot| {
             snapshot
@@ -861,7 +1011,82 @@ impl Shell {
                 .window
                 .mount_resolved(host, session, content_for(&proc), None, true);
         }
+        state.window.close_overlay();
+        w.set_if_changed(self.placement, None);
         w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn new_session_in(self, w: &mut WriteCx<'_>, host: HostId, workspace: WorkspaceId) {
+        if host != self.host || w.with(self.security, Option::is_some) {
+            return;
+        }
+        let terminals = w.get(self.terminals);
+        let cwd = w.with(self.snapshot, |snapshot| {
+            if snapshot.unavailable {
+                return None;
+            }
+            catalog(snapshot, &terminals, self.host, |catalog| {
+                let row = catalog
+                    .workspaces
+                    .iter()
+                    .find(|row| row.host == host && row.id == workspace)?;
+                Some((!row.cwd.is_empty()).then(|| row.cwd.to_owned()))
+            })
+        });
+        if let Some(cwd) = cwd {
+            let prefs = w.with(self.state, |state| {
+                state.prefs.get(&workspace).cloned().unwrap_or_default()
+            });
+            self.post(
+                w,
+                Intent::NewSession {
+                    workspace,
+                    cwd,
+                    prefs,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn session_selected(self, r: &mut ReadCx<'_>, session: SessionId) -> bool {
+        r.with(self.state, |state| {
+            state.window.active_session() == Some(session)
+        })
+    }
+
+    pub(crate) fn open_session_tiles(self, r: &mut ReadCx<'_>) -> Vec<picker::SessionTile> {
+        let state = r.get(self.state);
+        let terminals = r.get(self.terminals);
+        r.with(self.snapshot, |snapshot| {
+            let tiles = catalog(snapshot, &terminals, self.host, |catalog| {
+                picker::session_tiles(catalog, &state.window)
+            })
+            .into_iter()
+            .map(|tile| (tile.session, tile))
+            .collect::<BTreeMap<_, _>>();
+            state
+                .window
+                .open_sessions()
+                .iter()
+                .filter_map(|id| tiles.get(id).cloned())
+                .collect()
+        })
+    }
+
+    pub(crate) fn sidebar_groups(self, r: &mut ReadCx<'_>) -> Vec<picker::Group> {
+        let mut state = r.get(self.state);
+        state.window.close_overlay();
+        let filter = if self.radar_sidebar(r) || r.get(self.sidebar_filter) {
+            r.get(self.filter)
+        } else {
+            RadarFilter::default()
+        };
+        let terminals = r.get(self.terminals);
+        r.with(self.snapshot, |snapshot| {
+            catalog(snapshot, &terminals, self.host, |catalog| {
+                picker::groups(catalog, &state.window, &filter)
+            })
+        })
     }
 
     pub(crate) fn navigation(self, r: &mut ReadCx<'_>, query: String) -> Vec<picker::Group> {
@@ -876,9 +1101,11 @@ impl Shell {
         })
     }
 
-    fn show_picker(self, w: &mut WriteCx<'_>, place: BlockPlacement) {
-        w.set(self.placement, Some(place));
-        self.run(w, Action::GoToAnything);
+    pub(crate) fn show_picker(self, w: &mut WriteCx<'_>, place: BlockPlacement) {
+        if !w.with(self.security, Option::is_some) {
+            w.set(self.placement, Some(place));
+            self.run(w, Action::GoToAnything);
+        }
     }
 }
 
@@ -1014,11 +1241,7 @@ pub fn display_command(
             }
             WindowCommand::ToggleFocus { scope, focus } => {
                 state.check_scope(scope)?;
-                let chrome = match state.window.chrome() {
-                    ChromeMode::Focus { .. } => ChromeMode::TopTabs,
-                    _ => ChromeMode::Focus { follow: false },
-                };
-                state.window.set_chrome(chrome);
+                state.window.toggle_focus();
                 state.follow_scope = None;
                 focus
             }
@@ -1271,11 +1494,23 @@ pub fn take_intent(
             w.set(shell.intent, None);
             return Some(intent);
         }
+        if let Some(width) = w.get(shell.sidebar_width_changed) {
+            w.set(shell.sidebar_width_changed, None);
+            return Some(Intent::SetSidebarWidth { width });
+        }
         shell
             .take_browser_intent(w)
             .or_else(|| shell.take_tool(w).map(Intent::Tool))
             .or_else(|| shell.take_notification(w))
     })
+}
+
+pub fn write_notice(mount: &WindowMount, w: &mut WriteCx<'_>, window: WindowId, notice: String) {
+    if w.window_id() == Some(window)
+        && let Some(shell) = mount.get(window)
+    {
+        w.set_if_changed(shell.notice, Some(notice));
+    }
 }
 
 pub fn show_notice(
@@ -1305,6 +1540,32 @@ pub fn complete_send(
     app.update_window(window, |w| {
         shell.document.complete_send(w, instance, result.is_ok());
         w.set_if_changed(shell.notice, result.err());
+    })
+}
+
+pub fn complete_attachment_pick(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    instance: ProcInstance,
+    result: Result<Vec<octoii_client::rpc::ComposerAttachment>, String>,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        match shell
+            .document
+            .complete_attachment_pick(w, shell, instance, result)
+        {
+            Ok(true) => {
+                w.set_if_changed(shell.notice, None);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                w.set_if_changed(shell.notice, Some(error));
+            }
+        }
     })
 }
 
@@ -1442,7 +1703,7 @@ pub fn capture_pane(
         pane.kind,
         BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Agent(_)
     ) {
-        let [node] = tree.test_ids(&pane_test_id("mounted-block", pane)) else {
+        let [node] = tree.test_ids(&pane_test_id("capture-block", pane)) else {
             return Err(WindowError::CaptureUnavailable);
         };
         return safe(*node).then_some(*node).ok_or(WindowError::PaneChanged);
@@ -1616,79 +1877,137 @@ impl Shell {
         w.get(self.selection)
     }
 
+    pub(crate) fn citation_composer_tray(self, session: SessionId, instance: ProcInstance) -> View {
+        show(
+            move |r| {
+                r.with(self.draft, |draft| {
+                    draft.as_ref().is_some_and(|draft| {
+                        draft.pane.block.session_id == session && draft.owner() == instance
+                    })
+                })
+            },
+            move |_| self.citation_controls(),
+        )
+    }
+
     fn draft_view(self) -> View {
         show(
-            move |r| r.with(self.draft, Option::is_some),
-            move |_| {
-                let busy = move |r: &mut ReadCx<'_>| r.with(self.submission, Submission::busy);
-                vstack()
-                    .test_id("citation-draft")
-                    .child(
-                        text(move |r: &mut ReadCx<'_>| {
-                            r.with(self.draft, |draft| {
-                                draft
-                                    .as_ref()
-                                    .map_or_else(String::new, |draft| draft.excerpt.clone())
-                            })
+            move |r| {
+                let Some(draft) = r.get(self.draft) else {
+                    return false;
+                };
+                !r.with(self.state, |state| {
+                    state.window.active_layout().is_some_and(|layout| {
+                        layout.tree.panes().into_iter().any(|pane| {
+                            state.window.zoomed_pane().is_none_or(|id| id == pane.id)
+                                && pane.content.block.session_id == draft.pane.block.session_id
+                                && pane.content.instance == Some(draft.owner())
+                                && matches!(pane.content.kind, BlockKind::Agent(_))
                         })
-                        .truncate(),
-                    )
+                    })
+                })
+            },
+            move |_| {
+                crate::design::stream::reading_axis(
+                    vstack()
+                        .padding(Edges::vertical(12))
+                        .child(self.citation_controls()),
+                )
+            },
+        )
+    }
+
+    fn citation_controls(self) -> El {
+        use crate::design::{composer::attachment_chip, controls::icon_action};
+        use octara_kit::icons::{LINK, X};
+
+        let busy = move |r: &mut ReadCx<'_>| r.with(self.submission, Submission::busy);
+        vstack()
+            .test_id("citation-draft")
+            .fill_width()
+            .min_width(0)
+            .spacing(6)
+            .child(attachment_chip(
+                LINK,
+                caption(move |r: &mut ReadCx<'_>| {
+                    r.with(self.draft, |draft| {
+                        draft
+                            .as_ref()
+                            .map_or_else(String::new, |draft| format!("Cite · {}", draft.excerpt))
+                    })
+                })
+                .min_width(0)
+                .truncate()
+                .sensitive(),
+                icon_action("draft-dismiss", "Remove citation", X, false, move |w| {
+                    if !w.with(self.submission, Submission::busy) {
+                        w.set(self.draft, None);
+                        w.set(self.submission, Submission::Idle);
+                    }
+                })
+                .disabled(busy),
+            ))
+            .child(
+                hstack()
+                    .align(Align::Center)
+                    .min_width(0)
+                    .spacing(6)
                     .child(
                         text_field(self.comment.into())
                             .label("Citation comment")
                             .placeholder("Add a comment")
                             .test_id("citation-draft-comment")
-                            .disabled(busy),
+                            .grow(1.0)
+                            .min_width(0)
+                            .disabled(busy)
+                            .build()
+                            .sensitive(),
                     )
                     .child(
-                        hstack()
-                            .align(Align::Center)
-                            .child(spacer())
-                            .child(
-                                button("Dismiss")
-                                    .ghost()
-                                    .control_size(ControlSize::Small)
-                                    .test_id("draft-dismiss")
-                                    .disabled(busy)
-                                    .on_tap(move |w| {
-                                        w.set(self.draft, None);
-                                        w.set(self.submission, Submission::Idle);
-                                    }),
-                            )
-                            .child(
-                                button("Send citation")
-                                    .control_size(ControlSize::Small)
-                                    .test_id("draft-send")
-                                    .disabled(busy)
-                                    .on_tap(move |w| {
-                                        let Some(mut draft) = w.get(self.draft) else {
-                                            return;
-                                        };
-                                        if w.with(self.submission, Submission::busy) {
-                                            return;
-                                        }
-                                        Arc::make_mut(&mut draft).comment = w.get(self.comment);
-                                        w.set(self.draft, Some(draft));
-                                        w.set(self.submission, Submission::Queued);
-                                    }),
-                            ),
-                    )
-                    .child(
-                        text(move |r: &mut ReadCx<'_>| {
+                        button(move |r: &mut ReadCx<'_>| {
                             r.with(self.submission, |state| match state {
-                                Submission::Failed(error) => error.clone(),
-                                _ => String::new(),
+                                Submission::Queued | Submission::Sending => "Sending…",
+                                Submission::Failed(_) => "Retry citation",
+                                Submission::Idle => "Send citation",
                             })
                         })
-                        .test_id("citation-draft-error")
-                        .visible_when(move |r: &mut ReadCx<'_>| {
-                            r.with(self.submission, |state| {
-                                matches!(state, Submission::Failed(_))
-                            })
+                        .control_size(ControlSize::Small)
+                        .test_id("draft-send")
+                        .disabled(move |r: &mut ReadCx<'_>| {
+                            busy(r) || r.with(self.security, Option::is_some)
+                        })
+                        .on_tap(move |w| {
+                            let Some(mut draft) = w.get(self.draft) else {
+                                return;
+                            };
+                            if w.with(self.submission, Submission::busy)
+                                || w.with(self.security, Option::is_some)
+                            {
+                                return;
+                            }
+                            Arc::make_mut(&mut draft).comment = w.get(self.comment);
+                            w.set(self.draft, Some(draft));
+                            w.set(self.submission, Submission::Queued);
                         }),
-                    )
-            },
-        )
+                    ),
+            )
+            .child(
+                caption(move |r: &mut ReadCx<'_>| {
+                    r.with(self.submission, |state| match state {
+                        Submission::Failed(error) => error.clone(),
+                        _ => String::new(),
+                    })
+                })
+                .test_id("citation-draft-error")
+                .foreground(ColorToken::Danger)
+                .text_wrap(TextWrap::Words)
+                .sensitive()
+                .visible_when(move |r: &mut ReadCx<'_>| {
+                    r.with(self.submission, |state| {
+                        matches!(state, Submission::Failed(_))
+                    })
+                }),
+            )
     }
 }
 

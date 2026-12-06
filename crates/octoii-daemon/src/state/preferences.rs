@@ -1,4 +1,7 @@
-use octoii_core::Preferences;
+use octoii_core::{
+    Preferences,
+    settings::{PreferenceChange, ProviderKey},
+};
 use octoii_script::config::CheckedConfig;
 use octoii_storage::{ReadView, Volume};
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,10 @@ use super::{Result, StateStore, decode, host_error, put};
 const PREFERENCES: &[u8] = b"octoii/preferences/v1";
 const APPROVED_SCRIPTS: &[u8] = b"octoii/approved-scripts/v1";
 
+fn provider_key_path(provider: &str) -> Vec<u8> {
+    format!("octoii/provider-key/v1/{provider}").into_bytes()
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ApprovedScripts {
     pub(crate) config: CheckedConfig,
@@ -15,6 +22,92 @@ pub(crate) struct ApprovedScripts {
 }
 
 impl StateStore {
+    pub(super) async fn enroll_provider_secrets(&mut self, create: bool) -> Result<()> {
+        use super::{StoreHostId, VolumeReadAccess};
+
+        let volume = Volume::Secrets;
+        let id = self.volumes.volume_id(volume);
+        if self.volumes.substrate_mut().is_enrolled(id) {
+            return Ok(());
+        }
+        let grant = if create {
+            self.enrollment.credentials(id.0).map_err(host_error)?
+        } else if let Some(grant) = self
+            .enrollment
+            .existing_credentials(id.0)
+            .map_err(host_error)?
+        {
+            grant
+        } else {
+            return Ok(());
+        };
+        self.volumes.substrate_mut().enroll(
+            volume.spec(StoreHostId(grant.authority)),
+            VolumeReadAccess {
+                volume: id,
+                authority: grant.authority,
+                trusted_roster: grant.trusted_roster,
+                device: grant.device,
+                recipient_seed: &grant.recipient_seed,
+                rosters: &grant.rosters,
+                envelopes: &grant.envelopes,
+                strict: true,
+            },
+            Some(&grant.signer),
+        )?;
+        self.volumes.open_volume(volume).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn provider_key_status(&self, providers: &[&str]) -> Result<Vec<bool>> {
+        let view = match self.volumes.open_view(Volume::Secrets).await {
+            Ok(view) => view,
+            Err(octoii_storage::StoreError::Unauthorized) => {
+                return Ok(vec![false; providers.len()]);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let mut configured = Vec::with_capacity(providers.len());
+        for provider in providers {
+            let value = view.get(&provider_key_path(provider)).await?;
+            configured.push(value.is_some());
+        }
+        Ok(configured)
+    }
+
+    pub(crate) async fn provider_key(&self, provider: &str) -> Result<Option<ProviderKey>> {
+        let view = match self.volumes.open_view(Volume::Secrets).await {
+            Ok(view) => view,
+            Err(octoii_storage::StoreError::Unauthorized) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        view.get(&provider_key_path(provider))
+            .await?
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec())
+                    .map(ProviderKey)
+                    .map_err(|_| host_error("invalid stored provider credential"))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn set_provider_key(
+        &mut self,
+        provider: &str,
+        key: ProviderKey,
+    ) -> Result<()> {
+        self.enroll_provider_secrets(true).await?;
+        self.commit(
+            Volume::Secrets,
+            vec![octoii_storage::WriteOp::Put {
+                key: provider_key_path(provider).into(),
+                value: key.0.into_bytes().into(),
+                blobs: Vec::new(),
+            }],
+        )
+        .await
+    }
+
     pub(crate) async fn preferences(&self) -> Result<Preferences> {
         let view = self.volumes.open_view(Volume::Catalog).await?;
         let preferences: Preferences = view
@@ -35,6 +128,26 @@ impl StateStore {
             vec![put(PREFERENCES.to_vec().into(), preferences)?],
         )
         .await
+    }
+
+    pub(crate) async fn change_preference(&self, change: PreferenceChange) -> Result<Preferences> {
+        let volume = Volume::Catalog;
+        let lease = self.volumes.acquire_lease(volume, super::LEASE_MS).await?;
+        let view = self.volumes.open_view(volume).await?;
+        let mut preferences: Preferences = view
+            .get(PREFERENCES)
+            .await?
+            .as_deref()
+            .map(decode)
+            .transpose()?
+            .unwrap_or_default();
+        change.apply(&mut preferences);
+        preferences.validate()?;
+        let write = put(PREFERENCES.to_vec().into(), &preferences)?;
+        self.volumes
+            .commit(volume, &lease, Some(view.cursor()), vec![write])
+            .await?;
+        Ok(preferences)
     }
 
     pub(crate) async fn approved_scripts(&self) -> Result<Option<ApprovedScripts>> {

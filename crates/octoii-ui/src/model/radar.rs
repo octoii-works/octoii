@@ -251,19 +251,55 @@ impl<'a> Catalog<'a> {
     }
 
     #[cfg(unix)]
-    pub(crate) fn tab_summary(&self, host: HostId, session: SessionId) -> Option<String> {
-        let proc = self
+    pub(crate) fn activity(&self) -> Vec<NavItem> {
+        use std::cmp::Reverse;
+
+        let mut rows: Vec<_> = self
             .current_procs()
             .into_values()
-            .filter(|proc| proc.host == host && proc.session_id == session)
-            .filter(|proc| {
-                !matches!(proc.state, ProcState::Running | ProcState::Idle)
-                    || self
-                        .observation(proc)
-                        .is_some_and(|value| terminal_status(&value.activity).is_some())
+            .map(|proc| (self.status(proc), proc))
+            .filter(|(status, _)| *status != RadarStatus::Idle)
+            .collect();
+        rows.sort_by_key(|&(status, proc)| {
+            (status, Reverse(proc.exited_ms.unwrap_or(proc.created_ms)))
+        });
+        let mut done = 0;
+        rows.into_iter()
+            .filter_map(|(status, proc)| {
+                if status == RadarStatus::Done {
+                    done += 1;
+                    if done > 12 {
+                        return None;
+                    }
+                }
+                let host = self.hosts.iter().find(|(id, _)| *id == proc.host)?.1;
+                let session = self.session_title(proc.host, proc.session_id)?;
+                let title = format!("{} · {}", proc_title(proc), session);
+                let summary = format!("{} · {host}", self.summary(proc, true));
+                Some(NavItem {
+                    target: NavTarget::Proc {
+                        host: proc.host,
+                        instance: proc.instance(),
+                    },
+                    session: proc.session_id,
+                    title,
+                    status,
+                    summary,
+                })
             })
-            .min_by_key(|proc| self.status(proc))?;
-        Some(self.summary(proc, false))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn session_badges(&self) -> BTreeMap<SessionAddr, (RadarStatus, u32)> {
+        let mut badges = BTreeMap::new();
+        for proc in self.current_procs().into_values() {
+            let addr = SessionAddr::new(proc.host, proc.session_id);
+            let badge = badges.entry(addr).or_insert((RadarStatus::Idle, 0));
+            badge.0 = badge.0.min(self.status(proc));
+            badge.1 += 1;
+        }
+        badges
     }
 
     pub fn radar_counts(&self) -> RadarCounts {

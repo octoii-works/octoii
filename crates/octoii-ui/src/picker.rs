@@ -1,22 +1,30 @@
 //! One picker for navigation, radar, and the application action registry.
 
 use octara::{model::input::Chord, prelude::*};
-use octara_kit::{OverlayExt, button, list, list_item, text_field};
-use octoii_core::{HostId, ProcInstance, SessionId, WorkspaceId};
+use octara_kit::{button, headless::PopoverState, icons::PLUS};
+use octoii_client::rpc::BlockPlacement;
+use octoii_core::{HostId, ProcInstance, SessionAddr, SessionId, WorkspaceId};
 
 use crate::{
     chrome::Shell,
+    design::{
+        controls::{ActionTone, action_button, frameless_search, icon_action},
+        navigation::{DeckLayout, DeckStatus, pill_row, session_capsule},
+        overlays::key_hint,
+        surfaces::{FloatingMaterial, floating_panel},
+    },
     model::{
         Action, BindingSource, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus,
-        WindowState, search_actions,
+        SplitAxis, SplitTree, WindowState, search_actions,
     },
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Target {
     Session(SessionId),
-    Proc(ProcInstance),
+    Proc(SessionAddr, ProcInstance),
     Action(Action),
+    Split(BlockPlacement),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -24,6 +32,78 @@ struct Item {
     title: String,
     detail: String,
     target: Target,
+    tile: Option<SessionTile>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionTile {
+    pub(crate) session: SessionId,
+    pub(crate) title: String,
+    deck: DeckLayout,
+    status: Option<DeckStatus>,
+    count: Option<u32>,
+}
+
+pub(crate) fn session_tiles(catalog: Catalog<'_>, window: &WindowState) -> Vec<SessionTile> {
+    let badges = catalog.session_badges();
+    catalog
+        .sessions
+        .iter()
+        .map(|row| {
+            let layout = window
+                .layouts()
+                .iter()
+                .find(|layout| layout.session == row.id);
+            let host = layout.map(|layout| layout.host).or_else(|| {
+                catalog
+                    .workspaces
+                    .iter()
+                    .find(|workspace| workspace.id == row.workspace)
+                    .map(|workspace| workspace.host)
+            });
+            let badge = host
+                .and_then(|host| badges.get(&SessionAddr::new(host, row.id)))
+                .copied();
+            let deck = layout.map_or(DeckLayout::Single, |layout| match &layout.tree {
+                SplitTree::Leaf(_) => DeckLayout::Single,
+                SplitTree::Split {
+                    first,
+                    second,
+                    axis,
+                    ..
+                } => {
+                    if matches!(
+                        (first.as_ref(), second.as_ref()),
+                        (SplitTree::Leaf(_), SplitTree::Leaf(_))
+                    ) {
+                        match axis {
+                            SplitAxis::Horizontal => DeckLayout::SideBySide,
+                            SplitAxis::Vertical => DeckLayout::Stacked,
+                        }
+                    } else {
+                        DeckLayout::Three
+                    }
+                }
+            });
+            let title = layout
+                .and_then(|layout| layout.title.as_deref())
+                .or_else(|| catalog.session_title(host?, row.id))
+                .unwrap_or(&row.title);
+            SessionTile {
+                session: row.id,
+                title: title.to_owned(),
+                deck,
+                status: badge.and_then(|(status, _)| match status {
+                    RadarStatus::Blocked => Some(DeckStatus::Blocked),
+                    RadarStatus::Error => Some(DeckStatus::Error),
+                    RadarStatus::Working => Some(DeckStatus::Working),
+                    RadarStatus::Done => Some(DeckStatus::Done),
+                    RadarStatus::Idle => None,
+                }),
+                count: badge.map(|(_, count)| count),
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -56,6 +136,10 @@ pub(crate) fn groups(
             }
         );
     let query = filter.query.to_lowercase();
+    let tiles: std::collections::BTreeMap<_, _> = session_tiles(catalog, window)
+        .into_iter()
+        .map(|tile| (tile.session, tile))
+        .collect();
     let mut groups = Vec::new();
     for host in window.navigation(catalog, filter) {
         for workspace in host.workspaces {
@@ -70,16 +154,22 @@ pub(crate) fn groups(
                             .find(|layout| layout.session == session)
                             .and_then(|layout| layout.tree.pane(pane))
                             .and_then(|pane| pane.content.instance)
-                            .map_or(Target::Session(session), Target::Proc),
+                            .map_or(Target::Session(session), |instance| {
+                                Target::Proc(SessionAddr::new(host.id, item.session), instance)
+                            }),
                         NavTarget::Session { session, .. } => Target::Session(session),
-                        NavTarget::Proc { instance, .. } if !only_sessions => {
-                            Target::Proc(instance)
+                        NavTarget::Proc { host, instance } if !only_sessions => {
+                            Target::Proc(SessionAddr::new(host, item.session), instance)
                         }
                         _ => return None,
                     };
                     Some(Item {
                         title: item.title,
                         detail: item.summary,
+                        tile: match target {
+                            Target::Session(session) => tiles.get(&session).cloned(),
+                            _ => None,
+                        },
                         target,
                     })
                 })
@@ -132,6 +222,7 @@ pub(crate) fn groups(
                 title: title.into(),
                 detail: String::new(),
                 target: Target::Session(row.id),
+                tile: tiles.get(&row.id).cloned(),
             };
             if let Some(group) = groups.iter_mut().find(|group| {
                 group.workspace == Some(workspace.id)
@@ -156,46 +247,57 @@ pub(crate) fn groups(
 }
 
 pub(crate) fn attach(root: El, b: &mut BuildCx<'_>, shell: Shell) -> El {
-    let open = b.binding(
+    let geometry = b.window_geometry();
+    root.overlay_target(
+        Placement::BELOW.align(Align::Center).gap(8.),
+        move |r: &mut ReadCx<'_>| {
+            Some(AnchorTarget::Point(point(
+                r.get(geometry).size.width / 2.,
+                44.,
+            )))
+        },
         move |r| {
-            matches!(
-                shell.overlay(r),
-                Some(Overlay::QuickSwitch | Overlay::GoToAnything | Overlay::Palette)
-            )
+            !r.with(shell.security, Option::is_some)
+                && matches!(
+                    shell.overlay(r),
+                    Some(Overlay::QuickSwitch | Overlay::GoToAnything | Overlay::Palette),
+                )
         },
-        move |w, open| {
-            if !open {
-                shell.close_overlay(w);
-            }
+        move |_| {
+            vstack()
+                .width(480)
+                .semantic_role(SemanticRole::Dialog)
+                .label("Quick picker")
+                .layer(LayerPolicy::modal(), move |w| shell.close_overlay(w))
+                .child(keyed(
+                    move |r| shell.overlay(r) == Some(Overlay::Palette),
+                    move |b, palette| picker(b, shell, *palette),
+                ))
         },
-    );
-    root.sheet(open, move |sheet| {
-        sheet
-            .title("Quick picker")
-            .content(move |b| picker(b, shell))
-    })
+    )
 }
 
-pub(crate) fn popover(shell: Shell, b: &mut BuildCx<'_>, overlay: Overlay, anchor: El) -> El {
+pub(crate) fn popover(
+    shell: Shell,
+    b: &mut BuildCx<'_>,
+    overlay: Overlay,
+    placement: Placement,
+    anchor: El,
+) -> El {
     let open = b.binding(
-        move |r| shell.overlay(r) == Some(overlay),
+        move |r| shell.overlay(r) == Some(overlay) && !r.with(shell.security, Option::is_some),
         move |w, open| {
             if open {
-                shell.run(
-                    w,
-                    if overlay == Overlay::AllTabs {
-                        Action::AllTabs
-                    } else {
-                        Action::RadarToggle
-                    },
-                );
+                shell.run(w, Action::AllTabs);
             } else if w.read(|r| shell.overlay(r)) == Some(overlay) {
                 shell.close_overlay(w);
             }
         },
     );
-    anchor.popover(open, move |popover| {
-        popover.content(move |b| picker(b, shell))
+    let popup = PopoverState::controlled(open)
+        .focus_trap(FocusTrapFeatures::INITIAL_FOCUS | FocusTrapFeatures::RESTORE_FOCUS);
+    popup.overlay(popup.button(anchor), placement, None, move |b| {
+        popup.panel(picker(b, shell, false))
     })
 }
 
@@ -208,10 +310,14 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
         search_actions(&query)
             .into_iter()
             .filter_map(|meta| {
-                let action = meta.id.parse::<Action>().ok()?;
+                let target = match meta.id {
+                    "pane.split_right" => Target::Split(BlockPlacement::Right),
+                    "pane.split_down" => Target::Split(BlockPlacement::Down),
+                    id => Target::Action(id.parse::<Action>().ok()?),
+                };
                 let user: Vec<_> = shortcuts
                     .iter()
-                    .filter(|shortcut| shortcut.action == action)
+                    .filter(|shortcut| target == Target::Action(shortcut.action.clone()))
                     .filter_map(|shortcut| match shortcut.metadata().source {
                         BindingSource::UserConfig { line } => {
                             Some(format!("{} · Script line {line}", shortcut.chord))
@@ -227,7 +333,8 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                     } else {
                         user.join(" · ")
                     },
-                    target: Target::Action(action),
+                    target,
+                    tile: None,
                 })
             })
             .collect()
@@ -256,6 +363,7 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                     target: Target::Action(Action::OpenBrowserEvidence {
                         block: evidence.artifact.block,
                     }),
+                    tile: None,
                 })
         })
         .collect();
@@ -289,6 +397,7 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
                         title: item.label.clone(),
                         detail: format!("Script · line {}", picker.line),
                         target: Target::Action(item.action.clone()),
+                        tile: None,
                     })
                     .collect();
                 (!items.is_empty()).then(|| Group {
@@ -300,6 +409,14 @@ fn results(shell: Shell, r: &mut ReadCx<'_>) -> Vec<Group> {
             })
             .collect::<Vec<_>>()
     }));
+    if !query.trim().is_empty() {
+        groups.extend(shell.navigation(r, query).into_iter().map(|mut group| {
+            group
+                .items
+                .retain(|item| matches!(item.target, Target::Session(_) | Target::Proc(..)));
+            group
+        }));
+    }
     groups
 }
 
@@ -338,7 +455,8 @@ fn approved_shortcut_uses_one_palette_row_with_its_user_line_and_chord() {
         .unwrap();
 }
 
-fn picker(b: &mut BuildCx<'_>, shell: Shell) -> El {
+#[ui]
+fn picker(b: &mut BuildCx<'_>, shell: Shell, palette: bool) -> El {
     picker_keys(b, shell);
     let query = b.binding(
         move |r| r.get(shell.query),
@@ -347,16 +465,32 @@ fn picker(b: &mut BuildCx<'_>, shell: Shell) -> El {
             w.set_if_changed(shell.picker_selection, 0);
         },
     );
-    vstack()
+    let theme = b.read(|r| {
+        r.with(shell.appearance, |prefs| {
+            prefs.design_theme(ColorScheme::Light)
+        })
+    });
+    let body = vstack()
         .test_id("quick-picker")
         .min_width(0)
         .min_height(0)
-        .child(
-            text_field(query)
-                .label("Search")
-                .placeholder("Search")
-                .autofocus(),
-        )
+        .padding(12)
+        .spacing(8)
+        .child(frameless_search(
+            b,
+            if palette {
+                "palette-search"
+            } else {
+                "picker-search"
+            },
+            if palette {
+                "Search commands and sessions"
+            } else {
+                "Search sessions and processes"
+            },
+            "Search",
+            query,
+        ))
         .child(show(
             move |r| shell.overlay(r) == Some(Overlay::AllTabs),
             move |_| {
@@ -365,13 +499,33 @@ fn picker(b: &mut BuildCx<'_>, shell: Shell) -> El {
                     .on_tap(move |w| shell.run(w, Action::LayoutToggle))
             },
         ))
-        .child(show(
-            move |r| shell.overlay(r) == Some(Overlay::Radar),
-            move |_| chips(shell),
-        ))
         .child(rows(b, shell, true))
+        .child(palette.then(|| {
+            hstack()
+                .min_height(30)
+                .align(Align::Center)
+                .wrap(FlexWrap::Wrap)
+                .spacing(12)
+                .select_none()
+                .child(key_hint("palette-rebind-key", "⌘↩", "Change keybinding"))
+                .child(key_hint("palette-action-key", "↩", "Action"))
+                .child(key_hint("palette-dismiss-key", "Esc", "Dismiss"))
+        }));
+    floating_panel(
+        if palette {
+            "command-palette"
+        } else {
+            "navigation-picker"
+        },
+        theme,
+        FloatingMaterial::Thick,
+        body,
+    )
+    .width(480)
+    .min_width(0)
 }
 
+#[ui]
 pub(crate) fn navigation(b: &mut BuildCx<'_>, shell: Shell) -> El {
     let search = b.binding(
         move |r| r.with(shell.filter, |filter| filter.query.clone()),
@@ -383,19 +537,81 @@ pub(crate) fn navigation(b: &mut BuildCx<'_>, shell: Shell) -> El {
     );
     vstack()
         .min_height(0)
+        .padding(Edges::horizontal(4))
         .child(show(
-            move |r| shell.radar_sidebar(r),
-            move |_| {
+            move |r| shell.radar_sidebar(r) || r.get(shell.sidebar_filter),
+            move |b| {
                 vstack()
-                    .child(
-                        text_field(search)
-                            .label("Filter radar")
-                            .placeholder("Filter radar"),
-                    )
-                    .child(chips(shell))
+                    .padding(Edges::xy(8, 4))
+                    .child(frameless_search(
+                        b,
+                        "sidebar-search",
+                        "Filter sessions",
+                        "Filter",
+                        search,
+                    ))
+                    .child(show(move |r| shell.radar_sidebar(r), move |_| chips(shell)))
             },
         ))
         .child(rows(b, shell, false))
+        .child(show(
+            move |r| {
+                r.with(shell.snapshot, |snapshot| {
+                    !snapshot.unavailable && snapshot.sessions.is_empty()
+                })
+            },
+            move |_| {
+                action_button(
+                    "sidebar-add-folder",
+                    "Add folder…",
+                    ActionTone::Subtle,
+                    move |w| shell.run(w, Action::AddWorkspace),
+                )
+            },
+        ))
+}
+
+#[ui]
+pub(crate) fn session_strip(b: &mut BuildCx<'_>, shell: Shell) -> El {
+    let tabs = b.derive_list(move |r| {
+        shell
+            .open_session_tiles(r)
+            .into_iter()
+            .map(|tile| (tile.session, tile))
+            .collect::<Vec<_>>()
+    });
+    hstack()
+        .test_id("session-strip")
+        .label("Open sessions")
+        .scroll(Axis::Horizontal)
+        .min_width(0)
+        .max_width(520)
+        .align(Align::Center)
+        .spacing(4)
+        .child(each(tabs, move |_, &session, tile| {
+            hstack().child(keyed(
+                move |r| TileKey(r.get(tile)),
+                move |_, TileKey(tile)| {
+                    session_capsule(
+                        &format!("session-tab-{session}"),
+                        &tile.title,
+                        tile.deck,
+                        tile.status,
+                        move |r: &mut ReadCx<'_>| shell.session_selected(r, session),
+                        move |w| shell.choose_session(w, session),
+                    )
+                },
+            ))
+        }))
+}
+
+#[derive(PartialEq)]
+struct TileKey(SessionTile);
+
+impl std::fmt::Display for TileKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("session-tile")
+    }
 }
 
 fn chips(shell: Shell) -> El {
@@ -432,73 +648,173 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
         if overlay {
             results(shell, r)
         } else {
-            {
-                let query = if shell.radar_sidebar(r) {
-                    r.with(shell.filter, |filter| filter.query.clone())
-                } else {
-                    String::new()
-                };
-                shell.navigation(r, query)
-            }
+            shell.sidebar_groups(r)
         }
     });
-    list()
+    let mut list = vstack()
+        .semantic_role(SemanticRole::List)
         .label(if overlay {
             "Results"
         } else {
             "Sessions and processes"
         })
-        .grow(1.)
         .min_height(0)
-        .scroll(Axis::Vertical)
-        .empty(bind(move |r: &mut ReadCx<'_>| {
-            r.with(groups, |groups| {
-                groups.iter().all(|group| group.items.is_empty())
-            })
-        }))
-        .empty_view(text("No matches"))
-        .child(keyed(
-            move |r| Rows(r.get(groups)),
-            move |b, rows| {
-                let mut index = 0;
-                let mut tree = vstack();
-                let mut previous_host = None;
-                for group in &rows.0 {
-                    if let Some((host, label)) = &group.host
-                        && Some(*host) != previous_host
-                    {
-                        tree = tree.child(text(label.clone()).level(2));
-                        previous_host = Some(*host);
-                    }
-                    if !group.heading.is_empty() {
-                        tree = tree.child(text(group.heading.clone()).font(Font::Subheadline));
-                    }
-                    for item in &group.items {
-                        let target = item.target.clone();
-                        let row_index = index;
-                        tree = tree.child(
-                            list_item(vstack().child(text(item.title.clone()).truncate()).child(
-                                (!item.detail.is_empty()).then(|| {
-                                    text(item.detail.clone()).font(Font::Caption).truncate()
-                                }),
-                            ))
-                            .selected(bind(move |r: &mut ReadCx<'_>| {
-                                overlay && r.get(shell.picker_selection) == row_index
-                            }))
-                            .on_tap(move |w| activate(shell, w, target.clone()))
-                            .build(b),
-                        );
-                        index += 1;
-                    }
+        .scroll(Axis::Vertical);
+    if overlay {
+        list = list.min_height(80).max_height(240);
+    } else {
+        list = list.grow(1.);
+    }
+    list.child(keyed(
+        move |r| {
+            Rows(
+                r.get(groups),
+                !overlay && r.with(shell.appearance, |prefs| prefs.sidebar_width < 196),
+            )
+        },
+        move |_, Rows(groups, hide_counts)| {
+            let mut index = 0;
+            let mut previous_host = None;
+            let multiple_hosts = groups
+                .iter()
+                .filter_map(|group| group.host.as_ref().map(|(host, _)| host))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                > 1;
+            let mut tree = vstack().spacing(2);
+            for group in groups.iter().filter(|group| !group.items.is_empty()) {
+                if let Some((host, label)) = &group.host
+                    && multiple_hosts
+                    && Some(*host) != previous_host
+                {
+                    tree = tree.child(
+                        text(label.clone())
+                            .font(Font::Caption)
+                            .font_weight(Weight::Medium)
+                            .foreground(ColorToken::LabelSecondary)
+                            .padding(Edges::xy(12, 4))
+                            .select_none(),
+                    );
+                    previous_host = Some(*host);
                 }
-                tree
-            },
-        ))
-        .build(b)
+                if !group.heading.is_empty() {
+                    let heading = text(group.heading.clone())
+                        .font(Font::Caption)
+                        .foreground(ColorToken::LabelSecondary)
+                        .grow(1.)
+                        .min_width(0)
+                        .truncate()
+                        .select_none();
+                    let new_session = group
+                        .host
+                        .as_ref()
+                        .zip(group.workspace)
+                        .filter(|((host, _), _)| !overlay && *host == shell.host())
+                        .map(|((host, _), workspace)| {
+                            let host = *host;
+                            icon_action(
+                                &format!("workspace-new-session-{workspace}"),
+                                "New session in workspace",
+                                PLUS,
+                                false,
+                                move |w| shell.new_session_in(w, host, workspace),
+                            )
+                        });
+                    tree = tree.child(
+                        hstack()
+                            .align(Align::Center)
+                            .padding(Edges::horizontal(12))
+                            .child(heading)
+                            .child(new_session),
+                    );
+                }
+                for item in &group.items {
+                    let target = item.target.clone();
+                    let row = if !overlay && let Some(tile) = &item.tile {
+                        let session = tile.session;
+                        pill_row(
+                            &format!("sidebar-session-{session}"),
+                            &tile.title,
+                            tile.deck,
+                            tile.status,
+                            tile.count.filter(|_| !*hide_counts),
+                            move |r: &mut ReadCx<'_>| shell.session_selected(r, session),
+                            move |w| activate(shell, w, target.clone()),
+                        )
+                        .description(item.detail.clone())
+                    } else {
+                        result_row(shell, item, index, overlay)
+                    };
+                    tree = tree.child(row);
+                    index += 1;
+                }
+            }
+            if index == 0 {
+                tree = tree.child(
+                    text("No matches")
+                        .font(Font::Subheadline)
+                        .foreground(ColorToken::LabelSecondary)
+                        .padding(12)
+                        .select_none(),
+                );
+            }
+            tree
+        },
+    ))
+}
+
+#[ui]
+fn result_row(shell: Shell, item: &Item, index: usize, overlay: bool) -> El {
+    let target = item.target.clone();
+    let row = hstack()
+        .test_id(format!("picker-result-{index}"))
+        .min_height(32)
+        .padding(Edges::xy(12, 4))
+        .spacing(8)
+        .align(Align::Center)
+        .shape(Shape::Capsule)
+        .min_width(0)
+        .semantic_role(SemanticRole::Button)
+        .label(item.title.clone())
+        .description(item.detail.clone())
+        .focusable()
+        .select_none()
+        .hover(|s| s.background(ColorToken::FillHover))
+        .on_tap(move |w| activate(shell, w, target.clone()));
+    let row = if overlay {
+        row.style_with(move |r, style| {
+            if r.get(shell.picker_selection) == index {
+                style
+                    .background(ColorToken::Accent)
+                    .foreground(ColorToken::OnAccent)
+            } else {
+                style.foreground(ColorToken::Label)
+            }
+        })
+        .on_focus(move |w| {
+            w.set_if_changed(shell.picker_selection, index);
+        })
+        .on_hover(move |w, entered| {
+            if entered {
+                w.set_if_changed(shell.picker_selection, index);
+            }
+        })
+    } else if !item.detail.is_empty() {
+        row.tooltip(item.detail.clone())
+    } else {
+        row
+    };
+    row.child(text(item.title.clone()).grow(1.).min_width(0).truncate())
+        .child((overlay && !item.detail.is_empty()).then(|| {
+            text(item.detail.clone())
+                .font(Font::Caption)
+                .truncate()
+                .max_width(156)
+        }))
 }
 
 #[derive(PartialEq)]
-struct Rows(Vec<Group>);
+struct Rows(Vec<Group>, bool);
 impl std::fmt::Display for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("picker-results")
@@ -511,24 +827,24 @@ fn activate(shell: Shell, w: &mut WriteCx<'_>, target: Target) {
     }
     match target {
         Target::Session(session) => shell.choose_session(w, session),
-        Target::Proc(instance) => {
-            if let Some(proc) = w.with(shell.snapshot, |data| {
-                data.processes
-                    .iter()
-                    .find(|proc| proc.instance() == instance)
-                    .cloned()
-            }) {
-                shell.choose_proc(w, &proc);
-            }
-        }
+        Target::Proc(addr, instance) => shell.choose_published_proc(w, addr, instance),
         Target::Action(action) => {
             shell.close_overlay(w);
             shell.run(w, action);
         }
+        Target::Split(place) => shell.show_picker(w, place),
     }
 }
 
 fn picker_keys(b: &mut BuildCx<'_>, shell: Shell) {
+    b.on_chord(
+        "mod+enter".parse().expect("valid keybinding chord"),
+        move |w| {
+            if w.read(|r| shell.overlay(r)) == Some(Overlay::Palette) {
+                shell.open_settings(w, crate::settings::SettingsPage::Shortcuts);
+            }
+        },
+    );
     for (chord, next) in [("down", true), ("up", false)] {
         b.on_chord(
             chord.parse::<Chord>().expect("valid navigation chord"),

@@ -109,6 +109,7 @@ async fn follow(
                     }
                 }
                 Some(EntryFrame::ResyncRequired) => break,
+                Some(EntryFrame::ActiveTurn(_)) => return Err(invalid_reply()),
                 Some(EntryFrame::Ended) => return Ok(()),
                 Some(EntryFrame::ColdGap) => {
                     return Err(

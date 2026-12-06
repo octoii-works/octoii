@@ -8,8 +8,8 @@ use std::{
 pub use octoii_core::SessionId;
 use octoii_core::llm::ReasoningEffort;
 use octoii_core::{
-    AccessMode, BlockKind, BlockRef, EntryDelta, GateError, ProcEntry, ProcId, ProcInstance,
-    ProcRef, ProcToken, SendReceipt, Syscall, SyscallReply, TerminalActivityFrame,
+    AccessMode, BlockKind, BlockRef, DispatchId, EntryDelta, GateError, ProcEntry, ProcId,
+    ProcInstance, ProcRef, ProcToken, SendReceipt, Syscall, SyscallReply, TerminalActivityFrame,
     TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole, WorkMode,
 };
 use octoii_storage::{Cursor, StoreError};
@@ -222,6 +222,8 @@ pub struct WindowSnapshot {
     /// Sessions for which entry tails were requested.
     pub agent_sessions: std::collections::BTreeSet<SessionId>,
     pub proc_entries: std::collections::BTreeMap<ProcInstance, Arc<crate::projection::ProcEntries>>,
+    /// A cancellable dispatch on the authenticated live entry feed.
+    pub active_turn: Option<(ProcInstance, DispatchId)>,
     pub unavailable: bool,
 }
 
@@ -405,6 +407,8 @@ pub enum EntryFrame {
     ColdGap,
     /// The Proc is terminal and its committed log has been drained.
     Ended,
+    /// The exact cancellable dispatch on a window entry feed.
+    ActiveTurn(Option<DispatchId>),
 }
 
 #[derive(Debug, Serialize, Deserialize, thiserror::Error)]
@@ -464,6 +468,87 @@ pub enum TerminalTarget {
     Pane(PaneRef),
 }
 
+/// Bytes from a confirmed native file selection. The source path stays with the picker.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ComposerAttachment {
+    name: String,
+    bytes: Vec<u8>,
+}
+
+impl ComposerAttachment {
+    pub const MAX_COUNT: usize = 8;
+    pub const MAX_TOTAL_BYTES: usize = octoii_core::ArtifactPointer::MAX_BYTES;
+
+    pub fn new(name: String, bytes: Vec<u8>) -> Result<Self, &'static str> {
+        let attachment = Self { name, bytes };
+        Self::validate(std::slice::from_ref(&attachment))?;
+        Ok(attachment)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    pub fn media_type(&self) -> Option<&'static str> {
+        let bytes = self.bytes();
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            Some("image/png")
+        } else if bytes.starts_with(b"\xff\xd8\xff") {
+            Some("image/jpeg")
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            Some("image/gif")
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            Some("image/webp")
+        } else if bytes.starts_with(b"%PDF-") {
+            Some("application/pdf")
+        } else if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() {
+            Some("text/plain")
+        } else {
+            None
+        }
+    }
+
+    pub fn validate(attachments: &[Self]) -> Result<(), &'static str> {
+        if attachments.len() > Self::MAX_COUNT {
+            return Err("Choose at most eight attachments.");
+        }
+        let mut size = 0usize;
+        for attachment in attachments {
+            let name = attachment.name();
+            if name.trim().is_empty()
+                || name.len() > 255
+                || matches!(name, "." | "..")
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+            {
+                return Err("An attachment has an invalid name.");
+            }
+            size = size.saturating_add(attachment.bytes().len());
+            if attachment.bytes().is_empty() || size > Self::MAX_TOTAL_BYTES {
+                return Err("Attachments must be nonempty and fit within 8 MiB in total.");
+            }
+            if attachment.media_type().is_none() {
+                return Err("Choose a text file, PDF, PNG, JPEG, GIF, or WebP image.");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_parts(self) -> (String, Vec<u8>) {
+        (self.name, self.bytes)
+    }
+}
+
+impl fmt::Debug for ComposerAttachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ComposerAttachment([REDACTED])")
+    }
+}
+
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcCall {
     Syscall(Syscall),
@@ -518,6 +603,19 @@ pub enum RpcCall {
         selection: ModelSelection,
     },
     WindowObserveTerminalActivity,
+    WindowCancelTurn {
+        target: ProcInstance,
+        dispatch: DispatchId,
+    },
+    WindowObserveEntries {
+        target: ProcInstance,
+        after: Option<u64>,
+    },
+    WindowSendAttachments {
+        target: ProcInstance,
+        text: String,
+        attachments: Vec<ComposerAttachment>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -643,6 +741,42 @@ impl OctoiiClient {
         text: String,
     ) -> Result<SendReceipt, RpcClientError> {
         let (frame, _) = self.exchange(RpcCall::WindowSend { target, text }).await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Sent(receipt) => Ok(receipt),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn window_cancel_turn(
+        &self,
+        target: ProcInstance,
+        dispatch: DispatchId,
+    ) -> Result<(), RpcClientError> {
+        let (frame, _) = self
+            .exchange(RpcCall::WindowCancelTurn { target, dispatch })
+            .await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Ack => Ok(()),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn window_send_with_attachments(
+        &self,
+        target: ProcInstance,
+        text: String,
+        attachments: Vec<ComposerAttachment>,
+    ) -> Result<SendReceipt, RpcClientError> {
+        if attachments.is_empty() {
+            return self.window_send(target, text).await;
+        }
+        let (frame, _) = self
+            .exchange(RpcCall::WindowSendAttachments {
+                target,
+                text,
+                attachments,
+            })
+            .await?;
         match frame.into_syscall_result()? {
             SyscallReply::Sent(receipt) => Ok(receipt),
             _ => Err(RpcClientError::InvalidReply),
@@ -812,9 +946,21 @@ impl OctoiiClient {
         target: ProcInstance,
         after: Option<u64>,
     ) -> Result<EntryFeed, RpcClientError> {
-        let (frame, stream) = self
-            .exchange(RpcCall::ObserveEntries { target, after })
-            .await?;
+        self.entry_feed(RpcCall::ObserveEntries { target, after })
+            .await
+    }
+
+    pub async fn observe_window_entries(
+        &self,
+        target: ProcInstance,
+        after: Option<u64>,
+    ) -> Result<EntryFeed, RpcClientError> {
+        self.entry_feed(RpcCall::WindowObserveEntries { target, after })
+            .await
+    }
+
+    async fn entry_feed(&self, call: RpcCall) -> Result<EntryFeed, RpcClientError> {
+        let (frame, stream) = self.exchange(call).await?;
         match frame.into_syscall_result()? {
             SyscallReply::Ack => Ok(EntryFeed { stream }),
             _ => Err(RpcClientError::InvalidReply),

@@ -371,7 +371,17 @@ fn chrome_modes_route_the_left_button_and_radar_to_a_single_surface() {
     run(&mut window, &fixture, Action::RadarToggle);
     assert_eq!(window.overlay(), None);
     run(&mut window, &fixture, Action::FocusToggle);
-    assert_eq!(window.chrome(), ChromeMode::TopTabs);
+    assert_eq!(
+        window.chrome(),
+        ChromeMode::Sidebar {
+            collapsed: false,
+            radar_only: true
+        }
+    );
+    run(&mut window, &fixture, Action::Activity);
+    assert_eq!(window.overlay(), Some(Overlay::Radar));
+    run(&mut window, &fixture, Action::Activity);
+    assert_eq!(window.overlay(), None);
 }
 
 #[test]
@@ -745,7 +755,11 @@ fn command_metadata_and_shortcuts_resolve_to_the_same_typed_actions() {
     let mut shortcuts = BTreeSet::new();
     for meta in ACTIONS {
         assert!(ids.insert(meta.id));
-        if let Some(shortcut) = meta.shortcut {
+        for shortcut in meta
+            .shortcut
+            .into_iter()
+            .chain(meta.shortcut_aliases.iter().copied())
+        {
             assert!(shortcuts.insert((shortcut.mode, shortcut.sequence)));
             assert_eq!(
                 action_for_shortcut(shortcut.mode, shortcut.sequence),

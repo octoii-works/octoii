@@ -17,9 +17,12 @@ use octara::{
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 
+mod appearance;
 mod browser;
 mod init_config;
 mod live_entries;
+mod settings;
+mod settings_backend;
 mod terminal;
 mod window;
 
@@ -45,6 +48,7 @@ struct ConnectedDesktop {
     terminal: terminal::TerminalMount,
     browser: browser::BrowserMount,
     require_biometrics: bool,
+    settings: settings::SettingsHost,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -57,7 +61,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         terminal,
         browser,
         require_biometrics,
-    } = connect(options)?;
+        settings,
+    } = connect(options, true)?;
     let desktop = window::DesktopHost::new(
         directory.clone(),
         daemon,
@@ -65,7 +70,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         terminal,
         browser,
         require_biometrics,
-    );
+    )
+    .with_settings(settings);
     let memory = WindowMemory::for_launch(directory);
     let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
@@ -84,7 +90,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Start the desktop from the environment of an Octara runner.
 pub fn startup() -> AppDefinition {
-    match connect(Options::default()) {
+    match connect(Options::default(), false) {
         Ok(ConnectedDesktop {
             application,
             directory,
@@ -113,7 +119,10 @@ fn restore_window_state(
     })
 }
 
-fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
+fn connect(
+    options: Options,
+    interactive: bool,
+) -> Result<ConnectedDesktop, Box<dyn std::error::Error>> {
     let data_dir = options
         .data_dir
         .or_else(|| env::var_os("OCTOII_DATA_DIR").map(PathBuf::from))
@@ -127,19 +136,29 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         })?;
     let data_dir = std::path::absolute(data_dir)?;
     let daemon = daemon_executable(options.daemon)?;
-    open_profile(&data_dir, &daemon)
-        .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
+    if interactive {
+        open_profile(&data_dir, &daemon)
+            .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
+    }
     let directory = data_dir.canonicalize()?;
-    let host = profile_host(&directory, &daemon)?;
+    let host = local_host(&directory)?;
     let require_biometrics = options.require_biometrics
-        || profile_preferences(&directory, &daemon)?
-            .security
-            .require_biometrics;
+        || (interactive
+            && profile_preferences(&directory, &daemon)?
+                .security
+                .require_biometrics);
+    let settings = settings::SettingsHost::new(
+        directory.clone(),
+        daemon.clone(),
+        options.require_biometrics,
+    )?;
+    let appearance = settings.appearance();
 
     let terminal = terminal::TerminalMount::default();
     let browser = browser::BrowserMount::for_host(host);
     let display = octoii_ui::chrome::WindowMount::default()
         .with_host(host)
+        .with_appearance(appearance.clone())
         .with_terminal({
             let terminal = terminal.clone();
             move |b, pane| terminal.mount(b, pane)
@@ -149,11 +168,19 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
             move |b, pane, configuration| browser.view(b, pane, configuration)
         });
     let application = init_config::add_menu(
-        octoii_ui::app(display.clone()),
+        octoii_ui::desktop_app(display.clone(), &appearance, settings.scheme()),
         &display,
         &directory,
         &daemon,
     )
+    .map_windows({
+        let display = display.clone();
+        move |window| {
+            let display = display.clone();
+            window.with_layer(move |b| settings_menu(b, display))
+        }
+    })
+    .with_module(octara_modules::picker::module())
     .with_module(octara_modules::biometrics::module())
     .with_module(octara_modules::haptics::module())
     .with_module(octara_modules::webview::module())
@@ -167,6 +194,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         terminal,
         browser,
         require_biometrics,
+        settings,
     })
 }
 
@@ -364,7 +392,9 @@ impl ShellHook for WindowHooks {
                 .sync_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
-        let window = app.runtime().windows().next().map(|(&id, _)| id);
+        let window = app.runtime().windows().find_map(|(&id, w)| {
+            (w.options().persistence_key.as_deref() == Some("octoii.main")).then_some(id)
+        });
         if let Some(memory) = &mut self.memory {
             let frame = window
                 .and_then(|id| frames.presented(id))
@@ -421,26 +451,39 @@ fn profile_preferences(
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-fn profile_host(
-    directory: &Path,
-    daemon: &Path,
-) -> Result<octoii_core::HostId, Box<dyn std::error::Error>> {
-    let output = Command::new(daemon)
-        .arg("--data-dir")
-        .arg(directory)
-        .args(["peer", "status"])
-        .output()?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("cannot read profile host identity: {}", detail.trim()).into());
-    }
-    let octoii_core::peer::PeerReply::Hosts(hosts) = serde_json::from_slice(&output.stdout)? else {
-        return Err(io::Error::other("unexpected profile status reply").into());
-    };
-    let [host] = hosts.as_slice() else {
-        return Err(io::Error::other("profile status has no exact local Host").into());
-    };
-    Ok(host.host_id)
+fn local_host(directory: &Path) -> io::Result<octoii_core::HostId> {
+    octoii_runtime::profile::LocalProfile::local_host_id(directory)
+}
+
+fn settings_menu(
+    b: &mut octara::prelude::BuildCx<'_>,
+    display: octoii_ui::WindowMount,
+) -> octara::El {
+    use octara::prelude::*;
+    let window = b.window();
+    b.menus(|_| {
+        vec![Menu {
+            name: "Octoii".into(),
+            items: vec![MenuItem::Action {
+                id: "octoii.desktop.settings".into(),
+                label: "Settings…".into(),
+                enabled: true,
+                checked: None,
+                shortcut: None,
+            }],
+        }]
+    });
+    vstack()
+        .absolute()
+        .size(0)
+        .on_command("octoii.desktop.settings", move |w| {
+            octoii_ui::chrome::dispatch_action(
+                &display,
+                w,
+                window,
+                octoii_ui::model::Action::OpenSettings,
+            );
+        })
 }
 
 fn empty_or_missing(directory: &Path) -> io::Result<bool> {

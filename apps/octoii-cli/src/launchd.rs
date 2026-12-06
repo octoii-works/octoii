@@ -55,6 +55,78 @@ pub fn uninstall() -> io::Result<()> {
     agent.uninstall(registration)
 }
 
+pub(crate) fn manages(data_dir: &Path) -> io::Result<bool> {
+    let agent = LaunchAgent::current_user()?;
+    let definition = agent.installed_definition()?;
+    let directory = data_dir.canonicalize()?;
+    Ok(definition
+        .as_ref()
+        .is_some_and(|value| profile_matches(value, &directory)))
+}
+
+pub(crate) fn start(data_dir: &Path) -> io::Result<bool> {
+    let agent = LaunchAgent::current_user()?;
+    if !manages(data_dir)? {
+        return Ok(false);
+    }
+    let _lock = agent.lock()?;
+    let registration = agent.registration()?;
+    let directory = data_dir.canonicalize()?;
+    require_profile(&registration, &directory)?;
+    if !registration.loaded {
+        agent.load()?;
+    }
+    Ok(true)
+}
+
+pub(crate) fn restart(data_dir: &Path) -> io::Result<()> {
+    let agent = LaunchAgent::current_user()?;
+    let _lock = agent.lock()?;
+    let registration = agent.registration()?;
+    require_profile(&registration, &data_dir.canonicalize()?)?;
+    agent.stop(&registration)?;
+    agent.load()
+}
+
+pub(crate) fn stop(data_dir: &Path) -> io::Result<()> {
+    let agent = LaunchAgent::current_user()?;
+    let _lock = agent.lock()?;
+    let registration = agent.registration()?;
+    require_profile(&registration, &data_dir.canonicalize()?)?;
+    agent.stop(&registration)
+}
+
+fn require_profile(registration: &Registration, directory: &Path) -> io::Result<()> {
+    if registration
+        .definition
+        .as_ref()
+        .is_some_and(|value| profile_matches(value, directory))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other(
+            "This profile has no matching daemon service registration",
+        ))
+    }
+}
+
+fn profile_matches(value: &Value, directory: &Path) -> bool {
+    let Some(arguments) = value
+        .as_dictionary()
+        .and_then(|properties| properties.get("ProgramArguments"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return false;
+    };
+    let [_, option, profile, command] = arguments else {
+        return false;
+    };
+    option.as_string() == Some("--data-dir")
+        && command.as_string() == Some("daemon")
+        && profile.as_string().map(Path::new) == Some(directory)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum InstallPreparation {
     Existing,
@@ -73,6 +145,25 @@ struct LaunchAgent {
 }
 
 impl LaunchAgent {
+    fn load(&self) -> io::Result<()> {
+        let result = launchctl("bootstrap", &self.domain, Some(&self.plist))?;
+        if result.status.success() {
+            Ok(())
+        } else {
+            Err(launchctl_error("bootstrap", &self.domain, &result))
+        }
+    }
+
+    fn stop(&self, registration: &Registration) -> io::Result<()> {
+        if registration.loaded {
+            let result = launchctl("bootout", &self.service, None)?;
+            if !result.status.success() {
+                return Err(launchctl_error("bootout", &self.service, &result));
+            }
+        }
+        Ok(())
+    }
+
     fn current_user() -> io::Result<Self> {
         let home = std::env::home_dir()
             .filter(|path| path.is_absolute())

@@ -145,11 +145,11 @@ crates/octoii-ui/src/design/
 
 ### 2.2 `Left` 侧栏模式（macOS / iPadOS 默认，对照 R1）
 1. **右侧零顶栏**：当侧栏展开或折叠时，主画布区域**无顶部标题栏**，所有 L1 圆角 Pane 直接自 `y = 6px` 延伸至 `bottom = 6px`（右侧留 `6px` 边距），最大化垂直阅读与编码视野。
-2. **左侧毛玻璃侧栏（宽度 `228px`，可拖拽在 `200–280px` 间调整）**：
+2. **左侧毛玻璃侧栏（默认 `228 pt`，可拖拽在 `160–280 pt` 间调整）**：
    - **顶行（`42px`，通过 `cx.window_chrome()` 与红黄绿交通灯齐平）**：
      - 左：`[● ● ●]`（原生交通灯占位）+ `[SidebarToggle]`（Phosphor `SIDEBAR_SIMPLE`）；
      - 中：弹性 `window_drag_region(true)`；
-     - 右：`[Activity / Radar]`（`EYE` / 带状态点）`[Command Palette]`（`COMMAND`）`[New Session]`（`PLUS`）。
+     - 右侧动作贴边排列。宽度至少 `226 pt` 时显示 Activity、Command Palette 与 New Session。`196–225 pt` 时前两项收入 `…` 毛玻璃菜单，保留 New Session。`160–195 pt` 时三项均收入菜单。
    - **中部滚动列表（`16px` 单铅垂线）**：
      - 轻量分组头：`Host`（多机在线时显示）→ `Workspace`（安静 11–12px Muted 标题，右侧悬停显示 `+` 新建 Session，空态含 `+ Add Folder…`）；
      - Session 行采用全胶囊 `PillRow`：左侧 `20×20` `CardDeckIcon`（按该 Session 的 `SplitTree` 结构绘制 1–3 张微缩卡片，右上角叠加 `6px` 语义状态点：`Blocked` 琥珀、`Working` 蓝、`Error` 红，绝不挤压标题对齐）+ 标题 + 右侧极轻子 Proc 计数徽标；

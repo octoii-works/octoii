@@ -81,24 +81,7 @@ pub fn floating_composer(
             }
         }
     };
-    let source = text_area(draft.into())
-        .plain()
-        .rows(1, 6)
-        .label("Message")
-        .placeholder("Ask Octoii, or type / for commands")
-        .test_id("composer-editor")
-        .fill_width()
-        .min_width(0)
-        .configure_editor(|input| {
-            input
-                .padding(0)
-                .border(0)
-                .ring(0)
-                .cursor(CursorStyle::IBeam)
-        })
-        .build()
-        .submit_on_enter()
-        .on_submit(submit.clone());
+    let source = composer_editor(draft.into(), "composer-editor", submit.clone());
     let editor = composer.editor_with_completion(b, source, |_, query| suggestions(query), {
         let on_action = on_action.clone();
         move |w, completion| {
@@ -144,82 +127,107 @@ pub fn floating_composer(
         },
         on_action.clone(),
     );
+    composer_surface("floating-composer")
+        .child(tray)
+        .child(editor)
+        .child(composer_controls(
+            (model_menu, mode_menu, isolation_menu),
+            hstack()
+                .spacing(6)
+                .align(Align::Center)
+                .child(icon_action(
+                    "composer-attach",
+                    "Add attachment",
+                    PAPERCLIP,
+                    false,
+                    {
+                        let handler = on_action.clone();
+                        move |w| handler(w, ComposerAction::AddAttachment)
+                    },
+                ))
+                .child(keyed(move |r| r.get(running), {
+                    let on_action = on_action.clone();
+                    move |_, working| {
+                        if *working {
+                            let handler = on_action.clone();
+                            composer_end_action(
+                                "composer-stop",
+                                "Stop",
+                                STOP,
+                                ActionTone::Subtle,
+                                move |w| {
+                                    w.set_if_changed(running, false);
+                                    handler(w, ComposerAction::Stop);
+                                },
+                            )
+                        } else {
+                            composer_end_action(
+                                "composer-send",
+                                "Send",
+                                ARROW_UP,
+                                ActionTone::Primary,
+                                submit.clone(),
+                            )
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                r.with(draft, |markdown| markdown.trim().is_empty())
+                            })
+                        }
+                    }
+                })),
+        ))
+}
+
+#[ui]
+pub(crate) fn composer_editor(
+    value: Binding<String>,
+    id: &str,
+    submit: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> TextInput {
+    text_area(value)
+        .plain()
+        .rows(1, 6)
+        .label("Message")
+        .placeholder("Ask Octoii, or type / for commands")
+        .test_id(id.to_owned())
+        .fill_width()
+        .min_width(0)
+        .configure_editor(|input| input.padding(0).cursor(CursorStyle::IBeam))
+        .build()
+        .submit_on_enter()
+        .on_submit(submit)
+}
+
+#[ui]
+pub(crate) fn composer_surface(id: &str) -> El {
     vstack()
         .fill_width()
         .min_width(0)
         .padding(12)
         .spacing(8)
-        .test_id("floating-composer")
+        .test_id(id.to_owned())
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
         .corner_radius(16)
         .shadow(Elevation::Flat)
-        .child(tray)
-        .child(editor)
+}
+
+#[ui]
+pub(crate) fn composer_controls(leading: impl IntoView, trailing: impl IntoView) -> El {
+    hstack()
+        .fill_width()
+        .min_width(0)
+        .wrap(FlexWrap::Wrap)
+        .spacing(8)
+        .align(Align::Center)
         .child(
             hstack()
-                .fill_width()
+                .grow(1.)
                 .min_width(0)
                 .wrap(FlexWrap::Wrap)
-                .spacing(8)
-                .align(Align::Center)
-                .child(
-                    hstack()
-                        .grow(1.)
-                        .min_width(0)
-                        .wrap(FlexWrap::Wrap)
-                        .spacing(4)
-                        .child(model_menu)
-                        .child(mode_menu)
-                        .child(isolation_menu),
-                )
-                .child(
-                    hstack()
-                        .spacing(6)
-                        .align(Align::Center)
-                        .child(icon_action(
-                            "composer-attach",
-                            "Add attachment",
-                            PAPERCLIP,
-                            false,
-                            {
-                                let handler = on_action.clone();
-                                move |w| handler(w, ComposerAction::AddAttachment)
-                            },
-                        ))
-                        .child(keyed(move |r| r.get(running), {
-                            let on_action = on_action.clone();
-                            move |_, working| {
-                                if *working {
-                                    let handler = on_action.clone();
-                                    composer_end_action(
-                                        "composer-stop",
-                                        "Stop",
-                                        STOP,
-                                        ActionTone::Subtle,
-                                        move |w| {
-                                            w.set_if_changed(running, false);
-                                            handler(w, ComposerAction::Stop);
-                                        },
-                                    )
-                                } else {
-                                    composer_end_action(
-                                        "composer-send",
-                                        "Send",
-                                        ARROW_UP,
-                                        ActionTone::Primary,
-                                        submit.clone(),
-                                    )
-                                    .disabled(
-                                        move |r: &mut ReadCx<'_>| {
-                                            r.with(draft, |markdown| markdown.trim().is_empty())
-                                        },
-                                    )
-                                }
-                            }
-                        })),
-                ),
+                .spacing(4)
+                .child(leading),
         )
+        .child(trailing)
 }
 
 fn suggestions(query: &TriggerQuery) -> Vec<Completion> {
@@ -247,7 +255,7 @@ fn suggestions(query: &TriggerQuery) -> Vec<Completion> {
 }
 
 #[ui]
-fn composer_end_action(
+pub(crate) fn composer_end_action(
     id: &str,
     label: &str,
     glyph: octara_kit::icons::PhosphorIcon,
@@ -317,6 +325,33 @@ fn attachment_pill(
     } else {
         item.label.clone()
     };
+    let id = item.id;
+    attachment_chip(
+        glyph,
+        text(label).min_width(0).truncate().font(Font::Caption),
+        icon_action(
+            &format!("composer-remove-{id}"),
+            &format!("Remove {}", item.label),
+            X,
+            false,
+            {
+                let id = id.clone();
+                move |w| {
+                    w.update(attachments, |items| items.retain(|other| other.id != id));
+                    on_action(w, ComposerAction::RemoveAttachment(id.clone()));
+                }
+            },
+        ),
+    )
+    .test_id(format!("composer-attachment-{id}"))
+}
+
+#[ui]
+pub(crate) fn attachment_chip(
+    glyph: octara_kit::icons::PhosphorIcon,
+    label: impl IntoView,
+    remove: impl IntoView,
+) -> El {
     hstack()
         .min_width(0)
         .max_width(240)
@@ -327,26 +362,14 @@ fn attachment_pill(
         .background(ColorToken::FillHover)
         .shape(Shape::Capsule)
         .select_none()
-        .test_id(format!("composer-attachment-{}", item.id))
         .child(
             icon(glyph.to_icon())
                 .size(14)
                 .foreground(ColorToken::LabelSecondary)
                 .decorative(),
         )
-        .child(text(label).min_width(0).truncate().font(Font::Caption))
-        .child(icon_action(
-            &format!("composer-remove-{}", item.id),
-            &format!("Remove {}", item.label),
-            X,
-            false,
-            move |w| {
-                w.update(attachments, |items| {
-                    items.retain(|other| other.id != item.id)
-                });
-                on_action(w, ComposerAction::RemoveAttachment(item.id.clone()));
-            },
-        ))
+        .child(label)
+        .child(remove)
 }
 
 struct ComposerChoice {

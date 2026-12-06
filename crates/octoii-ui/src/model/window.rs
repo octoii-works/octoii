@@ -39,6 +39,7 @@ struct ClosedPane {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WindowState {
     chrome: ChromeMode,
+    before_focus: ChromeMode,
     overlay: Option<Overlay>,
     layouts: Vec<SessionLayout>,
     open_sessions: Vec<SessionId>,
@@ -199,6 +200,11 @@ impl WindowState {
 
     pub(crate) fn close_overlay(&mut self) {
         self.overlay = None;
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn open_toolbar_overflow(&mut self) {
+        self.overlay = Some(Overlay::ToolbarOverflow);
     }
 
     pub(crate) fn set_peek(&mut self, peek: Option<Peek>) {
@@ -604,8 +610,30 @@ impl WindowState {
     }
 
     pub fn set_chrome(&mut self, mode: ChromeMode) {
+        if !matches!(self.chrome, ChromeMode::Focus { .. })
+            && matches!(mode, ChromeMode::Focus { .. })
+        {
+            self.before_focus = self.chrome;
+        }
         self.chrome = mode;
         self.overlay = None;
+    }
+
+    pub(crate) fn set_navigation_mode(&mut self, mode: ChromeMode) {
+        if matches!(self.chrome, ChromeMode::Focus { .. }) {
+            self.before_focus = mode;
+        } else {
+            self.set_chrome(mode);
+        }
+    }
+
+    pub(crate) fn toggle_focus(&mut self) {
+        let mode = if matches!(self.chrome, ChromeMode::Focus { .. }) {
+            self.before_focus
+        } else {
+            ChromeMode::Focus { follow: false }
+        };
+        self.set_chrome(mode);
     }
 
     fn toggle_radar(&mut self) {
@@ -777,6 +805,14 @@ impl WindowState {
             Action::OpenSchedules
             | Action::NewSchedule
             | Action::OpenMemory
+            | Action::OpenSettings
+            | Action::InterfaceSettings
+            | Action::RemoteHosts
+            | Action::AddWorkspace
+            | Action::ToolbarAbove
+            | Action::ToolbarLeft
+            | Action::ToolbarRight
+            | Action::ToolbarBelow
             | Action::OpenBrowserEvidence { .. } => return Ok(None),
             Action::AllTabs => {
                 self.overlay = Some(Overlay::AllTabs);
@@ -784,6 +820,12 @@ impl WindowState {
             }
             Action::RadarToggle => {
                 self.toggle_radar();
+                None
+            }
+            Action::Activity => {
+                if !matches!(self.chrome, ChromeMode::Focus { .. }) {
+                    self.overlay = (self.overlay != Some(Overlay::Radar)).then_some(Overlay::Radar);
+                }
                 None
             }
             Action::SidebarToggle => {
@@ -819,11 +861,7 @@ impl WindowState {
                 None
             }
             Action::FocusToggle => {
-                self.set_chrome(if matches!(self.chrome, ChromeMode::Focus { .. }) {
-                    ChromeMode::TopTabs
-                } else {
-                    ChromeMode::Focus { follow: false }
-                });
+                self.toggle_focus();
                 None
             }
             Action::FocusFollow { enabled } => {

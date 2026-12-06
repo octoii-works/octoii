@@ -37,7 +37,7 @@ pub(super) fn selection_reader(
 
 /// Native button semantics and keyboard focus for controls with custom content.
 #[ui]
-pub(super) fn action_target(
+pub(crate) fn action_target(
     id: &str,
     label: &str,
     content: El,
@@ -320,6 +320,18 @@ pub fn frameless_search(
     placeholder: &str,
     value: Binding<String>,
 ) -> El {
+    frameless_search_with_editor(b, id, label, placeholder, value, |editor| editor)
+}
+
+#[ui]
+pub(crate) fn frameless_search_with_editor(
+    b: &mut BuildCx<'_>,
+    id: &str,
+    label: &str,
+    placeholder: &str,
+    value: Binding<String>,
+    configure: impl FnOnce(TextInput) -> TextInput + 'static,
+) -> El {
     search_field(value)
         .test_id(id.to_owned())
         .input_id(format!("{id}-input"))
@@ -334,6 +346,7 @@ pub fn frameless_search(
                 .background(Color::TRANSPARENT)
                 .cursor(TEXT_CURSOR)
         })
+        .configure_editor(configure)
         .build(b)
         .fill_width()
         .min_width(0)

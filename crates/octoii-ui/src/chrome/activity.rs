@@ -1,13 +1,123 @@
 //! Window-local display state for the authenticated terminal activity feed.
 
-use octoii_core::{DriverKind, ProcState, TerminalActivity, TerminalActivityFrame, TerminalNotice};
+use octoii_core::{
+    DriverKind, ProcState, SessionAddr, TerminalActivity, TerminalActivityFrame, TerminalNotice,
+};
 
 use super::{
     App, AppError, Intent, ProcInstance, ProcRecord, SessionId, Shell, WindowId, WindowMount,
+    catalog,
 };
-use crate::model::{RadarStatus, TerminalPresentation, bounded_summary, terminal_radar_status};
-use octara::prelude::WriteCx;
+use crate::{
+    design::{
+        controls::icon_action,
+        overlays::{ActivityItem, ActivityStatus, activity_popover},
+    },
+    model::{
+        Action, NavTarget, Overlay, RadarStatus, TerminalPresentation, bounded_summary,
+        terminal_radar_status,
+    },
+};
+use octara::prelude::*;
+use octara_kit::{icons::EYE, overlay::PopoverState};
 use octoii_client::rpc::WindowSnapshot;
+
+impl Shell {
+    #[ui]
+    pub(super) fn activity_anchor(self, b: &mut BuildCx<'_>, placement: Placement) -> El {
+        let open = b.binding(
+            move |r| {
+                self.overlay(r) == Some(Overlay::Radar) && !r.with(self.security, Option::is_some)
+            },
+            move |w, open| {
+                if open {
+                    self.run(w, Action::Activity);
+                } else if w.read(|r| self.overlay(r)) == Some(Overlay::Radar) {
+                    self.close_overlay(w);
+                }
+            },
+        );
+        let alert = b.memo(move |r| {
+            let terminals = r.get(self.terminals);
+            r.with(self.snapshot, |snapshot| {
+                !snapshot.unavailable
+                    && catalog(snapshot, &terminals, self.host, |catalog| {
+                        let counts = catalog.radar_counts();
+                        counts.error + counts.blocked > 0
+                    })
+            })
+        });
+        let anchor = icon_action("open-activity", "Activity · ⌘.", EYE, open, |_| {})
+            .width(crate::design::tokens::ICON_CONTROL)
+            .relative()
+            .expanded(open)
+            .child(
+                vstack()
+                    .test_id("activity-attention")
+                    .size(6)
+                    .shape(Shape::Circle)
+                    .background(ColorToken::Warning)
+                    .absolute()
+                    .top(4)
+                    .right(4)
+                    .decorative()
+                    .visible_when(alert),
+            );
+        let popup = PopoverState::controlled(open)
+            .focus_trap(FocusTrapFeatures::INITIAL_FOCUS | FocusTrapFeatures::RESTORE_FOCUS);
+        popup.overlay(popup.button(anchor), placement, None, move |b| {
+            popup.panel(self.activity_panel(b))
+        })
+    }
+
+    #[ui]
+    pub(super) fn activity_panel(self, b: &mut BuildCx<'_>) -> El {
+        let theme = b.read(|r| {
+            r.with(self.appearance, |prefs| {
+                prefs.design_theme(ColorScheme::Light)
+            })
+        });
+        activity_popover(
+            b,
+            theme,
+            move |r| {
+                let terminals = r.get(self.terminals);
+                r.with(self.snapshot, |snapshot| {
+                    if snapshot.unavailable {
+                        return Vec::new();
+                    }
+                    catalog(snapshot, &terminals, self.host, |catalog| {
+                        catalog.activity()
+                    })
+                    .into_iter()
+                    .filter_map(|row| {
+                        let NavTarget::Proc { host, instance } = row.target else {
+                            return None;
+                        };
+                        let status = match row.status {
+                            RadarStatus::Blocked => ActivityStatus::Blocked,
+                            RadarStatus::Error => ActivityStatus::Error,
+                            RadarStatus::Working => ActivityStatus::Working,
+                            RadarStatus::Done => ActivityStatus::Done,
+                            RadarStatus::Idle => return None,
+                        };
+                        Some((
+                            (SessionAddr::new(host, row.session), instance),
+                            ActivityItem {
+                                title: row.title,
+                                detail: row.summary,
+                                status,
+                            },
+                        ))
+                    })
+                    .collect()
+                })
+            },
+            move |w, (addr, instance)| self.choose_published_proc(w, addr, instance),
+        )
+        .label("Activity")
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Publication<'a> {

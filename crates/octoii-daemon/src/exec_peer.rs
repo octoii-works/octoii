@@ -227,6 +227,44 @@ impl ExecEndpoint {
         self.0.direct_dialer.as_ref().unwrap_or(&self.0.tunnel)
     }
 
+    pub(crate) fn settings_status(&self) -> octoii_core::settings::MeshSettings {
+        octoii_core::settings::MeshSettings {
+            lan_discovery: self.0.discovery.is_some(),
+            tailnet_bound: self.0.tunnel.addr().direct.into_iter().any(|address| {
+                matches!(
+                    EndpointCandidate::direct(address),
+                    EndpointCandidate::Tailnet(_)
+                )
+            }),
+            allow_relay: self.0.direct_dialer.is_some(),
+        }
+    }
+
+    pub(crate) fn settings_routes(&self) -> BTreeMap<HostId, octoii_core::settings::PeerPath> {
+        use octoii_core::settings::{PeerPath, PeerRoute};
+        use octoii_tunnel::Via;
+
+        let mut paths = BTreeMap::<_, PeerPath>::new();
+        for tunnel in std::iter::once(&self.0.tunnel).chain(self.0.direct_dialer.iter()) {
+            for (id, path) in tunnel.connected_peers() {
+                let Some(path) = path else { continue };
+                let host = HostId::from_verification_bytes(*id.as_bytes());
+                let route = match path.via {
+                    Via::Direct => PeerRoute::Direct,
+                    Via::Ice => PeerRoute::Ice,
+                    Via::Relay => PeerRoute::Relay,
+                    Via::Custom(_) => PeerRoute::Custom,
+                };
+                let rtt_ms = path.rtt.as_millis().try_into().unwrap_or(u64::MAX);
+                let entry = paths.entry(host).or_insert(PeerPath { route, rtt_ms });
+                if rtt_ms < entry.rtt_ms {
+                    *entry = PeerPath { route, rtt_ms };
+                }
+            }
+        }
+        paths
+    }
+
     pub fn with_publish_pin(mut self, pin: String) -> Self {
         self.1 = Some(pin.into());
         self
@@ -234,6 +272,10 @@ impl ExecEndpoint {
 
     pub(crate) fn signer(&self) -> &SigningKey {
         &self.0.signer
+    }
+
+    pub(crate) fn can_edit_name(&self) -> bool {
+        self.0.publication.name.is_none()
     }
 
     pub(crate) fn directory(&self) -> HostDirectory {

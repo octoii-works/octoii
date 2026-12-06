@@ -16,6 +16,18 @@ use super::controls::{ActionTone, action_button, action_target, keycap};
 
 #[ui]
 pub fn centered_reading_axis(content: impl IntoView) -> El {
+    reading_axis(
+        vstack()
+            .fill_width()
+            .min_width(0)
+            .padding(Edges::vertical(12))
+            .spacing(12)
+            .child(content),
+    )
+}
+
+#[ui]
+pub(crate) fn reading_axis(content: impl IntoView) -> El {
     hstack()
         .fill_width()
         .min_width(0)
@@ -27,8 +39,6 @@ pub fn centered_reading_axis(content: impl IntoView) -> El {
                 .grow(1.)
                 .min_width(0)
                 .max_width(720)
-                .padding(Edges::vertical(12))
-                .spacing(12)
                 .test_id("reading-column")
                 .child(content),
         )
@@ -36,6 +46,11 @@ pub fn centered_reading_axis(content: impl IntoView) -> El {
 
 #[ui]
 pub fn user_bubble(body: &str) -> El {
+    user_bubble_content(text(body.to_owned()).text_wrap(TextWrap::Words))
+}
+
+#[ui]
+pub(crate) fn user_bubble_content(content: impl IntoView) -> El {
     hstack()
         .fill_width()
         .min_width(0)
@@ -50,18 +65,26 @@ pub fn user_bubble(body: &str) -> El {
                 .background(ColorToken::Elevated)
                 .shape(Shape::Concentric)
                 .corner_radius(14)
-                .child(
-                    text(body.to_owned())
-                        .selectable(true)
-                        .text_wrap(TextWrap::Words)
-                        .cursor(CursorStyle::IBeam),
-                ),
+                .selectable(true)
+                .cursor(CursorStyle::IBeam)
+                .child(content),
         )
 }
 
 #[ui]
 pub fn thinking_disclosure(b: &mut BuildCx<'_>, summary: &str, body: &str) -> El {
     let body = body.to_owned();
+    thinking_panel(b, summary, move |b| {
+        octara_markdown::markdown(b, body.clone()).selectable(true)
+    })
+}
+
+#[ui]
+pub(crate) fn thinking_panel(
+    b: &mut BuildCx<'_>,
+    summary: &str,
+    body: impl Fn(&mut BuildCx<'_>) -> El + 'static,
+) -> El {
     let disclosure = DisclosureState::new(b, false);
     vstack()
         .min_width(0)
@@ -101,12 +124,27 @@ pub fn thinking_disclosure(b: &mut BuildCx<'_>, summary: &str, body: &str) -> El
         .child(disclosure.panel(move |b| {
             vstack()
                 .test_id("thinking-disclosure-content")
-                .child(octara_markdown::markdown(b, body.clone()).selectable(true))
+                .child(body(b))
         }))
 }
 
 #[ui]
 pub fn tool_row(title: &str, detail: &str) -> El {
+    tool_entry(
+        text(title.to_owned())
+            .test_id("tool-row-title")
+            .font(Font::Subheadline)
+            .select_none()
+            .text_wrap(TextWrap::Words),
+        text(detail.to_owned())
+            .font(Font::Caption)
+            .foreground(ColorToken::LabelSecondary)
+            .text_wrap(TextWrap::Words),
+    )
+}
+
+#[ui]
+pub(crate) fn tool_entry(title: impl IntoView, detail: impl IntoView) -> El {
     hstack()
         .fill_width()
         .min_width(0)
@@ -127,19 +165,8 @@ pub fn tool_row(title: &str, detail: &str) -> El {
                 .grow(1.)
                 .min_width(0)
                 .spacing(2)
-                .child(
-                    text(title.to_owned())
-                        .test_id("tool-row-title")
-                        .font(Font::Subheadline)
-                        .select_none()
-                        .text_wrap(TextWrap::Words),
-                )
-                .child(
-                    text(detail.to_owned())
-                        .font(Font::Caption)
-                        .foreground(ColorToken::LabelSecondary)
-                        .text_wrap(TextWrap::Words),
-                ),
+                .child(title)
+                .child(detail),
         )
 }
 
@@ -147,6 +174,17 @@ pub fn tool_row(title: &str, detail: &str) -> El {
 pub fn frameless_inline_diff(
     title: &str,
     patch: &str,
+    on_open: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    inline_diff(title, patch, "inline-diff-open", true, on_open)
+}
+
+#[ui]
+pub(crate) fn inline_diff(
+    title: &str,
+    patch: &str,
+    trigger_id: &str,
+    enabled: bool,
     on_open: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
     let (added, removed) =
@@ -163,7 +201,7 @@ pub fn frameless_inline_diff(
         .test_id("inline-diff")
         .child(
             action_target(
-                "inline-diff-open",
+                trigger_id,
                 &label,
                 hstack()
                     .fill_width()
@@ -213,13 +251,18 @@ pub fn frameless_inline_diff(
                     ),
                 on_open,
             )
-            .cursor(CursorStyle::PointingHand),
+            .cursor(CursorStyle::PointingHand)
+            .disabled(!enabled),
         )
         .child(diff_body(title, patch))
 }
 
 #[ui]
-fn diff_body(title: &str, patch: &str) -> El {
+pub(crate) fn diff_body(title: &str, patch: &str) -> El {
+    diff_rows(title, diff_lines(patch))
+}
+
+pub(crate) fn diff_rows<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -> El {
     vstack()
         .test_id(format!("diff-body-{title}"))
         .fill_width()
@@ -231,7 +274,7 @@ fn diff_body(title: &str, patch: &str) -> El {
         .padding(Edges::vertical(6))
         .selectable(true)
         .cursor(CursorStyle::IBeam)
-        .children(diff_lines(patch).enumerate().map(|(index, line)| {
+        .children(lines.enumerate().map(|(index, line)| {
             let (change, code) = diff_line(line);
             let gutter = hstack()
                 .width(16)
@@ -570,7 +613,7 @@ pub fn directive_card(
 }
 
 #[ui]
-fn metrics(values: &[Metric]) -> El {
+pub(crate) fn metrics(values: &[Metric]) -> El {
     hstack()
         .test_id("metric-grid")
         .fill_width()
@@ -614,143 +657,149 @@ fn metrics(values: &[Metric]) -> El {
 }
 
 #[ui]
-fn chart(chart: &Chart) -> El {
-    let title = chart
-        .title
-        .clone()
-        .unwrap_or_else(|| chart.kind.label().into());
-    let description = chart
-        .points
-        .iter()
-        .map(|point| format!("{} {}", point.label, point.number))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let anchor = chart
-        .points
-        .first()
-        .map(|point| point.label.clone())
-        .unwrap_or_default();
-    let end = chart
-        .points
-        .last()
-        .map(|point| point.label.clone())
-        .unwrap_or_default();
+pub(crate) fn chart(chart: &Chart) -> El {
     let kind = chart.kind;
-    let maximum = chart
+    let labels = chart
         .points
         .iter()
-        .map(|point| point.value.abs())
-        .fold(0.0_f64, f64::max);
-    let values: Vec<f64> = chart
+        .map(|point| format!("{}, {}", point.label, point.number))
+        .collect::<Vec<_>>();
+    let mut view = directive_surface().spacing(8);
+    let Some(first) = labels.first() else {
+        return view;
+    };
+    let title = chart.title.as_deref();
+    if let Some(title) = title {
+        view = view.child(wrapped_text(title.to_owned(), ColorToken::Label));
+    }
+    let description = format!("{}. {}", title.unwrap_or(kind.label()), labels.join(". "));
+    let mut captions = hstack()
+        .min_width(0)
+        .distribute(Distribute::Between)
+        .spacing(spacing_steps(2.0))
+        .child(wrapped_text(first.clone(), ColorToken::LabelSecondary));
+    if let Some(last) = labels.last().filter(|_| labels.len() > 1) {
+        captions = captions.child(wrapped_text(last.clone(), ColorToken::LabelSecondary));
+    }
+    let numbers = chart
         .points
         .iter()
-        .map(|point| {
-            if maximum > 0.0 {
-                point.value / maximum
-            } else {
-                0.0
-            }
-        })
-        .collect();
+        .map(|point| point.value)
+        .collect::<Vec<_>>();
+    let (values, baseline) = scale(kind, &numbers);
+    view.child(
+        canvas(move |_, canvas| plot(canvas, kind, &values, baseline))
+            .test_id("directive-chart-plot")
+            .semantic_role(SemanticRole::Media)
+            .label(description)
+            .fill_width()
+            .min_width(0)
+            .height(if kind == ChartKind::Spark { 48 } else { 96 }),
+    )
+    .child(captions)
+}
+
+fn wrapped_text(value: String, color: ColorToken) -> El {
+    text(value)
+        .min_width(0)
+        .text_wrap(TextWrap::Words)
+        .foreground(color)
+}
+
+fn scale(kind: ChartKind, numbers: &[f64]) -> (Vec<f32>, Option<f32>) {
+    let (mut low, mut high) = numbers
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), &value| {
+            (low.min(value), high.max(value))
+        });
+    if kind == ChartKind::Bar {
+        low = low.min(0.0);
+        high = high.max(0.0);
+    }
+    let spread = high - low;
+    let fraction = |value: f64| {
+        if spread == 0.0 {
+            0.5
+        } else if spread.is_finite() {
+            ((value - low) / spread) as f32
+        } else {
+            // A finite series can span more than f64::MAX across zero.
+            ((value / 2.0 - low / 2.0) / (high / 2.0 - low / 2.0)) as f32
+        }
+    };
+    (
+        numbers.iter().copied().map(fraction).collect(),
+        (kind == ChartKind::Bar).then(|| fraction(0.0)),
+    )
+}
+
+fn plot(canvas: &mut Canvas, kind: ChartKind, values: &[f32], baseline: Option<f32>) {
+    const INSET: f32 = 4.0;
+    let width = canvas.width() - 2.0 * INSET;
+    let height = canvas.height() - 2.0 * INSET;
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let y = |value: f32| INSET + (1.0 - value) * height;
+    if let Some(baseline) = baseline {
+        let zero = y(baseline);
+        canvas.rect(
+            Rect::new(INSET, zero - 0.5, width, 1.0),
+            ColorToken::Separator,
+        );
+        let span = width / values.len() as f32;
+        for (index, &value) in values.iter().enumerate() {
+            let end = y(value);
+            canvas.rect(
+                Rect::new(
+                    INSET + (index as f32 + 0.15) * span,
+                    zero.min(end),
+                    0.7 * span,
+                    (zero - end).abs(),
+                ),
+                ColorToken::Accent,
+            );
+        }
+        return;
+    }
+    let [first, tail @ ..] = values else { return };
+    if tail.is_empty() {
+        canvas.fill(
+            &Path::circle((INSET + width / 2.0, y(*first)), 2.5),
+            ColorToken::Accent,
+        );
+        return;
+    }
+    let step = width / tail.len() as f32;
+    let path = tail.iter().enumerate().fold(
+        Path::new().move_to((INSET, y(*first))),
+        |path, (index, &value)| path.line_to((INSET + (index + 1) as f32 * step, y(value))),
+    );
+    canvas.stroke(
+        &path,
+        &Stroke::new(2.0).cap(LineCap::Round).join(LineJoin::Round),
+        ColorToken::Accent,
+    );
+    if kind == ChartKind::Line {
+        for (index, &value) in values.iter().enumerate() {
+            canvas.fill(
+                &Path::circle((INSET + index as f32 * step, y(value)), 2.5),
+                ColorToken::Accent,
+            );
+        }
+    }
+}
+
+#[ui]
+pub(crate) fn directive_surface() -> El {
     vstack()
         .fill_width()
         .min_width(0)
-        .padding(12)
-        .spacing(8)
+        .padding(8)
+        .spacing(4)
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
         .corner_radius(12)
-        .child(
-            text(title.clone())
-                .font(Font::Subheadline)
-                .text_wrap(TextWrap::Words),
-        )
-        .child(
-            canvas(move |_, canvas| draw_chart(canvas, kind, &values))
-                .fill_width()
-                .min_width(0)
-                .height(if kind == ChartKind::Spark { 48 } else { 96 })
-                .test_id("directive-chart-plot")
-                .semantic_role(SemanticRole::Media)
-                .label(format!("{title}. {description}")),
-        )
-        .child(
-            hstack()
-                .fill_width()
-                .distribute(Distribute::Between)
-                .child(
-                    text(anchor)
-                        .font(Font::Caption)
-                        .foreground(ColorToken::LabelSecondary),
-                )
-                .child(
-                    text(end)
-                        .font(Font::Caption)
-                        .foreground(ColorToken::LabelSecondary),
-                ),
-        )
-}
-
-fn draw_chart(canvas: &mut Canvas, kind: ChartKind, values: &[f64]) {
-    if values.is_empty()
-        || values.iter().any(|value| !value.is_finite())
-        || canvas.width() < 8.
-        || canvas.height() < 8.
-    {
-        return;
-    }
-    let (low, high) = values.iter().copied().fold(
-        if kind == ChartKind::Bar {
-            (0., 0.)
-        } else {
-            (f64::INFINITY, f64::NEG_INFINITY)
-        },
-        |(low, high), sample| (low.min(sample), high.max(sample)),
-    );
-    let width = canvas.width() - 8.;
-    let height = canvas.height() - 8.;
-    let y = |value: f64| {
-        4. + height
-            * if high == low {
-                0.5
-            } else {
-                ((high - value) / (high - low)) as f32
-            }
-    };
-    if kind == ChartKind::Bar {
-        let stride = width / values.len() as f32;
-        let baseline = y(0.);
-        for (index, value) in values.iter().enumerate() {
-            let end = y(*value);
-            canvas.rect(
-                Rect::new(
-                    4. + stride * (index as f32 + 0.16),
-                    end.min(baseline),
-                    stride * 0.68,
-                    (baseline - end).abs(),
-                ),
-                ColorToken::Accent,
-            );
-        }
-    } else if let [first, rest @ ..] = values {
-        if rest.is_empty() {
-            canvas.fill(
-                &Path::circle((4. + width / 2., y(*first)), 2.),
-                ColorToken::Accent,
-            );
-        } else {
-            let step = width / rest.len() as f32;
-            let path = rest.iter().enumerate().fold(
-                Path::new().move_to((4., y(*first))),
-                |path, (index, value)| path.line_to((4. + (index + 1) as f32 * step, y(*value))),
-            );
-            canvas.stroke(
-                &path,
-                &Stroke::new(2.).cap(LineCap::Round).join(LineJoin::Round),
-                ColorToken::Accent,
-            );
-        }
-    }
 }
 
 #[ui]
@@ -760,15 +809,8 @@ fn choice(
     on_action: impl Fn(&mut WriteCx<'_>, DirectiveAction) + 'static,
 ) -> El {
     let selected = b.signal(Vec::<String>::new());
-    let mut content = vstack()
+    let mut content = directive_surface()
         .test_id(format!("choice-options-{}", choice.id))
-        .fill_width()
-        .min_width(0)
-        .spacing(4)
-        .padding(8)
-        .background(ColorToken::Elevated)
-        .shape(Shape::Concentric)
-        .corner_radius(12)
         .child(
             text(
                 choice
@@ -932,4 +974,71 @@ pub fn security_surface_card(b: &mut BuildCx<'_>) -> El {
                     }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    #[test]
+    fn native_chart_exposes_all_sample_labels_and_draws_vectors() {
+        let mut driver = octara_inspect::HeadlessDriver::default();
+        let window = driver
+            .launch(AppDefinition::new().window(WindowDefinition::new(
+                WindowOptions::default(),
+                |_| {
+                    let attrs = [
+                        ("kind".into(), "line".into()),
+                        ("title".into(), "Queue depth".into()),
+                    ]
+                    .into();
+                    let crate::directives::Directive::Chart(data) = crate::directives::parse(
+                        "chart",
+                        &attrs,
+                        "Mon | 1.0\nTue | 7\nWed | 2",
+                        true,
+                        true,
+                    ) else {
+                        panic!("expected a parsed chart")
+                    };
+                    chart(&data)
+                },
+            )))
+            .unwrap()[0];
+        let snapshot = driver.app_mut().semantic_snapshot(window).unwrap();
+        let media = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.role == SemanticRole::Media)
+            .unwrap();
+        assert_eq!(
+            media.label.as_deref(),
+            Some("Queue depth. Mon, 1.0. Tue, 7. Wed, 2")
+        );
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let ops = tree
+            .nodes()
+            .find_map(|(node, _)| tree.canvas(node))
+            .unwrap();
+        assert_eq!(ops.len(), 4);
+    }
+
+    #[test]
+    fn vector_plots_handle_negative_extreme_and_constant_series() {
+        let (values, baseline) = scale(ChartKind::Bar, &[-f64::MAX, 0.0, f64::MAX]);
+        assert_eq!(values, [0.0, 0.5, 1.0]);
+        assert_eq!(baseline, Some(0.5));
+        let mut bars = Canvas::new(100.0, 80.0);
+        plot(&mut bars, ChartKind::Bar, &values, baseline);
+        assert_eq!(bars.ops().len(), 4);
+
+        let (values, baseline) = scale(ChartKind::Line, &[7.0, 7.0]);
+        assert_eq!(values, [0.5, 0.5]);
+        let mut line = Canvas::new(100.0, 80.0);
+        plot(&mut line, ChartKind::Line, &values, baseline);
+        assert_eq!(line.ops().len(), 3);
+        let mut spark = Canvas::new(100.0, 32.0);
+        plot(&mut spark, ChartKind::Spark, &[0.5], None);
+        assert_eq!(spark.ops().len(), 1);
+    }
 }

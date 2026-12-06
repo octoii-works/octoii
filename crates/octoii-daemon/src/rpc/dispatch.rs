@@ -66,12 +66,15 @@ pub(crate) async fn connection(
             };
             stream::send_reply(&mut wire, result).await
         }
-        RpcCall::ObserveEntries { target, after } => {
+        call @ (RpcCall::ObserveEntries { target, after }
+        | RpcCall::WindowObserveEntries { target, after }) => {
+            let track_turn = matches!(call, RpcCall::WindowObserveEntries { .. });
             let auth = match credential {
                 RpcCredential::Window(token) => window
                     .viewer_lifetime(&token)
                     .map(|active| (CallerPrincipal::human_root(), Some(active)))
                     .ok_or(RpcError::Unauthorized),
+                _ if track_turn => Err(RpcError::Unauthorized),
                 credential => manager
                     .principal(credential)
                     .await
@@ -81,10 +84,13 @@ pub(crate) async fn connection(
                 Ok(auth) => auth,
                 Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
             };
-            let tail = match manager.open_entries(&principal, target, after).await {
+            let mut tail = match manager.open_entries(&principal, target, after).await {
                 Ok(tail) => tail,
                 Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
             };
+            if track_turn {
+                tail.track_turn();
+            }
             tokio::select! {
                 biased;
                 _ = detached(active) => Ok(()),
@@ -156,13 +162,15 @@ pub(crate) async fn connection(
 fn display_tool(call: &Syscall) -> bool {
     use octoii_core::schedule::ScheduleRequest;
 
+    if let Syscall::Settings { request } = call {
+        return request.is_projection();
+    }
     matches!(
         call,
         Syscall::Browser { .. }
             | Syscall::Memory { .. }
             | Syscall::Preferences
             | Syscall::ApprovedConfig
-            | Syscall::ApproveConfig { .. }
             | Syscall::Schedule {
                 request: ScheduleRequest::List { .. }
                     | ScheduleRequest::Create { .. }
@@ -177,16 +185,36 @@ fn display_tool(call: &Syscall) -> bool {
 #[test]
 fn display_tool_allowlist_excludes_other_host_authority() {
     use octoii_core::schedule::ScheduleRequest;
+    use octoii_core::settings::{PreferenceChange, ProviderKey, SettingsRequest};
 
     assert!(display_tool(&Syscall::Schedule {
         request: ScheduleRequest::List { session: None }
     }));
-    assert!(display_tool(&Syscall::ApproveConfig { digest: [0; 32] }));
+    assert!(display_tool(&Syscall::ApprovedConfig));
+    assert!(!display_tool(&Syscall::ApproveConfig { digest: [0; 32] }));
     assert!(!display_tool(&Syscall::SetPreferences(Default::default())));
     assert!(!display_tool(&Syscall::ScriptEdit {
         path: "init.ts".into(),
         contents: None
     }));
+    for request in [SettingsRequest::Status, SettingsRequest::Memory] {
+        assert!(display_tool(&Syscall::Settings { request }));
+    }
+    for request in [
+        SettingsRequest::SetPreference(PreferenceChange::RequireBiometrics(false)),
+        SettingsRequest::StoreProviderKey {
+            provider: "openai".into(),
+            key: ProviderKey("fixture".into()),
+        },
+        SettingsRequest::DecidePeer {
+            id: [0; 32],
+            digest: [0; 32],
+            approved: true,
+        },
+        SettingsRequest::ArchiveExpiredMemory,
+    ] {
+        assert!(!display_tool(&Syscall::Settings { request }));
+    }
 }
 
 async fn remote_terminal(

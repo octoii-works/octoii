@@ -213,7 +213,7 @@ fn palette_row(
 }
 
 #[ui]
-fn key_hint(id: &str, key: &str, label: &str) -> El {
+pub(crate) fn key_hint(id: &str, key: &str, label: &str) -> El {
     hstack()
         .test_id(format!("{id}-hint"))
         .align(Align::Center)
@@ -262,15 +262,13 @@ pub struct ActivityItem {
 }
 
 #[derive(PartialEq)]
-struct ActivityRows(Vec<(usize, ActivityItem)>);
+struct ActivityRows<T>(Vec<(T, ActivityItem)>);
 
-impl std::fmt::Display for ActivityRows {
+impl<T> std::fmt::Display for ActivityRows<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("activity-results")
     }
 }
-
-type ActivityHandler = dyn Fn(&mut WriteCx<'_>, usize);
 
 #[ui]
 pub fn activity_popover_view(
@@ -279,8 +277,24 @@ pub fn activity_popover_view(
     items: Vec<ActivityItem>,
     on_select: impl Fn(&mut WriteCx<'_>, usize) + 'static,
 ) -> El {
+    activity_popover(
+        b,
+        theme,
+        move |_| items.iter().cloned().enumerate().collect(),
+        on_select,
+    )
+}
+
+#[ui]
+pub(crate) fn activity_popover<T: Clone + PartialEq + 'static>(
+    b: &mut BuildCx<'_>,
+    theme: DesignTheme,
+    mut items: impl FnMut(&mut ReadCx<'_>) -> Vec<(T, ActivityItem)> + 'static,
+    on_select: impl Fn(&mut WriteCx<'_>, T) + 'static,
+) -> El {
     let query = b.signal(String::new());
-    let on_select: Rc<ActivityHandler> = Rc::new(on_select);
+    let rows = b.memo(move |r| items(r));
+    let on_select = Rc::new(on_select);
     let body = vstack()
         .fill_width()
         .min_width(0)
@@ -294,26 +308,21 @@ pub fn activity_popover_view(
                 .scroll(Axis::Vertical)
                 .child(keyed(
                     move |r| {
-                        r.with(query, |query| {
-                            let mut rows: Vec<_> = items
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, item)| {
-                                    matches_filter(
-                                        &format!(
-                                            "{} {} {}",
-                                            item.title,
-                                            item.detail,
-                                            item.status.heading()
-                                        ),
-                                        query,
-                                    )
-                                })
-                                .map(|(index, item)| (index, item.clone()))
-                                .collect();
-                            rows.sort_by_key(|(index, item)| (item.status, *index));
-                            ActivityRows(rows)
-                        })
+                        let query = r.get(query);
+                        let mut rows = r.get(rows);
+                        rows.retain(|(_, item)| {
+                            matches_filter(
+                                &format!(
+                                    "{} {} {}",
+                                    item.title,
+                                    item.detail,
+                                    item.status.heading()
+                                ),
+                                &query,
+                            )
+                        });
+                        rows.sort_by_key(|(_, item)| item.status);
+                        ActivityRows(rows)
                     },
                     move |_, ActivityRows(rows)| {
                         let mut list = vstack().fill_width().spacing(2);
@@ -323,7 +332,7 @@ pub fn activity_popover_view(
                             );
                         }
                         let mut group = None;
-                        for (index, item) in rows {
+                        for (index, (target, item)) in rows.iter().enumerate() {
                             if group != Some(item.status) {
                                 group = Some(item.status);
                                 list = list.child(
@@ -334,8 +343,11 @@ pub fn activity_popover_view(
                                         .select_none(),
                                 );
                             }
-                            list =
-                                list.child(activity_row(*index, item.clone(), on_select.clone()));
+                            let target = target.clone();
+                            let on_select = on_select.clone();
+                            list = list.child(activity_row(index, item.clone(), move |w| {
+                                on_select(w, target.clone());
+                            }));
                         }
                         list
                     },
@@ -349,13 +361,16 @@ pub fn activity_popover_view(
             query.into(),
         ));
     floating_panel("activity-popover", theme, FloatingMaterial::Regular, body)
-        .fill_width()
-        .max_width(360)
+        .width(360)
         .min_width(0)
 }
 
 #[ui]
-fn activity_row(index: usize, item: ActivityItem, on_select: Rc<ActivityHandler>) -> El {
+fn activity_row(
+    index: usize,
+    item: ActivityItem,
+    on_select: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
     hstack()
         .fill_width()
         .min_width(0)
@@ -372,7 +387,7 @@ fn activity_row(index: usize, item: ActivityItem, on_select: Rc<ActivityHandler>
         .semantic_role(SemanticRole::Button)
         .focusable()
         .label(format!("{} · {}", item.title, item.status.heading()))
-        .on_tap(move |w| on_select(w, index))
+        .on_tap(on_select)
         .child(
             vstack()
                 .size(6)

@@ -44,6 +44,25 @@ enum Reply {
 }
 
 impl State {
+    pub(super) fn peer_release(&self, profile: &octoii_core::HostProfile) -> Result<PeerUpgrade> {
+        let platform = format!("{}-{}", profile.arch, profile.os);
+        let package = package_path(&self.profile_root, &platform).map_err(host_error)?;
+        let manifest =
+            ReleaseManifest::read(File::open(package.join("manifest.json")).map_err(host_error)?)
+                .map_err(host_error)?;
+        manifest.verify(&platform, None).map_err(host_error)?;
+        let binary = std::fs::symlink_metadata(package.join("octoii")).map_err(host_error)?;
+        if !binary.is_file() || binary.len() != manifest.size {
+            return Err(host_error(
+                "The staged release binary does not match the signed manifest size",
+            ));
+        }
+        Ok(PeerUpgrade {
+            host: profile.host_id,
+            manifest,
+        })
+    }
+
     pub(super) async fn prepare_upgrades(
         &self,
         selection: Option<ProcHost>,
@@ -64,20 +83,7 @@ impl State {
             .filter(|profile| {
                 profile.host_id != local && selected.is_none_or(|host| profile.host_id == host)
             })
-            .map(|profile| {
-                let platform = format!("{}-{}", profile.arch, profile.os);
-                package_path(&self.profile_root, &platform)
-                    .and_then(|package| {
-                        let manifest =
-                            ReleaseManifest::read(File::open(package.join("manifest.json"))?)?;
-                        manifest.verify(&platform, None)?;
-                        Ok(PeerUpgrade {
-                            host: profile.host_id,
-                            manifest,
-                        })
-                    })
-                    .map_err(host_error)
-            })
+            .map(|profile| self.peer_release(&profile))
             .collect::<Result<Vec<_>>>()?;
         if upgrades.is_empty() {
             return Err(GateError::UnknownHost.into());

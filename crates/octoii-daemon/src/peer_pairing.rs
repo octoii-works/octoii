@@ -147,6 +147,13 @@ pub(crate) fn is_invite(token: &str) -> io::Result<bool> {
     ))
 }
 
+pub(crate) fn invite_deadline(token: &str) -> io::Result<u64> {
+    match Signed::decode(token)?.message {
+        Message::Invite { expires_ms, .. } => Ok(expires_ms),
+        _ => Err(invalid()),
+    }
+}
+
 pub(crate) fn describe_token(token: &str) -> io::Result<(HostId, &'static str)> {
     let message = Signed::decode(token)?.message;
     let stage = match message {
@@ -169,6 +176,7 @@ pub(crate) struct Enrollment {
 pub(crate) struct Exchange {
     pub(crate) reply: PeerReply,
     pub(crate) enrollment: Option<Enrollment>,
+    pub(crate) expires_at_ms: u64,
 }
 
 pub(crate) struct Pairing {
@@ -334,7 +342,13 @@ impl Pairing {
                         confirmed: None,
                     },
                 );
-                Ok(exchange(PeerStep::ShareResponse, issuer, Some(token), None))
+                Ok(exchange(
+                    PeerStep::ShareResponse,
+                    issuer,
+                    Some(token),
+                    None,
+                    expires_ms,
+                ))
             }
             Message::Response { invite, joiner, .. } => {
                 let offer = self.offers.get_mut(&invite).ok_or_else(invalid)?;
@@ -365,6 +379,7 @@ impl Pairing {
                     host,
                     Some(token),
                     Some(sas),
+                    offer.expires_ms,
                 ))
             }
             Message::Challenge {
@@ -390,6 +405,7 @@ impl Pairing {
                         issuer.host,
                         None,
                         Some(sas),
+                        join.expires_ms,
                     ));
                 }
                 verify_sas(supplied_sas, &sas)?;
@@ -412,6 +428,7 @@ impl Pairing {
                     host,
                     Some(token),
                     None,
+                    join.expires_ms,
                 ))
             }
             Message::Confirmation {
@@ -430,6 +447,7 @@ impl Pairing {
                         joiner,
                         None,
                         Some(bound.sas.clone()),
+                        offer.expires_ms,
                     ));
                 }
                 verify_sas(supplied_sas, &bound.sas)?;
@@ -446,6 +464,7 @@ impl Pairing {
                 let offer = self.offers.remove(&invite).expect("checked invitation");
                 Ok(Exchange {
                     reply: reply(PeerStep::ShareReceipt, Some(joiner), Some(token), None),
+                    expires_at_ms: offer.expires_ms,
                     enrollment: Some(Enrollment {
                         peer: joiner,
                         key,
@@ -471,6 +490,7 @@ impl Pairing {
                 let pending = self.joins.remove(&invite).expect("checked join");
                 Ok(Exchange {
                     reply: reply(PeerStep::Enrolled, Some(issuer), None, None),
+                    expires_at_ms: pending.expires_ms,
                     enrollment: Some(Enrollment {
                         peer: issuer,
                         key,
@@ -533,10 +553,17 @@ fn reply(
     }
 }
 
-fn exchange(step: PeerStep, peer: HostId, token: Option<String>, sas: Option<String>) -> Exchange {
+fn exchange(
+    step: PeerStep,
+    peer: HostId,
+    token: Option<String>,
+    sas: Option<String>,
+    expires_at_ms: u64,
+) -> Exchange {
     Exchange {
         reply: reply(step, Some(peer), token, sas),
         enrollment: None,
+        expires_at_ms,
     }
 }
 

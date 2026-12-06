@@ -418,7 +418,7 @@ impl std::fmt::Display for SecurityContent {
     }
 }
 
-pub(crate) fn security_sheet(
+pub fn security_sheet(
     root: El,
     b: &mut BuildCx<'_>,
     security: Signal<Option<HostSecuritySurface>>,
@@ -433,20 +433,23 @@ pub(crate) fn security_sheet(
         },
     );
     root.sheet(open, move |dialog| {
-        dialog.title("Security").content(move |_| {
-            vstack()
-                .sensitive()
-                .test_id("host-security-surface")
-                .child(keyed(
-                    move |r| SecurityContent(r.get(security)),
-                    move |b, content| {
-                        content
-                            .0
-                            .as_ref()
-                            .map_or_else(|| vstack().into_view(), |surface| (surface.render)(b))
-                    },
-                ))
-        })
+        dialog
+            .adaptive_sheet(!cfg!(target_os = "macos"))
+            .title("Security")
+            .content(move |_| {
+                vstack()
+                    .sensitive()
+                    .test_id("host-security-surface")
+                    .child(keyed(
+                        move |r| SecurityContent(r.get(security)),
+                        move |b, content| {
+                            content
+                                .0
+                                .as_ref()
+                                .map_or_else(|| vstack().into_view(), |surface| (surface.render)(b))
+                        },
+                    ))
+            })
     })
 }
 

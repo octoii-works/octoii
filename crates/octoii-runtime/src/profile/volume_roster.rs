@@ -128,6 +128,14 @@ impl NativeEnrollment {
         self.credentials_from(scope, &volumes[&scope])
     }
 
+    pub fn existing_credentials(&self, volume: [u8; 16]) -> Result<Option<ProcVolumeCredentials>> {
+        let scope = ScopeId(volume);
+        self.grants()?
+            .get(&scope)
+            .map(|grant| self.credentials_from(scope, grant))
+            .transpose()
+    }
+
     pub fn prepare_revoke(
         &self,
         volume: [u8; 16],

@@ -99,6 +99,386 @@ fn press(driver: &mut HeadlessDriver, window: WindowId, id: &str) {
     assert!(result.ok, "{result:?}");
 }
 
+fn bounds(driver: &HeadlessDriver, window: WindowId, id: &str) -> Rect {
+    let runtime = driver.app().runtime().window(window).unwrap();
+    let [node] = runtime.tree().test_ids(id) else {
+        panic!("expected one {id} node");
+    };
+    runtime.devtools_node_bounds(*node).unwrap()
+}
+
+#[test]
+fn titlebar_buttons_fit_beside_the_traffic_lights() {
+    use crate::design::tokens::TOOLBAR_HEIGHT;
+    use octara::model::window::WindowChrome;
+
+    let prefs = ClientAppearancePrefs::default();
+    let mount = WindowMount::default().with_appearance(prefs.clone());
+    let mut driver = HeadlessDriver::default();
+    let window = driver
+        .launch(crate::desktop_app(mount.clone(), &prefs, ColorScheme::Dark))
+        .unwrap()[0];
+    let lights = Rect::new(16., 14., 60., 14.);
+    driver
+        .dispatch(
+            window,
+            Input::Host(HostReply::ChromeChanged(WindowChrome {
+                titlebar_height: 28.,
+                traffic_light_rect: Some(lights),
+                leading_inset: lights.right(),
+                trailing_inset: 0.,
+            })),
+        )
+        .unwrap();
+
+    let toggle = bounds(&driver, window, "sidebar-toggle");
+    for (width, direct, menu) in [
+        (
+            228,
+            &["open-activity", "open-command-palette", "new-session"][..],
+            &[][..],
+        ),
+        (
+            196,
+            &["toolbar-overflow", "new-session"][..],
+            &["overflow-activity", "overflow-palette"][..],
+        ),
+        (
+            160,
+            &["toolbar-overflow"][..],
+            &[
+                "overflow-activity",
+                "overflow-palette",
+                "overflow-new-session",
+            ][..],
+        ),
+    ] {
+        update_appearance(
+            &mount,
+            driver.app_mut(),
+            window,
+            ClientAppearancePrefs {
+                sidebar_width: width,
+                ..prefs.clone()
+            },
+        )
+        .unwrap();
+        let bar = bounds(&driver, window, "window-chrome");
+        assert_eq!(bar.w, f32::from(width));
+        assert_eq!(bar.h, TOOLBAR_HEIGHT as f32);
+        assert_eq!(bounds(&driver, window, "sidebar-toggle"), toggle);
+        let mut previous_right = lights.right();
+        for id in std::iter::once("sidebar-toggle").chain(direct.iter().copied()) {
+            let button = bounds(&driver, window, id);
+            assert_eq!(button.y + button.h / 2., lights.y + lights.h / 2.);
+            assert!(button.x > previous_right);
+            assert!(button.right() < bar.right());
+            previous_right = button.right();
+        }
+        assert_eq!(bar.right() - previous_right, 6.);
+        for id in ["sidebar-filter", "sidebar-daemon", "sidebar-hosts"] {
+            assert!(bounds(&driver, window, id).right() < bar.right());
+        }
+        if !menu.is_empty() {
+            press(&mut driver, window, "toolbar-overflow");
+            for id in menu {
+                assert!(bounds(&driver, window, id).w > 0.);
+            }
+            let has_new = driver
+                .app()
+                .runtime()
+                .window(window)
+                .unwrap()
+                .tree()
+                .test_ids("overflow-new-session")
+                .len();
+            assert_eq!(has_new, usize::from(width == 160));
+            press(&mut driver, window, "overflow-activity");
+            assert!(bounds(&driver, window, "activity-popover").w > 0.);
+            let shell = mount.get(window).unwrap();
+            driver
+                .app_mut()
+                .update_window(window, |w| shell.run(w, Action::Escape))
+                .unwrap();
+            press(&mut driver, window, "toolbar-overflow");
+            press(&mut driver, window, "overflow-palette");
+            assert!(bounds(&driver, window, "command-palette").w > 0.);
+            driver
+                .app_mut()
+                .update_window(window, |w| shell.run(w, Action::Escape))
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn toolbar_edges_and_focus_keep_the_same_terminal_mounted() {
+    use crate::design::appearance::{PaneMaterial, PaneStyle};
+
+    let mount = WindowMount::default().with_terminal(|_, _| text("VT").test_id("test-vt"));
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+    let mut block = artifact(1, "");
+    block.pane.kind = BlockKind::Terminal(block.pane.owner.proc_id);
+    block.text = None;
+    display_command(
+        &mount,
+        driver.app_mut(),
+        window,
+        WindowCommand::Open {
+            block,
+            place: BlockPlacement::Replace,
+            scope: None,
+            focus: false,
+        },
+    )
+    .unwrap();
+    let node = |driver: &HeadlessDriver| {
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let [terminal] = tree.test_ids("test-vt") else {
+            panic!("expected one terminal");
+        };
+        *terminal
+    };
+    let terminal = node(&driver);
+    for layout in [
+        ToolbarLayout::Left,
+        ToolbarLayout::Above,
+        ToolbarLayout::Right,
+        ToolbarLayout::Below,
+    ] {
+        update_appearance(
+            &mount,
+            driver.app_mut(),
+            window,
+            ClientAppearancePrefs {
+                toolbar_layout: layout,
+                pane_style: PaneStyle::Compact,
+                pane_material: PaneMaterial::Glass,
+                hover_tool_headers: true,
+                ..ClientAppearancePrefs::default()
+            },
+        )
+        .unwrap();
+        let bar = bounds(&driver, window, "window-chrome");
+        let canvas = bounds(&driver, window, "workspace-canvas");
+        match layout {
+            ToolbarLayout::Left => assert!(bar.right() < canvas.x),
+            ToolbarLayout::Right => assert!(canvas.right() < bar.x),
+            ToolbarLayout::Above => assert!(bar.bottom() <= canvas.y),
+            ToolbarLayout::Below => assert!(canvas.bottom() <= bar.y),
+        }
+        assert_eq!(node(&driver), terminal);
+        let shell = mount.get(window).unwrap();
+        driver
+            .app_mut()
+            .update_window(window, |w| shell.run(w, Action::FocusToggle))
+            .unwrap();
+        assert_eq!(node(&driver), terminal);
+        display_command(
+            &mount,
+            driver.app_mut(),
+            window,
+            WindowCommand::ToggleFocus {
+                scope: None,
+                focus: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(bounds(&driver, window, "window-chrome"), bar);
+        assert_eq!(node(&driver), terminal);
+    }
+}
+
+#[test]
+fn toolbar_routes_settings_and_workspace_picker_with_protected_intents() {
+    let mount = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+    for (id, intent) in [
+        (
+            "sidebar-daemon",
+            Intent::OpenSettings {
+                page: SettingsPage::Daemon,
+            },
+        ),
+        (
+            "sidebar-hosts",
+            Intent::OpenSettings {
+                page: SettingsPage::RemoteHosts,
+            },
+        ),
+        ("sidebar-add-folder", Intent::AddWorkspace),
+    ] {
+        press(&mut driver, window, id);
+        assert_eq!(
+            take_intent(&mount, driver.app_mut(), window).unwrap(),
+            Some(intent)
+        );
+    }
+    let shell = mount.get(window).unwrap();
+    driver
+        .app_mut()
+        .update_window(window, |w| shell.run(w, Action::ToolbarRight))
+        .unwrap();
+    assert_eq!(
+        take_intent(&mount, driver.app_mut(), window).unwrap(),
+        Some(Intent::SetToolbarLayout {
+            layout: ToolbarLayout::Right
+        }),
+    );
+}
+
+#[test]
+fn palette_keyboard_routes_settings_and_can_switch_picker_modes() {
+    use octara::model::input::{InteractionEvent, KeyEvent, Modifiers};
+
+    let mount = WindowMount::default();
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+    let shell = mount.get(window).unwrap();
+    let key = |driver: &mut HeadlessDriver, key, modifiers| {
+        driver
+            .dispatch(
+                window,
+                Input::Interaction(InteractionEvent::Key(KeyEvent::new(key, modifiers))),
+            )
+            .unwrap();
+    };
+    key(&mut driver, Key::Char('k'), Modifiers::META);
+    let palette = bounds(&driver, window, "command-palette");
+    assert_eq!(palette.w, 480.);
+    driver
+        .app_mut()
+        .update_window(window, |w| {
+            w.set(shell.query, "picker.sessions".into());
+        })
+        .unwrap();
+    key(&mut driver, Key::Enter, Modifiers::empty());
+    bounds(&driver, window, "navigation-picker");
+    key(&mut driver, Key::Escape, Modifiers::empty());
+
+    key(
+        &mut driver,
+        Key::Char('p'),
+        Modifiers::META | Modifiers::SHIFT,
+    );
+    bounds(&driver, window, "command-palette");
+    key(&mut driver, Key::Enter, Modifiers::META);
+    assert_eq!(
+        take_intent(&mount, driver.app_mut(), window).unwrap(),
+        Some(Intent::OpenSettings {
+            page: SettingsPage::Shortcuts
+        })
+    );
+    assert!(
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids("command-palette")
+            .is_empty()
+    );
+
+    key(&mut driver, Key::Char(','), Modifiers::META);
+    assert_eq!(
+        take_intent(&mount, driver.app_mut(), window).unwrap(),
+        Some(Intent::OpenSettings {
+            page: SettingsPage::General
+        })
+    );
+}
+
+#[test]
+fn split_resize_and_zoom_preserve_native_mount_and_exact_capture_scope() {
+    use crate::design::appearance::PaneStyle;
+    use octara::model::input::{InteractionEvent, KeyEvent, Modifiers};
+
+    let mount = WindowMount::default().with_terminal(|_, _| text("VT").test_id("test-vt"));
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+    let artifact = artifact(1, "Exact report bytes");
+    let mut terminal = artifact.clone();
+    terminal.pane.kind = BlockKind::Terminal(terminal.pane.owner.proc_id);
+    terminal.pane.block = BlockRef::for_kind(terminal.pane.block.session_id, &terminal.pane.kind);
+    terminal.text = None;
+    for (block, place) in [
+        (terminal, BlockPlacement::Replace),
+        (artifact.clone(), BlockPlacement::Right),
+    ] {
+        display_command(
+            &mount,
+            driver.app_mut(),
+            window,
+            WindowCommand::Open {
+                block,
+                place,
+                scope: Some(artifact.pane.block.session_id),
+                focus: false,
+            },
+        )
+        .unwrap();
+    }
+    let native_node = |driver: &HeadlessDriver| {
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids("test-vt")[0]
+    };
+    let terminal = native_node(&driver);
+    let gap = bounds(&driver, window, "pane-gap-");
+    assert_eq!(gap.w, 6.);
+    driver
+        .app_mut()
+        .update_window(window, |w| w.focus("pane-gap-"))
+        .unwrap();
+    driver
+        .dispatch(
+            window,
+            Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                Key::Right,
+                Modifiers::empty(),
+            ))),
+        )
+        .unwrap();
+    assert!(bounds(&driver, window, "pane-gap-").x > gap.x);
+    update_appearance(
+        &mount,
+        driver.app_mut(),
+        window,
+        ClientAppearancePrefs {
+            pane_style: PaneStyle::Compact,
+            ..ClientAppearancePrefs::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(bounds(&driver, window, "pane-gap-").w, 4.);
+    assert_eq!(native_node(&driver), terminal);
+    assert!(capture_pane(&mount, driver.app_mut(), window, &artifact.pane).is_ok());
+
+    let shell = mount.get(window).unwrap();
+    driver
+        .app_mut()
+        .update_window(window, |w| shell.run(w, Action::Zoom))
+        .unwrap();
+    assert_eq!(native_node(&driver), terminal);
+    assert!(matches!(
+        capture_pane(&mount, driver.app_mut(), window, &artifact.pane),
+        Err(WindowError::PaneChanged)
+    ));
+    driver
+        .app_mut()
+        .update_window(window, |w| shell.run(w, Action::Zoom))
+        .unwrap();
+    assert_eq!(native_node(&driver), terminal);
+    assert!(capture_pane(&mount, driver.app_mut(), window, &artifact.pane).is_ok());
+}
+
 #[test]
 fn schedule_anchor_appears_only_for_a_catalog_and_peek_pins_into_the_canvas() {
     use octoii_core::schedule::{
@@ -493,7 +873,11 @@ fn focus_keeps_the_same_terminal_view_and_close_only_unmounts_it() {
     };
     let terminal = view(&driver);
     for _ in 0..2 {
-        press(&mut driver, window, "focus-toggle");
+        let shell = mount.get(window).unwrap();
+        driver
+            .app_mut()
+            .update_window(window, |w| shell.run(w, Action::FocusToggle))
+            .unwrap();
         assert_eq!(view(&driver), terminal);
         assert_eq!(
             active_terminal_pane(&mount, driver.app_mut(), window).unwrap(),
@@ -720,7 +1104,8 @@ fn terminal_feed_updates_native_tabs_and_radar_with_exact_metadata_lifetime() {
         boundary: Some(Boundary::CommandFinished { exit_code: Some(7) }),
     };
     fixture.apply(Frame::Snapshot(vec![activity.clone()]), false);
-    assert!(fixture.contains("Terminal project · Terminal progress paused · 27%"));
+    fixture.run(Action::Activity);
+    assert!(fixture.contains("Terminal progress paused · 27%"));
     assert!(fixture.take().is_none());
 
     fixture.publish(WindowSnapshot {
@@ -728,15 +1113,14 @@ fn terminal_feed_updates_native_tabs_and_radar_with_exact_metadata_lifetime() {
         ..WindowSnapshot::default()
     });
     fixture.publish(fixture.snapshot.clone());
-    assert!(fixture.contains("Terminal project · Terminal progress paused · 27%"));
+    assert!(fixture.contains("Terminal progress paused · 27%"));
     fixture.run(Action::SetChrome {
         mode: ChromeMode::Sidebar {
             collapsed: false,
             radar_only: false,
         },
     });
-    assert!(fixture.contains("Terminal progress paused · 27%"));
-    fixture.run(Action::RadarToggle);
+    fixture.run(Action::Activity);
     assert!(fixture.contains("Terminal progress paused · 27%"));
 
     activity.metadata.progress = Some(TerminalProgress {
@@ -802,7 +1186,7 @@ fn terminal_notice_is_generic_background_only_and_never_focuses_a_pane() {
             summary: "Terminal notification".into()
         }),
     );
-    fixture.run(Action::RadarToggle);
+    fixture.run(Action::Activity);
     assert!(fixture.contains("Working · Private terminal title · Workspace-specific result"));
 
     let mut wrong_session = background.clone();
@@ -918,6 +1302,7 @@ fn browser_fixture(
 #[test]
 fn browser_background_mount_and_toolbar_updates_preserve_focus_and_redact_the_tunnel() {
     use octara::Redacted;
+    use octara::model::input::{InteractionEvent, PointerId};
     use octoii_core::browser::{BrowserOwner, BrowserTarget};
     use std::cell::Cell;
 
@@ -969,6 +1354,37 @@ fn browser_background_mount_and_toolbar_updates_preserve_focus_and_redact_the_tu
         capture_pane(&display, driver.app_mut(), window, &browser.pane),
         Err(WindowError::CaptureUnavailable)
     ));
+
+    let reveal_id = pane_test_id("browser-reveal", &browser.pane);
+    let reveal_bounds = |driver: &HeadlessDriver| {
+        let runtime = driver.app().runtime().window(window).unwrap();
+        runtime
+            .devtools_node_bounds(runtime.tree().test_ids(&reveal_id)[0])
+            .unwrap()
+    };
+    let opacity = |driver: &HeadlessDriver| {
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        tree.visual(tree.test_ids(&reveal_id)[0]).opacity
+    };
+    assert_eq!(opacity(&driver), 0.0);
+    let rail = reveal_bounds(&driver);
+    driver
+        .dispatch(
+            window,
+            Input::Interaction(InteractionEvent::PointerMove {
+                id: PointerId(1),
+                pos: Point::new(rail.x + rail.w / 2.0, rail.y + rail.h / 2.0),
+                mods: Modifiers::empty(),
+            }),
+        )
+        .unwrap();
+    assert_eq!(opacity(&driver), 1.0);
+    driver
+        .dispatch(window, Input::Interaction(InteractionEvent::PointerLeave))
+        .unwrap();
+    assert_eq!(opacity(&driver), 0.0);
+    assert_eq!(reveal_bounds(&driver), rail);
+    assert_eq!(mounts.get(), 1);
 
     let mut configuration = *browser.browser.clone().unwrap();
     let handle = configuration.handle;
@@ -1042,6 +1458,21 @@ fn browser_background_mount_and_toolbar_updates_preserve_focus_and_redact_the_tu
         matches!(take_intent(&display, driver.app_mut(), window).unwrap(),
         Some(Intent::Browser { pane, handle: target, revision: 2, action: BrowserAction::Back }) if pane == browser.pane && target == handle)
     );
+    let frame = bounds(
+        &driver,
+        window,
+        &pane_test_id("mounted-block", &browser.pane),
+    );
+    driver
+        .dispatch(
+            window,
+            Input::Interaction(InteractionEvent::PointerMove {
+                id: PointerId(1),
+                pos: Point::new(frame.x + frame.w / 2., frame.y + 10.),
+                mods: Modifiers::empty(),
+            }),
+        )
+        .unwrap();
     press(
         &mut driver,
         window,
@@ -1183,6 +1614,20 @@ fn browser_cite_stages_only_the_current_verified_artifact_until_the_human_sends(
             .unwrap()
             .is_none()
     );
+    let tree = driver.app().runtime().window(window).unwrap().tree();
+    let [composer] = tree.test_ids("agent-composer") else {
+        panic!("missing destination composer")
+    };
+    let [tray] = tree.test_ids("citation-draft") else {
+        panic!("missing staged citation")
+    };
+    assert!(tree.subtree(*composer).any(|node| node == *tray));
+    assert!(tree.subtree(*tray).any(|node| {
+        tree.is_semantically_sensitive(node)
+            && tree
+                .text(node)
+                .is_some_and(|text| text.text.contains(&draft.excerpt))
+    }));
     press(&mut driver, window, "draft-send");
     assert_eq!(
         take_submission(&display, driver.app_mut(), window)

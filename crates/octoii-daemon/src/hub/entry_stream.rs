@@ -36,13 +36,22 @@ impl EventHub {
         source
     }
 
-    pub(crate) fn start(&mut self, target: ProcInstance, dispatch: DispatchId) -> LiveRun {
+    pub(crate) fn start(
+        &mut self,
+        target: ProcInstance,
+        dispatch: DispatchId,
+        cancellable: bool,
+    ) -> LiveRun {
         let source = self.get(target);
         *source.active.borrow_mut() = Some(Active {
             dispatch,
+            cancellable,
             projection: Some(EntryProjection::default()),
             remaining: MAX_RUN_BYTES,
         });
+        if cancellable {
+            let _ = source.updates.send(Update::TurnChanged);
+        }
         LiveRun {
             publisher: Publisher { source, dispatch },
             committed: false,
@@ -64,7 +73,7 @@ impl EventHub {
         let source = self.get(target);
         let (updates, snapshot) = source.subscribe();
         EntryTail {
-            _source: source,
+            source,
             principal,
             target,
             after,
@@ -76,6 +85,8 @@ impl EventHub {
             terminal: false,
             cold_gap: false,
             closed: false,
+            track_turn: false,
+            active_turn: None,
         }
     }
 }
@@ -83,6 +94,7 @@ impl EventHub {
 #[derive(Clone)]
 enum Update {
     Live(Rc<EntryDelta>),
+    TurnChanged,
     Committed,
     Reset,
 }
@@ -94,6 +106,7 @@ struct Source {
 
 struct Active {
     dispatch: DispatchId,
+    cancellable: bool,
     projection: Option<EntryProjection>,
     remaining: usize,
 }
@@ -135,6 +148,8 @@ impl Source {
             let _ = self.updates.send(Update::Reset);
         } else if committed {
             let _ = self.updates.send(Update::Committed);
+        } else if active.cancellable {
+            let _ = self.updates.send(Update::TurnChanged);
         }
     }
 }
@@ -208,7 +223,7 @@ impl Publisher {
 }
 
 pub(crate) struct EntryTail {
-    _source: Rc<Source>,
+    source: Rc<Source>,
     principal: CallerPrincipal,
     target: ProcInstance,
     after: Option<u64>,
@@ -220,9 +235,15 @@ pub(crate) struct EntryTail {
     terminal: bool,
     cold_gap: bool,
     closed: bool,
+    track_turn: bool,
+    active_turn: Option<DispatchId>,
 }
 
 impl EntryTail {
+    pub(crate) fn track_turn(&mut self) {
+        self.track_turn = true;
+    }
+
     pub(crate) async fn next(
         &mut self,
         runtime: &ProcManager,
@@ -239,6 +260,19 @@ impl EntryTail {
             }
 
             let terminal = runtime.check_entries(&self.principal, self.target).await?;
+            if self.track_turn {
+                let active_turn = self
+                    .source
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .filter(|turn| turn.cancellable && !terminal)
+                    .map(|turn| turn.dispatch);
+                if self.active_turn != active_turn {
+                    self.active_turn = active_turn;
+                    return Ok(Some(EntryFrame::ActiveTurn(active_turn)));
+                }
+            }
             if let Some((seq, item)) = self.committed.pop_front() {
                 self.after = Some(seq);
                 return Ok(Some(EntryFrame::Committed { seq, item }));
@@ -263,6 +297,7 @@ impl EntryTail {
 
             match tokio::time::timeout(CHECK_INTERVAL, self.updates.recv()).await {
                 Ok(Ok(Update::Live(delta))) => self.pending_live = Some(delta),
+                Ok(Ok(Update::TurnChanged)) => {}
                 Ok(Ok(Update::Committed)) => self.replay = true,
                 Ok(Ok(Update::Reset) | Err(RecvError::Lagged(_))) => {
                     return self.close(EntryFrame::ResyncRequired);

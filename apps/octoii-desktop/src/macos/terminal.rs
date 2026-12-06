@@ -13,9 +13,9 @@ use octara::{
     model::{ask::ServiceRequest, theme::over},
     prelude::{
         Align, BuildCx, Canvas, ClipboardItem, Color as UiColor, ColorScheme, ColorToken,
-        Distribute, El, EnvKey, Family, Fill, Key, KeyEvent, LineHeight, Modifiers, Overflow,
-        ReadSignal, Rect, Signal, Styled, Theme, WriteCx, bind, canvas, hstack, keyed, scoped,
-        show, text, vstack,
+        Distribute, El, Family, Fill, Key, KeyEvent, LineHeight, Modifiers, Overflow, ReadCx,
+        ReadSignal, Rect, Signal, Styled, Theme, WriteCx, bind, canvas, hstack, keyed, show, text,
+        vstack,
     },
     runtime::WindowId,
 };
@@ -27,6 +27,13 @@ use octoii_term::{
         Vt, VtBackendError, VtBackendKind, VtRenderRow, VtRenderUpdate,
     },
 };
+use octoii_ui::design::{
+    appearance::{TerminalAppearanceKey, TerminalCursorPref},
+    theme::TerminalPalette,
+};
+
+const MAX_SCROLLBACK: usize = 10_000;
+const MONO_ADVANCE: f32 = 0.602;
 
 /// Local connection identity. A new observer stream always receives a new fence,
 /// even when the authority reuses IDs after a restart.
@@ -193,46 +200,128 @@ pub(super) enum TerminalSnapshot {
     NeedsRejoin,
 }
 
-struct TerminalSelectionKey;
-
-impl EnvKey for TerminalSelectionKey {
-    type Value = ReadSignal<bool>;
-}
-
 impl TerminalSnapshot {
-    pub(super) fn view(&self) -> El {
+    #[cfg(test)]
+    pub(super) fn view(&self, b: &mut BuildCx<'_>) -> El {
+        self.render(TerminalStyle::read(b), None)
+    }
+
+    fn render(&self, style: ReadSignal<TerminalStyle>, selected: Option<Signal<bool>>) -> El {
         let pane = vstack().grow(1.0).basis(0).min_width(0).min_height(0);
         match self {
             Self::Live(screen) => {
-                let size = screen.bounds();
-                let cell_width = f32::from(screen.metrics.cell_width_px);
-                let cell_height = f32::from(screen.metrics.cell_height_px);
+                let metrics = screen.metrics;
+                let size = screen.size;
                 let screen = screen.clone();
-                pane.background(ColorToken::Canvas)
-                    .overflow_x(Overflow::Auto)
-                    .overflow_y(Overflow::Auto)
-                    .child(scoped(move |build| {
-                        let theme = build.env().theme;
-                        let selection = build.env_key::<TerminalSelectionKey>();
-                        canvas(move |r, canvas| {
-                            let colors = r.with(theme, TerminalColors::from_theme);
-                            let selected = selection.is_some_and(|selection| r.get(selection));
-                            screen.draw(canvas, &colors, selected);
+                pane.style_with(move |r, patch| {
+                    patch.background(r.with(style, |style| style.colors.background))
+                })
+                .overflow_x(Overflow::Auto)
+                .overflow_y(Overflow::Auto)
+                .child(
+                    canvas(move |r, canvas| {
+                        let selected = selected.is_some_and(|selected| r.get(selected));
+                        r.with(style, |style| {
+                            screen.draw(canvas, style, selected);
+                        });
+                    })
+                    .shrink(0.0)
+                    .font_family(Family::Mono)
+                    .style_with(move |r, patch| {
+                        r.with(style, |style| {
+                            let grid = style.grid(metrics);
+                            patch
+                                .width(grid.width * f32::from(size.cols))
+                                .height(grid.height * f32::from(size.rows))
+                                .font_family(style.font_family)
+                                .font_size(grid.width / MONO_ADVANCE)
+                                .line_height(LineHeight::Len(grid.height.into()))
                         })
-                        .width(size.w)
-                        .height(size.h)
-                        .shrink(0.0)
-                        .font_family(Family::Mono)
-                        // The macOS monospace faces advance approximately 0.60em.
-                        .font_size(cell_width / 0.602)
-                        .line_height(LineHeight::Len(cell_height.into()))
-                    }))
+                    }),
+                )
             }
             Self::NeedsRejoin => pane
                 .align(Align::Center)
                 .distribute(Distribute::Center)
                 .child(text("Terminal needs to reconnect").foreground(ColorToken::LabelSecondary)),
         }
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct TerminalStyle {
+    colors: TerminalColors,
+    font_size: Option<u8>,
+    font_family: Family,
+    line_height: u16,
+    cursor: Option<CursorStyle>,
+    scrollback: usize,
+}
+
+impl TerminalStyle {
+    fn from_theme(theme: &Theme) -> Self {
+        Self {
+            colors: TerminalColors::from_theme(theme),
+            font_size: None,
+            font_family: Family::Mono,
+            line_height: 100,
+            cursor: None,
+            scrollback: 4096,
+        }
+    }
+
+    fn read(b: &mut BuildCx<'_>) -> ReadSignal<Self> {
+        let theme = b.env().theme;
+        let prefs = b.env_key::<TerminalAppearanceKey>();
+        b.memo(move |r| match prefs {
+            Some(prefs) => {
+                let scheme = r.with(theme, |theme| theme.scheme);
+                r.with(prefs, |prefs| Self {
+                    colors: TerminalColors::from_palette(&prefs.terminal_palette(scheme)),
+                    font_size: Some(prefs.terminal_font_size),
+                    font_family: prefs
+                        .terminal_font_name()
+                        .map_or(Family::Mono, Family::Named),
+                    line_height: prefs.terminal_line_height,
+                    cursor: Some(match prefs.terminal_cursor {
+                        TerminalCursorPref::Block => CursorStyle::SteadyBlock,
+                        TerminalCursorPref::Bar => CursorStyle::SteadyVerticalBar,
+                        TerminalCursorPref::Underline => CursorStyle::SteadyUnderline,
+                    }),
+                    scrollback: prefs.terminal_scrollback as usize,
+                })
+            }
+            None => r.with(theme, Self::from_theme),
+        })
+    }
+
+    fn grid(&self, metrics: DisplayMetrics) -> CellGrid {
+        let width = f32::from(metrics.cell_width_px.max(1));
+        let height = f32::from(metrics.cell_height_px.max(1));
+        let scaled_width = self
+            .font_size
+            .map_or(width, |size| f32::from(size) * MONO_ADVANCE);
+        CellGrid {
+            width: scaled_width,
+            height: height * scaled_width / width * f32::from(self.line_height) / 100.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CellGrid {
+    width: f32,
+    height: f32,
+}
+
+impl CellGrid {
+    fn rect(self, row: u16, col: usize, columns: usize) -> Rect {
+        Rect::new(
+            self.width * col as f32,
+            self.height * f32::from(row),
+            self.width * columns as f32,
+            self.height,
+        )
     }
 }
 
@@ -277,29 +366,18 @@ impl TerminalScreen {
         self.alt_screen = update.alt_screen;
     }
 
-    fn cell_rect(&self, row: u16, col: usize, columns: usize) -> Rect {
-        let width = f32::from(self.metrics.cell_width_px);
-        let height = f32::from(self.metrics.cell_height_px);
-        Rect::new(
-            width * col as f32,
-            height * f32::from(row),
-            width * columns as f32,
-            height,
-        )
-    }
-
-    fn bounds(&self) -> Rect {
-        let mut bounds = self.cell_rect(0, 0, usize::from(self.size.cols));
-        bounds.h *= f32::from(self.size.rows);
-        bounds
-    }
-
-    fn draw(&self, canvas: &mut Canvas, colors: &TerminalColors, selected: bool) {
+    fn draw(&self, canvas: &mut Canvas, style: &TerminalStyle, selected: bool) {
+        let grid = style.grid(self.metrics);
         for row in self.rows.iter() {
-            self.draw_row(canvas, row, colors, selected);
+            self.draw_row(canvas, row, grid, &style.colors, selected);
         }
         if self.cursor.visible {
-            self.draw_cursor(canvas, colors.foreground);
+            self.draw_cursor(
+                canvas,
+                grid,
+                style.cursor.unwrap_or(self.cursor.style),
+                style.colors.foreground,
+            );
         }
     }
 
@@ -307,6 +385,7 @@ impl TerminalScreen {
         &self,
         canvas: &mut Canvas,
         row: &VtRenderRow,
+        grid: CellGrid,
         colors: &TerminalColors,
         selected: bool,
     ) {
@@ -318,15 +397,12 @@ impl TerminalScreen {
         {
             let color = background(&cells[0]);
             if color != colors.background {
-                canvas.rect(self.cell_rect(row.row, column, cells.len()), color);
+                canvas.rect(grid.rect(row.row, column, cells.len()), color);
             }
             column += cells.len();
         }
         if selected {
-            canvas.rect(
-                self.cell_rect(row.row, 0, row.cells.len()),
-                ColorToken::Selection,
-            );
+            canvas.rect(grid.rect(row.row, 0, row.cells.len()), colors.selection);
         }
 
         // ANSI cells own the grid. Shape ASCII runs together, and anchor each
@@ -340,16 +416,22 @@ impl TerminalScreen {
             let first = &cells[0];
             if !first.wide_continuation {
                 let columns = if first.wide { 2 } else { cells.len() };
-                let rect = self.cell_rect(row.row, column, columns);
+                let rect = grid.rect(row.row, column, columns);
                 draw_text(canvas, cells, rect, TextStyle::new(first, colors));
             }
             column += cells.len();
         }
     }
 
-    fn draw_cursor(&self, canvas: &mut Canvas, mut color: UiColor) {
-        let mut rect = self.cell_rect(self.cursor.row, usize::from(self.cursor.col), 1);
-        match self.cursor.style {
+    fn draw_cursor(
+        &self,
+        canvas: &mut Canvas,
+        grid: CellGrid,
+        cursor: CursorStyle,
+        mut color: UiColor,
+    ) {
+        let mut rect = grid.rect(self.cursor.row, usize::from(self.cursor.col), 1);
+        match cursor {
             CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => {
                 rect.y += rect.h - 2.0;
                 rect.h = 2.0;
@@ -414,13 +496,24 @@ fn draw_text(canvas: &mut Canvas, cells: &[ScreenCell], rect: Rect, style: TextS
     }
 }
 
+#[derive(Clone, PartialEq)]
 struct TerminalColors {
     foreground: UiColor,
     background: UiColor,
     ansi: [UiColor; 16],
+    selection: Fill,
 }
 
 impl TerminalColors {
+    fn from_palette(palette: &TerminalPalette) -> Self {
+        Self {
+            foreground: palette.foreground,
+            background: palette.background,
+            ansi: palette.ansi,
+            selection: palette.selection.into(),
+        }
+    }
+
     fn from_theme(theme: &Theme) -> Self {
         let background = theme.get(ColorToken::Canvas);
         let color = |token| over(theme.get(token), background);
@@ -439,6 +532,7 @@ impl TerminalColors {
         Self {
             foreground,
             background,
+            selection: ColorToken::Selection.into(),
             ansi: [
                 black,
                 red,
@@ -747,9 +841,9 @@ mod tests {
             TerminalPresentation::start(&attachment(ansi.as_bytes().to_vec(), 0)).unwrap();
         let screen = screen(&terminal);
         let theme = Theme::system(ColorScheme::Dark);
-        let colors = TerminalColors::from_theme(&theme);
+        let style = TerminalStyle::from_theme(&theme);
         let mut canvas = Canvas::new(96.0, 32.0);
-        screen.draw(&mut canvas, &colors, false);
+        screen.draw(&mut canvas, &style, false);
         assert!(
             matches!(canvas.ops().first(), Some(CanvasOp::Path { fill, .. })
             if *fill == over(theme.get(ColorToken::Info), theme.get(ColorToken::Canvas)).into())
@@ -775,7 +869,7 @@ mod tests {
         );
         assert_eq!(screen.cursor.style, CursorStyle::SteadyUnderline);
         assert!(
-            matches!(canvas.ops().last(), Some(CanvasOp::Path { fill, .. }) if *fill == colors.foreground.into())
+            matches!(canvas.ops().last(), Some(CanvasOp::Path { fill, .. }) if *fill == style.colors.foreground.into())
         );
     }
 
@@ -800,6 +894,148 @@ mod tests {
         assert_eq!(
             dark.resolve(Color::Idx(255), dark.foreground),
             UiColor::from_rgb8(238, 238, 238)
+        );
+
+        let design = octoii_ui::design::theme::DesignTheme::default();
+        let mut palette = design.pack().terminal_palette(design.scheme);
+        palette.background = UiColor::from_rgb8(14, 18, 22);
+        palette.ansi[1] = UiColor::from_rgb8(230, 90, 80);
+        palette.selection = UiColor::from_rgb8(52, 54, 110);
+        let colors = TerminalColors::from_palette(&palette);
+        assert_eq!(colors.background, palette.background);
+        assert_eq!(
+            colors.resolve(Color::Idx(1), colors.foreground),
+            palette.ansi[1]
+        );
+        assert_eq!(colors.selection, palette.selection.into());
+        assert_eq!(
+            colors.resolve(Color::Rgb(255, 1, 2), colors.foreground),
+            UiColor::from_rgb8(255, 1, 2)
+        );
+    }
+
+    #[test]
+    fn terminal_appearance_updates_paint_and_scrollback_on_the_same_mount() {
+        use octara::prelude::{AppDefinition, WindowDefinition, WindowOptions};
+        use octara_inspect::HeadlessDriver;
+        use octoii_ui::design::appearance::{
+            ClientAppearancePrefs, ColorSchemePref, ImportedTheme,
+        };
+
+        let pane = pane(2);
+        let mount = TerminalMount::default();
+        let preferences = Rc::new(Cell::new(None));
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(
+                AppDefinition::new().window(WindowDefinition::new(WindowOptions::default(), {
+                    let (mount, pane, preferences) =
+                        (mount.clone(), pane.clone(), preferences.clone());
+                    move |b| {
+                        let prefs = b.signal(ClientAppearancePrefs::default());
+                        preferences.set(Some(prefs));
+                        b.provide_env::<TerminalAppearanceKey>(prefs.read_only());
+                        mount.mount(b, &pane)
+                    }
+                })),
+            )
+            .unwrap()[0];
+        let id = mount.id(window, &pane).unwrap();
+        let presentation =
+            TerminalPresentation::start(&attachment(b"\x1b[31mcolored".to_vec(), 0)).unwrap();
+        let lines = (0..105)
+            .map(|index| format!("line-{index:03}"))
+            .collect::<Vec<_>>();
+        mount
+            .update(
+                driver.app_mut(),
+                window,
+                &pane,
+                presentation.snapshot(),
+                lines.into(),
+                Some(1),
+            )
+            .unwrap();
+        let render = |driver: &HeadlessDriver| {
+            let runtime = driver.app().runtime().window(window).unwrap();
+            let tree = runtime.tree();
+            let (node, ops) = tree
+                .nodes()
+                .find_map(|(node, _)| tree.canvas(node).map(|ops| (node, ops)))
+                .unwrap();
+            let color = ops
+                .iter()
+                .find_map(|op| match op {
+                    CanvasOp::Text(text) if text.text.starts_with("colored") => text.color,
+                    _ => None,
+                })
+                .unwrap();
+            let cursor = match ops.last() {
+                Some(CanvasOp::Path { path, .. }) => path.bounds().unwrap(),
+                _ => panic!("expected a visible cursor"),
+            };
+            (
+                node,
+                runtime.devtools_node_bounds(node).unwrap(),
+                color,
+                cursor,
+            )
+        };
+        let (canvas, before, _, _) = render(&driver);
+        let prefs = preferences.get().unwrap();
+        let mounted = mount.for_pane(window, &pane).unwrap();
+        driver
+            .app_mut()
+            .update_window(window, |w| {
+                w.set(mounted.earlier, Some(1));
+                w.set(
+                    prefs,
+                    ClientAppearancePrefs {
+                        color_scheme: ColorSchemePref::Light,
+                        light_theme_id: "imported-light".into(),
+                        imported_light: Some(ImportedTheme {
+                            name: "Fixture".into(),
+                            background: 0x121212,
+                            foreground: 0xf8f8f8,
+                            selection: None,
+                            palette: [0x884422; 16],
+                        }),
+                        terminal_font_size: 20,
+                        terminal_line_height: 140,
+                        terminal_cursor: TerminalCursorPref::Bar,
+                        terminal_scrollback: 100,
+                        ..Default::default()
+                    },
+                );
+            })
+            .unwrap();
+        let (updated, after, color, cursor) = render(&driver);
+        assert_eq!(mount.id(window, &pane), Some(id));
+        assert_eq!(updated, canvas);
+        assert!(after.w > before.w && after.h > before.h * 1.4);
+        assert_eq!(color, UiColor::from_rgb8(0x88, 0x44, 0x22).into());
+        assert_eq!(cursor.w, 2.0);
+        assert!(
+            mount
+                .take_earlier(driver.app_mut(), window, &pane)
+                .unwrap()
+                .is_none()
+        );
+        let copied = driver
+            .app_mut()
+            .update_window(window, |w| {
+                let limit = w.with(mounted.style, |style| style.scrollback);
+                w.with(mounted.frame, |frame| frame.copy_text(limit))
+                    .unwrap()
+            })
+            .unwrap();
+        assert!(copied.starts_with("line-005\n"));
+        assert!(copied.ends_with("colored"));
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        assert!(
+            tree.nodes()
+                .filter_map(|(node, _)| tree.text(node))
+                .any(|text| text.text.starts_with("line-005\n"))
         );
     }
 
@@ -1135,6 +1371,7 @@ struct Mounted {
     earlier: Signal<Option<u64>>,
     control: Signal<ControlState>,
     action: Signal<Option<ControlAction>>,
+    style: ReadSignal<TerminalStyle>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1181,11 +1418,27 @@ impl Presented {
         }
     }
 
-    fn copy_text(&self) -> Option<String> {
+    fn history_len(&self) -> usize {
+        self.backfill.len() + self.history.len()
+    }
+
+    fn next_page(&self, limit: usize) -> Option<u64> {
+        self.next_before.filter(|_| self.history_len() < limit)
+    }
+
+    fn history_lines(&self, limit: usize) -> impl Iterator<Item = &str> {
+        self.backfill
+            .iter()
+            .chain(self.history.iter())
+            .skip(self.history_len().saturating_sub(limit))
+            .map(String::as_str)
+    }
+
+    fn copy_text(&self, limit: usize) -> Option<String> {
         let screen = self.screen()?;
         let mut contents = String::new();
         if !screen.alt_screen {
-            for line in self.backfill.iter().chain(self.history.iter()) {
+            for line in self.history_lines(limit) {
                 contents.push_str(line);
                 contents.push('\n');
             }
@@ -1215,6 +1468,82 @@ impl Presented {
 }
 
 impl Mounted {
+    fn scrollback(self, b: &mut BuildCx<'_>) -> El {
+        let limit = b.memo(move |r| r.with(self.style, |style| style.scrollback));
+        let earlier = b.memo(move |r| {
+            let limit = r.get(limit);
+            r.with(self.frame, |frame| frame.next_page(limit))
+        });
+        let history = b.memo(move |r| {
+            let limit = r.get(limit);
+            r.with(self.frame, |frame| {
+                frame.history_lines(limit).collect::<Vec<_>>().join("\n")
+            })
+        });
+        b.watch(
+            move |r| r.get(limit),
+            move |w, _, _| {
+                w.set_if_changed(self.selected, false);
+            },
+        );
+        vstack()
+            .min_width(0)
+            .min_height(0)
+            .child(
+                text("Connecting to terminal…").visible_when(move |r: &mut ReadCx<'_>| {
+                    r.with(self.frame, |frame| frame.snapshot.is_none())
+                }),
+            )
+            .child(show(
+                move |r| r.get(earlier).is_some(),
+                move |_| {
+                    octara_kit::button("Earlier output")
+                        .control_size(octara_kit::ControlSize::Small)
+                        .test_id("terminal-earlier-output")
+                        .on_tap(move |w| {
+                            if let Some(before) = w.get(earlier) {
+                                w.set(self.earlier, Some(before));
+                            }
+                        })
+                },
+            ))
+            .child(
+                vstack()
+                    .max_height(160)
+                    .overflow_y(Overflow::Auto)
+                    .style_with(move |r, patch| {
+                        patch.background(r.with(self.style, |style| style.colors.background))
+                    })
+                    .selectable(true)
+                    .visible_when(move |r: &mut ReadCx<'_>| !r.with(history, String::is_empty))
+                    .child(
+                        text(history)
+                            .font_family(Family::Mono)
+                            .style_with(move |r, patch| {
+                                r.with(self.style, |style| {
+                                    let grid = style.grid(DisplayMetrics::default());
+                                    patch
+                                        .foreground(style.colors.foreground)
+                                        .font_family(style.font_family)
+                                        .font_size(grid.width / MONO_ADVANCE)
+                                        .line_height(LineHeight::Len(grid.height.into()))
+                                })
+                            })
+                            .background(bind(move |r| {
+                                if r.get(self.selected)
+                                    && r.with(self.frame, |frame| {
+                                        frame.screen().is_some_and(|screen| !screen.alt_screen)
+                                    })
+                                {
+                                    r.with(self.style, |style| style.colors.selection)
+                                } else {
+                                    Fill::from(UiColor::TRANSPARENT)
+                                }
+                            })),
+                    ),
+            )
+    }
+
     fn controls(self) -> octara::View {
         keyed(
             move |r| r.get(self.control),
@@ -1285,7 +1614,8 @@ impl Mounted {
         if !w.get(self.selected) {
             return false;
         }
-        if let Some(contents) = w.with(self.frame, Presented::copy_text) {
+        let limit = w.with(self.style, |style| style.scrollback);
+        if let Some(contents) = w.with(self.frame, |frame| frame.copy_text(limit)) {
             w.request_service(
                 ServiceRequest::WriteClipboard {
                     items: vec![ClipboardItem::Text(contents)],
@@ -1436,6 +1766,7 @@ fn terminal_input_id(id: u64) -> String {
 
 impl TerminalMount {
     pub(super) fn mount(&self, b: &mut BuildCx<'_>, pane: &octoii_client::rpc::PaneRef) -> El {
+        let style = TerminalStyle::read(b);
         let id = self
             .next_id
             .get()
@@ -1451,6 +1782,7 @@ impl TerminalMount {
             earlier: b.signal(None),
             control: b.signal(ControlState::Observer),
             action: b.signal(None),
+            style,
         };
         self.mounted.borrow_mut().insert(key, mounted);
         b.on_cleanup({
@@ -1469,56 +1801,7 @@ impl TerminalMount {
             .min_height(0)
             .min_width(0)
             .child(mounted.controls())
-            .child(keyed(
-                move |r| r.get(mounted.frame),
-                move |_, view| {
-                    view.snapshot.as_ref().map_or_else(
-                        || vstack().child(text("Connecting to terminal…")),
-                        |_| {
-                            let mut panel = vstack().min_height(0.).min_width(0.);
-                            if let Some(before) = view.next_before {
-                                panel = panel.child(
-                                    octara_kit::button("Earlier output")
-                                        .control_size(octara_kit::ControlSize::Small)
-                                        .test_id("terminal-earlier-output")
-                                        .on_tap(move |w| w.set(mounted.earlier, Some(before))),
-                                );
-                            }
-                            if !view.history.is_empty() || !view.backfill.is_empty() {
-                                let includes_history =
-                                    view.screen().is_some_and(|screen| !screen.alt_screen);
-                                let history = view
-                                    .backfill
-                                    .iter()
-                                    .chain(view.history.iter())
-                                    .map(String::as_str)
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                panel = panel.child(
-                                    vstack()
-                                        .max_height(160)
-                                        .overflow_y(Overflow::Auto)
-                                        .background(ColorToken::Canvas)
-                                        .selectable(true)
-                                        .child(
-                                            text(history)
-                                                .font_family(Family::Mono)
-                                                .foreground(ColorToken::Label)
-                                                .background(bind(move |r| {
-                                                    if includes_history && r.get(mounted.selected) {
-                                                        Fill::from(ColorToken::Selection)
-                                                    } else {
-                                                        Fill::from(UiColor::TRANSPARENT)
-                                                    }
-                                                })),
-                                        ),
-                                );
-                            }
-                            panel
-                        },
-                    )
-                },
-            ))
+            .child(mounted.scrollback(b))
             .child(
                 vstack()
                     .test_id(terminal_input_id(id))
@@ -1538,11 +1821,10 @@ impl TerminalMount {
                     })
                     .child(keyed(
                         move |r| r.get(mounted.frame),
-                        move |build, view| {
-                            build.provide_env::<TerminalSelectionKey>(mounted.selected.read_only());
-                            view.snapshot
-                                .as_ref()
-                                .map_or_else(vstack, TerminalSnapshot::view)
+                        move |_, view| {
+                            view.snapshot.as_ref().map_or_else(vstack, |snapshot| {
+                                snapshot.render(style, Some(mounted.selected))
+                            })
                         },
                     )),
             )
@@ -1619,7 +1901,12 @@ impl TerminalMount {
             if before.is_some() {
                 w.set(mounted.earlier, None);
             }
-            before
+            let limit = w.with(mounted.style, |style| style.scrollback);
+            before.filter(|&before| {
+                w.with(mounted.frame, |frame| {
+                    frame.next_page(limit) == Some(before)
+                })
+            })
         })
     }
 
@@ -1636,14 +1923,15 @@ impl TerminalMount {
         };
         app.update_window(window, |w| {
             let mut frame = w.get(mounted.frame);
-            if frame.next_before != Some(before) {
+            let limit = w.with(mounted.style, |style| style.scrollback);
+            if frame.next_page(limit) != Some(before) {
                 return;
             }
             if !page.lines.is_empty() && frame.screen().is_some_and(|screen| !screen.alt_screen) {
                 w.set_if_changed(mounted.selected, false);
             }
             page.lines.append(&mut frame.backfill);
-            let offset = page.lines.len().saturating_sub(4096);
+            let offset = page.lines.len().saturating_sub(MAX_SCROLLBACK);
             frame.backfill = page.lines.split_off(offset);
             frame.next_before = if offset == 0 { page.next_before } else { None };
             frame.revision = frame.revision.wrapping_add(1);

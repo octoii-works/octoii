@@ -3,13 +3,17 @@ use std::sync::Arc;
 use octoii_ai::models::Models;
 use octoii_client::rpc::RpcError;
 use octoii_core::{
-    llm::{InputContent, LlmMessage},
+    llm::{Files, InputContent, LlmMessage},
+    settings::ProviderKey,
     {
-        DispatchId, DriverCaps, EntryBody, EntryId, ExecState, FinishedRun, MessageRole,
-        NoticeKind, ProcAction, RunBuffer, RunId, StatusEntry, TextKind,
+        DriverCaps, EntryBody, EntryId, ExecState, FinishedRun, MessageRole, NoticeKind,
+        ProcAction, RunBuffer, StatusEntry, TextKind,
     },
 };
 use octoii_runtime::BuiltinModel;
+
+use super::Turn;
+use tokio::sync::watch;
 
 use crate::{
     hub::entry_stream::Publisher,
@@ -29,8 +33,9 @@ impl BuiltinSession {
         models: Option<(Arc<Models>, String)>,
         default_model: Option<String>,
         role_model: Option<&str>,
+        stored_key: Option<ProviderKey>,
     ) -> Result<Self, RpcError> {
-        let model = BuiltinModel::open(models, default_model, role_model)
+        let model = BuiltinModel::open_with_key(models, default_model, role_model, stored_key)
             .await
             .map_err(host_error)?;
         Ok(Self { model })
@@ -49,18 +54,29 @@ impl BuiltinSession {
         self.model.clone()
     }
 
-    pub(crate) async fn run(
-        &self,
-        id: RunId,
-        dispatch: DispatchId,
-        prompt: String,
-        tools: &ToolGateway,
-        live: &Publisher,
-    ) -> FinishedRun {
-        let mut messages = vec![LlmMessage::User(prompt)];
+    pub(super) async fn run_turn(&self, turn: Turn) -> FinishedRun {
+        let Turn {
+            id,
+            dispatch,
+            prompt,
+            attachments,
+            tools,
+            live,
+            cancel,
+        } = turn;
+        let mut cancel = cancel.expect("Builtin turn has a cancellation receiver");
+        let (message, files) = if let Some(attachments) = attachments {
+            (
+                LlmMessage::Content(attachments.content(prompt)),
+                Some(attachments as Arc<dyn Files>),
+            )
+        } else {
+            (LlmMessage::User(prompt), None)
+        };
+        let mut messages = vec![message];
         let mut run = RunBuffer::new(id, Some(dispatch));
         let status = self
-            .complete_turn(tools, &mut messages, live, &mut run)
+            .complete_turn(&tools, &mut messages, files, &live, &mut run, &mut cancel)
             .await;
         live.emit(
             run.replace(
@@ -70,6 +86,7 @@ impl BuiltinSession {
                     summary: match status {
                         NoticeKind::Completed => "Model completed the turn",
                         NoticeKind::NeedsHandoff => "Model requested an unavailable tool",
+                        NoticeKind::Cancelled => "Agent turn cancelled",
                         _ => "Model outcome could not be verified",
                     }
                     .into(),
@@ -86,8 +103,10 @@ impl BuiltinSession {
         &self,
         gateway: &ToolGateway,
         messages: &mut Vec<LlmMessage>,
+        files: Option<Arc<dyn Files>>,
         live: &Publisher,
         run: &mut RunBuffer,
+        cancel: &mut watch::Receiver<bool>,
     ) -> NoticeKind {
         let mut count = 0;
         for round in 0..=MAX_TOOL_ROUNDS {
@@ -98,12 +117,17 @@ impl BuiltinSession {
             };
             let reasoning = EntryId(format!("reasoning-{round}"));
             let committed = run.entries().count();
-            let Ok(response) = self
-                .model
-                .complete(
+            let response = tokio::select! {
+                biased;
+                _ = cancel.wait_for(|requested| *requested) => {
+                    run.truncate(committed);
+                    return NoticeKind::Cancelled;
+                }
+                response = self.model.complete_with_files(
                     "You are Octoii, a local-first personal assistant.".into(),
                     messages.clone(),
                     vec![tool_gateway::declaration()],
+                    files.clone(),
                     |kind, text| {
                         let id = match kind {
                             TextKind::Message(_) => message.clone(),
@@ -111,9 +135,9 @@ impl BuiltinSession {
                         };
                         live.emit(run.append(id, kind, text));
                     },
-                )
-                .await
-            else {
+                ) => response,
+            };
+            let Ok(response) = response else {
                 run.truncate(committed);
                 return NoticeKind::Unknown;
             };
@@ -151,6 +175,11 @@ impl BuiltinSession {
                 tool_calls: response.tool_calls.clone(),
             });
             for (index, call) in response.tool_calls.into_iter().enumerate() {
+                // Let an admitted tool finish before closing its dispatch. The
+                // tool may be committing a Session mutation when Stop arrives.
+                if *cancel.borrow() {
+                    return NoticeKind::Cancelled;
+                }
                 let result = if call.name == "execute"
                     && call
                         .arguments

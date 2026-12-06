@@ -37,6 +37,7 @@ impl StateStore {
         prompt: &str,
         delivery: Option<&OutboxMessage>,
         checkout_generation: u64,
+        artifacts: &[Bytes],
     ) -> Result<PendingDispatch> {
         let id = delivery.map_or_else(
             || DispatchId(rand::random()),
@@ -100,6 +101,21 @@ impl StateStore {
                 blake3: *blake3::hash(&encoded).as_bytes(),
             });
             writes.push(WriteOp::Delete { key });
+        }
+        let mut staged = std::collections::BTreeSet::new();
+        for bytes in artifacts {
+            let digest = *blake3::hash(bytes).as_bytes();
+            if !staged.insert(digest) {
+                continue;
+            }
+            if let Some(manifest) = self
+                .artifact_manifest(proc.session_id, digest, false)
+                .await?
+            {
+                self.cache_artifact(manifest.pointer, bytes)?;
+            } else {
+                self.stage_artifact(proc, bytes, "Composer attachment".into(), &mut writes)?;
+            }
         }
         self.volumes
             .commit(volume, &lease, Some(view.cursor()), writes)
@@ -327,6 +343,13 @@ impl StateStore {
                     binding.tainted = false;
                 }
                 (NoticeKind::Expired, _) => binding.tainted = record.prior_taint,
+                (NoticeKind::Cancelled, _)
+                    if matches!(proc.driver, DriverKind::Builtin | DriverKind::Direct { .. }) =>
+                {
+                    // Keep the previous clean checkpoint for handoffs while
+                    // recording the cancellation in the transcript.
+                    binding.tainted = record.prior_taint;
+                }
                 _ => binding.tainted = true,
             }
             binding

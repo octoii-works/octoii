@@ -20,6 +20,8 @@ mod preferences;
 mod profile_keychain;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod schedule;
+#[cfg(target_os = "macos")]
+mod settings;
 
 use std::{io, path::PathBuf};
 
@@ -92,7 +94,19 @@ enum Command {
     Ui(commands::UiArgs),
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[command(name = "__window-ticket", hide = true)]
-    WindowTicket,
+    WindowTicket {
+        #[arg(long)]
+        existing: bool,
+    },
+    #[cfg(target_os = "macos")]
+    #[command(name = "__settings-operator", hide = true)]
+    SettingsOperator,
+    #[cfg(target_os = "macos")]
+    #[command(name = "__settings-service", hide = true)]
+    SettingsService {
+        #[arg(value_enum)]
+        action: settings::ServiceAction,
+    },
 }
 
 fn main() {
@@ -202,7 +216,13 @@ async fn run(cli: Cli) -> Result<()> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Ui(_) => unreachable!("display commands are handled before profile startup"),
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::WindowTicket => commands::issue_window_ticket(&directory).await,
+        Command::WindowTicket { existing } => {
+            commands::issue_window_ticket(&directory, !existing).await
+        }
+        #[cfg(target_os = "macos")]
+        Command::SettingsOperator => settings::operator(&directory).await,
+        #[cfg(target_os = "macos")]
+        Command::SettingsService { action } => settings::service(&directory, action).await,
     }
 }
 

@@ -4,6 +4,7 @@ use std::{
     path::PathBuf,
 };
 
+use core_foundation::base::TCFType;
 use octoii_runtime::profile::{ProfileRootStore, install_profile_root_store};
 use security_framework::{base::Error, os::macos::keychain::SecKeychain};
 
@@ -12,9 +13,7 @@ const REFERENCE: &[u8] = b"octoii-login-keychain-v1:";
 const ITEM_NOT_FOUND: i32 = -25300;
 
 pub(super) fn install() -> io::Result<()> {
-    install_profile_root_store(LoginKeychain {
-        path: env::var_os("OCTOII_PROFILE_KEYCHAIN").map(PathBuf::from),
-    })
+    install_profile_root_store(LoginKeychain::selected())
 }
 
 struct LoginKeychain {
@@ -22,12 +21,45 @@ struct LoginKeychain {
 }
 
 impl LoginKeychain {
+    fn selected() -> Self {
+        Self {
+            path: env::var_os("OCTOII_PROFILE_KEYCHAIN").map(PathBuf::from),
+        }
+    }
+
     fn open(&self) -> io::Result<SecKeychain> {
         self.path
             .as_ref()
             .map_or_else(SecKeychain::default, SecKeychain::open)
             .map_err(keychain_error)
     }
+}
+
+pub(super) fn locked() -> io::Result<bool> {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SecKeychainGetStatus(keychain: *const std::ffi::c_void, status: *mut u32) -> i32;
+    }
+    const UNLOCKED: u32 = 1; // kSecUnlockStateStatus
+    let keychain = LoginKeychain::selected().open()?;
+    let mut status = 0;
+    // The live Keychain reference and writable status pointer last through the call.
+    let result =
+        unsafe { SecKeychainGetStatus(keychain.as_concrete_TypeRef().cast(), &mut status) };
+    if result == 0 {
+        Ok(status & UNLOCKED == 0)
+    } else {
+        Err(io::Error::other(
+            "Could not read the profile Keychain lock state",
+        ))
+    }
+}
+
+pub(super) fn unlock() -> io::Result<()> {
+    LoginKeychain::selected()
+        .open()?
+        .unlock(None)
+        .map_err(keychain_error)
 }
 
 impl ProfileRootStore for LoginKeychain {

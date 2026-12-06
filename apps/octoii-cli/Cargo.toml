@@ -39,6 +39,7 @@ octoii-script.workspace = true
 zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
 security-framework = "3.7"
 plist = "1"
 

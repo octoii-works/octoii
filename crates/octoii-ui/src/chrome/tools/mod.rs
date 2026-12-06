@@ -2,7 +2,7 @@ use super::*;
 use octara_kit::ControlSize;
 use octoii_core::{
     Syscall, SyscallReply,
-    memory::{MemoryReply, MemoryRequest},
+    memory::{MemoryContext, MemoryReply, MemoryRequest, MemoryScope, MemorySummary},
     schedule::{ScheduleReply, ScheduleRequest, ScheduleView},
 };
 
@@ -47,6 +47,57 @@ pub(super) struct Tools {
     error: Option<String>,
     schedule: schedule::Schedules,
     memory: memory::Memory,
+    composer_lookup: Option<ComposerLookup>,
+    composer_memory: Option<(ComposerMemoryScope, Arc<[MemorySummary]>)>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ComposerLookup {
+    id: u64,
+    scope: ComposerMemoryScope,
+    queued: bool,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct ComposerMemoryScope {
+    pub(crate) session: SessionId,
+    pub(crate) workspace: WorkspaceId,
+    pub(crate) instance: ProcInstance,
+}
+
+impl ComposerMemoryScope {
+    pub(crate) fn from_projection(
+        snapshot: &WindowSnapshot,
+        host: HostId,
+        session: SessionId,
+        instance: ProcInstance,
+    ) -> Option<Self> {
+        if snapshot.unavailable
+            || !snapshot.agent_sessions.contains(&session)
+            || !snapshot.processes.iter().any(|proc| {
+                proc.session_id == session
+                    && proc.instance() == instance
+                    && proc.host == host
+                    && proc.driver.has_entries()
+            })
+        {
+            return None;
+        }
+        let workspace = snapshot
+            .sessions
+            .iter()
+            .find(|row| row.id == session)?
+            .workspace;
+        Some(Self {
+            session,
+            workspace,
+            instance,
+        })
+    }
+
+    fn is_current(self, snapshot: &WindowSnapshot, host: HostId) -> bool {
+        Self::from_projection(snapshot, host, self.session, self.instance) == Some(self)
+    }
 }
 
 impl Tools {
@@ -74,6 +125,7 @@ enum Request {
     Schedule(ScheduleRequest),
     CreateSchedule(schedule::Create),
     Memory(MemoryRequest),
+    ComposerMemory(ComposerMemoryScope),
 }
 
 impl ToolCall {
@@ -84,11 +136,71 @@ impl ToolCall {
                 request: create.request(now_ms),
             },
             Request::Memory(request) => Syscall::Memory { request },
+            Request::ComposerMemory(scope) => Syscall::Memory {
+                request: MemoryRequest::List {
+                    context: MemoryContext {
+                        workspace: Some(scope.workspace),
+                        scope: None,
+                    },
+                    include_archived: false,
+                },
+            },
         }
     }
 }
 
 impl Shell {
+    pub(crate) fn watch_composer_memory(
+        self,
+        b: &mut BuildCx<'_>,
+        scope: ReadSignal<Option<ComposerMemoryScope>>,
+    ) {
+        let mut requested = None;
+        b.watch(
+            move |r| {
+                (
+                    r.get(scope),
+                    r.with(self.tools, |tools| tools.composer_lookup.is_none()),
+                )
+            },
+            move |w, &(scope, ready), _| {
+                let Some(scope) = scope else {
+                    requested = None;
+                    return;
+                };
+                if ready
+                    && requested != Some(scope)
+                    && w.with(self.security, Option::is_none)
+                    && w.with(self.snapshot, |snapshot| {
+                        scope.is_current(snapshot, self.host())
+                    })
+                {
+                    w.update(self.tools, |tools| {
+                        tools.next_id = tools.next_id.wrapping_add(1);
+                        tools.composer_memory = None;
+                        tools.composer_lookup = Some(ComposerLookup {
+                            id: tools.next_id,
+                            scope,
+                            queued: true,
+                        });
+                    });
+                    requested = Some(scope);
+                }
+            },
+        );
+    }
+
+    pub(crate) fn composer_memory(
+        self,
+        r: &mut ReadCx<'_>,
+        scope: ComposerMemoryScope,
+    ) -> Option<Arc<[MemorySummary]>> {
+        r.with(self.tools, |tools| {
+            let (projected, notes) = tools.composer_memory.as_ref()?;
+            (*projected == scope).then(|| notes.clone())
+        })
+    }
+
     pub(super) fn run_tool_action(self, w: &mut WriteCx<'_>, action: &Action) -> bool {
         let kind = match action {
             Action::OpenSchedules | Action::NewSchedule => Tool::Schedules,
@@ -163,13 +275,32 @@ impl Shell {
 
     pub(super) fn take_tool(self, w: &mut WriteCx<'_>) -> Option<ToolCall> {
         let mut tools = w.get(self.tools);
-        if !tools.queued {
+        if tools.queued {
+            tools.queued = false;
+            let call = tools.pending.clone();
+            w.set_if_changed(self.tools, tools);
+            return call;
+        }
+        let lookup = tools
+            .composer_lookup
+            .as_mut()
+            .filter(|lookup| lookup.queued)?;
+        if w.with(self.security, Option::is_some)
+            || !w.with(self.snapshot, |snapshot| {
+                lookup.scope.is_current(snapshot, self.host())
+            })
+        {
+            tools.composer_lookup = None;
+            w.set_if_changed(self.tools, tools);
             return None;
         }
-        tools.queued = false;
-        let call = tools.pending.clone();
+        lookup.queued = false;
+        let call = ToolCall {
+            id: lookup.id,
+            request: Request::ComposerMemory(lookup.scope),
+        };
         w.set_if_changed(self.tools, tools);
-        call
+        Some(call)
     }
 
     pub(super) fn tools_anchor(self) -> View {
@@ -284,6 +415,24 @@ pub fn complete_tool(
     };
     app.update_window(window, |w| {
         let mut tools = w.get(shell.tools);
+        if let Some(lookup) = tools.composer_lookup.filter(|lookup| lookup.id == id) {
+            let scope = lookup.scope;
+            tools.composer_lookup = None;
+            if let Ok(SyscallReply::Memory(MemoryReply::Notes(notes))) = result
+                && w.with(shell.security, Option::is_none)
+                && w.with(shell.snapshot, |snapshot| scope.is_current(snapshot, shell.host()))
+            {
+                tools.composer_memory = Some((
+                    scope,
+                    notes.into_iter().filter(|note| {
+                        note.archived_at_ms.is_none()
+                            && !matches!(note.scope, MemoryScope::Workspace(other) if other != scope.workspace)
+                    }).collect(),
+                ));
+            }
+            w.set_if_changed(shell.tools, tools);
+            return;
+        }
         let Some(call) = tools.pending.take().filter(|call| call.id == id) else {
             return;
         };
@@ -336,6 +485,8 @@ pub fn disconnect_tools(
     app.update_window(window, |w| {
         let mut tools = w.get(shell.tools);
         tools.schedule.disconnect();
+        tools.composer_lookup = None;
+        tools.composer_memory = None;
         tools.queued = false;
         if tools.pending.take().is_some() {
             tools.error = Some("The daemon connection closed.".into());

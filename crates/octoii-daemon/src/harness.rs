@@ -117,3 +117,27 @@ pub(crate) fn direct_account(
             ))?;
     Ok((executable.canonicalize()?, profile))
 }
+
+pub(crate) fn registered_direct_accounts(root: &Path, provider: DirectProvider) -> Option<usize> {
+    let folder = match provider {
+        DirectProvider::Codex => "codex",
+        DirectProvider::Claude => "claude",
+    };
+    let path = root.join("harness").join(folder);
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut count = 0;
+    for entry in entries.take(256) {
+        let name = entry.ok()?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| direct_account(root, provider, name).is_ok())
+        {
+            count += 1;
+        }
+    }
+    Some(count)
+}

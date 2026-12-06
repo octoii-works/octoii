@@ -1186,8 +1186,8 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
     }
 }
 
-pub(crate) async fn issue_window_ticket(directory: &Path) -> Result<()> {
-    let (directory, credential) = display_origin(directory, true)
+pub(crate) async fn issue_window_ticket(directory: &Path, launch_daemon: bool) -> Result<()> {
+    let (directory, credential) = display_origin(directory, launch_daemon)
         .await
         .map_err(structured_ui_error)?;
     let ticket = OctoiiClient::new(directory.join(SOCKET_NAME), credential)

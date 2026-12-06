@@ -1,11 +1,12 @@
 //! Peer effects are owned by the resident and use the local syscall authority.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use octoii_core::{
     ApprovalChoice, CallerPrincipal, GateError, HostContact, HostId, HostProfile, Operation,
     ProcHost, SyscallReply,
-    peer::{PeerChange, PeerReply, PeerRequest, PeerScope},
+    peer::{PeerChange, PeerReply, PeerRequest, PeerScope, PeerStep},
+    settings::{OperatorReview, SettingsReply, review_digest},
 };
 use octoii_runtime::{ExecPeerAdministrator, ExecPeerGrant};
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use crate::{
     LocalProfile,
     bootstrap::BootstrapPlan,
     exec_peer::ExecEndpoint,
-    peer_pairing::{Pairing, describe_token, is_invite},
+    peer_pairing::{Pairing, describe_token, invite_deadline, is_invite},
 };
 
 use super::{ProcManager, Result, State, approval_commands::ticket_locator, host_error, pty};
@@ -23,6 +24,13 @@ use super::{ProcManager, Result, State, approval_commands::ticket_locator, host_
 pub(super) struct PeerManager {
     pairing: Mutex<Pairing>,
     admin: ExecPeerAdministrator,
+    settings_reviews: Mutex<BTreeMap<[u8; 32], PendingSettingsReview>>,
+}
+
+struct PendingSettingsReview {
+    prepared: PreparedChange,
+    expires_at_ms: u64,
+    digest: [u8; 32],
 }
 
 impl PeerManager {
@@ -33,6 +41,7 @@ impl PeerManager {
                 profile.exec_agreement_key(),
             )),
             admin: profile.exec_peer_administrator(),
+            settings_reviews: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -153,6 +162,76 @@ impl PreparedChange {
 }
 
 impl ProcManager {
+    pub(super) async fn review_settings_peer(
+        &self,
+        principal: &CallerPrincipal,
+        change: PeerChange,
+    ) -> Result<SettingsReply> {
+        let (host, prepared) = {
+            let state = self.state.lock().await;
+            state
+                .kernel
+                .authorize(principal, Operation::RequestPeerChange, self.now())?;
+            (
+                state.kernel.host(),
+                state.prepare_peer_change(change).await?,
+            )
+        };
+        let text = prepared.review_text()?;
+        let id = rand::random();
+        let digest = review_digest(host, &id, &text);
+        let mut reviews = self.peers.settings_reviews.lock().await;
+        let now = self.now();
+        reviews.retain(|_, review| review.expires_at_ms > now);
+        if reviews.len() >= 32 {
+            return Err(
+                GateError::InvalidRequest("too many pending Settings reviews".into()).into(),
+            );
+        }
+        reviews.insert(
+            id,
+            PendingSettingsReview {
+                prepared,
+                expires_at_ms: now.saturating_add(120_000),
+                digest,
+            },
+        );
+        Ok(SettingsReply::Review(OperatorReview { id, digest, text }))
+    }
+
+    pub(super) async fn decide_settings_peer(
+        &self,
+        id: [u8; 32],
+        digest: [u8; 32],
+        approved: bool,
+    ) -> Result<SettingsReply> {
+        let review = {
+            use subtle::ConstantTimeEq;
+
+            let mut reviews = self.peers.settings_reviews.lock().await;
+            let now = self.now();
+            reviews.retain(|_, review| review.expires_at_ms > now);
+            let review = reviews.get(&id).ok_or(GateError::Expired)?;
+            if !bool::from(review.digest.ct_eq(&digest)) {
+                return Err(GateError::Unauthorized.into());
+            }
+            reviews.remove(&id).ok_or(GateError::Expired)?
+        };
+        if !approved {
+            return Ok(SettingsReply::Ack);
+        }
+        let (reply, expires_at_ms) = self
+            .apply_peer_change_with_deadline(review.prepared)
+            .await?;
+        let SyscallReply::Peer(reply) = reply else {
+            return Err(GateError::InvalidTransition.into());
+        };
+        Ok(SettingsReply::Peer {
+            reply,
+            expires_at_ms,
+        })
+    }
+
     pub(super) async fn peer(
         &self,
         principal: &CallerPrincipal,
@@ -360,12 +439,25 @@ impl State {
 
 impl ProcManager {
     async fn apply_peer_change(&self, change: PreparedChange) -> Result<SyscallReply> {
+        self.apply_peer_change_with_deadline(change)
+            .await
+            .map(|(reply, _)| reply)
+    }
+
+    async fn apply_peer_change_with_deadline(
+        &self,
+        change: PreparedChange,
+    ) -> Result<(SyscallReply, Option<u64>)> {
         // Serialize transcript transitions and peer membership updates.
         let mut pairing = self.peers.pairing.lock().await;
+        let mut expires_at_ms = None;
         let reply = match change {
             PreparedChange::Script(change) => {
                 drop(pairing);
-                return self.apply_script_change(change).await;
+                return self
+                    .apply_script_change(change)
+                    .await
+                    .map(|reply| (reply, None));
             }
 
             PreparedChange::Bootstrap(plan) => {
@@ -375,10 +467,19 @@ impl ProcManager {
                     state.ensure_writer()?;
                     state.profile_root.join("releases")
                 };
-                tokio::task::spawn_blocking(move || plan.install(&releases))
+                let reply = tokio::task::spawn_blocking(move || plan.install(&releases))
                     .await
                     .map_err(host_error)?
-                    .map_err(host_error)?
+                    .map_err(host_error)?;
+                if let PeerReply::Exchange {
+                    step: PeerStep::ShareInvite,
+                    token: Some(token),
+                    ..
+                } = &reply
+                {
+                    expires_at_ms = Some(invite_deadline(token).map_err(host_error)?);
+                }
+                reply
             }
             PreparedChange::Upgrade { releases } => {
                 drop(pairing);
@@ -389,9 +490,9 @@ impl ProcManager {
                 let state = self.state.lock().await;
                 check_grants(&state, &grants)?;
                 let contact = check_local_contact(&state, &contact)?;
-                pairing
-                    .invite(contact, grants, self.now())
-                    .map_err(host_error)?
+                let now = self.now();
+                expires_at_ms = now.checked_add(crate::peer_pairing::TTL_MS);
+                pairing.invite(contact, grants, now).map_err(host_error)?
             }
             PreparedChange::Join {
                 token,
@@ -410,6 +511,7 @@ impl ProcManager {
                         .join(&token, sas.as_deref(), contact, grants, self.now())
                         .map_err(host_error)?
                 };
+                expires_at_ms = Some(result.expires_at_ms);
                 if let Some(enrollment) = result.enrollment {
                     let peer = enrollment.peer;
                     if self
@@ -495,7 +597,7 @@ impl ProcManager {
                 PeerReply::Revoked(report)
             }
         };
-        Ok(SyscallReply::Peer(reply))
+        Ok((SyscallReply::Peer(reply), expires_at_ms))
     }
 
     pub(super) async fn review_operator_approval(

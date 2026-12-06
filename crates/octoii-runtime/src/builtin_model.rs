@@ -5,7 +5,7 @@ use std::{
 
 use octoii_ai::{
     catalogue::{Model, split_reference},
-    driver::{Connection, Driver},
+    driver::{Call, Connection, Driver},
     drivers,
     models::{Host, Models, Provider},
     transport::Network,
@@ -14,9 +14,10 @@ use octoii_core::{
     TextKind,
     declarations::ToolDeclaration,
     llm::{
-        Credential, CredentialStore, Credentials, LlmMessage, LlmRequest, LlmResponse,
+        Credential, CredentialStore, Credentials, Files, LlmMessage, LlmRequest, LlmResponse,
         ModelProvider, ReasoningEffort,
     },
+    settings::ProviderKey,
 };
 
 use crate::{HostClock, Result};
@@ -28,7 +29,7 @@ const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 pub struct BuiltinModel(Arc<ConnectionState>);
 
 struct ConnectionState {
-    ai: ModelProvider,
+    models: Arc<Models>,
     provider: String,
     selection: Mutex<Selection>,
 }
@@ -45,21 +46,28 @@ impl BuiltinModel {
         preferred: Option<String>,
         role_model: Option<&str>,
     ) -> Result<Self> {
+        Self::open_with_key(configured, preferred, role_model, None).await
+    }
+
+    pub async fn open_with_key(
+        configured: Option<(Arc<Models>, String)>,
+        preferred: Option<String>,
+        role_model: Option<&str>,
+        stored_key: Option<ProviderKey>,
+    ) -> Result<Self> {
         let (models, model) = if let Some((models, model)) = configured {
             (models, preferred.unwrap_or(model))
         } else {
-            let model = preferred
-                .or_else(|| std::env::var("OCTOII_MODEL").ok())
-                .unwrap_or_else(|| DEFAULT_MODEL.into());
+            let model = builtin_model_reference(preferred);
             let (name, _) =
                 split_reference(&model).ok_or_else(|| invalid("model must be provider/name"))?;
             let driver = builtin_driver(name).ok_or_else(|| invalid("unknown Builtin provider"))?;
             let credentials = Arc::new(CredentialStore::default());
             match driver.connection() {
                 Connection::ApiKey { variable } => {
-                    let api_key = std::env::var(variable)
-                        .ok()
-                        .filter(|key| !key.trim().is_empty())
+                    let api_key = stored_key
+                        .map(|key| key.0)
+                        .or_else(|| environment_key(variable))
                         .ok_or_else(|| {
                             io::Error::new(
                                 io::ErrorKind::PermissionDenied,
@@ -109,10 +117,7 @@ impl BuiltinModel {
             io::Error::new(io::ErrorKind::NotFound, format!("unknown model {model}"))
         })?;
         Ok(Self(Arc::new(ConnectionState {
-            ai: ModelProvider {
-                models,
-                files: None,
-            },
+            models,
             provider: model_entry.provider,
             selection: Mutex::new(Selection {
                 reference: model,
@@ -133,12 +138,15 @@ impl BuiltinModel {
 
     pub fn choices(&self) -> Vec<Model> {
         self.0
-            .ai
             .models
             .models()
             .into_iter()
             .filter(|model| model.provider == self.0.provider)
             .collect()
+    }
+
+    pub fn selected_model(&self) -> Option<Model> {
+        self.0.models.model(&self.selection().0)
     }
 
     pub fn efforts(model: &Model) -> Vec<ReasoningEffort> {
@@ -168,7 +176,6 @@ impl BuiltinModel {
     pub fn select(&self, reference: &str, effort: Option<ReasoningEffort>) -> Result<()> {
         let Some(model) = self
             .0
-            .ai
             .models
             .model(reference)
             .filter(|model| model.provider == self.0.provider)
@@ -200,16 +207,29 @@ impl BuiltinModel {
         tools: Vec<ToolDeclaration>,
         on_text: impl FnMut(TextKind, String),
     ) -> Result<LlmResponse> {
+        self.complete_with_files(system, messages, tools, None, on_text)
+            .await
+    }
+
+    pub async fn complete_with_files(
+        &self,
+        system: String,
+        messages: Vec<LlmMessage>,
+        tools: Vec<ToolDeclaration>,
+        files: Option<Arc<dyn Files>>,
+        on_text: impl FnMut(TextKind, String),
+    ) -> Result<LlmResponse> {
         let (reference, effort, _) = self.selection();
         let context_length = self
             .0
-            .ai
             .models
             .model(&reference)
             .and_then(|model| model.context_length);
-        let response = self
-            .0
-            .ai
+        let provider = ModelProvider {
+            models: self.0.models.clone(),
+            files,
+        };
+        let response = provider
             .complete_turn(
                 LlmRequest {
                     model: reference.clone(),
@@ -236,6 +256,130 @@ impl BuiltinModel {
             selection.context_percent = context_percent;
         }
         Ok(response)
+    }
+}
+
+pub const BUILTIN_PROVIDERS: &[&str] = &[
+    "openai",
+    "openrouter",
+    "deepseek",
+    "xai",
+    "meta",
+    "anthropic",
+    "ollama",
+    "lmstudio",
+    "zai",
+    "google",
+];
+
+pub fn builtin_provider(name: &str) -> Option<(&'static str, bool, bool)> {
+    let driver = builtin_driver(name)?;
+    Some((
+        driver.name(),
+        matches!(driver.connection(), Connection::ApiKey { .. }),
+        matches!(name, "ollama" | "lmstudio")
+            || (cfg!(unix) && matches!(name, "openai" | "anthropic")),
+    ))
+}
+
+pub fn builtin_model_reference(preferred: Option<String>) -> String {
+    preferred
+        .or_else(|| std::env::var("OCTOII_MODEL").ok())
+        .unwrap_or_else(|| DEFAULT_MODEL.into())
+}
+
+fn environment_key(variable: &str) -> Option<String> {
+    std::env::var(variable)
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+}
+
+pub fn builtin_environment_configured(name: &str) -> bool {
+    builtin_driver(name).is_some_and(|driver| match driver.connection() {
+        Connection::ApiKey { variable } => environment_key(variable).is_some(),
+        _ => false,
+    })
+}
+
+pub async fn check_builtin_provider(name: &str, stored_key: Option<ProviderKey>) -> Result<()> {
+    let driver = builtin_driver(name)
+        .filter(|_| builtin_provider(name).is_some_and(|(_, _, can_check)| can_check))
+        .ok_or_else(|| invalid("this provider does not support a connection check"))?;
+    #[cfg(unix)]
+    if let Connection::ApiKey { variable } = driver.connection() {
+        let key = stored_key
+            .map(|key| key.0)
+            .or_else(|| environment_key(variable))
+            .ok_or_else(|| {
+                invalid("Configure the provider API key before checking its connection")
+            })?;
+        let openai = name == "openai";
+        return tokio::task::spawn_blocking(move || check_cloud_model_endpoint(openai, key))
+            .await
+            .map_err(|_| io::Error::other("The provider connection check could not finish"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = stored_key;
+    let call = Call {
+        provider: name.into(),
+        settings: Default::default(),
+        credentials: Arc::new(CredentialStore::default()),
+        transport: Arc::new(Network::default()),
+        files: None,
+        now_ms: 0,
+    };
+    match driver.list(&call).await {
+        Ok(Some(_)) => Ok(()),
+        _ => Err(io::Error::other(
+            "The provider did not return its model list",
+        )),
+    }
+}
+
+#[cfg(unix)]
+fn check_cloud_model_endpoint(openai: bool, key: String) -> Result<()> {
+    use std::time::Duration;
+    use ureq::http::HeaderValue;
+    use zeroize::Zeroizing;
+
+    let key = Zeroizing::new(key);
+    let bearer = openai.then(|| Zeroizing::new(format!("Bearer {}", key.as_str())));
+    let mut header = HeaderValue::from_str(bearer.as_ref().unwrap_or(&key))
+        .map_err(|_| invalid("Invalid provider API key"))?;
+    header.set_sensitive(true);
+    let base = if openai {
+        drivers::OPENAI.base_url
+    } else {
+        drivers::ANTHROPIC.base_url
+    };
+    let endpoint = format!("{base}/models");
+    let client: ureq::Agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(4)))
+        .build()
+        .into();
+    let request = client.get(endpoint);
+    let request = if openai {
+        request.header("authorization", header)
+    } else {
+        request
+            .header("x-api-key", header)
+            .header(
+                "anthropic-version",
+                octoii_ai::protocols::anthropic::API_VERSION,
+            )
+            .header("content-type", "application/json")
+    };
+    match request.call() {
+        Ok(response) if response.status().is_success() => Ok(()),
+        Err(ureq::Error::StatusCode(401 | 403)) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Provider denied access to its model list",
+        )),
+        _ => Err(io::Error::other(
+            "The provider did not return its model list",
+        )),
     }
 }
 

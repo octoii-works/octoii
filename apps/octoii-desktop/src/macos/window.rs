@@ -11,6 +11,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -34,11 +35,12 @@ use octara::{
 use octara_host_native::ShellFrames;
 use octara_modules::biometrics::{Authenticate, Authentication};
 use octara_modules::notifications::{LocalNotification, NotificationSound, ScheduleNotification};
+use octara_modules::picker::{PickFiles, PickedFile};
 use octoii_client::rpc::{
-    AnchoredDraft, BlockPlacement, BlockTarget, ModelInfo, ModelSelection, OctoiiClient, PaneRef,
-    RpcClientError, RpcError, SessionId, TerminalHistory, TerminalTarget, WindowAction,
-    WindowChannel, WindowCommand, WindowCredential, WindowError, WindowReply, WindowRequest,
-    WindowResponse, WindowSnapshot,
+    AnchoredDraft, BlockPlacement, BlockTarget, ComposerAttachment, ModelInfo, ModelSelection,
+    OctoiiClient, PaneRef, RpcClientError, RpcError, SessionId, TerminalHistory, TerminalTarget,
+    WindowAction, WindowChannel, WindowCommand, WindowCredential, WindowError, WindowReply,
+    WindowRequest, WindowResponse, WindowSnapshot,
 };
 use octoii_client::scoped_reader::ScopedReader;
 use octoii_core::{
@@ -88,6 +90,7 @@ enum PreparedReply {
 
 enum NativeEvent {
     Online,
+    SettingsCredential(WindowCredential),
     Offline,
     BrowserCited {
         pane: PaneRef,
@@ -180,6 +183,11 @@ enum UserAction {
     Send {
         instance: ProcInstance,
         text: String,
+        attachments: Vec<ComposerAttachment>,
+    },
+    CancelTurn {
+        instance: ProcInstance,
+        dispatch: DispatchId,
     },
     Configure {
         window: WindowId,
@@ -242,6 +250,7 @@ pub(super) struct DesktopHost {
     pending_reminders: Option<ReminderBatch>,
     pending_capture: Option<PendingCapture>,
     pending_send: Option<(WindowId, ProcInstance)>,
+    attachment_pick: Option<AttachmentPick>,
     pending_configure: Option<(WindowId, ProcInstance, RunMode)>,
     full_confirmation: Option<FullConfirmation>,
     require_biometrics: bool,
@@ -250,6 +259,57 @@ pub(super) struct DesktopHost {
     browser_tasks: browser_ui::BrowserTasks,
     control: Option<ControlHandle>,
     next_control: u64,
+    settings: Option<super::settings::SettingsHost>,
+    appearance: super::settings::Applied,
+}
+
+type PickResult = Result<Vec<ComposerAttachment>, String>;
+
+fn read_attachments(files: Vec<PickedFile>) -> PickResult {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+
+    // The platform picker supplies only the user's selected paths. Open once
+    // without following final symlinks or blocking on special files.
+    if files.len() > ComposerAttachment::MAX_COUNT {
+        return Err("Choose at most eight attachments.".into());
+    }
+    let mut remaining = ComposerAttachment::MAX_TOTAL_BYTES;
+    files
+        .into_iter()
+        .map(|selected| {
+            let path = selected
+                .path
+                .ok_or("The selected file has no local path.")?;
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(path)
+                .map_err(|_| "The selected regular file could not be opened.")?;
+            let metadata = file
+                .metadata()
+                .map_err(|_| "The selected file could not be checked.")?;
+            if !metadata.is_file() {
+                return Err("Only regular files can be attached.".into());
+            }
+            if metadata.len() > remaining as u64 {
+                return Err("Attachments must fit within 8 MiB in total.".into());
+            }
+            let mut bytes = Vec::new();
+            file.take(remaining as u64 + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|_| "The selected file could not be read.")?;
+            remaining = remaining
+                .checked_sub(bytes.len())
+                .ok_or("Attachments must fit within 8 MiB in total.")?;
+            ComposerAttachment::new(selected.name, bytes).map_err(String::from)
+        })
+        .collect()
+}
+
+struct AttachmentPick {
+    window: WindowId,
+    instance: ProcInstance,
+    result: Rc<RefCell<Option<PickResult>>>,
 }
 
 #[derive(Clone, Default)]
@@ -296,6 +356,7 @@ impl DesktopHost {
             pending_reminders: None,
             pending_capture: None,
             pending_send: None,
+            attachment_pick: None,
             pending_configure: None,
             full_confirmation: None,
             require_biometrics,
@@ -304,7 +365,14 @@ impl DesktopHost {
             browser_tasks: browser_ui::BrowserTasks::default(),
             control: None,
             next_control: 0,
+            settings: None,
+            appearance: super::settings::Applied::default(),
         }
+    }
+
+    pub(super) fn with_settings(mut self, settings: super::settings::SettingsHost) -> Self {
+        self.settings = Some(settings);
+        self
     }
 
     pub(super) fn sync_selection(&self, app: &mut App, window: WindowId) -> Result<(), AppError> {
@@ -316,6 +384,10 @@ impl DesktopHost {
             return Ok(());
         }
         self.worker = None;
+        self.attachment_pick = None;
+        if let Some(settings) = &self.settings {
+            settings.set_credential(None);
+        }
         if let Some(previous) = self.window.filter(|id| app.runtime().window(*id).is_some()) {
             self.event(app, previous, NativeEvent::Offline)?;
         } else {
@@ -356,6 +428,9 @@ impl DesktopHost {
         let Some(window) = window else {
             return Ok(None);
         };
+        if let Some(settings) = &self.settings {
+            settings.update_appearance(app, window, &self.display, &mut self.appearance)?;
+        }
         let mut activity_wake = false;
         while let Some(event) = self
             .worker
@@ -365,8 +440,17 @@ impl DesktopHost {
             activity_wake |= matches!(event, NativeEvent::TerminalActivity { .. });
             self.event(app, window, event)?;
         }
+        if self.activity.is_some()
+            && self
+                .settings
+                .as_ref()
+                .is_some_and(|settings| !settings.terminal_activity_enabled())
+        {
+            self.clear_activity(app, window)?;
+        }
         self.clear_expired_activity(app, window)?;
         self.finish_full_confirmation(app, window)?;
+        self.finish_attachment_pick(app, window)?;
         self.poll_browser_tasks(app, window)?;
         let update = self.worker.as_mut().and_then(|worker| {
             if worker.terminal_updates.has_changed().unwrap_or(false) {
@@ -558,9 +642,117 @@ impl DesktopHost {
         Ok(())
     }
 
+    fn pick_attachments(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+        instance: ProcInstance,
+    ) -> Result<(), AppError> {
+        let result = Rc::new(RefCell::new(None));
+        if !self.connected
+            || self.attachment_pick.is_some()
+            || security_active(&self.display, app, window)?
+        {
+            return chrome::complete_attachment_pick(
+                &self.display,
+                app,
+                window,
+                instance,
+                Err("An attachment picker is already active or unavailable.".into()),
+            );
+        }
+        self.attachment_pick = Some(AttachmentPick {
+            window,
+            instance,
+            result: result.clone(),
+        });
+        app.update_window(window, |w| {
+            w.call_module(
+                PickFiles {
+                    title: Some("Choose files to attach".into()),
+                    multiple: true,
+                    ..PickFiles::default()
+                },
+                move |w, selected| match selected {
+                    Ok(files) => {
+                        w.spawn("Read selected attachment files", move |task| async move {
+                            let read = task.background(move || read_attachments(files)).await;
+                            let _ = task.write(|_| {
+                                result.replace(Some(read));
+                            });
+                        });
+                    }
+                    Err(octara::module::ModuleError::Cancelled) => {
+                        result.replace(Some(Ok(Vec::new())));
+                    }
+                    Err(_) => {
+                        result.replace(Some(Err("The attachment picker could not open.".into())));
+                    }
+                },
+            );
+        })
+    }
+
+    fn finish_attachment_pick(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
+        if let Some(pick) = self.attachment_pick.take()
+            && pick.window == window
+        {
+            let result = pick.result.borrow_mut().take();
+            if let Some(result) = result {
+                let result = if security_active(&self.display, app, window)? {
+                    Err("File selection closed for a protected review.".into())
+                } else {
+                    result
+                };
+                chrome::complete_attachment_pick(
+                    &self.display,
+                    app,
+                    window,
+                    pick.instance,
+                    result,
+                )?;
+            } else {
+                self.attachment_pick = Some(pick);
+            }
+        }
+        Ok(())
+    }
+
     fn intent_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
         while let Some(intent) = chrome::take_intent(&self.display, app, window)? {
             let action = match intent {
+                Intent::AddWorkspace => {
+                    if let Some(settings) = &self.settings
+                        && !security_active(&self.display, app, window)?
+                    {
+                        settings.add_workspace(app, window, self.display.clone())?;
+                    }
+                    continue;
+                }
+                Intent::SetToolbarLayout { layout } => {
+                    if let Some(settings) = &self.settings
+                        && let Err(error) = settings.set_toolbar_layout(layout)
+                    {
+                        chrome::show_notice(&self.display, app, window, Some(error.to_string()))?;
+                    }
+                    continue;
+                }
+                Intent::SetSidebarWidth { width } => {
+                    if let Some(settings) = &self.settings
+                        && let Err(error) = settings.set_sidebar_width(width)
+                    {
+                        chrome::show_notice(&self.display, app, window, Some(error.to_string()))?;
+                    }
+                    continue;
+                }
+                Intent::OpenSettings { page } => {
+                    if let Some(settings) = &self.settings
+                        && !security_active(&self.display, app, window)?
+                    {
+                        settings.open(app, window, page)?;
+                    }
+                    continue;
+                }
                 Intent::Tool(call) => {
                     let id = call.id;
                     if !self.connected || !self.enqueue(UserAction::Tool { window, call }) {
@@ -615,7 +807,28 @@ impl DesktopHost {
                     }
                     continue;
                 }
-                Intent::Send { instance, text } => {
+                Intent::PickAttachments { instance } => {
+                    self.pick_attachments(app, window, instance)?;
+                    continue;
+                }
+                Intent::CancelTurn { instance, dispatch } => {
+                    if !security_active(&self.display, app, window)?
+                        && !self.enqueue(UserAction::CancelTurn { instance, dispatch })
+                    {
+                        chrome::show_notice(
+                            &self.display,
+                            app,
+                            window,
+                            Some("Could not request turn cancellation.".into()),
+                        )?;
+                    }
+                    continue;
+                }
+                Intent::Send {
+                    instance,
+                    text,
+                    attachments,
+                } => {
                     if self.pending_send == Some((window, instance)) {
                         continue;
                     }
@@ -627,7 +840,11 @@ impl DesktopHost {
                             instance,
                             Err("A composer message is already being sent.".into()),
                         )?;
-                    } else if self.enqueue(UserAction::Send { instance, text }) {
+                    } else if self.enqueue(UserAction::Send {
+                        instance,
+                        text,
+                        attachments,
+                    }) {
                         self.pending_send = Some((window, instance));
                         chrome::show_notice(&self.display, app, window, None)?;
                     } else {
@@ -771,7 +988,12 @@ impl DesktopHost {
         }
         let (complete, result) = oneshot::channel();
         let complete = RefCell::new(Some(complete));
-        let require_biometrics = self.require_biometrics;
+        let require_biometrics = self
+            .settings
+            .as_ref()
+            .map_or(self.require_biometrics, |settings| {
+                settings.require_biometrics(self.require_biometrics)
+            });
         let surface = HostSecuritySurface::confirmation(reason.clone(), move |w| {
             let Some(complete) = complete.borrow_mut().take() else {
                 return;
@@ -943,7 +1165,15 @@ impl DesktopHost {
     ) -> Result<(), AppError> {
         match event {
             NativeEvent::Online => self.connected = true,
+            NativeEvent::SettingsCredential(credential) => {
+                if let Some(settings) = &self.settings {
+                    settings.set_credential(Some(credential));
+                }
+            }
             NativeEvent::Offline => {
+                if let Some(settings) = &self.settings {
+                    settings.set_credential(None);
+                }
                 self.clear_browsers(app, window)?;
                 self.connected = false;
                 self.pending_reminders = None;
@@ -1003,6 +1233,13 @@ impl DesktopHost {
                 )?;
             }
             NativeEvent::TerminalActivity { lease, frame } => {
+                if self
+                    .settings
+                    .as_ref()
+                    .is_some_and(|settings| !settings.terminal_activity_enabled())
+                {
+                    return Ok(());
+                }
                 if self.window == Some(window) && self.connected && lease.load(Ordering::Acquire) {
                     if matches!(frame, TerminalActivityFrame::Snapshot(_)) {
                         self.activity = Some(lease.clone());
@@ -1456,7 +1693,14 @@ async fn run_display(
             result = connect(directory, daemon) => result,
         };
         if let Ok((channel, credential)) = connected {
-            if sender.send(NativeEvent::Online).await.is_err() {
+            if sender.send(NativeEvent::Online).await.is_err()
+                || sender
+                    .send(NativeEvent::SettingsCredential(WindowCredential::new(
+                        *credential.bytes(),
+                    )))
+                    .await
+                    .is_err()
+            {
                 return;
             }
             tokio::select! {
@@ -1834,7 +2078,7 @@ async fn read_ticket(directory: &Path, daemon: &Path) -> Result<WindowCredential
     let mut child = Command::new(daemon)
         .arg("--data-dir")
         .arg(directory)
-        .arg("__window-ticket")
+        .args(["__window-ticket", "--existing"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1963,8 +2207,19 @@ async fn submit(
                 sender.send(NativeEvent::DraftFinished(result)).await?;
                 continue;
             }
-            UserAction::Send { instance, text } => {
-                let result = match client.window_send(instance, text).await {
+            UserAction::CancelTurn { instance, dispatch } => client
+                .window_cancel_turn(instance, dispatch)
+                .await
+                .map_err(|error| error.to_string()),
+            UserAction::Send {
+                instance,
+                text,
+                attachments,
+            } => {
+                let result = match client
+                    .window_send_with_attachments(instance, text, attachments)
+                    .await
+                {
                     Ok(SendReceipt::Queued) => Ok(()),
                     Ok(_) | Err(RpcClientError::Timeout) => {
                         Err("The daemon did not confirm delivery.".into())

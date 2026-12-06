@@ -1,176 +1,494 @@
 use super::*;
 use octara::model::input::Chord;
-use octara_kit::{Choice, SplitPaneOptions, SplitPaneState, SplitPaneValue, split_pane, tabs};
+use octara::model::window::WindowChrome;
+use octara_kit::icons::{
+    BROWSER, CHAT_DOTS, COMMAND, CORNERS_IN, CORNERS_OUT, CROSSHAIR, DOTS_THREE, EYE, FILE_TEXT,
+    FUNNEL_SIMPLE, GEAR_SIX, GLOBE, PLUS, SIDEBAR_SIMPLE, STACK, TERMINAL,
+};
+use octara_kit::overlay::PopoverState;
+
+use crate::design::{
+    controls::{action_target, icon_action},
+    icons::{IconState, PhosphorIcon, icon},
+    surfaces::{
+        FloatingMaterial, GapAxis, PaneAction, PaneChrome, PaneFrame, PaneHeader, floating_panel,
+        pane_frame_with, resizable_gap_handle,
+    },
+    tokens::{
+        ICON_CONTROL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPACE_2, SPACE_4, SPACE_6, SPACE_8,
+        TOOLBAR_HEIGHT, UTILITY_HEIGHT,
+    },
+};
+
+#[derive(Clone, Copy, PartialEq)]
+enum SidebarActions {
+    Compact,
+    Overflow,
+    Expanded,
+}
+
+impl std::fmt::Display for SidebarActions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Compact => "compact",
+            Self::Overflow => "overflow",
+            Self::Expanded => "expanded",
+        })
+    }
+}
+
+impl SidebarActions {
+    fn for_width(width: u16) -> Self {
+        match width {
+            0..=195 => Self::Compact,
+            196..=225 => Self::Overflow,
+            _ => Self::Expanded,
+        }
+    }
+}
 
 impl Shell {
-    pub(super) fn titlebar(self, b: &mut BuildCx<'_>) -> El {
+    #[ui]
+    pub(super) fn workspace(self, b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         let chrome = b.window_chrome();
-        let tabs_model = b.derive_list(move |r| {
-            let open = r.with(self.state, |state| state.window.open_sessions().to_vec());
-            let terminals = r.get(self.terminals);
-            r.with(self.snapshot, |snapshot| {
-                catalog(snapshot, &terminals, self.host, |catalog| {
-                    open.into_iter()
-                        .filter_map(|id| {
-                            let row = snapshot.sessions.iter().find(|row| row.id == id)?;
-                            let host = snapshot
-                                .processes
-                                .iter()
-                                .find(|proc| proc.session_id == id)
-                                .map_or(self.host, |proc| proc.host);
-                            let title = catalog.session_title(host, id).unwrap_or(&row.title);
-                            let label = catalog.tab_summary(host, id).map_or_else(
-                                || title.to_owned(),
-                                |summary| format!("{title} · {summary}"),
-                            );
-                            Some((id, Choice::new(label)))
-                        })
-                        .collect::<Vec<_>>()
-                })
-            })
-        });
-        let selection = b.binding(
-            move |r| r.with(self.state, |state| state.window.active_session()),
-            move |w, session| {
-                if let Some(session) = session {
-                    self.choose_session(w, session);
-                }
-            },
-        );
-        let all = picker::popover(
-            self,
-            b,
-            Overlay::AllTabs,
-            button("All sessions").ghost().build(),
-        );
-        let radar_count = b.memo(move |r| {
-            let terminals = r.get(self.terminals);
-            r.with(self.snapshot, |snapshot| {
-                catalog(snapshot, &terminals, self.host, |catalog| {
-                    let counts = catalog.radar_counts();
-                    let attention = counts.blocked + counts.error;
-                    if attention == 0 {
-                        "Radar".into()
-                    } else {
-                        format!("Radar ({attention})")
-                    }
-                })
-            })
-        });
-        let radar = picker::popover(self, b, Overlay::Radar, button(radar_count).ghost().build());
-        hstack()
-            .test_id("window-chrome")
-            .window_drag_region(true)
-            .align(Align::Center)
+        vstack()
+            .test_id("workspace-shell")
+            .grow(1.)
+            .min_width(0)
+            .min_height(0)
+            .relative()
             .style_with(move |r, style| {
-                let chrome = r.get(chrome);
-                style
-                    .padding(Edges {
-                        left: Some(chrome.leading_inset.into()),
-                        right: Some(chrome.trailing_inset.into()),
-                        ..Edges::default()
-                    })
-                    .min_height(chrome.titlebar_height)
+                if self.toolbar_layout(r) == ToolbarLayout::Below {
+                    style.direction(FlexDirection::ColumnReverse)
+                } else {
+                    style.direction(FlexDirection::Column)
+                }
             })
-            .child(
-                all.visible_when(move |r: &mut ReadCx<'_>| self.chrome(r) == ChromeMode::TopTabs),
-            )
-            .child(
-                button("Sidebar")
-                    .ghost()
-                    .tooltip("Show or hide sidebar · ⌘/")
-                    .on_tap(move |w| self.run(w, Action::SidebarToggle))
-                    .build()
-                    .visible_when(move |r: &mut ReadCx<'_>| {
-                        matches!(self.chrome(r), ChromeMode::Sidebar { .. })
-                    }),
-            )
+            .child(show(
+                move |r| self.chrome(r) == ChromeMode::TopTabs,
+                move |_| {
+                    keyed(
+                        move |r| self.toolbar_layout(r) == ToolbarLayout::Below,
+                        move |b, &below| self.toolbar(b, chrome, ToolbarKind::Horizontal { below }),
+                    )
+                },
+            ))
             .child(
                 hstack()
                     .grow(1.)
                     .min_width(0)
-                    .scroll(Axis::Horizontal)
-                    .child(tabs(selection, tabs_model).label("Sessions"))
-                    .visible_when(move |r: &mut ReadCx<'_>| self.chrome(r) == ChromeMode::TopTabs),
+                    .min_height(0)
+                    .style_with(move |r, style| {
+                        if self.toolbar_layout(r) == ToolbarLayout::Right {
+                            style.direction(FlexDirection::RowReverse)
+                        } else {
+                            style.direction(FlexDirection::Row)
+                        }
+                    })
+                    .child(self.sidebar(chrome))
+                    .child(show(
+                        move |r| {
+                            matches!(
+                                self.chrome(r),
+                                ChromeMode::Sidebar {
+                                    collapsed: false,
+                                    ..
+                                }
+                            )
+                        },
+                        move |_| {
+                            let direction = move |w: &mut WriteCx<'_>| {
+                                if w.read(|r| self.toolbar_layout(r)) == ToolbarLayout::Right {
+                                    -1.
+                                } else {
+                                    1.
+                                }
+                            };
+                            resizable_gap_handle(
+                                "sidebar-resize",
+                                GapAxis::Vertical,
+                                move |w| {
+                                    direction(w)
+                                        * w.with(self.appearance, |prefs| {
+                                            f32::from(prefs.sidebar_width)
+                                        })
+                                },
+                                move |w, position| {
+                                    if w.with(self.security, Option::is_some) {
+                                        return;
+                                    }
+                                    let target = (position * direction(w)).clamp(
+                                        f32::from(SIDEBAR_MIN_WIDTH),
+                                        f32::from(SIDEBAR_MAX_WIDTH),
+                                    );
+                                    let width = (target / 2.).round() as u16 * 2;
+                                    let mut prefs = w.get(self.appearance);
+                                    if prefs.sidebar_width != width {
+                                        if w.read(|r| self.overlay(r))
+                                            == Some(Overlay::ToolbarOverflow)
+                                        {
+                                            self.close_overlay(w);
+                                        }
+                                        prefs.sidebar_width = width;
+                                        w.set_if_changed(self.appearance, prefs);
+                                        w.set_if_changed(self.sidebar_width_changed, Some(width));
+                                    }
+                                },
+                            )
+                            .label("Resize sidebar")
+                        },
+                    ))
+                    .child(
+                        hstack()
+                            .test_id("workspace-canvas")
+                            .grow(1.)
+                            .min_width(0)
+                            .min_height(0)
+                            .style_with(move |r, style| {
+                                let has_sidebar = matches!(
+                                    self.chrome(r),
+                                    ChromeMode::Sidebar {
+                                        collapsed: false,
+                                        ..
+                                    }
+                                );
+                                let layout = self.toolbar_layout(r);
+                                style.padding(Edges {
+                                    top: Some(SPACE_6.into()),
+                                    bottom: Some(SPACE_6.into()),
+                                    left: Some(
+                                        if has_sidebar && layout == ToolbarLayout::Left {
+                                            0
+                                        } else {
+                                            SPACE_6
+                                        }
+                                        .into(),
+                                    ),
+                                    right: Some(
+                                        if has_sidebar && layout == ToolbarLayout::Right {
+                                            0
+                                        } else {
+                                            SPACE_6
+                                        }
+                                        .into(),
+                                    ),
+                                })
+                            })
+                            .child(
+                                vstack()
+                                    .grow(1.)
+                                    .min_width(0)
+                                    .min_height(0)
+                                    .child(self.canvas(mount, chrome)),
+                            )
+                            .child(self.tool_pane()),
+                    ),
             )
-            .child(
-                spacer()
-                    .visible_when(move |r: &mut ReadCx<'_>| self.chrome(r) != ChromeMode::TopTabs),
-            )
-            .child(
-                radar.visible_when(move |r: &mut ReadCx<'_>| self.chrome(r) == ChromeMode::TopTabs),
-            )
-            .child(
-                button(radar_count)
-                    .ghost()
-                    .tooltip("Filter sidebar · ⌘.")
-                    .on_tap(move |w| self.run(w, Action::RadarToggle))
-                    .build()
-                    .visible_when(move |r: &mut ReadCx<'_>| {
-                        matches!(self.chrome(r), ChromeMode::Sidebar { .. })
-                    }),
-            )
-            .child(
-                button("Commands")
-                    .ghost()
-                    .tooltip("Command palette · ⇧⌘K")
-                    .on_tap(move |w| self.run(w, Action::Palette))
-                    .build()
-                    .visible_when(move |r: &mut ReadCx<'_>| {
-                        !matches!(self.chrome(r), ChromeMode::Focus { .. })
-                    }),
-            )
-            .child(
-                button("+")
-                    .label("New session")
-                    .tooltip("New session · ⌘T")
-                    .ghost()
-                    .on_tap(move |w| self.run(w, Action::NewTab))
-                    .build()
-                    .visible_when(move |r: &mut ReadCx<'_>| {
-                        !matches!(self.chrome(r), ChromeMode::Focus { .. })
-                    }),
-            )
-            .child(
-                button(move |r: &mut ReadCx<'_>| {
-                    if matches!(self.chrome(r), ChromeMode::Focus { follow: true }) {
-                        "Stop following"
-                    } else {
-                        "Follow"
-                    }
-                })
-                .ghost()
-                .on_tap(move |w| {
-                    let enabled = !matches!(
-                        w.read(|r| self.chrome(r)),
-                        ChromeMode::Focus { follow: true }
-                    );
-                    self.run(w, Action::FocusFollow { enabled });
-                })
-                .build()
-                .visible_when(move |r: &mut ReadCx<'_>| {
-                    matches!(self.chrome(r), ChromeMode::Focus { .. })
-                }),
-            )
-            .child(
-                button(move |r: &mut ReadCx<'_>| {
-                    if matches!(self.chrome(r), ChromeMode::Focus { .. }) {
-                        "Exit focus"
-                    } else {
-                        "Focus"
-                    }
-                })
-                .test_id("focus-toggle")
-                .ghost()
-                .on_tap(move |w| self.run(w, Action::FocusToggle)),
-            )
+            .child(show(
+                move |r| {
+                    matches!(
+                        self.chrome(r),
+                        ChromeMode::Sidebar {
+                            collapsed: true,
+                            ..
+                        }
+                    )
+                },
+                move |b| {
+                    self.toolbar(b, chrome, ToolbarKind::Collapsed)
+                        .absolute()
+                        .top(SPACE_6)
+                        .style_with(move |r, style| {
+                            if self.toolbar_layout(r) == ToolbarLayout::Right {
+                                style.right(SPACE_8)
+                            } else {
+                                style.left(r.get(chrome).leading_inset + SPACE_6 as f32)
+                            }
+                        })
+                },
+            ))
+            .child(show(
+                move |r| matches!(self.chrome(r), ChromeMode::Focus { .. }),
+                move |_| self.focus_controls(),
+            ))
     }
 
-    fn chrome(self, r: &mut ReadCx<'_>) -> ChromeMode {
+    pub(crate) fn chrome(self, r: &mut ReadCx<'_>) -> ChromeMode {
         r.with(self.state, |state| state.window.chrome())
     }
 
-    pub(super) fn sidebar(self) -> View {
+    fn toolbar_layout(self, r: &mut ReadCx<'_>) -> ToolbarLayout {
+        let desired = r.with(self.appearance, |prefs| prefs.toolbar_layout);
+        match (self.chrome(r), desired) {
+            (ChromeMode::Sidebar { .. }, ToolbarLayout::Above | ToolbarLayout::Below) => {
+                ToolbarLayout::Left
+            }
+            (ChromeMode::TopTabs, ToolbarLayout::Left | ToolbarLayout::Right) => {
+                ToolbarLayout::Above
+            }
+            _ => desired,
+        }
+    }
+
+    #[ui]
+    fn toolbar(
+        self,
+        b: &mut BuildCx<'_>,
+        chrome: ReadSignal<WindowChrome>,
+        kind: ToolbarKind,
+    ) -> El {
+        let placement = match kind {
+            ToolbarKind::Horizontal { below: true } => Placement::ABOVE.fit(true),
+            _ => Placement::BELOW,
+        };
+        let leading = if matches!(kind, ToolbarKind::Horizontal { .. }) {
+            picker::popover(
+                self,
+                b,
+                Overlay::AllTabs,
+                placement,
+                icon_action(
+                    "all-sessions",
+                    "All sessions",
+                    STACK,
+                    move |r: &mut ReadCx<'_>| self.overlay(r) == Some(Overlay::AllTabs),
+                    |_| {},
+                ),
+            )
+        } else {
+            icon_action(
+                "sidebar-toggle",
+                "Show or hide sidebar · ⌘/",
+                SIDEBAR_SIMPLE,
+                false,
+                move |w| self.run(w, Action::SidebarToggle),
+            )
+            .width(ICON_CONTROL)
+        };
+        let bar = hstack()
+            .test_id("window-chrome")
+            .shrink(0.)
+            .align(Align::Center)
+            .spacing(SPACE_2);
+        if matches!(kind, ToolbarKind::Collapsed) {
+            return bar
+                .height(28)
+                .shape(Shape::Capsule)
+                .material(Material::GlassChrome)
+                .z_index(2)
+                .child(leading)
+                .child(self.toolbar_actions(b, placement, SidebarActions::Expanded));
+        }
+        let bar = bar
+            .height(TOOLBAR_HEIGHT)
+            .window_drag_region(true)
+            .style_with(move |r, style| {
+                let chrome = r.get(chrome);
+                let layout = self.toolbar_layout(r);
+                let leading = if matches!(layout, ToolbarLayout::Above | ToolbarLayout::Left) {
+                    chrome.leading_inset
+                } else {
+                    0.
+                };
+                let trailing = if layout == ToolbarLayout::Above {
+                    chrome.trailing_inset
+                } else {
+                    0.
+                };
+                style
+                    .padding(Edges {
+                        left: Some(
+                            (leading + if leading > 0. { SPACE_8 } else { SPACE_6 } as f32).into(),
+                        ),
+                        right: Some((trailing + SPACE_6 as f32).into()),
+                        ..Edges::default()
+                    })
+                    .min_height(if layout == ToolbarLayout::Below {
+                        0.
+                    } else {
+                        chrome.titlebar_height
+                    })
+            })
+            .child(leading);
+        let drag = hstack().grow(1.).fill_height().window_drag_region(true);
+        if matches!(kind, ToolbarKind::Horizontal { .. }) {
+            bar.child(picker::session_strip(b, self))
+                .child(drag.min_width(SPACE_8))
+                .child(self.settings_button("toolbar-settings", SettingsPage::General))
+                .child(icon_action(
+                    "focus-toggle",
+                    "Enter focus",
+                    CORNERS_OUT,
+                    false,
+                    move |w| self.run(w, Action::FocusToggle),
+                ))
+                .child(self.toolbar_actions(b, placement, SidebarActions::Expanded))
+        } else {
+            bar.child(drag).child(keyed(
+                move |r| {
+                    r.with(self.appearance, |prefs| {
+                        SidebarActions::for_width(prefs.sidebar_width)
+                    })
+                },
+                move |b, &mode| self.toolbar_actions(b, placement, mode),
+            ))
+        }
+    }
+
+    #[ui]
+    fn toolbar_actions(
+        self,
+        b: &mut BuildCx<'_>,
+        placement: Placement,
+        mode: SidebarActions,
+    ) -> El {
+        let row = hstack().shrink(0.).align(Align::Center).spacing(SPACE_4);
+        let row = if mode == SidebarActions::Expanded {
+            row.child(self.activity_anchor(b, placement)).child(
+                icon_action(
+                    "open-command-palette",
+                    "Command palette · ⌘K",
+                    COMMAND,
+                    move |r: &mut ReadCx<'_>| self.overlay(r) == Some(Overlay::Palette),
+                    move |w| self.run(w, Action::Palette),
+                )
+                .width(ICON_CONTROL),
+            )
+        } else {
+            row.child(self.toolbar_overflow(b, mode == SidebarActions::Compact))
+        };
+        if mode == SidebarActions::Compact {
+            row
+        } else {
+            row.child(
+                icon_action(
+                    "new-session",
+                    "New session · ⌘T",
+                    PLUS,
+                    false,
+                    move |w| self.run(w, Action::NewTab),
+                )
+                .width(ICON_CONTROL),
+            )
+        }
+    }
+
+    #[ui]
+    fn toolbar_overflow(self, b: &mut BuildCx<'_>, include_new_session: bool) -> El {
+        let open = b.binding(
+            move |r| {
+                matches!(
+                    self.overlay(r),
+                    Some(Overlay::ToolbarOverflow | Overlay::Radar)
+                ) && !r.with(self.security, Option::is_some)
+            },
+            move |w, open| {
+                if w.with(self.security, Option::is_some) {
+                    return;
+                }
+                if open {
+                    w.update(self.state, |state| state.window.open_toolbar_overflow());
+                } else if w.read(|r| {
+                    matches!(
+                        self.overlay(r),
+                        Some(Overlay::ToolbarOverflow | Overlay::Radar)
+                    )
+                }) {
+                    self.close_overlay(w);
+                }
+            },
+        );
+        let anchor = icon_action(
+            "toolbar-overflow",
+            "More toolbar actions",
+            DOTS_THREE,
+            open,
+            |_| {},
+        )
+        .width(ICON_CONTROL);
+        let popup = PopoverState::controlled(open)
+            .focus_trap(FocusTrapFeatures::INITIAL_FOCUS | FocusTrapFeatures::RESTORE_FOCUS);
+        popup.overlay(popup.button(anchor), Placement::BELOW, None, move |_| {
+            popup.panel(vstack().child(keyed(
+                move |r| self.overlay(r) == Some(Overlay::Radar),
+                move |b, &activity| {
+                    if activity {
+                        self.activity_panel(b)
+                    } else {
+                        self.toolbar_menu(b, include_new_session)
+                    }
+                },
+            )))
+        })
+    }
+
+    #[ui]
+    fn toolbar_menu(self, b: &mut BuildCx<'_>, include_new_session: bool) -> El {
+        let theme = b.read(|r| {
+            r.with(self.appearance, |prefs| {
+                prefs.design_theme(ColorScheme::Light)
+            })
+        });
+        let body = vstack()
+            .width(216)
+            .padding(SPACE_6)
+            .spacing(SPACE_2)
+            .child(self.toolbar_menu_item("overflow-activity", "Activity", EYE, Action::Activity))
+            .child(self.toolbar_menu_item(
+                "overflow-palette",
+                "Command Palette",
+                COMMAND,
+                Action::Palette,
+            ));
+        let body = if include_new_session {
+            body.child(self.toolbar_menu_item(
+                "overflow-new-session",
+                "New Session",
+                PLUS,
+                Action::NewTab,
+            ))
+        } else {
+            body
+        };
+        floating_panel(
+            "toolbar-overflow-menu",
+            theme,
+            FloatingMaterial::Thick,
+            body,
+        )
+    }
+
+    #[ui]
+    fn toolbar_menu_item(self, id: &str, label: &str, glyph: PhosphorIcon, action: Action) -> El {
+        let row = hstack()
+            .height(32)
+            .align(Align::Center)
+            .spacing(SPACE_8)
+            .padding(Edges::horizontal(SPACE_8))
+            .shape(Shape::Capsule)
+            .hover(|style| style.background(ColorToken::FillHover))
+            .child(icon(&format!("{id}-glyph"), glyph, IconState::Idle, 16).decorative())
+            .child(text(label.to_owned()).truncate());
+        action_target(id, label, row, move |w| {
+            if w.with(self.security, Option::is_some) {
+                return;
+            }
+            self.close_overlay(w);
+            self.run(w, action.clone());
+        })
+    }
+
+    fn settings_button(self, id: &str, page: SettingsPage) -> El {
+        let (name, glyph) = match page {
+            SettingsPage::Daemon => ("Daemon settings", GEAR_SIX),
+            SettingsPage::RemoteHosts => ("Remote hosts", GLOBE),
+            _ => ("Settings · ⌘,", GEAR_SIX),
+        };
+        icon_action(id, name, glyph, false, move |w| self.open_settings(w, page))
+    }
+
+    #[ui]
+    fn sidebar(self, chrome: ReadSignal<WindowChrome>) -> View {
         show(
             move |r| {
                 matches!(
@@ -184,28 +502,97 @@ impl Shell {
             move |b| {
                 vstack()
                     .fill_height()
-                    .width(240)
+                    .shrink(0.)
+                    .style_with(move |r, style| {
+                        style.width(r.with(self.appearance, |prefs| {
+                            i32::from(
+                                prefs
+                                    .sidebar_width
+                                    .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH),
+                            )
+                        }))
+                    })
                     .test_id("session-sidebar")
+                    .child(self.toolbar(b, chrome, ToolbarKind::Sidebar))
                     .child(picker::navigation(b, self).grow(1.).min_height(0))
                     .child(self.tools_anchor())
+                    .child(
+                        hstack()
+                            .align(Align::Center)
+                            .height(UTILITY_HEIGHT)
+                            .padding(Edges::horizontal(SPACE_8))
+                            .spacing(SPACE_2)
+                            .child(icon_action(
+                                "sidebar-filter",
+                                "Filter sessions",
+                                FUNNEL_SIMPLE,
+                                move |r: &mut ReadCx<'_>| {
+                                    r.get(self.sidebar_filter) || self.radar_sidebar(r)
+                                },
+                                move |w| {
+                                    if w.with(self.security, Option::is_some) {
+                                        return;
+                                    }
+                                    if w.read(|r| self.radar_sidebar(r)) {
+                                        self.run(w, Action::RadarToggle);
+                                    } else {
+                                        w.update(self.sidebar_filter, |open| *open = !*open);
+                                    }
+                                },
+                            ))
+                            .child(spacer())
+                            .child(self.settings_button("sidebar-daemon", SettingsPage::Daemon))
+                            .child(
+                                self.settings_button("sidebar-hosts", SettingsPage::RemoteHosts),
+                            ),
+                    )
             },
         )
     }
 
-    pub(super) fn canvas(self, mount: WindowMount) -> View {
+    #[ui]
+    fn focus_controls(self) -> El {
+        hstack()
+            .absolute()
+            .top(SPACE_8)
+            .right(SPACE_8)
+            .z_index(2)
+            .spacing(SPACE_2)
+            .padding(SPACE_2)
+            .shape(Shape::Capsule)
+            .material(Material::GlassChrome)
+            .child(icon_action(
+                "focus-follow",
+                "Toggle follow",
+                CROSSHAIR,
+                move |r: &mut ReadCx<'_>| {
+                    matches!(self.chrome(r), ChromeMode::Focus { follow: true })
+                },
+                move |w| {
+                    let enabled = !matches!(
+                        w.read(|r| self.chrome(r)),
+                        ChromeMode::Focus { follow: true }
+                    );
+                    self.run(w, Action::FocusFollow { enabled });
+                },
+            ))
+            .child(icon_action(
+                "focus-toggle",
+                "Exit focus",
+                CORNERS_IN,
+                true,
+                move |w| self.run(w, Action::FocusToggle),
+            ))
+    }
+
+    fn canvas(self, mount: WindowMount, chrome: ReadSignal<WindowChrome>) -> View {
         keyed(
             move |r| {
                 r.with(self.state, |state| {
-                    let tree = state.window.active_layout().map(|layout| {
-                        state
-                            .window
-                            .zoomed_pane()
-                            .and_then(|id| layout.tree.pane(id))
-                            .map_or_else(
-                                || layout.tree.clone(),
-                                |pane| SplitTree::Leaf(pane.clone()),
-                            )
-                    });
+                    let tree = state
+                        .window
+                        .active_layout()
+                        .map(|layout| layout.tree.clone());
                     let blocks = tree
                         .as_ref()
                         .into_iter()
@@ -222,7 +609,7 @@ impl Shell {
             },
             move |b, canvas| -> El {
                 if let Some(tree) = &canvas.tree {
-                    self.split_tree(b, tree, &canvas.blocks, &mount, Vec::new())
+                    self.split_tree(b, tree, &canvas.blocks, &mount, chrome, Vec::new())
                 } else {
                     vstack()
                         .fill()
@@ -253,6 +640,7 @@ impl Shell {
         tree: &SplitTree,
         blocks: &BTreeMap<BlockRef, Arc<MountedBlock>>,
         mount: &WindowMount,
+        chrome: ReadSignal<WindowChrome>,
         path: Vec<bool>,
     ) -> El {
         match tree {
@@ -261,6 +649,7 @@ impl Shell {
                 pane,
                 blocks.get(&pane.content.block).map(AsRef::as_ref),
                 mount,
+                path.iter().all(|right| !right).then_some(chrome),
                 false,
             ),
             SplitTree::Split {
@@ -271,68 +660,116 @@ impl Shell {
             } => {
                 let horizontal = *axis == SplitAxis::Horizontal;
                 let geometry = b.signal(None::<LayoutBox>);
-                let length = move |layout: LayoutBox| {
-                    if horizontal {
-                        layout.rect.w
-                    } else {
-                        layout.rect.h
-                    }
-                };
-                let read_path = path.clone();
-                let write_path = path.clone();
                 let initial = *ratio;
-                let position = b.binding(
-                    move |r| {
-                        let size = r.get(geometry).map_or(0., length);
-                        let ratio = r.with(self.state, |state| {
-                            state
-                                .window
-                                .active_layout()
-                                .and_then(|layout| layout.tree.ratio_at(&read_path))
-                                .unwrap_or(initial)
-                        });
-                        SplitPaneValue::new(size * f32::from(ratio.basis_points()) / 10_000.)
+                let read_path = path.clone();
+                let ratio = b.memo(move |r| {
+                    r.with(self.state, |state| {
+                        state
+                            .window
+                            .active_layout()
+                            .and_then(|layout| layout.tree.ratio_at(&read_path))
+                            .unwrap_or(initial)
+                    })
+                });
+                let resize_path = path.clone();
+                let id = format!(
+                    "pane-gap-{}",
+                    path.iter()
+                        .map(|right| if *right { 'r' } else { 'l' })
+                        .collect::<String>()
+                );
+                let available = move |w: &mut WriteCx<'_>| {
+                    let size = w.get(geometry).map_or(0., |geometry| {
+                        if horizontal {
+                            geometry.rect.w
+                        } else {
+                            geometry.rect.h
+                        }
+                    });
+                    let gap = w.with(self.appearance, |prefs| prefs.pane_style.gap()) as f32;
+                    (size - gap).max(0.)
+                };
+                let gap = resizable_gap_handle(
+                    &id,
+                    if horizontal {
+                        GapAxis::Vertical
+                    } else {
+                        GapAxis::Horizontal
                     },
-                    move |w, value: SplitPaneValue| {
-                        let length = w.get(geometry).map_or(0., length);
-                        if length > 0. && value.primary_size.is_finite() {
-                            let points =
-                                (value.primary_size / length * 10_000.).clamp(500., 9_500.) as u16;
-                            if let Some(ratio) = crate::model::SplitRatio::new(points) {
-                                let mut state = w.get(self.state);
-                                state.window.resize_active(&write_path, ratio);
-                                w.set_if_changed(self.state, state);
-                            }
+                    move |w| available(w) * f32::from(w.get(ratio).basis_points()) / 10_000.,
+                    move |w, position| {
+                        if w.with(self.security, Option::is_some) {
+                            return;
+                        }
+                        let size = available(w);
+                        if size <= 0. {
+                            return;
+                        }
+                        let points = position / size * 10_000.;
+                        if let Some(ratio) =
+                            crate::model::SplitRatio::new(points.round().clamp(500., 9_500.) as u16)
+                        {
+                            let mut state = w.get(self.state);
+                            state.window.resize_active(&resize_path, ratio);
+                            w.set_if_changed(self.state, state);
                         }
                     },
-                );
-                let splitter = SplitPaneState::new(
-                    b,
-                    position,
-                    SplitPaneOptions {
-                        axis: if horizontal {
-                            Orientation::Horizontal
-                        } else {
-                            Orientation::Vertical
-                        },
-                        ..SplitPaneOptions::default()
-                    },
-                );
+                )
+                .style_with(move |r, style| {
+                    let gap = r.with(self.appearance, |prefs| prefs.pane_style.gap());
+                    if horizontal {
+                        style.width(gap)
+                    } else {
+                        style.height(gap)
+                    }
+                })
+                .visible_when(move |r: &mut ReadCx<'_>| {
+                    r.with(self.state, |state| state.window.zoomed_pane().is_none())
+                });
                 let mut left = path.clone();
                 left.push(false);
                 let mut right = path;
                 right.push(true);
-                let first = self.split_tree(b, first, blocks, mount, left);
-                let second = self.split_tree(b, second, blocks, mount, right);
-                split_pane(splitter)
-                    .collapse_buttons(false)
-                    .fill()
+                let first_view = self.split_tree(b, first, blocks, mount, chrome, left);
+                let second_view = self.split_tree(b, second, blocks, mount, chrome, right);
+                let branch = |tree: &SplitTree, view, primary| {
+                    let panes: Vec<_> = tree.panes().into_iter().map(|pane| pane.id).collect();
+                    vstack()
+                        .min_width(0)
+                        .min_height(0)
+                        .basis(0)
+                        .style_with(move |r, style| {
+                            if r.with(self.state, |state| state.window.zoomed_pane().is_some()) {
+                                return style.grow(1.);
+                            }
+                            let fraction = f32::from(r.get(ratio).basis_points()) / 10_000.;
+                            style.grow(if primary { fraction } else { 1. - fraction })
+                        })
+                        .visible_when(move |r: &mut ReadCx<'_>| {
+                            r.with(self.state, |state| {
+                                state
+                                    .window
+                                    .zoomed_pane()
+                                    .is_none_or(|pane| panes.contains(&pane))
+                            })
+                        })
+                        .child(view)
+                };
+                hstack()
+                    .direction(if horizontal {
+                        FlexDirection::Row
+                    } else {
+                        FlexDirection::Column
+                    })
+                    .grow(1.)
                     .min_height(0)
                     .min_width(0)
-                    .primary(first)
-                    .secondary(second)
-                    .build(b)
                     .observe_geometry(geometry)
+                    .child((
+                        branch(first, first_view, true),
+                        gap,
+                        branch(second, second_view, false),
+                    ))
             }
         }
     }
@@ -343,94 +780,121 @@ impl Shell {
         pane: &Pane,
         mounted: Option<&MountedBlock>,
         mount: &WindowMount,
+        window_chrome: Option<ReadSignal<WindowChrome>>,
         peek: bool,
     ) -> El {
         let id = pane.id;
         let key = pane.content.block;
         let data = &pane.content;
-        let icon = match data.kind {
-            BlockKind::Terminal(_) => "Terminal",
-            BlockKind::Agent(_) => "Agent",
-            BlockKind::Browser(_) => "Browser",
-            _ => "Block",
+        let (glyph, tool) = match data.kind {
+            BlockKind::Terminal(_) => (TERMINAL, true),
+            BlockKind::Browser(_) => (BROWSER, true),
+            BlockKind::Diff(_) => (FILE_TEXT, true),
+            BlockKind::Agent(_) => (CHAT_DOTS, false),
+            _ => (FILE_TEXT, false),
         };
         let title = data
             .cwd
             .as_deref()
             .filter(|cwd| !cwd.is_empty())
-            .and_then(|cwd| cwd.trim_end_matches('/').rsplit('/').next())
+            .and_then(|cwd| cwd.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next())
             .map_or_else(
                 || data.title.clone(),
                 |dir| format!("{} · {dir}", data.title),
             );
-        let mut root = vstack()
+        let body = vstack()
             .min_width(0)
             .min_height(0)
-            .basis(0)
             .grow(1.)
-            .clipped();
+            .child(surface::render(b, self, data, mounted, mount, peek));
+        let body = if let Some(block) = mounted {
+            body.test_id(pane_test_id("capture-block", &block.pane))
+        } else {
+            body
+        };
+        let mut root = if peek {
+            vstack().child(body)
+        } else {
+            let pop_out = data.clone();
+            pane_frame_with(
+                b,
+                &format!("pane-{id:?}"),
+                PaneFrame::new(title, glyph),
+                body,
+                move |r| {
+                    let focused = r.with(self.state, |state| state.window.focused_pane().is_some_and(|pane| pane.id == id));
+                    let needs_inset = !matches!(self.chrome(r), ChromeMode::Sidebar { collapsed: false, .. } if self.toolbar_layout(r) == ToolbarLayout::Left)
+                        && !matches!(self.chrome(r), ChromeMode::TopTabs if self.toolbar_layout(r) == ToolbarLayout::Above);
+                    let leading_inset = window_chrome.filter(|_| needs_inset).map_or(0., |chrome| r.get(chrome).leading_inset);
+                    r.with(self.appearance, |prefs| PaneChrome {
+                        focused,
+                        density: prefs.pane_style,
+                        material: prefs.pane_material,
+                        header: if tool && prefs.hover_tool_headers { PaneHeader::ShowOnHover } else { PaneHeader::Quiet },
+                        style: prefs.interface_style,
+                        leading_inset,
+                    })
+                },
+                Some(Box::new(move |w| self.focus_pane(w, id))),
+                Some(format!("block-close-{key}")),
+                move |w, action| {
+                    if w.with(self.security, Option::is_some) { return; }
+                    self.focus_pane(w, id);
+                    match action {
+                        PaneAction::SplitRight => self.show_picker(w, BlockPlacement::Right),
+                        PaneAction::SplitDown => self.show_picker(w, BlockPlacement::Down),
+                        PaneAction::PopOut => self.pop_out(w, &pop_out),
+                        PaneAction::Zoom => self.run(w, Action::Zoom),
+                        PaneAction::Close => self.run(w, Action::ClosePane),
+                    }
+                },
+            )
+        }
+        .min_width(0)
+        .min_height(0)
+        .grow(1.)
+        .clipped();
         if let Some(block) = mounted {
             root = root.test_id(pane_test_id("mounted-block", &block.pane));
         }
-        if !peek {
-            root = root
-                .child(
-                    hstack()
-                        .align(Align::Center)
-                        .child(
-                            button(format!("{icon} · {title}"))
-                                .ghost()
-                                .on_tap(move |w| {
-                                    let mut state = w.get(self.state);
-                                    state.window.focus_local(id);
-                                    w.set_if_changed(self.state, state);
-                                }),
-                        )
-                        .child(spacer())
-                        .child(
-                            button("Split right")
-                                .ghost()
-                                .tooltip("Split right · ⌘D")
-                                .on_tap(move |w| {
-                                    self.focus_pane(w, id);
-                                    self.show_picker(w, BlockPlacement::Right);
-                                }),
-                        )
-                        .child(
-                            button("Split down")
-                                .ghost()
-                                .tooltip("Split down · ⇧⌘D")
-                                .on_tap(move |w| {
-                                    self.focus_pane(w, id);
-                                    self.show_picker(w, BlockPlacement::Down);
-                                }),
-                        )
-                        .child(
-                            button("Zoom")
-                                .ghost()
-                                .tooltip("Zoom pane · ⇧⌘↩")
-                                .on_tap(move |w| {
-                                    self.focus_pane(w, id);
-                                    self.run(w, Action::Zoom);
-                                }),
-                        )
-                        .child(
-                            button("Close")
-                                .ghost()
-                                .tooltip("Close pane · ⌘W")
-                                .test_id(format!("block-close-{key}"))
-                                .on_tap(move |w| {
-                                    self.focus_pane(w, id);
-                                    self.run(w, Action::ClosePane);
-                                }),
-                        ),
-                )
-                .child(divider());
+        root
+    }
+
+    fn pop_out(self, w: &mut WriteCx<'_>, content: &PaneContent) {
+        if matches!(
+            content.kind,
+            BlockKind::Terminal(_) | BlockKind::Browser(_) | BlockKind::Agent(_)
+        ) {
+            // Keep stateful native surfaces and the Agent composer in their original mount.
+            if !w.with(self.state, |state| state.window.zoomed_pane().is_some()) {
+                self.run(w, Action::Zoom);
+            }
+            if !matches!(w.read(|r| self.chrome(r)), ChromeMode::Focus { .. }) {
+                self.run(w, Action::FocusToggle);
+            }
+        } else {
+            let mut state = w.get(self.state);
+            let Some(layout) = state.window.active_layout() else {
+                return;
+            };
+            if state.resolved(content).is_none() {
+                return;
+            }
+            let host = layout.host;
+            self.close_tool_peek(w);
+            state.inline_diff = None;
+            state.window.set_peek(Some(Peek {
+                host,
+                content: content.clone(),
+            }));
+            w.set_if_changed(self.state, state);
         }
-        root.child(surface::render(b, self, data, mounted, mount, peek))
     }
 
     fn focus_pane(self, w: &mut WriteCx<'_>, pane: crate::model::PaneId) {
+        if w.with(self.security, Option::is_some) {
+            return;
+        }
         let mut state = w.get(self.state);
         state.window.focus_local(pane);
         w.set_if_changed(self.state, state);
@@ -483,7 +947,7 @@ impl Shell {
                                     .on_tap(move |w| self.promote(w, false)),
                             ),
                     )
-                    .child(self.pane(b, &pane, key.block.as_deref(), &mount, true))
+                    .child(self.pane(b, &pane, key.block.as_deref(), &mount, None, true))
             },
         )
     }
@@ -597,31 +1061,34 @@ impl Shell {
 
     pub(super) fn bind_shortcuts(self, b: &mut BuildCx<'_>) {
         for metadata in crate::model::ACTIONS {
-            let Some(shortcut) = metadata.shortcut else {
-                continue;
-            };
-            let [keys] = shortcut.sequence else {
-                continue;
-            };
             if matches!(
                 metadata.id,
                 "pane.close" | "picker.escape" | "proc.mode_cycle" | "selection.smart_all"
             ) {
                 continue;
             }
-            let Some(chord) = chord(keys) else {
-                continue;
-            };
-            match metadata.id {
-                "pane.split_right" => {
-                    b.on_chord(chord, move |w| self.show_picker(w, BlockPlacement::Right))
-                }
-                "pane.split_down" => {
-                    b.on_chord(chord, move |w| self.show_picker(w, BlockPlacement::Down))
-                }
-                id => {
-                    if let Ok(action) = id.parse::<Action>() {
-                        b.on_chord(chord, move |w| self.run(w, action.clone()));
+            for shortcut in metadata
+                .shortcut
+                .into_iter()
+                .chain(metadata.shortcut_aliases.iter().copied())
+            {
+                let [keys] = shortcut.sequence else {
+                    continue;
+                };
+                let Some(chord) = chord(keys) else {
+                    continue;
+                };
+                match metadata.id {
+                    "pane.split_right" => {
+                        b.on_chord(chord, move |w| self.show_picker(w, BlockPlacement::Right))
+                    }
+                    "pane.split_down" => {
+                        b.on_chord(chord, move |w| self.show_picker(w, BlockPlacement::Down))
+                    }
+                    id => {
+                        if let Ok(action) = id.parse::<Action>() {
+                            b.on_chord(chord, move |w| self.run(w, action.clone()));
+                        }
                     }
                 }
             }
@@ -701,6 +1168,13 @@ fn chord(glyphs: &str) -> Option<Chord> {
     }
     spec.push_str(&key.to_ascii_lowercase());
     spec.parse().ok()
+}
+
+#[derive(Clone, Copy)]
+enum ToolbarKind {
+    Horizontal { below: bool },
+    Sidebar,
+    Collapsed,
 }
 
 struct CanvasKey {

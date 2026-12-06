@@ -26,6 +26,8 @@ pub const UTILITY_HEIGHT: i32 = 36;
 pub const GROUPED_ROW_HEIGHT: i32 = 48;
 pub const MOBILE_CONTROL_HEIGHT: i32 = 44;
 pub const SIDEBAR_WIDTH: i32 = 228;
+pub const SIDEBAR_MIN_WIDTH: u16 = 160;
+pub const SIDEBAR_MAX_WIDTH: u16 = 280;
 pub const SETTINGS_SIDEBAR_WIDTH: i32 = 210;
 pub const READING_WIDTH: i32 = 720;
 

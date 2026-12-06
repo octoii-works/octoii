@@ -24,6 +24,7 @@ pub struct ActionMeta {
     pub category: &'static str,
     pub keywords: &'static str,
     pub shortcut: Option<Shortcut>,
+    pub shortcut_aliases: &'static [Shortcut],
     pub summary: &'static str,
     pub source: BindingSource,
 }
@@ -48,7 +49,7 @@ impl FromStr for PeekTarget {
 
 macro_rules! actions {
     ($($variant:ident $( { $($field:ident: $ty:ty),+ } )? $( ( $argument:ty ) )?
-        => ($id:literal, $title:literal, $category:literal, $keywords:literal $(, $key:literal)?)
+        => ($id:literal, $title:literal, $category:literal, $keywords:literal $(, $key:literal $(, $alias:literal)*)?)
         $(= $default:expr)?);+ $(;)?) => {
         #[derive(Clone, Debug, Eq, PartialEq)]
         pub enum Action {
@@ -58,6 +59,7 @@ macro_rules! actions {
         pub const ACTIONS: &[ActionMeta] = &[$(ActionMeta {
             id: $id, title: $title, category: $category, keywords: $keywords,
             shortcut: actions!(@key $($key)?),
+            shortcut_aliases: &[$($(Shortcut { mode: None, sequence: &[$alias] }),*)?],
             summary: $title, source: BindingSource::Default,
         }),+];
 
@@ -92,14 +94,23 @@ macro_rules! actions {
 }
 
 actions! {
-    QuickSwitch => ("picker.sessions", "Switch Session", "Navigation", "workspace jump", "⌘K") = Self::QuickSwitch;
+    QuickSwitch => ("picker.sessions", "Switch Session", "Navigation", "workspace jump", "⇧⌘K") = Self::QuickSwitch;
     GoToAnything => ("picker.go_to", "Go to Anything", "Navigation", "target search", "⌘P") = Self::GoToAnything;
-    Palette => ("picker.actions", "Open Command Palette", "Navigation", "actions search", "⇧⌘K") = Self::Palette;
-    OpenSchedules => ("schedule.open", "Schedules", "Navigation", "reminders recurring tasks", "⇧⌘P") = Self::OpenSchedules;
+    Palette => ("picker.actions", "Open Command Palette", "Navigation", "actions search", "⌘K", "⇧⌘P") = Self::Palette;
+    OpenSchedules => ("schedule.open", "Schedules", "Navigation", "reminders recurring tasks") = Self::OpenSchedules;
     NewSchedule => ("schedule.new", "New Schedule", "Schedule", "reminder recurring task") = Self::NewSchedule;
     OpenMemory => ("memory.open", "Memory", "Navigation", "notes knowledge markdown") = Self::OpenMemory;
     AllTabs => ("session.overview", "Show All Tabs", "Navigation", "toolbar navigator") = Self::AllTabs;
-    RadarToggle => ("radar.toggle", "Toggle Radar", "Navigation", "activity blocked error working done", "⌘.") = Self::RadarToggle;
+    Activity => ("activity.open", "Show Activity", "Navigation", "radar blocked error working done", "⌘.") = Self::Activity;
+    RadarToggle => ("radar.toggle", "Filter Sidebar by Activity", "Navigation", "radar blocked error working done") = Self::RadarToggle;
+    OpenSettings => ("settings.open", "Settings", "Navigation", "preferences configuration general", "⌘,") = Self::OpenSettings;
+    InterfaceSettings => ("settings.interface", "Interface Settings", "Layout", "toolbar position panes appearance theme") = Self::InterfaceSettings;
+    RemoteHosts => ("settings.hosts", "Remote Hosts", "Navigation", "devices connection pairing") = Self::RemoteHosts;
+    AddWorkspace => ("workspace.add", "Add Folder", "Navigation", "workspace folder open") = Self::AddWorkspace;
+    ToolbarAbove => ("chrome.toolbar_above", "Toolbar Above", "Layout", "toolbar position top") = Self::ToolbarAbove;
+    ToolbarLeft => ("chrome.toolbar_left", "Toolbar on Left", "Layout", "toolbar position sidebar") = Self::ToolbarLeft;
+    ToolbarRight => ("chrome.toolbar_right", "Toolbar on Right", "Layout", "toolbar position sidebar") = Self::ToolbarRight;
+    ToolbarBelow => ("chrome.toolbar_below", "Toolbar Below", "Layout", "toolbar position bottom") = Self::ToolbarBelow;
     SidebarToggle => ("chrome.sidebar", "Toggle Sidebar", "Layout", "collapse tree", "⌘/") = Self::SidebarToggle;
     LayoutToggle => ("chrome.toggle_layout", "Switch Tab Layout", "Layout", "top tabs sidebar", "⇧⌘S") = Self::LayoutToggle;
     ShowNavigation => ("chrome.show_navigation", "Show navigation", "Layout", "show top tabs") = Self::ShowNavigation;
@@ -134,7 +145,9 @@ pub fn action_for_shortcut(mode: Option<&str>, sequence: &[&str]) -> Option<&'st
     let matches = |spec_mode| {
         ACTIONS.iter().find(|meta| {
             meta.shortcut
-                .is_some_and(|shortcut| shortcut.mode == spec_mode && shortcut.sequence == sequence)
+                .into_iter()
+                .chain(meta.shortcut_aliases.iter().copied())
+                .any(|shortcut| shortcut.mode == spec_mode && shortcut.sequence == sequence)
         })
     };
     matches(mode).or_else(|| matches(None))

@@ -1,9 +1,9 @@
 //! Agent documents and embeddable document blocks.
 
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashSet},
-    fmt,
+    fmt::{self, Write as _},
+    path::{Component, Path},
     sync::Arc,
 };
 
@@ -12,22 +12,36 @@ use octara::{
     runtime::graph::text_buf::TextEdit,
     view::{IntoText, Rich, Span},
 };
-use octara_kit::{ButtonVariant, ControlSize, OverlayExt, button, disclosure, text_field};
-use octara_markdown::{Completion, MarkdownComposer, TriggerConfig};
+use octara_kit::{
+    ButtonVariant, ControlSize, OverlayExt, button, disclosure,
+    icons::{ARROW_UP, STOP},
+};
+use octara_markdown::{Completion, CompletionMenu, MarkdownComposer, TriggerConfig};
 use octoii_client::{
     projection::ProcEntries,
-    rpc::{BlockPlacement, BlockTarget, MountedBlock, RecordedFile, WindowSnapshot},
+    rpc::{
+        BlockPlacement, BlockTarget, ComposerAttachment, MountedBlock, RecordedFile, WindowSnapshot,
+    },
 };
 use octoii_core::{
-    BlockKind, BrowserEvidence, DiffLineKind, DirectProvider, DriverKind, EntryBody, EntryKey,
-    ExecState, FileEdit, InspectOp, InteractionKind, MessageRole, NoticeKind, ProcAction,
-    ProcInstance, ProcKind, ProcRecord, ProcState, SessionId, StatusEntry,
+    BlockKind, BrowserEvidence, DiffLineKind, DirectProvider, DispatchId, DriverKind, EntryBody,
+    EntryKey, ExecState, FileEdit, InspectOp, InteractionKind, MessageRole, NoticeKind, ProcAction,
+    ProcInstance, ProcIsolation, ProcKind, ProcRecord, ProcState, SessionId, StatusEntry,
+    memory::{MemoryScope, MemorySummary, validate_id},
 };
 
-use super::directives::{self, ChoiceKey, ChoiceStatus};
+use super::{
+    attachments::Attachments,
+    directives::{self, ChoiceKey, ChoiceStatus},
+};
 
 use crate::{
-    chrome::{self, Intent, Shell},
+    chrome::{self, ComposerMemoryScope, Intent, Shell},
+    design::{
+        composer::{composer_controls, composer_editor, composer_end_action, composer_surface},
+        controls::ActionTone,
+        stream::{self, centered_reading_axis, reading_axis},
+    },
     model::RunMode,
 };
 
@@ -37,12 +51,22 @@ pub(crate) struct AgentDocument {
     intent: Signal<Option<Intent>>,
     drafts: Signal<BTreeMap<ProcInstance, ComposerDraft>>,
     answered: Signal<BTreeMap<ChoiceKey, Vec<String>>>,
+    attachments: Attachments,
 }
 
 #[derive(Clone, Default, PartialEq)]
 struct ComposerDraft {
     text: String,
     sending: Option<PendingSend>,
+}
+
+#[derive(PartialEq)]
+struct ComposerTurn(Option<DispatchId>);
+
+impl fmt::Display for ComposerTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.0)
+    }
 }
 
 #[derive(Clone, PartialEq)]
@@ -71,6 +95,7 @@ impl AgentDocument {
             intent,
             drafts: b.signal(BTreeMap::new()),
             answered: b.signal(BTreeMap::new()),
+            attachments: Attachments::new(b),
         }
     }
 
@@ -84,7 +109,10 @@ impl AgentDocument {
         };
         if success {
             match pending {
-                PendingSend::Text => draft.text.clear(),
+                PendingSend::Text => {
+                    draft.text.clear();
+                    self.attachments.clear(w, instance);
+                }
                 PendingSend::Choice { key, options } => {
                     let mut answered = w.get(self.answered);
                     answered.insert(key, options);
@@ -96,6 +124,38 @@ impl AgentDocument {
             drafts.remove(&instance);
         }
         w.set(self.drafts, drafts);
+    }
+
+    pub(crate) fn complete_attachment_pick(
+        self,
+        w: &mut WriteCx<'_>,
+        shell: Shell,
+        instance: ProcInstance,
+        result: Result<Vec<ComposerAttachment>, String>,
+    ) -> Result<bool, String> {
+        let Some(target) = self.attachments.finish_pick(w, instance) else {
+            return Ok(false);
+        };
+        if !w
+            .read(|r| self.send_ready(r, target, shell) && self.attachment_target(r, target, shell))
+        {
+            return Ok(false);
+        }
+        let attachments = result?;
+        if attachments.is_empty() {
+            return Ok(false);
+        }
+        self.attachments
+            .add(w, instance, attachments)
+            .map_err(str::to_owned)?;
+        Ok(true)
+    }
+
+    fn attachment_target(self, r: &mut ReadCx<'_>, target: Target, shell: Shell) -> bool {
+        r.with(self.snapshot, |snapshot| {
+            record(snapshot, target)
+                .is_some_and(|proc| proc.host == shell.host() && proc.driver == DriverKind::Builtin)
+        })
     }
 
     fn send_ready(self, r: &mut ReadCx<'_>, target: Target, shell: Shell) -> bool {
@@ -110,6 +170,20 @@ impl AgentDocument {
             })
     }
 
+    fn active_turn(self, r: &mut ReadCx<'_>, target: Target, shell: Shell) -> Option<DispatchId> {
+        r.with(self.snapshot, |snapshot| {
+            let (instance, dispatch) = snapshot.active_turn?;
+            (!snapshot.unavailable
+                && instance == target.instance
+                && record(snapshot, target).is_some_and(|proc| {
+                    proc.host == shell.host()
+                        && proc.driver.has_entries()
+                        && !proc.state.is_terminal()
+                }))
+            .then_some(dispatch)
+        })
+    }
+
     fn send(
         self,
         w: &mut WriteCx<'_>,
@@ -118,13 +192,24 @@ impl AgentDocument {
         text: String,
         pending: PendingSend,
     ) -> bool {
-        if text.trim().is_empty()
-            || !w.read(|r| self.send_ready(r, target, shell))
+        if !w.read(|r| self.send_ready(r, target, shell))
+            || w.read(|r| self.attachments.is_picking(r, target.instance))
+            || w.with(self.intent, Option::is_some)
+        {
+            return false;
+        }
+        let attachments = if pending == PendingSend::Text {
+            self.attachments.for_send(w, target.instance)
+        } else {
+            Vec::new()
+        };
+        if (text.trim().is_empty() && attachments.is_empty())
             || !shell.post(
                 w,
                 Intent::Send {
                     instance: target.instance,
                     text,
+                    attachments,
                 },
             )
         {
@@ -178,6 +263,7 @@ impl AgentDocument {
         session: SessionId,
         instance: ProcInstance,
         shell: Shell,
+        peek: bool,
     ) -> El {
         #[expect(
             clippy::arc_with_non_send_sync,
@@ -191,7 +277,11 @@ impl AgentDocument {
                         .then(|| format!("octoii:proc/p{handle}"))
                 }))
                 .on_link(move |w, event| {
-                    let Some(address) = event.href.strip_prefix("octoii:proc/") else {
+                    let Some(address) = event
+                        .href
+                        .strip_prefix("octoii://proc/")
+                        .or_else(|| event.href.strip_prefix("octoii:proc/"))
+                    else {
                         return false;
                     };
                     use octara::model::input::{LinkEventKind, Modifiers};
@@ -251,19 +341,15 @@ impl AgentDocument {
             .observe_scroll(scroll)
             .observe_geometry(viewport)
             .child(
-                vstack()
-                    .shrink(0.0)
-                    .min_width(0)
-                    .padding(spacing_steps(3.0))
-                    .spacing(spacing_steps(3.0))
-                    .observe_geometry(content)
-                    .child(
-                        caption(status)
-                            .visible_when(move |r: &mut ReadCx<'_>| !r.get(status).is_empty()),
-                    )
-                    .child(each(rows, move |b, key, row| {
+                centered_reading_axis((
+                    caption(status)
+                        .visible_when(move |r: &mut ReadCx<'_>| !r.get(status).is_empty()),
+                    each(rows, move |b, key, row| {
                         self.row(b, target, shell, key, row)
-                    })),
+                    }),
+                ))
+                .shrink(0.0)
+                .observe_geometry(content),
             );
         vstack()
             .test_id("entry-main")
@@ -271,19 +357,33 @@ impl AgentDocument {
             .min_width(0)
             .min_height(0)
             .child(stream)
-            .child(
-                button("↓ Jump to bottom")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .test_id("agent-jump-to-bottom")
-                    .on_tap(move |w| w.scroll_to_end(&scroll_id))
-                    .build()
-                    .visible_when(move |r: &mut ReadCx<'_>| !r.get(at_bottom)),
-            )
-            .child(self.composer(b, target, shell))
+            .child(reading_axis(
+                vstack()
+                    .fill_width()
+                    .min_width(0)
+                    .spacing(8)
+                    .padding(Edges::bottom(12))
+                    .child(show(
+                        move |r| !r.get(at_bottom),
+                        move |_| {
+                            hstack().distribute(Distribute::End).child(
+                                button("Jump to latest")
+                                    .ghost()
+                                    .pill()
+                                    .control_size(ControlSize::Small)
+                                    .test_id("agent-jump-to-bottom")
+                                    .on_tap({
+                                        let scroll_id = scroll_id.clone();
+                                        move |w| w.scroll_to_end(&scroll_id)
+                                    }),
+                            )
+                        },
+                    ))
+                    .child(self.composer(b, target, shell, peek)),
+            ))
     }
 
-    fn composer(self, b: &mut BuildCx<'_>, target: Target, shell: Shell) -> El {
+    fn composer(self, b: &mut BuildCx<'_>, target: Target, shell: Shell, peek: bool) -> El {
         let instance = target.instance;
         let value = b.binding(
             move |r| {
@@ -317,7 +417,11 @@ impl AgentDocument {
             })
         });
         let enabled = b.memo(move |r| self.send_ready(r, target, shell));
+        let active_turn = b.memo(move |r| self.active_turn(r, target, shell));
         let submit = move |w: &mut WriteCx<'_>| {
+            if w.get(active_turn).is_some() {
+                return;
+            }
             let text = w.get(value);
             self.send(w, target, shell, text, PendingSend::Text);
         };
@@ -361,6 +465,7 @@ impl AgentDocument {
                 |mode| format!("Run mode · {}", mode_label(mode)),
             ))
         })
+        .ghost()
         .pill()
         .control_size(ControlSize::Small)
         .test_id("agent-run-mode")
@@ -384,16 +489,8 @@ impl AgentDocument {
                 }))
             })
         });
-        let editor = text_field(value)
-            .label("Message")
-            .placeholder("Message")
-            .test_id("agent-composer-input")
-            .grow(1.0)
-            .min_width(0)
+        let editor = composer_editor(value, "agent-composer-input", submit)
             .disabled(move |r: &mut ReadCx<'_>| !r.get(enabled))
-            .submit_on_enter()
-            .on_submit(submit)
-            .build()
             .on_key(move |w, event| {
                 if event.key != Key::Tab
                     || event.modifiers != Modifiers::SHIFT
@@ -411,11 +508,46 @@ impl AgentDocument {
                 }
                 true
             });
-        let composer = MarkdownComposer::bind_with_triggers(b, value, [TriggerConfig::new('/')]);
-        let editor = composer.editor_with_completion(
+        let composer =
+            MarkdownComposer::bind_with_triggers(b, value, ['/', '@'].map(TriggerConfig::new));
+        let memory_scope = b.memo(move |r| {
+            if !r.get(enabled)
+                || !r.with(composer.active_trigger(), |query| {
+                    query.as_ref().is_some_and(|query| query.trigger == '@')
+                })
+            {
+                return None;
+            }
+            r.with(self.snapshot, |snapshot| {
+                ComposerMemoryScope::from_projection(
+                    snapshot,
+                    shell.host(),
+                    target.session,
+                    instance,
+                )
+            })
+        });
+        shell.watch_composer_memory(b, memory_scope);
+        let editor = composer.editor_with_completion_menu(
             b,
             editor,
             move |r, query| {
+                if query.trigger == '@' {
+                    if !r.get(enabled) {
+                        return Vec::new();
+                    }
+                    let memory = r
+                        .get(memory_scope)
+                        .and_then(|scope| shell.composer_memory(r, scope));
+                    return r.with(self.snapshot, |snapshot| {
+                        reference_completions(
+                            snapshot,
+                            target,
+                            memory.as_deref().unwrap_or_default(),
+                            &query.query,
+                        )
+                    });
+                }
                 if query.range.start != 0
                     || query.range.end != r.with(value, String::len)
                     || !r.get(can_configure)
@@ -438,6 +570,34 @@ impl AgentDocument {
                     configure(w, choice);
                 }
             },
+            |_, item, _| {
+                hstack().align(Align::Center).spacing(8).child((
+                    vstack().grow(1.0).min_width(0).child((
+                        text(move |r: &mut ReadCx<'_>| {
+                            r.try_with(item, |item| item.label.clone())
+                                .unwrap_or_default()
+                        }),
+                        caption(move |r: &mut ReadCx<'_>| {
+                            r.try_with(item, |item| item.description.clone())
+                                .flatten()
+                                .unwrap_or_default()
+                        })
+                        .visible_when(move |r: &mut ReadCx<'_>| {
+                            r.try_with(item, |item| item.description.is_some())
+                                .unwrap_or_default()
+                        }),
+                    )),
+                    caption(move |r: &mut ReadCx<'_>| {
+                        r.try_with(item, |item| item.category.clone())
+                            .flatten()
+                            .unwrap_or_default()
+                    }),
+                ))
+            },
+            CompletionMenu {
+                panel: |panel| (CompletionMenu::default().panel)(panel).sensitive(),
+                ..CompletionMenu::default()
+            },
         );
         let provider = b.memo(move |r| {
             r.with(self.snapshot, |snapshot| {
@@ -456,35 +616,83 @@ impl AgentDocument {
         });
         let editable = b.memo(move |r| r.get(idle) && r.get(can_configure));
         let model = super::model_menu::view(b, shell, instance, provider, builtin, idle, editable);
-        vstack()
-            .shrink(0.0)
-            .padding(spacing_steps(3.0))
-            .spacing(spacing_steps(1.0))
-            .test_id("agent-composer")
-            .child(
+        let isolation = b.memo(move |r| {
+            r.with(self.snapshot, |snapshot| {
+                let proc = record(snapshot, target)?;
+                if snapshot.unavailable || proc.kind != ProcKind::Agent {
+                    return None;
+                }
+                Some(match proc.isolation {
+                    ProcIsolation::Shared => "Shared checkout",
+                    ProcIsolation::Worktree { .. } => "Worktree",
+                })
+            })
+        });
+        let isolation_context =
+            caption(move |r: &mut ReadCx<'_>| r.get(isolation).unwrap_or_default())
+                .tooltip("Checkout isolation")
+                .test_id("agent-isolation")
+                .visible_when(move |r: &mut ReadCx<'_>| r.get(isolation).is_some());
+        let attachments = self.attachments;
+        composer_surface("agent-composer")
+            .child((!peek).then(|| shell.citation_composer_tray(target.session, instance)))
+            .child(attachments.tray(b, instance, move |r| {
+                r.get(sending) || r.with(shell.security, Option::is_some)
+            }))
+            .child(editor)
+            .child(composer_controls(
+                (model, mode_menu, isolation_context),
                 hstack()
-                    .min_width(0)
-                    .spacing(spacing_steps(2.0))
-                    .child(editor)
-                    .child(
-                        button("Send")
-                            .control_size(ControlSize::Small)
-                            .test_id("agent-send")
-                            .loading(sending)
-                            .disabled(move |r: &mut ReadCx<'_>| {
-                                !r.get(enabled) || r.with(value, |text| text.trim().is_empty())
-                            })
-                            .on_tap(submit),
-                    ),
-            )
-            .child(
-                hstack()
-                    .min_width(0)
                     .align(Align::Center)
-                    .child(mode_menu)
-                    .child(hstack().grow(1.0))
-                    .child(model),
-            )
+                    .spacing(8)
+                    .child(
+                        attachments
+                            .button(target, shell, move |r| {
+                                r.get(enabled) && self.attachment_target(r, target, shell)
+                            })
+                            .visible_when(move |r: &mut ReadCx<'_>| {
+                                self.attachment_target(r, target, shell)
+                            }),
+                    )
+                    .child(
+                        caption("Sending…")
+                            .semantic_role(SemanticRole::Status)
+                            .visible_when(move |r: &mut ReadCx<'_>| r.get(sending)),
+                    )
+                    .child(keyed(
+                        move |r| ComposerTurn(r.get(active_turn)),
+                        move |_, &ComposerTurn(turn)| match turn {
+                            Some(dispatch) => composer_end_action(
+                                "agent-stop",
+                                "Stop turn",
+                                STOP,
+                                ActionTone::Subtle,
+                                move |w| {
+                                    if w.get(active_turn) == Some(dispatch) {
+                                        shell.post(w, Intent::CancelTurn { instance, dispatch });
+                                    }
+                                },
+                            )
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                r.with(shell.security, Option::is_some)
+                                    || r.with(self.intent, Option::is_some)
+                            }),
+                            None => composer_end_action(
+                                "agent-send",
+                                "Send",
+                                ARROW_UP,
+                                ActionTone::Primary,
+                                submit,
+                            )
+                            .disabled(move |r: &mut ReadCx<'_>| {
+                                !r.get(enabled)
+                                    || attachments.is_picking(r, instance)
+                                    || (!attachments.has_items(r, instance)
+                                        && r.with(value, |text| text.trim().is_empty()))
+                            }),
+                        },
+                    )),
+            ))
     }
 
     fn row(
@@ -594,12 +802,12 @@ impl AgentDocument {
                 command,
                 state,
                 exit_code,
-            } => row
-                .child(step_title(label.clone(), *state))
-                .child(exit_code.filter(|code| *code != 0).map(|code| {
-                    caption(format!("Exit code {code}")).foreground(ColorToken::Danger)
-                }))
-                .child(
+            } => row.child(stream::tool_entry(
+                step_title(label.clone(), *state),
+                (
+                    exit_code.filter(|code| *code != 0).map(|code| {
+                        caption(format!("Exit code {code}")).foreground(ColorToken::Danger)
+                    }),
                     command
                         .as_ref()
                         .filter(|_| *state == ExecState::Failed)
@@ -611,6 +819,7 @@ impl AgentDocument {
                                 .build(b)
                         }),
                 ),
+            )),
             ProcAction::FileEdit {
                 files,
                 state,
@@ -622,57 +831,96 @@ impl AgentDocument {
                     // The authorized reader resolves the first file with this exact path.
                     let first = paths.insert(&file.path);
                     let diff = file_diff(file);
-                    let header = seq
-                        .filter(|_| first && diff.can_open())
-                        .map(|seq| RecordedFile {
-                            proc: target.instance.proc_id,
-                            seq,
-                            path: file.path.clone(),
-                        })
-                        .map_or_else(
-                            || text(file.path.clone()).text_wrap(TextWrap::Words),
-                            |file| {
-                                button(file.path.clone())
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .test_id("entry-open-diff")
-                                    .on_tap(move |w| {
+                    let recorded =
+                        seq.filter(|_| first && diff.can_open())
+                            .map(|seq| RecordedFile {
+                                proc: target.instance.proc_id,
+                                seq,
+                                path: file.path.clone(),
+                            });
+                    if let (Some(recorded), Some(patch)) = (&recorded, diff.patch_body()) {
+                        let recorded = recorded.clone();
+                        edits.push(
+                            vstack()
+                                .test_id("entry-recorded-diff")
+                                .child(
+                                    file.previous_path
+                                        .as_ref()
+                                        .map(|path| caption(format!("Previously {path}"))),
+                                )
+                                .child(stream::inline_diff(
+                                    &file.path,
+                                    patch,
+                                    "entry-open-diff",
+                                    true,
+                                    move |w| {
                                         shell.post(
                                             w,
                                             Intent::Open {
                                                 session: target.session,
-                                                target: BlockTarget::Diff(file.clone()),
+                                                target: BlockTarget::Diff(recorded.clone()),
                                                 place: BlockPlacement::Peek,
                                             },
                                         );
-                                    })
-                                    .build()
-                            },
+                                    },
+                                )),
                         );
-                    edits.push(DocBlock::diff(header, file.previous_path.as_deref(), &diff));
+                        continue;
+                    }
+                    let header = recorded.map_or_else(
+                        || text(file.path.clone()).text_wrap(TextWrap::Words),
+                        |file| {
+                            button(file.path.clone())
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .test_id("entry-open-diff")
+                                .on_tap(move |w| {
+                                    shell.post(
+                                        w,
+                                        Intent::Open {
+                                            session: target.session,
+                                            target: BlockTarget::Diff(file.clone()),
+                                            place: BlockPlacement::Peek,
+                                        },
+                                    );
+                                })
+                                .build()
+                        },
+                    );
+                    edits.push(DocBlock::diff(
+                        header,
+                        &file.path,
+                        file.previous_path.as_deref(),
+                        &diff,
+                    ));
                 }
-                row.child(step_title("File edits", *state))
-                    .children(edits)
-                    .child(
+                row.child(stream::tool_entry(
+                    step_title("File edits", *state),
+                    vstack().spacing(8).children(edits).child(
                         unified_patch
                             .as_ref()
                             .filter(|patch| !patch.is_empty())
                             .map(|patch| {
                                 DocBlock::diff(
                                     caption("Patch"),
+                                    "Patch",
                                     None,
-                                    &DiffSource::Patch(Cow::Borrowed(patch)),
+                                    &DiffSource::Unified(patch),
                                 )
                             }),
-                    )
+                    ),
+                ))
             }
             ProcAction::ToolCall {
                 name,
                 state,
                 summary,
-            } => row
-                .child(step_title(name.clone(), *state))
-                .child(summary.as_ref().map(|summary| text(summary.clone()))),
+            } => row.child(stream::tool_entry(
+                step_title(name.clone(), *state),
+                summary
+                    .as_ref()
+                    .map(|summary| caption(summary.clone()).text_wrap(TextWrap::Words)),
+            )),
             ProcAction::Explore { .. } => row,
         }
     }
@@ -788,6 +1036,120 @@ fn tail(snapshot: &WindowSnapshot, target: Target) -> Option<&Arc<ProcEntries>> 
         .filter(|tail| tail.instance == target.instance)
 }
 
+fn reference_completions(
+    snapshot: &WindowSnapshot,
+    target: Target,
+    memory: &[MemorySummary],
+    query: &str,
+) -> Vec<Completion> {
+    const LIMIT: usize = 12;
+
+    let query = query.to_lowercase();
+    let procs = || {
+        snapshot
+            .processes
+            .iter()
+            .filter(move |proc| proc.session_id == target.session)
+    };
+    let proc_refs = procs()
+        .filter(|proc| proc.display_ref.to_ascii_lowercase().starts_with(&query))
+        .map(|proc| {
+            Completion::new(
+                format!("@{}", proc.display_ref),
+                format!("octoii://proc/{}", proc.display_ref),
+            )
+            .category("Proc")
+        });
+    let file_refs = procs().flat_map(|proc| {
+        let source = Target {
+            session: target.session,
+            instance: proc.instance(),
+        };
+        let mut paths = HashSet::new();
+        tail(snapshot, source)
+            .into_iter()
+            .flat_map(|tail| tail.entries.iter().rev())
+            .filter_map(|(seq, entry)| match &entry.body {
+                EntryBody::Action(ProcAction::FileEdit { files, .. }) => Some((seq, files)),
+                _ => None,
+            })
+            .flat_map(|(seq, files)| files.iter().map(move |file| (seq, &file.path)))
+            .filter(move |(_, path)| paths.insert(path.as_str()))
+            .filter_map(|(seq, path)| {
+                let path_ref = Path::new(path);
+                if !path_ref
+                    .components()
+                    .any(|part| matches!(part, Component::Normal(_)))
+                    || path_ref
+                        .components()
+                        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+                    || path.chars().any(char::is_control)
+                    || !reference_matches(path, &query)
+                {
+                    return None;
+                }
+                let path_segment = encode_reference_path(path);
+                Some(
+                    Completion::new(
+                        format!("@{path}"),
+                        format!(
+                            "octoii://file/{}/{}/{seq}/{path_segment}",
+                            target.session, proc.id
+                        ),
+                    )
+                    .category("File")
+                    .description(format!("Recorded by {}", proc.display_ref)),
+                )
+            })
+    });
+    let memory_refs = memory.iter().filter_map(|note| {
+        if validate_id(&note.id).is_err()
+            || !(reference_matches(&note.id, &query) || reference_matches(&note.title, &query))
+        {
+            return None;
+        }
+        let (scope, selector) = match note.scope {
+            MemoryScope::Global => ("Global", "global".to_owned()),
+            MemoryScope::Repo(repo) => ("Repository", format!("repo/{repo}")),
+            MemoryScope::Workspace(workspace) => ("Workspace", format!("workspace/{workspace}")),
+        };
+        Some(
+            Completion::new(
+                format!("@{}", note.id),
+                format!("octoii://memory/{selector}/{}", note.id),
+            )
+            .category(format!("{scope} Memory"))
+            .description(note.title.clone()),
+        )
+    });
+    let per_kind = if query.is_empty() { LIMIT / 3 } else { LIMIT };
+    proc_refs
+        .take(per_kind)
+        .chain(file_refs.take(per_kind))
+        .chain(memory_refs.take(per_kind))
+        .take(LIMIT)
+        .collect()
+}
+
+fn reference_matches(value: &str, query: &str) -> bool {
+    value
+        .to_lowercase()
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_' && ch != '-')
+        .any(|part| part.starts_with(query))
+}
+
+fn encode_reference_path(path: &str) -> String {
+    let mut encoded = String::new();
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            write!(&mut encoded, "%{byte:02X}").expect("writing to String is infallible");
+        }
+    }
+    encoded
+}
+
 #[derive(Clone, PartialEq)]
 enum Row {
     Explore(Vec<ExploreStep>),
@@ -885,6 +1247,7 @@ fn rows(tail: &ProcEntries) -> Vec<(RowKey, Row)> {
 fn exploration(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
     disclosure(false)
         .id("entry-exploration")
+        .style_trigger(|style| style.distribute(Distribute::Start).padding(Edges::xy(0, 4)))
         .header(text(move |r: &mut ReadCx<'_>| {
             r.try_with(row, |row| {
                 let steps = row.exploration();
@@ -1000,11 +1363,10 @@ fn reasoning(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
         .child(show(
             move |r| r.get(finished),
             move |b| {
-                disclosure(false)
-                    .id("entry-reasoning")
-                    .header(caption("Thinking"))
-                    .content(move |b| octara_markdown::markdown(b, source))
-                    .build(b)
+                stream::thinking_panel(b, "Thinking", move |b| {
+                    octara_markdown::markdown(b, source).selectable(true)
+                })
+                .id("entry-reasoning")
             },
         ))
 }
@@ -1044,10 +1406,9 @@ fn message(
     };
     let message = vstack().test_id("entry-message").min_width(0);
     let Some((document, shell, entry)) = assistant else {
-        return message
-            .background(ColorToken::Surface)
-            .padding(spacing_steps(2.0))
-            .child(octara_markdown::markdown(b, source).test_id(source_id));
+        return message.child(stream::user_bubble_content(
+            octara_markdown::markdown(b, source).test_id(source_id),
+        ));
     };
     let initial = b.read(source);
     let buffer = b.text_buffer(initial);
@@ -1090,9 +1451,11 @@ pub(crate) fn card() -> El {
     vstack()
         .min_width(0)
         .fill_width()
-        .background(ColorToken::Surface)
-        .padding(spacing_steps(2.0))
-        .spacing(spacing_steps(1.0))
+        .background(ColorToken::Elevated)
+        .shape(Shape::Concentric)
+        .corner_radius(12)
+        .padding(8)
+        .spacing(4)
 }
 
 pub(crate) fn caption(label: impl IntoText) -> El {
@@ -1212,17 +1575,17 @@ impl DocBlock {
         }
     }
 
-    fn diff(header: El, previous_path: Option<&str>, source: &DiffSource<'_>) -> El {
-        let card = card()
+    fn diff(header: El, path: &str, previous_path: Option<&str>, source: &DiffSource<'_>) -> El {
+        let card = vstack()
+            .fill_width()
+            .min_width(0)
+            .spacing(4)
             .test_id("entry-recorded-diff")
             .child(header)
             .child(previous_path.map(|path| caption(format!("Previously {path}"))));
         match source {
-            DiffSource::Patch(value) => card.child((!value.is_empty()).then(|| {
-                Self::diff_content(value)
-                    .text_wrap(TextWrap::Words)
-                    .selectable(true)
-            })),
+            DiffSource::Lines(value) => card.child(stream::diff_rows(path, value.lines())),
+            DiffSource::Unified(value) => card.child(stream::diff_body(path, value)),
             DiffSource::Replacement { before, after } => card
                 .child(before.map(|value| {
                     vstack()
@@ -1285,7 +1648,8 @@ impl DocBlock {
 }
 
 enum DiffSource<'a> {
-    Patch(Cow<'a, str>),
+    Lines(String),
+    Unified(&'a str),
     Replacement {
         before: Option<&'a str>,
         after: &'a str,
@@ -1294,9 +1658,18 @@ enum DiffSource<'a> {
 }
 
 impl DiffSource<'_> {
+    fn patch_body(&self) -> Option<&str> {
+        match self {
+            Self::Lines(lines) => Some(lines),
+            Self::Unified(patch) => Some(patch),
+            _ => None,
+        }
+    }
+
     fn can_open(&self) -> bool {
         match self {
-            Self::Patch(value) => !value.is_empty(),
+            Self::Lines(value) => !value.is_empty(),
+            Self::Unified(value) => !value.is_empty(),
             Self::Replacement { after, .. } => !after.is_empty(),
             Self::Unavailable => false,
         }
@@ -1323,17 +1696,23 @@ fn file_diff(file: &FileEdit) -> DiffSource<'_> {
         text.push_str(&line.text);
         text.push('\n');
     }
-    DiffSource::Patch(Cow::Owned(text))
+    DiffSource::Lines(text)
 }
 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use octara::{
+        ClipboardItem, EditorEvent, EditorSession,
+        model::input::{HostReply, InteractionEvent, KeyEvent, PasteEvent},
+        runtime::Input,
+    };
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
     use octoii_client::rpc::{AnchoredDraft, CiteRange, PaneRef, WindowCommand};
     use octoii_core::{
         AccessMode, BlockRef, DiffLine, DiffRef, EntryId, HostId, ProcEntry, ProcId, RunId,
-        SessionRecord, WorkMode, WorkspaceId,
+        SessionRecord, Syscall, SyscallReply, WorkMode, WorkspaceId,
+        memory::{MemoryContext, MemoryReply, MemoryRequest, NoteAuthor},
     };
 
     pub(in crate::surface) fn agent_snapshot() -> (WindowSnapshot, SessionId, ProcInstance) {
@@ -1394,6 +1773,303 @@ pub(super) mod tests {
             },
         ));
         assert!(receipt.ok, "{receipt:?}");
+    }
+
+    fn file_edit(paths: &[&str]) -> ProcEntry {
+        ProcEntry {
+            key: EntryKey {
+                run_id: RunId("run".into()),
+                entry_id: EntryId("edit".into()),
+            },
+            dispatch_id: None,
+            revision: 0,
+            body: EntryBody::Action(ProcAction::FileEdit {
+                files: paths
+                    .iter()
+                    .map(|path| FileEdit {
+                        path: (*path).into(),
+                        previous_path: None,
+                        diff: None,
+                        patch: None,
+                        lines: Vec::new(),
+                    })
+                    .collect(),
+                state: ExecState::Completed,
+                unified_patch: None,
+            }),
+        }
+    }
+
+    fn memory_note(id: &str, scope: MemoryScope) -> MemorySummary {
+        MemorySummary {
+            id: id.into(),
+            scope,
+            pinned: false,
+            title: "Review conventions".into(),
+            tags: Vec::new(),
+            updated_by: NoteAuthor::Human,
+            updated_at_ms: 0,
+            last_hit_at_ms: 0,
+            archived_at_ms: None,
+        }
+    }
+
+    #[test]
+    fn composer_file_references_use_only_committed_entries_in_the_exact_session() {
+        let (mut snapshot, session, instance) = agent_snapshot();
+        let mut foreign = snapshot.processes[0].clone();
+        foreign.id = ProcId([4; 16]);
+        foreign.session_id = SessionId([5; 16]);
+        foreign.display_ref = "p4".into();
+        let foreign_instance = foreign.instance();
+        snapshot.agent_sessions.insert(foreign.session_id);
+        snapshot.processes.push(foreign);
+        snapshot.proc_entries.insert(
+            foreign_instance,
+            Arc::new(ProcEntries {
+                instance: foreign_instance,
+                entries: vec![(1, file_edit(&["src/foreign.rs"]))],
+                provisional: Vec::new(),
+                cold_gap: None,
+                has_older_items: false,
+            }),
+        );
+        snapshot.proc_entries.insert(
+            instance,
+            Arc::new(ProcEntries {
+                instance,
+                entries: vec![(
+                    8,
+                    file_edit(&["src/日本語 [a]%.rs", "/private/key", "../escape"]),
+                )],
+                provisional: vec![file_edit(&["src/provisional.rs"])],
+                cold_gap: None,
+                has_older_items: false,
+            }),
+        );
+        let target = Target { session, instance };
+        let only_file = reference_completions(&snapshot, target, &[], "src");
+        let [file] = &only_file[..] else {
+            panic!("{only_file:?}")
+        };
+        assert_eq!(&*file.label, "@src/日本語 [a]%.rs");
+        assert_eq!(
+            file.destination().unwrap(),
+            format!(
+                "octoii://file/{session}/{}/8/src%2F%E6%97%A5%E6%9C%AC%E8%AA%9E%20%5Ba%5D%25.rs",
+                instance.proc_id,
+            )
+        );
+        for excluded in ["p4", "private", "escape", "provisional"] {
+            assert!(reference_completions(&snapshot, target, &[], excluded).is_empty());
+        }
+        let stale = snapshot.proc_entries[&instance].entries.clone();
+        snapshot.proc_entries.insert(
+            instance,
+            Arc::new(ProcEntries {
+                instance: ProcInstance {
+                    instance_gen: instance.instance_gen - 1,
+                    ..instance
+                },
+                entries: stale,
+                provisional: Vec::new(),
+                cold_gap: None,
+                has_older_items: false,
+            }),
+        );
+        assert!(reference_completions(&snapshot, target, &[], "src").is_empty());
+    }
+
+    #[test]
+    fn composer_paste_and_insert_keep_atomic_file_and_scoped_memory_references() {
+        let (mut snapshot, session, instance) = agent_snapshot();
+        let workspace = snapshot.sessions[0].workspace;
+        snapshot.proc_entries.insert(
+            instance,
+            Arc::new(ProcEntries {
+                instance,
+                entries: vec![(8, file_edit(&["src/日本語 [a]%.rs"]))],
+                provisional: Vec::new(),
+                cold_gap: None,
+                has_older_items: false,
+            }),
+        );
+        let mount = crate::WindowMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+        chrome::update(&mount, driver.app_mut(), window, snapshot.clone()).unwrap();
+        driver
+            .app_mut()
+            .update_window(window, |w| w.focus("agent-composer-input"))
+            .unwrap();
+        let paste = |driver: &mut HeadlessDriver, text: &str| {
+            assert!(
+                driver
+                    .dispatch(
+                        window,
+                        Input::Host(HostReply::Paste(PasteEvent {
+                            items: vec![ClipboardItem::Text(text.to_owned())],
+                        }))
+                    )
+                    .unwrap()
+                    .handled
+            );
+        };
+        let key = |driver: &mut HeadlessDriver, key| {
+            assert!(
+                driver
+                    .dispatch(
+                        window,
+                        Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                            key,
+                            Modifiers::empty()
+                        ),))
+                    )
+                    .unwrap()
+                    .handled
+            );
+        };
+        let select = |driver: &mut HeadlessDriver, offset| {
+            let tree = driver.app().runtime().window(window).unwrap().tree();
+            let editor = EditorSession::active(tree).unwrap();
+            let event = EditorEvent::Select {
+                session: editor.id(),
+                expected_rev: editor.editor().document_rev(),
+                selection: (offset, offset),
+            };
+            assert!(
+                driver
+                    .dispatch(window, Input::Editor(event))
+                    .unwrap()
+                    .handled
+            );
+        };
+        let draft = |driver: &HeadlessDriver| {
+            let tree = driver.app().runtime().window(window).unwrap().tree();
+            let editor = tree
+                .editor(tree.test_ids("agent-composer-input")[0])
+                .unwrap();
+            (editor.value().to_owned(), editor.atoms().len())
+        };
+
+        paste(&mut driver, "Inspect @src then keep this");
+        assert_eq!(draft(&driver), ("Inspect @src then keep this".into(), 0));
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
+        select(&mut driver, "Inspect @src".len());
+        let Some(Intent::Tool(first)) =
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap()
+        else {
+            panic!("expected scoped Memory list request");
+        };
+        assert_eq!(
+            first.clone().into_syscall(0),
+            Syscall::Memory {
+                request: MemoryRequest::List {
+                    context: MemoryContext {
+                        workspace: Some(workspace),
+                        scope: None
+                    },
+                    include_archived: false,
+                },
+            }
+        );
+        let tree = driver.app().runtime().window(window).unwrap().tree();
+        let active = tree
+            .semantics(tree.test_ids("agent-composer-input")[0])
+            .unwrap()
+            .relations
+            .active_descendant
+            .as_deref()
+            .unwrap();
+        assert!(tree.is_semantically_sensitive(tree.named_nodes(active)[0]));
+        key(&mut driver, Key::Enter);
+        let expected_file = format!(
+            "Inspect [@src/日本語 \\[a\\]%.rs](octoii://file/{session}/{}/8/src%2F%E6%97%A5%E6%9C%AC%E8%AA%9E%20%5Ba%5D%25.rs) then keep this",
+            instance.proc_id,
+        );
+        assert_eq!(draft(&driver), (expected_file.clone(), 1));
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
+
+        // A reply that crosses a workspace change cannot populate the new composer scope.
+        let relocated = WorkspaceId([8; 16]);
+        snapshot.sessions[0].workspace = relocated;
+        chrome::update(&mount, driver.app_mut(), window, snapshot).unwrap();
+        select(&mut driver, expected_file.len());
+        paste(&mut driver, " @guide");
+        let old = memory_note("guide", MemoryScope::Workspace(workspace));
+        chrome::complete_tool(
+            &mount,
+            driver.app_mut(),
+            window,
+            first.id,
+            Ok(SyscallReply::Memory(MemoryReply::Notes(vec![old.clone()]))),
+        )
+        .unwrap();
+        let Some(Intent::Tool(second)) =
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap()
+        else {
+            panic!("expected an exact replacement workspace request");
+        };
+        assert_eq!(
+            second.clone().into_syscall(0),
+            Syscall::Memory {
+                request: MemoryRequest::List {
+                    context: MemoryContext {
+                        workspace: Some(relocated),
+                        scope: None
+                    },
+                    include_archived: false,
+                },
+            }
+        );
+        let new = memory_note("guide", MemoryScope::Workspace(relocated));
+        let mut archived = memory_note("guide-archived", MemoryScope::Global);
+        archived.archived_at_ms = Some(1);
+        chrome::complete_tool(
+            &mount,
+            driver.app_mut(),
+            window,
+            second.id,
+            Ok(SyscallReply::Memory(MemoryReply::Notes(vec![
+                old, archived, new,
+            ]))),
+        )
+        .unwrap();
+        key(&mut driver, Key::Enter);
+        assert_eq!(
+            draft(&driver),
+            (
+                format!("{expected_file} [@guide](octoii://memory/workspace/{relocated}/guide)"),
+                2
+            )
+        );
+        key(&mut driver, Key::Backspace);
+        assert_eq!(draft(&driver), (format!("{expected_file} "), 1));
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
+        paste(
+            &mut driver,
+            &format!("[@guide](octoii://memory/workspace/{relocated}/guide)"),
+        );
+        assert_eq!(
+            draft(&driver),
+            (
+                format!("{expected_file} [@guide](octoii://memory/workspace/{relocated}/guide)"),
+                2
+            )
+        );
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -1526,26 +2202,161 @@ pub(super) mod tests {
             };
             tree.editor(*input).unwrap().value().to_owned()
         };
-        let draft = "Retry 日本語";
+        semantic(
+            &mut driver,
+            window,
+            "agent-composer-input",
+            SemanticAction::SetText("Retry 日本語".into()),
+        );
+        driver
+            .app_mut()
+            .update_window(window, |w| w.focus("agent-composer-input"))
+            .unwrap();
+        let enter = |driver: &mut HeadlessDriver, modifiers| {
+            driver
+                .dispatch(
+                    window,
+                    Input::Interaction(InteractionEvent::Key(KeyEvent::new(Key::Enter, modifiers))),
+                )
+                .unwrap();
+        };
+        enter(&mut driver, Modifiers::SHIFT);
+        let draft = value(&driver);
+        assert_eq!(draft.trim(), "Retry 日本語");
+        assert!(draft.contains('\n'));
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
+        for result in [Err("send rejected".into()), Ok(())] {
+            if result.is_err() {
+                enter(&mut driver, Modifiers::empty());
+            } else {
+                semantic(&mut driver, window, "agent-send", SemanticAction::Activate);
+            }
+            assert_eq!(value(&driver), draft);
+            assert_eq!(
+                chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+                Some(Intent::Send {
+                    instance,
+                    text: draft.clone(),
+                    attachments: vec![],
+                }),
+            );
+            let success = result.is_ok();
+            chrome::complete_send(&mount, driver.app_mut(), window, instance, result).unwrap();
+            assert_eq!(value(&driver), if success { "" } else { &draft });
+        }
+    }
+
+    #[test]
+    fn composer_stops_only_the_live_dispatch_and_keeps_the_draft() {
+        let (mut snapshot, _, instance) = agent_snapshot();
+        let mount = crate::WindowMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+        chrome::update(&mount, driver.app_mut(), window, snapshot.clone()).unwrap();
+        let draft = "Next task\nKeep this draft";
         semantic(
             &mut driver,
             window,
             "agent-composer-input",
             SemanticAction::SetText(draft.into()),
         );
-        for result in [Err("send rejected".into()), Ok(())] {
-            semantic(&mut driver, window, "agent-send", SemanticAction::Activate);
-            assert_eq!(value(&driver), draft);
-            assert_eq!(
-                chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
-                Some(Intent::Send {
-                    instance,
-                    text: draft.into(),
-                }),
+        let dispatch = DispatchId([42; 16]);
+        snapshot.active_turn = Some((instance, dispatch));
+        chrome::update(&mount, driver.app_mut(), window, snapshot.clone()).unwrap();
+        assert!(
+            driver
+                .app()
+                .runtime()
+                .window(window)
+                .unwrap()
+                .tree()
+                .test_ids("agent-send")
+                .is_empty()
+        );
+        driver
+            .app_mut()
+            .update_window(window, |w| w.focus("agent-composer-input"))
+            .unwrap();
+        driver
+            .dispatch(
+                window,
+                Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                    Key::Enter,
+                    Modifiers::empty(),
+                ))),
+            )
+            .unwrap();
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            None
+        );
+        semantic(&mut driver, window, "agent-stop", SemanticAction::Activate);
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            Some(Intent::CancelTurn { instance, dispatch }),
+        );
+        snapshot.active_turn = None;
+        snapshot.processes[0].state = ProcState::Idle;
+        chrome::update(&mount, driver.app_mut(), window, snapshot).unwrap();
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            Some(Intent::InspectModel { instance }),
+        );
+        semantic(&mut driver, window, "agent-send", SemanticAction::Activate);
+        assert_eq!(
+            chrome::take_intent(&mount, driver.app_mut(), window).unwrap(),
+            Some(Intent::Send {
+                instance,
+                text: draft.into(),
+                attachments: vec![]
+            }),
+        );
+    }
+
+    #[test]
+    fn live_transcript_status_and_composer_share_the_reading_axis() {
+        let (snapshot, _, _) = agent_snapshot();
+        let mount = crate::WindowMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver.launch(crate::app(mount.clone())).unwrap()[0];
+        chrome::update(&mount, driver.app_mut(), window, snapshot).unwrap();
+
+        for width in [1280.0, 680.0] {
+            driver
+                .dispatch(
+                    window,
+                    Input::Host(HostReply::ViewportChanged(WindowViewport {
+                        size: Size::new(width, 720.0),
+                        ..Default::default()
+                    })),
+                )
+                .unwrap();
+            let runtime = driver.app().runtime().window(window).unwrap();
+            let tree = runtime.tree();
+            let [scroll] = tree.test_ids("agent-tail") else {
+                panic!("missing live transcript")
+            };
+            let [composer] = tree.test_ids("agent-composer") else {
+                panic!("missing live composer")
+            };
+            let column = tree
+                .test_ids("reading-column")
+                .iter()
+                .copied()
+                .find(|node| tree.subtree(*scroll).any(|descendant| descendant == *node))
+                .unwrap();
+            let bounds = |node| runtime.devtools_node_bounds(node).unwrap();
+            let (pane, transcript, composer) = (bounds(*scroll), bounds(column), bounds(*composer));
+            let expected = (pane.w - 32.0).min(720.0);
+            assert!(
+                (transcript.w - expected).abs() <= 1.0,
+                "{transcript:?}, {pane:?}"
             );
-            let success = result.is_ok();
-            chrome::complete_send(&mount, driver.app_mut(), window, instance, result).unwrap();
-            assert_eq!(value(&driver), if success { "" } else { draft });
+            assert!((transcript.x - pane.x - (pane.w - expected) / 2.0).abs() <= 1.0);
+            assert_eq!((transcript.x, transcript.w), (composer.x, composer.w));
         }
     }
 

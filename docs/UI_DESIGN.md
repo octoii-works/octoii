@@ -39,8 +39,9 @@ One open Session owns one tab entry and remembers its own peer-equal `SplitTree`
 
 ### 3.1 `Left` / `Right` Sidebar Modes (`Left` Default on macOS & iPadOS)
 - **Zero top bar above content**: Every L1 content pane starts directly at `y = 6 px` and runs full height to `bottom = 6 px`—giving ~98% of the workspace pixels to actual work. `Right` mirrors the exact same frosted sidebar to the trailing edge while keeping macOS traffic lights cleanly seated at the top-left.
-- **Frosted L0 Sidebar (`224–244 px`)**:
-  - **Top row (`42 px`, aligned with macOS traffic lights)**: `[● ● ●] [Sidebar toggle]` — flexible drag space — `[Activity / Radar]` `[Command Palette]` `[New Session +]`. Pure fine-stroke Phosphor icons, zero text labels.
+- **Frosted L0 Sidebar (228 pt by default, resizable from 160 to 280 pt)**:
+  - **Top row (42 pt)**. The macOS traffic lights and sidebar toggle share a center 21 pt from the top. The drag region expands between the leading controls and the trailing actions.
+  - At 226 pt and wider, Activity, Command Palette, and New Session are visible. At 196–225 pt, the first two actions move to the More menu. At 160–195 pt, More also contains New Session. The bottom tools and Session title alignment remain available at every width.
   - **Grouped Session list**: Quiet workspace/host headings (`16 px` single plumb line shared with rows—no horizontal shift on selection). Active rows use full-capsule `PillRow` (`rounded_full` / `rounded_xl`) with a subtle glass rim. Leading `20 × 20` `CardDeckIcon` visualizes the tab's split panes and carries any status indicator (`Blocked` amber, `Working` blue, `Error` red) as a `6 px` top-right corner dot—never pushing titles out of alignment.
   - **Bottom utility strip (`36 px`)**: Subtle, low-contrast icons only—left `[Filter]`, right `[Settings / Local Daemon]` `[Remote Hosts]`.
   - **Conditional Schedules anchor**: Appears quietly above the bottom strip only when at least one schedule exists.
@@ -62,7 +63,8 @@ One open Session owns one tab entry and remembers its own peer-equal `SplitTree`
    - L2 soft-elevated continuous-curvature rounded capsule (zero harsh outline).
    - Auto-growing multi-line text input (`Enter` submits, `Shift+Enter` inserts newline, `/` opens slash completion).
    - Top inline tray renders `Cite` anchored drafts and attached files/images as removable pills.
-   - Bottom row inside the capsule: left quiet ghost triggers (`Model`, `Run Mode`, `Profile / Isolation`), right attachment button and circular primary accent `Send` / `Stop` button.
+   - The bottom row groups `Model`, `Run Mode`, and `Profile / Isolation` on the left, with attachment and `Send` controls on the right.
+   - During a cancellable local Builtin or Direct turn in the focused pane, `Stop turn` replaces `Send`. The Composer retains its draft and the agent keeps its session. A Builtin tool call already in progress can finish before the turn settles.
 3. **Calm structured entries**: All seven `ProcEntry` kinds, thinking disclosures, tool calls, inline diffs (no heavy outer box, noisy `@@` headers omitted), and the six streaming directives (`:::metrics`, `:::chart`, `:::diff`, `:::choice`, `:::ref`, `:::scene`) share one flat, scannable typographic rhythm.
 
 ---
@@ -116,3 +118,20 @@ Built from the exact same `octoii-ui` component catalog and palette:
 ## 9. Verification & Component Gallery Discipline
 
 All visual primitives live once under `crates/octoii-ui/src/design/` and are verified visually in both **Dark** and **Light** modes via a native Metal **Component Gallery** capture before shell assembly (5C-0), followed by full-window macOS visual inspection (5C-1) and iOS Simulator inspection (5C-2).
+
+## macOS visual review
+
+Run the standalone review entry from a Retina desktop session. It mounts the
+production window shell or Settings view with deterministic display data.
+The review process has no profile, Keychain, provider, or daemon integration.
+The Pairing scene contains a scannable plain-text sample and cannot enroll a device.
+
+```sh
+cargo run --locked -p octoii-desktop --bin octoii-desktop-review -- \
+  --scene narrow --theme dark --output /tmp/octoii-5c1-screens/narrow-dark.png
+```
+
+Scenes include `left`, `narrow`, `above`, `right`, `below`, `agent`, `palette`,
+`activity`, `interface`, `themes`, `remote-hosts`, `daemon`, and `pairing`.
+The exporter waits for the window's Metal scanout. Keep the review window
+focused so capture includes its native traffic lights at the display's 2× scale.

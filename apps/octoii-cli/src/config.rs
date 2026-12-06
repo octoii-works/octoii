@@ -174,7 +174,7 @@ async fn edit(directory: &Path, path: String, contents: Option<String>) -> crate
     }
 }
 
-fn managed_invocation() -> bool {
+pub(crate) fn managed_invocation() -> bool {
     [
         "OCTOII_SOCK",
         "OCTOII_TOKEN",

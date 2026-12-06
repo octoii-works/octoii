@@ -1,7 +1,6 @@
 //! Native Markdown slots with entry-scoped limits and ordinary Composer replies.
 
 mod choice;
-mod visuals;
 
 use std::{fmt, sync::Arc};
 
@@ -12,11 +11,12 @@ use octoii_core::{EntryKey, ProcInstance};
 
 use crate::{
     chrome::Shell,
+    design::stream,
     directives::{Choice, Diff, Directive, DirectiveIndex, Reference},
     model::RadarStatus,
 };
 
-use super::doc::{AgentDocument, DocBlock, Target};
+use super::doc::{AgentDocument, Target};
 
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) struct ChoiceKey {
@@ -125,8 +125,8 @@ impl Slot {
 impl EntrySlots {
     fn view(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, value: &Directive) -> El {
         match value {
-            Directive::Metrics(metrics) => visuals::metrics(metrics),
-            Directive::Chart(chart) => visuals::chart(chart),
+            Directive::Metrics(metrics) => stream::metrics(metrics).test_id("directive-metrics"),
+            Directive::Chart(chart) => stream::chart(chart).test_id("directive-chart"),
             Directive::Diff(diff) => self.diff(diff),
             Directive::Ref(reference) => self.reference(b, reference),
             Directive::Choice(choice) => self.choice(b, slot, choice),
@@ -137,9 +137,8 @@ impl EntrySlots {
                 .map_or_else(
                     |_| fallback("scene", scene.packet()),
                     |view| {
-                        vstack()
+                        stream::directive_surface()
                             .test_id("directive-scene")
-                            .min_width(0)
                             .child(scene.title.as_ref().map(|title| text(title.clone())))
                             .child(view)
                     },
@@ -154,29 +153,24 @@ impl EntrySlots {
         let target = self.target;
         let path: Arc<str> = Arc::from(value.path.as_str());
         let patch: Arc<str> = Arc::from(value.patch.as_str());
-        let title = button(path.to_string())
-            .ghost()
-            .label("Open diff in Peek")
-            .test_id("directive-diff-peek")
-            .disabled(!value.complete)
-            .on_tap(move |w| {
-                shell.open_directive_diff(
-                    w,
-                    target.session,
-                    target.instance,
-                    path.clone(),
-                    patch.clone(),
-                )
-            });
         vstack()
             .test_id("directive-diff")
             .min_width(0)
-            .child(title)
-            .child(
-                DocBlock::diff_content(&value.patch)
-                    .text_wrap(TextWrap::Words)
-                    .selectable(true),
-            )
+            .child(stream::inline_diff(
+                &value.path,
+                &value.patch,
+                "directive-diff-peek",
+                value.complete,
+                move |w| {
+                    shell.open_directive_diff(
+                        w,
+                        target.session,
+                        target.instance,
+                        path.clone(),
+                        patch.clone(),
+                    )
+                },
+            ))
     }
 
     fn reference(&self, b: &mut BuildCx<'_>, value: &Reference) -> El {
@@ -215,8 +209,11 @@ impl EntrySlots {
         .ghost()
         .test_id("directive-ref")
         .leading(
-            text("●")
-                .foreground(move |r: &mut ReadCx<'_>| {
+            hstack()
+                .size(6)
+                .fixed()
+                .shape(Shape::Circle)
+                .background(move |r: &mut ReadCx<'_>| {
                     if r.with(evidence, Option::is_some) {
                         return ColorToken::Success;
                     }
@@ -242,6 +239,7 @@ impl EntrySlots {
             }
         })
         .build()
+        .cursor(CursorStyle::PointingHand)
     }
 
     fn choice(&self, b: &mut BuildCx<'_>, slot: &Arc<Slot>, choice: &Choice) -> El {

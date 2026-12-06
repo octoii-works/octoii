@@ -1,4 +1,5 @@
 //! Kernel transitions, launch admission and recovery.
+use super::attachments::RunAttachments;
 use super::*;
 use octoii_core::{ContextMode, ProcIsolation, ProviderBinding};
 
@@ -501,6 +502,21 @@ impl State {
             return Err(GateError::Unauthorized.into());
         }
         let launch = if drivers::supports(&spec.driver) {
+            let stored_key = if spec.driver == DriverKind::Builtin && self.models.is_none() {
+                let model =
+                    octoii_runtime::builtin_model_reference(preferences.default_model.clone());
+                match octoii_ai::catalogue::split_reference(&model) {
+                    Some((provider, _))
+                        if octoii_runtime::builtin_provider(provider)
+                            .is_some_and(|(_, needs_key, _)| needs_key) =>
+                    {
+                        self.store.provider_key(provider).await?
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
             Some(drivers::prepare(
                 self.models.as_ref(),
                 #[cfg(feature = "harnesses")]
@@ -508,6 +524,7 @@ impl State {
                 principal,
                 &spec,
                 preferences.default_model,
+                stored_key,
             )?)
         } else {
             None
@@ -892,6 +909,30 @@ impl State {
         delivery: Option<&octoii_storage::OutboxMessage>,
         fresh: bool,
     ) -> Result<()> {
+        self.start_run(instance, text, now_ms, delivery, fresh, None)
+            .await
+    }
+
+    pub(super) async fn start_composer_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+        attachments: Arc<RunAttachments>,
+    ) -> Result<()> {
+        self.start_run(instance, text, now_ms, None, false, Some(attachments))
+            .await
+    }
+
+    async fn start_run(
+        &mut self,
+        instance: ProcInstance,
+        text: &str,
+        now_ms: u64,
+        delivery: Option<&octoii_storage::OutboxMessage>,
+        fresh: bool,
+        attachments: Option<Arc<RunAttachments>>,
+    ) -> Result<()> {
         self.ensure_writer()?;
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
@@ -960,9 +1001,12 @@ impl State {
         } else {
             None
         };
+        let artifact_bytes = attachments
+            .as_deref()
+            .map_or_else(Vec::new, RunAttachments::artifact_bytes);
         let dispatch = self
             .store
-            .reserve_dispatch(record, text, delivery, generation)
+            .reserve_dispatch(record, text, delivery, generation, &artifact_bytes)
             .await?;
         if let Some(binding) = record.provider_binding.clone() {
             self.kernel.set_provider_binding(
@@ -995,26 +1039,36 @@ impl State {
             unreachable!("checked while holding the runtime lock");
         };
         let model = session.model.clone();
-        let live = self.entry_sources.start(instance, dispatch.id);
+        let (cancel, signal) = session
+            .can_cancel_turn
+            .then(|| watch::channel(false))
+            .unzip();
+        let live = self
+            .entry_sources
+            .start(instance, dispatch.id, cancel.is_some());
+        let task = drivers::start_run(
+            session,
+            dispatch.id,
+            drivers::RunInput {
+                prompt: text.to_owned(),
+                previous,
+                fresh,
+                memory,
+                attachments,
+                cancel: signal,
+            },
+            tool_gateway,
+            approval,
+            live.publisher(),
+        );
         self.structured.insert(
             instance,
             StructuredProc::Running {
-                task: drivers::start_run(
-                    session,
-                    dispatch.id,
-                    drivers::RunInput {
-                        prompt: text.to_owned(),
-                        previous,
-                        fresh,
-                        memory,
-                    },
-                    tool_gateway,
-                    approval,
-                    live.publisher(),
-                ),
+                task,
                 dispatch,
                 live,
                 model,
+                cancel,
             },
         );
         Ok(())
@@ -1282,7 +1336,12 @@ impl State {
                     self.kernel.set_provider_binding(instance, binding)?;
                 }
                 live.commit(entries);
-                if matches!(status, NoticeKind::Completed | NoticeKind::Expired)
+                if (matches!(status, NoticeKind::Completed | NoticeKind::Expired)
+                    || status == NoticeKind::Cancelled
+                        && matches!(
+                            record.driver,
+                            DriverKind::Builtin | DriverKind::Direct { .. }
+                        ))
                     && let Some((Some(session), _)) = finished
                 {
                     self.transition(instance, ProcState::Idle, now_ms).await?;
@@ -1303,6 +1362,7 @@ impl State {
                 mut dispatch,
                 live,
                 model,
+                cancel,
             } => {
                 if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
                     drop(task);
@@ -1316,6 +1376,7 @@ impl State {
                         dispatch,
                         live,
                         model,
+                        cancel,
                     },
                 );
             }

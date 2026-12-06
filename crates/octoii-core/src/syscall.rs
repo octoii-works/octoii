@@ -898,6 +898,9 @@ pub enum Syscall {
     Browser {
         request: super::browser::BrowserRequest,
     },
+    Settings {
+        request: super::settings::SettingsRequest,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -941,6 +944,7 @@ pub enum SyscallReply {
     Peer(super::peer::PeerReply),
     Memory(super::memory::MemoryReply),
     Browser(super::browser::BrowserReply),
+    Settings(Box<super::settings::SettingsReply>),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

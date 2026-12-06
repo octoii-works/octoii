@@ -88,6 +88,7 @@ impl StateStore {
         store.recover_pending_rosters().await?;
         store.enroll(ScopedVolume::Catalog).await?;
         store.enroll(ScopedVolume::Memory).await?;
+        store.enroll_provider_secrets(false).await?;
         for session in store.load_session_index().await? {
             store.enroll(ScopedVolume::Session(session)).await?;
         }

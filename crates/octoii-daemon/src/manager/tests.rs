@@ -9,7 +9,7 @@ const POLL: Duration = Duration::from_millis(100);
 use octoii_client::rpc::{EntryFrame, OctoiiClient, RpcClientError};
 use octoii_core::{
     AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody, EntryPage,
-    EntryPosition, EntryProjection, ProcEntry, WorkMode,
+    EntryPosition, EntryProjection, NoticeKind, ProcEntry, WorkMode,
     schedule::{ScheduleReply, ScheduleRequest, ScheduleSpec, ScheduleTarget, Trigger},
 };
 use std::os::unix::fs::PermissionsExt;
@@ -124,6 +124,11 @@ for line in sys.stdin:
                     continue
             notification("turn/completed", threadId=handle, turn=dict(id="turn", status="completed"))
             continue
+        elif method == "turn/interrupt":
+            assert params == dict(threadId=handle, turnId="turn")
+            send(id=frame["id"], result={})
+            notification("turn/completed", threadId=handle, turn=dict(id="turn", status="interrupted"))
+            continue
         send(id=frame["id"], result=result)
     elif frame["type"] == "control_request":
         request = frame["request"]["subtype"]
@@ -137,6 +142,8 @@ for line in sys.stdin:
         elif request == "mcp_status":
             response = dict(mcpServers=[dict(name="octoii", status="connected")])
         send(type="control_response", response=dict(subtype="success", request_id=frame["request_id"], response=response))
+        if request == "interrupt":
+            send(type="result", session_id=session, subtype="error_during_execution", is_error=True)
     elif frame["type"] == "user":
         session = frame["session_id"]
         send(type="assistant", session_id=session,
@@ -1030,7 +1037,68 @@ async fn direct_round_trip() {
         assert_eq!(interrupted.state, ProcState::Unknown);
         assert!(interrupted.provider_binding.unwrap().tainted);
         assert_eq!(read_entries(&runtime, &handed_off, None).await, before);
+
+        let before = proc_record(&runtime, &resumed).await;
+        let instance = before.instance();
+        let last_seq = read_entries(&runtime, &resumed, None)
+            .await
+            .entries
+            .last()
+            .map(|(seq, _)| *seq);
+        let mut live = runtime
+            .open_entries(&CallerPrincipal::human_root(), instance, last_seq)
+            .await
+            .unwrap();
+        live.track_turn();
+        assert_eq!(
+            call(
+                &runtime,
+                Syscall::Send {
+                    target: ProcTarget::Exact(instance),
+                    text: "Composer interruption fixture".into(),
+                    artifacts: vec![],
+                    fresh: false,
+                    wait: false,
+                }
+            )
+            .await,
+            SyscallReply::Sent(SendReceipt::Queued),
+        );
+        let EntryFrame::ActiveTurn(Some(dispatch)) = next_entry(&runtime, &mut live).await else {
+            panic!("expected a cancellable Direct dispatch");
+        };
+        expect_live_message(&runtime, &mut live, "native output").await;
+        let (_active, window) = watch::channel(());
+        assert_eq!(
+            runtime
+                .window_cancel_turn(instance, dispatch, window)
+                .await
+                .unwrap(),
+            SyscallReply::Ack,
+        );
+        wait_idle(&runtime, &resumed).await;
+        let cancelled = proc_record(&runtime, &resumed).await;
+        assert_eq!(cancelled.instance(), instance);
+        assert_eq!(cancelled.provider_binding, before.provider_binding);
+        assert!(
+            read_entries(&runtime, &resumed, last_seq)
+                .await
+                .entries
+                .iter()
+                .any(|(_, item)| {
+                    item.dispatch_id == Some(dispatch)
+                        && matches!(
+                            item.body,
+                            EntryBody::Status(octoii_core::StatusEntry::Notice {
+                                kind: NoticeKind::Cancelled,
+                                ..
+                            })
+                        )
+                })
+        );
         std::fs::remove_file(held).unwrap();
+        send_builtin(&runtime, &resumed).await;
+        assert_eq!(proc_record(&runtime, &resumed).await.instance(), instance);
     }
 }
 
@@ -1044,15 +1112,239 @@ fn builtin_rewind_changes_only_the_selected_proc_context() {
     run_native_fixture(builtin_round_trip);
 }
 
+#[test]
+fn composer_attachments_require_active_display_and_dispatch_exact_session_artifacts() {
+    run_native_fixture(async || {
+        use octoii_ai::{
+            drivers as provider_drivers,
+            models::{Host, Provider},
+        };
+        use octoii_client::rpc::ComposerAttachment;
+        use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
+
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let socket = directory.path().join(octoii_client::rpc::SOCKET_NAME);
+        let catalogue = octoii_ai::catalogue::bundled();
+        let model = catalogue
+            .iter()
+            .find(|model| model.provider == "openai" && model.reads_images && model.reads_files)
+            .unwrap()
+            .reference();
+        let credentials = Arc::new(CredentialStore::default());
+        credentials
+            .keep(
+                "openai",
+                &Credential::ApiKey {
+                    api_key: "fixture".into(),
+                },
+            )
+            .unwrap();
+        let transport = Arc::new(MockTransport::default());
+        transport.responses.lock().unwrap().push_back(vec![
+            bytes::Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"attachment-turn\",\"status\":\"completed\",\"output\":[]}}\n\n")
+        ]);
+        let models = Arc::new(Models::new(
+            Host {
+                credentials,
+                transport: transport.clone(),
+                new_id: Arc::new(|| "fixture".into()),
+                clock: Arc::new(|| 0),
+            },
+            vec![Provider::of(Arc::new(provider_drivers::OPENAI))],
+            catalogue,
+        ));
+        let runtime = Rc::new(
+            ProcManager::open(&profile, socket.clone(), Some((models, model)))
+                .await
+                .unwrap(),
+        );
+        let session = workspace_session(&runtime, workspace.path()).await;
+        let other_session = workspace_session(&runtime, workspace.path()).await;
+        let target =
+            spawn_builtin(&runtime, session, WorkMode::Execute, AccessMode::Ask, &[]).await;
+        let instance = proc_record(&runtime, &target).await.instance();
+        let image = b"\x89PNG\r\n\x1a\n";
+        let text = b"nonpublic fixture text";
+        let attachments = vec![
+            ComposerAttachment::new("selected.png".into(), image.to_vec()).unwrap(),
+            ComposerAttachment::new("selected.txt".into(), text.to_vec()).unwrap(),
+        ];
+        assert!(!format!("{attachments:?}").contains("selected"));
+        let root = OctoiiClient::new(
+            socket.clone(),
+            RpcCredential::Host(*runtime.host_secret.as_bytes()),
+        );
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let window = Rc::new(
+            crate::rpc::window::WindowService::open(directory.path().into(), runtime.clone())
+                .unwrap(),
+        );
+        let (_closing, closing) = watch::channel(());
+        let daemon = tokio::task::spawn_local({
+            let runtime = runtime.clone();
+            async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    tokio::task::spawn_local(crate::rpc::dispatch::connection(
+                        stream,
+                        runtime.clone(),
+                        window.clone(),
+                        closing.clone(),
+                    ));
+                }
+            }
+        });
+
+        let denied = |result| {
+            assert!(matches!(result, Err(RpcClientError::Remote(error))
+            if matches!(*error, RpcError::Window(WindowError::Unauthorized))))
+        };
+        denied(
+            root.window_send_with_attachments(instance, String::new(), attachments.clone())
+                .await,
+        );
+        let ticket = root.issue_window_ticket().await.unwrap();
+        let ticket_client =
+            OctoiiClient::new(socket.clone(), RpcCredential::Window(*ticket.bytes()));
+        denied(
+            ticket_client
+                .window_send_with_attachments(instance, String::new(), attachments.clone())
+                .await,
+        );
+        let (_display, credential) = ticket_client.attach_window().await.unwrap();
+        let client = OctoiiClient::new(socket, RpcCredential::Window(*credential.bytes()));
+        let stale = ProcInstance {
+            instance_gen: instance.instance_gen + 1,
+            ..instance
+        };
+        assert!(matches!(
+            client.window_send_with_attachments(stale, String::new(), attachments.clone()).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::StaleInstance))
+        ));
+        let forged = serde_json::from_value(serde_json::json!({
+            "name": "/private/unauthorized.txt",
+            "bytes": [65],
+        }))
+        .unwrap();
+        assert!(matches!(
+            client.window_send_with_attachments(instance, String::new(), vec![attachments[0].clone(), forged]).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::InvalidRequest(_)))
+        ));
+        assert!(matches!(
+            client.window_send_with_attachments(instance, "x".repeat(drivers::MAX_PROMPT_BYTES + 1), attachments.clone()).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::InvalidRequest(_)))
+        ));
+        assert!(transport.requests.lock().unwrap().is_empty());
+        let image_digest = *blake3::hash(image).as_bytes();
+        assert!(
+            runtime
+                .state
+                .lock()
+                .await
+                .store
+                .artifact_manifest(session, image_digest, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        assert_eq!(
+            client
+                .window_send_with_attachments(instance, String::new(), attachments)
+                .await
+                .unwrap(),
+            SendReceipt::Queued
+        );
+        wait_idle(&runtime, &target).await;
+        let entries = read_entries(&runtime, &target, None).await;
+        let transcript = format!("{entries:?}");
+        assert!(!transcript.contains("selected."));
+        assert!(!transcript.contains("nonpublic fixture text"));
+        {
+            let requests = transport.requests.lock().unwrap();
+            let [request] = requests.as_slice() else {
+                panic!("expected one provider request");
+            };
+            let body = std::str::from_utf8(request.body()).unwrap();
+            assert!(body.contains("data:image/png;base64,iVBORw0KGgo="));
+            assert!(
+                body.contains("nonpublic fixture text")
+                    || body.contains("data:text/plain;base64,bm9ucHVibGljIGZpeHR1cmUgdGV4dA==")
+            );
+        }
+        let state = runtime.state.lock().await;
+        for content in [image.as_slice(), text.as_slice()] {
+            let digest = *blake3::hash(content).as_bytes();
+            let manifest = state
+                .store
+                .artifact_manifest(session, digest, false)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(manifest.owner, instance);
+            assert_eq!(
+                state
+                    .store
+                    .artifact_bytes(manifest.pointer)
+                    .unwrap()
+                    .as_deref(),
+                Some(content)
+            );
+            assert!(
+                state
+                    .store
+                    .artifact_manifest(other_session, digest, false)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        daemon.abort();
+    });
+}
+
 async fn builtin_round_trip() {
+    use futures_util::{StreamExt, future::BoxFuture, stream};
+    use hyper::http;
     use octoii_ai::{
         drivers,
         models::{Host, Models, Provider},
+        transport::{Body, Transport, TransportError},
     };
     use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
     use octoii_core::memory::{MemoryDraft, MemoryRequest, MemoryScope};
     use std::sync::Arc;
     const PROMPT_TOKENS: u64 = 50_000;
+    const HOLD: &str = "Hold the response for cancellation";
+    const PARTIAL: &str = "Unfinished model output";
+
+    struct HoldResponse(Arc<MockTransport>);
+
+    impl Transport for HoldResponse {
+        fn send(
+            &self,
+            request: http::Request<bytes::Bytes>,
+        ) -> BoxFuture<'static, std::result::Result<http::Response<Body>, TransportError>> {
+            if !String::from_utf8_lossy(request.body()).contains(HOLD) {
+                return self.0.send(request);
+            }
+            let frames = [
+                serde_json::json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"message","id":"message","role":"assistant","content":[]}}),
+                serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":PARTIAL}),
+            ]
+            .map(|frame| Ok(bytes::Bytes::from(format!("data: {frame}\n\n"))));
+            let body: Body = Box::pin(stream::iter(frames).chain(stream::pending()));
+            Box::pin(async {
+                Ok(http::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(body)
+                    .unwrap())
+            })
+        }
+    }
 
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -1097,6 +1389,7 @@ async fn builtin_round_trip() {
         "child prior context",
         "child fresh answer",
         &long_answer,
+        "answer after cancellation",
     ] {
         let message = serde_json::json!({
             "type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":answer}]
@@ -1112,7 +1405,7 @@ async fn builtin_round_trip() {
     let models = Arc::new(Models::new(
         Host {
             credentials,
-            transport: transport.clone(),
+            transport: Arc::new(HoldResponse(transport.clone())),
             new_id: Arc::new(|| "fixture".into()),
             clock: Arc::new(|| 1000),
         },
@@ -1382,8 +1675,6 @@ async fn builtin_round_trip() {
         info.context_percent,
         Some((PROMPT_TOKENS * 100 / context_length).min(100) as u8)
     );
-    drop(channel);
-    server.abort();
     assert_eq!(
         call(&runtime, configure(WorkMode::Execute, AccessMode::Full)).await,
         SyscallReply::Ack
@@ -1546,6 +1837,89 @@ async fn builtin_round_trip() {
         EntryBody::Checkpoint { summary, .. }
             if summary.contains("child prior context") && !summary.contains("child fresh answer")
     ));
+    let prior = read_entries(&runtime, &first, None).await;
+    let last_seq = prior.entries.last().map(|(seq, _)| *seq);
+    let prior_record = proc_record(&runtime, &first).await;
+    let mut feed = window_client
+        .observe_window_entries(first_instance, last_seq)
+        .await
+        .unwrap();
+    async fn next_frame(feed: &mut octoii_client::rpc::EntryFeed) -> EntryFrame {
+        tokio::time::timeout(Duration::from_secs(5), feed.next_frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+    let mut previous = None;
+    for _ in 0..2 {
+        assert_eq!(
+            window_client
+                .window_send(first_instance, HOLD.into())
+                .await
+                .unwrap(),
+            SendReceipt::Queued,
+        );
+        let EntryFrame::ActiveTurn(Some(dispatch)) = next_frame(&mut feed).await else {
+            panic!("expected exact live dispatch");
+        };
+        assert!(matches!(next_frame(&mut feed).await,
+            EntryFrame::Live(delta)
+                if matches!(delta.update, octoii_core::EntryPatch::Append { ref text, .. } if text == PARTIAL)
+        ));
+        assert!(matches!(
+            host_client.window_cancel_turn(first_instance, dispatch).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)
+        ));
+        if let Some(stale_dispatch) = previous {
+            assert!(matches!(
+                window_client.window_cancel_turn(first_instance, stale_dispatch).await,
+                Err(RpcClientError::Remote(error))
+                    if matches!(*error, RpcError::Gate(GateError::InvalidTransition))
+            ));
+        }
+        window_client
+            .window_cancel_turn(first_instance, dispatch)
+            .await
+            .unwrap();
+        wait_idle(&runtime, &first).await;
+        let closed = proc_record(&runtime, &first).await;
+        assert_eq!(closed.instance(), first_instance);
+        assert_eq!(closed.provider_binding, prior_record.provider_binding);
+        let page = read_entries(&runtime, &first, last_seq).await;
+        let entry = &page.entries.last().unwrap().1;
+        assert_eq!(entry.dispatch_id, Some(dispatch));
+        assert!(matches!(
+            &entry.body,
+            EntryBody::Status(octoii_core::StatusEntry::Notice {
+                kind: NoticeKind::Cancelled,
+                ..
+            })
+        ));
+        assert!(
+            page.entries
+                .iter()
+                .all(|(_, item)| matches!(item.body, EntryBody::Status(_)))
+        );
+        loop {
+            match next_frame(&mut feed).await {
+                EntryFrame::ActiveTurn(None) | EntryFrame::ResyncRequired => break,
+                EntryFrame::Live(_) => {}
+                frame => panic!("expected the active dispatch to clear, got {frame:?}"),
+            }
+        }
+        feed = window_client
+            .observe_window_entries(first_instance, page.entries.last().map(|(seq, _)| *seq))
+            .await
+            .unwrap();
+        previous = Some(dispatch);
+    }
+    send_builtin(&runtime, &first).await;
+    assert!(read_entries(&runtime, &first, last_seq).await.entries.iter().any(|(_, entry)| {
+        matches!(&entry.body, EntryBody::Message { markdown, .. } if markdown == "answer after cancellation")
+    }));
+    drop(channel);
+    server.abort();
     let requests = transport.requests.lock().unwrap();
     let startup = std::str::from_utf8(requests[0].body()).unwrap();
     assert!(startup.contains("pinned Markdown fixture"));

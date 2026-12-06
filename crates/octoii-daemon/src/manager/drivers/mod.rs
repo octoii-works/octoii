@@ -20,7 +20,7 @@ use octoii_core::{
     DriverKind, FinishedRun, GateError, NoticeKind, ProcEntry, ProcKind, RunId, SkillPrompt,
     SpawnRequest, WorkMode, WorkspaceRegistration,
 };
-use tokio::task::JoinHandle;
+use tokio::{sync::watch, task::JoinHandle};
 
 use octoii_ai::models::Models;
 
@@ -35,7 +35,7 @@ use {
 use self::builtin::BuiltinSession;
 use crate::{
     hub::entry_stream::{LiveRun, Publisher},
-    manager::{ApprovalDispatchGate, tool_gateway::ToolGateway},
+    manager::{ApprovalDispatchGate, attachments::RunAttachments, tool_gateway::ToolGateway},
     state::{PendingDispatch, host_error},
 };
 use octoii_client::rpc::RpcError;
@@ -54,6 +54,7 @@ pub(crate) enum Launch {
     Builtin {
         models: Option<(Arc<Models>, String)>,
         default_model: Option<String>,
+        stored_key: Option<octoii_core::settings::ProviderKey>,
     },
     #[cfg(feature = "harnesses")]
     Acp,
@@ -80,12 +81,58 @@ pub(crate) fn supports(driver: &DriverKind) -> bool {
     }
 }
 
+pub(crate) fn settings_providers(
+    root: &std::path::Path,
+) -> Vec<octoii_core::settings::ProviderSettings> {
+    use octoii_core::{DirectProvider, settings::ProviderSettings};
+
+    let labels = [
+        (DirectProvider::Codex, "codex", "Codex Direct"),
+        (DirectProvider::Claude, "claude", "Claude Direct"),
+    ];
+    let mut providers: Vec<_> = labels
+        .into_iter()
+        .map(|(_provider, id, label)| {
+            #[cfg(feature = "harnesses")]
+            let detail = match crate::harness::registered_direct_accounts(root, _provider) {
+                Some(0) => "No private account registered".into(),
+                Some(count) => format!("{count} private account registration(s)"),
+                None => "Could not read account registrations".into(),
+            };
+            #[cfg(not(feature = "harnesses"))]
+            let detail = "Direct driver is unavailable in this build".into();
+            ProviderSettings {
+                id: id.into(),
+                label: label.into(),
+                detail,
+                key_configured: None,
+                can_check: false,
+            }
+        })
+        .collect();
+    providers.push(ProviderSettings {
+        id: "acp".into(),
+        label: "ACP (stdio)".into(),
+        detail: if cfg!(feature = "harnesses") {
+            "Available for an explicitly configured executable"
+        } else {
+            "ACP is unavailable in this build"
+        }
+        .into(),
+        key_configured: None,
+        can_check: false,
+    });
+    let _ = root;
+    providers
+}
+
 pub(crate) fn prepare(
     models: Option<&(Arc<Models>, String)>,
     #[cfg(feature = "harnesses")] root: &Path,
     principal: &CallerPrincipal,
     request: &SpawnRequest,
     default_model: Option<String>,
+    stored_key: Option<octoii_core::settings::ProviderKey>,
 ) -> Result<Launch> {
     if !principal.is_human() && request.driver != DriverKind::Builtin {
         return Err(GateError::Unauthorized.into());
@@ -145,6 +192,7 @@ pub(crate) fn prepare(
             Ok(Launch::Builtin {
                 models: models.cloned(),
                 default_model,
+                stored_key,
             })
         }
         #[cfg(feature = "harnesses")]
@@ -175,12 +223,15 @@ pub(crate) struct Turn {
     id: RunId,
     dispatch: DispatchId,
     prompt: String,
+    attachments: Option<Arc<RunAttachments>>,
     tools: ToolGateway,
     live: Publisher,
+    cancel: Option<watch::Receiver<bool>>,
 }
 
 pub(crate) struct Session {
     surface: Box<dyn StructuredSurface<Turn = Turn>>,
+    pub(super) can_cancel_turn: bool,
     pub(super) model: Option<BuiltinModel>,
     pub(super) native_session_id: Option<String>,
     pub(super) handoff: Option<String>,
@@ -223,17 +274,7 @@ impl StructuredSurface for BuiltinSession {
     type Turn = Turn;
 
     fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
-        Box::pin(async move {
-            BuiltinSession::run(
-                self,
-                turn.id,
-                turn.dispatch,
-                turn.prompt,
-                &turn.tools,
-                &turn.live,
-            )
-            .await
-        })
+        Box::pin(self.run_turn(turn))
     }
 }
 
@@ -260,9 +301,7 @@ impl StructuredSurface for DirectSession {
     type Turn = Turn;
 
     fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
-        Box::pin(async move {
-            DirectSession::run(self, turn.id, turn.dispatch, turn.prompt, &turn.live).await
-        })
+        Box::pin(self.run_turn(turn))
     }
 }
 
@@ -278,6 +317,7 @@ pub(crate) enum StructuredProc {
         dispatch: PendingDispatch,
         live: LiveRun,
         model: Option<BuiltinModel>,
+        cancel: Option<watch::Sender<bool>>,
     },
 }
 
@@ -309,6 +349,8 @@ pub(super) struct RunInput {
     pub(super) previous: Option<String>,
     pub(super) fresh: bool,
     pub(super) memory: Option<String>,
+    pub(super) attachments: Option<Arc<RunAttachments>>,
+    pub(super) cancel: Option<watch::Receiver<bool>>,
 }
 
 pub(super) fn start_run(
@@ -342,7 +384,8 @@ pub(super) fn start_run(
                 }
             };
         }
-        let role = if session.first_turn || input.fresh {
+        let first_turn = session.first_turn || input.fresh;
+        let role = if first_turn {
             session.role_prompt.as_deref()
         } else {
             None
@@ -376,13 +419,22 @@ pub(super) fn start_run(
                 id: run,
                 dispatch,
                 prompt,
+                attachments: input.attachments,
                 tools,
                 live,
+                cancel: input.cancel,
             }),
         )
         .await
         .ok()
         .filter(|run| fits_cold_log(&run.entries));
+        if session.model.is_some()
+            && result
+                .as_ref()
+                .is_some_and(|run| run.status == NoticeKind::Cancelled)
+        {
+            session.first_turn = first_turn;
+        }
         (Some(session), result)
     }))
 }
@@ -462,10 +514,11 @@ impl ProcDriver for Launch {
             Launch::Builtin {
                 models,
                 default_model,
+                stored_key,
             } => {
                 let session = tokio::time::timeout(
                     SESSION_TIMEOUT,
-                    BuiltinSession::open(models, default_model, role_model),
+                    BuiltinSession::open(models, default_model, role_model, stored_key),
                 )
                 .await
                 .map_err(host_error)??;
@@ -473,6 +526,7 @@ impl ProcDriver for Launch {
                 Ok((
                     Session {
                         surface: Box::new(session),
+                        can_cancel_turn: true,
                         model,
                         native_session_id: None,
                         handoff: continuation.handoff,
@@ -492,6 +546,7 @@ impl ProcDriver for Launch {
                     (
                         Session {
                             surface: Box::new(session),
+                            can_cancel_turn: false,
                             model: None,
                             native_session_id,
                             handoff: continuation.handoff,
@@ -514,9 +569,11 @@ impl ProcDriver for Launch {
                     DirectSession::open(account, &workspace.root, mcp, None).await.map(|session| (session, continuation.handoff))
                 }).await.map_err(host_error)??;
                 let native_session_id = Some(session.native_session_id());
+                let can_cancel_turn = session.can_interrupt();
                 Ok((
                     Session {
                         surface: Box::new(session),
+                        can_cancel_turn,
                         model: None,
                         native_session_id,
                         handoff,

@@ -11,6 +11,8 @@ octara-kit.workspace = true
 octara-markdown = { workspace = true, features = ["composer"] }
 octoii-core.workspace = true
 octoii-client.workspace = true
+serde.workspace = true
+qrcodegen = "1.8.0"
 
 [dev-dependencies]
 octara-inspect.workspace = true

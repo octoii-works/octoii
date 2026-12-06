@@ -78,6 +78,7 @@ pub enum Overlay {
     Palette,
     AllTabs,
     Radar,
+    ToolbarOverflow,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

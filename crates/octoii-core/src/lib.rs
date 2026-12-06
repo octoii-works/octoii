@@ -16,6 +16,7 @@ pub mod preferences;
 mod remote;
 pub mod schedule;
 pub mod secrets;
+pub mod settings;
 pub mod syscall;
 pub mod verify;
 

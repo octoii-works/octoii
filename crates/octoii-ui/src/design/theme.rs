@@ -8,7 +8,8 @@ use octara::prelude::{
 
 use super::tokens::{PANE_RADIUS, Z0, Z1, Z2};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InterfaceStyle {
     #[default]
     Glass,
@@ -84,6 +85,11 @@ pub(crate) const BADGE_COLORS: [(ColorToken, Color); 8] = [
     (ColorToken::custom("octoii.badge.orange"), rgb(0xa24e16)),
     (ColorToken::custom("octoii.badge.red"), rgb(0xbc2e39)),
 ];
+/// Tint the native underlay to keep the chrome legible over changing desktop backgrounds.
+pub fn window_canvas() -> octara::ColorValue {
+    ColorToken::Canvas.alpha(0.96)
+}
+
 pub(crate) const GROUPED_RULE: ColorToken = ColorToken::custom("octoii.grouped.rule");
 pub(crate) const DANGER_ACTION_LABEL: ColorToken = ColorToken::custom("octoii.danger.action.label");
 

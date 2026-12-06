@@ -14,7 +14,8 @@ use super::{
     tokens::*,
 };
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PaneDensity {
     #[default]
     Comfortable,
@@ -37,7 +38,8 @@ impl PaneDensity {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PaneMaterial {
     #[default]
     Opaque,
@@ -103,6 +105,16 @@ impl PaneAction {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct PaneChrome {
+    pub focused: bool,
+    pub density: PaneDensity,
+    pub material: PaneMaterial,
+    pub header: PaneHeader,
+    pub style: InterfaceStyle,
+    pub leading_inset: f32,
+}
+
 #[ui]
 pub fn pane_frame(
     cx: &mut BuildCx<'_>,
@@ -112,114 +124,147 @@ pub fn pane_frame(
     body: El,
     on_action: impl Fn(&mut WriteCx<'_>, PaneAction) + 'static,
 ) -> El {
-    let id = id.to_owned();
-    let title = pane.title.clone();
+    let chrome = PaneChrome {
+        focused: pane.focused,
+        density: pane.density,
+        material: pane.material,
+        header: pane.header,
+        style: theme.style,
+        leading_inset: 0.,
+    };
+    pane_frame_with(cx, id, pane, body, move |_| chrome, None, None, on_action)
+}
+
+type PaneFocus = Box<dyn Fn(&mut WriteCx<'_>)>;
+
+#[ui]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pane_frame_with(
+    cx: &mut BuildCx<'_>,
+    id: &str,
+    pane: PaneFrame,
+    body: El,
+    chrome: impl FnMut(&mut ReadCx<'_>) -> PaneChrome + 'static,
+    on_focus: Option<PaneFocus>,
+    close_id: Option<String>,
+    on_action: impl Fn(&mut WriteCx<'_>, PaneAction) + 'static,
+) -> El {
+    let chrome = cx.memo(chrome);
     let hovered = cx.signal(false);
-    let focused = pane.focused;
-    let material = match (theme.style, pane.material) {
-        (InterfaceStyle::Glass, PaneMaterial::Glass) => Material::GlassThin,
-        _ => Material::Surface,
-    };
-    let overlay = pane.header == PaneHeader::ShowOnHover;
-    let on_action = Rc::new(on_action);
+    let active = move |r: &mut ReadCx<'_>| r.get(chrome).focused || r.get(hovered);
     let header = {
-        let id = id.clone();
-        move || pane_header(&id, &pane, hovered, on_action.clone())
+        let header_id = format!("{id}-header");
+        let glyph_id = format!("{header_id}-glyph");
+        let on_action = Rc::new(on_action);
+        let frame_title = text(pane.title.clone())
+            .test_id(format!("{header_id}-title"))
+            .font(Font::Subheadline)
+            .font_weight(Weight::Medium)
+            .truncate()
+            .select_none();
+        let title = hstack()
+            .align(Align::Center)
+            .spacing(SPACE_6)
+            .grow(1.)
+            .min_width(0)
+            .child(keyed(
+                move |r| r.get(chrome).focused,
+                move |_, focused| {
+                    icon(
+                        &glyph_id,
+                        pane.icon,
+                        if *focused {
+                            IconState::Active
+                        } else {
+                            IconState::Idle
+                        },
+                        ICON_GLYPH,
+                    )
+                },
+            ))
+            .child(frame_title);
+        let title = if let Some(focus) = on_focus {
+            title
+                .semantic_role(SemanticRole::Button)
+                .label(pane.title.clone())
+                .focusable()
+                .on_tap(focus)
+        } else {
+            title
+        };
+        let actions_id = id.to_owned();
+        hstack()
+            .test_id(header_id)
+            .fixed()
+            .align(Align::Center)
+            .spacing(SPACE_6)
+            .padding(Edges::horizontal(SPACE_8))
+            .cursor(CHROME_CURSOR)
+            .select_none()
+            .style_with(move |r, style| {
+                let settings = r.get(chrome);
+                let style = style
+                    .height(settings.density.header_height())
+                    .padding(Edges {
+                        left: Some((settings.leading_inset.max(SPACE_8 as f32)).into()),
+                        ..Edges::default()
+                    })
+                    .foreground(if active(r) {
+                        ColorToken::Label
+                    } else {
+                        ColorToken::LabelSecondary
+                    });
+                if settings.header == PaneHeader::ShowOnHover {
+                    style
+                        .absolute()
+                        .top(0)
+                        .left(0)
+                        .right(0)
+                        .z_index(1)
+                        .background(ColorToken::Surface)
+                } else {
+                    style
+                }
+            })
+            .visible_when(move |r: &mut ReadCx<'_>| {
+                r.get(chrome).header == PaneHeader::Quiet || active(r)
+            })
+            .child(title)
+            .child(show(active, move |_| {
+                pane_actions(&actions_id, close_id.as_deref(), on_action.clone())
+            }))
     };
-    let header = if overlay {
-        show(
-            move |read| focused || read.get(hovered),
-            move |_| {
-                header()
-                    .absolute()
-                    .top(0)
-                    .left(0)
-                    .right(0)
-                    .background(ColorToken::Surface)
-                    .transition(Transition::fade())
-            },
-        )
-    } else {
-        header().into_view()
-    };
-    let pane = vstack()
-        .test_id(id)
+    vstack()
+        .test_id(id.to_owned())
         .semantic_role(SemanticRole::Region)
-        .label(title)
+        .label(pane.title)
         .relative()
         .align(Align::Stretch)
         .shape(Shape::Concentric)
         .clipped()
-        .material(material)
+        .style_with(move |r, style| {
+            let chrome = r.get(chrome);
+            if chrome.style == InterfaceStyle::Glass && chrome.material == PaneMaterial::Glass {
+                style.material(Material::GlassThin)
+            } else {
+                style
+                    .material(Material::Surface)
+                    .background(ColorToken::Surface.alpha(0.98))
+            }
+        })
         .shadow(Z0)
         .foreground(ColorToken::Label)
         .cursor(CHROME_CURSOR)
-        .on_hover(move |write, inside| write.set(hovered, inside));
-    let pane = if material == Material::Surface {
-        pane.background(ColorToken::Surface.alpha(0.98))
-    } else {
-        pane
-    };
-    // The overlay follows the body in paint order, while ordinary chrome leads it.
-    if overlay {
-        pane.child((body, header))
-    } else {
-        pane.child((header, body))
-    }
+        .on_hover(move |write, inside| write.set(hovered, inside))
+        .child((header, body))
 }
 
 #[ui]
-fn pane_header(
+fn pane_actions(
     id: &str,
-    pane: &PaneFrame,
-    hovered: Signal<bool>,
+    close_id: Option<&str>,
     on_action: Rc<impl Fn(&mut WriteCx<'_>, PaneAction) + 'static>,
 ) -> El {
-    let focused = pane.focused;
-    let header = format!("{id}-header");
-    hstack()
-        .test_id(header.clone())
-        .height(pane.density.header_height())
-        .fixed()
-        .align(Align::Center)
-        .spacing(SPACE_6)
-        .padding(Edges::horizontal(SPACE_8))
-        .cursor(CHROME_CURSOR)
-        .select_none()
-        .foreground(move |read: &mut ReadCx<'_>| {
-            if focused || read.get(hovered) {
-                ColorToken::Label
-            } else {
-                ColorToken::LabelSecondary
-            }
-        })
-        .child((
-            icon(
-                &format!("{header}-glyph"),
-                pane.icon,
-                if focused {
-                    IconState::Active
-                } else {
-                    IconState::Idle
-                },
-                ICON_GLYPH,
-            ),
-            text(pane.title.clone())
-                .test_id(format!("{header}-title"))
-                .font(Font::Subheadline)
-                .font_weight(Weight::Medium)
-                .truncate()
-                .expand()
-                .select_none(),
-            show(move |read| focused || read.get(hovered), {
-                let id = id.to_owned();
-                move |_| pane_actions(&id, on_action.clone())
-            }),
-        ))
-}
-
-#[ui]
-fn pane_actions(id: &str, on_action: Rc<impl Fn(&mut WriteCx<'_>, PaneAction) + 'static>) -> El {
     hstack()
         .test_id(format!("{id}-actions"))
         .align(Align::Center)
@@ -230,9 +275,13 @@ fn pane_actions(id: &str, on_action: Rc<impl Fn(&mut WriteCx<'_>, PaneAction) + 
         .children(PaneAction::ALL.into_iter().map(|action| {
             let on_action = on_action.clone();
             let (suffix, label, glyph) = action.presentation();
+            let action_id = match (action, close_id) {
+                (PaneAction::Close, Some(close_id)) => close_id.to_owned(),
+                _ => format!("{id}-{suffix}"),
+            };
             icon_button(glyph)
                 .label(label)
-                .test_id(format!("{id}-{suffix}"))
+                .test_id(action_id)
                 .icon_size(ICON_GLYPH)
                 .size(ICON_CONTROL)
                 .min_width(ICON_CONTROL)
@@ -376,8 +425,67 @@ pub fn hover_gap_handle(
     axis: GapAxis,
     on_resize: impl Fn(&mut WriteCx<'_>, f32) + 'static,
 ) -> El {
-    let displacement = Cell::new(0.0_f32);
-    let on_resize = Rc::new(on_resize);
+    let displacement = Cell::new(0.);
+    gap_control(id, axis, move |w, action| {
+        let delta = match action {
+            GapAction::Key(step) => step,
+            GapAction::Drag(DragPhase::Start, total) => {
+                displacement.set(total);
+                total
+            }
+            GapAction::Drag(DragPhase::Cancel, _) => -displacement.replace(0.),
+            GapAction::Drag(_, total) => total - displacement.replace(total),
+        };
+        if delta != 0. {
+            on_resize(w, delta);
+        }
+    })
+}
+
+/// Applies total pointer displacement to the size recorded at drag start.
+/// That reference stays valid when the authored resize setter clamps the size.
+#[ui]
+pub(crate) fn resizable_gap_handle(
+    id: &str,
+    axis: GapAxis,
+    size: impl Fn(&mut WriteCx<'_>) -> f32 + 'static,
+    resize: impl Fn(&mut WriteCx<'_>, f32) + 'static,
+) -> El {
+    let initial = Cell::new(None);
+    gap_control(id, axis, move |w, action| {
+        let target = match action {
+            GapAction::Key(step) => size(w) + step,
+            GapAction::Drag(DragPhase::Start, offset) => {
+                let start = size(w);
+                initial.set(Some(start));
+                start + offset
+            }
+            GapAction::Drag(DragPhase::Cancel, _) => initial.take().unwrap_or_else(|| size(w)),
+            GapAction::Drag(DragPhase::Move, offset) => {
+                initial.get().unwrap_or_else(|| size(w)) + offset
+            }
+            GapAction::Drag(DragPhase::End, offset) => {
+                initial.take().unwrap_or_else(|| size(w)) + offset
+            }
+        };
+        if target.is_finite() {
+            resize(w, target);
+        }
+    })
+}
+
+enum GapAction {
+    Key(f32),
+    Drag(DragPhase, f32),
+}
+
+#[ui]
+fn gap_control(
+    id: &str,
+    axis: GapAxis,
+    action: impl Fn(&mut WriteCx<'_>, GapAction) + 'static,
+) -> El {
+    let action = Rc::new(action);
     let (label, cursor) = match axis {
         GapAxis::Vertical => ("Resize pane widths", COLUMN_RESIZE_CURSOR),
         GapAxis::Horizontal => ("Resize pane heights", ROW_RESIZE_CURSOR),
@@ -393,23 +501,13 @@ pub fn hover_gap_handle(
         .hover(|style| style.background(ColorToken::FillHover))
         .focus_visible(|style| style.background(ColorToken::FillSelected))
         .on_drag({
-            let on_resize = on_resize.clone();
-            move |write, drag| {
-                if drag.phase == DragPhase::Start {
-                    displacement.set(0.0);
-                }
-                let total = if drag.phase == DragPhase::Cancel {
-                    0.0
-                } else {
-                    match axis {
-                        GapAxis::Vertical => drag.displacement.x,
-                        GapAxis::Horizontal => drag.displacement.y,
-                    }
+            let action = action.clone();
+            move |w, drag| {
+                let offset = match axis {
+                    GapAxis::Vertical => drag.displacement.x,
+                    GapAxis::Horizontal => drag.displacement.y,
                 };
-                let delta = total - displacement.replace(total);
-                if delta != 0.0 {
-                    on_resize(write, delta);
-                }
+                action(w, GapAction::Drag(drag.phase, offset));
             }
         })
         .on_key(move |write, event| {
@@ -418,7 +516,7 @@ pub fn hover_gap_handle(
                 (GapAxis::Vertical, Key::Right) | (GapAxis::Horizontal, Key::Down) => SPACE_8,
                 _ => return false,
             };
-            on_resize(write, step as f32);
+            action(write, GapAction::Key(step as f32));
             true
         });
     match axis {

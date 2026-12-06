@@ -5,7 +5,10 @@ use std::{collections::BTreeSet, rc::Rc};
 use octara::prelude::*;
 use octara_kit::{button, text_field};
 
-use crate::directives::{Choice, ChoiceMode, ChoiceOption};
+use crate::{
+    design::stream::directive_surface,
+    directives::{Choice, ChoiceMode, ChoiceOption},
+};
 
 use super::ChoiceStatus;
 
@@ -169,13 +172,9 @@ pub(super) fn view(
                 )
         },
     );
-    vstack()
+    directive_surface()
         .test_id("directive-choice")
-        .min_width(0)
-        .fill_width()
-        .background(ColorToken::Surface)
-        .padding(spacing_steps(2.0))
-        .spacing(spacing_steps(2.0))
+        .spacing(8)
         .child(choice.title.as_ref().map(|title| {
             text(title.clone())
                 .font(Font::Headline)

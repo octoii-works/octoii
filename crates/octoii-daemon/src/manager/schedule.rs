@@ -122,6 +122,17 @@ impl State {
         request: ScheduleRequest,
         now_ms: u64,
     ) -> Result<SyscallReply> {
+        self.schedule_command_exact(principal, request, now_ms, None)
+            .await
+    }
+
+    pub(super) async fn schedule_command_exact(
+        &mut self,
+        principal: &CallerPrincipal,
+        request: ScheduleRequest,
+        now_ms: u64,
+        expected: Option<&Schedule>,
+    ) -> Result<SyscallReply> {
         if let ScheduleRequest::List { session } = request {
             let sessions = match session {
                 Some(session) => {
@@ -180,6 +191,7 @@ impl State {
                 enabled,
             } => {
                 let previous = self.manage_schedule(principal, session, id, now_ms).await?;
+                check_schedule_review(expected, &previous.view.schedule)?;
                 let mut next = previous.clone();
                 let policy = next.view.schedule.policy;
                 if enabled
@@ -202,6 +214,7 @@ impl State {
             }
             ScheduleRequest::Run { session, id } => {
                 let previous = self.manage_schedule(principal, session, id, now_ms).await?;
+                check_schedule_review(expected, &previous.view.schedule)?;
                 let next = previous.clone();
                 let row = self
                     .fire_schedule(previous, next, now_ms, now_ms, true)
@@ -1123,6 +1136,13 @@ impl State {
         }
         Ok(cancel_queued(row))
     }
+}
+
+fn check_schedule_review(expected: Option<&Schedule>, current: &Schedule) -> Result<()> {
+    if expected.is_some_and(|expected| expected != current) {
+        return Err(GateError::InvalidRequest("The schedule changed after review".into()).into());
+    }
+    Ok(())
 }
 
 fn remember(row: &mut StoredSchedule, run: ScheduleRun) {

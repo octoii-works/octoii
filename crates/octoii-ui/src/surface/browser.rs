@@ -1,9 +1,13 @@
 //! Window-local browser controls and the trusted native surface.
 
-use std::rc::Rc;
+use std::{rc::Rc, sync::Arc};
 
 use octara::{Redacted, SensitiveCx, prelude::*};
-use octara_kit::{ControlSize, button, text_field};
+use octara_kit::{
+    ControlSize, IconButton, button, icon_button,
+    icons::{ARROW_CLOCKWISE, ARROW_LEFT, ARROW_RIGHT, CIRCLE, LINK, USER_CIRCLE},
+    text_field,
+};
 use octoii_client::{
     browser::BrowserPane,
     rpc::{MountedBlock, PaneRef},
@@ -42,7 +46,6 @@ pub(super) fn view(
         .min_height(0.)
         .min_width(0.)
         .child(view.toolbar(b, initial))
-        .child(divider())
         .child(
             renderer(b, &block.pane, initial)
                 .sensitive()
@@ -50,6 +53,16 @@ pub(super) fn view(
                 .min_height(0.)
                 .min_width(0.),
         )
+}
+
+fn browser_icon(glyph: Icon) -> IconButton {
+    icon_button(glyph)
+        .icon_size(14)
+        .size(24)
+        .min_width(24)
+        .min_height(24)
+        .padding(0)
+        .fixed()
 }
 
 #[derive(Clone)]
@@ -69,9 +82,9 @@ impl BrowserView {
     fn history_button(&self, title: &'static str, test_id: &'static str, back: bool) -> El {
         let read = self.clone();
         let event = self.clone();
-        button(title)
-            .ghost()
-            .control_size(ControlSize::Small)
+        browser_icon(if back { ARROW_LEFT } else { ARROW_RIGHT }.to_icon())
+            .label(title)
+            .tooltip(title)
             .test_id(self.id(test_id))
             .disabled(move |r: &mut ReadCx<'_>| {
                 r.with(read.shell.browser_ui, |state| {
@@ -103,6 +116,7 @@ impl BrowserView {
         let edit = b.signal(None::<AddressEdit>);
         let profile_open = b.signal(false);
         let profile_name = b.signal(String::new());
+        let hovered = b.signal(false);
         let address = b.binding(
             {
                 let view = self.clone();
@@ -161,6 +175,12 @@ impl BrowserView {
         let location = text_field(address)
             .label("Browser address")
             .placeholder("Enter an address")
+            .configure_editor(|editor| {
+                editor
+                    .background(ColorToken::Elevated)
+                    .shape(Shape::Capsule)
+                    .border(0)
+            })
             .test_id(self.id("browser-address"))
             .on_submit({
                 let view = self.clone();
@@ -202,15 +222,15 @@ impl BrowserView {
                         .presentation(&view.pane, &view.handle)
                         .is_some_and(|current| current.loading)
                 }) {
-                    "Loading…"
+                    Arc::<str>::from("Loading…")
                 } else {
-                    "Reload"
+                    Arc::<str>::from("Reload")
                 }
             }
         };
-        let reload = button(reload_title)
-            .ghost()
-            .control_size(ControlSize::Small)
+        let reload = browser_icon(ARROW_CLOCKWISE.to_icon())
+            .label("Reload")
+            .tooltip(reload_title)
             .test_id(self.id("browser-reload"))
             .on_tap({
                 let view = self.clone();
@@ -227,61 +247,92 @@ impl BrowserView {
                         .configuration(&view.pane, &view.handle)
                         .map_or(&initial, |configuration| &configuration.profile)
                     {
-                        BrowserProfile::Ephemeral => "Profile · Temporary".into(),
-                        BrowserProfile::Persistent(name) => format!("Profile · {name}"),
+                        BrowserProfile::Ephemeral => Arc::<str>::from("Profile · Temporary"),
+                        BrowserProfile::Persistent(name) => Arc::from(format!("Profile · {name}")),
                     }
                 })
             }
         };
         let chooser = show(move |r| r.get(profile_open), {
             let view = self.clone();
-            move |_| view.profile_controls(profile_open, profile_name)
+            let label = profile_label.clone();
+            move |_| {
+                vstack()
+                    .min_width(0)
+                    .spacing(4)
+                    .child(
+                        text(label.clone())
+                            .font(Font::Caption)
+                            .truncate()
+                            .sensitive(),
+                    )
+                    .child(view.profile_controls(profile_open, profile_name))
+            }
         });
         vstack()
             .test_id(self.id("browser-toolbar"))
+            .padding(Edges::xy(6, 4))
+            .spacing(4)
             .child(
                 hstack()
                     .align(Align::Center)
-                    .child(self.history_button("Back", "browser-back", true))
-                    .child(self.history_button("Forward", "browser-forward", false))
-                    .child(reload)
-                    .child(location),
-            )
-            .child(
-                hstack()
-                    .align(Align::Center)
+                    .min_width(0)
+                    .spacing(4)
+                    .on_hover(move |w, inside| w.set(hovered, inside))
                     .child(
-                        button(profile_label)
-                            .ghost()
-                            .control_size(ControlSize::Small)
-                            .test_id(self.id("browser-profile"))
-                            .on_tap(move |w| {
-                                let open = w.get(profile_open);
-                                w.set(profile_open, !open);
-                            })
-                            .build()
-                            .sensitive(),
-                    )
-                    .child(self.ownership())
-                    .child(spacer())
-                    .child(
-                        button("Cite")
-                            .ghost()
-                            .control_size(ControlSize::Small)
-                            .test_id(self.id("browser-cite"))
-                            .disabled({
-                                let view = self.clone();
-                                move |r: &mut ReadCx<'_>| {
-                                    r.with(view.shell.browser_ui, |state| {
-                                        state.citing(&view.pane, &view.handle)
-                                    })
+                        hstack()
+                            .test_id(self.id("browser-reveal"))
+                            .align(Align::Center)
+                            .spacing(4)
+                            .grow(1.0)
+                            .min_width(0)
+                            .opacity(move |r: &mut ReadCx<'_>| {
+                                if r.get(hovered) || r.get(profile_open) {
+                                    1.0_f32
+                                } else {
+                                    0.0
                                 }
                             })
-                            .on_tap({
-                                let view = self.clone();
-                                move |w| view.shell.begin_browser_cite(w, &view.pane, &view.handle)
-                            }),
-                    ),
+                            .focus_within(|style| style.opacity(1.0))
+                            .child(self.history_button("Back", "browser-back", true))
+                            .child(self.history_button("Forward", "browser-forward", false))
+                            .child(reload)
+                            .child(location)
+                            .child(
+                                browser_icon(USER_CIRCLE.to_icon())
+                                    .tooltip("Browser profile")
+                                    .test_id(self.id("browser-profile"))
+                                    .on_tap(move |w| w.update(profile_open, |open| *open = !*open))
+                                    .build()
+                                    .label(profile_label)
+                                    .sensitive(),
+                            )
+                            .child(
+                                browser_icon(LINK.to_icon())
+                                    .label("Cite page")
+                                    .tooltip("Cite page")
+                                    .test_id(self.id("browser-cite"))
+                                    .disabled({
+                                        let view = self.clone();
+                                        move |r: &mut ReadCx<'_>| {
+                                            r.with(view.shell.browser_ui, |state| {
+                                                state.citing(&view.pane, &view.handle)
+                                            })
+                                        }
+                                    })
+                                    .on_tap({
+                                        let view = self.clone();
+                                        move |w| {
+                                            view.shell.begin_browser_cite(
+                                                w,
+                                                &view.pane,
+                                                &view.handle,
+                                            )
+                                        }
+                                    }),
+                            ),
+                    )
+                    .child(self.ownership()),
             )
             .child(chooser)
     }
@@ -289,49 +340,57 @@ impl BrowserView {
     fn ownership(&self) -> El {
         let label = self.clone();
         let event = self.clone();
-        button(move |r: &mut ReadCx<'_>| {
+        let status = move |r: &mut ReadCx<'_>| {
             r.with(label.shell.browser_ui, |state| {
                 match state.configuration(&label.pane, &label.handle) {
                     Some(configuration) if configuration.controller != BrowserOwner::Human => {
-                        "Take control"
+                        ("Take control", ColorToken::Accent)
                     }
-                    Some(configuration) if may_release(configuration) => "Return control",
-                    _ => "Human controlled",
+                    Some(configuration) if may_release(configuration) => {
+                        ("Return control", ColorToken::Success)
+                    }
+                    Some(_) => ("Human controlled", ColorToken::Success),
+                    None => ("Browser controller unavailable", ColorToken::LabelSecondary),
                 }
             })
-        })
-        .ghost()
-        .control_size(ControlSize::Small)
-        .test_id(self.id("browser-ownership"))
-        .disabled({
-            let view = self.clone();
-            move |r: &mut ReadCx<'_>| {
-                r.with(view.shell.browser_ui, |state| {
-                    state
-                        .configuration(&view.pane, &view.handle)
-                        .is_none_or(|configuration| {
-                            configuration.controller == BrowserOwner::Human
-                                && !may_release(configuration)
-                        })
-                })
-            }
-        })
-        .on_tap(move |w| {
-            let action = w.with(event.shell.browser_ui, |state| {
-                let configuration = state.configuration(&event.pane, &event.handle)?;
-                if configuration.controller != BrowserOwner::Human {
-                    Some(BrowserAction::TakeControl)
-                } else if may_release(configuration) {
-                    Some(BrowserAction::Release)
-                } else {
-                    None
+        };
+        let dot = status.clone();
+        let label = status.clone();
+        browser_icon(CIRCLE.filled())
+            .icon_size(8)
+            .test_id(self.id("browser-ownership"))
+            .on_tap(move |w| {
+                let action = w.with(event.shell.browser_ui, |state| {
+                    let configuration = state.configuration(&event.pane, &event.handle)?;
+                    if configuration.controller != BrowserOwner::Human {
+                        Some(BrowserAction::TakeControl)
+                    } else if may_release(configuration) {
+                        Some(BrowserAction::Release)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(action) = action {
+                    event.send(w, action);
                 }
-            });
-            if let Some(action) = action {
-                event.send(w, action);
-            }
-        })
-        .build()
+            })
+            .build()
+            .style_with(move |r, style| style.foreground(dot(r).1))
+            .label(move |r: &mut ReadCx<'_>| Arc::<str>::from(label(r).0))
+            .tooltip(move |r: &mut ReadCx<'_>| Arc::<str>::from(status(r).0))
+            .disabled({
+                let view = self.clone();
+                move |r: &mut ReadCx<'_>| {
+                    r.with(view.shell.browser_ui, |state| {
+                        state
+                            .configuration(&view.pane, &view.handle)
+                            .is_none_or(|configuration| {
+                                configuration.controller == BrowserOwner::Human
+                                    && !may_release(configuration)
+                            })
+                    })
+                }
+            })
     }
 
     fn profile_controls(&self, open: Signal<bool>, name: Signal<String>) -> El {
@@ -339,6 +398,9 @@ impl BrowserView {
         let named = self.clone();
         hstack()
             .align(Align::Center)
+            .min_width(0)
+            .wrap(FlexWrap::Wrap)
+            .spacing(4)
             .child(
                 button("Use temporary")
                     .ghost()

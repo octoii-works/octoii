@@ -9,6 +9,7 @@ use crate::{
     model::PaneContent,
 };
 
+mod attachments;
 mod browser;
 mod directives;
 pub(crate) mod doc;
@@ -22,14 +23,16 @@ pub(crate) fn render(
     pane: &PaneContent,
     mounted: Option<&MountedBlock>,
     host: &WindowMount,
-    _peek: bool,
+    peek: bool,
 ) -> El {
     match pane.kind {
-        BlockKind::Terminal(_) => vt::view(b, mounted, host.terminal()),
+        BlockKind::Terminal(_) => vt::view(b, shell, mounted, host.terminal()),
         BlockKind::Agent(_) => match pane.instance {
-            Some(instance) => shell
-                .document()
-                .render(b, pane.block.session_id, instance, shell),
+            Some(instance) => {
+                shell
+                    .document()
+                    .render(b, pane.block.session_id, instance, shell, peek)
+            }
             None => text("Agent unavailable"),
         },
         BlockKind::Browser(_) => browser::view(b, shell, mounted, host.browser()),

@@ -10,7 +10,9 @@ use octoii_client::{
     rpc::EntryFrame,
     rpc::{OctoiiClient, WindowCredential, WindowError, WindowSnapshot},
 };
-use octoii_core::{EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance};
+use octoii_core::{
+    DispatchId, EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
+};
 use tokio::sync::watch;
 
 pub(super) type Selection = Option<(ProcInstance, Option<u64>)>;
@@ -21,10 +23,12 @@ pub(super) struct HotRows {
     target: ProcInstance,
     committed: VecDeque<(u64, ProcEntry)>,
     waiting: Vec<ProcEntry>,
+    turn: Option<DispatchId>,
 }
 
 impl HotRows {
     pub(super) fn merge(&self, snapshot: &mut WindowSnapshot) {
+        snapshot.active_turn = self.turn.map(|dispatch| (self.target, dispatch));
         let Some(base) = snapshot.proc_entries.get(&self.target) else {
             return;
         };
@@ -98,12 +102,16 @@ async fn follow_proc(
     let mut committed: VecDeque<(u64, ProcEntry)> = VecDeque::new();
     loop {
         let mut projection = EntryProjection::default();
-        let Ok(mut feed) = OctoiiClient::window(directory, credential)
-            .observe_entries(target, after)
-            .await
-        else {
-            return;
+        let client = OctoiiClient::window(directory, credential);
+        let mut feed = match client.observe_window_entries(target, after).await {
+            Ok(feed) => feed,
+            // Daemons predating the window-specific feed still stream entries.
+            Err(_) => match client.observe_entries(target, after).await {
+                Ok(feed) => feed,
+                Err(_) => return,
+            },
         };
+        let mut turn = None;
         for (seq, item) in &committed {
             projection.apply_committed(
                 EntryPosition {
@@ -115,10 +123,11 @@ async fn follow_proc(
         }
         loop {
             let Ok(Some(frame)) = feed.next_frame().await else {
-                publish(overlay, target, &committed, Vec::new());
+                publish(overlay, target, &committed, Vec::new(), None);
                 return;
             };
             match frame {
+                EntryFrame::ActiveTurn(dispatch) => turn = dispatch,
                 EntryFrame::Live(delta) => {
                     if projection.apply_live(delta) == EntryApply::Gap
                         || projection.entries().count() > 2 * CAPACITY
@@ -145,7 +154,7 @@ async fn follow_proc(
                 }
                 EntryFrame::ResyncRequired => break,
                 EntryFrame::Ended | EntryFrame::ColdGap => {
-                    publish(overlay, target, &committed, Vec::new());
+                    publish(overlay, target, &committed, Vec::new(), None);
                     return;
                 }
             }
@@ -170,9 +179,9 @@ async fn follow_proc(
                     });
                 }
             }
-            publish(overlay, target, &committed, waiting);
+            publish(overlay, target, &committed, waiting, turn);
         }
-        publish(overlay, target, &committed, Vec::new());
+        publish(overlay, target, &committed, Vec::new(), None);
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
@@ -182,11 +191,13 @@ fn publish(
     target: ProcInstance,
     committed: &VecDeque<(u64, ProcEntry)>,
     waiting: Vec<ProcEntry>,
+    turn: Option<DispatchId>,
 ) {
     overlay.send_replace(Some(HotRows {
         target,
         committed: committed.clone(),
         waiting,
+        turn,
     }));
 }
 
@@ -222,6 +233,7 @@ mod tests {
             target,
             committed: VecDeque::from([(1, cold.clone())]),
             waiting: vec![message("one", "late duplicate"), next.clone()],
+            turn: None,
         };
         let mut snapshot = WindowSnapshot::default();
         hot.merge(&mut snapshot);

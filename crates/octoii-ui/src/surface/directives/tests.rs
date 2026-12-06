@@ -230,8 +230,13 @@ fn authored_slots_grow_from_complete_lines_and_wait_for_the_scene_fence() {
     );
     doc.show(&diff, false);
     assert!(doc.contains("Partial sample, 4"));
-    assert!(doc.contains("+new"));
-    assert!(!doc.contains("+partial"));
+    let tree = doc.tree();
+    let [added] = tree.test_ids("inline-diff-code-1") else {
+        panic!("missing the complete addition")
+    };
+    assert_eq!(tree.text(*added).unwrap().text.as_ref(), "new");
+    assert!(!doc.contains("@@ -1 +1 @@"));
+    assert!(!doc.contains("partial"));
 
     let sealed = format!("{}:::\n\n", diff.trim_end_matches("+partial"));
     let scene = r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"text","value":"Static scene node"}}]}"#;
@@ -351,6 +356,7 @@ fn choice_retries_with_the_exact_composer_receipt_and_freezes_only_its_entry() {
             Some(Intent::Send {
                 instance: doc.instance,
                 text: format!("Choice deploy: [dev]\n\n{note}"),
+                attachments: vec![],
             })
         );
         assert_eq!(doc.count("directive-choice-selected"), 0);

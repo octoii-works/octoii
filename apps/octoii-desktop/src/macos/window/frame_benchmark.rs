@@ -69,7 +69,7 @@ fn stage_frame_telemetry_under_terminal_output() {
             signal.set(Some(screen));
             vstack().child(keyed(
                 move |r| Screen(r.get(screen)),
-                move |_, screen| screen.0.view(),
+                move |b, screen| screen.0.view(b),
             ))
         }
     });
