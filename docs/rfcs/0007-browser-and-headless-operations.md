@@ -156,13 +156,46 @@ Octoii 不另造重型 DAG/YAML 工作流引擎：让授权 Agent 通过 `Proc` 
 - 简单编排：Agent 直接在会话中调用上述 5 个 `octoii proc` 命令；
 - 复杂多阶段/扇出重试流水线：Agent 通过现有 `octoii exec`（QuickJS-NG + `swc_ts_fast_strip`）运行简短 Stripped TS 脚本调用同一组 `proc.*` 原语，兼具代码确定性与零新引擎负担。
 
+### 5.4 Agent Session 复用、分叉与安全续接
+充分利用 `StateStore`（Siphon）保存厂商中立 `ProcEntry` 真源的优势，以 **2 个轻量值对象 + 1 个重置参数** 统一覆盖热复用、重启冷续接、并行分叉与跨模型/跨机交接：
+
+1. **持久化安全锚点 `ProviderBinding`（挂在 `StateStore` 的 `ProcRecord` 上）**：
+   ```rust
+   pub struct ProviderBinding {
+       pub driver: DriverKind,
+       pub native_session_id: Option<String>, // Codex / Claude / ACP 原生会话句柄
+       pub last_clean_seq: u64,               // 最近一次干净终结的 ProcEntry seq
+       pub tainted: bool,                     // 超时/崩溃/断联副作用未知时置 true
+   }
+   ```
+   - **安全铁律**：仅当 `tainted == false` 时允许自动走原生 `Resume`；一旦上次异常中断无法确认外部副作用（`tainted == true`），禁止静默自动复用，必须显式确认或切 `Handoff / Fresh`。
+2. **唯一上下文模式 `ContextMode`（挂在 `SpawnRequest` 上）**：
+   ```rust
+   pub enum ContextMode {
+       /// 全新空白上下文（默认）
+       Fresh,
+       /// 续接已有 Proc：同厂商同机且 !tainted → 原生 Resume；否则降级为结构化 Handoff
+       Resume { from: ProcRef },
+       /// 从指定 seq 锚点只读分叉（Builtin 原生零成本；不支持原生 fork 的驱动降级为 Handoff）
+       Fork { from: ProcRef, at_seq: Option<u64> },
+       /// 轻量交接包：仅注入目标、结论摘要与关键 Diff/Artifact 引用（跨模型/跨机最省 token）
+       Handoff { from: ProcRef, include_artifacts: bool },
+   }
+   ```
+3. **活子 Proc 槽位软重置 `octoii proc send <ref> --fresh "..."`**：
+   - 同类任务后续迭代直接 `send`（原地热复用上下文与 KV-Cache）；
+   - 借同一空闲子 Proc 槽位转做全新无关任务时加 `--fresh`：清空 provider 上下文并在 `StateStore` 记入边界，但保留该 `Proc` 槽位、短名与隔离 Worktree，且**不额外扣减 `ProcBudget.max_total_spawns`**。
+4. **不可变审计日志下的 `Builtin` 上下文压缩**：
+   - `Direct`（Codex / Claude）由厂商处理内部 compaction；
+   - `Builtin` 压缩时绝不删改历史 `ProcEntry`，仅追加不可变 `EntryBody::Checkpoint { summary, covers_up_to_seq }`，后续拼装 prompt 从最新 Checkpoint 起步，兼顾省 token 与审计可回溯。
+
 ---
 
 ## 6. 分步实施里程碑（排在 Phase 5A M3B / M4 之后）
 
-- **5B-1（`Proc` 编排原语 + VPS 常驻托管 + 合盖唤醒 + CLI 管道契约）**：
-  - `octoii-core` 落地 `ProcBudget`（含 `ChildQuotaExceeded { reusable_idle }`）、`ProcIsolation`、易读短名、祖先链递归 `Cascade` 与血缘停止校验；
-  - `octoii-daemon` + `octoii-cli` 落地统一 5 动词（含 `wait --any|--all`、`read --since`、`--stdin / --json / exit 2 / attach / approve`）、Linux `systemd --user` + `linger` + `systemd-creds / daemon unlock`、macOS 插电 `IOPMAssertion` + Wake 快连 + 无人看守反压限额。
+- **5B-1（`Proc` 编排原语 + Session 复用 + VPS 常驻托管 + 合盖唤醒 + CLI 管道契约）**：
+  - `octoii-core` 落地 `ProcBudget`（含 `ChildQuotaExceeded { reusable_idle }`）、`ProcIsolation`、`ProviderBinding(tainted)`、`ContextMode::{Fresh, Resume, Fork, Handoff}`、易读短名、祖先链递归 `Cascade` 与血缘停止校验；
+  - `octoii-daemon` + `octoii-cli` 落地统一 5 动词（含 `send --fresh`、`wait --any|--all`、`read --since`、`--stdin / --json / exit 2 / attach / approve`）、`Direct / Acp / Builtin` 持久化 Resume 与 `Checkpoint` 压缩、Linux `systemd --user` + `linger` + `systemd-creds / daemon unlock`、macOS 插电 `IOPMAssertion` + Wake 快连 + 无人看守反压限额。
 - **5B-2（端上协作浏览器 `Client` 完整能力）**：
   - 基于 `octara-modules 0.7.0::webview` 落地 `octoii-browser-bridge.js`（`observe` 交互 ref 树 + `console/fetch` 诊断 + `act` + `Cite` Element Picker → `AnchoredDraft`）+ 命名 `Persistent` Profile + 人机所有权锁 + `octoii-tunnel` 远端端口穿透。
 - **5B-3（Server 无头浏览器 `Host` 纯 Rust CDP）**：
