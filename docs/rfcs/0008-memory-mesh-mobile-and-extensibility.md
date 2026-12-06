@@ -168,3 +168,16 @@ pub struct Schedule {
    - **防叠罗汉（`OverlapPolicy`）**：默认 `SkipIfRunning`，可选 `QueueOne` / `CancelPrevious`；
    - **防 AI 永动机失控**：子 Proc 默认禁止创建周期定时任务；根 Agent 创建的周期任务默认受最小间隔地板（≥ 60s）、`max_runs / TTL` 与 `ProcBudget` 约束；Webhook 载荷强标为不可信输入并配去重/合并窗口；
    - **静态与动态统一管理**：无论存放在 `StateStore`（经对话/CLI `octoii schedule create`）还是声明在 `scripts/`（带 `source: Script` 标记），均在同一 `octoii-daemon` 调度循环运行，并统一支持 `octoii schedule list / pause / run / rm`。
+
+### 4.4 定时任务入口、管理 UI 与触发呈现
+坚持“平时隐身零打扰、用时一步直达、绝不新增顶栏按钮或手机一级 Tab”的克制原则，全部复用 `DocBlock / Peek / QuickPicker / Radar`：
+1. **创建入口**：
+   - **主入口**：任意对话中自然语言直说或 `/schedule`，创建后在消息流内联呈现紧凑状态卡（`时间 · 类型 · Host · [立即试跑] [管理]`，点管理直接右侧滑出 `Peek`）；
+   - **手动表单**：`⇧⌘P`（`schedule.new`）或列表 `+` 弹出极简 4 行表单（类型 / 频率胶囊 `一次·每天·工作日·每 N 分钟`，Cron 折叠隐藏 / 执行 Host 自动预填 / 内容）；`scripts/schedules/*.ts` 中声明的任务自动纳管并带 `script` 轻标。
+2. **管理入口**：
+   - **桌面端**：`⇧⌘P` 打开 `Schedules`（默认右侧 `Peek` 抽屉，可提升为 Pane）；仅当存在 ≥ 1 条任务时，在 `Sidebar` 最底端收口一行极轻锚点 `⏰ Schedules · N`，绝不破坏顶栏 3 按钮与侧栏三层骨架；
+   - **移动端**：收口在 `Hosts / 工具` 页顶部与 `Radar` 顶部轻量胶囊，进入单屏高密度列表（状态点 + 标题 + 下次触发与 Host + 一键开关 Toggle + 详情含 `Run Now` 与最近 10 次运行记录）。
+3. **触发后呈现（零刷屏、零轰炸）**：
+   - `Notify`（0-Token 提醒）仅弹本地/手机通知并在来源会话记一条轻回执，绝不新建空 Session；
+   - `Wake / Spawn` 周期任务默认 **1 条 `Schedule` 复用 1 个专属 Session**，每次触发按 `--fresh` 起干净上下文，绝不每天刷出几十个同名标签页；
+   - 0-Token 预检脚本返回正常时仅静默写入运行历史，零红点零弹窗；仅当真正产出报告（`Done`）、异常（`Error`）或需确认（`Blocked`）时才点亮 `Radar` 与推送通知。
