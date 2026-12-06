@@ -14,7 +14,7 @@ use super::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActionTone {
     Primary,
-    Neutral,
+    Subtle,
     Danger,
     Ghost,
 }
@@ -116,8 +116,8 @@ pub fn action_button(
             ColorToken::AccentPressed.into(),
             ColorToken::OnAccent.into(),
         ),
-        ActionTone::Neutral => (
-            ColorToken::Elevated.into(),
+        ActionTone::Subtle => (
+            ColorToken::FillSelected.into(),
             ColorToken::FillHover.into(),
             ColorToken::FillPressed.into(),
             ColorToken::Label.into(),

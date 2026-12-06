@@ -2,8 +2,9 @@
 
 use octara::prelude::*;
 use octara_kit::{
-    disclosure,
-    icons::{ARROW_UP_RIGHT, FILE_CODE, SHIELD_CHECK, TERMINAL},
+    headless::DisclosureState,
+    icons::{ARROW_UP_RIGHT, CARET_RIGHT, FILE_CODE, SHIELD_CHECK, TERMINAL},
+    theme::parts::focus_outline,
 };
 
 use crate::{
@@ -38,10 +39,11 @@ pub fn user_bubble(body: &str) -> El {
     hstack()
         .fill_width()
         .min_width(0)
-        .distribute(Distribute::End)
+        .distribute(Distribute::Start)
         .test_id("user-bubble")
         .child(
             vstack()
+                .test_id("user-bubble-content")
                 .min_width(0)
                 .max_width(560)
                 .padding(Edges::xy(14, 10))
@@ -60,20 +62,47 @@ pub fn user_bubble(body: &str) -> El {
 #[ui]
 pub fn thinking_disclosure(b: &mut BuildCx<'_>, summary: &str, body: &str) -> El {
     let body = body.to_owned();
-    disclosure(false)
-        .id("thinking-disclosure")
-        .header(
-            text(summary.to_owned())
-                .font(Font::Caption)
-                .foreground(ColorToken::LabelSecondary)
-                .select_none(),
-        )
-        .style_trigger(|style| style.distribute(Distribute::Start).border(0))
-        .content(move |b| octara_markdown::markdown(b, body.clone()).selectable(true))
-        .build(b)
+    let disclosure = DisclosureState::new(b, false);
+    vstack()
         .min_width(0)
         .fill_width()
         .test_id("thinking-entry")
+        .child(
+            disclosure.button(focus_outline(
+                hstack()
+                    .test_id("thinking-disclosure-trigger")
+                    .label(summary.to_owned())
+                    .align(Align::Center)
+                    .min_height(28)
+                    .spacing(8)
+                    .padding(Edges::xy(0, 4))
+                    .select_none()
+                    .child(
+                        icon(CARET_RIGHT.to_icon())
+                            .test_id("thinking-disclosure-icon")
+                            .size(16)
+                            .fixed()
+                            .foreground(ColorToken::LabelSecondary)
+                            .decorative()
+                            .animation(Animation::snappy_with(0.20, 0.0))
+                            .style_with(move |read, style| {
+                                style.rotation(if disclosure.is_open(read) { 90.0 } else { 0.0 })
+                            }),
+                    )
+                    .child(
+                        text(summary.to_owned())
+                            .test_id("thinking-disclosure-title")
+                            .font(Font::Caption)
+                            .foreground(ColorToken::LabelSecondary)
+                            .decorative(),
+                    ),
+            )),
+        )
+        .child(disclosure.panel(move |b| {
+            vstack()
+                .test_id("thinking-disclosure-content")
+                .child(octara_markdown::markdown(b, body.clone()).selectable(true))
+        }))
 }
 
 #[ui]
@@ -87,7 +116,9 @@ pub fn tool_row(title: &str, detail: &str) -> El {
         .test_id("tool-row")
         .child(
             icon(TERMINAL.to_icon())
+                .test_id("tool-row-icon")
                 .size(16)
+                .fixed()
                 .foreground(ColorToken::LabelSecondary)
                 .decorative(),
         )
@@ -98,6 +129,7 @@ pub fn tool_row(title: &str, detail: &str) -> El {
                 .spacing(2)
                 .child(
                     text(title.to_owned())
+                        .test_id("tool-row-title")
                         .font(Font::Subheadline)
                         .select_none()
                         .text_wrap(TextWrap::Words),
@@ -117,6 +149,13 @@ pub fn frameless_inline_diff(
     patch: &str,
     on_open: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
+    let (added, removed) =
+        diff_lines(patch).fold((0, 0), |(added, removed), line| match diff_line(line).0 {
+            Some(('+', _)) => (added + 1, removed),
+            Some(('-', _)) => (added, removed + 1),
+            _ => (added, removed),
+        });
+    let label = format!("{title}, {added} additions, {removed} deletions");
     vstack()
         .fill_width()
         .min_width(0)
@@ -125,29 +164,50 @@ pub fn frameless_inline_diff(
         .child(
             action_target(
                 "inline-diff-open",
-                title,
+                &label,
                 hstack()
+                    .fill_width()
                     .min_width(0)
                     .min_height(28)
                     .align(Align::Center)
-                    .spacing(6)
-                    .padding(Edges::horizontal(8))
+                    .spacing(8)
                     .child(
                         icon(FILE_CODE.to_icon())
+                            .test_id("inline-diff-icon")
                             .size(16)
+                            .fixed()
                             .foreground(ColorToken::LabelSecondary)
                             .decorative(),
                     )
                     .child(
                         text(title.to_owned())
-                            .grow(1.)
+                            .test_id("inline-diff-title")
                             .min_width(0)
                             .truncate()
                             .decorative(),
                     )
                     .child(
+                        hstack()
+                            .test_id("inline-diff-stats")
+                            .fixed()
+                            .spacing(6)
+                            .foreground(ColorToken::LabelSecondary)
+                            .decorative()
+                            .child((
+                                text(format!("+{added}"))
+                                    .font(Font::Caption)
+                                    .monospaced_digits(true),
+                                text(format!("−{removed}"))
+                                    .font(Font::Caption)
+                                    .monospaced_digits(true),
+                            )),
+                    )
+                    .child(hstack().expand())
+                    .child(
                         icon(ARROW_UP_RIGHT.to_icon())
+                            .test_id("inline-diff-link")
                             .size(12)
+                            .fixed()
                             .foreground(ColorToken::LabelSecondary)
                             .decorative(),
                     ),
@@ -164,29 +224,60 @@ fn diff_body(title: &str, patch: &str) -> El {
         .test_id(format!("diff-body-{title}"))
         .fill_width()
         .min_width(0)
+        .shape(Shape::Concentric)
+        .corner_radius(10)
+        .clipped()
+        .background(ColorToken::Elevated)
+        .padding(Edges::vertical(6))
         .selectable(true)
         .cursor(CursorStyle::IBeam)
-        .children(diff_lines(patch).map(|line| {
-            let tone = match line.as_bytes().first().copied() {
-                Some(b'+') => Some(ColorToken::Success),
-                Some(b'-') => Some(ColorToken::Danger),
-                _ => None,
-            };
-            let row = vstack()
+        .children(diff_lines(patch).enumerate().map(|(index, line)| {
+            let (change, code) = diff_line(line);
+            let gutter = hstack()
+                .width(16)
+                .fixed()
+                .test_id(format!("inline-diff-gutter-{index}"));
+            let row = hstack()
+                .test_id(format!("inline-diff-row-{index}"))
                 .fill_width()
                 .min_width(0)
-                .padding(Edges::xy(8, 2))
+                .align(Align::Start)
+                .padding(Edges::xy(12, 2))
+                .child(match change {
+                    Some((marker, tone)) => gutter.child(
+                        text(marker.to_string())
+                            .monospaced()
+                            .foreground(tone)
+                            .select_none(),
+                    ),
+                    None => gutter.decorative(),
+                })
                 .child(
-                    text(line.to_owned())
+                    text(code.to_owned())
+                        .test_id(format!("inline-diff-code-{index}"))
+                        .expand()
+                        .min_width(0)
                         .monospaced()
                         .text_wrap(TextWrap::Words),
                 );
-            if let Some(tone) = tone {
-                row.background(tone.alpha(0.038))
-            } else {
-                row
+            match change {
+                Some((_, tone)) => row
+                    .background(tone.alpha(0.11))
+                    .when(StyleCondition::Dark, |style| {
+                        style.background(tone.alpha(0.15))
+                    }),
+                None => row,
             }
         }))
+}
+
+fn diff_line(line: &str) -> (Option<(char, ColorToken)>, &str) {
+    match line.as_bytes().first() {
+        Some(b'+') => (Some(('+', ColorToken::Success)), &line[1..]),
+        Some(b'-') => (Some(('-', ColorToken::Danger)), &line[1..]),
+        Some(b' ') => (None, &line[1..]),
+        _ => (None, line),
+    }
 }
 
 fn diff_lines(patch: &str) -> impl Iterator<Item = &str> {
@@ -275,6 +366,65 @@ mod tests {
         assert_eq!(
             diff_lines(patch).collect::<Vec<_>>(),
             ["--- literal code", "++ replacement", " context"]
+        );
+    }
+
+    #[test]
+    fn stream_rows_and_diff_code_share_their_respective_axes() {
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(AppDefinition::new().window(WindowDefinition::new(
+                WindowOptions::default(),
+                |b| {
+                    vstack().width(440).padding(12).child((
+                        user_bubble("Check the retry budget"),
+                        thinking_disclosure(b, "Review retry budget", "Read the worker."),
+                        tool_row("Run checks", "Finished"),
+                        frameless_inline_diff(
+                            "src/retry.rs",
+                            "@@ -1,2 +1,2 @@\n fn retry() {\n-    2\n+    4",
+                            |_| {},
+                        ),
+                    ))
+                },
+            )))
+            .unwrap()[0];
+        let runtime = driver.app().runtime().window(window).unwrap();
+        let tree = runtime.tree();
+        let bounds = |id: &str| runtime.devtools_node_bounds(tree.test_ids(id)[0]).unwrap();
+        let diff = bounds("inline-diff-open");
+        for id in [
+            "user-bubble-content",
+            "thinking-disclosure-icon",
+            "tool-row-icon",
+            "inline-diff-icon",
+        ] {
+            assert_eq!(bounds(id).x, diff.x, "{id}");
+        }
+        for id in [
+            "thinking-disclosure-title",
+            "tool-row-title",
+            "inline-diff-title",
+        ] {
+            assert_eq!(bounds(id).x, diff.x + 24., "{id}");
+        }
+        assert_eq!(bounds("inline-diff-link").right(), diff.right());
+        for (index, code) in ["fn retry() {", "    2", "    4"].into_iter().enumerate() {
+            let gutter = bounds(&format!("inline-diff-gutter-{index}"));
+            let code_id = format!("inline-diff-code-{index}");
+            assert_eq!((gutter.x, gutter.w), (diff.x + 12., 16.));
+            assert_eq!(bounds(&code_id).x, diff.x + 28.);
+            assert_eq!(
+                tree.text(tree.test_ids(&code_id)[0]).unwrap().text.as_ref(),
+                code
+            );
+        }
+        let status = tree
+            .semantics(tree.test_ids("inline-diff-open")[0])
+            .unwrap();
+        assert_eq!(
+            status.label.as_deref(),
+            Some("src/retry.rs, 1 additions, 1 deletions")
         );
     }
 

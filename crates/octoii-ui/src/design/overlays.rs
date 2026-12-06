@@ -3,13 +3,10 @@
 use std::rc::Rc;
 
 use octara::{model::paint::IconShape, prelude::*};
-use octara_kit::{
-    ControlSize, button,
-    icons::{ARROW_RIGHT, CARET_RIGHT, DEVICE_MOBILE, PLUS},
-};
+use octara_kit::icons::{ARROW_RIGHT, CARET_RIGHT, DEVICE_MOBILE, PLUS};
 
 use super::{
-    controls::{frameless_search, keycap},
+    controls::{ActionTone, action_button, frameless_search, keycap},
     surfaces::{FloatingMaterial, floating_panel},
     theme::DesignTheme,
 };
@@ -38,7 +35,6 @@ pub fn command_palette_view(
     on_action: impl Fn(&mut WriteCx<'_>, PaletteAction) + 'static,
 ) -> El {
     let selected = b.signal((!items.is_empty()).then_some(0));
-    let selected_ink = theme.palette().on_accent;
     let query = b.signal(String::new());
     let items: Rc<[PaletteItem]> = items.into();
     let on_action: Rc<PaletteHandler> = Rc::new(on_action);
@@ -121,13 +117,7 @@ pub fn command_palette_view(
                 .scroll(Axis::Vertical)
                 .spacing(2)
                 .child(each(visible, move |b, index, row| {
-                    palette_row(
-                        b.read(|r| r.get(row)),
-                        *index,
-                        selected,
-                        selected_ink,
-                        on_action.clone(),
-                    )
+                    palette_row(b.read(|r| r.get(row)), *index, selected, on_action.clone())
                 }))
                 .child(
                     text("No matching commands")
@@ -158,7 +148,6 @@ fn palette_row(
     item: PaletteItem,
     index: usize,
     selected: Signal<Option<usize>>,
-    selected_ink: Color,
     on_action: Rc<PaletteHandler>,
 ) -> El {
     hstack()
@@ -188,7 +177,7 @@ fn palette_row(
             if r.get(selected) == Some(index) {
                 style
                     .background(ColorToken::Accent)
-                    .foreground(selected_ink)
+                    .foreground(ColorToken::OnAccent)
             } else {
                 style.foreground(ColorToken::Label)
             }
@@ -490,12 +479,7 @@ fn device_option(
                 .child(text(title.to_owned()).text_wrap(TextWrap::Words)),
         )
         .child(
-            button(action)
-                .ghost()
-                .control_size(ControlSize::Small)
-                .test_id(id.to_owned())
-                .on_tap(on_press)
-                .build(),
+            action_button(id, action, ActionTone::Subtle, on_press).align_self(AlignItems::Start),
         )
 }
 

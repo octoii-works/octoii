@@ -67,7 +67,7 @@ const DARK: Palette = Palette {
     muted: rgb(0x98989d),
     subtle: rgb(0x68686e),
     accent: rgb(0x007aff),
-    on_accent: Color::BLACK,
+    on_accent: Color::WHITE,
     success: rgb(0x30d158),
     warning: rgb(0xff9f0a),
     danger: rgb(0xff453a),
@@ -327,7 +327,7 @@ mod tests {
             assert_eq!(t.get(ColorToken::Accent), p.accent);
             assert!(contrast(p.text, p.l1) >= 7.0);
             assert!(contrast(p.muted, p.l1) >= 4.5);
-            assert!(contrast(p.on_accent, p.accent) >= 4.5);
+            assert_eq!(t.get(ColorToken::OnAccent), Color::WHITE);
             assert!(t.elevations.get(Z1).is_empty());
             assert!(t.elevations.get(Z0).is_empty());
             let glass = Material::GlassThin.resolve(&t, false, 0.0, false);

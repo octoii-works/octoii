@@ -196,7 +196,7 @@ pub fn floating_composer(
                                         "composer-stop",
                                         "Stop",
                                         STOP,
-                                        ActionTone::Neutral,
+                                        ActionTone::Subtle,
                                         move |w| {
                                             w.set_if_changed(running, false);
                                             handler(w, ComposerAction::Stop);

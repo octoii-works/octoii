@@ -247,7 +247,7 @@ fn foundations(b: &mut BuildCx<'_>, theme: DesignTheme) -> El {
         action_button("foundation-apply", "Apply", ActionTone::Primary, move |w| {
             w.set(message, "Applied")
         }),
-        action_button("foundation-reset", "Reset", ActionTone::Neutral, move |w| {
+        action_button("foundation-reset", "Reset", ActionTone::Subtle, move |w| {
             w.set(step, 14);
             w.set(message, "Reset");
         }),
