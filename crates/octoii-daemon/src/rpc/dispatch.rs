@@ -30,6 +30,11 @@ pub(crate) async fn connection(
     }
     let (credential, call) = (request.credential, request.call);
     match call {
+        RpcCall::WindowObserveTerminalActivity => {
+            window
+                .observe_terminal_activity(wire, credential, closing)
+                .await
+        }
         RpcCall::Syscall(call) => {
             let result = tokio::select! {
                 biased;

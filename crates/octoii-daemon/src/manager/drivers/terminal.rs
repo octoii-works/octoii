@@ -1,6 +1,7 @@
 use octoii_core::{
     IncompleteReason, InputCancellation, ProcState, ScreenSnapshot, SendReceipt, TerminalFrame,
-    TerminalMetadata, TerminalProgramState, TerminalProgramStatus, ViewerRole,
+    TerminalMetadata, TerminalProgramState, TerminalProgramStatus, TerminalProgress,
+    TerminalProgressState, ViewerRole,
 };
 use octoii_term::{AttachFrame, CancelReason, SendOutcome, TermState};
 
@@ -66,7 +67,7 @@ pub(crate) fn frame(frame: AttachFrame) -> TerminalFrame {
 }
 
 pub(crate) fn metadata(handle: &octoii_term::TermHandle) -> TerminalMetadata {
-    use octoii_term::vt::ProgramState;
+    use octoii_term::vt::{ProgramState, ProgressState};
 
     let meta = handle.meta();
     TerminalMetadata {
@@ -87,6 +88,16 @@ pub(crate) fn metadata(handle: &octoii_term::TermHandle) -> TerminalMetadata {
         }),
         cwd: meta.cwd_hint.filter(|cwd| {
             !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
+        }),
+        progress: meta.progress.map(|progress| TerminalProgress {
+            state: match progress.state {
+                ProgressState::Clear => TerminalProgressState::Clear,
+                ProgressState::Normal => TerminalProgressState::Normal,
+                ProgressState::Error => TerminalProgressState::Error,
+                ProgressState::Indeterminate => TerminalProgressState::Indeterminate,
+                ProgressState::Paused => TerminalProgressState::Paused,
+            },
+            percent: progress.progress,
         }),
     }
 }

@@ -9,8 +9,8 @@ pub use octoii_core::SessionId;
 use octoii_core::llm::ReasoningEffort;
 use octoii_core::{
     AccessMode, BlockKind, BlockRef, EntryDelta, GateError, ProcEntry, ProcId, ProcInstance,
-    ProcRef, ProcToken, SendReceipt, Syscall, SyscallReply, TerminalAttachment, TerminalFrame,
-    TerminalKey, ViewerId, ViewerRole, WorkMode,
+    ProcRef, ProcToken, SendReceipt, Syscall, SyscallReply, TerminalActivityFrame,
+    TerminalAttachment, TerminalFrame, TerminalKey, ViewerId, ViewerRole, WorkMode,
 };
 use octoii_storage::{Cursor, StoreError};
 use serde::{Deserialize, Serialize};
@@ -496,6 +496,7 @@ pub enum RpcCall {
         target: ProcInstance,
         selection: ModelSelection,
     },
+    WindowObserveTerminalActivity,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -513,6 +514,7 @@ pub enum RpcFrame {
     WindowResponse(Box<WindowResponse>),
     Terminal(TerminalFrame),
     Entry(EntryFrame),
+    TerminalActivity(Box<TerminalActivityFrame>),
 }
 
 impl RpcFrame {
@@ -751,6 +753,18 @@ impl OctoiiClient {
         }
     }
 
+    /// Subscribes the authenticated window to terminal hints and notifications.
+    /// The subscription neither opens a PTY viewer nor grants control.
+    pub async fn observe_terminal_activity(&self) -> Result<TerminalActivityFeed, RpcClientError> {
+        let (frame, stream) = self
+            .exchange(RpcCall::WindowObserveTerminalActivity)
+            .await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Ack => Ok(TerminalActivityFeed { stream }),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
     pub async fn observe_entries(
         &self,
         target: ProcInstance,
@@ -798,6 +812,20 @@ impl TerminalFeed {
     pub async fn next_frame(&mut self) -> Result<Option<TerminalFrame>, RpcClientError> {
         read_feed(&mut self.stream, |frame| match frame {
             RpcFrame::Terminal(frame) => Some(frame),
+            _ => None,
+        })
+        .await
+    }
+}
+
+pub struct TerminalActivityFeed {
+    stream: UnixStream,
+}
+
+impl TerminalActivityFeed {
+    pub async fn next_frame(&mut self) -> Result<Option<TerminalActivityFrame>, RpcClientError> {
+        read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::TerminalActivity(frame) => Some(*frame),
             _ => None,
         })
         .await

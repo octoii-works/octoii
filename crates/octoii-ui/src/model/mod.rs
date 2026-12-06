@@ -16,9 +16,11 @@ pub use command::{
     search_actions,
 };
 pub use radar::{
-    Catalog, HostGroup, NavItem, OscStatus, RadarCounts, RadarFilter, RadarStatus,
-    TerminalObservation, Workspace, WorkspaceGroup, radar_notifications,
+    Catalog, HostGroup, NavItem, RadarCounts, RadarFilter, RadarStatus, TerminalPresentation,
+    Workspace, WorkspaceGroup, radar_notifications,
 };
+#[cfg(unix)]
+pub(crate) use radar::{bounded_summary, terminal_radar_status};
 pub use split::{LayoutSpec, SplitAxis, SplitRatio, SplitTree};
 pub use window::{SessionLayout, WindowState};
 

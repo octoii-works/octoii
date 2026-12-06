@@ -613,6 +613,7 @@ impl State {
                 return Err(failure.error);
             }
         };
+        let events = handle.subscribe_events();
         let info = handle.info();
         let state = LocalProcState {
             instance,
@@ -644,6 +645,7 @@ impl State {
         let mut next = Kernel::rehydrate(old.clone())?;
         next.complete_start(instance, admission, now_ms)?;
         self.publish(&old, next).await?;
+        self.track_terminal(instance, events, now_ms);
         if let Some(input) = &request.initial_input {
             let receipt = self
                 .handle(instance)?
@@ -1207,6 +1209,7 @@ impl State {
             }
             return Ok(());
         };
+        let events = handle.subscribe_events();
         let info = handle.info();
         if info.identity.pid != binding.state.pid
             || info.identity.start_time != binding.state.start_time
@@ -1252,6 +1255,7 @@ impl State {
                 checkpoint_position: None,
             },
         );
+        self.track_terminal(instance, events, now_ms);
         Ok(())
     }
 }

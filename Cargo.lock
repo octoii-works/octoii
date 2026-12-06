@@ -5099,9 +5099,9 @@ dependencies = [
 
 [[package]]
 name = "octoii-term"
-version = "0.0.1"
+version = "0.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3cfac5a5b4478b6cc0b7b09a5f840a999700f373d7b47f2b1ceed7064f26ed8b"
+checksum = "da773fa9fab05a389280283252194bb24236f2fa9bf561c371e5cccc1931f20f"
 dependencies = [
  "getrandom 0.4.3",
  "ghostty-vt",

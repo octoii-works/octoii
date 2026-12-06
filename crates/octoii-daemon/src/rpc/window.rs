@@ -16,13 +16,16 @@ use octoii_client::{
         WindowRequest, WindowResponse, WindowResult, WindowStatus,
     },
 };
-use octoii_core::{CallerPrincipal, Operation, SendReceipt, SessionId, Syscall, SyscallReply};
+use octoii_core::{
+    CallerPrincipal, Operation, SendReceipt, SessionId, Syscall, SyscallReply,
+    TerminalActivityFrame,
+};
 use octoii_term::TermState;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
-    sync::{mpsc, oneshot, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time::{Instant, timeout},
 };
 
@@ -208,6 +211,55 @@ impl WindowService {
             .as_ref()
             .filter(|peer| bool::from(peer.draft_token.ct_eq(token)))
             .map(|peer| peer.active.subscribe())
+    }
+
+    pub(crate) async fn observe_terminal_activity(
+        &self,
+        mut stream: UnixStream,
+        credential: RpcCredential,
+        mut closing: watch::Receiver<()>,
+    ) -> io::Result<()> {
+        let active = match credential {
+            RpcCredential::Window(token) => self.viewer_lifetime(&token),
+            _ => None,
+        };
+        let Some(mut active) = active else {
+            return send(&mut stream, &RpcFrame::syscall(Err(RpcError::Unauthorized))).await;
+        };
+        tokio::select! {
+            biased;
+            _ = active.changed() => Ok(()),
+            _ = closing.changed() => Ok(()),
+            result = self.serve_terminal_activity(&mut stream) => result,
+        }
+    }
+
+    async fn serve_terminal_activity(&self, stream: &mut UnixStream) -> io::Result<()> {
+        let (snapshot, mut updates) = self.runtime.terminal_activity().await;
+        send(stream, &RpcFrame::syscall(Ok(SyscallReply::Ack))).await?;
+        send(
+            stream,
+            &RpcFrame::TerminalActivity(Box::new(TerminalActivityFrame::Snapshot(snapshot))),
+        )
+        .await?;
+        let mut inbound = [0];
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = stream.read(&mut inbound) => return Ok(()),
+                event = updates.recv() => event,
+            };
+            let frame = match next {
+                Ok(frame) => frame,
+                Err(broadcast::error::RecvError::Closed) => return Ok(()),
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let (snapshot, fresh) = self.runtime.terminal_activity().await;
+                    updates = fresh;
+                    TerminalActivityFrame::Snapshot(snapshot)
+                }
+            };
+            send(stream, &RpcFrame::TerminalActivity(Box::new(frame))).await?;
+        }
     }
 
     async fn window_model(

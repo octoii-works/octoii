@@ -19,8 +19,8 @@ use octoii_core::{BlockKind, BlockRef, HostId, ProcInstance, ProcRecord, Session
 use crate::{
     approval::{self, HostSecuritySurface},
     model::{
-        Action, Catalog, ChromeMode, HostEffect, OscStatus, Overlay, Pane, PaneContent, Peek,
-        RadarFilter, RunMode, SplitAxis, SplitTree, TerminalObservation, WindowState, Workspace,
+        Action, Catalog, ChromeMode, HostEffect, Overlay, Pane, PaneContent, Peek, RadarFilter,
+        RadarStatus, RunMode, SplitAxis, SplitTree, TerminalPresentation, WindowState, Workspace,
         WorkspacePrefs,
     },
     picker,
@@ -157,19 +157,12 @@ pub(crate) fn pane_test_id(prefix: &str, pane: &PaneRef) -> String {
     format!("{prefix}-{}", pane.block)
 }
 
-#[derive(Clone, Eq, PartialEq)]
-struct ObservedTerminal {
-    status: OscStatus,
-    summary: String,
-    cwd: Option<String>,
-}
-
-type TerminalObservations = BTreeMap<(HostId, ProcInstance), ObservedTerminal>;
+type TerminalPresentations = BTreeMap<ProcInstance, TerminalPresentation>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shell {
     state: Signal<State>,
-    terminals: Signal<TerminalObservations>,
+    terminals: Signal<TerminalPresentations>,
     models: Signal<BTreeMap<ProcInstance, ModelInfo>>,
     pub(crate) snapshot: Signal<WindowSnapshot>,
     pub(crate) security: Signal<Option<HostSecuritySurface>>,
@@ -183,7 +176,7 @@ pub(crate) struct Shell {
     submission: Signal<Submission>,
     intent: Signal<Option<Intent>>,
     notice: Signal<Option<String>>,
-    notifications: Signal<VecDeque<Intent>>,
+    notifications: Signal<VecDeque<activity::Notification>>,
     placement: Signal<Option<BlockPlacement>>,
     host: HostId,
 }
@@ -374,7 +367,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
 /// the verified read view, and there is no mirror of this catalog in the window.
 fn catalog<T>(
     snapshot: &WindowSnapshot,
-    terminals: &TerminalObservations,
+    terminals: &TerminalPresentations,
     local: HostId,
     f: impl FnOnce(Catalog<'_>) -> T,
 ) -> T {
@@ -426,19 +419,7 @@ fn catalog<T>(
         workspaces: &workspaces.into_values().collect::<Vec<_>>(),
         sessions: &snapshot.sessions,
         procs: &snapshot.processes,
-        terminal: &terminals
-            .iter()
-            .map(|(id, value)| {
-                (
-                    *id,
-                    TerminalObservation {
-                        status: value.status,
-                        summary: &value.summary,
-                        cwd: value.cwd.as_deref(),
-                    },
-                )
-            })
-            .collect(),
+        terminal: terminals,
     })
 }
 
@@ -823,7 +804,10 @@ fn content_for(proc: &ProcRecord) -> PaneContent {
     }
 }
 
+mod activity;
 mod layout;
+
+pub use activity::apply_terminal_activity;
 
 fn host_error(error: impl std::fmt::Display) -> WindowError {
     WindowError::Host {
@@ -1030,34 +1014,23 @@ pub fn update(
         return Ok(());
     };
     app.update_window(window, |w| {
-        let focused = w.with(shell.state, |state| {
-            state
-                .window
-                .focused_pane()
-                .and_then(|pane| pane.content.instance)
-        });
         let alerts = w.with(shell.snapshot, |previous| {
+            if previous.unavailable || snapshot.unavailable {
+                return Vec::new();
+            }
             snapshot
                 .processes
                 .iter()
-                .filter(|proc| Some(proc.instance()) != focused)
                 .filter_map(|proc| {
-                    let old = previous
-                        .processes
-                        .iter()
-                        .find(|old| old.instance() == proc.instance())?;
-                    let status = layout::proc_status(&proc.state);
-                    (status != layout::proc_status(&old.state)
-                        && matches!(
-                            status,
-                            crate::model::RadarStatus::Blocked
-                                | crate::model::RadarStatus::Error
-                                | crate::model::RadarStatus::Done
-                        ))
-                    .then(|| Intent::Notify {
-                        instance: proc.instance(),
-                        summary: format!("{} · {}", content_for(proc).title, status.label()),
-                    })
+                    let old = previous.processes.iter().find(|row| {
+                        row.instance() == proc.instance() && row.session_id == proc.session_id
+                    })?;
+                    let status = RadarStatus::from_proc_state(&proc.state);
+                    (status != RadarStatus::from_proc_state(&old.state)).then_some((
+                        proc.session_id,
+                        proc.instance(),
+                        status,
+                    ))
                 })
                 .collect::<Vec<_>>()
         });
@@ -1088,13 +1061,7 @@ pub fn update(
             .then(|| snapshot.sessions.first().map(|row| row.id))
             .flatten();
         w.set_if_changed(shell.state, state);
-        let mut terminals = w.get(shell.terminals);
-        terminals.retain(|&(host, instance), _| {
-            snapshot.processes.iter().any(|proc| {
-                proc.host == host && proc.instance() == instance && !proc.state.is_terminal()
-            })
-        });
-        w.set_if_changed(shell.terminals, terminals);
+        shell.prune_terminal_activity(w, &snapshot);
         let mut models = w.get(shell.models);
         models.retain(|instance, _| {
             snapshot
@@ -1107,93 +1074,9 @@ pub fn update(
         if let Some(first) = first {
             shell.choose_session(w, first);
         }
-        if !alerts.is_empty() {
-            let mut notifications = w.get(shell.notifications);
-            notifications.extend(alerts);
-            notifications.truncate(64);
-            w.set(shell.notifications, notifications);
+        for (session, instance, status) in alerts {
+            shell.queue_kernel_notification(w, session, instance, status);
         }
-    })
-}
-
-/// Accepts OSC metadata only from the host's current validated observation feed.
-/// The hint is presentation data and never changes the daemon's Proc state.
-pub fn observe_terminal(
-    mount: &WindowMount,
-    app: &mut App,
-    window: WindowId,
-    pane: &PaneRef,
-    observation: Option<(OscStatus, &str, Option<&str>)>,
-) -> Result<(), AppError> {
-    let Some(shell) = mount.get(window) else {
-        return Ok(());
-    };
-    app.update_window(window, |w| {
-        let proc = w.with(shell.snapshot, |snapshot| {
-            snapshot
-                .processes
-                .iter()
-                .find(|proc| {
-                    proc.instance() == pane.owner && proc.session_id == pane.block.session_id
-                })
-                .map(|proc| (proc.host, proc.state.is_terminal()))
-        });
-        let host = proc.map_or(shell.host, |(host, _)| host);
-        let key = (host, pane.owner);
-        let mut terminals = w.get(shell.terminals);
-        let Some((status, summary, cwd)) =
-            observation.filter(|_| !proc.is_some_and(|(_, closed)| closed))
-        else {
-            if terminals.remove(&key).is_some() {
-                w.set(shell.terminals, terminals);
-            }
-            return;
-        };
-        let summary = summary
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(160)
-            .collect();
-        let cwd = cwd
-            .filter(|path| path.len() <= 4096 && !path.chars().any(char::is_control))
-            .map(str::to_owned);
-        let observed = ObservedTerminal {
-            status,
-            summary,
-            cwd,
-        };
-        if terminals.get(&key) == Some(&observed) {
-            return;
-        }
-        let before = terminals
-            .insert(key, observed)
-            .map(|previous| previous.status);
-        w.set(shell.terminals, terminals);
-        let label = match status {
-            OscStatus::Blocked => "Terminal blocked",
-            OscStatus::Error => "Terminal reported an error",
-            OscStatus::Done => "Terminal finished",
-            _ => return,
-        };
-        let focused = w.with(shell.state, |state| {
-            state
-                .window
-                .focused_pane()
-                .and_then(|pane| pane.content.instance)
-        });
-        if before == Some(status) || focused == Some(pane.owner) {
-            return;
-        }
-        let mut pending = w.get(shell.notifications);
-        pending.push_back(Intent::Notify {
-            instance: pane.owner,
-            summary: label.into(),
-        });
-        pending.truncate(64);
-        w.set(shell.notifications, pending);
     })
 }
 
@@ -1210,12 +1093,7 @@ pub fn take_intent(
             w.set(shell.intent, None);
             return Some(intent);
         }
-        let mut pending = w.get(shell.notifications);
-        let next = pending.pop_front();
-        if next.is_some() {
-            w.set(shell.notifications, pending);
-        }
-        next
+        shell.take_notification(w)
     })
 }
 

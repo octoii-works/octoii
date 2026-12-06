@@ -1247,3 +1247,261 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
         .screen_containing("control-pane", "received hello")
         .await;
 }
+
+#[tokio::test]
+async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_replaying_notices() {
+    use octoii_client::rpc::{TerminalActivityFeed, WindowCredential};
+    use octoii_core::{
+        ProcId, TerminalActivity, TerminalActivityFrame, TerminalNotice, TerminalProgramState,
+        TerminalProgress, TerminalProgressState, TerminalShellBoundary,
+    };
+
+    async fn connect_window(
+        profile: &Profile,
+    ) -> (octoii_client::rpc::WindowChannel, OctoiiClient) {
+        let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
+        assert!(ticket.status.success());
+        let ticket = WindowCredential::new(ticket.stdout.try_into().unwrap());
+        assert!(matches!(
+            OctoiiClient::window(&profile.directory, &ticket).observe_terminal_activity().await,
+            Err(RpcClientError::Remote(error))
+                if matches!(*error, RpcError::Unauthorized)
+        ));
+        let (display, credential) = OctoiiClient::window(&profile.directory, &ticket)
+            .attach_window()
+            .await
+            .unwrap();
+        (
+            display,
+            OctoiiClient::window(&profile.directory, &credential),
+        )
+    }
+
+    async fn next(feed: &mut TerminalActivityFeed) -> TerminalActivityFrame {
+        feed.next_frame()
+            .await
+            .unwrap()
+            .expect("active window activity feed")
+    }
+
+    async fn until(
+        feed: &mut TerminalActivityFeed,
+        proc: ProcId,
+        mut condition: impl FnMut(&TerminalActivity) -> bool,
+        mut notice: impl FnMut(TerminalNotice),
+    ) -> TerminalActivity {
+        timeout(WAIT, async {
+            loop {
+                match next(feed).await {
+                    TerminalActivityFrame::Snapshot(items) => {
+                        if let Some(item) = items
+                            .into_iter()
+                            .find(|item| item.target.proc_id == proc && condition(item))
+                        {
+                            return item;
+                        }
+                    }
+                    TerminalActivityFrame::Updated(item)
+                        if item.target.proc_id == proc && condition(&item) =>
+                    {
+                        return item;
+                    }
+                    TerminalActivityFrame::Notification(item) if item.target.proc_id == proc => {
+                        notice(item)
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("terminal activity condition")
+    }
+
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile.create_session("Standard terminal activity").await;
+    let proc: ProcId = profile
+        .run(&[
+            "proc", "spawn", "--session", &session.to_string(), "--alias", "activity-probe",
+            "--", "/bin/sh", "-c", r#"
+                wait_for() { while [ ! -f "$1" ]; do sleep 0.02; done; }
+                printf '\033]9;4;1;42\007ready\n'
+                wait_for .activity-busy
+                printf '\033]133;A\007\033]133;B\007\033]133;C\007'
+                printf '\033]7501;blocked;Explicit program state\007\033]9;4;4;61\007'
+                printf '\033]9;First notification\007\033]777;notify;Build;Job \342\200\256finished\007'
+                wait_for .activity-progress-error
+                printf '\033]9;4;2;99\007'
+                wait_for .activity-indeterminate
+                printf '\033]9;4;3\007'
+                wait_for .activity-done
+                printf '\033]7501;clear\007\033]9;4;0\007\033]133;D;0\007'
+                wait_for .activity-error
+                printf '\033]133;C\007\033]133;D;7\007'
+                wait_for .activity-stop
+            "#,
+        ])
+        .await
+        .trim()
+        .parse()
+        .unwrap();
+    profile.screen_containing("activity-probe", "ready").await;
+
+    let (display, client) = connect_window(&profile).await;
+    let mut feed = client.observe_terminal_activity().await.unwrap();
+    let normal = Some(TerminalProgress {
+        state: TerminalProgressState::Normal,
+        percent: Some(42),
+    });
+    let first = until(
+        &mut feed,
+        proc,
+        |activity| activity.metadata.progress == normal,
+        |_| panic!("unexpected notice"),
+    )
+    .await;
+    assert_eq!(first.session, session);
+    assert!(first.metadata.status.is_none());
+
+    fs::write(profile.workspace.join(".activity-busy"), []).unwrap();
+    let paused = Some(TerminalProgress {
+        state: TerminalProgressState::Paused,
+        percent: Some(61),
+    });
+    let mut notices = Vec::new();
+    let active = until(
+        &mut feed,
+        proc,
+        |activity| {
+            activity.metadata.progress == paused
+                && activity.boundary == Some(TerminalShellBoundary::CommandExecuted)
+                && activity
+                    .metadata
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.state == TerminalProgramState::Blocked)
+        },
+        |notice| notices.push(notice),
+    )
+    .await;
+    assert_eq!(active.target, first.target);
+    assert_eq!(
+        active.metadata.status.unwrap().summary,
+        "Explicit program state"
+    );
+    timeout(WAIT, async {
+        while notices.len() < 2 {
+            if let TerminalActivityFrame::Notification(notice) = next(&mut feed).await {
+                notices.push(notice);
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        notices
+            .iter()
+            .map(|notice| (notice.title.as_deref(), notice.body.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (None, "First notification"),
+            (Some("Build"), "Job finished")
+        ]
+    );
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.target == first.target && notice.session == session)
+    );
+
+    // A new feed restores the level without replaying notifications.
+    drop(feed);
+    let mut feed = client.observe_terminal_activity().await.unwrap();
+    until(
+        &mut feed,
+        proc,
+        |activity| {
+            activity.metadata.progress == paused
+                && activity.boundary == Some(TerminalShellBoundary::CommandExecuted)
+        },
+        |_| panic!("replayed notice on window reconnect"),
+    )
+    .await;
+
+    // The holder and application are still live after a daemon reclaim.
+    drop((feed, display));
+    daemon.kill().await.unwrap();
+    let _replacement = profile.daemon().await;
+    assert!(matches!(
+        client.observe_terminal_activity().await,
+        Err(RpcClientError::Remote(error))
+            if matches!(*error, RpcError::Unauthorized)
+    ));
+    let (_display, client) = connect_window(&profile).await;
+    let mut feed = client.observe_terminal_activity().await.unwrap();
+    let restored = until(
+        &mut feed,
+        proc,
+        |activity| activity.metadata.progress == paused,
+        |_| panic!("replayed notice on daemon reclaim"),
+    )
+    .await;
+    assert_eq!(restored.target, first.target);
+    assert!(restored.boundary.is_none(), "reclaim replayed a shell edge");
+
+    for (marker, state, percent) in [
+        (
+            ".activity-progress-error",
+            TerminalProgressState::Error,
+            Some(99),
+        ),
+        (
+            ".activity-indeterminate",
+            TerminalProgressState::Indeterminate,
+            None,
+        ),
+    ] {
+        fs::write(profile.workspace.join(marker), []).unwrap();
+        let update = until(
+            &mut feed,
+            proc,
+            |activity| activity.metadata.progress == Some(TerminalProgress { state, percent }),
+            |_| panic!("replayed notice after reclaim"),
+        )
+        .await;
+        assert_eq!(update.target, first.target);
+    }
+    fs::write(profile.workspace.join(".activity-done"), []).unwrap();
+    until(
+        &mut feed,
+        proc,
+        |activity| {
+            activity.metadata.progress.is_none()
+                && activity.metadata.status.is_none()
+                && activity.boundary
+                    == Some(TerminalShellBoundary::CommandFinished { exit_code: Some(0) })
+        },
+        |_| panic!("replayed notice after reclaim"),
+    )
+    .await;
+    fs::write(profile.workspace.join(".activity-error"), []).unwrap();
+    until(
+        &mut feed,
+        proc,
+        |activity| {
+            activity.boundary == Some(TerminalShellBoundary::CommandFinished { exit_code: Some(7) })
+        },
+        |_| panic!("unexpected notice"),
+    )
+    .await;
+    fs::write(profile.workspace.join(".activity-stop"), []).unwrap();
+    timeout(WAIT, async {
+        loop {
+            if next(&mut feed).await == TerminalActivityFrame::Removed(first.target) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("exited terminal activity removed");
+}

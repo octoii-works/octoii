@@ -1,16 +1,12 @@
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    str::FromStr,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use octoii_core::{
     BlockKind, BlockRef, DriverKind, HostId, ProcId, ProcInstance, ProcRecord, ProcState,
-    SessionAddr, SessionId, SessionRecord, WorkspaceId,
+    SessionAddr, SessionId, SessionRecord, TerminalActivity, TerminalProgramState,
+    TerminalProgressState, TerminalShellBoundary, WorkspaceId,
 };
 
-use super::{
-    ActionError, ChromeMode, HostEffect, NavTarget, Overlay, PaneContent, WindowState, nonempty,
-};
+use super::{ChromeMode, HostEffect, NavTarget, Overlay, PaneContent, WindowState, nonempty};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum RadarStatus {
@@ -23,6 +19,11 @@ pub enum RadarStatus {
 }
 
 impl RadarStatus {
+    #[cfg(unix)]
+    pub(crate) fn from_proc_state(state: &ProcState) -> Self {
+        proc_state(state).0
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Blocked => "Blocked",
@@ -34,37 +35,11 @@ impl RadarStatus {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OscStatus {
-    Blocked,
-    Error,
-    Working,
-    Done,
-    Idle,
-    Clear,
-}
-
-impl FromStr for OscStatus {
-    type Err = ActionError;
-
-    fn from_str(token: &str) -> Result<Self, Self::Err> {
-        Ok(match token {
-            "blocked" => Self::Blocked,
-            "error" => Self::Error,
-            "working" => Self::Working,
-            "done" => Self::Done,
-            "idle" => Self::Idle,
-            "clear" => Self::Clear,
-            _ => return Err(ActionError::UnknownTarget),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct TerminalObservation<'a> {
-    pub status: OscStatus,
-    pub summary: &'a str,
-    pub cwd: Option<&'a str>,
+/// Presentation data from an authenticated terminal feed for one exact Proc.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminalPresentation {
+    pub activity: TerminalActivity,
+    pub notice: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -84,7 +59,7 @@ pub struct Catalog<'a> {
     pub workspaces: &'a [Workspace<'a>],
     pub sessions: &'a [SessionRecord],
     pub procs: &'a [ProcRecord],
-    pub terminal: &'a BTreeMap<(HostId, ProcInstance), TerminalObservation<'a>>,
+    pub terminal: &'a BTreeMap<ProcInstance, TerminalPresentation>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -169,16 +144,18 @@ impl<'a> Catalog<'a> {
         current
     }
 
-    fn observation(&self, proc: &ProcRecord) -> Option<TerminalObservation<'a>> {
+    fn observation(&self, proc: &ProcRecord) -> Option<&'a TerminalPresentation> {
         if !matches!(proc.driver, DriverKind::Pty { .. }) || !live(proc) {
             return None;
         }
-        self.terminal.get(&(proc.host, proc.instance())).copied()
+        self.terminal.get(&proc.instance()).filter(|value| {
+            value.activity.target == proc.instance() && value.activity.session == proc.session_id
+        })
     }
 
     pub(super) fn proc_cwd(&self, proc: &'a ProcRecord) -> Option<&'a str> {
         self.observation(proc)
-            .and_then(|obs| obs.cwd)
+            .and_then(|obs| obs.activity.metadata.cwd.as_deref())
             .and_then(nonempty)
             .or_else(|| nonempty(&proc.cwd_hint))
     }
@@ -250,49 +227,43 @@ impl<'a> Catalog<'a> {
         self.status_and_note(proc).0
     }
 
-    fn status_and_note<'b>(&'b self, proc: &'b ProcRecord) -> (RadarStatus, &'b str) {
-        match &proc.state {
-            ProcState::Blocked { summary, .. } | ProcState::NeedsHandoff { reason: summary } => {
-                (RadarStatus::Blocked, summary)
-            }
-            ProcState::Failed { reason } => (RadarStatus::Error, reason),
-            ProcState::Exited { code: Some(0) } => (RadarStatus::Done, "Exited successfully"),
-            ProcState::Exited { .. } => (RadarStatus::Error, "Process exited"),
-            ProcState::Lost => (RadarStatus::Error, "Process lost"),
-            ProcState::Unknown => (RadarStatus::Error, "Outcome unknown"),
-            ProcState::Starting => (RadarStatus::Working, "Starting"),
-            ProcState::Running | ProcState::Idle => {
-                let Some(obs) = self
-                    .observation(proc)
-                    .filter(|obs| obs.status != OscStatus::Clear)
-                else {
-                    return if proc.state == ProcState::Idle {
-                        (RadarStatus::Idle, "")
-                    } else {
-                        (RadarStatus::Working, "")
-                    };
-                };
-                let status = match obs.status {
-                    OscStatus::Blocked => RadarStatus::Blocked,
-                    OscStatus::Error => RadarStatus::Error,
-                    OscStatus::Working => RadarStatus::Working,
-                    OscStatus::Done => RadarStatus::Done,
-                    OscStatus::Idle | OscStatus::Clear => RadarStatus::Idle,
-                };
-                (status, obs.summary)
-            }
-        }
+    fn status_and_note<'b>(&'b self, proc: &'b ProcRecord) -> (RadarStatus, RadarNote<'b>) {
+        effective_status(proc, self.observation(proc))
     }
 
-    fn summary(&self, proc: &ProcRecord) -> String {
+    fn summary(&self, proc: &ProcRecord, radar: bool) -> String {
         let (status, note) = self.status_and_note(proc);
-        let line = note
-            .split_whitespace()
-            .flat_map(|word| word.chars().chain([' ']))
-            .filter(|ch| !ch.is_control())
-            .take(96)
-            .collect::<String>();
-        nonempty(&line).unwrap_or(status.label()).to_owned()
+        let mut summary = note.render(status);
+        if radar
+            && matches!(proc.state, ProcState::Running | ProcState::Idle)
+            && let Some(notice) = self
+                .observation(proc)
+                .and_then(|value| value.notice.as_deref())
+        {
+            let notice = bounded_summary(notice);
+            if !notice.is_empty() && summary != notice {
+                summary.push_str(" · ");
+                summary.push_str(&notice);
+                summary = bounded_summary(&summary);
+            }
+        }
+        summary
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn tab_summary(&self, host: HostId, session: SessionId) -> Option<String> {
+        let proc = self
+            .current_procs()
+            .into_values()
+            .filter(|proc| proc.host == host && proc.session_id == session)
+            .filter(|proc| {
+                !matches!(proc.state, ProcState::Running | ProcState::Idle)
+                    || self
+                        .observation(proc)
+                        .is_some_and(|value| terminal_status(&value.activity).is_some())
+            })
+            .min_by_key(|proc| self.status(proc))?;
+        Some(self.summary(proc, false))
     }
 
     pub fn radar_counts(&self) -> RadarCounts {
@@ -308,6 +279,134 @@ impl<'a> Catalog<'a> {
         }
         counts
     }
+}
+
+#[derive(Clone, Copy)]
+enum RadarNote<'a> {
+    Text(&'a str),
+    Progress(&'static str, Option<u8>),
+    Exit(i32),
+}
+
+impl RadarNote<'_> {
+    fn render(self, status: RadarStatus) -> String {
+        match self {
+            Self::Text(text) => {
+                let summary = bounded_summary(text);
+                if summary.is_empty() {
+                    status.label().into()
+                } else {
+                    summary
+                }
+            }
+            Self::Progress(label, Some(percent)) if percent <= 100 => {
+                format!("{label} · {percent}%")
+            }
+            Self::Progress(label, _) => label.into(),
+            Self::Exit(code) => format!("Command exited with status {code}"),
+        }
+    }
+}
+
+pub(crate) fn bounded_summary(value: &str) -> String {
+    let text: String = value
+        .split_whitespace()
+        .flat_map(|word| word.chars().filter(|ch| !ch.is_control()).chain([' ']))
+        .take(96)
+        .collect();
+    text.trim_end().to_owned()
+}
+
+fn proc_state(state: &ProcState) -> (RadarStatus, RadarNote<'_>) {
+    let (status, note) = match state {
+        ProcState::Blocked { summary, .. } | ProcState::NeedsHandoff { reason: summary } => {
+            (RadarStatus::Blocked, summary.as_str())
+        }
+        ProcState::Failed { reason } => (RadarStatus::Error, reason.as_str()),
+        ProcState::Exited { code: Some(0) } => (RadarStatus::Done, "Exited successfully"),
+        ProcState::Exited { .. } => (RadarStatus::Error, "Process exited"),
+        ProcState::Lost => (RadarStatus::Error, "Process lost"),
+        ProcState::Unknown => (RadarStatus::Error, "Outcome unknown"),
+        ProcState::Starting => (RadarStatus::Working, "Starting"),
+        ProcState::Running => (RadarStatus::Working, ""),
+        ProcState::Idle => (RadarStatus::Idle, ""),
+    };
+    (status, RadarNote::Text(note))
+}
+
+fn effective_status<'a>(
+    proc: &'a ProcRecord,
+    terminal: Option<&'a TerminalPresentation>,
+) -> (RadarStatus, RadarNote<'a>) {
+    let kernel = proc_state(&proc.state);
+    if matches!(proc.state, ProcState::Running | ProcState::Idle) {
+        terminal
+            .and_then(|value| terminal_status(&value.activity))
+            .unwrap_or(kernel)
+    } else {
+        kernel
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn terminal_radar_status(
+    proc: &ProcRecord,
+    terminal: Option<&TerminalPresentation>,
+) -> RadarStatus {
+    effective_status(proc, terminal).0
+}
+
+fn terminal_status(activity: &TerminalActivity) -> Option<(RadarStatus, RadarNote<'_>)> {
+    if let Some(status) = &activity.metadata.status {
+        return Some((
+            match status.state {
+                TerminalProgramState::Blocked => RadarStatus::Blocked,
+                TerminalProgramState::Error => RadarStatus::Error,
+                TerminalProgramState::Working => RadarStatus::Working,
+                TerminalProgramState::Done => RadarStatus::Done,
+                TerminalProgramState::Idle => RadarStatus::Idle,
+            },
+            RadarNote::Text(&status.summary),
+        ));
+    }
+    if let Some(progress) = activity.metadata.progress {
+        let (status, label) = match progress.state {
+            TerminalProgressState::Normal => (RadarStatus::Working, "Terminal progress"),
+            TerminalProgressState::Indeterminate => (RadarStatus::Working, "Terminal progress"),
+            TerminalProgressState::Error => (RadarStatus::Error, "Terminal progress failed"),
+            TerminalProgressState::Paused => (RadarStatus::Blocked, "Terminal progress paused"),
+            TerminalProgressState::Clear => return boundary_status(activity.boundary),
+        };
+        let percent = if progress.state == TerminalProgressState::Indeterminate {
+            None
+        } else {
+            progress.percent
+        };
+        return Some((status, RadarNote::Progress(label, percent)));
+    }
+    boundary_status(activity.boundary)
+}
+
+fn boundary_status(
+    boundary: Option<TerminalShellBoundary>,
+) -> Option<(RadarStatus, RadarNote<'static>)> {
+    Some(match boundary? {
+        TerminalShellBoundary::PromptStart | TerminalShellBoundary::CommandStart => {
+            (RadarStatus::Idle, RadarNote::Text("Shell prompt"))
+        }
+        TerminalShellBoundary::CommandExecuted => {
+            (RadarStatus::Working, RadarNote::Text("Command running"))
+        }
+        TerminalShellBoundary::CommandFinished { exit_code: Some(0) } => {
+            (RadarStatus::Done, RadarNote::Text("Command completed"))
+        }
+        TerminalShellBoundary::CommandFinished {
+            exit_code: Some(code),
+        } => (RadarStatus::Error, RadarNote::Exit(code)),
+        TerminalShellBoundary::CommandFinished { exit_code: None } => {
+            (RadarStatus::Done, RadarNote::Text("Command finished"))
+        }
+    })
 }
 
 pub(super) fn live(proc: &ProcRecord) -> bool {
@@ -366,7 +465,7 @@ pub fn radar_notifications(
                 host: proc.host,
                 instance,
                 status,
-                summary: current.summary(proc),
+                summary: status.label().into(),
             })
         })
         .collect()
@@ -430,8 +529,10 @@ impl WindowState {
                         })
                 });
                 let status = proc.map_or(RadarStatus::Idle, |proc| catalog.status(proc));
-                let summary =
-                    proc.map_or_else(|| status.label().into(), |proc| catalog.summary(proc));
+                let summary = proc.map_or_else(
+                    || status.label().into(),
+                    |proc| catalog.summary(proc, radar),
+                );
                 let labels = [
                     workspace.title,
                     session_title,
@@ -482,7 +583,7 @@ impl WindowState {
                     .workspace(proc.host, session.workspace)
                     .expect("resolved workspace");
                 let status = catalog.status(proc);
-                let summary = catalog.summary(proc);
+                let summary = catalog.summary(proc, radar);
                 let title = proc_title(proc);
                 let labels = [
                     workspace.title,

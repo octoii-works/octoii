@@ -6,6 +6,8 @@ use std::{
 };
 
 use clap::Parser;
+use objc2::MainThreadMarker;
+use objc2_app_kit::NSApplication;
 use octara::{
     App, AppDefinition, HostReply, WindowGeometry,
     model::input::InteractionEvent,
@@ -67,6 +69,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         WindowHooks {
             memory,
             selection: None,
+            key_window: None,
             save_after_input: false,
             inspect_actions: false,
             desktop,
@@ -296,6 +299,7 @@ impl Drop for WindowMemory {
 struct WindowHooks {
     memory: Option<WindowMemory>,
     selection: Option<WindowId>,
+    key_window: Option<WindowId>,
     save_after_input: bool,
     inspect_actions: bool,
     desktop: window::DesktopHost,
@@ -304,6 +308,17 @@ struct WindowHooks {
 impl ShellHook for WindowHooks {
     fn before_input(&mut self, app: &App, window: WindowId, input: &Input) {
         self.inspect_actions = true;
+        match input {
+            Input::Interaction(InteractionEvent::WindowActive(true)) => {
+                self.key_window = Some(window);
+            }
+            Input::Interaction(InteractionEvent::WindowActive(false))
+                if self.key_window == Some(window) =>
+            {
+                self.key_window = None;
+            }
+            _ => {}
+        }
         if matches!(
             input,
             Input::Interaction(InteractionEvent::PointerUp { .. } | InteractionEvent::Key(_))
@@ -338,8 +353,12 @@ impl ShellHook for WindowHooks {
         }
         self.save_after_input = false;
         let inspect_actions = std::mem::take(&mut self.inspect_actions);
+        let foreground = window.is_some()
+            && self.key_window == window
+            && MainThreadMarker::new()
+                .is_some_and(|main| NSApplication::sharedApplication(main).isActive());
         self.desktop
-            .tick(app, window, frames, inspect_actions)
+            .tick(app, window, frames, inspect_actions, foreground)
             .map_err(|error| ShellError(error.to_string()))
     }
 }

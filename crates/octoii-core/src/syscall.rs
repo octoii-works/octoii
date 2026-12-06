@@ -505,11 +505,63 @@ pub struct TerminalProgramStatus {
     pub summary: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalProgressState {
+    Clear,
+    Normal,
+    Error,
+    Indeterminate,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalProgress {
+    pub state: TerminalProgressState,
+    pub percent: Option<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalShellBoundary {
+    PromptStart,
+    CommandStart,
+    CommandExecuted,
+    CommandFinished { exit_code: Option<i32> },
+}
+
 /// Untrusted parsed display hints. These do not grant authority or advance the byte stream.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalMetadata {
     pub status: Option<TerminalProgramStatus>,
     pub cwd: Option<String>,
+    pub progress: Option<TerminalProgress>,
+}
+
+/// An exact Proc instance's display state, independent of any PTY viewer.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalActivity {
+    pub target: ProcInstance,
+    pub session: SessionId,
+    pub metadata: TerminalMetadata,
+    pub boundary: Option<TerminalShellBoundary>,
+}
+
+/// A transient notification from an untrusted program. It carries no actions.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalNotice {
+    pub target: ProcInstance,
+    pub session: SessionId,
+    pub title: Option<String>,
+    pub body: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TerminalActivityFrame {
+    Snapshot(Vec<TerminalActivity>),
+    Updated(TerminalActivity),
+    Removed(ProcInstance),
+    Notification(TerminalNotice),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

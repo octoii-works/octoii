@@ -9,7 +9,10 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -36,7 +39,8 @@ use octoii_client::rpc::{
 };
 use octoii_client::scoped_reader::ScopedReader;
 use octoii_core::{
-    DriverKind, ProcId, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalKey, WorkspaceId,
+    DriverKind, ProcId, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalActivityFrame,
+    TerminalKey, WorkspaceId,
 };
 use octoii_ui::{
     approval::{
@@ -58,6 +62,7 @@ const PRESENT_POLL: Duration = Duration::from_millis(16);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
 const VOLUME_REFRESH: Duration = Duration::from_millis(750);
+const NOTIFICATION_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct Wake;
@@ -77,6 +82,11 @@ enum PreparedReply {
 enum NativeEvent {
     Online,
     Offline,
+    TerminalActivity {
+        lease: Arc<AtomicBool>,
+        frame: TerminalActivityFrame,
+    },
+    TerminalActivityEnded(Arc<AtomicBool>),
     Volumes(WindowSnapshot),
     EarlierTerminal {
         revision: u64,
@@ -185,9 +195,14 @@ struct FullConfirmation {
 
 pub(super) struct DesktopHost {
     display: WindowMount,
-    start: Option<(PathBuf, PathBuf)>,
+    directory: PathBuf,
+    daemon: PathBuf,
+    window: Option<WindowId>,
     worker: Option<Worker>,
     connected: bool,
+    foreground: bool,
+    activity: Option<Arc<AtomicBool>>,
+    next_notification: Duration,
     pending_capture: Option<PendingCapture>,
     pending_send: Option<(WindowId, ProcInstance)>,
     pending_configure: Option<(WindowId, ProcInstance, RunMode)>,
@@ -229,9 +244,14 @@ impl DesktopHost {
     ) -> Self {
         Self {
             display,
-            start: Some((directory, daemon)),
+            directory,
+            daemon,
+            window: None,
             worker: None,
             connected: false,
+            foreground: false,
+            activity: None,
+            next_notification: Duration::ZERO,
             pending_capture: None,
             pending_send: None,
             pending_configure: None,
@@ -247,41 +267,59 @@ impl DesktopHost {
         octoii_ui::chrome::sync_selection(&self.display, app, window)
     }
 
+    fn bind_window(&mut self, app: &mut App, window: Option<WindowId>) -> Result<(), AppError> {
+        if self.window == window {
+            return Ok(());
+        }
+        self.worker = None;
+        if let Some(previous) = self.window.filter(|id| app.runtime().window(*id).is_some()) {
+            self.event(app, previous, NativeEvent::Offline)?;
+        } else {
+            self.connected = false;
+            self.activity = None;
+            self.control = None;
+            self.pending_capture = None;
+            self.pending_send = None;
+            self.pending_configure = None;
+            self.full_confirmation = None;
+        }
+        self.window = window;
+        if window.is_some() {
+            match Worker::start(
+                self.directory.clone(),
+                self.daemon.clone(),
+                app.runtime().module_dispatcher(),
+            ) {
+                Ok(worker) => self.worker = Some(worker),
+                Err(error) => eprintln!("octoii-desktop: display connection unavailable: {error}"),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn tick(
         &mut self,
         app: &mut App,
         window: Option<WindowId>,
         frames: &ShellFrames<'_>,
         inspect_actions: bool,
+        foreground: bool,
     ) -> Result<Option<Duration>, AppError> {
+        self.bind_window(app, window)?;
+        self.foreground = foreground;
         let Some(window) = window else {
-            self.control = None;
-            self.full_confirmation = None;
-            if let Some(worker) = &self.worker {
-                worker.terminal.send_if_modified(|current| {
-                    if current.pane.take().is_none() {
-                        return false;
-                    }
-                    current.mount = None;
-                    current.revision = current.revision.wrapping_add(1);
-                    true
-                });
-            }
             return Ok(None);
         };
-        if let Some((directory, daemon)) = self.start.take() {
-            match Worker::start(directory, daemon, app.runtime().module_dispatcher()) {
-                Ok(worker) => self.worker = Some(worker),
-                Err(error) => eprintln!("octoii-desktop: display connection unavailable: {error}"),
-            }
-        }
+        let mut activity_wake = false;
         while let Some(event) = self
             .worker
             .as_mut()
             .and_then(|worker| worker.events.try_recv().ok())
         {
+            activity_wake |= matches!(event, NativeEvent::TerminalActivity { .. });
             self.event(app, window, event)?;
         }
+        self.clear_expired_activity(app, window)?;
         self.finish_full_confirmation(app, window)?;
         let update = self.worker.as_mut().and_then(|worker| {
             if worker.terminal_updates.has_changed().unwrap_or(false) {
@@ -341,6 +379,8 @@ impl DesktopHost {
         if inspect_actions {
             self.user_actions(app, window)?;
             self.terminal_actions(app, window)?;
+        } else if activity_wake {
+            self.intent_actions(app, window)?;
         }
         if let Some(pending) = self.pending_capture.take() {
             if pending.reply.is_closed() {
@@ -537,16 +577,8 @@ impl DesktopHost {
                     self.request_model(app, window, instance, Some(selection))?;
                     continue;
                 }
-                Intent::Notify { instance, summary } => {
-                    let mut notification = LocalNotification::new(
-                        format!("proc-{}-{}", instance.proc_id, instance.instance_gen),
-                        "Octoii",
-                    );
-                    notification.body = Some(summary);
-                    notification.sound = NotificationSound::Silent;
-                    app.update_window(window, |w| {
-                        w.notify_module(ScheduleNotification(notification));
-                    })?;
+                Intent::Notify { instance, .. } => {
+                    self.notify_process(app, window, instance)?;
                     continue;
                 }
             };
@@ -586,6 +618,32 @@ impl DesktopHost {
                 self.submit_intent_action(app, window, action)?;
             }
         }
+        Ok(())
+    }
+
+    fn notify_process(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+        instance: ProcInstance,
+    ) -> Result<(), AppError> {
+        if self.clear_expired_activity(app, window)? {
+            return Ok(());
+        }
+        let now = app.runtime().now();
+        if now < self.next_notification || security_active(&self.display, app, window)? {
+            return Ok(());
+        }
+        let mut notification = LocalNotification::new(
+            format!("proc-{}-{}", instance.proc_id, instance.instance_gen),
+            "Octoii",
+        );
+        notification.body = Some("Process activity changed.".into());
+        notification.sound = NotificationSound::Silent;
+        app.update_window(window, |w| {
+            w.notify_module(ScheduleNotification(notification))
+        })?;
+        self.next_notification = now + NOTIFICATION_INTERVAL;
         Ok(())
     }
 
@@ -780,6 +838,7 @@ impl DesktopHost {
             NativeEvent::Online => self.connected = true,
             NativeEvent::Offline => {
                 self.connected = false;
+                self.clear_activity(app, window)?;
                 if let Some(pending) = self.full_confirmation.take()
                     && app.runtime().window(pending.window).is_some()
                 {
@@ -832,6 +891,36 @@ impl DesktopHost {
                     window,
                     Err(WindowError::WindowUnavailable.to_string()),
                 )?;
+            }
+            NativeEvent::TerminalActivity { lease, frame } => {
+                if self.window == Some(window) && self.connected && lease.load(Ordering::Acquire) {
+                    if matches!(frame, TerminalActivityFrame::Snapshot(_)) {
+                        self.activity = Some(lease.clone());
+                    }
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &lease))
+                    {
+                        chrome::apply_terminal_activity(
+                            &self.display,
+                            app,
+                            window,
+                            frame,
+                            self.foreground,
+                        )?;
+                    }
+                }
+            }
+            NativeEvent::TerminalActivityEnded(lease) => {
+                if self.window == Some(window)
+                    && self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &lease))
+                {
+                    self.clear_activity(app, window)?;
+                }
             }
             NativeEvent::DraftFinished(result) => {
                 octoii_ui::chrome::complete_submission(&self.display, app, window, result)?
@@ -943,6 +1032,35 @@ impl DesktopHost {
         }
         Ok(())
     }
+
+    fn clear_activity(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
+        if self.activity.take().is_some() {
+            chrome::apply_terminal_activity(
+                &self.display,
+                app,
+                window,
+                TerminalActivityFrame::Snapshot(Vec::new()),
+                self.foreground,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn clear_expired_activity(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+    ) -> Result<bool, AppError> {
+        let expired = self
+            .activity
+            .as_ref()
+            .is_some_and(|lease| !lease.load(Ordering::Acquire));
+        if expired {
+            self.clear_activity(app, window)?;
+        }
+        Ok(expired)
+    }
+
     fn apply_terminal_update(
         &mut self,
         app: &mut App,
@@ -969,13 +1087,6 @@ impl DesktopHost {
                 ControlState::Failed(WindowError::TerminalControlLost.to_string()),
             )?;
         }
-        octoii_ui::chrome::observe_terminal(
-            &self.display,
-            app,
-            window,
-            &update.pane,
-            update.snapshot.observation(),
-        )?;
         self.terminal.update(
             app,
             window,
@@ -1196,6 +1307,7 @@ async fn run_display(
                 _ = submit(directory, daemon, &credential, sender, &mut actions.queued) => {},
                 _ = sync_follow(directory, &credential, sender, &mut actions.follow) => {},
                 _ = observe_terminal(directory, &credential, sender, &mut terminal.selection) => {},
+                _ = observe_terminal_activity(directory, &credential, sender) => {},
                 _ = control_terminal(directory, &credential, sender, &mut terminal.controls) => {},
                 _ = live_entries::follow(directory, &credential, &mut live.selection, &live.publish) => {},
             }
@@ -1210,6 +1322,51 @@ async fn run_display(
             _ = stop.changed() => return,
             _ = tokio::time::sleep(RECONNECT_DELAY) => {},
         }
+    }
+}
+
+struct ActivityLease(Arc<AtomicBool>);
+
+impl Drop for ActivityLease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+async fn observe_terminal_activity(
+    directory: &Path,
+    credential: &WindowCredential,
+    sender: &WakeSender,
+) -> Result<(), WindowError> {
+    let client = OctoiiClient::window(directory, credential);
+    loop {
+        if let Ok(Ok(mut feed)) = timeout(REQUEST_TIMEOUT, client.observe_terminal_activity()).await
+            && let Ok(Ok(Some(snapshot @ TerminalActivityFrame::Snapshot(_)))) =
+                timeout(REQUEST_TIMEOUT, feed.next_frame()).await
+        {
+            let lease = ActivityLease(Arc::new(AtomicBool::new(true)));
+            sender
+                .send(NativeEvent::TerminalActivity {
+                    lease: lease.0.clone(),
+                    frame: snapshot,
+                })
+                .await?;
+            while let Ok(Some(frame)) = feed.next_frame().await {
+                sender
+                    .send(NativeEvent::TerminalActivity {
+                        lease: lease.0.clone(),
+                        frame,
+                    })
+                    .await?;
+            }
+            let ended = lease.0.clone();
+            drop(lease);
+            sender
+                .send(NativeEvent::TerminalActivityEnded(ended))
+                .await?;
+        }
+        // Activity feed failures do not reconnect the window or detach a viewer.
+        tokio::time::sleep(RECONNECT_DELAY).await;
     }
 }
 
@@ -1724,6 +1881,182 @@ async fn cli_output(directory: &Path, daemon: &Path, args: &[&str]) -> Result<Ve
 mod tests {
     use super::*;
     use octara_inspect::HeadlessDriver;
+    use octara_modules::notifications::{self, PermissionStatus};
+    use octoii_core::{
+        HostId, ProcState, SessionRecord, TerminalActivity, TerminalMetadata, TerminalNotice,
+        TerminalProgramState, TerminalProgramStatus,
+    };
+
+    fn instance(id: u8) -> ProcInstance {
+        ProcInstance {
+            proc_id: ProcId([id; 16]),
+            instance_gen: 1,
+        }
+    }
+
+    fn notification_id(target: ProcInstance) -> String {
+        format!("proc-{}-{}", target.proc_id, target.instance_gen)
+    }
+
+    #[test]
+    fn native_delivery_drops_secured_and_rate_limited_notifications() {
+        let display = WindowMount::default();
+        let notifications = notifications::mock();
+        notifications.set_permission(PermissionStatus::Granted);
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(octoii_ui::app(display.clone()).with_module(notifications.clone()))
+            .unwrap()[0];
+        let mut host = DesktopHost::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            display.clone(),
+            TerminalMount::default(),
+            false,
+        );
+        let surface = HostSecuritySurface::new(|_| octara::prelude::text("Approval"));
+        mount_security_surface(&display, driver.app_mut(), window, Some(surface)).unwrap();
+        host.notify_process(driver.app_mut(), window, instance(1))
+            .unwrap();
+        mount_security_surface(&display, driver.app_mut(), window, None).unwrap();
+        host.notify_process(driver.app_mut(), window, instance(2))
+            .unwrap();
+        host.notify_process(driver.app_mut(), window, instance(3))
+            .unwrap();
+        assert!(!notifications.delivered(&notification_id(instance(1))));
+        assert!(notifications.delivered(&notification_id(instance(2))));
+        assert!(!notifications.delivered(&notification_id(instance(3))));
+
+        driver.advance_to(NOTIFICATION_INTERVAL).unwrap();
+        assert!(!notifications.delivered(&notification_id(instance(1))));
+        assert!(!notifications.delivered(&notification_id(instance(3))));
+        host.notify_process(driver.app_mut(), window, instance(4))
+            .unwrap();
+        assert!(notifications.delivered(&notification_id(instance(4))));
+    }
+
+    #[test]
+    fn native_activity_wakes_without_a_viewer_and_fences_reconnect_replay() {
+        let display = WindowMount::default();
+        let notifications = notifications::mock();
+        notifications.set_permission(PermissionStatus::Granted);
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(octoii_ui::app(display.clone()).with_module(notifications.clone()))
+            .unwrap()[0];
+        let mut host = DesktopHost::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            display.clone(),
+            TerminalMount::default(),
+            false,
+        );
+        let session = SessionId([2; 16]);
+        let target = instance(1);
+        chrome::update(
+            &display,
+            driver.app_mut(),
+            window,
+            WindowSnapshot {
+                sessions: vec![SessionRecord {
+                    id: session,
+                    workspace: WorkspaceId([3; 16]),
+                    title: "Test".into(),
+                    created_ms: 0,
+                }],
+                processes: vec![ProcRecord {
+                    id: target.proc_id,
+                    instance_gen: target.instance_gen,
+                    display_ref: "p1".into(),
+                    alias: None,
+                    session_id: session,
+                    kind: Default::default(),
+                    spawned_by: None,
+                    host: HostId([4; 32]),
+                    driver: DriverKind::Pty { agent: None },
+                    account_source: Default::default(),
+                    access_mode: Default::default(),
+                    work_mode: Default::default(),
+                    state: ProcState::Running,
+                    cwd_hint: String::new(),
+                    created_ms: 0,
+                    exited_ms: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let snapshot = TerminalActivityFrame::Snapshot(vec![TerminalActivity {
+            target,
+            session,
+            boundary: None,
+            metadata: TerminalMetadata {
+                status: Some(TerminalProgramStatus {
+                    state: TerminalProgramState::Blocked,
+                    summary: "program text".into(),
+                }),
+                ..Default::default()
+            },
+        }]);
+        let notice = TerminalActivityFrame::Notification(TerminalNotice {
+            target,
+            session,
+            title: Some("untrusted title".into()),
+            body: "untrusted body".into(),
+        });
+        let send =
+            |host: &mut DesktopHost, driver: &mut HeadlessDriver, lease: &ActivityLease, frame| {
+                host.event(
+                    driver.app_mut(),
+                    window,
+                    NativeEvent::TerminalActivity {
+                        lease: lease.0.clone(),
+                        frame,
+                    },
+                )
+                .unwrap();
+            };
+        host.window = Some(window);
+        host.event(driver.app_mut(), window, NativeEvent::Online)
+            .unwrap();
+        let old = ActivityLease(Arc::new(AtomicBool::new(true)));
+        host.event(
+            driver.app_mut(),
+            WindowId::default(),
+            NativeEvent::TerminalActivity {
+                lease: old.0.clone(),
+                frame: snapshot.clone(),
+            },
+        )
+        .unwrap();
+        assert!(host.activity.is_none());
+        send(&mut host, &mut driver, &old, snapshot.clone());
+        send(&mut host, &mut driver, &old, notice.clone());
+        let old_lease = old.0.clone();
+        drop(old);
+        host.intent_actions(driver.app_mut(), window).unwrap();
+        assert!(host.activity.is_none());
+        assert!(!notifications.delivered(&notification_id(target)));
+
+        let fresh = ActivityLease(Arc::new(AtomicBool::new(true)));
+        send(&mut host, &mut driver, &fresh, snapshot);
+        host.event(
+            driver.app_mut(),
+            window,
+            NativeEvent::TerminalActivityEnded(old_lease),
+        )
+        .unwrap();
+        assert!(
+            host.activity
+                .as_ref()
+                .is_some_and(|lease| Arc::ptr_eq(lease, &fresh.0))
+        );
+        host.intent_actions(driver.app_mut(), window).unwrap();
+        assert!(!notifications.delivered(&notification_id(target)));
+        send(&mut host, &mut driver, &fresh, notice);
+        host.intent_actions(driver.app_mut(), window).unwrap();
+        assert!(notifications.delivered(&notification_id(target)));
+    }
 
     #[test]
     fn dismissed_full_confirmation_drops_late_biometric_result() {

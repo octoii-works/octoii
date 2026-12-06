@@ -1,7 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use octoii_core::{
-    BlockReason, DriverKind, ProcId, ProcKind, ProcRecord, ProcState, SessionRecord, WorkspaceId,
+    BlockReason, DriverKind, ProcId, ProcKind, ProcRecord, ProcState, SessionRecord,
+    TerminalActivity, TerminalMetadata, TerminalProgramState, TerminalProgramStatus,
+    TerminalProgress, TerminalProgressState, TerminalShellBoundary, WorkspaceId,
 };
 
 use super::*;
@@ -46,7 +48,7 @@ struct Fixture {
     sequence: u64,
     sessions: Vec<SessionRecord>,
     procs: Vec<ProcRecord>,
-    terminal: BTreeMap<(HostId, ProcInstance), TerminalObservation<'static>>,
+    terminal: BTreeMap<ProcInstance, TerminalPresentation>,
 }
 
 impl Fixture {
@@ -266,11 +268,21 @@ fn radar_edges_compare_borrowed_publications_and_ignore_stale_instances() {
     let before = fixture.clone();
     fixture.sequence += 1;
     fixture.terminal.insert(
-        (LOCAL, instance),
-        TerminalObservation {
-            status: OscStatus::Blocked,
-            summary: "approval\nrequest",
-            cwd: None,
+        instance,
+        TerminalPresentation {
+            activity: TerminalActivity {
+                target: instance,
+                session: FIRST,
+                metadata: TerminalMetadata {
+                    status: Some(TerminalProgramStatus {
+                        state: TerminalProgramState::Blocked,
+                        summary: "approval\nrequest".into(),
+                    }),
+                    ..TerminalMetadata::default()
+                },
+                boundary: None,
+            },
+            notice: None,
         },
     );
     let now = fixture.catalog();
@@ -278,7 +290,7 @@ fn radar_edges_compare_borrowed_publications_and_ignore_stale_instances() {
         host: LOCAL,
         instance,
         status: RadarStatus::Blocked,
-        summary: "approval request".into(),
+        summary: "Blocked".into(),
     };
     assert_eq!(
         radar_notifications(Some(before.catalog()), now, None),
@@ -310,7 +322,6 @@ fn radar_edges_compare_borrowed_publications_and_ignore_stale_instances() {
     let counts = fixture.catalog().radar_counts();
     assert_eq!(counts.working, 1);
     assert_eq!(counts.blocked + counts.done, 0);
-    assert!("ordinary screen text".parse::<OscStatus>().is_err());
 }
 
 #[test]
@@ -605,11 +616,18 @@ fn mode_presets_and_new_tabs_use_the_current_workspaces_preferences_and_director
     let instance = fixture.add(LOCAL, FIRST, 1, ProcState::Running);
     fixture.procs[0].access_mode = AccessMode::Ask;
     fixture.terminal.insert(
-        (LOCAL, instance),
-        TerminalObservation {
-            status: OscStatus::Clear,
-            summary: "",
-            cwd: Some("/work/live"),
+        instance,
+        TerminalPresentation {
+            activity: TerminalActivity {
+                target: instance,
+                session: FIRST,
+                metadata: TerminalMetadata {
+                    cwd: Some("/work/live".into()),
+                    ..TerminalMetadata::default()
+                },
+                boundary: None,
+            },
+            notice: None,
         },
     );
     let catalog = fixture.catalog();
@@ -837,4 +855,114 @@ fn undo_close_keeps_edits_made_after_the_close() {
             .collect::<Vec<_>>(),
         [a, b, c]
     );
+}
+
+#[test]
+fn terminal_activity_authority_and_notification_details_are_independent() {
+    let mut fixture = Fixture::new();
+    let instance = fixture.add(LOCAL, FIRST, 7, ProcState::Running);
+    let mut terminal = TerminalPresentation {
+        activity: TerminalActivity {
+            target: instance,
+            session: FIRST,
+            metadata: TerminalMetadata {
+                status: Some(TerminalProgramStatus {
+                    state: TerminalProgramState::Working,
+                    summary: "Running the parser".into(),
+                }),
+                progress: Some(TerminalProgress {
+                    state: TerminalProgressState::Error,
+                    percent: Some(61),
+                }),
+                ..TerminalMetadata::default()
+            },
+            boundary: Some(TerminalShellBoundary::CommandFinished { exit_code: Some(0) }),
+        },
+        notice: Some("Background \n checkpoint".into()),
+    };
+    let mut window = WindowState::default();
+    let mut check = |terminal: &TerminalPresentation, expected, note: &str| {
+        fixture.terminal.insert(instance, terminal.clone());
+        let catalog = fixture.catalog();
+        assert_eq!(catalog.status(&fixture.procs[0]), expected);
+        let sidebar = window.navigation(catalog, &RadarFilter::default());
+        assert_eq!(items(&sidebar)[0].summary, note);
+        run(&mut window, &fixture, Action::RadarToggle);
+        let radar = window.navigation(catalog, &RadarFilter::default());
+        if expected != RadarStatus::Idle {
+            assert_eq!(
+                items(&radar)[0].summary,
+                format!("{note} · Background checkpoint"),
+            );
+        }
+        window.close_overlay();
+    };
+    check(&terminal, RadarStatus::Working, "Running the parser");
+    terminal.activity.metadata.status = None;
+    check(
+        &terminal,
+        RadarStatus::Error,
+        "Terminal progress failed · 61%",
+    );
+    for (state, expected, note) in [
+        (
+            TerminalProgressState::Normal,
+            RadarStatus::Working,
+            "Terminal progress · 61%",
+        ),
+        (
+            TerminalProgressState::Indeterminate,
+            RadarStatus::Working,
+            "Terminal progress",
+        ),
+        (
+            TerminalProgressState::Paused,
+            RadarStatus::Blocked,
+            "Terminal progress paused · 61%",
+        ),
+        (
+            TerminalProgressState::Clear,
+            RadarStatus::Done,
+            "Command completed",
+        ),
+    ] {
+        terminal.activity.metadata.progress = Some(TerminalProgress {
+            state,
+            percent: Some(61),
+        });
+        check(&terminal, expected, note);
+    }
+    terminal.activity.boundary = Some(TerminalShellBoundary::CommandFinished {
+        exit_code: Some(42),
+    });
+    check(
+        &terminal,
+        RadarStatus::Error,
+        "Command exited with status 42",
+    );
+    terminal.activity.boundary = Some(TerminalShellBoundary::PromptStart);
+    check(&terminal, RadarStatus::Idle, "Shell prompt");
+    terminal.activity.boundary = Some(TerminalShellBoundary::CommandStart);
+    check(&terminal, RadarStatus::Idle, "Shell prompt");
+    terminal.activity.boundary = Some(TerminalShellBoundary::CommandExecuted);
+    check(&terminal, RadarStatus::Working, "Command running");
+    terminal.activity.boundary = None;
+    check(&terminal, RadarStatus::Working, "Working");
+    assert_eq!(fixture.procs[0].state, ProcState::Running);
+
+    fixture.procs[0].state = blocked("Waiting for approval");
+    fixture
+        .terminal
+        .get_mut(&instance)
+        .unwrap()
+        .activity
+        .metadata
+        .status = Some(TerminalProgramStatus {
+        state: TerminalProgramState::Working,
+        summary: "Still running".into(),
+    });
+    let catalog = fixture.catalog();
+    let row = window.navigation(catalog, &RadarFilter::default());
+    assert_eq!(items(&row)[0].status, RadarStatus::Blocked);
+    assert_eq!(items(&row)[0].summary, "Waiting for approval");
 }

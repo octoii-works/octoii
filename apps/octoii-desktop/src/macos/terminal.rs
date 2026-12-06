@@ -19,10 +19,7 @@ use octara::{
     },
     runtime::WindowId,
 };
-use octoii_core::{
-    BlockRef, TerminalAttachment, TerminalFrame, TerminalKey, TerminalMetadata,
-    TerminalProgramState,
-};
+use octoii_core::{BlockRef, TerminalAttachment, TerminalFrame, TerminalKey, TerminalMetadata};
 use octoii_term::{
     PtySize,
     vt::{
@@ -30,7 +27,6 @@ use octoii_term::{
         Vt, VtBackendError, VtBackendKind, VtRenderRow, VtRenderUpdate,
     },
 };
-use octoii_ui::model::OscStatus;
 
 /// Local connection identity. A new observer stream always receives a new fence,
 /// even when the authority reuses IDs after a restart.
@@ -204,26 +200,6 @@ impl EnvKey for TerminalSelectionKey {
 }
 
 impl TerminalSnapshot {
-    /// Display hints from OSC 7501 and OSC 7 on the current observer stream.
-    /// `Clear` carries a directory hint when no program status is set.
-    pub(super) fn observation(&self) -> Option<(OscStatus, &str, Option<&str>)> {
-        let Self::Live(screen) = self else {
-            return None;
-        };
-        let cwd = screen.metadata.cwd.as_deref();
-        let Some(status) = screen.metadata.status.as_ref() else {
-            return cwd.map(|cwd| (OscStatus::Clear, "", Some(cwd)));
-        };
-        let state = match status.state {
-            TerminalProgramState::Working => OscStatus::Working,
-            TerminalProgramState::Blocked => OscStatus::Blocked,
-            TerminalProgramState::Idle => OscStatus::Idle,
-            TerminalProgramState::Done => OscStatus::Done,
-            TerminalProgramState::Error => OscStatus::Error,
-        };
-        Some((state, &status.summary, cwd))
-    }
-
     pub(super) fn view(&self) -> El {
         let pane = vstack().grow(1.0).basis(0).min_width(0).min_height(0);
         match self {
@@ -627,34 +603,30 @@ mod tests {
 
     #[test]
     fn authoritative_metadata_keeps_the_grid_and_byte_fence() {
-        use octoii_core::TerminalProgramStatus;
+        use octoii_core::{
+            TerminalProgramState, TerminalProgramStatus, TerminalProgress, TerminalProgressState,
+        };
 
         let mut terminal =
             TerminalPresentation::start(&attachment(b"blocked".to_vec(), 7)).unwrap();
         let fence = terminal.fence();
-        let before = terminal.snapshot();
-        assert_eq!(before.observation(), None);
-        let hint = TerminalFrame::Metadata(TerminalMetadata {
+        let before = screen(&terminal);
+        assert_eq!(*before.metadata, TerminalMetadata::default());
+        let metadata = TerminalMetadata {
             cwd: Some("file:///tmp/project".into()),
             status: Some(TerminalProgramStatus {
                 state: TerminalProgramState::Blocked,
                 summary: "Needs approval".into(),
             }),
-        });
-        assert_eq!(terminal.apply(&fence, &hint), FrameOutcome::Applied);
-        let blocked = terminal.snapshot();
-        assert_eq!(
-            blocked.observation(),
-            Some((
-                OscStatus::Blocked,
-                "Needs approval",
-                Some("file:///tmp/project")
-            ))
-        );
-        let (TerminalSnapshot::Live(before), TerminalSnapshot::Live(blocked)) = (before, blocked)
-        else {
-            panic!("expected live screens");
+            progress: Some(TerminalProgress {
+                state: TerminalProgressState::Paused,
+                percent: Some(40),
+            }),
         };
+        let hint = TerminalFrame::Metadata(metadata.clone());
+        assert_eq!(terminal.apply(&fence, &hint), FrameOutcome::Applied);
+        let blocked = screen(&terminal);
+        assert_eq!(*blocked.metadata, metadata);
         assert!(Arc::ptr_eq(&before.rows, &blocked.rows));
         assert_eq!(
             terminal.apply(&fence, &data(7, b"!")),
@@ -664,7 +636,7 @@ mod tests {
             terminal.apply(&fence, &TerminalFrame::ResyncRequired),
             FrameOutcome::NeedsRejoin
         );
-        assert_eq!(terminal.snapshot().observation(), None);
+        assert_eq!(terminal.snapshot(), TerminalSnapshot::NeedsRejoin);
         assert_eq!(terminal.apply(&fence, &hint), FrameOutcome::NeedsRejoin);
     }
 

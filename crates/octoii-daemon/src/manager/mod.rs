@@ -42,6 +42,7 @@ use crate::{
 pub(crate) mod drivers;
 mod pty_snapshots;
 mod state;
+mod terminal_activity;
 #[cfg(test)]
 mod test_hub;
 use drivers::{profiles, pty, remote_receiver, terminal};
@@ -120,6 +121,7 @@ struct State {
     store: StateStore,
     pty: pty::PtyDriver,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
+    terminal_activity: terminal_activity::ActivityHub,
     index: EntryIndex,
     delivery: delivery::DeliveryPoll,
     exec_receivers: remote_receiver::ExecReceivers,
@@ -189,6 +191,7 @@ impl ProcManager {
                 store,
                 pty,
                 terms: BTreeMap::new(),
+                terminal_activity: terminal_activity::ActivityHub::default(),
                 index: EntryIndex::default(),
                 delivery: delivery::DeliveryPoll::default(),
                 exec_receivers: remote_receiver::ExecReceivers::default(),

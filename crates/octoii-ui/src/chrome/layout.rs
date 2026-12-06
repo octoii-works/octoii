@@ -19,25 +19,11 @@ impl Shell {
                                 .find(|proc| proc.session_id == id)
                                 .map_or(self.host, |proc| proc.host);
                             let title = catalog.session_title(host, id).unwrap_or(&row.title);
-                            let attention = snapshot
-                                .processes
-                                .iter()
-                                .filter(|proc| proc.session_id == id)
-                                .map(|proc| catalog.status(proc))
-                                .find(|status| {
-                                    matches!(
-                                        status,
-                                        crate::model::RadarStatus::Blocked
-                                            | crate::model::RadarStatus::Error
-                                    )
-                                });
-                            Some((
-                                id,
-                                Choice::new(attention.map_or_else(
-                                    || title.into(),
-                                    |status| format!("{title} · {}", status.label()),
-                                )),
-                            ))
+                            let label = catalog.tab_summary(host, id).map_or_else(
+                                || title.to_owned(),
+                                |summary| format!("{title} · {summary}"),
+                            );
+                            Some((id, Choice::new(label)))
                         })
                         .collect::<Vec<_>>()
                 })
@@ -765,17 +751,5 @@ struct PeekKey {
 impl std::fmt::Display for PeekKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("peek")
-    }
-}
-
-pub(super) fn proc_status(state: &octoii_core::ProcState) -> crate::model::RadarStatus {
-    use crate::model::RadarStatus;
-    use octoii_core::ProcState;
-    match state {
-        ProcState::Starting | ProcState::Running => RadarStatus::Working,
-        ProcState::Blocked { .. } | ProcState::NeedsHandoff { .. } => RadarStatus::Blocked,
-        ProcState::Exited { code: Some(0) } => RadarStatus::Done,
-        ProcState::Idle => RadarStatus::Idle,
-        _ => RadarStatus::Error,
     }
 }
