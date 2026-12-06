@@ -351,6 +351,7 @@ impl Shell {
         let icon = match data.kind {
             BlockKind::Terminal(_) => "Terminal",
             BlockKind::Agent(_) => "Agent",
+            BlockKind::Browser(_) => "Browser",
             _ => "Block",
         };
         let title = data

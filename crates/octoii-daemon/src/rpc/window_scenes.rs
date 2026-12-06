@@ -254,19 +254,6 @@ mod tests {
             runtime.open_block(&human, foreign, target.clone()).await,
             Err(WindowError::UnknownBlock)
         );
-        for browser in [
-            id.as_str(),
-            "https://127.0.0.1:3000",
-            "file:///tmp/preview.html",
-        ] {
-            assert_eq!(
-                runtime
-                    .open_block(&human, session, BlockTarget::Browser(browser.into()))
-                    .await,
-                Err(WindowError::UnknownBlock)
-            );
-        }
-
         drop(runtime);
         let reopened = ProcManager::open(&profile, socket, None).await.unwrap();
         let persisted = reopened.open_block(&human, session, target).await.unwrap();

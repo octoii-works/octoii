@@ -1,4 +1,6 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod browser;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod commands;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod config;
@@ -42,6 +44,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Open, observe, and control browser sessions.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Browser(browser::BrowserArgs),
     /// Check the script configuration or submit an edit for review.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Config(config::ConfigArgs),
@@ -180,6 +185,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Exec(args) => args.run().await,
         Command::Daemon(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Browser(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

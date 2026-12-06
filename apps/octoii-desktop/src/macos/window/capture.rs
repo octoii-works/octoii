@@ -625,20 +625,18 @@ mod tests {
         };
         use serde_json::json;
 
-        let display = WindowMount::default()
-            .with_terminal(|_, _| {
-                vstack()
-                    .width(80.)
-                    .height(80.)
-                    .background(Color::from_rgb8(255, 0, 0))
-                    .child(
-                        vstack()
-                            .sensitive()
-                            .size(30.)
-                            .background(Color::from_rgb8(255, 128, 0)),
-                    )
-            })
-            .with_browser(crate::macos::browser::view);
+        let display = WindowMount::default().with_terminal(|_, _| {
+            vstack()
+                .width(80.)
+                .height(80.)
+                .background(Color::from_rgb8(255, 0, 0))
+                .child(
+                    vstack()
+                        .sensitive()
+                        .size(30.)
+                        .background(Color::from_rgb8(255, 128, 0)),
+                )
+        });
         let app = octoii_ui::app(display.clone())
             .with_module(octara_modules::webview::mock())
             .map_windows(|window| {
@@ -662,17 +660,12 @@ mod tests {
         ] {
             let kind = match id {
                 2 => json!({"terminal": vec![id;16]}),
-                3 => json!({"browser": format!("{id:064x}")}),
                 _ => json!({"scene": format!("scene-{id}")}),
             };
-            let body = if id == 3 {
-                "The approved Browser provider published this document.".to_owned()
-            } else {
-                json!({
+            let body = json!({
                     "format": "octara.scene/1",
                     "nodes": [{"content": {"kind": "box"}, "style": {"width": 80, "height": 80, "background": color}}]
-                }).to_string()
-            };
+                }).to_string();
             let block: MountedBlock = serde_json::from_value(json!({
                 "pane": {
                     "block": {"session_id": vec![id;16], "id": vec![id;16]},

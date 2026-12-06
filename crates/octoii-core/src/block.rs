@@ -93,7 +93,7 @@ pub enum BlockKind {
     File(FileRef),
     Artifact(String),
     Scene(String),
-    Browser(String),
+    Browser(crate::browser::BrowserHandle),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

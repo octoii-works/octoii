@@ -31,6 +31,7 @@ fn terminal(id: u8) -> MountedBlock {
         },
         title: format!("Terminal {id}"),
         text: None,
+        browser: None,
     }
 }
 

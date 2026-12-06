@@ -16,6 +16,7 @@ harnesses = [
 ]
 
 [dependencies]
+url = "=2.5.9"
 blake3.workspace = true
 bytes.workspace = true
 ed25519-dalek.workspace = true
@@ -35,6 +36,9 @@ tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 octara.workspace = true
 mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
 octoii-e2ee.workspace = true

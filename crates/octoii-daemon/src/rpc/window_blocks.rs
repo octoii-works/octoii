@@ -44,9 +44,6 @@ impl ProcManager {
         session: SessionId,
         target: BlockTarget,
     ) -> Result<MountedBlock> {
-        if let BlockTarget::Browser(id) = &target {
-            return self.open_preview(principal, session, id).await;
-        }
         let state = self.state.lock().await;
         state
             .kernel
@@ -121,7 +118,6 @@ impl ProcManager {
                     .ok_or(WindowError::UnknownBlock)
             }
             BlockTarget::Scene(id) => state.read_scene(principal, session, &id, self.now()).await,
-            BlockTarget::Browser(_) => unreachable!("Browser is resolved outside the state lock"),
         }
     }
 
@@ -291,9 +287,7 @@ impl ProcManager {
             | BlockKind::Diff(_)
             | BlockKind::File(_)
             | BlockKind::Scene(_) => {}
-            BlockKind::Browser(_) => {
-                state.authorize_preview_pane(principal, pane, true, self.now())?
-            }
+            BlockKind::Browser(_) => return Err(WindowError::CaptureUnavailable),
             BlockKind::Agent(_) => {
                 state
                     .kernel

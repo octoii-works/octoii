@@ -2,7 +2,10 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::secrets::Redacted;
+use crate::{
+    browser::{BrowserError, BrowserOwner},
+    secrets::Redacted,
+};
 
 use super::{
     AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, ProcRef, SessionId, WorkMode,
@@ -53,11 +56,13 @@ pub enum Capability {
     Schedule,
     ReadProfiles,
     CaptureTerminal,
-    ReadPreview,
+    BrowserRead,
     CapturePreview,
     RequestPeerChange,
     RequestScriptChange,
     WriteMemory,
+    BrowserOpen,
+    BrowserAct,
 }
 
 impl Capability {
@@ -74,6 +79,8 @@ impl Capability {
                 | Self::RequestPeerChange
                 | Self::RequestScriptChange
                 | Self::WriteMemory
+                | Self::BrowserOpen
+                | Self::BrowserAct
         )
     }
 }
@@ -186,10 +193,15 @@ pub enum Operation {
     UiOpen(SessionId),
     UiShot(SessionId),
     CaptureTerminal(SessionId, ProcInstance),
-    ReadPreview(SessionId, ProcInstance),
-    CapturePreview(SessionId, ProcInstance),
     ReadMemory,
     WriteMemory,
+    BrowserOpen(SessionId),
+    BrowserList(SessionId),
+    BrowserRead(SessionId, BrowserOwner),
+    BrowserAct(SessionId, BrowserOwner),
+    BrowserCapture(SessionId, BrowserOwner),
+    BrowserManage(SessionId),
+    BrowserEval(SessionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -250,6 +262,8 @@ pub enum GateError {
     Persistence(String),
     #[error("the process table failed state verification: {0}")]
     InvalidSnapshot(String),
+    #[error(transparent)]
+    Browser(#[from] BrowserError),
 }
 
 pub struct Gate;
@@ -393,14 +407,26 @@ impl Gate {
             Operation::CaptureTerminal(session, target) => {
                 (Capability::CaptureTerminal, Some(target), Some(session))
             }
-            Operation::ReadPreview(session, target) => {
-                (Capability::ReadPreview, Some(target), Some(session))
-            }
-            Operation::CapturePreview(session, target) => {
-                (Capability::CapturePreview, Some(target), Some(session))
-            }
             Operation::ReadMemory => (Capability::ReadMemory, None, None),
             Operation::WriteMemory => (Capability::WriteMemory, None, None),
+            Operation::BrowserOpen(session) => (Capability::BrowserOpen, None, Some(session)),
+            Operation::BrowserList(session) => (Capability::BrowserRead, None, Some(session)),
+            Operation::BrowserRead(session, BrowserOwner::Proc(owner))
+                if owner == actor.instance() =>
+            {
+                (Capability::BrowserRead, None, Some(session))
+            }
+            Operation::BrowserAct(session, BrowserOwner::Proc(owner))
+                if owner == actor.instance() =>
+            {
+                (Capability::BrowserAct, None, Some(session))
+            }
+            Operation::BrowserCapture(session, BrowserOwner::Proc(owner))
+                if owner == actor.instance() =>
+            {
+                Self::require(actor, claims, Capability::BrowserRead)?;
+                (Capability::CapturePreview, None, Some(session))
+            }
             _ => return Err(GateError::Unauthorized),
         };
         Self::require(actor, claims, capability)?;
@@ -421,11 +447,7 @@ impl Gate {
             }
             let scoped = matches!(
                 capability,
-                Capability::ReadProcess
-                    | Capability::SendInput
-                    | Capability::CaptureTerminal
-                    | Capability::ReadPreview
-                    | Capability::CapturePreview
+                Capability::ReadProcess | Capability::SendInput | Capability::CaptureTerminal
             );
             if scoped && !owned {
                 return Err(GateError::Unauthorized);

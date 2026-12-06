@@ -38,6 +38,8 @@ use crate::{
 };
 mod approval_commands;
 mod artifacts;
+mod browser_auth;
+pub(crate) mod browser_port;
 pub(crate) mod drivers;
 mod host_catalog;
 mod idle;
@@ -56,6 +58,7 @@ pub(crate) mod test_hub;
 mod upgrade;
 mod wake;
 mod worktrees;
+use browser_auth::browser_unavailable;
 use drivers::{profiles, pty, remote_receiver, terminal};
 
 use {
@@ -79,8 +82,6 @@ mod remote_terminal_golden;
 pub(crate) mod tool_gateway;
 #[path = "../rpc/window_blocks.rs"]
 mod window_blocks;
-#[path = "../rpc/window_previews.rs"]
-mod window_previews;
 #[path = "../rpc/window_scenes.rs"]
 mod window_scenes;
 use tool_gateway::ToolGateway;
@@ -132,6 +133,7 @@ pub(crate) struct ActiveTerminal {
 
 struct State {
     kernel: Kernel,
+    window: Weak<crate::rpc::window::WindowService>,
     host_directory: crate::exec_peer::HostDirectory,
     mesh_endpoint: Option<crate::exec_peer::ExecEndpoint>,
     peer_grants: octoii_runtime::ExecPeerGrants,
@@ -217,6 +219,7 @@ impl ProcManager {
         let state = Rc::new_cyclic(|weak| {
             Mutex::new(State {
                 kernel,
+                window: Weak::new(),
                 profile_root: directory.clone(),
                 applied_script_graph: None,
                 script_retry_ms: 0,
@@ -266,6 +269,10 @@ impl ProcManager {
 
     pub(crate) fn exec_endpoint(&self) -> Option<&crate::exec_peer::ExecEndpoint> {
         self.exec_endpoint.as_ref()
+    }
+
+    pub(crate) async fn install_window(&self, window: &Rc<crate::rpc::window::WindowService>) {
+        self.state.lock().await.window = Rc::downgrade(window);
     }
 
     fn now(&self) -> u64 {
@@ -443,6 +450,19 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::Browser { request } => {
+                let window = self
+                    .state
+                    .lock()
+                    .await
+                    .window
+                    .upgrade()
+                    .ok_or_else(browser_unavailable)?;
+                window
+                    .browser(principal, request)
+                    .await
+                    .map(SyscallReply::Browser)
+            }
             Syscall::Preferences => {
                 let state = self.state.lock().await;
                 state

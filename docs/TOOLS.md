@@ -19,9 +19,18 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
 | `tools.script.edit` | Submit a confined TypeScript edit for exact human review. |
+| `tools.browser.open`, `tools.browser.observe`, `tools.browser.act`, `tools.browser.close`, `tools.browser.list` | Open, inspect, control and release Client Browser handles within the caller’s grants. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
 Scene publication takes `{ title, content: { kind: "scene", packet } }`. The returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
+
+## Client Browser
+
+`octoii browser open --client <url>` opens a native pane. Use `browser observe <handle> --json` for the current page and stable element refs. Pass `--after <cursor>` for subsequent diagnostics. Use `browser act <handle> click <ref>` to apply a typed operation. Open, read, and act have separate Proc grants. An Agent’s window opens without taking focus. Taking human control or switching to a named persistent profile blocks Agent mutations immediately. Cookie access and authorization headers stay outside the Browser contract.
+
+`browser act <handle> eval <expression>` is human-only. The first call returns a digest and exits 2. Review the expression, then use `browser approve-eval <handle> <digest>` to authorize that exact expression once. The bounded evaluator sees the sanitized page projection. It has no browser, network, credential, or filesystem APIs. Human uploads are limited to 128 KiB of regular files beneath the Session’s registered workspace.
+
+The native Cite gesture stages element evidence as an immutable Session artifact in the selected Agent’s draft. Sending the draft requires a separate human action. The pinned WebView does not provide a live frame to PaintedCapture, so screenshot requests fail closed. Other independently authorized Block layers remain exportable.
 
 ## Authority and receipts
 

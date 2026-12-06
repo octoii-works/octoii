@@ -1,5 +1,6 @@
 //! The native end of the resident display-server connection.
 
+mod browser_ui;
 mod capture;
 #[cfg(all(test, target_arch = "aarch64"))]
 mod frame_benchmark;
@@ -17,6 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use super::browser::BrowserMount;
 use super::live_entries::{self, HotRows, Selection as LiveSelection};
 use super::terminal::{
     ControlAction, ControlState, FrameOutcome, TerminalMount, TerminalPresentation,
@@ -86,6 +88,12 @@ enum PreparedReply {
 enum NativeEvent {
     Online,
     Offline,
+    BrowserCited {
+        pane: PaneRef,
+        handle: octoii_core::browser::BrowserHandle,
+        request_id: u64,
+        result: Result<AnchoredDraft, String>,
+    },
     ToolFinished {
         window: WindowId,
         id: u64,
@@ -150,6 +158,14 @@ struct TerminalUpdate {
 }
 
 enum UserAction {
+    Browser(octoii_core::browser::BrowserRequest),
+    BrowserCite {
+        pane: PaneRef,
+        handle: octoii_core::browser::BrowserHandle,
+        target: ProcInstance,
+        request_id: u64,
+        citation: octoii_client::browser::BrowserCitation,
+    },
     Tool {
         window: WindowId,
         call: ToolCall,
@@ -229,6 +245,8 @@ pub(super) struct DesktopHost {
     full_confirmation: Option<FullConfirmation>,
     require_biometrics: bool,
     terminal: TerminalMount,
+    browser: BrowserMount,
+    browser_tasks: browser_ui::BrowserTasks,
     control: Option<ControlHandle>,
     next_control: u64,
 }
@@ -260,6 +278,7 @@ impl DesktopHost {
         daemon: PathBuf,
         display: WindowMount,
         terminal: TerminalMount,
+        browser: BrowserMount,
         require_biometrics: bool,
     ) -> Self {
         Self {
@@ -280,6 +299,8 @@ impl DesktopHost {
             full_confirmation: None,
             require_biometrics,
             terminal,
+            browser,
+            browser_tasks: browser_ui::BrowserTasks::default(),
             control: None,
             next_control: 0,
         }
@@ -305,6 +326,7 @@ impl DesktopHost {
             self.pending_send = None;
             self.pending_configure = None;
             self.full_confirmation = None;
+            self.browser_tasks = browser_ui::BrowserTasks::default();
         }
         self.window = window;
         if window.is_some() {
@@ -344,6 +366,7 @@ impl DesktopHost {
         }
         self.clear_expired_activity(app, window)?;
         self.finish_full_confirmation(app, window)?;
+        self.poll_browser_tasks(app, window)?;
         let update = self.worker.as_mut().and_then(|worker| {
             if worker.terminal_updates.has_changed().unwrap_or(false) {
                 worker.terminal_updates.borrow_and_update().clone()
@@ -436,6 +459,7 @@ impl DesktopHost {
         Ok(reminder_wake
             .into_iter()
             .chain(self.pending_capture.is_some().then_some(PRESENT_POLL))
+            .chain(self.browser_tasks.needs_poll().then_some(PRESENT_POLL))
             .min())
     }
 
@@ -547,6 +571,15 @@ impl DesktopHost {
                             Err(WindowError::WindowUnavailable.to_string()),
                         )?;
                     }
+                    continue;
+                }
+                Intent::Browser {
+                    pane,
+                    handle,
+                    revision,
+                    action,
+                } => {
+                    self.browser_action(app, window, pane, handle, revision, action)?;
                     continue;
                 }
                 Intent::Open {
@@ -904,6 +937,7 @@ impl DesktopHost {
         match event {
             NativeEvent::Online => self.connected = true,
             NativeEvent::Offline => {
+                self.clear_browsers(app, window)?;
                 self.connected = false;
                 self.pending_reminders = None;
                 chrome::disconnect_tools(&self.display, app, window)?;
@@ -993,6 +1027,22 @@ impl DesktopHost {
             }
             NativeEvent::DraftFinished(result) => {
                 octoii_ui::chrome::complete_submission(&self.display, app, window, result)?
+            }
+            NativeEvent::BrowserCited {
+                pane,
+                handle,
+                request_id,
+                result,
+            } => {
+                chrome::complete_browser_cite(
+                    &self.display,
+                    app,
+                    window,
+                    &pane,
+                    &handle,
+                    request_id,
+                    result,
+                )?;
             }
             NativeEvent::ToolFinished {
                 window: target,
@@ -1105,6 +1155,9 @@ impl DesktopHost {
                     return Ok(());
                 }
                 match command {
+                    WindowCommand::Browser { pane, command } => {
+                        self.browser_command(app, window, pane, *command, reply)?;
+                    }
                     WindowCommand::Capture { panes } => {
                         self.pending_capture = Some(PendingCapture {
                             panes,
@@ -1836,6 +1889,32 @@ async fn submit(
     let client = OctoiiClient::window(directory, credential);
     while let Some(action) = actions.recv().await {
         let result = match action {
+            UserAction::Browser(request) => client
+                .call_syscall(Syscall::Browser { request })
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            UserAction::BrowserCite {
+                pane,
+                handle,
+                target,
+                request_id,
+                citation,
+            } => {
+                let result = client
+                    .cite_browser(pane.clone(), target, citation)
+                    .await
+                    .map_err(|error| error.to_string());
+                sender
+                    .send(NativeEvent::BrowserCited {
+                        pane,
+                        handle,
+                        request_id,
+                        result,
+                    })
+                    .await?;
+                continue;
+            }
             UserAction::Tool { window, call } => {
                 let id = call.id;
                 let result = match timeout(
@@ -2207,6 +2286,7 @@ mod tests {
             PathBuf::new(),
             display.clone(),
             TerminalMount::default(),
+            BrowserMount::default(),
             false,
         );
         host.window = Some(window);
@@ -2285,6 +2365,7 @@ mod tests {
             PathBuf::new(),
             display.clone(),
             TerminalMount::default(),
+            BrowserMount::default(),
             false,
         );
         let surface = HostSecuritySurface::new(|_| octara::prelude::text("Approval"));
@@ -2322,6 +2403,7 @@ mod tests {
             PathBuf::new(),
             display.clone(),
             TerminalMount::default(),
+            BrowserMount::default(),
             false,
         );
         let session = SessionId([2; 16]);
@@ -2445,6 +2527,7 @@ mod tests {
             PathBuf::new(),
             display.clone(),
             TerminalMount::default(),
+            BrowserMount::default(),
             false,
         );
         let surface = HostSecuritySurface::new(|_| octara::prelude::text("Touch ID"));

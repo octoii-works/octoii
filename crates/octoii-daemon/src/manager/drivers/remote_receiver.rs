@@ -29,6 +29,7 @@ type Server = ManagedExecServer<LocalExecutor, ApprovalGate, DispatchLog>;
 pub(crate) const MAX_SCOPES: usize = 32;
 pub(crate) const MAX_RECORDS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const OUTPUT_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
+const FIRST_REQUEST_LIMIT: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 pub(crate) struct ExecReceivers(BTreeMap<[u8; 16], ScopeServer>);
@@ -55,12 +56,22 @@ impl ProcManager {
                     Ok(result) => result,
                     Err(_) => return Ok(()),
                 }
+            } else if last_request == 0 {
+                match tokio::time::timeout(FIRST_REQUEST_LIMIT, connection.recv()).await {
+                    Ok(result) => result,
+                    Err(_) => return Ok(()),
+                }
             } else {
                 connection.recv().await
             };
             let Some(wire) = wire.map_err(io::Error::other)? else {
                 return Ok(());
             };
+            if last_request == 0
+                && let Some(query) = wire.strip_prefix(crate::manager::browser_port::HOST_PORT_TAG)
+            {
+                return self.serve_browser_port(connection, query).await;
+            }
             if last_request == 0
                 && let Some(request) = wire.strip_prefix(crate::manager::upgrade::RELEASE_TAG)
             {

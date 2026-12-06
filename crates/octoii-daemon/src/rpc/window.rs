@@ -30,6 +30,8 @@ use tokio::{
 };
 
 use super::window_output;
+#[path = "browser.rs"]
+mod browser;
 use crate::{
     manager::{ActiveTerminal, ProcManager, window_error},
     state::files,
@@ -46,6 +48,7 @@ pub(crate) struct WindowService {
     exports: window_output::ExportRoot,
     ticket: RefCell<Option<Ticket>>,
     display: RefCell<Option<Peer>>,
+    browsers: RefCell<browser::BrowserRegistry>,
 }
 
 struct Ticket {
@@ -74,6 +77,7 @@ impl WindowService {
             exports: window_output::ExportRoot::open(exports)?,
             ticket: RefCell::new(None),
             display: RefCell::new(None),
+            browsers: RefCell::new(browser::BrowserRegistry::new()),
         })
     }
 
@@ -169,6 +173,16 @@ impl WindowService {
                     .send_anchored_draft(draft)
                     .await
                     .map(|()| WindowResult::Ack),
+            ),
+            RpcCall::WindowBrowserCite {
+                pane,
+                target,
+                citation,
+            } if window.is_some() => RpcFrame::window(
+                self.browser_cite(pane, target, *citation)
+                    .await
+                    .map(|draft| WindowResult::BrowserDraft(Box::new(draft)))
+                    .map_err(window_error),
             ),
             RpcCall::WindowSend { target, text } if window.is_some() => RpcFrame::syscall(
                 self.runtime
@@ -475,6 +489,7 @@ impl WindowService {
         }
         .await;
         self.display.borrow_mut().take();
+        self.browsers.borrow_mut().clear();
         result
     }
 
@@ -670,11 +685,10 @@ impl WindowService {
                 }
                 Ok(())
             }
-            BlockKind::Browser(_) => {
-                self.runtime
-                    .authorize_preview_metadata(principal, pane)
-                    .await
-            }
+            BlockKind::Browser(handle) => self
+                .authorize_browser_pane(principal, handle, pane)
+                .await
+                .map_err(window_error),
             _ => {
                 self.runtime
                     .authorize_ui(principal, Operation::ReadProc(pane.owner))

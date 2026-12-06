@@ -25,7 +25,7 @@ pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
 // This byte occupies the old credential tag position. A peer using the
 // previous layout rejects it before interpreting any operation.
-const FRAME_REVISION: u8 = 7;
+const FRAME_REVISION: u8 = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -80,6 +80,7 @@ pub struct MountedBlock {
     /// Static authorized content. A Scene carries a validated `octara.scene/1` packet.
     /// Terminal and Agent Blocks use their own feeds.
     pub text: Option<String>,
+    pub browser: Option<Box<crate::browser::BrowserPane>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,7 +98,6 @@ pub enum BlockTarget {
     File(RecordedFile),
     Artifact(String),
     Scene(String),
-    Browser(String),
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -284,6 +284,7 @@ pub enum WindowResult {
     Ack,
     TerminalControl(TerminalControl),
     Model(Option<Box<ModelInfo>>),
+    BrowserDraft(Box<AnchoredDraft>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -365,6 +366,10 @@ pub enum WindowCommand {
     Capture {
         panes: Vec<PaneRef>,
     },
+    Browser {
+        pane: PaneRef,
+        command: Box<crate::browser::BrowserCommand>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -383,6 +388,7 @@ pub enum WindowReply {
         png: Vec<u8>,
     },
     Ack,
+    Browser(crate::browser::BrowserCommandResult),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -472,6 +478,11 @@ pub enum RpcCall {
     },
     WindowSendDraft {
         draft: AnchoredDraft,
+    },
+    WindowBrowserCite {
+        pane: PaneRef,
+        target: ProcInstance,
+        citation: Box<crate::browser::BrowserCitation>,
     },
     WindowControlTerminal {
         pane: PaneRef,
@@ -695,6 +706,27 @@ impl OctoiiClient {
             .into_window_result()?
         {
             WindowResult::Ack => Ok(()),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn cite_browser(
+        &self,
+        pane: PaneRef,
+        target: ProcInstance,
+        citation: crate::browser::BrowserCitation,
+    ) -> Result<AnchoredDraft, RpcClientError> {
+        match self
+            .exchange(RpcCall::WindowBrowserCite {
+                pane,
+                target,
+                citation: Box::new(citation),
+            })
+            .await?
+            .0
+            .into_window_result()?
+        {
+            WindowResult::BrowserDraft(draft) => Ok(*draft),
             _ => Err(RpcClientError::InvalidReply),
         }
     }

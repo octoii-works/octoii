@@ -35,6 +35,12 @@ When a Proc entry or tool response spills to a large artifact, the signed Sessio
 
 Authorized agents can read host profiles with `octoii peer list --json` and inspect peer status. A peer change requested by an authorized agent returns a ticket and exit code 2, including in Auto and Full mode. A human reviews the exact operation, target and authorization parameters in the host confirmation surface or with `octoii proc approve <ticket>`. Pairing still requires an SAS check. Install and upgrade verify both the release signature and the binary digest.
 
+## Preview an approved remote loopback service
+
+On the receiver, create a private `browser-ports.json` at the profile root with mode `0600`. Its array entries have `peer` (origin Host ID), `workspace` (Workspace ID), `generation`, and `port`. The receiver also requires the origin’s live workspace execution grant. Use `octoii browser open --client --session <id> --target-host <host> --port 3000 --path /` to open the preview. Closing the pane or losing the authenticated Window connection cancels the lease.
+
+HostPort serves passive GET and HEAD requests to the receiver’s `127.0.0.1`. Relative resources under the authorized path can load. Scripts, redirects, cookies, and authorization headers are excluded from this path. Ordinary Client URLs retain site behavior within the native origin policy. `BrowserLocation::Host` returns an unsupported error until the Host driver ships.
+
 ## Memory and scheduled work
 
 Builtin, Direct, and ACP receive bounded contextual Memory at turn startup. Pinned notes provide context and the remaining notes appear in a title index for later lookup. Repository scope is bound to the fingerprint captured at human workspace registration. Re-register an existing checkout to enroll its verified repository identity. Driver adapters use the Proc’s own context handoff and leave provider configuration files alone.

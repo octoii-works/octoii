@@ -4887,6 +4887,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -4899,6 +4900,9 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mdns-sd",
  "nix",
  "noq",
@@ -4932,6 +4936,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
  "zeroize",
 ]
 

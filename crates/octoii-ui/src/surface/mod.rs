@@ -32,7 +32,7 @@ pub(crate) fn render(
                 .render(b, pane.block.session_id, instance, shell),
             None => text("Agent unavailable"),
         },
-        BlockKind::Browser(_) => browser::view(mounted, host.browser()),
+        BlockKind::Browser(_) => browser::view(b, shell, mounted, host.browser()),
         _ => mounted.map_or_else(
             || text("Block unavailable"),
             |block| doc::DocBlock::mounted(b, block),

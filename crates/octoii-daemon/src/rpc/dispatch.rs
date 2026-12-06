@@ -158,7 +158,8 @@ fn display_tool(call: &Syscall) -> bool {
 
     matches!(
         call,
-        Syscall::Memory { .. }
+        Syscall::Browser { .. }
+            | Syscall::Memory { .. }
             | Syscall::Preferences
             | Syscall::ApprovedConfig
             | Syscall::ApproveConfig { .. }

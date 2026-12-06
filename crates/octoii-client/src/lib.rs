@@ -1,4 +1,5 @@
 //! Agent-OS client protocol and scoped read projections.
+pub mod browser;
 pub mod ipc;
 pub mod projection;
 #[cfg(unix)]

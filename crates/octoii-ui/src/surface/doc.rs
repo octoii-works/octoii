@@ -1445,6 +1445,7 @@ pub(super) mod tests {
             },
             title: path.into(),
             text: Some("+fn 日本語() {}\n".into()),
+            browser: None,
         };
         chrome::display_command(
             &mount,

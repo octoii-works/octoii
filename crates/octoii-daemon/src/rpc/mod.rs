@@ -53,6 +53,7 @@ impl RpcServer {
             .map_err(service_error)?;
         let runtime = Rc::new(runtime);
         let window = Rc::new(WindowService::open(directory, runtime.clone())?);
+        runtime.install_window(&window).await;
         Ok(Self {
             listener,
             runtime,

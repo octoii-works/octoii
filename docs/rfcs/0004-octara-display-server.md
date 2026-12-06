@@ -89,7 +89,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | `octoii ui action <action> [json]` | 受控窗口命令 `chrome.focus` 和 `chrome.follow` | `view:write`；Agent 调用默认 `focus = false` |
 | `octoii ui shot [path]` | 将冻结帧中的图层按 `BlockRef` 逐层授权并重合成 PNG；可指定单一 Block 或在 Slice 4 导出获权混合视图 | 见 3.2 节逐层权限交集规则；指定导出路径时另验输出路径写权限 |
 
-Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目录权限为 `0700`。记录为权限 `0600` 的 JSON 文件，文件名取该文件原始字节的 BLAKE3 十六进制摘要并加 `.json`。记录字段为 `session`、`proc`、`instance_gen`、`title`、`socket`、`content_blake3` 和可选的 `allow_capture`。前两个字段使用 Session 和 Proc 的完整十六进制 ID。宿主批准的同目录 Unix socket 在连接后发送一个大端 `u32` 长度及对应的 UTF-8 文档，最多 32 KiB。CLI 使用 `octoii ui open browser --session <id> --target <manifest-digest>`。打开时校验文档摘要和 `preview:read`，截屏还需记录允许与主体具备 `preview:capture`。移除记录即拒绝后续打开与截屏。
+Browser Pane 通过 `octoii browser open --client` 创建，并绑定当前已认证的 Window 和 Session。Agent 只能控制自己创建且无人接管的临时窗格。浏览器截图必须同时通过 `preview:capture` 和 PaintedCapture 图层授权。当前原生 WebView 的独立图层不提供可重组像素，因此浏览器截图请求会返回不可用。
 
 ### 3.2 五条安全与体验硬约束
 

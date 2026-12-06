@@ -23,6 +23,11 @@ const MAX_SOURCE: usize = 64 * 1024;
 const MAX_RESULT: usize = 20_000;
 const MAX_CALLS: usize = 32;
 const FUNCTIONS: &[&str] = &[
+    "browser.open",
+    "browser.observe",
+    "browser.act",
+    "browser.close",
+    "browser.list",
     "proc.spawn",
     "proc.send",
     "proc.wait",
@@ -42,7 +47,7 @@ const FUNCTIONS: &[&str] = &[
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request, tools.schedule.request, tools.script.edit and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.browser.open, tools.browser.observe, tools.browser.act, tools.browser.close, tools.browser.list, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request, tools.schedule.request, tools.script.edit and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -194,6 +199,22 @@ impl ToolGateway {
             .await
             .kernel
             .authorize(&self.principal, Operation::ReadProc(owner), now_ms)?;
+        if let Some(method) = function.strip_prefix("browser.") {
+            let args: Value = serde_json::from_str(args).map_err(host_error)?;
+            let request = serde_json::from_value(Value::Object(serde_json::Map::from_iter([(
+                method.to_string(),
+                args,
+            )])))
+            .map_err(host_error)?;
+            let window = state
+                .lock()
+                .await
+                .window
+                .upgrade()
+                .ok_or_else(super::browser_unavailable)?;
+            let result = Box::pin(window.browser(&self.principal, request)).await?;
+            return serde_json::to_string(&result).map_err(host_error);
+        }
         if function == "view.open" {
             return state
                 .lock()

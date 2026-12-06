@@ -43,6 +43,7 @@ struct ConnectedDesktop {
     daemon: PathBuf,
     display: octoii_ui::chrome::WindowMount,
     terminal: terminal::TerminalMount,
+    browser: browser::BrowserMount,
     require_biometrics: bool,
 }
 
@@ -54,6 +55,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         daemon,
         display,
         terminal,
+        browser,
         require_biometrics,
     } = connect(options)?;
     let desktop = window::DesktopHost::new(
@@ -61,6 +63,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         daemon,
         display,
         terminal,
+        browser,
         require_biometrics,
     );
     let memory = WindowMemory::for_launch(directory);
@@ -134,13 +137,17 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
             .require_biometrics;
 
     let terminal = terminal::TerminalMount::default();
+    let browser = browser::BrowserMount::for_host(host);
     let display = octoii_ui::chrome::WindowMount::default()
         .with_host(host)
         .with_terminal({
             let terminal = terminal.clone();
             move |b, pane| terminal.mount(b, pane)
         })
-        .with_browser(browser::view);
+        .with_browser({
+            let browser = browser.clone();
+            move |b, pane, configuration| browser.view(b, pane, configuration)
+        });
     let application = init_config::add_menu(
         octoii_ui::app(display.clone()),
         &display,
@@ -158,6 +165,7 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
         daemon,
         display,
         terminal,
+        browser,
         require_biometrics,
     })
 }

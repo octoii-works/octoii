@@ -13,6 +13,7 @@ fn artifact(id: u8, text: &str) -> MountedBlock {
             },
             "title": format!("Report {id}"),
             "text": text,
+            "browser": null,
         })).unwrap()
 }
 
@@ -787,4 +788,418 @@ fn terminal_notice_is_generic_background_only_and_never_focuses_a_pane() {
             }));
         })
         .unwrap();
+}
+
+fn browser_fixture(
+    target: octoii_core::browser::BrowserTarget,
+) -> (MountedBlock, MountedBlock, ProcRecord) {
+    use octoii_core::{
+        AccessMode, DriverKind, ProcId, ProcKind, ProcState, WorkMode,
+        browser::{BrowserHandle, BrowserOwner, BrowserProfile},
+    };
+
+    let session = SessionId([17; 16]);
+    let process = ProcRecord {
+        id: ProcId([18; 16]),
+        instance_gen: 4,
+        display_ref: "agent".into(),
+        name: None,
+        depth: 0,
+        budget: Default::default(),
+        isolation: Default::default(),
+        session_id: session,
+        kind: ProcKind::Agent,
+        spawned_by: None,
+        host: HostId([0; 32]),
+        driver: DriverKind::Builtin,
+        provider_binding: None,
+        account_source: Default::default(),
+        access_mode: AccessMode::Ask,
+        work_mode: WorkMode::Execute,
+        state: ProcState::Idle,
+        cwd_hint: String::new(),
+        created_ms: 0,
+        exited_ms: None,
+    };
+    let mut agent = artifact(17, "");
+    agent.pane.kind = BlockKind::Agent(process.id);
+    agent.pane.block = BlockRef::for_kind(session, &agent.pane.kind);
+    agent.pane.owner = process.instance();
+    agent.text = None;
+
+    let handle = BrowserHandle {
+        session,
+        id: [19; 16],
+    };
+    let mut browser = artifact(17, "");
+    browser.pane.kind = BlockKind::Browser(handle);
+    browser.pane.block = BlockRef::for_kind(session, &browser.pane.kind);
+    browser.pane.owner = process.instance();
+    browser.title = "Browser".into();
+    browser.text = None;
+    browser.browser = Some(Box::new(BrowserPane {
+        handle,
+        native_url: "http://127.0.0.1:40000/private-mount-token".into(),
+        target,
+        profile: BrowserProfile::Ephemeral,
+        viewport: None,
+        created_by: BrowserOwner::Proc(process.instance()),
+        controller: BrowserOwner::Proc(process.instance()),
+        revision: 1,
+        capture: false,
+    }));
+    (agent, browser, process)
+}
+
+#[test]
+fn browser_background_mount_and_toolbar_updates_preserve_focus_and_redact_the_tunnel() {
+    use octara::Redacted;
+    use octoii_core::browser::{BrowserOwner, BrowserTarget};
+    use std::cell::Cell;
+
+    let target = BrowserTarget::HostPort {
+        host: HostId([22; 32]),
+        port: 8080,
+        path: "/docs".into(),
+    };
+    let (agent, browser, _) = browser_fixture(target);
+    let mounts = Rc::new(Cell::new(0));
+    let display = WindowMount::default().with_browser({
+        let mounts = mounts.clone();
+        move |_, _, _| {
+            mounts.set(mounts.get() + 1);
+            vstack().test_id("browser-native-mock")
+        }
+    });
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    let command = |driver: &mut HeadlessDriver, command| {
+        display_command(&display, driver.app_mut(), window, command).unwrap()
+    };
+    command(
+        &mut driver,
+        WindowCommand::Open {
+            block: agent.clone(),
+            place: BlockPlacement::Replace,
+            scope: None,
+            focus: false,
+        },
+    );
+    let (_, focused) = command(
+        &mut driver,
+        WindowCommand::Open {
+            block: browser.clone(),
+            place: BlockPlacement::Replace,
+            scope: None,
+            focus: true,
+        },
+    );
+    assert!(!focused);
+    let (WindowReply::Status(status), _) = command(&mut driver, WindowCommand::Status) else {
+        panic!("expected active panes")
+    };
+    assert_eq!(status.pane, Some(agent.pane));
+    assert_eq!(status.panes.len(), 2);
+    assert_eq!(mounts.get(), 1);
+    assert!(matches!(
+        capture_pane(&display, driver.app_mut(), window, &browser.pane),
+        Err(WindowError::CaptureUnavailable)
+    ));
+
+    let mut configuration = *browser.browser.clone().unwrap();
+    let handle = configuration.handle;
+    press(
+        &mut driver,
+        window,
+        &pane_test_id("browser-ownership", &browser.pane),
+    );
+    assert!(
+        matches!(take_intent(&display, driver.app_mut(), window).unwrap(),
+        Some(Intent::Browser { handle: target, revision: 1, action: BrowserAction::TakeControl, .. }) if target == handle)
+    );
+    configuration.controller = BrowserOwner::Human;
+    configuration.revision = 2;
+    assert!(
+        update_browser_pane(
+            &display,
+            driver.app_mut(),
+            window,
+            &browser.pane,
+            configuration
+        )
+        .unwrap()
+    );
+    let mut navigation = BrowserPresentation {
+        revision: 1,
+        address: Redacted::new("http://127.0.0.1:40000/private-mount-token".into()),
+        can_go_back: true,
+        ..Default::default()
+    };
+    assert!(
+        !update_browser_presentation(
+            &display,
+            driver.app_mut(),
+            window,
+            &browser.pane,
+            &handle,
+            navigation.clone()
+        )
+        .unwrap()
+    );
+    navigation.revision = 2;
+    assert!(
+        update_browser_presentation(
+            &display,
+            driver.app_mut(),
+            window,
+            &browser.pane,
+            &handle,
+            navigation
+        )
+        .unwrap()
+    );
+    assert_eq!(mounts.get(), 1);
+    let tree = driver.app().runtime().window(window).unwrap().tree();
+    let [address] = tree.test_ids(&pane_test_id("browser-address", &browser.pane)) else {
+        panic!("missing browser address")
+    };
+    let address = tree
+        .editor(*address)
+        .expect("browser address editor")
+        .value();
+    assert!(address.ends_with(":8080/docs"));
+    assert!(!address.contains("private-mount-token"));
+    press(
+        &mut driver,
+        window,
+        &pane_test_id("browser-back", &browser.pane),
+    );
+    assert!(
+        matches!(take_intent(&display, driver.app_mut(), window).unwrap(),
+        Some(Intent::Browser { pane, handle: target, revision: 2, action: BrowserAction::Back }) if pane == browser.pane && target == handle)
+    );
+    press(
+        &mut driver,
+        window,
+        &format!("block-close-{}", browser.pane.block),
+    );
+    assert_eq!(
+        mounted_browsers(&display, driver.app_mut(), window).unwrap(),
+        vec![]
+    );
+    assert!(
+        matches!(take_intent(&display, driver.app_mut(), window).unwrap(),
+        Some(Intent::Browser { pane, handle: target, revision: 2, action: BrowserAction::Close }) if pane == browser.pane && target == handle)
+    );
+    assert!(
+        take_intent(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn browser_cite_stages_only_the_current_verified_artifact_until_the_human_sends() {
+    use octoii_core::{SessionRecord, browser::BrowserTarget};
+
+    let (agent, browser, process) =
+        browser_fixture(BrowserTarget::Url("https://example.test/".into()));
+    let session = process.session_id;
+    let composer = process.instance();
+    let handle = browser.browser.as_deref().unwrap().handle;
+    let display = WindowMount::default().with_browser(|_, _, _| vstack());
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    update(
+        &display,
+        driver.app_mut(),
+        window,
+        WindowSnapshot {
+            sessions: vec![SessionRecord {
+                id: session,
+                workspace: WorkspaceId([1; 16]),
+                title: "Cite browser".into(),
+                created_ms: 0,
+            }],
+            processes: vec![process],
+            ..WindowSnapshot::default()
+        },
+    )
+    .unwrap();
+    for (block, place) in [
+        (agent, BlockPlacement::Replace),
+        (browser.clone(), BlockPlacement::Right),
+    ] {
+        display_command(
+            &display,
+            driver.app_mut(),
+            window,
+            WindowCommand::Open {
+                block,
+                place,
+                scope: None,
+                focus: false,
+            },
+        )
+        .unwrap();
+    }
+    while let Some(intent) = take_intent(&display, driver.app_mut(), window).unwrap() {
+        assert!(!matches!(intent, Intent::Browser { .. }));
+    }
+    press(
+        &mut driver,
+        window,
+        &pane_test_id("browser-cite", &browser.pane),
+    );
+    let intent = take_intent(&display, driver.app_mut(), window).unwrap();
+    let Some(Intent::Browser {
+        pane,
+        handle: requested,
+        revision: 1,
+        action:
+            BrowserAction::BeginCite {
+                composer: destination,
+                request_id,
+            },
+    }) = intent
+    else {
+        panic!("missing Cite intent: {intent:?}")
+    };
+    assert_eq!(pane, browser.pane);
+    assert_eq!(requested, handle);
+    assert_eq!(destination, composer);
+
+    let mut evidence = artifact(17, "Selected element");
+    evidence.pane.owner = composer;
+    evidence.pane.block = BlockRef::for_kind(session, &evidence.pane.kind);
+    let draft = AnchoredDraft::cite(&evidence, CiteRange { start: 0, end: 16 }).unwrap();
+    assert!(
+        !complete_browser_cite(
+            &display,
+            driver.app_mut(),
+            window,
+            &pane,
+            &handle,
+            request_id + 1,
+            Ok(draft.clone())
+        )
+        .unwrap()
+    );
+    assert!(
+        take_submission(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        complete_browser_cite(
+            &display,
+            driver.app_mut(),
+            window,
+            &pane,
+            &handle,
+            request_id,
+            Ok(draft.clone())
+        )
+        .unwrap()
+    );
+    assert!(
+        !complete_browser_cite(
+            &display,
+            driver.app_mut(),
+            window,
+            &pane,
+            &handle,
+            request_id,
+            Ok(draft.clone())
+        )
+        .unwrap()
+    );
+    assert!(
+        take_submission(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_none()
+    );
+    press(&mut driver, window, "draft-send");
+    assert_eq!(
+        take_submission(&display, driver.app_mut(), window)
+            .unwrap()
+            .as_deref(),
+        Some(&draft)
+    );
+    assert!(
+        take_submission(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn browser_in_another_session_stays_background_and_remote_close_has_no_echo() {
+    use octoii_core::browser::BrowserTarget;
+
+    let (_, browser, _) = browser_fixture(BrowserTarget::Url("https://example.test/".into()));
+    let foreground = artifact(40, "The selected session");
+    let handle = browser.browser.as_deref().unwrap().handle;
+    let display =
+        WindowMount::default().with_browser(|_, _, _| vstack().test_id("invisible-browser"));
+    let mut driver = HeadlessDriver::default();
+    let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+    for (block, place) in [
+        (foreground.clone(), BlockPlacement::Replace),
+        (browser.clone(), BlockPlacement::Peek),
+    ] {
+        let (_, focus) = display_command(
+            &display,
+            driver.app_mut(),
+            window,
+            WindowCommand::Open {
+                block,
+                place,
+                scope: None,
+                focus: false,
+            },
+        )
+        .unwrap();
+        assert!(!focus);
+    }
+    let (WindowReply::Status(status), _) =
+        display_command(&display, driver.app_mut(), window, WindowCommand::Status).unwrap()
+    else {
+        panic!("expected display status")
+    };
+    assert_eq!(status.pane, Some(foreground.pane));
+    assert!(
+        driver
+            .app()
+            .runtime()
+            .window(window)
+            .unwrap()
+            .tree()
+            .test_ids("invisible-browser")
+            .is_empty()
+    );
+    assert_eq!(
+        mounted_browsers(&display, driver.app_mut(), window).unwrap(),
+        vec![(browser.pane.clone(), handle)]
+    );
+    let stale = BrowserHandle {
+        id: [99; 16],
+        ..handle
+    };
+    assert!(
+        !remove_browser_pane(&display, driver.app_mut(), window, &browser.pane, &stale).unwrap()
+    );
+    assert!(
+        remove_browser_pane(&display, driver.app_mut(), window, &browser.pane, &handle).unwrap()
+    );
+    assert!(
+        mounted_browsers(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        take_intent(&display, driver.app_mut(), window)
+            .unwrap()
+            .is_none()
+    );
 }

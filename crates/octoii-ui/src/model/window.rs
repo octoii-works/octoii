@@ -71,6 +71,55 @@ impl WindowState {
         self.overlay = None;
     }
 
+    #[cfg(unix)]
+    pub(crate) fn open_background_session(&mut self, session: SessionId) {
+        if !self.open_sessions.contains(&session) {
+            self.open_sessions.push(session);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn remove_browser(&mut self, handle: octoii_core::browser::BrowserHandle) {
+        let block = octoii_core::BlockRef::for_kind(handle.session, &BlockKind::Browser(handle));
+        if self
+            .peek
+            .as_ref()
+            .is_some_and(|peek| peek.content.block == block)
+        {
+            self.peek = None;
+        }
+        let Some((index, id)) = self.layouts.iter().enumerate().find_map(|(index, layout)| {
+            layout
+                .tree
+                .panes()
+                .into_iter()
+                .find(|pane| pane.content.block == block)
+                .map(|pane| (index, pane.id))
+        }) else {
+            return;
+        };
+        let tab = &mut self.layouts[index];
+        if let Some((tree, _, _)) = tab.tree.clone().remove(id) {
+            if let Some(tree) = tree {
+                if tab.focused == id {
+                    tab.focused = tree.first_pane();
+                }
+                tab.tree = tree;
+            } else {
+                let session = tab.session;
+                self.layouts.remove(index);
+                self.open_sessions.retain(|open| *open != session);
+                if self.active_session == Some(session) {
+                    self.active_session = self.open_sessions.last().copied();
+                    self.empty_session = None;
+                }
+            }
+        }
+        if self.zoom == Some(id) {
+            self.zoom = None;
+        }
+    }
+
     /// Mounts a block already resolved by the host into this window's selected layout.
     pub(crate) fn mount_resolved(
         &mut self,
@@ -612,10 +661,10 @@ impl WindowState {
             pane,
             restore,
         };
-        let effect = closed
-            .pane
-            .content
-            .instance
+        let browser = matches!(closed.pane.content.kind, BlockKind::Browser(_));
+        let effect = (!browser)
+            .then_some(closed.pane.content.instance)
+            .flatten()
             .and_then(|instance| catalog.process(closed.host, instance))
             .filter(|proc| proc.session_id == closed.session && live(proc))
             .filter(|proc| {
@@ -637,8 +686,10 @@ impl WindowState {
             self.active_session = self.open_sessions.last().copied();
             self.empty_session = None;
         }
-        self.closed_history.push_front(closed);
-        self.closed_history.truncate(CLOSED_HISTORY_LIMIT);
+        if !browser {
+            self.closed_history.push_front(closed);
+            self.closed_history.truncate(CLOSED_HISTORY_LIMIT);
+        }
         self.zoom = None;
         Ok(effect)
     }

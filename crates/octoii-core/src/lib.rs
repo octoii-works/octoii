@@ -2,6 +2,7 @@
 
 pub mod approval;
 pub mod block;
+pub mod browser;
 pub mod declarations;
 pub mod driver;
 pub mod entry;

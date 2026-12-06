@@ -60,6 +60,7 @@ impl StateStore {
         Ok(Some(MountedBlock {
             title,
             text: Some(packet),
+            browser: None,
             pane: PaneRef {
                 block: BlockRef::for_kind(session, &kind),
                 kind,

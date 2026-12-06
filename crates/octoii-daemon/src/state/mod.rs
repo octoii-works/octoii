@@ -117,6 +117,60 @@ pub(crate) struct LocalBinding {
 }
 
 impl StateStore {
+    pub(crate) async fn browser_block(
+        &self,
+        session: SessionId,
+        kind: BlockKind,
+        owner: ProcInstance,
+        browser: octoii_client::browser::BrowserPane,
+    ) -> Result<MountedBlock> {
+        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
+        Ok(MountedBlock {
+            pane: PaneRef {
+                block: BlockRef::for_kind(session, &kind),
+                kind,
+                owner,
+                source_cursor: view.cursor().clone(),
+                recorded: None,
+            },
+            title: "Browser".into(),
+            text: None,
+            browser: Some(Box::new(browser)),
+        })
+    }
+
+    pub(crate) async fn record_browser_citation(
+        &self,
+        target: &ProcRecord,
+        text: String,
+    ) -> Result<octoii_client::rpc::AnchoredDraft> {
+        use octoii_client::rpc::{AnchoredDraft, CiteRange};
+
+        let session = target.session_id;
+        let id = format!("browser-cite-{}", hex::encode(rand::random::<[u8; 16]>()));
+        let key = StoreKey::Artifact(id.as_bytes()).encode();
+        let end = u32::try_from(text.len()).map_err(host_error)?;
+        let artifact = HostArtifact {
+            owner: target.instance(),
+            title: "Browser citation".into(),
+            text,
+        };
+        self.commit(
+            Volume::Session(session.0),
+            vec![
+                WriteOp::ExpectAbsent { key: key.clone() },
+                put(key, &artifact)?,
+            ],
+        )
+        .await?;
+        let block = self
+            .controlled_artifact(session, &id)
+            .await?
+            .ok_or_else(|| invalid_store("browser citation unavailable"))?;
+        AnchoredDraft::cite(&block, CiteRange { start: 0, end })
+            .ok_or_else(|| invalid_store("invalid browser citation"))
+    }
+
     pub(crate) async fn controlled_artifact(
         &self,
         session_id: SessionId,
@@ -155,6 +209,7 @@ impl StateStore {
             },
             title,
             text: Some(text),
+            browser: None,
         }))
     }
 
@@ -180,6 +235,7 @@ impl StateStore {
                 recorded: None,
             },
             text: None,
+            browser: None,
         })
     }
 
@@ -254,6 +310,7 @@ impl StateStore {
                 },
                 title: file.path,
                 text: Some(patch.after),
+                browser: None,
             }));
         }
         let mut text = String::new();
@@ -288,6 +345,7 @@ impl StateStore {
             },
             title: file.path,
             text: Some(text),
+            browser: None,
         }))
     }
 

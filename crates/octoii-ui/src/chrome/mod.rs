@@ -10,10 +10,12 @@ use std::{
 
 use octara::{App, AppError, prelude::*, tree::NodeId};
 use octara_kit::{ControlSize, OverlayExt, SheetEdge, button, text_field};
+use octoii_client::browser::BrowserPane;
 use octoii_client::rpc::{
     AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, ModelInfo, ModelSelection, MountedBlock,
     PaneRef, WindowCommand, WindowError, WindowMode, WindowReply, WindowSnapshot, WindowStatus,
 };
+use octoii_core::browser::BrowserHandle;
 use octoii_core::{BlockKind, BlockRef, HostId, ProcInstance, ProcRecord, SessionId, WorkspaceId};
 
 use crate::{
@@ -32,6 +34,12 @@ use crate::{
 
 mod tools;
 pub use tools::{ToolCall, complete_tool, disconnect_tools, publish_schedules};
+mod browser;
+pub(crate) use browser::may_release;
+pub use browser::{
+    BrowserAction, BrowserPresentation, complete_browser_cite, mounted_browsers,
+    remove_browser_pane, update_browser_pane, update_browser_presentation,
+};
 
 pub(crate) const PANE: &str = "document-pane";
 pub(crate) const REGION: &str = "document-region";
@@ -85,6 +93,9 @@ impl State {
         focus: bool,
         host: HostId,
     ) -> Result<(), WindowError> {
+        if matches!(block.pane.kind, BlockKind::Browser(_)) || block.browser.is_some() {
+            return self.put_browser(block, place, focus, host);
+        }
         let content = PaneContent {
             block: block.pane.block,
             kind: block.pane.kind.clone(),
@@ -174,6 +185,7 @@ pub(crate) struct Shell {
     pub(crate) picker_selection: Signal<usize>,
     document: AgentDocument,
     selection: Signal<Option<AnchoredDraft>>,
+    pub(crate) browser_ui: Signal<browser::BrowserUi>,
     draft: Signal<Option<Arc<AnchoredDraft>>>,
     comment: Signal<String>,
     submission: Signal<Submission>,
@@ -238,6 +250,12 @@ impl Submission {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Intent {
     Tool(ToolCall),
+    Browser {
+        pane: PaneRef,
+        handle: BrowserHandle,
+        revision: u64,
+        action: BrowserAction,
+    },
     Open {
         session: SessionId,
         target: BlockTarget,
@@ -281,7 +299,7 @@ pub struct WindowMount {
 }
 
 pub(crate) type TerminalRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El;
-pub(crate) type BrowserRenderer = dyn Fn(&str) -> El;
+pub(crate) type BrowserRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef, &BrowserPane) -> El;
 
 impl Default for WindowMount {
     fn default() -> Self {
@@ -303,7 +321,10 @@ impl WindowMount {
         self
     }
 
-    pub fn with_browser(mut self, renderer: impl Fn(&str) -> El + 'static) -> Self {
+    pub fn with_browser(
+        mut self,
+        renderer: impl for<'a> Fn(&mut BuildCx<'a>, &PaneRef, &BrowserPane) -> El + 'static,
+    ) -> Self {
         self.browser = Some(Rc::new(renderer));
         self
     }
@@ -340,6 +361,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         picker_selection: b.signal(0),
         document: AgentDocument::new(b, snapshot, intent),
         selection: b.signal(None),
+        browser_ui: b.signal(browser::BrowserUi::default()),
         draft: b.signal(None),
         comment: b.signal(String::new()),
         submission: b.signal(Submission::Idle),
@@ -943,9 +965,23 @@ pub fn display_command(
                 if scope.is_some_and(|session| block.pane.block.session_id != session) {
                     return Err(WindowError::Unauthorized);
                 }
+                let browser_open = matches!(block.pane.kind, BlockKind::Browser(_));
+                let focus = if browser_open {
+                    let configuration = browser::valid_mount(&block)?;
+                    let focus = focus
+                        && configuration.controller == octoii_core::browser::BrowserOwner::Human;
+                    if state.browser_mounts().contains_key(&block.pane.block)
+                        && !browser::update_browser(shell, w, &block.pane, configuration.clone())
+                    {
+                        return Err(WindowError::PaneChanged);
+                    }
+                    focus
+                } else {
+                    focus
+                };
                 state.put(block, place, focus, shell.host)?;
                 state.check_scope(scope)?;
-                if place == BlockPlacement::Peek {
+                if place == BlockPlacement::Peek && (!browser_open || focus) {
                     shell.close_tool_peek(w);
                 }
                 focus
@@ -1003,7 +1039,25 @@ pub fn display_command(
                 false
             }
             WindowCommand::Capture { .. } => return Err(WindowError::CaptureUnavailable),
+            WindowCommand::Browser { pane, command } => {
+                let octoii_client::browser::BrowserCommand::Update(configuration) = *command else {
+                    return Ok((
+                        WindowReply::Browser(Err(
+                            octoii_core::browser::BrowserError::ClientUnavailable,
+                        )),
+                        false,
+                    ));
+                };
+                if !browser::update_browser(shell, w, &pane, configuration) {
+                    return Err(WindowError::PaneChanged);
+                }
+                return Ok((
+                    WindowReply::Browser(Ok(octoii_client::browser::BrowserCommandReply::Ack)),
+                    false,
+                ));
+            }
         };
+        shell.sync_browsers(w, state.browser_mounts());
         w.set_if_changed(shell.state, state);
         w.set_if_changed(shell.selection, None);
         // A modal host surface retains its input focus until authorized dismissal.
@@ -1190,13 +1244,27 @@ pub fn take_intent(
         return Ok(None);
     };
     app.update_window(window, |w| {
+        let browsers = w.with(shell.state, State::browser_mounts);
+        if w.with(shell.state, |state| {
+            state
+                .blocks
+                .iter()
+                .any(|(key, block)| block.browser.is_some() && !browsers.contains_key(key))
+        }) {
+            let mut state = w.get(shell.state);
+            state
+                .blocks
+                .retain(|key, block| block.browser.is_none() || browsers.contains_key(key));
+            w.set_if_changed(shell.state, state);
+        }
+        shell.sync_browsers(w, browsers);
         if let Some(intent) = w.get(shell.intent) {
             w.set(shell.intent, None);
             return Some(intent);
         }
         shell
-            .take_tool(w)
-            .map(Intent::Tool)
+            .take_browser_intent(w)
+            .or_else(|| shell.take_tool(w).map(Intent::Tool))
             .or_else(|| shell.take_notification(w))
     })
 }
@@ -1335,6 +1403,9 @@ pub fn capture_pane(
         })
         .map_err(host_error)?;
     let artifact = artifact.ok_or(WindowError::PaneChanged)?;
+    if matches!(pane.kind, BlockKind::Browser(_)) {
+        return Err(WindowError::CaptureUnavailable);
+    }
     let runtime = app.runtime();
     let window = runtime
         .window(window_id)
