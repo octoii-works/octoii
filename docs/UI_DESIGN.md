@@ -1,6 +1,6 @@
 # Octoii UI Design
 
-Octoii delivers a unified, calm, native Apple-ecosystem experience across macOS, iPadOS, and iOS on `octara 0.7.0` (`octara-kit`, Phosphor Icons, Continuous Squircle geometry, OKLCH themes, Liquid Glass, and native vibrancy). [Architecture](ARCHITECTURE.md) owns rendering and host boundaries; [Display Server RFC](rfcs/0004-octara-display-server.md) owns authenticated Blocks; [Unified Shell RFC](rfcs/0006-unified-shell-and-directives.md) owns actions and directives; [RFC-0007](rfcs/0007-browser-and-headless-operations.md) and [RFC-0008](rfcs/0008-memory-mesh-mobile-and-extensibility.md) own browser, memory, mesh, mobile, and schedules.
+Octoii delivers a unified, calm, native Apple-ecosystem experience across macOS, iPadOS, and iOS on `octara 0.7.0` (`octara-kit`, Phosphor Icons, Continuous Squircle geometry, OKLCH themes, Liquid Glass, and native vibrancy). [Architecture](ARCHITECTURE.md) owns rendering and host boundaries; [Display Server RFC](rfcs/0004-octara-display-server.md) owns authenticated Blocks; [Unified Shell RFC](rfcs/0006-unified-shell-and-directives.md) owns actions and directives; [RFC-0007](rfcs/0007-browser-and-headless-operations.md) and [RFC-0008](rfcs/0008-memory-mesh-mobile-and-extensibility.md) own browser, memory, mesh, mobile, and schedules; [RFC-0009](rfcs/0009-apple-native-glass-ui-and-settings.md) specifies the Phase 5C Apple-native Glass UI, dedicated Settings window, and macOS/iOS parity plan.
 
 ---
 
