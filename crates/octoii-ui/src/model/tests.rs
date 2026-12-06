@@ -188,7 +188,7 @@ fn navigation_has_one_row_per_tab_or_unmounted_proc_and_radar_prunes_in_place() 
         FIRST,
         catalog.content(catalog.process(LOCAL, needs_review).unwrap()),
     );
-    let tab = window.active_tab().unwrap().id;
+    let tab = window.active_layout().unwrap().session;
     run(
         &mut window,
         &fixture,
@@ -203,7 +203,10 @@ fn navigation_has_one_row_per_tab_or_unmounted_proc_and_radar_prunes_in_place() 
     assert_eq!(items(&all).len(), 4);
     assert_eq!(
         all[0].workspaces[0].items[0].target,
-        NavTarget::Tab { tab, pane: working }
+        NavTarget::Session {
+            session: tab,
+            pane: working
+        }
     );
 
     run(&mut window, &fixture, Action::RadarToggle);
@@ -220,7 +223,13 @@ fn navigation_has_one_row_per_tab_or_unmounted_proc_and_radar_prunes_in_place() 
     );
     assert_eq!(filtered[0].workspaces.len(), 1);
     let listed = items(&filtered);
-    assert_eq!(listed[0].target, NavTarget::Tab { tab, pane: review });
+    assert_eq!(
+        listed[0].target,
+        NavTarget::Session {
+            session: tab,
+            pane: review
+        }
+    );
     assert_eq!(listed[0].summary, "Needs review");
     assert_eq!(listed[1].status, RadarStatus::Error);
     assert_eq!(catalog.radar_counts().active(), 3);
@@ -340,13 +349,13 @@ fn chrome_modes_route_the_left_button_and_radar_to_a_single_surface() {
         }
     );
     assert_eq!(window.overlay(), None);
-    run(&mut window, &fixture, Action::StageToggle);
-    run(&mut window, &fixture, Action::StageFollow { enabled: true });
-    assert_eq!(window.chrome(), ChromeMode::Stage { follow: true });
+    run(&mut window, &fixture, Action::FocusToggle);
+    run(&mut window, &fixture, Action::FocusFollow { enabled: true });
+    assert_eq!(window.chrome(), ChromeMode::Focus { follow: true });
     assert_eq!(window.chrome().left_button(), None);
     run(&mut window, &fixture, Action::RadarToggle);
     assert_eq!(window.overlay(), None);
-    run(&mut window, &fixture, Action::StageToggle);
+    run(&mut window, &fixture, Action::FocusToggle);
     assert_eq!(window.chrome(), ChromeMode::TopTabs);
 }
 
@@ -423,16 +432,19 @@ fn split_operations_restore_exact_layout_and_do_not_overwrite_other_windows() {
             ratio: SplitRatio::new(6_000).unwrap(),
         },
     );
-    let spec = window.active_tab().unwrap().tree.layout_spec();
+    let spec = window.active_layout().unwrap().tree.layout_spec();
     assert!(
         matches!(spec, LayoutSpec::Horizontal { ref second, .. } if matches!(second.as_ref(),
         LayoutSpec::Vertical { ratio, .. } if ratio.basis_points() == 6_000))
     );
+    assert_eq!(other.zoomed_pane(), Some(other_pane));
+    assert_eq!(other.focused_pane().unwrap().id, other_pane);
     other
         .open_layout(fixture.catalog(), LOCAL, FIRST, None, spec.clone())
         .unwrap();
-    assert_eq!(other.active_tab().unwrap().tree.layout_spec(), spec);
-    assert_eq!(other.tabs()[0].focused().id, other_pane);
+    assert_eq!(other.active_layout().unwrap().tree.layout_spec(), spec);
+    assert_eq!(other.open_sessions(), &[FIRST]);
+    assert_eq!(other.layouts().len(), 1);
 
     run(&mut window, &fixture, Action::Balance);
     run(
@@ -443,30 +455,33 @@ fn split_operations_restore_exact_layout_and_do_not_overwrite_other_windows() {
             second: b,
         },
     );
-    let tab = window.active_tab().unwrap().id;
+    let tab = window.active_layout().unwrap().session;
     run(
         &mut window,
         &fixture,
         Action::Activate {
-            target: NavTarget::Tab { tab, pane: b },
+            target: NavTarget::Session {
+                session: tab,
+                pane: b,
+            },
         },
     );
     run(&mut window, &fixture, Action::Zoom);
-    let before = window.active_tab().unwrap().tree.clone();
+    let before = window.active_layout().unwrap().tree.clone();
     assert_eq!(run(&mut window, &fixture, Action::ClosePane), None);
-    assert!(window.active_tab().unwrap().tree.pane(b).is_none());
+    assert!(window.active_layout().unwrap().tree.pane(b).is_none());
     assert!(window.zoomed_pane().is_none());
     assert!(
         matches!(run(&mut window, &fixture, Action::UndoClose), Some(HostEffect::FocusBlock { pane, .. }) if pane == b)
     );
-    assert_eq!(window.active_tab().unwrap().tree, before);
+    assert_eq!(window.active_layout().unwrap().tree, before);
     assert!(
         matches!(run(&mut window, &fixture, Action::FocusNext), Some(HostEffect::FocusBlock { pane, .. }) if pane == a)
     );
     assert!(
         matches!(run(&mut window, &fixture, Action::FocusPrevious), Some(HostEffect::FocusBlock { pane, .. }) if pane == b)
     );
-    assert_eq!(other.active_tab().unwrap().tree.layout_spec(), spec);
+    assert_eq!(other.active_layout().unwrap().tree.layout_spec(), spec);
 }
 
 #[test]
@@ -485,7 +500,7 @@ fn live_close_detaches_idle_close_is_local_and_history_is_bounded() {
             instance: live
         })
     );
-    assert!(window.tabs().is_empty());
+    assert!(window.layouts().is_empty());
     assert_eq!(window.closed_count(), 1);
     run(&mut window, &fixture, Action::UndoClose);
     assert!(!window.focused_pane().unwrap().scroll.follow_tail);
@@ -519,14 +534,14 @@ fn background_peek_promotes_then_activates_exact_pane_and_stale_instance_is_reje
     let mut window = WindowState::default();
     let local = open(&mut window, &fixture, LOCAL, FIRST, content(FIRST, "Local"));
     open(&mut window, &fixture, REMOTE, VPS, content(VPS, "Remote"));
-    let remote_tab = window.active_tab().unwrap().id;
-    let local_tab = window.tabs()[0].id;
+    let remote_tab = window.active_layout().unwrap().session;
+    let local_tab = window.layouts()[0].session;
     run(
         &mut window,
         &fixture,
         Action::Activate {
-            target: NavTarget::Tab {
-                tab: local_tab,
+            target: NavTarget::Session {
+                session: local_tab,
                 pane: local,
             },
         },
@@ -544,8 +559,8 @@ fn background_peek_promotes_then_activates_exact_pane_and_stale_instance_is_reje
     assert_eq!(window.zoomed_pane(), Some(local));
     assert_eq!(window.peek().unwrap().content.instance, Some(instance));
     let promoted = run(&mut window, &fixture, Action::PromoteSplit).unwrap();
-    assert_eq!(window.active_tab().unwrap().id, remote_tab);
-    assert_eq!(window.active_tab().unwrap().tree.panes().len(), 2);
+    assert_eq!(window.active_layout().unwrap().session, remote_tab);
+    assert_eq!(window.active_layout().unwrap().tree.panes().len(), 2);
     assert!(window.zoomed_pane().is_none() && window.peek().is_none());
     assert_eq!(
         run(&mut window, &fixture, Action::Activate { target }),
@@ -579,7 +594,7 @@ fn background_peek_promotes_then_activates_exact_pane_and_stale_instance_is_reje
         window.dispatch(fixture.catalog(), &mut BTreeMap::new(), Action::PromoteTab),
         Err(ActionError::UnknownTarget)
     );
-    assert_eq!(window.tabs().len(), 2);
+    assert_eq!(window.layouts().len(), 2);
 }
 
 #[test]
@@ -609,15 +624,15 @@ fn mode_presets_and_new_tabs_use_the_current_workspaces_preferences_and_director
     );
 
     for (preset, work, access) in [
-        (AgentModePreset::Plan, WorkMode::Plan, AccessMode::ReadOnly),
-        (AgentModePreset::Ask, WorkMode::Execute, AccessMode::Ask),
-        (AgentModePreset::Auto, WorkMode::Execute, AccessMode::Auto),
-        (AgentModePreset::Bypass, WorkMode::Execute, AccessMode::Full),
+        (RunMode::Plan, WorkMode::Plan, AccessMode::ReadOnly),
+        (RunMode::Ask, WorkMode::Execute, AccessMode::Ask),
+        (RunMode::Auto, WorkMode::Execute, AccessMode::Auto),
+        (RunMode::Full, WorkMode::Execute, AccessMode::Full),
     ] {
         assert_eq!(preset.modes(), (work, access));
-        assert_eq!(AgentModePreset::from_modes(work, access), Some(preset));
+        assert_eq!(RunMode::from_modes(work, access), Some(preset));
     }
-    assert_eq!(WorkspacePrefs::default().mode, AgentModePreset::Auto);
+    assert_eq!(WorkspacePrefs::default().mode, RunMode::Auto);
     assert_eq!(
         window
             .dispatch(catalog, &mut prefs, Action::ModeCycle)
@@ -625,22 +640,18 @@ fn mode_presets_and_new_tabs_use_the_current_workspaces_preferences_and_director
         Some(HostEffect::ApplyMode {
             host: LOCAL,
             instance,
-            preset: AgentModePreset::Auto
+            preset: RunMode::Auto
         })
     );
     assert_eq!(fixture.procs[0].access_mode, AccessMode::Ask);
     assert_eq!(
         window
-            .dispatch(
-                catalog,
-                &mut prefs,
-                Action::ModeSelect(AgentModePreset::Plan)
-            )
+            .dispatch(catalog, &mut prefs, Action::ModeSelect(RunMode::Plan))
             .unwrap(),
         Some(HostEffect::ApplyMode {
             host: LOCAL,
             instance,
-            preset: AgentModePreset::Plan
+            preset: RunMode::Plan
         })
     );
     let preference = prefs.get_mut(&WORKSPACES[0].id).unwrap();
@@ -658,11 +669,8 @@ fn mode_presets_and_new_tabs_use_the_current_workspaces_preferences_and_director
             prefs: expected
         })
     );
-    assert_eq!(window.tabs().len(), 1);
-    for (host, session, mode) in [
-        (REMOTE, VPS, AgentModePreset::Auto),
-        (LOCAL, FIRST, AgentModePreset::Plan),
-    ] {
+    assert_eq!(window.layouts().len(), 1);
+    for (host, session, mode) in [(REMOTE, VPS, RunMode::Auto), (LOCAL, FIRST, RunMode::Plan)] {
         window
             .dispatch(catalog, &mut prefs, Action::SelectSession { host, session })
             .unwrap();
@@ -728,13 +736,13 @@ fn command_metadata_and_shortcuts_resolve_to_the_same_typed_actions() {
         }
     }
     assert_eq!(search_actions("pn splt rght")[0].id, "pane.split_right");
-    assert_eq!("stage.toggle".parse(), Ok(Action::StageToggle));
+    assert_eq!("chrome.focus".parse(), Ok(Action::FocusToggle));
     assert_eq!(
-        "stage.follow".parse(),
-        Ok(Action::StageFollow { enabled: true })
+        "chrome.follow".parse(),
+        Ok(Action::FocusFollow { enabled: true })
     );
     assert_eq!(
-        "mode.select".parse::<Action>(),
+        "proc.mode_select".parse::<Action>(),
         Err(ActionError::MissingArgument)
     );
     assert_eq!(
@@ -757,7 +765,7 @@ fn invalid_layout_is_atomic_and_unresolved_blocks_go_through_host() {
         window.open_layout(fixture.catalog(), LOCAL, FIRST, None, foreign),
         Err(ActionError::WrongSession)
     );
-    assert!(window.tabs().is_empty());
+    assert!(window.layouts().is_empty());
     assert_eq!(
         open(
             &mut window,
@@ -820,7 +828,7 @@ fn undo_close_keeps_edits_made_after_the_close() {
     run(&mut window, &fixture, Action::UndoClose);
     assert_eq!(
         window
-            .active_tab()
+            .active_layout()
             .unwrap()
             .tree
             .panes()

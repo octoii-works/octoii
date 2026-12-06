@@ -22,7 +22,7 @@ use octoii_core::{
     DriverKind, DriverRequirements, GateError, HostId, ProcHost, ProcId, ProcInstance, ProcKind,
     ProcRef, ProcToken, PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt,
     SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId,
-    ViewerRole, WorkspaceId,
+    ViewerRole, WorkMode, WorkspaceId,
 };
 use serde::Serialize;
 use tokio::{
@@ -195,6 +195,9 @@ struct SpawnArgs {
     alias: Option<String>,
     #[arg(long, value_enum, default_value = "ask")]
     access: SpawnAccess,
+    /// Start Builtin in read-only Plan mode.
+    #[arg(long, requires = "builtin", conflicts_with_all = ["access", "command"])]
+    plan: bool,
     /// Require the driver to enforce the native-subagent boundary.
     #[arg(long)]
     block_native_subagents: bool,
@@ -289,6 +292,7 @@ impl SpawnArgs {
             account,
             alias,
             access,
+            plan,
             block_native_subagents,
             precise_subagent_budget,
             grant_spawn,
@@ -303,6 +307,13 @@ impl SpawnArgs {
             SpawnKind::Command => ProcKind::Command,
             SpawnKind::Agent => ProcKind::Agent,
         };
+        if plan && (!builtin || !command.is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Plan mode requires --builtin without a program",
+            )
+            .into());
+        }
         if kind == ProcKind::Command
             && (agent.is_some()
                 || acp
@@ -318,11 +329,12 @@ impl SpawnArgs {
             )
             .into());
         }
-        let access_mode = match access {
-            SpawnAccess::ReadOnly => AccessMode::ReadOnly,
-            SpawnAccess::Ask => AccessMode::Ask,
-            SpawnAccess::Auto => AccessMode::Auto,
-            SpawnAccess::Full => AccessMode::Full,
+        let (work_mode, access_mode) = match (plan, access) {
+            (true, _) => (WorkMode::Plan, AccessMode::ReadOnly),
+            (false, SpawnAccess::ReadOnly) => (WorkMode::Execute, AccessMode::ReadOnly),
+            (false, SpawnAccess::Ask) => (WorkMode::Execute, AccessMode::Ask),
+            (false, SpawnAccess::Auto) => (WorkMode::Execute, AccessMode::Auto),
+            (false, SpawnAccess::Full) => (WorkMode::Execute, AccessMode::Full),
         };
         let mut command = command.into_iter();
         let program = command.next().unwrap_or_default();
@@ -349,6 +361,7 @@ impl SpawnArgs {
             args: command.collect(),
             kind,
             alias,
+            work_mode,
             access_mode,
             driver,
             account_source: account.map(AccountSource::Isolated).unwrap_or_default(),
@@ -736,12 +749,13 @@ enum UiVerb {
     },
     /// Focus the pane containing this Block.
     Focus { block: octoii_core::BlockRef },
-    /// Change Stage mode or Follow.
-    Do {
-        action: Option<String>,
+    /// Execute a registered action supported by the Display Server.
+    Action {
+        #[arg(value_name = "ID")]
+        id: String,
         enabled: Option<bool>,
     },
-    /// Export the authorized panes in the current Stage.
+    /// Export the authorized panes in the current window.
     Shot {
         path: Option<PathBuf>,
         /// Request terminal pixels, subject to separate capture authorization.
@@ -780,6 +794,7 @@ impl UiArgs {
 
     async fn execute(self, directory: &Path) -> Result<()> {
         use octoii_client::rpc::WindowAction;
+        use octoii_ui::model::Action;
         if self.skill {
             if self.command.is_some() {
                 return Err(ui_argument("--skill expects no display command"));
@@ -787,13 +802,13 @@ impl UiArgs {
             println!(
                 "Octoii {} Display Server guide
 
-Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect Stage.
+Start Octoii Desktop for this profile. Use octoii ui ls or status to inspect its window.
 Open a Proc's host-generated report with ui open artifact --session ID --target PROC_ID.
 Use ui open terminal or ui open agent with the same session and target options.
 Use ui open diff or ui open file with --seq SEQUENCE and --path PATH for a recorded edit.
 Use ui open scene with the view_id returned by tools.view.open. A managed terminal agent
 needs --grant-artifact-write at launch to publish Scenes.
-Use ui focus SESSION/BLOCK, ui do stage.toggle, or ui do stage.follow true.
+Use ui focus SESSION/BLOCK, ui action chrome.focus, or ui action chrome.follow true.
 Use ui shot [PATH] to export the active authorized Artifact pane.",
                 env!("CARGO_PKG_VERSION")
             );
@@ -849,14 +864,19 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
                 }
             }
             UiVerb::Focus { block } => WindowAction::Focus { block },
-            UiVerb::Do { action, enabled } => match (action.as_deref(), enabled) {
-                (Some("stage.toggle"), None) => WindowAction::ToggleStage,
-                (Some("stage.follow"), enabled) => WindowAction::StageFollow {
-                    enabled: enabled.unwrap_or(true),
-                },
+            UiVerb::Action { id, enabled } => match (id.parse::<Action>(), enabled) {
+                (Ok(Action::FocusToggle), None) => WindowAction::ToggleFocus,
+                (Ok(Action::FocusFollow { enabled: default }), enabled) => {
+                    WindowAction::FocusFollow {
+                        enabled: enabled.unwrap_or(default),
+                    }
+                }
+                (Ok(Action::FocusToggle), Some(_)) => {
+                    return Err(ui_argument("chrome.focus takes no argument"));
+                }
                 _ => {
                     return Err(ui_argument(
-                        "ui do expects stage.toggle or stage.follow [true|false]",
+                        "ui action supports chrome.focus and chrome.follow [true|false]",
                     ));
                 }
             },
@@ -1086,7 +1106,7 @@ async fn attach_stream(
             // Wait for invalidation of the snapshot taken at the previous size.
             loop {
                 match frames.next_frame().await? {
-                    Some(TerminalFrame::Data { .. }) => (),
+                    Some(TerminalFrame::Data { .. } | TerminalFrame::Metadata(_)) => (),
                     Some(TerminalFrame::ResyncRequired) => break,
                     None => return Ok(()),
                 }
@@ -1156,6 +1176,12 @@ async fn render_frames(
     json: bool,
 ) -> Result<AttachEnd> {
     while let Some(frame) = frames.next_frame().await? {
+        if matches!(frame, TerminalFrame::Metadata(_)) {
+            if json {
+                write_json_line(output, &frame).await?;
+            }
+            continue;
+        }
         let TerminalFrame::Data {
             stream_offset,
             ref bytes,
@@ -1367,6 +1393,52 @@ mod tests {
         assert!(spec.granted_caps.contains(&Capability::Spawn));
         assert!(spec.granted_caps.contains(&Capability::WriteArtifact));
         assert_eq!(spec.skill_prompt, SkillPrompt::Disabled);
+    }
+
+    #[test]
+    fn plan_launch_requests_read_only_builtin() {
+        let session = SessionId([9; 16]).to_string();
+        let cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--kind",
+            "agent",
+            "--builtin",
+            "--plan",
+        ])
+        .unwrap();
+        let Command::Proc(ProcArgs {
+            command: ProcCommand::Spawn(args),
+        }) = cli.command
+        else {
+            panic!("expected proc spawn");
+        };
+        let Syscall::Spawn { spec, .. } = args.into_syscall().unwrap() else {
+            panic!("expected spawn syscall");
+        };
+        assert_eq!(spec.driver, DriverKind::Builtin);
+        assert_eq!(
+            (spec.work_mode, spec.access_mode),
+            (WorkMode::Plan, AccessMode::ReadOnly)
+        );
+        assert!(
+            Cli::try_parse_from([
+                "octoii",
+                "proc",
+                "spawn",
+                "--session",
+                &session,
+                "--kind",
+                "agent",
+                "--plan",
+                "--",
+                "/bin/sh",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

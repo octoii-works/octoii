@@ -3,10 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CallerPrincipal, Cascade, DriverAdmission, DriverCaps, DriverKind, DriverRequirements,
-    ExecutorEntrance, Gate, GateError, HostId, Operation, ProcHost, ProcId, ProcInstance, ProcKind,
-    ProcRecord, ProcRef, ProcSpawnSpec, ProcState, SessionId, SessionRecord, SpawnRequest,
-    WorkspaceId, WorkspaceRegistration,
+    AccessMode, CallerPrincipal, Cascade, DriverAdmission, DriverCaps, DriverKind,
+    DriverRequirements, ExecutorEntrance, Gate, GateError, HostId, Operation, ProcHost, ProcId,
+    ProcInstance, ProcKind, ProcRecord, ProcRef, ProcSpawnSpec, ProcState, SessionId,
+    SessionRecord, SpawnRequest, WorkMode, WorkspaceId, WorkspaceRegistration,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -422,6 +422,44 @@ impl Kernel {
         Ok(())
     }
 
+    /// Stages a mode change without replacing the authenticated driver or its admission.
+    pub fn configure_builtin(
+        &self,
+        principal: &CallerPrincipal,
+        instance: ProcInstance,
+        work_mode: WorkMode,
+        access_mode: AccessMode,
+        now_ms: u64,
+    ) -> Result<Self, GateError> {
+        self.authorize(principal, Operation::ConfigureProc(instance), now_ms)?;
+        if !principal.is_human() {
+            return Err(GateError::Unauthorized);
+        }
+        let record = self.proc(instance)?;
+        if record.host != self.host
+            || record.kind != ProcKind::Agent
+            || record.driver != DriverKind::Builtin
+        {
+            return Err(GateError::Unsupported(
+                "only a local Builtin driver can change Run Mode".into(),
+            ));
+        }
+        if record.state != ProcState::Idle {
+            return Err(GateError::InvalidTransition);
+        }
+        work_mode.validate_builtin_access(access_mode)?;
+        let mut next = self.clone();
+        let updated = next
+            .procs
+            .records
+            .get_mut(&instance.proc_id)
+            .ok_or(GateError::UnknownProc)?;
+        updated.work_mode = work_mode;
+        updated.access_mode = access_mode;
+        crate::verify::StateVerifier::kernel(&next)?;
+        Ok(next)
+    }
+
     pub fn transition(
         &mut self,
         instance: ProcInstance,
@@ -752,6 +790,11 @@ struct PendingSpawn {
 }
 
 fn validate_spawn(request: &SpawnRequest) -> Result<(), GateError> {
+    if request.driver == DriverKind::Builtin {
+        request
+            .work_mode
+            .validate_builtin_access(request.access_mode)?;
+    }
     if request
         .alias
         .as_deref()

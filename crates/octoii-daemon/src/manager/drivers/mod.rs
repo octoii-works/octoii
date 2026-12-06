@@ -38,6 +38,7 @@ use crate::{
 };
 use octoii_client::rpc::RpcError;
 use octoii_core::{ProcDriver, ProcFuture, StructuredSurface};
+use octoii_runtime::BuiltinModel;
 
 type Result<T> = std::result::Result<T, RpcError>;
 
@@ -83,8 +84,8 @@ pub(crate) fn prepare(
         return Err(GateError::Unauthorized.into());
     }
     if request.kind != ProcKind::Agent
-        || (request.driver != DriverKind::Builtin && request.access_mode != AccessMode::Full)
-        || request.work_mode != WorkMode::Execute
+        || (request.driver != DriverKind::Builtin
+            && (request.access_mode != AccessMode::Full || request.work_mode != WorkMode::Execute))
         || request.initial_pty_size.is_some()
         || !request.env_overrides.is_empty()
         || !request.granted_caps.is_empty()
@@ -103,6 +104,9 @@ pub(crate) fn prepare(
         (DriverKind::Builtin, AccountSource::Default)
             if request.program.is_empty() && request.args.is_empty() =>
         {
+            request
+                .work_mode
+                .validate_builtin_access(request.access_mode)?;
             Ok(Launch::Builtin(models.cloned()))
         }
         #[cfg(feature = "harnesses")]
@@ -134,7 +138,16 @@ pub(crate) struct Turn {
     live: Publisher,
 }
 
-pub(crate) type Session = Box<dyn StructuredSurface<Turn = Turn>>;
+pub(crate) struct Session {
+    surface: Box<dyn StructuredSurface<Turn = Turn>>,
+    pub(super) model: Option<BuiltinModel>,
+}
+
+impl Session {
+    pub(super) fn is_closed(&self) -> bool {
+        self.surface.is_closed()
+    }
+}
 
 impl StructuredSurface for BuiltinSession {
     type Turn = Turn;
@@ -195,6 +208,7 @@ pub(crate) enum StructuredProc {
         task: Task<(Session, Option<FinishedRun>)>,
         dispatch: PendingDispatch,
         live: LiveRun,
+        model: Option<BuiltinModel>,
     },
 }
 
@@ -243,7 +257,7 @@ pub(crate) fn start_run(
         // external effects happened. Do not reuse that session automatically.
         let result = tokio::time::timeout(
             RUN_TIMEOUT,
-            session.run(Turn {
+            session.surface.run(Turn {
                 id: run,
                 dispatch,
                 prompt,
@@ -302,12 +316,27 @@ impl ProcDriver for Launch {
                 let session = tokio::time::timeout(SESSION_TIMEOUT, BuiltinSession::open(models))
                     .await
                     .map_err(host_error)??;
-                Ok((Box::new(session) as Session, BuiltinSession::caps()))
+                let model = Some(session.model());
+                Ok((
+                    Session {
+                        surface: Box::new(session),
+                        model,
+                    },
+                    BuiltinSession::caps(),
+                ))
             }
             #[cfg(feature = "harnesses")]
             Launch::Acp => acp_stdio::open(&_request, &workspace, admission, mcp)
                 .await
-                .map(|(session, caps)| (Box::new(session) as Session, caps)),
+                .map(|(session, caps)| {
+                    (
+                        Session {
+                            surface: Box::new(session),
+                            model: None,
+                        },
+                        caps,
+                    )
+                }),
             #[cfg(feature = "harnesses")]
             Launch::Direct(account) => {
                 let session = tokio::time::timeout(
@@ -317,7 +346,10 @@ impl ProcDriver for Launch {
                 .await
                 .map_err(host_error)??;
                 Ok((
-                    Box::new(session) as Session,
+                    Session {
+                        surface: Box::new(session),
+                        model: None,
+                    },
                     DriverCaps {
                         structured_events: true,
                         ..DriverCaps::default()

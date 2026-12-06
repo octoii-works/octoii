@@ -2,12 +2,19 @@ use std::str::FromStr;
 
 use octoii_core::{BlockRef, HostId, ProcRef, SessionId};
 
-use super::{ActionError, AgentModePreset, ChromeMode, NavTarget, PaneContent, PaneId, SplitRatio};
+use super::{ActionError, ChromeMode, NavTarget, PaneContent, PaneId, RunMode, SplitRatio};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Shortcut {
     pub mode: Option<&'static str>,
     pub sequence: &'static [&'static str],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BindingSource {
+    Default,
+    Preset,
+    UserConfig { line: usize },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,6 +24,8 @@ pub struct ActionMeta {
     pub category: &'static str,
     pub keywords: &'static str,
     pub shortcut: Option<Shortcut>,
+    pub summary: &'static str,
+    pub source: BindingSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -49,6 +58,7 @@ macro_rules! actions {
         pub const ACTIONS: &[ActionMeta] = &[$(ActionMeta {
             id: $id, title: $title, category: $category, keywords: $keywords,
             shortcut: actions!(@key $($key)?),
+            summary: $title, source: BindingSource::Default,
         }),+];
 
         impl Action {
@@ -82,19 +92,20 @@ macro_rules! actions {
 }
 
 actions! {
-    QuickSwitch => ("session.switch", "Switch Session", "Navigation", "workspace jump", "⌘K") = Self::QuickSwitch;
-    GoToAnything => ("navigation.go_to", "Go to Anything", "Navigation", "target search", "⌘P") = Self::GoToAnything;
-    Palette => ("palette.open", "Open Command Palette", "Navigation", "actions search", "⇧⌘P") = Self::Palette;
-    AllTabs => ("tabs.overview", "Show All Tabs", "Navigation", "toolbar navigator") = Self::AllTabs;
+    QuickSwitch => ("picker.sessions", "Switch Session", "Navigation", "workspace jump", "⌘K") = Self::QuickSwitch;
+    GoToAnything => ("picker.go_to", "Go to Anything", "Navigation", "target search", "⌘P") = Self::GoToAnything;
+    Palette => ("picker.actions", "Open Command Palette", "Navigation", "actions search", "⇧⌘P") = Self::Palette;
+    AllTabs => ("session.overview", "Show All Tabs", "Navigation", "toolbar navigator") = Self::AllTabs;
     RadarToggle => ("radar.toggle", "Toggle Radar", "Navigation", "activity blocked error working done", "⌘.") = Self::RadarToggle;
-    SidebarToggle => ("sidebar.toggle", "Toggle Sidebar", "Layout", "collapse tree", "⌘/") = Self::SidebarToggle;
-    LayoutToggle => ("toolbar.toggle_layout", "Switch Tab Layout", "Layout", "top tabs sidebar", "⇧⌘S") = Self::LayoutToggle;
-    SetChrome { mode: ChromeMode } => ("toolbar.set_layout", "Set Tab Layout", "Layout", "top tabs sidebar stage");
-    StageToggle => ("stage.toggle", "Toggle Stage", "Layout", "presentation") = Self::StageToggle;
-    StageFollow { enabled: bool } => ("stage.follow", "Follow in Stage", "Layout", "presentation") = Self::StageFollow { enabled: true };
+    SidebarToggle => ("chrome.sidebar", "Toggle Sidebar", "Layout", "collapse tree", "⌘/") = Self::SidebarToggle;
+    LayoutToggle => ("chrome.toggle_layout", "Switch Tab Layout", "Layout", "top tabs sidebar", "⇧⌘S") = Self::LayoutToggle;
+    ShowNavigation => ("chrome.show_navigation", "Show navigation", "Layout", "show top tabs") = Self::ShowNavigation;
+    SetChrome { mode: ChromeMode } => ("chrome.set_mode", "Set Tab Layout", "Layout", "top tabs sidebar focus");
+    FocusToggle => ("chrome.focus", "Toggle Focus", "Layout", "presentation") = Self::FocusToggle;
+    FocusFollow { enabled: bool } => ("chrome.follow", "Follow in Focus", "Layout", "presentation") = Self::FocusFollow { enabled: true };
     SelectSession { host: HostId, session: SessionId } => ("session.select", "Select Session", "Navigation", "workspace jump");
-    Activate { target: NavTarget } => ("navigation.activate", "Activate Target", "Navigation", "focus jump");
-    NewTab => ("tabs.new", "Open New Tab", "Layout", "agent terminal directory", "⌘T") = Self::NewTab;
+    Activate { target: NavTarget } => ("picker.activate", "Activate Target", "Navigation", "focus jump");
+    NewTab => ("session.new", "Open New Tab", "Layout", "agent terminal directory", "⌘T") = Self::NewTab;
     SplitRight { content: PaneContent } => ("pane.split_right", "Split Right", "Layout", "horizontal columns", "⌘D");
     SplitDown { content: PaneContent } => ("pane.split_down", "Split Down", "Layout", "vertical rows", "⇧⌘D");
     Resize { anchor: PaneId, ratio: SplitRatio } => ("pane.resize", "Resize Split", "Layout", "ratio divider");
@@ -109,9 +120,9 @@ actions! {
     PromoteSplit => ("peek.promote_split", "Promote Peek to Split", "Layout", "pin preview pane") = Self::PromoteSplit;
     PromoteTab => ("peek.promote_tab", "Promote Peek to Tab", "Layout", "pin preview tab") = Self::PromoteTab;
     ClosePeek => ("peek.close", "Close Peek", "Navigation", "dismiss preview") = Self::ClosePeek;
-    Escape => ("overlay.escape", "Dismiss Overlay, Peek or Zoom", "Navigation", "close dismiss", "Esc") = Self::Escape;
-    ModeCycle => ("mode.cycle", "Cycle Agent Mode", "Agent", "plan ask auto bypass", "⇧Tab") = Self::ModeCycle;
-    ModeSelect(AgentModePreset) => ("mode.select", "Select Agent Mode", "Agent", "plan ask auto bypass");
+    Escape => ("picker.escape", "Dismiss Overlay, Peek or Zoom", "Navigation", "close dismiss", "Esc") = Self::Escape;
+    ModeCycle => ("proc.mode_cycle", "Cycle Agent Mode", "Agent", "plan ask auto full", "⇧Tab") = Self::ModeCycle;
+    ModeSelect(RunMode) => ("proc.mode_select", "Select Agent Mode", "Agent", "plan ask auto full");
     SmartSelectAll { alt_screen: bool } => ("selection.smart_all", "Select All", "Terminal", "screen scrollback", "⌘A");
 }
 

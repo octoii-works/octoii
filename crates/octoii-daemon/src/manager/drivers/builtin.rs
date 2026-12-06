@@ -39,6 +39,10 @@ impl BuiltinSession {
         }
     }
 
+    pub(super) fn model(&self) -> BuiltinModel {
+        self.model.clone()
+    }
+
     pub(crate) async fn run(
         &self,
         id: RunId,

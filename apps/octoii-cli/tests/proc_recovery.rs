@@ -540,7 +540,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
     assert!(!pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()));
     first.kill().await.unwrap();
     let reader = ScopedReader::open_locked(&profile.directory, Path::new(CLI)).unwrap();
-    let snapshot = reader.workbench(0).await.unwrap();
+    let snapshot = reader.window_overview(0).await.unwrap();
     let session_id = session.parse::<SessionId>().unwrap();
     assert!(
         snapshot
@@ -755,7 +755,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
         let status_requests = Arc::clone(&status_requests);
         async move {
             let mut status = WindowStatus {
-                mode: WindowMode::Full,
+                mode: WindowMode::Standard,
                 follow: false,
                 pane: None,
                 panes: Vec::new(),
@@ -772,13 +772,13 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
                         ..
                     } => {
                         *focus.lock().unwrap() = Some(activate);
-                        status.mode = WindowMode::Stage;
+                        status.mode = WindowMode::Focus;
                         status.panes = vec![block.pane.clone()];
                         status.pane = Some(block.pane.clone());
                         *visible.lock().unwrap() = Some(block);
                         WindowReply::Ack
                     }
-                    WindowCommand::StageFollow { enabled, .. } => {
+                    WindowCommand::FocusFollow { enabled, .. } => {
                         status.follow = enabled;
                         WindowReply::Ack
                     }
@@ -854,7 +854,9 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     };
     let draft = AnchoredDraft::cite(&artifact, range).unwrap();
 
-    profile.run(&["ui", "do", "stage.follow", "true"]).await;
+    profile
+        .run(&["ui", "action", "chrome.follow", "true"])
+        .await;
     let requests_before_attach = status_requests.load(Ordering::Relaxed);
     let controller = profile
         .cli()
@@ -1067,7 +1069,11 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     let profile = Profile::initialize().await;
     let _daemon = profile.daemon().await;
     let session = profile.create_session("Terminal controls").await;
-    let proc = profile.spawn_echo(session, "control-pane").await;
+    let proc = profile.run(&[
+        "proc", "spawn", "--session", &session.to_string(), "--alias", "control-pane",
+        "--", "/bin/sh", "-c",
+        r#"printf 'ready\n\033]7501;blocked;Needs review\007\033]7;file:///tmp/workspace\007'; IFS= read -r line; printf 'received %s\n' "$line""#,
+    ]).await.trim().to_owned();
     profile.screen_containing("control-pane", "ready").await;
     let (mut native, token) = display(&profile).await;
     let window = OctoiiClient::window(&profile.directory, &token);
@@ -1118,6 +1124,22 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
         .await
         .unwrap();
     assert!(observer.attachment.owner_epoch.is_none());
+    let metadata = timeout(WAIT, async {
+        loop {
+            match observer.next_frame().await.unwrap() {
+                Some(octoii_core::TerminalFrame::Metadata(metadata)) => break metadata,
+                Some(octoii_core::TerminalFrame::Data { .. }) => {}
+                _ => panic!("terminal closed before its metadata was published"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(metadata.cwd.as_deref(), Some("file:///tmp/workspace"));
+    let status = metadata.status.unwrap();
+    assert_eq!(status.state, octoii_core::TerminalProgramState::Blocked);
+    assert_eq!(status.summary, "Needs review");
+
     let (mut first, RpcFrame::Reply(reply)) = connect(&profile, &token, &pane).await else {
         panic!("expected a controller grant");
     };

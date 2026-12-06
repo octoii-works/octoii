@@ -39,12 +39,10 @@ mod tests {
             "title": "Metrics",
             "text": r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"box"},"style":{"direction":"column","padding":8,"background":[18,45,89,255]},"children":[{"content":{"kind":"text","value":"Deploys: 27"},"role":"heading"}]}]}"#,
         })).unwrap();
-        let display = crate::stage::WindowMount::default();
+        let display = crate::chrome::WindowMount::default();
         let mut driver = HeadlessDriver::default();
-        let window = driver
-            .launch(crate::app_with_display(display.clone()))
-            .unwrap()[0];
-        crate::stage::display_command(
+        let window = driver.launch(crate::app(display.clone())).unwrap()[0];
+        crate::chrome::display_command(
             &display,
             driver.app_mut(),
             window,
@@ -66,7 +64,7 @@ mod tests {
                     .semantics(node)
                     .is_some_and(|semantics| semantics.role == Some(SemanticRole::Heading))
         }));
-        for injected in [r#""press":"approve""#, r#""test_id":"stage-exit""#] {
+        for injected in [r#""press":"approve""#, r#""test_id":"focus-toggle""#] {
             block.text = Some(format!(
                 r#"{{"format":"octara.scene/1","nodes":[{{"content":{{"kind":"box"}},{injected}}}]}}"#
             ));

@@ -4,10 +4,10 @@ mod approval_golden {
 }
 
 use super::*;
-use octoii_client::rpc::EntryFrame;
+use octoii_client::rpc::{EntryFrame, OctoiiClient, RpcClientError};
 use octoii_core::{
-    AccessMode, DirectProvider, DriverRequirements, EntryBody, EntryPage, EntryPosition,
-    EntryProjection, ProcEntry,
+    AccessMode, Capability, DirectProvider, DriverRequirements, EntryBody, EntryPage,
+    EntryPosition, EntryProjection, ProcEntry, WorkMode,
 };
 use std::os::unix::fs::PermissionsExt;
 
@@ -872,6 +872,7 @@ async fn builtin_round_trip() {
     };
     use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
     use std::sync::Arc;
+    const PROMPT_TOKENS: u64 = 50_000;
 
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
@@ -920,11 +921,11 @@ async fn builtin_round_trip() {
                 serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"message","role":"assistant","content":[]}}),
                 serde_json::json!({"type":"response.output_text.delta","output_index":0,"delta":answer}),
                 serde_json::json!({"type":"response.output_item.done","output_index":0,"item":message}),
-                serde_json::json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[message],"usage":{"input_tokens":100,"output_tokens":10}}}),
+                serde_json::json!({"type":"response.completed","response":{"id":"reply","status":"completed","output":[message],"usage":{"input_tokens":PROMPT_TOKENS,"output_tokens":10}}}),
             ].into_iter().map(|frame| bytes::Bytes::from(format!("data: {frame}\n\n"))).collect();
         transport.responses.lock().unwrap().push_back(frames);
     }
-    let models = Models::new(
+    let models = Arc::new(Models::new(
         Host {
             credentials,
             transport: transport.clone(),
@@ -933,33 +934,238 @@ async fn builtin_round_trip() {
         },
         vec![Provider::of(Arc::new(drivers::OPENAI))],
         catalogue,
+    ));
+    let runtime = Rc::new(
+        ProcManager::open(
+            &profile,
+            directory.path().join(octoii_client::rpc::SOCKET_NAME),
+            Some((models.clone(), model)),
+        )
+        .await
+        .unwrap(),
     );
-    let runtime = ProcManager::open(
-        &profile,
-        directory.path().join(octoii_client::rpc::SOCKET_NAME),
-        Some((Arc::new(models), model)),
-    )
-    .await
-    .unwrap();
     let session = workspace_session(&runtime, workspace.path()).await;
-    let first = spawn_builtin(&runtime, session).await;
-    let sibling = spawn_builtin(&runtime, session).await;
-    let first_instance = proc_record(&runtime, &first).await.instance();
+    let first = spawn_builtin(&runtime, session, WorkMode::Execute, AccessMode::Ask).await;
+    let sibling = spawn_builtin(&runtime, session, WorkMode::Plan, AccessMode::ReadOnly).await;
+    let first_record = proc_record(&runtime, &first).await;
+    let first_instance = first_record.instance();
+    let listener = tokio::net::UnixListener::bind(&runtime.socket).unwrap();
+    let server = {
+        let runtime = Rc::clone(&runtime);
+        let window = Rc::new(
+            crate::rpc::window::WindowService::open(directory.path().into(), runtime.clone())
+                .unwrap(),
+        );
+        tokio::task::spawn_local(async move {
+            let (_keep_open, closing) = watch::channel(());
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::task::spawn_local(crate::rpc::dispatch::connection(
+                    stream,
+                    runtime.clone(),
+                    window.clone(),
+                    closing.clone(),
+                ));
+            }
+        })
+    };
+    let host_client = OctoiiClient::new(
+        runtime.socket.clone(),
+        RpcCredential::Host(load_credential(directory.path(), CredentialKey::Host).unwrap()),
+    );
+    let ticket = host_client.issue_window_ticket().await.unwrap();
+    let registering = OctoiiClient::window(directory.path(), &ticket);
+    assert!(matches!(
+        registering.window_model(first_instance, None).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::Unauthorized))
+    ));
+    let (channel, credential) = registering.attach_window().await.unwrap();
+    let window_client = OctoiiClient::window(directory.path(), &credential);
+    let (_window, window_lifetime) = watch::channel(());
+    let available = window_client
+        .window_model(first_instance, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let choice = available
+        .choices
+        .iter()
+        .find(|choice| {
+            choice.reference != available.selected.reference
+                && !choice.efforts.is_empty()
+                && models
+                    .model(&choice.reference)
+                    .is_some_and(|model| model.context_length.is_some())
+        })
+        .expect("the authorized OpenAI directory has another configurable model");
+    let selected = ModelSelection {
+        reference: choice.reference.clone(),
+        effort: choice.efforts.last().copied(),
+    };
+    let (old_window, old_lifetime) = watch::channel(());
+    drop(old_window);
+    assert!(matches!(
+        runtime
+            .window_model(first_instance, Some(selected.clone()), old_lifetime)
+            .await,
+        Err(RpcError::Unauthorized)
+    ));
+    let cross_provider = ModelSelection {
+        reference: "anthropic/claude-sonnet-4".into(),
+        effort: None,
+    };
+    assert!(matches!(
+        runtime
+            .window_model(
+                first_instance,
+                Some(cross_provider),
+                window_lifetime.clone()
+            )
+            .await,
+        Err(RpcError::Gate(GateError::InvalidRequest(_)))
+    ));
+    let sibling_record = proc_record(&runtime, &sibling).await;
+    assert_eq!(
+        (sibling_record.work_mode, sibling_record.access_mode),
+        (WorkMode::Plan, AccessMode::ReadOnly)
+    );
+    let stale = ProcInstance {
+        instance_gen: first_instance.instance_gen + 1,
+        ..first_instance
+    };
+    assert!(matches!(
+        runtime
+            .window_model(stale, Some(selected.clone()), window_lifetime.clone())
+            .await,
+        Err(RpcError::Gate(GateError::StaleInstance))
+    ));
+    let model_info = window_client
+        .window_model(first_instance, Some(selected.clone()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(model_info.selected, selected);
+    assert_eq!(model_info.context_percent, None);
+    let human = CallerPrincipal::human_root();
+    assert!(matches!(
+        runtime
+            .call(
+                &human,
+                Syscall::SendExact {
+                    target: stale,
+                    text: "stale composer input".into(),
+                }
+            )
+            .await,
+        Err(RpcError::Gate(GateError::StaleInstance))
+    ));
+    assert!(matches!(
+        runtime
+            .call(
+                &human,
+                Syscall::ConfigureExact {
+                    target: stale,
+                    work_mode: first_record.work_mode,
+                    access_mode: AccessMode::Full,
+                }
+            )
+            .await,
+        Err(RpcError::Gate(GateError::StaleInstance))
+    ));
+    let configure = |work_mode, access_mode| Syscall::ConfigureExact {
+        target: first_instance,
+        work_mode,
+        access_mode,
+    };
+    assert_eq!(
+        call(&runtime, configure(WorkMode::Plan, AccessMode::ReadOnly)).await,
+        SyscallReply::Ack
+    );
+    {
+        let now = runtime.now();
+        let state = runtime.state.lock().await;
+        let stored = state.store.load_kernel(state.kernel.host()).await.unwrap();
+        let plan = stored.proc(first_instance).unwrap();
+        assert_eq!(
+            (plan.work_mode, plan.access_mode),
+            (WorkMode::Plan, AccessMode::ReadOnly)
+        );
+        assert_eq!(
+            stored.policy(first_instance).unwrap(),
+            state.kernel.policy(first_instance).unwrap()
+        );
+        let mut claims = ProcClaims::pty(first_instance, session, now + 1000);
+        claims.capabilities.insert(Capability::WriteArtifact);
+        let agent = CallerPrincipal::from_proc_claims(claims);
+        assert_eq!(
+            state
+                .kernel
+                .authorize(&agent, Operation::WriteArtifact(session), now),
+            Err(GateError::Unauthorized)
+        );
+    }
     let mut live = runtime
         .open_entries(&CallerPrincipal::human_root(), first_instance, None)
         .await
         .unwrap();
-    call(
-        &runtime,
-        Syscall::Send {
-            target: first.clone(),
-            text: "fixture prompt".into(),
-            mode: DeliveryMode::Queue,
-        },
-    )
-    .await;
+    assert_eq!(
+        call(
+            &runtime,
+            Syscall::SendExact {
+                target: first_instance,
+                text: "fixture prompt".into(),
+            }
+        )
+        .await,
+        SyscallReply::Sent(SendReceipt::Queued)
+    );
+    assert!(matches!(
+        runtime
+            .window_model(
+                first_instance,
+                Some(selected.clone()),
+                window_lifetime.clone()
+            )
+            .await,
+        Err(RpcError::Gate(GateError::InvalidTransition))
+    ));
+    assert!(matches!(
+        runtime
+            .call(&human, configure(WorkMode::Execute, AccessMode::Full))
+            .await,
+        Err(RpcError::Gate(GateError::InvalidTransition))
+    ));
     let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
     wait_idle(&runtime, &first).await;
+    let info = window_client
+        .window_model(first_instance, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.selected, selected);
+    let context_length = models
+        .model(&selected.reference)
+        .unwrap()
+        .context_length
+        .unwrap();
+    assert_eq!(
+        info.context_percent,
+        Some((PROMPT_TOKENS * 100 / context_length).min(100) as u8)
+    );
+    drop(channel);
+    server.abort();
+    assert_eq!(
+        call(&runtime, configure(WorkMode::Execute, AccessMode::Full)).await,
+        SyscallReply::Ack
+    );
+    let first_record = proc_record(&runtime, &first).await;
+    assert_eq!(
+        (
+            first_record.instance(),
+            first_record.work_mode,
+            first_record.access_mode
+        ),
+        (first_instance, WorkMode::Execute, AccessMode::Full)
+    );
     let page = read_entries(&runtime, &first, None).await;
     assert_eq!(
         committed_items(&runtime, &mut live, page.entries.len()).await,
@@ -1000,6 +1206,13 @@ async fn builtin_round_trip() {
     send_builtin(&runtime, &first).await;
     send_builtin(&runtime, &sibling).await;
     let requests = transport.requests.lock().unwrap();
+    let first = serde_json::from_slice::<serde_json::Value>(requests[0].body()).unwrap();
+    let intended = models.model(&selected.reference).unwrap();
+    assert_eq!(first["model"], intended.id);
+    assert_eq!(
+        first["reasoning"]["effort"],
+        serde_json::to_value(selected.effort).unwrap()
+    );
     let tool_result = std::str::from_utf8(requests[1].body()).unwrap();
     assert!(tool_result.contains("lookup-session"));
     assert!(tool_result.contains("function_call_output"));
@@ -1010,7 +1223,12 @@ async fn builtin_round_trip() {
     assert!(sibling_follow_up.contains("sibling answer"));
 }
 
-async fn spawn_builtin(runtime: &ProcManager, session: SessionId) -> ProcRef {
+async fn spawn_builtin(
+    runtime: &ProcManager,
+    session: SessionId,
+    work_mode: WorkMode,
+    access_mode: AccessMode,
+) -> ProcRef {
     let SyscallReply::Spawned(proc) = call(
         runtime,
         Syscall::Spawn {
@@ -1018,6 +1236,8 @@ async fn spawn_builtin(runtime: &ProcManager, session: SessionId) -> ProcRef {
             spec: SpawnRequest {
                 kind: ProcKind::Agent,
                 driver: DriverKind::Builtin,
+                work_mode,
+                access_mode,
                 requirements: DriverRequirements {
                     blocks_native_subagents: true,
                     ..Default::default()

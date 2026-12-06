@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 octara.workspace = true
 octara-kit.workspace = true
-octara-markdown.workspace = true
+octara-markdown = { workspace = true, features = ["composer"] }
 octoii-core.workspace = true
 octoii-client.workspace = true
 

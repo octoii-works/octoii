@@ -15,10 +15,11 @@ use octara::{
 use octara_host_native::{ShellError, ShellFrames, ShellHook};
 use octara_modules::secure_store::{MacOsKeychain, module_with_macos_keychain};
 
+mod browser;
 mod init_config;
 mod live_entries;
-mod stage;
 mod terminal;
+mod window;
 
 #[derive(Default, Parser)]
 #[command(version, about = "Octoii desktop")]
@@ -29,25 +30,36 @@ struct Options {
     /// Path to the octoii CLI (defaults to OCTOII_DAEMON, the bundled or sibling binary, or PATH).
     #[arg(long, value_name = "PATH")]
     daemon: Option<PathBuf>,
+    /// Verify with Touch ID after an explicit Full Run Mode confirmation.
+    #[arg(long)]
+    require_biometrics: bool,
 }
 
 struct ConnectedDesktop {
     application: AppDefinition,
     directory: PathBuf,
     daemon: PathBuf,
-    display: octoii_ui::stage::WindowMount,
+    display: octoii_ui::chrome::WindowMount,
     terminal: terminal::TerminalMount,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let options = Options::parse();
+    let require_biometrics = options.require_biometrics;
     let ConnectedDesktop {
         application,
         directory,
         daemon,
         display,
         terminal,
-    } = connect(Options::parse())?;
-    let stage = stage::StageHost::new(directory.clone(), daemon, display, terminal);
+    } = connect(options)?;
+    let desktop = window::DesktopHost::new(
+        directory.clone(),
+        daemon,
+        display,
+        terminal,
+        require_biometrics,
+    );
     let memory = WindowMemory::for_launch(directory);
     let application = restore_window_state(application, memory.as_ref());
     let result = octara_host_native::run_app_with_hook(
@@ -57,7 +69,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             selection: None,
             save_after_input: false,
             inspect_actions: false,
-            stage,
+            desktop,
         },
     );
     result.map_err(Into::into)
@@ -111,14 +123,20 @@ fn connect(options: Options) -> Result<ConnectedDesktop, Box<dyn std::error::Err
     open_profile(&data_dir, &daemon)
         .map_err(|error| format!("cannot open profile {}: {error}", data_dir.display()))?;
     let directory = data_dir.canonicalize()?;
+    let host = profile_host(&directory, &daemon)?;
     let terminal = terminal::TerminalMount::default();
-    let display = octoii_ui::stage::WindowMount::default().with_terminal({
-        let terminal = terminal.clone();
-        move |b, pane| terminal.mount(b, pane)
-    });
-    let application = init_config::add_menu(octoii_ui::app_with_display(display.clone()), &display)
+    let display = octoii_ui::chrome::WindowMount::default()
+        .with_host(host)
+        .with_terminal({
+            let terminal = terminal.clone();
+            move |b, pane| terminal.mount(b, pane)
+        })
+        .with_browser(browser::view);
+    let application = init_config::add_menu(octoii_ui::app(display.clone()), &display)
         .with_module(octara_modules::biometrics::module())
         .with_module(octara_modules::haptics::module())
+        .with_module(octara_modules::webview::module())
+        .with_module(octara_modules::notifications::module())
         .with_module(desktop_secure_store());
     Ok(ConnectedDesktop {
         application,
@@ -280,7 +298,7 @@ struct WindowHooks {
     selection: Option<WindowId>,
     save_after_input: bool,
     inspect_actions: bool,
-    stage: stage::StageHost,
+    desktop: window::DesktopHost,
 }
 
 impl ShellHook for WindowHooks {
@@ -307,7 +325,7 @@ impl ShellHook for WindowHooks {
         frames: &ShellFrames<'_>,
     ) -> Result<Option<Duration>, ShellError> {
         if let Some(window) = self.selection.take() {
-            self.stage
+            self.desktop
                 .sync_selection(app, window)
                 .map_err(|error| ShellError(error.to_string()))?;
         }
@@ -320,7 +338,7 @@ impl ShellHook for WindowHooks {
         }
         self.save_after_input = false;
         let inspect_actions = std::mem::take(&mut self.inspect_actions);
-        self.stage
+        self.desktop
             .tick(app, window, frames, inspect_actions)
             .map_err(|error| ShellError(error.to_string()))
     }
@@ -346,6 +364,22 @@ fn open_profile(directory: &Path, daemon: &Path) -> Result<(), Box<dyn std::erro
         return Err(format!("octoii init failed ({}): {}", output.status, detail.trim()).into());
     }
     Ok(())
+}
+
+fn profile_host(
+    directory: &Path,
+    daemon: &Path,
+) -> Result<octoii_core::HostId, Box<dyn std::error::Error>> {
+    let output = Command::new(daemon)
+        .arg("--data-dir")
+        .arg(directory)
+        .args(["peer", "identity"])
+        .output()?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("cannot read profile host identity: {}", detail.trim()).into());
+    }
+    Ok(std::str::from_utf8(&output.stdout)?.trim().parse()?)
 }
 
 fn empty_or_missing(directory: &Path) -> io::Result<bool> {

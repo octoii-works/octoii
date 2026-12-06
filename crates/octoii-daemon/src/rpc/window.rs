@@ -104,6 +104,12 @@ impl WindowService {
             {
                 return self.register(stream, ticket, closing).await;
             }
+            RpcCall::WindowAction(WindowAction::FocusFollow { enabled }) if window.is_some() => {
+                RpcFrame::window(
+                    self.set_window_follow(&window.expect("window credential checked"), enabled)
+                        .await,
+                )
+            }
             RpcCall::WindowAction(command) => {
                 let result = match self.runtime.principal(credential).await {
                     Ok(principal) => self.command(&principal, command).await,
@@ -161,6 +167,36 @@ impl WindowService {
                     .await
                     .map(|()| WindowResult::Ack),
             ),
+            RpcCall::WindowSend { target, text } if window.is_some() => RpcFrame::syscall(
+                self.runtime
+                    .call(
+                        &CallerPrincipal::human_root(),
+                        Syscall::SendExact { target, text },
+                    )
+                    .await,
+            ),
+            RpcCall::WindowConfigure {
+                target,
+                work_mode,
+                access_mode,
+            } if window.is_some() => RpcFrame::syscall(
+                self.runtime
+                    .call(
+                        &CallerPrincipal::human_root(),
+                        Syscall::ConfigureExact {
+                            target,
+                            work_mode,
+                            access_mode,
+                        },
+                    )
+                    .await,
+            ),
+            RpcCall::WindowInspectModel { target } => {
+                RpcFrame::window(self.window_model(window, target, None).await)
+            }
+            RpcCall::WindowSelectModel { target, selection } => {
+                RpcFrame::window(self.window_model(window, target, Some(selection)).await)
+            }
             _ => RpcFrame::window(Err(WindowError::Unauthorized)),
         };
         send(&mut stream, &reply).await
@@ -172,6 +208,23 @@ impl WindowService {
             .as_ref()
             .filter(|peer| bool::from(peer.draft_token.ct_eq(token)))
             .map(|peer| peer.active.subscribe())
+    }
+
+    async fn window_model(
+        &self,
+        token: Option<[u8; 32]>,
+        target: octoii_core::ProcInstance,
+        selection: Option<octoii_client::rpc::ModelSelection>,
+    ) -> Result<WindowResult> {
+        let active = token
+            .as_ref()
+            .and_then(|token| self.viewer_lifetime(token))
+            .ok_or(WindowError::Unauthorized)?;
+        self.runtime
+            .window_model(target, selection, active)
+            .await
+            .map(|model| WindowResult::Model(model.map(Box::new)))
+            .map_err(window_error)
     }
 
     async fn control_terminal(
@@ -443,18 +496,18 @@ impl WindowService {
                 self.authorize_pane(principal, &pane).await?;
                 self.ack(WindowCommand::Focus { pane }).await
             }
-            WindowAction::ToggleStage => {
-                let scope = self.authorize_stage_control(principal).await?;
-                self.ack(WindowCommand::ToggleStage {
+            WindowAction::ToggleFocus => {
+                let scope = self.authorize_chrome_control(principal).await?;
+                self.ack(WindowCommand::ToggleFocus {
                     focus: principal.is_human(),
                     scope,
                 })
                 .await
             }
-            WindowAction::StageFollow { enabled } => {
-                let scope = self.authorize_stage_control(principal).await?;
+            WindowAction::FocusFollow { enabled } => {
+                let scope = self.authorize_chrome_control(principal).await?;
                 let reply = self
-                    .ack(WindowCommand::StageFollow {
+                    .ack(WindowCommand::FocusFollow {
                         enabled,
                         focus: principal.is_human(),
                         scope,
@@ -578,7 +631,7 @@ impl WindowService {
         }
     }
 
-    async fn authorize_stage_control(
+    async fn authorize_chrome_control(
         &self,
         principal: &CallerPrincipal,
     ) -> Result<Option<SessionId>> {
@@ -595,6 +648,23 @@ impl WindowService {
         Ok(Some(session))
     }
 
+    /// Updates only the subscription of the display authenticated by dispatch.
+    async fn set_window_follow(&self, token: &[u8; 32], enabled: bool) -> Result<WindowResult> {
+        {
+            let display = self.display.borrow();
+            let display = display
+                .as_ref()
+                .filter(|peer| bool::from(peer.draft_token.ct_eq(token)))
+                .ok_or(WindowError::Unauthorized)?;
+            display.follow.set(Some(enabled));
+        }
+        if enabled {
+            let current = *self.runtime.active_terminal().borrow();
+            self.follow(current).await;
+        }
+        Ok(WindowResult::Ack)
+    }
+
     async fn follow(&self, active: Option<ActiveTerminal>) {
         let Some(active) = active else {
             return;
@@ -607,13 +677,14 @@ impl WindowService {
         else {
             return;
         };
-        // A reconnected display may retain its Stage state. Learn it once;
+        // A reconnected display may retain its Focus state. Learn it once;
         // subsequent changes are tracked from the ordered display replies.
         if follow.get().is_none() && self.status().await.is_err() {
             return;
         }
         if follow.get() == Some(true)
             && let Ok(block) = self.runtime.follow_block(active).await
+            && follow.get() == Some(true)
             && *self.runtime.active_terminal().borrow() == Some(active)
             && self
                 .display
@@ -650,7 +721,8 @@ async fn serve_display(
             continue;
         }
         let follow_change = match &command {
-            WindowCommand::StageFollow { enabled, .. } => Some(*enabled),
+            WindowCommand::FocusFollow { enabled, .. } => Some(*enabled),
+            WindowCommand::ToggleFocus { .. } => Some(false),
             _ => None,
         };
         id = id
@@ -679,7 +751,9 @@ async fn serve_display(
             ));
         }
         match &reply {
-            Ok(WindowReply::Status(status)) => follow.set(Some(status.follow)),
+            Ok(WindowReply::Status(status)) if follow.get().is_none() => {
+                follow.set(Some(status.follow))
+            }
             Ok(WindowReply::Ack) if follow_change.is_some() => follow.set(follow_change),
             _ => {}
         }

@@ -1,4 +1,4 @@
-//! Platform-independent Workbench state. Catalog and terminal observations are
+//! Platform-independent window state. Catalog and terminal observations are
 //! borrowed from the host. The model emits requests for host-owned operations.
 
 mod command;
@@ -12,27 +12,32 @@ mod tests;
 use octoii_core::{AccessMode, BlockKind, BlockRef, HostId, ProcInstance, SessionId, WorkMode};
 
 pub use command::{
-    ACTIONS, Action, ActionMeta, PeekTarget, Shortcut, action_for_shortcut, search_actions,
+    ACTIONS, Action, ActionMeta, BindingSource, PeekTarget, Shortcut, action_for_shortcut,
+    search_actions,
 };
 pub use radar::{
     Catalog, HostGroup, NavItem, OscStatus, RadarCounts, RadarFilter, RadarStatus,
     TerminalObservation, Workspace, WorkspaceGroup, radar_notifications,
 };
 pub use split::{LayoutSpec, SplitAxis, SplitRatio, SplitTree};
-pub use window::{Tab, WindowState};
+pub use window::{SessionLayout, WindowState};
 
 pub const CLOSED_HISTORY_LIMIT: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub struct TabId(u64);
-
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct PaneId(u64);
+
+impl PaneId {
+    #[cfg(unix)]
+    pub(crate) const fn peek() -> Self {
+        Self(0)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NavTarget {
-    Tab {
-        tab: TabId,
+    Session {
+        session: SessionId,
         pane: PaneId,
     },
     Proc {
@@ -49,7 +54,7 @@ pub enum ChromeMode {
         collapsed: bool,
         radar_only: bool,
     },
-    Stage {
+    Focus {
         follow: bool,
     },
 }
@@ -59,7 +64,7 @@ impl ChromeMode {
         match self {
             Self::TopTabs => Some(Action::AllTabs),
             Self::Sidebar { .. } => Some(Action::SidebarToggle),
-            Self::Stage { .. } => None,
+            Self::Focus { .. } => None,
         }
     }
 }
@@ -74,26 +79,26 @@ pub enum Overlay {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum AgentModePreset {
+pub enum RunMode {
     Plan,
     Ask,
     #[default]
     Auto,
-    Bypass,
+    Full,
 }
 
-impl AgentModePreset {
+impl RunMode {
     pub const fn modes(self) -> (WorkMode, AccessMode) {
         match self {
             Self::Plan => (WorkMode::Plan, AccessMode::ReadOnly),
             Self::Ask => (WorkMode::Execute, AccessMode::Ask),
             Self::Auto => (WorkMode::Execute, AccessMode::Auto),
-            Self::Bypass => (WorkMode::Execute, AccessMode::Full),
+            Self::Full => (WorkMode::Execute, AccessMode::Full),
         }
     }
 
     pub fn from_modes(work: WorkMode, access: AccessMode) -> Option<Self> {
-        [Self::Plan, Self::Ask, Self::Auto, Self::Bypass]
+        [Self::Plan, Self::Ask, Self::Auto, Self::Full]
             .into_iter()
             .find(|preset| preset.modes() == (work, access))
     }
@@ -102,8 +107,8 @@ impl AgentModePreset {
         match self {
             Self::Plan => Self::Ask,
             Self::Ask => Self::Auto,
-            Self::Auto => Self::Bypass,
-            Self::Bypass => Self::Plan,
+            Self::Auto => Self::Full,
+            Self::Full => Self::Plan,
         }
     }
 }
@@ -117,8 +122,9 @@ pub enum NewPaneKind {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WorkspacePrefs {
-    pub mode: AgentModePreset,
+    pub mode: RunMode,
     pub model_id: Option<String>,
+    pub effort: Option<octoii_core::llm::ReasoningEffort>,
     pub pane_kind: NewPaneKind,
 }
 
@@ -206,7 +212,7 @@ pub enum HostEffect {
     ApplyMode {
         host: HostId,
         instance: ProcInstance,
-        preset: AgentModePreset,
+        preset: RunMode,
     },
     OpenTab {
         host: HostId,
@@ -244,13 +250,13 @@ pub enum ActionError {
 impl std::fmt::Display for ActionError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::UnknownTarget => "unknown or stale Workbench target",
-            Self::AmbiguousTarget => "Workbench target matches more than one item",
-            Self::UnknownAction => "unknown Workbench action",
-            Self::MissingArgument => "Workbench action requires an argument",
-            Self::NoSelection => "Workbench selection is empty",
+            Self::UnknownTarget => "unknown or stale window target",
+            Self::AmbiguousTarget => "window target matches more than one item",
+            Self::UnknownAction => "unknown window action",
+            Self::MissingArgument => "window action requires an argument",
+            Self::NoSelection => "window selection is empty",
             Self::WrongSession => "Block belongs to a different Session or Proc",
-            Self::IdExhausted => "Workbench identity space exhausted",
+            Self::IdExhausted => "window identity space exhausted",
         })
     }
 }

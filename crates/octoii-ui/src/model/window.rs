@@ -3,15 +3,14 @@ use std::collections::{BTreeMap, VecDeque};
 use octoii_core::{BlockKind, HostId, ProcHost, ProcKind, SessionAddr, SessionId, WorkspaceId};
 
 use super::{
-    Action, ActionError, AgentModePreset, CLOSED_HISTORY_LIMIT, Catalog, ChromeMode,
-    ClosePaneDisposition, HostEffect, LayoutSpec, NavTarget, Overlay, Pane, PaneContent, PaneId,
-    PaneScrollState, Peek, PeekTarget, SelectionExtent, SplitAxis, SplitTree, TabId,
-    WorkspacePrefs, nonempty, only, radar::live, split::RestorePoint,
+    Action, ActionError, CLOSED_HISTORY_LIMIT, Catalog, ChromeMode, ClosePaneDisposition,
+    HostEffect, LayoutSpec, NavTarget, Overlay, Pane, PaneContent, PaneId, PaneScrollState, Peek,
+    PeekTarget, RunMode, SelectionExtent, SplitAxis, SplitRatio, SplitTree, WorkspacePrefs,
+    nonempty, only, radar::live, split::RestorePoint,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Tab {
-    pub id: TabId,
+pub struct SessionLayout {
     pub host: HostId,
     pub session: SessionId,
     pub title: Option<String>,
@@ -19,7 +18,7 @@ pub struct Tab {
     focused: PaneId,
 }
 
-impl Tab {
+impl SessionLayout {
     pub fn focused(&self) -> &Pane {
         self.tree
             .pane(self.focused)
@@ -27,8 +26,8 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct ClosedPane {
-    tab: TabId,
     host: HostId,
     session: SessionId,
     index: usize,
@@ -37,12 +36,13 @@ struct ClosedPane {
     restore: Option<RestorePoint>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct WindowState {
     chrome: ChromeMode,
     overlay: Option<Overlay>,
-    tabs: Vec<Tab>,
-    active: Option<TabId>,
+    layouts: Vec<SessionLayout>,
+    open_sessions: Vec<SessionId>,
+    active_session: Option<SessionId>,
     empty_session: Option<SessionAddr>,
     zoom: Option<PaneId>,
     peek: Option<Peek>,
@@ -51,20 +51,127 @@ pub struct WindowState {
 }
 
 impl WindowState {
+    pub fn open_sessions(&self) -> &[SessionId] {
+        &self.open_sessions
+    }
+
+    pub fn active_session(&self) -> Option<SessionId> {
+        self.active_session
+    }
+
+    pub(crate) fn activate_session(&mut self, host: HostId, session: SessionId) {
+        if self.active_session != Some(session) {
+            self.zoom = None;
+        }
+        self.active_session = Some(session);
+        self.empty_session = Some(SessionAddr::new(host, session));
+        if !self.open_sessions.contains(&session) {
+            self.open_sessions.push(session);
+        }
+        self.overlay = None;
+    }
+
+    /// Mounts a block already resolved by the host into this window's selected layout.
+    pub(crate) fn mount_resolved(
+        &mut self,
+        host: HostId,
+        session: SessionId,
+        content: PaneContent,
+        axis: Option<SplitAxis>,
+        focus: bool,
+    ) -> Result<(), ActionError> {
+        let existing = self
+            .layouts
+            .iter_mut()
+            .find(|layout| layout.session == session);
+        if let Some(layout) = existing {
+            if let Some(id) = layout
+                .tree
+                .panes()
+                .into_iter()
+                .find(|pane| pane.content.block == content.block)
+                .map(|pane| pane.id)
+            {
+                layout.tree.pane_mut(id).expect("resolved pane").content = content;
+                if focus {
+                    layout.focused = id;
+                }
+                return Ok(());
+            }
+            let pane = Pane {
+                id: PaneId(Self::allocate(&mut self.next_id)?),
+                content,
+                scroll: PaneScrollState::default(),
+            };
+            let id = pane.id;
+            if let Some(axis) = axis {
+                layout.tree.split(layout.focused, pane, axis);
+            } else {
+                *layout.tree.pane_mut(layout.focused).expect("focused pane") = pane;
+            }
+            if focus || axis.is_none() {
+                layout.focused = id;
+                self.zoom = None;
+            }
+        } else {
+            let id = PaneId(Self::allocate(&mut self.next_id)?);
+            self.layouts.push(SessionLayout {
+                host,
+                session,
+                title: None,
+                focused: id,
+                tree: SplitTree::Leaf(Pane {
+                    id,
+                    content,
+                    scroll: PaneScrollState::default(),
+                }),
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn focus_local(&mut self, id: PaneId) {
+        if let Some(layout) = self
+            .layouts
+            .iter_mut()
+            .find(|layout| layout.tree.pane(id).is_some())
+        {
+            layout.focused = id;
+            self.zoom = self.zoom.filter(|zoom| *zoom == id);
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resize_active(&mut self, path: &[bool], ratio: SplitRatio) {
+        if let Ok(layout) = self.active_mut() {
+            layout.tree.resize_at(path, ratio);
+        }
+    }
+
+    pub(crate) fn close_overlay(&mut self) {
+        self.overlay = None;
+    }
+
+    pub(crate) fn set_peek(&mut self, peek: Option<Peek>) {
+        self.peek = peek;
+    }
+
     pub fn chrome(&self) -> ChromeMode {
         self.chrome
     }
     pub fn overlay(&self) -> Option<Overlay> {
         self.overlay
     }
-    pub fn tabs(&self) -> &[Tab] {
-        &self.tabs
+    pub fn layouts(&self) -> &[SessionLayout] {
+        &self.layouts
     }
-    pub fn active_tab(&self) -> Option<&Tab> {
-        self.tabs.iter().find(|tab| Some(tab.id) == self.active)
+    pub fn active_layout(&self) -> Option<&SessionLayout> {
+        self.layouts
+            .iter()
+            .find(|tab| Some(tab.session) == self.active_session)
     }
     pub fn focused_pane(&self) -> Option<&Pane> {
-        self.active_tab().map(Tab::focused)
+        self.active_layout().map(SessionLayout::focused)
     }
     pub fn zoomed_pane(&self) -> Option<PaneId> {
         self.zoom
@@ -77,20 +184,20 @@ impl WindowState {
     }
 
     pub fn selected_session(&self) -> Option<SessionAddr> {
-        self.active_tab()
+        self.active_layout()
             .map(|tab| SessionAddr::new(tab.host, tab.session))
             .or(self.empty_session)
     }
 
     pub fn pane_dimmed(&self, pane: PaneId) -> bool {
-        self.active_tab()
+        self.active_layout()
             .is_some_and(|tab| tab.focused != pane && tab.tree.pane(pane).is_some())
     }
 
-    fn active_mut(&mut self) -> Result<&mut Tab, ActionError> {
-        self.tabs
+    fn active_mut(&mut self) -> Result<&mut SessionLayout, ActionError> {
+        self.layouts
             .iter_mut()
-            .find(|tab| Some(tab.id) == self.active)
+            .find(|tab| Some(tab.session) == self.active_session)
             .ok_or(ActionError::NoSelection)
     }
 
@@ -155,18 +262,17 @@ impl WindowState {
         let tree = layout.mount(&mut |content| {
             Self::make_pane(&mut next_id, session, content, cwd.as_deref())
         })?;
-        let tab = TabId(Self::allocate(&mut next_id)?);
         self.next_id = next_id;
         let pane = tree.first_pane();
-        self.tabs.push(Tab {
-            id: tab,
+        self.layouts.retain(|layout| layout.session != session);
+        self.layouts.push(SessionLayout {
             host,
             session,
             title,
             tree,
             focused: pane,
         });
-        self.focus(tab, pane)
+        self.focus(session, pane)
     }
 
     pub fn show_peek(&mut self, catalog: Catalog<'_>, peek: Peek) -> Result<(), ActionError> {
@@ -181,11 +287,11 @@ impl WindowState {
         Ok(())
     }
 
-    fn focus(&mut self, tab: TabId, pane: PaneId) -> Result<HostEffect, ActionError> {
+    fn focus(&mut self, tab: SessionId, pane: PaneId) -> Result<HostEffect, ActionError> {
         let tab = self
-            .tabs
+            .layouts
             .iter_mut()
-            .find(|candidate| candidate.id == tab)
+            .find(|candidate| candidate.session == tab)
             .ok_or(ActionError::UnknownTarget)?;
         let target = tab.tree.pane(pane).ok_or(ActionError::UnknownTarget)?;
         let effect = HostEffect::FocusBlock {
@@ -195,7 +301,10 @@ impl WindowState {
             instance: target.content.instance,
         };
         tab.focused = pane;
-        self.active = Some(tab.id);
+        self.active_session = Some(tab.session);
+        if !self.open_sessions.contains(&tab.session) {
+            self.open_sessions.push(tab.session);
+        }
         self.empty_session = None;
         self.overlay = None;
         self.peek = None;
@@ -213,17 +322,20 @@ impl WindowState {
             .session(host, session)
             .ok_or(ActionError::UnknownTarget)?;
         let tab = self
-            .active_tab()
+            .active_layout()
             .filter(|tab| (tab.host, tab.session) == (host, session))
             .or_else(|| {
-                self.tabs
+                self.layouts
                     .iter()
                     .find(|tab| (tab.host, tab.session) == (host, session))
             });
         if let Some(tab) = tab {
-            return self.focus(tab.id, tab.focused).map(Some);
+            return self.focus(tab.session, tab.focused).map(Some);
         }
-        self.active = None;
+        self.active_session = Some(session);
+        if !self.open_sessions.contains(&session) {
+            self.open_sessions.push(session);
+        }
         self.empty_session = Some(SessionAddr::new(host, session));
         self.overlay = None;
         self.peek = None;
@@ -237,11 +349,11 @@ impl WindowState {
         target: NavTarget,
     ) -> Result<Option<HostEffect>, ActionError> {
         match target {
-            NavTarget::Tab { tab, pane } => {
+            NavTarget::Session { session: tab, pane } => {
                 let selected = self
-                    .tabs
+                    .layouts
                     .iter()
-                    .find(|candidate| candidate.id == tab)
+                    .find(|candidate| candidate.session == tab)
                     .ok_or(ActionError::UnknownTarget)?;
                 catalog
                     .session(selected.host, selected.session)
@@ -252,23 +364,24 @@ impl WindowState {
                 let proc = catalog
                     .process(host, instance)
                     .ok_or(ActionError::UnknownTarget)?;
-                let matches = |tab: &Tab| (tab.host, tab.session) == (host, proc.session_id);
+                let matches =
+                    |tab: &SessionLayout| (tab.host, tab.session) == (host, proc.session_id);
                 let target = self
-                    .active_tab()
+                    .active_layout()
                     .filter(|tab| matches(tab))
                     .into_iter()
-                    .chain(self.tabs.iter().filter(|tab| matches(tab)))
+                    .chain(self.layouts.iter().filter(|tab| matches(tab)))
                     .find_map(|tab| {
                         let pane = tab.focused();
                         if pane.content.instance == Some(instance) {
-                            return Some((tab.id, pane.id));
+                            return Some((tab.session, pane.id));
                         }
                         let pane = tab
                             .tree
                             .panes()
                             .into_iter()
                             .find(|pane| pane.content.instance == Some(instance))?;
-                        Some((tab.id, pane.id))
+                        Some((tab.session, pane.id))
                     });
                 if let Some((tab, pane)) = target {
                     self.focus(tab, pane).map(Some)
@@ -305,7 +418,7 @@ impl WindowState {
                     }))?,
                 };
                 if let Some(content) = self
-                    .tabs
+                    .layouts
                     .iter()
                     .filter(|tab| tab.host == host && tab.session == block.session_id)
                     .flat_map(|tab| tab.tree.panes())
@@ -353,6 +466,10 @@ impl WindowState {
                         proc.host == host
                             && live(proc)
                             && (proc.display_ref == reference.handle
+                                || proc
+                                    .display_ref
+                                    .rsplit_once('/')
+                                    .is_some_and(|(_, handle)| handle == reference.handle)
                                 || proc.alias.as_deref() == Some(reference.handle.as_str()))
                     })
                 };
@@ -384,14 +501,14 @@ impl WindowState {
     fn split(
         &mut self,
         catalog: Catalog<'_>,
-        tab: TabId,
+        tab: SessionId,
         content: PaneContent,
         axis: SplitAxis,
     ) -> Result<HostEffect, ActionError> {
         let target = self
-            .tabs
+            .layouts
             .iter()
-            .find(|candidate| candidate.id == tab)
+            .find(|candidate| candidate.session == tab)
             .ok_or(ActionError::NoSelection)?;
         let (host, session, anchor) = (target.host, target.session, target.focused);
         catalog
@@ -401,9 +518,9 @@ impl WindowState {
         let pane = Self::make_pane(&mut self.next_id, session, content, inherited.as_deref())?;
         let id = pane.id;
         let target = self
-            .tabs
+            .layouts
             .iter_mut()
-            .find(|candidate| candidate.id == tab)
+            .find(|candidate| candidate.session == tab)
             .expect("selected tab remains open");
         assert!(target.tree.split(anchor, pane, axis));
         self.focus(tab, id)
@@ -419,13 +536,13 @@ impl WindowState {
         }) {
             return Err(ActionError::UnknownTarget);
         }
-        let same_session = |tab: &Tab| (tab.host, tab.session) == (peek.host, session);
+        let same_session = |tab: &SessionLayout| (tab.host, tab.session) == (peek.host, session);
         let tab = self
-            .active_tab()
+            .active_layout()
             .filter(|tab| same_session(tab))
-            .or_else(|| self.tabs.iter().find(|tab| same_session(tab)));
+            .or_else(|| self.layouts.iter().find(|tab| same_session(tab)));
         if let Some(tab) = tab.filter(|_| split) {
-            self.split(catalog, tab.id, peek.content, SplitAxis::Horizontal)
+            self.split(catalog, tab.session, peek.content, SplitAxis::Horizontal)
         } else {
             self.open_layout(
                 catalog,
@@ -437,7 +554,7 @@ impl WindowState {
         }
     }
 
-    fn set_chrome(&mut self, mode: ChromeMode) {
+    pub fn set_chrome(&mut self, mode: ChromeMode) {
         self.chrome = mode;
         self.overlay = None;
     }
@@ -456,12 +573,12 @@ impl WindowState {
                     collapsed: radar_only && collapsed,
                 });
             }
-            ChromeMode::Stage { .. } => {}
+            ChromeMode::Focus { .. } => {}
         }
     }
 
     fn cycle_focus(&mut self, forward: bool) -> Result<HostEffect, ActionError> {
-        let tab = self.active_tab().ok_or(ActionError::NoSelection)?;
+        let tab = self.active_layout().ok_or(ActionError::NoSelection)?;
         let panes = tab.tree.panes();
         let index = panes
             .iter()
@@ -472,23 +589,22 @@ impl WindowState {
         } else {
             index + panes.len() - 1
         } % panes.len();
-        self.focus(tab.id, panes[next].id)
+        self.focus(tab.session, panes[next].id)
     }
 
     fn close_pane(&mut self, catalog: Catalog<'_>) -> Result<Option<HostEffect>, ActionError> {
         let index = self
-            .tabs
+            .layouts
             .iter()
-            .position(|tab| Some(tab.id) == self.active)
+            .position(|tab| Some(tab.session) == self.active_session)
             .ok_or(ActionError::NoSelection)?;
-        let tab = &mut self.tabs[index];
+        let tab = &mut self.layouts[index];
         let (remaining, pane, restore) = tab
             .tree
             .clone()
             .remove(tab.focused)
             .expect("focused pane is present");
         let closed = ClosedPane {
-            tab: tab.id,
             host: tab.host,
             session: tab.session,
             index,
@@ -515,16 +631,11 @@ impl WindowState {
             tab.focused = tree.first_pane();
             tab.tree = tree;
         } else {
-            self.tabs.remove(index);
-            self.active = self
-                .tabs
-                .iter()
-                .find(|tab| (tab.host, tab.session) == (closed.host, closed.session))
-                .map(|tab| tab.id);
-            self.empty_session = self
-                .active
-                .is_none()
-                .then_some(SessionAddr::new(closed.host, closed.session));
+            self.layouts.remove(index);
+            self.open_sessions
+                .retain(|session| *session != closed.session);
+            self.active_session = self.open_sessions.last().copied();
+            self.empty_session = None;
         }
         self.closed_history.push_front(closed);
         self.closed_history.truncate(CLOSED_HISTORY_LIMIT);
@@ -544,13 +655,16 @@ impl WindowState {
             .pop_front()
             .expect("checked close history");
         let id = closed.pane.id;
-        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == closed.tab) {
+        if let Some(tab) = self
+            .layouts
+            .iter_mut()
+            .find(|tab| tab.session == closed.session)
+        {
             tab.tree.restore(closed.pane, closed.restore.as_ref());
         } else {
-            self.tabs.insert(
-                closed.index.min(self.tabs.len()),
-                Tab {
-                    id: closed.tab,
+            self.layouts.insert(
+                closed.index.min(self.layouts.len()),
+                SessionLayout {
                     host: closed.host,
                     session: closed.session,
                     title: closed.title,
@@ -559,11 +673,11 @@ impl WindowState {
                 },
             );
         }
-        self.focus(closed.tab, id).map(Some)
+        self.focus(closed.session, id).map(Some)
     }
 
     fn pane_mut(&mut self, pane: PaneId) -> Result<&mut Pane, ActionError> {
-        self.tabs
+        self.layouts
             .iter_mut()
             .find_map(|tab| tab.tree.pane_mut(pane))
             .ok_or(ActionError::UnknownTarget)
@@ -641,21 +755,25 @@ impl WindowState {
                 });
                 None
             }
+            Action::ShowNavigation => {
+                self.set_chrome(ChromeMode::TopTabs);
+                None
+            }
             Action::SetChrome { mode } => {
                 self.set_chrome(mode);
                 None
             }
-            Action::StageToggle => {
-                self.set_chrome(if matches!(self.chrome, ChromeMode::Stage { .. }) {
+            Action::FocusToggle => {
+                self.set_chrome(if matches!(self.chrome, ChromeMode::Focus { .. }) {
                     ChromeMode::TopTabs
                 } else {
-                    ChromeMode::Stage { follow: false }
+                    ChromeMode::Focus { follow: false }
                 });
                 None
             }
-            Action::StageFollow { enabled } => {
-                if enabled || matches!(self.chrome, ChromeMode::Stage { .. }) {
-                    self.set_chrome(ChromeMode::Stage { follow: enabled });
+            Action::FocusFollow { enabled } => {
+                if enabled || matches!(self.chrome, ChromeMode::Focus { .. }) {
+                    self.set_chrome(ChromeMode::Focus { follow: enabled });
                 }
                 None
             }
@@ -685,13 +803,13 @@ impl WindowState {
             }
             Action::SplitRight { content } => Some(self.split(
                 catalog,
-                self.active.ok_or(ActionError::NoSelection)?,
+                self.active_session.ok_or(ActionError::NoSelection)?,
                 content,
                 SplitAxis::Horizontal,
             )?),
             Action::SplitDown { content } => Some(self.split(
                 catalog,
-                self.active.ok_or(ActionError::NoSelection)?,
+                self.active_session.ok_or(ActionError::NoSelection)?,
                 content,
                 SplitAxis::Vertical,
             )?),
@@ -745,9 +863,7 @@ impl WindowState {
                 preference.mode = match action {
                     Action::ModeSelect(preset) => preset,
                     _ => proc
-                        .and_then(|proc| {
-                            AgentModePreset::from_modes(proc.work_mode, proc.access_mode)
-                        })
+                        .and_then(|proc| RunMode::from_modes(proc.work_mode, proc.access_mode))
                         .unwrap_or(preference.mode)
                         .next(),
                 };

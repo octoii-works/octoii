@@ -1,0 +1,1450 @@
+//! The native shell owns window-local presentation and accepts resolved blocks
+//! through the authenticated host. Session and Proc records stay in the reader.
+
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    rc::Rc,
+    sync::Arc,
+};
+
+use octara::{App, AppError, prelude::*, tree::NodeId};
+use octara_kit::{ControlSize, OverlayExt, SheetEdge, button, text_field};
+use octoii_client::rpc::{
+    AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, ModelInfo, ModelSelection, MountedBlock,
+    PaneRef, WindowCommand, WindowError, WindowMode, WindowReply, WindowSnapshot, WindowStatus,
+};
+use octoii_core::{BlockKind, BlockRef, HostId, ProcInstance, ProcRecord, SessionId, WorkspaceId};
+
+use crate::{
+    approval::{self, HostSecuritySurface},
+    model::{
+        Action, Catalog, ChromeMode, HostEffect, OscStatus, Overlay, Pane, PaneContent, Peek,
+        RadarFilter, RunMode, SplitAxis, SplitTree, TerminalObservation, WindowState, Workspace,
+        WorkspacePrefs,
+    },
+    picker,
+    surface::{
+        self,
+        doc::{self, AgentDocument},
+    },
+};
+
+pub(crate) const PANE: &str = "document-pane";
+pub(crate) const REGION: &str = "document-region";
+pub(crate) const CONTENT: &str = "document-text";
+
+#[derive(Clone, Default, PartialEq)]
+struct State {
+    window: WindowState,
+    blocks: BTreeMap<BlockRef, Arc<MountedBlock>>,
+    follow_scope: Option<SessionId>,
+    prefs: BTreeMap<WorkspaceId, WorkspacePrefs>,
+}
+
+impl State {
+    fn visible(&self) -> impl Iterator<Item = &Arc<MountedBlock>> {
+        let panes = self
+            .window
+            .active_layout()
+            .into_iter()
+            .flat_map(|layout| layout.tree.panes());
+        panes
+            .filter(|pane| self.window.zoomed_pane().is_none_or(|id| id == pane.id))
+            .map(|pane| &pane.content)
+            .chain(self.window.peek().map(|peek| &peek.content))
+            .filter_map(|content| self.resolved(content))
+    }
+
+    fn resolved(&self, pane: &PaneContent) -> Option<&Arc<MountedBlock>> {
+        self.blocks
+            .get(&pane.block)
+            .filter(|block| pane.instance == Some(block.pane.owner) && pane.kind == block.pane.kind)
+    }
+
+    fn put(
+        &mut self,
+        block: MountedBlock,
+        place: BlockPlacement,
+        focus: bool,
+        host: HostId,
+    ) -> Result<(), WindowError> {
+        let content = PaneContent {
+            block: block.pane.block,
+            kind: block.pane.kind.clone(),
+            title: block.title.clone(),
+            instance: Some(block.pane.owner),
+            cwd: None,
+        };
+        if place == BlockPlacement::Peek {
+            self.window.close_overlay();
+            self.window.set_peek(Some(Peek { host, content }));
+        } else {
+            let session = if place == BlockPlacement::Replace {
+                block.pane.block.session_id
+            } else {
+                self.window
+                    .active_session()
+                    .unwrap_or(block.pane.block.session_id)
+            };
+            let axis = match place {
+                BlockPlacement::Right => Some(SplitAxis::Horizontal),
+                BlockPlacement::Down => Some(SplitAxis::Vertical),
+                _ => None,
+            };
+            self.window.activate_session(host, session);
+            self.window
+                .mount_resolved(host, session, content, axis, focus)
+                .map_err(host_error)?;
+        }
+        self.blocks.insert(block.pane.block, Arc::new(block));
+        Ok(())
+    }
+
+    fn check_scope(&self, scope: Option<SessionId>) -> Result<(), WindowError> {
+        if scope.is_some_and(|scope| {
+            self.visible()
+                .any(|block| block.pane.block.session_id != scope)
+        }) {
+            return Err(WindowError::Unauthorized);
+        }
+        Ok(())
+    }
+
+    fn status(&self) -> WindowStatus {
+        let panes: Vec<_> = self.visible().map(|block| block.pane.clone()).collect();
+        let (mode, follow) = match self.window.chrome() {
+            ChromeMode::Focus { follow } => (WindowMode::Focus, follow),
+            _ => (WindowMode::Standard, false),
+        };
+        let pane = self
+            .window
+            .focused_pane()
+            .and_then(|pane| {
+                panes
+                    .iter()
+                    .find(|mounted| mounted.block == pane.content.block)
+            })
+            .or_else(|| panes.first())
+            .cloned();
+        WindowStatus {
+            mode,
+            follow,
+            pane,
+            panes,
+        }
+    }
+}
+
+pub(crate) fn pane_test_id(prefix: &str, pane: &PaneRef) -> String {
+    format!("{prefix}-{}", pane.block)
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct ObservedTerminal {
+    status: OscStatus,
+    summary: String,
+    cwd: Option<String>,
+}
+
+type TerminalObservations = BTreeMap<(HostId, ProcInstance), ObservedTerminal>;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Shell {
+    state: Signal<State>,
+    terminals: Signal<TerminalObservations>,
+    models: Signal<BTreeMap<ProcInstance, ModelInfo>>,
+    pub(crate) snapshot: Signal<WindowSnapshot>,
+    pub(crate) security: Signal<Option<HostSecuritySurface>>,
+    pub(crate) query: Signal<String>,
+    pub(crate) filter: Signal<RadarFilter>,
+    pub(crate) picker_selection: Signal<usize>,
+    document: AgentDocument,
+    selection: Signal<Option<AnchoredDraft>>,
+    draft: Signal<Option<Arc<AnchoredDraft>>>,
+    comment: Signal<String>,
+    submission: Signal<Submission>,
+    intent: Signal<Option<Intent>>,
+    notice: Signal<Option<String>>,
+    notifications: Signal<VecDeque<Intent>>,
+    placement: Signal<Option<BlockPlacement>>,
+    host: HostId,
+}
+
+#[derive(Clone, Default, PartialEq)]
+enum Submission {
+    #[default]
+    Idle,
+    Queued,
+    Sending,
+    Failed(String),
+}
+
+impl Submission {
+    fn busy(&self) -> bool {
+        matches!(self, Self::Queued | Self::Sending)
+    }
+}
+
+/// Explicit user gestures consumed by the authenticated native host.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Intent {
+    Open {
+        session: SessionId,
+        target: BlockTarget,
+        place: BlockPlacement,
+    },
+    NewSession {
+        workspace: WorkspaceId,
+        cwd: Option<String>,
+        prefs: WorkspacePrefs,
+    },
+    Send {
+        instance: ProcInstance,
+        text: String,
+    },
+    Configure {
+        instance: ProcInstance,
+        mode: RunMode,
+    },
+    InspectModel {
+        instance: ProcInstance,
+    },
+    SelectModel {
+        instance: ProcInstance,
+        selection: ModelSelection,
+    },
+    Notify {
+        instance: ProcInstance,
+        summary: String,
+    },
+    Follow {
+        enabled: bool,
+    },
+}
+
+#[derive(Clone)]
+pub struct WindowMount {
+    windows: Rc<RefCell<BTreeMap<WindowId, Shell>>>,
+    terminal: Option<Rc<TerminalRenderer>>,
+    browser: Option<Rc<BrowserRenderer>>,
+    host: HostId,
+}
+
+pub(crate) type TerminalRenderer = dyn for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El;
+pub(crate) type BrowserRenderer = dyn Fn(&str) -> El;
+
+impl Default for WindowMount {
+    fn default() -> Self {
+        Self {
+            windows: Default::default(),
+            terminal: None,
+            browser: None,
+            host: HostId::from_verification_bytes([0; 32]),
+        }
+    }
+}
+
+impl WindowMount {
+    pub fn with_terminal(
+        mut self,
+        renderer: impl for<'a> Fn(&mut BuildCx<'a>, &PaneRef) -> El + 'static,
+    ) -> Self {
+        self.terminal = Some(Rc::new(renderer));
+        self
+    }
+
+    pub fn with_browser(mut self, renderer: impl Fn(&str) -> El + 'static) -> Self {
+        self.browser = Some(Rc::new(renderer));
+        self
+    }
+
+    pub fn with_host(mut self, host: HostId) -> Self {
+        self.host = host;
+        self
+    }
+
+    pub(crate) fn terminal(&self) -> Option<&TerminalRenderer> {
+        self.terminal.as_deref()
+    }
+
+    pub(crate) fn browser(&self) -> Option<&BrowserRenderer> {
+        self.browser.as_deref()
+    }
+
+    pub(crate) fn get(&self, window: WindowId) -> Option<Shell> {
+        self.windows.borrow().get(&window).copied()
+    }
+}
+
+pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
+    let snapshot = b.signal(WindowSnapshot::default());
+    let intent = b.signal(None);
+    let shell = Shell {
+        state: b.signal(State::default()),
+        terminals: b.signal(BTreeMap::new()),
+        models: b.signal(BTreeMap::new()),
+        snapshot,
+        security: b.signal(None),
+        query: b.signal(String::new()),
+        filter: b.signal(RadarFilter::default()),
+        picker_selection: b.signal(0),
+        document: AgentDocument::new(b, snapshot, intent),
+        selection: b.signal(None),
+        draft: b.signal(None),
+        comment: b.signal(String::new()),
+        submission: b.signal(Submission::Idle),
+        intent,
+        notice: b.signal(None),
+        notifications: b.signal(VecDeque::new()),
+        placement: b.signal(None),
+        host: mount.host,
+    };
+    let window = b.window();
+    mount.windows.borrow_mut().insert(window, shell);
+    b.on_cleanup({
+        let mount = mount.clone();
+        move |_| {
+            mount.windows.borrow_mut().remove(&window);
+        }
+    });
+
+    shell.bind_shortcuts(b);
+    let peek_open = b.binding(
+        move |r| {
+            r.with(shell.state, |state| {
+                state.window.peek().is_some() && state.window.overlay().is_none()
+            })
+        },
+        move |w, open| {
+            if !open {
+                shell.run(w, Action::ClosePeek);
+            }
+        },
+    );
+    let root = vstack()
+        .fill()
+        .min_width(0)
+        .min_height(0)
+        .test_id("octoii-window")
+        .child(shell.context_shortcuts())
+        .child(shell.titlebar(b))
+        .child(
+            hstack()
+                .grow(1.)
+                .min_height(0)
+                .min_width(0)
+                .child(shell.sidebar())
+                .child(shell.canvas(mount.clone())),
+        )
+        .child(shell.approval_status(b))
+        .child(shell.citation_actions())
+        .child(shell.draft_view())
+        .child(
+            text(move |r: &mut ReadCx<'_>| r.get(shell.notice).unwrap_or_default())
+                .visible_when(move |r: &mut ReadCx<'_>| r.with(shell.notice, Option::is_some)),
+        );
+    let root =
+        picker::attach(root, b, shell).edge_sheet(peek_open, SheetEdge::Trailing, move |sheet| {
+            sheet
+                .title("Peek")
+                .content(move |_| shell.peek_view(mount.clone()))
+        });
+    approval::security_sheet(root, b, shell.security)
+}
+
+/// Builds grouping metadata on demand. Process and Session rows are borrowed from
+/// the verified read view, and there is no mirror of this catalog in the window.
+fn catalog<T>(
+    snapshot: &WindowSnapshot,
+    terminals: &TerminalObservations,
+    local: HostId,
+    f: impl FnOnce(Catalog<'_>) -> T,
+) -> T {
+    let mut hosts = BTreeMap::from([(local, "This Mac")]);
+    let mut workspaces = BTreeMap::new();
+    for session in &snapshot.sessions {
+        let mut has_proc = false;
+        for proc in snapshot
+            .processes
+            .iter()
+            .filter(|proc| proc.session_id == session.id)
+        {
+            has_proc = true;
+            hosts.entry(proc.host).or_insert_with(|| {
+                proc.display_ref
+                    .split_once('/')
+                    .map_or("Remote host", |(host, _)| host)
+            });
+            let directory = proc.cwd_hint.as_str();
+            let title = directory
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|title| !title.is_empty())
+                .unwrap_or(&session.title);
+            workspaces
+                .entry((proc.host, session.workspace))
+                .or_insert(Workspace {
+                    host: proc.host,
+                    id: session.workspace,
+                    title,
+                    cwd: directory,
+                });
+        }
+        if !has_proc {
+            workspaces
+                .entry((local, session.workspace))
+                .or_insert(Workspace {
+                    host: local,
+                    id: session.workspace,
+                    title: &session.title,
+                    cwd: "",
+                });
+        }
+    }
+    f(Catalog {
+        sequence: 0,
+        hosts: &hosts.into_iter().collect::<Vec<_>>(),
+        workspaces: &workspaces.into_values().collect::<Vec<_>>(),
+        sessions: &snapshot.sessions,
+        procs: &snapshot.processes,
+        terminal: &terminals
+            .iter()
+            .map(|(id, value)| {
+                (
+                    *id,
+                    TerminalObservation {
+                        status: value.status,
+                        summary: &value.summary,
+                        cwd: value.cwd.as_deref(),
+                    },
+                )
+            })
+            .collect(),
+    })
+}
+
+impl Shell {
+    pub(crate) fn post(self, w: &mut WriteCx<'_>, intent: Intent) -> bool {
+        if w.with(self.security, Option::is_some) || w.with(self.intent, Option::is_some) {
+            return false;
+        }
+        w.set(self.intent, Some(intent));
+        true
+    }
+
+    pub(crate) fn model_info(
+        self,
+        r: &mut ReadCx<'_>,
+        instance: ProcInstance,
+    ) -> Option<ModelInfo> {
+        r.with(self.models, |models| models.get(&instance).cloned())
+    }
+
+    pub(crate) fn document(self) -> AgentDocument {
+        self.document
+    }
+
+    pub(crate) fn radar_sidebar(self, r: &mut ReadCx<'_>) -> bool {
+        r.with(self.state, |state| {
+            matches!(
+                state.window.chrome(),
+                ChromeMode::Sidebar {
+                    radar_only: true,
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(crate) fn overlay(self, r: &mut ReadCx<'_>) -> Option<Overlay> {
+        r.with(self.state, |state| state.window.overlay())
+    }
+
+    pub(crate) fn close_overlay(self, w: &mut WriteCx<'_>) {
+        let mut state = w.get(self.state);
+        state.window.close_overlay();
+        w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn run(self, w: &mut WriteCx<'_>, action: Action) {
+        if w.with(self.security, Option::is_some) {
+            return;
+        }
+        let mut state = w.get(self.state);
+        let overlay = state.window.overlay();
+        let followed = state.status().follow;
+        let previous_prefs = matches!(action, Action::ModeSelect(_) | Action::ModeCycle)
+            .then(|| state.prefs.clone());
+        let terminals = w.get(self.terminals);
+        let effect = w.with(self.snapshot, |snapshot| {
+            catalog(snapshot, &terminals, self.host, |catalog| {
+                state.window.dispatch(catalog, &mut state.prefs, action)
+            })
+        });
+        match effect {
+            Ok(Some(HostEffect::OpenTab {
+                session,
+                cwd,
+                prefs,
+                ..
+            })) => {
+                let workspace = w.with(self.snapshot, |snapshot| {
+                    snapshot
+                        .sessions
+                        .iter()
+                        .find(|row| row.id == session)
+                        .map(|row| row.workspace)
+                });
+                if let Some(workspace) = workspace {
+                    w.set(
+                        self.intent,
+                        Some(Intent::NewSession {
+                            workspace,
+                            cwd,
+                            prefs,
+                        }),
+                    );
+                }
+            }
+            Ok(Some(HostEffect::ApplyMode {
+                instance, preset, ..
+            })) => {
+                if let Some(previous) = previous_prefs {
+                    state.prefs = previous;
+                }
+                w.set(
+                    self.intent,
+                    Some(Intent::Configure {
+                        instance,
+                        mode: preset,
+                    }),
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                w.set_if_changed(self.notice, Some(error.to_string()));
+            }
+        }
+        let follow = state.status().follow;
+        if follow != followed {
+            state.follow_scope = None;
+            w.set(self.intent, Some(Intent::Follow { enabled: follow }));
+        }
+        if state.window.overlay().is_some() && state.window.overlay() != overlay {
+            w.set(self.query, String::new());
+            w.set(self.picker_selection, 0);
+        }
+        w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn choose_proc(self, w: &mut WriteCx<'_>, proc: &ProcRecord) {
+        let mut state = w.get(self.state);
+        let place = w.get(self.placement);
+        w.set_if_changed(self.placement, None);
+        let content = content_for(proc);
+        if let Some(place) = place {
+            if matches!(content.kind, BlockKind::Terminal(_)) {
+                w.set(
+                    self.intent,
+                    Some(Intent::Open {
+                        session: proc.session_id,
+                        target: BlockTarget::Terminal(octoii_core::ProcRef::local(
+                            proc.id.to_string(),
+                        )),
+                        place,
+                    }),
+                );
+            } else {
+                let axis = match place {
+                    BlockPlacement::Right => Some(SplitAxis::Horizontal),
+                    BlockPlacement::Down => Some(SplitAxis::Vertical),
+                    _ => None,
+                };
+                state.window.activate_session(proc.host, proc.session_id);
+                let _ =
+                    state
+                        .window
+                        .mount_resolved(proc.host, proc.session_id, content, axis, true);
+            }
+        } else {
+            let id = state
+                .window
+                .layouts()
+                .iter()
+                .flat_map(|layout| layout.tree.panes())
+                .find(|pane| pane.content.instance == Some(proc.instance()))
+                .map(|pane| pane.id);
+            if let Some(id) = id {
+                state.window.activate_session(proc.host, proc.session_id);
+                state.window.focus_local(id);
+            } else {
+                state.window.set_peek(Some(Peek {
+                    host: proc.host,
+                    content,
+                }));
+            }
+        }
+        state.window.close_overlay();
+        w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn choose_session(self, w: &mut WriteCx<'_>, session: SessionId) {
+        let mut state = w.get(self.state);
+        let primary = w.with(self.snapshot, |snapshot| {
+            snapshot
+                .processes
+                .iter()
+                .filter(|row| row.session_id == session)
+                .find(|row| row.driver.has_entries())
+                .cloned()
+        });
+        let host = primary.as_ref().map_or(self.host, |proc| proc.host);
+        state.window.activate_session(host, session);
+        if state.window.active_layout().is_none()
+            && let Some(proc) = primary
+        {
+            let _ = state
+                .window
+                .mount_resolved(host, session, content_for(&proc), None, true);
+        }
+        w.set_if_changed(self.state, state);
+    }
+
+    pub(crate) fn navigation(self, r: &mut ReadCx<'_>, query: String) -> Vec<picker::Group> {
+        let state = r.get(self.state);
+        let mut filter = r.get(self.filter);
+        filter.query = query;
+        let terminals = r.get(self.terminals);
+        r.with(self.snapshot, |snapshot| {
+            catalog(snapshot, &terminals, self.host, |catalog| {
+                picker::groups(catalog, &state.window, &filter)
+            })
+        })
+    }
+
+    fn show_picker(self, w: &mut WriteCx<'_>, place: BlockPlacement) {
+        w.set(self.placement, Some(place));
+        self.run(w, Action::GoToAnything);
+    }
+}
+
+fn content_for(proc: &ProcRecord) -> PaneContent {
+    let kind = if matches!(proc.driver, octoii_core::DriverKind::Pty { .. }) {
+        BlockKind::Terminal(proc.id)
+    } else {
+        BlockKind::Agent(proc.id)
+    };
+    PaneContent {
+        block: BlockRef::for_kind(proc.session_id, &kind),
+        kind,
+        instance: Some(proc.instance()),
+        title: proc
+            .alias
+            .clone()
+            .unwrap_or_else(|| proc.display_ref.clone()),
+        cwd: (!proc.cwd_hint.is_empty()).then(|| proc.cwd_hint.clone()),
+    }
+}
+
+mod layout;
+
+fn host_error(error: impl std::fmt::Display) -> WindowError {
+    WindowError::Host {
+        message: error.to_string(),
+    }
+}
+
+pub fn dispatch_action(mount: &WindowMount, w: &mut WriteCx<'_>, window: WindowId, action: Action) {
+    if let Some(shell) = mount.get(window) {
+        shell.run(w, action);
+    }
+}
+
+/// Applies a command authorized by the daemon. Focus effects stay window-local.
+pub fn display_command(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    command: WindowCommand,
+) -> Result<(WindowReply, bool), WindowError> {
+    let shell = mount.get(window).ok_or(WindowError::WindowUnavailable)?;
+    app.update_window(window, |w| {
+        let mut state = w.get(shell.state);
+        let activate = match command {
+            WindowCommand::Status => {
+                return Ok((WindowReply::Status(Box::new(state.status())), false));
+            }
+            WindowCommand::Open {
+                block,
+                place,
+                scope,
+                focus,
+            } => {
+                state.check_scope(scope)?;
+                if scope.is_some_and(|session| block.pane.block.session_id != session) {
+                    return Err(WindowError::Unauthorized);
+                }
+                state.put(block, place, focus, shell.host)?;
+                state.check_scope(scope)?;
+                focus
+            }
+            WindowCommand::Focus { pane } => {
+                if !state.visible().any(|block| block.pane == pane) {
+                    return Err(WindowError::PaneChanged);
+                }
+                let id = state.window.active_layout().and_then(|layout| {
+                    layout
+                        .tree
+                        .panes()
+                        .into_iter()
+                        .find(|leaf| leaf.content.block == pane.block)
+                        .map(|leaf| leaf.id)
+                });
+                if let Some(id) = id {
+                    state.window.focus_local(id);
+                }
+                true
+            }
+            WindowCommand::ToggleFocus { scope, focus } => {
+                state.check_scope(scope)?;
+                let chrome = match state.window.chrome() {
+                    ChromeMode::Focus { .. } => ChromeMode::TopTabs,
+                    _ => ChromeMode::Focus { follow: false },
+                };
+                state.window.set_chrome(chrome);
+                state.follow_scope = None;
+                focus
+            }
+            WindowCommand::FocusFollow {
+                enabled,
+                scope,
+                focus,
+            } => {
+                state.check_scope(scope)?;
+                if enabled || matches!(state.window.chrome(), ChromeMode::Focus { .. }) {
+                    state
+                        .window
+                        .set_chrome(ChromeMode::Focus { follow: enabled });
+                }
+                state.follow_scope = if enabled { scope } else { None };
+                focus
+            }
+            WindowCommand::FollowBlock(block) => {
+                if state.status().follow
+                    && state
+                        .follow_scope
+                        .is_none_or(|scope| scope == block.pane.block.session_id)
+                    && !state.visible().any(|current| current.pane == block.pane)
+                {
+                    state.put(block, BlockPlacement::Replace, false, shell.host)?;
+                }
+                false
+            }
+            WindowCommand::Capture { .. } => return Err(WindowError::CaptureUnavailable),
+        };
+        w.set_if_changed(shell.state, state);
+        w.set_if_changed(shell.selection, None);
+        // A modal host surface retains its input focus until authorized dismissal.
+        let activate = activate && !w.with(shell.security, Option::is_some);
+        if activate {
+            w.focus_window(window);
+        }
+        Ok((WindowReply::Ack, activate))
+    })
+    .map_err(host_error)?
+}
+
+pub fn selected_session(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<SessionId>, AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        w.with(shell.state, |state| state.window.active_session())
+    })
+}
+
+pub fn selected_entries(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<(ProcInstance, Option<u64>)>, AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        let instance = w.with(shell.state, |state| {
+            let pane = state.window.focused_pane()?;
+            matches!(pane.content.kind, BlockKind::Agent(_))
+                .then_some(pane.content.instance)
+                .flatten()
+        })?;
+        w.with(shell.snapshot, |snapshot| {
+            let proc = snapshot
+                .processes
+                .iter()
+                .find(|row| row.instance() == instance)?;
+            if !proc.driver.has_entries() {
+                return None;
+            }
+            let after = snapshot
+                .proc_entries
+                .get(&instance)
+                .and_then(|tail| tail.entries.last())
+                .map(|(seq, _)| *seq);
+            Some((instance, after))
+        })
+    })
+}
+
+pub fn agent_sessions(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<BTreeSet<SessionId>, AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(BTreeSet::new());
+    };
+    app.update_window(window, |w| {
+        w.with(shell.state, |state| {
+            state
+                .window
+                .active_layout()
+                .into_iter()
+                .flat_map(|layout| layout.tree.panes().into_iter().map(|pane| &pane.content))
+                .chain(state.window.peek().map(|peek| &peek.content))
+                .filter(|pane| matches!(pane.kind, BlockKind::Agent(_)))
+                .map(|pane| pane.block.session_id)
+                .collect()
+        })
+    })
+}
+
+pub fn active_terminal_pane(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<PaneRef>, AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        w.with(shell.state, |state| {
+            let focused = state.window.focused_pane().map(|pane| pane.content.block);
+            state
+                .visible()
+                .filter(|block| matches!(block.pane.kind, BlockKind::Terminal(_)))
+                .min_by_key(|block| Some(block.pane.block) != focused)
+                .map(|block| block.pane.clone())
+        })
+    })
+}
+
+pub fn update(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    snapshot: WindowSnapshot,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        let focused = w.with(shell.state, |state| {
+            state
+                .window
+                .focused_pane()
+                .and_then(|pane| pane.content.instance)
+        });
+        let alerts = w.with(shell.snapshot, |previous| {
+            snapshot
+                .processes
+                .iter()
+                .filter(|proc| Some(proc.instance()) != focused)
+                .filter_map(|proc| {
+                    let old = previous
+                        .processes
+                        .iter()
+                        .find(|old| old.instance() == proc.instance())?;
+                    let status = layout::proc_status(&proc.state);
+                    (status != layout::proc_status(&old.state)
+                        && matches!(
+                            status,
+                            crate::model::RadarStatus::Blocked
+                                | crate::model::RadarStatus::Error
+                                | crate::model::RadarStatus::Done
+                        ))
+                    .then(|| Intent::Notify {
+                        instance: proc.instance(),
+                        summary: format!("{} · {}", content_for(proc).title, status.label()),
+                    })
+                })
+                .collect::<Vec<_>>()
+        });
+        let mut state = w.get(shell.state);
+        if let Some(peek) = state.window.peek() {
+            let registered = state.blocks.contains_key(&peek.content.block);
+            let exact = snapshot
+                .processes
+                .iter()
+                .any(|proc| Some(proc.instance()) == peek.content.instance);
+            if !registered && !exact {
+                state.window.set_peek(None);
+            }
+        }
+        let first = state
+            .window
+            .active_session()
+            .is_none()
+            .then(|| snapshot.sessions.first().map(|row| row.id))
+            .flatten();
+        w.set_if_changed(shell.state, state);
+        let mut terminals = w.get(shell.terminals);
+        terminals.retain(|&(host, instance), _| {
+            snapshot.processes.iter().any(|proc| {
+                proc.host == host && proc.instance() == instance && !proc.state.is_terminal()
+            })
+        });
+        w.set_if_changed(shell.terminals, terminals);
+        let mut models = w.get(shell.models);
+        models.retain(|instance, _| {
+            snapshot
+                .processes
+                .iter()
+                .any(|proc| proc.instance() == *instance)
+        });
+        w.set_if_changed(shell.models, models);
+        w.set_if_changed(shell.snapshot, snapshot);
+        if let Some(first) = first {
+            shell.choose_session(w, first);
+        }
+        if !alerts.is_empty() {
+            let mut notifications = w.get(shell.notifications);
+            notifications.extend(alerts);
+            notifications.truncate(64);
+            w.set(shell.notifications, notifications);
+        }
+    })
+}
+
+/// Accepts OSC metadata only from the host's current validated observation feed.
+/// The hint is presentation data and never changes the daemon's Proc state.
+pub fn observe_terminal(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    pane: &PaneRef,
+    observation: Option<(OscStatus, &str, Option<&str>)>,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        let proc = w.with(shell.snapshot, |snapshot| {
+            snapshot
+                .processes
+                .iter()
+                .find(|proc| {
+                    proc.instance() == pane.owner && proc.session_id == pane.block.session_id
+                })
+                .map(|proc| (proc.host, proc.state.is_terminal()))
+        });
+        let host = proc.map_or(shell.host, |(host, _)| host);
+        let key = (host, pane.owner);
+        let mut terminals = w.get(shell.terminals);
+        let Some((status, summary, cwd)) =
+            observation.filter(|_| !proc.is_some_and(|(_, closed)| closed))
+        else {
+            if terminals.remove(&key).is_some() {
+                w.set(shell.terminals, terminals);
+            }
+            return;
+        };
+        let summary = summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(160)
+            .collect();
+        let cwd = cwd
+            .filter(|path| path.len() <= 4096 && !path.chars().any(char::is_control))
+            .map(str::to_owned);
+        let observed = ObservedTerminal {
+            status,
+            summary,
+            cwd,
+        };
+        if terminals.get(&key) == Some(&observed) {
+            return;
+        }
+        let before = terminals
+            .insert(key, observed)
+            .map(|previous| previous.status);
+        w.set(shell.terminals, terminals);
+        let label = match status {
+            OscStatus::Blocked => "Terminal blocked",
+            OscStatus::Error => "Terminal reported an error",
+            OscStatus::Done => "Terminal finished",
+            _ => return,
+        };
+        let focused = w.with(shell.state, |state| {
+            state
+                .window
+                .focused_pane()
+                .and_then(|pane| pane.content.instance)
+        });
+        if before == Some(status) || focused == Some(pane.owner) {
+            return;
+        }
+        let mut pending = w.get(shell.notifications);
+        pending.push_back(Intent::Notify {
+            instance: pane.owner,
+            summary: label.into(),
+        });
+        pending.truncate(64);
+        w.set(shell.notifications, pending);
+    })
+}
+
+pub fn take_intent(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<Intent>, AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        if let Some(intent) = w.get(shell.intent) {
+            w.set(shell.intent, None);
+            return Some(intent);
+        }
+        let mut pending = w.get(shell.notifications);
+        let next = pending.pop_front();
+        if next.is_some() {
+            w.set(shell.notifications, pending);
+        }
+        next
+    })
+}
+
+pub fn show_notice(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    notice: Option<String>,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        w.set_if_changed(shell.notice, notice);
+    })
+}
+
+pub fn complete_send(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    instance: ProcInstance,
+    result: Result<(), String>,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        shell.document.complete_send(w, instance, result.is_ok());
+        w.set_if_changed(shell.notice, result.err());
+    })
+}
+
+pub fn complete_configure(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    instance: ProcInstance,
+    mode: RunMode,
+    result: Result<(), String>,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        if result.is_ok() {
+            let workspace = w.with(shell.snapshot, |snapshot| {
+                let session = snapshot
+                    .processes
+                    .iter()
+                    .find(|proc| proc.instance() == instance)?
+                    .session_id;
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == session)
+                    .map(|row| row.workspace)
+            });
+            if let Some(workspace) = workspace {
+                let mut state = w.get(shell.state);
+                state.prefs.entry(workspace).or_default().mode = mode;
+                w.set_if_changed(shell.state, state);
+            }
+        }
+        w.set_if_changed(shell.notice, result.err());
+    })
+}
+
+pub fn complete_model(
+    mount: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    instance: ProcInstance,
+    result: Result<Option<ModelInfo>, String>,
+    remember: bool,
+) -> Result<(), AppError> {
+    let Some(shell) = mount.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| match result {
+        Ok(info) => {
+            let workspace = w.with(shell.snapshot, |snapshot| {
+                let session = snapshot
+                    .processes
+                    .iter()
+                    .find(|proc| proc.instance() == instance)?
+                    .session_id;
+                snapshot
+                    .sessions
+                    .iter()
+                    .find(|row| row.id == session)
+                    .map(|row| row.workspace)
+            });
+            let Some(workspace) = workspace else {
+                return;
+            };
+            let mut models = w.get(shell.models);
+            if let Some(info) = info {
+                if remember {
+                    let mut state = w.get(shell.state);
+                    let prefs = state.prefs.entry(workspace).or_default();
+                    prefs.model_id = Some(info.selected.reference.clone());
+                    prefs.effort = info.selected.effort;
+                    w.set_if_changed(shell.state, state);
+                }
+                models.insert(instance, info);
+            } else {
+                models.remove(&instance);
+            }
+            w.set_if_changed(shell.models, models);
+        }
+        Err(error) => {
+            w.set_if_changed(shell.notice, Some(error));
+        }
+    })
+}
+
+/// Returns the live, typed Block subtree for this capture grant.
+pub fn capture_pane(
+    display: &WindowMount,
+    app: &mut App,
+    window_id: WindowId,
+    pane: &PaneRef,
+) -> Result<NodeId, WindowError> {
+    let shell = display
+        .get(window_id)
+        .ok_or(WindowError::WindowUnavailable)?;
+    let (artifact, security_active) = app
+        .update_window(window_id, |w| {
+            let artifact = w.with(shell.state, |state| {
+                state.visible().find(|block| &block.pane == pane).cloned()
+            });
+            let security_active = w.with(shell.security, Option::is_some);
+            (artifact, security_active)
+        })
+        .map_err(host_error)?;
+    let artifact = artifact.ok_or(WindowError::PaneChanged)?;
+    let runtime = app.runtime();
+    let window = runtime
+        .window(window_id)
+        .ok_or(WindowError::WindowUnavailable)?;
+    let tree = window.tree();
+    let security = tree.test_ids("host-security-surface");
+    let peek = tree.test_ids("peek-content");
+    let belongs =
+        |modal, ids: &[NodeId]| matches!(ids, [id] if tree.subtree(modal).any(|node| node == *id));
+    if security_active != tree.modal_layers().any(|modal| belongs(modal, security))
+        || tree
+            .modal_layers()
+            .any(|modal| !belongs(modal, security) && !belongs(modal, peek))
+    {
+        return Err(WindowError::CaptureUnavailable);
+    }
+    let safe = |node| {
+        tree.is_shown(node)
+            && !security.iter().any(|&secret| {
+                tree.subtree(secret).any(|descendant| descendant == node)
+                    || tree.subtree(node).any(|descendant| descendant == secret)
+            })
+    };
+    if matches!(
+        pane.kind,
+        BlockKind::Terminal(_) | BlockKind::Scene(_) | BlockKind::Agent(_)
+    ) {
+        let [node] = tree.test_ids(&pane_test_id("mounted-block", pane)) else {
+            return Err(WindowError::CaptureUnavailable);
+        };
+        return safe(*node).then_some(*node).ok_or(WindowError::PaneChanged);
+    }
+    let [node] = tree.test_ids(&pane_test_id(PANE, pane)) else {
+        return Err(WindowError::CaptureUnavailable);
+    };
+    let [text] = tree.test_ids(&pane_test_id(CONTENT, pane)) else {
+        return Err(WindowError::CaptureUnavailable);
+    };
+    if !safe(*node)
+        || !tree.subtree(*node).any(|id| id == *text)
+        || tree
+            .text(*text)
+            .is_none_or(|rendered| Some(rendered.text.as_ref()) != artifact.text.as_deref())
+    {
+        return Err(WindowError::PaneChanged);
+    }
+    Ok(*node)
+}
+
+pub fn sync_selection(
+    display: &WindowMount,
+    app: &mut App,
+    window_id: WindowId,
+) -> Result<(), AppError> {
+    let Some(shell) = display.get(window_id) else {
+        return Ok(());
+    };
+    let (blocks, agents) = app.update_window(window_id, |w| {
+        let (blocks, panes) = w.with(shell.state, |state| {
+            (
+                state.visible().cloned().collect::<Vec<_>>(),
+                state
+                    .window
+                    .active_layout()
+                    .into_iter()
+                    .flat_map(|layout| layout.tree.panes())
+                    .filter(|pane| matches!(pane.content.kind, BlockKind::Agent(_)))
+                    .filter(|pane| state.window.zoomed_pane().is_none_or(|id| id == pane.id))
+                    .filter_map(|pane| Some((pane.content.block, pane.content.instance?)))
+                    .collect::<BTreeSet<_>>(),
+            )
+        });
+        let agents = w.with(shell.snapshot, |snapshot| {
+            panes
+                .into_iter()
+                .filter_map(|(block, owner)| {
+                    let cursor = snapshot.session_cursors.get(&block.session_id)?.clone();
+                    let tail = snapshot.proc_entries.get(&owner)?.clone();
+                    Some((
+                        PaneRef {
+                            block,
+                            owner,
+                            kind: BlockKind::Agent(owner.proc_id),
+                            source_cursor: cursor,
+                            recorded: None,
+                        },
+                        tail,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        });
+        (blocks, agents)
+    })?;
+    let selection = app.runtime().window(window_id).and_then(|window| {
+        let tree = window.tree();
+        let source_range = |id: &str, source: &str, require_node: Option<NodeId>| {
+            let [region] = tree.test_ids(id) else {
+                return None;
+            };
+            if !tree.is_shown(*region) {
+                return None;
+            }
+            let document = tree.doc_selection(*region)?;
+            let ranges = tree.selected_text_ranges(*region, document)?;
+            let [(node, range)] = ranges.as_slice() else {
+                return None;
+            };
+            if require_node.is_some_and(|expected| expected != *node)
+                || tree.text(*node)?.text.as_ref() != source
+                || range.is_empty()
+            {
+                return None;
+            }
+            Some(CiteRange {
+                start: u32::try_from(range.start).ok()?,
+                end: u32::try_from(range.end).ok()?,
+            })
+        };
+        let docs = blocks.iter().filter_map(|block| {
+            let [content] = tree.test_ids(&pane_test_id(CONTENT, &block.pane)) else {
+                return None;
+            };
+            let range = source_range(
+                &pane_test_id(REGION, &block.pane),
+                block.text.as_deref()?,
+                Some(*content),
+            )?;
+            AnchoredDraft::cite(block, range)
+        });
+        let messages = agents.iter().flat_map(|(pane, tail)| {
+            tail.entries.iter().filter_map(|(seq, entry)| {
+                let octoii_core::EntryBody::Message { markdown, .. } = &entry.body else {
+                    return None;
+                };
+                let name = doc::message_test_id(pane.block.session_id, pane.owner, *seq);
+                let range = source_range(&name, markdown, None)?;
+                AnchoredDraft::cite_message(pane, *seq, markdown, range)
+            })
+        });
+        let mut matches = docs.chain(messages);
+        let selection = matches.next()?;
+        matches.next().is_none().then_some(selection)
+    });
+    app.update_window(window_id, |w| w.set_if_changed(shell.selection, selection))?;
+
+    Ok(())
+}
+
+pub fn take_submission(
+    display: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+) -> Result<Option<Arc<AnchoredDraft>>, AppError> {
+    let Some(shell) = display.get(window) else {
+        return Ok(None);
+    };
+    app.update_window(window, |w| {
+        if w.get(shell.submission) != Submission::Queued {
+            return None;
+        }
+        let draft = w.get(shell.draft);
+        w.set(
+            shell.submission,
+            if draft.is_some() {
+                Submission::Sending
+            } else {
+                Submission::Idle
+            },
+        );
+        draft
+    })
+}
+
+pub fn complete_submission(
+    display: &WindowMount,
+    app: &mut App,
+    window: WindowId,
+    outcome: Result<(), String>,
+) -> Result<(), AppError> {
+    let Some(shell) = display.get(window) else {
+        return Ok(());
+    };
+    app.update_window(window, |w| {
+        if w.get(shell.submission) != Submission::Sending {
+            return;
+        }
+        match outcome {
+            Ok(()) => {
+                w.set(shell.draft, None);
+                w.set(shell.submission, Submission::Idle);
+            }
+            Err(error) => w.set(shell.submission, Submission::Failed(error)),
+        }
+    })
+}
+
+impl Shell {
+    fn selected_draft(self, w: &mut WriteCx<'_>) -> Option<AnchoredDraft> {
+        w.get(self.selection)
+    }
+
+    fn draft_view(self) -> View {
+        show(
+            move |r| r.with(self.draft, Option::is_some),
+            move |_| {
+                let busy = move |r: &mut ReadCx<'_>| r.with(self.submission, Submission::busy);
+                vstack()
+                    .test_id("citation-draft")
+                    .child(
+                        text(move |r: &mut ReadCx<'_>| {
+                            r.with(self.draft, |draft| {
+                                draft
+                                    .as_ref()
+                                    .map_or_else(String::new, |draft| draft.excerpt.clone())
+                            })
+                        })
+                        .truncate(),
+                    )
+                    .child(
+                        text_field(self.comment.into())
+                            .label("Citation comment")
+                            .placeholder("Add a comment")
+                            .test_id("citation-draft-comment")
+                            .disabled(busy),
+                    )
+                    .child(
+                        hstack()
+                            .align(Align::Center)
+                            .child(spacer())
+                            .child(
+                                button("Dismiss")
+                                    .ghost()
+                                    .control_size(ControlSize::Small)
+                                    .test_id("draft-dismiss")
+                                    .disabled(busy)
+                                    .on_tap(move |w| {
+                                        w.set(self.draft, None);
+                                        w.set(self.submission, Submission::Idle);
+                                    }),
+                            )
+                            .child(
+                                button("Send citation")
+                                    .control_size(ControlSize::Small)
+                                    .test_id("draft-send")
+                                    .disabled(busy)
+                                    .on_tap(move |w| {
+                                        let Some(mut draft) = w.get(self.draft) else {
+                                            return;
+                                        };
+                                        if w.with(self.submission, Submission::busy) {
+                                            return;
+                                        }
+                                        Arc::make_mut(&mut draft).comment = w.get(self.comment);
+                                        w.set(self.draft, Some(draft));
+                                        w.set(self.submission, Submission::Queued);
+                                    }),
+                            ),
+                    )
+                    .child(
+                        text(move |r: &mut ReadCx<'_>| {
+                            r.with(self.submission, |state| match state {
+                                Submission::Failed(error) => error.clone(),
+                                _ => String::new(),
+                            })
+                        })
+                        .test_id("citation-draft-error")
+                        .visible_when(move |r: &mut ReadCx<'_>| {
+                            r.with(self.submission, |state| {
+                                matches!(state, Submission::Failed(_))
+                            })
+                        }),
+                    )
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,21 +1,15 @@
-# Octoii Workbench and Stage
+# Octoii native window
 
-[Display Server RFC](rfcs/0004-octara-display-server.md) defines the display contract. The shared UI lives in the single `octoii-ui` crate. It uses Octara 0.6 and Octara Kit’s default theme, tokens and controls. `apps/octoii-desktop` supplies the native window, the VT adapter and the Metal capture host.
+The desktop uses the default Octara 0.7 theme and controls. See the [unified shell RFC](rfcs/0006-unified-shell-and-directives.md) for the shell and the [Display Server RFC](rfcs/0004-octara-display-server.md) for the authenticated Block contract.
 
-## Workbench
+One open Session occupies one tab. The window can show top tabs, a sidebar grouped by Host and Workspace, or a Focus canvas. Radar filters activity in place within its Host and Workspace groups. Zoom, Peek, filtering, and the focus of each window are local presentation state.
 
-The Workbench reads authorized Catalog and Session volumes through `octoii-client`. It displays Session navigation, Proc status, structured Proc entries and approval receipts. Offline intents appear as **Pending host** until an authoritative receipt arrives. **Accepted**, **Expired** and **Executed** remain distinct.
+Agent Blocks render the seven Proc entry kinds from verified Session data. Markdown, recorded diffs, and Peek use the same document components. Offline approval intents display **Pending host** until an authoritative receipt arrives. **Accepted**, **Expired**, and **Executed** are distinct states.
 
-All structured drivers publish the same seven kinds of Proc entries. The Stage renders them in an Agent Block. Messages render as Markdown, reasoning and consecutive exploration steps start collapsed, file edits open their recorded diff, and SubProc cards open a Peek that can be promoted to a split. The CLI follows these same events through `octoii proc watch [--json]`.
+Authorized Blocks open through `octoii/v1` and retain their identity as panes move. Agent opens stay passive. A human can take control of a Terminal, and input requires both focus and a current controller grant. Closing the pane detaches its viewer. The PTY continues running.
 
-## Stage
+Citations carry the original Session, exact Proc instance, committed source, and selected range. The daemon revalidates the source when sending a draft.
 
-Stage opens authorized Blocks through `octoii/v1`. A Block keeps its identity as its pane moves. Agent opens stay passive. A human can explicitly focus a Block or take control of a Terminal. Native terminal input requires both focus and a valid controller grant. Closing the pane detaches the viewer and leaves the PTY running.
+The native host owns SecuritySurface, terminal control, and PNG recomposition. Security confirmations accept an explicit click or Command-Return. The macOS host offers `--require-biometrics` for optional Touch ID after that gesture. Biometrics are off by default. SecuritySurface is sensitive in the semantic tree. Capture passes authorized Block draws to PaintedCapture. A terminal requires both an explicit capture request and its separate permission. A Browser preview uses an ephemeral WebView for its validated document. PNG export checks the registered preview capture permission and recomposes the approved document projection. Native view pixels, sensitive subtrees, and dependent cached textures are excluded.
 
-A citation carries the original Session, Proc instance, committed source and selected range. Sending it revalidates that source through the daemon. Switching the viewed Block leaves the draft anchored to its original source.
-
-## Host boundaries
-
-Octara 0.6 supplies the shared controls and semantic model. The native host owns `SecuritySurface`, the terminal controller and PNG recomposition. The export renderer selects authorized Block draws from one frame before passing them to PaintedCapture. Sensitive host content is redacted in semantic observations and excluded from export. A terminal requires a separate capture grant and an explicit capture request. A Browser snapshot requires the registered preview’s capture permission. Cached or dependent textures and host security content stay outside the exported draw set.
-
-The macOS **Shortcuts → Review init.ts…** menu previews the exact bindings before installation. Reviewed bindings can close Peek or show the Workbench for the current window. The script has no privileged host methods and shortcuts carry no approval authority.
+On macOS the **Shortcuts → Review init.ts…** menu presents bindings before installation. Reviewed bindings can close Peek or return to Session navigation. Shortcut bindings carry no approval authority.

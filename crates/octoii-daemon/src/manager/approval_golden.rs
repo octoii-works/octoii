@@ -13,7 +13,7 @@ use octoii_client::{
     scoped_reader::{ScopedReader, ScopedVolume, PROFILE_DIR},
 
     projection::{ApprovalSnapshot, PendingState, read_session},
-    rpc::WorkbenchSnapshot,
+    rpc::WindowSnapshot,
 };
 use octoii_core::{
     DispatchId, MessageRole, ApprovalReceipt, ApprovalStatus, ApprovalTicket,
@@ -30,7 +30,7 @@ use octoii_storage::{
 };
 use octoii_ui::{
     approval::{self, ApprovalMount, ApprovalPresentation},
-    stage::WindowMount,
+    WindowMount,
 };
 use octoii_e2ee::XWingSecretKey;
 
@@ -301,7 +301,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &[(stale.id, PendingState::PendingHost, false)],
         &["Pending host"],
     );
-    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
+    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
     drop((view, offline_view));
 
     // The service clock runs independently of Tokio time.
@@ -328,7 +328,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &[(stale.id, PendingState::PendingHost, false)],
         &["Pending host"],
     );
-    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
+    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
     drop(cached);
     resident_probe.prepare_hub_gc(volume).await.unwrap();
     let cutoff = gc_cutoff(hub_pack.path(), volume).await;
@@ -348,7 +348,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &[(stale.id, PendingState::PendingHost, false)],
         &["Pending host"],
     );
-    screens.desktop(desktop.workbench(runtime.now()).await.unwrap(), None);
+    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
 
     drop(cached);
     let reconnect_mobile = async || {
@@ -407,7 +407,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &["Pending host"],
     );
     screens.desktop(
-        desktop.workbench(runtime.now()).await.unwrap(),
+        desktop.window_overview(runtime.now()).await.unwrap(),
         Some("Pending host (1)"),
     );
 
@@ -436,7 +436,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &["Expired"],
     );
     screens.desktop(
-        desktop.workbench(runtime.now()).await.unwrap(),
+        desktop.window_overview(runtime.now()).await.unwrap(),
         Some("Expired (1)"),
     );
     assert!(matches!(
@@ -525,7 +525,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &["Expired", "Pending host", "Pending host"],
     );
     screens.desktop(
-        desktop.workbench(runtime.now()).await.unwrap(),
+        desktop.window_overview(runtime.now()).await.unwrap(),
         Some("Pending host (2) · Expired (1)"),
     );
 
@@ -568,7 +568,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &["Expired", "Accepted", "Rejected"],
     );
     screens.desktop(
-        desktop.workbench(runtime.now()).await.unwrap(),
+        desktop.window_overview(runtime.now()).await.unwrap(),
         Some("Expired (1) · Accepted (1) · Rejected (1)"),
     );
     drop(current);
@@ -645,8 +645,8 @@ async fn approval_journey(order: ReconnectOrder) {
             ..
         })
     )));
-    let workbench = desktop.workbench(runtime.now()).await.unwrap();
-    assert_eq!(workbench.pending[&session], receipt_order);
+    let overview = desktop.window_overview(runtime.now()).await.unwrap();
+    assert_eq!(overview.pending[&session], receipt_order);
     let current = mobile.open_view(volume).await.unwrap();
     screens.mobile(
         approver
@@ -661,7 +661,7 @@ async fn approval_journey(order: ReconnectOrder) {
         ],
         &["Expired", "Executed", "Rejected"],
     );
-    screens.desktop(workbench, Some("Expired (1) · Rejected (1) · Executed (1)"));
+    screens.desktop(overview, Some("Expired (1) · Rejected (1) · Executed (1)"));
 }
 
 struct ApprovalScreens {
@@ -677,7 +677,7 @@ impl ApprovalScreens {
         let desktop = WindowMount::default();
         let mut computer = HeadlessDriver::default();
         let desktop_window = computer
-            .launch(octoii_ui::app_with_display(desktop.clone()))
+            .launch(octoii_ui::app(desktop.clone()))
             .unwrap()[0];
         Self {
             mobile: (mobile, phone, phone_window),
@@ -723,11 +723,11 @@ impl ApprovalScreens {
         );
     }
 
-    fn desktop(&mut self, snapshot: WorkbenchSnapshot, expected: Option<&str>) {
+    fn desktop(&mut self, snapshot: WindowSnapshot, expected: Option<&str>) {
         let (mount, driver, window) = &mut self.desktop;
-        octoii_ui::workbench::update(mount, driver.app_mut(), *window, snapshot).unwrap();
+        octoii_ui::chrome::update(mount, driver.app_mut(), *window, snapshot).unwrap();
         assert_eq!(
-            rendered_text(driver, *window, "workbench-inbox-status"),
+            rendered_text(driver, *window, "session-approval-status"),
             expected.into_iter().collect::<Vec<_>>()
         );
     }

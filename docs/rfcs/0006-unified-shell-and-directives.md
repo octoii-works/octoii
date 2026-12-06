@@ -10,7 +10,7 @@
 
 ## 0. 核心铁律
 
-1. **零兼容、零遗留、零垫片**：M3A 直接用单一原生壳彻底取代旧的 `crates/octoii-ui/src/{workbench.rs, stage.rs, entry_view.rs, display_scene.rs}` 以及 `workbench_model` / `app_with_display` 旧命名，不保留双壳切换、不保留 `#[deprecated]` 过渡壳或兼容 re-export。
+1. **零兼容、零遗留、零垫片**：原生内容树由唯一的 `app(WindowMount)` 入口挂载。
 2. **第一版 100% 纯用 `octara 0.7.0` 默认主题与默认行为**：
    - 不加自定义主题选择器、不加自定义材质/毛玻璃开关、不覆盖 `octara-kit 0.7.0` 默认颜色/字体/圆角/动效/控件度量、不手写自研浮层定位或自定义配色系统；
    - 桌面壳、组件、浮层、Markdown、CLI TUI 全部直接吃 `octara 0.7.0` 开箱默认主题与默认行为，先做完干净利落的第一版，后续精调阶段再按需开放主题与视觉微调。
@@ -29,10 +29,10 @@
   - 桌面内嵌的 **`octoii-term` 终端 ANSI 16 色 / 前景 / 背景 / 选区**直接由当前默认 `octara 0.7.0` `Theme` 派生，保证与桌面壳视觉零割裂，但不额外引入自定义终端主题配置；
   - CLI Inline TUI 直接使用 `octara-tui-kit 0.7.0` 默认主题。
 
-### 1.2 三层空间模型 × 两层执行模型（去 `TabId` 双重身份）
+### 1.2 三层空间模型 × 两层执行模型
 - **空间组织只有 3 层**：`Host` → `Workspace`（按目录的纯投影分组） → `Session`（内部是一棵 `SplitTree<Pane>`）；
 - **执行与内容只有 2 层**：`Proc`（后台活进程，独立于 UI 生死） + `Block`（可寻址内容单元：`Terminal / Agent` 绑定 `Proc`，其余绑定文件/Diff/Artifact/Scene/URL）；
-- **1 打开的 `Session` = 顶栏 1 个 Tab = 侧栏 1 条目**：彻底移除 `TabId`，窗口本地状态仅维护 `open_sessions: Vec<SessionId>` 与 `active_session: Option<SessionId>`，消除 `TabId ↔ SessionId` 双向同步状态；界面文案仍自然向用户称呼为“项目 / 标签页 / 窗格”。
+- **1 打开的 `Session` = 顶栏 1 个 Tab = 侧栏 1 条目**：窗口本地状态仅维护 `open_sessions: Vec<SessionId>` 与 `active_session: Option<SessionId>`；界面文案仍自然向用户称呼为“项目 / 标签页 / 窗格”。
 
 ### 1.3 状态所有权硬边界、命名空间化 Action 注册表与配置健壮性
 1. **严格状态归属（Daemon-owned vs Client-local）**：
@@ -47,20 +47,18 @@
    - 每条快捷键绑定携带来源标记（`BindingSource::{Default, Preset, UserConfig { line }}`），为 `octoii keymap` 来源/冲突诊断打底；
    - 后续配置与脚本热重载遵循 **Check-then-Swap**（校验失败保留 Last-Known-Good 并给出非阻断诊断提示，脚本批处理失败整体回滚）。
 
-### 1.4 命名收口清单（M3A 一次性落地，零旧名残留）
-- `workbench_model` → **`model`**（位于 `crates/octoii-ui/src/model/`），彻底移除 `workbench` 命名；
-- `app_with_display` → **`app`**；
-- `ChromeMode::Stage` → **`ChromeMode::Focus { follow }`**（三个互斥值：`TopTabs / Sidebar / Focus`）；
-- `toolbar.toggle_layout` / `toolbar.set_layout` → **`chrome.toggle_layout`** / **`chrome.set_mode`**；
-- `tabs.overview` / `tabs.new` → **`session.overview`** / **`session.new`**；
-- `AgentModePreset`（`Plan / Ask / Auto / Bypass`）→ **`RunMode`**（**`Plan / Ask / Auto / Full`**，与 `octoii-core::AccessMode::Full` 一一对齐，不再误用 `Bypass`）；
-- `display_scene.rs` → 收进 **`surface/scene.rs`**，清零最后的 `display_*` 文件名。
+### 1.4 规范名称
+
+- `model` 提供窗口状态，`app(WindowMount)` 提供原生入口。
+- `ChromeMode` 有三个互斥值，即 `TopTabs`、`Sidebar` 和 `Focus { follow }`。
+- `chrome.toggle_layout` 和 `chrome.set_mode` 切换窗口导航。Session 总览和新建分别使用 `session.overview` 与 `session.new`。
+- `RunMode` 采用 `Plan / Ask / Auto / Full`。Scene 由 `surface/scene.rs` 验证并渲染。
 
 ---
 
 ## 2. `crates/octoii-ui` 单壳 5 模块架构（M3A）
 
-彻底删除旧 `workbench.rs`、`stage.rs`、`entry_view.rs`、`display_scene.rs`，收口为极简扁平结构：
+原生 UI 采用五个模块：
 
 ```text
 crates/octoii-ui/src/
@@ -87,7 +85,7 @@ crates/octoii-ui/src/
    - `.popover`：`AllTabs`、`Radar`、`RunMode` / 模型选择菜单；
    - `.sheet`：`QuickPicker`（`⌘K / ⌘P / ⇧⌘P`，窄屏/iOS 自动采用框架默认自适应行为）；
    - `.edge_sheet(Trailing)`：`Peek` 抽屉；
-   - `.sheet` + `.sensitive()`：宿主独占 `SecuritySurface`（含 Touch ID 确认；高危确认禁止裸 `Space/Enter` 误触，需显式点击、`⌘↩` 或 Touch ID）。
+   - `.sheet` + `.sensitive()`：宿主独占 `SecuritySurface`（默认由显式点击或 `⌘↩` 确认。高危动作禁止裸 `Space/Enter`。Touch ID / Face ID 仅由宿主显式启用，默认关闭）。
 4. **交互铁律**：
    - `⌘T` / `+` 零弹窗秒开（继承焦点目录与 `WorkspacePrefs`）；未命名 Session 自动跟随首个活跃目录；
    - 关闭窗口 ≠ 杀进程；`⌘W` 关闭空闲窗格直接移除，关闭 `Working / Blocked` 活跃窗格默认 **Detach 留后台** 并压入 16 步 `closed_history`（`⇧⌘T` 秒恢复）；
@@ -107,7 +105,7 @@ crates/octoii-ui/src/
      - **智能粘底滚动（`PaneScrollState`）**：停底追流，用户上滚即锁位，仅浮出轻量 `↓ Jump to bottom`；
      - **贴底极简 Composer**：1 行自适应输入框（`/` 补全 + `AnchoredDraft` 引用条）+ 下方 1 行底标：
        - 左：`RunMode` 胶囊（`plan / ask / auto(默认) / full`，**同时支持 `⇧Tab` 循环与点击 Popover 一步直选**，`full` 带语义警示色，始终遵守 `Gate` 硬边界）；
-       - 右：`provider · model · effort · ctx%`（点击 Popover 切换，按 Workspace 记忆）。
+       - 右：`provider · model · effort · ctx%`（Builtin 展示已授权模型目录和实际可用的推理档位。上下文比例来自提供方数据，缺失时留空。切换成功后按 Workspace 记忆）。
 3. **受控 WebView 基元（`BlockKind::Browser`）**：接入 `octara-modules 0.7.0::webview` 实现真交互预览，严守预览清单注册、`preview:capture` 与 `PaintedCapture` 逐 Block 权限交集红线。
 
 ### 2.3 `picker`：唯一受控原生 `QuickPicker`
@@ -152,8 +150,8 @@ crates/octoii-ui/src/
 
 - **M3A（`octara 0.7.0` 升级 + 纯默认单壳原生桌面 UI + 命名收口）**：
   - 全仓 `octara*` 升至 `0.7.0`；
-  - 落地 1.4 全部命名收口与去 `TabId` 收敛；
-  - 彻底删除 `workbench.rs`、`stage.rs`、`entry_view.rs`、`display_scene.rs`，落定 `model / chrome / surface / picker / approval` 纯默认单壳 + 共享派生终端色 + `Browser` 真 `webview` + 后台系统通知；
+  - 落地 1.4 规范名称与 Session 标签模型；
+  - 落定 `model / chrome / surface / picker / approval` 纯默认单壳 + 共享派生终端色 + `Browser` 真 `webview` + 后台系统通知；
   - 验收：全仓测试、`octoii-desktop` `native_smoke`、`aarch64-apple-ios`、`check_layers.py --slice3-exit`、严格 Clippy 与 fmt 全绿。
 - **M3B（6 个流式 Markdown Directive）**：
   - 挂载 `BlockSlotRenderer` 实现 `metrics / chart / diff / choice / ref / scene` 流式渲染、冻结态、特权伪造拒绝与静默降级单测；验收：全仓测试 + 快照回归全绿。

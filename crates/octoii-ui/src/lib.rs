@@ -1,20 +1,20 @@
-//! Octoii's native Session and Proc workbench and display Stage.
+//! Octoii’s native Session and Proc interface.
 
 #[cfg(unix)]
 pub mod approval;
 #[cfg(unix)]
-mod display_scene;
+pub mod chrome;
+pub mod model;
 #[cfg(unix)]
-mod entry_view;
+mod picker;
 #[cfg(unix)]
-pub mod stage;
-#[cfg(unix)]
-pub mod workbench;
-pub mod workbench_model;
+mod surface;
 
-/// Builds one native window for the daemon-backed display host.
 #[cfg(unix)]
-pub fn app_with_display(display: stage::WindowMount) -> octara::AppDefinition {
+pub use chrome::WindowMount;
+
+#[cfg(unix)]
+pub fn app(mount: WindowMount) -> octara::AppDefinition {
     use octara::prelude::*;
 
     let options = WindowOptions {
@@ -22,20 +22,14 @@ pub fn app_with_display(display: stage::WindowMount) -> octara::AppDefinition {
             title: "Octoii".into(),
             ..WindowPresentation::default()
         },
+        titlebar: octara::model::window::TitlebarStyle::HiddenInset {
+            traffic_light_offset: None,
+        },
         persistence_key: Some("octoii.main".into()),
-        min_size: Some(Size::new(640.0, 400.0)),
+        min_size: Some(Size::new(640., 400.)),
         ..WindowOptions::default()
     };
     AppDefinition::new().window(WindowDefinition::new(options, move |b| {
-        let stage = stage::StageView::bind(b, display.clone());
-        let workbench = workbench::mount(b, display.workbench.clone());
-        vstack()
-            .fill()
-            .child(show(
-                move |r| !stage.visible(r),
-                move |b| workbench.view(b, stage),
-            ))
-            .child(stage.view(display, workbench))
-            .child(workbench.security_surface(b))
+        chrome::mount(b, mount.clone())
     }))
 }

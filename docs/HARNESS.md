@@ -8,7 +8,7 @@ The daemon starts the structured adapters through the `ProcDriver` contract. It 
 - ACP requests protocol version 2 and accepts a version 1 negotiation from a compatible agent. The driver reports capabilities from the protocol actually negotiated.
 - Proc-scoped MCP routes platform calls through the daemon’s controlled entry points. The provider’s own system prompt stays under the provider’s control. The daemon applies the intersection of Proc authority and the driver’s native mode.
 
-The Workbench reads the same `ProcEntry` schema regardless of driver. A committed record settles its provisional counterpart by identity. Use `octoii proc entries <proc>` to page committed entries and `octoii proc watch <proc>` to follow live updates. Approval, failure and unknown execution outcomes have distinct projection states. [Workbench and Stage](UI_DESIGN.md)
+The native window reads the same `ProcEntry` schema regardless of driver. A committed record settles its provisional counterpart by identity. Use `octoii proc entries <proc>` to page committed entries and `octoii proc watch <proc>` to follow live updates. Approval, failure and unknown execution outcomes have distinct projection states. [Native window](UI_DESIGN.md)
 
 ## Durability
 

@@ -200,28 +200,41 @@ impl ProcManager {
                 Operation::SendProc(instance),
                 self.now(),
             )?;
-            let block = match (&draft.pane.kind, &draft.pane.recorded) {
-                (BlockKind::Artifact(id), None) => {
-                    state.store.controlled_artifact(session, id).await
+            let expected = if let Some(seq) = draft.message_seq {
+                if !record.driver.has_entries() {
+                    return Err(WindowError::UnknownBlock);
                 }
-                (BlockKind::Diff(_) | BlockKind::File(_), Some(diff))
-                    if diff.proc == instance.proc_id =>
-                {
-                    state
-                        .store
-                        .controlled_recording(
-                            record,
-                            diff,
-                            matches!(draft.pane.kind, BlockKind::File(_)),
-                        )
-                        .await
+                let markdown = state
+                    .store
+                    .recorded_message(record, seq)
+                    .await
+                    .map_err(window_error)?
+                    .ok_or(WindowError::UnknownBlock)?;
+                AnchoredDraft::cite_message(&draft.pane, seq, &markdown, draft.range)
+            } else {
+                let block = match (&draft.pane.kind, &draft.pane.recorded) {
+                    (BlockKind::Artifact(id), None) => {
+                        state.store.controlled_artifact(session, id).await
+                    }
+                    (BlockKind::Diff(_) | BlockKind::File(_), Some(diff))
+                        if diff.proc == instance.proc_id =>
+                    {
+                        state
+                            .store
+                            .controlled_recording(
+                                record,
+                                diff,
+                                matches!(draft.pane.kind, BlockKind::File(_)),
+                            )
+                            .await
+                    }
+                    _ => return Err(WindowError::UnknownBlock),
                 }
-                _ => return Err(WindowError::UnknownBlock),
+                .map_err(window_error)?
+                .ok_or(WindowError::UnknownBlock)?;
+                AnchoredDraft::cite(&block, draft.range)
             }
-            .map_err(window_error)?
             .ok_or(WindowError::UnknownBlock)?;
-            let expected =
-                AnchoredDraft::cite(&block, draft.range).ok_or(WindowError::UnknownBlock)?;
             if expected.owner() != instance
                 || expected.pane.block != draft.pane.block
                 || expected.pane.kind != draft.pane.kind

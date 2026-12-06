@@ -1,6 +1,6 @@
 use octoii_core::{
     IncompleteReason, InputCancellation, ProcState, ScreenSnapshot, SendReceipt, TerminalFrame,
-    ViewerRole,
+    TerminalMetadata, TerminalProgramState, TerminalProgramStatus, ViewerRole,
 };
 use octoii_term::{AttachFrame, CancelReason, SendOutcome, TermState};
 
@@ -62,6 +62,32 @@ pub(crate) fn frame(frame: AttachFrame) -> TerminalFrame {
             bytes,
         },
         AttachFrame::ResyncRequired => TerminalFrame::ResyncRequired,
+    }
+}
+
+pub(crate) fn metadata(handle: &octoii_term::TermHandle) -> TerminalMetadata {
+    use octoii_term::vt::ProgramState;
+
+    let meta = handle.meta();
+    TerminalMetadata {
+        status: meta.status.map(|status| TerminalProgramStatus {
+            state: match status.state {
+                ProgramState::Working => TerminalProgramState::Working,
+                ProgramState::Blocked => TerminalProgramState::Blocked,
+                ProgramState::Idle => TerminalProgramState::Idle,
+                ProgramState::Done => TerminalProgramState::Done,
+                ProgramState::Error => TerminalProgramState::Error,
+            },
+            summary: status
+                .message
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .take(160)
+                .collect(),
+        }),
+        cwd: meta.cwd_hint.filter(|cwd| {
+            !cwd.is_empty() && cwd.len() <= 4096 && !cwd.chars().any(char::is_control)
+        }),
     }
 }
 

@@ -132,7 +132,7 @@ impl Fixture {
 
 #[test]
 #[ignore = "launches a native Octara window and requires a GUI session"]
-fn stage_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
+fn window_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
     let fixture = Fixture::initialize();
     let _daemon = Process(
         fixture
@@ -217,7 +217,7 @@ fn stage_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
         "an Agent open changed the foreground application"
     );
     let status = fixture.run(&["ui", "status"]);
-    assert!(status.contains("\"mode\":\"stage\"") && status.contains(proc));
+    assert!(status.contains("\"mode\":\"standard\"") && status.contains(proc));
     let result = fixture.wait_success(&["ui", "shot", "artifact.png"]);
     let result: Value = serde_json::from_str(&result).unwrap();
     let shot = &result["Shot"];

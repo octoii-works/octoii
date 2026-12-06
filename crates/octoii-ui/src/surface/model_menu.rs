@@ -1,0 +1,216 @@
+//! The Composer's model picker displays choices from the daemon's authorized
+//! provider catalogue and sends selections for the exact idle Proc.
+
+use std::fmt;
+
+use octara::prelude::*;
+use octara_kit::{ControlSize, OverlayExt, button, text_field};
+use octoii_client::rpc::{ModelInfo, ModelSelection};
+use octoii_core::{ProcInstance, llm::ReasoningEffort};
+
+use crate::chrome::{Intent, Shell};
+
+pub(super) fn view(
+    b: &mut BuildCx<'_>,
+    shell: Shell,
+    instance: ProcInstance,
+    provider: ReadSignal<String>,
+    builtin: ReadSignal<bool>,
+    idle: ReadSignal<bool>,
+    editable: ReadSignal<bool>,
+) -> El {
+    b.watch(
+        move |r| r.get(builtin) && r.get(idle),
+        move |w, ready, _| {
+            if *ready {
+                shell.post(w, Intent::InspectModel { instance });
+            }
+        },
+    );
+    let visible = b.signal(false);
+    let open = b.binding(
+        move |r| r.get(visible),
+        move |w, open| {
+            if !open || shell.post(w, Intent::InspectModel { instance }) {
+                w.set_if_changed(visible, open);
+            }
+        },
+    );
+    let label = move |r: &mut ReadCx<'_>| {
+        shell.model_info(r, instance).map_or_else(
+            || r.get(provider),
+            |info| {
+                let mut label = info.selected.reference.split_once('/').map_or_else(
+                    || info.selected.reference.clone(),
+                    |(provider, model)| format!("{provider} · {model}"),
+                );
+                if let Some(effort) = info.selected.effort {
+                    label.push_str(" · ");
+                    label.push_str(effort_label(effort));
+                }
+                if let Some(percent) = info.context_percent {
+                    use fmt::Write;
+                    let _ = write!(label, " · ctx {percent}%");
+                }
+                label
+            },
+        )
+    };
+    let picker = button(label)
+        .label("Model and effort")
+        .ghost()
+        .control_size(ControlSize::Small)
+        .test_id("agent-provider")
+        .build()
+        .popover(open, move |popover| {
+            popover.content(move |b| contents(b, shell, instance, visible, editable))
+        });
+    hstack()
+        .min_width(0)
+        .child(picker.visible_when(move |r: &mut ReadCx<'_>| r.get(builtin)))
+        .child(
+            text(provider)
+                .font(Font::Caption)
+                .truncate()
+                .visible_when(move |r: &mut ReadCx<'_>| !r.get(builtin)),
+        )
+}
+
+fn contents(
+    b: &mut BuildCx<'_>,
+    shell: Shell,
+    instance: ProcInstance,
+    visible: Signal<bool>,
+    editable: ReadSignal<bool>,
+) -> El {
+    let query = b.signal(String::new());
+    let select = move |w: &mut WriteCx<'_>, selection| {
+        if w.get(editable)
+            && shell.post(
+                w,
+                Intent::SelectModel {
+                    instance,
+                    selection,
+                },
+            )
+        {
+            w.set(visible, false);
+        }
+    };
+    vstack()
+        .child(
+            text_field(query.into())
+                .label("Find model")
+                .placeholder("Find model"),
+        )
+        .child(keyed(
+            move |r| Models {
+                info: shell.model_info(r, instance),
+                query: r.get(query).to_lowercase(),
+            },
+            move |_, view| {
+                let Some(info) = &view.info else {
+                    return text("Model details unavailable");
+                };
+                let mut contents = vstack().min_width(0).scroll(Axis::Vertical);
+                let selected = info.selected.reference.clone();
+                if let Some(choice) = info
+                    .choices
+                    .iter()
+                    .find(|choice| choice.reference == selected)
+                    && !choice.efforts.is_empty()
+                {
+                    let reference = selected.clone();
+                    contents = contents.child(
+                        hstack()
+                            .scroll(Axis::Horizontal)
+                            .child(
+                                button("Default effort")
+                                    .ghost()
+                                    .control_size(ControlSize::Small)
+                                    .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
+                                    .on_tap(move |w| {
+                                        select(
+                                            w,
+                                            ModelSelection {
+                                                reference: reference.clone(),
+                                                effort: None,
+                                            },
+                                        )
+                                    }),
+                            )
+                            .children(choice.efforts.iter().copied().map(|effort| {
+                                let reference = selected.clone();
+                                button(effort_label(effort))
+                                    .ghost()
+                                    .control_size(ControlSize::Small)
+                                    .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
+                                    .on_tap(move |w| {
+                                        select(
+                                            w,
+                                            ModelSelection {
+                                                reference: reference.clone(),
+                                                effort: Some(effort),
+                                            },
+                                        )
+                                    })
+                            })),
+                    );
+                }
+                contents.children(
+                    info.choices
+                        .iter()
+                        .filter(|choice| {
+                            view.query.is_empty()
+                                || choice.reference.to_lowercase().contains(&view.query)
+                                || choice.label.to_lowercase().contains(&view.query)
+                        })
+                        .map(|choice| {
+                            let reference = choice.reference.clone();
+                            let label = if reference == selected {
+                                format!("✓ {}", choice.label)
+                            } else {
+                                choice.label.clone()
+                            };
+                            button(label)
+                                .ghost()
+                                .control_size(ControlSize::Small)
+                                .disabled(move |r: &mut ReadCx<'_>| !r.get(editable))
+                                .on_tap(move |w| {
+                                    select(
+                                        w,
+                                        ModelSelection {
+                                            reference: reference.clone(),
+                                            effort: None,
+                                        },
+                                    )
+                                })
+                        }),
+                )
+            },
+        ))
+}
+
+#[derive(PartialEq)]
+struct Models {
+    info: Option<ModelInfo>,
+    query: String,
+}
+
+impl fmt::Display for Models {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("authorized-models")
+    }
+}
+
+fn effort_label(effort: ReasoningEffort) -> &'static str {
+    match effort {
+        ReasoningEffort::None => "None",
+        ReasoningEffort::Minimal => "Minimal",
+        ReasoningEffort::Low => "Low",
+        ReasoningEffort::Medium => "Medium",
+        ReasoningEffort::High => "High",
+        ReasoningEffort::Xhigh => "Extra high",
+        ReasoningEffort::Max => "Max",
+    }
+}

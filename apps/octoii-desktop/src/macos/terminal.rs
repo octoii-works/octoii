@@ -1,13 +1,28 @@
-//! Native presentation and input for an authorized Stage terminal.
+//! Native presentation and input for an authorized terminal.
 
-use std::{cell::Cell, error::Error, fmt, rc::Rc, sync::Arc};
-
-use octara::prelude::{
-    Align, BuildCx, Canvas, ClipboardItem, Color as UiColor, ColorToken, Distribute, El, Family,
-    Key, KeyEvent, LineHeight, Modifiers, Overflow, Rect, Signal, Styled, WriteCx, bind, canvas,
-    hstack, keyed, text, vstack,
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    error::Error,
+    fmt,
+    rc::Rc,
+    sync::Arc,
 };
-use octoii_core::{TerminalAttachment, TerminalFrame, TerminalKey};
+
+use octara::{
+    model::{ask::ServiceRequest, theme::over},
+    prelude::{
+        Align, BuildCx, Canvas, ClipboardItem, Color as UiColor, ColorScheme, ColorToken,
+        Distribute, El, EnvKey, Family, Fill, Key, KeyEvent, LineHeight, Modifiers, Overflow,
+        ReadSignal, Rect, Signal, Styled, Theme, WriteCx, bind, canvas, hstack, keyed, scoped,
+        show, text, vstack,
+    },
+    runtime::WindowId,
+};
+use octoii_core::{
+    BlockRef, TerminalAttachment, TerminalFrame, TerminalKey, TerminalMetadata,
+    TerminalProgramState,
+};
 use octoii_term::{
     PtySize,
     vt::{
@@ -15,6 +30,7 @@ use octoii_term::{
         Vt, VtBackendError, VtBackendKind, VtRenderRow, VtRenderUpdate,
     },
 };
+use octoii_ui::model::OscStatus;
 
 /// Local connection identity. A new observer stream always receives a new fence,
 /// even when the authority reuses IDs after a restart.
@@ -80,17 +96,18 @@ impl TerminalPresentation {
             rows: attachment.size.rows,
         };
         let mut vt =
-            Vt::with_backend(size, VtBackendKind::Rust).map_err(TerminalStartError::Backend)?;
+            Vt::with_backend(size, VtBackendKind::Ghostty).map_err(TerminalStartError::Backend)?;
         vt.feed(&attachment.ansi);
         let update = vt
             .render_update()
             .map_err(TerminalStartError::Backend)?
             .ok_or(TerminalStartError::IncompleteCheckpoint)?;
+        let screen = TerminalScreen::new(update);
         Ok(Self {
             fence: TerminalFence(Arc::new(())),
             live: Some(LiveTerminal {
                 vt,
-                screen: TerminalScreen::new(update),
+                screen,
                 next_offset: attachment.stream_offset,
             }),
         })
@@ -138,6 +155,12 @@ impl TerminalPresentation {
 
 impl LiveTerminal {
     fn apply(&mut self, frame: &TerminalFrame) -> bool {
+        if let TerminalFrame::Metadata(metadata) = frame {
+            if *self.screen.metadata != *metadata {
+                self.screen.metadata = Arc::new(metadata.clone());
+            }
+            return true;
+        }
         let TerminalFrame::Data {
             stream_offset,
             bytes,
@@ -174,29 +197,60 @@ pub(super) enum TerminalSnapshot {
     NeedsRejoin,
 }
 
+struct TerminalSelectionKey;
+
+impl EnvKey for TerminalSelectionKey {
+    type Value = ReadSignal<bool>;
+}
+
 impl TerminalSnapshot {
+    /// Display hints from OSC 7501 and OSC 7 on the current observer stream.
+    /// `Clear` carries a directory hint when no program status is set.
+    pub(super) fn observation(&self) -> Option<(OscStatus, &str, Option<&str>)> {
+        let Self::Live(screen) = self else {
+            return None;
+        };
+        let cwd = screen.metadata.cwd.as_deref();
+        let Some(status) = screen.metadata.status.as_ref() else {
+            return cwd.map(|cwd| (OscStatus::Clear, "", Some(cwd)));
+        };
+        let state = match status.state {
+            TerminalProgramState::Working => OscStatus::Working,
+            TerminalProgramState::Blocked => OscStatus::Blocked,
+            TerminalProgramState::Idle => OscStatus::Idle,
+            TerminalProgramState::Done => OscStatus::Done,
+            TerminalProgramState::Error => OscStatus::Error,
+        };
+        Some((state, &status.summary, cwd))
+    }
+
     pub(super) fn view(&self) -> El {
         let pane = vstack().grow(1.0).basis(0).min_width(0).min_height(0);
         match self {
             Self::Live(screen) => {
                 let size = screen.bounds();
-                let background = ui_color(screen.metrics.background);
                 let cell_width = f32::from(screen.metrics.cell_width_px);
                 let cell_height = f32::from(screen.metrics.cell_height_px);
                 let screen = screen.clone();
-                pane.background(background)
+                pane.background(ColorToken::Canvas)
                     .overflow_x(Overflow::Auto)
                     .overflow_y(Overflow::Auto)
-                    .child(
-                        canvas(move |_, canvas| screen.draw(canvas))
-                            .width(size.w)
-                            .height(size.h)
-                            .shrink(0.0)
-                            .font_family(Family::Mono)
-                            // The macOS monospace faces advance approximately 0.60em.
-                            .font_size(cell_width / 0.602)
-                            .line_height(LineHeight::Len(cell_height.into())),
-                    )
+                    .child(scoped(move |build| {
+                        let theme = build.env().theme;
+                        let selection = build.env_key::<TerminalSelectionKey>();
+                        canvas(move |r, canvas| {
+                            let colors = r.with(theme, TerminalColors::from_theme);
+                            let selected = selection.is_some_and(|selection| r.get(selection));
+                            screen.draw(canvas, &colors, selected);
+                        })
+                        .width(size.w)
+                        .height(size.h)
+                        .shrink(0.0)
+                        .font_family(Family::Mono)
+                        // The macOS monospace faces advance approximately 0.60em.
+                        .font_size(cell_width / 0.602)
+                        .line_height(LineHeight::Len(cell_height.into()))
+                    }))
             }
             Self::NeedsRejoin => pane
                 .align(Align::Center)
@@ -213,6 +267,8 @@ pub(super) struct TerminalScreen {
     cursor: ScreenCursor,
     metrics: DisplayMetrics,
     input_modes: InputModes,
+    alt_screen: bool,
+    metadata: Arc<TerminalMetadata>,
 }
 
 impl TerminalScreen {
@@ -223,6 +279,8 @@ impl TerminalScreen {
             cursor: update.cursor,
             metrics: update.display_metrics,
             input_modes: update.input_modes,
+            alt_screen: update.alt_screen,
+            metadata: Arc::new(TerminalMetadata::default()),
         }
     }
 
@@ -240,6 +298,7 @@ impl TerminalScreen {
         self.cursor = update.cursor;
         self.metrics = update.display_metrics;
         self.input_modes = update.input_modes;
+        self.alt_screen = update.alt_screen;
     }
 
     fn cell_rect(&self, row: u16, col: usize, columns: usize) -> Rect {
@@ -259,30 +318,39 @@ impl TerminalScreen {
         bounds
     }
 
-    fn draw(&self, canvas: &mut Canvas) {
+    fn draw(&self, canvas: &mut Canvas, colors: &TerminalColors, selected: bool) {
         for row in self.rows.iter() {
-            self.draw_row(canvas, row);
+            self.draw_row(canvas, row, colors, selected);
         }
         if self.cursor.visible {
-            self.draw_cursor(canvas);
+            self.draw_cursor(canvas, colors.foreground);
         }
     }
 
-    fn draw_row(&self, canvas: &mut Canvas, row: &VtRenderRow) {
-        let background = |cell: &ScreenCell| cell_colors(cell, self.metrics).1;
+    fn draw_row(
+        &self,
+        canvas: &mut Canvas,
+        row: &VtRenderRow,
+        colors: &TerminalColors,
+        selected: bool,
+    ) {
+        let background = |cell: &ScreenCell| colors.cell(cell).1;
         let mut column = 0;
         for cells in row
             .cells
             .chunk_by(|left, right| background(left) == background(right))
         {
             let color = background(&cells[0]);
-            if color != self.metrics.background {
-                canvas.rect(
-                    self.cell_rect(row.row, column, cells.len()),
-                    ui_color(color),
-                );
+            if color != colors.background {
+                canvas.rect(self.cell_rect(row.row, column, cells.len()), color);
             }
             column += cells.len();
+        }
+        if selected {
+            canvas.rect(
+                self.cell_rect(row.row, 0, row.cells.len()),
+                ColorToken::Selection,
+            );
         }
 
         // ANSI cells own the grid. Shape ASCII runs together, and anchor each
@@ -291,21 +359,20 @@ impl TerminalScreen {
         for cells in row.cells.chunk_by(|left, right| {
             ascii_cell(left)
                 && ascii_cell(right)
-                && TextStyle::new(left, self.metrics) == TextStyle::new(right, self.metrics)
+                && TextStyle::new(left, colors) == TextStyle::new(right, colors)
         }) {
             let first = &cells[0];
             if !first.wide_continuation {
                 let columns = if first.wide { 2 } else { cells.len() };
                 let rect = self.cell_rect(row.row, column, columns);
-                draw_text(canvas, cells, rect, TextStyle::new(first, self.metrics));
+                draw_text(canvas, cells, rect, TextStyle::new(first, colors));
             }
             column += cells.len();
         }
     }
 
-    fn draw_cursor(&self, canvas: &mut Canvas) {
+    fn draw_cursor(&self, canvas: &mut Canvas, mut color: UiColor) {
         let mut rect = self.cell_rect(self.cursor.row, usize::from(self.cursor.col), 1);
-        let mut color = ui_color(self.metrics.cursor);
         match self.cursor.style {
             CursorStyle::BlinkUnderline | CursorStyle::SteadyUnderline => {
                 rect.y += rect.h - 2.0;
@@ -322,20 +389,18 @@ fn ascii_cell(cell: &ScreenCell) -> bool {
     !cell.wide && !cell.wide_continuation && cell.text.is_ascii()
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct TextStyle {
-    color: [u8; 3],
+    color: UiColor,
     bold: bool,
     underline: bool,
 }
 
 impl TextStyle {
-    fn new(cell: &ScreenCell, metrics: DisplayMetrics) -> Self {
-        let (mut color, background) = cell_colors(cell, metrics);
+    fn new(cell: &ScreenCell, colors: &TerminalColors) -> Self {
+        let (mut color, background) = colors.cell(cell);
         if cell.dim {
-            for (component, background) in color.iter_mut().zip(background) {
-                *component = ((2 * u16::from(*component) + u16::from(background)) / 3) as u8;
-            }
+            color = color.lerp_rect(background, 1.0 / 3.0);
         }
         Self {
             color,
@@ -346,7 +411,6 @@ impl TextStyle {
 }
 
 fn draw_text(canvas: &mut Canvas, cells: &[ScreenCell], rect: Rect, style: TextStyle) {
-    let color = ui_color(style.color);
     if let Some(last) = cells
         .iter()
         .rposition(|cell| !cell.text.is_empty() && cell.text != " ")
@@ -362,48 +426,90 @@ fn draw_text(canvas: &mut Canvas, cells: &[ScreenCell], rect: Rect, style: TextS
         canvas.clip(rect, 0.0, |canvas| {
             canvas
                 .text(text, (rect.x, rect.y))
-                .color(color)
+                .color(style.color)
                 .weight(if style.bold { 700 } else { 400 });
         });
     }
     if style.underline {
-        canvas.rect(Rect::new(rect.x, rect.bottom() - 2.0, rect.w, 1.0), color);
+        canvas.rect(
+            Rect::new(rect.x, rect.bottom() - 2.0, rect.w, 1.0),
+            style.color,
+        );
     }
 }
 
-fn cell_colors(cell: &ScreenCell, metrics: DisplayMetrics) -> ([u8; 3], [u8; 3]) {
-    let foreground = resolve_color(cell.foreground, metrics.foreground);
-    let background = resolve_color(cell.background, metrics.background);
-    if cell.inverse {
-        (background, foreground)
-    } else {
-        (foreground, background)
-    }
+struct TerminalColors {
+    foreground: UiColor,
+    background: UiColor,
+    ansi: [UiColor; 16],
 }
 
-fn resolve_color(color: Color, default: [u8; 3]) -> [u8; 3] {
-    const ANSI: [u32; 16] = [
-        0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0, 0x808080,
-        0xff0000, 0x00ff00, 0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
-    ];
-    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
-    match color {
-        Color::Default => default,
-        Color::Rgb(red, green, blue) => [red, green, blue],
-        Color::Idx(index @ 0..=15) => {
-            let [_, red, green, blue] = ANSI[usize::from(index)].to_be_bytes();
-            [red, green, blue]
+impl TerminalColors {
+    fn from_theme(theme: &Theme) -> Self {
+        let background = theme.get(ColorToken::Canvas);
+        let color = |token| over(theme.get(token), background);
+        let foreground = color(ColorToken::Label);
+        let (black, white) = match theme.scheme {
+            ColorScheme::Light => (foreground, color(ColorToken::Elevated)),
+            ColorScheme::Dark => (color(ColorToken::Recessed), foreground),
+        };
+        let red = color(ColorToken::Danger);
+        let green = color(ColorToken::Success);
+        let yellow = color(ColorToken::Warning);
+        let blue = color(ColorToken::Info);
+        let magenta = blue.lerp_rect(red, 0.5);
+        let cyan = blue.lerp_rect(green, 0.5);
+        let bright = |color: UiColor| color.lerp_rect(foreground, 0.25);
+        Self {
+            foreground,
+            background,
+            ansi: [
+                black,
+                red,
+                green,
+                yellow,
+                blue,
+                magenta,
+                cyan,
+                white.lerp_rect(black, 0.2),
+                color(ColorToken::LabelTertiary),
+                bright(red),
+                bright(green),
+                bright(yellow),
+                bright(blue),
+                bright(magenta),
+                bright(cyan),
+                white,
+            ],
         }
-        Color::Idx(index @ 16..=231) => {
-            let index = usize::from(index - 16);
-            [CUBE[index / 36], CUBE[index / 6 % 6], CUBE[index % 6]]
-        }
-        Color::Idx(index) => [8 + (index - 232) * 10; 3],
     }
-}
 
-fn ui_color([red, green, blue]: [u8; 3]) -> UiColor {
-    UiColor::from_rgb8(red, green, blue)
+    fn cell(&self, cell: &ScreenCell) -> (UiColor, UiColor) {
+        let foreground = self.resolve(cell.foreground, self.foreground);
+        let background = self.resolve(cell.background, self.background);
+        if cell.inverse {
+            (background, foreground)
+        } else {
+            (foreground, background)
+        }
+    }
+
+    fn resolve(&self, color: Color, default: UiColor) -> UiColor {
+        const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        match color {
+            Color::Default => default,
+            Color::Rgb(red, green, blue) => UiColor::from_rgb8(red, green, blue),
+            Color::Idx(index @ 0..=15) => self.ansi[usize::from(index)],
+            Color::Idx(index @ 16..=231) => {
+                let index = usize::from(index - 16);
+                UiColor::from_rgb8(CUBE[index / 36], CUBE[index / 6 % 6], CUBE[index % 6])
+            }
+            Color::Idx(index) => {
+                let gray = 8 + (index - 232) * 10;
+                UiColor::from_rgb8(gray, gray, gray)
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +541,16 @@ mod tests {
         }
     }
 
+    fn pane(id: u8) -> octoii_client::rpc::PaneRef {
+        serde_json::from_value(serde_json::json!({
+            "block": {"session_id": vec![1; 16], "id": vec![id; 16]},
+            "kind": {"terminal": vec![id; 16]},
+            "owner": {"proc_id": vec![id; 16], "instance_gen": 1},
+            "source_cursor": {"volume": vec![1; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![0; 32]},
+            "recorded": null,
+        })).unwrap()
+    }
+
     fn screen(terminal: &TerminalPresentation) -> TerminalScreen {
         let TerminalSnapshot::Live(screen) = terminal.snapshot() else {
             panic!("expected live screen")
@@ -445,7 +561,7 @@ mod tests {
     #[test]
     fn seeds_checkpoint_and_applies_only_contiguous_filtered_frames() {
         let mut authority =
-            Vt::with_backend(PtySize { cols: 12, rows: 2 }, VtBackendKind::Rust).unwrap();
+            Vt::with_backend(PtySize { cols: 12, rows: 2 }, VtBackendKind::Ghostty).unwrap();
         authority.feed(b"seed\x1b[2;3H\x1b[31m\x1b[4 qX");
         let checkpoint = authority.snapshot().unwrap();
         let mut terminal = TerminalPresentation::start(&attachment(checkpoint.ansi, 910)).unwrap();
@@ -453,7 +569,10 @@ mod tests {
         assert_eq!(initial.rows[0].cells[0].text, "s");
         assert_eq!(initial.rows[1].cells[2].text, "X");
         assert_eq!(initial.rows[1].cells[2].foreground, Color::Idx(1));
-        assert_eq!(initial.cursor.style, CursorStyle::SteadyUnderline);
+        // Ghostty's ANSI formatter restores the position, but omits DECSCUSR.
+        // The canvas test exercises cursor shape on live input.
+        assert_eq!((initial.cursor.row, initial.cursor.col), (1, 3));
+        assert!(initial.cursor.visible);
 
         let fence = terminal.fence();
         assert_eq!(
@@ -504,7 +623,49 @@ mod tests {
         assert_eq!(updated.rows[1].cells[6].text, "!");
         assert!(updated.cursor.visible);
         assert!(terminal.scrollback(u64::MAX, 1).unwrap().lines.is_empty());
-        let _ = terminal.snapshot().view();
+    }
+
+    #[test]
+    fn authoritative_metadata_keeps_the_grid_and_byte_fence() {
+        use octoii_core::TerminalProgramStatus;
+
+        let mut terminal =
+            TerminalPresentation::start(&attachment(b"blocked".to_vec(), 7)).unwrap();
+        let fence = terminal.fence();
+        let before = terminal.snapshot();
+        assert_eq!(before.observation(), None);
+        let hint = TerminalFrame::Metadata(TerminalMetadata {
+            cwd: Some("file:///tmp/project".into()),
+            status: Some(TerminalProgramStatus {
+                state: TerminalProgramState::Blocked,
+                summary: "Needs approval".into(),
+            }),
+        });
+        assert_eq!(terminal.apply(&fence, &hint), FrameOutcome::Applied);
+        let blocked = terminal.snapshot();
+        assert_eq!(
+            blocked.observation(),
+            Some((
+                OscStatus::Blocked,
+                "Needs approval",
+                Some("file:///tmp/project")
+            ))
+        );
+        let (TerminalSnapshot::Live(before), TerminalSnapshot::Live(blocked)) = (before, blocked)
+        else {
+            panic!("expected live screens");
+        };
+        assert!(Arc::ptr_eq(&before.rows, &blocked.rows));
+        assert_eq!(
+            terminal.apply(&fence, &data(7, b"!")),
+            FrameOutcome::Applied
+        );
+        assert_eq!(
+            terminal.apply(&fence, &TerminalFrame::ResyncRequired),
+            FrameOutcome::NeedsRejoin
+        );
+        assert_eq!(terminal.snapshot().observation(), None);
+        assert_eq!(terminal.apply(&fence, &hint), FrameOutcome::NeedsRejoin);
     }
 
     #[test]
@@ -513,7 +674,7 @@ mod tests {
             TerminalPresentation::start(&attachment(b"primary".to_vec(), 0)).unwrap();
         let fence = terminal.fence();
         let initial = screen(&terminal);
-        let begin = b"\x1b[?2026h\x1b[?1049hALT";
+        let begin = b"\x1b[?2026h\x1b[?1049h\x1b[HALT";
         assert_eq!(
             terminal.apply(&fence, &data(0, begin)),
             FrameOutcome::Applied
@@ -613,8 +774,14 @@ mod tests {
         let terminal =
             TerminalPresentation::start(&attachment(ansi.as_bytes().to_vec(), 0)).unwrap();
         let screen = screen(&terminal);
+        let theme = Theme::system(ColorScheme::Dark);
+        let colors = TerminalColors::from_theme(&theme);
         let mut canvas = Canvas::new(96.0, 32.0);
-        screen.draw(&mut canvas);
+        screen.draw(&mut canvas, &colors, false);
+        assert!(
+            matches!(canvas.ops().first(), Some(CanvasOp::Path { fill, .. })
+            if *fill == over(theme.get(ColorToken::Info), theme.get(ColorToken::Canvas)).into())
+        );
         let text: Vec<_> = canvas
             .ops()
             .iter()
@@ -625,7 +792,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        let color = Some(ui_color([10, 20, 30]).into());
+        let color = Some(UiColor::from_rgb8(10, 20, 30).into());
         assert_eq!(
             text,
             [
@@ -636,24 +803,42 @@ mod tests {
         );
         assert_eq!(screen.cursor.style, CursorStyle::SteadyUnderline);
         assert!(
-            matches!(canvas.ops().last(), Some(CanvasOp::Path { fill, .. }) if *fill == ui_color(screen.metrics.cursor).into())
+            matches!(canvas.ops().last(), Some(CanvasOp::Path { fill, .. }) if *fill == colors.foreground.into())
         );
     }
 
     #[test]
-    fn input_requires_explicit_control_and_focused_terminal() {
-        use octara::Input;
+    fn terminal_defaults_and_ansi_follow_theme_with_extended_colors_preserved() {
+        let light = TerminalColors::from_theme(&Theme::system(ColorScheme::Light));
+        let theme = Theme::system(ColorScheme::Dark)
+            .color(ColorToken::Danger, UiColor::from_rgb8(210, 60, 70));
+        let dark = TerminalColors::from_theme(&theme);
+        assert_ne!(light.background, dark.background);
+        assert_ne!(light.foreground, dark.foreground);
+        assert_ne!(light.ansi, dark.ansi);
+        assert_eq!(dark.background, theme.get(ColorToken::Canvas));
+        assert_eq!(
+            dark.ansi[1],
+            over(theme.get(ColorToken::Danger), dark.background)
+        );
+        assert_eq!(
+            dark.resolve(Color::Idx(16), dark.foreground),
+            UiColor::from_rgb8(0, 0, 0)
+        );
+        assert_eq!(
+            dark.resolve(Color::Idx(255), dark.foreground),
+            UiColor::from_rgb8(238, 238, 238)
+        );
+    }
+
+    #[test]
+    fn focused_terminal_controls_input_and_copies_only_on_request() {
         use octara::model::input::{HostReply, InteractionEvent, PasteEvent};
         use octara::prelude::{AppDefinition, SemanticAction, WindowDefinition, WindowOptions};
+        use octara::{HostCommand, Input};
         use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 
-        let pane: octoii_client::rpc::PaneRef = serde_json::from_value(serde_json::json!({
-            "block": {"session_id": vec![1; 16], "id": vec![2; 16]},
-            "kind": {"terminal": vec![1; 16]},
-            "owner": {"proc_id": vec![1; 16], "instance_gen": 1},
-            "source_cursor": {"volume": vec![1; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![0; 32]},
-            "recorded": null,
-        })).unwrap();
+        let pane = pane(2);
         let mount = TerminalMount::default();
         let mut driver = HeadlessDriver::default();
         let window = driver
@@ -669,35 +854,76 @@ mod tests {
             )
             .unwrap()[0];
         let id = mount.id(window, &pane).unwrap();
-        let presentation =
+        let input_id = terminal_input_id(id);
+        let mut presentation =
             TerminalPresentation::start(&attachment(b"\x1b[?1h\x1b[?2004hready".to_vec(), 0))
                 .unwrap();
+        let history = Arc::<[String]>::from(["recent".into()]);
         mount
             .update(
                 driver.app_mut(),
                 window,
                 &pane,
                 presentation.snapshot(),
-                Arc::from([]),
-                None,
+                history.clone(),
+                Some(1),
             )
             .unwrap();
-        let focus = |driver: &mut HeadlessDriver, id| {
+        mount
+            .earlier_page(
+                driver.app_mut(),
+                window,
+                &pane,
+                1,
+                octoii_client::rpc::TerminalHistory {
+                    lines: vec!["earlier".into()],
+                    next_before: None,
+                    truncated: false,
+                },
+            )
+            .unwrap();
+        let focus = |driver: &mut HeadlessDriver, id: &str| {
             driver
                 .app_mut()
                 .update_window(window, |w| w.focus(id))
                 .unwrap();
         };
-        let key = |driver: &mut HeadlessDriver, key| {
+        let dispatch = |driver: &mut HeadlessDriver, key, modifiers| {
             driver
                 .dispatch(
                     window,
-                    Input::Interaction(InteractionEvent::Key(KeyEvent::new(
-                        key,
-                        Modifiers::empty(),
-                    ))),
+                    Input::Interaction(InteractionEvent::Key(KeyEvent::new(key, modifiers))),
                 )
                 .unwrap()
+        };
+        let key = |driver: &mut HeadlessDriver, key| dispatch(driver, key, Modifiers::empty());
+        let command =
+            |driver: &mut HeadlessDriver, key| dispatch(driver, Key::Char(key), Modifiers::META);
+        let clipboard = |driver: &mut HeadlessDriver| {
+            driver
+                .take_host_commands()
+                .into_iter()
+                .filter_map(|command| match command {
+                    HostCommand::Service {
+                        request: ServiceRequest::WriteClipboard { items },
+                        ..
+                    } => Some(items),
+                    _ => None,
+                })
+                .flatten()
+                .collect::<Vec<_>>()
+        };
+        let selected_rows = |driver: &HeadlessDriver| {
+            let tree = driver.app().runtime().window(window).unwrap().tree();
+            let root = tree.test_ids(&input_id)[0];
+            tree.subtree(root)
+                .filter_map(|node| tree.canvas(node))
+                .flatten()
+                .filter(|op| {
+                    matches!(op, CanvasOp::Path { fill, .. }
+                    if *fill == ColorToken::Selection.into())
+                })
+                .count()
         };
         let paste = |driver: &mut HeadlessDriver| {
             driver
@@ -732,10 +958,23 @@ mod tests {
                 .unwrap()
         };
 
-        focus(&mut driver, "native-terminal-input");
+        focus(&mut driver, &input_id);
         assert!(!key(&mut driver, Key::Char('x')).handled);
         assert!(take(&mut driver).is_none());
+        assert!(!command(&mut driver, 'c').handled);
+        assert_eq!(selected_rows(&driver), 0);
+        assert!(command(&mut driver, 'a').handled);
+        assert_eq!(selected_rows(&driver), 2);
+        assert!(clipboard(&mut driver).is_empty());
+        assert!(take(&mut driver).is_none());
+        press(&mut driver, "terminal-copy-selection");
+        assert_eq!(
+            clipboard(&mut driver),
+            [ClipboardItem::Text("earlier\nrecent\nready".into())]
+        );
         focus(&mut driver, "outside");
+        assert!(!command(&mut driver, 'a').handled);
+        assert!(!command(&mut driver, 'c').handled);
         press(&mut driver, "terminal-take-control");
         assert!(matches!(take(&mut driver), Some(ControlAction::Acquire)));
         assert!(!key(&mut driver, Key::Char('x')).handled);
@@ -745,6 +984,7 @@ mod tests {
         assert!(key(&mut driver, Key::Up).handled);
         assert!(matches!(take(&mut driver), Some(ControlAction::Input(keys))
             if keys == vec![TerminalKey::Bytes(b"\x1bOA".to_vec())]));
+        assert!(!command(&mut driver, 'c').handled);
         assert!(paste(&mut driver).handled);
         assert!(matches!(take(&mut driver), Some(ControlAction::Input(keys))
             if keys == vec![TerminalKey::Bytes("\x1b[200~α\rβ\x1b[201~".as_bytes().to_vec())]));
@@ -754,25 +994,172 @@ mod tests {
         assert!(take(&mut driver).is_none());
         press(&mut driver, "terminal-stop-control");
         assert!(matches!(take(&mut driver), Some(ControlAction::Stop)));
-        focus(&mut driver, "native-terminal-input");
+        focus(&mut driver, &input_id);
         assert!(!key(&mut driver, Key::Char('x')).handled);
         assert!(take(&mut driver).is_none());
+        assert!(command(&mut driver, 'a').handled);
+        let alt = "\x1b[?1049h\x1b[H1234567890界Z".as_bytes();
+        assert_eq!(
+            presentation.apply(&presentation.fence(), &data(0, alt)),
+            FrameOutcome::Applied
+        );
+        mount
+            .update(
+                driver.app_mut(),
+                window,
+                &pane,
+                presentation.snapshot(),
+                history,
+                None,
+            )
+            .unwrap();
+        assert!(!command(&mut driver, 'c').handled);
+        assert_eq!(selected_rows(&driver), 0);
+        assert!(command(&mut driver, 'a').handled);
+        assert_eq!(selected_rows(&driver), 2);
+        assert!(clipboard(&mut driver).is_empty());
+        assert!(command(&mut driver, 'c').handled);
+        assert_eq!(
+            clipboard(&mut driver),
+            [ClipboardItem::Text("1234567890界Z".into())]
+        );
+        assert!(take(&mut driver).is_none());
+    }
+
+    #[test]
+    fn split_terminals_keep_independent_mounts_and_ignore_late_cleanup() {
+        use octara::prelude::{AppDefinition, WindowDefinition, WindowOptions};
+        use octara::{Input, InteractionEvent};
+        use octara_inspect::HeadlessDriver;
+
+        let mount = TerminalMount::default();
+        let first = pane(1);
+        let second = pane(2);
+        let mut replacement = first.clone();
+        replacement.owner.instance_gen += 1;
+        let scopes = Rc::new(Cell::new(None));
+        let mut driver = HeadlessDriver::default();
+        let window = driver
+            .launch(
+                AppDefinition::new().window(WindowDefinition::new(WindowOptions::default(), {
+                    let (mount, scopes) = (mount.clone(), scopes.clone());
+                    let (first, second, replacement) =
+                        (first.clone(), second.clone(), replacement.clone());
+                    move |b| {
+                        let original_visible = b.signal(true);
+                        let replacement_visible = b.signal(false);
+                        scopes.set(Some((original_visible, replacement_visible)));
+                        let (original_mount, replacement_mount) = (mount.clone(), mount.clone());
+                        let (first, replacement) = (first.clone(), replacement.clone());
+                        hstack()
+                            .child(show(
+                                move |r| r.get(original_visible),
+                                move |b| original_mount.mount(b, &first),
+                            ))
+                            .child(mount.mount(b, &second))
+                            .child(show(
+                                move |r| r.get(replacement_visible),
+                                move |b| replacement_mount.mount(b, &replacement),
+                            ))
+                    }
+                })),
+            )
+            .unwrap()[0];
+        let first_id = mount.id(window, &first).unwrap();
+        let second_id = mount.id(window, &second).unwrap();
+        assert_ne!(first_id, second_id);
+        assert_eq!(mount.id(window, &replacement), None);
+
+        let snapshot = TerminalPresentation::start(&attachment(b"ready".to_vec(), 0))
+            .unwrap()
+            .snapshot();
+        for pane in [&first, &second] {
+            mount
+                .update(
+                    driver.app_mut(),
+                    window,
+                    pane,
+                    snapshot.clone(),
+                    Arc::from([]),
+                    None,
+                )
+                .unwrap();
+        }
+        let key_at = |driver: &mut HeadlessDriver, id| {
+            driver
+                .app_mut()
+                .update_window(window, |w| w.focus(&terminal_input_id(id)))
+                .unwrap();
+            driver
+                .dispatch(
+                    window,
+                    Input::Interaction(InteractionEvent::Key(KeyEvent::new(
+                        Key::Char('x'),
+                        Modifiers::empty(),
+                    ))),
+                )
+                .unwrap()
+                .handled
+        };
+        mount
+            .control_state(driver.app_mut(), window, first_id, ControlState::Active)
+            .unwrap();
+        assert!(!key_at(&mut driver, second_id));
+        assert!(key_at(&mut driver, first_id));
+        assert!(
+            matches!(mount.take_control_action(driver.app_mut(), window, first_id).unwrap(), Some(ControlAction::Input(keys)) if keys == vec![TerminalKey::Bytes(b"x".to_vec())])
+        );
+        assert!(key_at(&mut driver, first_id));
+        mount
+            .control_state(driver.app_mut(), window, first_id, ControlState::Observer)
+            .unwrap();
+        assert!(
+            mount
+                .take_control_action(driver.app_mut(), window, first_id)
+                .unwrap()
+                .is_none()
+        );
+        mount
+            .control_state(driver.app_mut(), window, second_id, ControlState::Active)
+            .unwrap();
+        assert!(key_at(&mut driver, second_id));
+        assert!(!key_at(&mut driver, first_id));
+
+        let (original_visible, replacement_visible) = scopes.get().unwrap();
+        driver
+            .app_mut()
+            .update_window(window, |w| w.set(replacement_visible, true))
+            .unwrap();
+        let replacement_id = mount.id(window, &replacement).unwrap();
+        assert_ne!(replacement_id, first_id);
+        assert_eq!(mount.id(window, &first), None);
+        assert!(mount.for_id(window, first_id).is_none());
+        driver
+            .app_mut()
+            .update_window(window, |w| w.set(original_visible, false))
+            .unwrap();
+        assert_eq!(mount.id(window, &replacement), Some(replacement_id));
+        assert_eq!(mount.id(window, &second), Some(second_id));
+        driver
+            .app_mut()
+            .update_window(window, |w| w.set(replacement_visible, false))
+            .unwrap();
+        assert_eq!(mount.id(window, &replacement), None);
     }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct TerminalMount {
-    mounted: Rc<Cell<Option<Mounted>>>,
+    mounted: Rc<RefCell<HashMap<(WindowId, BlockRef), Mounted>>>,
     next_id: Rc<Cell<u64>>,
 }
 
 #[derive(Clone, Copy)]
 struct Mounted {
     id: u64,
-    window: octara::runtime::WindowId,
-    block: octoii_core::BlockRef,
     owner: octoii_core::ProcInstance,
     frame: Signal<Presented>,
+    selected: Signal<bool>,
     earlier: Signal<Option<u64>>,
     control: Signal<ControlState>,
     action: Signal<Option<ControlAction>>,
@@ -814,6 +1201,47 @@ struct Presented {
     backfill: Vec<String>,
 }
 
+impl Presented {
+    fn screen(&self) -> Option<&TerminalScreen> {
+        match self.snapshot.as_ref()? {
+            TerminalSnapshot::Live(screen) => Some(screen),
+            TerminalSnapshot::NeedsRejoin => None,
+        }
+    }
+
+    fn copy_text(&self) -> Option<String> {
+        let screen = self.screen()?;
+        let mut contents = String::new();
+        if !screen.alt_screen {
+            for line in self.backfill.iter().chain(self.history.iter()) {
+                contents.push_str(line);
+                contents.push('\n');
+            }
+        }
+        for row in screen.rows.iter() {
+            let start = contents.len();
+            if let Some(last) = row.cells.iter().rposition(|cell| !cell.text.is_empty()) {
+                for cell in row.cells[..=last]
+                    .iter()
+                    .filter(|cell| !cell.wide_continuation)
+                {
+                    contents.push_str(if cell.text.is_empty() {
+                        " "
+                    } else {
+                        &cell.text
+                    });
+                }
+            }
+            if !row.wrapped {
+                contents.truncate(start + contents[start..].trim_end_matches(' ').len());
+                contents.push('\n');
+            }
+        }
+        contents.truncate(contents.trim_end_matches('\n').len());
+        (!contents.is_empty()).then_some(contents)
+    }
+}
+
 impl Mounted {
     fn controls(self) -> octara::View {
         keyed(
@@ -847,13 +1275,53 @@ impl Mounted {
                                 }) {
                                     w.set(self.control, ControlState::Connecting);
                                     w.set(self.action, Some(ControlAction::Acquire));
-                                    w.focus("native-terminal-input");
+                                    w.focus(&terminal_input_id(self.id));
                                 }
                             }),
                     )
                     .child(text(state.to_string()).foreground(ColorToken::LabelSecondary))
+                    .child(show(
+                        move |r| r.get(self.selected),
+                        move |_| {
+                            octara_kit::button("Copy")
+                                .control_size(octara_kit::ControlSize::Small)
+                                .test_id("terminal-copy-selection")
+                                .on_tap(move |w| {
+                                    self.copy(w);
+                                })
+                        },
+                    ))
             },
         )
+    }
+
+    fn key(self, w: &mut WriteCx<'_>, event: &KeyEvent) -> bool {
+        if event.modifiers == Modifiers::META {
+            match event.key {
+                Key::Char('a' | 'A') if w.with(self.frame, |frame| frame.screen().is_some()) => {
+                    w.set_if_changed(self.selected, true);
+                    return true;
+                }
+                Key::Char('c' | 'C') => return self.copy(w),
+                _ => {}
+            }
+        }
+        self.input(w, |modes| terminal_key(event, modes))
+    }
+
+    fn copy(self, w: &mut WriteCx<'_>) -> bool {
+        if !w.get(self.selected) {
+            return false;
+        }
+        if let Some(contents) = w.with(self.frame, Presented::copy_text) {
+            w.request_service(
+                ServiceRequest::WriteClipboard {
+                    items: vec![ClipboardItem::Text(contents)],
+                },
+                |_, _| {},
+            );
+        }
+        true
     }
 
     fn input(
@@ -877,6 +1345,7 @@ impl Mounted {
             _ => return true,
         };
         keys.push(key);
+        w.set_if_changed(self.selected, false);
         w.set(self.action, Some(ControlAction::Input(keys)));
         true
     }
@@ -989,30 +1458,35 @@ impl std::fmt::Display for Presented {
     }
 }
 
+fn terminal_input_id(id: u64) -> String {
+    format!("native-terminal-input-{id}")
+}
+
 impl TerminalMount {
     pub(super) fn mount(&self, b: &mut BuildCx<'_>, pane: &octoii_client::rpc::PaneRef) -> El {
-        let id = self.next_id.get().wrapping_add(1);
+        let id = self
+            .next_id
+            .get()
+            .checked_add(1)
+            .expect("terminal mount ID exhausted");
         self.next_id.set(id);
+        let key = (b.window(), pane.block);
         let mounted = Mounted {
             id,
-            window: b.window(),
-            block: pane.block,
             owner: pane.owner,
             frame: b.signal(Presented::default()),
+            selected: b.signal(false),
             earlier: b.signal(None),
             control: b.signal(ControlState::Observer),
             action: b.signal(None),
         };
-        self.mounted.set(Some(mounted));
+        self.mounted.borrow_mut().insert(key, mounted);
         b.on_cleanup({
-            let mount = self.clone();
+            let mounts = self.mounted.clone();
             move |_| {
-                if mount
-                    .mounted
-                    .get()
-                    .is_some_and(|current| current.frame == mounted.frame)
-                {
-                    mount.mounted.set(None);
+                let mut mounts = mounts.borrow_mut();
+                if mounts.get(&key).is_some_and(|current| current.id == id) {
+                    mounts.remove(&key);
                 }
             }
         });
@@ -1039,6 +1513,8 @@ impl TerminalMount {
                                 );
                             }
                             if !view.history.is_empty() || !view.backfill.is_empty() {
+                                let includes_history =
+                                    view.screen().is_some_and(|screen| !screen.alt_screen);
                                 let history = view
                                     .backfill
                                     .iter()
@@ -1050,8 +1526,20 @@ impl TerminalMount {
                                     vstack()
                                         .max_height(160)
                                         .overflow_y(Overflow::Auto)
+                                        .background(ColorToken::Canvas)
                                         .selectable(true)
-                                        .child(text(history).font_family(Family::Mono)),
+                                        .child(
+                                            text(history)
+                                                .font_family(Family::Mono)
+                                                .foreground(ColorToken::Label)
+                                                .background(bind(move |r| {
+                                                    if includes_history && r.get(mounted.selected) {
+                                                        Fill::from(ColorToken::Selection)
+                                                    } else {
+                                                        Fill::from(UiColor::TRANSPARENT)
+                                                    }
+                                                })),
+                                        ),
                                 );
                             }
                             panel
@@ -1061,14 +1549,14 @@ impl TerminalMount {
             ))
             .child(
                 vstack()
-                    .test_id("native-terminal-input")
+                    .test_id(terminal_input_id(id))
                     .label("Terminal input")
                     .focusable()
                     .grow(1.)
                     .basis(0)
                     .min_height(0)
                     .min_width(0)
-                    .on_key(move |w, event| mounted.input(w, |modes| terminal_key(event, modes)))
+                    .on_key(move |w, event| mounted.key(w, event))
                     .on_paste(move |w, event| {
                         let text = event.items.iter().find_map(|item| match item {
                             ClipboardItem::Text(text) => Some(text.as_str()),
@@ -1078,7 +1566,8 @@ impl TerminalMount {
                     })
                     .child(keyed(
                         move |r| r.get(mounted.frame),
-                        |_, view| {
+                        move |build, view| {
+                            build.provide_env::<TerminalSelectionKey>(mounted.selected.read_only());
                             view.snapshot
                                 .as_ref()
                                 .map_or_else(vstack, TerminalSnapshot::view)
@@ -1087,32 +1576,34 @@ impl TerminalMount {
             )
     }
 
-    pub(super) fn id(
-        &self,
-        window: octara::runtime::WindowId,
-        pane: &octoii_client::rpc::PaneRef,
-    ) -> Option<u64> {
+    pub(super) fn id(&self, window: WindowId, pane: &octoii_client::rpc::PaneRef) -> Option<u64> {
+        self.for_pane(window, pane).map(|mounted| mounted.id)
+    }
+
+    fn for_pane(&self, window: WindowId, pane: &octoii_client::rpc::PaneRef) -> Option<Mounted> {
         self.mounted
-            .get()
-            .filter(|mounted| {
-                mounted.window == window
-                    && mounted.block == pane.block
-                    && mounted.owner == pane.owner
+            .borrow()
+            .get(&(window, pane.block))
+            .copied()
+            .filter(|mounted| mounted.owner == pane.owner)
+    }
+
+    fn for_id(&self, window: WindowId, id: u64) -> Option<Mounted> {
+        self.mounted
+            .borrow()
+            .iter()
+            .find_map(|(&(owner_window, _), &mounted)| {
+                (owner_window == window && mounted.id == id).then_some(mounted)
             })
-            .map(|mounted| mounted.id)
     }
 
     pub(super) fn take_control_action(
         &self,
         app: &mut octara::App,
-        window: octara::runtime::WindowId,
+        window: WindowId,
         id: u64,
     ) -> Result<Option<ControlAction>, octara::AppError> {
-        let Some(mounted) = self
-            .mounted
-            .get()
-            .filter(|mounted| mounted.window == window && mounted.id == id)
-        else {
+        let Some(mounted) = self.for_id(window, id) else {
             return Ok(None);
         };
         app.update_window(window, |w| {
@@ -1127,18 +1618,17 @@ impl TerminalMount {
     pub(super) fn control_state(
         &self,
         app: &mut octara::App,
-        window: octara::runtime::WindowId,
+        window: WindowId,
         id: u64,
         state: ControlState,
     ) -> Result<(), octara::AppError> {
-        let Some(mounted) = self
-            .mounted
-            .get()
-            .filter(|mounted| mounted.window == window && mounted.id == id)
-        else {
+        let Some(mounted) = self.for_id(window, id) else {
             return Ok(());
         };
         app.update_window(window, |w| {
+            if matches!(state, ControlState::Observer | ControlState::Failed(_)) {
+                w.set(mounted.action, None);
+            }
             w.set_if_changed(mounted.control, state);
         })
     }
@@ -1146,12 +1636,10 @@ impl TerminalMount {
     pub(super) fn take_earlier(
         &self,
         app: &mut octara::App,
-        window: octara::runtime::WindowId,
+        window: WindowId,
         pane: &octoii_client::rpc::PaneRef,
     ) -> Result<Option<u64>, octara::AppError> {
-        let Some(mounted) = self.mounted.get().filter(|mounted| {
-            mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
-        }) else {
+        let Some(mounted) = self.for_pane(window, pane) else {
             return Ok(None);
         };
         app.update_window(window, |w| {
@@ -1166,20 +1654,21 @@ impl TerminalMount {
     pub(super) fn earlier_page(
         &self,
         app: &mut octara::App,
-        window: octara::runtime::WindowId,
+        window: WindowId,
         pane: &octoii_client::rpc::PaneRef,
         before: u64,
         mut page: octoii_client::rpc::TerminalHistory,
     ) -> Result<(), octara::AppError> {
-        let Some(mounted) = self.mounted.get().filter(|mounted| {
-            mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
-        }) else {
+        let Some(mounted) = self.for_pane(window, pane) else {
             return Ok(());
         };
         app.update_window(window, |w| {
             let mut frame = w.get(mounted.frame);
             if frame.next_before != Some(before) {
                 return;
+            }
+            if !page.lines.is_empty() && frame.screen().is_some_and(|screen| !screen.alt_screen) {
+                w.set_if_changed(mounted.selected, false);
             }
             page.lines.append(&mut frame.backfill);
             let offset = page.lines.len().saturating_sub(4096);
@@ -1193,15 +1682,13 @@ impl TerminalMount {
     pub(super) fn update(
         &self,
         app: &mut octara::App,
-        window: octara::runtime::WindowId,
+        window: WindowId,
         pane: &octoii_client::rpc::PaneRef,
         snapshot: TerminalSnapshot,
         history: Arc<[String]>,
         next_before: Option<u64>,
     ) -> Result<(), octara::AppError> {
-        let Some(mounted) = self.mounted.get().filter(|mounted| {
-            mounted.window == window && mounted.block == pane.block && mounted.owner == pane.owner
-        }) else {
+        let Some(mounted) = self.for_pane(window, pane) else {
             return Ok(());
         };
         app.update_window(window, |w| {
@@ -1215,6 +1702,15 @@ impl TerminalMount {
                 || old.history != history
                 || old.next_before != next_before
             {
+                // Copy must refer to the rows the user selected. Cursor-only
+                // updates can keep the selection because they leave those rows intact.
+                if w.get(mounted.selected)
+                    && !matches!((old.screen(), &snapshot), (Some(previous), TerminalSnapshot::Live(next))
+                        if previous.alt_screen == next.alt_screen && previous.rows == next.rows
+                            && (next.alt_screen || old.history == history))
+                {
+                    w.set(mounted.selected, false);
+                }
                 w.set(
                     mounted.frame,
                     Presented {

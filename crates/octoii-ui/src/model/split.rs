@@ -78,6 +78,7 @@ impl LayoutSpec {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct RestorePoint {
     siblings: Vec<PaneId>,
     axis: SplitAxis,
@@ -86,6 +87,39 @@ pub(super) struct RestorePoint {
 }
 
 impl SplitTree {
+    #[cfg(unix)]
+    pub(crate) fn ratio_at(&self, split: &[bool]) -> Option<SplitRatio> {
+        match self {
+            Self::Leaf(_) => None,
+            Self::Split {
+                ratio,
+                first,
+                second,
+                ..
+            } => match split.split_first() {
+                None => Some(*ratio),
+                Some((&right, rest)) => if right { second } else { first }.ratio_at(rest),
+            },
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn resize_at(&mut self, split: &[bool], value: SplitRatio) {
+        if let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            if let Some((&right, rest)) = split.split_first() {
+                if right { second } else { first }.resize_at(rest, value);
+            } else {
+                *ratio = value;
+            }
+        }
+    }
+
     pub fn layout_spec(&self) -> LayoutSpec {
         match self {
             Self::Leaf(pane) => LayoutSpec::Leaf(pane.content.clone()),

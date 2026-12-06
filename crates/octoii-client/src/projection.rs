@@ -15,7 +15,7 @@ const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
 const APPROVAL_RECEIPT_LIMIT: usize = 64;
 
-/// Inbox and approval-receipt states displayed by Workbench.
+/// Inbox and approval-receipt states displayed by the native window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PendingState {
     PendingHost,

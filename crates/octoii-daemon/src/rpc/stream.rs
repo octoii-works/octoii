@@ -4,7 +4,7 @@ use octoii_client::{
     ipc::write_frame,
     rpc::{EntryFrame, RpcError, RpcFrame},
 };
-use octoii_core::{SyscallReply, TerminalFrame};
+use octoii_core::{SyscallReply, TerminalFrame, TerminalMetadata};
 use octoii_term::{AttachFrame, TermState};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch};
 
@@ -65,12 +65,19 @@ pub(super) async fn terminal(
         &RpcFrame::syscall(Ok(SyscallReply::Attached(attached.reply.clone()))),
     )
     .await?;
+    let mut metadata = term::metadata(&attached.handle);
+    if metadata != TerminalMetadata::default() && runtime.can_stream(attached).await {
+        send(
+            stream,
+            &RpcFrame::Terminal(TerminalFrame::Metadata(metadata.clone())),
+        )
+        .await?;
+    }
     let mut check = time::interval(ATTACH_CHECK);
     check.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut inbound = [0; 1];
     loop {
         tokio::select! {
-            biased;
             _ = closing.changed() => return Ok(()),
             _ = stream.read(&mut inbound) => return Ok(()),
             frame = attached.terminal.next_frame() => {
@@ -87,6 +94,11 @@ pub(super) async fn terminal(
             _ = check.tick() => {
                 if attached.handle.info().state != TermState::Running || !runtime.can_stream(attached).await {
                     return Ok(());
+                }
+                let current = term::metadata(&attached.handle);
+                if current != metadata {
+                    metadata = current;
+                    send(stream, &RpcFrame::Terminal(TerminalFrame::Metadata(metadata.clone()))).await?;
                 }
             }
         }

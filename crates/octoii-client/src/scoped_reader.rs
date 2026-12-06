@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     projection::{decode, read_session},
-    rpc::WorkbenchSnapshot,
+    rpc::WindowSnapshot,
 };
 
 pub const PROFILE_DIR: &str = "proc.v1";
@@ -202,25 +202,24 @@ impl ScopedReader {
         )?)
     }
 
-    pub async fn workbench(&self, now_ms: u64) -> Result<WorkbenchSnapshot, Error> {
-        self.workbench_with_entries(now_ms, &Default::default())
-            .await
+    pub async fn window_overview(&self, now_ms: u64) -> Result<WindowSnapshot, Error> {
+        self.window_snapshot(now_ms, &Default::default()).await
     }
 
-    pub async fn workbench_with_entries(
+    pub async fn window_snapshot(
         &self,
         now_ms: u64,
         agent_sessions: &std::collections::BTreeSet<SessionId>,
-    ) -> Result<WorkbenchSnapshot, Error> {
+    ) -> Result<WindowSnapshot, Error> {
         let catalog = self.open_volume(ScopedVolume::Catalog)?;
         let view = catalog
             .open_view(catalog.volume_id(Volume::Catalog))
             .await?;
         let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
-            return Ok(WorkbenchSnapshot::default());
+            return Ok(WindowSnapshot::default());
         };
         let sessions: Vec<SessionId> = decode(&sessions)?;
-        let mut snapshot = WorkbenchSnapshot::default();
+        let mut snapshot = WindowSnapshot::default();
         for id in sessions {
             let target = ScopedVolume::Session(id);
             let store = match self.open_volume(target) {
@@ -245,6 +244,7 @@ impl ScopedReader {
                     .map(|approval| approval.state)
                     .collect(),
             );
+            snapshot.session_cursors.insert(id, projection.cursor);
             snapshot.sessions.push(projection.session);
             snapshot.processes.extend(projection.procs);
             snapshot.proc_entries.extend(

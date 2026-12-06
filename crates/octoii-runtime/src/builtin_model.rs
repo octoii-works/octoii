@@ -1,6 +1,10 @@
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
 
 use octoii_ai::{
+    catalogue::{Model, split_reference},
     driver::{Connection, Driver},
     drivers,
     models::{Host, Models, Provider},
@@ -11,7 +15,7 @@ use octoii_core::{
     declarations::ToolDeclaration,
     llm::{
         Credential, CredentialStore, Credentials, LlmMessage, LlmRequest, LlmResponse,
-        ModelProvider,
+        ModelProvider, ReasoningEffort,
     },
 };
 
@@ -20,9 +24,19 @@ use crate::{HostClock, Result};
 const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 
 /// An authorized model connection for one Builtin Proc.
-pub struct BuiltinModel {
+#[derive(Clone)]
+pub struct BuiltinModel(Arc<ConnectionState>);
+
+struct ConnectionState {
     ai: ModelProvider,
-    model: String,
+    provider: String,
+    selection: Mutex<Selection>,
+}
+
+struct Selection {
+    reference: String,
+    effort: Option<ReasoningEffort>,
+    context_percent: Option<u8>,
 }
 
 impl BuiltinModel {
@@ -31,9 +45,8 @@ impl BuiltinModel {
             configuration
         } else {
             let model = std::env::var("OCTOII_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into());
-            let (name, _) = model
-                .split_once('/')
-                .ok_or_else(|| invalid("model must be provider/name"))?;
+            let (name, _) =
+                split_reference(&model).ok_or_else(|| invalid("model must be provider/name"))?;
             let driver = builtin_driver(name).ok_or_else(|| invalid("unknown Builtin provider"))?;
             let credentials = Arc::new(CredentialStore::default());
             match driver.connection() {
@@ -74,19 +87,92 @@ impl BuiltinModel {
             }
             (models, model)
         };
-        if models.model(&model).is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("unknown model {model}"),
-            ));
-        }
-        Ok(Self {
+        let model_entry = models.model(&model).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, format!("unknown model {model}"))
+        })?;
+        Ok(Self(Arc::new(ConnectionState {
             ai: ModelProvider {
                 models,
                 files: None,
             },
-            model,
+            provider: model_entry.provider,
+            selection: Mutex::new(Selection {
+                reference: model,
+                effort: None,
+                context_percent: None,
+            }),
+        })))
+    }
+
+    pub fn selection(&self) -> (String, Option<ReasoningEffort>, Option<u8>) {
+        let selection = self.0.selection.lock().expect("Builtin model selection");
+        (
+            selection.reference.clone(),
+            selection.effort,
+            selection.context_percent,
+        )
+    }
+
+    pub fn choices(&self) -> Vec<Model> {
+        self.0
+            .ai
+            .models
+            .models()
+            .into_iter()
+            .filter(|model| model.provider == self.0.provider)
+            .collect()
+    }
+
+    pub fn efforts(model: &Model) -> Vec<ReasoningEffort> {
+        let Some(reasoning) = &model.reasoning else {
+            return Vec::new();
+        };
+        [
+            ReasoningEffort::None,
+            ReasoningEffort::Minimal,
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+            ReasoningEffort::Xhigh,
+            ReasoningEffort::Max,
+        ]
+        .into_iter()
+        .filter(|effort| {
+            (!reasoning.mandatory || *effort != ReasoningEffort::None)
+                && reasoning
+                    .efforts
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(effort))
         })
+        .collect()
+    }
+
+    pub fn select(&self, reference: &str, effort: Option<ReasoningEffort>) -> Result<()> {
+        let Some(model) = self
+            .0
+            .ai
+            .models
+            .model(reference)
+            .filter(|model| model.provider == self.0.provider)
+        else {
+            return Err(invalid(
+                "model is unavailable from this Proc's authorized provider",
+            ));
+        };
+        if effort.is_some_and(|effort| !Self::efforts(&model).contains(&effort)) {
+            return Err(invalid(
+                "the selected model does not support this reasoning effort",
+            ));
+        }
+        let mut selection = self.0.selection.lock().expect("Builtin model selection");
+        if selection.reference != reference || selection.effort != effort {
+            *selection = Selection {
+                reference: reference.into(),
+                effort,
+                context_percent: None,
+            };
+        }
+        Ok(())
     }
 
     pub async fn complete(
@@ -96,11 +182,20 @@ impl BuiltinModel {
         tools: Vec<ToolDeclaration>,
         on_text: impl FnMut(TextKind, String),
     ) -> Result<LlmResponse> {
-        self.ai
+        let (reference, effort, _) = self.selection();
+        let context_length = self
+            .0
+            .ai
+            .models
+            .model(&reference)
+            .and_then(|model| model.context_length);
+        let response = self
+            .0
+            .ai
             .complete_turn(
                 LlmRequest {
-                    model: self.model.clone(),
-                    reasoning: None,
+                    model: reference.clone(),
+                    reasoning: effort,
                     system,
                     messages,
                     tools,
@@ -109,7 +204,20 @@ impl BuiltinModel {
                 on_text,
             )
             .await
-            .map_err(io::Error::other)
+            .map_err(io::Error::other)?;
+        let context_percent = context_length
+            .filter(|length| *length > 0)
+            .and_then(|length| {
+                let tokens = response.context_tokens.or_else(|| {
+                    (response.usage.input_tokens > 0).then_some(response.usage.input_tokens)
+                })?;
+                Some(((u128::from(tokens) * 100 / u128::from(length)).min(100)) as u8)
+            });
+        let mut selection = self.0.selection.lock().expect("Builtin model selection");
+        if selection.reference == reference && selection.effort == effort {
+            selection.context_percent = context_percent;
+        }
+        Ok(response)
     }
 }
 

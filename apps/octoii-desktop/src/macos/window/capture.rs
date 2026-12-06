@@ -1,4 +1,4 @@
-//! Recompose authorized Stage Block draws from one sampled frame.
+//! Recompose authorized Block draws from one sampled frame.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -76,7 +76,7 @@ impl Frame {
 }
 
 pub(super) fn freeze(
-    display: &octoii_ui::stage::WindowMount,
+    display: &octoii_ui::chrome::WindowMount,
     app: &mut App,
     window: WindowId,
     stamp: Option<FrameStamp>,
@@ -85,7 +85,7 @@ pub(super) fn freeze(
     let roots = panes
         .iter()
         .map(|pane| {
-            octoii_ui::stage::capture_pane(display, app, window, pane).map(|node| (pane, node))
+            octoii_ui::chrome::capture_pane(display, app, window, pane).map(|node| (pane, node))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let now = app.runtime().now();
@@ -94,7 +94,7 @@ pub(super) fn freeze(
             let Some(latest) = engine.latest() else {
                 return Ok(None);
             };
-            // A passive command can commit a new Stage revision before it is presented. Capture
+            // A passive command can commit a new window revision before it is presented. Capture
             // the committed scene in that case, without an AppKit activation or a display grab.
             let sampled_at = stamp
                 .filter(|stamp| {
@@ -614,38 +614,42 @@ mod tests {
     }
 
     #[test]
-    fn mixed_stage_png_contains_only_granted_independent_layers() {
+    fn mixed_window_png_contains_only_granted_independent_layers() {
         use octara::prelude::{Color, text, vstack};
         use octara_inspect::HeadlessDriver;
         use octoii_client::rpc::{BlockPlacement, MountedBlock, WindowCommand};
         use octoii_core::secrets::Redacted;
         use octoii_ui::{
-            stage::{WindowMount, display_command},
-            workbench::{HostSecuritySurface, mount_security_surface},
+            approval::{HostSecuritySurface, mount_security_surface},
+            chrome::{WindowMount, display_command},
         };
         use serde_json::json;
 
-        let display = WindowMount::default().with_terminal(|_, _| {
-            vstack()
-                .width(80.)
-                .height(80.)
-                .background(Color::from_rgb8(255, 0, 0))
-                .child(
-                    vstack()
-                        .sensitive()
-                        .size(30.)
-                        .background(Color::from_rgb8(255, 128, 0)),
-                )
-        });
-        let app = octoii_ui::app_with_display(display.clone()).map_windows(|window| {
-            window.with_layer(|_| {
+        let display = WindowMount::default()
+            .with_terminal(|_, _| {
                 vstack()
-                    .absolute()
                     .width(80.)
                     .height(80.)
-                    .background(Color::from_rgb8(0, 255, 255))
+                    .background(Color::from_rgb8(255, 0, 0))
+                    .child(
+                        vstack()
+                            .sensitive()
+                            .size(30.)
+                            .background(Color::from_rgb8(255, 128, 0)),
+                    )
             })
-        });
+            .with_browser(crate::macos::browser::view);
+        let app = octoii_ui::app(display.clone())
+            .with_module(octara_modules::webview::mock())
+            .map_windows(|window| {
+                window.with_layer(|_| {
+                    vstack()
+                        .absolute()
+                        .width(80.)
+                        .height(80.)
+                        .background(Color::from_rgb8(0, 255, 255))
+                })
+            });
         let mut driver = HeadlessDriver::default();
         let window = driver.launch(app).unwrap()[0];
         let mut grants = Vec::new();
@@ -758,16 +762,14 @@ mod tests {
     }
 
     #[test]
-    fn captures_a_committed_stage_before_any_presentation() {
+    fn captures_a_committed_window_before_any_presentation() {
         use octara_inspect::HeadlessDriver;
         use octoii_client::rpc::{MountedBlock, WindowCommand};
-        use octoii_ui::stage::{WindowMount, display_command};
+        use octoii_ui::chrome::{WindowMount, display_command};
 
         let display = WindowMount::default();
         let mut driver = HeadlessDriver::default();
-        let window = driver
-            .launch(octoii_ui::app_with_display(display.clone()))
-            .unwrap()[0];
+        let window = driver.launch(octoii_ui::app(display.clone())).unwrap()[0];
         let artifact: MountedBlock = serde_json::from_value(serde_json::json!({
             "pane": {
                 "block": {"session_id": vec![1;16], "id": vec![2;16]},

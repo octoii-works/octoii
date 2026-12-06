@@ -4,7 +4,7 @@
 - **4A 进展**：`octoii/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04
 - **协议基线**：`octoii/v1`（零历史包袱，全套初始化 `v1` 基线）
-- **原生渲染基线**：Octara `0.6.1`。宿主为 SecuritySurface 标记敏感子树，使 `octara.semantic/1` 隐去内容。逐 Block 授权重合成完成后，`PaintedCapture` 只接收已筛选的帧。
+- **原生渲染基线**：Octara `0.7.0`。宿主为 SecuritySurface 标记敏感子树，使 `octara.semantic/1` 隐去内容。逐 Block 授权重合成完成后，`PaintedCapture` 只接收已筛选的帧。
 - **关联文档**：[RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md)
 
 ---
@@ -29,7 +29,7 @@
   5. **真交互 VT 终端窗格**（基于 `octoii-term`，与外部终端共享同一活进程）
   6. **宿主独占 `SecuritySurface`**（Touch ID / Face ID 生物审批与 `Redacted<T>` 凭证录入）
 
-原生 Workbench 与 Stage 使用 Octara 0.6 的系统主题、语义 Token、内置控件及其无障碍和动效设置。`octoii-ui` 组合只读客户端投影与本机显示状态，平台服务和 SecuritySurface 由宿主拥有。
+单壳原生窗口使用 Octara 0.7 的系统主题、语义 Token、内置控件及其无障碍和动效设置。`octoii-ui` 组合只读客户端投影与本机显示状态，平台服务和 SecuritySurface 由宿主拥有。
 
 ### 执行轴与展示轴
 
@@ -67,14 +67,9 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 
 ---
 
-## 2. 桌面双运行形态：Full Workbench 与 Stage 视觉伴随模式
+## 2. 单壳原生窗口
 
-两种形态共享同一套 `Workspace → Session (Tab) → Split Pane Tree` 模型，可随时一键切换（`stage.toggle`）：
-
-| 形态 | 适用场景 | 窗口排布 |
-| --- | --- | --- |
-| **Full Workbench（完整工作台）** | 单屏一体化使用、多任务全局审阅、桌面端主导操作 | 左侧栏（顶部动态 **`Blocked`** 分组、Pinned、Workspace 分组；单进程 `Session` 隐式折叠为单行，多进程平铺列出，由 `depth = 0` 派生的 `depth = 1` 进程带轻角标 `← p1`，无多层嵌套树；`Kill` `depth = 0` 进程时默认勾选 `--cascade` 连带停止其派生活跃 `Agent`）+ 任意平等分屏树（可自由混排 `Acp`/`Direct`/`Builtin` 结构化流、`octoii-term` 真终端、`Changes`、`Files`、`Artifact`、`Browser`） |
-| **Stage 视觉伴随模式（Slice 1 优先落地，落实 `D-6`）** | 习惯主力停留在 Ghostty / Neovim / tmux，需要纯净视觉面辅助审阅 | **隐藏侧栏与对话流，专供 `Diff / File / Artifact / Browser / Scene` Block**；Follow 按活跃 `Session` / `Worktree` 切换 Block，已在编写中的 `AnchoredDraft` 保持原锚点 |
+一个打开的 Session 对应一个标签页。顶部标签、侧栏和 Focus 使用同一棵分屏内容树。侧栏按 Host、Workspace 分组，雷达过滤保留分组并隐藏空组。Focus 仅改变导航与 Follow，当前 Block 和输入焦点保留在同一窗口。相关渲染与键盘规则见 [RFC-0006](0006-unified-shell-and-directives.md)。
 
 ---
 
@@ -87,10 +82,10 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | 命令 | 参数与行为 | 授权与安全要求 |
 | --- | --- | --- |
 | `octoii ui ls` | 返回授权窗口、`Session` 与分屏树，Pane 节点携带 `pane_id`、`block_ref`、`block_kind` 和 `focused` | `view:read`，只返回授权 Block 元数据 |
-| `octoii ui status` | 返回窗口模式（`full \| stage`）、`follow` 状态、焦点 `BlockRef` 与扩展状态 | `view:read` |
+| `octoii ui status` | 返回窗口模式（`standard \| focus`）、`follow` 状态、焦点 `BlockRef` 与扩展状态 | `view:read` |
 | `octoii ui open <kind>` | `<kind>` 取 `terminal \| agent \| diff \| file \| artifact \| browser \| scene`；解析或创建获准 Block 并返回 `BlockRef`<br>选项：`--session <id>`、`--target <ref>`、`--place right \| down \| replace \| peek`、`--focus true \| false` | `view:write`；**Agent 调用默认强制 `focus = false`**（落实 `D-5`） |
 | `octoii ui focus <block-id>` | 按 `BlockRef` 解析当前承载该内容的 Pane 并聚焦 | 仅人类 CLI 或用户显式指令触发 |
-| `octoii ui do <action> [json]` | 受控窗口/布局命令：`pane.split`、`pane.swap`、`pane.zoom`、`pane.close`、`pane.balance`、`stage.toggle`、`stage.follow` | `view:write`；Agent 调用默认 `focus = false` |
+| `octoii ui action <action> [json]` | 受控窗口命令 `chrome.focus` 和 `chrome.follow` | `view:write`；Agent 调用默认 `focus = false` |
 | `octoii ui shot [path]` | 将冻结帧中的图层按 `BlockRef` 逐层授权并重合成 PNG；可指定单一 Block 或在 Slice 4 导出获权混合视图 | 见 3.2 节逐层权限交集规则；指定导出路径时另验输出路径写权限 |
 
 Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目录权限为 `0700`。记录为权限 `0600` 的 JSON 文件，文件名取该文件原始字节的 BLAKE3 十六进制摘要并加 `.json`。记录字段为 `session`、`proc`、`instance_gen`、`title`、`socket`、`content_blake3` 和可选的 `allow_capture`。前两个字段使用 Session 和 Proc 的完整十六进制 ID。宿主批准的同目录 Unix socket 在连接后发送一个大端 `u32` 长度及对应的 UTF-8 文档，最多 32 KiB。CLI 使用 `octoii ui open browser --session <id> --target <manifest-digest>`。打开时校验文档摘要和 `preview:read`，截屏还需记录允许与主体具备 `preview:capture`。移除记录即拒绝后续打开与截屏。
@@ -109,7 +104,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
    - 全 OS 仅保留 **`octoii-script`（QuickJS-NG v0.18.0，擦除式 TS/JS + 自动生成 `octoii.d.ts`）** 一套脚本引擎，不引入 Lua 或无沙盒 JS Mods；
    - **防止配置持久化提权**：严禁让“Agent 修改 `~/.config/octoii/init.ts` 注册快捷键 → 人类日后按键触发”变成持久化高权通道。每次脚本运行必须绑定明确的 **`principal`**、允许访问的模块目录、方法白名单、资源预算与持久化范围；每次 host call 重新过 `Gate`；
    - `init.ts` 的安装、变更与重载必须经**宿主显式授权**；UI 按键/输入事件仅是触发源，**绝不可充当生物审批或隐式高权许可**；
-   - macOS 宿主通过 **Shortcuts → Review init.ts…** 预览并安装本窗口的快捷键。配置导出 `{ shortcuts: [{ chord: "mod+alt+w", action: "show_workbench" }] }`。配置 VM 不暴露宿主方法、模块或持久状态。当前动作仅限 `show_workbench` 和 `close_peek`，每次新开窗口须重新授权；
+   - macOS 宿主通过 **Shortcuts → Review init.ts…** 预览并安装本窗口的快捷键。配置导出 `{ shortcuts: [{ chord: "mod+alt+w", action: "chrome.show_navigation" }] }`。配置 VM 不暴露宿主方法、模块或持久状态。当前动作仅限 `chrome.show_navigation` 和 `peek.close`，每次新开窗口须重新授权；
    - Agent 与社区扩展的自定义视觉面板统一走声明式 **`ScenePacket`（`octara.scene/1`）**，严禁扩展覆盖 `SecuritySurface`。Daemon 发布和宿主渲染使用同一 Octara 0.6 解析与视图构建校验，`role` 字段使用 `SemanticRole` 的值。
 5. **高敏输入源头隔离**：密码提示、密钥收集与 `SecuritySurface` 录入内容从源头禁止进入 `AnchoredDraft`、冷日志与本地全文索引。
 
@@ -137,7 +132,7 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
 
 ## 5. Slice 4：Octara 内置真交互 VT 终端窗格（基于 `octoii-term`）
 
-在原生 Workbench 中加入可交互的终端窗格：
+在原生窗口中加入可交互的终端窗格：
 
 1. **共享同一套受鉴权 `octoii-term` 底座**：GUI 终端窗格作为 `octoii-term` 的普通受控 `Viewer`，与外部 Ghostty 的 `octoii proc attach` 共享同一个 `octoii-term-holder` 进程，遵循完整的 `Observer`/`Controller` 与 `(attachment_gen, owner_epoch)` 写入校验。
 2. **零拷贝 GPU 渲染**：消费 `octoii-term` 的 三层增量接入（首屏快照 + 经 OSC 52 过滤的实时字节流 + 后台 scrollback 分页），经 Octara `ExternalTextSource` / `ExternalExtentSource` 零拷贝送入 Metal 渲染，各窗格独立保有滚动位置与文本选区。

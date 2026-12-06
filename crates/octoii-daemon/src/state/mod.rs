@@ -154,6 +154,30 @@ impl StateStore {
         })
     }
 
+    pub(crate) async fn recorded_message(
+        &self,
+        proc: &ProcRecord,
+        seq: u64,
+    ) -> Result<Option<String>> {
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        let key = StoreKey::Log {
+            proc: proc.id.0,
+            seq,
+        }
+        .encode();
+        let Some(wire) = view.get(&key).await? else {
+            return Ok(None);
+        };
+        let item: ProcEntry = decode(&wire)?;
+        Ok(match item.body {
+            EntryBody::Message { markdown, .. } => Some(markdown),
+            _ => None,
+        })
+    }
+
     pub(crate) async fn controlled_recording(
         &self,
         proc: &ProcRecord,
@@ -530,7 +554,10 @@ mod tests {
 
         let reader =
             ScopedReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
-        let snapshot = reader.workbench(profile.clock().now_ms()).await.unwrap();
+        let snapshot = reader
+            .window_overview(profile.clock().now_ms())
+            .await
+            .unwrap();
         assert_eq!(snapshot.sessions, std::slice::from_ref(&session));
         assert!(snapshot.pending[&session.id].is_empty());
         let authorized = reader

@@ -6,10 +6,11 @@ use std::{
 };
 
 pub use octoii_core::SessionId;
+use octoii_core::llm::ReasoningEffort;
 use octoii_core::{
-    BlockKind, BlockRef, EntryDelta, GateError, ProcEntry, ProcId, ProcInstance, ProcRef,
-    ProcToken, Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId,
-    ViewerRole,
+    AccessMode, BlockKind, BlockRef, EntryDelta, GateError, ProcEntry, ProcId, ProcInstance,
+    ProcRef, ProcToken, SendReceipt, Syscall, SyscallReply, TerminalAttachment, TerminalFrame,
+    TerminalKey, ViewerId, ViewerRole, WorkMode,
 };
 use octoii_storage::{Cursor, StoreError};
 use serde::{Deserialize, Serialize};
@@ -116,6 +117,7 @@ pub struct CiteRange {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AnchoredDraft {
     pub pane: PaneRef,
+    pub message_seq: Option<u64>,
     pub range: CiteRange,
     pub excerpt: String,
     pub comment: String,
@@ -129,15 +131,37 @@ impl AnchoredDraft {
         ) {
             return None;
         }
-        let excerpt = block
-            .text
-            .as_deref()?
-            .get(range.start as usize..range.end as usize)?;
+        Self::from_source(&block.pane, None, block.text.as_deref()?, range)
+    }
+
+    pub fn cite_message(
+        pane: &PaneRef,
+        seq: u64,
+        markdown: &str,
+        range: CiteRange,
+    ) -> Option<Self> {
+        if pane.kind != BlockKind::Agent(pane.owner.proc_id)
+            || pane.block != BlockRef::agent(pane.block.session_id, pane.owner.proc_id)
+            || pane.recorded.is_some()
+        {
+            return None;
+        }
+        Self::from_source(pane, Some(seq), markdown, range)
+    }
+
+    fn from_source(
+        pane: &PaneRef,
+        message_seq: Option<u64>,
+        source: &str,
+        range: CiteRange,
+    ) -> Option<Self> {
+        let excerpt = source.get(range.start as usize..range.end as usize)?;
         if excerpt.is_empty() {
             return None;
         }
         Some(Self {
-            pane: block.pane.clone(),
+            pane: pane.clone(),
+            message_seq,
             range,
             excerpt: excerpt.into(),
             comment: String::new(),
@@ -162,8 +186,8 @@ pub enum WindowAction {
     Focus {
         block: BlockRef,
     },
-    ToggleStage,
-    StageFollow {
+    ToggleFocus,
+    FocusFollow {
         enabled: bool,
     },
     Shot {
@@ -175,8 +199,8 @@ pub enum WindowAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowMode {
-    Full,
-    Stage,
+    Standard,
+    Focus,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -188,7 +212,8 @@ pub struct WindowStatus {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WorkbenchSnapshot {
+pub struct WindowSnapshot {
+    pub session_cursors: std::collections::BTreeMap<SessionId, Cursor>,
     pub sessions: Vec<SessionRecord>,
     pub processes: Vec<ProcRecord>,
     pub pending: std::collections::BTreeMap<SessionId, Vec<crate::projection::PendingState>>,
@@ -229,6 +254,26 @@ pub struct TerminalInput {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelSelection {
+    pub reference: String,
+    pub effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelChoice {
+    pub reference: String,
+    pub label: String,
+    pub efforts: Vec<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub selected: ModelSelection,
+    pub choices: Vec<ModelChoice>,
+    pub context_percent: Option<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WindowResult {
     Panes(Vec<PaneRef>),
     Status(Box<WindowStatus>),
@@ -237,6 +282,7 @@ pub enum WindowResult {
     History(TerminalHistory),
     Ack,
     TerminalControl(TerminalControl),
+    Model(Option<Box<ModelInfo>>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -305,11 +351,11 @@ pub enum WindowCommand {
     Focus {
         pane: PaneRef,
     },
-    ToggleStage {
+    ToggleFocus {
         focus: bool,
         scope: Option<SessionId>,
     },
-    StageFollow {
+    FocusFollow {
         enabled: bool,
         focus: bool,
         scope: Option<SessionId>,
@@ -436,6 +482,22 @@ pub enum RpcCall {
         target: ProcInstance,
         after: Option<u64>,
     },
+    WindowSend {
+        target: ProcInstance,
+        text: String,
+    },
+    WindowConfigure {
+        target: ProcInstance,
+        work_mode: WorkMode,
+        access_mode: AccessMode,
+    },
+    WindowInspectModel {
+        target: ProcInstance,
+    },
+    WindowSelectModel {
+        target: ProcInstance,
+        selection: ModelSelection,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -550,6 +612,52 @@ impl OctoiiClient {
         let (frame, _) = self.exchange(RpcCall::WindowIssueTicket).await?;
         match frame.into_reply()? {
             RpcReply::WindowTicket(ticket) => Ok(WindowCredential::new(ticket)),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn window_send(
+        &self,
+        target: ProcInstance,
+        text: String,
+    ) -> Result<SendReceipt, RpcClientError> {
+        let (frame, _) = self.exchange(RpcCall::WindowSend { target, text }).await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Sent(receipt) => Ok(receipt),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn window_configure(
+        &self,
+        target: ProcInstance,
+        work_mode: WorkMode,
+        access_mode: AccessMode,
+    ) -> Result<(), RpcClientError> {
+        let (frame, _) = self
+            .exchange(RpcCall::WindowConfigure {
+                target,
+                work_mode,
+                access_mode,
+            })
+            .await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Ack => Ok(()),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn window_model(
+        &self,
+        target: ProcInstance,
+        selection: Option<ModelSelection>,
+    ) -> Result<Option<ModelInfo>, RpcClientError> {
+        let call = match selection {
+            Some(selection) => RpcCall::WindowSelectModel { target, selection },
+            None => RpcCall::WindowInspectModel { target },
+        };
+        match self.exchange(call).await?.0.into_window_result()? {
+            WindowResult::Model(model) => Ok(model.map(|model| *model)),
             _ => Err(RpcClientError::InvalidReply),
         }
     }

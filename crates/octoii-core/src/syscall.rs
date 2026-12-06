@@ -157,6 +157,17 @@ pub enum WorkMode {
     Plan,
 }
 
+impl WorkMode {
+    pub fn validate_builtin_access(self, access: AccessMode) -> Result<(), GateError> {
+        if self == Self::Plan && access != AccessMode::ReadOnly {
+            return Err(GateError::InvalidRequest(
+                "Builtin Plan requires read-only access".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AccountSource {
     #[default]
@@ -478,10 +489,34 @@ pub struct TerminalAttachment {
     pub ansi: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalProgramState {
+    Working,
+    Blocked,
+    Idle,
+    Done,
+    Error,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalProgramStatus {
+    pub state: TerminalProgramState,
+    pub summary: String,
+}
+
+/// Untrusted parsed display hints. These do not grant authority or advance the byte stream.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalMetadata {
+    pub status: Option<TerminalProgramStatus>,
+    pub cwd: Option<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TerminalFrame {
     Data { stream_offset: u64, bytes: Vec<u8> },
     ResyncRequired,
+    Metadata(TerminalMetadata),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -632,6 +667,17 @@ pub enum Syscall {
     WorkspaceRelocate {
         workspace: WorkspaceId,
         destination: PathBuf,
+    },
+    /// Queue ordinary composer input for one exact structured Proc instance.
+    SendExact {
+        target: ProcInstance,
+        text: String,
+    },
+    /// Request a mode from the live driver of one exact Proc instance.
+    ConfigureExact {
+        target: ProcInstance,
+        work_mode: WorkMode,
+        access_mode: AccessMode,
     },
 }
 

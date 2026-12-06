@@ -11,7 +11,7 @@ use octoii_core::{
     BlockKind, BlockRef, ProcId, ProcInstance, PtySize, SessionId, TerminalAttachment,
     TerminalFrame, ViewerId,
 };
-use octoii_ui::stage::{WindowMount, display_command};
+use octoii_ui::chrome::{WindowMount, display_command};
 
 use super::super::terminal::{FrameOutcome, TerminalPresentation, TerminalSnapshot};
 
@@ -73,9 +73,7 @@ fn stage_frame_telemetry_under_terminal_output() {
     });
     let mut driver = HeadlessDriver::default();
     driver.app_mut().runtime_mut().enable_frame_telemetry();
-    let window = driver
-        .launch(octoii_ui::app_with_display(display.clone()))
-        .unwrap()[0];
+    let window = driver.launch(octoii_ui::app(display.clone())).unwrap()[0];
     display_command(
         &display,
         driver.app_mut(),
@@ -92,7 +90,7 @@ fn stage_frame_telemetry_under_terminal_output() {
         &display,
         driver.app_mut(),
         window,
-        WindowCommand::StageFollow {
+        WindowCommand::FocusFollow {
             enabled: true,
             scope: None,
             focus: false,
@@ -159,7 +157,7 @@ fn stage_frame_telemetry_under_terminal_output() {
                 &display,
                 driver.app_mut(),
                 window,
-                WindowCommand::ToggleStage {
+                WindowCommand::ToggleFocus {
                     scope: None,
                     focus: false,
                 },

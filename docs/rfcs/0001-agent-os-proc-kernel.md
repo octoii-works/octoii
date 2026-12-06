@@ -18,7 +18,7 @@ Octoii 在 [ARCHITECTURE.md](../ARCHITECTURE.md) 中将自身定位为 **local-f
 
 ### 核心转向
 
-将 Octoii 从 **「以 Durable ReAct 为中心的 AI Workbench」** 重构为 **「以平等 `Proc` 为中心、Siphon 收束为加密 `Volume` 引擎、Octara 作为受控 Display Server 的 Agent-Native OS」**。
+将 Octoii 从 **「以 Durable ReAct 为中心的工作台」** 重构为 **「以平等 `Proc` 为中心、Siphon 收束为加密 `Volume` 引擎、Octara 作为受控 Display Server 的 Agent-Native OS」**。
 
 ### 全栈统一术语锚点（冻结词表）
 

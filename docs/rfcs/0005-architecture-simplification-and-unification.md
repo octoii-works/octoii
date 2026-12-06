@@ -26,7 +26,7 @@ Layer 4 · 薄宿主壳（apps/，零核心业务逻辑）
   └── octoii-cli    （锋利 CLI · Inline TUI 伴侣 · macOS launchd 管理 · --skill）
 
 Layer 3 · 统一 UI 引擎（crates/octoii-ui，零 OS 依赖，macOS / iOS 共享）
-  ├── workbench_model（单棵 SplitTree · ChromeMode · Overlay · 纯函数 Radar · Action）
+  ├── model（单棵 SplitTree · ChromeMode · Overlay · 纯函数 Radar · Action）
   └── M3A 单窗口壳 + 3 渲染基元（VT 终端 / Agent·Markdown·Directive / WebView）
 
 Layer 2 · 纯轻客户端与嵌入式运行时（严格分治）
@@ -57,7 +57,7 @@ Layer 1 · 无头常驻内核与基础库
 - `octoii-client::rpc` 持有本地协议和客户端。`scoped_reader` 提供端无关的 `ScopedReader`、`ScopedVolume` 与 `ReadGrant`。
 - `octoii-runtime::profile` 持有 Profile 初始化、根密钥保管和宿主凭证。运行时提供 daemon 启动辅助、设备签批、模型连接和 HTTPS Hub 传输。
 - `octoii-cli` 持有 macOS LaunchAgent 安装管理和本地命令入口。
-- Window 主链使用 `WindowMode`、`WindowStatus`、`WindowMount`、`MountedBlock`、`WindowCredential`、`WindowRequest`、`WindowResponse`、`WindowCommand` 与 `WindowAction`。后者是远程控制面，`workbench_model::Action` 是窗口内的本地操作。
+- Window 主链使用 `WindowMode`、`WindowStatus`、`WindowMount`、`MountedBlock`、`WindowCredential`、`WindowRequest`、`WindowResponse`、`WindowCommand` 与 `WindowAction`。后者是远程控制面，`model::Action` 是窗口内的本地操作。
 
 ---
 
@@ -132,8 +132,8 @@ Ed25519 签名和现有块密码套件继续参与这套协议。业务代码通
 ## 6. 与 M3A–M3B（原生单壳 UI）的无缝衔接
 
 本 RFC（M2.5）完成后，M3A 将直接站在彻底干净的底座上：
-- 用 `workbench_model` 驱动的**唯一窗口壳** + **3 类 `BlockRenderer` 基元（VT 终端 / Agent·Markdown·Directive / WebView）** + 统一 `QuickPicker` 一次性彻底替换旧的 `workbench.rs + stage.rs + entry_view.rs` 双壳实现（同样遵循零兼容、零遗留、零垫片）；
-- M3B 在同一 `octara-markdown 0.6.1` `BlockSlotRenderer` 上挂载 6 个流式生成式 UI Directive（`metrics / chart / diff / choice / ref / scene`）。
+- 用 `model` 驱动的**唯一窗口壳** + **3 类 `BlockRenderer` 基元（VT 终端 / Agent·Markdown·Directive / WebView）** + 统一 `QuickPicker` 统一渲染普通导航与 Focus，两个模式共享内容树；
+- M3B 在同一 `octara-markdown 0.7.0` `BlockSlotRenderer` 上挂载 6 个流式生成式 UI Directive（`metrics / chart / diff / choice / ref / scene`）。
 
 ---
 

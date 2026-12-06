@@ -8,7 +8,7 @@ use std::{
 use octoii_client::{
     projection::ProcEntries,
     rpc::EntryFrame,
-    rpc::{OctoiiClient, WindowCredential, WindowError, WorkbenchSnapshot},
+    rpc::{OctoiiClient, WindowCredential, WindowError, WindowSnapshot},
 };
 use octoii_core::{EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance};
 use tokio::sync::watch;
@@ -24,7 +24,7 @@ pub(super) struct HotRows {
 }
 
 impl HotRows {
-    pub(super) fn merge(&self, snapshot: &mut WorkbenchSnapshot) {
+    pub(super) fn merge(&self, snapshot: &mut WindowSnapshot) {
         let Some(base) = snapshot.proc_entries.get(&self.target) else {
             return;
         };
@@ -223,7 +223,7 @@ mod tests {
             committed: VecDeque::from([(1, cold.clone())]),
             waiting: vec![message("one", "late duplicate"), next.clone()],
         };
-        let mut snapshot = WorkbenchSnapshot::default();
+        let mut snapshot = WindowSnapshot::default();
         hot.merge(&mut snapshot);
         assert!(snapshot.proc_entries.is_empty());
         snapshot.proc_entries.insert(

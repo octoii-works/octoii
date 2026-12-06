@@ -9,7 +9,7 @@ use std::{
 
 use octoii_ai::models::Models;
 use octoii_client::rpc::WindowError;
-use octoii_client::rpc::{RpcCredential, RpcError};
+use octoii_client::rpc::{ModelChoice, ModelInfo, ModelSelection, RpcCredential, RpcError};
 use octoii_core::{
     AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
     DriverKind, EntryPage, ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot,
@@ -19,7 +19,7 @@ use octoii_core::{
     WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::{
-    HostClock,
+    BuiltinModel, HostClock,
     profile::{CredentialKey, load_credential, persist_credential},
 };
 use octoii_term::{
@@ -311,6 +311,80 @@ impl ProcManager {
         Ok((page, record.state.is_terminal()))
     }
 
+    pub(crate) async fn window_model(
+        &self,
+        target: ProcInstance,
+        selection: Option<ModelSelection>,
+        active_window: watch::Receiver<()>,
+    ) -> Result<Option<ModelInfo>> {
+        let state = self.state.lock().await;
+        if active_window.has_changed().unwrap_or(true) {
+            return Err(RpcError::Unauthorized);
+        }
+        let principal = CallerPrincipal::human_root();
+        let operation = if selection.is_some() {
+            Operation::ConfigureProc(target)
+        } else {
+            Operation::ReadProc(target)
+        };
+        state.kernel.authorize(&principal, operation, self.now())?;
+        let record = state.kernel.proc(target)?;
+        let builtin = record.host == state.kernel.host()
+            && record.kind == ProcKind::Agent
+            && record.driver == DriverKind::Builtin;
+        if !builtin {
+            return if selection.is_some() {
+                Err(
+                    GateError::Unsupported("model selection requires a local Builtin agent".into())
+                        .into(),
+                )
+            } else {
+                Ok(None)
+            };
+        }
+        let session = state.structured.get(&target);
+        let model = match (&selection, session) {
+            (Some(_), Some(StructuredProc::Idle(session)))
+                if record.state == ProcState::Idle && !session.is_closed() =>
+            {
+                state.ensure_writer()?;
+                state.checkout_generation(record.session_id)?;
+                session.model.as_ref()
+            }
+            (Some(_), _) => return Err(GateError::InvalidTransition.into()),
+            (None, Some(StructuredProc::Idle(session))) => session.model.as_ref(),
+            (None, Some(StructuredProc::Running { model, .. })) => model.as_ref(),
+            (None, _) => None,
+        };
+        let Some(model) = model else {
+            return if selection.is_some() {
+                Err(GateError::InvalidTransition.into())
+            } else {
+                Ok(None)
+            };
+        };
+        if let Some(selection) = selection {
+            model
+                .select(&selection.reference, selection.effort)
+                .map_err(|error| GateError::InvalidRequest(error.to_string()))?;
+        }
+        let (reference, effort, context_percent) = model.selection();
+        let choices = model
+            .choices()
+            .into_iter()
+            .map(|choice| ModelChoice {
+                reference: choice.reference(),
+                efforts: BuiltinModel::efforts(&choice),
+                label: choice.name,
+            })
+            .collect();
+        Ok(Some(ModelInfo {
+            selected: ModelSelection { reference, effort },
+            choices,
+            context_percent,
+        }))
+    }
+
     pub(crate) async fn call(
         &self,
         principal: &CallerPrincipal,
@@ -345,7 +419,22 @@ impl ProcManager {
                 history_lines,
             } => self.screen(principal, &target, history_lines).await,
             Syscall::Send { target, text, mode } => {
-                self.send(principal, &target, &text, mode).await
+                self.send(principal, &text, mode, |state, now| {
+                    state.resolve(principal, &target, Operation::SendProc, now)
+                })
+                .await
+            }
+            Syscall::SendExact { target, text } => {
+                self.send(principal, &text, DeliveryMode::Queue, |state, now| {
+                    state.authorize_composer(principal, target, Operation::SendProc, now)?;
+                    if text.trim().is_empty() {
+                        return Err(
+                            GateError::InvalidRequest("composer input is empty".into()).into()
+                        );
+                    }
+                    Ok(target)
+                })
+                .await
             }
             Syscall::Interrupt { target } => {
                 let (_, handle) = self
@@ -461,14 +550,14 @@ impl ProcManager {
     async fn send(
         &self,
         principal: &CallerPrincipal,
-        target: &ProcRef,
         text: &str,
         mode: DeliveryMode,
+        resolve: impl FnOnce(&State, u64) -> Result<ProcInstance>,
     ) -> Result<SyscallReply> {
         let handle = {
             let mut state = self.state.lock().await;
             let now = self.now();
-            let instance = state.resolve(principal, target, Operation::SendProc, now)?;
+            let instance = resolve(&state, now)?;
 
             if matches!(
                 state.kernel.proc(instance)?.driver,

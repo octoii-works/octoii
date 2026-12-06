@@ -5,6 +5,7 @@ mod capture;
 mod frame_benchmark;
 
 use std::{
+    cell::RefCell,
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -20,20 +21,30 @@ use super::terminal::{
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
 use octara::{
-    App, AppError,
+    App, AppError, Redacted,
     module::{ModuleDispatcher, ModuleEvent, ModuleId},
     runtime::WindowId,
 };
 use octara_host_native::ShellFrames;
+use octara_modules::biometrics::{Authenticate, Authentication};
+use octara_modules::notifications::{LocalNotification, NotificationSound, ScheduleNotification};
 use octoii_client::rpc::{
-    AnchoredDraft, BlockPlacement, BlockTarget, OctoiiClient, PaneRef, RecordedFile,
-    RpcClientError, RpcError, SessionId, TerminalHistory, TerminalTarget, WindowChannel,
-    WindowCommand, WindowCredential, WindowError, WindowReply, WindowRequest, WindowResponse,
-    WorkbenchSnapshot,
+    AnchoredDraft, BlockPlacement, BlockTarget, ModelInfo, ModelSelection, OctoiiClient, PaneRef,
+    RpcClientError, RpcError, SessionId, TerminalHistory, TerminalTarget, WindowAction,
+    WindowChannel, WindowCommand, WindowCredential, WindowError, WindowReply, WindowRequest,
+    WindowResponse, WindowSnapshot,
 };
 use octoii_client::scoped_reader::ScopedReader;
-use octoii_core::TerminalKey;
-use octoii_ui::stage::WindowMount;
+use octoii_core::{
+    DriverKind, ProcId, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalKey, WorkspaceId,
+};
+use octoii_ui::{
+    approval::{
+        HostSecuritySurface, mount_security_surface, security_active, security_surface_matches,
+    },
+    chrome::{self, Intent, WindowMount},
+    model::{NewPaneKind, RunMode, WorkspacePrefs},
+};
 use tokio::{
     io::AsyncReadExt,
     process::Command,
@@ -52,7 +63,7 @@ const VOLUME_REFRESH: Duration = Duration::from_millis(750);
 struct Wake;
 
 impl ModuleEvent for Wake {
-    const MODULE: ModuleId = ModuleId("octoii.stage");
+    const MODULE: ModuleId = ModuleId("octoii.window");
     const EVENT: &'static str = "wake";
 }
 
@@ -66,7 +77,7 @@ enum PreparedReply {
 enum NativeEvent {
     Online,
     Offline,
-    Volumes(WorkbenchSnapshot),
+    Volumes(WindowSnapshot),
     EarlierTerminal {
         revision: u64,
         pane: PaneRef,
@@ -86,7 +97,23 @@ enum NativeEvent {
         reply: Reply,
     },
     DraftFinished(Result<(), String>),
-    OpenReportFinished(Result<(), String>),
+    SendFinished {
+        instance: ProcInstance,
+        result: Result<(), String>,
+    },
+    ConfigureFinished {
+        window: WindowId,
+        instance: ProcInstance,
+        mode: RunMode,
+        result: Result<(), String>,
+    },
+    ModelFinished {
+        window: WindowId,
+        instance: ProcInstance,
+        result: Result<Option<ModelInfo>, String>,
+        remember: bool,
+    },
+    Notice(String),
 }
 
 #[derive(Clone)]
@@ -105,13 +132,29 @@ enum UserAction {
         before: u64,
     },
     SendDraft(Arc<AnchoredDraft>),
-    OpenReport {
-        session: SessionId,
-        target: String,
+    Send {
+        instance: ProcInstance,
+        text: String,
     },
-    OpenDiff {
+    Configure {
+        window: WindowId,
+        instance: ProcInstance,
+        mode: RunMode,
+    },
+    Model {
+        window: WindowId,
+        instance: ProcInstance,
+        selection: Option<ModelSelection>,
+    },
+    Open {
         session: SessionId,
-        target: RecordedFile,
+        target: BlockTarget,
+        place: BlockPlacement,
+    },
+    NewSession {
+        workspace: WorkspaceId,
+        cwd: Option<String>,
+        prefs: WorkspacePrefs,
     },
 }
 
@@ -119,6 +162,7 @@ struct Worker {
     events: mpsc::Receiver<NativeEvent>,
     terminal_updates: watch::Receiver<Option<TerminalUpdate>>,
     actions: mpsc::Sender<UserAction>,
+    follow: watch::Sender<bool>,
     agent_sessions: watch::Sender<std::collections::BTreeSet<SessionId>>,
     live_selection: watch::Sender<LiveSelection>,
     terminal: watch::Sender<TerminalSelection>,
@@ -132,12 +176,23 @@ struct PendingCapture {
     expires: Instant,
 }
 
-pub(super) struct StageHost {
+struct FullConfirmation {
+    window: WindowId,
+    action: UserAction,
+    surface: HostSecuritySurface,
+    result: oneshot::Receiver<bool>,
+}
+
+pub(super) struct DesktopHost {
     display: WindowMount,
     start: Option<(PathBuf, PathBuf)>,
     worker: Option<Worker>,
     connected: bool,
     pending_capture: Option<PendingCapture>,
+    pending_send: Option<(WindowId, ProcInstance)>,
+    pending_configure: Option<(WindowId, ProcInstance, RunMode)>,
+    full_confirmation: Option<FullConfirmation>,
+    require_biometrics: bool,
     terminal: TerminalMount,
     control: Option<ControlHandle>,
     next_control: u64,
@@ -164,12 +219,13 @@ struct ControlRequest {
     stop: oneshot::Receiver<()>,
 }
 
-impl StageHost {
+impl DesktopHost {
     pub(super) fn new(
         directory: PathBuf,
         daemon: PathBuf,
         display: WindowMount,
         terminal: TerminalMount,
+        require_biometrics: bool,
     ) -> Self {
         Self {
             display,
@@ -177,6 +233,10 @@ impl StageHost {
             worker: None,
             connected: false,
             pending_capture: None,
+            pending_send: None,
+            pending_configure: None,
+            full_confirmation: None,
+            require_biometrics,
             terminal,
             control: None,
             next_control: 0,
@@ -184,7 +244,7 @@ impl StageHost {
     }
 
     pub(super) fn sync_selection(&self, app: &mut App, window: WindowId) -> Result<(), AppError> {
-        octoii_ui::stage::sync_selection(&self.display, app, window)
+        octoii_ui::chrome::sync_selection(&self.display, app, window)
     }
 
     pub(super) fn tick(
@@ -196,6 +256,7 @@ impl StageHost {
     ) -> Result<Option<Duration>, AppError> {
         let Some(window) = window else {
             self.control = None;
+            self.full_confirmation = None;
             if let Some(worker) = &self.worker {
                 worker.terminal.send_if_modified(|current| {
                     if current.pane.take().is_none() {
@@ -221,6 +282,7 @@ impl StageHost {
         {
             self.event(app, window, event)?;
         }
+        self.finish_full_confirmation(app, window)?;
         let update = self.worker.as_mut().and_then(|worker| {
             if worker.terminal_updates.has_changed().unwrap_or(false) {
                 worker.terminal_updates.borrow_and_update().clone()
@@ -232,7 +294,7 @@ impl StageHost {
             self.apply_terminal_update(app, window, update)?;
         }
         if let Some(worker) = &self.worker {
-            let live = octoii_ui::workbench::selected_entries(&self.display, app, window)?;
+            let live = octoii_ui::chrome::selected_entries(&self.display, app, window)?;
             worker.live_selection.send_if_modified(|current| {
                 if current.as_ref().map(|(instance, _)| instance)
                     == live.as_ref().map(|(instance, _)| instance)
@@ -242,7 +304,7 @@ impl StageHost {
                 *current = live;
                 true
             });
-            let pane = octoii_ui::stage::active_terminal_pane(&self.display, app, window)?;
+            let pane = octoii_ui::chrome::active_terminal_pane(&self.display, app, window)?;
             let mount = pane
                 .as_ref()
                 .and_then(|pane| self.terminal.id(window, pane));
@@ -262,8 +324,8 @@ impl StageHost {
                 self.terminal
                     .control_state(app, window, control.mount, ControlState::Observer)?;
             }
-            let mut sessions = octoii_ui::stage::agent_sessions(&self.display, app, window)?;
-            sessions.extend(octoii_ui::workbench::selected_session(
+            let mut sessions = octoii_ui::chrome::agent_sessions(&self.display, app, window)?;
+            sessions.extend(octoii_ui::chrome::selected_session(
                 &self.display,
                 app,
                 window,
@@ -297,7 +359,7 @@ impl StageHost {
                 Ok(None) => {
                     if cfg!(debug_assertions) {
                         eprintln!(
-                            "octoii-desktop: Stage capture: no committed pane frame became available"
+                            "octoii-desktop: capture: no committed pane frame became available"
                         );
                     }
                     let _ = pending.reply.send(Err(WindowError::CaptureUnavailable));
@@ -377,33 +439,18 @@ impl StageHost {
         Ok(())
     }
 
-    fn user_actions(&self, app: &mut App, window: WindowId) -> Result<(), AppError> {
-        if let Some(draft) = octoii_ui::stage::take_submission(&self.display, app, window)?
+    fn user_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
+        if let Some(draft) = octoii_ui::chrome::take_submission(&self.display, app, window)?
             && !self.enqueue(UserAction::SendDraft(draft))
         {
-            octoii_ui::stage::complete_submission(
+            octoii_ui::chrome::complete_submission(
                 &self.display,
                 app,
                 window,
                 Err(WindowError::WindowUnavailable.to_string()),
             )?;
         }
-        if let Some((session, target)) =
-            octoii_ui::workbench::take_open_report(&self.display, app, window)?
-            && !self.enqueue(UserAction::OpenReport { session, target })
-        {
-            octoii_ui::workbench::complete_open_report(
-                &self.display,
-                app,
-                window,
-                Err(WindowError::WindowUnavailable.to_string()),
-            )?;
-        }
-        if let Some((session, target)) =
-            octoii_ui::workbench::take_open_diff(&self.display, app, window)?
-        {
-            let _ = self.enqueue(UserAction::OpenDiff { session, target });
-        }
+        self.intent_actions(app, window)?;
         if let Some(worker) = &self.worker {
             let selection = worker.terminal.borrow().clone();
             if let Some(pane) = selection.pane
@@ -419,12 +466,308 @@ impl StageHost {
         Ok(())
     }
 
+    fn intent_actions(&mut self, app: &mut App, window: WindowId) -> Result<(), AppError> {
+        while let Some(intent) = chrome::take_intent(&self.display, app, window)? {
+            let action = match intent {
+                Intent::Open {
+                    session,
+                    target,
+                    place,
+                } => UserAction::Open {
+                    session,
+                    target,
+                    place,
+                },
+                Intent::NewSession {
+                    workspace,
+                    cwd,
+                    prefs,
+                } => UserAction::NewSession {
+                    workspace,
+                    cwd,
+                    prefs,
+                },
+                Intent::Follow { enabled } => {
+                    // A subscription reflects the latest local setting even
+                    // while the action queue is busy or the daemon reconnects.
+                    if let Some(worker) = &self.worker {
+                        worker.follow.send_replace(enabled);
+                    }
+                    continue;
+                }
+                Intent::Send { instance, text } => {
+                    if self.pending_send == Some((window, instance)) {
+                        continue;
+                    }
+                    if self.pending_send.is_some() {
+                        chrome::complete_send(
+                            &self.display,
+                            app,
+                            window,
+                            instance,
+                            Err("A composer message is already being sent.".into()),
+                        )?;
+                    } else if self.enqueue(UserAction::Send { instance, text }) {
+                        self.pending_send = Some((window, instance));
+                        chrome::show_notice(&self.display, app, window, None)?;
+                    } else {
+                        chrome::complete_send(
+                            &self.display,
+                            app,
+                            window,
+                            instance,
+                            Err(WindowError::WindowUnavailable.to_string()),
+                        )?;
+                    }
+                    continue;
+                }
+                Intent::Configure { instance, mode } => UserAction::Configure {
+                    window,
+                    instance,
+                    mode,
+                },
+                Intent::InspectModel { instance } => {
+                    self.request_model(app, window, instance, None)?;
+                    continue;
+                }
+                Intent::SelectModel {
+                    instance,
+                    selection,
+                } => {
+                    self.request_model(app, window, instance, Some(selection))?;
+                    continue;
+                }
+                Intent::Notify { instance, summary } => {
+                    let mut notification = LocalNotification::new(
+                        format!("proc-{}-{}", instance.proc_id, instance.instance_gen),
+                        "Octoii",
+                    );
+                    notification.body = Some(summary);
+                    notification.sound = NotificationSound::Silent;
+                    app.update_window(window, |w| {
+                        w.notify_module(ScheduleNotification(notification));
+                    })?;
+                    continue;
+                }
+            };
+            let confirmation = match &action {
+                UserAction::Configure {
+                    instance,
+                    mode: RunMode::Full,
+                    ..
+                } => Some(format!(
+                    "Enable Full Run Mode for process {}",
+                    instance.proc_id
+                )),
+                UserAction::NewSession { prefs, .. }
+                    if prefs.pane_kind == NewPaneKind::Agent && prefs.mode == RunMode::Full =>
+                {
+                    Some("Start a new Builtin agent in Full Run Mode".into())
+                }
+                _ => None,
+            };
+            if matches!(action, UserAction::Configure { .. }) && self.pending_configure.is_some() {
+                self.action_rejected(
+                    app,
+                    window,
+                    &action,
+                    "A Run Mode change is already in progress.".into(),
+                )?;
+            } else if !self.connected {
+                self.action_rejected(
+                    app,
+                    window,
+                    &action,
+                    WindowError::WindowUnavailable.to_string(),
+                )?;
+            } else if let Some(reason) = confirmation {
+                self.confirm_full(app, window, action, reason)?;
+            } else {
+                self.submit_intent_action(app, window, action)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn confirm_full(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+        action: UserAction,
+        reason: String,
+    ) -> Result<(), AppError> {
+        if self.full_confirmation.is_some() || security_active(&self.display, app, window)? {
+            return self.action_rejected(
+                app,
+                window,
+                &action,
+                "A Full Run Mode confirmation is already open.".into(),
+            );
+        }
+        let (complete, result) = oneshot::channel();
+        let complete = RefCell::new(Some(complete));
+        let require_biometrics = self.require_biometrics;
+        let surface = HostSecuritySurface::confirmation(reason.clone(), move |w| {
+            let Some(complete) = complete.borrow_mut().take() else {
+                return;
+            };
+            if require_biometrics {
+                w.call_module(
+                    Authenticate::Native {
+                        reason: Redacted::new(reason.clone()),
+                    },
+                    move |_, result| {
+                        let _ = complete.send(matches!(result, Ok(Authentication::NativeVerified)));
+                    },
+                );
+            } else {
+                let _ = complete.send(true);
+            }
+        });
+        mount_security_surface(&self.display, app, window, Some(surface.clone()))?;
+        self.full_confirmation = Some(FullConfirmation {
+            window,
+            action,
+            surface,
+            result,
+        });
+        Ok(())
+    }
+
+    fn finish_full_confirmation(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+    ) -> Result<(), AppError> {
+        let Some(mut pending) = self
+            .full_confirmation
+            .take()
+            .filter(|pending| pending.window == window)
+        else {
+            return Ok(());
+        };
+        if !security_surface_matches(&self.display, app, window, &pending.surface)? {
+            return self.action_rejected(
+                app,
+                window,
+                &pending.action,
+                "Full Run Mode confirmation was closed.".into(),
+            );
+        }
+        match pending.result.try_recv() {
+            Ok(true) => {
+                mount_security_surface(&self.display, app, window, None)?;
+                self.submit_intent_action(app, window, pending.action)
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                self.full_confirmation = Some(pending);
+                Ok(())
+            }
+            _ => {
+                mount_security_surface(&self.display, app, window, None)?;
+                let message = if self.require_biometrics {
+                    "Touch ID verification failed or was canceled."
+                } else {
+                    "Full Run Mode confirmation was canceled."
+                };
+                self.action_rejected(app, window, &pending.action, message.into())
+            }
+        }
+    }
+
+    fn submit_intent_action(
+        &mut self,
+        app: &mut App,
+        window: WindowId,
+        action: UserAction,
+    ) -> Result<(), AppError> {
+        let configure = match &action {
+            UserAction::Configure { instance, mode, .. } => Some((*instance, *mode)),
+            _ => None,
+        };
+        if configure.is_some() && self.pending_configure.is_some() {
+            return self.action_rejected(
+                app,
+                window,
+                &action,
+                "A Run Mode change is already in progress.".into(),
+            );
+        }
+        if self.enqueue(action) {
+            if let Some((instance, mode)) = configure {
+                self.pending_configure = Some((window, instance, mode));
+            }
+            return chrome::show_notice(&self.display, app, window, None);
+        }
+        let error = WindowError::WindowUnavailable.to_string();
+        if let Some((instance, mode)) = configure {
+            return chrome::complete_configure(
+                &self.display,
+                app,
+                window,
+                instance,
+                mode,
+                Err(error),
+            );
+        }
+        chrome::show_notice(&self.display, app, window, Some(error))
+    }
+
+    fn action_rejected(
+        &self,
+        app: &mut App,
+        window: WindowId,
+        action: &UserAction,
+        error: String,
+    ) -> Result<(), AppError> {
+        match action {
+            UserAction::Configure { instance, mode, .. } => {
+                chrome::complete_configure(&self.display, app, window, *instance, *mode, Err(error))
+            }
+            _ => chrome::show_notice(&self.display, app, window, Some(error)),
+        }
+    }
+
     fn enqueue(&self, action: UserAction) -> bool {
         self.connected
             && self
                 .worker
                 .as_ref()
                 .is_some_and(|worker| worker.actions.try_send(action).is_ok())
+    }
+
+    fn request_model(
+        &self,
+        app: &mut App,
+        window: WindowId,
+        instance: ProcInstance,
+        selection: Option<ModelSelection>,
+    ) -> Result<(), AppError> {
+        let remember = selection.is_some();
+        if !self.enqueue(UserAction::Model {
+            window,
+            instance,
+            selection,
+        }) {
+            chrome::complete_model(
+                &self.display,
+                app,
+                window,
+                instance,
+                Err(WindowError::WindowUnavailable.to_string()),
+                remember,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn finish_send(&mut self, app: &mut App, result: Result<(), String>) -> Result<(), AppError> {
+        if let Some((window, instance)) = self.pending_send.take()
+            && app.runtime().window(window).is_some()
+        {
+            chrome::complete_send(&self.display, app, window, instance, result)?;
+        }
+        Ok(())
     }
 
     fn event(
@@ -437,6 +780,39 @@ impl StageHost {
             NativeEvent::Online => self.connected = true,
             NativeEvent::Offline => {
                 self.connected = false;
+                if let Some(pending) = self.full_confirmation.take()
+                    && app.runtime().window(pending.window).is_some()
+                {
+                    if security_surface_matches(
+                        &self.display,
+                        app,
+                        pending.window,
+                        &pending.surface,
+                    )? {
+                        mount_security_surface(&self.display, app, pending.window, None)?;
+                    }
+                    self.action_rejected(
+                        app,
+                        pending.window,
+                        &pending.action,
+                        WindowError::WindowUnavailable.to_string(),
+                    )?;
+                }
+                if let Some((window, instance, mode)) = self.pending_configure.take()
+                    && app.runtime().window(window).is_some()
+                {
+                    chrome::complete_configure(
+                        &self.display,
+                        app,
+                        window,
+                        instance,
+                        mode,
+                        Err(
+                            "The connection closed before the Run Mode change could be confirmed."
+                                .into(),
+                        ),
+                    )?;
+                }
                 if let Some(control) = self.control.take() {
                     self.terminal.control_state(
                         app,
@@ -446,23 +822,58 @@ impl StageHost {
                     )?;
                 }
                 self.pending_capture = None;
-                let error = WindowError::WindowUnavailable.to_string();
-                octoii_ui::stage::complete_submission(
+                self.finish_send(
+                    app,
+                    Err("The connection closed before delivery could be confirmed.".into()),
+                )?;
+                octoii_ui::chrome::complete_submission(
                     &self.display,
                     app,
                     window,
-                    Err(error.clone()),
+                    Err(WindowError::WindowUnavailable.to_string()),
                 )?;
-                octoii_ui::workbench::complete_open_report(&self.display, app, window, Err(error))?;
             }
             NativeEvent::DraftFinished(result) => {
-                octoii_ui::stage::complete_submission(&self.display, app, window, result)?
+                octoii_ui::chrome::complete_submission(&self.display, app, window, result)?
             }
-            NativeEvent::OpenReportFinished(result) => {
-                octoii_ui::workbench::complete_open_report(&self.display, app, window, result)?
+            NativeEvent::SendFinished { instance, result } => {
+                if self
+                    .pending_send
+                    .is_some_and(|(_, target)| target == instance)
+                {
+                    self.finish_send(app, result)?;
+                }
+            }
+            NativeEvent::ConfigureFinished {
+                window,
+                instance,
+                mode,
+                result,
+            } => {
+                if self.pending_configure != Some((window, instance, mode)) {
+                    return Ok(());
+                }
+                self.pending_configure = None;
+                if app.runtime().window(window).is_some() {
+                    chrome::complete_configure(&self.display, app, window, instance, mode, result)?;
+                }
+            }
+            NativeEvent::ModelFinished {
+                window,
+                instance,
+                result,
+                remember,
+            } => {
+                if app.runtime().window(window).is_some() {
+                    chrome::complete_model(&self.display, app, window, instance, result, remember)?;
+                }
+            }
+            NativeEvent::Notice(notice) => {
+                chrome::show_notice(&self.display, app, window, Some(notice))?;
             }
             NativeEvent::Volumes(snapshot) => {
-                octoii_ui::workbench::update(&self.display, app, window, snapshot)?;
+                octoii_ui::chrome::update(&self.display, app, window, snapshot)?;
+                self.intent_actions(app, window)?;
             }
             NativeEvent::EarlierTerminal {
                 revision,
@@ -516,7 +927,7 @@ impl StageHost {
                     }
                     command => {
                         let result =
-                            octoii_ui::stage::display_command(&self.display, app, window, command)
+                            octoii_ui::chrome::display_command(&self.display, app, window, command)
                                 .map(|(result, focus)| {
                                     if focus && let Some(main) = MainThreadMarker::new() {
                                         let native = NSApplication::sharedApplication(main);
@@ -558,6 +969,13 @@ impl StageHost {
                 ControlState::Failed(WindowError::TerminalControlLost.to_string()),
             )?;
         }
+        octoii_ui::chrome::observe_terminal(
+            &self.display,
+            app,
+            window,
+            &update.pane,
+            update.snapshot.observation(),
+        )?;
         self.terminal.update(
             app,
             window,
@@ -578,6 +996,7 @@ impl Worker {
         let (events, receive) = mpsc::channel(QUEUE);
         let (terminal_updates, updates) = watch::channel(None);
         let (actions, submit) = mpsc::channel(2);
+        let (follow, follow_updates) = watch::channel(false);
         let (stop, stopped) = watch::channel(());
         let (agent_sessions, selection) = watch::channel(Default::default());
         let (live_selection, entries) = watch::channel(None);
@@ -597,7 +1016,10 @@ impl Worker {
                         terminal_updates,
                         dispatcher,
                     },
-                    submit,
+                    DisplayActions {
+                        queued: submit,
+                        follow: follow_updates,
+                    },
                     Selections {
                         session: selection,
                         entries,
@@ -613,6 +1035,7 @@ impl Worker {
             events: receive,
             terminal_updates: updates,
             actions,
+            follow,
             agent_sessions,
             live_selection,
             terminal,
@@ -663,7 +1086,7 @@ async fn run(
     directory: PathBuf,
     daemon: PathBuf,
     sender: WakeSender,
-    actions: mpsc::Receiver<UserAction>,
+    actions: DisplayActions,
     selection: Selections,
     stop: watch::Receiver<()>,
 ) {
@@ -682,6 +1105,11 @@ struct Selections {
     session: watch::Receiver<std::collections::BTreeSet<SessionId>>,
     entries: watch::Receiver<LiveSelection>,
     terminal: TerminalSession,
+}
+
+struct DisplayActions {
+    queued: mpsc::Receiver<UserAction>,
+    follow: watch::Receiver<bool>,
 }
 
 struct TerminalSession {
@@ -704,8 +1132,8 @@ async fn read_volumes(
     let mut tick = tokio::time::interval(VOLUME_REFRESH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = None;
-    let mut previous = WorkbenchSnapshot::default();
-    let mut baseline = WorkbenchSnapshot::default();
+    let mut previous = WindowSnapshot::default();
+    let mut baseline = WindowSnapshot::default();
     loop {
         let refresh = tokio::select! {
             _ = tick.tick() => true,
@@ -724,13 +1152,13 @@ async fn read_volumes(
                 reader
                     .as_ref()
                     .expect("initialized reader")
-                    .workbench_with_entries(now, &agent_sessions)
+                    .window_snapshot(now, &agent_sessions)
                     .await
             }
             .await
-            .unwrap_or_else(|_| WorkbenchSnapshot {
+            .unwrap_or_else(|_| WindowSnapshot {
                 unavailable: true,
-                ..WorkbenchSnapshot::default()
+                ..WindowSnapshot::default()
             });
         }
         let mut next = baseline.clone();
@@ -748,7 +1176,7 @@ async fn run_display(
     directory: &Path,
     daemon: &Path,
     sender: &WakeSender,
-    mut actions: mpsc::Receiver<UserAction>,
+    mut actions: DisplayActions,
     mut terminal: TerminalSession,
     mut live: LiveSession,
     mut stop: watch::Receiver<()>,
@@ -765,13 +1193,14 @@ async fn run_display(
             tokio::select! {
                 _ = stop.changed() => return,
                 _ = serve(channel, sender) => {},
-                _ = submit(directory, &credential, sender, &mut actions) => {},
+                _ = submit(directory, daemon, &credential, sender, &mut actions.queued) => {},
+                _ = sync_follow(directory, &credential, sender, &mut actions.follow) => {},
                 _ = observe_terminal(directory, &credential, sender, &mut terminal.selection) => {},
                 _ = control_terminal(directory, &credential, sender, &mut terminal.controls) => {},
                 _ = live_entries::follow(directory, &credential, &mut live.selection, &live.publish) => {},
             }
             live.publish.send_replace(None);
-            while actions.try_recv().is_ok() {}
+            while actions.queued.try_recv().is_ok() {}
             while terminal.controls.try_recv().is_ok() {}
             if sender.send(NativeEvent::Offline).await.is_err() {
                 return;
@@ -782,6 +1211,29 @@ async fn run_display(
             _ = tokio::time::sleep(RECONNECT_DELAY) => {},
         }
     }
+}
+
+async fn sync_follow(
+    directory: &Path,
+    credential: &WindowCredential,
+    sender: &WakeSender,
+    follow: &mut watch::Receiver<bool>,
+) -> Result<(), WindowError> {
+    let client = OctoiiClient::window(directory, credential);
+    while follow.changed().await.is_ok() {
+        let enabled = *follow.borrow_and_update();
+        if let Err(error) = client
+            .window_action(WindowAction::FocusFollow { enabled })
+            .await
+        {
+            sender
+                .send(NativeEvent::Notice(format!(
+                    "Could not update Follow: {error}"
+                )))
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 async fn control_terminal(
@@ -1008,10 +1460,12 @@ async fn serve(mut channel: WindowChannel, sender: &WakeSender) -> Result<(), Wi
 
 async fn submit(
     directory: &Path,
+    daemon: &Path,
     credential: &WindowCredential,
     sender: &WakeSender,
     actions: &mut mpsc::Receiver<UserAction>,
 ) -> Result<(), WindowError> {
+    let client = OctoiiClient::window(directory, credential);
     while let Some(action) = actions.recv().await {
         let result = match action {
             UserAction::EarlierTerminal {
@@ -1019,10 +1473,7 @@ async fn submit(
                 pane,
                 before,
             } => {
-                if let Ok(history) = OctoiiClient::window(directory, credential)
-                    .terminal_history(pane.clone(), before, 64)
-                    .await
-                {
+                if let Ok(history) = client.terminal_history(pane.clone(), before, 64).await {
                     sender
                         .send(NativeEvent::EarlierTerminal {
                             revision,
@@ -1035,42 +1486,279 @@ async fn submit(
                 continue;
             }
             UserAction::SendDraft(draft) => {
-                let result = OctoiiClient::window(directory, credential)
+                let result = client
                     .send_draft((*draft).clone())
                     .await
                     .map_err(|error| error.to_string());
-                NativeEvent::DraftFinished(result)
+                sender.send(NativeEvent::DraftFinished(result)).await?;
+                continue;
             }
-            UserAction::OpenDiff { session, target } => {
-                let result = OctoiiClient::window(directory, credential)
-                    .open_block(session, BlockTarget::Diff(target), BlockPlacement::Replace)
+            UserAction::Send { instance, text } => {
+                let result = match client.window_send(instance, text).await {
+                    Ok(SendReceipt::Queued) => Ok(()),
+                    Ok(_) | Err(RpcClientError::Timeout) => {
+                        Err("The daemon did not confirm delivery.".into())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                sender
+                    .send(NativeEvent::SendFinished { instance, result })
+                    .await?;
+                continue;
+            }
+            UserAction::Configure {
+                window,
+                instance,
+                mode,
+            } => {
+                let (work_mode, access_mode) = mode.modes();
+                let result = client
+                    .window_configure(instance, work_mode, access_mode)
                     .await
-                    .map(|_| ())
                     .map_err(|error| error.to_string());
-                NativeEvent::OpenReportFinished(result)
+                sender
+                    .send(NativeEvent::ConfigureFinished {
+                        window,
+                        instance,
+                        mode,
+                        result,
+                    })
+                    .await?;
+                continue;
             }
-            UserAction::OpenReport { session, target } => {
-                let result = OctoiiClient::window(directory, credential)
-                    .open_block(
-                        session,
-                        BlockTarget::Artifact(target),
-                        BlockPlacement::Replace,
-                    )
+            UserAction::Model {
+                window,
+                instance,
+                selection,
+            } => {
+                let remember = selection.is_some();
+                let result = client
+                    .window_model(instance, selection)
                     .await
-                    .map(|_| ())
                     .map_err(|error| error.to_string());
-                NativeEvent::OpenReportFinished(result)
+                sender
+                    .send(NativeEvent::ModelFinished {
+                        window,
+                        instance,
+                        result,
+                        remember,
+                    })
+                    .await?;
+                continue;
             }
+            UserAction::Open {
+                session,
+                target,
+                place,
+            } => client
+                .open_block(session, target, place)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string()),
+            UserAction::NewSession {
+                workspace,
+                cwd,
+                prefs,
+            } => new_session(directory, daemon, &client, workspace, cwd.as_deref(), prefs).await,
         };
-        sender.send(result).await?;
+        if let Err(error) = result {
+            sender.send(NativeEvent::Notice(error)).await?;
+        }
     }
     Ok(())
+}
+
+async fn new_session(
+    directory: &Path,
+    daemon: &Path,
+    client: &OctoiiClient,
+    workspace: WorkspaceId,
+    cwd: Option<&str>,
+    prefs: WorkspacePrefs,
+) -> Result<(), String> {
+    let access = match prefs.mode {
+        RunMode::Plan => None,
+        RunMode::Ask => Some("ask"),
+        RunMode::Auto => Some("auto"),
+        RunMode::Full => Some("full"),
+    };
+    // The cwd is a display hint. The daemon opens the registered workspace
+    // checkout and verifies its directory identity before spawning.
+    let title = cwd
+        .and_then(|cwd| Path::new(cwd).file_name())
+        .and_then(|name| name.to_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Untitled session");
+    let session: SessionId = cli_id(
+        directory,
+        daemon,
+        &[
+            "session",
+            "create",
+            "--workspace",
+            &workspace.to_string(),
+            &format!("--title={title}"),
+        ],
+    )
+    .await
+    .map_err(|error| format!("Could not create a session: {error}"))?;
+
+    let session_arg = session.to_string();
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|path| Path::new(path).is_absolute())
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut spawn = vec!["proc", "spawn", "--session", &session_arg];
+    match prefs.pane_kind {
+        NewPaneKind::Agent => {
+            spawn.extend(["--kind", "agent", "--builtin"]);
+            match access {
+                Some(access) => spawn.extend(["--access", access]),
+                None => spawn.push("--plan"),
+            }
+        }
+        NewPaneKind::Terminal => spawn.extend(["--", &shell]),
+    }
+    let proc: ProcId = cli_id(directory, daemon, &spawn).await.map_err(|error| {
+        format!("Created session {session}, but could not start its process: {error}")
+    })?;
+    let model = if prefs.pane_kind == NewPaneKind::Agent {
+        prefs.model_id.map(|reference| ModelSelection {
+            reference,
+            effort: prefs.effort,
+        })
+    } else {
+        None
+    };
+    let restored = if let Some(model) = model {
+        restore_model(directory, daemon, client, session, proc, model).await
+    } else {
+        Ok(())
+    };
+    let proc = ProcRef::local(proc.to_string());
+    let target = match prefs.pane_kind {
+        NewPaneKind::Agent => BlockTarget::Agent(proc),
+        NewPaneKind::Terminal => BlockTarget::Terminal(proc),
+    };
+    client
+        .open_block(session, target, BlockPlacement::Replace)
+        .await
+        .map(|_| ())
+        .map_err(|error| {
+            format!("Created session {session}, but could not open its pane: {error}")
+        })?;
+    restored.map_err(|error| format!("Created session {session} with the profile model. Could not apply the workspace model: {error}"))
+}
+
+async fn restore_model(
+    directory: &Path,
+    daemon: &Path,
+    client: &OctoiiClient,
+    session: SessionId,
+    proc: ProcId,
+    selection: ModelSelection,
+) -> Result<(), String> {
+    let bytes = cli_output(directory, daemon, &["proc", "get", &proc.to_string()]).await?;
+    let record: ProcRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid process record: {error}"))?;
+    if record.id != proc || record.session_id != session || record.driver != DriverKind::Builtin {
+        return Err("The new process did not match the Builtin launch.".into());
+    }
+    let instance = record.instance();
+    let configured = timeout(REQUEST_TIMEOUT, async {
+        while client.window_model(instance, None).await?.is_none() {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+        client.window_model(instance, Some(selection.clone())).await
+    })
+    .await
+    .map_err(|_| "The new Builtin did not become ready before the timeout.".to_owned())?
+    .map_err(|error| error.to_string())?;
+    if configured.is_some_and(|info| info.selected == selection) {
+        Ok(())
+    } else {
+        Err("The daemon did not confirm the workspace model.".into())
+    }
+}
+
+async fn cli_id<T: std::str::FromStr>(
+    directory: &Path,
+    daemon: &Path,
+    args: &[&str],
+) -> Result<T, String> {
+    let bytes = cli_output(directory, daemon, args).await?;
+    std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| "Octoii returned an invalid ID.".into())
+}
+
+async fn cli_output(directory: &Path, daemon: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    // The profile's CLI holds the Login Keychain integration for host RPC.
+    let output = timeout(
+        REQUEST_TIMEOUT,
+        Command::new(daemon)
+            .arg("--data-dir")
+            .arg(directory)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "The daemon request timed out and may have completed.".to_owned())?
+    .map_err(|error| error.to_string())?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(if detail.trim().is_empty() {
+            output.status.to_string()
+        } else {
+            detail.trim().to_owned()
+        });
+    }
+    Ok(output.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use octara_inspect::HeadlessDriver;
+
+    #[test]
+    fn dismissed_full_confirmation_drops_late_biometric_result() {
+        let display = WindowMount::default();
+        let mut driver = HeadlessDriver::default();
+        let window = driver.launch(octoii_ui::app(display.clone())).unwrap()[0];
+        let mut host = DesktopHost::new(
+            PathBuf::new(),
+            PathBuf::new(),
+            display.clone(),
+            TerminalMount::default(),
+            false,
+        );
+        let surface = HostSecuritySurface::new(|_| octara::prelude::text("Touch ID"));
+        mount_security_surface(&display, driver.app_mut(), window, Some(surface.clone())).unwrap();
+        let (complete, result) = oneshot::channel();
+        host.full_confirmation = Some(FullConfirmation {
+            window,
+            action: UserAction::Configure {
+                window,
+                instance: ProcInstance {
+                    proc_id: ProcId([1; 16]),
+                    instance_gen: 1,
+                },
+                mode: RunMode::Full,
+            },
+            surface,
+            result,
+        });
+        mount_security_surface(&display, driver.app_mut(), window, None).unwrap();
+        host.finish_full_confirmation(driver.app_mut(), window)
+            .unwrap();
+        assert!(complete.send(true).is_err());
+        assert!(host.full_confirmation.is_none());
+    }
 
     #[test]
     fn latest_terminal_screen_can_progress_with_a_full_command_queue() {

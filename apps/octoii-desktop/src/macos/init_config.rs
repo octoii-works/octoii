@@ -9,42 +9,21 @@ use std::{
 };
 
 use octara::{AppDefinition, prelude::*};
+use octara_modules::notifications::RequestNotificationPermission;
 use octoii_script::{EntryPoint, Host, Limits, Progress, RunOptions, Script, SourceFormat};
-use octoii_ui::stage::{LayoutShortcut, WindowMount, apply_layout_shortcut};
+use octoii_ui::{WindowMount, chrome::dispatch_action, model::Action};
 use serde::Deserialize;
 
 const REVIEW_COMMAND: &str = "octoii.desktop.review-init";
+const NOTIFICATIONS_COMMAND: &str = "octoii.desktop.enable-notifications";
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_SHORTCUTS: usize = 16;
-
-#[derive(Clone, Copy, Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Action {
-    ClosePeek,
-    ShowWorkbench,
-}
-
-impl Action {
-    fn name(self) -> &'static str {
-        match self {
-            Self::ClosePeek => "Close Peek",
-            Self::ShowWorkbench => "Show Workbench",
-        }
-    }
-
-    fn layout(self) -> LayoutShortcut {
-        match self {
-            Self::ClosePeek => LayoutShortcut::ClosePeek,
-            Self::ShowWorkbench => LayoutShortcut::ShowWorkbench,
-        }
-    }
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Binding {
     chord: String,
-    action: Action,
+    action: String,
 }
 
 #[derive(Deserialize)]
@@ -99,16 +78,28 @@ fn mount(b: &mut BuildCx<'_>, display: WindowMount, path: Option<PathBuf>) -> El
     let installed = b.signal(Installed::default());
     let revision = b.signal(0_u64);
     b.menus(|_| {
-        vec![Menu {
-            name: "Shortcuts".into(),
-            items: vec![MenuItem::Action {
-                id: REVIEW_COMMAND.into(),
-                label: "Review init.ts…".into(),
-                enabled: true,
-                checked: None,
-                shortcut: None,
-            }],
-        }]
+        vec![
+            Menu {
+                name: "Shortcuts".into(),
+                items: vec![MenuItem::Action {
+                    id: REVIEW_COMMAND.into(),
+                    label: "Review init.ts…".into(),
+                    enabled: true,
+                    checked: None,
+                    shortcut: None,
+                }],
+            },
+            Menu {
+                name: "Notifications".into(),
+                items: vec![MenuItem::Action {
+                    id: NOTIFICATIONS_COMMAND.into(),
+                    label: "Enable Notifications…".into(),
+                    enabled: true,
+                    checked: None,
+                    shortcut: None,
+                }],
+            },
+        ]
     });
     vstack()
         .absolute()
@@ -117,13 +108,16 @@ fn mount(b: &mut BuildCx<'_>, display: WindowMount, path: Option<PathBuf>) -> El
         .on_command(REVIEW_COMMAND, move |w| {
             review(w, revision, installed, path.as_deref())
         })
+        .on_command(NOTIFICATIONS_COMMAND, |w| {
+            w.call_module(RequestNotificationPermission, |_, _| {});
+        })
         .child(keyed(
             move |r| r.get(installed),
             move |b, current| {
-                for &(chord, action) in &current.bindings {
+                for (chord, action) in current.bindings.iter().cloned() {
                     let display = display.clone();
                     b.on_chord(chord, move |w| {
-                        apply_layout_shortcut(&display, w, window, action.layout());
+                        dispatch_action(&display, w, window, action.clone());
                     });
                 }
                 View::empty()
@@ -245,15 +239,22 @@ fn evaluate(source: &str) -> Result<Reviewed, String> {
         let Key::Char(key) = chord.key else {
             unreachable!("validated shortcut key")
         };
+        let action: Action = binding
+            .action
+            .parse()
+            .map_err(|_| "Unknown shortcut action")?;
+        if !matches!(action, Action::ClosePeek | Action::ShowNavigation) {
+            return Err("This action is unavailable to shortcuts in init.ts".into());
+        }
         use std::fmt::Write;
         writeln!(
             summary,
             "Command+Option+{}  {}",
             key.to_ascii_uppercase(),
-            binding.action.name()
+            action.meta().title
         )
         .expect("writing to a String succeeds");
-        bindings.push((chord, binding.action));
+        bindings.push((chord, action));
     }
     if bindings.is_empty() {
         summary = "Remove custom shortcuts for this window.".into();
@@ -274,14 +275,14 @@ mod tests {
         };
         use octara_inspect::HeadlessDriver;
         use octoii_client::rpc::{WindowCommand, WindowMode, WindowReply};
-        use octoii_ui::stage::display_command;
+        use octoii_ui::chrome::display_command;
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("init.ts");
         std::fs::write(
             &path,
             r#"export default { shortcuts: [
-            { chord: "mod+alt+w", action: "show_workbench" },
+            { chord: "mod+alt+w", action: "chrome.show_navigation" },
         ] }"#,
         )
         .unwrap();
@@ -289,7 +290,7 @@ mod tests {
         let mut driver = HeadlessDriver::default();
         let window = driver
             .launch(with_menu(
-                octoii_ui::app_with_display(display.clone()),
+                octoii_ui::app(display.clone()),
                 &display,
                 Some(path.clone()),
             ))
@@ -298,7 +299,7 @@ mod tests {
             &display,
             driver.app_mut(),
             window,
-            WindowCommand::ToggleStage {
+            WindowCommand::ToggleFocus {
                 scope: None,
                 focus: false,
             },
@@ -325,7 +326,7 @@ mod tests {
         };
 
         key(&mut driver);
-        assert_eq!(mode(&mut driver), WindowMode::Stage);
+        assert_eq!(mode(&mut driver), WindowMode::Focus);
         driver
             .dispatch(
                 window,
@@ -349,7 +350,7 @@ mod tests {
             .expect("native confirmation was requested");
         std::fs::write(path, r#"export default { shortcuts: [] }"#).unwrap();
         key(&mut driver);
-        assert_eq!(mode(&mut driver), WindowMode::Stage);
+        assert_eq!(mode(&mut driver), WindowMode::Focus);
 
         driver
             .dispatch(
@@ -361,22 +362,22 @@ mod tests {
             )
             .unwrap();
         key(&mut driver);
-        assert_eq!(mode(&mut driver), WindowMode::Full);
+        assert_eq!(mode(&mut driver), WindowMode::Standard);
     }
 
     #[test]
     fn init_vm_accepts_only_reviewable_layout_shortcuts() {
         let config = evaluate(
             r#"export default { shortcuts: [
-            { chord: "mod+alt+w", action: "show_workbench" },
-            { chord: "mod+alt+p", action: "close_peek" },
+            { chord: "mod+alt+w", action: "chrome.show_navigation" },
+            { chord: "mod+alt+p", action: "peek.close" },
         ] }"#,
         )
         .unwrap();
         assert_eq!(config.bindings.len(), 2);
         for source in [
             r#"export default { shortcuts: [{ chord: "mod+alt+a", action: "approve" }] }"#,
-            r#"export default { shortcuts: [{ chord: "enter", action: "show_workbench" }] }"#,
+            r#"export default { shortcuts: [{ chord: "enter", action: "chrome.show_navigation" }] }"#,
             r#"import "stdio"; export default { shortcuts: [] }"#,
             r#"await octoii.approval.accept(); export default { shortcuts: [] }"#,
             r#"while (true) {}"#,

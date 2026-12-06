@@ -84,6 +84,28 @@ impl State {
         Ok(instance)
     }
 
+    pub(super) fn authorize_composer(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        operation: fn(ProcInstance) -> Operation,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.kernel
+            .authorize(principal, operation(target), now_ms)?;
+        let record = self.kernel.proc(target)?;
+        if record.host != self.kernel.host()
+            || record.kind != ProcKind::Agent
+            || !record.driver.has_entries()
+        {
+            return Err(GateError::Unsupported(
+                "composer requires a local structured agent".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
     pub(super) async fn call(
         &mut self,
         principal: &CallerPrincipal,
@@ -97,6 +119,28 @@ impl State {
                 workspace,
                 destination,
             } => self.relocate_workspace(principal, workspace, destination, now_ms),
+            Syscall::ConfigureExact {
+                target,
+                work_mode,
+                access_mode,
+            } => {
+                self.ensure_writer()?;
+                let next = self.kernel.configure_builtin(
+                    principal,
+                    target,
+                    work_mode,
+                    access_mode,
+                    now_ms,
+                )?;
+                if !matches!(self.structured.get(&target), Some(StructuredProc::Idle(session)) if !session.is_closed())
+                {
+                    return Err(GateError::InvalidTransition.into());
+                }
+                let record = self.kernel.proc(target)?;
+                self.checkout_generation(record.session_id)?;
+                self.publish(&self.kernel.snapshot(), next).await?;
+                Ok(SyscallReply::Ack)
+            }
             Syscall::RequestApproval {
                 target,
                 approver,
@@ -721,6 +765,7 @@ impl State {
         let Some(StructuredProc::Idle(session)) = self.structured.remove(&instance) else {
             unreachable!("checked while holding the runtime lock");
         };
+        let model = session.model.clone();
         let live = self.entry_sources.start(instance, dispatch.id);
         self.structured.insert(
             instance,
@@ -736,6 +781,7 @@ impl State {
                 ),
                 dispatch,
                 live,
+                model,
             },
         );
         Ok(())
@@ -917,6 +963,7 @@ impl State {
                 task,
                 mut dispatch,
                 live,
+                ..
             } if task.is_finished() => {
                 let finished = task.finish().await.ok();
                 let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
@@ -961,6 +1008,7 @@ impl State {
                 task,
                 mut dispatch,
                 live,
+                model,
             } => {
                 if let Err(error) = self.store.maintain_dispatch(&mut dispatch).await {
                     drop(task);
@@ -973,6 +1021,7 @@ impl State {
                         task,
                         dispatch,
                         live,
+                        model,
                     },
                 );
             }

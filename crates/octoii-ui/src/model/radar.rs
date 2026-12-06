@@ -395,7 +395,7 @@ impl WindowState {
             catalog.session_directories(processes.values().copied())
         };
         let represented: BTreeSet<_> =
-            self.tabs()
+            self.layouts()
                 .iter()
                 .flat_map(|tab| {
                     tab.tree.panes().into_iter().filter_map(move |pane| {
@@ -404,7 +404,7 @@ impl WindowState {
                 })
                 .collect();
         let mut groups = BTreeMap::<(HostId, WorkspaceId), Vec<NavItem>>::new();
-        for tab in self.tabs() {
+        for tab in self.layouts() {
             let Some(session) = catalog.session(tab.host, tab.session) else {
                 continue;
             };
@@ -458,8 +458,8 @@ impl WindowState {
                     .entry((tab.host, session.workspace))
                     .or_default()
                     .push(NavItem {
-                        target: NavTarget::Tab {
-                            tab: tab.id,
+                        target: NavTarget::Session {
+                            session: tab.session,
                             pane: if radar { pane } else { tab.focused().id },
                         },
                         session: tab.session,
