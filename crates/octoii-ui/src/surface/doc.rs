@@ -24,6 +24,8 @@ use octoii_core::{
     ProcRecord, ProcState, SessionId, StatusEntry,
 };
 
+use super::directives::{self, ChoiceKey, ChoiceStatus};
+
 use crate::{
     chrome::{self, Intent, Shell},
     model::RunMode,
@@ -34,18 +36,28 @@ pub(crate) struct AgentDocument {
     snapshot: Signal<WindowSnapshot>,
     intent: Signal<Option<Intent>>,
     drafts: Signal<BTreeMap<ProcInstance, ComposerDraft>>,
+    answered: Signal<BTreeMap<ChoiceKey, Vec<String>>>,
 }
 
 #[derive(Clone, Default, PartialEq)]
 struct ComposerDraft {
     text: String,
-    sending: bool,
+    sending: Option<PendingSend>,
+}
+
+#[derive(Clone, PartialEq)]
+enum PendingSend {
+    Text,
+    Choice {
+        key: ChoiceKey,
+        options: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy)]
-struct Target {
-    session: SessionId,
-    instance: ProcInstance,
+pub(super) struct Target {
+    pub(super) session: SessionId,
+    pub(super) instance: ProcInstance,
 }
 
 impl AgentDocument {
@@ -58,20 +70,106 @@ impl AgentDocument {
             snapshot,
             intent,
             drafts: b.signal(BTreeMap::new()),
+            answered: b.signal(BTreeMap::new()),
         }
     }
 
     pub(crate) fn complete_send(self, w: &mut WriteCx<'_>, instance: ProcInstance, success: bool) {
         let mut drafts = w.get(self.drafts);
-        let Some(draft) = drafts.get_mut(&instance).filter(|draft| draft.sending) else {
+        let Some(draft) = drafts.get_mut(&instance) else {
+            return;
+        };
+        let Some(pending) = draft.sending.take() else {
             return;
         };
         if success {
+            match pending {
+                PendingSend::Text => draft.text.clear(),
+                PendingSend::Choice { key, options } => {
+                    let mut answered = w.get(self.answered);
+                    answered.insert(key, options);
+                    w.set(self.answered, answered);
+                }
+            }
+        }
+        if draft.text.is_empty() {
             drafts.remove(&instance);
-        } else {
-            draft.sending = false;
         }
         w.set(self.drafts, drafts);
+    }
+
+    fn send_ready(self, r: &mut ReadCx<'_>, target: Target, shell: Shell) -> bool {
+        r.with(self.snapshot, |snapshot| {
+            !snapshot.unavailable
+                && record(snapshot, target).is_some_and(|proc| proc.state.accepts_input())
+        }) && r.with(shell.security, Option::is_none)
+            && !r.with(self.drafts, |drafts| {
+                drafts
+                    .get(&target.instance)
+                    .is_some_and(|d| d.sending.is_some())
+            })
+    }
+
+    fn send(
+        self,
+        w: &mut WriteCx<'_>,
+        target: Target,
+        shell: Shell,
+        text: String,
+        pending: PendingSend,
+    ) -> bool {
+        if text.trim().is_empty()
+            || !w.read(|r| self.send_ready(r, target, shell))
+            || !shell.post(
+                w,
+                Intent::Send {
+                    instance: target.instance,
+                    text,
+                },
+            )
+        {
+            return false;
+        }
+        let mut drafts = w.get(self.drafts);
+        drafts.entry(target.instance).or_default().sending = Some(pending);
+        w.set(self.drafts, drafts);
+        true
+    }
+
+    pub(super) fn choice_status(self, r: &mut ReadCx<'_>, key: &ChoiceKey) -> ChoiceStatus {
+        if let Some(options) = r.with(self.answered, |answered| answered.get(key).cloned()) {
+            return ChoiceStatus::Selected(options);
+        }
+        if r.with(self.drafts, |drafts| {
+            matches!(
+                drafts.get(&key.instance).and_then(|draft| draft.sending.as_ref()),
+                Some(PendingSend::Choice { key: pending, .. }) if pending == key
+            )
+        }) {
+            ChoiceStatus::Pending
+        } else {
+            ChoiceStatus::Open
+        }
+    }
+
+    pub(super) fn choice_enabled(self, r: &mut ReadCx<'_>, target: Target, shell: Shell) -> bool {
+        self.send_ready(r, target, shell)
+    }
+
+    pub(super) fn send_choice(
+        self,
+        w: &mut WriteCx<'_>,
+        target: Target,
+        shell: Shell,
+        key: ChoiceKey,
+        options: Vec<String>,
+        note: &str,
+    ) -> bool {
+        if w.read(|r| self.choice_status(r, &key)) != ChoiceStatus::Open {
+            return false;
+        }
+        let text = directives::choice_reply(&key.id, &options, note);
+        self.send(w, target, shell, text, PendingSend::Choice { key, options })
     }
 
     pub(crate) fn render(
@@ -164,7 +262,7 @@ impl AgentDocument {
                             .visible_when(move |r: &mut ReadCx<'_>| !r.get(status).is_empty()),
                     )
                     .child(each(rows, move |b, key, row| {
-                        self.row(b, target, shell, key.1, row)
+                        self.row(b, target, shell, key, row)
                     })),
             );
         vstack()
@@ -197,7 +295,10 @@ impl AgentDocument {
             },
             move |w, text| {
                 let mut drafts = w.get(self.drafts);
-                if drafts.get(&instance).is_some_and(|draft| draft.sending) {
+                if drafts
+                    .get(&instance)
+                    .is_some_and(|draft| draft.sending.is_some())
+                {
                     return;
                 }
                 if text.is_empty() {
@@ -210,36 +311,15 @@ impl AgentDocument {
         );
         let sending = b.memo(move |r| {
             r.with(self.drafts, |drafts| {
-                drafts.get(&instance).is_some_and(|draft| draft.sending)
+                drafts
+                    .get(&instance)
+                    .is_some_and(|draft| draft.sending.is_some())
             })
         });
-        let enabled = b.memo(move |r| {
-            r.with(self.snapshot, |snapshot| {
-                !snapshot.unavailable
-                    && record(snapshot, target).is_some_and(|proc| proc.state.accepts_input())
-            }) && r.with(shell.security, Option::is_none)
-                && !r.get(sending)
-        });
+        let enabled = b.memo(move |r| self.send_ready(r, target, shell));
         let submit = move |w: &mut WriteCx<'_>| {
-            if !w.get(enabled) {
-                return;
-            }
-            let mut drafts = w.get(self.drafts);
-            let Some(draft) = drafts.get_mut(&instance) else {
-                return;
-            };
-            if !draft.text.trim().is_empty()
-                && shell.post(
-                    w,
-                    Intent::Send {
-                        instance,
-                        text: draft.text.clone(),
-                    },
-                )
-            {
-                draft.sending = true;
-                w.set(self.drafts, drafts);
-            }
+            let text = w.get(value);
+            self.send(w, target, shell, text, PendingSend::Text);
         };
         let mode = b.memo(move |r| {
             r.with(self.snapshot, |snapshot| {
@@ -412,14 +492,16 @@ impl AgentDocument {
         b: &mut BuildCx<'_>,
         target: Target,
         shell: Shell,
-        kind: RowKind,
+        key: &RowKey,
         row: RowSignal<Row>,
     ) -> El {
-        match kind {
+        match key.1 {
             RowKind::Explore => exploration(b, row),
             RowKind::Reasoning => reasoning(b, row),
-            RowKind::UserMessage => message(b, target, row, MessageRole::User),
-            RowKind::AssistantMessage => message(b, target, row, MessageRole::Assistant),
+            RowKind::UserMessage => message(b, target, row, None),
+            RowKind::AssistantMessage => {
+                message(b, target, row, Some((self, shell, key.0.clone())))
+            }
             RowKind::Other => vstack().child(keyed(
                 move |r| Content(r.try_get(row)),
                 move |b, Content(value)| match value {
@@ -919,7 +1001,12 @@ pub(crate) fn message_test_id(session: SessionId, instance: ProcInstance, seq: u
     )
 }
 
-fn message(b: &mut BuildCx<'_>, target: Target, row: RowSignal<Row>, role: MessageRole) -> El {
+fn message(
+    b: &mut BuildCx<'_>,
+    target: Target,
+    row: RowSignal<Row>,
+    assistant: Option<(AgentDocument, Shell, EntryKey)>,
+) -> El {
     let source = move |r: &mut ReadCx<'_>| {
         r.try_with(row, |row| match row {
             Row::Item {
@@ -941,12 +1028,12 @@ fn message(b: &mut BuildCx<'_>, target: Target, row: RowSignal<Row>, role: Messa
         Arc::<str>::from(id.unwrap_or_default())
     };
     let message = vstack().test_id("entry-message").min_width(0);
-    if role == MessageRole::User {
+    let Some((document, shell, entry)) = assistant else {
         return message
             .background(ColorToken::Surface)
             .padding(spacing_steps(2.0))
             .child(octara_markdown::markdown(b, source).test_id(source_id));
-    }
+    };
     let initial = b.read(source);
     let buffer = b.text_buffer(initial);
     b.watch(source, move |w, value, _| {
@@ -969,6 +1056,7 @@ fn message(b: &mut BuildCx<'_>, target: Target, row: RowSignal<Row>, role: Messa
         r.try_with(row, |row| matches!(row, Row::Item { seq: Some(_), .. }))
             .unwrap_or(false)
     });
+    directives::install(b, document, shell, target, entry, buffer, finished);
     message.child(
         octara_markdown::markdown_stream(
             b,
@@ -1107,7 +1195,7 @@ impl DocBlock {
         }
     }
 
-    fn diff_content(value: &str) -> El {
+    pub(crate) fn diff_content(value: &str) -> El {
         let mut source = Rich::from(value);
         let mut offset = 0;
         for line in value.split_inclusive('\n') {
@@ -1182,7 +1270,7 @@ fn file_diff(file: &FileEdit) -> DiffSource<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
     use octoii_client::rpc::{AnchoredDraft, CiteRange, PaneRef, WindowCommand};
@@ -1191,7 +1279,7 @@ mod tests {
         SessionRecord, WorkMode, WorkspaceId,
     };
 
-    fn agent_snapshot() -> (WindowSnapshot, SessionId, ProcInstance) {
+    pub(in crate::surface) fn agent_snapshot() -> (WindowSnapshot, SessionId, ProcInstance) {
         let session = SessionId([1; 16]);
         let proc = ProcRecord {
             id: ProcId([2; 16]),
@@ -1226,7 +1314,7 @@ mod tests {
         (snapshot, session, instance)
     }
 
-    fn semantic(
+    pub(in crate::surface) fn semantic(
         driver: &mut HeadlessDriver,
         window: WindowId,
         test_id: &str,

@@ -40,9 +40,22 @@ struct State {
     blocks: BTreeMap<BlockRef, Arc<MountedBlock>>,
     follow_scope: Option<SessionId>,
     prefs: BTreeMap<WorkspaceId, WorkspacePrefs>,
+    inline_diff: Option<InlineDiff>,
+}
+
+#[derive(Clone, PartialEq)]
+struct InlineDiff {
+    session: SessionId,
+    owner: ProcInstance,
+    path: Arc<str>,
+    patch: Arc<str>,
 }
 
 impl State {
+    fn peek_open(&self) -> bool {
+        self.inline_diff.is_some() || self.window.peek().is_some()
+    }
+
     fn visible(&self) -> impl Iterator<Item = &Arc<MountedBlock>> {
         let panes = self
             .window
@@ -77,6 +90,7 @@ impl State {
             cwd: None,
         };
         if place == BlockPlacement::Peek {
+            self.inline_diff = None;
             self.window.close_overlay();
             self.window.set_peek(Some(Peek { host, content }));
         } else {
@@ -92,6 +106,9 @@ impl State {
                 BlockPlacement::Down => Some(SplitAxis::Vertical),
                 _ => None,
             };
+            if self.window.active_session() != Some(session) {
+                self.inline_diff = None;
+            }
             self.window.activate_session(host, session);
             self.window
                 .mount_resolved(host, session, content, axis, focus)
@@ -313,7 +330,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
     let peek_open = b.binding(
         move |r| {
             r.with(shell.state, |state| {
-                state.window.peek().is_some() && state.window.overlay().is_none()
+                state.peek_open() && state.window.overlay().is_none()
             })
         },
         move |w, open| {
@@ -468,11 +485,162 @@ impl Shell {
         w.set_if_changed(self.state, state);
     }
 
+    pub(crate) fn open_directive_diff(
+        self,
+        w: &mut WriteCx<'_>,
+        session: SessionId,
+        owner: ProcInstance,
+        path: Arc<str>,
+        patch: Arc<str>,
+    ) {
+        if w.with(self.security, Option::is_some)
+            || !w.with(self.snapshot, |snapshot| {
+                !snapshot.unavailable
+                    && snapshot
+                        .processes
+                        .iter()
+                        .any(|proc| proc.session_id == session && proc.instance() == owner)
+            })
+        {
+            return;
+        }
+        let mut state = w.get(self.state);
+        state.window.close_overlay();
+        state.window.set_peek(None);
+        state.inline_diff = Some(InlineDiff {
+            session,
+            owner,
+            path,
+            patch,
+        });
+        w.set_if_changed(self.state, state);
+    }
+
+    fn reference(
+        self,
+        r: &mut ReadCx<'_>,
+        session: SessionId,
+        target: &crate::model::PeekTarget,
+    ) -> Option<(Peek, crate::model::RadarStatus, bool)> {
+        use crate::model::PeekTarget;
+        use octoii_core::ProcHost;
+        let mounted = match target {
+            PeekTarget::Block(block) if block.session_id == session => {
+                r.with(self.state, |state| state.blocks.get(block).cloned())
+            }
+            PeekTarget::Block(_) => return None,
+            PeekTarget::Proc(_) => None,
+        };
+        let terminals = r.get(self.terminals);
+        r.with(self.snapshot, |snapshot| {
+            if snapshot.unavailable || !snapshot.sessions.iter().any(|row| row.id == session) {
+                return None;
+            }
+            catalog(snapshot, &terminals, self.host, |catalog| {
+                let mut matches = snapshot
+                    .processes
+                    .iter()
+                    .filter(|proc| proc.session_id == session)
+                    .filter(|proc| match target {
+                        PeekTarget::Block(block) => mounted.as_ref().map_or_else(
+                            || content_for(proc).block == *block,
+                            |block| proc.instance() == block.pane.owner,
+                        ),
+                        PeekTarget::Proc(reference) => {
+                            let host = match &reference.host {
+                                None => true,
+                                Some(ProcHost::Id(host)) => *host == proc.host,
+                                Some(ProcHost::Name(name)) => proc
+                                    .display_ref
+                                    .split_once('/')
+                                    .is_some_and(|(host, _)| host == name),
+                            };
+                            host && (proc.display_ref.rsplit('/').next()
+                                == Some(reference.handle.as_str())
+                                || proc.alias.as_deref() == Some(reference.handle.as_str()))
+                        }
+                    });
+                let proc = matches.next()?;
+                if matches.next().is_some() {
+                    return None;
+                }
+                let content = mounted.as_ref().map_or_else(
+                    || content_for(proc),
+                    |block| PaneContent {
+                        block: block.pane.block,
+                        kind: block.pane.kind.clone(),
+                        title: block.title.clone(),
+                        instance: Some(block.pane.owner),
+                        cwd: None,
+                    },
+                );
+                Some((
+                    Peek {
+                        host: proc.host,
+                        content,
+                    },
+                    catalog.status(proc),
+                    mounted.is_some(),
+                ))
+            })
+        })
+    }
+
+    pub(crate) fn directive_status(
+        self,
+        r: &mut ReadCx<'_>,
+        session: SessionId,
+        target: &crate::model::PeekTarget,
+    ) -> Option<crate::model::RadarStatus> {
+        self.reference(r, session, target)
+            .map(|(_, status, _)| status)
+    }
+
+    pub(crate) fn open_directive_reference(
+        self,
+        w: &mut WriteCx<'_>,
+        session: SessionId,
+        target: &crate::model::PeekTarget,
+    ) {
+        if w.with(self.security, Option::is_some) {
+            return;
+        }
+        let Some((peek, _, mounted)) = w.read(|r| self.reference(r, session, target)) else {
+            return;
+        };
+        if let BlockKind::Terminal(proc_id) = peek.content.kind
+            && !mounted
+        {
+            self.post(
+                w,
+                Intent::Open {
+                    session,
+                    target: BlockTarget::Terminal(octoii_core::ProcRef::local(proc_id.to_string())),
+                    place: BlockPlacement::Peek,
+                },
+            );
+            return;
+        }
+        let mut state = w.get(self.state);
+        state.inline_diff = None;
+        state.window.close_overlay();
+        state.window.set_peek(Some(peek));
+        w.set_if_changed(self.state, state);
+    }
+
     pub(crate) fn run(self, w: &mut WriteCx<'_>, action: Action) {
         if w.with(self.security, Option::is_some) {
             return;
         }
         let mut state = w.get(self.state);
+        if state.inline_diff.is_some()
+            && (action == Action::ClosePeek
+                || action == Action::Escape && state.window.overlay().is_none())
+        {
+            state.inline_diff = None;
+            w.set_if_changed(self.state, state);
+            return;
+        }
         let overlay = state.window.overlay();
         let followed = state.status().follow;
         let previous_prefs = matches!(action, Action::ModeSelect(_) | Action::ModeCycle)
@@ -527,6 +695,9 @@ impl Shell {
                 w.set_if_changed(self.notice, Some(error.to_string()));
             }
         }
+        if state.window.peek().is_some() {
+            state.inline_diff = None;
+        }
         let follow = state.status().follow;
         if follow != followed {
             state.follow_scope = None;
@@ -580,6 +751,7 @@ impl Shell {
                 state.window.activate_session(proc.host, proc.session_id);
                 state.window.focus_local(id);
             } else {
+                state.inline_diff = None;
                 state.window.set_peek(Some(Peek {
                     host: proc.host,
                     content,
@@ -600,6 +772,9 @@ impl Shell {
                 .find(|row| row.driver.has_entries())
                 .cloned()
         });
+        if state.window.active_session() != Some(session) {
+            state.inline_diff = None;
+        }
         let host = primary.as_ref().map_or(self.host, |proc| proc.host);
         state.window.activate_session(host, session);
         if state.window.active_layout().is_none()
@@ -887,6 +1062,15 @@ pub fn update(
                 .collect::<Vec<_>>()
         });
         let mut state = w.get(shell.state);
+        if state.inline_diff.as_ref().is_some_and(|diff| {
+            snapshot.unavailable
+                || !snapshot
+                    .processes
+                    .iter()
+                    .any(|proc| proc.session_id == diff.session && proc.instance() == diff.owner)
+        }) {
+            state.inline_diff = None;
+        }
         if let Some(peek) = state.window.peek() {
             let registered = state.blocks.contains_key(&peek.content.block);
             let exact = snapshot

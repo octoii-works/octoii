@@ -132,6 +132,8 @@ crates/octoii-ui/src/
 - `:::choice` 仅组织普通用户回复，绝不直调 `Syscall` 或绕过 `Gate`；
 - 除 `:::scene` 受限调色板外禁止注入任意色彩/字号；单条消息最多 8 个 Directive、单块上限 16 KiB；未闭合流式逐行渐进，解析失败或超限时静默降级为带标题代码块。
 
+桌面实现按 Octara 解析出的文档顺序计入额度。行式内容在流式阶段只消费完整行。`choice` 随流显示选项，消息提交后才允许发送。普通 Composer 确认接收后，窗口按精确 Proc 实例、`entry_key` 和 choice ID 冻结选择。失败回执保留选项和附言。`diff` 的生成内容在本地 Peek 中复用 Diff 组件。`ref` 仅打开来源 Session 内已解析的目标。
+
 ---
 
 ## 4. 终端 Inline 伴侣与零 Hook 标准协议补强（M4）

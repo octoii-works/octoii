@@ -456,10 +456,23 @@ impl Shell {
                         .as_ref()
                         .and_then(|peek| state.resolved(&peek.content))
                         .cloned();
-                    PeekKey { peek, block }
+                    PeekKey {
+                        peek,
+                        block,
+                        inline_diff: state.inline_diff.clone(),
+                    }
                 })
             },
             move |b, key| -> El {
+                if let Some(diff) = &key.inline_diff {
+                    return vstack()
+                        .fill()
+                        .min_height(0)
+                        .scroll(Axis::Vertical)
+                        .test_id("peek-content")
+                        .child(text(diff.path.to_string()))
+                        .child(doc::DocBlock::diff_content(&diff.patch).selectable(true));
+                }
                 let Some(peek) = &key.peek else {
                     return vstack();
                 };
@@ -650,7 +663,7 @@ impl Shell {
                 move |r| {
                     r.with(self.state, |state| {
                         state.window.zoomed_pane().is_some()
-                            || state.window.peek().is_some()
+                            || state.peek_open()
                             || state.window.overlay().is_some()
                     })
                 },
@@ -745,6 +758,7 @@ impl std::fmt::Display for CanvasKey {
 
 #[derive(PartialEq)]
 struct PeekKey {
+    inline_diff: Option<InlineDiff>,
     peek: Option<Peek>,
     block: Option<Arc<MountedBlock>>,
 }

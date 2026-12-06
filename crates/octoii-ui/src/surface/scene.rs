@@ -13,7 +13,10 @@ fn scene_view(block: &MountedBlock) -> Option<View> {
     if !matches!(block.pane.kind, BlockKind::Scene(_)) {
         return None;
     }
-    let packet = block.text.as_deref()?;
+    packet_view(block.text.as_deref()?)
+}
+
+pub(super) fn packet_view(packet: &str) -> Option<View> {
     check_static_packet(packet).ok()?;
     ScenePacket::parse(packet)
         .and_then(|scene| scene.into_view::<fn(&mut WriteCx<'_>)>(|_| None))

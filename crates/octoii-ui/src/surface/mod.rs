@@ -10,6 +10,7 @@ use crate::{
 };
 
 mod browser;
+mod directives;
 pub(crate) mod doc;
 mod model_menu;
 mod scene;
