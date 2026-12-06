@@ -40,7 +40,12 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandlerWithRep
                     let click = NSEvent.mouseEvent(with: event, location: point, modifierFlags: [],
                         timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: self.window.windowNumber,
                         context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
-                    self.window.sendEvent(click)
+                    // Exercise WebKit's native responder even when the host keeps another app active.
+                    if event == .leftMouseDown {
+                        webView.mouseDown(with: click)
+                    } else {
+                        webView.mouseUp(with: click)
+                    }
                 }
             }
         }

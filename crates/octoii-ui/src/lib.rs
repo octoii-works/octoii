@@ -4,6 +4,7 @@
 pub mod approval;
 #[cfg(unix)]
 pub mod chrome;
+pub mod design;
 pub mod directives;
 pub mod model;
 #[cfg(unix)]

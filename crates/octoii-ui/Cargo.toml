@@ -18,3 +18,6 @@ serde_json.workspace = true
 
 [lints]
 workspace = true
+
+[package.metadata.octara]
+entry = "octoii_ui::design::gallery::startup"

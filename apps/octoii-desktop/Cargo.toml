@@ -1,5 +1,6 @@
 [package]
 name = "octoii-desktop"
+default-run = "octoii-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
