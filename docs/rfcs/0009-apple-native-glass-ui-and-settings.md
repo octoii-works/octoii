@@ -132,16 +132,16 @@ crates/octoii-ui/src/design/
 
 ---
 
-## 2. 主窗口壳子：双布局（`Left` 默认 / `Above`）+ `Focus`
+## 2. 主窗口壳子：四向导航布局（`Left` 默认 / `Above` / `Right` / `Below`）+ `Focus`
 
-严格保持 [RFC-0006 §1.2](0006-unified-shell-and-directives.md) 的三层空间模型（`Host → Workspace → Session`）与“1 打开 Session = 1 Tab 条目 = 1 棵 `SplitTree<Pane>`”，并将导航外观升级为可配置的双壳布局。
+严格保持 [RFC-0006 §1.2](0006-unified-shell-and-directives.md) 的三层空间模型（`Host → Workspace → Session`）与“1 打开 Session = 1 Tab 条目 = 1 棵 `SplitTree<Pane>`”，并将导航外观升级为完整的**四向可配置壳子布局**。
 
 ### 2.1 `ChromeMode` 与 `ToolbarLayout` 映射关系
 - 保留规范枚举 `ChromeMode::{Sidebar, TopTabs, Focus { follow }}` 及规范动作 `chrome.toggle_layout` / `chrome.set_mode`；
-- 在客户端外观设置中新增 `ToolbarLayout::{Left, Above}`（**默认 `Left`**；枚举保留未来扩展位，Phase 5C 不落地未打磨的 `Right / Below`）：
-  - `ToolbarLayout::Left` ↔ `ChromeMode::Sidebar`（支持 `⌘/` 折叠）；
-  - `ToolbarLayout::Above` ↔ `ChromeMode::TopTabs`；
-  - `ChromeMode::Focus { follow }` 保持专注全屏沉浸模式，任何布局下均可一键切入/退出。
+- 在客户端外观设置中正式支持四向 `ToolbarLayout::{Above, Left, Right, Below}`（**默认 `Left`**）：
+  - `ToolbarLayout::Left` / `ToolbarLayout::Right` ↔ 纵向毛玻璃侧栏（复用同一侧栏组件，仅镜像 `[Sidebar, Panes]` 与 `[Panes, Sidebar]` 顺序，支持 `⌘/` 折叠；`Right` 模式下窗口左上角为原生红黄绿交通灯保留克制安全区，右侧栏顶行纯图标右齐，所有 L1 Pane 依然顶天立地）；
+  - `ToolbarLayout::Above` / `ToolbarLayout::Below` ↔ 横向 `42px` 浮动条（复用同一横向胶囊条组件，仅镜像 `[Strip, Panes]` 与 `[Panes, Strip]` 顺序；`Below` 模式下所有 L1 Pane 从顶边通高展开，底部 `42px` 浮动条居中/对齐承接 Session 胶囊与工具图标）；
+  - `ChromeMode::Focus { follow }` 保持专注全屏沉浸模式，任何方向布局下均可一键切入/退出。
 
 ### 2.2 `Left` 侧栏模式（macOS / iPadOS 默认，对照 R1）
 1. **右侧零顶栏**：当侧栏展开或折叠时，主画布区域**无顶部标题栏**，所有 L1 圆角 Pane 直接自 `y = 6px` 延伸至 `bottom = 6px`（右侧留 `6px` 边距），最大化垂直阅读与编码视野。
@@ -235,7 +235,7 @@ crates/octoii-ui/src/design/
 | **1. `General`** | 银灰 | R6 | **App & Updates**（当前版本与更新检查）；**Client Info**（本机 `Label` 如 `Xiyang's Mac`、允许本机 CLI/远程控制开关）；**Startup & Workspace**（启动恢复上次 Session、默认新建 Workspace 根目录、关闭活跃窗格默认后台 Detach 提示）。 |
 | **2. `Remote Hosts`** | 紫色 | R8 | **Remote Hosts 列表卡**（空态引导或在线/离线 `HostProfile` 列表：OS/架构图标、`24x7 / gpu / chromium` 能力标签、LAN/Tailscale/Relay 实时延迟、一键 `Upgrade` 与 `Revoke`）+ `Add Remote Host…`（SSH Bootstrap 一行部署 / Invite 短码）；**双栏 “Use Octoii on Other Devices” 卡**（左：**Use on iOS & iPadOS** 点击弹出 5 分钟一次性 QR 二维码 + 6 位 SAS 核对引导，右：**Set up a new host** 复制验签安装命令）；**SSH & Relay 策略卡**（`allow_relay` 纯局域网开关、SSH Agent 来源）。*所有 peer 变更严格经 `SecuritySurface` 人类审批。* |
 | **3. `Providers & Models`** | 蓝紫 | — | **Direct & ACP Drivers**（Codex / Claude Direct 登录状态检测、本地 ACP 驱动探测，恪守零 Hook 不改外部配置）；**Builtin API Keys**（按 Provider 写入 `Volume::Secrets`，仅显示已配置掩码与联通检测，绝不回显明文）；**Defaults & Budget**（默认 `default_model` 选择器与 `ProcBudget` `InlineStepper`：`max_depth` / 并发 / 超时上限）。 |
-| **4. `Interface`** | 炭黑三色点 | R9 | **Appearance 卡**：左侧 3 张**窗口缩略图**选 `Color scheme (Auto / Light / Dark)` + 右侧 2 张**材质球缩略图**选 `Interface style (Classic / Glass)`（系统蓝选中环）；下方 `Tint with theme` Switch、`Pane material (Opaque / Glass)` 选择器与说明提示；**Toolbar 卡**：带图标分段胶囊 `Toolbar layout (Left \| Above)`、`Toolbar behavior`；**Panes & Typography 卡**：分段胶囊 `Pane style (Comfortable \| Compact)`、工具 Pane `Show on hover` 开关、UI 字号 `InlineStepper`。 |
+| **4. `Interface`** | 炭黑三色点 | R9 | **Appearance 卡**：左侧 3 张**窗口缩略图**选 `Color scheme (Auto / Light / Dark)` + 右侧 2 张**材质球缩略图**选 `Interface style (Classic / Glass)`（系统蓝选中环）；下方 `Tint with theme` Switch、`Pane material (Opaque / Glass)` 选择器与说明提示；**Toolbar 卡**：带图标四向分段胶囊 `Toolbar layout (Above \| Left \| Right \| Below)`、`Toolbar behavior`；**Panes & Typography 卡**：分段胶囊 `Pane style (Comfortable \| Compact)`、工具 Pane `Show on hover` 开关、UI 字号 `InlineStepper`。 |
 | **5. `Themes`** | 调色板彩徽 | R10 | **Light Mode 卡**与 **Dark Mode 卡**（当前激活模式标 `— Active`）：横向排列 `ThemeSwatchCard`（展示 `Aa` 字体样例、`~/` 提示符胶囊、强调色块与 8 枚色板圆点，系统蓝选中环标示当前主题），支持 `Use extended theme palette` 开关；**Import Theme 卡**（导入 Ghostty / iTerm 配色文件生成自定义 `ThemePack`）。 |
 | **6. `Terminal`** | 翠绿 `>_` | — | **Typography 卡**（等宽字体、字号 `InlineStepper`、行高）；**Behavior 卡**（光标形态 Block/Bar/Underline、Scrollback 行数上限、标准 OSC `9 / 133 / 777` 活动上报开关）。 |
 | **7. `Shortcuts & Scripts`** | 深灰 `⌘` | — | **Keybindings 卡**（搜索过滤全部 `ActionMeta`，显示快捷键与 `BindingSource::{Default, Preset, UserConfig}` 来源与冲突警告，支持自定义录键）；**Scripts (`~/.octoii/scripts/`) 卡**（`init.ts` Last-Known-Good 状态、最近 `octoii config check` 诊断、`Check & Reload` 按钮）；**Agent Profiles (`agents/*.md`) 卡**（只读列出个人与仓库角色清单）。 |
@@ -262,7 +262,7 @@ pub struct ClientAppearancePrefs {
     pub interface_style: InterfaceStyle,     // Glass (default) | Classic
     pub tint_with_theme: bool,
     pub pane_material: PaneMaterial,         // Opaque | Glass
-    pub toolbar_layout: ToolbarLayout,       // Left (default) | Above
+    pub toolbar_layout: ToolbarLayout,       // Above | Left (default) | Right | Below
     pub pane_style: PaneStyle,               // Comfortable (default) | Compact
     pub hover_tool_headers: bool,            // Terminal / Browser / Changes hover-reveal
     pub light_theme_id: String,              // e.g. "octoii-light"
@@ -322,7 +322,7 @@ pub struct ClientAppearancePrefs {
 
 ### Phase 5C-1：macOS 桌面主窗口全重构 + 独立 Settings 窗口
 - **范围**：
-  - 将 `apps/octoii-desktop` 与 `crates/octoii-ui/src/{chrome,surface,picker,approval}` 全面迁移到 `design/` 原语，实现 `Left`（默认）/`Above`/`Focus` 双布局切换、静默 Pane 头栏、居中阅读流、多行悬浮 `MarkdownComposer`、毛玻璃 Command Palette / Activity Popover；
+  - 将 `apps/octoii-desktop` 与 `crates/octoii-ui/src/{chrome,surface,picker,approval}` 全面迁移到 `design/` 原语，实现四向 `ToolbarLayout`（`Above / Left(默认) / Right / Below`）+ `Focus` 切换、静默 Pane 头栏、居中阅读流、多行悬浮 `MarkdownComposer`、毛玻璃 Command Palette / Activity Popover；
   - 落地基于 `open_window` 的独立原生 **Settings 窗口**（顶部 `Octoii Daemon` 状态卡 + 9 大分页真实接通 Daemon / Mesh / Providers / Memory / Schedules / Scripts / Security）；
 - **真机视觉与交互验收**：
   - `octara check` + `octara audit --json` 零错误；

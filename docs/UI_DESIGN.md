@@ -33,21 +33,21 @@ Octoii delivers a unified, calm, native Apple-ecosystem experience across macOS,
 
 ---
 
-## 3. Window Shell: Dual Layouts (`Left` Default & `Above`) + `Focus`
+## 3. Window Shell: Four-Edge Toolbar Layouts (`Left` Default · `Above` · `Right` · `Below`) + `Focus`
 
-One open Session owns one tab entry and remembers its own peer-equal `SplitTree` (`Agent`, `Terminal`, `Browser`, `Peek`). Users switch between `Left` and `Above` in **Settings → Interface → Toolbar layout** (or via Command Palette / shortcut):
+One open Session owns one tab entry and remembers its own peer-equal `SplitTree` (`Agent`, `Terminal`, `Browser`, `Peek`). Users switch between `Above`, `Left`, `Right`, and `Below` in **Settings → Interface → Toolbar layout** (or via Command Palette / shortcut):
 
-### 3.1 `Left` Sidebar Mode (Default on macOS & iPadOS)
-- **Zero top bar above content**: Every L1 content pane starts directly at `y = 6 px` and runs full height to `bottom = 6 px`—giving ~98% of the workspace pixels to actual work.
+### 3.1 `Left` / `Right` Sidebar Modes (`Left` Default on macOS & iPadOS)
+- **Zero top bar above content**: Every L1 content pane starts directly at `y = 6 px` and runs full height to `bottom = 6 px`—giving ~98% of the workspace pixels to actual work. `Right` mirrors the exact same frosted sidebar to the trailing edge while keeping macOS traffic lights cleanly seated at the top-left.
 - **Frosted L0 Sidebar (`224–244 px`)**:
   - **Top row (`42 px`, aligned with macOS traffic lights)**: `[● ● ●] [Sidebar toggle]` — flexible drag space — `[Activity / Radar]` `[Command Palette]` `[New Session +]`. Pure fine-stroke Phosphor icons, zero text labels.
   - **Grouped Session list**: Quiet workspace/host headings (`16 px` single plumb line shared with rows—no horizontal shift on selection). Active rows use full-capsule `PillRow` (`rounded_full` / `rounded_xl`) with a subtle glass rim. Leading `20 × 20` `CardDeckIcon` visualizes the tab's split panes and carries any status indicator (`Blocked` amber, `Working` blue, `Error` red) as a `6 px` top-right corner dot—never pushing titles out of alignment.
   - **Bottom utility strip (`36 px`)**: Subtle, low-contrast icons only—left `[Filter]`, right `[Settings / Local Daemon]` `[Remote Hosts]`.
   - **Conditional Schedules anchor**: Appears quietly above the bottom strip only when at least one schedule exists.
 
-### 3.2 `Above` Top-Strip Mode
-- Single `42 px` L0 floating bar across the top: left `[● ● ●] [All Sessions card-stack icon] [Active Session capsule]` — drag space — right `[Activity / Radar] [Command Palette] [New Session +]`.
-- All L1 panes start cleanly below the `42 px` strip on one unbroken horizontal baseline, so scrolled content never collides with chrome.
+### 3.2 `Above` / `Below` Horizontal Strip Modes
+- Single `42 px` L0 floating bar across the top (`Above`) or bottom (`Below`): left `[● ● ●] [All Sessions card-stack icon] [Active Session capsule]` — drag space — right `[Activity / Radar] [Command Palette] [New Session +]`.
+- All L1 panes align cleanly on one unbroken horizontal baseline, so scrolled content never collides with chrome.
 
 ### 3.3 Pure L1 Panes & Quiet Pane Headers
 - All panes are equal peers (no pane is hard-wired left or right). Inter-pane `6 px` gaps act as invisible resize handles (`HoverGapHandle`).
@@ -85,7 +85,7 @@ Settings opens as a clean, borderless macOS native window (not cramped inside a 
     1. `General` (app version/updates, client label, startup & default workspace behavior)
     2. `Remote Hosts` (live `HostProfile` list with `24x7 / gpu / chromium` tags, LAN/Tailscale/Relay status, `Add Remote Host…` SSH Bootstrap / Invite code, plus a two-column **"Use Octoii on Other Devices"** card: left **Use on iOS & iPadOS** QR pairing, right **Set up a new host** guide, and one-click upgrade/revoke)
     3. `Providers & Models` (Direct Codex/Claude accounts, ACP agents, Builtin API keys, default model & `ProcBudget`)
-    4. `Interface` (**visual thumbnail cards** for `Color scheme: Auto | Light | Dark` and `Interface style: Classic | Glass` with system-blue active selection ring, `Glass panes` toggle, icon-backed segmented `Toolbar layout: Left | Above`, `Pane style: Comfortable | Compact`, and font size steppers)
+    4. `Interface` (**visual thumbnail cards** for `Color scheme: Auto | Light | Dark` and `Interface style: Classic | Glass` with system-blue active selection ring, `Glass panes` toggle, icon-backed four-edge segmented `Toolbar layout: Above | Left | Right | Below`, `Pane style: Comfortable | Compact`, and font size steppers)
     5. `Themes` (visual `Light Mode` and `Dark Mode` preview cards showing `Aa`, `~/`, and 8-color palette dots backed by `octara 0.7.0` OKLCH themes)
     6. `Terminal` (font family/size, line height, cursor style, scrollback limits)
     7. `Shortcuts & Scripts` (shortcut bindings, reviewed `init.ts` check/reload diagnostics, and `agents/*.md` profiles)
