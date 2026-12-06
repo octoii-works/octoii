@@ -44,9 +44,6 @@ enum Command {
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(commands::ProcArgs),
-    /// Open the Inline companion for an existing structured process.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Agent(commands::WatchArgs),
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Session(commands::SessionArgs),
@@ -76,9 +73,16 @@ fn main() {
         }
     }
     if let Err(error) = run_cli() {
+        if let Some(exit) = error.downcast_ref::<CommandExit>() {
+            std::process::exit(exit.0);
+        }
         exit_with_error(error);
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("process outcome {0}")]
+struct CommandExit(i32);
 
 fn exit_with_error(error: impl std::fmt::Display) -> ! {
     eprintln!("{error}");
@@ -116,8 +120,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Proc(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Agent(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -2,14 +2,14 @@ use std::{path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use octoii_core::{
-    AccessMode, CallerPrincipal, DriverAdmission, DriverKind, GateError, Operation, ProcDriver,
-    ProcHost, ProcId, ProcRef, ProcState, SessionId, SpawnRequest, SyscallReply,
+    AccessMode, CallerPrincipal, DriverAdmission, DriverKind, GateError, Operation, PipeChunk,
+    PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcState, SpawnRequest, SyscallReply,
 };
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
 use octoii_sandbox::{
     CommandSpec,
     remote::{
-        ManagedLaunch, ManagedState, RemoteFrame, RemoteRequest, RemoteResponse,
+        ManagedLaunch, ManagedState, OutputStream, RemoteFrame, RemoteRequest, RemoteResponse,
         managed_action_digest,
     },
 };
@@ -28,11 +28,16 @@ impl ProcManager {
     pub(crate) async fn spawn_remote_command(
         &self,
         principal: &CallerPrincipal,
-        session: SessionId,
-        executor: ProcHost,
-        checkout: PathBuf,
-        command: Vec<String>,
+        spec: octoii_core::RemoteSpawnRequest,
     ) -> Result<SyscallReply> {
+        let octoii_core::RemoteSpawnRequest {
+            session,
+            executor,
+            checkout,
+            name,
+            command,
+            initial_pty_size,
+        } = spec;
         if !principal.is_human() {
             return Err(GateError::Unauthorized.into());
         }
@@ -52,12 +57,25 @@ impl ProcManager {
             .into());
         }
         let args: Vec<_> = command.collect();
-        let launch = ManagedLaunch::pipes(CommandSpec {
+        let command = CommandSpec {
             program: program.clone(),
             args: args.clone(),
             env: Default::default(),
             cwd: Some(checkout),
-        });
+        };
+        let (launch, driver) = match initial_pty_size {
+            Some(size) => (
+                ManagedLaunch::pty(
+                    command,
+                    octoii_sandbox::PtySize {
+                        cols: size.cols,
+                        rows: size.rows,
+                    },
+                ),
+                DriverKind::RemoteTerminal,
+            ),
+            None => (ManagedLaunch::pipes(command), DriverKind::RemoteCommand),
+        };
         let mut connection = endpoint.dial(executor).await.map_err(host_error)?;
         let fence = {
             let mut state = self.state.lock().await;
@@ -74,8 +92,10 @@ impl ProcManager {
                         GateError::InvalidRequest("invalid remote program path".into())
                     })?,
                     args,
+                    name,
                     access_mode: AccessMode::Full,
-                    driver: DriverKind::RemoteCommand,
+                    driver,
+                    initial_pty_size,
                     ..Default::default()
                 },
                 ProcId(rand::random()),
@@ -156,75 +176,57 @@ impl ProcManager {
         Ok(SyscallReply::Spawned(state.kernel.proc(instance)?.clone()))
     }
 
-    pub(crate) async fn refresh_remote_command(
+    pub(crate) async fn read_remote_command(
         &self,
         principal: &CallerPrincipal,
-        target: ProcRef,
+        instance: ProcInstance,
+        since: Option<u64>,
     ) -> Result<SyscallReply> {
-        if !principal.is_human() {
-            return Err(GateError::Unauthorized.into());
-        }
         let endpoint = self.exec_endpoint().ok_or_else(exec_unavailable)?;
         let fence = {
             let state = self.state.lock().await;
-            state.ensure_writer()?;
-            let now = self.now();
-            let instance = state.resolve(principal, &target, Operation::ReadProc, now)?;
-            let record = state.kernel.proc(instance)?;
-            if record.driver != DriverKind::RemoteCommand || record.host == state.kernel.host() {
-                return Err(GateError::Unsupported("expected a remote command".into()).into());
-            }
-            if record.state.is_terminal() {
-                return Ok(SyscallReply::Process(record.clone()));
-            }
-            let workspace = state
+            state
                 .kernel
-                .session(record.session_id)
-                .ok_or(GateError::UnknownSession)?
-                .workspace;
-            let policy = state.kernel.policy(instance)?;
-            let (authority, lease) = state
-                .store
-                .publish_exec_authority(record.session_id)
-                .await?;
-            let target = ExecTarget {
-                executor: record.host,
-                session: record.session_id,
-                volume: lease.volume.0,
-                workspace,
-                checkout_generation: policy.checkout_generation,
-                instance,
-            };
-            let expires_ms = lease
-                .expires_hlc
-                .physical_ms
-                .min(now.saturating_add(FENCE_AGE_MS));
-            OriginFence {
-                authority,
-                target,
-                caller_ceiling: AccessMode::Full,
-                expires_ms,
-            }
+                .authorize(principal, Operation::ReadProc(instance), self.now())?;
+            state.remote_fence(instance, self.now()).await?
         };
         let mut connection = endpoint
             .dial(fence.target.executor)
             .await
             .map_err(host_error)?;
-        let key = fence.target.effect_key(fence.authority.lease_epoch);
-        let observed = exchange(
-            endpoint,
-            &mut connection,
-            fence,
-            RemoteRequest::Poll { key },
-        )
-        .await?;
-        let mut state = self.state.lock().await;
-        state
-            .publish_remote_state(fence.target, proc_state(observed), self.now())
+        let offset = since.unwrap_or(0);
+        let mut read = async |id, stream| {
+            let response = exchange_reply(
+                endpoint,
+                &mut connection,
+                fence,
+                id,
+                RemoteRequest::ReadOutput {
+                    key: fence.target.effect_key(fence.authority.lease_epoch),
+                    stream,
+                    offset,
+                    max_bytes: 32 * 1024,
+                },
+            )
             .await?;
-        Ok(SyscallReply::Process(
-            state.kernel.proc(fence.target.instance)?.clone(),
-        ))
+            match response {
+                RemoteResponse::Output(chunk) if chunk.stream == stream => Ok(PipeChunk {
+                    offset: chunk.offset,
+                    next_offset: chunk.next_offset,
+                    eof: chunk.eof,
+                    gap: chunk.offset > offset,
+                    bytes: chunk.data.to_vec(),
+                }),
+                _ => Err(host_error("invalid remote output reply")),
+            }
+        };
+        let stdout = read(1, OutputStream::Stdout).await?;
+        let stderr = read(2, OutputStream::Stderr).await?;
+        let state = self.state.lock().await;
+        state
+            .kernel
+            .authorize(principal, Operation::ReadProc(instance), self.now())?;
+        Ok(SyscallReply::Pipe(PipeRead { stdout, stderr }))
     }
 }
 
@@ -254,11 +256,24 @@ async fn exchange(
     fence: OriginFence,
     request: RemoteRequest,
 ) -> Result<ManagedState> {
+    match exchange_reply(endpoint, connection, fence, 1, request).await? {
+        RemoteResponse::Managed(status) => Ok(status.state),
+        _ => Err(host_error("invalid remote exec response")),
+    }
+}
+
+pub(super) async fn exchange_reply(
+    endpoint: &ExecEndpoint,
+    connection: &mut ExecConnection,
+    fence: OriginFence,
+    id: u64,
+    request: RemoteRequest,
+) -> Result<RemoteResponse> {
     let signed = ExecRequest::sign(
         fence,
         &connection.challenge(),
         endpoint.signer(),
-        &RemoteFrame::Request { id: 1, request },
+        &RemoteFrame::Request { id, request },
     )
     .map_err(host_error)?
     .encode()
@@ -273,15 +288,14 @@ async fn exchange(
     .ok_or_else(|| host_error("remote exec connection closed"))?;
     match RemoteFrame::decode(wire).map_err(host_error)? {
         RemoteFrame::Response {
-            id: 1,
-            response: RemoteResponse::Managed(status),
-        } => Ok(status.state),
-        RemoteFrame::Response {
-            id: 1,
-            response: RemoteResponse::Error(error),
-        } => Err(host_error(format_args!(
-            "remote exec rejected request: {error:?}"
-        ))),
+            id: received,
+            response,
+        } if received == id => match response {
+            RemoteResponse::Error(error) => Err(host_error(format_args!(
+                "remote exec rejected request: {error:?}"
+            ))),
+            response => Ok(response),
+        },
         _ => Err(host_error("invalid remote exec response")),
     }
 }
@@ -297,7 +311,43 @@ fn proc_state(state: ManagedState) -> ProcState {
 }
 
 impl State {
-    async fn publish_remote_state(
+    pub(super) async fn remote_fence(
+        &self,
+        instance: ProcInstance,
+        now: u64,
+    ) -> Result<OriginFence> {
+        self.ensure_writer()?;
+        let record = self.kernel.proc(instance)?;
+        if !record.driver.is_remote() || record.host == self.kernel.host() {
+            return Err(GateError::Unsupported("expected a remote command".into()).into());
+        }
+        let workspace = self
+            .kernel
+            .session(record.session_id)
+            .ok_or(GateError::UnknownSession)?
+            .workspace;
+        let policy = self.kernel.policy(instance)?;
+        let (authority, lease) = self.store.publish_exec_authority(record.session_id).await?;
+        let target = ExecTarget {
+            executor: record.host,
+            session: record.session_id,
+            volume: lease.volume.0,
+            workspace,
+            checkout_generation: policy.checkout_generation,
+            instance,
+        };
+        Ok(OriginFence {
+            authority,
+            target,
+            caller_ceiling: AccessMode::Full,
+            expires_ms: lease
+                .expires_hlc
+                .physical_ms
+                .min(now.saturating_add(FENCE_AGE_MS)),
+        })
+    }
+
+    pub(super) async fn publish_remote_state(
         &mut self,
         target: ExecTarget,
         observed: ProcState,
@@ -308,7 +358,7 @@ impl State {
         let record = self.kernel.proc(instance)?;
         let generation = self.kernel.policy(instance)?.checkout_generation;
         if record.host != target.executor
-            || record.driver != DriverKind::RemoteCommand
+            || !record.driver.is_remote()
             || record.session_id != target.session
             || generation != target.checkout_generation
         {

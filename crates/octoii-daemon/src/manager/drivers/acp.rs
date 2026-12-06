@@ -174,6 +174,13 @@ pub enum AcpPromptOutcome {
 }
 
 impl AcpSession {
+    pub(super) fn native_session_id(&self) -> String {
+        match &self.protocol {
+            AcpSessionProtocol::V1 { id, .. } => id.to_string(),
+            AcpSessionProtocol::V2 { id, .. } => id.to_string(),
+        }
+    }
+
     pub fn is_closed(&self) -> bool {
         self._task.0.is_finished()
     }

@@ -67,9 +67,12 @@ pub(crate) fn frame(frame: AttachFrame) -> TerminalFrame {
 }
 
 pub(crate) fn metadata(handle: &octoii_term::TermHandle) -> TerminalMetadata {
+    parsed_metadata(handle.meta())
+}
+
+pub(super) fn parsed_metadata(meta: octoii_term::vt::TermMeta) -> TerminalMetadata {
     use octoii_term::vt::{ProgramState, ProgressState};
 
-    let meta = handle.meta();
     TerminalMetadata {
         status: meta.status.map(|status| TerminalProgramStatus {
             state: match status.state {

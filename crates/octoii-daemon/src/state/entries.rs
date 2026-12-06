@@ -1,7 +1,36 @@
 //! Fenced dispatch reservations, entries and delivery records.
 use super::*;
+use octoii_core::{EntryId, EntryKey, ProviderBinding, RunId};
+
+const CONTEXT_BYTES: usize = 16 * 1024;
+
+fn context_excerpt(text: &str, limit: usize) -> String {
+    text[..text.floor_char_boundary(text.len().min(limit))].to_owned()
+}
 
 impl StateStore {
+    pub(crate) async fn dispatch_outcome(
+        &self,
+        proc: &ProcRecord,
+        dispatch: DispatchId,
+    ) -> Result<Option<NoticeKind>> {
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        let wire = view
+            .get(&StoreKey::Dispatch(dispatch.0).encode())
+            .await?
+            .ok_or_else(|| invalid_store("missing Proc dispatch reservation"))?;
+        let record: DispatchRecord = decode(&wire)?;
+        if record.owner != proc.instance() {
+            return Err(invalid_store(
+                "dispatch outcome belongs to a different Proc instance",
+            ));
+        }
+        Ok(record.status)
+    }
+
     pub(crate) async fn reserve_dispatch(
         &self,
         proc: &ProcRecord,
@@ -34,6 +63,11 @@ impl StateStore {
             digest: *blake3::hash(prompt.as_bytes()).as_bytes(),
             epoch: lease.epoch,
             status: None,
+            objective: context_excerpt(prompt, CONTEXT_BYTES / 4),
+            prior_taint: proc
+                .provider_binding
+                .as_ref()
+                .is_some_and(|binding| binding.tainted),
         };
         let dispatch = StoreKey::Dispatch(id.0).encode();
         let pending = pending_key(proc.id);
@@ -47,6 +81,14 @@ impl StateStore {
             put(dispatch, &record)?,
             put(pending, &id)?,
         ];
+        if let Some(binding) = &proc.provider_binding {
+            let mut next = proc.clone();
+            next.provider_binding = Some(ProviderBinding {
+                tainted: true,
+                ..binding.clone()
+            });
+            writes.push(put(StoreKey::Proc(proc.id.0).encode(), &next)?);
+        }
         if let Some(delivery) = delivery {
             if delivery.target != proc.session_id.0 || delivery.recipient != proc.id.0 {
                 return Err(invalid_store("queued input targets a different Proc"));
@@ -165,7 +207,7 @@ impl StateStore {
         dispatch: &PendingDispatch,
         status: NoticeKind,
         entries: &[ProcEntry],
-    ) -> Result<()> {
+    ) -> Result<Option<ProviderBinding>> {
         let volume = Volume::Session(proc.session_id.0);
         if status == NoticeKind::Expired {
             let mut expired = dispatch.clone();
@@ -198,6 +240,7 @@ impl StateStore {
             &[],
         )
         .await
+        .map(|_| ())
     }
 
     async fn close_dispatch(
@@ -207,7 +250,7 @@ impl StateStore {
         status: NoticeKind,
         entries: &[ProcEntry],
         view: &impl ReadView,
-    ) -> Result<()> {
+    ) -> Result<Option<ProviderBinding>> {
         let key = StoreKey::Dispatch(dispatch.id.0).encode();
         let pending = pending_key(proc.id);
         let wire = view
@@ -241,8 +284,8 @@ impl StateStore {
         writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
         let mut entries_end = None;
         if !entries.is_empty() {
-            let last_seq =
-                Self::append_entries(proc, dispatch.id, entries, view, &mut writes).await?;
+            let mut last_seq =
+                Self::append_entries(proc, Some(dispatch.id), entries, view, &mut writes).await?;
             entries_end = Some(last_seq);
             if proc.driver == DriverKind::Builtin && status == NoticeKind::Completed {
                 let answer = entries
@@ -252,16 +295,54 @@ impl StateStore {
                         EntryBody::Message {
                             role: MessageRole::Assistant,
                             markdown,
-                        } => Some(Bytes::copy_from_slice(markdown.as_bytes())),
+                        } => Some(markdown.as_str()),
                         _ => None,
                     })
                     .unwrap_or_default();
+                let previous = self.builtin_context(proc).await?.unwrap_or_default();
+                let mut context = [previous.as_str(), answer]
+                    .into_iter()
+                    .filter(|piece| !piece.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if context.len() > CONTEXT_BYTES {
+                    context = context_excerpt(answer, CONTEXT_BYTES);
+                    let checkpoint = Self::checkpoint(context.clone(), last_seq, Some(dispatch.id));
+                    last_seq = last_seq
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_store("Proc log sequence exhausted"))?;
+                    writes.push(put(
+                        StoreKey::Log {
+                            proc: proc.id.0,
+                            seq: last_seq,
+                        }
+                        .encode(),
+                        &checkpoint,
+                    )?);
+                    entries_end = Some(last_seq);
+                }
                 writes.extend(
                     self.volumes
-                        .builtin_completion_ops(view, proc.id.0, last_seq, answer)
+                        .builtin_completion_ops(view, proc.id.0, last_seq, Bytes::from(context))
                         .await?,
                 );
             }
+        }
+        let binding = proc.provider_binding.clone().map(|mut binding| {
+            match (status, entries_end) {
+                (NoticeKind::Completed, Some(seq)) => {
+                    binding.last_clean_seq = seq;
+                    binding.tainted = false;
+                }
+                (NoticeKind::Expired, _) => binding.tainted = record.prior_taint,
+                _ => binding.tainted = true,
+            }
+            binding
+        });
+        if let Some(binding) = &binding {
+            let mut next = proc.clone();
+            next.provider_binding = Some(binding.clone());
+            writes.push(put(StoreKey::Proc(proc.id.0).encode(), &next)?);
         }
         self.volumes
             .commit(
@@ -281,30 +362,19 @@ impl StateStore {
             // Dispatch completion already committed. Later runs can retry sealing.
             tracing::warn!(proc = %proc.id, %error, "could not seal the Proc entries");
         }
-        Ok(())
+        Ok(binding)
     }
 
     async fn append_entries(
         proc: &ProcRecord,
-        id: DispatchId,
+        id: Option<DispatchId>,
         entries: &[ProcEntry],
         view: &impl ReadView,
         writes: &mut Vec<WriteOp>,
     ) -> Result<u64> {
-        let prefix = StoreKey::log_prefix(proc.id.0);
-        let tail = view.scan_prefix(&prefix, ScanOrder::Desc, None, 1).await?;
-        if let Some(blob) = tail.cold_gap {
-            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
-        }
-        let mut seq = match tail.entries.first() {
-            Some((key, _)) => match StoreKey::decode(key) {
-                Some(StoreKey::Log { proc: id, seq }) if id == proc.id.0 => seq,
-                _ => return Err(invalid_store("invalid Proc entries tail")),
-            },
-            None => 0,
-        };
+        let mut seq = Self::log_tail(proc, view).await?;
         for item in entries {
-            if item.dispatch_id != Some(id) {
+            if item.dispatch_id != id {
                 return Err(invalid_store("entry belongs to another dispatch"));
             }
             seq = seq
@@ -322,6 +392,86 @@ impl StateStore {
         Ok(seq)
     }
 
+    async fn log_tail(proc: &ProcRecord, view: &impl ReadView) -> Result<u64> {
+        let prefix = StoreKey::log_prefix(proc.id.0);
+        let tail = view.scan_prefix(&prefix, ScanOrder::Desc, None, 1).await?;
+        if let Some(blob) = tail.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
+        }
+        Ok(match tail.entries.first() {
+            Some((key, _)) => match StoreKey::decode(key) {
+                Some(StoreKey::Log { proc: id, seq }) if id == proc.id.0 => seq,
+                _ => return Err(invalid_store("invalid Proc entries tail")),
+            },
+            None => 0,
+        })
+    }
+
+    fn checkpoint(
+        summary: String,
+        covers_up_to_seq: u64,
+        dispatch: Option<DispatchId>,
+    ) -> ProcEntry {
+        let run = dispatch.unwrap_or_else(|| DispatchId(rand::random()));
+        ProcEntry {
+            key: EntryKey {
+                run_id: RunId(hex::encode(run.0)),
+                entry_id: EntryId("checkpoint".into()),
+            },
+            dispatch_id: dispatch,
+            revision: 1,
+            body: EntryBody::Checkpoint {
+                summary,
+                covers_up_to_seq,
+            },
+        }
+    }
+
+    pub(crate) async fn reset_context(
+        &self,
+        proc: &ProcRecord,
+        summary: String,
+    ) -> Result<ProviderBinding> {
+        let volume = Volume::Session(proc.session_id.0);
+        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+        let view = self.volumes.open_view(volume).await?;
+        let tail = Self::log_tail(proc, &view).await?;
+        let seq = tail
+            .checked_add(1)
+            .ok_or_else(|| invalid_store("Proc log sequence exhausted"))?;
+        let binding = ProviderBinding {
+            driver: proc.driver.clone(),
+            native_session_id: None,
+            last_clean_seq: seq,
+            tainted: false,
+        };
+        let mut next = proc.clone();
+        next.provider_binding = Some(binding.clone());
+        let entry = Self::checkpoint(summary.clone(), tail, None);
+        let mut writes = vec![
+            put(
+                StoreKey::Log {
+                    proc: proc.id.0,
+                    seq,
+                }
+                .encode(),
+                &entry,
+            )?,
+            put(StoreKey::Proc(proc.id.0).encode(), &next)?,
+        ];
+        if proc.driver == DriverKind::Builtin {
+            writes.extend(
+                self.volumes
+                    .builtin_completion_ops(&view, proc.id.0, seq, Bytes::from(summary))
+                    .await?,
+            );
+        }
+        self.volumes
+            .commit(volume, &lease, Some(view.cursor()), writes)
+            .await?;
+        Ok(binding)
+    }
+
     pub(crate) async fn can_read_session(&self, session: SessionId) -> bool {
         self.volumes
             .open_view(Volume::Session(session.0))
@@ -335,6 +485,139 @@ impl StateStore {
             .await?
             .map(|bytes| String::from_utf8(bytes.to_vec()).map_err(host_error))
             .transpose()
+    }
+
+    pub(crate) async fn builtin_context_at(
+        &self,
+        proc: &ProcRecord,
+        anchor: Option<u64>,
+    ) -> Result<Option<String>> {
+        let clean = proc
+            .provider_binding
+            .as_ref()
+            .map_or(0, |binding| binding.last_clean_seq);
+        let anchor = anchor.unwrap_or(clean);
+        if anchor > clean {
+            return Err(octoii_core::GateError::InvalidRequest(
+                "continuation anchor is beyond the last clean entry".into(),
+            )
+            .into());
+        }
+        self.volumes
+            .builtin_context_at(proc.session_id.0, proc.id.0, anchor)
+            .await?
+            .map(|bytes| String::from_utf8(bytes.to_vec()).map_err(host_error))
+            .transpose()
+    }
+
+    /// Packs the last clean objective, conclusion and optional references.
+    pub(crate) async fn provider_handoff(
+        &self,
+        proc: &ProcRecord,
+        at_seq: Option<u64>,
+        include_artifacts: bool,
+    ) -> Result<Option<String>> {
+        let clean = proc
+            .provider_binding
+            .as_ref()
+            .map_or(0, |binding| binding.last_clean_seq);
+        let anchor = at_seq.unwrap_or(clean);
+        if anchor > clean {
+            return Err(octoii_core::GateError::InvalidRequest(
+                "continuation anchor is beyond the last clean entry".into(),
+            )
+            .into());
+        }
+        if anchor == 0 {
+            return Ok(None);
+        }
+        let view = self
+            .volumes
+            .open_view(Volume::Session(proc.session_id.0))
+            .await?;
+        let after = anchor.checked_add(1).map(|seq| {
+            StoreKey::Log {
+                proc: proc.id.0,
+                seq,
+            }
+            .encode()
+        });
+        let page = view
+            .scan_prefix(
+                &StoreKey::log_prefix(proc.id.0),
+                ScanOrder::Desc,
+                after.as_deref(),
+                64,
+            )
+            .await?;
+        if let Some(blob) = page.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
+        }
+        let mut conclusion = None;
+        let mut dispatch = None;
+        let mut references = Vec::new();
+        for (key, wire) in page.entries {
+            let Some(StoreKey::Log { proc: owner, seq }) = StoreKey::decode(&key) else {
+                return Err(invalid_store("invalid handoff entry key"));
+            };
+            if owner != proc.id.0 || seq > anchor {
+                return Err(invalid_store("handoff entry is outside its clean anchor"));
+            }
+            let entry: ProcEntry = decode(&wire)?;
+            match entry.body {
+                EntryBody::Checkpoint { summary, .. } => {
+                    if conclusion.is_none() && !summary.is_empty() {
+                        conclusion = Some(context_excerpt(&summary, CONTEXT_BYTES / 2));
+                        dispatch = entry.dispatch_id;
+                    }
+                    if entry.dispatch_id.is_none() {
+                        break;
+                    }
+                }
+                EntryBody::Message {
+                    role: MessageRole::Assistant,
+                    markdown,
+                } if conclusion.is_none() => {
+                    conclusion = Some(context_excerpt(&markdown, CONTEXT_BYTES / 2));
+                    dispatch = entry.dispatch_id;
+                }
+                EntryBody::Artifact(artifact) if include_artifacts && references.len() < 8 => {
+                    references.push(artifact.block.to_string());
+                }
+                EntryBody::Action(octoii_core::ProcAction::FileEdit { files, .. })
+                    if include_artifacts =>
+                {
+                    for file in files
+                        .into_iter()
+                        .take(8_usize.saturating_sub(references.len()))
+                    {
+                        if file.diff.is_some() {
+                            references.push(format!(
+                                "{} · recorded entry {seq}",
+                                context_excerpt(&file.path, 256)
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut context = Vec::new();
+        if let Some(id) = dispatch
+            && let Some(wire) = view.get(&StoreKey::Dispatch(id.0).encode()).await?
+        {
+            let row: DispatchRecord = decode(&wire)?;
+            if row.owner == proc.instance() && row.status == Some(NoticeKind::Completed) {
+                context.push(format!("Previous objective\n{}", row.objective));
+            }
+        }
+        if let Some(conclusion) = conclusion {
+            context.push(format!("Previous conclusion:\n{conclusion}"));
+        }
+        if !references.is_empty() {
+            context.push(format!("Recorded references:\n{}", references.join("\n")));
+        }
+        Ok((!context.is_empty()).then(|| context_excerpt(&context.join("\n\n"), CONTEXT_BYTES)))
     }
 
     pub(crate) async fn rewind_builtin(&self, proc: &ProcRecord, checkpoint: u64) -> Result<()> {

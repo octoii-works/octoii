@@ -2,13 +2,13 @@ use std::{future::pending, io, rc::Rc};
 
 use octoii_client::{
     ipc::read_frame,
-    rpc::{PROTOCOL, RpcCall, RpcCredential, RpcError, RpcFrame, RpcRequest, TerminalTarget},
+    rpc::{RpcCall, RpcCredential, RpcError, RpcFrame, RpcRequest, TerminalTarget},
 };
-use octoii_core::CallerPrincipal;
-use tokio::{net::UnixStream, sync::watch, time::timeout};
+use octoii_core::{CallerPrincipal, Syscall, SyscallReply, TerminalFrame};
+use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
 
 use super::{IO_DEADLINE, stream, window::WindowService};
-use crate::manager::ProcManager;
+use crate::manager::{ProcManager, drivers::remote_terminal::RemoteAttached};
 
 pub(crate) async fn connection(
     mut wire: UnixStream,
@@ -21,7 +21,7 @@ pub(crate) async fn connection(
         _ = closing.changed() => return Ok(()),
         frame = timeout(IO_DEADLINE, read_frame(&mut wire)) => frame??,
     };
-    if request.protocol != PROTOCOL {
+    if !request.is_current() {
         return stream::send(
             &mut wire,
             &RpcFrame::reply(Err(RpcError::UnsupportedProtocol)),
@@ -36,9 +36,11 @@ pub(crate) async fn connection(
                 .await
         }
         RpcCall::Syscall(call) => {
+            let cancel_on_disconnect = matches!(call, Syscall::Wait { .. });
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => return Ok(()),
+                _ = wire.read_u8(), if cancel_on_disconnect => return Ok(()),
                 result = async {
                     let principal = manager.principal(credential).await?;
                     manager.call(&principal, call).await
@@ -84,7 +86,26 @@ pub(crate) async fn connection(
                 }
                 (credential, TerminalTarget::Proc { target, role }) => {
                     let result = match manager.principal(credential).await {
-                        Ok(principal) => manager.attach(principal, &target, role).await,
+                        Ok(principal) => {
+                            match manager
+                                .attach_remote_terminal(&principal, &target, role)
+                                .await
+                            {
+                                Ok(Some(mut attachment)) => {
+                                    let result = remote_terminal(
+                                        &mut wire,
+                                        &manager,
+                                        &mut attachment,
+                                        closing,
+                                    )
+                                    .await;
+                                    attachment.detach(&manager).await;
+                                    return result;
+                                }
+                                Ok(None) => manager.attach(principal, &target, role).await,
+                                Err(error) => Err(error),
+                            }
+                        }
                         Err(error) => Err(error),
                     };
                     (result, None)
@@ -111,6 +132,37 @@ pub(crate) async fn connection(
             result
         }
         call => window.dispatch(wire, credential, call, closing).await,
+    }
+}
+
+async fn remote_terminal(
+    wire: &mut UnixStream,
+    manager: &ProcManager,
+    attached: &mut RemoteAttached,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    stream::send_reply(wire, Ok(SyscallReply::Attached(attached.reply.clone()))).await?;
+    let mut inbound = [0; 1];
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            _ = wire.read(&mut inbound) => return Ok(()),
+            frame = attached.next(manager) => frame,
+        };
+        match next {
+            Ok(Some(TerminalFrame::ResyncRequired)) => {
+                attached.detach(manager).await;
+                return stream::send(wire, &RpcFrame::Terminal(TerminalFrame::ResyncRequired))
+                    .await;
+            }
+            Ok(Some(frame)) => stream::send(wire, &RpcFrame::Terminal(frame)).await?,
+            Ok(None) => return Ok(()),
+            Err(error) => {
+                tracing::debug!(%error, "remote terminal detached");
+                return Ok(());
+            }
+        }
     }
 }
 

@@ -429,7 +429,7 @@ fn session_label<'a>(
 }
 
 fn proc_title(proc: &ProcRecord) -> &str {
-    proc.alias
+    proc.name
         .as_deref()
         .and_then(nonempty)
         .unwrap_or(&proc.display_ref)

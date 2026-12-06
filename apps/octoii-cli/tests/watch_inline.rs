@@ -56,7 +56,8 @@ impl Fixture {
         spec.args = [
             "--data-dir",
             self.directory.path().to_str().unwrap(),
-            "agent",
+            "proc",
+            "watch",
             "p1",
         ]
         .into_iter()
@@ -78,12 +79,16 @@ impl Fixture {
                 id: ProcId([1; 16]),
                 instance_gen: 4,
                 display_ref: "p1".into(),
-                alias: None,
+                name: None,
+                depth: 0,
+                budget: Default::default(),
+                isolation: Default::default(),
                 session_id: SessionId([2; 16]),
                 kind: ProcKind::Agent,
                 spawned_by: None,
                 host: HostId([3; 32]),
                 driver: DriverKind::Builtin,
+                provider_binding: None,
                 account_source: Default::default(),
                 access_mode: AccessMode::Full,
                 work_mode: WorkMode::Execute,
@@ -125,8 +130,8 @@ impl Fixture {
                                 feed = Some(stream);
                                 continue;
                             }
-                            RpcCall::Syscall(Syscall::SendExact { target, text }) if interactive => {
-                                assert_eq!(target, proc.instance());
+                            RpcCall::Syscall(Syscall::Send { target, text, .. }) if interactive => {
+                                assert_eq!(target, octoii_core::ProcTarget::Exact(proc.instance()));
                                 input.send(text).await.unwrap();
                                 SyscallReply::Sent(SendReceipt::Queued)
                             }
@@ -289,4 +294,47 @@ async fn redirected_companion_is_ndjson_without_terminal_controls() {
     assert_eq!(event["seq"], 1);
     assert!(line.contains(HISTORY));
     timeout(WAIT, server).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn proc_send_uses_exit_two_for_exact_blocked_ticket() {
+    let directory = tempfile::tempdir_in("/tmp").unwrap();
+    let socket = directory.path().join("proc.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let serve = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+        assert!(matches!(
+            request.call,
+            RpcCall::Syscall(Syscall::Send { wait: true, .. })
+        ));
+        write_frame(
+            &mut stream,
+            &RpcFrame::syscall(Err(octoii_core::GateError::ProcBlocked {
+                ticket_id: Some("approval-fixture".into()),
+            }
+            .into())),
+        )
+        .await
+        .unwrap();
+    };
+    let run = async {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_octoii"))
+            .env("OCTOII_SOCK", &socket)
+            .env("OCTOII_TOKEN", "31".repeat(32))
+            .args(["proc", "send", "reviewer", "--wait", "--json", "next"])
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        let error: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["ProcBlocked"]["ticket_id"], "approval-fixture");
+        assert!(!output.stderr.contains(&27));
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(serve, run);
+    })
+    .await
+    .unwrap();
 }

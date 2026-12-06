@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct StateVerifier;
 
@@ -13,6 +13,33 @@ pub enum VerificationError {
 impl StateVerifier {
     pub fn kernel(kernel: &crate::Kernel) -> Result<(), crate::GateError> {
         kernel.verify()
+    }
+
+    pub(crate) fn proc_budgets(kernel: &crate::Kernel) -> Result<(), crate::GateError> {
+        let mut active = BTreeMap::<_, u64>::new();
+        let mut spent = BTreeMap::<_, u64>::new();
+        for proc in kernel.processes() {
+            if let Some(parent) = proc.spawned_by
+                && !proc.state.is_terminal()
+            {
+                *active.entry(parent).or_default() += 1;
+            }
+            for ancestor in kernel.ancestry(proc.spawned_by) {
+                *spent.entry(ancestor.id).or_default() += 1;
+            }
+        }
+        for proc in kernel.processes() {
+            if active.get(&proc.id).copied().unwrap_or_default()
+                > u64::from(proc.budget.max_concurrent_children)
+                || spent.get(&proc.id).copied().unwrap_or_default()
+                    > u64::from(proc.budget.max_total_spawns)
+            {
+                return Err(crate::GateError::InvalidSnapshot(
+                    "process lineage exceeds its persisted budget".into(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn script_pending(

@@ -51,7 +51,7 @@
   - 每个 holder 实例带唯一单调 **`holder_gen: u64`** 与版本化 socket 路径；
   - **协议兼容优先原位认领**：`octoii-term/holder/v1` 冻结极简核心原语（`spawn / write / resize / signal / replay / drain / health`），只要握手时的 `holder_protocol_version` 兼容，上层 daemon 升级或重启**直接凭 `HolderAuthToken` 原位重连老 holder 认领，不触发 `Draining`**；
   - **停稳快照**。holder v2 在输出、重放和退出边界携带可采集状态，手动采集走鉴权后的 `CheckScreen`。一旦候选生命周期观测到 ECHO-off 或收到普通输入，后续采集关闭。Unix ECHO 采样无法看到完全发生在两次采样之间的切换。v1 持有器按既有的协议不兼容流程退场。
-  - 默认关闭 Session 快照同步。`octoii proc spawn --kind agent --sync-snapshot` 供宿主显式选择可信输出的非交互启动。此启动不注入 Proc bearer，也不携带额外 Proc 权限或初始输入。`proc snapshot` 请求手动采集，`proc snapshots` 读取已提交的快照。可见屏超过 16 KiB 或无法确认采集资格时不写入。Windows 当前在无法验证 ECHO 时关闭快照采集及程序化注入。
+  - 默认关闭 Session 快照同步。`octoii proc spawn --kind agent --sync-snapshot` 供宿主显式选择可信输出的非交互启动。此启动不注入 Proc bearer，也不携带额外 Proc 权限或初始输入。`proc read <proc> --capture` 请求手动采集，`proc read <proc> --snapshots` 读取已提交的快照。可见屏超过 16 KiB 或无法确认采集资格时不写入。Windows 当前在无法验证 ECHO 时关闭快照采集及程序化注入。
   - 仅在需要升级不兼容协议大版本或显式替换 holder 实例时，通过唯一锁文件选举**单一接管者（Single Takeover Coordinator）**，避免并发拉起双新 holder；旧 holder 收到 `EnterDrain` 后拒绝新 `spawn`，保持旧 socket 稳定路由直至其托管终端全部退出后自动销毁清理。
 - **自带零存在感保活、单二进制多入口与轻量自检**：
   - **脱离子树与防僵尸 socket**：holder 启动时自带脱离逻辑（`setsid()` + 重定向 stdio 至 `/dev/null` + 忽略 `SIGHUP`/`SIGPIPE`），确保上层 daemon 崩溃或重启不连坐 holder（不依赖外部 `launchd`/`systemd` 对 holder 做无脑 `KeepAlive`；Linux `systemd --user` 托管上层 daemon 时须配 `KillMode=process` 避免 cgroup 连坐）；连接探测采用 `flock` 锁文件 + `connect()` 实探，自动清理异常断电残留的死 socket；

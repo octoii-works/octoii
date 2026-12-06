@@ -11,9 +11,9 @@ use std::{
 use octoii_client::{
     ipc::{read_frame, write_frame},
     rpc::{
-        PROTOCOL, PaneRef, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest,
-        TerminalControl, TerminalInput, WindowAction, WindowCommand, WindowError, WindowReply,
-        WindowRequest, WindowResponse, WindowResult, WindowStatus,
+        PaneRef, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, TerminalControl,
+        TerminalInput, WindowAction, WindowCommand, WindowError, WindowReply, WindowRequest,
+        WindowResponse, WindowResult, WindowStatus,
     },
 };
 use octoii_core::{
@@ -174,7 +174,13 @@ impl WindowService {
                 self.runtime
                     .call(
                         &CallerPrincipal::human_root(),
-                        Syscall::SendExact { target, text },
+                        Syscall::Send {
+                            target: octoii_core::ProcTarget::Exact(target),
+                            text,
+                            artifacts: vec![],
+                            fresh: false,
+                            wait: false,
+                        },
                     )
                     .await,
             ),
@@ -371,6 +377,7 @@ impl WindowService {
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(error) => return Err(error),
             };
+            let current = request.is_current();
             let RpcCall::WindowTerminalInput(TerminalInput {
                 control: input,
                 keys,
@@ -379,7 +386,7 @@ impl WindowService {
                 return send(stream, &RpcFrame::window(Err(WindowError::Unauthorized))).await;
             };
             let result = if input != control
-                || request.protocol != PROTOCOL
+                || !current
                 || !matches!(request.credential, RpcCredential::Window(key) if bool::from(key.ct_eq(&token)))
             {
                 Err(WindowError::Unauthorized)

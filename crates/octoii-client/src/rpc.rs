@@ -23,6 +23,9 @@ use std::sync::Arc;
 
 pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
+// This byte occupies the old credential tag position. A peer using the
+// previous layout rejects it before interpreting any operation.
+const FRAME_REVISION: u8 = 5;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -428,6 +431,7 @@ pub enum RpcClientError {
 #[derive(Serialize, Deserialize)]
 pub struct RpcRequest {
     pub protocol: String,
+    revision: u8,
     pub credential: RpcCredential,
     pub call: RpcCall,
 }
@@ -436,9 +440,14 @@ impl RpcRequest {
     pub fn new(credential: RpcCredential, call: RpcCall) -> Self {
         Self {
             protocol: PROTOCOL.into(),
+            revision: FRAME_REVISION,
             credential,
             call,
         }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.protocol == PROTOCOL && self.revision == FRAME_REVISION
     }
 }
 
@@ -930,6 +939,21 @@ impl WindowChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incompatible_request_layouts_cannot_select_an_operation() {
+        let credential = RpcCredential::Host([0; 32]);
+        let call = RpcCall::Syscall(Syscall::List { session: None });
+        let old = postcard::to_allocvec(&(PROTOCOL, &credential, &call)).unwrap();
+        if let Ok(request) = postcard::from_bytes::<RpcRequest>(&old) {
+            assert!(!request.is_current());
+        }
+        let request = RpcRequest::new(credential, call);
+        let current = postcard::to_allocvec(&request).unwrap();
+        assert!(postcard::from_bytes::<(&str, RpcCredential, RpcCall)>(&current).is_err());
+        let decoded: RpcRequest = postcard::from_bytes(&current).unwrap();
+        assert!(decoded.is_current());
+    }
 
     #[test]
     fn credentials_redact_diagnostics_and_round_trip_by_role() {

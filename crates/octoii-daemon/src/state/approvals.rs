@@ -2,17 +2,147 @@ use std::collections::BTreeSet;
 
 use bytes::Bytes;
 use octoii_core::{
-    ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId, GateError,
-    HostId, NoticeKind, ProcRecord, SessionId, is_approval_intent,
+    ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
+    GateError, HostId, NoticeKind, ProcRecord, SessionId, is_approval_intent,
 };
-use octoii_storage::{BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreKey, Volume, WriteOp};
+use octoii_runtime::{DeviceApprover, HostClock};
+use octoii_storage::{
+    BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, StoreKey, Volume, VolumeReader,
+    WriteOp,
+    native::{NativeReadSnapshot, NativeVolumeStore},
+};
 
-use super::{LEASE_MS, QueuedInput, Result, StateStore, decode, host_error, invalid_store, put};
+use super::{
+    ADMISSION_KEY, LEASE_MS, QueuedInput, Result, StateStore, StoredAdmission, decode,
+    exec_authority::observe_replica_lease, host_error, invalid_store, put,
+};
 
 const HEADS: usize = 16;
 const APPROVAL_TTL_MS: u64 = 5 * 60 * 1000;
 
+struct DeviceApproval<'a> {
+    request: ApprovalRequest,
+    view: NativeReadSnapshot,
+    store: &'a NativeVolumeStore,
+    approver: &'a DeviceApprover,
+    pending: Option<ApprovalChoice>,
+}
+
 impl StateStore {
+    pub(crate) async fn review_device_approval(
+        &self,
+        session: SessionId,
+        id: DispatchId,
+        clock: HostClock,
+    ) -> Result<ApprovalRequest> {
+        let approval = self.device_approval(session, id, clock).await?;
+        if approval.pending.is_some() {
+            return Err(GateError::AlreadyExists.into());
+        }
+        Ok(approval.request)
+    }
+
+    pub(crate) async fn submit_device_approval(
+        &self,
+        session: SessionId,
+        id: DispatchId,
+        review_digest: [u8; 32],
+        choice: ApprovalChoice,
+        clock: HostClock,
+    ) -> Result<()> {
+        let approval = self.device_approval(session, id, clock).await?;
+        if approval.request.ticket.review_digest() != review_digest {
+            return Err(GateError::Unauthorized.into());
+        }
+        match approval.pending {
+            Some(existing) if existing != choice => return Err(GateError::AlreadyExists.into()),
+            Some(_) => {} // Retry publication of the same previously signed decision.
+            None => {
+                approval
+                    .approver
+                    .decide(
+                        approval.store,
+                        &approval.request,
+                        approval.view.cursor(),
+                        choice,
+                        clock.now_ms(),
+                    )
+                    .await?
+            }
+        }
+        let id = approval.view.cursor().volume();
+        match approval.store.rebase_inbox(id, 0).await {
+            Err(StoreError::GcPublicationFenced { cutoff_ms }) => {
+                approval.store.rebase_inbox(id, cutoff_ms).await?;
+            }
+            result => result?,
+        }
+        Ok(())
+    }
+
+    async fn device_approval(
+        &self,
+        session: SessionId,
+        id: DispatchId,
+        clock: HostClock,
+    ) -> Result<DeviceApproval<'_>> {
+        let replicas = self.exec_replicas.as_ref().ok_or(GateError::Unauthorized)?;
+        let (volume, store, approver) = replicas.approval_scope(session)?;
+        let view = store.open_view(volume).await?;
+        let request = approver.request(&view, id).await?;
+        let ticket = &request.ticket;
+        if ticket.session != session {
+            return Err(GateError::Unauthorized.into());
+        }
+        if view.get(&receipt_key(ticket.approver, id)).await?.is_some() {
+            return Err(GateError::AlreadyExists.into());
+        }
+        if view.cursor().epoch() != ticket.lease_epoch || clock.now_ms() >= ticket.expires_ms {
+            return Err(GateError::Expired.into());
+        }
+        let proc = view
+            .get(&StoreKey::Proc(ticket.target.proc_id.0).encode())
+            .await?
+            .ok_or(GateError::StaleInstance)?;
+        let proc: ProcRecord = decode(&proc)?;
+        let admission = view
+            .get(
+                &StoreKey::Driver {
+                    proc: ticket.target.proc_id.0,
+                    key: ADMISSION_KEY,
+                }
+                .encode(),
+            )
+            .await?
+            .ok_or(GateError::StaleInstance)?;
+        let admission: StoredAdmission = decode(&admission)?;
+        if proc.host != ticket.writer
+            || proc.session_id != session
+            || proc.instance() != ticket.target
+            || admission.policy.instance != ticket.target
+            || !proc.state.accepts_input()
+            || admission.stopping
+        {
+            return Err(GateError::StaleInstance.into());
+        }
+        if admission.policy.checkout_generation != ticket.checkout_generation {
+            return Err(GateError::Expired.into());
+        }
+        let pending = approver.pending_decision(&view, ticket).await?;
+        let lease_expires =
+            observe_replica_lease(store, volume, ticket.writer, ticket.lease_epoch).await?;
+        if clock.now_ms() >= lease_expires.min(ticket.expires_ms) {
+            return Err(GateError::Expired.into());
+        }
+        Ok(DeviceApproval {
+            request,
+            view,
+            store,
+            approver,
+            pending,
+        })
+    }
+
     pub(crate) async fn request_approval(
         &self,
         target: &ProcRecord,
@@ -44,7 +174,7 @@ impl StateStore {
             lease_epoch: lease.epoch,
             checkout_generation,
             expires_ms: now.checked_add(APPROVAL_TTL_MS).ok_or(GateError::Expired)?,
-            input_digest: *blake3::hash(text.as_bytes()).as_bytes(),
+            input_digest: ApprovalRequest::digest(&text),
         };
         let key = request_key(ticket.id);
         let row = ApprovalRequest {
@@ -135,42 +265,42 @@ impl StateStore {
                         && ticket.session == session
                         && ticket.volume == lease.volume.0
                         && request.matches_ticket()
+                        && entry.blobs.is_empty()
+                        && let Ok(choice) = ticket.verify_intent(&entry.payload)
                     {
-                        let valid_signature = ticket.verify_intent(&entry.payload).is_ok();
-                        if valid_signature {
-                            let ready_key = StoreKey::ReadyDelivery(id.0).encode();
-                            if !lease_matches(ticket, &lease)
-                                || now >= ticket.expires_ms
-                                || checkout_generation() != Some(ticket.checkout_generation)
-                            {
-                                status = ApprovalStatus::Expired;
-                            } else if eligible(ticket)
-                                && view.get(&decision_key(id)).await?.is_none()
-                                && view.get(&ready_key).await?.is_none()
-                                && view
-                                    .get(&StoreKey::Dispatch(id.0).encode())
-                                    .await?
-                                    .is_none()
-                            {
-                                status = ApprovalStatus::Accepted;
-                                writes.push(put(decision_key(id), ticket)?);
-                                let ready = OutboxMessage {
-                                    dispatch_id: id.0,
-                                    source: session.0,
-                                    target: session.0,
-                                    recipient: ticket.target.proc_id.0,
-                                    payload: postcard::to_stdvec(&QueuedInput {
-                                        target: ticket.target,
-                                        text: Some(request.text),
-                                    })
-                                    .map_err(host_error)?
-                                    .into(),
-                                };
-                                writes.push(WriteOp::ExpectAbsent {
-                                    key: ready_key.clone(),
-                                });
-                                writes.push(put(ready_key, &ready)?);
-                            }
+                        let ready_key = StoreKey::ReadyDelivery(id.0).encode();
+                        if !lease_matches(ticket, &lease)
+                            || now >= ticket.expires_ms
+                            || checkout_generation() != Some(ticket.checkout_generation)
+                        {
+                            status = ApprovalStatus::Expired;
+                        } else if choice == ApprovalChoice::Approve
+                            && eligible(ticket)
+                            && view.get(&decision_key(id)).await?.is_none()
+                            && view.get(&ready_key).await?.is_none()
+                            && view
+                                .get(&StoreKey::Dispatch(id.0).encode())
+                                .await?
+                                .is_none()
+                        {
+                            status = ApprovalStatus::Accepted;
+                            writes.push(put(decision_key(id), ticket)?);
+                            let ready = OutboxMessage {
+                                dispatch_id: id.0,
+                                source: session.0,
+                                target: session.0,
+                                recipient: ticket.target.proc_id.0,
+                                payload: postcard::to_stdvec(&QueuedInput {
+                                    target: ticket.target,
+                                    text: Some(request.text),
+                                })
+                                .map_err(host_error)?
+                                .into(),
+                            };
+                            writes.push(WriteOp::ExpectAbsent {
+                                key: ready_key.clone(),
+                            });
+                            writes.push(put(ready_key, &ready)?);
                         }
                     }
                 }
@@ -224,7 +354,7 @@ impl StateStore {
             || ticket.target != proc.instance()
             || ticket.id != id
             || ticket.volume != lease.volume.0
-            || ticket.input_digest != *blake3::hash(text.as_bytes()).as_bytes()
+            || ticket.input_digest != ApprovalRequest::digest(text)
         {
             return Err(invalid_store("approved delivery differs from its request"));
         }
@@ -234,7 +364,9 @@ impl StateStore {
             || checkout_generation != ticket.checkout_generation;
         if !expired {
             let (receipt, _) = accepted_receipt(view, &ticket).await?;
-            ticket.verify(&receipt.signed, now).map_err(host_error)?;
+            if ticket.verify(&receipt.signed, now).map_err(host_error)? != ApprovalChoice::Approve {
+                return Err(invalid_store("a signed denial cannot authorize delivery"));
+            }
             return Ok(Some(ticket.expires_ms));
         }
         self.expire_ready(&ticket, delivery, lease, view).await?;

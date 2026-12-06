@@ -175,6 +175,12 @@ impl ChildProcess for LocalProcess {
     }
 
     #[cfg(feature = "remote")]
+    fn inject_terminal_line(&mut self, line: &[u8]) -> Result<()> {
+        let terminal = self.managed_terminal()?;
+        pty::inject_line(&terminal.master, line)
+    }
+
+    #[cfg(feature = "remote")]
     fn resize_pty(&mut self, size: crate::PtySize) -> Result<()> {
         crate::remote::validate_pty_size(size)?;
         let terminal = self.managed_terminal()?;

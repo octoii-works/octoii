@@ -8,8 +8,11 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 
 | Method | Purpose |
 | --- | --- |
-| `tools.proc.get`, `tools.proc.ls` | Read an authorized Proc or list visible Procs. |
-| `tools.proc.entries` | Page a Proc’s committed `ProcEntry` records. |
+| `tools.proc.spawn` | Start a child within the caller's Session and remaining budget. |
+| `tools.proc.send` | Deliver text, optionally resetting an idle child or waiting for that turn. |
+| `tools.proc.wait` | Await any or all authorized targets, with an optional deadline. |
+| `tools.proc.read` | Page a Proc's committed entries or read a terminal snapshot. |
+| `tools.proc.stop` | Stop an owned descendant and optionally its subtree. |
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
@@ -19,4 +22,4 @@ Scene publication takes `{ title, content: { kind: "scene", packet } }`. The ret
 
 A Proc token binds one instance and Session with finite lifetime and scoped capabilities. The Gate revalidates caller and target authority. Durable dispatches reserve an identity before execution and preserve an **Unknown** outcome when an effect cannot be verified after recovery.
 
-A host collects protected input outside CodeMode. `octoii proc request-approval` issues an `ApprovalTicket` for the exact input. The approving device signs the intent and appends it to the Session Inbox. An intent remains pending until the daemon validates the current lease, exact action and checkout before acknowledging or executing it. The resulting `ApprovalReceipt` carries the authoritative `ApprovalStatus`.
+A host collects protected input outside CodeMode. `octoii proc send <proc> --approval-for <device> <text>` issues an `ApprovalTicket` for the exact input. The paired device reviews and signs the exact intent with `octoii proc approve <session>/<ticket>` or `octoii proc deny <session>/<ticket>`. Both decisions are appended to the Session Inbox. An intent remains pending until the daemon validates the current lease, exact action and checkout before acknowledging or executing it. The resulting `ApprovalReceipt` carries the authoritative `ApprovalStatus`.

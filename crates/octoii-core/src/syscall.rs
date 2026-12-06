@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     AgentProfile, CallerPrincipal, Capability, DispatchId, DriverKind, DriverRequirements,
-    GateError, ProcEntry, SkillPrompt,
+    GateError, NoticeKind, ProcEntry, SkillPrompt,
 };
 
 macro_rules! id_type {
@@ -141,6 +141,32 @@ pub struct ProcInstance {
     pub instance_gen: u64,
 }
 
+/// An address resolved on admission, or a generation already pinned by the caller.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProcTarget {
+    Ref(ProcRef),
+    Exact(ProcInstance),
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WaitMode {
+    Any,
+    #[default]
+    All,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcWait {
+    pub processes: Vec<ProcRecord>,
+    pub turn: Option<TurnCompletion>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TurnCompletion {
+    pub dispatch: DispatchId,
+    pub outcome: NoticeKind,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub enum AccessMode {
     ReadOnly,
@@ -233,6 +259,23 @@ impl ProcState {
     pub fn accepts_input(&self) -> bool {
         matches!(self, Self::Running | Self::Blocked { .. } | Self::Idle)
     }
+
+    pub fn blocked_ticket(&self) -> Option<&str> {
+        match self {
+            Self::Blocked {
+                reason:
+                    BlockReason::Approval { approval_id: id }
+                    | BlockReason::Question { request_id: id }
+                    | BlockReason::Secret { request_id: id },
+                ..
+            } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub fn is_settled(&self) -> bool {
+        !matches!(self, Self::Starting | Self::Running)
+    }
 }
 
 /// The workdir root and generation were verified by the local host before registration.
@@ -259,16 +302,56 @@ pub struct SessionRecord {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProcBudget {
+    pub max_concurrent_children: u16,
+    /// Remaining delegation levels below this process.
+    pub max_depth: u8,
+    /// Lifetime number of admitted descendants in this subtree.
+    pub max_total_spawns: u32,
+    pub idle_ttl_secs: Option<u64>,
+}
+
+impl ProcBudget {
+    pub const DEPTH_LIMIT: u8 = 3;
+}
+
+impl Default for ProcBudget {
+    fn default() -> Self {
+        Self {
+            max_concurrent_children: 4,
+            max_depth: 1,
+            max_total_spawns: 24,
+            idle_ttl_secs: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcIsolation {
+    #[default]
+    Shared,
+    Worktree {
+        base_ref: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ProcRecord {
     pub id: ProcId,
     pub instance_gen: u64,
     pub display_ref: String,
-    pub alias: Option<String>,
+    pub name: Option<String>,
     pub session_id: SessionId,
     pub kind: ProcKind,
     pub spawned_by: Option<ProcId>,
+    pub depth: u8,
+    pub budget: ProcBudget,
+    pub isolation: ProcIsolation,
     pub host: HostId,
     pub driver: DriverKind,
+    pub provider_binding: Option<ProviderBinding>,
     pub account_source: AccountSource,
     pub access_mode: AccessMode,
     pub work_mode: WorkMode,
@@ -276,6 +359,32 @@ pub struct ProcRecord {
     pub cwd_hint: String,
     pub created_ms: u64,
     pub exited_ms: Option<u64>,
+}
+
+/// Durable provider-session evidence. The native handle carries no authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProviderBinding {
+    pub driver: DriverKind,
+    pub native_session_id: Option<String>,
+    pub last_clean_seq: u64,
+    pub tainted: bool,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ContextMode {
+    #[default]
+    Fresh,
+    Resume {
+        from: ProcRef,
+    },
+    Fork {
+        from: ProcRef,
+        at_seq: Option<u64>,
+    },
+    Handoff {
+        from: ProcRef,
+        include_artifacts: bool,
+    },
 }
 
 impl ProcRecord {
@@ -287,7 +396,7 @@ impl ProcRecord {
     }
 
     pub fn depth(&self) -> u8 {
-        u8::from(self.spawned_by.is_some())
+        self.depth
     }
 }
 
@@ -300,16 +409,19 @@ pub struct LocalProcState {
     pub holder_gen: u64,
     pub holder_socket_path: PathBuf,
     pub terminal_id: u64,
-    pub provider_session_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SpawnRequest {
     pub program: String,
     pub args: Vec<String>,
     pub kind: ProcKind,
-    pub alias: Option<String>,
+    pub name: Option<String>,
+    pub budget: ProcBudget,
+    pub isolation: ProcIsolation,
     pub driver: DriverKind,
+    pub context: ContextMode,
     pub account_source: AccountSource,
     pub access_mode: AccessMode,
     pub work_mode: WorkMode,
@@ -322,18 +434,9 @@ pub struct SpawnRequest {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum DeliveryMode {
-    #[default]
-    Queue,
-    Steer,
-    Immediate,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Cascade {
     #[default]
     No,
-    Agents,
     All,
 }
 
@@ -422,6 +525,35 @@ pub struct ScreenSnapshot {
     pub visible_text: String,
     pub history_tail: Option<String>,
     pub incomplete_reason: Option<IncompleteReason>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PtyRead {
+    pub screen: ScreenSnapshot,
+    pub metadata: TerminalMetadata,
+    pub fragments: Vec<TerminalLine>,
+    pub scrollback_gap: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalLine {
+    pub seq: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PipeRead {
+    pub stdout: PipeChunk,
+    pub stderr: PipeChunk,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PipeChunk {
+    pub offset: u64,
+    pub next_offset: u64,
+    pub eof: bool,
+    pub gap: bool,
+    pub bytes: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -588,6 +720,16 @@ impl From<&AgentProfile> for AgentSummary {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSpawnRequest {
+    pub session: SessionId,
+    pub executor: ProcHost,
+    pub checkout: PathBuf,
+    pub name: Option<String>,
+    pub command: Vec<String>,
+    pub initial_pty_size: Option<PtySize>,
+}
+
 /// Local callers share these authenticated operation envelopes.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Syscall {
@@ -607,18 +749,23 @@ pub enum Syscall {
         target: ProcRef,
     },
     Send {
-        target: ProcRef,
+        target: ProcTarget,
         text: String,
-        mode: DeliveryMode,
+        artifacts: Vec<String>,
+        fresh: bool,
+        wait: bool,
     },
     Interrupt {
         target: ProcRef,
     },
     Wait {
-        target: ProcRef,
+        targets: Vec<ProcRef>,
+        mode: WaitMode,
+        timeout_ms: Option<u64>,
     },
     Read {
         target: ProcRef,
+        since: Option<u64>,
         history_lines: usize,
     },
     Detach {
@@ -645,7 +792,7 @@ pub enum Syscall {
         owner_epoch: u64,
         size: PtySize,
     },
-    Kill {
+    Stop {
         target: ProcRef,
         cascade: Cascade,
     },
@@ -670,10 +817,6 @@ pub enum Syscall {
     ScheduleCreate {
         schedule: ScheduleRequest,
     },
-    ReadEntries {
-        target: ProcRef,
-        after: Option<u64>,
-    },
     SearchEntries {
         query: String,
     },
@@ -691,6 +834,14 @@ pub enum Syscall {
     ExecuteProc {
         code: String,
     },
+    ReviewApproval {
+        ticket: String,
+    },
+    DecideApproval {
+        ticket: String,
+        approved: bool,
+        review_digest: [u8; 32],
+    },
     RequestApproval {
         target: ProcRef,
         approver: HostId,
@@ -707,23 +858,10 @@ pub enum Syscall {
         target: ProcInstance,
         after: Option<u64>,
     },
-    SpawnRemote {
-        session: SessionId,
-        executor: ProcHost,
-        checkout: PathBuf,
-        command: Vec<String>,
-    },
-    RefreshRemote {
-        target: ProcRef,
-    },
+    SpawnRemote(RemoteSpawnRequest),
     WorkspaceRelocate {
         workspace: WorkspaceId,
         destination: PathBuf,
-    },
-    /// Queue ordinary composer input for one exact structured Proc instance.
-    SendExact {
-        target: ProcInstance,
-        text: String,
     },
     /// Request a mode from the live driver of one exact Proc instance.
     ConfigureExact {
@@ -740,7 +878,8 @@ pub enum SyscallReply {
     Processes(Vec<ProcRecord>),
     Process(ProcRecord),
     Sent(SendReceipt),
-    Screen(ScreenSnapshot),
+    Terminal(PtyRead),
+    Pipe(PipeRead),
     Attached(TerminalAttachment),
     OwnerEpoch(u64),
     Stopped(Vec<ProcInstance>),
@@ -752,8 +891,10 @@ pub enum SyscallReply {
     EntryMatches(Vec<EntryMatch>),
     ToolValue { json: String },
     Approval(super::ApprovalTicket),
+    ApprovalReview(super::ApprovalRequest),
     PtySnapshotPublished(PtySnapshotReceipt),
     PtySnapshots(PtySnapshotPage),
+    Waited(ProcWait),
 }
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;

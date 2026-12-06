@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, path::Path, rc::Rc};
 
 use octoii_core::{GateError, ProcPolicy, ProcRecord, SessionId, SessionRecord};
-use octoii_runtime::ExecReplicaGrant;
+use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
 use octoii_storage::{
     InboxEntry, InboxStore, ReadView, StoreError, StoreKey, Volume, VolumeId, VolumeReader,
     VolumeWriter,
@@ -23,6 +23,7 @@ const MAX_REPLICAS: usize = 32;
 pub(crate) struct ExecReplicas {
     volumes: BTreeMap<SessionId, VolumeId>,
     store: NativeVolumeStore,
+    approver: DeviceApprover,
 }
 
 impl ExecReplicas {
@@ -76,7 +77,23 @@ impl ExecReplicas {
                 .ok_or_else(|| invalid_store("exec replica requires a Hub route"))?;
             store.enroll_hub_writer(volume.spec(authority), access, &grant.signer, transport)?;
         }
-        Ok(Some(Self { volumes, store }))
+        Ok(Some(Self {
+            volumes,
+            store,
+            approver: DeviceApprover::new(profile.exec_device_signer()),
+        }))
+    }
+
+    pub(super) fn approval_scope(
+        &self,
+        session: SessionId,
+    ) -> Result<(VolumeId, &NativeVolumeStore, &DeviceApprover)> {
+        let id = self
+            .volumes
+            .get(&session)
+            .copied()
+            .ok_or(GateError::Unauthorized)?;
+        Ok((id, &self.store, &self.approver))
     }
 
     fn volume(&self, target: ExecTarget) -> Result<VolumeId> {
@@ -95,6 +112,7 @@ pub(crate) struct ExecOrigin {
     pub(crate) proc: ProcRecord,
     pub(crate) policy: ProcPolicy,
     pub(crate) stopping: bool,
+    pub(crate) launch_epoch: u64,
     pub(crate) action_digest: [u8; 32],
 }
 
@@ -147,7 +165,8 @@ impl StateStore {
             return Err(GateError::Expired.into());
         }
         let session = from_view(&view, StoreKey::Meta).await?;
-        let action_digest = super::exec_receipts::launch_digest(&view, target, authority).await?;
+        let (launch_epoch, action_digest) =
+            super::exec_receipts::remote_launch(&view, target, authority).await?;
         let instance = target.instance;
         let proc = from_view(&view, StoreKey::Proc(instance.proc_id.0)).await?;
         let admission: StoredAdmission = from_view(
@@ -161,21 +180,9 @@ impl StateStore {
         // The native SDK returns the verified live holder in the fence state
         // when this host asks about another writer. The empty deadline is a
         // probe and cannot match a live lease or perform any mutation.
-        let probe = LeaseGuard {
-            volume: id,
-            epoch: authority.lease_epoch,
-            holder: StoreHostId(authority.writer.0),
-            expires_hlc: Default::default(),
-        };
-        let expires_ms = match replicas.store.lease_time(&probe).await {
-            Err(StoreError::EpochFenced(FenceState::Held {
-                holder,
-                epoch,
-                expires_hlc,
-            })) if holder == probe.holder && epoch == probe.epoch => expires_hlc.physical_ms,
-            Err(StoreError::EpochFenced(_)) | Ok(_) => return Err(GateError::Expired.into()),
-            Err(error) => return Err(error.into()),
-        };
+        let expires_ms =
+            observe_replica_lease(&replicas.store, id, authority.writer, authority.lease_epoch)
+                .await?;
         let current = replicas.store.open_view(id).await?;
         if current.cursor() != view.cursor() {
             return Err(GateError::Expired.into());
@@ -187,6 +194,7 @@ impl StateStore {
             proc,
             policy: admission.policy,
             stopping: admission.stopping,
+            launch_epoch,
             action_digest,
         })
     }
@@ -234,6 +242,29 @@ impl StateStore {
             )
             .await?;
         Ok((authority, lease))
+    }
+}
+
+pub(super) async fn observe_replica_lease(
+    store: &NativeVolumeStore,
+    volume: VolumeId,
+    writer: octoii_core::HostId,
+    epoch: u64,
+) -> Result<u64> {
+    let probe = LeaseGuard {
+        volume,
+        epoch,
+        holder: StoreHostId(writer.0),
+        expires_hlc: Default::default(),
+    };
+    match store.lease_time(&probe).await {
+        Err(StoreError::EpochFenced(FenceState::Held {
+            holder,
+            epoch,
+            expires_hlc,
+        })) if holder == probe.holder && epoch == probe.epoch => Ok(expires_hlc.physical_ms),
+        Err(StoreError::EpochFenced(_)) | Ok(_) => Err(GateError::Expired.into()),
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -1,8 +1,14 @@
-use std::{path::PathBuf, rc::Weak};
+use std::{
+    path::PathBuf,
+    rc::{Rc, Weak},
+};
 
 use octoii_core::{
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
-    {CallerPrincipal, GateError, Operation, ProcRef, SessionId, Syscall},
+    {
+        CallerPrincipal, Cascade, GateError, Operation, ProcInstance, ProcRef, ProcTarget,
+        SessionId, SpawnRequest, Syscall, WaitMode,
+    },
 };
 use octoii_runtime::HostClock;
 use octoii_script::{Host, Limits, Progress, Script, Settlement, SettlementOutcome};
@@ -16,9 +22,11 @@ const MAX_SOURCE: usize = 64 * 1024;
 const MAX_RESULT: usize = 20_000;
 const MAX_CALLS: usize = 32;
 const FUNCTIONS: &[&str] = &[
-    "proc.get",
-    "proc.ls",
-    "proc.entries",
+    "proc.spawn",
+    "proc.send",
+    "proc.wait",
+    "proc.read",
+    "proc.stop",
     "session.list",
     "session.read",
     "view.open",
@@ -27,7 +35,7 @@ const FUNCTIONS: &[&str] = &[
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.get, tools.proc.ls, tools.proc.entries, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -89,40 +97,20 @@ impl ToolGateway {
                         )
                         .into());
                     }
-                    let mut results = Vec::with_capacity(calls.len());
-                    for call in &calls {
-                        let mut state = state.lock().await;
-                        let now_ms = self.clock.now_ms();
-                        state.kernel.authorize(
-                            &self.principal,
-                            Operation::ReadProc(owner),
-                            now_ms,
-                        )?;
-                        let result = if call.function == "view.open" {
-                            state
-                                .publish_scene(&self.principal, &call.arguments, now_ms)
-                                .await
-                        } else {
-                            match to_syscall(&call.function, &call.arguments) {
-                                Ok(syscall) => Box::pin(state.call(
-                                    &self.principal,
-                                    syscall,
-                                    &self.socket,
-                                    now_ms,
-                                ))
-                                .await
-                                .and_then(|reply| {
-                                    serde_json::to_string(&reply).map_err(host_error)
-                                }),
-                                Err(error) => Err(error.into()),
-                            }
-                        };
-                        results.push(match result {
+                    let results = futures_util::future::join_all(calls.iter().map(|call| async {
+                        match Box::pin(self.invoke(&state, owner, &call.function, &call.arguments))
+                            .await
+                        {
                             Ok(json) if json.len() <= MAX_RESULT => Ok(json),
                             Ok(_) => Err("Tool result exceeded its byte budget".into()),
+                            Err(octoii_client::rpc::RpcError::Gate(error)) => {
+                                Err(serde_json::to_string(&error)
+                                    .unwrap_or_else(|_| error.to_string()))
+                            }
                             Err(error) => Err(error.to_string()),
-                        });
-                    }
+                        }
+                    }))
+                    .await;
                     let settlements: Vec<_> = calls
                         .iter()
                         .zip(&results)
@@ -169,50 +157,192 @@ impl ToolGateway {
             }
         }
     }
+
+    async fn invoke(
+        &self,
+        state: &Rc<Mutex<State>>,
+        owner: ProcInstance,
+        function: &str,
+        args: &str,
+    ) -> Result<String> {
+        let now_ms = self.clock.now_ms();
+        state
+            .lock()
+            .await
+            .kernel
+            .authorize(&self.principal, Operation::ReadProc(owner), now_ms)?;
+        if function == "view.open" {
+            return state
+                .lock()
+                .await
+                .publish_scene(&self.principal, args, now_ms)
+                .await;
+        }
+        let syscall = to_syscall(
+            function,
+            args,
+            self.principal.proc_claims().map(|claims| claims.session),
+        )?;
+        let reply = match syscall {
+            Syscall::Send {
+                target,
+                text,
+                artifacts,
+                fresh,
+                wait,
+            } => {
+                super::operations::send(
+                    state,
+                    &self.principal,
+                    target,
+                    &text,
+                    &artifacts,
+                    (fresh, wait),
+                    self.clock,
+                )
+                .await?
+            }
+            Syscall::Wait {
+                targets,
+                mode,
+                timeout_ms,
+            } => {
+                super::operations::wait(
+                    state,
+                    &self.principal,
+                    &targets,
+                    mode,
+                    timeout_ms,
+                    self.clock,
+                )
+                .await?
+            }
+            Syscall::Read {
+                target,
+                since,
+                history_lines,
+            } => {
+                let mut state = state.lock().await;
+                let instance =
+                    state.resolve(&self.principal, &target, Operation::ReadProc, now_ms)?;
+                state
+                    .read(&self.principal, instance, since, history_lines, now_ms)
+                    .await?
+            }
+            syscall => {
+                Box::pin(
+                    state
+                        .lock()
+                        .await
+                        .call(&self.principal, syscall, &self.socket, now_ms),
+                )
+                .await?
+            }
+        };
+        serde_json::to_string(&reply).map_err(host_error)
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     target: String,
+    #[serde(default)]
+    cascade: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReadEntries {
+struct Read {
     target: String,
-    after: Option<u64>,
+    since: Option<u64>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct OptionalSession {
-    session: Option<String>,
+struct Spawn {
+    spec: SpawnRequest,
 }
 
-fn to_syscall(function: &str, args: &str) -> std::result::Result<Syscall, GateError> {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Send {
+    target: String,
+    text: String,
+    #[serde(default)]
+    artifacts: Vec<String>,
+    #[serde(default)]
+    fresh: bool,
+    #[serde(default)]
+    wait: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wait {
+    targets: Vec<String>,
+    #[serde(default)]
+    any: bool,
+    timeout_ms: Option<u64>,
+}
+
+fn to_syscall(
+    function: &str,
+    args: &str,
+    session: Option<SessionId>,
+) -> std::result::Result<Syscall, GateError> {
     let invalid = |_| GateError::InvalidRequest("invalid tool arguments".into());
     match function {
-        "proc.get" => {
-            let args: Target = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Get {
-                target: args.target.parse::<ProcRef>()?,
+        "proc.spawn" => {
+            let args: Spawn = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::Spawn {
+                session: session.ok_or(GateError::Unauthorized)?,
+                spec: args.spec,
             })
         }
-        "proc.ls" => {
-            let args: OptionalSession = serde_json::from_str(args).map_err(invalid)?;
-            let session = args
-                .session
-                .map(|id| id.parse::<SessionId>())
-                .transpose()
-                .map_err(|_| GateError::UnknownSession)?;
-            Ok(Syscall::List { session })
+        "proc.send" => {
+            let args: Send = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::Send {
+                target: ProcTarget::Ref(args.target.parse()?),
+                text: args.text,
+                artifacts: args.artifacts,
+                fresh: args.fresh,
+                wait: args.wait,
+            })
         }
-        "proc.entries" => {
-            let args: ReadEntries = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::ReadEntries {
-                target: args.target.parse::<ProcRef>()?,
-                after: args.after,
+        "proc.wait" => {
+            let args: Wait = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::Wait {
+                targets: args
+                    .targets
+                    .iter()
+                    .map(|target| target.parse::<ProcRef>())
+                    .collect::<std::result::Result<_, _>>()?,
+                mode: if args.any {
+                    WaitMode::Any
+                } else {
+                    WaitMode::All
+                },
+                timeout_ms: args.timeout_ms,
+            })
+        }
+        "proc.read" => {
+            let args: Read = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::Read {
+                target: args.target.parse()?,
+                since: args.since,
+                history_lines: 0,
+            })
+        }
+        "proc.stop" => {
+            let args: Target = serde_json::from_str(args).map_err(invalid)?;
+            Ok(Syscall::Stop {
+                target: args.target.parse()?,
+                cascade: if args.cascade {
+                    Cascade::All
+                } else {
+                    Cascade::No
+                },
             })
         }
         "session.list" => match serde_json::from_str::<Value>(args).map_err(invalid)? {
@@ -223,10 +353,14 @@ fn to_syscall(function: &str, args: &str) -> std::result::Result<Syscall, GateEr
             )),
         },
         "session.read" => {
-            let args: OptionalSession = serde_json::from_str(args).map_err(invalid)?;
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct SessionAddress {
+                session: String,
+            }
+            let args: SessionAddress = serde_json::from_str(args).map_err(invalid)?;
             let session = args
                 .session
-                .ok_or(GateError::UnknownSession)?
                 .parse()
                 .map_err(|_| GateError::UnknownSession)?;
             Ok(Syscall::SessionRead { session })

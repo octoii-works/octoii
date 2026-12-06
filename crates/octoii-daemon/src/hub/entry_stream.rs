@@ -49,6 +49,12 @@ impl EventHub {
         }
     }
 
+    pub(crate) fn publish_checkpoint(&self, target: ProcInstance) {
+        if let Some(source) = self.0.get(&target).and_then(Weak::upgrade) {
+            let _ = source.updates.send(Update::Committed);
+        }
+    }
+
     pub(crate) fn subscribe(
         &mut self,
         principal: CallerPrincipal,

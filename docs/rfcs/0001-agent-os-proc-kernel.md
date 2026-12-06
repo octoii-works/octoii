@@ -333,15 +333,15 @@ Workspace (注册项目 / 仓库 + 本机 workspace_registration & generation + 
 
 - **保留 `Session` 作为轻量容器**：允许在同一 worktree 下自由切换或并存多个 Agent 与普通命令，**Artifacts、Diff、Browser、Scratchpad 纹丝不动**；单 `Proc` 时 UI 自动折叠为干净单行。
 - **扁平进程表 + 硬上限最多 1 层派生 + 统一 `CallerPrincipal` 准入**：
-  - `Session` 内所有 `Proc` 均为平级实体，仅保留只读来源字段 **`spawned_by: Option<ProcId>`**（由宿主认证的人类根凭据或宿主显式授权的独立计划启动为 `None` 即 **`depth = 0`**；由 `depth = 0` 的 `Proc` 经授权创建为 `Some(caller)` 即 **`depth = 1`**）；
-  - **单一准入与 Fail-Closed 身份校验**：所有可能创建执行者的入口（`proc.spawn`、`session.create` / `fork` / `handoff`、新建独立 `schedule`）共用同一道 `Kernel` / `Gate` 准入校验；`spawned_by` 永远由 `Kernel` 按已认证的 `CallerPrincipal` 写入，外部请求无权指定；**缺失有效令牌的同 UID UDS 连接一律拒绝（绝不将无令牌视为人类根身份）**，人类 CLI 使用独立宿主根凭据且经 `EnvSanitizer` + `CLOEXEC` 不透传给任何子进程；
-  - **常规 `schedule` 与 `resume` / `fork` / `handoff` 精确语义**：常规 `schedule.create` 沿用「唤醒原 `Proc`」语义（保留原 `spawned_by`、预算与权限，不新建 `depth = 0` 根）；`resume` 延续原 `Proc` 实例（保持 `spawned_by` 与深度）；`fork` / `handoff` 创建新 `Proc` 时受发起者 `CallerPrincipal` 能力边界约束（`depth == 1` 的 `ProcToken` 不具备任何新建执行者的能力，无法经 `proc.spawn`、`schedule`、`fork` 或 `session.create` 绕过 1 层上限），同时配合 §5.6 诚实约束外部驱动原生子代理；
+  - `Session` 内所有 `Proc` 均为平级实体，仅保留只读来源字段 **`spawned_by: Option<ProcId>`**（由宿主认证的人类根凭据或宿主显式授权的独立计划启动为 `None` 即 **`depth = 0`**；由获得派生权限的 `Proc` 创建时为 `Some(caller)`，深度按祖先链计算）；
+  - **单一准入与 Fail-Closed 身份校验**：所有可能创建执行者的入口（`octoii proc spawn`、`session.create` / `fork` / `handoff`、新建独立 `schedule`）共用同一道 `Kernel` / `Gate` 准入校验；`spawned_by` 永远由 `Kernel` 按已认证的 `CallerPrincipal` 写入，外部请求无权指定；**缺失有效令牌的同 UID UDS 连接一律拒绝（绝不将无令牌视为人类根身份）**，人类 CLI 使用独立宿主根凭据且经 `EnvSanitizer` + `CLOEXEC` 不透传给任何子进程；
+  - **常规 `schedule` 与 `resume` / `fork` / `handoff` 精确语义**：常规 `schedule.create` 沿用「唤醒原 `Proc`」语义（保留原 `spawned_by`、预算与权限，不新建 `depth = 0` 根）；热复用由 `send` 保留原 `Proc`、`spawned_by` 与深度。以 `Resume / Fork / Handoff` 新开槽位时，发起者受同一 `CallerPrincipal` 和 `ProcBudget` 约束，同时配合 §5.6 诚实约束外部驱动原生子代理；
   - **生命周期归属 `Session` + 串行 `--cascade` 止损**：派生 `Proc` 独立归属所属 `Session`（主 Agent 正常 `Exited` 后，其启动的 `bun dev` 等后台服务照常存活）；权限在 `spawn` 瞬间一次性衰减（`child.access_mode <= caller.access_mode`）且永不回升；主动强杀 `depth = 0` 进程时提供 `proc.kill --cascade`（UI 默认勾选连带停止其派生活跃 `Agent`，`Command` 类服务可选保留），并在单 writer 下串行执行「封锁新 `spawn` → 锁定已接受的 `(proc_id, instance_gen)` 派生集合 → 按实例停止」，未确认停止的远端派生项保留待停止状态直至对账收敛。
 - **本机 `workspace_registration + generation` 为执行唯一权威**：同步的 `SessionMeta`（LWW）和 `cwd` 仅用于展示与定位；所有执行与审批均以宿主机本地注册表及 `generation` 为准。
   - **Workspace 迁移（`relocate`）**：严格遵循 **Prepare → Fence → Commit → Recover** 四步状态机；迁移期间暂停新执行，旧审批因 `checkout_generation` 不匹配自动失效；
   - **Workspace 注销（`unregister`）**：立即拒绝新执行，并要求显式处置活跃 `Proc`（`Drain` / `Stop` / `RetainReadOnly`）；因注册状态翻转无法撤销存活进程已打开的可写 FD，**`RetainReadOnly` 仅保留只读历史投影**，无法证明隔离的存活进程必须完成 `Drain`、`Stop` 或显式标为未解决；
   - **外部 Provider 路径失效**：当运行中 `Direct`/`Acp` 进程因 cwd 失效无法原地继续时，显式转入 **`ProcState::NeedsHandoff`**，引导在同 `Session` 内带 `Handoff` 续跑。
-- **同 Worktree 轻量并发约定（无内核硬写锁）**：不强加内核文件锁，靠 `--skill` 分工约定、`proc.ls` 暴露同 Worktree 活跃进程清单，以及异步隐藏 Git Checkpoint 兜底回滚。
+- **同 Worktree 轻量并发约定（无内核硬写锁）**：不强加内核文件锁，靠 `--skill` 分工约定、`octoii proc list` 暴露同 Worktree 活跃进程清单，以及异步隐藏 Git Checkpoint 兜底回滚。
 
 ### 4.2 核心概念类型草案
 
@@ -428,7 +428,7 @@ pub struct ProcRecord {
     pub alias: Option<String>,
     pub session_id: SessionId,
     pub kind: ProcKind,
-    /// 扁平派生来源：None 表示 depth 0（人类/定时启动），Some(caller) 表示 depth 1（硬禁止再 proc.spawn）
+    /// 扁平派生来源：None 表示根进程，Some(caller) 从调用者的祖先链导出深度与预算
     pub spawned_by: Option<ProcId>,
     pub host: HostId,
     pub driver: DriverKind,
@@ -446,7 +446,7 @@ pub struct ProcRecord {
 
 为避免终端高频刷新污染加密同步，同时保证 iOS 与离线可回溯，对所有 `Proc` 统一实施热/冷分层，并延续 v4 的 **live → durable 收敛语义**（持久记录 `run_id` / `entry_id` / `dispatch_id`，使热流条目被权威冷事件确定性替换而不重复）：
 
-执行引用属于 `Proc`，展示引用属于 Session 内的 `Block`。Direct、Acp v2/v1 与 Builtin 在驱动边界统一产出 [RFC-0004 的七类 `ProcEntry`](0004-octara-display-server.md#结构化-proc-条目)。以 `(proc_id, instance_gen, run_id, entry_id)` 确认条目身份，冷事件提交整项后替换同身份的 `EntryDelta` 投影，晚到热流不能覆盖已提交项。桌面及 iOS 在 Agent Block 中渲染这套语义，终端使用流式 `octoii proc watch [--json]`。原生 TUI 继续使用 Pty 和 `proc attach`。
+执行引用属于 `Proc`，展示引用属于 Session 内的 `Block`。Direct、Acp v2/v1 与 Builtin 在驱动边界统一产出 [RFC-0004 的 `ProcEntry`](0004-octara-display-server.md#结构化-proc-条目)。以 `(proc_id, instance_gen, run_id, entry_id)` 确认条目身份，冷事件提交整项后替换同身份的 `EntryDelta` 投影，晚到热流不能覆盖已提交项。桌面及 iOS 在 Agent Block 中渲染这套语义，终端使用流式 `octoii proc watch [--json]`。原生 TUI 继续使用 Pty 和 `proc attach`。
 
 | 层次 | 承载路径 | 适用对象与内容 |
 | --- | --- | --- |
@@ -581,7 +581,7 @@ pub trait StructuredSurface {
    - **① OS 底座引导**（仅 `ProcKind::Agent`）→ **② 项目与记忆规则**（`AGENTS.md` / `Memory` / `SKILL.md`）→ **③ 角色正文** → **④ 交接上下文**（`Handoff`）。
    - **硬约束**：严禁覆写外部 Agent 官方系统提示词，严禁修改 `~/.claude` / `~/.gemini`；按驱动声明的 `native_context_files` 去重，避免重复注入。
 4. **双层权限交集（`OS Ceiling ∩ Driver Native Mode`）**：
-   - **OS 侧（硬强制）**：所有 `Syscall` 入口严格受 `Gate`（`AccessMode ∩ Workspace Grants ∩ Spawner Fence`）约束；`depth = 0 → 1` 派生强制 `child.access_mode <= caller.access_mode`，`depth = 1` 硬禁 `proc.spawn`。
+   - **OS 侧（硬强制）**：所有 `Syscall` 入口严格受 `Gate`（`AccessMode ∩ Workspace Grants ∩ Spawner Fence`）约束；派生强制 `child.access_mode <= caller.access_mode`，按剩余并发、深度和祖先树累计次数衰减配额。
    - **驱动原生侧（诚实边界 + 拒绝降级启动）**：`Direct`/`Acp` 将 `(AccessMode, WorkMode)` 精确映射为原生模式，不支持即 `Reject`；`Pty` 的文件/网络隔离由宿主 `octoii-sandbox`（Seatbelt / Landlock / Seccomp）兜底——**当某委派任务显式要求文件或网络隔离而宿主无法落实该隔离时，必须拒绝启动该任务**；人类主动启动未沙盒化本地 `Pty` 时在 UI 诚实标注 `Host-Native (Unsandboxed)`。
    - **跨 `Proc` 输入与接管重裁决**：向更高权限 `Proc` 发送 `proc.send` / `send_keys` 或接管其 PTY `Controller` 时，必须在效果边界重新经过 `Gate` 裁决，防止低权 Agent 通过向高权终端敲命令完成提权。
 
@@ -600,11 +600,11 @@ pub trait StructuredSurface {
 
 ### 5.6 驱动原生子 Agent 禁用机制（诚实能力位 + 可选提示词引导）
 
-为了守住 **「Octoii 内最多 1 层派生（`depth <= 1`），并尽可能将受管驱动的内部子代理收口到 `octoii proc.spawn`」**，采用零新增类型的极简机制，并严格诚实界定边界：
+受管驱动通过 `octoii proc spawn` 使用 [RFC-0007 的 ProcBudget](0007-browser-and-headless-operations.md#52-两个内核值对象procbudget-与-procisolation)。驱动的原生子代理能力按下列方式确认。
 
 1. **驱动层默认禁用（内核零厂商工具名硬编码）**：
    - 凡是 Octoii 托管的 `ProcKind::Agent`，各驱动默认禁用其内部子 Agent，具体实现完全收口在驱动/方言内部（优先启动屏蔽、兜底必经事前回调拒批）：
-     - **`Builtin`**：`Registrar` 不注册独立内部子代理工具；`depth == 1` 不授予任何新建执行者能力；
+     - **`Builtin`**：`Registrar` 不注册独立内部子代理工具；新建执行者受 `ProcBudget` 和 `Spawn` 能力约束；
      - **`Direct` · Claude Code**：启动 argv 注入 `--disallowedTools`（屏蔽 `Agent` / `Task` 等原生子代理）+ `stream-json` 权限回调兜底拒批；
      - **`Direct` · Codex**：按实测 CLI/app-server 版本关闭官方 `multi_agent` / 子代理配置开关，并在协议层拒批对应工具；
      - **`Acp`（含 `agy acp` / `opencode` 等）**：在 `AcpDialect` / `driver.toml` 中通过启动参数 / `configOptions` 屏蔽；若仅依赖协议权限回调，仅当该方言/版本经实测确认每次内部委派必经事前权限请求时才视为硬拦截；
@@ -614,8 +614,8 @@ pub trait StructuredSurface {
    - **`false` 的精确边界**：通用 `Pty`（以及未通过上述验证的外部驱动）默认上报 `false`。此时 `Gate` 依然严格约束该主体创建**登记在 Octoii 的 `Proc`** 深度与 `ProcToken` 权限，但**不宣称能拦截外部 CLI 内部黑盒调用**；凡任务显式要求硬隔离原生委派或精确子任务预算时，直接拒绝准入（Fail-Closed）；人类显式启动的通用 `Pty` 则按已知边界的宿主本地程序运行。
 3. **1 段可选引导词（复用 `AgentInjection.skill_prompt: Option<String>`）**：
    - 挂在 §5.4 Layer ① OS 底座引导中，**默认开启、允许关闭或自定义**（遵守严禁覆写外部 Agent 官方系统提示词约束）：
-     - **`depth == 0`**：引导需要并行、分工或切换模型时统一调用 `octoii proc.spawn`，不要使用内置子代理；
-     - **`depth == 1`**：告知作为派生执行者直接独立完成任务，不再委派子进程；
+     - **仍有派生预算**：引导需要并行、分工或切换模型时调用 `octoii proc spawn`，不要使用内置子代理；
+     - **派生预算耗尽**：告知执行者复用已获授权的空闲子进程，或直接完成任务；
      - **`skill_prompt = None` 绝不改变任何安全准入结果**（提示词只做协作导流，不替代硬能力位校验）。
 
 ---
@@ -649,7 +649,7 @@ pub trait StructuredSurface {
 | **`Pty`** | 注入环境变量 `OCTOII_PROC_ID`、`OCTOII_SESSION_ID`、`OCTOII_SOCK`、`OCTOII_TOKEN` + 开场 `--skill` 引导 | 直接执行 `octoii proc/artifact/memory/ui ...` CLI 或 `octoii exec "<js/ts>"` |
 
 > **安全边界硬规则**：
-> 1. **`Pty` 的安全主体是能接触到 `OCTOII_TOKEN` 的整个进程树**（含其派生的 `npm install`、`build.rs`、`pytest` 等任意子进程），而非仅内核通过 `proc.spawn` 创建的逻辑子进程。
+> 1. **`Pty` 的安全主体是能接触到 `OCTOII_TOKEN` 的整个进程树**（含其派生的 `npm install`、`build.rs`、`pytest` 等任意子进程），而非仅内核通过 `octoii proc spawn` 创建的逻辑子进程。
 > 2. 因此 `Pty` 令牌必须按**目标资源、动作集合、期限与 `instance_gen` 严格衰减**：默认仅授予最小安全子集（自身 `Session` 的 `artifact`、`session(read_self)`、`ui(open)`、自身及自身派生 `proc` 的只读查询），**默认禁止全局 `memory:read`、`ui:shot`、修改配置与向其他高权 `Proc` 注入输入**；扩展能力须由宿主显式授予，角色文件无权自授。
 > 3. **单控源 `octoii-term-holder` 鉴权**：holder **仅接受 `octoii-daemon` 的唯一受认证控制连接**（`HolderAuthToken` 托管于宿主安全存储用于重启认领），所有 Viewer / `Injector` 均经 daemon 接入并过 `Gate`，绝不开放多客户端直连 holder；强隔离场景叠加 `octoii-sandbox` 阻断子进程访问 holder 路径。
 > 4. **跨机转发强制携带 `origin_fence`**：无论 `AccessMode` 为何（包括 `AccessMode::Full`），跨机接收方逐次校验原始调用者上限、`origin_fence`、目标端 grant、本机 `workspace_registration + generation`、会话 challenge 与精确 `action_digest`。
@@ -755,5 +755,5 @@ Slice 3 同时验证三类结构化驱动的 Proc 条目同形、冷热重放去
 - Slice 1 优先落地「外部终端 + Octara Stage 视觉伴随窗（1 个受控 Artifact + `AnchoredDraft` 回流）」；Slice 4 补齐 Octara 内置 GPU 真 VT 终端窗格与全混合图层 `ui shot`，全程共享同一套 `octoii-term` 与 `ProcKernel` 底座。
 
 ### D-7：扁平 `Proc` 模型、最多 1 层派生与原生子 Agent 禁用机制
-- **扁平模型 + 统一 `CallerPrincipal` 准入**：`Session` 内所有 `Proc` 平级归属 `Session`，只读来源 `spawned_by: Option<ProcId>` 永远由 `Kernel` 根据已认证主体写入（无令牌连接 Fail-Closed）；所有新建执行者路径共享同一能力校验（`depth = 1` 不具备新建执行者能力，常规 `schedule` 只唤醒原 `Proc`）；强杀 `depth = 0` 通过单 writer 串行化的 `kill --cascade` 连带止损派生活跃 `Agent`。
+- **扁平模型 + 统一 `CallerPrincipal` 准入**：`Session` 内所有 `Proc` 平级归属 `Session`，只读来源 `spawned_by: Option<ProcId>` 永远由 `Kernel` 根据已认证主体写入（无令牌连接 Fail-Closed）；所有新建执行者路径共享同一能力校验（常规 `schedule` 只唤醒原 `Proc`）。`proc stop --cascade` 通过单 writer 串行化，按血缘停止活跃子孙。
 - **驱动原生子 Agent 禁用（诚实能力位 + 可选提示词）**：托管 `Agent` 默认在驱动层禁用内部子 Agent，通过 `DriverCaps.blocks_native_subagents: bool` 诚实上报当前启动版本/配置/模式是否已通过首条输入前验证（`resume`/`configure` 重验）；`false` 时不宣称拦截外部 CLI 内部黑盒，要求硬隔离或精确子任务预算的委派直接拒绝准入；`AgentInjection.skill_prompt: Option<String>` 仅作可选协作引导，不影响准入裁决。

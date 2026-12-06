@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use octoii_core::{DriverKind, GateError, HostId, ProcInstance, ProcRecord, ProcState};
+use octoii_core::{GateError, HostId, ProcInstance, ProcRecord, ProcState};
 use octoii_storage::{InboxEntry, LeaseGuard, ReadView, StoreKey, Volume, WriteOp};
 use serde::{Deserialize, Serialize};
 
@@ -29,20 +29,24 @@ fn launch_key(target: ExecTarget) -> Bytes {
     .encode()
 }
 
-pub(crate) async fn launch_digest(
+pub(super) async fn remote_launch(
     view: &impl ReadView,
     target: ExecTarget,
     authority: ExecAuthority,
-) -> Result<[u8; 32]> {
+) -> Result<(u64, [u8; 32])> {
     let encoded = view
         .get(&launch_key(target))
         .await?
         .ok_or(GateError::Unauthorized)?;
     let reserved: LaunchReservation = decode(&encoded)?;
-    if reserved.target != target || reserved.authority != authority {
+    if reserved.target != target
+        || reserved.authority.writer != authority.writer
+        || reserved.authority.writer_generation != authority.writer_generation
+        || reserved.authority.lease_epoch > authority.lease_epoch
+    {
         return Err(GateError::Unauthorized.into());
     }
-    Ok(reserved.action_digest)
+    Ok((reserved.authority.lease_epoch, reserved.action_digest))
 }
 
 fn exit_key(target: ExecTarget) -> Bytes {
@@ -56,6 +60,24 @@ fn exit_key(target: ExecTarget) -> Bytes {
 }
 
 impl StateStore {
+    pub(crate) async fn remote_launch_for_stop(
+        &self,
+        fence: OriginFence,
+    ) -> Result<(u64, [u8; 32])> {
+        let volume = Volume::Session(fence.target.session.0);
+        let view = self.volumes.open_view(volume).await?;
+        let authority = view
+            .get(&StoreKey::Authority.encode())
+            .await?
+            .ok_or(GateError::Unauthorized)?;
+        if decode::<ExecAuthority>(&authority)? != fence.authority
+            || view.cursor().epoch() != fence.authority.lease_epoch
+        {
+            return Err(GateError::Expired.into());
+        }
+        remote_launch(&view, fence.target, fence.authority).await
+    }
+
     /// Reserve the exact outbound action while its canonical Proc and writer epoch agree.
     pub(crate) async fn reserve_remote_launch(
         &self,
@@ -86,7 +108,7 @@ impl StateStore {
         let record: ProcRecord = decode(&record)?;
         if record.instance() != target.instance
             || record.host != target.executor
-            || record.driver != DriverKind::RemoteCommand
+            || !record.driver.is_remote()
             || record.state != ProcState::Starting
         {
             return Err(GateError::StaleInstance.into());
@@ -157,7 +179,7 @@ pub(crate) async fn consume_exit(
     if record.instance() != target.instance
         || record.host != sender
         || record.session_id != target.session
-        || record.driver != DriverKind::RemoteCommand
+        || !record.driver.is_remote()
     {
         return Ok(false);
     }

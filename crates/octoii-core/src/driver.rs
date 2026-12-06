@@ -3,7 +3,7 @@ use std::{path::PathBuf, rc::Rc};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Capability, FinishedRun, GateError, ProcFuture, ProcId, ProcInstance, ProcToken,
+    Capability, FinishedRun, GateError, ProcBudget, ProcFuture, ProcId, ProcInstance, ProcToken,
     ScreenSnapshot, SessionId, SpawnRequest, SyscallHandler, ViewerId, ViewerRole, WorkspaceId,
 };
 
@@ -19,6 +19,7 @@ pub enum DriverKind {
     Direct { provider: DirectProvider },
     Builtin,
     RemoteCommand,
+    RemoteTerminal,
 }
 
 impl Default for DriverKind {
@@ -30,6 +31,10 @@ impl Default for DriverKind {
 impl DriverKind {
     pub fn has_entries(&self) -> bool {
         matches!(self, Self::Acp { .. } | Self::Direct { .. } | Self::Builtin)
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Self::RemoteCommand | Self::RemoteTerminal)
     }
 }
 
@@ -115,12 +120,13 @@ pub enum SkillPrompt {
 }
 
 impl SkillPrompt {
-    pub fn assemble(&self, depth: u8) -> Option<String> {
+    pub fn assemble(&self, budget: &ProcBudget) -> Option<String> {
         match self {
             Self::Disabled => None,
             Self::Custom(text) => Some(text.clone()),
-            Self::Default if depth == 0 => Some("Use octoii proc spawn for delegation. Run octoii --skill for the host tools and scope.".into()),
-            Self::Default => Some("You are a derived process. Complete the assigned task without creating other executors. Run octoii --skill for the host tools and scope.".into()),
+            Self::Default if budget.max_depth > 0 && budget.max_concurrent_children > 0
+                && budget.max_total_spawns > 0 => Some("Use octoii proc spawn for delegation within your Proc budget. Run octoii --skill for the host tools and scope.".into()),
+            Self::Default => Some("Complete the assigned task within your Proc budget. Run octoii --skill for the host tools and scope.".into()),
         }
     }
 }

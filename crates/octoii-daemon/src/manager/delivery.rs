@@ -177,11 +177,20 @@ impl State {
             )
             .await;
         for exit in exits {
-            if let Err(error) = self
+            match self
                 .kernel
                 .transition(exit.instance, exit.status, exit.exited_ms)
             {
-                tracing::warn!(%error, proc = %exit.instance.proc_id, "remote exit projection could not advance");
+                Ok(()) => {
+                    if self.changes.receiver_count() != 0
+                        && let Ok(record) = self.kernel.proc(exit.instance)
+                    {
+                        let _ = self.changes.send(record.clone());
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, proc = %exit.instance.proc_id, "remote exit projection could not advance");
+                }
             }
         }
         if let Err(error) = result {
@@ -272,7 +281,7 @@ impl State {
                     && self.kernel.proc(input.target)?.state == ProcState::Idle
                 {
                     let text = input.text.as_deref().unwrap_or(WAKE_INPUT);
-                    self.start_queued_run(input.target, text, now_ms, Some(&message))
+                    self.start_queued_run(input.target, text, now_ms, Some(&message), false)
                         .await?;
                 }
             }

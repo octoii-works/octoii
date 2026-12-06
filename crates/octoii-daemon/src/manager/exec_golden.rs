@@ -28,7 +28,7 @@ async fn authenticated_remote_exit_converges_after_origin_restart() {
     tokio::task::LocalSet::new()
         .run_until(tokio::time::timeout(
             Duration::from_secs(45),
-            exec_journey(),
+            Box::pin(exec_journey()),
         ))
         .await
         .expect("remote exec journey timed out");
@@ -205,24 +205,34 @@ async fn exec_journey() {
         let inbound = inbound.clone();
         let receiver_runtime = receiver_runtime.clone();
         async move {
-            receiver_runtime
-                .receive_exec(inbound.accept().await.unwrap())
-                .await
+            let mut peers = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    connection = inbound.accept() => {
+                        let Ok(connection) = connection else { break };
+                        let runtime = receiver_runtime.clone();
+                        peers.spawn_local(async move { runtime.receive_exec(connection).await });
+                    }
+                    Some(_) = peers.join_next() => {}
+                }
+            }
         }
     });
 
     let SyscallReply::Spawned(proc) = call(
         &origin_runtime,
-        Syscall::SpawnRemote {
+        Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
             session,
             executor: ProcHost::Name("vps".into()),
             checkout: receiver_workspace.clone(),
+            name: Some("receiver".into()),
+            initial_pty_size: None,
             command: vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "while [ ! -f finish ]; do /bin/sleep 0.05; done; exit 37".into(),
+                "printf remote-out; printf remote-err >&2; while [ ! -f finish ]; do /bin/sleep 0.05; done; exit 37".into(),
             ],
-        },
+        }),
     )
     .await
     else {
@@ -230,11 +240,25 @@ async fn exec_journey() {
     };
     assert_eq!(proc.host, receiver_id);
     assert_eq!(proc.state, ProcState::Running);
-    let target: ProcRef = format!("vps/{}", proc.display_ref).parse().unwrap();
+    let target: ProcRef = "vps/receiver".parse().unwrap();
     assert_eq!(
         proc.instance(),
         get(&origin_runtime, target.clone()).await.instance()
     );
+    let SyscallReply::Pipe(read) = call(
+        &origin_runtime,
+        Syscall::Read {
+            target: target.clone(),
+            since: Some(0),
+            history_lines: 0,
+        },
+    )
+    .await
+    else {
+        panic!("expected authenticated pipe output");
+    };
+    assert_eq!(read.stdout.bytes, b"remote-out");
+    assert_eq!(read.stderr.bytes, b"remote-err");
     outbound.close().await;
     drop(origin_runtime);
 
@@ -285,7 +309,7 @@ async fn exec_journey() {
             };
             break ExecExit::verify(&entry.payload, receiver_id).unwrap();
         }
-        sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(signed_exit.target.instance, proc.instance());
     assert_eq!(signed_exit.target.volume, volume.0);
@@ -295,17 +319,32 @@ async fn exec_journey() {
     let store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
-    let restarted = ProcManager::open_with_store(&origin, origin_socket, None, store)
+    let mut restarted = ProcManager::open_with_store(&origin, origin_socket, None, store)
         .await
         .unwrap();
     assert_eq!(
         get(&restarted, target.clone()).await.state,
         ProcState::Running
     );
-    restarted.tick().await;
-    let settled = get(&restarted, target).await;
-    assert_eq!(settled.instance(), proc.instance());
-    assert_eq!(settled.state, ProcState::Exited { code: Some(37) });
+    let (reply, ()) = tokio::join!(
+        call(
+            &restarted,
+            Syscall::Wait {
+                targets: vec![target],
+                mode: WaitMode::All,
+                timeout_ms: Some(5_000),
+            }
+        ),
+        restarted.tick(),
+    );
+    let SyscallReply::Waited(waited) = reply else {
+        panic!("expected remote wait outcome");
+    };
+    assert_eq!(waited.processes[0].instance(), proc.instance());
+    assert_eq!(
+        waited.processes[0].state,
+        ProcState::Exited { code: Some(37) }
+    );
     assert!(
         probe
             .open_view(volume)
@@ -316,8 +355,92 @@ async fn exec_journey() {
             .unwrap()
             .is_empty()
     );
+    let outbound = ExecEndpoint::bind(&origin, vec![]).await.unwrap();
+    restarted.install_exec_endpoint(outbound.clone());
+    verify_pipe_and_pty_stop(&restarted, session, &receiver_workspace).await;
+    super::remote_terminal_golden::exercise(
+        &restarted,
+        &origin,
+        &receiver,
+        session,
+        workspace,
+        &receiver_workspace,
+    )
+    .await;
+    outbound.close().await;
     inbound.close().await;
     listener.abort();
+}
+
+async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, checkout: &Path) {
+    let mut commands = Vec::new();
+    for (name, initial_pty_size) in [
+        ("stop-pipe", None),
+        ("stop-pty", Some(PtySize { rows: 24, cols: 80 })),
+    ] {
+        let command = if initial_pty_size.is_some() {
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "while [ ! -f keep-pty ]; do /bin/sleep 0.05; done; printf surviving > still-running; /bin/sleep 60".into(),
+            ]
+        } else {
+            vec!["/bin/sleep".into(), "60".into()]
+        };
+        let SyscallReply::Spawned(proc) = call(
+            runtime,
+            Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+                session,
+                executor: ProcHost::Name("vps".into()),
+                checkout: checkout.to_owned(),
+                name: Some(name.into()),
+                initial_pty_size,
+                command,
+            }),
+        )
+        .await
+        else {
+            panic!("expected remote command")
+        };
+        assert_eq!(proc.state, ProcState::Running);
+        commands.push((
+            format!("vps/{name}").parse::<ProcRef>().unwrap(),
+            proc.instance(),
+        ));
+    }
+    for (target, instance) in &commands {
+        let stop = || Syscall::Stop {
+            target: target.clone(),
+            cascade: Cascade::No,
+        };
+        let SyscallReply::Stopped(stopped) = call(runtime, stop()).await else {
+            panic!("expected a stop receipt")
+        };
+        assert_eq!(stopped, [*instance]);
+        assert_eq!(
+            get(runtime, target.clone()).await.state,
+            ProcState::Exited { code: None }
+        );
+        let SyscallReply::Stopped(again) = call(runtime, stop()).await else {
+            panic!("expected terminal retry state")
+        };
+        assert!(again.is_empty());
+        if *instance == commands[0].1 {
+            assert_eq!(
+                get(runtime, commands[1].0.clone()).await.state,
+                ProcState::Running
+            );
+            fs::write(checkout.join("keep-pty"), []).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while fs::read(checkout.join("still-running")).as_deref().ok() != Some(b"surviving")
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("stopping the pipe must leave the remote PTY process running");
+        }
+    }
 }
 
 async fn register(runtime: &ProcManager, path: PathBuf, id: WorkspaceId) {

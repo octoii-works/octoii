@@ -26,7 +26,7 @@ struct ProbeTerminal<'a>(&'a Fixture);
 
 impl Drop for ProbeTerminal<'_> {
     fn drop(&mut self) {
-        let _ = self.0.output(&["proc", "kill", "native-stage"]);
+        let _ = self.0.output(&["proc", "stop", "native-stage"]);
     }
 }
 
@@ -142,7 +142,7 @@ fn window_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
             .spawn()
             .unwrap(),
     );
-    fixture.wait_success(&["proc", "ls"]);
+    fixture.wait_success(&["proc", "list"]);
     let session = fixture.run(&[
         "session",
         "create",
@@ -157,7 +157,7 @@ fn window_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
         "spawn",
         "--session",
         session,
-        "--alias",
+        "--name",
         "native-stage",
         "--",
         "/bin/sh",
@@ -197,7 +197,7 @@ fn window_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
         session,
         "--kind",
         "agent",
-        "--alias",
+        "--name",
         "focus-probe",
         "--",
         "/bin/sh",
@@ -234,10 +234,12 @@ fn window_exports_a_real_native_artifact_and_closing_display_keeps_the_pty() {
     assert!(!fixture.profile.join("escape.png").exists());
     desktop.0.kill().unwrap();
     desktop.0.wait().unwrap();
+    let rows: Vec<octoii_core::ProcRecord> =
+        serde_json::from_str(&fixture.run(&["proc", "list", "--session", session, "--json"]))
+            .unwrap();
     assert!(
-        fixture
-            .run(&["proc", "get", "native-stage"])
-            .contains("Running")
+        rows.iter()
+            .any(|row| row.id.to_string() == proc && row.state == octoii_core::ProcState::Running)
     );
 }
 

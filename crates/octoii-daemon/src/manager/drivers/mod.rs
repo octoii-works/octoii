@@ -7,6 +7,8 @@ pub(crate) mod profiles;
 pub(crate) mod pty;
 mod remote_origin;
 pub(super) mod remote_receiver;
+mod remote_stop;
+pub(crate) mod remote_terminal;
 pub(crate) mod terminal;
 pub use pty::run_term_holder_entry;
 #[cfg(feature = "harnesses")]
@@ -47,6 +49,7 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_RUN_BYTES: usize = 512 * 1024;
 pub(crate) const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
+#[derive(Clone)]
 pub(crate) enum Launch {
     Builtin(Option<(Arc<Models>, String)>),
     #[cfg(feature = "harnesses")]
@@ -80,7 +83,7 @@ pub(crate) fn prepare(
     principal: &CallerPrincipal,
     request: &SpawnRequest,
 ) -> Result<Launch> {
-    if !principal.is_human() {
+    if !principal.is_human() && request.driver != DriverKind::Builtin {
         return Err(GateError::Unauthorized.into());
     }
     if request.kind != ProcKind::Agent
@@ -88,7 +91,7 @@ pub(crate) fn prepare(
             && (request.access_mode != AccessMode::Full || request.work_mode != WorkMode::Execute))
         || request.initial_pty_size.is_some()
         || !request.env_overrides.is_empty()
-        || !request.granted_caps.is_empty()
+        || (request.driver != DriverKind::Builtin && !request.granted_caps.is_empty())
         || matches!(request.skill_prompt, SkillPrompt::Custom(_))
     {
         return Err(GateError::Unsupported("structured driver launch policy".into()).into());
@@ -141,11 +144,38 @@ pub(crate) struct Turn {
 pub(crate) struct Session {
     surface: Box<dyn StructuredSurface<Turn = Turn>>,
     pub(super) model: Option<BuiltinModel>,
+    pub(super) native_session_id: Option<String>,
+    pub(super) handoff: Option<String>,
+    #[cfg(feature = "harnesses")]
+    restart: Option<Box<(Launch, StructuredLaunch)>>,
 }
 
 impl Session {
     pub(super) fn is_closed(&self) -> bool {
         self.surface.is_closed()
+    }
+
+    async fn fresh(mut self) -> Result<Self> {
+        self.handoff = None;
+        #[cfg(feature = "harnesses")]
+        if let Some(restart) = self.restart.take() {
+            let (launch, spec) = *restart;
+            let previous = if matches!(launch, Launch::Direct(_)) {
+                self.native_session_id.take()
+            } else {
+                None
+            };
+            let (session, _) = launch.spawn(spec).await?;
+            if previous.is_some() && previous == session.native_session_id {
+                return Err(GateError::Unsupported(
+                    "provider returned the previous session during a fresh reset".into(),
+                )
+                .into());
+            }
+            drop(self);
+            return Ok(session);
+        }
+        Ok(self)
     }
 }
 
@@ -205,7 +235,7 @@ pub(crate) enum StructuredProc {
     },
     Idle(Session),
     Running {
-        task: Task<(Session, Option<FinishedRun>)>,
+        task: Task<(Option<Session>, Option<FinishedRun>)>,
         dispatch: PendingDispatch,
         live: LiveRun,
         model: Option<BuiltinModel>,
@@ -222,6 +252,11 @@ impl<T> Task<T> {
     pub(crate) async fn finish(mut self) -> Result<T> {
         (&mut self.0).await.map_err(host_error)
     }
+
+    pub(super) async fn cancel(mut self) {
+        self.0.abort();
+        let _ = (&mut self.0).await;
+    }
 }
 
 impl<T> Drop for Task<T> {
@@ -230,15 +265,20 @@ impl<T> Drop for Task<T> {
     }
 }
 
-pub(crate) fn start_run(
+pub(super) struct RunInput {
+    pub(super) prompt: String,
+    pub(super) previous: Option<String>,
+    pub(super) fresh: bool,
+}
+
+pub(super) fn start_run(
     mut session: Session,
     dispatch: DispatchId,
-    prompt: String,
-    previous: Option<String>,
+    input: RunInput,
     tools: ToolGateway,
     approval: Option<ApprovalDispatchGate>,
     live: Publisher,
-) -> Task<(Session, Option<FinishedRun>)> {
+) -> Task<(Option<Session>, Option<FinishedRun>)> {
     let run = RunId(hex::encode(dispatch.0));
     Task(tokio::task::spawn_local(async move {
         if let Some(approval) = approval
@@ -246,13 +286,31 @@ pub(crate) fn start_run(
         {
             tracing::debug!(%error, "Mobile approval lost permission before provider submission");
             return (
-                session,
+                Some(session),
                 Some(FinishedRun {
                     entries: Vec::new(),
                     status: NoticeKind::Expired,
                 }),
             );
         }
+        if input.fresh {
+            session = match session.fresh().await {
+                Ok(session) => session,
+                Err(error) => {
+                    tracing::warn!(%error, "could not open a fresh provider session");
+                    return (None, None);
+                }
+            };
+        }
+        let prompt = match session.handoff.take() {
+            Some(context) if session.model.is_none() => {
+                format!(
+                    "Previous task handoff:\n{context}\n\nCurrent task:\n{}",
+                    input.prompt
+                )
+            }
+            _ => input.prompt,
+        };
         // A failed dispatch or disconnected peer says nothing about whether
         // external effects happened. Do not reuse that session automatically.
         let result = tokio::time::timeout(
@@ -261,7 +319,7 @@ pub(crate) fn start_run(
                 id: run,
                 dispatch,
                 prompt,
-                previous,
+                previous: input.previous,
                 tools,
                 live,
             }),
@@ -269,7 +327,7 @@ pub(crate) fn start_run(
         .await
         .ok()
         .filter(|run| fits_cold_log(&run.entries));
-        (session, result)
+        (Some(session), result)
     }))
 }
 
@@ -285,9 +343,17 @@ fn fits_cold_log(entries: &[ProcEntry]) -> bool {
     })
 }
 
+#[derive(Clone, Default)]
+pub(super) struct Continuation {
+    pub(super) native: Option<String>,
+    pub(super) handoff: Option<String>,
+}
+
+#[derive(Clone)]
 pub(crate) struct StructuredLaunch {
     request: SpawnRequest,
     workspace: WorkspaceRegistration,
+    continuation: Continuation,
     #[cfg(feature = "harnesses")]
     admission: DriverAdmission,
     #[cfg(feature = "harnesses")]
@@ -300,9 +366,29 @@ impl ProcDriver for Launch {
     type Error = RpcError;
 
     async fn spawn(self, launch: StructuredLaunch) -> Result<Self::Handle> {
+        if launch.continuation.native.is_some()
+            && (!cfg!(feature = "harnesses")
+                || !matches!(launch.request.driver, DriverKind::Direct { .. }))
+        {
+            return Err(GateError::Unsupported(
+                "native continuation requires a Direct driver".into(),
+            )
+            .into());
+        }
+        #[cfg(feature = "harnesses")]
+        let restart = (!matches!(self, Self::Builtin(_))).then(|| {
+            Box::new((
+                self.clone(),
+                StructuredLaunch {
+                    continuation: Continuation::default(),
+                    ..launch.clone()
+                },
+            ))
+        });
         let StructuredLaunch {
             request: _request,
             workspace,
+            continuation,
             #[cfg(feature = "harnesses")]
             admission,
             #[cfg(feature = "harnesses")]
@@ -321,6 +407,10 @@ impl ProcDriver for Launch {
                     Session {
                         surface: Box::new(session),
                         model,
+                        native_session_id: None,
+                        handoff: continuation.handoff,
+                        #[cfg(feature = "harnesses")]
+                        restart: None,
                     },
                     BuiltinSession::caps(),
                 ))
@@ -329,29 +419,41 @@ impl ProcDriver for Launch {
             Launch::Acp => acp_stdio::open(&_request, &workspace, admission, mcp)
                 .await
                 .map(|(session, caps)| {
+                    let native_session_id = Some(session.native_session_id());
                     (
                         Session {
                             surface: Box::new(session),
                             model: None,
+                            native_session_id,
+                            handoff: continuation.handoff,
+                            restart,
                         },
                         caps,
                     )
                 }),
             #[cfg(feature = "harnesses")]
             Launch::Direct(account) => {
-                let session = tokio::time::timeout(
-                    SESSION_TIMEOUT,
-                    DirectSession::open(account, &workspace.root, mcp),
-                )
-                .await
-                .map_err(host_error)??;
+                let (session, handoff) = tokio::time::timeout(SESSION_TIMEOUT, async {
+                    if let Some(native) = continuation.native {
+                        match DirectSession::open(account.clone(), &workspace.root, mcp.clone(), Some(native)).await {
+                            Ok(session) => return Ok((session, None)),
+                            Err(error) => tracing::debug!(%error, "native continuation unavailable; opening an independent provider context"),
+                        }
+                    }
+                    DirectSession::open(account, &workspace.root, mcp, None).await.map(|session| (session, continuation.handoff))
+                }).await.map_err(host_error)??;
+                let native_session_id = Some(session.native_session_id());
                 Ok((
                     Session {
                         surface: Box::new(session),
                         model: None,
+                        native_session_id,
+                        handoff,
+                        restart,
                     },
                     DriverCaps {
                         structured_events: true,
+                        native_resume: true,
                         ..DriverCaps::default()
                     },
                 ))
@@ -360,11 +462,12 @@ impl ProcDriver for Launch {
     }
 }
 
-pub(crate) fn start(
+pub(super) fn start(
     launch: Launch,
     mut request: SpawnRequest,
     workspace: WorkspaceRegistration,
     admission: DriverAdmission,
+    continuation: Continuation,
     #[cfg(feature = "harnesses")] mcp: Option<octoii_harness_core::McpStdio>,
 ) -> StructuredProc {
     let input = request.initial_input.take();
@@ -373,6 +476,7 @@ pub(crate) fn start(
             .spawn(StructuredLaunch {
                 request,
                 workspace,
+                continuation,
                 #[cfg(feature = "harnesses")]
                 admission,
                 #[cfg(feature = "harnesses")]

@@ -1,0 +1,83 @@
+use octoii_core::{
+    CallerPrincipal, Cascade, GateError, Operation, ProcRef, ProcState, SyscallReply,
+};
+use octoii_sandbox::remote::{ManagedState, RemoteRequest, RemoteResponse};
+
+use crate::manager::{ProcManager, Result, host_error};
+
+use super::remote_origin::exchange_reply;
+
+impl ProcManager {
+    pub(crate) async fn stop_proc(
+        &self,
+        principal: &CallerPrincipal,
+        target: &ProcRef,
+        cascade: Cascade,
+    ) -> Result<SyscallReply> {
+        let mut state = self.state.lock().await;
+        let now_ms = self.now();
+        let instance = state.resolve(principal, target, Operation::KillProc, now_ms)?;
+        let executor = state.kernel.proc(instance)?.host;
+        if executor == state.kernel.host() {
+            return state.stop(principal, target, cascade, now_ms).await;
+        }
+        if !principal.is_human() {
+            return Err(GateError::Unauthorized.into());
+        }
+        if state.kernel.proc(instance)?.state.is_terminal() {
+            return Ok(SyscallReply::Stopped(Vec::new()));
+        }
+        let endpoint = self
+            .exec_endpoint()
+            .ok_or_else(|| GateError::Unsupported("remote exec endpoint is unavailable".into()))?;
+        state.ensure_writer()?;
+        let old = state.kernel.snapshot();
+        let mut next = state.kernel.clone();
+        let accepted = next.begin_stop(principal, instance, cascade, now_ms)?;
+        if accepted != [instance] {
+            return Err(
+                GateError::Unsupported("remote stop requires a standalone command".into()).into(),
+            );
+        }
+        state.publish(&old, next).await?;
+        drop(state);
+
+        let mut connection = endpoint.dial(executor).await.map_err(host_error)?;
+        let (fence, request) = {
+            let state = self.state.lock().await;
+            let record = state.kernel.proc(instance)?;
+            if matches!(record.state, ProcState::Exited { .. }) {
+                return Ok(SyscallReply::Stopped(vec![instance]));
+            }
+            if !state.kernel.is_stopping(instance) || record.state.is_terminal() {
+                return Err(GateError::InvalidTransition.into());
+            }
+            let fence = state.remote_fence(instance, self.now()).await?;
+            let (epoch, action_digest) = state.store.remote_launch_for_stop(fence).await?;
+            let request = RemoteRequest::Stop {
+                key: fence.target.effect_key(epoch),
+                action_digest,
+            };
+            (fence, request)
+        };
+        let reply = exchange_reply(endpoint, &mut connection, fence, 1, request).await;
+        let mut state = self.state.lock().await;
+        if matches!(state.kernel.proc(instance)?.state, ProcState::Exited { .. }) {
+            return Ok(SyscallReply::Stopped(vec![instance]));
+        }
+        let RemoteResponse::Managed(status) = reply? else {
+            return Err(host_error("invalid remote stop response"));
+        };
+        let ManagedState::Exited { exit, .. } = status.state else {
+            return Err(host_error("remote stop did not verify a process exit"));
+        };
+        state
+            .publish_remote_state(
+                fence.target,
+                ProcState::Exited { code: exit.code },
+                self.now(),
+            )
+            .await?;
+        Ok(SyscallReply::Stopped(vec![instance]))
+    }
+}

@@ -476,7 +476,10 @@ mod tests {
                 id: ProcId([number; 16]),
                 instance_gen: 1,
                 display_ref: format!("p{number}"),
-                alias: None,
+                name: None,
+                depth: 0,
+                budget: Default::default(),
+                isolation: Default::default(),
                 session_id: session.id,
                 kind: ProcKind::Agent,
                 spawned_by: None,
@@ -486,6 +489,7 @@ mod tests {
                 } else {
                     DriverKind::Builtin
                 },
+                provider_binding: None,
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::ReadOnly,
                 work_mode: WorkMode::Execute,

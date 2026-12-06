@@ -53,6 +53,38 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         view.get(&driver_key(proc, ASSISTANT_STATE)).await
     }
 
+    /// Read Builtin context at the most recent checkpoint at or before the anchor.
+    pub async fn builtin_context_at(
+        &self,
+        session: [u8; 16],
+        proc: [u8; 16],
+        anchor: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let view = self.open_view(Volume::Session(session)).await?;
+        let prefix = driver_key(proc, CHECKPOINT_PREFIX);
+        let after = anchor.checked_add(1).map(|next| checkpoint_key(proc, next));
+        let page = view
+            .scan_prefix(&prefix, ScanOrder::Desc, after.as_deref(), 1)
+            .await?;
+        if let Some(blob) = page.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob });
+        }
+        let Some((key, bytes)) = page.entries.first() else {
+            return Ok(None);
+        };
+        if !key.starts_with(&prefix)
+            || key.len() != prefix.len() + 8
+            || key > &checkpoint_key(proc, anchor)
+        {
+            return Err(invalid_operation(
+                "Builtin checkpoint is outside its anchor",
+            ));
+        }
+        Ok(decode_checkpoint(bytes)?
+            .remove(&ASSISTANT_STATE[STATE_PREFIX.len()..])
+            .map(|row| row.value))
+    }
+
     /// Include the new answer and its checkpoint in the transaction that records completion.
     pub async fn builtin_completion_ops(
         &self,
@@ -93,11 +125,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             .get(&checkpoint_key(proc, turn))
             .await?
             .ok_or_else(|| invalid_operation("Builtin checkpoint does not exist"))?;
-        let (state, trailing): (DriverState, _) = postcard::take_from_bytes(&checkpoint)
-            .map_err(|_| invalid_operation("invalid Builtin checkpoint"))?;
-        if !trailing.is_empty() || state.keys().any(Bytes::is_empty) {
-            return Err(invalid_operation("invalid Builtin checkpoint rows"));
-        }
+        let state = decode_checkpoint(&checkpoint)?;
         let prefix = driver_key(proc, STATE_PREFIX);
         let mut writes = Vec::new();
         for (key, _) in scan_state(&view, &prefix).await? {
@@ -117,6 +145,15 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         self.commit(volume, lease, Some(view.cursor()), writes)
             .await
     }
+}
+
+fn decode_checkpoint(bytes: &[u8]) -> Result<DriverState, StoreError> {
+    let (state, trailing): (DriverState, _) = postcard::take_from_bytes(bytes)
+        .map_err(|_| invalid_operation("invalid Builtin checkpoint"))?;
+    if !trailing.is_empty() || state.keys().any(Bytes::is_empty) {
+        return Err(invalid_operation("invalid Builtin checkpoint rows"));
+    }
+    Ok(state)
 }
 
 async fn read_state(view: &impl ReadView, proc: [u8; 16]) -> Result<DriverState, StoreError> {
@@ -213,6 +250,7 @@ mod tests {
         store.open_volume(volume).await.unwrap();
         let lease = store.acquire_lease(volume, 30_000).await.unwrap();
         let state = driver_key(first, b"state/context");
+        let answer = driver_key(first, ASSISTANT_STATE);
         let fresh = driver_key(first, b"state/temporary");
         let sibling_state = driver_key(sibling, b"state/context");
         let artifact = StoreKey::Artifact(b"sibling").encode();
@@ -228,11 +266,18 @@ mod tests {
                 volume,
                 &lease,
                 None,
-                vec![WriteOp::Put {
-                    key: state.clone(),
-                    value: Bytes::from_static(b"old"),
-                    blobs: vec![BlobAttach::Staged(attachment)],
-                }],
+                vec![
+                    WriteOp::Put {
+                        key: state.clone(),
+                        value: Bytes::from_static(b"old"),
+                        blobs: vec![BlobAttach::Staged(attachment)],
+                    },
+                    WriteOp::Put {
+                        key: answer.clone(),
+                        value: Bytes::from_static(b"earlier"),
+                        blobs: Vec::new(),
+                    },
+                ],
             )
             .await
             .unwrap();
@@ -252,6 +297,7 @@ mod tests {
                 None,
                 vec![
                     put(state.clone()),
+                    put(answer),
                     put(fresh.clone()),
                     put(sibling_state.clone()),
                     put(artifact.clone()),
@@ -261,6 +307,22 @@ mod tests {
             )
             .await
             .unwrap();
+        store
+            .checkpoint_builtin(session, first, 4, &lease)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.builtin_context_at(session, first, 0).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.builtin_context_at(session, first, 3).await.unwrap(),
+            Some(Bytes::from_static(b"earlier"))
+        );
+        assert_eq!(
+            store.builtin_context_at(session, first, 4).await.unwrap(),
+            Some(Bytes::from_static(b"new"))
+        );
         store.substrate.run_gc(Some(lease.volume)).await.unwrap();
         store
             .rewind_builtin(session, first, 1, &lease)

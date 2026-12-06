@@ -470,7 +470,7 @@ impl WindowState {
                                     .display_ref
                                     .rsplit_once('/')
                                     .is_some_and(|(_, handle)| handle == reference.handle)
-                                || proc.alias.as_deref() == Some(reference.handle.as_str()))
+                                || proc.name.as_deref() == Some(reference.handle.as_str()))
                     })
                 };
                 let local = if reference.host.is_none() {

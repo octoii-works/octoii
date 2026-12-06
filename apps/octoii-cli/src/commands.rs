@@ -3,7 +3,7 @@ use std::{
     ffi::OsString,
     fs::{File, OpenOptions},
     future,
-    io::{self, IsTerminal},
+    io::{self, IsTerminal, Read, Write},
     os::{
         fd::{AsRawFd, RawFd},
         unix::fs::OpenOptionsExt,
@@ -18,11 +18,11 @@ use nix::{
 };
 use octoii_client::rpc::{OctoiiClient, RpcCredential, SOCKET_NAME, TerminalFeed, TerminalTarget};
 use octoii_core::{
-    AccessMode, AccountSource, Capability, Cascade, DeliveryMode, DirectProvider, DispatchId,
-    DriverKind, DriverRequirements, GateError, HostId, ProcHost, ProcId, ProcInstance, ProcKind,
-    ProcRef, ProcToken, PtySize, ScheduleRequest, SendReceipt, SessionId, SkillPrompt,
-    SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, ViewerId,
-    ViewerRole, WorkMode, WorkspaceId,
+    AccessMode, AccountSource, Capability, Cascade, ContextMode, DirectProvider, DriverKind,
+    DriverRequirements, GateError, HostId, ProcBudget, ProcHost, ProcInstance, ProcIsolation,
+    ProcKind, ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SendReceipt, SessionId,
+    SkillPrompt, SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame,
+    TerminalKey, ViewerRole, WaitMode, WorkMode, WorkspaceId,
 };
 use serde::Serialize;
 use tokio::{
@@ -47,142 +47,101 @@ pub(crate) struct ProcArgs {
 }
 
 #[derive(Args)]
-pub(crate) struct WatchArgs {
+struct WatchArgs {
     target: ProcRef,
     #[arg(long)]
-    after: Option<u64>,
+    since: Option<u64>,
     /// Emit newline-delimited JSON even on a terminal.
     #[arg(long)]
     json: bool,
 }
 
 impl WatchArgs {
-    pub(crate) async fn run(self, directory: &Path) -> Result<()> {
-        self.follow(&client(directory).await?).await
-    }
-
     async fn follow(self, client: &OctoiiClient) -> Result<()> {
-        watch::run(client, self.target, self.after, self.json).await
+        watch::run(client, self.target, self.since, self.json).await
     }
 }
 
 #[derive(Subcommand)]
 enum ProcCommand {
-    /// Start a command or agent in a session. Prints its process ID.
-    Spawn(SpawnArgs),
-    /// Start an explicitly authorized pipe command on a paired host.
-    SpawnRemote {
-        #[arg(long)]
-        session: SessionId,
-        #[arg(long)]
-        host: ProcHost,
-        #[arg(long)]
-        checkout: PathBuf,
-        #[arg(
-            required = true,
-            trailing_var_arg = true,
-            value_name = "PROGRAM [ARGS]"
-        )]
-        command: Vec<String>,
-    },
-    /// Read the current state of an existing remote command from its execution host.
-    RefreshRemote { target: ProcRef },
-    /// List processes visible to the caller.
-    Ls {
-        #[arg(long)]
-        session: Option<SessionId>,
-    },
-    /// Inspect a process.
-    Get { target: ProcRef },
-    /// Follow structured entries and open the Inline companion on a terminal.
-    Watch(WatchArgs),
-    /// Deliver text to a process.
+    /// Start a command or agent in a Session.
+    Spawn(Box<SpawnArgs>),
+    /// Deliver text to a Proc or request approval for an exact input.
     Send {
         target: ProcRef,
-        text: String,
-        #[arg(long, value_enum, default_value = "queue")]
-        mode: SendMode,
-    },
-    /// Request mobile approval to deliver text to a process. Prints the ticket as JSON.
-    RequestApproval {
-        #[arg(value_name = "PROC")]
-        target: ProcRef,
-        /// The approver's 64-digit hexadecimal host ID.
-        #[arg(long, value_name = "HOST_ID")]
-        approver: HostId,
-        text: String,
-    },
-    /// Persist input for a local structured process in another Session.
-    Enqueue {
-        target: ProcRef,
-        text: String,
+        #[arg(required_unless_present = "stdin", conflicts_with = "stdin")]
+        text: Option<String>,
         #[arg(long)]
-        from: SessionId,
-        /// A 32-digit hex ID. Reuse it when retrying the same request.
+        stdin: bool,
+        #[arg(long = "artifact", conflicts_with = "approval_for")]
+        artifacts: Vec<String>,
         #[arg(long)]
-        id: String,
+        fresh: bool,
+        #[arg(long)]
+        wait: bool,
+        #[arg(long)]
+        json: bool,
+        #[arg(long, conflicts_with_all = ["fresh", "wait"])]
+        approval_for: Option<HostId>,
     },
-    /// Schedule a wake for the current process instance at a Unix millisecond timestamp.
-    WakeAt { target: ProcRef, at_ms: u64 },
-    /// Send keys using an active controller attachment.
-    Keys {
-        #[command(flatten)]
-        attachment: AttachmentArgs,
-        #[arg(long)]
-        owner_epoch: u64,
-        /// Enter, Escape, Backspace, or text. Prefix with text: to send a key name literally.
+    /// Wait for any or all targets to settle.
+    Wait {
         #[arg(required = true, num_args = 1..)]
-        keys: Vec<String>,
+        targets: Vec<ProcRef>,
+        #[arg(long, conflicts_with = "all")]
+        any: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long, value_name = "MILLISECONDS")]
+        timeout: Option<u64>,
+        #[arg(long)]
+        json: bool,
     },
-    /// Interrupt a process without terminating its terminal.
-    Interrupt { target: ProcRef },
-    /// Wait for a process to exit.
-    Wait { target: ProcRef },
-    /// Read the visible screen and optionally include recent scrollback.
+    /// Read structured entries or a terminal snapshot and metadata.
     Read {
         target: ProcRef,
+        #[arg(long)]
+        since: Option<u64>,
         #[arg(long, default_value_t = 0)]
         history: usize,
         #[arg(long)]
         json: bool,
+        /// Read committed settled PTY snapshots.
+        #[arg(long)]
+        snapshots: bool,
+        /// Request a settled PTY snapshot now.
+        #[arg(long, conflicts_with = "snapshots")]
+        capture: bool,
     },
-    /// Read one page of the process's durable entries as JSON.
-    Entries {
+    /// Stop the target and optionally its entire descendant tree.
+    Stop {
         target: ProcRef,
         #[arg(long)]
-        after: Option<u64>,
-    },
-    /// Publish the current screen of a PTY agent launched with snapshot sync.
-    Snapshot { target: ProcRef },
-    /// Read a page of committed PTY snapshots as JSON.
-    Snapshots {
-        target: ProcRef,
+        cascade: bool,
         #[arg(long)]
-        after: Option<u64>,
+        json: bool,
     },
-    /// Search the local index of committed entries.
-    Search { query: String },
-    /// Restore an idle Builtin Proc's private state to a completed entry sequence.
-    Rewind { target: ProcRef, checkpoint: u64 },
-    /// Follow the terminal. Press Ctrl+] to detach an interactive attachment.
+    /// Follow structured entries and open the Inline companion on a terminal.
+    Watch(WatchArgs),
+    /// Follow a live terminal. Press Ctrl+] to detach.
     Attach {
         target: ProcRef,
         #[arg(long)]
         observe: bool,
-        /// Print the attachment and subsequent frames as JSON lines.
         #[arg(long)]
         json: bool,
     },
-    /// Close an attachment by its identity and generation.
-    Detach(AttachmentArgs),
-    /// Terminate a process and optionally its spawned agents or all direct descendants.
-    Kill {
-        target: ProcRef,
-        #[arg(long, value_enum, num_args = 0..=1, require_equals = true, default_missing_value = "agents")]
-        cascade: Option<CascadeScope>,
+    /// Review and sign approval for one Session ticket.
+    Approve { ticket: String },
+    /// Review and sign denial for one Session ticket.
+    Deny { ticket: String },
+    /// List processes visible to the caller.
+    List {
+        #[arg(long)]
+        session: Option<SessionId>,
+        #[arg(long)]
+        json: bool,
     },
-    /// List configured agent profiles.
-    Agents,
 }
 
 #[derive(Args)]
@@ -205,9 +164,37 @@ struct SpawnArgs {
     #[arg(long, requires = "direct")]
     account: Option<String>,
     #[arg(long)]
-    alias: Option<String>,
-    #[arg(long, value_enum, default_value = "ask")]
-    access: SpawnAccess,
+    name: Option<String>,
+    #[arg(long, value_enum, default_value = "shared")]
+    isolation: Isolation,
+    #[arg(long)]
+    base_ref: Option<String>,
+    /// JSON object containing the requested ProcBudget.
+    #[arg(long, value_parser = parse_budget)]
+    budget: Option<ProcBudget>,
+    #[arg(long, conflicts_with_all = ["fork", "handoff"])]
+    resume: Option<ProcRef>,
+    #[arg(long, conflicts_with = "handoff")]
+    fork: Option<ProcRef>,
+    #[arg(long, requires = "fork")]
+    at_seq: Option<u64>,
+    #[arg(long)]
+    handoff: Option<ProcRef>,
+    #[arg(long, requires = "handoff")]
+    include_artifacts: bool,
+    #[arg(long, requires = "checkout")]
+    host: Option<ProcHost>,
+    #[arg(long, requires = "host")]
+    checkout: Option<PathBuf>,
+    /// Launch the command behind an authenticated remote PTY.
+    #[arg(long, requires = "host")]
+    pty: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    show: bool,
+    #[arg(long, value_enum)]
+    access: Option<SpawnAccess>,
     /// Start Builtin in read-only Plan mode.
     #[arg(long, requires = "builtin", conflicts_with_all = ["access", "command"])]
     plan: bool,
@@ -217,9 +204,15 @@ struct SpawnArgs {
     /// Require the driver to verify precise native-subagent budgeting.
     #[arg(long)]
     precise_subagent_budget: bool,
-    /// Authorize this agent to spawn one level of child processes.
+    /// Authorize this agent to spawn within its Proc budget.
     #[arg(long)]
     grant_spawn: bool,
+    /// Authorize sending ordinary input to owned descendants.
+    #[arg(long)]
+    grant_send: bool,
+    /// Authorize stopping owned descendants.
+    #[arg(long)]
+    grant_stop: bool,
     /// Allow a managed terminal agent to publish Scene blocks in its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
@@ -261,36 +254,13 @@ enum SpawnAccess {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
-enum SendMode {
-    Queue,
-    Steer,
-    Immediate,
+enum Isolation {
+    Shared,
+    Worktree,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum CascadeScope {
-    Agents,
-    All,
-}
-
-#[derive(Args)]
-struct AttachmentArgs {
-    proc_id: ProcId,
-    #[arg(long)]
-    instance_gen: u64,
-    #[arg(long)]
-    viewer: u64,
-    #[arg(long)]
-    attachment_gen: u64,
-}
-
-impl AttachmentArgs {
-    fn instance(&self) -> ProcInstance {
-        ProcInstance {
-            proc_id: self.proc_id,
-            instance_gen: self.instance_gen,
-        }
-    }
+fn parse_budget(value: &str) -> std::result::Result<ProcBudget, String> {
+    serde_json::from_str(value).map_err(|error| error.to_string())
 }
 
 impl SpawnArgs {
@@ -303,12 +273,27 @@ impl SpawnArgs {
             builtin,
             direct,
             account,
-            alias,
+            name,
+            isolation,
+            base_ref,
+            budget,
+            resume,
+            fork,
+            at_seq,
+            handoff,
+            include_artifacts,
+            host,
+            checkout,
+            pty,
+            json: _,
+            show: _,
             access,
             plan,
             block_native_subagents,
             precise_subagent_budget,
             grant_spawn,
+            grant_send,
+            grant_stop,
             grant_artifact_write,
             sync_snapshot,
             initial_input,
@@ -316,6 +301,61 @@ impl SpawnArgs {
             skill_prompt,
             command,
         } = self;
+        let isolation = match (isolation, base_ref) {
+            (Isolation::Shared, None) => ProcIsolation::Shared,
+            (Isolation::Worktree, base_ref) => ProcIsolation::Worktree { base_ref },
+            (Isolation::Shared, Some(_)) => {
+                return Err(GateError::InvalidRequest(
+                    "--base-ref requires --isolation worktree".into(),
+                )
+                .into());
+            }
+        };
+        let context = match (resume, fork, handoff) {
+            (Some(from), _, _) => ContextMode::Resume { from },
+            (_, Some(from), _) => ContextMode::Fork { from, at_seq },
+            (_, _, Some(from)) => ContextMode::Handoff {
+                from,
+                include_artifacts,
+            },
+            _ => ContextMode::Fresh,
+        };
+        if let (Some(executor), Some(checkout)) = (host, checkout) {
+            if !matches!(kind, SpawnKind::Command)
+                || isolation != ProcIsolation::Shared
+                || context != ContextMode::Fresh
+                || budget.is_some()
+                || initial_input.is_some()
+                || command.is_empty()
+                || acp
+                || builtin
+                || direct.is_some()
+                || agent.is_some()
+                || matches!(access, Some(value) if !matches!(value, SpawnAccess::Full))
+                || block_native_subagents
+                || precise_subagent_budget
+                || grant_spawn
+                || grant_send
+                || grant_stop
+                || grant_artifact_write
+                || sync_snapshot
+                || no_skill_prompt
+                || skill_prompt.is_some()
+            {
+                return Err(GateError::Unsupported(
+                    "this peer route supports host-native commands with shared isolation".into(),
+                )
+                .into());
+            }
+            return Ok(Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+                session,
+                executor,
+                checkout,
+                name,
+                command,
+                initial_pty_size: pty.then(PtySize::default),
+            }));
+        }
         let kind = match kind {
             SpawnKind::Command => ProcKind::Command,
             SpawnKind::Agent => ProcKind::Agent,
@@ -333,6 +373,8 @@ impl SpawnArgs {
                 || builtin
                 || direct.is_some()
                 || grant_spawn
+                || grant_send
+                || grant_stop
                 || grant_artifact_write
                 || sync_snapshot)
         {
@@ -342,7 +384,7 @@ impl SpawnArgs {
             )
             .into());
         }
-        let (work_mode, access_mode) = match (plan, access) {
+        let (work_mode, access_mode) = match (plan, access.unwrap_or(SpawnAccess::Ask)) {
             (true, _) => (WorkMode::Plan, AccessMode::ReadOnly),
             (false, SpawnAccess::ReadOnly) => (WorkMode::Execute, AccessMode::ReadOnly),
             (false, SpawnAccess::Ask) => (WorkMode::Execute, AccessMode::Ask),
@@ -373,7 +415,10 @@ impl SpawnArgs {
             program,
             args: command.collect(),
             kind,
-            alias,
+            name,
+            budget: budget.unwrap_or_default(),
+            isolation,
+            context,
             work_mode,
             access_mode,
             driver,
@@ -388,6 +433,8 @@ impl SpawnArgs {
             granted_caps: grant_spawn
                 .then_some(Capability::Spawn)
                 .into_iter()
+                .chain(grant_send.then_some(Capability::SendInput))
+                .chain(grant_stop.then_some(Capability::KillProcess))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                 .collect(),
             ..SpawnRequest::default()
@@ -403,188 +450,312 @@ impl SpawnArgs {
 impl ProcArgs {
     pub(crate) async fn run(self, directory: &Path) -> Result<()> {
         let client = client(directory).await?;
-        let (call, screen_json) = match self.command {
-            ProcCommand::Spawn(args) => (args.into_syscall()?, false),
-            ProcCommand::SpawnRemote {
-                session,
-                host,
-                checkout,
-                command,
-            } => (
-                Syscall::SpawnRemote {
-                    session,
-                    executor: host,
-                    checkout,
-                    command,
+        let json = match &self.command {
+            ProcCommand::Send { json, .. }
+            | ProcCommand::Wait { json, .. }
+            | ProcCommand::Read { json, .. }
+            | ProcCommand::Stop { json, .. }
+            | ProcCommand::List { json, .. } => *json,
+            ProcCommand::Spawn(args) => args.json,
+            _ => false,
+        };
+        let result = self.execute(&client).await;
+        if let Err(error) = &result
+            && let Some(gate) = remote_gate(error.as_ref())
+            && (json
+                || matches!(
+                    gate,
+                    GateError::ProcBlocked { .. } | GateError::ChildQuotaExceeded { .. }
+                ))
+        {
+            eprintln!("{}", serde_json::to_string(gate)?);
+            return Err(Box::new(crate::CommandExit(
+                if matches!(gate, GateError::ProcBlocked { .. }) {
+                    2
+                } else {
+                    1
                 },
-                false,
-            ),
-            ProcCommand::RefreshRemote { target } => (Syscall::RefreshRemote { target }, false),
-            ProcCommand::Ls { session } => (Syscall::List { session }, false),
-            ProcCommand::Get { target } => (Syscall::Get { target }, false),
-            ProcCommand::Watch(args) => return args.follow(&client).await,
-            ProcCommand::Entries { target, after } => {
-                (Syscall::ReadEntries { target, after }, false)
+            )));
+        }
+        result
+    }
+
+    async fn execute(self, client: &OctoiiClient) -> Result<()> {
+        let (call, json, show) = match self.command {
+            ProcCommand::Spawn(args) => {
+                let (json, show) = (args.json, args.show);
+                let call = args.into_syscall()?;
+                if show && matches!(call, Syscall::SpawnRemote(_)) {
+                    return Err(GateError::Unsupported(
+                        "remote pipe output has no window surface".into(),
+                    )
+                    .into());
+                }
+                (call, json, show)
             }
-            ProcCommand::Snapshot { target } => {
-                let target = proc_instance(&client, target).await?;
-                (Syscall::PublishPtySnapshot { target }, false)
-            }
-            ProcCommand::Snapshots { target, after } => {
-                let target = proc_instance(&client, target).await?;
-                (Syscall::PtySnapshots { target, after }, false)
-            }
-            ProcCommand::Search { query } => (Syscall::SearchEntries { query }, false),
-            ProcCommand::Rewind { target, checkpoint } => {
-                (Syscall::RewindBuiltin { target, checkpoint }, false)
-            }
-            ProcCommand::Send { target, text, mode } => (
-                Syscall::Send {
-                    target,
-                    text,
-                    mode: match mode {
-                        SendMode::Queue => DeliveryMode::Queue,
-                        SendMode::Steer => DeliveryMode::Steer,
-                        SendMode::Immediate => DeliveryMode::Immediate,
-                    },
-                },
-                false,
-            ),
-            ProcCommand::RequestApproval {
-                target,
-                approver,
-                text,
-            } => (
-                Syscall::RequestApproval {
-                    target,
-                    approver,
-                    text,
-                },
-                false,
-            ),
-            ProcCommand::Enqueue {
+            ProcCommand::Watch(args) => return args.follow(client).await,
+            ProcCommand::Send {
                 target,
                 text,
-                from,
-                id,
+                stdin,
+                artifacts,
+                fresh,
+                wait,
+                json,
+                approval_for,
             } => {
-                let mut bytes = [0; 16];
-                hex::decode_to_slice(&id, &mut bytes)?;
-                (
-                    Syscall::EnqueueInput {
-                        target,
-                        text,
-                        source: from,
-                        id: DispatchId(bytes),
-                    },
-                    false,
-                )
-            }
-            ProcCommand::WakeAt { target, at_ms } => {
-                let SyscallReply::Process(record) =
-                    client.call_syscall(Syscall::Get { target }).await?
-                else {
-                    return Err(invalid_reply());
+                let text = if stdin {
+                    read_input()?
+                } else {
+                    text.ok_or_else(invalid_reply)?
                 };
-                (
-                    Syscall::ScheduleCreate {
-                        schedule: ScheduleRequest::Wake {
-                            target: record.instance(),
-                            at_ms,
-                        },
-                    },
-                    false,
-                )
+                let call = if let Some(approver) = approval_for {
+                    Syscall::RequestApproval {
+                        target,
+                        approver,
+                        text,
+                    }
+                } else {
+                    Syscall::Send {
+                        target: ProcTarget::Ref(target),
+                        text,
+                        artifacts,
+                        fresh,
+                        wait,
+                    }
+                };
+                (call, json, false)
             }
-            ProcCommand::Keys {
-                attachment,
-                owner_epoch,
-                keys,
+            ProcCommand::Wait {
+                targets,
+                any,
+                all: _,
+                timeout,
+                json,
             } => (
-                Syscall::Keys {
-                    target: attachment.instance(),
-                    viewer: ViewerId(attachment.viewer),
-                    attachment_gen: attachment.attachment_gen,
-                    owner_epoch,
-                    keys: keys.into_iter().map(parse_key).collect(),
+                Syscall::Wait {
+                    targets,
+                    mode: if any { WaitMode::Any } else { WaitMode::All },
+                    timeout_ms: timeout,
                 },
+                json,
                 false,
             ),
-            ProcCommand::Interrupt { target } => (Syscall::Interrupt { target }, false),
-            ProcCommand::Wait { target } => (Syscall::Wait { target }, false),
             ProcCommand::Read {
                 target,
+                since,
                 history,
                 json,
+                snapshots,
+                capture,
+            } => {
+                let call = if snapshots || capture {
+                    let target = proc_instance(client, target).await?;
+                    if snapshots {
+                        Syscall::PtySnapshots {
+                            target,
+                            after: since,
+                        }
+                    } else {
+                        Syscall::PublishPtySnapshot { target }
+                    }
+                } else {
+                    Syscall::Read {
+                        target,
+                        since,
+                        history_lines: history,
+                    }
+                };
+                (call, json, false)
+            }
+            ProcCommand::Stop {
+                target,
+                cascade,
+                json,
             } => (
-                Syscall::Read {
+                Syscall::Stop {
                     target,
-                    history_lines: history,
+                    cascade: if cascade { Cascade::All } else { Cascade::No },
                 },
                 json,
+                false,
             ),
             ProcCommand::Attach {
                 target,
                 observe,
                 json,
-            } => return attach(&client, target, observe, json).await,
-            ProcCommand::Detach(attachment) => (
-                Syscall::Detach {
-                    target: attachment.instance(),
-                    viewer: ViewerId(attachment.viewer),
-                    attachment_gen: attachment.attachment_gen,
-                },
-                false,
-            ),
-            ProcCommand::Kill { target, cascade } => (
-                Syscall::Kill {
-                    target,
-                    cascade: match cascade {
-                        None => Cascade::No,
-                        Some(CascadeScope::Agents) => Cascade::Agents,
-                        Some(CascadeScope::All) => Cascade::All,
-                    },
-                },
-                false,
-            ),
-            ProcCommand::Agents => (Syscall::Agents, false),
+            } => {
+                return attach(client, target, observe, json).await;
+            }
+            ProcCommand::Approve { ticket } => return decide(client, ticket, true).await,
+            ProcCommand::Deny { ticket } => return decide(client, ticket, false).await,
+            ProcCommand::List { session, json } => (Syscall::List { session }, json, false),
         };
         match client.call_syscall(call).await? {
-            SyscallReply::Spawned(record) if record.driver == DriverKind::RemoteCommand => {
-                if record.state == octoii_core::ProcState::Unknown {
-                    eprintln!("Remote launch outcome is unknown");
+            SyscallReply::Spawned(record) => {
+                if json {
+                    print_json(&record)?;
+                } else if matches!(
+                    record.driver,
+                    DriverKind::RemoteCommand | DriverKind::RemoteTerminal
+                ) {
+                    println!(
+                        "{}/{}",
+                        record.host,
+                        record.name.as_deref().unwrap_or(&record.display_ref)
+                    );
+                } else {
+                    println!("{}", record.id);
                 }
-                println!("{}/{}", record.host, record.display_ref);
+                if show {
+                    let reference = ProcRef::local(record.id.to_string());
+                    let target = if record.driver.has_entries() {
+                        octoii_client::rpc::BlockTarget::Agent(reference)
+                    } else {
+                        octoii_client::rpc::BlockTarget::Terminal(reference)
+                    };
+                    client
+                        .window_action(octoii_client::rpc::WindowAction::Open {
+                            session: record.session_id,
+                            target,
+                            place: octoii_client::rpc::BlockPlacement::Right,
+                            focus: Some(false),
+                        })
+                        .await?;
+                }
+                if record.state == ProcState::Unknown {
+                    return Err(Box::new(crate::CommandExit(1)));
+                }
             }
-            SyscallReply::Spawned(record) => println!("{}", record.id),
             SyscallReply::Processes(records) => print_json(&records)?,
-            SyscallReply::Process(record) => print_json(&record)?,
             SyscallReply::Entries(page) => print_json(&page)?,
             SyscallReply::PtySnapshots(page) => print_json(&page)?,
             SyscallReply::PtySnapshotPublished(receipt) => print_json(&receipt)?,
-            SyscallReply::EntryMatches(hits) => print_json(&hits)?,
-            SyscallReply::Approval(ticket) => print_json(&ticket)?,
+            SyscallReply::Approval(ticket) => {
+                print_json(&serde_json::json!({
+                    "locator": format!("{}/{}", ticket.session, hex::encode(ticket.id.0)),
+                    "ticket": ticket,
+                }))?;
+            }
             SyscallReply::Sent(receipt) => {
                 print_json(&receipt)?;
                 require_delivery(receipt)?;
             }
-            SyscallReply::Screen(screen) if screen_json => print_json(&screen)?,
-            SyscallReply::Screen(screen) => {
+            SyscallReply::Waited(waited) => {
+                print_json(&waited)?;
+                let records = waited.processes;
+                if records
+                    .iter()
+                    .any(|record| matches!(record.state, ProcState::Blocked { .. }))
+                {
+                    for record in &records {
+                        if matches!(record.state, ProcState::Blocked { .. }) {
+                            eprintln!(
+                                "{}",
+                                serde_json::to_string(&GateError::ProcBlocked {
+                                    ticket_id: record.state.blocked_ticket().map(str::to_owned),
+                                })?
+                            );
+                        }
+                    }
+                    return Err(Box::new(crate::CommandExit(2)));
+                }
+                if waited
+                    .turn
+                    .is_some_and(|turn| turn.outcome != octoii_core::NoticeKind::Completed)
+                    || records.iter().any(|record| {
+                        !matches!(
+                            record.state,
+                            ProcState::Idle | ProcState::Exited { code: Some(0) }
+                        )
+                    })
+                {
+                    return Err(Box::new(crate::CommandExit(1)));
+                }
+            }
+            SyscallReply::Pipe(read) => print_json(&read)?,
+            SyscallReply::Terminal(read) if json => print_json(&read)?,
+            SyscallReply::Terminal(read) => {
+                let screen = read.screen;
                 if let Some(history) = screen.history_tail.filter(|history| !history.is_empty()) {
                     println!("{history}");
+                }
+                for fragment in read.fragments {
+                    println!("{}", fragment.text);
                 }
                 println!("{}", screen.visible_text);
                 if let Some(reason) = screen.incomplete_reason {
                     eprintln!("Partial terminal read ({reason:?})");
                 }
+                if read.scrollback_gap {
+                    eprintln!("Some requested scrollback is unavailable");
+                }
             }
             SyscallReply::Stopped(instances) => print_json(&instances)?,
-            SyscallReply::Profiles(profiles) => print_json(&profiles)?,
-            SyscallReply::Ack => (),
             _ => return Err(invalid_reply()),
         }
         Ok(())
     }
+}
+
+fn remote_gate<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a GateError> {
+    use octoii_client::rpc::{RpcClientError, RpcError};
+    match error.downcast_ref::<RpcClientError>() {
+        Some(RpcClientError::Remote(error)) => match error.as_ref() {
+            RpcError::Gate(gate) => Some(gate),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn read_input() -> Result<String> {
+    const MAX: u64 = 128 * 1024;
+    let mut input = String::new();
+    io::stdin().take(MAX + 1).read_to_string(&mut input)?;
+    if input.len() as u64 > MAX {
+        return Err(
+            GateError::InvalidRequest("standard input exceeds the input budget".into()).into(),
+        );
+    }
+    Ok(input)
+}
+
+async fn decide(client: &OctoiiClient, ticket: String, approved: bool) -> Result<()> {
+    let SyscallReply::ApprovalReview(review) = client
+        .call_syscall(Syscall::ReviewApproval {
+            ticket: ticket.clone(),
+        })
+        .await?
+    else {
+        return Err(invalid_reply());
+    };
+    let mut tty = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+    let decision = if approved { "approve" } else { "deny" };
+    writeln!(
+        tty,
+        "Ticket {ticket} for {:?}\nInput: {:?}\nType {decision} to sign:",
+        review.ticket.target, review.text
+    )?;
+    tty.flush()?;
+    let mut confirmation = String::new();
+    io::BufRead::read_line(&mut io::BufReader::new(tty), &mut confirmation)?;
+    if confirmation.trim_end() != decision {
+        return Err(io::Error::other("approval decision cancelled").into());
+    }
+    let review_digest = review.ticket.review_digest();
+    match client
+        .call_syscall(Syscall::DecideApproval {
+            ticket,
+            approved,
+            review_digest,
+        })
+        .await?
+    {
+        SyscallReply::Ack => println!("Submitted for settlement"),
+        _ => return Err(invalid_reply()),
+    }
+    Ok(())
 }
 
 async fn proc_instance(client: &OctoiiClient, target: ProcRef) -> Result<ProcInstance> {
@@ -592,20 +763,6 @@ async fn proc_instance(client: &OctoiiClient, target: ProcRef) -> Result<ProcIns
         return Err(invalid_reply());
     };
     Ok(record.instance())
-}
-
-fn parse_key(key: String) -> TerminalKey {
-    match key.as_str() {
-        "Enter" => TerminalKey::Enter,
-        "Escape" => TerminalKey::Escape,
-        "Backspace" => TerminalKey::Backspace,
-        _ => TerminalKey::Bytes(
-            key.strip_prefix("text:")
-                .unwrap_or(&key)
-                .as_bytes()
-                .to_vec(),
-        ),
-    }
 }
 
 fn require_delivery(receipt: SendReceipt) -> Result<()> {
@@ -965,14 +1122,14 @@ pub(crate) fn print_skill() {
 
 Create a session with octoii session create --workspace PATH.
 Run a command with octoii proc spawn --session SESSION -- PROGRAM [ARGS].
-Use proc ls, get, read and wait to inspect work. Send text with proc send,
-interrupt a running process with proc interrupt, or terminate it with proc kill.
-Use proc watch or agent to open the Inline companion for a structured Proc.
-Use --json for one JSON event per line on a terminal. Redirected output uses the same JSON stream.
-Use --cascade to terminate spawned agents as well.
+Use proc list to find processes by name. Use --name to name a process within its Session.
+Use proc send REF --stdin for piped input, --wait to await this turn, and --fresh to reset an idle child.
+Use proc wait REF... --any or --all to await a group. Use proc read REF --since SEQ --json for incremental output.
+A settled command exits 0 on success, 1 on failure, or 2 when blocked on input.
+Use proc stop REF --cascade to stop the entire descendant tree.
+Use proc watch to open the Inline companion for a structured Proc.
 Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
-Use proc attach --json to get a controller receipt for proc keys or proc detach.
-Use proc agents to list configured agent profiles.
+Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
 Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",
@@ -1465,45 +1622,68 @@ mod tests {
     }
 
     #[test]
-    fn request_approval_parses_process_approver_and_text() {
-        let host = HostId([9; 32]);
-        let cli = Cli::try_parse_from([
-            "octoii",
-            "proc",
-            "request-approval",
-            "p1",
-            "--approver",
-            &host.to_string(),
-            "Continue the review",
-        ])
-        .unwrap();
-        let Command::Proc(ProcArgs {
-            command:
-                ProcCommand::RequestApproval {
-                    target,
-                    approver,
-                    text,
-                },
-        }) = cli.command
-        else {
-            panic!("expected proc request-approval");
-        };
-        assert_eq!(target, ProcRef::local("p1"));
-        assert_eq!(approver, host);
-        assert_eq!(text, "Continue the review");
+    fn remote_spawn_rejects_unsupported_access_and_grants() {
+        let session = SessionId([3; 16]).to_string();
+        for options in [&["--access", "read-only"][..], &["--grant-spawn"][..]] {
+            let command = [
+                "octoii",
+                "proc",
+                "spawn",
+                "--session",
+                &session,
+                "--host",
+                "vps",
+                "--checkout",
+                "/repo",
+            ]
+            .into_iter()
+            .chain(options.iter().copied())
+            .chain(["--", "/bin/sh"]);
+            let cli = Cli::try_parse_from(command).unwrap();
+            let Command::Proc(ProcArgs {
+                command: ProcCommand::Spawn(args),
+            }) = cli.command
+            else {
+                panic!("expected remote spawn");
+            };
+            assert!(args.into_syscall().is_err());
+        }
     }
 
     #[test]
-    fn bare_cascade_requests_only_spawned_agents() {
-        let cli = Cli::try_parse_from(["octoii", "proc", "kill", "p1", "--cascade"]).unwrap();
+    fn parses_pipeline_and_recursive_stop() {
+        let cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "send",
+            "vps/reviewer",
+            "--stdin",
+            "--fresh",
+            "--wait",
+            "--json",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Command::Proc(ProcArgs {
-                command: ProcCommand::Kill {
-                    cascade: Some(CascadeScope::Agents),
+                command: ProcCommand::Send {
+                    stdin: true,
+                    fresh: true,
+                    wait: true,
+                    json: true,
                     ..
-                }
+                },
             })
         ));
+        let cli = Cli::try_parse_from(["octoii", "proc", "stop", "reviewer", "--cascade"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Proc(ProcArgs {
+                command: ProcCommand::Stop { cascade: true, .. },
+            })
+        ));
+        for legacy in ["get", "ls", "kill", "entries", "spawn-remote"] {
+            assert!(Cli::try_parse_from(["octoii", "proc", legacy, "reviewer"]).is_err());
+        }
     }
 }

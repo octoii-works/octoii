@@ -24,6 +24,7 @@ pub(crate) struct DirectSession {
     handle: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct DirectAccount {
     provider: DirectProvider,
     executable: PathBuf,
@@ -51,6 +52,7 @@ impl DirectSession {
         account: DirectAccount,
         cwd: &Path,
         mcp: Option<McpStdio>,
+        resume: Option<String>,
     ) -> Result<Self, RpcError> {
         let DirectAccount {
             provider,
@@ -74,7 +76,9 @@ impl DirectSession {
         let handle = adapter
             .open_session(OpenSession {
                 cwd: cwd.to_owned(),
-                continuation: SessionContinuation::Create,
+                continuation: resume.map_or(SessionContinuation::Create, |provider_handle| {
+                    SessionContinuation::Resume { provider_handle }
+                }),
                 model: None,
                 permission_mode: Some(mode.into()),
                 mcp_servers: mcp.into_iter().collect(),
@@ -82,6 +86,10 @@ impl DirectSession {
             .await
             .map_err(|_| host_error("native provider could not open the authenticated session"))?;
         Ok(Self { adapter, handle })
+    }
+
+    pub(super) fn native_session_id(&self) -> String {
+        self.handle.clone()
     }
 
     pub(crate) async fn run(

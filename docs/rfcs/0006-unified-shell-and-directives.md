@@ -139,9 +139,9 @@ crates/octoii-ui/src/
 ## 4. 终端 Inline 伴侣与零 Hook 标准协议补强（M4）
 
 1. **`apps/octoii-cli`（基于 `octara-host-tui 0.7.0` inline + `octara-tui-kit 0.7.0` 默认主题）**：
-   - `octoii proc watch <proc>` 和 `octoii agent <proc>` 在标准输入、输出均为 TTY 时使用 Octara 的 `SplitFooter` 主屏模式。已提交条目按顺序写入终端原生回滚区，底部仅重绘实时状态、交互和 Composer。终端继续管理选区、复制和查找。
+   - `octoii proc watch <proc>` 在标准输入、输出均为 TTY 时使用 Octara 的 `SplitFooter` 主屏模式。已提交条目按顺序写入终端原生回滚区，底部仅重绘实时状态、交互和 Composer。终端继续管理选区、复制和查找。
    - 重定向输出和 `--json` 均输出 NDJSON，保留已提交序号、热流和重同步事件。诊断去除终端控制字符。
-   - Composer 用 Enter 暂存精确文本，Ctrl+S 显式确认本次发送。选择卡支持上下键浏览与 Enter 回填，普通回复经当前 Proc 实例的 `SendExact` 路径发送。收到已排队回执才冻结本次选择，失败保留草稿。提供方的公开审批摘要只显示交接状态，不能授权执行。
+   - Composer 用 Enter 暂存精确文本，Ctrl+S 显式确认本次发送。选择卡支持上下键浏览与 Enter 回填，普通回复经绑定当前 Proc 实例的 `Send` 路径发送。收到已排队回执才冻结本次选择，失败保留草稿。提供方的公开审批摘要只显示交接状态，不能授权执行。
    - TUI 和桌面共享相同的 Directive 解析与限流。图表、键值行和 Diff 使用默认 TUI Kit 组件。已提交的历史保留当时的 Ref 摘要，最新引用的实时状态显示在底部。
    - PTY 由 `octoii-term` 提供，TUI Kit 的 `pty` feature 关闭。
 2. **`octoii-term` 独立仓零 Hook 标准 OSC 补强**：
@@ -162,7 +162,7 @@ crates/octoii-ui/src/
 - **M3B（6 个流式 Markdown Directive）**：
   - 挂载 `BlockSlotRenderer` 实现 `metrics / chart / diff / choice / ref / scene` 流式渲染、冻结态、特权伪造拒绝与静默降级单测；验收：全仓测试 + 快照回归全绿。
 - **M4（CLI Inline 伴侣 + `octoii-term` 标准 OSC）**：
-  - 落地 `octoii proc watch` / `octoii agent` Inline 模式并清零 CLI 告警；`octoii-term` 补齐标准 OSC 并接入主仓雷达。
+  - 落地 `octoii proc watch` Inline 模式并清零 CLI 告警；`octoii-term` 补齐标准 OSC 并接入主仓雷达。
 
 ### Phase 5B 延后演进（明确不阻塞 M3–M4）
 - **视觉与主题精调**：在第一版跑顺后再按需开放自定义主题预设、正交 `chrome_surface` 与细节打磨；

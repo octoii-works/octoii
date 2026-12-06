@@ -16,7 +16,7 @@ python3 tools/siphon_sdk_lock.py "$ARTIFACT_DIR/libsiphon.dylib" > "$ARTIFACT_DI
 export OCTOII_SIPHON_LOCK="$ARTIFACT_DIR/siphon-sdk.lock"
 cargo run -p octoii-cli -- init
 cargo run -p octoii-cli -- session create --workspace "$PWD" --title "Local work"
-cargo run -p octoii-cli -- proc ls
+cargo run -p octoii-cli -- proc list
 ```
 
 Run `octoii --skill` for the process and display commands. The Builtin driver takes

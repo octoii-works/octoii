@@ -39,8 +39,8 @@ use octoii_client::rpc::{
 };
 use octoii_client::scoped_reader::ScopedReader;
 use octoii_core::{
-    DriverKind, ProcId, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalActivityFrame,
-    TerminalKey, WorkspaceId,
+    DriverKind, ProcInstance, ProcRecord, ProcRef, SendReceipt, TerminalActivityFrame, TerminalKey,
+    WorkspaceId,
 };
 use octoii_ui::{
     approval::{
@@ -1766,7 +1766,7 @@ async fn new_session(
         .ok()
         .filter(|path| Path::new(path).is_absolute())
         .unwrap_or_else(|| "/bin/zsh".into());
-    let mut spawn = vec!["proc", "spawn", "--session", &session_arg];
+    let mut spawn = vec!["proc", "spawn", "--json", "--session", &session_arg];
     match prefs.pane_kind {
         NewPaneKind::Agent => {
             spawn.extend(["--kind", "agent", "--builtin"]);
@@ -1777,9 +1777,16 @@ async fn new_session(
         }
         NewPaneKind::Terminal => spawn.extend(["--", &shell]),
     }
-    let proc: ProcId = cli_id(directory, daemon, &spawn).await.map_err(|error| {
-        format!("Created session {session}, but could not start its process: {error}")
-    })?;
+    let bytes = cli_output(directory, daemon, &spawn)
+        .await
+        .map_err(|error| {
+            format!("Created session {session}, but could not start its process: {error}")
+        })?;
+    let record: ProcRecord = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("Invalid process record: {error}"))?;
+    if record.session_id != session {
+        return Err("The new process did not match its Session.".into());
+    }
     let model = if prefs.pane_kind == NewPaneKind::Agent {
         prefs.model_id.map(|reference| ModelSelection {
             reference,
@@ -1789,11 +1796,14 @@ async fn new_session(
         None
     };
     let restored = if let Some(model) = model {
-        restore_model(directory, daemon, client, session, proc, model).await
+        if record.driver != DriverKind::Builtin {
+            return Err("The new process did not match the Builtin launch.".into());
+        }
+        restore_model(client, record.instance(), model).await
     } else {
         Ok(())
     };
-    let proc = ProcRef::local(proc.to_string());
+    let proc = ProcRef::local(record.id.to_string());
     let target = match prefs.pane_kind {
         NewPaneKind::Agent => BlockTarget::Agent(proc),
         NewPaneKind::Terminal => BlockTarget::Terminal(proc),
@@ -1809,20 +1819,10 @@ async fn new_session(
 }
 
 async fn restore_model(
-    directory: &Path,
-    daemon: &Path,
     client: &OctoiiClient,
-    session: SessionId,
-    proc: ProcId,
+    instance: ProcInstance,
     selection: ModelSelection,
 ) -> Result<(), String> {
-    let bytes = cli_output(directory, daemon, &["proc", "get", &proc.to_string()]).await?;
-    let record: ProcRecord = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("Invalid process record: {error}"))?;
-    if record.id != proc || record.session_id != session || record.driver != DriverKind::Builtin {
-        return Err("The new process did not match the Builtin launch.".into());
-    }
-    let instance = record.instance();
     let configured = timeout(REQUEST_TIMEOUT, async {
         while client.window_model(instance, None).await?.is_none() {
             tokio::time::sleep(Duration::from_millis(75)).await;
@@ -1883,8 +1883,8 @@ mod tests {
     use octara_inspect::HeadlessDriver;
     use octara_modules::notifications::{self, PermissionStatus};
     use octoii_core::{
-        HostId, ProcState, SessionRecord, TerminalActivity, TerminalMetadata, TerminalNotice,
-        TerminalProgramState, TerminalProgramStatus,
+        HostId, ProcId, ProcState, SessionRecord, TerminalActivity, TerminalMetadata,
+        TerminalNotice, TerminalProgramState, TerminalProgramStatus,
     };
 
     fn instance(id: u8) -> ProcInstance {
@@ -1968,12 +1968,16 @@ mod tests {
                     id: target.proc_id,
                     instance_gen: target.instance_gen,
                     display_ref: "p1".into(),
-                    alias: None,
+                    name: None,
+                    depth: 0,
+                    budget: Default::default(),
+                    isolation: Default::default(),
                     session_id: session,
                     kind: Default::default(),
                     spawned_by: None,
                     host: HostId([4; 32]),
                     driver: DriverKind::Pty { agent: None },
+                    provider_binding: None,
                     account_source: Default::default(),
                     access_mode: Default::default(),
                     work_mode: Default::default(),

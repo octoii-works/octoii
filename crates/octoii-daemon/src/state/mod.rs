@@ -140,7 +140,7 @@ impl StateStore {
             .await?;
         Ok(MountedBlock {
             title: proc
-                .alias
+                .name
                 .clone()
                 .unwrap_or_else(|| proc.display_ref.clone()),
             pane: PaneRef {
@@ -330,6 +330,8 @@ struct DispatchRecord {
     digest: [u8; 32],
     epoch: u64,
     status: Option<NoticeKind>,
+    objective: String,
+    prior_taint: bool,
 }
 
 fn pending_key(proc: ProcId) -> Bytes {
@@ -429,11 +431,15 @@ mod tests {
             instance_gen: 2,
             session_id: session,
             display_ref: "p1".into(),
-            alias: None,
+            name: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
             kind: ProcKind::Agent,
             spawned_by: None,
             host: profile.host_id(),
             driver: DriverKind::Builtin,
+            provider_binding: None,
             account_source: AccountSource::Default,
             access_mode: AccessMode::Ask,
             work_mode: WorkMode::Execute,

@@ -1,6 +1,8 @@
 use ed25519_dalek::SigningKey;
 use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
-use octoii_core::{ApprovalRequest, DispatchId, HostId as DeviceHostId, SessionId};
+use octoii_core::{
+    ApprovalChoice, ApprovalRequest, ApprovalTicket, DispatchId, HostId as DeviceHostId, SessionId,
+};
 use octoii_storage::{
     Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, StoreKey, Volume,
 };
@@ -59,20 +61,60 @@ impl DeviceApprover {
             sender: request.ticket.approver.0,
             id: id.0,
         };
-        if view.get(&receipt.encode()).await?.is_some() {
-            return Err(StoreError::Unauthorized);
+        if view.get(&receipt.encode()).await?.is_some()
+            || self
+                .pending_decision(view, &request.ticket)
+                .await?
+                .is_some()
+        {
+            return Err(StoreError::PreconditionFailed {
+                key: receipt.encode(),
+                kind: octoii_storage::PreconditionKind::AlreadyExists,
+            });
         }
         Ok(ApprovalReview { request, cursor })
     }
 
+    /// Find the device's immutable detached decision for a reviewed ticket.
+    pub async fn pending_decision(
+        &self,
+        view: &impl ReadView,
+        ticket: &ApprovalTicket,
+    ) -> Result<Option<ApprovalChoice>, StoreError> {
+        if !ticket
+            .approver
+            .matches_verifying_key(&self.0.verifying_key())
+            || ticket.volume != view.cursor().volume().0
+        {
+            return Err(StoreError::Unauthorized);
+        }
+        let heads = view.read_inbox_pending(128).await?;
+        let Some(entry) = heads
+            .iter()
+            .filter(|batch| batch.writer.0 == ticket.approver.0)
+            .flat_map(|batch| &batch.entries)
+            .find(|entry| entry.id == ticket.id.0)
+        else {
+            return Ok(None);
+        };
+        if entry.sender.0 != ticket.approver.0 || !entry.blobs.is_empty() {
+            return Err(StoreError::Unauthorized);
+        }
+        ticket
+            .verify_intent(&entry.payload)
+            .map(Some)
+            .map_err(|_| StoreError::Unauthorized)
+    }
+
     /// Queue the reviewed request only after the trusted host confirms it with the user.
-    pub async fn approve_review(
+    pub async fn decide_review(
         &self,
         inbox: &impl InboxStore,
         review: ApprovalReview,
+        choice: ApprovalChoice,
         now_ms: u64,
     ) -> Result<(), StoreError> {
-        self.approve(inbox, &review.request, &review.cursor, now_ms)
+        self.decide(inbox, &review.request, &review.cursor, choice, now_ms)
             .await
     }
 
@@ -112,11 +154,12 @@ impl DeviceApprover {
 
     /// Record a signed intent against an already verified Session snapshot.
     /// The host calls this only after the user confirms the displayed request.
-    pub async fn approve(
+    pub async fn decide(
         &self,
         inbox: &impl InboxStore,
         request: &ApprovalRequest,
         from: &Cursor,
+        choice: ApprovalChoice,
         now_ms: u64,
     ) -> Result<(), StoreError> {
         self.check_request(request, from)?;
@@ -125,10 +168,12 @@ impl DeviceApprover {
             return Err(StoreError::Expired);
         }
         let volume = from.volume();
-        let payload = ticket.sign(&self.0, now_ms).map_err(|error| match error {
-            octoii_e2ee::E2eeError::ApprovalExpired => StoreError::Expired,
-            _ => StoreError::Unauthorized,
-        })?;
+        let payload = ticket
+            .sign(&self.0, choice, now_ms)
+            .map_err(|error| match error {
+                octoii_e2ee::E2eeError::ApprovalExpired => StoreError::Expired,
+                _ => StoreError::Unauthorized,
+            })?;
         inbox
             .enqueue(
                 volume,
@@ -152,6 +197,7 @@ impl DeviceApprover {
         if !ticket
             .approver
             .matches_verifying_key(&self.0.verifying_key())
+            || ticket.approver == ticket.writer
             || volume.0 != ticket.volume
             || from.volume() != volume
             || !request.matches_ticket()
@@ -159,5 +205,126 @@ impl DeviceApprover {
             return Err(StoreError::Unauthorized);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_core::{ApprovalTicket, ProcId, ProcInstance};
+    use octoii_storage::{
+        HlcTimestamp, MemVolumeStore, PreconditionKind, VolumeAdmin, VolumeReader, VolumeWriter,
+        WriteOp,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_denial_blocks_replay_and_an_expired_review_cannot_be_signed() {
+        let clock = || HlcTimestamp {
+            physical_ms: 10,
+            logical: 0,
+            node_id: 0,
+        };
+        let writer = HostId([1; 32]);
+        let device_key = SigningKey::from_bytes(&[2; 32]);
+        let approver = DeviceHostId::from_verifying_key(&device_key.verifying_key());
+        let device = DeviceApprover::new(device_key);
+        let session = SessionId([3; 16]);
+        let spec = Volume::Session(session.0).spec(writer);
+        let volume = spec.id;
+        let store = MemVolumeStore::new(writer, clock);
+        store.open_volume(spec).await.unwrap();
+        let lease = store.acquire_lease(volume, 60).await.unwrap();
+        let request = ApprovalRequest {
+            ticket: ApprovalTicket {
+                id: DispatchId([4; 16]),
+                session,
+                volume: volume.0,
+                target: ProcInstance {
+                    proc_id: ProcId([5; 16]),
+                    instance_gen: 1,
+                },
+                approver,
+                writer: DeviceHostId(writer.0),
+                lease_epoch: lease.epoch,
+                checkout_generation: 1,
+                expires_ms: 20,
+                input_digest: ApprovalRequest::digest("exact input"),
+            },
+            text: "exact input".into(),
+        };
+        store
+            .commit(
+                &lease,
+                None,
+                vec![WriteOp::Put {
+                    key: StoreKey::ApprovalRequest(&request.ticket.id.0).encode(),
+                    value: postcard::to_stdvec(&request).unwrap().into(),
+                    blobs: Vec::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        let replica = store.for_host(HostId(approver.0), clock);
+        let view = replica.open_view(volume).await.unwrap();
+        let review = device.review(&view, request.ticket.id, 19).await.unwrap();
+        assert!(matches!(
+            device
+                .decide_review(&replica, review, ApprovalChoice::Approve, 20)
+                .await,
+            Err(StoreError::Expired)
+        ));
+        assert!(
+            replica
+                .open_view(volume)
+                .await
+                .unwrap()
+                .read_inbox_pending(1)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let review = device.review(&view, request.ticket.id, 19).await.unwrap();
+        device
+            .decide_review(&replica, review, ApprovalChoice::Deny, 19)
+            .await
+            .unwrap();
+        let current = replica.open_view(volume).await.unwrap();
+        assert!(matches!(
+            device.review(&current, request.ticket.id, 19).await,
+            Err(StoreError::PreconditionFailed {
+                kind: PreconditionKind::AlreadyExists,
+                ..
+            })
+        ));
+        assert!(
+            device
+                .decide(
+                    &replica,
+                    &request,
+                    current.cursor(),
+                    ApprovalChoice::Approve,
+                    19
+                )
+                .await
+                .is_err()
+        );
+        let heads = replica
+            .open_view(volume)
+            .await
+            .unwrap()
+            .read_inbox_pending(1)
+            .await
+            .unwrap();
+        let [batch] = heads.as_slice() else {
+            panic!("expected one detached head")
+        };
+        let [entry] = batch.entries.as_slice() else {
+            panic!("expected one immutable decision")
+        };
+        assert_eq!(
+            request.ticket.verify(&entry.payload, 19).unwrap(),
+            ApprovalChoice::Deny
+        );
     }
 }

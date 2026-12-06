@@ -1,14 +1,17 @@
-use std::{collections::BTreeMap, io, num::NonZeroUsize, os::unix::fs::MetadataExt, path::Path};
+use std::{
+    collections::BTreeMap, io, num::NonZeroUsize, os::unix::fs::MetadataExt, path::Path,
+    time::Duration,
+};
 
-use octoii_core::{AccessMode, Gate, HostId, WorkspaceRegistration};
+use octoii_core::{AccessMode, DriverKind, Gate, HostId, WorkspaceRegistration};
 use octoii_e2ee::{DeviceId, ScopeId};
 use octoii_sandbox::{
     LocalExecutor, PathPolicy, PlatformSandbox,
     approval::ApprovalGate,
     remote::{
         AuthenticatedExecSession, DispatchLog, LaunchMode, ManagedExecConfig, ManagedExecServer,
-        RemoteError, RemoteFrame, RemoteRequest, RemoteResponse, StartAuthorization,
-        managed_action_digest,
+        OutputStream, RemoteError, RemoteExecConnection, RemoteFrame, RemoteRequest,
+        RemoteResponse, StartAuthorization, managed_action_digest,
     },
 };
 
@@ -41,7 +44,21 @@ impl ProcManager {
         let peer = connection.peer();
         let challenge = connection.challenge();
         let mut last_request = 0;
-        while let Some(wire) = connection.recv().await.map_err(io::Error::other)? {
+        let mut managed = None;
+        let mut terminal: Option<OriginFence> = None;
+        loop {
+            let wire = if let Some(fence) = terminal {
+                let ttl = Duration::from_millis(fence.expires_ms.saturating_sub(self.now()));
+                match tokio::time::timeout(ttl, connection.recv()).await {
+                    Ok(result) => result,
+                    Err(_) => return Ok(()),
+                }
+            } else {
+                connection.recv().await
+            };
+            let Some(wire) = wire.map_err(io::Error::other)? else {
+                return Ok(());
+            };
             let (fence, frame) = ExecRequest::decode(&wire)
                 .and_then(|request| request.verify(peer, &challenge, self.now()))
                 .map_err(|error| match error {
@@ -56,29 +73,65 @@ impl ProcManager {
                     "expected exec request",
                 ));
             };
-            if id <= last_request {
+            if id <= last_request
+                || terminal.is_some_and(|current| {
+                    current.authority != fence.authority || current.target != fence.target
+                })
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "repeated exec request",
+                    "repeated request or terminal fence changed",
                 ));
             }
             last_request = id;
-            let result = self.authorized_exec(&connection, fence, id, request).await;
+            let attaching = matches!(request, RemoteRequest::AttachTerminal { .. });
+            let releasing = matches!(request, RemoteRequest::ReleaseTerminal { .. });
+            let result = self
+                .authorized_exec(&connection, &mut managed, fence, id, request)
+                .await;
             let reply = result.unwrap_or_else(|error| RemoteFrame::Response {
                 id,
                 response: RemoteResponse::Error(error),
             });
+            let revoked = matches!(
+                &reply,
+                RemoteFrame::Response {
+                    response: RemoteResponse::Error(
+                        RemoteError::Unauthorized | RemoteError::Fenced { .. }
+                    ),
+                    ..
+                }
+            );
+            if revoked {
+                drop(managed.take());
+            } else if releasing {
+                terminal = None;
+            } else if terminal.is_some()
+                || attaching
+                    && matches!(
+                        &reply,
+                        RemoteFrame::Response {
+                            response: RemoteResponse::TerminalAttached(_),
+                            ..
+                        }
+                    )
+            {
+                terminal = Some(fence);
+            }
             connection
                 .send(reply.encode().map_err(io::Error::other)?)
                 .await
                 .map_err(io::Error::other)?;
+            if revoked {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     async fn authorized_exec(
         &self,
         connection: &ExecConnection,
+        managed: &mut Option<RemoteExecConnection>,
         fence: OriginFence,
         id: u64,
         request: RemoteRequest,
@@ -134,14 +187,20 @@ impl ProcManager {
                 .register(fence)
                 .map_err(|error| RemoteError::from(&error.into()))?;
         }
-        let server = state
-            .exec_receivers
-            .server(&journal_root, workspace.clone(), fence)?;
-        let mut managed =
-            octoii_sandbox::remote::RemoteExecConnection::new(AuthenticatedExecSession {
-                scope_id: target.volume,
-                fencing_epoch: epoch,
-            });
+        let server = state.exec_receivers.server(
+            &journal_root,
+            workspace.clone(),
+            fence,
+            matches!(&request, RemoteRequest::Stop { .. }),
+        )?;
+        let session = AuthenticatedExecSession {
+            scope_id: target.volume,
+            fencing_epoch: epoch,
+        };
+        let managed = managed.get_or_insert_with(|| RemoteExecConnection::new(session));
+        if managed.session() != session {
+            return Err(RemoteError::Unauthorized);
+        }
         let now = self.now();
         if now >= fence.expires_ms {
             return Err(RemoteError::Unauthorized);
@@ -153,7 +212,7 @@ impl ProcManager {
         // The inner sandbox checks the exact launch digest and signed approval
         // before making the durable reservation and spawning the child.
         server
-            .handle(&mut managed, RemoteFrame::Request { id, request }, now)
+            .handle(managed, RemoteFrame::Request { id, request }, now)
             .await
             .map_err(|error| RemoteError::from(&error))
     }
@@ -174,6 +233,7 @@ fn verify_effect(
         instance,
         ..
     } = fence.target;
+    let stopping = matches!(request, RemoteRequest::Stop { .. });
     if origin.authority != fence.authority
         || fence.authority.writer_generation == 0
         || fence.authority.lease_epoch == 0
@@ -188,24 +248,51 @@ fn verify_effect(
         || origin.proc.instance() != instance
         || origin.policy.instance != instance
         || origin.policy.checkout_generation != checkout_generation
-        || origin.stopping
+        || origin.stopping != stopping
+        || (!stopping && origin.launch_epoch != fence.authority.lease_epoch)
     {
         return Err(RemoteError::Unauthorized);
     }
+    let terminal = origin.proc.driver == DriverKind::RemoteTerminal;
     let key = match request {
         RemoteRequest::StartManaged { key, launch, .. }
-            if launch.mode == LaunchMode::Pipes
+            if matches!(launch.mode, LaunchMode::Pty(_)) == terminal
+                && match launch.mode {
+                    LaunchMode::Pty(size) => bounded_terminal_size(size),
+                    LaunchMode::Pipes => true,
+                }
                 && launch.command.program.is_absolute()
                 && launch.command.cwd.as_ref() == Some(&workspace.root) =>
         {
             key
         }
-        RemoteRequest::Attach { key }
-        | RemoteRequest::Poll { key }
-        | RemoteRequest::ReadOutput { key, .. } => key,
+        RemoteRequest::Attach { key } | RemoteRequest::Poll { key } => key,
+        RemoteRequest::Stop { key, action_digest } if *action_digest == origin.action_digest => key,
+        RemoteRequest::ReadOutput { key, stream, .. }
+            if (*stream == OutputStream::Terminal) == terminal =>
+        {
+            key
+        }
+        RemoteRequest::AttachTerminal {
+            key,
+            control: false,
+        } if terminal => key,
+        RemoteRequest::AttachTerminal { key, control: true }
+        | RemoteRequest::WriteStdin { key, .. }
+        | RemoteRequest::InjectTerminalLine { key, .. }
+            if terminal && origin.proc.state.accepts_input() =>
+        {
+            key
+        }
+        RemoteRequest::Resize { key, size }
+            if terminal && origin.proc.state.accepts_input() && bounded_terminal_size(*size) =>
+        {
+            key
+        }
+        RemoteRequest::ReleaseTerminal { key } if terminal => key,
         _ => return Err(RemoteError::Unauthorized),
     };
-    if *key != fence.target.effect_key(fence.authority.lease_epoch) {
+    if *key != fence.target.effect_key(origin.launch_epoch) {
         return Err(RemoteError::Unauthorized);
     }
     Gate::authorize_remote_command(
@@ -214,6 +301,14 @@ fn verify_effect(
         matches!(request, RemoteRequest::StartManaged { .. }),
     )
     .map_err(|_| RemoteError::Unauthorized)
+}
+
+fn bounded_terminal_size(size: octoii_sandbox::PtySize) -> bool {
+    octoii_core::PtySize {
+        cols: size.cols,
+        rows: size.rows,
+    }
+    .is_valid()
 }
 
 impl ExecReceivers {
@@ -230,6 +325,7 @@ impl ExecReceivers {
         root: &Path,
         workspace: WorkspaceRegistration,
         fence: OriginFence,
+        exact_stop: bool,
     ) -> Result<&mut Server, RemoteError> {
         let scope = fence.target.volume;
         let epoch = fence.authority.lease_epoch;
@@ -305,8 +401,12 @@ impl ExecReceivers {
         }
         let session = self.0.get_mut(&scope).expect("scope was opened");
         if epoch != session.epoch {
-            session.server.refresh_owned()?;
-            session.server.advance_epoch(epoch)?;
+            if exact_stop {
+                session.server.fence_epoch(epoch)?;
+            } else {
+                session.server.refresh_owned()?;
+                session.server.advance_epoch(epoch)?;
+            }
             session.epoch = epoch;
         }
         Ok(&mut session.server)
@@ -353,7 +453,7 @@ mod tests {
             writer_generation: 11,
             lease_epoch: 12,
         };
-        let origin = ExecOrigin {
+        let mut origin = ExecOrigin {
             authority,
             expires_ms: 200,
             session: SessionRecord {
@@ -366,12 +466,16 @@ mod tests {
                 id: target.instance.proc_id,
                 instance_gen: target.instance.instance_gen,
                 display_ref: "p3".into(),
-                alias: None,
+                name: None,
+                depth: 0,
+                budget: Default::default(),
+                isolation: Default::default(),
                 session_id: target.session,
                 kind: ProcKind::Command,
                 spawned_by: None,
                 host: target.executor,
                 driver: DriverKind::RemoteCommand,
+                provider_binding: None,
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::Full,
                 work_mode: WorkMode::Execute,
@@ -384,9 +488,11 @@ mod tests {
                 instance: target.instance,
                 checkout_generation: workspace.generation,
                 requirements: Default::default(),
+                granted_caps: Default::default(),
                 verified_caps: None,
             },
             stopping: false,
+            launch_epoch: authority.lease_epoch,
             action_digest: [15; 32],
         };
         let fence = OriginFence {
@@ -480,5 +586,41 @@ mod tests {
             ),
             Err(RemoteError::Unauthorized)
         );
+        let stop = |epoch, action_digest| RemoteRequest::Stop {
+            key: target.effect_key(epoch),
+            action_digest,
+        };
+        assert_eq!(
+            verify_effect(
+                &fence,
+                &workspace,
+                &origin,
+                &stop(origin.launch_epoch, origin.action_digest),
+                100
+            ),
+            Err(RemoteError::Unauthorized)
+        );
+        origin.stopping = true;
+        origin.launch_epoch -= 1;
+        assert_eq!(
+            verify_effect(
+                &fence,
+                &workspace,
+                &origin,
+                &stop(origin.launch_epoch, origin.action_digest),
+                100
+            ),
+            Ok(())
+        );
+        for rejected in [
+            request,
+            stop(authority.lease_epoch, origin.action_digest),
+            stop(origin.launch_epoch, [0; 32]),
+        ] {
+            assert_eq!(
+                verify_effect(&fence, &workspace, &origin, &rejected, 100),
+                Err(RemoteError::Unauthorized)
+            );
+        }
     }
 }

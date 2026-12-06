@@ -91,6 +91,15 @@ pub trait ChildProcess {
         ))
     }
 
+    /// Submit one visible canonical line, sampling the owned PTY immediately
+    /// before the nonblocking write. Backends without such a sample fail closed.
+    #[cfg(feature = "remote")]
+    fn inject_terminal_line(&mut self, _line: &[u8]) -> Result<()> {
+        Err(SandboxError::Unsupported(
+            "process has no visible canonical terminal input",
+        ))
+    }
+
     #[cfg(feature = "remote")]
     fn resize_pty(&mut self, _size: PtySize) -> Result<()> {
         Err(SandboxError::Unsupported("process has no managed terminal"))
@@ -183,6 +192,11 @@ impl<T: ChildProcess + ?Sized> ChildProcess for Box<T> {
     #[cfg(feature = "remote")]
     fn write_stdin(&mut self, data: &[u8]) -> Result<usize> {
         (**self).write_stdin(data)
+    }
+
+    #[cfg(feature = "remote")]
+    fn inject_terminal_line(&mut self, line: &[u8]) -> Result<()> {
+        (**self).inject_terminal_line(line)
     }
 
     #[cfg(feature = "remote")]

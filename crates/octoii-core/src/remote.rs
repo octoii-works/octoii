@@ -1,4 +1,4 @@
-use super::{AccessMode, DriverKind, Gate, GateError, ProcKind, ProcRecord, ProcState, WorkMode};
+use super::{AccessMode, Gate, GateError, ProcKind, ProcRecord, ProcState, WorkMode};
 
 impl Gate {
     /// Enforce the Proc ceiling after the daemon has authenticated the origin
@@ -9,12 +9,12 @@ impl Gate {
         starting: bool,
     ) -> Result<(), GateError> {
         if proc.kind != ProcKind::Command
-            || proc.driver != DriverKind::RemoteCommand
+            || !proc.driver.is_remote()
             || proc.work_mode != WorkMode::Execute
         {
             return Err(GateError::Unauthorized);
         }
-        // This managed pipe driver currently runs with host-native privileges.
+        // Managed processes currently run with the executor's native privileges.
         if proc.access_mode != AccessMode::Full || proc.access_mode > caller_ceiling {
             return Err(GateError::AccessEscalation);
         }

@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -36,6 +36,7 @@ pub struct RemoteExecConnection {
     session: AuthenticatedExecSession,
     subscriptions: BTreeMap<u64, Subscription>,
     last_output: u64,
+    controller: Option<(RemoteEffectKey, Arc<()>)>,
 }
 
 impl RemoteExecConnection {
@@ -44,7 +45,18 @@ impl RemoteExecConnection {
             session,
             subscriptions: BTreeMap::new(),
             last_output: u64::MAX,
+            controller: None,
         }
+    }
+
+    pub fn session(&self) -> AuthenticatedExecSession {
+        self.session
+    }
+
+    fn controls(&self, key: RemoteEffectKey, terminal: &TerminalSlot) -> bool {
+        self.controller.as_ref().is_some_and(|(held, token)| {
+            *held == key && Weak::ptr_eq(&terminal.controller, &Arc::downgrade(token))
+        })
     }
 
     /// Return a single ready push frame, or register for pipe activity, credit
@@ -231,6 +243,7 @@ where
                 key: record.key,
                 action_digest: record.action_digest,
                 mode: record.mode,
+                terminal: TerminalSlot::new(record.mode),
                 state,
                 output: ProcessOutput::closed(server.config.output_capacity, record.status.output),
                 published: Some(record.status),
@@ -274,10 +287,9 @@ where
         })
     }
 
-    /// Install a lease epoch learned by the trusted host, then fence every
-    /// stale process. If any cleanup fails, the new epoch still applies.
-    /// Calling again with the same epoch retries unfinished cleanup.
-    pub fn advance_epoch(&mut self, epoch: u64) -> RemoteResult<usize> {
+    /// Install a lease epoch without terminating any managed processes.
+    /// The host can then reconcile the particular effect it was authorized to stop.
+    pub fn fence_epoch(&mut self, epoch: u64) -> RemoteResult<()> {
         if epoch < self.config.fencing_epoch {
             return Err(self.fenced());
         }
@@ -290,6 +302,14 @@ where
         {
             entry.output.fence(epoch);
         }
+        Ok(())
+    }
+
+    /// Install a lease epoch learned by the trusted host, then fence every
+    /// stale process. If any cleanup fails, the new epoch still applies.
+    /// Calling again with the same epoch retries unfinished cleanup.
+    pub fn advance_epoch(&mut self, epoch: u64) -> RemoteResult<usize> {
+        self.fence_epoch(epoch)?;
         let mut failure = None;
         let mut count = 0;
         for entry in self.effects.values_mut() {
@@ -401,11 +421,20 @@ where
                 entry.reap(process, reaper)?;
                 entry.flush(journal).map(RemoteResponse::Managed)
             }
+            RemoteRequest::Stop { key, action_digest } => {
+                let (entry, journal) = self.entry(&key)?;
+                if entry.action_digest != action_digest {
+                    return Err(RemoteError::IdentityConflict);
+                }
+                entry.stop_owned()?;
+                entry.flush(journal).map(RemoteResponse::Managed)
+            }
             RemoteRequest::WriteStdin { key, data } => {
-                let written = self
-                    .terminal(&key)?
-                    .write_stdin(&data)
-                    .map_err(remote_error)?;
+                let (child, terminal) = self.terminal(&key)?;
+                if !connection.controls(key, terminal) {
+                    return Err(RemoteError::Unauthorized);
+                }
+                let written = child.write_stdin(&data).map_err(remote_error)?;
                 if written > data.len() {
                     return Err(RemoteError::Invalid(
                         "executor returned an invalid input count".into(),
@@ -413,10 +442,50 @@ where
                 }
                 Ok(RemoteResponse::InputWritten(written as u32))
             }
+            RemoteRequest::InjectTerminalLine { key, line } => {
+                let (child, terminal) = self.terminal(&key)?;
+                if terminal.controller.upgrade().is_some() {
+                    return Err(RemoteError::IdentityConflict);
+                }
+                child.inject_terminal_line(&line).map_err(remote_error)?;
+                Ok(RemoteResponse::Ack)
+            }
             RemoteRequest::Resize { key, size } => {
-                self.terminal(&key)?
-                    .resize_pty(size)
-                    .map_err(remote_error)?;
+                let (child, terminal) = self.terminal(&key)?;
+                if !connection.controls(key, terminal) {
+                    return Err(RemoteError::Unauthorized);
+                }
+                child.resize_pty(size).map_err(remote_error)?;
+                terminal.size = size;
+                Ok(RemoteResponse::Ack)
+            }
+            RemoteRequest::AttachTerminal { key, control } => {
+                if !control {
+                    return self
+                        .terminal_size(&key)
+                        .map(RemoteResponse::TerminalAttached);
+                }
+                let (_, terminal) = self.terminal(&key)?;
+                if !connection.controls(key, terminal) {
+                    if connection.controller.is_some() || terminal.controller.upgrade().is_some() {
+                        return Err(RemoteError::IdentityConflict);
+                    }
+                    let token = Arc::new(());
+                    terminal.controller = Arc::downgrade(&token);
+                    connection.controller = Some((key, token));
+                }
+                Ok(RemoteResponse::TerminalAttached(terminal.size))
+            }
+            RemoteRequest::ReleaseTerminal { key } => {
+                self.check_current_key(&key)?;
+                if !connection
+                    .controller
+                    .as_ref()
+                    .is_some_and(|(held, _)| *held == key)
+                {
+                    return Err(RemoteError::Unauthorized);
+                }
+                connection.controller = None;
                 Ok(RemoteResponse::Ack)
             }
             RemoteRequest::ReadOutput {
@@ -500,10 +569,32 @@ where
         Ok(())
     }
 
-    fn terminal(&mut self, key: &RemoteEffectKey) -> RemoteResult<&mut E::Process> {
+    fn terminal_size(&mut self, key: &RemoteEffectKey) -> RemoteResult<PtySize> {
         self.check_current_key(key)?;
         let (entry, journal) = self.entry(key)?;
-        if !matches!(entry.mode, LaunchMode::Pty(_)) {
+        let size = entry
+            .terminal
+            .as_ref()
+            .ok_or_else(|| RemoteError::Unsupported("managed process has no terminal".into()))?
+            .size;
+        entry.refresh()?;
+        if matches!(
+            entry.state,
+            Execution::Owned { .. } | Execution::Observed(ManagedState::Exited { .. })
+        ) {
+            return Ok(size);
+        }
+        entry.flush(journal)?;
+        Err(RemoteError::ProcessChanged)
+    }
+
+    fn terminal(
+        &mut self,
+        key: &RemoteEffectKey,
+    ) -> RemoteResult<(&mut E::Process, &mut TerminalSlot)> {
+        self.check_current_key(key)?;
+        let (entry, journal) = self.entry(key)?;
+        if entry.terminal.is_none() {
             return Err(RemoteError::Unsupported(
                 "managed process has no terminal".into(),
             ));
@@ -516,7 +607,7 @@ where
         let Execution::Owned { child, .. } = &mut entry.state else {
             unreachable!("entry was checked for an owned child");
         };
-        Ok(child)
+        Ok((child, entry.terminal.as_mut().expect("verified terminal")))
     }
 
     fn entry(&mut self, key: &RemoteEffectKey) -> RemoteResult<(&mut Entry<E::Process>, &mut J)> {
@@ -581,6 +672,7 @@ where
             key,
             action_digest,
             mode: launch.mode,
+            terminal: TerminalSlot::new(launch.mode),
             state: Execution::Observed(ManagedState::Interrupted),
             output: ProcessOutput::closed(self.config.output_capacity, OutputWatermarks::default()),
             published: None,
@@ -647,12 +739,49 @@ struct Entry<P> {
     key: RemoteEffectKey,
     action_digest: [u8; 32],
     mode: LaunchMode,
+    terminal: Option<TerminalSlot>,
     state: Execution<P>,
     output: ProcessOutput,
     published: Option<ManagedStatus>,
 }
 
+struct TerminalSlot {
+    size: PtySize,
+    controller: Weak<()>,
+}
+
+impl TerminalSlot {
+    fn new(mode: LaunchMode) -> Option<Self> {
+        let LaunchMode::Pty(size) = mode else {
+            return None;
+        };
+        Some(Self {
+            size,
+            controller: Weak::new(),
+        })
+    }
+}
+
 impl<P: ChildProcess> Entry<P> {
+    fn stop_owned(&mut self) -> RemoteResult<()> {
+        self.refresh()?;
+        let Execution::Owned { process, child } = &mut self.state else {
+            return if matches!(self.state.status(), ManagedState::Exited { .. }) {
+                Ok(())
+            } else {
+                Err(RemoteError::ProcessChanged)
+            };
+        };
+        child.terminate().map_err(remote_error)?;
+        let exit = child.wait().map_err(remote_error)?;
+        self.output.finish_all();
+        self.state = Execution::Observed(ManagedState::Exited {
+            process: *process,
+            exit,
+        });
+        Ok(())
+    }
+
     fn flush(&mut self, journal: &mut impl ManagedExecJournal) -> RemoteResult<ManagedStatus> {
         let status = ManagedStatus {
             state: self.state.status(),
@@ -792,6 +921,14 @@ pub trait ManagedExecutor {
     async fn unsubscribe_output(&mut self, subscription: u64) -> ManagedResult<()>;
     fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>>;
 
+    /// Read terminal geometry and optionally claim exclusive input on this connection.
+    async fn attach_terminal(
+        &mut self,
+        key: RemoteEffectKey,
+        control: bool,
+    ) -> ManagedResult<PtySize>;
+    async fn release_terminal(&mut self, key: RemoteEffectKey) -> ManagedResult<()>;
+
     /// Write to a live PTY. Returns the prefix accepted by the terminal.
     async fn write_stdin(&mut self, key: RemoteEffectKey, data: Bytes) -> ManagedResult<u32>;
     async fn resize(&mut self, key: RemoteEffectKey, size: PtySize) -> ManagedResult<()>;
@@ -903,6 +1040,24 @@ impl<T: ManagedEndpoint> ManagedExecutor for T {
     async fn unsubscribe_output(&mut self, subscription: u64) -> ManagedResult<()> {
         self.ack(RemoteRequest::UnsubscribeOutput { subscription })
             .await
+    }
+
+    async fn attach_terminal(
+        &mut self,
+        key: RemoteEffectKey,
+        control: bool,
+    ) -> ManagedResult<PtySize> {
+        match self
+            .exchange(RemoteRequest::AttachTerminal { key, control })
+            .await?
+        {
+            RemoteResponse::TerminalAttached(size) => Ok(size),
+            _ => Err(SandboxError::Invalid("expected remote terminal geometry").into()),
+        }
+    }
+
+    async fn release_terminal(&mut self, key: RemoteEffectKey) -> ManagedResult<()> {
+        self.ack(RemoteRequest::ReleaseTerminal { key }).await
     }
 
     fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>> {
@@ -1437,6 +1592,100 @@ mod tests {
         });
     }
 
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn current_epoch_stop_preserves_the_exact_exit_and_leaves_other_processes_running() {
+        use crate::remote::DispatchLog;
+        use crate::{LocalExecutor, PathPolicy, PlatformSandbox};
+
+        block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let workspace = [1; 16];
+            let executor = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::None,
+            );
+            let log = DispatchLog::open(&root, SCOPE, workspace, 1, config().max_records).unwrap();
+            let mut server = ManagedExecServer::new(config(), executor, ExplicitAuthorization, log);
+            let terminal_key = RemoteEffectKey {
+                effect_id: [19; 16],
+                idempotency_key: [20; 16],
+                ..KEY
+            };
+            let terminal = ManagedLaunch::pty(command(), PtySize { rows: 24, cols: 80 });
+            let pipe_digest = managed_action_digest(&KEY, &launch()).unwrap();
+            let terminal_digest = managed_action_digest(&terminal_key, &terminal).unwrap();
+            let mut before = client(&mut server, KEY.fencing_epoch);
+            let approval = Bytes::from_static(b"test-only approval");
+            let pipe_before = before.start(KEY, launch(), approval.clone()).await.unwrap();
+            let terminal_before = before
+                .start(terminal_key, terminal, approval)
+                .await
+                .unwrap();
+            assert!(matches!(pipe_before.state, ManagedState::Running(_)));
+            assert!(matches!(terminal_before.state, ManagedState::Running(_)));
+
+            let next_epoch = KEY.fencing_epoch + 1;
+            server.fence_epoch(next_epoch).unwrap();
+            let mut stale = client(&mut server, KEY.fencing_epoch);
+            assert_remote(
+                stale
+                    .exchange(RemoteRequest::Stop {
+                        key: KEY,
+                        action_digest: pipe_digest,
+                    })
+                    .await,
+                RemoteError::Fenced {
+                    current_epoch: next_epoch,
+                },
+            );
+            let mut current = client(&mut server, next_epoch);
+            let pipe_stop = RemoteRequest::Stop {
+                key: KEY,
+                action_digest: pipe_digest,
+            };
+            assert_remote(
+                current
+                    .exchange(RemoteRequest::Stop {
+                        key: KEY,
+                        action_digest: terminal_digest,
+                    })
+                    .await,
+                RemoteError::IdentityConflict,
+            );
+            let first = current.exchange(pipe_stop.clone()).await.unwrap();
+            let RemoteResponse::Managed(pipe_exit) = first else {
+                panic!("expected exact exit receipt")
+            };
+            assert!(
+                matches!(pipe_exit.state, ManagedState::Exited { process, exit } if Some(process) == pipe_before.state.process() && exit.signal.is_some())
+            );
+            assert_eq!(current.exchange(pipe_stop).await.unwrap(), first);
+            assert_eq!(current.poll(terminal_key).await.unwrap(), terminal_before);
+            let RemoteResponse::Managed(terminal_exit) = current
+                .exchange(RemoteRequest::Stop {
+                    key: terminal_key,
+                    action_digest: terminal_digest,
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected terminal exit receipt")
+            };
+            assert!(
+                matches!(terminal_exit.state, ManagedState::Exited { process, exit } if Some(process) == terminal_before.state.process() && exit.signal.is_some())
+            );
+            for (key, status) in [(KEY, pipe_exit), (terminal_key, terminal_exit)] {
+                let receipt = DispatchLog::read_receipt(&root, SCOPE, workspace, 1, key.effect_id)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(receipt.key, key);
+                assert_eq!(receipt.status, status);
+            }
+        });
+    }
+
     #[test]
     fn missing_process_identity_fences_handoff_until_host_confirms_cleanup() {
         block_on(async {
@@ -1818,12 +2067,67 @@ mod tests {
                 process
             };
 
+            let original_size = PtySize { rows: 20, cols: 60 };
+            let mut controller = RemoteExecConnection::new(session(KEY.fencing_epoch));
+            let claim = server
+                .handle(
+                    &mut controller,
+                    RemoteFrame::Request {
+                        id: 1,
+                        request: RemoteRequest::AttachTerminal {
+                            key: KEY,
+                            control: true,
+                        },
+                    },
+                    20,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                claim,
+                RemoteFrame::Response {
+                    id: 1,
+                    response: RemoteResponse::TerminalAttached(original_size),
+                }
+            );
             let mut remote = client(&mut server, KEY.fencing_epoch);
             let attached = remote.attach(KEY).await.unwrap();
             assert_eq!(attached.state, ManagedState::Running(process));
             assert_eq!(attached.output.terminal_bytes, 5);
             assert_eq!(attached.output.stdout_bytes, 0);
             assert_eq!(attached.output.stderr_bytes, 0);
+            assert_eq!(
+                remote.attach_terminal(KEY, false).await.unwrap(),
+                original_size
+            );
+            assert_remote(
+                remote
+                    .write_stdin(KEY, Bytes::from_static(b"not-owner\n"))
+                    .await,
+                RemoteError::Unauthorized,
+            );
+            assert_remote(
+                remote.resize(KEY, original_size).await,
+                RemoteError::Unauthorized,
+            );
+            assert_remote(
+                remote.attach_terminal(KEY, true).await,
+                RemoteError::IdentityConflict,
+            );
+            drop(controller);
+            assert_eq!(
+                remote.attach_terminal(KEY, true).await.unwrap(),
+                original_size
+            );
+            remote.release_terminal(KEY).await.unwrap();
+            assert_remote(
+                remote.resize(KEY, original_size).await,
+                RemoteError::Unauthorized,
+            );
+            assert_eq!(
+                remote.attach_terminal(KEY, true).await.unwrap(),
+                original_size
+            );
             remote
                 .resize(
                     KEY,

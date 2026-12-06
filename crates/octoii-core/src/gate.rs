@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::secrets::Redacted;
 
 use super::{
-    AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, SessionId, WorkMode, WorkspaceId,
+    AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, ProcRef, SessionId, WorkMode,
+    WorkspaceId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,7 +104,7 @@ impl ProcClaims {
         self.capabilities.extend(additions);
         self.capabilities.retain(|cap| {
             (record.kind == ProcKind::Agent)
-                && (record.depth() == 0 || *cap != Capability::Spawn)
+                && (record.budget.max_depth > 0 || *cap != Capability::Spawn)
                 && ((record.access_mode != AccessMode::ReadOnly
                     && record.work_mode != WorkMode::Plan)
                     || !cap.is_mutating())
@@ -182,12 +183,22 @@ pub enum Operation {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
 pub enum GateError {
+    #[error("process is blocked (ticket {ticket_id:?})")]
+    ProcBlocked { ticket_id: Option<String> },
+    #[error("the wait deadline elapsed")]
+    WaitTimedOut,
     #[error("the local caller is not authorized for this operation")]
     Unauthorized,
     #[error("this process credential has expired")]
     Expired,
-    #[error("a derived process cannot create an executor")]
+    #[error("the process has no remaining delegation depth")]
     DelegationDepth,
+    #[error("the process child quota is exhausted ({active}/{limit})")]
+    ChildQuotaExceeded {
+        active: u32,
+        limit: u32,
+        reusable_idle: Vec<ProcRef>,
+    },
     #[error("the requested access exceeds the caller's authority")]
     AccessEscalation,
     #[error("the caller's process is being stopped")]
@@ -198,6 +209,8 @@ pub enum GateError {
     UnknownHost,
     #[error("the process was not found")]
     UnknownProc,
+    #[error("the process name matches more than one session")]
+    AmbiguousProc,
     #[error("the process instance no longer matches")]
     StaleInstance,
     #[error("the process does not accept this transition")]
@@ -208,7 +221,7 @@ pub enum GateError {
     UnknownWorkspace,
     #[error("the workspace registration is no longer current")]
     StaleWorkspace,
-    #[error("an identity or alias is already registered")]
+    #[error("an identity or name is already registered")]
     AlreadyExists,
     #[error("the driver has not verified a native subagent block")]
     NativeSubagentsUnverified,
@@ -266,7 +279,7 @@ impl Gate {
             Principal::HostSchedule => return Err(GateError::Unauthorized),
             Principal::Proc(claims) => {
                 let actor = Self::authenticated_proc(kernel, claims, now_ms)?;
-                if actor.depth() == 1 {
+                if actor.budget.max_depth == 0 {
                     return Err(GateError::DelegationDepth);
                 }
                 Self::require(actor, claims, Capability::Spawn)?;
@@ -380,20 +393,34 @@ impl Gate {
         }
         if let Some(target) = target {
             let target = kernel.proc(target).map_err(|_| GateError::Unauthorized)?;
+            let owned = target.id == actor.id || kernel.is_descendant(target.id, actor.id);
+            if capability == Capability::KillProcess {
+                if target.id == actor.id || !owned {
+                    return Err(GateError::Unauthorized);
+                }
+                return Self::target_ceiling(actor, target);
+            }
             if target.session_id != actor.session_id {
+                return Err(GateError::Unauthorized);
+            }
+            let scoped = matches!(
+                capability,
+                Capability::ReadProcess
+                    | Capability::SendInput
+                    | Capability::CaptureTerminal
+                    | Capability::ReadPreview
+                    | Capability::CapturePreview
+            );
+            if scoped && !owned {
                 return Err(GateError::Unauthorized);
             }
             if matches!(
                 capability,
-                Capability::ReadProcess
-                    | Capability::CaptureTerminal
-                    | Capability::ReadPreview
-                    | Capability::CapturePreview
+                Capability::SendInput
+                    | Capability::ControlTerminal
+                    | Capability::Configure
+                    | Capability::Schedule
             ) {
-                if target.id != actor.id && target.spawned_by != Some(actor.id) {
-                    return Err(GateError::Unauthorized);
-                }
-            } else {
                 Self::target_ceiling(actor, target)?;
             }
         }

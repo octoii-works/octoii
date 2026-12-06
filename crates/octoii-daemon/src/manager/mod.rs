@@ -11,12 +11,12 @@ use octoii_ai::models::Models;
 use octoii_client::rpc::WindowError;
 use octoii_client::rpc::{ModelChoice, ModelInfo, ModelSelection, RpcCredential, RpcError};
 use octoii_core::{
-    AccountSource, AgentProfile, CallerPrincipal, Cascade, DeliveryMode, DriverAdmission,
-    DriverKind, EntryPage, ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot,
-    LocalProcState, Operation, ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind,
-    ProcRecord, ProcRef, ProcState, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord,
+    AccountSource, AgentProfile, CallerPrincipal, Cascade, DriverAdmission, DriverKind, EntryPage,
+    ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, LocalProcState,
+    Operation, ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
+    ProcRef, ProcState, ProcTarget, ProcToken, PtySize, ScheduleRequest, SessionId, SessionRecord,
     SpawnRequest, Syscall, SyscallReply, TerminalKey, TerminalSurface, ViewerId, ViewerRole,
-    WorkspaceId, WorkspaceRegistration,
+    WaitMode, WorkspaceId, WorkspaceRegistration,
 };
 use octoii_runtime::{
     BuiltinModel, HostClock,
@@ -27,10 +27,7 @@ use octoii_term::{
     TermHandle, TermId, TermManager, TermState, TerminalAttachment as PtyAttachment,
 };
 use std::sync::Arc;
-use tokio::{
-    sync::{Mutex, watch},
-    time::sleep,
-};
+use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::{
     hub::{
@@ -39,12 +36,16 @@ use crate::{
     },
     state::{LocalBinding, PendingDispatch, ProcCredentialRecord, StateStore, host_error},
 };
+mod approval_commands;
 pub(crate) mod drivers;
+mod idle;
+mod operations;
 mod pty_snapshots;
 mod state;
 mod terminal_activity;
 #[cfg(test)]
 mod test_hub;
+mod worktrees;
 use drivers::{profiles, pty, remote_receiver, terminal};
 
 use {
@@ -62,6 +63,8 @@ mod exec_exits;
 mod exec_golden;
 #[path = "../state/relocate_workspace.rs"]
 mod relocate_workspace;
+#[cfg(test)]
+mod remote_terminal_golden;
 #[path = "../rpc/tool_gateway.rs"]
 pub(crate) mod tool_gateway;
 #[path = "../rpc/window_blocks.rs"]
@@ -73,7 +76,6 @@ mod window_scenes;
 use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
-const POLL: Duration = Duration::from_millis(100);
 
 pub(crate) struct ProcManager {
     state: Rc<Mutex<State>>,
@@ -131,11 +133,15 @@ struct State {
     clock: HostClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
+    worktrees: worktrees::Worktrees,
+    idle_since: BTreeMap<ProcInstance, u64>,
     entry_sources: EventHub,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
+    remote_terminals: BTreeMap<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
     next_viewer: u64,
     read_only: bool,
+    changes: broadcast::Sender<ProcRecord>,
 }
 
 struct HeldTerminal {
@@ -180,6 +186,7 @@ impl ProcManager {
         let host = profile.host_id();
         let kernel = store.load_kernel(host).await?;
         let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
+        let worktrees = worktrees::Worktrees::open(&directory).map_err(host_error)?;
         let exec_exits = exec_exits::ExecExits::open(&directory, profile.exec_device_signer())
             .map_err(host_error)?;
         let clock = profile.clock();
@@ -201,11 +208,15 @@ impl ProcManager {
                 clock,
 
                 structured: BTreeMap::new(),
+                worktrees,
+                idle_since: BTreeMap::new(),
                 entry_sources: EventHub::default(),
                 bearers: BTreeMap::new(),
                 viewers: BTreeMap::new(),
+                remote_terminals: BTreeMap::new(),
                 next_viewer: 1,
                 read_only: false,
+                changes: broadcast::channel(256).0,
             })
         });
         state.lock().await.recover(clock.now_ms()).await?;
@@ -394,18 +405,7 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
-            Syscall::SpawnRemote {
-                session,
-                executor,
-                checkout,
-                command,
-            } => {
-                self.spawn_remote_command(principal, session, executor, checkout, command)
-                    .await
-            }
-            Syscall::RefreshRemote { target } => {
-                self.refresh_remote_command(principal, target).await
-            }
+            Syscall::SpawnRemote(spec) => self.spawn_remote_command(principal, spec).await,
             Syscall::ExecuteProc { code } => {
                 let gateway = ToolGateway {
                     state: Rc::downgrade(&self.state),
@@ -416,27 +416,84 @@ impl ProcManager {
                 let json = gateway.execute(&code).await?.to_string();
                 Ok(SyscallReply::ToolValue { json })
             }
-            Syscall::Wait { target } => self.wait(principal, &target).await,
-            Syscall::Read {
-                target,
-                history_lines,
-            } => self.screen(principal, &target, history_lines).await,
-            Syscall::Send { target, text, mode } => {
-                self.send(principal, &text, mode, |state, now| {
-                    state.resolve(principal, &target, Operation::SendProc, now)
-                })
+            Syscall::Wait {
+                targets,
+                mode,
+                timeout_ms,
+            } => {
+                operations::wait(
+                    &self.state,
+                    principal,
+                    &targets,
+                    mode,
+                    timeout_ms,
+                    self.clock,
+                )
                 .await
             }
-            Syscall::SendExact { target, text } => {
-                self.send(principal, &text, DeliveryMode::Queue, |state, now| {
-                    state.authorize_composer(principal, target, Operation::SendProc, now)?;
-                    if text.trim().is_empty() {
-                        return Err(
-                            GateError::InvalidRequest("composer input is empty".into()).into()
-                        );
+            Syscall::Stop { target, cascade } => self.stop_proc(principal, &target, cascade).await,
+            Syscall::Read {
+                target,
+                since,
+                history_lines,
+            } => {
+                let mut state = self.state.lock().await;
+                let instance =
+                    state.resolve(principal, &target, Operation::ReadProc, self.now())?;
+                let proc = state.kernel.proc(instance)?;
+                if proc.driver == DriverKind::RemoteTerminal {
+                    drop(state);
+                    self.read_remote_terminal(principal, instance, since, history_lines)
+                        .await
+                } else if proc.host != state.kernel.host() {
+                    drop(state);
+                    self.read_remote_command(principal, instance, since).await
+                } else {
+                    state
+                        .read(principal, instance, since, history_lines, self.now())
+                        .await
+                }
+            }
+            Syscall::Send {
+                target,
+                text,
+                artifacts,
+                fresh,
+                wait,
+            } => {
+                let remote = if let ProcTarget::Ref(reference) = &target {
+                    let state = self.state.lock().await;
+                    state
+                        .resolve(principal, reference, Operation::ReadProc, self.now())
+                        .ok()
+                        .filter(|&instance| {
+                            state
+                                .kernel
+                                .proc(instance)
+                                .is_ok_and(|proc| proc.host != state.kernel.host())
+                        })
+                } else {
+                    None
+                };
+                if let Some(instance) = remote {
+                    if fresh || !artifacts.is_empty() {
+                        return Err(GateError::Unsupported(
+                            "remote terminal input does not support fresh context or artifacts"
+                                .into(),
+                        )
+                        .into());
                     }
-                    Ok(target)
-                })
+                    return operations::send_remote(self, principal, instance, &text, wait).await;
+                }
+                operations::send(
+                    &self.state,
+                    principal,
+                    target,
+                    &text,
+                    &artifacts,
+                    (fresh, wait),
+                    self.clock,
+                )
                 .await
             }
             Syscall::Interrupt { target } => {
@@ -454,8 +511,13 @@ impl ProcManager {
                 viewer,
                 attachment_gen,
             } => {
-                self.detach(principal, target, viewer, attachment_gen)
-                    .await?;
+                if !self
+                    .detach_remote_terminal(principal, target, viewer, attachment_gen)
+                    .await?
+                {
+                    self.detach(principal, target, viewer, attachment_gen)
+                        .await?;
+                }
                 Ok(SyscallReply::Ack)
             }
             Syscall::SetOwner {
@@ -479,6 +541,12 @@ impl ProcManager {
                 owner_epoch,
                 keys,
             } => {
+                if let Some(terminal) = self
+                    .remote_terminal_control(principal, target, viewer, attachment_gen, owner_epoch)
+                    .await?
+                {
+                    return Ok(SyscallReply::Sent(terminal.keys(self, keys).await?));
+                }
                 let handle = self
                     .viewer(principal, target, viewer, attachment_gen)
                     .await?;
@@ -501,6 +569,13 @@ impl ProcManager {
                 owner_epoch,
                 size,
             } => {
+                if let Some(terminal) = self
+                    .remote_terminal_control(principal, target, viewer, attachment_gen, owner_epoch)
+                    .await?
+                {
+                    terminal.resize(self, size).await?;
+                    return Ok(SyscallReply::Ack);
+                }
                 let handle = self
                     .viewer(principal, target, viewer, attachment_gen)
                     .await?;
@@ -517,9 +592,7 @@ impl ProcManager {
             }
             syscall => {
                 let mut state = self.state.lock().await;
-                state
-                    .call(principal, syscall, &self.socket, self.now())
-                    .await
+                Box::pin(state.call(principal, syscall, &self.socket, self.now())).await
             }
         }
     }
@@ -548,77 +621,6 @@ impl ProcManager {
             .authorize(principal, Operation::ControlProc(target), self.now())?;
         state.viewer(principal, target, viewer, generation)?;
         state.handle(target)
-    }
-
-    async fn send(
-        &self,
-        principal: &CallerPrincipal,
-        text: &str,
-        mode: DeliveryMode,
-        resolve: impl FnOnce(&State, u64) -> Result<ProcInstance>,
-    ) -> Result<SyscallReply> {
-        let handle = {
-            let mut state = self.state.lock().await;
-            let now = self.now();
-            let instance = resolve(&state, now)?;
-
-            if matches!(
-                state.kernel.proc(instance)?.driver,
-                DriverKind::Acp { .. } | DriverKind::Direct { .. } | DriverKind::Builtin
-            ) {
-                if !principal.is_human() {
-                    return Err(GateError::Unauthorized.into());
-                }
-                if mode == DeliveryMode::Steer {
-                    return Err(GateError::Unsupported("structured input steering".into()).into());
-                }
-                state.refresh(instance, now).await?;
-                state.start_structured_run(instance, text, now).await?;
-                return Ok(SyscallReply::Sent(SendReceipt::Queued));
-            }
-            state.handle(instance)?
-        };
-        if mode == DeliveryMode::Steer {
-            return Err(GateError::Unsupported("native Pty steering".into()).into());
-        }
-        Ok(SyscallReply::Sent(deliver(&handle, text).await?))
-    }
-
-    async fn screen(
-        &self,
-        principal: &CallerPrincipal,
-        target: &ProcRef,
-        history_lines: usize,
-    ) -> Result<SyscallReply> {
-        let state = self.state.lock().await;
-        let instance = state.resolve(principal, target, Operation::ReadProc, self.now())?;
-        Ok(SyscallReply::Screen(
-            terminal::PtyTerminal(&state.handle(instance)?).read_screen(history_lines.min(512)),
-        ))
-    }
-
-    async fn wait(&self, principal: &CallerPrincipal, target: &ProcRef) -> Result<SyscallReply> {
-        let instance =
-            self.state
-                .lock()
-                .await
-                .resolve(principal, target, Operation::ReadProc, self.now())?;
-        loop {
-            let result = {
-                let mut state = self.state.lock().await;
-                state
-                    .kernel
-                    .authorize(principal, Operation::ReadProc(instance), self.now())?;
-                state.refresh(instance, self.now()).await?;
-                let record = state.kernel.proc(instance)?;
-                (record.state.is_terminal() || record.state == ProcState::Unknown)
-                    .then(|| record.clone())
-            };
-            if let Some(record) = result {
-                return Ok(SyscallReply::Process(record));
-            }
-            sleep(POLL).await;
-        }
     }
 
     pub(crate) async fn attach(
@@ -815,6 +817,7 @@ impl ProcManager {
         }
         let mut state = self.state.lock().await;
         state.poll_deliveries(now_ms).await;
+        state.reap_idle_children(now_ms).await;
         state.exec_receivers.refresh();
         let State {
             exec_exits, store, ..
@@ -823,6 +826,18 @@ impl ProcManager {
         state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "entry index could not advance");
+        }
+        let cleanups = state.worktree_cleanup(now_ms);
+        drop(state);
+        for cleanup in cleanups {
+            let instance = cleanup.instance();
+            match cleanup.reap().await {
+                Ok(true) => self.state.lock().await.worktrees.completed(instance),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::debug!(proc = %instance.proc_id, %error, "owned Worktree cleanup deferred")
+                }
+            }
         }
     }
 }
@@ -922,7 +937,7 @@ fn make_injection(
             .encode_env()
             .with(|value| OsString::from(value.as_str())),
     );
-    if let Some(prompt) = request.skill_prompt.assemble(record.depth()) {
+    if let Some(prompt) = request.skill_prompt.assemble(&record.budget) {
         launch
             .env
             .insert("OCTOII_SKILL_PROMPT".into(), prompt.into());

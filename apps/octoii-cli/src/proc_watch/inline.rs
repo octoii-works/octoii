@@ -194,6 +194,8 @@ fn committed_view(entry: &ProcEntry, session: SessionId, records: &Arc<[ProcReco
         EntryBody::Status(StatusEntry::Notice { kind, summary }) => {
             format!("{kind:?} · {}", single_line(summary))
         }
+        EntryBody::Checkpoint { summary, .. } if summary.is_empty() => "Context reset".into(),
+        EntryBody::Checkpoint { .. } => "Context checkpoint".into(),
     };
     if content.is_empty() {
         View::empty()
@@ -765,12 +767,16 @@ mod tests {
             id: ProcId([1; 16]),
             instance_gen: 1,
             display_ref: "p1".into(),
-            alias: None,
+            name: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
             session_id: SessionId([2; 16]),
             kind: ProcKind::Agent,
             spawned_by: None,
             host: HostId([3; 32]),
             driver: DriverKind::Builtin,
+            provider_binding: None,
             account_source: Default::default(),
             access_mode: AccessMode::Full,
             work_mode: WorkMode::Execute,

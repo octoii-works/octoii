@@ -253,7 +253,7 @@ impl ProcManager {
                     .await
                     .map_err(window_error)?;
                 return state
-                    .start_structured_run(instance, &text, self.now())
+                    .start_structured_run(instance, &text, self.now(), false)
                     .await
                     .map_err(window_error);
             }

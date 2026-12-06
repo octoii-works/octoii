@@ -50,6 +50,10 @@ pub enum EntryBody {
     Interaction(InteractionPrompt),
     Artifact(ArtifactLink),
     Status(StatusEntry),
+    Checkpoint {
+        summary: String,
+        covers_up_to_seq: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

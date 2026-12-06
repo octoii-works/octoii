@@ -162,7 +162,7 @@ impl Profile {
             "spawn",
             "--session",
             &session,
-            "--alias",
+            "--name",
             alias,
             "--",
             "/bin/sh",
@@ -248,7 +248,7 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
             "--kind",
             "agent",
             "--sync-snapshot",
-            "--alias",
+            "--name",
             "settled",
             "--",
             "/bin/sh",
@@ -259,7 +259,11 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
     let target = "settled";
     profile.screen_containing(target, "idle").await;
     let record: ProcRecord =
-        serde_json::from_str(&profile.run(&["proc", "get", target]).await).unwrap();
+        serde_json::from_str::<Vec<ProcRecord>>(&profile.run(&["proc", "list", "--json"]).await)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.name.as_deref() == Some(target))
+            .unwrap();
     assert!(
         settled_snapshots(&profile, target)
             .await
@@ -268,11 +272,17 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
     );
 
     assert_eq!(
-        profile.run(&["proc", "snapshot", target]).await.trim(),
+        profile
+            .run(&["proc", "read", target, "--capture"])
+            .await
+            .trim(),
         "\"Published\""
     );
     assert_eq!(
-        profile.run(&["proc", "snapshot", target]).await.trim(),
+        profile
+            .run(&["proc", "read", target, "--capture"])
+            .await
+            .trim(),
         "\"Duplicate\""
     );
     let page = settled_snapshots(&profile, target).await;
@@ -289,7 +299,10 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
     assert_eq!(page.snapshots[1].1.trigger, Blocked);
     assert_eq!(page.snapshots[1].1.visible_text, "blocked-screen");
     assert_eq!(
-        profile.run(&["proc", "snapshot", target]).await.trim(),
+        profile
+            .run(&["proc", "read", target, "--capture"])
+            .await
+            .trim(),
         "\"Published\""
     );
 
@@ -318,7 +331,7 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
     assert!(!page.cold_gap);
     let tail: PtySnapshotPage = serde_json::from_str(
         &profile
-            .run(&["proc", "snapshots", target, "--after", "5"])
+            .run(&["proc", "read", target, "--snapshots", "--since", "5"])
             .await,
     )
     .unwrap();
@@ -328,7 +341,10 @@ async fn settled_pty_snapshots_publish_the_original_visible_boundaries_and_reope
     let mut daemon = profile.daemon().await;
     assert_eq!(settled_snapshots(&profile, target).await, page);
     assert_eq!(
-        profile.run(&["proc", "snapshot", target]).await.trim(),
+        profile
+            .run(&["proc", "read", target, "--capture"])
+            .await
+            .trim(),
         "\"Unavailable\""
     );
     daemon.kill().await.unwrap();
@@ -359,7 +375,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
             "agent",
             "--agent",
             "asks-for-sync",
-            "--alias",
+            "--name",
             "profile-only",
         ])
         .await;
@@ -377,7 +393,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
             "spawn",
             "--session",
             &session,
-            "--alias",
+            "--name",
             "plain-command",
             "--",
             "/bin/sh",
@@ -395,7 +411,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
 
     profile.run(&[
         "proc", "spawn", "--session", &session, "--kind", "agent", "--sync-snapshot",
-        "--alias", "input-echo", "--", "/bin/sh", "-c",
+        "--name", "input-echo", "--", "/bin/sh", "-c",
         "printf 'ready\\n'; IFS= read -r secret; printf 'echo:%s\\033]7501;error\\007' \"$secret\"",
     ]).await;
     profile.screen_containing("input-echo", "ready").await;
@@ -411,7 +427,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
     );
     assert_eq!(
         profile
-            .run(&["proc", "snapshot", "input-echo"])
+            .run(&["proc", "read", "input-echo", "--capture"])
             .await
             .trim(),
         "\"Unavailable\""
@@ -426,7 +442,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
             "--kind",
             "agent",
             "--sync-snapshot",
-            "--alias",
+            "--name",
             "hidden",
             "--",
             "/bin/sh",
@@ -450,7 +466,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
             "--kind",
             "agent",
             "--sync-snapshot",
-            "--alias",
+            "--name",
             "echo-off",
             "--",
             "/bin/sh",
@@ -469,7 +485,7 @@ async fn settled_pty_snapshots_fail_closed_without_opt_in_or_after_input() {
 }
 
 async fn settled_snapshots(profile: &Profile, target: &str) -> PtySnapshotPage {
-    serde_json::from_str(&profile.run(&["proc", "snapshots", target]).await).unwrap()
+    serde_json::from_str(&profile.run(&["proc", "read", target, "--snapshots"]).await).unwrap()
 }
 
 #[tokio::test]
@@ -523,7 +539,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
             session,
             "--kind",
             "command",
-            "--alias",
+            "--name",
             "survivor",
             "--",
             "/bin/sh",
@@ -549,7 +565,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
             .any(|record| record.id == session_id)
     );
     assert!(snapshot.processes.iter().any(|record| {
-        record.session_id == session_id && record.alias.as_deref() == Some("survivor")
+        record.session_id == session_id && record.name.as_deref() == Some("survivor")
     }));
     fs::write(profile.workspace.join("resume"), []).unwrap();
     timeout(WAIT, async {
@@ -567,7 +583,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
     profile
         .observe_screen("survivor", format!("after PID={pid}").as_bytes())
         .await;
-    assert!(profile.run(&["proc", "ls"]).await.contains("survivor"));
+    assert!(profile.run(&["proc", "list"]).await.contains("survivor"));
     assert_derived_process_cannot_create_executors(&profile, session).await;
     fs::write(profile.workspace.join("finish"), []).unwrap();
     profile.run(&["proc", "wait", "survivor"]).await;
@@ -576,7 +592,7 @@ async fn proc_cli_and_real_daemon_reclaim_live_holder_after_sigkill() {
 
 async fn assert_derived_process_cannot_create_executors(profile: &Profile, session: &str) {
     let parent_script = r#"
-        "$1" --data-dir "$3" proc spawn --session "$2" --kind agent --alias depth-one -- /bin/sh -c '
+        "$1" --data-dir "$3" proc spawn --session "$2" --kind agent --name depth-one -- /bin/sh -c '
             umask 077
             test -n "${OCTOII_TOKEN:-}" && test -n "${OCTOII_SOCK:-}" || exit 15
             printf %s "$OCTOII_TOKEN" > depth-one.credential.tmp
@@ -594,7 +610,7 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
             "--kind",
             "agent",
             "--grant-spawn",
-            "--alias",
+            "--name",
             "root-agent",
             "--",
             "/bin/sh",
@@ -823,7 +839,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
             &a_arg,
             "--kind",
             "agent",
-            "--alias",
+            "--name",
             "display-agent",
             "--",
             "/bin/sh",
@@ -979,7 +995,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     native.abort();
     drop(controller);
     fs::write(profile.workspace.join("finish"), []).unwrap();
-    profile.run(&["proc", "kill", "second-pane"]).await;
+    profile.run(&["proc", "stop", "second-pane"]).await;
 }
 
 async fn wait_file(path: &Path) {
@@ -1070,7 +1086,7 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     let _daemon = profile.daemon().await;
     let session = profile.create_session("Terminal controls").await;
     let proc = profile.run(&[
-        "proc", "spawn", "--session", &session.to_string(), "--alias", "control-pane",
+        "proc", "spawn", "--session", &session.to_string(), "--name", "control-pane",
         "--", "/bin/sh", "-c",
         r#"printf 'ready\n\033]7501;blocked;Needs review\007\033]7;file:///tmp/workspace\007'; IFS= read -r line; printf 'received %s\n' "$line""#,
     ]).await.trim().to_owned();
@@ -1322,7 +1338,7 @@ async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_re
     let session = profile.create_session("Standard terminal activity").await;
     let proc: ProcId = profile
         .run(&[
-            "proc", "spawn", "--session", &session.to_string(), "--alias", "activity-probe",
+            "proc", "spawn", "--session", &session.to_string(), "--name", "activity-probe",
             "--", "/bin/sh", "-c", r#"
                 wait_for() { while [ ! -f "$1" ]; do sleep 0.02; done; }
                 printf '\033]9;4;1;42\007ready\n'
@@ -1504,4 +1520,302 @@ async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_re
     })
     .await
     .expect("exited terminal activity removed");
+}
+
+#[tokio::test]
+async fn proc_pipeline_waits_for_any_and_all_and_reads_terminal_metadata() {
+    use octoii_core::{ProcState, ProcWait, PtyRead};
+    use tokio::io::AsyncWriteExt;
+
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile.create_session("pipeline").await.to_string();
+    for (name, command) in [
+        (
+            "first",
+            "printf 'ready\n'; IFS= read -r line; printf 'received=%s\n' \"$line\"",
+        ),
+        (
+            "second",
+            "while [ ! -f finish ]; do /bin/sleep 0.05; done; exit 7",
+        ),
+    ] {
+        profile
+            .run(&[
+                "proc",
+                "spawn",
+                "--session",
+                &session,
+                "--name",
+                name,
+                "--",
+                "/bin/sh",
+                "-c",
+                command,
+            ])
+            .await;
+    }
+    profile.screen_containing("first", "ready").await;
+
+    let mut sender = profile
+        .cli()
+        .args(["proc", "send", "first", "--stdin", "--wait", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sender
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"exact pipeline input")
+        .await
+        .unwrap();
+    let output = timeout(WAIT, sender.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.stdout.contains(&27));
+    let settled: ProcWait = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        settled.processes[0].state,
+        ProcState::Exited { code: Some(0) }
+    );
+    let output = profile
+        .run(&["proc", "read", "first", "--since", "0", "--json"])
+        .await;
+    let read: PtyRead = serde_json::from_str(&output).unwrap();
+    assert!(
+        read.screen
+            .visible_text
+            .contains("received=exact pipeline input")
+    );
+
+    let output = profile
+        .run(&[
+            "proc",
+            "wait",
+            "second",
+            "first",
+            "--any",
+            "--timeout",
+            "500",
+            "--json",
+        ])
+        .await;
+    let any: ProcWait = serde_json::from_str(&output).unwrap();
+    assert_eq!(any.processes.len(), 1);
+    assert_eq!(any.processes[0].name.as_deref(), Some("first"));
+
+    let mut all = profile
+        .cli()
+        .args([
+            "proc",
+            "wait",
+            "first",
+            "second",
+            "--all",
+            "--timeout",
+            "5000",
+            "--json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(all.try_wait().unwrap().is_none());
+    fs::write(profile.workspace.join("finish"), []).unwrap();
+    let output = timeout(WAIT, all.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let all: ProcWait = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(all.processes[1].state, ProcState::Exited { code: Some(7) });
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn codemode_uses_the_same_scoped_proc_verbs() {
+    let profile = Profile::initialize().await;
+    let mut daemon = profile.daemon().await;
+    let session = profile.create_session("codemode").await.to_string();
+    profile.run(&[
+        "proc", "spawn", "--session", &session, "--kind", "agent", "--name", "orchestrator",
+        "--grant-spawn", "--grant-send", "--grant-stop",
+        "--", "/bin/sh", "-c",
+        "umask 077; printf %s \"$OCTOII_TOKEN\" > gateway.tmp; /bin/mv gateway.tmp gateway; while :; do /bin/sleep 1; done",
+    ]).await;
+    let token_file = profile.workspace.join("gateway");
+    let token = timeout(WAIT, async {
+        loop {
+            if let Ok(token) = fs::read_to_string(&token_file) {
+                break token;
+            }
+            sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    fs::remove_file(token_file).unwrap();
+
+    let script = r#"
+        await tools.proc.spawn({spec: {
+            name: "worker", program: "/bin/sh",
+            args: ["-c", "IFS= read -r line; printf 'worker=%s\n' \"$line\""]
+        }});
+        const [outcome] = await Promise.all([
+            tools.proc.wait({targets: ["worker"], timeout_ms: 5000}),
+            tools.proc.send({target: "worker", text: "exact script input"})
+        ]);
+        const output = await tools.proc.read({target: "worker", since: 0});
+        await tools.proc.spawn({spec: {
+            name: "idle-worker", program: "/bin/sleep", args: ["30"]
+        }});
+        const stopped = await tools.proc.stop({target: "idle-worker"});
+        return {outcome, output, stopped};
+    "#;
+    let output = timeout(
+        WAIT,
+        profile
+            .cli()
+            .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))
+            .env("OCTOII_TOKEN", token)
+            .args(["exec", script])
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let packet: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        packet["value"]["outcome"]["Waited"]["processes"].is_array(),
+        "{packet}"
+    );
+    assert!(
+        packet["value"]["output"]["Terminal"]["screen"]["visible_text"]
+            .as_str()
+            .unwrap()
+            .contains("worker=exact script input")
+    );
+    assert_eq!(
+        packet["value"]["stopped"]["Stopped"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    profile
+        .run(&["proc", "stop", "orchestrator", "--cascade"])
+        .await;
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn proc_worktree_uses_a_detached_checkout_and_reclaims_it_after_exit() {
+    let profile = Profile::initialize().await;
+    fs::write(
+        profile.workspace.join("tracked.txt"),
+        "owned checkout fixture\n",
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "--quiet"],
+        vec!["add", "--", "tracked.txt"],
+        vec![
+            "-c",
+            "user.name=Octoii Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "fixture",
+        ],
+    ] {
+        let output = profile
+            .command("/usr/bin/git")
+            .current_dir(&profile.workspace)
+            .args(args)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let mut daemon = profile.daemon().await;
+    let session = profile.create_session("worktree").await.to_string();
+    let release = profile.workspace.join("release-checkout");
+    let output = profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--name",
+            "isolated",
+            "--isolation",
+            "worktree",
+            "--base-ref",
+            "HEAD",
+            "--json",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat tracked.txt; while [ ! -f \"$1\" ]; do /bin/sleep 0.05; done",
+            "fixture",
+            release.to_str().unwrap(),
+        ])
+        .await;
+    let record: ProcRecord = serde_json::from_str(&output).unwrap();
+    let checkout = Path::new(&record.cwd_hint);
+    assert!(
+        checkout.starts_with(
+            profile
+                .directory
+                .canonicalize()
+                .unwrap()
+                .join("proc.v1/worktrees")
+        )
+    );
+    assert_ne!(checkout, profile.workspace.canonicalize().unwrap());
+    profile
+        .screen_containing("isolated", "owned checkout fixture")
+        .await;
+    assert_eq!(
+        fs::read_to_string(checkout.join("tracked.txt")).unwrap(),
+        "owned checkout fixture\n"
+    );
+    fs::write(release, []).unwrap();
+    profile
+        .run(&["proc", "wait", "isolated", "--timeout", "5000"])
+        .await;
+    timeout(WAIT, async {
+        while checkout.exists() {
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the daemon did not reap the stopped worktree");
+    assert!(profile.workspace.join("tracked.txt").is_file());
+    daemon.kill().await.unwrap();
 }

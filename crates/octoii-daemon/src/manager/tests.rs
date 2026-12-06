@@ -4,12 +4,15 @@ mod approval_golden {
 }
 
 use super::*;
+const POLL: Duration = Duration::from_millis(100);
+
 use octoii_client::rpc::{EntryFrame, OctoiiClient, RpcClientError};
 use octoii_core::{
-    AccessMode, Capability, DirectProvider, DriverRequirements, EntryBody, EntryPage,
+    AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody, EntryPage,
     EntryPosition, EntryProjection, ProcEntry, WorkMode,
 };
 use std::os::unix::fs::PermissionsExt;
+use tokio::time::sleep;
 
 const ACP_AGENT: &str = r#"
 import json, os, sys
@@ -65,13 +68,16 @@ for line in sys.stdin:
 "#;
 
 const DIRECT_AGENT: &str = r#"#!/usr/bin/env python3
-import json, sys
+import json, os, sys
 
 args = sys.argv[1:]
 is_claude = "app-server" not in args
 if args == ["--version"]:
     print("2.1.332 (Claude Code)")
     sys.exit()
+if is_claude and "--resume" in args:
+    with open(".fixture-resume", "w") as marker:
+        marker.write(args[args.index("--resume") + 1])
 
 def send(**frame):
     print(json.dumps(frame), flush=True)
@@ -95,13 +101,24 @@ for line in sys.stdin:
             result = dict(config={})
         elif method == "thread/start":
             assert params["sandbox"] == "workspace-write"
-            result = dict(thread=dict(id="native", cwd=params["cwd"], status=dict(type="idle")))
+            with open(os.path.join(os.environ["CODEX_HOME"], "fixture-cwd"), "w") as state:
+                state.write(params["cwd"])
+            handle = "native-{}-{}".format(os.getpid(), frame["id"])
+            result = dict(thread=dict(id=handle, cwd=params["cwd"], status=dict(type="idle")))
+        elif method in ("thread/read", "thread/resume"):
+            with open(os.path.join(os.environ["CODEX_HOME"], "fixture-cwd")) as state:
+                cwd = state.read()
+            if method == "thread/resume":
+                with open(os.path.join(cwd, ".fixture-resume"), "w") as marker:
+                    marker.write(params["threadId"])
+            result = dict(thread=dict(id=params["threadId"], cwd=cwd, status=dict(type="idle")))
         elif method == "mcpServerStatus/list":
             result = dict(data=[dict(name="octoii", runtimeStatus="connected")], nextCursor=None)
         elif method == "turn/start":
+            handle = params["threadId"]
             send(id=frame["id"], result=dict(turn=dict(id="turn", status="inProgress")))
-            notification("item/agentMessage/delta", threadId="native", turnId="turn", delta="native output")
-            notification("turn/completed", threadId="native", turn=dict(id="turn", status="completed"))
+            notification("item/agentMessage/delta", threadId=handle, turnId="turn", delta="native output")
+            notification("turn/completed", threadId=handle, turn=dict(id="turn", status="completed"))
             continue
         send(id=frame["id"], result=result)
     elif frame["type"] == "control_request":
@@ -245,7 +262,7 @@ async fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
                 ));
                 call(
                     &runtime,
-                    Syscall::Kill {
+                    Syscall::Stop {
                         target,
                         cascade: Cascade::No,
                     },
@@ -370,9 +387,10 @@ async fn wait_idle(runtime: &ProcManager, target: &ProcRef) {
 async fn read_entries(runtime: &ProcManager, target: &ProcRef, after: Option<u64>) -> EntryPage {
     let SyscallReply::Entries(page) = call(
         runtime,
-        Syscall::ReadEntries {
+        Syscall::Read {
             target: target.clone(),
-            after,
+            since: after,
+            history_lines: 0,
         },
     )
     .await
@@ -472,9 +490,11 @@ async fn acp_stdio_round_trip() {
             let reply = call(
                 &runtime,
                 Syscall::Send {
-                    target: target.clone(),
+                    target: ProcTarget::Ref(target.clone()),
                     text: "unindexed user input".into(),
-                    mode: DeliveryMode::Queue,
+                    artifacts: vec![],
+                    fresh: false,
+                    wait: false,
                 },
             )
             .await;
@@ -510,6 +530,7 @@ async fn acp_stdio_round_trip() {
         assert_ne!(page.entries[0].1.dispatch_id, page.entries[2].1.dispatch_id);
         records.push((target, page));
     }
+    let continuation_source = records[0].0.clone();
     drop(runtime);
     let reopened = ProcManager::open(&profile, socket, None).await.unwrap();
     for (target, page) in records {
@@ -538,6 +559,37 @@ async fn acp_stdio_round_trip() {
         .await,
         SyscallReply::EntryMatches(Vec::new())
     );
+    let session = proc_record(&reopened, &continuation_source)
+        .await
+        .session_id;
+    let mut spec = acp_spec(2);
+    spec.context = ContextMode::Resume {
+        from: continuation_source,
+    };
+    spec.args.push("--echo-prompt".into());
+    let SyscallReply::Spawned(continuation) =
+        call(&reopened, Syscall::Spawn { session, spec }).await
+    else {
+        panic!("expected an ACP handoff");
+    };
+    let continuation: ProcRef = continuation.id.to_string().parse().unwrap();
+    wait_idle(&reopened, &continuation).await;
+    call(
+        &reopened,
+        Syscall::Send {
+            target: ProcTarget::Ref(continuation.clone()),
+            text: "Follow-up task".into(),
+            artifacts: vec![],
+            fresh: false,
+            wait: false,
+        },
+    )
+    .await;
+    wait_idle(&reopened, &continuation).await;
+    assert!(read_entries(&reopened, &continuation, None).await.entries.iter().any(|(_, entry)| matches!(
+        &entry.body, EntryBody::Message { role: octoii_core::MessageRole::Assistant, markdown }
+            if markdown.contains("Previous task handoff") && markdown.contains("durable answer") && markdown.contains("Follow-up task")
+    )));
 }
 
 #[tokio::test]
@@ -594,9 +646,11 @@ async fn entry_lag_round_trip() {
         call(
             &runtime,
             Syscall::Send {
-                target: target.clone(),
+                target: ProcTarget::Ref(target.clone()),
                 text: prompt.into(),
-                mode: DeliveryMode::Queue,
+                artifacts: vec![],
+                fresh: false,
+                wait: false,
             },
         )
         .await;
@@ -685,9 +739,11 @@ async fn acp_recovery() {
     call(
         &runtime,
         Syscall::Send {
-            target: target.clone(),
+            target: ProcTarget::Ref(target.clone()),
             text: "hold".into(),
-            mode: DeliveryMode::Queue,
+            artifacts: vec![],
+            fresh: false,
+            wait: false,
         },
     )
     .await;
@@ -746,9 +802,11 @@ async fn acp_expired_lease() {
     call(
         &runtime,
         Syscall::Send {
-            target: target.clone(),
+            target: ProcTarget::Ref(target.clone()),
             text: "hold".into(),
-            mode: DeliveryMode::Queue,
+            artifacts: vec![],
+            fresh: false,
+            wait: false,
         },
     )
     .await;
@@ -793,7 +851,8 @@ async fn direct_round_trip() {
     let root = profile.directory().canonicalize().unwrap();
     let program = root.join("direct-provider");
     private_file(&program, DIRECT_AGENT, 0o700);
-    let runtime = ProcManager::open(&profile, root.join(octoii_client::rpc::SOCKET_NAME), None)
+    let socket = root.join(octoii_client::rpc::SOCKET_NAME);
+    let mut runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
         .unwrap();
     let session = workspace_session(&runtime, workspace.path()).await;
@@ -836,9 +895,11 @@ async fn direct_round_trip() {
         call(
             &runtime,
             Syscall::Send {
-                target: target.clone(),
+                target: ProcTarget::Ref(target.clone()),
                 text: "fixture request".into(),
-                mode: DeliveryMode::Queue,
+                artifacts: vec![],
+                fresh: false,
+                wait: false,
             },
         )
         .await;
@@ -850,6 +911,69 @@ async fn direct_round_trip() {
             matches!(&page.entries[0].1.body, EntryBody::Message { markdown, .. } if markdown == "native output")
         );
         assert_eq!(page.entries.len(), 2);
+        let record = proc_record(&runtime, &target).await;
+        let binding = record.provider_binding.unwrap();
+        assert_eq!(binding.last_clean_seq, 2);
+        assert!(!binding.tainted);
+        let handle = binding.native_session_id.unwrap();
+        drop(live);
+        drop(runtime);
+        runtime = ProcManager::open(&profile, socket.clone(), None)
+            .await
+            .unwrap();
+
+        let resume = SpawnRequest {
+            kind: ProcKind::Agent,
+            driver: DriverKind::Direct { provider },
+            access_mode: AccessMode::Full,
+            account_source: AccountSource::Isolated("test".into()),
+            context: ContextMode::Resume {
+                from: target.clone(),
+            },
+            ..SpawnRequest::default()
+        };
+        let SyscallReply::Spawned(resumed) = call(
+            &runtime,
+            Syscall::Spawn {
+                session,
+                spec: resume.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("expected a resumed Proc");
+        };
+        let resumed: ProcRef = resumed.id.to_string().parse().unwrap();
+        wait_idle(&runtime, &resumed).await;
+        let marker = workspace.path().join(".fixture-resume");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), handle);
+        assert!(
+            proc_record(&runtime, &target)
+                .await
+                .provider_binding
+                .unwrap()
+                .tainted
+        );
+        std::fs::remove_file(&marker).unwrap();
+
+        let SyscallReply::Spawned(handed_off) = call(
+            &runtime,
+            Syscall::Spawn {
+                session,
+                spec: resume,
+            },
+        )
+        .await
+        else {
+            panic!("expected a handoff Proc");
+        };
+        let handed_off: ProcRef = handed_off.id.to_string().parse().unwrap();
+        wait_idle(&runtime, &handed_off).await;
+        assert!(!marker.exists());
+        assert!(matches!(
+            &read_entries(&runtime, &handed_off, None).await.entries[0].1.body,
+            EntryBody::Checkpoint { summary, .. } if summary.contains("fixture request") && summary.contains("native output")
+        ));
     }
 }
 
@@ -861,7 +985,7 @@ fn private_file(path: &Path, text: &str, mode: u32) {
 #[tokio::test]
 async fn builtin_rewind_changes_only_the_selected_proc_context() {
     tokio::task::LocalSet::new()
-        .run_until(builtin_round_trip())
+        .run_until(Box::pin(builtin_round_trip()))
         .await;
 }
 
@@ -893,6 +1017,7 @@ async fn builtin_round_trip() {
         )
         .unwrap();
     let transport = Arc::new(MockTransport::default());
+    let long_answer = vec!["bounded continuity text"; 1000].join(" ");
     let tool_call = serde_json::json!({
         "type": "function_call",
         "id": "tool",
@@ -913,6 +1038,9 @@ async fn builtin_round_trip() {
         "sibling answer",
         "after rewind",
         "sibling follow-up",
+        "child prior context",
+        "child fresh answer",
+        &long_answer,
     ] {
         let message = serde_json::json!({
             "type":"message","id":"message","role":"assistant","content":[{"type":"output_text","text":answer}]
@@ -945,8 +1073,15 @@ async fn builtin_round_trip() {
         .unwrap(),
     );
     let session = workspace_session(&runtime, workspace.path()).await;
-    let first = spawn_builtin(&runtime, session, WorkMode::Execute, AccessMode::Ask).await;
-    let sibling = spawn_builtin(&runtime, session, WorkMode::Plan, AccessMode::ReadOnly).await;
+    let first = spawn_builtin(
+        &runtime,
+        session,
+        WorkMode::Execute,
+        AccessMode::Ask,
+        &[Capability::Spawn, Capability::SendInput],
+    )
+    .await;
+    let sibling = spawn_builtin(&runtime, session, WorkMode::Plan, AccessMode::ReadOnly, &[]).await;
     let first_record = proc_record(&runtime, &first).await;
     let first_instance = first_record.instance();
     let listener = tokio::net::UnixListener::bind(&runtime.socket).unwrap();
@@ -1050,9 +1185,12 @@ async fn builtin_round_trip() {
         runtime
             .call(
                 &human,
-                Syscall::SendExact {
-                    target: stale,
+                Syscall::Send {
+                    target: ProcTarget::Exact(stale),
                     text: "stale composer input".into(),
+                    artifacts: vec![],
+                    fresh: false,
+                    wait: false,
                 }
             )
             .await,
@@ -1110,9 +1248,12 @@ async fn builtin_round_trip() {
     assert_eq!(
         call(
             &runtime,
-            Syscall::SendExact {
-                target: first_instance,
+            Syscall::Send {
+                target: ProcTarget::Exact(first_instance),
                 text: "fixture prompt".into(),
+                artifacts: vec![],
+                fresh: false,
+                wait: false,
             }
         )
         .await,
@@ -1205,6 +1346,116 @@ async fn builtin_round_trip() {
     assert_eq!(read_entries(&runtime, &sibling, None).await, sibling_before);
     send_builtin(&runtime, &first).await;
     send_builtin(&runtime, &sibling).await;
+    let parent = {
+        let state = runtime.state.lock().await;
+        CallerPrincipal::from_proc_claims(
+            state
+                .kernel
+                .proc_claims(first_instance, runtime.now() + 60_000)
+                .unwrap(),
+        )
+    };
+    let SyscallReply::Spawned(child) = runtime
+        .call(
+            &parent,
+            Syscall::Spawn {
+                session,
+                spec: SpawnRequest {
+                    kind: ProcKind::Agent,
+                    driver: DriverKind::Builtin,
+                    ..SpawnRequest::default()
+                },
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a managed child");
+    };
+    let child_ref: ProcRef = child.id.to_string().parse().unwrap();
+    wait_idle(&runtime, &child_ref).await;
+    send_builtin(&runtime, &child_ref).await;
+    let before = read_entries(&runtime, &child_ref, None).await;
+    let count = runtime.state.lock().await.kernel.snapshot().processes.len();
+    assert_eq!(
+        runtime
+            .call(
+                &parent,
+                Syscall::Send {
+                    target: ProcTarget::Exact(child.instance()),
+                    text: "Independent task".into(),
+                    artifacts: vec![],
+                    fresh: true,
+                    wait: false,
+                }
+            )
+            .await
+            .unwrap(),
+        SyscallReply::Sent(SendReceipt::Queued)
+    );
+    {
+        let state = runtime.state.lock().await;
+        let stored = state.store.load_kernel(state.kernel.host()).await.unwrap();
+        assert!(
+            stored
+                .proc(child.instance())
+                .unwrap()
+                .provider_binding
+                .as_ref()
+                .unwrap()
+                .tainted
+        );
+        assert_eq!(stored.snapshot().processes.len(), count);
+    }
+    wait_idle(&runtime, &child_ref).await;
+    let after = read_entries(&runtime, &child_ref, None).await;
+    assert_eq!(before.entries, after.entries[..before.entries.len()]);
+    assert!(matches!(
+        &after.entries[before.entries.len()].1.body,
+        EntryBody::Checkpoint { summary, covers_up_to_seq }
+            if summary.is_empty() && *covers_up_to_seq == before.entries.last().unwrap().0
+    ));
+    assert_eq!(
+        proc_record(&runtime, &child_ref).await.instance(),
+        child.instance()
+    );
+    send_builtin(&runtime, &child_ref).await;
+    let compacted = read_entries(&runtime, &child_ref, None).await;
+    let (checkpoint, entry) = compacted.entries.last().unwrap();
+    assert!(matches!(
+        &entry.body,
+        EntryBody::Checkpoint { summary, covers_up_to_seq }
+            if summary.len() <= 16 * 1024 && *covers_up_to_seq == checkpoint - 1
+    ));
+    assert!(compacted.entries.iter().any(|(_, entry)| matches!(
+        &entry.body, EntryBody::Message { markdown, .. } if markdown == &long_answer
+    )));
+    let SyscallReply::Spawned(fork) = call(
+        &runtime,
+        Syscall::Spawn {
+            session,
+            spec: SpawnRequest {
+                kind: ProcKind::Agent,
+                driver: DriverKind::Builtin,
+                context: ContextMode::Fork {
+                    from: child_ref.clone(),
+                    at_seq: Some(before.entries.last().unwrap().0),
+                },
+                ..SpawnRequest::default()
+            },
+        },
+    )
+    .await
+    else {
+        panic!("expected a Builtin fork");
+    };
+    let fork: ProcRef = fork.id.to_string().parse().unwrap();
+    wait_idle(&runtime, &fork).await;
+    assert!(matches!(
+        &read_entries(&runtime, &fork, None).await.entries[0].1.body,
+        EntryBody::Checkpoint { summary, .. }
+            if summary.contains("child prior context") && !summary.contains("child fresh answer")
+    ));
     let requests = transport.requests.lock().unwrap();
     let first = serde_json::from_slice::<serde_json::Value>(requests[0].body()).unwrap();
     let intended = models.model(&selected.reference).unwrap();
@@ -1221,6 +1472,12 @@ async fn builtin_round_trip() {
     assert!(after_rewind.contains("first answer"));
     assert!(!after_rewind.contains("second answer"));
     assert!(sibling_follow_up.contains("sibling answer"));
+    let fresh = requests
+        .iter()
+        .map(|request| std::str::from_utf8(request.body()).unwrap())
+        .find(|request| request.contains("Independent task"))
+        .unwrap();
+    assert!(!fresh.contains("child prior context"));
 }
 
 async fn spawn_builtin(
@@ -1228,6 +1485,7 @@ async fn spawn_builtin(
     session: SessionId,
     work_mode: WorkMode,
     access_mode: AccessMode,
+    grants: &[Capability],
 ) -> ProcRef {
     let SyscallReply::Spawned(proc) = call(
         runtime,
@@ -1238,6 +1496,7 @@ async fn spawn_builtin(
                 driver: DriverKind::Builtin,
                 work_mode,
                 access_mode,
+                granted_caps: grants.iter().copied().collect(),
                 requirements: DriverRequirements {
                     blocks_native_subagents: true,
                     ..Default::default()
@@ -1259,11 +1518,91 @@ async fn send_builtin(runtime: &ProcManager, target: &ProcRef) {
     call(
         runtime,
         Syscall::Send {
-            target: target.clone(),
+            target: ProcTarget::Ref(target.clone()),
             text: "fixture prompt".into(),
-            mode: DeliveryMode::Queue,
+            artifacts: vec![],
+            fresh: false,
+            wait: false,
         },
     )
     .await;
     wait_idle(runtime, target).await;
+}
+
+#[tokio::test]
+async fn wait_pins_the_dispatched_turn_and_send_preserves_a_blocked_ticket() {
+    tokio::task::LocalSet::new()
+        .run_until(Box::pin(async {
+            let dir = tempfile::tempdir().unwrap();
+            let workspace = tempfile::tempdir().unwrap();
+            let profile = crate::LocalProfile::init(dir.path()).await.unwrap();
+            let runtime = ProcManager::open(
+                &profile,
+                dir.path().join(octoii_client::rpc::SOCKET_NAME),
+                None,
+            )
+            .await
+            .unwrap();
+            let session = workspace_session(&runtime, workspace.path()).await;
+            let target = spawn(&runtime, session, 2).await;
+            wait_idle(&runtime, &target).await;
+            let principal = CallerPrincipal::human_root();
+            let send = || Syscall::Send {
+                target: ProcTarget::Ref(target.clone()),
+                text: "explicit turn".into(),
+                artifacts: Vec::new(),
+                fresh: false,
+                wait: true,
+            };
+            let result = tokio::time::timeout(Duration::from_secs(8), async {
+                let result = runtime.call(&principal, send());
+                tokio::pin!(result);
+                loop {
+                    tokio::select! {
+                        result = &mut result => break result,
+                        () = sleep(POLL) => runtime.tick().await,
+                    }
+                }
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            let SyscallReply::Waited(waited) = result else {
+                panic!("missing turn completion");
+            };
+            let turn = waited.turn.unwrap();
+            assert_eq!(turn.outcome, NoticeKind::Completed);
+            let entries = read_entries(&runtime, &target, None).await;
+            assert!(
+                entries
+                    .entries
+                    .iter()
+                    .all(|(_, entry)| entry.dispatch_id == Some(turn.dispatch))
+            );
+
+            let instance = waited.processes[0].instance();
+            runtime
+                .state
+                .lock()
+                .await
+                .transition(
+                    instance,
+                    ProcState::Blocked {
+                        reason: octoii_core::BlockReason::Approval {
+                            approval_id: "exact-ticket".into(),
+                        },
+                        summary: "waiting".into(),
+                    },
+                    runtime.now(),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                runtime.call(&principal, send()).await,
+                Err(RpcError::Gate(GateError::ProcBlocked { ticket_id: Some(ticket) }))
+                    if ticket == "exact-ticket"
+            ));
+            assert_eq!(read_entries(&runtime, &target, None).await, entries);
+        }))
+        .await;
 }

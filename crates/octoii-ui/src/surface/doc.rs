@@ -562,6 +562,11 @@ impl AgentDocument {
             EntryBody::Status(StatusEntry::SubProc { instance, label }) => {
                 self.subproc(b, target, shell, *instance, label)
             }
+            EntryBody::Checkpoint { summary, .. } => caption(if summary.is_empty() {
+                "Context reset"
+            } else {
+                "Context checkpoint"
+            }),
             _ => hstack(),
         }
     }
@@ -736,7 +741,9 @@ fn provider_label(proc: &ProcRecord) -> String {
         } => "Codex".into(),
         DriverKind::Acp { extension_id } => format!("ACP · {extension_id}"),
         DriverKind::Builtin => "Built-in".into(),
-        DriverKind::Pty { .. } | DriverKind::RemoteCommand => String::new(),
+        DriverKind::Pty { .. } | DriverKind::RemoteCommand | DriverKind::RemoteTerminal => {
+            String::new()
+        }
     }
 }
 
@@ -1285,12 +1292,16 @@ pub(super) mod tests {
             id: ProcId([2; 16]),
             instance_gen: 3,
             display_ref: "p2".into(),
-            alias: None,
+            name: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
             session_id: session,
             kind: ProcKind::Agent,
             spawned_by: None,
             host: HostId::from_verification_bytes([0; 32]),
             driver: DriverKind::Builtin,
+            provider_binding: None,
             account_source: Default::default(),
             access_mode: AccessMode::Auto,
             work_mode: WorkMode::Execute,

@@ -20,7 +20,7 @@
 - `Secrets` 卷（`VolumePrivacy::Strict`）的密钥与明文消费严格留在宿主进程，UI 仅能读取 `Catalog` 中获准的 Vault 非敏感元数据，高敏录入与生物认证全部封闭在宿主独占的 **`SecuritySurface`** 中。
 
 ### 职责互补
-- **终端 / CLI**：原生 TUI 使用 `Pty` 驱动与 `octoii proc attach`。结构化 Agent 使用 `octoii proc watch <proc>` 或 `octoii agent <proc>`。TTY 使用主屏 Inline 伴侣并保留终端滚动、选区和复制。重定向或 `--json` 时输出逐行结构化事件，保留热流和已提交事件的身份。
+- **终端 / CLI**：原生 TUI 使用 `Pty` 驱动与 `octoii proc attach`。结构化 Agent 使用 `octoii proc watch <proc>`。TTY 使用主屏 Inline 伴侣并保留终端滚动、选区和复制。重定向或 `--json` 时输出逐行结构化事件，保留热流和已提交事件的身份。
 - **Octara Display Server（macOS 原生 Metal + iOS）**：专攻终端天生吃力的 **6 大高带宽视觉与安全面**：
   1. **Browser**（网页/本地服务实时预览、DOM/console 调试）
   2. **Diff / Changes**（代码改动审阅与行级评论）
@@ -51,7 +51,7 @@ Slice 4 以 `BlockKind` 与 `BlockRef` 收口 `ViewKind`、`PaneContent` 和展�
 
 ### 结构化 Proc 条目
 
-Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Builtin 的驱动边界归一化统一的 `ProcEntry`，其 `body` 为下列七种 `EntryBody`。驱动可补充可选结构字段，渲染只匹配语义类型。
+Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Builtin 的驱动边界归一化统一的 `ProcEntry`，其 `body` 为下列 `EntryBody`。驱动可补充可选结构字段，渲染只匹配语义类型。
 
 | 类型 | 内容与原生呈现 |
 | --- | --- |
@@ -62,6 +62,7 @@ Slice 3 在 Direct（Codex / Claude）、Acp（优先 v2、兼容 v1）与 Built
 | `Interaction(InteractionPrompt)` | 审批、提问、密钥请求的安全摘要，汇入 `Blocked` / Action Dock。敏感答案只在宿主 `SecuritySurface` 消费 |
 | `Artifact(ArtifactLink)` | 文档、图表、`ScenePacket` 或截图的紧凑引用卡 |
 | `Status(StatusEntry)` | `SubProc` 活卡片支持进入 Peek；`Notice` 呈现 `NeedsHandoff`、配额、`Unknown` 等状态边界 |
+| `Checkpoint` | 不可变上下文边界，携带摘要和覆盖的条目序号 |
 
 每项按 `(proc_id, instance_gen, run_id, entry_id)` 寻址，执行关联通过可选 `dispatch_id` 表达。驱动为同一项复用稳定 ID，热流 `EntryDelta` 只修改临时投影，提交后的完整冷事件替换同一项。已提交项以首次出现的冷日志位置（`source_seq` 与同事件内顺序）排序，内容以最高已提交 revision 为准。晚到的热流不改动已提交项，重复回放不新增条目。热流的文本追加带字节偏移，遇缺口等待完整项或重同步。桌面和 iOS 使用 Octara 0.7 原生组件呈现以上语义，终端 watch 使用同一归约规则。
 
@@ -185,4 +186,4 @@ Browser 的静态预览由宿主在 `<profile>/proc.v1/previews/` 注册。目�
    - 构造同时包含受控 `Browser`、未授 `terminal:capture` 的普通终端、另一 `Session` Pane、正在展示的 `SecuritySurface` 与 `Redacted<T>` 哨兵的混合窗口，明确断言每个获权 Pane 可出现的像素范围，验证未授权终端、未知图层与采样敏感背景的缓存纹理全部被排除；
    - 验证未经宿主授权的 `init.ts` 配置重载被拒绝，且脚本注册快捷键无法绕过 `Gate` 触发高权动作或替代生物审批。
 3. **四步黄金故障 UI 投影**：在「手机离线签批 → 主控失租 → Hub GC → 反向重连」全过程中，验证手机与桌面 UI 始终将未确认意图标为「待主控处理」，过期条目记为 `Expired` 且不误显为已执行。
-4. **Block 联动**：桌面与 iOS 渲染同一七类 Proc 条目；验证探索活动合批、FileEdit 打开精确 Diff Block 并静态锚定草稿、SubProc 点入 Peek 及 Pane 重排后 BlockRef 保持稳定。`proc watch --json` 输出同形事件，默认模式保留终端滚动和选区。
+4. **Block 联动**：桌面与 iOS 渲染同一组 Proc 条目；验证探索活动合批、FileEdit 打开精确 Diff Block 并静态锚定草稿、SubProc 点入 Peek 及 Pane 重排后 BlockRef 保持稳定。`proc watch --json` 输出同形事件，默认模式保留终端滚动和选区。

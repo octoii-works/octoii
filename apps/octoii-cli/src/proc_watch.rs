@@ -221,9 +221,12 @@ async fn handle_commands(
 ) {
     while let Some(Command::Send(text)) = commands.recv().await {
         let receipt = match client
-            .call_syscall(Syscall::SendExact {
-                target: instance,
+            .call_syscall(Syscall::Send {
+                target: octoii_core::ProcTarget::Exact(instance),
                 text,
+                artifacts: vec![],
+                fresh: false,
+                wait: false,
             })
             .await
         {
@@ -370,9 +373,12 @@ mod tests {
                 let received: RpcRequest = read_frame(&mut stream).await.unwrap();
                 assert!(
                     received.call
-                        == RpcCall::Syscall(Syscall::SendExact {
-                            target: instance,
+                        == RpcCall::Syscall(Syscall::Send {
+                            target: octoii_core::ProcTarget::Exact(instance),
                             text: request.into(),
+                            artifacts: vec![],
+                            fresh: false,
+                            wait: false,
                         })
                 );
                 write_frame(
@@ -416,12 +422,16 @@ mod tests {
             id: ProcId([1; 16]),
             instance_gen: 4,
             display_ref: "p1".into(),
-            alias: Some("agent".into()),
+            name: Some("agent".into()),
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
             session_id: SessionId([2; 16]),
             kind: ProcKind::Agent,
             spawned_by: None,
             host: HostId([3; 32]),
             driver: DriverKind::Builtin,
+            provider_binding: None,
             account_source: AccountSource::Default,
             access_mode: AccessMode::Ask,
             work_mode: WorkMode::Execute,

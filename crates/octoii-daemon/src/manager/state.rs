@@ -1,5 +1,6 @@
 //! Kernel transitions, launch admission and recovery.
 use super::*;
+use octoii_core::{ContextMode, ProcIsolation, ProviderBinding};
 
 impl State {
     pub(super) fn agent_proc(
@@ -59,12 +60,28 @@ impl State {
         operation: fn(ProcInstance) -> Operation,
         now_ms: u64,
     ) -> Result<ProcInstance> {
-        let resolved = match &target.host {
+        let host = match &target.host {
             Some(ProcHost::Name(name)) => crate::exec_peer::resolve_route(&self.profile_root, name)
-                .map_err(|_| GateError::UnknownHost)
-                .and_then(|host| self.kernel.resolve_at(host, &target.handle)),
-            _ => self.kernel.resolve(target),
+                .map_err(|_| GateError::UnknownHost),
+            Some(ProcHost::Id(host)) => Ok(*host),
+            None => Ok(self.kernel.host()),
         };
+        let session = principal.proc_claims().map(|claims| claims.session);
+        let resolved = host.and_then(|host| {
+            let resolved = self
+                .kernel
+                .resolve_at_in_session(host, &target.handle, session);
+            if session.is_some() && matches!(resolved, Err(GateError::UnknownProc)) {
+                // A forked descendant can live in another session. Only the
+                // exact Stop Gate may authorize a cross-session result.
+                if let Ok(record) = self.kernel.resolve_at(host, &target.handle)
+                    && matches!(operation(record.instance()), Operation::KillProc(_))
+                {
+                    return Ok(record);
+                }
+            }
+            resolved
+        });
         let record = resolved.map_err(|error| {
             if principal.is_human() {
                 error
@@ -75,7 +92,9 @@ impl State {
         let instance = record.instance();
         let operation = operation(instance);
         self.kernel.authorize(principal, operation, now_ms)?;
-        if record.host != self.kernel.host() && !matches!(operation, Operation::ReadProc(_)) {
+        if record.host != self.kernel.host()
+            && !matches!(operation, Operation::ReadProc(_) | Operation::KillProc(_))
+        {
             return Err(GateError::Unsupported(
                 "remote control requires an exec connection".into(),
             )
@@ -165,6 +184,15 @@ impl State {
                     .await?;
                 Ok(SyscallReply::Approval(ticket))
             }
+            Syscall::ReviewApproval { ticket } => self.review_approval(principal, &ticket).await,
+            Syscall::DecideApproval {
+                ticket,
+                approved,
+                review_digest,
+            } => {
+                self.decide_approval(principal, &ticket, approved, review_digest)
+                    .await
+            }
             Syscall::SessionCreate { workspace, title } => {
                 self.create_session(principal, workspace, title, now_ms)
                     .await
@@ -179,9 +207,7 @@ impl State {
                 )
                 .await
             }
-            Syscall::SpawnRemote { .. } | Syscall::RefreshRemote { .. } => {
-                Err(GateError::Unauthorized.into())
-            }
+            Syscall::SpawnRemote(_) => Err(GateError::Unauthorized.into()),
             Syscall::SpawnWithPtySnapshots { session, spec } => {
                 self.spawn(
                     principal,
@@ -203,15 +229,8 @@ impl State {
                     self.store.pty_snapshots(record, after).await?,
                 ))
             }
-            Syscall::Kill { target, cascade } => {
+            Syscall::Stop { target, cascade } => {
                 self.stop(principal, &target, cascade, now_ms).await
-            }
-            Syscall::ReadEntries { target, after } => {
-                let instance = self.resolve(principal, &target, Operation::ReadProc, now_ms)?;
-                let record = self.kernel.proc(instance)?;
-                Ok(SyscallReply::Entries(
-                    self.store.entries(record, after).await?,
-                ))
             }
             Syscall::SearchEntries { query } => {
                 self.search_entries(principal, &query, now_ms).await
@@ -515,17 +534,31 @@ impl State {
         {
             return Err(GateError::StaleWorkspace.into());
         }
+        let registered = registered.clone();
+        let continuation = if launch.is_some() {
+            self.provider_continuation(principal, &request, &registered, &mut next, now_ms)
+                .await?
+        } else {
+            if request.context != ContextMode::Fresh {
+                return Err(GateError::Unsupported(
+                    "continuation requires a structured driver".into(),
+                )
+                .into());
+            }
+            drivers::Continuation::default()
+        };
+        let (next, registered) = self
+            .prepare_isolated_workspace(next, instance, registered, &request.isolation)
+            .await?;
 
         if let Some(launch) = launch {
-            let registered = registered.clone();
             #[cfg(feature = "harnesses")]
             let mcp = if matches!(
                 request.driver,
                 DriverKind::Acp { .. } | DriverKind::Direct { .. }
             ) {
                 let token = ProcToken::from_bytes(rand::random());
-                let claims =
-                    ProcClaims::pty(instance, session, now_ms.saturating_add(TOKEN_TTL_MS));
+                let claims = next.proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?;
                 let program = std::env::current_exe().map_err(host_error)?;
                 let socket = socket.to_str().ok_or_else(|| {
                     GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
@@ -556,6 +589,7 @@ impl State {
                     request,
                     registered,
                     admission,
+                    continuation,
                     #[cfg(feature = "harnesses")]
                     mcp,
                 ),
@@ -566,7 +600,7 @@ impl State {
         let mut launch = pty::spawn_spec(
             &request.program,
             &request.args,
-            registered,
+            &registered,
             request.initial_pty_size,
             &request.env_overrides,
         )
@@ -622,7 +656,6 @@ impl State {
             holder_gen: manager.holder_generation(),
             holder_socket_path: self.pty.socket(manager.holder_generation()),
             terminal_id: id.0,
-            provider_session_id: None,
         };
         let mut terminal = HeldTerminal {
             handle,
@@ -669,6 +702,105 @@ impl State {
         Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()))
     }
 
+    async fn provider_continuation(
+        &self,
+        principal: &CallerPrincipal,
+        request: &SpawnRequest,
+        destination: &WorkspaceRegistration,
+        next: &mut Kernel,
+        now_ms: u64,
+    ) -> Result<drivers::Continuation> {
+        let (from, anchor, include_artifacts) = match &request.context {
+            ContextMode::Fresh => return Ok(drivers::Continuation::default()),
+            ContextMode::Resume { from } => (from, None, true),
+            ContextMode::Fork { from, at_seq } => (from, *at_seq, true),
+            ContextMode::Handoff {
+                from,
+                include_artifacts,
+            } => (from, None, *include_artifacts),
+        };
+        let source = self.resolve(principal, from, Operation::ReadProc, now_ms)?;
+        let record = self.kernel.proc(source)?;
+        if !record.driver.has_entries() {
+            return Err(
+                GateError::Unsupported("continuation requires a structured source".into()).into(),
+            );
+        }
+        if include_artifacts {
+            self.kernel.authorize(
+                principal,
+                Operation::ReadArtifact(record.session_id),
+                now_ms,
+            )?;
+        }
+        if record.driver == DriverKind::Builtin && request.driver == DriverKind::Builtin {
+            let local_context = matches!(request.context, ContextMode::Fork { .. })
+                || matches!(request.context, ContextMode::Resume { .. })
+                    && record
+                        .provider_binding
+                        .as_ref()
+                        .is_some_and(|binding| !binding.tainted);
+            if local_context
+                && let Some(seed) = self.store.builtin_context_at(record, anchor).await?
+            {
+                return Ok(drivers::Continuation {
+                    native: None,
+                    handoff: Some(seed),
+                });
+            }
+        }
+        let handoff = self
+            .store
+            .provider_handoff(record, anchor, include_artifacts)
+            .await?;
+        let native = if matches!(request.context, ContextMode::Resume { .. })
+            && matches!(request.driver, DriverKind::Direct { .. })
+            && request.isolation == ProcIsolation::Shared
+            && record.isolation == ProcIsolation::Shared
+            && record.driver == request.driver
+            && record.account_source == request.account_source
+            && record.host == self.kernel.host()
+            && self
+                .kernel
+                .session(record.session_id)
+                .is_some_and(|session| session.workspace == destination.id)
+            && self.kernel.policy(source)?.checkout_generation == destination.generation
+            && Path::new(&record.cwd_hint) == destination.root
+            && (record.state.is_terminal() || record.state == ProcState::Unknown)
+            && !self.kernel.is_stopping(source)
+            && !self.structured.contains_key(&source)
+        {
+            if let Some(binding) = record
+                .provider_binding
+                .as_ref()
+                .filter(|binding| !binding.tainted)
+                && let Some(native) = binding.native_session_id.clone()
+            {
+                // Spend the source binding before an adapter receives it. A failed
+                // native open may still have attached to the provider session.
+                next.set_provider_binding(
+                    source,
+                    ProviderBinding {
+                        tainted: true,
+                        ..binding.clone()
+                    },
+                )?;
+                Some(native)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if native.is_none() && handoff.is_none() {
+            return Err(GateError::Unsupported(
+                "the source has no clean context for handoff".into(),
+            )
+            .into());
+        }
+        Ok(drivers::Continuation { native, handoff })
+    }
+
     pub(super) async fn persist_start(
         &mut self,
         old: &KernelSnapshot,
@@ -692,15 +824,28 @@ impl State {
         input: Option<String>,
         now_ms: u64,
     ) -> Result<()> {
+        if let Some(handoff) = &session.handoff {
+            let binding = self
+                .store
+                .reset_context(self.kernel.proc(instance)?, handoff.clone())
+                .await?;
+            self.kernel.set_provider_binding(instance, binding)?;
+            self.entry_sources.publish_checkpoint(instance);
+        }
         let old = self.kernel.snapshot();
         let mut next = Kernel::rehydrate(old.clone())?;
+        if let Some(mut binding) = next.proc(instance)?.provider_binding.clone() {
+            binding.native_session_id = session.native_session_id.clone();
+            next.set_provider_binding(instance, binding)?;
+        }
         next.complete_start(instance, admission, now_ms)?;
         next.transition(instance, ProcState::Idle, now_ms)?;
         self.publish(&old, next).await?;
         self.structured
             .insert(instance, StructuredProc::Idle(session));
         if let Some(input) = input {
-            self.start_structured_run(instance, &input, now_ms).await?;
+            self.start_structured_run(instance, &input, now_ms, false)
+                .await?;
         }
         Ok(())
     }
@@ -710,8 +855,10 @@ impl State {
         instance: ProcInstance,
         text: &str,
         now_ms: u64,
+        fresh: bool,
     ) -> Result<()> {
-        self.start_queued_run(instance, text, now_ms, None).await
+        self.start_queued_run(instance, text, now_ms, None, fresh)
+            .await
     }
 
     pub(super) async fn start_queued_run(
@@ -720,6 +867,7 @@ impl State {
         text: &str,
         now_ms: u64,
         delivery: Option<&octoii_storage::OutboxMessage>,
+        fresh: bool,
     ) -> Result<()> {
         self.ensure_writer()?;
         if text.len() > drivers::MAX_PROMPT_BYTES {
@@ -734,24 +882,59 @@ impl State {
             );
         }
         let record = self.kernel.proc(instance)?;
-        let previous = if record.driver == DriverKind::Builtin {
+        if fresh
+            && (record.spawned_by.is_none()
+                || record.state != ProcState::Idle
+                || delivery.is_some())
+        {
+            return Err(GateError::InvalidRequest(
+                "fresh input requires an idle structured child".into(),
+            )
+            .into());
+        }
+        if !fresh
+            && record
+                .provider_binding
+                .as_ref()
+                .is_some_and(|binding| binding.tainted)
+        {
+            return Err(GateError::Unsupported(
+                "provider context is tainted; use a fresh context or handoff".into(),
+            )
+            .into());
+        }
+        let session_id = record.session_id;
+        let generation = self.checkout_generation(session_id)?;
+        if fresh {
+            let binding = self.store.reset_context(record, String::new()).await?;
+            self.kernel.set_provider_binding(instance, binding)?;
+            self.entry_sources.publish_checkpoint(instance);
+        }
+        let record = self.kernel.proc(instance)?;
+        let previous = if !fresh && record.driver == DriverKind::Builtin {
             self.store.builtin_context(record).await?
         } else {
             None
         };
-        let session_id = record.session_id;
-        let generation = self.checkout_generation(session_id)?;
         let dispatch = self
             .store
             .reserve_dispatch(record, text, delivery, generation)
             .await?;
+        if let Some(binding) = record.provider_binding.clone() {
+            self.kernel.set_provider_binding(
+                instance,
+                ProviderBinding {
+                    tainted: true,
+                    ..binding
+                },
+            )?;
+        }
         let tool_gateway = ToolGateway {
             state: self.tool_state.clone(),
-            principal: CallerPrincipal::from_proc_claims(ProcClaims::pty(
-                instance,
-                record.session_id,
-                now_ms.saturating_add(5 * 60 * 1000),
-            )),
+            principal: CallerPrincipal::from_proc_claims(
+                self.kernel
+                    .proc_claims(instance, now_ms.saturating_add(5 * 60 * 1000))?,
+            ),
             socket: self.tool_socket.clone(),
             clock: self.clock,
         };
@@ -775,8 +958,11 @@ impl State {
                 task: drivers::start_run(
                     session,
                     dispatch.id,
-                    text.to_owned(),
-                    previous,
+                    drivers::RunInput {
+                        prompt: text.to_owned(),
+                        previous,
+                        fresh,
+                    },
                     tool_gateway,
                     approval,
                     live.publisher(),
@@ -811,45 +997,76 @@ impl State {
         }
         self.publish(&old, next).await?;
         let mut stopped = Vec::new();
+        let mut failure = None;
         for instance in accepted {
-            if let Some(session) = self.structured.remove(&instance) {
-                drop(session);
-                self.store
-                    .reconcile_dispatch(self.kernel.proc(instance)?)
-                    .await?;
-                self.transition(instance, ProcState::Unknown, now_ms)
-                    .await?;
-                continue;
-            }
-            if let Some(term) = self.terms.get(&instance) {
-                let receipt = term
-                    .handle
-                    .kill(
-                        ControlPrincipal::authorized_by_host(),
-                        Duration::from_secs(1),
-                    )
-                    .await;
-                match receipt {
-                    Ok(receipt) => {
-                        self.transition(
-                            instance,
-                            ProcState::Exited {
-                                code: receipt.exit.code,
-                            },
-                            now_ms,
-                        )
-                        .await?;
-                        stopped.push(instance);
-                    }
-                    Err(error) => {
-                        self.transition(instance, ProcState::Unknown, now_ms)
-                            .await?;
-                        return Err(host_error(error));
-                    }
+            match self.stop_local_instance(instance, now_ms).await {
+                Ok(true) => stopped.push(instance),
+                Ok(false) => (),
+                Err(error) => {
+                    tracing::warn!(proc = %instance.proc_id, %error, "could not confirm Proc termination");
+                    failure.get_or_insert(error);
                 }
             }
         }
-        Ok(SyscallReply::Stopped(stopped))
+        match failure {
+            Some(error) => Err(error),
+            None => Ok(SyscallReply::Stopped(stopped)),
+        }
+    }
+
+    async fn stop_local_instance(&mut self, instance: ProcInstance, now_ms: u64) -> Result<bool> {
+        if let Some(proc) = self.structured.remove(&instance) {
+            let builtin = self.kernel.proc(instance)?.driver == DriverKind::Builtin;
+            if builtin {
+                match proc {
+                    StructuredProc::Starting { task, .. } => task.cancel().await,
+                    StructuredProc::Running { task, .. } => task.cancel().await,
+                    StructuredProc::Idle(_) => {}
+                }
+            } else {
+                drop(proc);
+            }
+            self.store
+                .reconcile_dispatch(self.kernel.proc(instance)?)
+                .await?;
+            if builtin {
+                self.transition(instance, ProcState::Exited { code: None }, now_ms)
+                    .await?;
+                return Ok(true);
+            }
+        }
+        if let Some(term) = self.terms.get(&instance) {
+            let receipt = term
+                .handle
+                .kill(
+                    ControlPrincipal::authorized_by_host(),
+                    Duration::from_secs(1),
+                )
+                .await;
+            match receipt {
+                Ok(receipt) => {
+                    self.transition(
+                        instance,
+                        ProcState::Exited {
+                            code: receipt.exit.code,
+                        },
+                        now_ms,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                Err(error) => {
+                    self.transition(instance, ProcState::Unknown, now_ms)
+                        .await?;
+                    return Err(host_error(error));
+                }
+            }
+        }
+        self.transition(instance, ProcState::Unknown, now_ms)
+            .await?;
+        // The remote provider may have performed an external effect before
+        // its local task was cancelled. Preserve that unresolved outcome.
+        Ok(false)
     }
 
     pub(super) async fn publish(&mut self, old: &KernelSnapshot, next: Kernel) -> Result<()> {
@@ -857,7 +1074,26 @@ impl State {
             self.read_only = true;
             return Err(error);
         }
+        if self.changes.receiver_count() != 0 {
+            let previous = old
+                .processes
+                .iter()
+                .map(|row| (row.id, row))
+                .collect::<BTreeMap<_, _>>();
+            for row in next.processes() {
+                if previous.get(&row.id).is_none_or(|previous| {
+                    previous.state != row.state || previous.instance() != row.instance()
+                }) {
+                    let _ = self.changes.send(row.clone());
+                }
+            }
+        }
         self.kernel = next;
+        self.idle_since.retain(|instance, _| {
+            self.kernel
+                .proc(*instance)
+                .is_ok_and(|row| row.state == ProcState::Idle)
+        });
         Ok(())
     }
 
@@ -978,20 +1214,29 @@ impl State {
                     self.abandon_structured(instance, &error, now_ms).await?;
                     return Err(error);
                 }
-                let record = self.kernel.proc(instance)?;
-                if let Err(error) = self
+                let mut record = self.kernel.proc(instance)?.clone();
+                if let Some((Some(session), _)) = &finished
+                    && let Some(binding) = &mut record.provider_binding
+                {
+                    binding.native_session_id = session.native_session_id.clone();
+                }
+                let binding = match self
                     .store
-                    .finish_dispatch(record, &dispatch, status, entries)
+                    .finish_dispatch(&record, &dispatch, status, entries)
                     .await
                 {
-                    self.abandon_structured(instance, &error, now_ms).await?;
-                    return Err(error);
+                    Ok(binding) => binding,
+                    Err(error) => {
+                        self.abandon_structured(instance, &error, now_ms).await?;
+                        return Err(error);
+                    }
+                };
+                if let Some(binding) = binding {
+                    self.kernel.set_provider_binding(instance, binding)?;
                 }
                 live.commit(entries);
-                if matches!(
-                    status,
-                    NoticeKind::Completed | NoticeKind::Cancelled | NoticeKind::Expired
-                ) && let Some((session, _)) = finished
+                if matches!(status, NoticeKind::Completed | NoticeKind::Expired)
+                    && let Some((Some(session), _)) = finished
                 {
                     self.transition(instance, ProcState::Idle, now_ms).await?;
                     self.structured
@@ -1049,9 +1294,12 @@ impl State {
         ) {
             // The signed Session state belongs to the current writer. Stop
             // advertising this host's old execution while leaving that state alone.
-            return Ok(self
-                .kernel
-                .transition(instance, ProcState::Unknown, now_ms)?);
+            self.kernel
+                .transition(instance, ProcState::Unknown, now_ms)?;
+            if self.changes.receiver_count() != 0 {
+                let _ = self.changes.send(self.kernel.proc(instance)?.clone());
+            }
+            return Ok(());
         }
         self.transition(instance, ProcState::Unknown, now_ms).await
     }
@@ -1125,7 +1373,7 @@ impl State {
                 self.index.register(instance);
             }
             if record.host != self.kernel.host() {
-                if record.driver == DriverKind::RemoteCommand
+                if record.driver.is_remote()
                     && record.state == ProcState::Starting
                     && let Err(error) = self.transition(instance, ProcState::Unknown, now_ms).await
                 {

@@ -4,7 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use super::{DispatchId, HostId, ProcInstance, SessionId};
 
-const INTENT_TAG: &[u8] = b"octoii/proc/approve-input/v1\0";
+const APPROVE_TAG: &[u8] = b"octoii/proc/approve-input/v1\0";
+const DENY_TAG: &[u8] = b"octoii/proc/deny-input/v1\0";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ApprovalChoice {
+    Approve,
+    Deny,
+}
+
+impl ApprovalChoice {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Approve => APPROVE_TAG,
+            Self::Deny => DENY_TAG,
+        }
+    }
+
+    fn split_intent(wire: &[u8]) -> Option<(Self, &[u8])> {
+        if wire.len() > 512 {
+            return None;
+        }
+        [Self::Approve, Self::Deny]
+            .into_iter()
+            .find_map(|choice| wire.strip_prefix(choice.tag()).map(|body| (choice, body)))
+    }
+}
 
 /// A resident-authorized request for one exact input to one Proc instance.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -28,14 +53,34 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    pub fn digest(text: &str) -> [u8; 32] {
+        *blake3::hash(text.as_bytes()).as_bytes()
+    }
+
     pub fn matches_ticket(&self) -> bool {
-        self.ticket.input_digest == *blake3::hash(self.text.as_bytes()).as_bytes()
+        self.ticket.input_digest == Self::digest(&self.text)
     }
 }
 
 impl ApprovalTicket {
-    fn context(&self) -> ApprovalContext {
-        let mut digest = blake3::Hasher::new_derive_key("octoii/v1/approve-proc-input");
+    /// Bind a confirmation to the complete ticket displayed during review.
+    pub fn review_digest(&self) -> [u8; 32] {
+        let context = self.context(ApprovalChoice::Approve);
+        let mut digest = blake3::Hasher::new_derive_key("octoii/v1/review-proc-approval");
+        digest.update(&context.scope_id.0);
+        digest.update(&context.epoch.to_le_bytes());
+        digest.update(&context.effect_id);
+        digest.update(&context.action_digest);
+        digest.update(&self.approver.0);
+        *digest.finalize().as_bytes()
+    }
+
+    fn context(&self, choice: ApprovalChoice) -> ApprovalContext {
+        let domain = match choice {
+            ApprovalChoice::Approve => "octoii/v1/approve-proc-input",
+            ApprovalChoice::Deny => "octoii/v1/deny-proc-input",
+        };
+        let mut digest = blake3::Hasher::new_derive_key(domain);
         digest.update(&self.session.0);
         digest.update(&self.target.proc_id.0);
         digest.update(&self.target.instance_gen.to_le_bytes());
@@ -52,8 +97,13 @@ impl ApprovalTicket {
         }
     }
 
-    pub fn sign(&self, key: &SigningKey, now_ms: u64) -> Result<Vec<u8>, E2eeError> {
-        let context = self.context();
+    pub fn sign(
+        &self,
+        key: &SigningKey,
+        choice: ApprovalChoice,
+        now_ms: u64,
+    ) -> Result<Vec<u8>, E2eeError> {
+        let context = self.context(choice);
         let mut approval = SignedApproval {
             version: SignedApproval::VERSION,
             scope_id: context.scope_id,
@@ -66,24 +116,22 @@ impl ApprovalTicket {
         };
         approval.sign(key)?;
         approval.verify(&context, now_ms)?;
-        let mut wire = INTENT_TAG.to_vec();
+        let mut wire = choice.tag().to_vec();
         wire.extend_from_slice(&approval.encode()?);
         Ok(wire)
     }
 
-    pub fn verify(&self, wire: &[u8], now_ms: u64) -> Result<(), E2eeError> {
+    pub fn verify(&self, wire: &[u8], now_ms: u64) -> Result<ApprovalChoice, E2eeError> {
         if now_ms >= self.expires_ms {
             return Err(E2eeError::ApprovalExpired);
         }
         self.verify_intent(wire)
     }
 
-    pub fn verify_intent(&self, wire: &[u8]) -> Result<(), E2eeError> {
-        let wire = wire
-            .strip_prefix(INTENT_TAG)
-            .ok_or(E2eeError::Unauthorized)?;
+    pub fn verify_intent(&self, wire: &[u8]) -> Result<ApprovalChoice, E2eeError> {
+        let (choice, wire) = ApprovalChoice::split_intent(wire).ok_or(E2eeError::Unauthorized)?;
         let approval = SignedApproval::decode(wire)?;
-        let expected = self.context();
+        let expected = self.context(choice);
         if approval.expires_at != self.expires_ms
             || approval.writer != expected.signer
             || approval.scope_id != expected.scope_id
@@ -93,12 +141,13 @@ impl ApprovalTicket {
         {
             return Err(E2eeError::Unauthorized);
         }
-        approval.verify_signature()
+        approval.verify_signature()?;
+        Ok(choice)
     }
 }
 
 pub fn is_approval_intent(wire: &[u8]) -> bool {
-    wire.starts_with(INTENT_TAG) && wire.len() <= 512
+    ApprovalChoice::split_intent(wire).is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -141,13 +190,30 @@ mod tests {
             expires_ms: 11,
             input_digest: *blake3::hash(b"requested text").as_bytes(),
         };
-        let wire = ticket.sign(&key, 10).unwrap();
-        assert!(ticket.verify(&wire, 10).is_ok());
+        let wire = ticket.sign(&key, ApprovalChoice::Approve, 10).unwrap();
+        assert_eq!(ticket.verify(&wire, 10).unwrap(), ApprovalChoice::Approve);
         assert!(matches!(
             ticket.verify(&wire, 11),
             Err(E2eeError::ApprovalExpired)
         ));
-        assert!(ticket.verify_intent(&wire).is_ok());
+        assert_eq!(
+            ticket.verify_intent(&wire).unwrap(),
+            ApprovalChoice::Approve
+        );
+        let denied = ticket.sign(&key, ApprovalChoice::Deny, 10).unwrap();
+        assert_eq!(ticket.verify(&denied, 10).unwrap(), ApprovalChoice::Deny);
+        let mut swapped = APPROVE_TAG.to_vec();
+        swapped.extend_from_slice(denied.strip_prefix(DENY_TAG).unwrap());
+        assert!(ticket.verify(&swapped, 10).is_err());
+        assert!(matches!(
+            ticket.verify(&denied, 11),
+            Err(E2eeError::ApprovalExpired)
+        ));
+        assert!(
+            ticket
+                .sign(&SigningKey::from_bytes(&[8; 32]), ApprovalChoice::Deny, 10)
+                .is_err()
+        );
         for changed in [
             ApprovalTicket {
                 lease_epoch: 9,
@@ -163,6 +229,7 @@ mod tests {
             },
         ] {
             assert!(changed.verify(&wire, 10).is_err());
+            assert_ne!(changed.review_digest(), ticket.review_digest());
         }
     }
 }

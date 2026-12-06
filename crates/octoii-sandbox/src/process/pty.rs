@@ -185,6 +185,58 @@ impl PtyTerminal {
     }
 }
 
+#[cfg(feature = "remote")]
+pub(super) fn inject_line(master: &File, line: &[u8]) -> Result<()> {
+    use crate::SandboxError;
+
+    crate::remote::validate_terminal_line(line)?;
+    let mut data = [0; crate::remote::MAX_TERMINAL_LINE_BYTES + 1];
+    data[..line.len()].copy_from_slice(line);
+    data[line.len()] = b'\n';
+    let data = &data[..=line.len()];
+    let fd = master.as_raw_fd();
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: the owned PTY descriptor is live, and a successful query initializes settings.
+    if unsafe { libc::tcgetattr(fd, settings.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // SAFETY: tcgetattr succeeded.
+    let settings = unsafe { settings.assume_init() };
+    let visible = libc::ECHO | libc::ICANON;
+    if settings.c_lflag & visible != visible || settings.c_iflag & (libc::ISTRIP | libc::INLCR) != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "terminal is not in visible canonical input mode",
+        )
+        .into());
+    }
+    if settings
+        .c_cc
+        .iter()
+        .any(|key| data.iter().any(|byte| byte.eq_ignore_ascii_case(key)))
+    {
+        return Err(SandboxError::Invalid(
+            "terminal line contains a configured control byte",
+        ));
+    }
+    // SAFETY: the master remains open and data is valid for the requested length.
+    // POSIX exposes separate mode-query and write operations. Use one
+    // nonblocking write at this sampled boundary and never retry a partial write.
+    let written = unsafe { libc::write(fd, data.as_ptr().cast(), data.len()) };
+    if written == -1 {
+        return Err(io::Error::last_os_error().into());
+    }
+    if written as usize != data.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "terminal accepted an incomplete line",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn open_pty(
     spec: CommandSpec,
     cwd: Option<File>,

@@ -147,7 +147,7 @@ pub(super) fn reference_status(
                     let handle = reference.handle.as_str();
                     host_matches
                         && (record.display_ref.rsplit('/').next() == Some(handle)
-                            || record.alias.as_deref() == Some(handle)
+                            || record.name.as_deref() == Some(handle)
                             || proc_id == Some(record.id))
                 }
             }
@@ -283,12 +283,16 @@ mod tests {
             id: ProcId([id; 16]),
             instance_gen: 1,
             display_ref: "test-host/p7".into(),
-            alias: None,
+            name: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
             session_id,
             kind: ProcKind::Command,
             spawned_by: None,
             host: HostId([7; 32]),
             driver: DriverKind::Builtin,
+            provider_binding: None,
             account_source: Default::default(),
             access_mode: Default::default(),
             work_mode: Default::default(),

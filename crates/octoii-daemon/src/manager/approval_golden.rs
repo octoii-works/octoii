@@ -1,5 +1,5 @@
-use octoii_runtime::profile::AUTHORITY_FILE;
 use super::*;
+use octoii_runtime::profile::AUTHORITY_FILE;
 
 use std::{
     fs,
@@ -10,34 +10,34 @@ use ed25519_dalek::SigningKey;
 use octara::prelude::{AppDefinition, WindowDefinition, WindowId, WindowOptions};
 use octara_inspect::HeadlessDriver;
 use octoii_client::{
-    scoped_reader::{ScopedReader, ScopedVolume, PROFILE_DIR},
-
     projection::{ApprovalSnapshot, PendingState, read_session},
     rpc::WindowSnapshot,
+    scoped_reader::{PROFILE_DIR, ScopedReader, ScopedVolume},
 };
 use octoii_core::{
-    DispatchId, MessageRole, ApprovalReceipt, ApprovalStatus, ApprovalTicket,
+    ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket, DispatchId, MessageRole,
     StatusEntry,
 };
+use octoii_e2ee::XWingSecretKey;
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
-use octoii_runtime::DeviceApprover;
+use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
-    ReadView, StoreKey, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
+    ReadView, StoreError, StoreKey, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
     native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use octoii_ui::{
-    approval::{self, ApprovalMount, ApprovalPresentation},
     WindowMount,
+    approval::{self, ApprovalMount, ApprovalPresentation},
 };
-use octoii_e2ee::XWingSecretKey;
+use tokio::time::sleep;
 
-use crate::state::HubTransport;
-use crate::manager::{
-    test_hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
+use crate::manager::test_hub::{
+    Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub,
 };
+use crate::state::HubTransport;
 
 enum ReconnectOrder {
     MobileFirst,
@@ -50,7 +50,7 @@ async fn approver_reconnects_before_resident_after_hub_gc() {
     tokio::task::LocalSet::new()
         .run_until(tokio::time::timeout(
             Duration::from_secs(75),
-            approval_journey(ReconnectOrder::MobileFirst),
+            Box::pin(approval_journey(ReconnectOrder::MobileFirst)),
         ))
         .await
         .expect("mobile-first approval journey timed out");
@@ -62,7 +62,7 @@ async fn approver_reconnects_after_resident_after_hub_gc() {
     tokio::task::LocalSet::new()
         .run_until(tokio::time::timeout(
             Duration::from_secs(75),
-            approval_journey(ReconnectOrder::ResidentFirst),
+            Box::pin(approval_journey(ReconnectOrder::ResidentFirst)),
         ))
         .await
         .expect("resident-first approval journey timed out");
@@ -75,6 +75,10 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let mobile_pack = tempfile::tempdir().unwrap();
+    let paired_profile_root = tempfile::tempdir().unwrap();
+    let paired_profile = crate::LocalProfile::init(paired_profile_root.path())
+        .await
+        .unwrap();
     let resident_probe_pack = tempfile::tempdir().unwrap();
     let hub_pack = tempfile::tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
@@ -83,10 +87,10 @@ async fn approval_journey(order: ReconnectOrder) {
     let scope = Volume::Session(session.0);
     let authority = StoreHostId(profile.authority_id().to_ed25519_bytes());
     let volume = scope.id(authority);
-    let mobile_key = SigningKey::from_bytes(&[82; 32]);
+    let mobile_key = paired_profile.exec_device_signer();
     let mobile_id = HostId::from_verifying_key(&mobile_key.verifying_key());
     let approver = DeviceApprover::new(mobile_key.clone());
-    let mobile_secret = [83; 32];
+    let mobile_secret = profile_recipient_seed(&paired_profile);
 
     let resident_seed = profile.exec_device_signer().to_bytes();
     let resident_secret = profile_recipient_seed(&profile);
@@ -94,7 +98,9 @@ async fn approval_journey(order: ReconnectOrder) {
     let authority_key = SigningKey::from_bytes(&authority_seed);
     let resident = profile.device_id();
     let resident_public = profile.exec_agreement_key();
-    let mobile_public = XWingSecretKey::from_seed(&mobile_secret).unwrap().public_key();
+    let mobile_public = XWingSecretKey::from_seed(&mobile_secret)
+        .unwrap()
+        .public_key();
     let mut roster = DeviceRoster::new(ScopeId(volume.0), 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         resident,
@@ -186,7 +192,9 @@ async fn approval_journey(order: ReconnectOrder) {
         Loopback::connect(address, Some(online.clone())).unwrap(),
     );
     let socket = profile.directory().join(octoii_client::rpc::SOCKET_NAME);
-    let registration_runtime = ProcManager::open(&profile, socket.clone(), None).await.unwrap();
+    let registration_runtime = ProcManager::open(&profile, socket.clone(), None)
+        .await
+        .unwrap();
     let SyscallReply::Workspace(registration) = call(
         &registration_runtime,
         Syscall::WorkspaceRegister {
@@ -247,9 +255,7 @@ async fn approval_journey(order: ReconnectOrder) {
         panic!("expected the idle ACP Proc");
     };
     let desktop = ScopedReader::open_locked(profile.directory(), &executable).unwrap();
-    let desktop_store = desktop
-        .open_volume(ScopedVolume::Session(session))
-        .unwrap();
+    let desktop_store = desktop.open_volume(ScopedVolume::Session(session)).unwrap();
     let mut screens = ApprovalScreens::new(session);
 
     let stale_text = "offline input from an earlier lease";
@@ -275,13 +281,18 @@ async fn approval_journey(order: ReconnectOrder) {
     let review = approver.review(&view, stale.id, now).await.unwrap();
     assert_eq!(review.request().ticket, stale);
     assert_review_text(review.request().clone(), stale_text);
-    approver.approve_review(&mobile, review, now).await.unwrap();
+    approver
+        .decide_review(&mobile, review, ApprovalChoice::Approve, now)
+        .await
+        .unwrap();
     let offline_view = mobile.open_cached_view(volume).await.unwrap();
     let offline = offline_view.read_inbox_pending(2).await.unwrap();
     let [detached] = offline.as_slice() else {
         panic!("expected one durable offline Inbox head");
     };
-    let signed = stale.sign(&mobile_key, now).unwrap();
+    let signed = stale
+        .sign(&mobile_key, ApprovalChoice::Approve, now)
+        .unwrap();
     let stale_entry = InboxEntry {
         id: stale.id.0,
         sender: StoreHostId(mobile_id.0),
@@ -477,11 +488,17 @@ async fn approval_journey(order: ReconnectOrder) {
     forged.ticket.checkout_generation += 1;
     let now = runtime.now();
     approver
-        .approve_review(&mobile, review, now)
+        .decide_review(&mobile, review, ApprovalChoice::Approve, now)
         .await
         .expect("the same mobile pack must accept fresh input after the stale approval is drained");
     approver
-        .approve(&mobile, &forged, view.cursor(), now)
+        .decide(
+            &mobile,
+            &forged,
+            view.cursor(),
+            ApprovalChoice::Approve,
+            now,
+        )
         .await
         .unwrap();
     let unknown = InboxEntry {
@@ -498,8 +515,13 @@ async fn approval_journey(order: ReconnectOrder) {
         .await
         .unwrap();
     drop(view);
-    let signed_valid = valid.sign(&mobile_key, now).unwrap();
-    let signed_forgery = forged.ticket.sign(&mobile_key, now).unwrap();
+    let signed_valid = valid
+        .sign(&mobile_key, ApprovalChoice::Approve, now)
+        .unwrap();
+    let signed_forgery = forged
+        .ticket
+        .sign(&mobile_key, ApprovalChoice::Approve, now)
+        .unwrap();
     assert!(altered.verify_intent(&signed_forgery).is_err());
     reconnect_mobile().await;
     runtime
@@ -662,6 +684,189 @@ async fn approval_journey(order: ReconnectOrder) {
         &["Expired", "Executed", "Rejected"],
     );
     screens.desktop(overview, Some("Expired (1) · Rejected (1) · Executed (1)"));
+
+    let paired_private = paired_profile.directory().join(PROFILE_DIR);
+    crate::state::files::private_directory(&paired_private).unwrap();
+    crate::state::files::publish(
+        &paired_private.join("exec-replicas.json"),
+        &serde_json::to_vec(&[ExecReplicaGrant {
+            session,
+            authority: hex::encode(authority.0),
+            rosters: rosters.iter().map(hex::encode).collect(),
+            envelopes: mobile_envelopes.iter().map(hex::encode).collect(),
+        }])
+        .unwrap(),
+    )
+    .unwrap();
+    let paired_store = StateStore::open_with_hub_route(
+        &paired_profile,
+        Box::new(move |id| {
+            if id == volume {
+                Ok(Some(HubTransport(Box::new(Loopback::connect(
+                    address, None,
+                )?))))
+            } else {
+                Ok(None)
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let paired = ProcManager::open_with_store(
+        &paired_profile,
+        paired_profile.directory().join("proc.sock"),
+        None,
+        paired_store,
+    )
+    .await
+    .unwrap();
+    paired_cli_decisions(
+        &runtime, &paired, &target, mobile_id, &mobile, volume, session,
+    )
+    .await;
+    let expired = request_ticket(&runtime, &target, mobile_id, "already expired input").await;
+    let lease = resident_probe.acquire_lease(volume, 30_000).await.unwrap();
+    let view = resident_probe.open_view(volume).await.unwrap();
+    let key = StoreKey::ApprovalRequest(&expired.id.0).encode();
+    let wire = view.get(&key).await.unwrap().unwrap();
+    let mut request: octoii_core::ApprovalRequest = postcard::from_bytes(&wire).unwrap();
+    request.ticket.expires_ms = runtime.now().saturating_sub(1);
+    resident_probe
+        .commit(
+            &lease,
+            Some(view.cursor()),
+            vec![WriteOp::Put {
+                key,
+                value: postcard::to_stdvec(&request).unwrap().into(),
+                blobs: Vec::new(),
+            }],
+        )
+        .await
+        .unwrap();
+    let locator = format!("{session}/{}", hex::encode(expired.id.0));
+    for approved in [false, true] {
+        assert!(matches!(
+            paired
+                .call(
+                    &CallerPrincipal::human_root(),
+                    Syscall::DecideApproval {
+                        ticket: locator.clone(),
+                        approved,
+                        review_digest: expired.review_digest(),
+                    }
+                )
+                .await,
+            Err(RpcError::Gate(GateError::Expired))
+        ));
+    }
+    assert!(
+        mobile
+            .open_view(volume)
+            .await
+            .unwrap()
+            .read_inbox_pending(2)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn paired_cli_decisions(
+    origin: &ProcManager,
+    approver: &ProcManager,
+    target: &ProcRef,
+    approver_id: HostId,
+    replica: &NativeVolumeStore,
+    volume: VolumeId,
+    session: SessionId,
+) {
+    let human = CallerPrincipal::human_root();
+    for approved in [false, true] {
+        let ticket = request_ticket(origin, target, approver_id, "review this exact input").await;
+        let locator = format!("{session}/{}", hex::encode(ticket.id.0));
+        let review = || Syscall::ReviewApproval {
+            ticket: locator.clone(),
+        };
+        let decide = |approved, review_digest| Syscall::DecideApproval {
+            ticket: locator.clone(),
+            approved,
+            review_digest,
+        };
+        assert!(matches!(
+            origin.call(&human, review()).await,
+            Err(RpcError::Gate(GateError::Unauthorized))
+        ));
+        assert!(matches!(
+            approver
+                .call(&CallerPrincipal::host_schedule(), review())
+                .await,
+            Err(RpcError::Gate(GateError::Unauthorized))
+        ));
+        let SyscallReply::ApprovalReview(request) = approver.call(&human, review()).await.unwrap()
+        else {
+            panic!("expected the paired replica's canonical request");
+        };
+        assert_eq!(request.ticket, ticket);
+        assert!(matches!(
+            approver.call(&human, decide(approved, [0; 32])).await,
+            Err(RpcError::Gate(GateError::Unauthorized))
+        ));
+        assert!(matches!(
+            approver
+                .call(&human, decide(approved, ticket.review_digest()))
+                .await
+                .unwrap(),
+            SyscallReply::Ack
+        ));
+        assert!(matches!(
+            approver
+                .call(&human, decide(!approved, ticket.review_digest()))
+                .await,
+            Err(RpcError::Gate(GateError::AlreadyExists))
+        ));
+        origin.tick().await;
+        wait_idle(origin, target).await;
+        let view = replica.open_view(volume).await.unwrap();
+        let receipt_key = StoreKey::ApprovalReceipt {
+            sender: approver_id.0,
+            id: ticket.id.0,
+        }
+        .encode();
+        let bytes = view.get(&receipt_key).await.unwrap().unwrap();
+        let receipt: ApprovalReceipt = postcard::from_bytes(&bytes).unwrap();
+        let expected = if approved {
+            ApprovalChoice::Approve
+        } else {
+            ApprovalChoice::Deny
+        };
+        assert_eq!(ticket.verify_intent(&receipt.signed).unwrap(), expected);
+        if approved {
+            assert!(matches!(
+                receipt.status,
+                ApprovalStatus::Accepted | ApprovalStatus::Executed
+            ));
+        } else {
+            assert_eq!(receipt.status, ApprovalStatus::Rejected);
+            assert!(
+                view.get(&StoreKey::ReadyDelivery(ticket.id.0).encode())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                view.get(&StoreKey::Dispatch(ticket.id.0).encode())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(matches!(
+            approver
+                .call(&human, decide(approved, ticket.review_digest()))
+                .await,
+            Err(RpcError::Gate(GateError::AlreadyExists))
+        ));
+    }
 }
 
 struct ApprovalScreens {
@@ -676,9 +881,7 @@ impl ApprovalScreens {
         let phone_window = phone.launch(approval::app(mobile.clone())).unwrap()[0];
         let desktop = WindowMount::default();
         let mut computer = HeadlessDriver::default();
-        let desktop_window = computer
-            .launch(octoii_ui::app(desktop.clone()))
-            .unwrap()[0];
+        let desktop_window = computer.launch(octoii_ui::app(desktop.clone())).unwrap()[0];
         Self {
             mobile: (mobile, phone, phone_window),
             desktop: (desktop, computer, desktop_window),

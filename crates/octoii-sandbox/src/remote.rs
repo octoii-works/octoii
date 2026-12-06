@@ -331,6 +331,21 @@ pub enum RemoteRequest {
         key: RemoteEffectKey,
         size: PtySize,
     },
+    AttachTerminal {
+        key: RemoteEffectKey,
+        control: bool,
+    },
+    ReleaseTerminal {
+        key: RemoteEffectKey,
+    },
+    InjectTerminalLine {
+        key: RemoteEffectKey,
+        line: Bytes,
+    },
+    Stop {
+        key: RemoteEffectKey,
+        action_digest: [u8; 32],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -340,6 +355,7 @@ pub enum RemoteResponse {
     Output(OutputChunk),
     Ack,
     InputWritten(u32),
+    TerminalAttached(PtySize),
 }
 
 /// A failure reported by the remote executor.
@@ -499,6 +515,7 @@ impl RemoteRequest {
                 Err(SandboxError::Overflow)
             }
             Self::WriteStdin { data, .. } => stdin_write_limit(data.len()),
+            Self::InjectTerminalLine { line, .. } => validate_terminal_line(line),
             Self::Resize { size, .. } => validate_pty_size(*size),
             _ => Ok(()),
         }
@@ -578,6 +595,25 @@ impl RemoteRequest {
                 out.pty_size(*size)?;
                 24
             }
+            Self::AttachTerminal { key, control } => {
+                out.effect_key(key)?;
+                out.fixed(&[u8::from(*control)])?;
+                25
+            }
+            Self::ReleaseTerminal { key } => {
+                out.effect_key(key)?;
+                26
+            }
+            Self::InjectTerminalLine { key, line } => {
+                out.effect_key(key)?;
+                out.bytes(line)?;
+                29
+            }
+            Self::Stop { key, action_digest } => {
+                out.effect_key(key)?;
+                out.fixed(action_digest)?;
+                28
+            }
         })
     }
 
@@ -626,6 +662,25 @@ impl RemoteRequest {
                 key: body.effect_key()?,
                 size: body.pty_size()?,
             },
+            25 => Self::AttachTerminal {
+                key: body.effect_key()?,
+                control: match body.byte()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(SandboxError::Invalid("invalid terminal control flag")),
+                },
+            },
+            26 => Self::ReleaseTerminal {
+                key: body.effect_key()?,
+            },
+            29 => Self::InjectTerminalLine {
+                key: body.effect_key()?,
+                line: body.bytes()?,
+            },
+            28 => Self::Stop {
+                key: body.effect_key()?,
+                action_digest: body.array()?,
+            },
             _ => return Err(SandboxError::Invalid("unknown remote request opcode")),
         };
         request.validate()?;
@@ -657,6 +712,11 @@ impl RemoteResponse {
                 out.fixed(&bytes.to_le_bytes())?;
                 14
             }
+            Self::TerminalAttached(size) => {
+                validate_pty_size(*size)?;
+                out.pty_size(*size)?;
+                27
+            }
         })
     }
 
@@ -677,6 +737,11 @@ impl RemoteResponse {
                 let bytes = u32::from_le_bytes(body.array()?);
                 stdin_write_limit(bytes as usize)?;
                 Self::InputWritten(bytes)
+            }
+            27 => {
+                let size = body.pty_size()?;
+                validate_pty_size(size)?;
+                Self::TerminalAttached(size)
             }
             _ => return Err(SandboxError::Invalid("unknown remote response opcode")),
         })
@@ -755,6 +820,24 @@ fn output_read_limit(max_bytes: u32) -> Result<()> {
 pub(crate) fn stdin_write_limit(len: usize) -> Result<()> {
     if len > MAX_STDIN_CHUNK_BYTES as usize {
         return Err(SandboxError::Overflow);
+    }
+    Ok(())
+}
+
+/// Maximum bytes in a bare UTF-8 line, below the portable canonical PTY limit
+/// even with the terminating newline supplied by the executor.
+pub const MAX_TERMINAL_LINE_BYTES: usize = 240;
+
+pub fn validate_terminal_line(line: &[u8]) -> Result<()> {
+    if line.len() > MAX_TERMINAL_LINE_BYTES {
+        return Err(SandboxError::Overflow);
+    }
+    let text = std::str::from_utf8(line)
+        .map_err(|_| SandboxError::Invalid("terminal line must be UTF-8"))?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err(SandboxError::Invalid(
+            "expected one nonempty, control-free terminal line",
+        ));
     }
     Ok(())
 }
@@ -1129,6 +1212,32 @@ mod tests {
 
     fn request(request: RemoteRequest) -> RemoteFrame {
         RemoteFrame::Request { id: ID, request }
+    }
+
+    #[test]
+    fn terminal_line_frames_require_bounded_control_free_utf8() {
+        assert_roundtrip(request(RemoteRequest::InjectTerminalLine {
+            key: KEY,
+            line: Bytes::from_static("hello 世界".as_bytes()),
+        }));
+        assert!(validate_terminal_line(&[b'x'; MAX_TERMINAL_LINE_BYTES]).is_ok());
+        assert!(validate_terminal_line(&[b'x'; MAX_TERMINAL_LINE_BYTES + 1]).is_err());
+        for line in [
+            &b""[..],
+            &b"a\nb"[..],
+            &b"\x1b[A"[..],
+            &b"\xff"[..],
+            "\u{009b}ignored".as_bytes(),
+        ] {
+            assert!(
+                request(RemoteRequest::InjectTerminalLine {
+                    key: KEY,
+                    line: Bytes::copy_from_slice(line)
+                })
+                .encode()
+                .is_err()
+            );
+        }
     }
 
     fn response(response: RemoteResponse) -> RemoteFrame {

@@ -538,7 +538,7 @@ impl Shell {
                             };
                             host && (proc.display_ref.rsplit('/').next()
                                 == Some(reference.handle.as_str())
-                                || proc.alias.as_deref() == Some(reference.handle.as_str()))
+                                || proc.name.as_deref() == Some(reference.handle.as_str()))
                         }
                     });
                 let proc = matches.next()?;
@@ -797,7 +797,7 @@ fn content_for(proc: &ProcRecord) -> PaneContent {
         kind,
         instance: Some(proc.instance()),
         title: proc
-            .alias
+            .name
             .clone()
             .unwrap_or_else(|| proc.display_ref.clone()),
         cwd: (!proc.cwd_hint.is_empty()).then(|| proc.cwd_hint.clone()),
