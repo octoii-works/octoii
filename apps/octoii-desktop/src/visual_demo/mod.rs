@@ -29,14 +29,16 @@ const SETTLE: Duration = Duration::from_millis(360);
 const TIMEOUT: Duration = Duration::from_secs(16);
 
 #[derive(Parser)]
-#[command(about = "Capture the macOS desktop shell with offline sample data")]
+#[command(about = "Capture or launch the macOS desktop shell with offline sample data")]
 struct Args {
     #[arg(long, value_enum)]
     scene: Scene,
     #[arg(long, value_enum)]
     theme: Theme,
     #[arg(long, value_name = "PATH.png")]
-    output: PathBuf,
+    output: Option<PathBuf>,
+    #[arg(long)]
+    interactive: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -189,20 +191,28 @@ fn png_size(path: &Path) -> io::Result<(u32, u32)> {
     Ok((header.width, header.height))
 }
 
+struct Interactive {
+    prepare: Option<(MainScene, WindowMount)>,
+}
+
+impl ShellHook for Interactive {
+    fn tick(
+        &mut self,
+        app: &mut App,
+        _frames: &ShellFrames<'_>,
+    ) -> Result<Option<Duration>, ShellError> {
+        let Some((&window, _)) = app.runtime().windows().next() else {
+            return Ok(Some(FRAME_POLL));
+        };
+        if let Some((scene, mount)) = self.prepare.take() {
+            main_window::prepare(&mount, app, window, scene).map_err(ShellError)?;
+        }
+        Ok(None)
+    }
+}
+
 pub(super) fn run() -> Result<(), Box<dyn Error>> {
     let args = Args::parse();
-    let output = std::path::absolute(args.output)?;
-    if output
-        .extension()
-        .is_none_or(|extension| extension != "png")
-    {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "output must be a PNG").into());
-    }
-    let directory = output.parent().expect("absolute file has a parent");
-    fs::create_dir_all(directory)?;
-    let stage = tempfile::Builder::new()
-        .prefix(".octoii-review-")
-        .tempdir_in(directory)?;
     let scheme = match args.theme {
         Theme::Light => ColorScheme::Light,
         Theme::Dark => ColorScheme::Dark,
@@ -214,6 +224,33 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
         }
         Err(scene) => (settings::application(scene, scheme), None),
     };
+    let app = app.with_module(octara_modules::haptics::module());
+    if args.interactive {
+        octara_host_native::run_app_with_options(
+            app,
+            NativeAppOptions {
+                config: Some(ShellConfig::default()),
+                hook: Some(Box::new(Interactive { prepare })),
+                ..NativeAppOptions::default()
+            },
+        )?;
+        return Ok(());
+    }
+    let output = args
+        .output
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "--output is required"))?;
+    let output = std::path::absolute(output)?;
+    if output
+        .extension()
+        .is_none_or(|extension| extension != "png")
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "output must be a PNG").into());
+    }
+    let directory = output.parent().expect("absolute file has a parent");
+    fs::create_dir_all(directory)?;
+    let stage = tempfile::Builder::new()
+        .prefix(".octoii-review-")
+        .tempdir_in(directory)?;
     let now = Instant::now();
     let finished = Rc::new(Cell::new(false));
     octara_host_native::run_app_with_options(
