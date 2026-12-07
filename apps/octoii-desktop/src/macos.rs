@@ -183,6 +183,7 @@ fn connect(
     .with_module(octara_modules::picker::module())
     .with_module(octara_modules::biometrics::module())
     .with_module(octara_modules::haptics::module())
+    .with_module(octara_modules::desktop_shell::module())
     .with_module(octara_modules::webview::module())
     .with_module(octara_modules::notifications::module())
     .with_module(desktop_secure_store());

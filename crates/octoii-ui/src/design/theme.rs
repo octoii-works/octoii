@@ -63,10 +63,10 @@ const DARK: Palette = Palette {
     l2: rgb(0x1e1e21),
     hover: rgb(0x27272b),
     selected: rgb(0x313135),
-    pressed: rgb(0x3c3c40),
+    pressed: rgb(0x3b3b40),
     text: rgb(0xf2f2f4),
-    muted: rgb(0x98989d),
-    subtle: rgb(0x68686e),
+    muted: rgb(0x98989f),
+    subtle: rgb(0x6c6c73),
     accent: rgb(0x007aff),
     on_accent: Color::WHITE,
     success: rgb(0x30d158),
@@ -74,16 +74,16 @@ const DARK: Palette = Palette {
     danger: rgb(0xff453a),
 };
 
-// These swatches retain legible white glyphs in both appearances.
+// Vibrant Apple HIG icon badge colors with legible white glyphs in both appearances.
 pub(crate) const BADGE_COLORS: [(ColorToken, Color); 8] = [
-    (ColorToken::custom("octoii.badge.neutral"), rgb(0x585b66)),
-    (ColorToken::custom("octoii.badge.violet"), rgb(0x7148b9)),
-    (ColorToken::custom("octoii.badge.indigo"), rgb(0x4d52b2)),
-    (ColorToken::custom("octoii.badge.graphite"), rgb(0x393a44)),
-    (ColorToken::custom("octoii.badge.blue"), rgb(0x0860b0)),
-    (ColorToken::custom("octoii.badge.green"), rgb(0x207748)),
-    (ColorToken::custom("octoii.badge.orange"), rgb(0xa24e16)),
-    (ColorToken::custom("octoii.badge.red"), rgb(0xbc2e39)),
+    (ColorToken::custom("octoii.badge.neutral"), rgb(0x7c808a)),
+    (ColorToken::custom("octoii.badge.violet"), rgb(0x9b51e0)),
+    (ColorToken::custom("octoii.badge.indigo"), rgb(0x5856d6)),
+    (ColorToken::custom("octoii.badge.graphite"), rgb(0x2c2e35)),
+    (ColorToken::custom("octoii.badge.blue"), rgb(0x0a84ff)),
+    (ColorToken::custom("octoii.badge.green"), rgb(0x28a745)),
+    (ColorToken::custom("octoii.badge.orange"), rgb(0xff7a1a)),
+    (ColorToken::custom("octoii.badge.red"), rgb(0xe03e4b)),
 ];
 /// Reactive window backdrop: reveals native macOS vibrancy in Glass mode
 /// (with a calibrated semantic tint so L0 vs L1 contrast stays crisp in both
@@ -101,8 +101,8 @@ pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> 
         move |r: &mut octara::prelude::ReadCx<'_>| -> octara::ColorValue {
             if matches!(r.get(material), WindowMaterial::Vibrancy(_)) && !r.get(reduce) {
                 let alpha = match r.get(scheme) {
-                    ColorScheme::Dark => 0.46,
-                    ColorScheme::Light => 0.74,
+                    ColorScheme::Dark => 0.56,
+                    ColorScheme::Light => 0.78,
                 };
                 ColorToken::Canvas.alpha(alpha)
             } else {
@@ -112,8 +112,37 @@ pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> 
     )
 }
 
+pub(crate) const GLASS_RIM: ColorToken = ColorToken::custom("octoii.glass.rim");
+pub(crate) const SETTINGS_CANVAS: ColorToken = ColorToken::custom("octoii.settings.canvas");
+pub(crate) const SETTINGS_SIDEBAR: ColorToken = ColorToken::custom("octoii.settings.sidebar");
+pub(crate) const SETTINGS_CARD: ColorToken = ColorToken::custom("octoii.settings.card");
 pub(crate) const GROUPED_RULE: ColorToken = ColorToken::custom("octoii.grouped.rule");
 pub(crate) const DANGER_ACTION_LABEL: ColorToken = ColorToken::custom("octoii.danger.action.label");
+
+/// Reactive translucent backdrop for the Settings sidebar pane, pairing
+/// native vibrancy with a deep/crisp semantic tint while the right detail
+/// pane stays clean and high-contrast.
+pub(crate) fn settings_sidebar_backdrop<C>(
+    b: &mut octara::prelude::BuildCx<'_>,
+    sidebar: El<C>,
+) -> El<C> {
+    let material = b.window_material();
+    let reduce = b.env().reduce_transparency;
+    let scheme = b.env().color_scheme;
+    sidebar.background(
+        move |r: &mut octara::prelude::ReadCx<'_>| -> octara::ColorValue {
+            if matches!(r.get(material), WindowMaterial::Vibrancy(_)) && !r.get(reduce) {
+                let alpha = match r.get(scheme) {
+                    ColorScheme::Dark => 0.72,
+                    ColorScheme::Light => 0.84,
+                };
+                SETTINGS_SIDEBAR.alpha(alpha)
+            } else {
+                SETTINGS_SIDEBAR.into()
+            }
+        },
+    )
+}
 
 pub(crate) const BADGE_FOREGROUND: ColorToken = ColorToken::custom("octoii.badge.foreground");
 
@@ -272,12 +301,30 @@ impl ThemePack for OctoiiThemePack {
             .with_accent(p.accent.discard_alpha().convert())
             .override_with(|theme| {
                 theme.name = self.metadata(scheme).id;
-                theme.set_concentric_radius(RadiusToken::Panel, 0.0);
+                theme.set_concentric_radius(RadiusToken::Panel, PANE_RADIUS as f32);
                 theme.set_color(BADGE_FOREGROUND, Color::WHITE);
+                let glass_rim = if design.is_dark() {
+                    Color::WHITE.with_alpha(0.068)
+                } else {
+                    Color::BLACK.with_alpha(0.072)
+                };
+                let (settings_canvas, settings_sidebar, settings_card) = if design.is_dark() {
+                    (rgb(0x0c0e13), rgb(0x111319), rgb(0x171a21))
+                } else {
+                    (rgb(0xffffff), rgb(0xf6f7f9), rgb(0xf4f5f7))
+                };
                 for (token, color) in [
+                    (GLASS_RIM, glass_rim),
+                    (SETTINGS_CANVAS, settings_canvas),
+                    (SETTINGS_SIDEBAR, settings_sidebar),
+                    (SETTINGS_CARD, settings_card),
                     (
                         GROUPED_RULE,
-                        p.l1.lerp_rect(p.text, if design.is_dark() { 0.065 } else { 0.055 }),
+                        if design.is_dark() {
+                            Color::WHITE.with_alpha(0.07)
+                        } else {
+                            Color::BLACK.with_alpha(0.065)
+                        },
                     ),
                     (ColorToken::Canvas, p.l0),
                     (ColorToken::Surface, p.l1),
@@ -315,14 +362,48 @@ impl ThemePack for OctoiiThemePack {
                 let mut pane = Material::GlassThin.resolve(theme, false, 0.0, false);
                 if let Some(ref mut filter) = pane.backdrop {
                     filter.tint = p.l1.with_alpha(0.88);
-                    filter.highlight = if design.is_dark() { 0.06 } else { 0.10 };
+                    filter.highlight = if design.is_dark() { 0.08 } else { 0.12 };
+                    filter.chromatic = 0.06;
                 }
                 theme.materials.set(Material::GlassThin, pane);
+                let mut chrome = Material::GlassChrome.resolve(theme, false, 0.0, false);
+                chrome.fallback = if design.is_dark() {
+                    rgb(0x22252d)
+                } else {
+                    rgb(0xf4f5f8)
+                };
+                if let Some(ref mut filter) = chrome.backdrop {
+                    filter.radius = 22.0;
+                    filter.tint =
+                        chrome
+                            .fallback
+                            .with_alpha(if design.is_dark() { 0.72 } else { 0.78 });
+                    filter.saturation = 1.55;
+                    filter.highlight = if design.is_dark() { 0.18 } else { 0.22 };
+                    filter.chromatic = 0.10;
+                    filter.grain = 0.005;
+                }
+                theme.materials.set(Material::GlassChrome, chrome);
                 for material in [Material::GlassRegular, Material::GlassThick] {
                     let mut surface = material.resolve(theme, false, 0.0, false);
-                    surface.fallback = if design.is_dark() { p.l2 } else { p.l1 };
+                    surface.fallback = if design.is_dark() {
+                        rgb(0x1c1e24)
+                    } else {
+                        rgb(0xfafbfc)
+                    };
                     if let Some(ref mut filter) = surface.backdrop {
-                        filter.tint = surface.fallback.with_alpha(filter.tint.components[3]);
+                        let (radius, tint_alpha) = match (material, design.is_dark()) {
+                            (Material::GlassThick, true) => (28.0, 0.86),
+                            (Material::GlassThick, false) => (28.0, 0.90),
+                            (_, true) => (24.0, 0.78),
+                            (_, false) => (24.0, 0.84),
+                        };
+                        filter.radius = radius;
+                        filter.tint = surface.fallback.with_alpha(tint_alpha);
+                        filter.saturation = 1.48;
+                        filter.highlight = if design.is_dark() { 0.16 } else { 0.20 };
+                        filter.chromatic = 0.06;
+                        filter.grain = 0.006;
                     }
                     theme.materials.set(material, surface);
                 }

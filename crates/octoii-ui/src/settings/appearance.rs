@@ -1,15 +1,17 @@
 use octara::prelude::*;
-use octara_kit::icons;
 
 use crate::design::{
     appearance::{
         ClientAppearancePrefs, ColorSchemePref, InterfaceStyle, PaneMaterial, PaneStyle,
-        TERMINAL_FONT_FAMILIES, TerminalCursorPref, ToolbarLayout,
+        TERMINAL_FONT_FAMILIES, TerminalCursorPref, ToolbarLayout, builtin_themes,
     },
-    controls::{ActionTone, Segment, inline_stepper, segmented_pill, toggle_switch},
+    controls::{
+        ActionTone, Segment, inline_stepper, segmented_pill, segmented_pill_custom, toggle_switch,
+    },
+    icons::toolbar_layout_icon,
     navigation::{ThemeSwatch, VisualPreview, theme_swatch_card, visual_option_card},
-    theme::{DesignTheme, GROUPED_RULE},
-    tokens::{SPACE_6, SPACE_8, SPACE_12, SPACE_16},
+    theme::GROUPED_RULE,
+    tokens::{SPACE_4, SPACE_6, SPACE_12},
 };
 
 use super::{Context, SettingsAction, card, edit_text, request, row, secondary, section, segments};
@@ -109,8 +111,8 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                 hstack()
                     .wrap(FlexWrap::Wrap)
                     .align(Align::Center)
-                    .spacing(SPACE_16)
-                    .padding(Edges::xy(SPACE_16, SPACE_12))
+                    .spacing(SPACE_12)
+                    .padding(Edges::xy(SPACE_12, SPACE_12))
                     .child(visual_options(
                         "settings-color-scheme",
                         "Color scheme",
@@ -124,7 +126,7 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                     .child(
                         hstack()
                             .width(1)
-                            .height(64)
+                            .height(58)
                             .fixed()
                             .background(GROUPED_RULE)
                             .decorative(),
@@ -165,28 +167,16 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                 "settings-toolbar-layout",
                 "Toolbar layout",
                 None,
-                segmented_pill(
+                segmented_pill_custom(
                     b,
                     "settings-toolbar-layout-options",
                     "Toolbar layout",
                     toolbar,
                     &[
-                        Segment {
-                            label: "Above",
-                            icon: Some(icons::ALIGN_TOP_SIMPLE),
-                        },
-                        Segment {
-                            label: "Left",
-                            icon: Some(icons::ALIGN_LEFT_SIMPLE),
-                        },
-                        Segment {
-                            label: "Right",
-                            icon: Some(icons::ALIGN_RIGHT_SIMPLE),
-                        },
-                        Segment {
-                            label: "Below",
-                            icon: Some(icons::ALIGN_BOTTOM_SIMPLE),
-                        },
+                        ("Above", toolbar_layout_icon(ToolbarLayout::Above)),
+                        ("Left", toolbar_layout_icon(ToolbarLayout::Left)),
+                        ("Right", toolbar_layout_icon(ToolbarLayout::Right)),
+                        ("Below", toolbar_layout_icon(ToolbarLayout::Below)),
                     ],
                 ),
             )],
@@ -246,7 +236,7 @@ fn visual_options<T: Copy + PartialEq + 'static, const N: usize>(
         .child(secondary(label.to_owned()))
         .child(
             hstack()
-                .spacing(SPACE_6)
+                .spacing(SPACE_4)
                 .children(options.into_iter().enumerate().map(
                     |(index, (label, visual, option))| {
                         visual_option_card(
@@ -336,20 +326,22 @@ fn theme_group(cx: &Context, scheme: ColorScheme) -> El {
             };
             (active == Some(scheme), p.interface_style, imported.clone())
         },
-        move |_, (active, style, imported), cx| {
-            let theme = DesignTheme::new(scheme, *style);
-            let colors = theme.palette();
-            let meta = theme.pack().metadata(scheme);
-            let mut swatches = vec![(
-                meta.id,
-                meta.name.to_owned(),
-                ThemeSwatch {
-                    background: colors.l1,
-                    foreground: colors.text,
-                    accent: colors.accent,
-                    palette: std::array::from_fn(|i| theme.ansi()[i]),
-                },
-            )];
+        move |_, (active, _style, imported), cx| {
+            let mut swatches: Vec<(&'static str, String, ThemeSwatch)> = builtin_themes(scheme)
+                .iter()
+                .map(|preset| {
+                    (
+                        preset.id,
+                        preset.name.to_owned(),
+                        ThemeSwatch {
+                            background: rgb(preset.background),
+                            foreground: rgb(preset.foreground),
+                            accent: rgb(preset.accent),
+                            palette: preset.palette.map(rgb),
+                        },
+                    )
+                })
+                .collect();
             if let Some(imported) = imported {
                 swatches.push((
                     import_id,
@@ -372,7 +364,7 @@ fn theme_group(cx: &Context, scheme: ColorScheme) -> El {
                 &heading,
                 [hstack()
                     .wrap(FlexWrap::Wrap)
-                    .spacing(SPACE_8)
+                    .spacing(SPACE_6)
                     .padding(SPACE_12)
                     .children(swatches.into_iter().map(|(theme_id, label, swatch)| {
                         let cx = cx.clone();

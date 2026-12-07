@@ -5,8 +5,8 @@ use octara_kit::icons;
 
 use super::{
     controls::{action_target, selection_reader},
-    icons::{BadgeTone, IconState, PhosphorIcon, badge, icon},
-    theme::{BADGE_FOREGROUND, DesignTheme, InterfaceStyle, Palette},
+    icons::{BadgeTone, IconState, PhosphorIcon, badge, badge_gradient, icon},
+    theme::{BADGE_FOREGROUND, DesignTheme, GLASS_RIM, InterfaceStyle, Palette, SETTINGS_CARD},
     tokens::{BADGE_RADIUS, ICON_SLOT, MOBILE_CONTROL_HEIGHT, PANE_RADIUS, SPACE_16, STATUS_DOT},
 };
 
@@ -73,16 +73,21 @@ pub struct ThemeSwatch {
 #[ui]
 pub fn card_deck_icon(id: &str, deck: DeckLayout, status: Option<DeckStatus>) -> El {
     let panes: &[(i32, i32, i32, i32)] = match deck {
-        DeckLayout::Single => &[(2, 2, 16, 16)],
-        DeckLayout::SideBySide => &[(2, 2, 6, 16), (10, 2, 8, 16)],
-        DeckLayout::Stacked => &[(2, 2, 16, 6), (2, 10, 16, 8)],
-        DeckLayout::Three => &[(2, 2, 6, 16), (10, 2, 8, 6), (10, 10, 8, 8)],
+        DeckLayout::Single => &[(3, 3, 14, 14)],
+        DeckLayout::SideBySide => &[(3, 3, 6, 14), (10, 3, 7, 14)],
+        DeckLayout::Stacked => &[(3, 3, 14, 6), (3, 10, 14, 7)],
+        DeckLayout::Three => &[(3, 3, 6, 14), (10, 3, 7, 6), (10, 10, 7, 7)],
     };
     hstack()
         .test_id(id.to_owned())
         .relative()
         .size(ICON_SLOT)
         .shrink(0.)
+        .shape(Shape::Concentric)
+        .corner_radius(5)
+        .background(ColorToken::Surface.alpha(0.75))
+        .ring(1)
+        .ring_color(GLASS_RIM)
         .children(
             panes
                 .iter()
@@ -118,7 +123,11 @@ fn deck_pane(id: &str, left: i32, top: i32, width: i32, height: i32, first: bool
         .height(height)
         .shape(Shape::Concentric)
         .corner_radius(2)
-        .background(ColorToken::LabelSecondary.alpha(if first { 0.78 } else { 0.52 }))
+        .background(if first {
+            ColorToken::Label.alpha(0.32)
+        } else {
+            ColorToken::Label.alpha(0.15)
+        })
 }
 
 #[ui]
@@ -233,13 +242,15 @@ pub fn daemon_status_card(
     let body = hstack()
         .fill_width()
         .min_width(0)
-        .min_height(62)
-        .padding(Edges::xy(SPACE_16, 8))
-        .spacing(8)
+        .min_height(58)
+        .padding(Edges::xy(12, 8))
+        .spacing(10)
         .align(Align::Center)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
-        .background(ColorToken::Surface)
+        .background(SETTINGS_CARD)
+        .border(1)
+        .border_color(GLASS_RIM)
         .hover(|p| p.background(ColorToken::FillHover))
         .pressed(|p| p.background(ColorToken::FillPressed))
         .child(
@@ -310,7 +321,7 @@ pub fn settings_nav_row(
         .distribute(Distribute::Center)
         .shape(Shape::Concentric)
         .corner_radius(BADGE_RADIUS)
-        .background(tint)
+        .background(badge_gradient(tint))
         .foreground(BADGE_FOREGROUND)
         .child(keyed(selected.clone(), move |_, active| {
             icon(
@@ -357,12 +368,72 @@ fn navigation_target(
         label,
         row.shape(Shape::Capsule)
             .hover(|p| p.background(ColorToken::FillHover))
-            .for_state(State::SELECTED, |p| p.background(ColorToken::FillSelected))
+            .for_state(State::SELECTED, |p| {
+                p.background(ColorToken::FillSelected)
+                    .ring(1)
+                    .ring_color(GLASS_RIM)
+            })
             .pressed(|p| p.background(ColorToken::FillPressed))
             .for_input_mode(InputMode::Touch, |p| p.min_height(MOBILE_CONTROL_HEIGHT)),
-        activate,
+        move |w| {
+            w.notify_module(HapticToken::Selection);
+            activate(w);
+        },
     )
     .selected(selected)
+}
+
+#[ui]
+fn wallpaper_backdrop(id: &str, content: impl IntoView) -> El {
+    hstack()
+        .test_id(id.to_owned())
+        .width(72)
+        .height(48)
+        .relative()
+        .align(Align::Center)
+        .distribute(Distribute::Center)
+        .shape(Shape::Concentric)
+        .corner_radius(10)
+        .clipped()
+        .background(
+            linear_gradient(
+                145.0,
+                linear_color_stop(rgb(0x206df5), 0.0),
+                linear_color_stop(rgb(0x0a255e), 1.0),
+            )
+            .in_space(GradientSpace::Oklch),
+        )
+        .child(
+            hstack()
+                .absolute()
+                .left(-14)
+                .top(12)
+                .width(70)
+                .height(44)
+                .shape(Shape::Circle)
+                .background(
+                    linear_gradient(
+                        120.0,
+                        linear_color_stop(rgb(0x60a5fa).with_alpha(0.38), 0.0),
+                        linear_color_stop(rgb(0x1d4ed8).with_alpha(0.05), 1.0),
+                    )
+                    .in_space(GradientSpace::Oklch),
+                )
+                .decorative(),
+        )
+        .child(
+            hstack()
+                .absolute()
+                .right(-12)
+                .top(-14)
+                .width(60)
+                .height(42)
+                .shape(Shape::Circle)
+                .background(rgb(0x38bdf8).with_alpha(0.24))
+                .decorative(),
+        )
+        .child(content)
+        .decorative()
 }
 
 #[ui]
@@ -377,25 +448,41 @@ pub fn visual_option_card(
         VisualPreview::Auto => {
             let light = preview_palette(ColorScheme::Light);
             let dark = preview_palette(ColorScheme::Dark);
-            hstack()
-                .test_id(format!("{id}-preview"))
-                .width(76)
-                .height(52)
-                .shape(Shape::Concentric)
-                .corner_radius(8)
-                .clipped()
-                .child(window_preview(&format!("{id}-day"), light, 38))
-                .child(window_preview(&format!("{id}-night"), dark, 38))
+            wallpaper_backdrop(
+                &format!("{id}-preview"),
+                hstack()
+                    .width(48)
+                    .height(32)
+                    .shape(Shape::Concentric)
+                    .corner_radius(6)
+                    .border(1)
+                    .border_color(Color::WHITE.with_alpha(0.28))
+                    .clipped()
+                    .child(mini_window(&format!("{id}-day"), light, 24, true))
+                    .child(mini_window(&format!("{id}-night"), dark, 24, false)),
+            )
         }
-        VisualPreview::Light => window_preview(
+        VisualPreview::Light => wallpaper_backdrop(
             &format!("{id}-preview"),
-            preview_palette(ColorScheme::Light),
-            76,
+            mini_window(
+                &format!("{id}-window"),
+                preview_palette(ColorScheme::Light),
+                48,
+                true,
+            )
+            .border(1)
+            .border_color(Color::WHITE.with_alpha(0.45)),
         ),
-        VisualPreview::Dark => window_preview(
+        VisualPreview::Dark => wallpaper_backdrop(
             &format!("{id}-preview"),
-            preview_palette(ColorScheme::Dark),
-            76,
+            mini_window(
+                &format!("{id}-window"),
+                preview_palette(ColorScheme::Dark),
+                48,
+                true,
+            )
+            .border(1)
+            .border_color(Color::WHITE.with_alpha(0.22)),
         ),
         VisualPreview::Classic | VisualPreview::Glass => {
             material_preview(&format!("{id}-preview"), preview == VisualPreview::Glass)
@@ -409,49 +496,40 @@ fn preview_palette(scheme: ColorScheme) -> Palette {
 }
 
 #[ui]
-fn window_preview(id: &str, palette: Palette, width: i32) -> El {
-    let split = width == 38;
+fn mini_window(id: &str, palette: Palette, width: i32, show_lights: bool) -> El {
+    let split = width < 36;
     vstack()
         .test_id(id.to_owned())
         .width(width)
-        .height(52)
+        .height(32)
         .padding(4)
-        .spacing(4)
+        .spacing(3)
         .shape(Shape::Concentric)
-        .corner_radius(8)
+        .corner_radius(if split { 0 } else { 6 })
         .background(palette.l0)
         .child(
             hstack().height(4).spacing(2).children(
-                [palette.danger, palette.warning, palette.success]
+                show_lights
+                    .then(|| {
+                        [palette.danger, palette.warning, palette.success]
+                            .into_iter()
+                            .map(|color| swatch_dot(color, 3))
+                    })
                     .into_iter()
-                    .map(|color| swatch_dot(color, 4)),
+                    .flatten(),
             ),
         )
         .child(
-            hstack()
-                .min_height(0)
+            vstack()
                 .grow(1.)
-                .spacing(4)
-                .child(
-                    vstack()
-                        .width(if split { 8 } else { 16 })
-                        .padding(2)
-                        .spacing(2)
-                        .child(preview_mark(if split { 4 } else { 12 }, palette.selected))
-                        .child(preview_mark(if split { 4 } else { 8 }, palette.hover)),
-                )
-                .child(
-                    vstack()
-                        .grow(1.)
-                        .min_width(0)
-                        .padding(4)
-                        .spacing(4)
-                        .shape(Shape::Concentric)
-                        .corner_radius(4)
-                        .background(palette.l1)
-                        .child(preview_mark(if split { 8 } else { 22 }, palette.selected))
-                        .child(preview_mark(if split { 6 } else { 16 }, palette.hover)),
-                ),
+                .min_height(0)
+                .padding(3)
+                .spacing(3)
+                .shape(Shape::Concentric)
+                .corner_radius(3)
+                .background(palette.l1)
+                .child(preview_mark(if split { 10 } else { 22 }, palette.selected))
+                .child(preview_mark(if split { 7 } else { 15 }, palette.hover)),
         )
         .decorative()
 }
@@ -468,40 +546,32 @@ fn preview_mark(width: i32, color: Color) -> El {
 
 #[ui]
 fn material_preview(id: &str, glass: bool) -> El {
-    hstack()
-        .test_id(id.to_owned())
-        .width(76)
-        .height(52)
-        .relative()
-        .align(Align::Center)
-        .distribute(Distribute::Center)
-        .shape(Shape::Concentric)
-        .corner_radius(8)
-        .background(ColorToken::Canvas)
-        .child(
-            hstack()
-                .absolute()
-                .left(12)
-                .top(8)
-                .size(30)
-                .shape(Shape::Circle)
-                .background(ColorToken::Accent.alpha(0.42)),
-        )
-        .child(
-            hstack()
-                .absolute()
-                .end(10)
-                .bottom(6)
-                .size(26)
-                .shape(Shape::Circle)
-                .background(ColorToken::Accent.alpha(0.22)),
-        )
-        .child(hstack().size(36).shape(Shape::Circle).material(if glass {
-            Material::GlassRegular
-        } else {
-            Material::Surface
-        }))
-        .decorative()
+    let orb = if glass {
+        hstack()
+            .size(30)
+            .shape(Shape::Circle)
+            .border(1)
+            .border_color(Color::WHITE.with_alpha(0.42))
+            .backdrop_filter(BackdropFilter {
+                radius: 10.0,
+                tint: Color::WHITE.with_alpha(0.16),
+                saturation: 1.75,
+                highlight: 0.36,
+                chromatic: 0.24,
+                grain: 0.008,
+                ..BackdropFilter::liquid_glass(10.0)
+            })
+            .decorative()
+    } else {
+        hstack()
+            .size(30)
+            .shape(Shape::Circle)
+            .background(ColorToken::Surface)
+            .border(1)
+            .border_color(Color::WHITE.with_alpha(0.24))
+            .decorative()
+    };
+    wallpaper_backdrop(id, orb)
 }
 
 #[ui]
@@ -512,42 +582,49 @@ pub fn theme_swatch_card(
     selected: impl IntoProp<bool>,
     activate: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
-    let on_accent =
-        if contrast(swatch.accent, Color::WHITE) >= contrast(swatch.accent, Color::BLACK) {
-            Color::WHITE
-        } else {
-            Color::BLACK
-        };
     let preview = vstack()
         .test_id(format!("{id}-preview"))
-        .width(122)
-        .height(64)
+        .width(102)
+        .height(62)
         .padding(8)
-        .spacing(6)
+        .spacing(8)
         .shape(Shape::Concentric)
-        .corner_radius(8)
+        .corner_radius(10)
         .background(swatch.background)
+        .border(1)
+        .border_color(swatch.foreground.with_alpha(0.12))
         .foreground(swatch.foreground)
         .child(
             hstack()
                 .align(Align::Center)
-                .spacing(8)
-                .child(text("Aa").font(Font::Headline))
+                .spacing(6)
+                .child(
+                    text("Aa")
+                        .font(Font::Headline)
+                        .font_weight(Weight::Semibold),
+                )
                 .child(
                     text("~/")
                         .font(Font::Caption)
-                        .foreground(on_accent)
-                        .padding(Edges::xy(6, 2))
-                        .shape(Shape::Capsule)
-                        .background(swatch.accent),
+                        .foreground(swatch.foreground)
+                        .padding(Edges::xy(5, 2))
+                        .shape(Shape::Rounded(4.into()))
+                        .background(swatch.foreground.with_alpha(0.13)),
                 )
                 .child(spacer())
-                .child(swatch_dot(swatch.accent, 8)),
+                .child(
+                    hstack()
+                        .width(6)
+                        .height(14)
+                        .shape(Shape::Rounded(2.into()))
+                        .background(swatch.accent)
+                        .decorative(),
+                ),
         )
         .child(
             hstack()
-                .spacing(4)
-                .children(swatch.palette.into_iter().map(|color| swatch_dot(color, 8))),
+                .spacing(2)
+                .children(swatch.palette.into_iter().map(|color| swatch_dot(color, 9))),
         )
         .decorative();
     preview_card(id, label, preview, selected, activate)
@@ -570,20 +647,42 @@ fn preview_card(
     selected: impl IntoProp<bool>,
     activate: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
-    let body = vstack()
-        .padding(4)
-        .spacing(4)
-        .align(Align::Center)
+    let is_selected = selection_reader(selected);
+    let label_selected = is_selected.clone();
+    let ring_selected = is_selected.clone();
+    let frame = hstack()
+        .padding(2)
         .shape(Shape::Concentric)
-        .corner_radius(10)
-        .hover(|p| p.background(ColorToken::FillHover))
-        .pressed(|p| p.background(ColorToken::FillPressed))
-        .child(preview)
-        .child(text(label.to_owned()).font(Font::Caption).decorative());
-    action_target(id, label, body, activate)
-        .selected(selected)
-        .ring_offset(2)
-        .for_state(State::SELECTED, |p| p.ring_color(ColorToken::Accent))
+        .corner_radius(12)
+        .border(2)
+        .style_with(move |r, style| {
+            let color: ColorValue = if ring_selected(r) {
+                ColorToken::Accent.into()
+            } else {
+                Color::TRANSPARENT.into()
+            };
+            style.border_color(color)
+        })
+        .child(preview);
+    let body = vstack().spacing(4).align(Align::Center).child(frame).child(
+        text(label.to_owned())
+            .font(Font::Caption)
+            .style_with(move |r, style| {
+                if label_selected(r) {
+                    style
+                        .foreground(ColorToken::Label)
+                        .font_weight(Weight::Semibold)
+                } else {
+                    style.foreground(ColorToken::LabelSecondary)
+                }
+            })
+            .decorative(),
+    );
+    action_target(id, label, body, move |w| {
+        w.notify_module(HapticToken::Selection);
+        activate(w);
+    })
+    .selected(is_selected)
 }
 
 #[cfg(test)]

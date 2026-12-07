@@ -13,7 +13,7 @@ use octara_markdown::{Completion, MarkdownComposer, TriggerConfig, TriggerQuery}
 use super::{
     controls::{ActionTone, action_button, action_target, icon_action},
     surfaces::{FloatingMaterial, floating_panel},
-    theme::DesignTheme,
+    theme::{DesignTheme, GLASS_RIM},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -208,6 +208,8 @@ pub(crate) fn composer_surface(id: &str) -> El {
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
         .corner_radius(16)
+        .border(1)
+        .border_color(GLASS_RIM)
         .shadow(Elevation::Flat)
 }
 
@@ -279,7 +281,10 @@ pub(crate) fn composer_end_action(
             .background(background)
             .foreground(foreground)
             .child(icon(glyph.filled()).size(16).decorative()),
-        on_press,
+        move |w| {
+            w.notify_module(HapticToken::ImpactLight);
+            on_press(w);
+        },
     )
     .tooltip(label.to_owned())
 }

@@ -62,6 +62,11 @@ pub(super) fn view(
         .control_size(ControlSize::Small)
         .test_id("agent-provider")
         .build()
+        .min_height(24)
+        .font(Font::Caption)
+        .font_weight(Weight::Regular)
+        .foreground(ColorToken::LabelSecondary)
+        .hover(|style| style.foreground(ColorToken::Label))
         .popover(open, move |popover| {
             popover.content(move |b| contents(b, shell, instance, visible, editable))
         });

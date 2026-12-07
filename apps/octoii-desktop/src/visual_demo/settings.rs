@@ -6,9 +6,8 @@ use octoii_core::{AccessMode, HostId, HostProfile};
 use octoii_ui::{
     approval::{HostSecuritySurface, security_sheet},
     design::{
-        appearance::{ClientAppearancePrefs, ImportedTheme, PaneMaterial},
+        appearance::{ClientAppearancePrefs, PaneMaterial},
         controls::{ActionTone, action_button},
-        theme::window_canvas,
     },
     settings::{
         DaemonSettings, DaemonState, HostSettings, PairingCard, SettingsAction,
@@ -47,7 +46,7 @@ pub(super) fn application(scene: SettingsScene, scheme: ColorScheme) -> AppDefin
             traffic_light_offset: None,
         },
         min_size: Some(Size::new(680., 500.)),
-        viewport: WindowViewport::new(Size::new(1060., 780.), 1.),
+        viewport: WindowViewport::new(Size::new(760., 580.), 1.),
         presentation: snapshot.appearance.presentation(scheme, SETTINGS_TITLE),
         ..WindowOptions::default()
     };
@@ -88,7 +87,7 @@ fn settings_window(
             }),
         }
     });
-    security_sheet(view.background(window_canvas()), b, security)
+    security_sheet(view, b, security)
 }
 
 fn sample_pairing_sheet() -> HostSecuritySurface {
@@ -126,26 +125,6 @@ fn sample_snapshot(scheme: ColorScheme) -> SettingsSnapshot {
     SettingsSnapshot {
         appearance: ClientAppearancePrefs {
             pane_material: PaneMaterial::Glass,
-            imported_light: Some(ImportedTheme {
-                name: "Paper Birch".into(),
-                background: 0xf8f4e9,
-                foreground: 0x302d2b,
-                selection: Some(0xddd4bd),
-                palette: [
-                    0x37312e, 0xa34145, 0x516b42, 0x8a611c, 0x426b9c, 0x865a86, 0x3a7273, 0xe7dfcf,
-                    0x716860, 0xb84b50, 0x648251, 0x997023, 0x517fae, 0x996c99, 0x478788, 0xfbf7ee,
-                ],
-            }),
-            imported_dark: Some(ImportedTheme {
-                name: "Deep Harbor".into(),
-                background: 0x14232c,
-                foreground: 0xe2edf1,
-                selection: Some(0x354e62),
-                palette: [
-                    0x1d3441, 0xe57b86, 0x8ac49d, 0xe1be7b, 0x82aee3, 0xbd99d6, 0x7bc8c6, 0xcde5df,
-                    0x546d7d, 0xf4979f, 0xa5d7b5, 0xf3d59c, 0xa5c9f4, 0xd1b7ea, 0xa0e1df, 0xf2f8fb,
-                ],
-            }),
             ..ClientAppearancePrefs::default()
         },
         daemon: DaemonSettings {

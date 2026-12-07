@@ -10,7 +10,7 @@ use crate::design::{
     icons::BadgeTone,
     navigation::{DaemonStatus, daemon_status_card, settings_nav_row},
     surfaces::{grouped_card, grouped_row},
-    theme::{BADGE_COLORS, GROUPED_RULE, window_backdrop},
+    theme::{BADGE_COLORS, GLASS_RIM, GROUPED_RULE, SETTINGS_CANVAS, settings_sidebar_backdrop},
     tokens::{SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, SPACE_24},
 };
 
@@ -175,7 +175,7 @@ pub fn mount_settings(
     let header = hstack()
         .fill_width()
         .fixed()
-        .min_height(38)
+        .min_height(40)
         .spacing(SPACE_12)
         .padding(Edges::horizontal(SPACE_24))
         .align(Align::Center)
@@ -184,54 +184,71 @@ pub fn mount_settings(
         .child(
             text(move |r: &mut ReadCx<'_>| r.get(route).title())
                 .test_id("settings-page-title")
-                .font(Font::Title2)
+                .font(Font::Title3)
+                .font_weight(Weight::Semibold)
                 .semantic_role(SemanticRole::Heading)
                 .select_none(),
         );
-    let root = hstack()
-        .fill()
-        .test_id("settings-window")
+    let left_sidebar = sidebar(b, nav, &ctx).style_with(move |r, style| {
+        style.padding(Edges {
+            top: Some(r.get(chrome).titlebar_height.max(12.).into()),
+            left: Some(SPACE_12.into()),
+            right: Some(SPACE_12.into()),
+            bottom: Some(SPACE_8.into()),
+        })
+    });
+    let left_pane = settings_sidebar_backdrop(b, left_sidebar);
+    let divider = hstack()
+        .width(1)
+        .fill_height()
+        .fixed()
+        .background(GROUPED_RULE)
+        .decorative();
+    let detail_pane = vstack()
+        .expand()
+        .min_width(0)
+        .min_height(0)
+        .background(SETTINGS_CANVAS)
         .style_with(move |r, style| {
             style.padding(Edges::top(r.get(chrome).titlebar_height.max(12.)))
         })
-        .child(sidebar(b, nav, &ctx))
+        .child(header)
         .child(
             vstack()
+                .id(CONTENT)
+                .test_id(CONTENT)
                 .expand()
-                .min_width(0)
                 .min_height(0)
-                .child(header)
-                .child(
-                    vstack()
-                        .id(CONTENT)
-                        .test_id(CONTENT)
-                        .expand()
-                        .min_height(0)
-                        .scroll(Axis::Vertical)
-                        .padding(Edges::xy(SPACE_24, SPACE_12))
-                        .spacing(SPACE_16)
-                        .child(show(
-                            move |r| r.with(snapshot, |snapshot| snapshot.notice.is_some()),
-                            move |_| {
-                                secondary(move |r: &mut ReadCx<'_>| {
-                                    r.with(snapshot, |snapshot| {
-                                        snapshot.notice.clone().unwrap_or_default()
-                                    })
-                                })
-                                .test_id("settings-notice")
-                            },
-                        ))
-                        .child(keyed(
-                            move |r| r.get(route),
-                            move |b, page| match page {
-                                SettingsPage::Interface => appearance::interface(b, &ctx),
-                                SettingsPage::Themes => appearance::themes(b, &ctx),
-                                SettingsPage::Terminal => appearance::terminal(b, &ctx),
-                                _ => pages::body(b, *page, &ctx),
-                            },
-                        )),
-                ),
-        )
+                .scroll(Axis::Vertical)
+                .padding(Edges::xy(SPACE_24, SPACE_12))
+                .spacing(SPACE_16)
+                .child(show(
+                    move |r| r.with(snapshot, |snapshot| snapshot.notice.is_some()),
+                    move |_| {
+                        secondary(move |r: &mut ReadCx<'_>| {
+                            r.with(snapshot, |snapshot| {
+                                snapshot.notice.clone().unwrap_or_default()
+                            })
+                        })
+                        .test_id("settings-notice")
+                    },
+                ))
+                .child(keyed(
+                    move |r| r.get(route),
+                    move |b, page| match page {
+                        SettingsPage::Interface => appearance::interface(b, &ctx),
+                        SettingsPage::Themes => appearance::themes(b, &ctx),
+                        SettingsPage::Terminal => appearance::terminal(b, &ctx),
+                        _ => pages::body(b, *page, &ctx),
+                    },
+                )),
+        );
+    hstack()
+        .fill()
+        .test_id("settings-window")
+        .child(left_pane)
+        .child(divider)
+        .child(detail_pane)
         .on_command(REVEAL, move |w| {
             let Some(port) = w.scroll_port(CONTENT) else {
                 return;
@@ -249,17 +266,19 @@ pub fn mount_settings(
                     (row.y - view.y + current.y - SPACE_12 as f32).max(0.)
                 });
             w.scroll_to(port, Vec2::new(0., offset));
-        });
-    window_backdrop(b, root)
+        })
 }
 
 #[ui]
 fn history_buttons(nav: Navigation) -> El {
     hstack()
         .shape(Shape::Capsule)
-        .background(ColorToken::Elevated)
+        .material(Material::GlassChrome)
+        .border(1)
+        .border_color(GLASS_RIM)
         .align(Align::Center)
-        .padding(2)
+        .padding(Edges::xy(4, 2))
+        .spacing(2)
         .child((
             icon_action(
                 "settings-back",
@@ -292,9 +311,9 @@ fn sidebar(b: &mut BuildCx<'_>, nav: Navigation, ctx: &Context) -> El {
     vstack()
         .test_id("settings-sidebar")
         .width(SETTINGS_SIDEBAR_WIDTH)
+        .fill_height()
         .fixed()
         .min_height(0)
-        .padding(Edges::xy(SPACE_12, SPACE_8))
         .spacing(SPACE_12)
         .child(frameless_search_with_editor(
             b,

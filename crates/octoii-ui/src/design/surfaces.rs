@@ -10,7 +10,7 @@ use octara_kit::{
 
 use super::{
     icons::{IconState, PhosphorIcon, icon},
-    theme::{DesignTheme, GROUPED_RULE, InterfaceStyle},
+    theme::{DesignTheme, GLASS_RIM, GROUPED_RULE, InterfaceStyle, SETTINGS_CARD},
     tokens::*,
 };
 
@@ -241,6 +241,9 @@ pub(crate) fn pane_frame_with(
         .relative()
         .align(Align::Stretch)
         .shape(Shape::Concentric)
+        .corner_radius(PANE_RADIUS)
+        .border(1)
+        .border_color(GLASS_RIM)
         .clipped()
         .style_with(move |r, style| {
             let chrome = r.get(chrome);
@@ -306,8 +309,11 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
         .test_id(format!("{id}-content"))
         .align(Align::Stretch)
         .shape(Shape::Concentric)
+        .corner_radius(PANE_RADIUS)
+        .border(1)
+        .border_color(GLASS_RIM)
         .clipped()
-        .material(Material::Surface)
+        .background(SETTINGS_CARD)
         .foreground(ColorToken::Label)
         .cursor(CHROME_CURSOR)
         .children(rows.into_iter().enumerate().flat_map(|(index, row)| {
@@ -319,14 +325,14 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
     vstack()
         .test_id(id.to_owned())
         .align(Align::Stretch)
-        .spacing(SPACE_6)
+        .spacing(SPACE_8)
         .child((
             text(heading.to_owned())
                 .test_id(format!("{id}-heading"))
                 .semantic_role(SemanticRole::Heading)
                 .font(Font::Subheadline)
                 .font_weight(Weight::Semibold)
-                .foreground(ColorToken::LabelSecondary)
+                .foreground(ColorToken::Label)
                 .padding(Edges::horizontal(SPACE_4))
                 .select_none(),
             content,
@@ -337,14 +343,14 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
 fn grouped_rule(id: &str) -> El {
     hstack()
         .test_id(id.to_owned())
-        .height(SPACE_2)
+        .height(1)
         .fixed()
         .padding(Edges::horizontal(SPACE_16))
         .child(
             hstack()
                 .background(GROUPED_RULE)
                 .width(fraction(1.0))
-                .height(SPACE_2),
+                .height(1),
         )
         .decorative()
 }
@@ -398,6 +404,10 @@ pub fn floating_panel(id: &str, theme: DesignTheme, material: FloatingMaterial, 
         .test_id(id.to_owned())
         .align(Align::Stretch)
         .shape(Shape::Concentric)
+        .corner_radius(PANE_RADIUS)
+        .border(1)
+        .border_color(GLASS_RIM)
+        .clipped()
         .material(floating)
         .shadow(Z2)
         .cursor(CHROME_CURSOR)

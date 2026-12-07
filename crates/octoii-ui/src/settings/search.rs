@@ -26,6 +26,7 @@ settings! {
         ("settings-app-version", "App version", "App & Updates, check for updates"),
         ("settings-client-label", "Client label", "Name of this device"),
         ("settings-client-cli", "Local CLI access", "Allow command-line and remote control"),
+        ("settings-launch-at-login", "Launch at login", "Startup & Workspace, start automatically when you sign in"),
         ("settings-restore-session", "Restore last session", "Startup & Workspace, reopen at launch"),
         ("settings-workspace-root", "Default workspace root", "Folder for new workspaces"),
         ("settings-detach-prompt", "Ask before detaching", "Close active panes in the background"),

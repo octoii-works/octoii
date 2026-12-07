@@ -926,22 +926,35 @@ impl AgentDocument {
                         &diff,
                     ));
                 }
-                row.child(stream::tool_entry(
-                    step_title("File edits", *state),
-                    vstack().spacing(8).children(edits).child(
-                        unified_patch
-                            .as_ref()
-                            .filter(|patch| !patch.is_empty())
-                            .map(|patch| {
-                                DocBlock::diff(
-                                    caption("Patch"),
-                                    "Patch",
-                                    None,
-                                    &DiffSource::Unified(patch),
-                                )
-                            }),
-                    ),
-                ))
+                let has_unified = unified_patch
+                    .as_ref()
+                    .is_some_and(|patch| !patch.is_empty());
+                if !edits.is_empty() && !has_unified && matches!(state, ExecState::Completed) {
+                    row.child(
+                        vstack()
+                            .fill_width()
+                            .min_width(0)
+                            .spacing(8)
+                            .children(edits),
+                    )
+                } else {
+                    row.child(stream::tool_entry(
+                        step_title("File edits", *state),
+                        vstack().spacing(8).children(edits).child(
+                            unified_patch
+                                .as_ref()
+                                .filter(|patch| !patch.is_empty())
+                                .map(|patch| {
+                                    DocBlock::diff(
+                                        caption("Patch"),
+                                        "Patch",
+                                        None,
+                                        &DiffSource::Unified(patch),
+                                    )
+                                }),
+                        ),
+                    ))
+                }
             }
             ProcAction::ToolCall {
                 name,

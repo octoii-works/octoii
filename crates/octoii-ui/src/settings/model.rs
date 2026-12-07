@@ -86,6 +86,7 @@ pub enum SettingsAction {
     SetClientLabel(String),
     SetCliAccess(bool),
     SetRestoreSession(bool),
+    SetLaunchAtLogin(bool),
     ChooseWorkspaceRoot,
     SetDetachPrompt(bool),
     AddRemoteHost,
@@ -123,6 +124,7 @@ pub struct SettingsCapabilities {
     pub edit_client_label: bool,
     pub edit_cli_access: bool,
     pub edit_startup: bool,
+    pub edit_launch_at_login: bool,
     pub choose_workspace_root: bool,
     pub edit_detach_prompt: bool,
     pub daemon_lifecycle: bool,
@@ -190,6 +192,7 @@ pub struct GeneralSettings {
     pub client_label: Option<String>,
     pub cli_allowed: Option<bool>,
     pub restore_session: Option<bool>,
+    pub launch_at_login: Option<bool>,
     pub workspace_root: Option<String>,
     pub detach_prompt: Option<bool>,
 }

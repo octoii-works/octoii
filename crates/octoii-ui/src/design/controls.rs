@@ -160,8 +160,8 @@ pub fn toggle_switch(id: &str, label: &str, value: Binding<bool>) -> El {
         .label(label.to_owned())
         .test_id(id.to_owned())
         .style_track(|p| {
-            p.width(32)
-                .height(24)
+            p.width(34)
+                .height(22)
                 .padding(Edges::horizontal(2))
                 .border(0)
                 .ring(0)
@@ -231,6 +231,75 @@ pub fn segmented_pill(
                         .decorative(),
                 );
             action_target(&option_id, segment.label, cell, move |w| {
+                w.notify_module(HapticToken::Selection);
+                w.set_if_changed(value, index);
+            })
+            .semantic_role(SemanticRole::Toggle)
+            .checked(active)
+            .focus_preferred(active)
+        })
+        .collect::<Vec<_>>();
+    RovingFocus::horizontal()
+        .wrap()
+        .activate_on_navigation()
+        .group(
+            hstack()
+                .test_id(id.to_owned())
+                .label(label.to_owned())
+                .semantic_role(SemanticRole::Select)
+                .shape(Shape::Capsule)
+                .background(ColorToken::Elevated)
+                .spacing(2)
+                .padding(2)
+                .children(children),
+        )
+}
+
+#[ui]
+pub(crate) fn segmented_pill_custom(
+    b: &mut BuildCx<'_>,
+    id: &str,
+    label: &str,
+    value: Binding<usize>,
+    segments: &[(&str, Icon)],
+) -> El {
+    let children = segments
+        .iter()
+        .enumerate()
+        .map(|(index, (text_label, vector_icon))| {
+            let option_id = format!("{id}-option-{index}");
+            let active = b.memo(move |r| r.get(value) == index);
+            let cell = hstack()
+                .grow(1.)
+                .basis(0)
+                .min_height(28)
+                .padding(Edges::xy(10, 4))
+                .spacing(5)
+                .align(Align::Center)
+                .distribute(Distribute::Center)
+                .shape(Shape::Capsule)
+                .foreground(ColorToken::LabelSecondary)
+                .hover(|p| p.background(ColorToken::FillHover))
+                .for_state(State::CHECKED, |p| {
+                    p.background(ColorToken::FillSelected)
+                        .foreground(ColorToken::Label)
+                })
+                .pressed(|p| p.background(ColorToken::FillPressed))
+                .for_input_mode(InputMode::Touch, |p| p.min_height(MOBILE_CONTROL_HEIGHT))
+                .child(
+                    octara::icon(vector_icon.clone())
+                        .test_id(format!("{option_id}-glyph"))
+                        .size(16)
+                        .fixed()
+                        .decorative(),
+                )
+                .child(
+                    text((*text_label).to_owned())
+                        .font(Font::Subheadline)
+                        .decorative(),
+                );
+            action_target(&option_id, text_label, cell, move |w| {
+                w.notify_module(HapticToken::Selection);
                 w.set_if_changed(value, index);
             })
             .semantic_role(SemanticRole::Toggle)

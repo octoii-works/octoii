@@ -225,6 +225,19 @@ fn general(b: &mut BuildCx<'_>, cx: &Context) -> El {
         |s| (s.general.restore_session, s.capabilities.edit_startup),
         SettingsAction::SetRestoreSession,
     );
+    let launch_at_login = optional_toggle(
+        b,
+        cx,
+        "settings-launch-at-login-toggle",
+        "Launch at login",
+        |s| {
+            (
+                s.general.launch_at_login,
+                s.capabilities.edit_launch_at_login,
+            )
+        },
+        SettingsAction::SetLaunchAtLogin,
+    );
     let detach = optional_toggle(
         b,
         cx,
@@ -308,6 +321,12 @@ fn general(b: &mut BuildCx<'_>, cx: &Context) -> El {
             "settings-startup",
             "Startup & Workspace",
             [
+                row(
+                    "settings-launch-at-login",
+                    "Launch at login",
+                    Some("Start Octoii automatically when you sign in."),
+                    launch_at_login,
+                ),
                 row(
                     "settings-restore-session",
                     "Restore last session",

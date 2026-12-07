@@ -19,6 +19,7 @@ use octara::{
 };
 use octara_modules::{
     biometrics::{Authenticate, Authentication},
+    desktop_shell::{GetDesktopShellCapabilities, GetLaunchAtLogin, SetLaunchAtLogin},
     picker::{PickFiles, PickFolder, PickedFolder},
 };
 use octoii_client::rpc::{OctoiiClient, WindowCredential};
@@ -63,6 +64,8 @@ struct Shared {
     appearance_revision: Cell<u64>,
     credential: RefCell<Option<WindowCredential>>,
     biometrics: Cell<Option<bool>>,
+    launch_at_login: Cell<Option<bool>>,
+    launch_at_login_supported: Cell<bool>,
 }
 
 #[derive(Clone, Copy)]
@@ -94,6 +97,8 @@ impl SettingsHost {
                 appearance_revision: Cell::new(0),
                 credential: RefCell::new(None),
                 biometrics: Cell::new(None),
+                launch_at_login: Cell::new(None),
+                launch_at_login_supported: Cell::new(false),
             }),
             directory,
             daemon,
@@ -283,6 +288,24 @@ impl SettingsHost {
         };
         let ticker = ui.clone();
         b.spawn("Refresh native Settings", move |task| async move {
+            let _ = task.write(|w| {
+                let host = ticker.host.clone();
+                let snapshot = mounted.state.snapshot;
+                w.call_module(GetDesktopShellCapabilities, move |w, result| {
+                    let supported = result.is_ok_and(|caps| caps.launch_at_login);
+                    host.shared.launch_at_login_supported.set(supported);
+                    if supported {
+                        let host = host.clone();
+                        w.call_module(GetLaunchAtLogin, move |w, status| {
+                            if let Ok(enabled) = status {
+                                host.shared.launch_at_login.set(Some(enabled));
+                                w.update(snapshot, |state| host.merge_local(state));
+                            }
+                        });
+                    }
+                    w.update(snapshot, |state| host.merge_local(state));
+                });
+            });
             loop {
                 let _ = task.write(|w| {
                     if w.get(mounted.pairing_expires)
@@ -319,11 +342,7 @@ impl SettingsHost {
                 }
             },
         );
-        security_sheet(
-            view.background(octoii_ui::design::theme::window_canvas()),
-            b,
-            mounted.protected,
-        )
+        security_sheet(view, b, mounted.protected)
     }
 
     fn merge_local(&self, state: &mut SettingsSnapshot) {
@@ -331,6 +350,8 @@ impl SettingsHost {
         state.appearance = prefs.clone();
         state.system_scheme = Some(self.scheme());
         state.capabilities.import_theme = true;
+        state.capabilities.edit_launch_at_login = self.shared.launch_at_login_supported.get();
+        state.general.launch_at_login = self.shared.launch_at_login.get();
     }
 }
 
@@ -377,6 +398,28 @@ impl SettingsUi {
         match action {
             SettingsAction::Refresh => self.enqueue(w, Request::Refresh),
             SettingsAction::Appearance(prefs) => self.apply_local(w, *prefs),
+            SettingsAction::SetLaunchAtLogin(enabled) => {
+                let host = self.host.clone();
+                let snapshot = self.mounted.state.snapshot;
+                w.call_module(
+                    SetLaunchAtLogin { enabled },
+                    move |w, result| match result {
+                        Ok(()) => {
+                            host.shared.launch_at_login.set(Some(enabled));
+                            w.update(snapshot, |state| {
+                                host.merge_local(state);
+                                state.notice = None;
+                            });
+                        }
+                        Err(error) => {
+                            w.update(snapshot, |state| {
+                                state.notice =
+                                    Some(format!("Could not update Launch at login: {error:?}"));
+                            });
+                        }
+                    },
+                );
+            }
             SettingsAction::ImportTheme => {
                 let ui = self.clone();
                 w.call_module(
