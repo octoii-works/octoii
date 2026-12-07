@@ -84,7 +84,7 @@ pub(crate) fn user_bubble_content(content: impl IntoView) -> El {
     hstack()
         .fill_width()
         .min_width(0)
-        .distribute(Distribute::Start)
+        .distribute(Distribute::End)
         .test_id("user-bubble")
         .child(
             vstack()
@@ -499,8 +499,8 @@ mod tests {
         let tree = runtime.tree();
         let bounds = |id: &str| runtime.devtools_node_bounds(tree.test_ids(id)[0]).unwrap();
         let diff = bounds("inline-diff-open");
+        assert_eq!(bounds("user-bubble-content").right(), diff.right());
         for id in [
-            "user-bubble-content",
             "thinking-disclosure-title",
             "tool-row-title",
             "inline-diff-icon",
