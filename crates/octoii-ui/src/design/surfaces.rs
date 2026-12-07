@@ -339,14 +339,14 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
 fn grouped_rule(id: &str) -> El {
     hstack()
         .test_id(id.to_owned())
-        .height(1)
+        .height(hairline())
         .fixed()
         .padding(Edges::horizontal(SPACE_16))
         .child(
             hstack()
                 .background(GROUPED_RULE)
                 .width(fraction(1.0))
-                .height(1),
+                .height(hairline()),
         )
         .decorative()
 }

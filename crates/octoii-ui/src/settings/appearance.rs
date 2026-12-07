@@ -125,7 +125,7 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                     ))
                     .child(
                         hstack()
-                            .width(1)
+                            .width(hairline())
                             .height(58)
                             .fixed()
                             .background(GROUPED_RULE)

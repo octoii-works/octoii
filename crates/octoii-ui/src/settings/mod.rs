@@ -280,7 +280,7 @@ fn history_buttons(nav: Navigation) -> El {
             )
             .disabled(move |r: &mut ReadCx<'_>| !r.with(nav.history, |h| h.can_move(-1))),
             hstack()
-                .width(1)
+                .width(hairline())
                 .height(14)
                 .fixed()
                 .background(GROUPED_RULE)

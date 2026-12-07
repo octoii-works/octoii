@@ -447,7 +447,7 @@ pub fn visual_option_card(
                     .height(32)
                     .shape(Shape::Concentric)
                     .corner_radius(6)
-                    .border(1)
+                    .border(hairline())
                     .border_color(Color::WHITE.with_alpha(0.28))
                     .clipped()
                     .child(mini_window(&format!("{id}-day"), light, 24, true))
@@ -462,7 +462,7 @@ pub fn visual_option_card(
                 48,
                 true,
             )
-            .border(1)
+            .border(hairline())
             .border_color(Color::WHITE.with_alpha(0.45)),
         ),
         VisualPreview::Dark => wallpaper_backdrop(
@@ -473,7 +473,7 @@ pub fn visual_option_card(
                 48,
                 true,
             )
-            .border(1)
+            .border(hairline())
             .border_color(Color::WHITE.with_alpha(0.22)),
         ),
         VisualPreview::Classic | VisualPreview::Glass => {
@@ -542,7 +542,7 @@ fn material_preview(id: &str, glass: bool) -> El {
         hstack()
             .size(30)
             .shape(Shape::Circle)
-            .border(1)
+            .border(hairline())
             .border_color(Color::WHITE.with_alpha(0.42))
             .backdrop_filter(BackdropFilter {
                 radius: 10.0,
@@ -559,7 +559,7 @@ fn material_preview(id: &str, glass: bool) -> El {
             .size(30)
             .shape(Shape::Circle)
             .background(ColorToken::Surface)
-            .border(1)
+            .border(hairline())
             .border_color(Color::WHITE.with_alpha(0.24))
             .decorative()
     };
@@ -583,7 +583,7 @@ pub fn theme_swatch_card(
         .shape(Shape::Concentric)
         .corner_radius(10)
         .background(swatch.background)
-        .border(1)
+        .border(hairline())
         .border_color(swatch.foreground.with_alpha(0.12))
         .foreground(swatch.foreground)
         .child(
@@ -646,7 +646,7 @@ fn preview_card(
         .padding(2)
         .shape(Shape::Concentric)
         .corner_radius(12)
-        .border(2)
+        .border(1.5)
         .style_with(move |r, style| {
             let color: ColorValue = if ring_selected(r) {
                 ColorToken::Accent.into()

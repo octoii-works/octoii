@@ -80,7 +80,7 @@ pub(crate) fn toolbar_layout_icon(layout: ToolbarLayout) -> Icon {
         [
             IconShape {
                 path: frame,
-                style: PathStyle::Stroke(Stroke::new(1.4)),
+                style: PathStyle::Stroke(Stroke::new(1.15)),
             },
             IconShape {
                 path: bar,
