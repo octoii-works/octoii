@@ -193,6 +193,8 @@ pub(crate) struct Shell {
     pub(crate) picker_selection: Signal<usize>,
     pub(crate) appearance: Signal<ClientAppearancePrefs>,
     pub(crate) sidebar_filter: Signal<bool>,
+    pub(crate) collapsed_workspaces: Signal<BTreeSet<WorkspaceId>>,
+    pub(crate) expanded_sessions: Signal<BTreeSet<SessionId>>,
     sidebar_width_changed: Signal<Option<u16>>,
     document: AgentDocument,
     selection: Signal<Option<AnchoredDraft>>,
@@ -405,6 +407,8 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         picker_selection: b.signal(0),
         appearance: b.signal(mount.appearance.clone()),
         sidebar_filter: b.signal(false),
+        collapsed_workspaces: b.signal(BTreeSet::new()),
+        expanded_sessions: b.signal(BTreeSet::new()),
         sidebar_width_changed: b.signal(None),
         document: AgentDocument::new(b, snapshot, intent),
         selection: b.signal(None),
@@ -449,6 +453,7 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         .fill()
         .min_width(0)
         .min_height(0)
+        .relative()
         .test_id("octoii-window")
         .child(shell.context_shortcuts())
         .child(shell.workspace(b, mount.clone()))

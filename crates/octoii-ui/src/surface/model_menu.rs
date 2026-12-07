@@ -51,34 +51,59 @@ pub(super) fn view(
                     label.push_str(" · ");
                     label.push_str(effort_label(effort));
                 }
-                if let Some(percent) = info.context_percent {
-                    use fmt::Write;
-                    let _ = write!(label, " · ctx {percent}%");
-                }
                 label
             },
         )
     };
+    let context_usage = move |r: &mut ReadCx<'_>| {
+        shell
+            .model_info(r, instance)
+            .and_then(|info| info.context_percent)
+    };
     let picker = button(label)
         .label("Model and effort")
         .ghost()
+        .pill()
         .control_size(ControlSize::Small)
         .test_id("agent-provider")
         .build()
         .min_height(24)
+        .padding(Edges::xy(8, 0))
         .font(Font::Caption)
         .font_weight(Weight::Regular)
         .foreground(ColorToken::LabelSecondary)
-        .hover(|style| style.foreground(ColorToken::Label))
+        .hover(|style| {
+            style
+                .background(ColorToken::FillHover)
+                .foreground(ColorToken::Label)
+        })
         .popover(open, move |popover| {
             popover.content(move |b| contents(b, shell, instance, visible, editable))
         });
+    let ctx_badge = text(move |r: &mut ReadCx<'_>| {
+        context_usage(r).map_or_else(String::new, |percent| format!("{percent}% ctx"))
+    })
+    .font(Font::Caption)
+    .monospaced_digits(true)
+    .style_with(move |r, style| {
+        style.foreground(if context_usage(r).is_some_and(|percent| percent >= 80) {
+            ColorToken::Warning
+        } else {
+            ColorToken::LabelTertiary
+        })
+    })
+    .select_none()
+    .visible_when(move |r: &mut ReadCx<'_>| r.get(builtin) && context_usage(r).is_some());
     hstack()
         .min_width(0)
+        .align(Align::Center)
+        .spacing(6)
         .child(picker.visible_when(move |r: &mut ReadCx<'_>| r.get(builtin)))
+        .child(ctx_badge)
         .child(
             text(provider)
                 .font(Font::Caption)
+                .foreground(ColorToken::LabelSecondary)
                 .truncate()
                 .visible_when(move |r: &mut ReadCx<'_>| !r.get(builtin)),
         )

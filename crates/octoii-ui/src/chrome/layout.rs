@@ -1147,26 +1147,58 @@ impl Shell {
             move |r| r.with(self.selection, Option::is_some),
             move |_| {
                 hstack()
-                    .align(Align::Center)
-                    .child(spacer())
+                    .absolute()
+                    .bottom(SPACE_16)
+                    .left(0)
+                    .right(0)
+                    .distribute(Distribute::Center)
+                    .pointer_events_none()
+                    .z_index(3)
                     .child(
-                        button("Cite")
-                            .tooltip("Cite selection · ⌘L")
-                            .test_id("cite-selection")
-                            .on_tap(move |w| {
-                                self.cite(w);
-                            }),
+                        hstack()
+                            .pointer_events(true)
+                            .align(Align::Center)
+                            .spacing(SPACE_4)
+                            .padding(Edges::xy(SPACE_8, SPACE_4))
+                            .shape(Shape::Capsule)
+                            .material(Material::GlassChrome)
+                            .shadow(crate::design::tokens::Z2)
+                            .child(
+                                button("Cite")
+                                    .ghost()
+                                    .pill()
+                                    .control_size(ControlSize::Small)
+                                    .tooltip("Cite selection · ⌘L")
+                                    .test_id("cite-selection")
+                                    .on_tap(move |w| {
+                                        self.cite(w);
+                                    }),
+                            )
+                            .child(
+                                vstack()
+                                    .width(hairline())
+                                    .height(14)
+                                    .fixed()
+                                    .background(GROUPED_RULE)
+                                    .decorative(),
+                            )
+                            .child(
+                                button("Copy")
+                                    .ghost()
+                                    .pill()
+                                    .control_size(ControlSize::Small)
+                                    .on_tap(move |w| {
+                                        if let Some(draft) = self.selected_draft(w) {
+                                            w.request_service(
+                                                ServiceRequest::WriteClipboard {
+                                                    items: vec![ClipboardItem::Text(draft.excerpt)],
+                                                },
+                                                |_, _| {},
+                                            );
+                                        }
+                                    }),
+                            ),
                     )
-                    .child(button("Copy").ghost().on_tap(move |w| {
-                        if let Some(draft) = self.selected_draft(w) {
-                            w.request_service(
-                                ServiceRequest::WriteClipboard {
-                                    items: vec![ClipboardItem::Text(draft.excerpt)],
-                                },
-                                |_, _| {},
-                            );
-                        }
-                    }))
             },
         )
     }

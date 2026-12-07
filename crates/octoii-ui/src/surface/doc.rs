@@ -270,8 +270,8 @@ impl AgentDocument {
             clippy::arc_with_non_send_sync,
             reason = "Octara’s renderer environment takes Arc and runs the callbacks on the UI thread"
         )]
-        let link_renderer = Arc::new(
-            octara_markdown::MarkdownConfig::document()
+        let link_renderer: Arc<dyn octara_markdown::MarkdownRenderer> = Arc::new(
+            stream::markdown_config()
                 .text_recognizer(octara_markdown::TextRecognizer::new().mentions(|address| {
                     let handle = address.strip_prefix("@p")?;
                     (!handle.is_empty() && handle.bytes().all(|byte| byte.is_ascii_digit()))
@@ -358,29 +358,52 @@ impl AgentDocument {
             .grow(1.0)
             .min_width(0)
             .min_height(0)
-            .child(stream)
+            .child(
+                vstack()
+                    .grow(1.0)
+                    .min_width(0)
+                    .min_height(0)
+                    .relative()
+                    .child(stream)
+                    .child(show(
+                        move |r| !r.get(at_bottom),
+                        move |_| {
+                            hstack()
+                                .absolute()
+                                .bottom(10)
+                                .left(0)
+                                .right(0)
+                                .distribute(Distribute::Center)
+                                .pointer_events_none()
+                                .z_index(2)
+                                .child(
+                                    button("Jump to latest")
+                                        .ghost()
+                                        .pill()
+                                        .control_size(ControlSize::Small)
+                                        .test_id("agent-jump-to-bottom")
+                                        .on_tap({
+                                            let scroll_id = scroll_id.clone();
+                                            move |w| w.scroll_to_end(&scroll_id)
+                                        })
+                                        .build()
+                                        .pointer_events(true)
+                                        .shape(Shape::Capsule)
+                                        .material(Material::GlassChrome)
+                                        .shadow(crate::design::tokens::Z2)
+                                        .padding(Edges::xy(12, 4))
+                                        .font(Font::Caption)
+                                        .foreground(ColorToken::Label),
+                                )
+                        },
+                    )),
+            )
             .child(reading_axis(
                 vstack()
                     .fill_width()
                     .min_width(0)
                     .spacing(8)
                     .padding(Edges::bottom(12))
-                    .child(show(
-                        move |r| !r.get(at_bottom),
-                        move |_| {
-                            hstack().distribute(Distribute::End).child(
-                                button("Jump to latest")
-                                    .ghost()
-                                    .pill()
-                                    .control_size(ControlSize::Small)
-                                    .test_id("agent-jump-to-bottom")
-                                    .on_tap({
-                                        let scroll_id = scroll_id.clone();
-                                        move |w| w.scroll_to_end(&scroll_id)
-                                    }),
-                            )
-                        },
-                    ))
                     .child(self.composer(b, target, shell, peek)),
             ))
     }
@@ -473,6 +496,15 @@ impl AgentDocument {
         .test_id("agent-run-mode")
         .disabled(move |r: &mut ReadCx<'_>| !r.get(can_configure))
         .build()
+        .min_height(24)
+        .padding(Edges::xy(8, 0))
+        .font(Font::Caption)
+        .foreground(ColorToken::LabelSecondary)
+        .hover(|style| {
+            style
+                .background(ColorToken::FillHover)
+                .foreground(ColorToken::Label)
+        })
         .popover(open_mode.into(), move |popover| {
             popover.content(move |_| {
                 vstack().children(RUN_MODES.map(|choice| {
@@ -597,7 +629,15 @@ impl AgentDocument {
                 ))
             },
             CompletionMenu {
-                panel: |panel| (CompletionMenu::default().panel)(panel).sensitive(),
+                panel: |panel| {
+                    (CompletionMenu::default().panel)(panel)
+                        .material(Material::GlassThick)
+                        .corner_radius(crate::design::tokens::PANE_RADIUS)
+                        .shadow(crate::design::tokens::Z2)
+                        .border(0)
+                        .padding(6)
+                        .sensitive()
+                },
                 ..CompletionMenu::default()
             },
         );
@@ -636,9 +676,12 @@ impl AgentDocument {
             .test_id("agent-isolation")
             .tooltip("Checkout isolation")
             .visible_when(move |r: &mut ReadCx<'_>| r.get(isolation).is_some())
-            .child(caption(move |r: &mut ReadCx<'_>| {
-                r.get(isolation).unwrap_or_default()
-            }));
+            .child(
+                text(move |r: &mut ReadCx<'_>| r.get(isolation).unwrap_or_default())
+                    .font(Font::Caption)
+                    .foreground(ColorToken::LabelTertiary)
+                    .select_none(),
+            );
         let attachments = self.attachments;
         composer_surface("agent-composer")
             .child((!peek).then(|| shell.citation_composer_tray(target.session, instance)))
@@ -1292,62 +1335,56 @@ fn rows(tail: &ProcEntries) -> Vec<(RowKey, Row)> {
 }
 
 fn exploration(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
-    disclosure(false)
-        .id("entry-exploration")
-        .style_trigger(|style| {
-            style
-                .distribute(Distribute::Start)
-                .padding(Edges::xy(0, 4))
-                .border(0)
-        })
-        .header(
-            text(move |r: &mut ReadCx<'_>| {
-                r.try_with(row, |row| {
-                    let steps = row.exploration();
-                    let mut paths = HashSet::new();
-                    let mut searches = 0;
-                    for operation in steps.iter().flat_map(|step| &step.operations) {
-                        match operation {
-                            InspectOp::Read { path } => {
-                                paths.insert(path);
-                            }
-                            InspectOp::Search { .. } => searches += 1,
-                        }
+    let summary = move |r: &mut ReadCx<'_>| {
+        r.try_with(row, |row| {
+            let steps = row.exploration();
+            let mut paths = HashSet::new();
+            let mut searches = 0;
+            for operation in steps.iter().flat_map(|step| &step.operations) {
+                match operation {
+                    InspectOp::Read { path } => {
+                        paths.insert(path);
                     }
-                    let reading = match paths.len() {
-                        0 => String::new(),
-                        1 => "1 file".into(),
-                        count => format!("{count} files"),
-                    };
-                    let searching = match searches {
-                        0 => String::new(),
-                        1 => "1 search".into(),
-                        count => format!("{count} searches"),
-                    };
-                    let activity = match (paths.is_empty(), searches == 0) {
-                        (false, false) => format!("{reading} · {searching}"),
-                        (true, false) => searching,
-                        (false, true) => reading,
-                        (true, true) => return "Exploration".into(),
-                    };
-                    let verb = if steps
-                        .iter()
-                        .any(|step| matches!(step.state, ExecState::Running | ExecState::Pending))
-                    {
-                        "Exploring"
-                    } else {
-                        "Explored"
-                    };
-                    format!("{verb} {activity}")
-                })
-                .unwrap_or_default()
-            })
-            .font(Font::Caption)
-            .foreground(ColorToken::LabelSecondary)
-            .select_none(),
-        )
-        .content(move |_| {
-            keyed(
+                    InspectOp::Search { .. } => searches += 1,
+                }
+            }
+            let reading = match paths.len() {
+                0 => String::new(),
+                1 => "1 file".into(),
+                count => format!("{count} files"),
+            };
+            let searching = match searches {
+                0 => String::new(),
+                1 => "1 search".into(),
+                count => format!("{count} searches"),
+            };
+            let activity = match (paths.is_empty(), searches == 0) {
+                (false, false) => format!("{reading} · {searching}"),
+                (true, false) => searching,
+                (false, true) => reading,
+                (true, true) => return "Exploration".into(),
+            };
+            let verb = if steps
+                .iter()
+                .any(|step| matches!(step.state, ExecState::Running | ExecState::Pending))
+            {
+                "Exploring"
+            } else {
+                "Explored"
+            };
+            format!("{verb} {activity}")
+        })
+        .unwrap_or_default()
+    };
+    stream::quiet_disclosure(
+        b,
+        "entry-exploration",
+        "entry-exploration-trigger",
+        "entry-exploration-title",
+        "entry-exploration-content",
+        summary,
+        move |_| {
+            vstack().child(keyed(
                 move |r| Content(r.try_get(row)),
                 move |_, Content(value)| {
                     vstack().spacing(spacing_steps(1.0)).children(
@@ -1367,11 +1404,10 @@ fn exploration(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
                         }),
                     )
                 },
-            )
-        })
-        .build(b)
-        .fill_width()
-        .min_width(0)
+            ))
+        },
+    )
+    .id("entry-exploration")
 }
 
 fn reasoning(b: &mut BuildCx<'_>, row: RowSignal<Row>) -> El {
@@ -1463,10 +1499,6 @@ fn message(
             .map(|seq| message_test_id(target.session, target.instance, seq));
         Arc::<str>::from(id.unwrap_or_default())
     };
-    #[allow(clippy::arc_with_non_send_sync)]
-    let markdown_renderer: Arc<dyn octara_markdown::MarkdownRenderer> =
-        Arc::new(stream::markdown_config());
-    b.provide_env::<octara_markdown::MarkdownRendererKey>(markdown_renderer);
     let message = vstack()
         .test_id("entry-message")
         .fill_width()
@@ -1544,13 +1576,22 @@ fn code(value: String) -> El {
 }
 
 fn step_title(label: impl Into<String>, state: ExecState) -> El {
+    let tone = match state {
+        ExecState::Running => ColorToken::Accent,
+        ExecState::Failed => ColorToken::Danger,
+        _ => ColorToken::LabelTertiary,
+    };
     hstack()
         .min_width(0)
         .spacing(spacing_steps(2.0))
         .align(Align::Center)
-        .child(text(label.into()))
         .child(
-            caption(match state {
+            text(label.into())
+                .font(Font::Subheadline)
+                .foreground(ColorToken::LabelSecondary),
+        )
+        .child(
+            text(match state {
                 ExecState::Pending => "Pending",
                 ExecState::Running => "Running",
                 ExecState::Completed => "Completed",
@@ -1558,6 +1599,8 @@ fn step_title(label: impl Into<String>, state: ExecState) -> El {
                 ExecState::Cancelled => "Cancelled",
                 ExecState::Unknown => "Unknown",
             })
+            .font(Font::Caption)
+            .foreground(tone)
             .shrink(0.0),
         )
 }

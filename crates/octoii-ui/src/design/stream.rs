@@ -3,7 +3,7 @@
 use octara::prelude::*;
 use octara_kit::{
     headless::DisclosureState,
-    icons::{ARROW_UP_RIGHT, CARET_RIGHT, FILE_CODE, SHIELD_CHECK, TERMINAL},
+    icons::{ARROW_UP_RIGHT, FILE_CODE, SHIELD_CHECK},
     theme::parts::focus_outline,
 };
 
@@ -110,52 +110,78 @@ pub fn thinking_disclosure(b: &mut BuildCx<'_>, summary: &str, body: &str) -> El
 }
 
 #[ui]
+pub(crate) fn quiet_disclosure(
+    b: &mut BuildCx<'_>,
+    id: &str,
+    trigger_id: &str,
+    title_id: &str,
+    content_id: &str,
+    summary: impl IntoText + 'static,
+    body: impl Fn(&mut BuildCx<'_>) -> El + 'static,
+) -> El {
+    let disclosure = DisclosureState::new(b, false);
+    let content_id = content_id.to_owned();
+    vstack()
+        .min_width(0)
+        .fill_width()
+        .test_id(id.to_owned())
+        .child(
+            disclosure.button(focus_outline(
+                hstack()
+                    .test_id(trigger_id.to_owned())
+                    .align(Align::Center)
+                    .min_height(26)
+                    .padding(Edges::xy(0, 3))
+                    .foreground(ColorToken::LabelSecondary)
+                    .hover(|s| s.foreground(ColorToken::Label))
+                    .cursor(CursorStyle::PointingHand)
+                    .select_none()
+                    .child(
+                        text(summary)
+                            .test_id(title_id.to_owned())
+                            .font(Font::Caption),
+                    ),
+            )),
+        )
+        .child(disclosure.panel(move |b| {
+            hstack()
+                .test_id(content_id.clone())
+                .fill_width()
+                .min_width(0)
+                .spacing(12)
+                .padding(Edges {
+                    left: Some(2.into()),
+                    top: Some(4.into()),
+                    bottom: Some(6.into()),
+                    right: None,
+                })
+                .child(
+                    vstack()
+                        .width(hairline())
+                        .align_self(AlignItems::Stretch)
+                        .fixed()
+                        .background(GROUPED_RULE)
+                        .decorative(),
+                )
+                .child(vstack().grow(1.).min_width(0).child(body(b)))
+        }))
+}
+
+#[ui]
 pub(crate) fn thinking_panel(
     b: &mut BuildCx<'_>,
     summary: &str,
     body: impl Fn(&mut BuildCx<'_>) -> El + 'static,
 ) -> El {
-    let disclosure = DisclosureState::new(b, false);
-    vstack()
-        .min_width(0)
-        .fill_width()
-        .test_id("thinking-entry")
-        .child(
-            disclosure.button(focus_outline(
-                hstack()
-                    .test_id("thinking-disclosure-trigger")
-                    .label(summary.to_owned())
-                    .align(Align::Center)
-                    .min_height(28)
-                    .spacing(8)
-                    .padding(Edges::xy(0, 4))
-                    .select_none()
-                    .child(
-                        icon(CARET_RIGHT.to_icon())
-                            .test_id("thinking-disclosure-icon")
-                            .size(16)
-                            .fixed()
-                            .foreground(ColorToken::LabelSecondary)
-                            .decorative()
-                            .animation(Animation::snappy_with(0.20, 0.0))
-                            .style_with(move |read, style| {
-                                style.rotation(if disclosure.is_open(read) { 90.0 } else { 0.0 })
-                            }),
-                    )
-                    .child(
-                        text(summary.to_owned())
-                            .test_id("thinking-disclosure-title")
-                            .font(Font::Caption)
-                            .foreground(ColorToken::LabelSecondary)
-                            .decorative(),
-                    ),
-            )),
-        )
-        .child(disclosure.panel(move |b| {
-            vstack()
-                .test_id("thinking-disclosure-content")
-                .child(body(b))
-        }))
+    quiet_disclosure(
+        b,
+        "thinking-entry",
+        "thinking-disclosure-trigger",
+        "thinking-disclosure-title",
+        "thinking-disclosure-content",
+        summary.to_owned(),
+        body,
+    )
 }
 
 #[ui]
@@ -164,40 +190,26 @@ pub fn tool_row(title: &str, detail: &str) -> El {
         text(title.to_owned())
             .test_id("tool-row-title")
             .font(Font::Subheadline)
+            .foreground(ColorToken::LabelSecondary)
             .select_none()
             .text_wrap(TextWrap::Words),
         text(detail.to_owned())
             .font(Font::Caption)
-            .foreground(ColorToken::LabelSecondary)
+            .foreground(ColorToken::LabelTertiary)
             .text_wrap(TextWrap::Words),
     )
 }
 
 #[ui]
 pub(crate) fn tool_entry(title: impl IntoView, detail: impl IntoView) -> El {
-    hstack()
+    vstack()
         .fill_width()
         .min_width(0)
-        .align(Align::Start)
-        .spacing(8)
-        .padding(Edges::vertical(4))
+        .spacing(2)
+        .padding(Edges::vertical(3))
         .test_id("tool-row")
-        .child(
-            icon(TERMINAL.to_icon())
-                .test_id("tool-row-icon")
-                .size(16)
-                .fixed()
-                .foreground(ColorToken::LabelSecondary)
-                .decorative(),
-        )
-        .child(
-            vstack()
-                .grow(1.)
-                .min_width(0)
-                .spacing(2)
-                .child(title)
-                .child(detail),
-        )
+        .child(title)
+        .child(detail)
 }
 
 #[ui]
@@ -228,14 +240,15 @@ pub(crate) fn diff_header(
         .child(
             icon(FILE_CODE.to_icon())
                 .test_id("inline-diff-icon")
-                .size(16)
+                .size(14)
                 .fixed()
-                .foreground(ColorToken::LabelSecondary)
+                .foreground(ColorToken::LabelTertiary)
                 .decorative(),
         )
         .child(
             text(title.to_owned())
                 .test_id("inline-diff-title")
+                .font(Font::Subheadline)
                 .min_width(0)
                 .truncate()
                 .decorative(),
@@ -355,9 +368,9 @@ pub(crate) fn diff_rows<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -
                 );
             match change {
                 Some((_, tone)) => row
-                    .background(tone.alpha(0.11))
+                    .background(tone.alpha(0.075))
                     .when(StyleCondition::Dark, |style| {
-                        style.background(tone.alpha(0.15))
+                        style.background(tone.alpha(0.065))
                     }),
                 None => row,
             }
@@ -488,19 +501,13 @@ mod tests {
         let diff = bounds("inline-diff-open");
         for id in [
             "user-bubble-content",
-            "thinking-disclosure-icon",
-            "tool-row-icon",
+            "thinking-disclosure-title",
+            "tool-row-title",
             "inline-diff-icon",
         ] {
             assert_eq!(bounds(id).x, diff.x, "{id}");
         }
-        for id in [
-            "thinking-disclosure-title",
-            "tool-row-title",
-            "inline-diff-title",
-        ] {
-            assert_eq!(bounds(id).x, diff.x + 24., "{id}");
-        }
+        assert_eq!(bounds("inline-diff-title").x, diff.x + 22.);
         assert_eq!(bounds("inline-diff-link").right(), diff.right());
         for (index, code) in ["fn retry() {", "    2", "    4"].into_iter().enumerate() {
             let gutter = bounds(&format!("inline-diff-gutter-{index}"));

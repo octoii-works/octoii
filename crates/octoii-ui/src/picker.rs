@@ -12,7 +12,8 @@ use crate::{
         navigation::{DeckLayout, DeckStatus, pill_row, session_capsule},
         overlays::key_hint,
         surfaces::{FloatingMaterial, floating_panel},
-        tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y},
+        theme::GROUPED_RULE,
+        tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y, Z0},
     },
     model::{
         Action, BindingSource, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus,
@@ -557,6 +558,7 @@ pub(crate) fn navigation(b: &mut BuildCx<'_>, shell: Shell) -> El {
             move |b| {
                 vstack()
                     .padding(Edges::xy(8, 4))
+                    .spacing(6)
                     .child(frameless_search(
                         b,
                         "sidebar-search",
@@ -564,7 +566,7 @@ pub(crate) fn navigation(b: &mut BuildCx<'_>, shell: Shell) -> El {
                         "Filter",
                         search,
                     ))
-                    .child(show(move |r| shell.radar_sidebar(r), move |_| chips(shell)))
+                    .child(chips(shell))
             },
         ))
         .child(rows(b, shell, false))
@@ -629,36 +631,101 @@ impl std::fmt::Display for TileKey {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FilterTab {
+    All,
+    Active,
+    Blocked,
+}
+
+impl FilterTab {
+    const ALL: [Self; 3] = [Self::All, Self::Active, Self::Blocked];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::Blocked => "Blocked",
+        }
+    }
+
+    fn active(self, statuses: &std::collections::BTreeSet<RadarStatus>) -> bool {
+        match self {
+            Self::All => statuses.is_empty(),
+            Self::Active => {
+                statuses.len() == 3
+                    && statuses.contains(&RadarStatus::Working)
+                    && statuses.contains(&RadarStatus::Blocked)
+                    && statuses.contains(&RadarStatus::Error)
+            }
+            Self::Blocked => {
+                statuses.len() == 2
+                    && statuses.contains(&RadarStatus::Blocked)
+                    && statuses.contains(&RadarStatus::Error)
+            }
+        }
+    }
+
+    fn apply(self, statuses: &mut std::collections::BTreeSet<RadarStatus>) {
+        statuses.clear();
+        match self {
+            Self::All => {}
+            Self::Active => {
+                statuses.insert(RadarStatus::Working);
+                statuses.insert(RadarStatus::Blocked);
+                statuses.insert(RadarStatus::Error);
+            }
+            Self::Blocked => {
+                statuses.insert(RadarStatus::Blocked);
+                statuses.insert(RadarStatus::Error);
+            }
+        }
+    }
+}
+
 fn chips(shell: Shell) -> El {
     hstack()
-        .scroll(Axis::Horizontal)
-        .scroll_policy(CLAMPED_SCROLL_X)
-        .children(
-            [
-                RadarStatus::Blocked,
-                RadarStatus::Error,
-                RadarStatus::Working,
-                RadarStatus::Done,
-            ]
-            .map(|status| {
-                button(move |r: &mut ReadCx<'_>| {
-                    if r.with(shell.filter, |filter| filter.statuses.contains(&status)) {
-                        format!("✓ {}", status.label())
+        .fill_width()
+        .min_width(0)
+        .padding(2)
+        .spacing(2)
+        .shape(Shape::Capsule)
+        .background(ColorToken::Recessed)
+        .children(FilterTab::ALL.map(|tab| {
+            hstack()
+                .grow(1.)
+                .min_width(0)
+                .min_height(24)
+                .align(Align::Center)
+                .distribute(Distribute::Center)
+                .shape(Shape::Capsule)
+                .semantic_role(SemanticRole::Button)
+                .label(tab.label())
+                .focusable()
+                .select_none()
+                .cursor(CursorStyle::PointingHand)
+                .animation(Animation::fade(0.12))
+                .style_with(move |r, style| {
+                    if r.with(shell.filter, |filter| tab.active(&filter.statuses)) {
+                        style
+                            .background(ColorToken::Elevated)
+                            .foreground(ColorToken::Label)
+                            .shadow(Z0)
                     } else {
-                        status.label().to_owned()
+                        style
+                            .background(Color::TRANSPARENT)
+                            .foreground(ColorToken::LabelSecondary)
                     }
                 })
-                .ghost()
+                .hover(|s| s.foreground(ColorToken::Label))
                 .on_tap(move |w| {
                     let mut filter = w.get(shell.filter);
-                    if !filter.statuses.remove(&status) {
-                        filter.statuses.insert(status);
-                    }
+                    tab.apply(&mut filter.statuses);
                     w.set_if_changed(shell.filter, filter);
                     w.set_if_changed(shell.picker_selection, 0);
                 })
-            }),
-        )
+                .child(text(tab.label()).font(Font::Caption).decorative())
+        }))
 }
 
 fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
@@ -684,102 +751,219 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
     } else {
         list = list.grow(1.);
     }
-    list.child(keyed(
-        move |r| {
-            Rows(
-                r.get(groups),
-                !overlay && r.with(shell.appearance, |prefs| prefs.sidebar_width < 196),
-            )
-        },
-        move |_, Rows(groups, hide_counts)| {
-            let mut index = 0;
-            let mut previous_host = None;
-            let multiple_hosts = groups
-                .iter()
-                .filter_map(|group| group.host.as_ref().map(|(host, _)| host))
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                > 1;
-            let mut tree = vstack().spacing(2);
-            for group in groups.iter().filter(|group| !group.items.is_empty()) {
-                if let Some((host, label)) = &group.host
-                    && multiple_hosts
-                    && Some(*host) != previous_host
-                {
+    list.child(
+        keyed(
+            move |r| {
+                let filter_active = !overlay
+                    && (shell.radar_sidebar(r)
+                        || r.with(shell.filter, |filter| {
+                            !filter.query.trim().is_empty() || !filter.statuses.is_empty()
+                        }));
+                Rows(
+                    r.get(groups),
+                    !overlay && r.with(shell.appearance, |prefs| prefs.sidebar_width < 196),
+                    if overlay {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        r.get(shell.collapsed_workspaces)
+                    },
+                    if overlay {
+                        std::collections::BTreeSet::new()
+                    } else {
+                        r.get(shell.expanded_sessions)
+                    },
+                    filter_active,
+                )
+            },
+            move |b,
+                  Rows(
+                groups,
+                hide_counts,
+                collapsed_workspaces,
+                expanded_sessions,
+                filter_active,
+            )| {
+                let mut index = 0;
+                let mut previous_host = None;
+                let multiple_hosts = groups
+                    .iter()
+                    .filter_map(|group| group.host.as_ref().map(|(host, _)| host))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    > 1;
+                let mut tree = vstack().spacing(2);
+                for group in groups.iter().filter(|group| !group.items.is_empty()) {
+                    if let Some((host, label)) = &group.host
+                        && multiple_hosts
+                        && Some(*host) != previous_host
+                    {
+                        tree = tree.child(
+                            text(label.clone())
+                                .font(Font::Caption)
+                                .font_weight(Weight::Medium)
+                                .foreground(ColorToken::LabelSecondary)
+                                .padding(Edges::xy(12, 4))
+                                .select_none(),
+                        );
+                        previous_host = Some(*host);
+                    }
+                    let collapsed = !overlay
+                        && !*filter_active
+                        && group
+                            .workspace
+                            .is_some_and(|workspace| collapsed_workspaces.contains(&workspace));
+                    if !group.heading.is_empty() {
+                        let urgent_status = collapsed
+                            .then(|| {
+                                group
+                                    .items
+                                    .iter()
+                                    .filter_map(|item| item.status)
+                                    .min_by_key(|status| match status {
+                                        DeckStatus::Blocked => 0,
+                                        DeckStatus::Error => 1,
+                                        DeckStatus::Working => 2,
+                                        DeckStatus::Done => 3,
+                                    })
+                                    .filter(|status| !matches!(status, DeckStatus::Done))
+                            })
+                            .flatten();
+                        tree =
+                            tree.child(workspace_header(b, shell, group, overlay, urgent_status));
+                    }
+                    if collapsed {
+                        index += group.items.len();
+                        continue;
+                    }
+                    for item in &group.items {
+                        if !overlay
+                            && !*filter_active
+                            && let Target::Proc(addr, _) = item.target
+                            && matches!(item.status, None | Some(DeckStatus::Done))
+                            && !expanded_sessions.contains(&addr.session)
+                        {
+                            index += 1;
+                            continue;
+                        }
+                        let target = item.target.clone();
+                        let row = if !overlay && let Some(tile) = &item.tile {
+                            let session = tile.session;
+                            pill_row(
+                                &format!("sidebar-session-{session}"),
+                                &tile.title,
+                                tile.deck,
+                                tile.status,
+                                tile.count.filter(|_| !*hide_counts),
+                                move |r: &mut ReadCx<'_>| shell.session_selected(r, session),
+                                move |w| {
+                                    if w.read(|r| shell.session_selected(r, session)) {
+                                        w.update(shell.expanded_sessions, |set| {
+                                            if !set.remove(&session) {
+                                                set.insert(session);
+                                            }
+                                        });
+                                    } else {
+                                        activate(shell, w, target.clone());
+                                    }
+                                },
+                            )
+                            .description(item.detail.clone())
+                        } else {
+                            result_row(shell, item, index, overlay)
+                        };
+                        tree = tree.child(row);
+                        index += 1;
+                    }
+                }
+                if index == 0 {
                     tree = tree.child(
-                        text(label.clone())
-                            .font(Font::Caption)
-                            .font_weight(Weight::Medium)
+                        text("No matches")
+                            .font(Font::Subheadline)
                             .foreground(ColorToken::LabelSecondary)
-                            .padding(Edges::xy(12, 4))
+                            .padding(12)
                             .select_none(),
                     );
-                    previous_host = Some(*host);
                 }
-                if !group.heading.is_empty() {
-                    let heading = text(group.heading.clone())
-                        .font(Font::Caption)
-                        .foreground(ColorToken::LabelSecondary)
-                        .grow(1.)
-                        .min_width(0)
-                        .truncate()
-                        .select_none();
-                    let new_session = group
-                        .host
-                        .as_ref()
-                        .zip(group.workspace)
-                        .filter(|((host, _), _)| !overlay && *host == shell.host())
-                        .map(|((host, _), workspace)| {
-                            let host = *host;
-                            icon_action(
-                                &format!("workspace-new-session-{workspace}"),
-                                "New session in workspace",
-                                PLUS,
-                                false,
-                                move |w| shell.new_session_in(w, host, workspace),
-                            )
-                        });
-                    tree = tree.child(
-                        hstack()
-                            .align(Align::Center)
-                            .padding(Edges::horizontal(12))
-                            .child(heading)
-                            .child(new_session),
-                    );
-                }
-                for item in &group.items {
-                    let target = item.target.clone();
-                    let row = if !overlay && let Some(tile) = &item.tile {
-                        let session = tile.session;
-                        pill_row(
-                            &format!("sidebar-session-{session}"),
-                            &tile.title,
-                            tile.deck,
-                            tile.status,
-                            tile.count.filter(|_| !*hide_counts),
-                            move |r: &mut ReadCx<'_>| shell.session_selected(r, session),
-                            move |w| activate(shell, w, target.clone()),
-                        )
-                        .description(item.detail.clone())
-                    } else {
-                        result_row(shell, item, index, overlay)
-                    };
-                    tree = tree.child(row);
-                    index += 1;
-                }
-            }
-            if index == 0 {
-                tree = tree.child(
-                    text("No matches")
-                        .font(Font::Subheadline)
-                        .foreground(ColorToken::LabelSecondary)
-                        .padding(12)
-                        .select_none(),
-                );
-            }
-            tree
-        },
-    ))
+                tree
+            },
+        ),
+    )
+}
+
+#[ui]
+fn workspace_header(
+    b: &mut BuildCx<'_>,
+    shell: Shell,
+    group: &Group,
+    overlay: bool,
+    urgent_status: Option<DeckStatus>,
+) -> El {
+    let hovered = b.signal(false);
+    let workspace = group.workspace;
+    let heading = text(group.heading.clone())
+        .font(Font::Caption)
+        .foreground(ColorToken::LabelSecondary)
+        .hover(|s| s.foreground(ColorToken::Label))
+        .grow(1.)
+        .min_width(0)
+        .truncate()
+        .select_none();
+    let heading = if !overlay && let Some(workspace) = workspace {
+        heading
+            .semantic_role(SemanticRole::Button)
+            .label(format!("Toggle {}", group.heading))
+            .cursor(CursorStyle::PointingHand)
+            .on_tap(move |w| {
+                w.update(shell.collapsed_workspaces, |set| {
+                    if !set.remove(&workspace) {
+                        set.insert(workspace);
+                    }
+                });
+            })
+    } else {
+        heading
+    };
+    let urgent_dot = urgent_status.map(|status| {
+        let tone = match status {
+            DeckStatus::Blocked => ColorToken::Warning,
+            DeckStatus::Error => ColorToken::Danger,
+            DeckStatus::Working => ColorToken::Accent,
+            DeckStatus::Done => ColorToken::Success,
+        };
+        hstack()
+            .size(6)
+            .fixed()
+            .shape(Shape::Circle)
+            .background(tone)
+            .decorative()
+    });
+    let new_session = group
+        .host
+        .as_ref()
+        .zip(group.workspace)
+        .filter(|((host, _), _)| !overlay && *host == shell.host())
+        .map(|((host, _), workspace)| {
+            let host = *host;
+            icon_action(
+                &format!("workspace-new-session-{workspace}"),
+                "New session in workspace",
+                PLUS,
+                false,
+                move |w| shell.new_session_in(w, host, workspace),
+            )
+            .animation(Animation::fade(0.12))
+            .style_with(move |r, style| style.opacity(if r.get(hovered) { 1.0 } else { 0.0 }))
+            .focus_visible(|s| s.opacity(1.0))
+        });
+    hstack()
+        .min_height(26)
+        .align(Align::Center)
+        .spacing(6)
+        .padding(Edges::horizontal(12))
+        .on_hover(move |w, inside| w.set(hovered, inside))
+        .child(heading)
+        .child(urgent_dot)
+        .child(new_session)
 }
 
 #[ui]
@@ -788,13 +972,13 @@ fn result_row(shell: Shell, item: &Item, index: usize, overlay: bool) -> El {
     let is_sidebar_proc = !overlay && matches!(item.target, Target::Proc(_, _));
     let row = hstack()
         .test_id(format!("picker-result-{index}"))
-        .min_height(if is_sidebar_proc { 28 } else { 32 })
+        .min_height(if is_sidebar_proc { 26 } else { 32 })
         .padding(if is_sidebar_proc {
             Edges {
-                left: Some(20.into()),
+                left: Some(12.into()),
                 right: Some(12.into()),
-                top: Some(4.into()),
-                bottom: Some(4.into()),
+                top: Some(3.into()),
+                bottom: Some(3.into()),
             }
         } else {
             Edges::xy(12, 4)
@@ -858,18 +1042,49 @@ fn result_row(shell: Shell, item: &Item, index: usize, overlay: bool) -> El {
     } else {
         text(item.title.clone()).grow(1.).min_width(0).truncate()
     };
-    row.child(dot)
+    let content = row
+        .child(dot)
         .child(title)
         .child((overlay && !item.detail.is_empty()).then(|| {
             text(item.detail.clone())
                 .font(Font::Caption)
                 .truncate()
                 .max_width(156)
-        }))
+        }));
+    if is_sidebar_proc {
+        hstack()
+            .fill_width()
+            .min_width(0)
+            .padding(Edges {
+                left: Some(24.into()),
+                right: Some(4.into()),
+                top: None,
+                bottom: None,
+            })
+            .spacing(4)
+            .align(Align::Stretch)
+            .child(
+                vstack()
+                    .width(hairline())
+                    .align_self(AlignItems::Stretch)
+                    .fixed()
+                    .background(GROUPED_RULE)
+                    .decorative(),
+            )
+            .child(content.grow(1.))
+    } else {
+        content
+    }
 }
 
 #[derive(PartialEq)]
-struct Rows(Vec<Group>, bool);
+struct Rows(
+    Vec<Group>,
+    bool,
+    std::collections::BTreeSet<WorkspaceId>,
+    std::collections::BTreeSet<SessionId>,
+    bool,
+);
 impl std::fmt::Display for Rows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("picker-results")
