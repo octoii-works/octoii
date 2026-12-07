@@ -24,14 +24,15 @@ pub(crate) fn markdown_config() -> octara_markdown::MarkdownConfig {
     theme.block_gap = spacing_steps(2.5);
     theme.line_height = Some(LineHeight::Relative(1.52));
     theme.code_block.background = ColorToken::Elevated.into();
-    theme.code_block.header_background = ColorToken::Elevated.into();
+    theme.code_block.header_background = ColorToken::FillHover.alpha(0.38);
     theme.code_block.border_color = Color::TRANSPARENT.into();
     theme.code_block.radius = Radius::from(CARD_RADIUS as f32);
-    theme.code_block.padding = spacing_steps(3.0);
-    theme.inline_code.background = Some(ColorToken::Elevated.into());
-    theme.inline_code.radius = 6.0;
-    theme.inline_code.padding_x = 6.0;
-    theme.inline_code.padding_y = 2.0;
+    theme.code_block.padding = spacing_steps(2.5);
+    theme.inline_code.background = Some(ColorToken::FillHover.into());
+    theme.inline_code.radius = 5.0;
+    theme.inline_code.padding_x = 4.0;
+    theme.inline_code.padding_y = 1.0;
+    theme.inline_code.font_size = Some(12.5);
     theme.quote.bar_width = logical_pixels(2.0);
     theme.quote.bar_color = ColorToken::LabelTertiary.into();
     theme.rule.color = GROUPED_RULE.into();
@@ -50,8 +51,8 @@ pub fn centered_reading_axis(content: impl IntoView) -> El {
         vstack()
             .fill_width()
             .min_width(0)
-            .padding(Edges::vertical(12))
-            .spacing(12)
+            .padding(Edges::vertical(14))
+            .spacing(6)
             .child(content),
     )
 }
@@ -84,6 +85,11 @@ pub(crate) fn user_bubble_content(content: impl IntoView) -> El {
     hstack()
         .fill_width()
         .min_width(0)
+        .padding(Edges {
+            top: Some(2.into()),
+            bottom: Some(6.into()),
+            ..Edges::default()
+        })
         .distribute(Distribute::End)
         .test_id("user-bubble")
         .child(
@@ -130,8 +136,8 @@ pub(crate) fn quiet_disclosure(
                 hstack()
                     .test_id(trigger_id.to_owned())
                     .align(Align::Center)
-                    .min_height(26)
-                    .padding(Edges::xy(0, 3))
+                    .min_height(22)
+                    .padding(Edges::xy(0, 1))
                     .foreground(ColorToken::LabelSecondary)
                     .hover(|s| s.foreground(ColorToken::Label))
                     .cursor(CursorStyle::PointingHand)
@@ -305,6 +311,7 @@ pub(crate) fn inline_diff(
         .fill_width()
         .min_width(0)
         .spacing(4)
+        .padding(Edges::vertical(4))
         .test_id("inline-diff")
         .child(diff_header(
             title, added, removed, trigger_id, enabled, on_open,

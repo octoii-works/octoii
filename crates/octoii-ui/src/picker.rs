@@ -792,7 +792,11 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
                     .len()
                     > 1;
                 let mut tree = vstack().spacing(2);
-                for group in groups.iter().filter(|group| !group.items.is_empty()) {
+                for (group_index, group) in groups
+                    .iter()
+                    .filter(|group| !group.items.is_empty())
+                    .enumerate()
+                {
                     if let Some((host, label)) = &group.host
                         && multiple_hosts
                         && Some(*host) != previous_host
@@ -828,8 +832,14 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
                                     .filter(|status| !matches!(status, DeckStatus::Done))
                             })
                             .flatten();
-                        tree =
-                            tree.child(workspace_header(b, shell, group, overlay, urgent_status));
+                        tree = tree.child(workspace_header(
+                            b,
+                            shell,
+                            group,
+                            overlay,
+                            group_index > 0,
+                            urgent_status,
+                        ));
                     }
                     if collapsed {
                         index += group.items.len();
@@ -896,6 +906,7 @@ fn workspace_header(
     shell: Shell,
     group: &Group,
     overlay: bool,
+    separated: bool,
     urgent_status: Option<DeckStatus>,
 ) -> El {
     let hovered = b.signal(false);
@@ -959,7 +970,12 @@ fn workspace_header(
         .min_height(26)
         .align(Align::Center)
         .spacing(6)
-        .padding(Edges::horizontal(12))
+        .padding(Edges {
+            left: Some(12.into()),
+            right: Some(12.into()),
+            top: Some((if separated { 12 } else { 2 }).into()),
+            bottom: None,
+        })
         .on_hover(move |w, inside| w.set(hovered, inside))
         .child(heading)
         .child(urgent_dot)

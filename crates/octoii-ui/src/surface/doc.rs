@@ -1503,7 +1503,8 @@ fn message(
         .test_id("entry-message")
         .fill_width()
         .min_width(0)
-        .align(Align::Start);
+        .align(Align::Start)
+        .padding(Edges::vertical(4));
     let Some((document, shell, entry)) = assistant else {
         return message.child(stream::user_bubble_content(
             octara_markdown::markdown(b, source)
@@ -1655,8 +1656,8 @@ impl DocBlock {
         // selection, capture, and the daemon's AnchoredDraft verification.
         let content = match kind {
             BlockKind::Diff(_) => Self::diff_content(value),
-            BlockKind::File(_) => text(value.to_owned()).monospaced(),
-            BlockKind::Artifact(_) => text(value.to_owned()),
+            BlockKind::File(_) => Self::file_content(value),
+            BlockKind::Artifact(_) => Self::artifact_content(value),
             _ => return vstack().child(text("Content unavailable")),
         }
         .test_id(chrome::pane_test_id(chrome::CONTENT, &block.pane))
@@ -1720,23 +1721,169 @@ impl DocBlock {
         let mut offset = 0;
         for line in value.split_inclusive('\n') {
             let end = offset + line.len();
-            let color = match line.as_bytes().first() {
-                Some(b'+') => Some(ColorToken::Success),
-                Some(b'-') => Some(ColorToken::Danger),
-                _ => None,
-            };
-            if let Some(color) = color {
+            let content_end = offset + line.trim_end_matches(['\r', '\n']).len();
+            let trimmed = line.trim();
+            match line.as_bytes().first() {
+                Some(b'+') if !line.starts_with("+++") => {
+                    if content_end > offset {
+                        source = source
+                            .style_range(
+                                offset..content_end,
+                                Span {
+                                    color: Some(ColorToken::Label.into()),
+                                    background: Some(ColorToken::Success.alpha(0.08)),
+                                    radius: Some(4.0),
+                                    padding_x: Some(3.0),
+                                    padding_y: Some(1.0),
+                                    ..Span::default()
+                                },
+                            )
+                            .style_range(
+                                offset..offset + 1,
+                                Span {
+                                    color: Some(ColorToken::Success.into()),
+                                    weight: Some(600),
+                                    ..Span::default()
+                                },
+                            );
+                    }
+                }
+                Some(b'-') if !line.starts_with("---") => {
+                    if content_end > offset {
+                        source = source
+                            .style_range(
+                                offset..content_end,
+                                Span {
+                                    color: Some(ColorToken::Label.into()),
+                                    background: Some(ColorToken::Danger.alpha(0.08)),
+                                    radius: Some(4.0),
+                                    padding_x: Some(3.0),
+                                    padding_y: Some(1.0),
+                                    ..Span::default()
+                                },
+                            )
+                            .style_range(
+                                offset..offset + 1,
+                                Span {
+                                    color: Some(ColorToken::Danger.into()),
+                                    weight: Some(600),
+                                    ..Span::default()
+                                },
+                            );
+                    }
+                }
+                _ if offset == 0 && !trimmed.is_empty() && !line.starts_with(' ') => {
+                    source = source.style_range(
+                        offset..content_end,
+                        Span {
+                            color: Some(ColorToken::LabelSecondary.into()),
+                            weight: Some(500),
+                            ..Span::default()
+                        },
+                    );
+                }
+                _ if line.starts_with("@@")
+                    || line.starts_with("diff --git")
+                    || line.starts_with("---")
+                    || line.starts_with("+++") =>
+                {
+                    source = source.style_range(
+                        offset..content_end,
+                        Span {
+                            color: Some(ColorToken::LabelTertiary.into()),
+                            ..Span::default()
+                        },
+                    );
+                }
+                _ => {}
+            }
+            offset = end;
+        }
+        text(source)
+            .monospaced()
+            .font(Font::Subheadline)
+            .line_height(LineHeight::Relative(1.6))
+    }
+
+    pub(crate) fn file_content(value: &str) -> El {
+        let looks_like_report = value.lines().any(|line| {
+            ["PASS ", "FAIL ", "ERROR ", "WARN ", "SKIP "]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        });
+        if looks_like_report {
+            Self::artifact_content(value)
+        } else {
+            text(value.to_owned())
+                .monospaced()
+                .font(Font::Subheadline)
+                .line_height(LineHeight::Relative(1.55))
+        }
+    }
+
+    pub(crate) fn artifact_content(value: &str) -> El {
+        let mut source = Rich::from(value);
+        let mut offset = 0;
+        let lines: Vec<&str> = value.split_inclusive('\n').collect();
+        let has_heading =
+            lines.len() >= 2 && !lines[0].trim().is_empty() && lines[1].trim().is_empty();
+        for (index, line) in lines.iter().enumerate() {
+            let end = offset + line.len();
+            let content_end = offset + line.trim_end_matches(['\r', '\n']).len();
+            let trimmed = line.trim();
+            if index == 0 && has_heading && content_end > offset {
                 source = source.style_range(
-                    offset..end,
+                    offset..content_end,
                     Span {
-                        color: Some(color.into()),
+                        weight: Some(600),
+                        size: Some(14.0),
+                        color: Some(ColorToken::Label.into()),
+                        ..Span::default()
+                    },
+                );
+            } else if let Some((badge_len, tone)) = [
+                ("PASS ", 4, ColorToken::Success),
+                ("OK ", 2, ColorToken::Success),
+                ("FAIL ", 4, ColorToken::Danger),
+                ("ERROR ", 5, ColorToken::Danger),
+                ("WARN ", 4, ColorToken::Warning),
+                ("SKIP ", 4, ColorToken::LabelSecondary),
+            ]
+            .into_iter()
+            .find_map(|(prefix, len, tone)| line.starts_with(prefix).then_some((len, tone)))
+            {
+                source = source.style_range(
+                    offset..offset + badge_len,
+                    Span {
+                        color: Some(tone.into()),
+                        background: Some(tone.alpha(0.11)),
+                        radius: Some(4.0),
+                        padding_x: Some(5.0),
+                        padding_y: Some(1.0),
+                        weight: Some(600),
+                        size: Some(11.0),
+                        mono: true,
+                        ..Span::default()
+                    },
+                );
+            } else if index + 1 == lines.len()
+                && (trimmed.contains("passed") || trimmed.contains("failed"))
+                && content_end > offset
+            {
+                source = source.style_range(
+                    offset..content_end,
+                    Span {
+                        color: Some(ColorToken::LabelSecondary.into()),
+                        size: Some(12.5),
                         ..Span::default()
                     },
                 );
             }
             offset = end;
         }
-        text(source).monospaced()
+        text(source)
+            .font(Font::Subheadline)
+            .line_height(LineHeight::Relative(1.65))
     }
 
     fn reference(title: &str) -> El {

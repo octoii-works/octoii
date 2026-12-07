@@ -232,6 +232,11 @@ pub(crate) fn pane_frame_with(
             .child(title)
             .child(show(active, move |_| {
                 pane_actions(&actions_id, close_id.as_deref(), on_action.clone())
+                    .animation(Animation::fade(0.14))
+                    .style_with(move |r, style| {
+                        style.opacity(if r.get(hovered) { 1.0 } else { 0.0 })
+                    })
+                    .for_state(State::FOCUS_WITHIN, |s| s.opacity(1.0))
             }))
     };
     vstack()
