@@ -196,7 +196,8 @@ impl Shell {
                         .grow(1.)
                         .min_height(0)
                         .fill_width()
-                        .scroll(Axis::Vertical);
+                        .scroll(Axis::Vertical)
+                        .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y);
                     if rows.is_empty() {
                         list = list.child(caption(if *loaded {
                             "No matching notes"
@@ -334,6 +335,7 @@ impl Shell {
             .fill()
             .min_height(0)
             .scroll(Axis::Vertical)
+            .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
             .spacing(spacing_steps(2.))
             .test_id("memory-editor")
             .child(new.then(|| text_field(id).placeholder("Note ID").fill_width()))

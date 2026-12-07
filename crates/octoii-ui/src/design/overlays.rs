@@ -9,6 +9,7 @@ use super::{
     controls::{ActionTone, action_button, frameless_search, keycap},
     surfaces::{FloatingMaterial, floating_panel},
     theme::DesignTheme,
+    tokens::CLAMPED_SCROLL_Y,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -115,6 +116,7 @@ pub fn command_palette_view(
                 .min_height(80)
                 .max_height(224)
                 .scroll(Axis::Vertical)
+                .scroll_policy(CLAMPED_SCROLL_Y)
                 .spacing(2)
                 .child(each(visible, move |b, index, row| {
                     palette_row(b.read(|r| r.get(row)), *index, selected, on_action.clone())
@@ -306,6 +308,7 @@ pub(crate) fn activity_popover<T: Clone + PartialEq + 'static>(
                 .min_height(80)
                 .max_height(284)
                 .scroll(Axis::Vertical)
+                .scroll_policy(CLAMPED_SCROLL_Y)
                 .child(keyed(
                     move |r| {
                         let query = r.get(query);

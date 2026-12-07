@@ -178,6 +178,7 @@ impl ApprovalMount {
                 vstack()
                     .expand()
                     .scroll(Axis::Vertical)
+                    .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
                     .spacing(8.)
                     .child(each(activity, move |_, _, approval| {
                         vstack()
@@ -252,6 +253,7 @@ pub fn review_content(request: &ApprovalRequest) -> View {
                 .min_height(0.)
                 .overflow_x(Overflow::Scroll)
                 .scroll(Axis::Vertical)
+                .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
                 .child(
                     text(request.text.clone())
                         .sensitive()
@@ -352,12 +354,16 @@ impl HostSecuritySurface {
                 vstack()
                     .child(octara::prelude::text("Review Agent script edit").font(Font::Headline))
                     .child(
-                        vstack().height(320.).scroll(Axis::Vertical).child(
-                            crate::surface::doc::DocBlock::diff_content(&text)
-                                .text_wrap(TextWrap::Words)
-                                .selectable(true)
-                                .test_id("script-ticket-diff"),
-                        ),
+                        vstack()
+                            .height(320.)
+                            .scroll(Axis::Vertical)
+                            .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
+                            .child(
+                                crate::surface::doc::DocBlock::diff_content(&text)
+                                    .text_wrap(TextWrap::Words)
+                                    .selectable(true)
+                                    .test_id("script-ticket-diff"),
+                            ),
                     )
             },
             confirm,

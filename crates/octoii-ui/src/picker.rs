@@ -12,6 +12,7 @@ use crate::{
         navigation::{DeckLayout, DeckStatus, pill_row, session_capsule},
         overlays::key_hint,
         surfaces::{FloatingMaterial, floating_panel},
+        tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y},
     },
     model::{
         Action, BindingSource, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus,
@@ -597,6 +598,7 @@ pub(crate) fn session_strip(b: &mut BuildCx<'_>, shell: Shell) -> El {
         .test_id("session-strip")
         .label("Open sessions")
         .scroll(Axis::Horizontal)
+        .scroll_policy(CLAMPED_SCROLL_X)
         .min_width(0)
         .max_width(520)
         .align(Align::Center)
@@ -628,32 +630,35 @@ impl std::fmt::Display for TileKey {
 }
 
 fn chips(shell: Shell) -> El {
-    hstack().scroll(Axis::Horizontal).children(
-        [
-            RadarStatus::Blocked,
-            RadarStatus::Error,
-            RadarStatus::Working,
-            RadarStatus::Done,
-        ]
-        .map(|status| {
-            button(move |r: &mut ReadCx<'_>| {
-                if r.with(shell.filter, |filter| filter.statuses.contains(&status)) {
-                    format!("✓ {}", status.label())
-                } else {
-                    status.label().to_owned()
-                }
-            })
-            .ghost()
-            .on_tap(move |w| {
-                let mut filter = w.get(shell.filter);
-                if !filter.statuses.remove(&status) {
-                    filter.statuses.insert(status);
-                }
-                w.set_if_changed(shell.filter, filter);
-                w.set_if_changed(shell.picker_selection, 0);
-            })
-        }),
-    )
+    hstack()
+        .scroll(Axis::Horizontal)
+        .scroll_policy(CLAMPED_SCROLL_X)
+        .children(
+            [
+                RadarStatus::Blocked,
+                RadarStatus::Error,
+                RadarStatus::Working,
+                RadarStatus::Done,
+            ]
+            .map(|status| {
+                button(move |r: &mut ReadCx<'_>| {
+                    if r.with(shell.filter, |filter| filter.statuses.contains(&status)) {
+                        format!("✓ {}", status.label())
+                    } else {
+                        status.label().to_owned()
+                    }
+                })
+                .ghost()
+                .on_tap(move |w| {
+                    let mut filter = w.get(shell.filter);
+                    if !filter.statuses.remove(&status) {
+                        filter.statuses.insert(status);
+                    }
+                    w.set_if_changed(shell.filter, filter);
+                    w.set_if_changed(shell.picker_selection, 0);
+                })
+            }),
+        )
 }
 
 fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
@@ -672,7 +677,8 @@ fn rows(b: &mut BuildCx<'_>, shell: Shell, overlay: bool) -> El {
             "Sessions and processes"
         })
         .min_height(0)
-        .scroll(Axis::Vertical);
+        .scroll(Axis::Vertical)
+        .scroll_policy(CLAMPED_SCROLL_Y);
     if overlay {
         list = list.min_height(80).max_height(240);
     } else {

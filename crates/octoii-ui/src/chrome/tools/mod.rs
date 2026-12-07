@@ -351,54 +351,99 @@ impl Shell {
     }
 
     fn tool_content(self, b: &mut BuildCx<'_>, panel: Panel) -> View {
+        use crate::design::{
+            controls::{ActionTone, action_button, icon_action},
+            theme::GROUPED_RULE,
+            tokens::{SPACE_6, SPACE_8, SPACE_12, SPACE_16},
+        };
         let title = match panel.tool {
             Tool::Schedules => "Schedules",
             Tool::Memory => "Memory",
         };
-        let header = hstack().child(text(title).grow(1.)).child(
-            button(if panel.pinned {
-                "Dismiss"
-            } else {
-                "Pin in split"
-            })
-            .test_id(if panel.pinned {
-                "workspace-tool-dismiss"
-            } else {
-                "workspace-tool-pin"
-            })
-            .control_size(ControlSize::Small)
-            .ghost()
-            .on_tap(move |w| {
+        let header = hstack()
+            .fill_width()
+            .min_width(0)
+            .align(Align::Center)
+            .spacing(SPACE_6)
+            .padding(Edges::xy(SPACE_16, SPACE_8))
+            .child(
+                text(title)
+                    .font(Font::Subheadline)
+                    .font_weight(Weight::Medium)
+                    .grow(1.)
+                    .select_none(),
+            )
+            .child(action_button(
                 if panel.pinned {
-                    self.close_tool(w);
+                    "workspace-tool-dismiss"
                 } else {
-                    let mut tools = w.get(self.tools);
-                    tools.panel = Some(Panel {
-                        pinned: true,
-                        ..panel
-                    });
-                    w.set_if_changed(self.tools, tools);
-                }
-            }),
-        );
+                    "workspace-tool-pin"
+                },
+                if panel.pinned {
+                    "Dismiss"
+                } else {
+                    "Pin in split"
+                },
+                if panel.pinned {
+                    ActionTone::Ghost
+                } else {
+                    ActionTone::Subtle
+                },
+                move |w| {
+                    if panel.pinned {
+                        self.close_tool(w);
+                    } else {
+                        let mut tools = w.get(self.tools);
+                        tools.panel = Some(Panel {
+                            pinned: true,
+                            ..panel
+                        });
+                        w.set_if_changed(self.tools, tools);
+                    }
+                },
+            ))
+            .child((!panel.pinned).then(|| {
+                icon_action(
+                    "peek-tool-close",
+                    "Close Peek",
+                    octara_kit::icons::X,
+                    false,
+                    move |w| self.close_tool(w),
+                )
+            }));
         vstack()
             .fill()
+            .min_width(0)
             .min_height(0)
-            .padding(spacing_steps(2.0))
-            .spacing(spacing_steps(2.0))
             .child(header)
             .child(
-                caption(move |r: &mut ReadCx<'_>| {
-                    r.with(self.tools, |tools| tools.error.clone().unwrap_or_default())
-                })
-                .visible_when(move |r: &mut ReadCx<'_>| {
-                    r.with(self.tools, |tools| tools.error.is_some())
-                }),
+                hstack()
+                    .fill_width()
+                    .height(hairline())
+                    .fixed()
+                    .background(GROUPED_RULE)
+                    .decorative(),
             )
-            .child(match panel.tool {
-                Tool::Schedules => self.schedules(b),
-                Tool::Memory => self.memory(b),
-            })
+            .child(
+                vstack()
+                    .grow(1.)
+                    .min_width(0)
+                    .min_height(0)
+                    .padding(Edges::xy(SPACE_16, SPACE_12))
+                    .spacing(SPACE_12)
+                    .child(
+                        caption(move |r: &mut ReadCx<'_>| {
+                            r.with(self.tools, |tools| tools.error.clone().unwrap_or_default())
+                        })
+                        .visible_when(move |r: &mut ReadCx<'_>| {
+                            r.with(self.tools, |tools| tools.error.is_some())
+                        }),
+                    )
+                    .child(match panel.tool {
+                        Tool::Schedules => self.schedules(b),
+                        Tool::Memory => self.memory(b),
+                    }),
+            )
             .into_view()
     }
 }

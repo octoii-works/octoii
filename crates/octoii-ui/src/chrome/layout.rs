@@ -2,21 +2,23 @@ use super::*;
 use octara::model::input::Chord;
 use octara::model::window::WindowChrome;
 use octara_kit::icons::{
-    BROWSER, CHAT_DOTS, COMMAND, CORNERS_IN, CORNERS_OUT, CROSSHAIR, DOTS_THREE, EYE, FILE_TEXT,
-    FUNNEL_SIMPLE, GEAR_SIX, GLOBE, PLUS, SIDEBAR_SIMPLE, STACK, TERMINAL,
+    BROWSER, CHAT_DOTS, COMMAND, CORNERS_IN, CORNERS_OUT, CROSSHAIR, DOTS_THREE, EYE, FILE_CODE,
+    FILE_TEXT, FUNNEL_SIMPLE, GEAR_SIX, GLOBE, PLUS, SIDEBAR_SIMPLE, STACK, TERMINAL, X,
 };
 use octara_kit::overlay::PopoverState;
 
 use crate::design::{
-    controls::{action_target, icon_action},
+    controls::{ActionTone, action_button, action_target, icon_action},
     icons::{IconState, PhosphorIcon, icon},
+    stream,
     surfaces::{
         FloatingMaterial, GapAxis, PaneAction, PaneChrome, PaneFrame, PaneHeader, floating_panel,
         pane_frame_with, resizable_gap_handle,
     },
+    theme::GROUPED_RULE,
     tokens::{
-        ICON_CONTROL, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPACE_2, SPACE_4, SPACE_6, SPACE_8,
-        TOOLBAR_HEIGHT, UTILITY_HEIGHT,
+        CLAMPED_SCROLL_Y, ICON_CONTROL, ICON_GLYPH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPACE_2,
+        SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT, UTILITY_HEIGHT,
     },
 };
 
@@ -918,13 +920,83 @@ impl Shell {
             },
             move |b, key| -> El {
                 if let Some(diff) = &key.inline_diff {
+                    let (added, removed) = stream::diff_counts(diff.patch.lines());
                     return vstack()
                         .fill()
+                        .min_width(0)
                         .min_height(0)
-                        .scroll(Axis::Vertical)
                         .test_id("peek-content")
-                        .child(text(diff.path.to_string()))
-                        .child(doc::DocBlock::diff_content(&diff.patch).selectable(true));
+                        .child(
+                            hstack()
+                                .fill_width()
+                                .min_width(0)
+                                .min_height(44)
+                                .padding(Edges::xy(SPACE_16, SPACE_8))
+                                .spacing(SPACE_8)
+                                .align(Align::Center)
+                                .child(
+                                    icon("peek-diff-glyph", FILE_CODE, IconState::Idle, ICON_GLYPH)
+                                        .foreground(ColorToken::LabelSecondary),
+                                )
+                                .child(
+                                    text(diff.path.to_string())
+                                        .font(Font::Subheadline)
+                                        .font_weight(Weight::Medium)
+                                        .min_width(0)
+                                        .grow(1.)
+                                        .truncate()
+                                        .select_none(),
+                                )
+                                .child((added > 0 || removed > 0).then(|| {
+                                    hstack().fixed().spacing(SPACE_6).select_none().child((
+                                        text(format!("+{added}"))
+                                            .font(Font::Caption)
+                                            .foreground(ColorToken::Success)
+                                            .monospaced_digits(true),
+                                        text(format!("−{removed}"))
+                                            .font(Font::Caption)
+                                            .foreground(ColorToken::Danger)
+                                            .monospaced_digits(true),
+                                    ))
+                                }))
+                                .child(icon_action(
+                                    "peek-close",
+                                    "Close Peek",
+                                    X,
+                                    false,
+                                    move |w| self.run(w, Action::Escape),
+                                )),
+                        )
+                        .child(
+                            hstack()
+                                .fill_width()
+                                .height(hairline())
+                                .fixed()
+                                .background(GROUPED_RULE)
+                                .decorative(),
+                        )
+                        .child(
+                            vstack()
+                                .grow(1.)
+                                .min_width(0)
+                                .min_height(0)
+                                .scroll(Axis::Vertical)
+                                .scroll_policy(CLAMPED_SCROLL_Y)
+                                .padding(Edges::xy(SPACE_16, SPACE_12))
+                                .child(
+                                    vstack()
+                                        .fill_width()
+                                        .min_width(0)
+                                        .padding(SPACE_12)
+                                        .shape(Shape::Concentric)
+                                        .corner_radius(10)
+                                        .background(ColorToken::Elevated)
+                                        .child(
+                                            doc::DocBlock::diff_content(&diff.patch)
+                                                .selectable(true),
+                                        ),
+                                ),
+                        );
                 }
                 let Some(peek) = &key.peek else {
                     return vstack();
@@ -934,18 +1006,72 @@ impl Shell {
                     content: peek.content.clone(),
                     scroll: Default::default(),
                 };
+                let glyph = match peek.content.kind {
+                    BlockKind::Terminal(_) => TERMINAL,
+                    BlockKind::Browser(_) => BROWSER,
+                    BlockKind::Diff(_) => FILE_CODE,
+                    BlockKind::Agent(_) => CHAT_DOTS,
+                    _ => FILE_TEXT,
+                };
                 vstack()
                     .fill()
+                    .min_width(0)
                     .min_height(0)
                     .test_id("peek-content")
                     .child(
                         hstack()
-                            .child(button("Pin in split").on_tap(move |w| self.promote(w, true)))
+                            .fill_width()
+                            .min_width(0)
+                            .min_height(44)
+                            .padding(Edges::xy(SPACE_16, SPACE_8))
+                            .spacing(SPACE_8)
+                            .align(Align::Center)
                             .child(
-                                button("Open session")
-                                    .ghost()
-                                    .on_tap(move |w| self.promote(w, false)),
+                                icon("peek-pane-glyph", glyph, IconState::Idle, ICON_GLYPH)
+                                    .foreground(ColorToken::LabelSecondary),
+                            )
+                            .child(
+                                text(peek.content.title.clone())
+                                    .font(Font::Subheadline)
+                                    .font_weight(Weight::Medium)
+                                    .min_width(0)
+                                    .grow(1.)
+                                    .truncate()
+                                    .select_none(),
+                            )
+                            .child(
+                                hstack()
+                                    .fixed()
+                                    .align(Align::Center)
+                                    .spacing(SPACE_6)
+                                    .child(action_button(
+                                        "peek-pin-split",
+                                        "Pin in split",
+                                        ActionTone::Subtle,
+                                        move |w| self.promote(w, true),
+                                    ))
+                                    .child(action_button(
+                                        "peek-open-session",
+                                        "Open session",
+                                        ActionTone::Ghost,
+                                        move |w| self.promote(w, false),
+                                    ))
+                                    .child(icon_action(
+                                        "peek-close",
+                                        "Close Peek",
+                                        X,
+                                        false,
+                                        move |w| self.run(w, Action::Escape),
+                                    )),
                             ),
+                    )
+                    .child(
+                        hstack()
+                            .fill_width()
+                            .height(hairline())
+                            .fixed()
+                            .background(GROUPED_RULE)
+                            .decorative(),
                     )
                     .child(self.pane(b, &pane, key.block.as_deref(), &mount, None, true))
             },

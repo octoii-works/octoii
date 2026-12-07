@@ -1,6 +1,27 @@
 //! Shared geometry, depth and pointer grammar.
 
-use octara::prelude::{CursorStyle, Elevation};
+use octara::prelude::{
+    CursorStyle, Elevation, OverscrollBehavior, ScrollAnchorPolicy, ScrollAxes, ScrollChaining,
+    ScrollPolicy,
+};
+
+pub const CLAMPED_SCROLL_Y: ScrollPolicy = ScrollPolicy {
+    axes: ScrollAxes::Y,
+    overscroll: OverscrollBehavior::Clamp,
+    chaining: ScrollChaining::Parent,
+    anchor: ScrollAnchorPolicy::None,
+    snap: None,
+    smooth_wheel: true,
+};
+
+pub const CLAMPED_SCROLL_X: ScrollPolicy = ScrollPolicy {
+    axes: ScrollAxes::X,
+    overscroll: OverscrollBehavior::Clamp,
+    chaining: ScrollChaining::Parent,
+    anchor: ScrollAnchorPolicy::None,
+    snap: None,
+    smooth_wheel: true,
+};
 
 pub const SPACE_2: i32 = 2;
 pub const SPACE_4: i32 = 4;

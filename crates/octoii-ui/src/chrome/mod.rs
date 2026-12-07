@@ -468,8 +468,19 @@ pub(crate) fn mount(b: &mut BuildCx<'_>, mount: WindowMount) -> El {
         );
     let root =
         picker::attach(root, b, shell).edge_sheet(peek_open, SheetEdge::Trailing, move |sheet| {
+            use crate::design::tokens::{CLAMPED_SCROLL_Y, PANE_RADIUS};
             sheet
-                .title("Peek")
+                .title("")
+                .show_close_button(false)
+                .extent(460)
+                .style_panel(|s| {
+                    s.material(Material::GlassThick)
+                        .corner_radius(PANE_RADIUS)
+                        .padding(0)
+                })
+                .style_header(|s| s.height(0).padding(0))
+                .style_body(|s| s.scroll_policy(CLAMPED_SCROLL_Y).padding(0).spacing(0))
+                .style_backdrop(|s| s.background(Color::BLACK.with_alpha(0.16)))
                 .content(move |_| shell.peek_content(mount.clone()))
         });
     approval::security_sheet(root, b, shell.security)

@@ -8,7 +8,10 @@ use octara_kit::{ControlSize, OverlayExt, button, text_field};
 use octoii_client::rpc::{ModelInfo, ModelSelection};
 use octoii_core::{ProcInstance, llm::ReasoningEffort};
 
-use crate::chrome::{Intent, Shell};
+use crate::{
+    chrome::{Intent, Shell},
+    design::tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y},
+};
 
 pub(super) fn view(
     b: &mut BuildCx<'_>,
@@ -117,7 +120,10 @@ fn contents(
                 let Some(info) = &view.info else {
                     return text("Model details unavailable");
                 };
-                let mut contents = vstack().min_width(0).scroll(Axis::Vertical);
+                let mut contents = vstack()
+                    .min_width(0)
+                    .scroll(Axis::Vertical)
+                    .scroll_policy(CLAMPED_SCROLL_Y);
                 let selected = info.selected.reference.clone();
                 if let Some(choice) = info
                     .choices
@@ -129,6 +135,7 @@ fn contents(
                     contents = contents.child(
                         hstack()
                             .scroll(Axis::Horizontal)
+                            .scroll_policy(CLAMPED_SCROLL_X)
                             .child(
                                 button("Default effort")
                                     .ghost()

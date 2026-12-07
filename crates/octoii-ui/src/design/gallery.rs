@@ -113,12 +113,14 @@ fn gallery(b: &mut BuildCx<'_>, screen: Screen, theme: DesignTheme) -> El {
             .foreground(ColorToken::Label)
             .background(ColorToken::Canvas)
             .scroll(Axis::Vertical)
+            .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
             .child(
                 hstack()
                     .fill_width()
                     .height(HEIGHT)
                     .fixed()
                     .scroll(Axis::Horizontal)
+                    .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_X)
                     .child(board.width(WIDTH).height(HEIGHT).fixed()),
             ),
         theme.scheme,
@@ -956,6 +958,7 @@ fn agent_stream(b: &mut BuildCx<'_>, theme: DesignTheme) -> El {
             vstack()
                 .expand()
                 .scroll(Axis::Vertical)
+                .scroll_policy(crate::design::tokens::CLAMPED_SCROLL_Y)
                 .child(centered_reading_axis(stream)),
         )
         .child(centered_reading_axis(

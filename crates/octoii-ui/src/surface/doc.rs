@@ -41,6 +41,7 @@ use crate::{
         composer::{composer_controls, composer_editor, composer_end_action, composer_surface},
         controls::ActionTone,
         stream::{self, centered_reading_axis, reading_axis},
+        tokens::CLAMPED_SCROLL_Y,
     },
     model::RunMode,
 };
@@ -337,6 +338,7 @@ impl AgentDocument {
             .min_width(0)
             .min_height(0)
             .scroll(Axis::Vertical)
+            .scroll_policy(CLAMPED_SCROLL_Y)
             .follow_tail()
             .observe_scroll(scroll)
             .observe_geometry(viewport)
@@ -1583,6 +1585,7 @@ impl DocBlock {
             .min_height(0)
             .fill_width()
             .scroll(Axis::Vertical)
+            .scroll_policy(CLAMPED_SCROLL_Y)
             .selectable(true)
             .test_id("memory-doc-block")
             .child(octara_markdown::markdown(b, source.to_owned()))
@@ -1630,8 +1633,9 @@ impl DocBlock {
                     .min_width(0)
                     .min_height(0)
                     .scroll(Axis::Vertical)
+                    .scroll_policy(CLAMPED_SCROLL_Y)
                     .selectable(true)
-                    .padding(spacing_steps(3.0))
+                    .padding(Edges::xy(16, 12))
                     .child(content),
             );
         if let Some(evidence) = evidence {

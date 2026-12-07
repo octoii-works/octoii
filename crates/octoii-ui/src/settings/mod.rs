@@ -11,7 +11,10 @@ use crate::design::{
     navigation::{DaemonStatus, daemon_status_card, settings_nav_row},
     surfaces::{grouped_card, grouped_row},
     theme::{BADGE_COLORS, GROUPED_RULE, SETTINGS_CANVAS, settings_sidebar_backdrop},
-    tokens::{SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, SPACE_24},
+    tokens::{
+        CLAMPED_SCROLL_Y, SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16,
+        SPACE_24,
+    },
 };
 
 mod appearance;
@@ -214,6 +217,7 @@ pub fn mount_settings(
                 .expand()
                 .min_height(0)
                 .scroll(Axis::Vertical)
+                .scroll_policy(CLAMPED_SCROLL_Y)
                 .padding(Edges::xy(SPACE_24, SPACE_12))
                 .spacing(SPACE_16)
                 .child(show(
@@ -326,6 +330,7 @@ fn sidebar(b: &mut BuildCx<'_>, nav: Navigation, ctx: &Context) -> El {
                 .expand()
                 .min_height(0)
                 .scroll(Axis::Vertical)
+                .scroll_policy(CLAMPED_SCROLL_Y)
                 .child(show(move |r| r.with(query, |q| q.trim().is_empty()), {
                     let ctx = ctx.clone();
                     move |_| navigation_rows(nav, &ctx)
@@ -532,6 +537,7 @@ fn choice_menu<T: Clone + 'static>(
                     .min_width(144)
                     .max_height(280)
                     .scroll(Axis::Vertical)
+                    .scroll_policy(CLAMPED_SCROLL_Y)
                     .padding(SPACE_4)
                     .children(choices.iter().enumerate().map(|(index, (value, label))| {
                         let choose = choose.clone();
