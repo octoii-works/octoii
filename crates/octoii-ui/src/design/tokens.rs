@@ -50,6 +50,8 @@ pub const SIDEBAR_WIDTH: i32 = 228;
 pub const SIDEBAR_MIN_WIDTH: u16 = 160;
 pub const SIDEBAR_MAX_WIDTH: u16 = 280;
 pub const SETTINGS_SIDEBAR_WIDTH: i32 = 210;
+pub const PEEK_WIDTH: i32 = 640;
+pub const PEEK_INSET: i32 = SPACE_12;
 pub const READING_WIDTH: i32 = 720;
 
 pub const Z0: Elevation = Elevation::Subtle;
@@ -94,6 +96,8 @@ mod tests {
             MOBILE_CONTROL_HEIGHT,
             SIDEBAR_WIDTH,
             SETTINGS_SIDEBAR_WIDTH,
+            PEEK_WIDTH,
+            PEEK_INSET,
             READING_WIDTH,
         ];
         assert!(geometry.iter().all(|size| *size > 0 && size % 2 == 0));
