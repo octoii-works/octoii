@@ -288,6 +288,7 @@ impl ThemePack for OctoiiThemePack {
         };
         let shadow = BoxShadow::new(0.0, 8.0, Color::BLACK.with_alpha(0.17)).blur_radius(20.0);
         Theme::system(scheme)
+            .radius(RadiusToken::Large, PANE_RADIUS as f32)
             .radius(RadiusToken::ExtraLarge, PANE_RADIUS as f32)
             .radius(RadiusToken::Panel, PANE_RADIUS as f32)
             .spacing(4.0)
@@ -300,7 +301,7 @@ impl ThemePack for OctoiiThemePack {
             .with_accent(p.accent.discard_alpha().convert())
             .override_with(|theme| {
                 theme.name = self.metadata(scheme).id;
-                theme.set_concentric_radius(RadiusToken::Panel, 0.5);
+                theme.set_concentric_radius(RadiusToken::Panel, 0.0);
                 theme.set_color(BADGE_FOREGROUND, Color::WHITE);
                 let (settings_canvas, settings_sidebar, settings_card) = if design.is_dark() {
                     (rgb(0x0c0e13), rgb(0x111319), rgb(0x171a21))
