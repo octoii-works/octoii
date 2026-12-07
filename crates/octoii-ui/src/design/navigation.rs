@@ -6,7 +6,7 @@ use octara_kit::icons;
 use super::{
     controls::{action_target, selection_reader},
     icons::{BadgeTone, IconState, PhosphorIcon, badge, badge_gradient, icon},
-    theme::{BADGE_FOREGROUND, DesignTheme, GLASS_RIM, InterfaceStyle, Palette, SETTINGS_CARD},
+    theme::{BADGE_FOREGROUND, DesignTheme, InterfaceStyle, Palette, SETTINGS_CARD},
     tokens::{BADGE_RADIUS, ICON_SLOT, MOBILE_CONTROL_HEIGHT, PANE_RADIUS, SPACE_16, STATUS_DOT},
 };
 
@@ -86,8 +86,6 @@ pub fn card_deck_icon(id: &str, deck: DeckLayout, status: Option<DeckStatus>) ->
         .shape(Shape::Concentric)
         .corner_radius(5)
         .background(ColorToken::Surface.alpha(0.75))
-        .ring(1)
-        .ring_color(GLASS_RIM)
         .children(
             panes
                 .iter()
@@ -249,8 +247,6 @@ pub fn daemon_status_card(
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
         .background(SETTINGS_CARD)
-        .border(1)
-        .border_color(GLASS_RIM)
         .hover(|p| p.background(ColorToken::FillHover))
         .pressed(|p| p.background(ColorToken::FillPressed))
         .child(
@@ -368,11 +364,7 @@ fn navigation_target(
         label,
         row.shape(Shape::Capsule)
             .hover(|p| p.background(ColorToken::FillHover))
-            .for_state(State::SELECTED, |p| {
-                p.background(ColorToken::FillSelected)
-                    .ring(1)
-                    .ring_color(GLASS_RIM)
-            })
+            .for_state(State::SELECTED, |p| p.background(ColorToken::FillSelected))
             .pressed(|p| p.background(ColorToken::FillPressed))
             .for_input_mode(InputMode::Touch, |p| p.min_height(MOBILE_CONTROL_HEIGHT)),
         move |w| {

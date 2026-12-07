@@ -112,7 +112,6 @@ pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> 
     )
 }
 
-pub(crate) const GLASS_RIM: ColorToken = ColorToken::custom("octoii.glass.rim");
 pub(crate) const SETTINGS_CANVAS: ColorToken = ColorToken::custom("octoii.settings.canvas");
 pub(crate) const SETTINGS_SIDEBAR: ColorToken = ColorToken::custom("octoii.settings.sidebar");
 pub(crate) const SETTINGS_CARD: ColorToken = ColorToken::custom("octoii.settings.card");
@@ -281,7 +280,7 @@ impl ThemePack for OctoiiThemePack {
         let rim = if self.style == InterfaceStyle::Glass {
             Some(
                 Color::WHITE
-                    .with_alpha(if design.is_dark() { 0.065 } else { 0.22 })
+                    .with_alpha(if design.is_dark() { 0.032 } else { 0.14 })
                     .into(),
             )
         } else {
@@ -303,27 +302,21 @@ impl ThemePack for OctoiiThemePack {
                 theme.name = self.metadata(scheme).id;
                 theme.set_concentric_radius(RadiusToken::Panel, PANE_RADIUS as f32);
                 theme.set_color(BADGE_FOREGROUND, Color::WHITE);
-                let glass_rim = if design.is_dark() {
-                    Color::WHITE.with_alpha(0.068)
-                } else {
-                    Color::BLACK.with_alpha(0.072)
-                };
                 let (settings_canvas, settings_sidebar, settings_card) = if design.is_dark() {
                     (rgb(0x0c0e13), rgb(0x111319), rgb(0x171a21))
                 } else {
                     (rgb(0xffffff), rgb(0xf6f7f9), rgb(0xf4f5f7))
                 };
                 for (token, color) in [
-                    (GLASS_RIM, glass_rim),
                     (SETTINGS_CANVAS, settings_canvas),
                     (SETTINGS_SIDEBAR, settings_sidebar),
                     (SETTINGS_CARD, settings_card),
                     (
                         GROUPED_RULE,
                         if design.is_dark() {
-                            Color::WHITE.with_alpha(0.07)
+                            Color::WHITE.with_alpha(0.045)
                         } else {
-                            Color::BLACK.with_alpha(0.065)
+                            Color::BLACK.with_alpha(0.048)
                         },
                     ),
                     (ColorToken::Canvas, p.l0),

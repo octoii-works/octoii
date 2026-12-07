@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
     controls::{ActionTone, action_button, action_target, keycap},
-    theme::{GLASS_RIM, GROUPED_RULE},
+    theme::GROUPED_RULE,
 };
 
 /// Apple-editorial Markdown theme for Agent stream replies (Zero-Line Glass Calm).
@@ -94,8 +94,6 @@ pub(crate) fn user_bubble_content(content: impl IntoView) -> El {
                 .background(ColorToken::Elevated)
                 .shape(Shape::Concentric)
                 .corner_radius(14)
-                .border(1)
-                .border_color(GLASS_RIM)
                 .selectable(true)
                 .cursor(CursorStyle::IBeam)
                 .child(content),
@@ -320,8 +318,6 @@ pub(crate) fn diff_rows<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -
         .min_width(0)
         .shape(Shape::Concentric)
         .corner_radius(10)
-        .ring(1)
-        .ring_color(GLASS_RIM)
         .clipped()
         .background(ColorToken::Elevated)
         .padding(Edges::vertical(6))

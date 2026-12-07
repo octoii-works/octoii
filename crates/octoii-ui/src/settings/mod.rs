@@ -10,7 +10,7 @@ use crate::design::{
     icons::BadgeTone,
     navigation::{DaemonStatus, daemon_status_card, settings_nav_row},
     surfaces::{grouped_card, grouped_row},
-    theme::{BADGE_COLORS, GLASS_RIM, GROUPED_RULE, SETTINGS_CANVAS, settings_sidebar_backdrop},
+    theme::{BADGE_COLORS, GROUPED_RULE, SETTINGS_CANVAS, settings_sidebar_backdrop},
     tokens::{SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, SPACE_24},
 };
 
@@ -198,12 +198,6 @@ pub fn mount_settings(
         })
     });
     let left_pane = settings_sidebar_backdrop(b, left_sidebar);
-    let divider = hstack()
-        .width(1)
-        .fill_height()
-        .fixed()
-        .background(GROUPED_RULE)
-        .decorative();
     let detail_pane = vstack()
         .expand()
         .min_width(0)
@@ -247,7 +241,6 @@ pub fn mount_settings(
         .fill()
         .test_id("settings-window")
         .child(left_pane)
-        .child(divider)
         .child(detail_pane)
         .on_command(REVEAL, move |w| {
             let Some(port) = w.scroll_port(CONTENT) else {
@@ -274,8 +267,6 @@ fn history_buttons(nav: Navigation) -> El {
     hstack()
         .shape(Shape::Capsule)
         .material(Material::GlassChrome)
-        .border(1)
-        .border_color(GLASS_RIM)
         .align(Align::Center)
         .padding(Edges::xy(4, 2))
         .spacing(2)

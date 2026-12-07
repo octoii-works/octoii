@@ -10,7 +10,7 @@ use octara_kit::{
 
 use super::{
     icons::{IconState, PhosphorIcon, icon},
-    theme::{DesignTheme, GLASS_RIM, GROUPED_RULE, InterfaceStyle, SETTINGS_CARD},
+    theme::{DesignTheme, GROUPED_RULE, InterfaceStyle, SETTINGS_CARD},
     tokens::*,
 };
 
@@ -242,8 +242,6 @@ pub(crate) fn pane_frame_with(
         .align(Align::Stretch)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
-        .border(1)
-        .border_color(GLASS_RIM)
         .clipped()
         .style_with(move |r, style| {
             let chrome = r.get(chrome);
@@ -310,8 +308,6 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
         .align(Align::Stretch)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
-        .border(1)
-        .border_color(GLASS_RIM)
         .clipped()
         .background(SETTINGS_CARD)
         .foreground(ColorToken::Label)
@@ -405,8 +401,6 @@ pub fn floating_panel(id: &str, theme: DesignTheme, material: FloatingMaterial, 
         .align(Align::Stretch)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
-        .border(1)
-        .border_color(GLASS_RIM)
         .clipped()
         .material(floating)
         .shadow(Z2)
