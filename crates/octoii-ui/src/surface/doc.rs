@@ -1525,7 +1525,7 @@ pub(crate) fn card() -> El {
         .fill_width()
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
-        .corner_radius(12)
+        .corner_radius(crate::design::tokens::CARD_RADIUS)
         .padding(8)
         .spacing(4)
 }

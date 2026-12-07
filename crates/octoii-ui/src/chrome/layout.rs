@@ -989,7 +989,7 @@ impl Shell {
                                         .min_width(0)
                                         .padding(SPACE_12)
                                         .shape(Shape::Concentric)
-                                        .corner_radius(10)
+                                        .corner_radius(crate::design::tokens::CARD_RADIUS)
                                         .background(ColorToken::Elevated)
                                         .child(
                                             doc::DocBlock::diff_content(&diff.patch)

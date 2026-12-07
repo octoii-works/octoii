@@ -33,8 +33,9 @@ pub const SPACE_20: i32 = 20;
 pub const SPACE_24: i32 = 24;
 pub const PANE_GAP: i32 = SPACE_6;
 pub const COMPACT_PANE_GAP: i32 = SPACE_4;
-pub const PANE_RADIUS: i32 = 14;
-pub const COMPOSER_RADIUS: i32 = SPACE_16;
+pub const PANE_RADIUS: i32 = 12;
+pub const CARD_RADIUS: i32 = 10;
+pub const COMPOSER_RADIUS: i32 = CARD_RADIUS;
 pub const BADGE_RADIUS: i32 = SPACE_6;
 pub const ICON_GLYPH: i32 = 14;
 pub const ICON_SLOT: i32 = SPACE_20;
@@ -51,7 +52,7 @@ pub const SIDEBAR_MIN_WIDTH: u16 = 160;
 pub const SIDEBAR_MAX_WIDTH: u16 = 280;
 pub const SETTINGS_SIDEBAR_WIDTH: i32 = 210;
 pub const PEEK_WIDTH: i32 = 640;
-pub const PEEK_INSET: i32 = SPACE_12;
+pub const PEEK_INSET: i32 = SPACE_6;
 pub const READING_WIDTH: i32 = 720;
 
 pub const Z0: Elevation = Elevation::Subtle;
@@ -82,6 +83,7 @@ mod tests {
             PANE_GAP,
             COMPACT_PANE_GAP,
             PANE_RADIUS,
+            CARD_RADIUS,
             COMPOSER_RADIUS,
             BADGE_RADIUS,
             ICON_GLYPH,

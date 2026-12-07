@@ -207,7 +207,7 @@ pub(crate) fn composer_surface(id: &str) -> El {
         .test_id(id.to_owned())
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
-        .corner_radius(16)
+        .corner_radius(crate::design::tokens::COMPOSER_RADIUS)
         .shadow(Elevation::Flat)
 }
 

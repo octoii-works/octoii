@@ -15,6 +15,7 @@ use crate::{
 use super::{
     controls::{ActionTone, action_button, action_target, keycap},
     theme::GROUPED_RULE,
+    tokens::CARD_RADIUS,
 };
 
 /// Apple-editorial Markdown theme for Agent stream replies (Zero-Line Glass Calm).
@@ -25,7 +26,7 @@ pub(crate) fn markdown_config() -> octara_markdown::MarkdownConfig {
     theme.code_block.background = ColorToken::Elevated.into();
     theme.code_block.header_background = ColorToken::Elevated.into();
     theme.code_block.border_color = Color::TRANSPARENT.into();
-    theme.code_block.radius = Radius::from(10.0);
+    theme.code_block.radius = Radius::from(CARD_RADIUS as f32);
     theme.code_block.padding = spacing_steps(3.0);
     theme.inline_code.background = Some(ColorToken::Elevated.into());
     theme.inline_code.radius = 6.0;
@@ -37,7 +38,7 @@ pub(crate) fn markdown_config() -> octara_markdown::MarkdownConfig {
     theme.table.border_color = GROUPED_RULE.into();
     theme.table.header_background = ColorToken::Elevated.into();
     theme.table.row_background = ColorToken::Surface.into();
-    theme.table.radius = Radius::from(10.0);
+    theme.table.radius = Radius::from(CARD_RADIUS as f32);
     theme.link.color = Some(ColorToken::Accent.into());
     theme.link.underline = false;
     octara_markdown::MarkdownConfig::chat().theme(theme)
@@ -93,7 +94,7 @@ pub(crate) fn user_bubble_content(content: impl IntoView) -> El {
                 .padding(Edges::xy(14, 10))
                 .background(ColorToken::Elevated)
                 .shape(Shape::Concentric)
-                .corner_radius(14)
+                .corner_radius(CARD_RADIUS)
                 .selectable(true)
                 .cursor(CursorStyle::IBeam)
                 .child(content),
@@ -317,7 +318,7 @@ pub(crate) fn diff_rows<'a>(title: &str, lines: impl Iterator<Item = &'a str>) -
         .fill_width()
         .min_width(0)
         .shape(Shape::Concentric)
-        .corner_radius(10)
+        .corner_radius(CARD_RADIUS)
         .clipped()
         .background(ColorToken::Elevated)
         .padding(Edges::vertical(6))
@@ -684,7 +685,7 @@ pub(crate) fn metrics(values: &[Metric]) -> El {
                 .spacing(4)
                 .background(ColorToken::Elevated)
                 .shape(Shape::Concentric)
-                .corner_radius(12)
+                .corner_radius(CARD_RADIUS)
                 .child(
                     text(metric.label.clone())
                         .font(Font::Caption)
@@ -848,7 +849,7 @@ pub(crate) fn directive_surface() -> El {
         .spacing(4)
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
-        .corner_radius(12)
+        .corner_radius(CARD_RADIUS)
 }
 
 #[ui]
@@ -960,7 +961,7 @@ pub fn security_surface_card(b: &mut BuildCx<'_>) -> El {
         .spacing(8)
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
-        .corner_radius(14)
+        .corner_radius(CARD_RADIUS)
         .test_id("fixture-security-surface")
         .sensitive()
         .child(

@@ -92,7 +92,7 @@ fn device_option(id: &str, title: &str, detail: &str, glyph: PhosphorIcon, contr
         .spacing(SPACE_8)
         .padding(SPACE_12)
         .shape(Shape::Concentric)
-        .corner_radius(SPACE_12)
+        .corner_radius(crate::design::tokens::CARD_RADIUS)
         .background(ColorToken::Elevated)
         .child(
             hstack().align(Align::Center).spacing(SPACE_8).child((

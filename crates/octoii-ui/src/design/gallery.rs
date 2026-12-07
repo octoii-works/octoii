@@ -143,7 +143,7 @@ fn section(id: &str, title: &str, body: El) -> El {
         .spacing(16)
         .padding(24)
         .shape(Shape::Concentric)
-        .corner_radius(14)
+        .corner_radius(crate::design::tokens::PANE_RADIUS)
         .background(ColorToken::Surface)
         .child((heading(&format!("{id}-heading"), title, Font::Title3), body))
 }

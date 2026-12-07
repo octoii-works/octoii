@@ -443,7 +443,7 @@ impl std::fmt::Display for Setup {
 pub fn device_setup_card(b: &mut BuildCx<'_>, show_pairing: bool) -> El {
     let setup = b.signal(show_pairing.then_some(Setup::Pair));
     vstack().fill_width().min_width(0).padding(16).spacing(14)
-        .material(Material::Surface).shape(Shape::Concentric).corner_radius(14)
+        .material(Material::Surface).shape(Shape::Concentric).corner_radius(crate::design::tokens::PANE_RADIUS)
         .test_id("device-setup-card")
         .child(vstack().spacing(4).child(text("Use Octoii on other devices").font(Font::Subheadline))
             .child(text("Connect a device or add a dedicated Host.").font(Font::Caption).foreground(ColorToken::LabelSecondary)))
@@ -487,7 +487,7 @@ fn device_option(
         .padding(12)
         .background(ColorToken::Elevated)
         .shape(Shape::Concentric)
-        .corner_radius(12)
+        .corner_radius(crate::design::tokens::CARD_RADIUS)
         .child(
             hstack()
                 .min_width(0)
