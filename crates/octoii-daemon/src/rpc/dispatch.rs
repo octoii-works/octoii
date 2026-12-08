@@ -2,9 +2,12 @@ use std::{future::pending, io, rc::Rc};
 
 use octoii_client::{
     ipc::read_frame,
-    rpc::{RpcCall, RpcCredential, RpcError, RpcFrame, RpcRequest, TerminalTarget},
+    rpc::{
+        RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
+        SessionHealthView, TerminalTarget,
+    },
 };
-use octoii_core::{CallerPrincipal, Syscall, SyscallReply, TerminalFrame};
+use octoii_core::{CallerPrincipal, SessionId, Syscall, SyscallReply, TerminalFrame};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
 
 use super::{IO_DEADLINE, stream, window::WindowService};
@@ -30,6 +33,43 @@ pub(crate) async fn connection(
     }
     let (credential, call) = (request.credential, request.call);
     match call {
+        RpcCall::ObserveSessionHealth { session } => {
+            let authorized = match credential {
+                RpcCredential::Window(token) => window
+                    .viewer_lifetime(&token)
+                    .map(|active| (CallerPrincipal::human_root(), Some(active)))
+                    .ok_or(RpcError::Unauthorized),
+                credential => manager
+                    .principal(credential)
+                    .await
+                    .map(|principal| (principal, None)),
+            };
+            let (principal, active) = match authorized {
+                Ok(authorized) => authorized,
+                Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
+            };
+            let updates = match manager.observe_session_health(&principal, session).await {
+                Ok(updates) => updates,
+                Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
+            };
+            tokio::select! {
+                biased;
+                _ = detached(active) => Ok(()),
+                result = session_health(&mut wire, &manager, &principal, session, updates, closing) => result,
+            }
+        }
+        RpcCall::RecoverSessionWriter { session } => {
+            let result = async {
+                let principal = manager.principal(credential).await?;
+                let health = manager.recover_session_writer(&principal, session).await?;
+                Ok(RpcReply::SessionHealth(SessionHealthChanged {
+                    session,
+                    health,
+                }))
+            }
+            .await;
+            stream::send(&mut wire, &RpcFrame::reply(result)).await
+        }
         RpcCall::WindowObserveTerminalActivity => {
             window
                 .observe_terminal_activity(wire, credential, closing)
@@ -243,6 +283,46 @@ async fn remote_terminal(
             Err(error) => {
                 tracing::debug!(%error, "remote terminal detached");
                 return Ok(());
+            }
+        }
+    }
+}
+
+async fn session_health(
+    wire: &mut UnixStream,
+    manager: &ProcManager,
+    principal: &CallerPrincipal,
+    session: SessionId,
+    mut updates: watch::Receiver<SessionHealthView>,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    stream::send_reply(wire, Ok(SyscallReply::Ack)).await?;
+    let mut check = tokio::time::interval(super::ATTACH_CHECK);
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        if let Err(error) = manager.authorize_session_health(principal, session).await {
+            return stream::send_reply(wire, Err(error)).await;
+        }
+        let health = *updates.borrow_and_update();
+        stream::send(
+            wire,
+            &RpcFrame::SessionHealthChanged(SessionHealthChanged { session, health }),
+        )
+        .await?;
+        loop {
+            tokio::select! {
+                biased;
+                _ = closing.changed() => return Ok(()),
+                _ = wire.read_u8() => return Ok(()),
+                changed = updates.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    break;
+                }
+                _ = check.tick() => {
+                    if let Err(error) = manager.authorize_session_health(principal, session).await {
+                        return stream::send_reply(wire, Err(error)).await;
+                    }
+                }
             }
         }
     }

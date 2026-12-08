@@ -18,9 +18,10 @@ use octoii_core::{
     SessionRecord, WorkspaceRegistration,
 };
 use octoii_storage::{
-    AdvanceOutcome, Alarm, CATALOG_SESSION_INDEX, Cursor, HostId as StoreHostId, OctoiiStore,
-    OutboxMessage, ReadView, ScanOrder, ScanPage, StoreError, StoreKey, Volume, VolumeId,
-    VolumePrivacy, WriteOp,
+    AdvanceOutcome, Alarm, Cursor, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView,
+    ScanOrder, ScanPage, StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
+    codec::{RecordSchema, VersionedRecord, decode_record, encode_record},
+    keys::{ADMISSION_KEY, CATALOG_SESSION_INDEX, PENDING_DISPATCH_KEY, StoreKey},
     native::{
         AuthenticatedHubTransport, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
         load_pack_library,
@@ -44,12 +45,14 @@ mod host_catalog;
 mod memory;
 mod operator_approvals;
 mod preferences;
+pub(crate) mod records;
 mod roster_revocation;
 mod sessions;
+pub(crate) use sessions::SessionProcs;
 mod window_scenes;
 pub(crate) use exec_receipts::RemoteExitProjection;
 mod exec_authority;
-pub(crate) use exec_authority::ExecOrigin;
+pub(crate) use exec_authority::{ExecOrigin, ExecReplicas};
 mod pty_snapshots;
 
 type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
@@ -75,12 +78,19 @@ pub(crate) struct ScheduledInput {
     pub(crate) fresh: bool,
 }
 
+impl VersionedRecord for QueuedInput {
+    const SCHEMA_TAG: u16 = 0x1000;
+}
+
+impl VersionedRecord for ScheduledInput {
+    const SCHEMA_TAG: u16 = 0x1001;
+}
+
 use {
     octoii_core::{DispatchId, DriverKind, EntryBody, MessageRole, NoticeKind, ProcEntry},
     octoii_storage::{FenceState, LeaseGuard},
 };
 
-const ADMISSION_KEY: &[u8] = b"native-admission";
 const WORKSPACES_FILE: &str = "workspace-registrations.json";
 const LEASE_MS: u64 = Duration::from_secs(30).as_millis() as u64;
 const WORKSPACE_RECORD_LIMIT: usize = 8 * 1024 * 1024;
@@ -92,7 +102,10 @@ type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<R
 
 pub(crate) struct StateStore {
     volumes: OctoiiStore<NativeVolumeStore>,
-    exec_replicas: Option<exec_authority::ExecReplicas>,
+    storage_authority: StoreHostId,
+    #[cfg(test)]
+    pub(crate) proc_write_fault: std::cell::RefCell<Option<(SessionId, StoreError, bool)>>,
+    exec_replicas: Option<Rc<ExecReplicas>>,
     hub_route: Box<HubRoute>,
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     enrollment: octoii_runtime::profile::NativeEnrollment,
@@ -102,6 +115,11 @@ pub(crate) struct StateStore {
     read_grants: PathBuf,
     private: PathBuf,
     bindings: PathBuf,
+}
+
+pub(crate) struct SessionStore {
+    session: SessionId,
+    volumes: OctoiiStore<NativeVolumeStore>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -116,6 +134,10 @@ pub(crate) struct LocalBinding {
     pub(crate) pgid: i32,
     pub(crate) credential: Option<ProcCredentialRecord>,
     pub(crate) parser: Option<TermCheckpoint>,
+}
+
+impl VersionedRecord for LocalBinding {
+    const SCHEMA_TAG: u16 = 0x1002;
 }
 
 impl StateStore {
@@ -263,7 +285,7 @@ impl StateStore {
         let Some(wire) = view.get(&key).await? else {
             return Ok(None);
         };
-        let item: ProcEntry = decode(&wire)?;
+        let item = records::PROC_ENTRY.decode(&wire)?;
         Ok(match item.body {
             EntryBody::Message { markdown, .. } => Some(markdown),
             _ => None,
@@ -291,7 +313,7 @@ impl StateStore {
         let Some(wire) = view.get(&key).await? else {
             return Ok(None);
         };
-        let item: ProcEntry = decode(&wire)?;
+        let item = records::PROC_ENTRY.decode(&wire)?;
         let EntryBody::Action(ProcAction::FileEdit { files, .. }) = item.body else {
             return Ok(None);
         };
@@ -370,22 +392,37 @@ impl StateStore {
             )
     }
 
-    pub(crate) async fn refresh_hub_session(
-        &self,
+    pub(crate) fn prepare_session_store(&mut self, session: SessionId) -> Result<SessionStore> {
+        let id = self.volumes.volume_id(Volume::Session(session.0));
+        let native = self.volumes.substrate_mut().session_volume(id)?;
+        Ok(SessionStore {
+            session,
+            volumes: OctoiiStore::daemon_writer(native, self.storage_authority),
+        })
+    }
+
+    pub(crate) fn exec_replicas(&self) -> Option<Rc<ExecReplicas>> {
+        self.exec_replicas.clone()
+    }
+
+    pub(crate) fn prepare_hub_session_refresh(
+        &mut self,
         session: SessionId,
         replica: bool,
-    ) -> Result<()> {
-        if replica {
+    ) -> Result<impl Future<Output = Result<()>> + 'static> {
+        let refresh = if replica {
             self.exec_replicas
                 .as_ref()
                 .ok_or_else(|| invalid_store("missing Session replica"))?
-                .refresh_session(session)
-                .await?;
+                .prepare_refresh(session)?
         } else {
-            // An enrolled Hub writer refreshes and verifies before opening its ReadView.
-            self.volumes.open_view(Volume::Session(session.0)).await?;
-        }
-        Ok(())
+            if !self.hub_approvers.contains_key(&session) {
+                return Err(invalid_store("missing Hub Session writer"));
+            }
+            let id = self.volumes.volume_id(Volume::Session(session.0));
+            self.volumes.substrate_mut().refresh_hub(id)
+        };
+        Ok(async move { Ok(refresh.await?) })
     }
 
     pub(crate) async fn verifies_cursor(&self, session: SessionId, from: &Cursor) -> Result<bool> {
@@ -400,6 +437,10 @@ impl StateStore {
     }
 
     async fn commit(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<()> {
+        self.commit_with_epoch(volume, writes).await.map(drop)
+    }
+
+    async fn commit_with_epoch(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<u64> {
         let lease = self
             .volumes
             .acquire_lease(volume, LEASE_MS)
@@ -414,7 +455,7 @@ impl StateStore {
             .commit(volume, &lease, Some(view.cursor()), writes)
             .await
             .map_err(RpcError::Store)?;
-        Ok(())
+        Ok(lease.epoch)
     }
 
     pub(crate) fn binding_path(&self, proc: ProcId) -> PathBuf {
@@ -428,12 +469,8 @@ impl StateStore {
             .transpose()
     }
 
-    pub(crate) fn write_binding(&self, binding: &LocalBinding) -> Result<()> {
-        Self::write_binding_at(&self.binding_path(binding.state.instance.proc_id), binding)
-    }
-
     pub(crate) fn write_binding_at(path: &Path, binding: &LocalBinding) -> Result<()> {
-        let bytes = postcard::to_stdvec(binding).map_err(host_error)?;
+        let bytes = encode_record(binding)?;
         files::publish(path, &bytes).map_err(host_error)
     }
 }
@@ -460,10 +497,14 @@ struct DispatchRecord {
     prior_taint: bool,
 }
 
+impl VersionedRecord for DispatchRecord {
+    const SCHEMA_TAG: u16 = 0x1003;
+}
+
 fn pending_key(proc: ProcId) -> Bytes {
     StoreKey::Driver {
         proc: proc.0,
-        key: b"pending-dispatch",
+        key: PENDING_DISPATCH_KEY,
     }
     .encode()
 }
@@ -475,10 +516,18 @@ struct HostArtifact {
     text: String,
 }
 
+impl VersionedRecord for HostArtifact {
+    const SCHEMA_TAG: u16 = 0x1004;
+}
+
 #[derive(Deserialize, Serialize)]
 struct StoredAdmission {
     policy: ProcPolicy,
     stopping: bool,
+}
+
+impl VersionedRecord for StoredAdmission {
+    const SCHEMA_TAG: u16 = 0x1005;
 }
 
 fn policies(snapshot: &KernelSnapshot) -> BTreeMap<ProcInstance, &ProcPolicy> {
@@ -489,21 +538,28 @@ fn policies(snapshot: &KernelSnapshot) -> BTreeMap<ProcInstance, &ProcPolicy> {
         .collect()
 }
 
-fn put(key: Bytes, value: &impl Serialize) -> Result<WriteOp> {
-    let value = postcard::to_stdvec(value).map_err(host_error)?;
-    Ok(WriteOp::Put {
+fn put(key: Bytes, value: &impl VersionedRecord) -> Result<WriteOp> {
+    Ok(put_bytes(key, encode_record(value)?))
+}
+
+fn put_typed<T: Serialize + DeserializeOwned>(
+    key: Bytes,
+    schema: RecordSchema<T>,
+    value: &T,
+) -> Result<WriteOp> {
+    Ok(put_bytes(key, schema.encode(value)?))
+}
+
+fn put_bytes(key: Bytes, value: Vec<u8>) -> WriteOp {
+    WriteOp::Put {
         key,
         value: Bytes::from(value),
         blobs: Vec::new(),
-    })
+    }
 }
 
-pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    let (value, remaining) = postcard::take_from_bytes(bytes).map_err(host_error)?;
-    if !remaining.is_empty() {
-        return Err(invalid_store("unexpected trailing Proc data"));
-    }
-    Ok(value)
+pub(crate) fn decode<T: VersionedRecord>(bytes: &[u8]) -> Result<T> {
+    Ok(decode_record(bytes)?)
 }
 
 fn invalid_store(reason: &str) -> RpcError {
@@ -529,7 +585,7 @@ mod tests {
     use super::*;
     use octoii_client::scoped_reader::ScopedReader;
     use octoii_core::{WorkspaceId, WorkspaceIdentity};
-    use octoii_storage::{UnsupportedOperation, VolumeReader};
+    use octoii_storage::VolumeReader;
 
     #[tokio::test]
     async fn file_and_diff_bind_to_the_exact_committed_recording() {
@@ -611,7 +667,10 @@ mod tests {
         }
         .encode();
         store
-            .commit(Volume::Session(session.0), vec![put(key, &item).unwrap()])
+            .commit(
+                Volume::Session(session.0),
+                vec![put_typed(key, records::PROC_ENTRY, &item).unwrap()],
+            )
             .await
             .unwrap();
         let diff = store
@@ -733,7 +792,14 @@ mod tests {
         store
             .commit(
                 Volume::Catalog,
-                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &sessions).unwrap()],
+                vec![
+                    put_typed(
+                        Bytes::from_static(CATALOG_SESSION_INDEX),
+                        records::CATALOG_SESSION_INDEX,
+                        &sessions,
+                    )
+                    .unwrap(),
+                ],
             )
             .await
             .unwrap();
@@ -755,18 +821,23 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(
-            StateStore::open(&profile).await,
-            Err(RpcError::Store(StoreError::Unsupported {
-                operation: UnsupportedOperation::Sync,
-            }))
-        ));
+        let error = StateStore::open(&profile)
+            .await
+            .err()
+            .expect("offline Hub must block writer startup");
+        assert!(
+            matches!(error, RpcError::Store(StoreError::Transient { .. })),
+            "{error:?}"
+        );
         let reader =
             ScopedReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
         let cache = reader.open_volume(ScopedVolume::Catalog).unwrap();
         let view = cache.open_view(catalog).await.unwrap();
         let value = view.get(CATALOG_SESSION_INDEX).await.unwrap().unwrap();
-        assert_eq!(decode::<Vec<SessionId>>(&value).unwrap(), sessions);
+        assert_eq!(
+            records::CATALOG_SESSION_INDEX.decode(&value).unwrap(),
+            sessions
+        );
     }
 
     #[tokio::test]

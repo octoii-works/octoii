@@ -2,10 +2,14 @@ use octoii_core::{
     DriverKind, GateError, ProcRecord, PtySnapshot, PtySnapshotPage, PtySnapshotReceipt,
     PtySnapshotTrigger,
 };
-use octoii_storage::{ReadView, ScanOrder, StoreError, StoreKey, Volume, WriteOp};
+use octoii_storage::{ReadView, ScanOrder, StoreError, Volume, WriteOp, keys::StoreKey};
+use octoii_storage::{
+    codec::VersionedRecord,
+    keys::{PTY_SNAPSHOT_PREFIX, PTY_SNAPSHOT_WINDOW_KEY},
+};
 use serde::{Deserialize, Serialize};
 
-use super::{LEASE_MS, Result, StateStore, decode, invalid_store, put};
+use super::{LEASE_MS, Result, StateStore, decode, invalid_store, put, put_typed, records};
 
 const SNAPSHOT_LIMIT: u64 = 512;
 const BACKGROUND_WINDOW_MS: u64 = 60_000;
@@ -15,6 +19,10 @@ const BACKGROUND_BURST: u8 = 12;
 struct BackgroundWindow {
     start_ms: u64,
     count: u8,
+}
+
+impl VersionedRecord for BackgroundWindow {
+    const SCHEMA_TAG: u16 = 0x100d;
 }
 
 impl BackgroundWindow {
@@ -51,13 +59,13 @@ impl StateStore {
         let view = self.volumes.open_view(volume).await?;
         let key = StoreKey::Proc(proc.id.0).encode();
         let current = view.get(&key).await?.ok_or(GateError::UnknownProc)?;
-        let current: ProcRecord = decode(&current)?;
+        let current = records::PROC.decode(&current)?;
         if current.instance() != proc.instance() || current.session_id != proc.session_id {
             return Err(GateError::StaleInstance.into());
         }
         require_pty(&current)?;
 
-        let mut digest_key = b"pty-snapshot/".to_vec();
+        let mut digest_key = PTY_SNAPSHOT_PREFIX.to_vec();
         digest_key.extend_from_slice(&proc.instance_gen.to_be_bytes());
         digest_key.extend_from_slice(blake3::hash(visible_text.as_bytes()).as_bytes());
         let digest_key = StoreKey::Driver {
@@ -85,7 +93,7 @@ impl StateStore {
         let rate = if let Some(now_ms) = background_at_ms.filter(|_| !exit) {
             let key = StoreKey::Driver {
                 proc: proc.id.0,
-                key: b"pty-snapshot-window",
+                key: PTY_SNAPSHOT_WINDOW_KEY,
             }
             .encode();
             let current = view
@@ -117,11 +125,11 @@ impl StateStore {
         .encode();
         let mut writes = vec![
             WriteOp::ExpectAbsent { key: key.clone() },
-            put(key, &row)?,
+            put_typed(key, records::PTY_SNAPSHOT, &row)?,
             WriteOp::ExpectAbsent {
                 key: digest_key.clone(),
             },
-            put(digest_key, &seq)?,
+            put_typed(digest_key, records::PTY_SNAPSHOT_SEQUENCE, &seq)?,
         ];
         writes.extend(rate);
         self.volumes
@@ -183,8 +191,8 @@ mod tests {
         for _ in 0..BACKGROUND_BURST {
             window = window.charge(100_000).unwrap();
         }
-        let bytes = postcard::to_stdvec(&window).unwrap();
-        let window = postcard::from_bytes::<BackgroundWindow>(&bytes).unwrap();
+        let bytes = super::super::encode_record(&window).unwrap();
+        let window = decode::<BackgroundWindow>(&bytes).unwrap();
         assert!(window.charge(159_999).is_none());
         assert!(window.charge(160_000).is_some());
         assert!(window.charge(90_000).is_none());

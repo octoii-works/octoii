@@ -8,11 +8,16 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use crate::StoreError;
+use crate::codec::{VersionedRecord, decode_record, encode_record, tags};
 use crate::mem::{Image, Store, persistence};
 use crate::volume::{HlcTimestamp, HostId};
 
 const MAGIC: &[u8; 8] = b"OCTVOL\x01\0";
 const IMAGE_NAME: &str = "volumes.v1";
+impl VersionedRecord for Image {
+    const SCHEMA_TAG: u16 = tags::LOCAL_VOLUME_IMAGE;
+}
+
 const IMAGE_LIMIT: usize = 128 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -109,12 +114,7 @@ impl Disk {
         if checksum != blake3::hash(payload).as_bytes() {
             return Err(persistence("verify image", "local image checksum mismatch"));
         }
-        let (image, remaining) = postcard::take_from_bytes(payload)
-            .map_err(|error| persistence("decode image", error))?;
-        if !remaining.is_empty() {
-            return Err(persistence("decode image", "trailing local image data"));
-        }
-        Ok(image)
+        decode_record(payload)
     }
 
     pub(crate) fn save(&self, image: &Image) -> std::result::Result<(), SaveFailure> {
@@ -122,8 +122,7 @@ impl Disk {
             error,
             uncertain: false,
         };
-        let payload = postcard::to_stdvec(image)
-            .map_err(|error| stage(persistence("encode image", error)))?;
+        let payload = encode_record(image).map_err(stage)?;
         if payload.len() > IMAGE_LIMIT - MAGIC.len() - 32 {
             return Err(stage(persistence(
                 "encode image",

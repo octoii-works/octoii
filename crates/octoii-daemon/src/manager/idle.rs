@@ -9,9 +9,6 @@ use super::{
 
 impl State {
     pub(super) async fn reap_idle_children(&mut self, now_ms: u64) {
-        if self.read_only {
-            return;
-        }
         let idle = self
             .structured
             .iter()
@@ -20,7 +17,10 @@ impl State {
                     return None;
                 }
                 let record = self.kernel.proc(instance).ok()?;
-                if record.state != ProcState::Idle || record.host != self.kernel.host() {
+                if record.state != ProcState::Idle
+                    || record.host != self.kernel.host()
+                    || self.ensure_session_writer(record.session_id).is_err()
+                {
                     return None;
                 }
                 record.spawned_by?;
@@ -30,9 +30,6 @@ impl State {
         for instance in expired(&mut self.idle_since, idle, now_ms) {
             if let Err(error) = self.expire_idle_child(instance, now_ms).await {
                 tracing::warn!(proc = %instance.proc_id, %error, "could not retire idle child Proc");
-                if self.read_only {
-                    break;
-                }
             }
         }
     }

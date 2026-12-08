@@ -34,9 +34,9 @@ mod tests {
     fn mounts_native_scene_nodes_and_rejects_untrusted_host_bindings() {
         let mut block: MountedBlock = serde_json::from_value(json!({
             "pane": {
-                "block": { "session_id": vec![0; 16], "id": vec![0; 16] },
+                "block": { "session_id": octoii_core::SessionId([0; 16]), "id": octoii_core::BlockId([0; 16]) },
                 "kind": { "scene": "metrics" },
-                "owner": { "proc_id": vec![0; 16], "instance_gen": 1 },
+                "owner": { "proc_id": octoii_core::ProcId([0; 16]), "instance_gen": 1 },
                 "source_cursor": {"volume": vec![0; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![0; 32]},
             },
             "title": "Metrics",

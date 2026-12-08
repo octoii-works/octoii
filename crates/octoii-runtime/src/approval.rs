@@ -1,11 +1,11 @@
 use ed25519_dalek::SigningKey;
 use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
+use octoii_client::records::APPROVAL_REQUEST;
 use octoii_core::{
     ApprovalChoice, ApprovalRequest, ApprovalTicket, DispatchId, HostId as DeviceHostId, SessionId,
 };
-use octoii_storage::{
-    Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, StoreKey, Volume,
-};
+use octoii_storage::keys::StoreKey;
+use octoii_storage::{Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, Volume};
 
 /// A paired device's signing identity, supplied by the mobile host's secure UI.
 pub struct DeviceApprover(SigningKey);
@@ -143,9 +143,8 @@ impl DeviceApprover {
             .get(&StoreKey::ApprovalRequest(&id.0).encode())
             .await?
             .ok_or(StoreError::Unauthorized)?;
-        let (request, trailing): (ApprovalRequest, _) =
-            postcard::take_from_bytes(&wire).map_err(|_| StoreError::Unauthorized)?;
-        if !trailing.is_empty() || request.ticket.id != id || !request.matches_ticket() {
+        let request = APPROVAL_REQUEST.decode(&wire)?;
+        if request.ticket.id != id || !request.matches_ticket() {
             return Err(StoreError::Unauthorized);
         }
         self.check_request(&request, view.cursor())?;
@@ -259,7 +258,7 @@ mod tests {
                 None,
                 vec![WriteOp::Put {
                     key: StoreKey::ApprovalRequest(&request.ticket.id.0).encode(),
-                    value: postcard::to_stdvec(&request).unwrap().into(),
+                    value: APPROVAL_REQUEST.encode(&request).unwrap().into(),
                     blobs: Vec::new(),
                 }],
             )

@@ -1,9 +1,13 @@
 use bytes::Bytes;
-use octoii_core::{GateError, HostId, ProcInstance, ProcRecord, ProcState};
-use octoii_storage::{InboxEntry, LeaseGuard, ReadView, StoreKey, Volume, WriteOp};
+use octoii_core::{GateError, HostId, ProcInstance, ProcState};
+use octoii_storage::{InboxEntry, LeaseGuard, ReadView, Volume, WriteOp, keys::StoreKey};
+use octoii_storage::{
+    codec::VersionedRecord,
+    keys::{EXEC_EXIT_PREFIX, EXEC_LAUNCH_PREFIX},
+};
 use serde::{Deserialize, Serialize};
 
-use super::{ADMISSION_KEY, Result, StateStore, StoredAdmission, decode, put};
+use super::{ADMISSION_KEY, Result, StateStore, StoredAdmission, decode, put, put_typed, records};
 use crate::exec_protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence};
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -13,6 +17,10 @@ struct LaunchReservation {
     action_digest: [u8; 32],
 }
 
+impl VersionedRecord for LaunchReservation {
+    const SCHEMA_TAG: u16 = 0x1008;
+}
+
 pub(crate) struct RemoteExitProjection {
     pub(crate) instance: ProcInstance,
     pub(crate) status: ProcState,
@@ -20,7 +28,7 @@ pub(crate) struct RemoteExitProjection {
 }
 
 fn launch_key(target: ExecTarget) -> Bytes {
-    let mut suffix = b"exec/launch/".to_vec();
+    let mut suffix = EXEC_LAUNCH_PREFIX.to_vec();
     suffix.extend_from_slice(&target.instance.instance_gen.to_be_bytes());
     StoreKey::Driver {
         proc: target.instance.proc_id.0,
@@ -50,7 +58,7 @@ pub(super) async fn remote_launch(
 }
 
 fn exit_key(target: ExecTarget) -> Bytes {
-    let mut suffix = b"exec/exit/".to_vec();
+    let mut suffix = EXEC_EXIT_PREFIX.to_vec();
     suffix.extend_from_slice(&target.instance.instance_gen.to_be_bytes());
     StoreKey::Driver {
         proc: target.instance.proc_id.0,
@@ -105,7 +113,7 @@ impl StateStore {
             .get(&StoreKey::Proc(target.instance.proc_id.0).encode())
             .await?
             .ok_or(GateError::UnknownProc)?;
-        let record: ProcRecord = decode(&record)?;
+        let record = records::PROC.decode(&record)?;
         if record.instance() != target.instance
             || record.host != target.executor
             || !record.driver.is_remote()
@@ -175,7 +183,7 @@ pub(crate) async fn consume_exit(
     let Some(record) = view.get(&key).await? else {
         return Ok(false);
     };
-    let mut record: ProcRecord = decode(&record)?;
+    let mut record = records::PROC.decode(&record)?;
     if record.instance() != target.instance
         || record.host != sender
         || record.session_id != target.session
@@ -203,7 +211,7 @@ pub(crate) async fn consume_exit(
         record.exited_ms = Some(exited_ms);
         admission.policy.verified_caps = None;
         admission.stopping = false;
-        writes.push(put(key, &record)?);
+        writes.push(put_typed(key, records::PROC, &record)?);
         writes.push(put(admission_key, &admission)?);
         exits.push(RemoteExitProjection {
             instance: target.instance,

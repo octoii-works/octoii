@@ -18,6 +18,10 @@ pub struct ExecAuthority {
     pub lease_epoch: u64,
 }
 
+impl octoii_storage::codec::VersionedRecord for ExecAuthority {
+    const SCHEMA_TAG: u16 = 0x100f;
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ExecTarget {
     pub executor: HostId,

@@ -76,7 +76,7 @@ mod tests {
     #[test]
     fn verifies_redacted_output() {
         let secret = "octoii-redaction-fixture";
-        let redacted = serde_json::to_vec(&Redacted::new(secret)).unwrap();
+        let redacted = serde_json::to_vec(&Redacted::from(secret)).unwrap();
         assert_eq!(
             StateVerifier::redacted_output(&redacted, secret.as_bytes()),
             Ok(())

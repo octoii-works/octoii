@@ -3,15 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
-use super::{DaemonWriter, OctoiiStore, StoreKey, Volume, invalid_operation};
+use super::{DaemonWriter, OctoiiStore, Volume, invalid_operation};
+use crate::codec::{RecordSchema, tags};
+use crate::keys::{
+    DRIVER_ASSISTANT_STATE_KEY, DRIVER_CHECKPOINT_PREFIX, DRIVER_STATE_PREFIX, StoreKey,
+};
 use crate::{
     BlobAttach, BlobRef, Cursor, LeaseGuard, ReadView, ScanOrder, StoreError, VolumeReader,
     VolumeWriter, WriteOp,
 };
 
-const STATE_PREFIX: &[u8] = b"state/";
-const CHECKPOINT_PREFIX: &[u8] = b"ckpt/";
-const ASSISTANT_STATE: &[u8] = b"state/assistant";
+const DRIVER_STATE: RecordSchema<DriverState> = RecordSchema::new(tags::DRIVER_STATE);
 const PAGE: usize = 128;
 
 #[derive(Serialize, Deserialize)]
@@ -50,7 +52,8 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         proc: [u8; 16],
     ) -> Result<Option<Bytes>, StoreError> {
         let view = self.open_view(Volume::Session(session)).await?;
-        view.get(&driver_key(proc, ASSISTANT_STATE)).await
+        view.get(&driver_key(proc, DRIVER_ASSISTANT_STATE_KEY))
+            .await
     }
 
     /// Read Builtin context at the most recent checkpoint at or before the anchor.
@@ -61,7 +64,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         anchor: u64,
     ) -> Result<Option<Bytes>, StoreError> {
         let view = self.open_view(Volume::Session(session)).await?;
-        let prefix = driver_key(proc, CHECKPOINT_PREFIX);
+        let prefix = driver_key(proc, DRIVER_CHECKPOINT_PREFIX);
         let after = anchor.checked_add(1).map(|next| checkpoint_key(proc, next));
         let page = view
             .scan_prefix(&prefix, ScanOrder::Desc, after.as_deref(), 1)
@@ -81,7 +84,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             ));
         }
         Ok(decode_checkpoint(bytes)?
-            .remove(&ASSISTANT_STATE[STATE_PREFIX.len()..])
+            .remove(&DRIVER_ASSISTANT_STATE_KEY[DRIVER_STATE_PREFIX.len()..])
             .map(|row| row.value))
     }
 
@@ -95,7 +98,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
     ) -> Result<Vec<WriteOp>, StoreError> {
         let mut state = read_state(view, proc).await?;
         state.insert(
-            Bytes::from_static(&ASSISTANT_STATE[STATE_PREFIX.len()..]),
+            Bytes::from_static(&DRIVER_ASSISTANT_STATE_KEY[DRIVER_STATE_PREFIX.len()..]),
             StateRow {
                 value: answer.clone(),
                 blobs: Vec::new(),
@@ -103,7 +106,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         );
         let mut ops = checkpoint_ops(proc, turn, &state)?;
         ops.push(WriteOp::Put {
-            key: driver_key(proc, ASSISTANT_STATE),
+            key: driver_key(proc, DRIVER_ASSISTANT_STATE_KEY),
             value: answer,
             blobs: Vec::new(),
         });
@@ -126,7 +129,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
             .await?
             .ok_or_else(|| invalid_operation("Builtin checkpoint does not exist"))?;
         let state = decode_checkpoint(&checkpoint)?;
-        let prefix = driver_key(proc, STATE_PREFIX);
+        let prefix = driver_key(proc, DRIVER_STATE_PREFIX);
         let mut writes = Vec::new();
         for (key, _) in scan_state(&view, &prefix).await? {
             if !state.contains_key(&key[prefix.len()..]) {
@@ -148,16 +151,15 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
 }
 
 fn decode_checkpoint(bytes: &[u8]) -> Result<DriverState, StoreError> {
-    let (state, trailing): (DriverState, _) = postcard::take_from_bytes(bytes)
-        .map_err(|_| invalid_operation("invalid Builtin checkpoint"))?;
-    if !trailing.is_empty() || state.keys().any(Bytes::is_empty) {
+    let state = DRIVER_STATE.decode(bytes)?;
+    if state.keys().any(Bytes::is_empty) {
         return Err(invalid_operation("invalid Builtin checkpoint rows"));
     }
     Ok(state)
 }
 
 async fn read_state(view: &impl ReadView, proc: [u8; 16]) -> Result<DriverState, StoreError> {
-    let prefix = driver_key(proc, STATE_PREFIX);
+    let prefix = driver_key(proc, DRIVER_STATE_PREFIX);
     let mut state = DriverState::new();
     for (key, value) in scan_state(view, &prefix).await? {
         let blobs = view.row_blobs(&key).await?;
@@ -179,8 +181,7 @@ fn checkpoint_ops(
         .map(BlobAttach::Existing)
         .collect();
     let key = checkpoint_key(proc, turn);
-    let value = postcard::to_stdvec(state)
-        .map_err(|_| invalid_operation("could not encode Builtin checkpoint"))?;
+    let value = DRIVER_STATE.encode(state)?;
     Ok(vec![
         WriteOp::ExpectAbsent { key: key.clone() },
         WriteOp::Put {
@@ -196,7 +197,10 @@ fn driver_key(proc: [u8; 16], key: &[u8]) -> Bytes {
 }
 
 fn checkpoint_key(proc: [u8; 16], turn: u64) -> Bytes {
-    driver_key(proc, &[CHECKPOINT_PREFIX, &turn.to_be_bytes()].concat())
+    driver_key(
+        proc,
+        &[DRIVER_CHECKPOINT_PREFIX, &turn.to_be_bytes()].concat(),
+    )
 }
 
 async fn scan_state(
@@ -250,7 +254,7 @@ mod tests {
         store.open_volume(volume).await.unwrap();
         let lease = store.acquire_lease(volume, 30_000).await.unwrap();
         let state = driver_key(first, b"state/context");
-        let answer = driver_key(first, ASSISTANT_STATE);
+        let answer = driver_key(first, DRIVER_ASSISTANT_STATE_KEY);
         let fresh = driver_key(first, b"state/temporary");
         let sibling_state = driver_key(sibling, b"state/context");
         let artifact = StoreKey::Artifact(b"sibling").encode();

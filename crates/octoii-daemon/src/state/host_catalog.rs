@@ -6,12 +6,12 @@ use octoii_storage::{ReadView, ScanOrder, StoreError, Volume, WriteOp};
 
 use super::{Result, StateStore, host_error};
 
-const PREFIX: &[u8] = b"mesh/v1/hosts/";
+use octoii_storage::keys::HOST_CATALOG_PREFIX;
 const LIMIT: usize = 256;
 
 fn key(host: HostId) -> Bytes {
-    let mut key = Vec::with_capacity(PREFIX.len() + host.0.len());
-    key.extend_from_slice(PREFIX);
+    let mut key = Vec::with_capacity(HOST_CATALOG_PREFIX.len() + host.0.len());
+    key.extend_from_slice(HOST_CATALOG_PREFIX);
     key.extend_from_slice(&host.0);
     key.into()
 }
@@ -43,7 +43,7 @@ impl StateStore {
             }
         } else {
             let count = view
-                .scan_prefix(PREFIX, ScanOrder::Asc, None, LIMIT)
+                .scan_prefix(HOST_CATALOG_PREFIX, ScanOrder::Asc, None, LIMIT)
                 .await?;
             if let Some(blob) = count.cold_gap {
                 return Err(StoreError::ColdSegmentUnavailable { blob }.into());
@@ -70,7 +70,7 @@ impl StateStore {
     pub(crate) async fn host_contacts(&self) -> Result<Vec<HostContact>> {
         let view = self.volumes.open_view(Volume::Catalog).await?;
         let page = view
-            .scan_prefix(PREFIX, ScanOrder::Asc, None, LIMIT + 1)
+            .scan_prefix(HOST_CATALOG_PREFIX, ScanOrder::Asc, None, LIMIT + 1)
             .await?;
         if let Some(blob) = page.cold_gap {
             return Err(StoreError::ColdSegmentUnavailable { blob }.into());

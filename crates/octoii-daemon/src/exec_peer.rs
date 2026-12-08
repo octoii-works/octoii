@@ -679,12 +679,28 @@ impl ExecConnection {
         generation: u64,
         mode: AccessMode,
     ) -> Result<(), ExecPeerError> {
+        self.check_inbound(mode)?;
+        check_workspace_grant(self.current_grants()?, workspace, generation, mode)
+    }
+
+    pub(crate) fn workspace_authorizer(
+        &self,
+        workspace: WorkspaceId,
+        generation: u64,
+        mode: AccessMode,
+    ) -> Result<impl FnOnce() -> Result<(), ExecPeerError> + Send + 'static, ExecPeerError> {
+        self.check_inbound(mode)?;
+        let (session, grants, revision) =
+            (self.session.clone(), self.grants.clone(), self.revision);
+        Ok(move || {
+            let current = current_grants(&session, &grants, revision)?;
+            check_workspace_grant(current, workspace, generation, mode)
+        })
+    }
+
+    fn check_inbound(&self, mode: AccessMode) -> Result<(), ExecPeerError> {
         if self.inbound_permit.is_none() || self.grant_ceiling.is_some_and(|ceiling| mode > ceiling)
         {
-            return Err(ExecPeerError::Unauthorized);
-        }
-        let grant = self.current_grants()?.grant(workspace);
-        if !grant.is_some_and(|grant| grant.generation == generation && mode <= grant.ceiling) {
             return Err(ExecPeerError::Unauthorized);
         }
         Ok(())
@@ -710,15 +726,38 @@ impl ExecConnection {
     }
 
     fn current_grants(&self) -> Result<VerifiedExecPeer, ExecPeerError> {
-        match self.grants.load(self.peer()) {
-            Ok(Some(grants)) if grants.revision() == self.revision => Ok(grants),
-            _ => {
-                self.session
-                    .close(UNAUTHORIZED_CODE, b"exec grants changed");
-                Err(ExecPeerError::Unauthorized)
-            }
+        current_grants(&self.session, &self.grants, self.revision)
+    }
+}
+
+fn current_grants(
+    session: &Session,
+    grants: &ExecPeerGrants,
+    revision: [u8; 16],
+) -> Result<VerifiedExecPeer, ExecPeerError> {
+    let peer = HostId::from_verification_bytes(*session.peer().as_bytes());
+    match grants.load(peer) {
+        Ok(Some(grants)) if grants.revision() == revision => Ok(grants),
+        _ => {
+            session.close(UNAUTHORIZED_CODE, b"exec grants changed");
+            Err(ExecPeerError::Unauthorized)
         }
     }
+}
+
+fn check_workspace_grant(
+    grants: VerifiedExecPeer,
+    workspace: WorkspaceId,
+    generation: u64,
+    mode: AccessMode,
+) -> Result<(), ExecPeerError> {
+    if !grants
+        .grant(workspace)
+        .is_some_and(|grant| grant.generation == generation && mode <= grant.ceiling)
+    {
+        return Err(ExecPeerError::Unauthorized);
+    }
+    Ok(())
 }
 
 /// Exec sessions authenticate a peer only after a hybrid TLS establishment.

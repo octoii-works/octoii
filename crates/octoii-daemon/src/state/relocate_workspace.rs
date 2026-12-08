@@ -151,7 +151,7 @@ impl State {
             relocation.phase = Phase::Commit;
             save(journal, relocation)?;
             if let Err(error) = self.store.write_workspaces(&next.snapshot().workspaces) {
-                self.read_only = true;
+                self.workspace_pending = Some(relocation.source.id);
                 return Err(error);
             }
             self.kernel = next;
@@ -162,10 +162,13 @@ impl State {
     }
 
     fn require_relocation_quiescence(&self, workspace: WorkspaceId) -> Result<()> {
-        if self
-            .exec_exits
-            .workspace_has_unresolved(workspace)
-            .map_err(host_error)?
+        if self.receiver_workspaces.is_active(workspace)
+            || self
+                .exec_exits
+                .try_lock()
+                .map_err(|_| GateError::Stopping)?
+                .workspace_has_unresolved(workspace)
+                .map_err(host_error)?
         {
             return Err(GateError::InvalidRequest(
                 "settle receiver-side dispatches before relocating their Workspace".into(),

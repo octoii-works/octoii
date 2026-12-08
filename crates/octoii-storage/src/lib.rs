@@ -3,6 +3,8 @@
 //! The local and memory implementations share transactional behavior. The
 //! production Proc backend uses the native Siphon SDK.
 
+pub mod codec;
+pub mod keys;
 mod local;
 mod mem;
 mod octoii_store;

@@ -11,17 +11,15 @@ use std::{
 
 use octoii_core::SessionId;
 use octoii_storage::{
-    CATALOG_SESSION_INDEX, HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume,
-    VolumeReader,
+    HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume, VolumeReader,
+    codec::{VersionedRecord, decode_record, tags},
+    keys::CATALOG_SESSION_INDEX,
     native::{Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{
-    projection::{decode, read_session},
-    rpc::WindowSnapshot,
-};
+use crate::{projection::read_session, rpc::WindowSnapshot};
 
 pub const PROFILE_DIR: &str = "proc.v1";
 pub const PACK_DIR: &str = "pack";
@@ -93,6 +91,10 @@ pub struct ReadGrant {
     pub trusted_roster: [u8; 32],
     pub rosters: Vec<Vec<u8>>,
     pub envelopes: Vec<Vec<u8>>,
+}
+
+impl VersionedRecord for ReadGrant {
+    const SCHEMA_TAG: u16 = tags::READ_GRANT;
 }
 
 pub type ScopedStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
@@ -172,9 +174,8 @@ impl ScopedReader {
         if bytes.len() as u64 > MAX_GRANT_BYTES {
             return Err(Error::Grant);
         }
-        let (grant, rest): (ReadGrant, _) =
-            postcard::take_from_bytes(&bytes).map_err(|_| Error::Grant)?;
-        if !rest.is_empty() || grant.authority != self.authority.0 {
+        let grant = decode_record::<ReadGrant>(&bytes)?;
+        if grant.authority != self.authority.0 {
             return Err(Error::Grant);
         }
         Ok(grant)
@@ -218,7 +219,7 @@ impl ScopedReader {
         let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
             return Ok(WindowSnapshot::default());
         };
-        let sessions: Vec<SessionId> = decode(&sessions)?;
+        let sessions = crate::records::CATALOG_SESSION_INDEX.decode(&sessions)?;
         let mut snapshot = WindowSnapshot::default();
         for id in sessions {
             let target = ScopedVolume::Session(id);

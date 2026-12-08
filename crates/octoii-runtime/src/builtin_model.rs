@@ -14,8 +14,7 @@ use octoii_core::{
     TextKind,
     declarations::ToolDeclaration,
     llm::{
-        Credential, CredentialStore, Credentials, Files, LlmMessage, LlmRequest, LlmResponse,
-        ModelProvider, ReasoningEffort,
+        CredentialStore, Files, LlmMessage, LlmRequest, LlmResponse, ModelProvider, ReasoningEffort,
     },
     settings::ProviderKey,
 };
@@ -66,7 +65,6 @@ impl BuiltinModel {
             match driver.connection() {
                 Connection::ApiKey { variable } => {
                     let api_key = stored_key
-                        .map(|key| key.0)
                         .or_else(|| environment_key(variable))
                         .ok_or_else(|| {
                             io::Error::new(
@@ -75,7 +73,7 @@ impl BuiltinModel {
                             )
                         })?;
                     credentials
-                        .keep(name, &Credential::ApiKey { api_key })
+                        .keep_provider_key(name, api_key)
                         .map_err(|_| invalid("cannot install provider credential"))?;
                 }
                 Connection::Server => {}
@@ -288,10 +286,11 @@ pub fn builtin_model_reference(preferred: Option<String>) -> String {
         .unwrap_or_else(|| DEFAULT_MODEL.into())
 }
 
-fn environment_key(variable: &str) -> Option<String> {
+fn environment_key(variable: &str) -> Option<ProviderKey> {
     std::env::var(variable)
         .ok()
-        .filter(|key| !key.trim().is_empty())
+        .map(ProviderKey)
+        .filter(|key| !key.0.trim().is_empty())
 }
 
 pub fn builtin_environment_configured(name: &str) -> bool {
@@ -308,7 +307,6 @@ pub async fn check_builtin_provider(name: &str, stored_key: Option<ProviderKey>)
     #[cfg(unix)]
     if let Connection::ApiKey { variable } = driver.connection() {
         let key = stored_key
-            .map(|key| key.0)
             .or_else(|| environment_key(variable))
             .ok_or_else(|| {
                 invalid("Configure the provider API key before checking its connection")
@@ -337,15 +335,17 @@ pub async fn check_builtin_provider(name: &str, stored_key: Option<ProviderKey>)
 }
 
 #[cfg(unix)]
-fn check_cloud_model_endpoint(openai: bool, key: String) -> Result<()> {
+fn check_cloud_model_endpoint(openai: bool, key: ProviderKey) -> Result<()> {
     use std::time::Duration;
     use ureq::http::HeaderValue;
     use zeroize::Zeroizing;
 
-    let key = Zeroizing::new(key);
-    let bearer = openai.then(|| Zeroizing::new(format!("Bearer {}", key.as_str())));
-    let mut header = HeaderValue::from_str(bearer.as_ref().unwrap_or(&key))
-        .map_err(|_| invalid("Invalid provider API key"))?;
+    let bearer = openai.then(|| Zeroizing::new(format!("Bearer {}", key.0)));
+    let value = bearer
+        .as_ref()
+        .map_or(key.0.as_str(), |bearer| bearer.as_str());
+    let mut header =
+        HeaderValue::from_str(value).map_err(|_| invalid("Invalid provider API key"))?;
     header.set_sensitive(true);
     let base = if openai {
         drivers::OPENAI.base_url

@@ -15,6 +15,7 @@ use octoii_core::{
 use octoii_storage::{Cursor, StoreError};
 use serde::{Deserialize, Serialize};
 use tokio::{net::UnixStream, time::timeout};
+use zeroize::ZeroizeOnDrop;
 
 use crate::ipc::{read_frame, write_frame};
 use octoii_core::ProcRecord;
@@ -25,11 +26,11 @@ pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
 // This byte occupies the old credential tag position. A peer using the
 // previous layout rejects it before interpreting any operation.
-const FRAME_REVISION: u8 = 9;
+const FRAME_REVISION: u8 = 10;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub enum RpcCredential {
     Host([u8; 32]),
     Proc(#[serde(with = "proc_bearer")] ProcToken),
@@ -320,6 +321,7 @@ pub enum WindowError {
     TerminalControlLost,
 }
 
+#[derive(ZeroizeOnDrop)]
 pub struct WindowCredential([u8; 32]);
 
 impl WindowCredential {
@@ -549,6 +551,27 @@ impl fmt::Debug for ComposerAttachment {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SessionHealthView {
+    Healthy {
+        lease_gen: u64,
+    },
+    Degraded {
+        since_ms: u64,
+        attempts: u32,
+        next_retry_ms: u64,
+    },
+    FenceLost {
+        observed_at_ms: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionHealthChanged {
+    pub session: SessionId,
+    pub health: SessionHealthView,
+}
+
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcCall {
     Syscall(Syscall),
@@ -616,6 +639,12 @@ pub enum RpcCall {
         text: String,
         attachments: Vec<ComposerAttachment>,
     },
+    ObserveSessionHealth {
+        session: SessionId,
+    },
+    RecoverSessionWriter {
+        session: SessionId,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -623,6 +652,7 @@ pub enum RpcReply {
     Syscall(Box<SyscallReply>),
     Window(WindowResult),
     WindowTicket([u8; 32]),
+    SessionHealth(SessionHealthChanged),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -634,6 +664,7 @@ pub enum RpcFrame {
     Terminal(TerminalFrame),
     Entry(EntryFrame),
     TerminalActivity(Box<TerminalActivityFrame>),
+    SessionHealthChanged(SessionHealthChanged),
 }
 
 impl RpcFrame {
@@ -941,6 +972,34 @@ impl OctoiiClient {
         }
     }
 
+    /// Observe the current write health and subsequent changes for one Session.
+    pub async fn observe_session_health(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionHealthFeed, RpcClientError> {
+        let (frame, stream) = self
+            .exchange(RpcCall::ObserveSessionHealth { session })
+            .await?;
+        match frame.into_syscall_result()? {
+            SyscallReply::Ack => Ok(SessionHealthFeed { stream, session }),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    /// Request a normal lease acquisition as an authenticated human operator.
+    pub async fn recover_session_writer(
+        &self,
+        session: SessionId,
+    ) -> Result<SessionHealthView, RpcClientError> {
+        let (frame, _) = self
+            .exchange(RpcCall::RecoverSessionWriter { session })
+            .await?;
+        match frame.into_reply()? {
+            RpcReply::SessionHealth(changed) if changed.session == session => Ok(changed.health),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
     pub async fn observe_entries(
         &self,
         target: ProcInstance,
@@ -1014,6 +1073,22 @@ impl TerminalActivityFeed {
     pub async fn next_frame(&mut self) -> Result<Option<TerminalActivityFrame>, RpcClientError> {
         read_feed(&mut self.stream, |frame| match frame {
             RpcFrame::TerminalActivity(frame) => Some(*frame),
+            _ => None,
+        })
+        .await
+    }
+}
+
+pub struct SessionHealthFeed {
+    stream: UnixStream,
+    session: SessionId,
+}
+
+impl SessionHealthFeed {
+    pub async fn next_frame(&mut self) -> Result<Option<SessionHealthChanged>, RpcClientError> {
+        let session = self.session;
+        read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::SessionHealthChanged(changed) if changed.session == session => Some(changed),
             _ => None,
         })
         .await
@@ -1120,6 +1195,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rpc_credentials_guarantee_zeroizing_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<RpcCredential>();
+        assert_zeroize_on_drop::<WindowCredential>();
+    }
+
+    #[test]
     fn incompatible_request_layouts_cannot_select_an_operation() {
         let credential = RpcCredential::Host([0; 32]);
         let call = RpcCall::Syscall(Syscall::List { session: None });
@@ -1132,6 +1214,16 @@ mod tests {
         assert!(postcard::from_bytes::<(&str, RpcCredential, RpcCall)>(&current).is_err());
         let decoded: RpcRequest = postcard::from_bytes(&current).unwrap();
         assert!(decoded.is_current());
+        let prior = RpcRequest {
+            revision: FRAME_REVISION - 1,
+            ..decoded
+        };
+        let prior = postcard::to_allocvec(&prior).unwrap();
+        assert!(
+            !postcard::from_bytes::<RpcRequest>(&prior)
+                .unwrap()
+                .is_current()
+        );
     }
 
     #[test]

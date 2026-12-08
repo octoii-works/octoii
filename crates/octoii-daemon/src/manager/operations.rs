@@ -133,6 +133,7 @@ pub(super) async fn send(
         let mut state = state.lock().await;
         let now = clock.now_ms();
         let instance = state.send_target(principal, target, now)?;
+        state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
         if wait {
             state
                 .kernel

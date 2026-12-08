@@ -1,10 +1,11 @@
 use std::{collections::BTreeMap, path::Path, rc::Rc};
 
+use bytes::Bytes;
 use octoii_core::{GateError, ProcPolicy, ProcRecord, SessionId, SessionRecord};
 use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
 use octoii_storage::{
-    InboxEntry, InboxStore, ReadView, StoreError, StoreKey, Volume, VolumeId, VolumeReader,
-    VolumeWriter,
+    InboxEntry, InboxStore, ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter,
+    keys::StoreKey,
 };
 
 use crate::exec_protocol::{ExecAuthority, ExecExit, ExecTarget};
@@ -84,10 +85,12 @@ impl ExecReplicas {
         }))
     }
 
-    pub(super) async fn refresh_session(&self, session: SessionId) -> Result<()> {
+    pub(super) fn prepare_refresh(
+        &self,
+        session: SessionId,
+    ) -> Result<octoii_storage::LocalFuture<'static, std::result::Result<(), StoreError>>> {
         let (volume, store, _) = self.approval_scope(session)?;
-        store.refresh_hub(volume).await?;
-        Ok(())
+        Ok(store.refresh_hub(volume))
     }
 
     pub(super) fn session_ids(&self) -> impl Iterator<Item = SessionId> + '_ {
@@ -126,17 +129,15 @@ pub(crate) struct ExecOrigin {
     pub(crate) action_digest: [u8; 32],
 }
 
-impl StateStore {
+impl ExecReplicas {
     pub(crate) async fn publish_exec_exit(
         &self,
         exit: ExecExit,
         payload: bytes::Bytes,
     ) -> Result<()> {
-        let replicas = self.exec_replicas.as_ref().ok_or(GateError::Unauthorized)?;
-        let volume = replicas.volume(exit.target)?;
+        let volume = self.volume(exit.target)?;
         let key = exit.target.effect_key(exit.authority.lease_epoch);
-        replicas
-            .store
+        self.store
             .enqueue(
                 volume,
                 InboxEntry {
@@ -151,9 +152,9 @@ impl StateStore {
                 Vec::new(),
             )
             .await?;
-        match replicas.store.rebase_inbox(volume, 0).await {
+        match self.store.rebase_inbox(volume, 0).await {
             Err(StoreError::GcPublicationFenced { cutoff_ms }) => {
-                replicas.store.rebase_inbox(volume, cutoff_ms).await?;
+                self.store.rebase_inbox(volume, cutoff_ms).await?;
             }
             result => result?,
         }
@@ -167,33 +168,34 @@ impl StateStore {
         target: ExecTarget,
         claimed: ExecAuthority,
     ) -> Result<ExecOrigin> {
-        let replicas = self.exec_replicas.as_ref().ok_or(GateError::Unauthorized)?;
-        let id = replicas.volume(target)?;
-        let view = replicas.store.open_view(id).await?;
-        let authority: ExecAuthority = from_view(&view, StoreKey::Authority).await?;
+        let id = self.volume(target)?;
+        let view = self.store.open_view(id).await?;
+        let authority: ExecAuthority = decode(&read_row(&view, StoreKey::Authority).await?)?;
         if authority != claimed || authority.lease_epoch != view.cursor().epoch() {
             return Err(GateError::Expired.into());
         }
-        let session = from_view(&view, StoreKey::Meta).await?;
+        let session = super::records::SESSION.decode(&read_row(&view, StoreKey::Meta).await?)?;
         let (launch_epoch, action_digest) =
             super::exec_receipts::remote_launch(&view, target, authority).await?;
         let instance = target.instance;
-        let proc = from_view(&view, StoreKey::Proc(instance.proc_id.0)).await?;
-        let admission: StoredAdmission = from_view(
-            &view,
-            StoreKey::Driver {
-                proc: instance.proc_id.0,
-                key: ADMISSION_KEY,
-            },
-        )
-        .await?;
+        let proc = super::records::PROC
+            .decode(&read_row(&view, StoreKey::Proc(instance.proc_id.0)).await?)?;
+        let admission: StoredAdmission = decode(
+            &read_row(
+                &view,
+                StoreKey::Driver {
+                    proc: instance.proc_id.0,
+                    key: ADMISSION_KEY,
+                },
+            )
+            .await?,
+        )?;
         // The native SDK returns the verified live holder in the fence state
         // when this host asks about another writer. The empty deadline is a
         // probe and cannot match a live lease or perform any mutation.
         let expires_ms =
-            observe_replica_lease(&replicas.store, id, authority.writer, authority.lease_epoch)
-                .await?;
-        let current = replicas.store.open_view(id).await?;
+            observe_replica_lease(&self.store, id, authority.writer, authority.lease_epoch).await?;
+        let current = self.store.open_view(id).await?;
         if current.cursor() != view.cursor() {
             return Err(GateError::Expired.into());
         }
@@ -208,7 +210,9 @@ impl StateStore {
             action_digest,
         })
     }
+}
 
+impl StateStore {
     /// Publish the writer generation only while holding the canonical Session
     /// lease. Ordinary renewals retain both the writer generation and epoch.
     pub(crate) async fn publish_exec_authority(
@@ -278,13 +282,8 @@ pub(super) async fn observe_replica_lease(
     }
 }
 
-async fn from_view<T: serde::de::DeserializeOwned>(
-    view: &impl ReadView,
-    key: StoreKey<'_>,
-) -> Result<T> {
-    let bytes = view
-        .get(&key.encode())
+async fn read_row(view: &impl ReadView, key: StoreKey<'_>) -> Result<Bytes> {
+    view.get(&key.encode())
         .await?
-        .ok_or(GateError::Unauthorized)?;
-    decode(&bytes)
+        .ok_or_else(|| GateError::Unauthorized.into())
 }

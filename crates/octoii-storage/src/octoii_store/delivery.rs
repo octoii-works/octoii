@@ -1,7 +1,9 @@
 use bytes::Bytes;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
-use super::{DaemonWriter, OctoiiStore, StoreKey, Volume, invalid_operation};
+use super::{DaemonWriter, OctoiiStore, Volume, invalid_operation};
+use crate::codec::{VersionedRecord, decode_record, encode_record, tags};
+use crate::keys::StoreKey;
 use crate::{HlcTimestamp, LeaseGuard, ReadView, StoreError, VolumeReader, VolumeWriter, WriteOp};
 
 /// A durable cross-Session message. Receipt of this record is not execution.
@@ -19,6 +21,14 @@ pub struct OutboxMessage {
 pub struct Alarm {
     pub due: HlcTimestamp,
     pub message: OutboxMessage,
+}
+
+impl VersionedRecord for OutboxMessage {
+    const SCHEMA_TAG: u16 = tags::OUTBOX;
+}
+
+impl VersionedRecord for Alarm {
+    const SCHEMA_TAG: u16 = tags::ALARM;
 }
 
 impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
@@ -60,7 +70,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         let Some(wire) = view.get(&source_key).await? else {
             return Ok(false);
         };
-        let message: OutboxMessage = decode(&wire)?;
+        let message: OutboxMessage = decode_record(&wire)?;
         if message.source != source
             || message.dispatch_id != dispatch_id
             || message.source == message.target
@@ -138,7 +148,7 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         let Some(wire) = view.get(&key).await? else {
             return Ok(false);
         };
-        let alarm: Alarm = decode(&wire)?;
+        let alarm: Alarm = decode_record(&wire)?;
         if alarm.message.source != session || alarm.message.dispatch_id != dispatch_id {
             return Err(invalid_operation("alarm does not match its source"));
         }
@@ -245,19 +255,8 @@ fn expect_value(key: Bytes, value: &[u8]) -> WriteOp {
     }
 }
 
-fn encode(value: &impl Serialize) -> Result<Bytes, StoreError> {
-    postcard::to_stdvec(value)
-        .map(Bytes::from)
-        .map_err(|_| invalid_operation("could not encode delivery"))
-}
-
-fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
-    let (value, rest) = postcard::take_from_bytes(bytes)
-        .map_err(|_| invalid_operation("invalid delivery record"))?;
-    if !rest.is_empty() {
-        return Err(invalid_operation("invalid delivery record tail"));
-    }
-    Ok(value)
+fn encode(value: &impl VersionedRecord) -> Result<Bytes, StoreError> {
+    encode_record(value).map(Bytes::from)
 }
 
 #[cfg(test)]

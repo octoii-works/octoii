@@ -9,8 +9,7 @@ use octoii_core::memory::{
 
 use super::*;
 
-const INDEX: &[u8] = b"memory/index/";
-const BODY: &[u8] = b"memory/body/";
+use octoii_storage::keys::{MEMORY_BODY_PREFIX, MEMORY_INDEX_PREFIX, MEMORY_WORKSPACE_REPO_PREFIX};
 const GLOBAL_LIMIT: usize = 64;
 const SCOPED_LIMIT: usize = 128;
 const PIN_LIMIT: usize = 10;
@@ -48,11 +47,19 @@ struct WorkspaceRepo {
     fingerprint: Option<RepoFingerprint>,
 }
 
+impl VersionedRecord for WorkspaceRepo {
+    const SCHEMA_TAG: u16 = 0x100b;
+}
+
 #[derive(Deserialize, Serialize)]
 struct IndexEntry {
     summary: MemorySummary,
     body_bytes: u16,
     body_digest: [u8; 32],
+}
+
+impl VersionedRecord for IndexEntry {
+    const SCHEMA_TAG: u16 = 0x100c;
 }
 
 impl IndexEntry {
@@ -235,7 +242,7 @@ impl StateStore {
             .await?;
         let mut archived = None;
         for &scope in scopes {
-            let key = key(INDEX, self.memory.host, scope, note_id);
+            let key = key(MEMORY_INDEX_PREFIX, self.memory.host, scope, note_id);
             let Some(bytes) = view.get(&key).await? else {
                 continue;
             };
@@ -287,7 +294,12 @@ impl StateStore {
         let volume = Volume::Memory;
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
-        let index_key = key(INDEX, self.memory.host, draft.scope, &draft.id);
+        let index_key = key(
+            MEMORY_INDEX_PREFIX,
+            self.memory.host,
+            draft.scope,
+            &draft.id,
+        );
         let prior = view.get(&index_key).await?;
         let previous = prior
             .as_ref()
@@ -312,7 +324,7 @@ impl StateStore {
                     expect(index_key.clone(), prior.as_deref()),
                     put(index_key, &row)?,
                     WriteOp::Put {
-                        key: key(BODY, self.memory.host, draft.scope, &draft.id),
+                        key: key(MEMORY_BODY_PREFIX, self.memory.host, draft.scope, &draft.id),
                         value: Bytes::copy_from_slice(draft.body.as_bytes()),
                         blobs: Vec::new(),
                     },
@@ -334,7 +346,7 @@ impl StateStore {
         let volume = Volume::Memory;
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
-        let key = key(INDEX, self.memory.host, scope, id);
+        let key = key(MEMORY_INDEX_PREFIX, self.memory.host, scope, id);
         let bytes = view
             .get(&key)
             .await?
@@ -371,7 +383,7 @@ impl StateStore {
         let volume = Volume::Memory;
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
-        let index_key = key(INDEX, self.memory.host, scope, id);
+        let index_key = key(MEMORY_INDEX_PREFIX, self.memory.host, scope, id);
         let Some(bytes) = view.get(&index_key).await? else {
             return Ok(());
         };
@@ -384,7 +396,7 @@ impl StateStore {
                     expect(index_key.clone(), Some(&bytes)),
                     WriteOp::Delete { key: index_key },
                     WriteOp::Delete {
-                        key: key(BODY, self.memory.host, scope, id),
+                        key: key(MEMORY_BODY_PREFIX, self.memory.host, scope, id),
                     },
                 ],
             )
@@ -479,7 +491,7 @@ impl StateStore {
                 {
                     continue;
                 }
-                let index = key(INDEX, self.memory.host, scope, &note.id);
+                let index = key(MEMORY_INDEX_PREFIX, self.memory.host, scope, &note.id);
                 if self
                     .memory
                     .hits
@@ -510,7 +522,7 @@ impl StateStore {
         let view = self.volumes.open_view(volume).await?;
         let page = view
             .scan_prefix(
-                INDEX,
+                MEMORY_INDEX_PREFIX,
                 ScanOrder::Asc,
                 self.memory.after.as_deref(),
                 MAINTENANCE_PAGE,
@@ -536,7 +548,7 @@ impl StateStore {
         let mut writes = Vec::new();
         for (key, previous) in entries {
             if key
-                .strip_prefix(INDEX)
+                .strip_prefix(MEMORY_INDEX_PREFIX)
                 .and_then(|key| key.strip_prefix(b"w"))
                 .is_some_and(|workspace| !workspace.starts_with(&self.memory.host.0))
             {
@@ -595,7 +607,7 @@ fn key(prefix: &[u8], host: HostId, scope: MemoryScope, id: &str) -> Bytes {
 }
 
 fn repo_key(host: HostId, workspace: &WorkspaceRegistration) -> Bytes {
-    let mut key = b"memory/workspace-repo/".to_vec();
+    let mut key = MEMORY_WORKSPACE_REPO_PREFIX.to_vec();
     key.extend_from_slice(&host.0);
     key.extend_from_slice(&workspace.id.0);
     key.into()
@@ -618,7 +630,7 @@ fn decode_index(host: HostId, expected_key: &[u8], bytes: &[u8]) -> Result<Index
     let row: IndexEntry = decode(bytes)?;
     let summary = &row.summary;
     if validate_id(&summary.id).is_err()
-        || key(INDEX, host, summary.scope, &summary.id).as_ref() != expected_key
+        || key(MEMORY_INDEX_PREFIX, host, summary.scope, &summary.id).as_ref() != expected_key
         || !(1..=BODY_LIMIT).contains(&usize::from(row.body_bytes))
     {
         return Err(invalid_store("invalid Memory index entry"));
@@ -627,7 +639,7 @@ fn decode_index(host: HostId, expected_key: &[u8], bytes: &[u8]) -> Result<Index
 }
 
 async fn read_body(view: &impl ReadView, host: HostId, row: &IndexEntry) -> Result<String> {
-    let key = key(BODY, host, row.summary.scope, &row.summary.id);
+    let key = key(MEMORY_BODY_PREFIX, host, row.summary.scope, &row.summary.id);
     let bytes = view
         .get(&key)
         .await?
@@ -646,7 +658,7 @@ async fn scan_scope(
     scope: MemoryScope,
 ) -> Result<Vec<IndexEntry>> {
     let limit = capacity(scope);
-    let prefix = key(INDEX, host, scope, "");
+    let prefix = key(MEMORY_INDEX_PREFIX, host, scope, "");
     let page = view
         .scan_prefix(&prefix, ScanOrder::Asc, None, limit + 1)
         .await?;
@@ -720,13 +732,13 @@ mod tests {
         let workspace = MemoryScope::Workspace(octoii_core::WorkspaceId([3; 16]));
         let repo = MemoryScope::Repo(RepoFingerprint([4; 32]));
         assert_ne!(
-            key(INDEX, first, workspace, "note"),
-            key(INDEX, second, workspace, "note")
+            key(MEMORY_INDEX_PREFIX, first, workspace, "note"),
+            key(MEMORY_INDEX_PREFIX, second, workspace, "note")
         );
         for shared in [MemoryScope::Global, repo] {
             assert_eq!(
-                key(INDEX, first, shared, "note"),
-                key(INDEX, second, shared, "note")
+                key(MEMORY_INDEX_PREFIX, first, shared, "note"),
+                key(MEMORY_INDEX_PREFIX, second, shared, "note")
             );
         }
     }

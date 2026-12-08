@@ -133,7 +133,6 @@ impl ProcManager {
         text: String,
     ) -> Result<octoii_client::rpc::AnchoredDraft> {
         let state = self.state.lock().await;
-        state.ensure_writer()?;
         let proc = state.kernel.proc(target)?;
         if proc.session_id != session || !proc.driver.has_entries() || !proc.state.accepts_input() {
             return Err(WindowError::DraftTargetUnavailable.into());
@@ -143,6 +142,7 @@ impl ProcManager {
             Operation::SendProc(target),
             self.now(),
         )?;
+        state.ensure_session_writer(session)?;
         state.store.record_browser_citation(proc, text).await
     }
 

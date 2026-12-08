@@ -22,7 +22,6 @@ zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
 octoii-storage.workspace = true
-postcard.workspace = true
 ureq = { version = "3.5.2", default-features = false, features = ["rustls"] }
 url = "2"
 

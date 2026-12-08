@@ -24,6 +24,28 @@ pub(in crate::manager) const WORKSPACE: WorkspaceId = WorkspaceId([0x72; 16]);
 const OTHER: WorkspaceId = WorkspaceId([0x73; 16]);
 
 #[test]
+fn browser_port_limits_and_registration_are_per_resident() {
+    let first = PortLeasePool::default();
+    let second = PortLeasePool::default();
+    let mut leases = Vec::new();
+    for port in 8000..8000 + MAX_LEASES as u16 {
+        let mut lease = first.reserve().unwrap();
+        lease.bind(port, 1000).unwrap();
+        leases.push(lease);
+    }
+    assert!(first.reserve().is_err());
+
+    let mut second_lease = second.reserve().unwrap();
+    second_lease.bind(8000, 2000).unwrap();
+    leases.pop();
+    let mut replacement = first.reserve().unwrap();
+    assert!(replacement.bind(8000, 3000).is_err());
+    replacement
+        .bind(8000 + MAX_LEASES as u16 - 1, 3000)
+        .unwrap();
+}
+
+#[test]
 fn independent_peers_enforce_browser_port_scope_and_lifetime() {
     super::super::test_hub::run_native_fixture(|| async {
         Box::pin(verify_port()).await;

@@ -1071,7 +1071,7 @@ mod tests {
             instance_gen: 4,
         };
         let pane = serde_json::from_value(serde_json::json!({
-            "block": { "session_id": session, "id": vec![5; 16] },
+            "block": { "session_id": session, "id": octoii_core::BlockId([5; 16]) },
             "kind": BlockKind::Browser(handle), "owner": owner, "recorded": null,
             "source_cursor": { "volume": vec![1; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![2;32] },
         })).unwrap();

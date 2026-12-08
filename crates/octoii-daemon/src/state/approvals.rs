@@ -7,14 +7,15 @@ use octoii_core::{
 };
 use octoii_runtime::{DeviceApprover, HostClock};
 use octoii_storage::{
-    BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, StoreKey, Volume, VolumeReader,
-    WriteOp,
+    BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, Volume, VolumeReader, WriteOp,
+    keys::StoreKey,
     native::{NativeReadSnapshot, NativeVolumeStore},
 };
 
 use super::{
     ADMISSION_KEY, LEASE_MS, QueuedInput, Result, StateStore, StoredAdmission, decode,
-    exec_authority::observe_replica_lease, host_error, invalid_store, put,
+    encode_record, exec_authority::observe_replica_lease, host_error, invalid_store, put,
+    put_typed, records,
 };
 
 const HEADS: usize = 16;
@@ -104,7 +105,7 @@ impl StateStore {
             .get(&StoreKey::Proc(ticket.target.proc_id.0).encode())
             .await?
             .ok_or(GateError::StaleInstance)?;
-        let proc: ProcRecord = decode(&proc)?;
+        let proc = records::PROC.decode(&proc)?;
         let admission = view
             .get(
                 &StoreKey::Driver {
@@ -186,19 +187,25 @@ impl StateStore {
                 volume,
                 &lease,
                 Some(view.cursor()),
-                vec![WriteOp::ExpectAbsent { key: key.clone() }, put(key, &row)?],
+                vec![
+                    WriteOp::ExpectAbsent { key: key.clone() },
+                    put_typed(key, records::APPROVAL_REQUEST, &row)?,
+                ],
             )
             .await?;
         Ok(ticket)
     }
+}
 
+impl super::SessionStore {
     pub(crate) async fn consume_session_inbox(
         &self,
-        session: SessionId,
-        checkout_generation: impl Fn() -> Option<u64>,
-        eligible: impl Fn(&ApprovalTicket) -> bool,
+        checkout_generation: Option<u64>,
+        eligible: &BTreeSet<octoii_core::ProcInstance>,
+        current: impl AsyncFn() -> bool,
         exits: &mut Vec<super::RemoteExitProjection>,
     ) -> Result<()> {
+        let session = self.session;
         let volume = Volume::Session(session.0);
         let cache = self.volumes.open_view(volume).await?;
         if cache.read_inbox_pending(HEADS).await?.is_empty() {
@@ -240,7 +247,7 @@ impl StateStore {
                     }
                     .encode();
                     if view.get(&key).await?.is_none() {
-                        let value = postcard::to_stdvec(&entry).map_err(host_error)?.into();
+                        let value = records::QUARANTINED_INBOX.encode(&entry)?.into();
                         writes.push(WriteOp::ExpectAbsent { key: key.clone() });
                         writes.push(WriteOp::Put {
                             key,
@@ -257,7 +264,7 @@ impl StateStore {
                 let request = view.get(&request_key(id)).await?;
                 let mut status = ApprovalStatus::Rejected;
                 if let Some(wire) = request {
-                    let request: ApprovalRequest = decode(&wire)?;
+                    let request = records::APPROVAL_REQUEST.decode(&wire)?;
                     let ticket = &request.ticket;
                     if ticket.approver == sender
                         && entry.sender == batch.writer
@@ -271,11 +278,11 @@ impl StateStore {
                         let ready_key = StoreKey::ReadyDelivery(id.0).encode();
                         if !lease_matches(ticket, &lease)
                             || now >= ticket.expires_ms
-                            || checkout_generation() != Some(ticket.checkout_generation)
+                            || checkout_generation != Some(ticket.checkout_generation)
                         {
                             status = ApprovalStatus::Expired;
                         } else if choice == ApprovalChoice::Approve
-                            && eligible(ticket)
+                            && eligible.contains(&ticket.target)
                             && view.get(&decision_key(id)).await?.is_none()
                             && view.get(&ready_key).await?.is_none()
                             && view
@@ -284,17 +291,20 @@ impl StateStore {
                                 .is_none()
                         {
                             status = ApprovalStatus::Accepted;
-                            writes.push(put(decision_key(id), ticket)?);
+                            writes.push(put_typed(
+                                decision_key(id),
+                                records::APPROVAL_TICKET,
+                                ticket,
+                            )?);
                             let ready = OutboxMessage {
                                 dispatch_id: id.0,
                                 source: session.0,
                                 target: session.0,
                                 recipient: ticket.target.proc_id.0,
-                                payload: postcard::to_stdvec(&QueuedInput {
+                                payload: encode_record(&QueuedInput {
                                     target: ticket.target,
                                     text: Some(request.text),
-                                })
-                                .map_err(host_error)?
+                                })?
                                 .into(),
                             };
                             writes.push(WriteOp::ExpectAbsent {
@@ -311,7 +321,7 @@ impl StateStore {
                     signed: entry.payload.to_vec(),
                 };
                 writes.push(WriteOp::ExpectAbsent { key: key.clone() });
-                writes.push(put(key, &receipt)?);
+                writes.push(put_typed(key, records::APPROVAL_RECEIPT, &receipt)?);
                 writes.push(WriteOp::Put {
                     key: StoreKey::ApprovalReceiptIndex {
                         time_ms: now,
@@ -328,6 +338,9 @@ impl StateStore {
                 head_hash: batch.head_hash,
                 batch_digest: batch.batch_digest,
             });
+            if !current().await {
+                return Err(GateError::StaleWorkspace.into());
+            }
             self.volumes
                 .commit(volume, &lease, Some(view.cursor()), writes)
                 .await?;
@@ -335,7 +348,9 @@ impl StateStore {
         }
         Ok(())
     }
+}
 
+impl StateStore {
     pub(crate) async fn verify_approved_dispatch(
         &self,
         delivery: &OutboxMessage,
@@ -349,7 +364,7 @@ impl StateStore {
         let Some(wire) = view.get(&decision_key(id)).await? else {
             return Ok(None);
         };
-        let ticket: ApprovalTicket = decode(&wire)?;
+        let ticket = records::APPROVAL_TICKET.decode(&wire)?;
         if ticket.session != proc.session_id
             || ticket.target != proc.instance()
             || ticket.id != id
@@ -385,7 +400,7 @@ impl StateStore {
         let Some(wire) = view.get(&decision_key(id)).await? else {
             return Ok(false);
         };
-        let ticket: ApprovalTicket = decode(&wire)?;
+        let ticket = records::APPROVAL_TICKET.decode(&wire)?;
         if ticket.id != id
             || ticket.session.0 != delivery.target
             || ticket.volume != self.volumes.volume_id(volume).0
@@ -421,7 +436,7 @@ impl StateStore {
         let (receipt, receipt_wire) = accepted_receipt(view, ticket).await?;
         let mut writes = receipt_ops(receipt, &receipt_wire, ApprovalStatus::Expired)?;
         let key = StoreKey::ReadyDelivery(ticket.id.0).encode();
-        let encoded = postcard::to_stdvec(delivery).map_err(host_error)?;
+        let encoded = encode_record(delivery)?;
         writes.push(WriteOp::ExpectHash {
             key: key.clone(),
             blake3: *blake3::hash(&encoded).as_bytes(),
@@ -448,7 +463,7 @@ pub(crate) async fn settlement(
     let Some(wire) = view.get(&decision_key(id)).await? else {
         return Ok(Vec::new());
     };
-    let ticket: ApprovalTicket = decode(&wire)?;
+    let ticket = records::APPROVAL_TICKET.decode(&wire)?;
     if ticket.id != id || ticket.target != proc.instance() || ticket.session != proc.session_id {
         return Err(invalid_store(
             "approval receipt is outside this Proc dispatch",
@@ -477,7 +492,7 @@ async fn accepted_receipt(
         .get(&key)
         .await?
         .ok_or_else(|| invalid_store("missing accepted approval receipt"))?;
-    let receipt: ApprovalReceipt = decode(&wire)?;
+    let receipt = records::APPROVAL_RECEIPT.decode(&wire)?;
     if receipt.id != ticket.id
         || receipt.sender != ticket.approver
         || receipt.status != ApprovalStatus::Accepted
@@ -501,7 +516,7 @@ fn receipt_ops(
             key: key.clone(),
             blake3: *blake3::hash(prior).as_bytes(),
         },
-        put(key, &receipt)?,
+        put_typed(key, records::APPROVAL_RECEIPT, &receipt)?,
     ])
 }
 

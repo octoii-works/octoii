@@ -37,18 +37,20 @@ impl ProcManager {
                     },
                     ScheduleEdit::Run => ScheduleRequest::Run { session, id },
                 };
-                return self
-                    .state
-                    .lock()
-                    .await
-                    .schedule_command_exact(principal, request, self.now(), Some(&expected))
-                    .await;
+                return super::schedule::dispatch(
+                    self.state.clone(),
+                    principal.clone(),
+                    request,
+                    self.now(),
+                    Some(*expected),
+                )
+                .await;
             }
             SettingsRequest::Status => SettingsReply::Status(
                 self.state
                     .lock()
                     .await
-                    .settings_status(self.started.elapsed().as_secs())
+                    .settings_status(self.now().saturating_sub(self.started_ms) / 1_000)
                     .await?,
             ),
             SettingsRequest::Memory => {
@@ -221,7 +223,7 @@ impl State {
                 .count()
                 .try_into()
                 .unwrap_or(u32::MAX),
-            can_write: !self.read_only,
+            can_write: self.workspace_pending.is_none(),
             client_label: self
                 .local_host_contact()
                 .ok()

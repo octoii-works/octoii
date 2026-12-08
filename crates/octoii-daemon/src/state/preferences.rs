@@ -1,24 +1,30 @@
+use bytes::Bytes;
 use octoii_core::{
     Preferences,
     settings::{PreferenceChange, ProviderKey},
 };
 use octoii_script::config::CheckedConfig;
 use octoii_storage::{ReadView, Volume};
+use octoii_storage::{
+    codec::VersionedRecord,
+    keys::{APPROVED_SCRIPTS_KEY, PREFERENCES_KEY, PROVIDER_KEY_PREFIX},
+};
 use serde::{Deserialize, Serialize};
 
-use super::{Result, StateStore, decode, host_error, put};
-
-const PREFERENCES: &[u8] = b"octoii/preferences/v1";
-const APPROVED_SCRIPTS: &[u8] = b"octoii/approved-scripts/v1";
+use super::{Result, StateStore, decode, host_error, put, put_typed, records};
 
 fn provider_key_path(provider: &str) -> Vec<u8> {
-    format!("octoii/provider-key/v1/{provider}").into_bytes()
+    [PROVIDER_KEY_PREFIX, provider.as_bytes()].concat()
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ApprovedScripts {
     pub(crate) config: CheckedConfig,
     pub(crate) approved_at_ms: u64,
+}
+
+impl VersionedRecord for ApprovedScripts {
+    const SCHEMA_TAG: u16 = 0x100a;
 }
 
 impl StateStore {
@@ -101,7 +107,7 @@ impl StateStore {
             Volume::Secrets,
             vec![octoii_storage::WriteOp::Put {
                 key: provider_key_path(provider).into(),
-                value: key.0.into_bytes().into(),
+                value: Bytes::from_owner(key),
                 blobs: Vec::new(),
             }],
         )
@@ -111,10 +117,10 @@ impl StateStore {
     pub(crate) async fn preferences(&self) -> Result<Preferences> {
         let view = self.volumes.open_view(Volume::Catalog).await?;
         let preferences: Preferences = view
-            .get(PREFERENCES)
+            .get(PREFERENCES_KEY)
             .await?
             .as_deref()
-            .map(decode)
+            .map(|bytes| records::PREFERENCES.decode(bytes))
             .transpose()?
             .unwrap_or_default();
         preferences.validate()?;
@@ -125,7 +131,11 @@ impl StateStore {
         preferences.validate()?;
         self.commit(
             Volume::Catalog,
-            vec![put(PREFERENCES.to_vec().into(), preferences)?],
+            vec![put_typed(
+                Bytes::from_static(PREFERENCES_KEY),
+                records::PREFERENCES,
+                preferences,
+            )?],
         )
         .await
     }
@@ -135,15 +145,19 @@ impl StateStore {
         let lease = self.volumes.acquire_lease(volume, super::LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
         let mut preferences: Preferences = view
-            .get(PREFERENCES)
+            .get(PREFERENCES_KEY)
             .await?
             .as_deref()
-            .map(decode)
+            .map(|bytes| records::PREFERENCES.decode(bytes))
             .transpose()?
             .unwrap_or_default();
         change.apply(&mut preferences);
         preferences.validate()?;
-        let write = put(PREFERENCES.to_vec().into(), &preferences)?;
+        let write = put_typed(
+            Bytes::from_static(PREFERENCES_KEY),
+            records::PREFERENCES,
+            &preferences,
+        )?;
         self.volumes
             .commit(volume, &lease, Some(view.cursor()), vec![write])
             .await?;
@@ -152,10 +166,10 @@ impl StateStore {
 
     pub(crate) async fn approved_scripts(&self) -> Result<Option<ApprovedScripts>> {
         let view = self.volumes.open_view(Volume::Catalog).await?;
-        view.get(APPROVED_SCRIPTS)
+        view.get(APPROVED_SCRIPTS_KEY)
             .await?
             .as_deref()
-            .map(|bytes| serde_json::from_slice(bytes).map_err(host_error))
+            .map(decode)
             .transpose()
     }
 
@@ -171,20 +185,15 @@ impl StateStore {
         config: CheckedConfig,
         approved_at_ms: u64,
     ) -> Result<()> {
-        // Use the same data representation as the approved Snapshot IPC. In
-        // particular script registrations may include JSON-typed picker data.
-        let value = serde_json::to_vec(&ApprovedScripts {
-            config,
-            approved_at_ms,
-        })
-        .map_err(host_error)?;
         self.commit(
             Volume::Catalog,
-            vec![octoii_storage::WriteOp::Put {
-                key: APPROVED_SCRIPTS.to_vec().into(),
-                value: value.into(),
-                blobs: Vec::new(),
-            }],
+            vec![put(
+                Bytes::from_static(APPROVED_SCRIPTS_KEY),
+                &ApprovedScripts {
+                    config,
+                    approved_at_ms,
+                },
+            )?],
         )
         .await
     }

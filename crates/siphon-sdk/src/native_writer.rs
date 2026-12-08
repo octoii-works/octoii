@@ -210,6 +210,7 @@ pub struct NativeVolumeWriter {
     pub(super) handle: NonNull<c_void>,
     abi: Arc<Abi>,
     api: WriteApi,
+    pub(super) hub: bool,
     pub(super) volume: VolumeId,
     pub(super) origin: Weak<Engine>,
 }
@@ -239,7 +240,7 @@ impl Engine {
         if status != OK {
             return Err(decode_error(status, None));
         }
-        self.finish_writer(api, handle, access.volume)
+        self.finish_writer(api, handle, access.volume, false)
     }
 
     /// Enroll an authoritative writer. Every canonical publication uses the selected Hub.
@@ -271,9 +272,9 @@ impl Engine {
             }
         });
         if status != OK {
-            return Err(decode_error(status, None));
+            return Err(decode_error(status, None).for_hub(true));
         }
-        self.finish_writer(api, handle, access.volume)
+        self.finish_writer(api, handle, access.volume, true)
     }
 
     fn finish_writer(
@@ -281,11 +282,13 @@ impl Engine {
         api: WriteApi,
         handle: *mut c_void,
         volume: VolumeId,
+        hub: bool,
     ) -> Result<NativeVolumeWriter, Error> {
         Ok(NativeVolumeWriter {
             handle: NonNull::new(handle).ok_or(Error::Disconnected)?,
             abi: self.abi.clone(),
             api,
+            hub,
             volume,
             origin: Rc::downgrade(self),
         })
@@ -369,9 +372,16 @@ impl NativeVolumeWriter {
                 engine.callbacks.context(),
             )
         };
-        engine.callbacks.finish_submission(id, status)?;
+        let hub = self.hub;
+        engine
+            .callbacks
+            .finish_submission(id, status)
+            .map_err(|error| error.for_hub(hub))?;
         Ok(Box::pin(async move {
-            let wire = receive(receiver).await?.ok_or(Error::Disconnected)?;
+            let wire = receive(receiver)
+                .await
+                .map_err(|error| error.for_hub(hub))?
+                .ok_or(Error::Disconnected)?;
             decode_lease(wire.as_slice()).ok_or(Error::Disconnected)
         }))
     }
@@ -436,9 +446,16 @@ impl NativeVolumeWriter {
                 engine.callbacks.context(),
             )
         };
-        engine.callbacks.finish_submission(id, status)?;
+        let hub = self.hub;
+        engine
+            .callbacks
+            .finish_submission(id, status)
+            .map_err(|error| error.for_hub(hub))?;
         Ok(Box::pin(async move {
-            let wire = receive(receiver).await?.ok_or(Error::Disconnected)?;
+            let wire = receive(receiver)
+                .await
+                .map_err(|error| error.for_hub(hub))?
+                .ok_or(Error::Disconnected)?;
             decode_cursor(wire.as_slice()).ok_or(Error::Disconnected)
         }))
     }
@@ -457,8 +474,17 @@ impl NativeVolumeWriter {
                 engine.callbacks.context(),
             )
         };
-        engine.callbacks.finish_submission(id, status)?;
-        Ok(Box::pin(async move { receive(receiver).await.map(drop) }))
+        let hub = self.hub;
+        engine
+            .callbacks
+            .finish_submission(id, status)
+            .map_err(|error| error.for_hub(hub))?;
+        Ok(Box::pin(async move {
+            receive(receiver)
+                .await
+                .map(drop)
+                .map_err(|error| error.for_hub(hub))
+        }))
     }
 
     pub(super) fn request(
@@ -475,8 +501,14 @@ impl NativeVolumeWriter {
                 return Err(error);
             }
         };
-        engine.callbacks.finish_submission(id, status)?;
-        Ok(Box::pin(receive(receiver)))
+        let hub = self.hub;
+        engine
+            .callbacks
+            .finish_submission(id, status)
+            .map_err(|error| error.for_hub(hub))?;
+        Ok(Box::pin(async move {
+            receive(receiver).await.map_err(|error| error.for_hub(hub))
+        }))
     }
 
     pub fn stage_blob(&self, data: &[u8]) -> Result<StagedBlob, Error> {
@@ -659,6 +691,15 @@ pub(super) fn take<const N: usize>(wire: &mut &[u8]) -> Option<[u8; N]> {
 }
 
 pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
+    structured_error(status, payload).map_or(Error::Status(status), Error::Store)
+}
+
+pub(super) fn structured_error(status: u32, payload: Option<&[u8]>) -> Option<StoreError> {
+    let malformed = || {
+        Some(StoreError::Corrupt {
+            detail: format!("invalid native error payload for status {status}"),
+        })
+    };
     let wire = payload.unwrap_or_default();
     let error = match status {
         6 => StoreError::VolumeTombstoned,
@@ -668,7 +709,7 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
             [0] => FenceState::Unobserved,
             [1, epoch @ ..] => {
                 let Ok(epoch) = epoch.try_into() else {
-                    return Error::Disconnected;
+                    return malformed();
                 };
                 FenceState::NoLease {
                     observed_epoch: Some(u64::from_le_bytes(epoch)),
@@ -676,7 +717,7 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
             }
             [2, lease @ ..] => {
                 let Some(lease) = decode_lease(lease) else {
-                    return Error::Disconnected;
+                    return malformed();
                 };
                 FenceState::Held {
                     holder: lease.holder,
@@ -684,7 +725,7 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
                     expires_hlc: lease.expires_hlc,
                 }
             }
-            _ => return Error::Disconnected,
+            _ => return malformed(),
         }),
         10 => {
             let (current_hash, current_epoch, current_seq) = match wire {
@@ -694,10 +735,10 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
                     let (Some(hash), Some(epoch), Some(sequence)) =
                         (take(&mut wire), take(&mut wire), take(&mut wire))
                     else {
-                        return Error::Disconnected;
+                        return malformed();
                     };
                     if !wire.is_empty() {
-                        return Error::Disconnected;
+                        return malformed();
                     }
                     (
                         Some(hash),
@@ -714,14 +755,14 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
         }
         11 => {
             let Some((kind, key)) = wire.split_first() else {
-                return Error::Disconnected;
+                return malformed();
             };
             let kind = match kind {
                 0 => PreconditionKind::AlreadyExists,
                 1 => PreconditionKind::HashMismatch,
                 2 => PreconditionKind::InboxHeadChanged,
                 3 => PreconditionKind::ArchiveSequenceMismatch,
-                _ => return Error::Disconnected,
+                _ => return malformed(),
             };
             StoreError::PreconditionFailed {
                 kind,
@@ -732,14 +773,14 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
         13 => {
             let mut wire = wire;
             let Some(blob) = super::scan::decode_blob(&mut wire).filter(|_| wire.is_empty()) else {
-                return Error::Disconnected;
+                return malformed();
             };
             StoreError::ColdSegmentUnavailable { blob }
         }
         14 => StoreError::Expired,
         15 => {
             let Ok(bytes) = wire.try_into() else {
-                return Error::Disconnected;
+                return malformed();
             };
             StoreError::GcPublicationFenced {
                 cutoff_ms: u64::from_le_bytes(bytes),
@@ -751,9 +792,9 @@ pub(super) fn decode_error(status: u32, payload: Option<&[u8]>) -> Error {
         17 => StoreError::Unsupported {
             operation: crate::UnsupportedOperation::Sync,
         },
-        _ => return Error::Status(status),
+        _ => return None,
     };
-    error.into()
+    Some(error)
 }
 
 #[cfg(test)]
@@ -1085,6 +1126,10 @@ mod tests {
         store
             .enroll(spec.clone(), access(), Some(&signer_seed))
             .unwrap();
+        assert!(matches!(
+            store.session_volume(spec.id),
+            Err(StoreError::Unauthorized)
+        ));
         store.configure_admin(spec.id, Some(&[7; 32])).unwrap();
         store.open_volume(spec.clone()).await.unwrap();
         store

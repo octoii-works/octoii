@@ -4900,11 +4900,13 @@ dependencies = [
  "jiff-tzdb 0.1.9",
  "octoii-ai",
  "octoii-e2ee",
+ "postcard",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "url",
+ "zeroize",
 ]
 
 [[package]]
@@ -5109,7 +5111,6 @@ dependencies = [
  "octoii-core",
  "octoii-e2ee",
  "octoii-storage",
- "postcard",
  "rand 0.8.8",
  "serde",
  "serde_json",

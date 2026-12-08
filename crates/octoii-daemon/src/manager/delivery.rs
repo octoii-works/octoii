@@ -5,9 +5,12 @@ use octoii_core::{
     CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, ProcState, SessionId,
     SyscallReply,
 };
-use octoii_storage::{Alarm, OutboxMessage, StoreKey};
+use octoii_storage::{
+    Alarm, OutboxMessage,
+    keys::{ALARM_PREFIX, OUTBOX_PREFIX, READY_DELIVERY_PREFIX, StoreKey},
+};
 
-use super::{Result, State, StructuredProc, drivers, host_error};
+use super::{LockedState, Result, State, StructuredProc, drivers, host_error};
 use crate::state::{QueuedInput, decode};
 
 const WAKE_INPUT: &str =
@@ -23,9 +26,9 @@ enum Queue {
 impl Queue {
     fn prefix(self) -> &'static [u8] {
         match self {
-            Self::Alarms => b"alarms/",
-            Self::Outbox => b"outbox/",
-            Self::Ready => b"ready-deliveries/",
+            Self::Alarms => ALARM_PREFIX,
+            Self::Outbox => OUTBOX_PREFIX,
+            Self::Ready => READY_DELIVERY_PREFIX,
         }
     }
 
@@ -63,6 +66,8 @@ impl State {
             .ok_or(GateError::UnknownSession)?;
         let target = self.resolve(principal, target, Operation::SendProc, now_ms)?;
         let destination = self.delivery_target(target)?;
+        self.ensure_session_writer(source)?;
+        self.ensure_session_writer(destination)?;
         if source == destination {
             return Err(
                 GateError::InvalidRequest("queued input requires two Sessions".into()).into(),
@@ -101,6 +106,15 @@ impl State {
         Ok(proc.session_id)
     }
 
+    fn delivery_eligible(&self, session: SessionId) -> std::collections::BTreeSet<ProcInstance> {
+        self.kernel
+            .processes()
+            .filter(|proc| proc.session_id == session)
+            .map(octoii_core::ProcRecord::instance)
+            .filter(|instance| self.delivery_target(*instance).is_ok())
+            .collect()
+    }
+
     pub(super) fn checkout_generation(&self, session: SessionId) -> Result<u64> {
         let session = self
             .kernel
@@ -117,11 +131,10 @@ impl State {
         }
         Ok(workspace.generation)
     }
+}
 
+impl LockedState<'_> {
     pub(super) async fn poll_deliveries(&mut self, now_ms: u64) {
-        if self.read_only {
-            return;
-        }
         let next = self
             .delivery
             .session
@@ -136,19 +149,30 @@ impl State {
             return;
         };
         self.delivery.session = Some(session);
+        if self.ensure_session_writer(session).is_err() {
+            return;
+        }
         let mut exits = Vec::new();
-        let result = self
-            .store
-            .consume_session_inbox(
-                session,
-                || self.checkout_generation(session).ok(),
-                |ticket| {
-                    self.delivery_target(ticket.target)
-                        .is_ok_and(|target| target == session)
-                },
-                &mut exits,
-            )
-            .await;
+        let checkout_generation = self.checkout_generation(session).ok();
+        let eligible = self.delivery_eligible(session);
+        let state = self.state;
+        let result = match self.store.prepare_session_store(session) {
+            Ok(store) => {
+                self.unlocked(store.consume_session_inbox(
+                    checkout_generation,
+                    &eligible,
+                    async || {
+                        let state = state.lock().await;
+                        state.ensure_session_writer(session).is_ok()
+                            && state.checkout_generation(session).ok() == checkout_generation
+                            && state.delivery_eligible(session) == eligible
+                    },
+                    &mut exits,
+                ))
+                .await
+            }
+            Err(error) => Err(error),
+        };
         for exit in exits {
             match self
                 .kernel
@@ -167,28 +191,40 @@ impl State {
             }
         }
         if let Err(error) = result {
+            if !matches!(
+                error,
+                octoii_client::rpc::RpcError::Store(
+                    octoii_storage::StoreError::HeadConflict { .. }
+                )
+            ) {
+                self.session_health.failed(session, &error, now_ms);
+            }
             tracing::debug!(%error, "Session Inbox could not advance");
+            if self.ensure_session_writer(session).is_err() {
+                return;
+            }
         }
         if let Err(error) = self.poll_schedules(session, now_ms).await {
             tracing::debug!(%error, "Session schedules could not advance");
         }
         for queue in [Queue::Alarms, Queue::Outbox, Queue::Ready] {
             if let Err(error) = self.poll_queue(session, queue, now_ms).await {
+                self.session_health.failed(session, &error, now_ms);
                 tracing::debug!(%error, "Proc delivery queue could not advance");
+                if self.ensure_session_writer(session).is_err() {
+                    break;
+                }
             }
         }
     }
-
     async fn poll_queue(&mut self, session: SessionId, queue: Queue, now_ms: u64) -> Result<()> {
         let coordinate = (session, queue);
+        let after = self.delivery.after.get(&coordinate).cloned();
+        let store = self.store.prepare_session_store(session)?;
         let page = self
-            .store
-            .scan_delivery_queue(
-                session,
-                queue.prefix(),
-                self.delivery.after.get(&coordinate).map(Bytes::as_ref),
-            )
+            .unlocked(store.scan_delivery_queue(queue.prefix(), after.as_deref()))
             .await?;
+        self.ensure_session_writer(session)?;
         if let Some(next) = page.next_cursor {
             self.delivery.after.insert(coordinate, next);
         } else {
@@ -207,7 +243,9 @@ impl State {
         }
         Ok(())
     }
+}
 
+impl State {
     async fn handle_queued_entry(
         &mut self,
         session: SessionId,
@@ -228,8 +266,15 @@ impl State {
             }
             Queue::Outbox => {
                 let message: OutboxMessage = decode(value)?;
-                if message.source == session.0 && message.dispatch_id == id {
-                    self.store.relay_input(&message).await?;
+                let target = SessionId(message.target);
+                if message.source == session.0
+                    && message.dispatch_id == id
+                    && self.ensure_session_writer(target).is_ok()
+                    && let Err(error) = self.store.relay_input(&message).await
+                {
+                    // Relay acquires both leases. Its error does not identify
+                    // which of the two volumes failed.
+                    tracing::debug!(%session, %target, %error, "queued input relay deferred");
                 }
             }
             Queue::Ready => {
@@ -283,6 +328,6 @@ fn message(
         source: source.0,
         target: target.0,
         recipient: input.target.proc_id.0,
-        payload: postcard::to_stdvec(&input).map_err(host_error)?.into(),
+        payload: octoii_storage::codec::encode_record(&input)?.into(),
     })
 }

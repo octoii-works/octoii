@@ -7,7 +7,7 @@ use octoii_core::{AccessMode, WorkspaceRegistration};
 use tokio::{
     sync::{mpsc, oneshot},
     task::JoinHandle,
-    time::{MissedTickBehavior, interval, sleep_until},
+    time::{MissedTickBehavior, interval},
 };
 
 use super::*;
@@ -254,7 +254,7 @@ impl ProcManager {
             key,
             _permit: permit,
         };
-        let deadline = Instant::now() + LEASE_LIMIT;
+        let deadline = self.now().saturating_add(LEASE_LIMIT_MS);
         let chrome = tokio::select! {
             result = timeout(OPEN_LIMIT, Chrome::open_scoped(&url, opening.viewport, binding.ports.clone())) => result,
             _ = connection.recv() => return Ok(()),
@@ -290,13 +290,17 @@ impl ProcManager {
         let mut target = opening.target;
         let mut sequence = 1;
         loop {
-            let idle = (Instant::now() + IDLE_LIMIT).min(deadline);
+            let idle = self.now().saturating_add(IDLE_LIMIT_MS).min(deadline);
             let bytes = tokio::select! {
                 bytes = connection.recv() => bytes.map_err(io::Error::other)?,
-                _ = sleep_until(idle) => return Ok(()),
+                _ = self.clock.sleep_until(idle) => return Ok(()),
                 _ = self.wait_browser_policy(&binding) => return Ok(()),
             };
             let Some(bytes) = bytes else { return Ok(()) };
+            if self.now() >= idle {
+                return Ok(());
+            }
+
             let Request {
                 sequence: received,
                 command,
@@ -322,7 +326,7 @@ impl ProcManager {
 
             let result = tokio::select! {
                 result = timeout(ACTION_LIMIT, self.peer_browser_action(&mut chrome, &mut target, &binding, &workspace, command)) => result,
-                _ = sleep_until(deadline) => return Ok(()),
+                _ = self.clock.sleep_until(deadline) => return Ok(()),
                 _ = connection.recv() => return Ok(()),
                 _ = self.wait_browser_policy(&binding) => return Ok(()),
             };

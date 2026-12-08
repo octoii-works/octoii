@@ -72,7 +72,7 @@ impl State {
         let actor = principal.proc_claims().ok_or(GateError::Unauthorized)?;
         self.kernel
             .authorize(principal, Operation::RequestScriptChange, now)?;
-        self.ensure_writer()?;
+        self.ensure_session_writer(actor.session)?;
         if contents
             .as_ref()
             .is_some_and(|contents| contents.len() > EDIT_LIMIT || contents.contains('\0'))

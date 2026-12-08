@@ -113,8 +113,9 @@ impl RpcServer {
                     {
                         tracing::debug!(%error, "could not update power assertion");
                     }
+                    let (wall, monotonic) = octoii_runtime::HostClock::sample_system();
                     if let Some(change) = wake_sample.observe(
-                        std::time::SystemTime::now(), time::Instant::now(), endpoint.interface_addrs(),
+                        wall, monotonic, endpoint.interface_addrs(),
                         native_resume,
                     ) {
                         if let Some(previous) = recovery.take() {

@@ -2,7 +2,7 @@
 
 use super::browser_projection as projection;
 
-use std::{collections::BTreeMap, rc::Rc, time::Duration};
+use std::{collections::BTreeMap, rc::Rc};
 
 use octoii_client::{
     browser::{BrowserCitation, BrowserCommand, BrowserCommandReply, BrowserPane},
@@ -16,7 +16,7 @@ use octoii_core::{
         ObserveOptions, PageState, PageView, normalize_http_url,
     },
 };
-use tokio::{sync::Mutex, time::Instant};
+use tokio::sync::Mutex;
 
 use crate::manager::browser_port::BrowserPort;
 type Result<T> = std::result::Result<T, octoii_client::rpc::RpcError>;
@@ -24,7 +24,7 @@ type Result<T> = std::result::Result<T, octoii_client::rpc::RpcError>;
 use super::WindowService;
 
 const MAX_BROWSERS: usize = 16;
-const EVAL_APPROVAL_TTL: Duration = Duration::from_secs(60);
+const EVAL_APPROVAL_TTL_MS: u64 = 60_000;
 
 pub(super) type BrowserRegistry = BTreeMap<BrowserHandle, Rc<Mutex<BrowserSession>>>;
 
@@ -35,7 +35,7 @@ pub(super) struct BrowserSession {
     target: BrowserTarget,
     state: PageState,
     port: Option<BrowserPort>,
-    eval: Option<([u8; 32], Instant, u64)>,
+    eval: Option<([u8; 32], u64, u64)>,
     ready: bool,
 }
 
@@ -117,7 +117,7 @@ impl WindowService {
                     }
                     if !row.eval.is_some_and(|(approved, until, revision)| {
                         approved == digest
-                            && until > Instant::now()
+                            && until > self.runtime.now()
                             && revision == row.mount.revision
                     }) {
                         return Err(GateError::Browser(BrowserError::EvalApprovalRequired {
@@ -177,7 +177,7 @@ impl WindowService {
                 }
                 row.eval = Some((
                     digest,
-                    Instant::now() + EVAL_APPROVAL_TTL,
+                    self.runtime.now().saturating_add(EVAL_APPROVAL_TTL_MS),
                     row.mount.revision,
                 ));
                 Ok(BrowserReply::Ack)

@@ -1,6 +1,7 @@
 //! Authenticated Settings data and operator requests.
 
 use serde::{Deserialize, Serialize};
+use zeroize::ZeroizeOnDrop;
 
 use crate::{
     AccessMode, HostId, HostProfile, Preferences, ProcBudget, WorkspaceId,
@@ -88,9 +89,15 @@ impl PreferenceChange {
 }
 
 /// The wire carries the actual key to the authenticated resident on a local socket.
-#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(transparent)]
 pub struct ProviderKey(pub String);
+
+impl AsRef<[u8]> for ProviderKey {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
 
 impl std::fmt::Debug for ProviderKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

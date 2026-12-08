@@ -1,10 +1,16 @@
 use std::{
-    collections::BTreeMap, io, num::NonZeroUsize, os::unix::fs::MetadataExt, path::Path,
+    collections::BTreeMap,
+    io,
+    num::NonZeroUsize,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{Arc, Mutex as SyncMutex},
     time::Duration,
 };
 
 use octoii_core::{
-    AccessMode, DriverKind, Gate, HostId, ProcIsolation, ProcState, WorkspaceRegistration,
+    AccessMode, DriverKind, Gate, HostId, ProcIsolation, ProcState, WorkspaceId,
+    WorkspaceRegistration,
 };
 use octoii_e2ee::{DeviceId, ScopeId};
 use octoii_sandbox::{
@@ -20,7 +26,7 @@ use octoii_sandbox::{
 use crate::{
     exec_peer::ExecConnection,
     exec_protocol::{ExecProtocolError, ExecRequest, ExecTarget, OriginFence},
-    state::{ExecOrigin, files},
+    state::{ExecOrigin, ExecReplicas, files},
 };
 
 use crate::manager::{ProcManager, worktrees::RemoteWorktree};
@@ -31,10 +37,56 @@ pub(crate) const MAX_RECORDS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const OUTPUT_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
 const FIRST_REQUEST_LIMIT: Duration = Duration::from_secs(15);
 
-#[derive(Default)]
-pub(crate) struct ExecReceivers(BTreeMap<[u8; 16], ScopeServer>);
+type Scope = Arc<tokio::sync::Mutex<Option<ScopeServer>>>;
 
-struct ScopeServer {
+#[derive(Default)]
+pub(crate) struct ExecReceivers(BTreeMap<[u8; 16], Scope>);
+
+#[derive(Clone, Default)]
+pub(in crate::manager) struct ReceiverWorkspaces(Arc<SyncMutex<BTreeMap<WorkspaceId, usize>>>);
+
+impl ReceiverWorkspaces {
+    pub(in crate::manager) fn is_active(&self, workspace: WorkspaceId) -> bool {
+        self.0
+            .lock()
+            .expect("receiver Workspace lock")
+            .contains_key(&workspace)
+    }
+
+    fn begin(&self, workspace: WorkspaceId) -> ReceiverOperation {
+        *self
+            .0
+            .lock()
+            .expect("receiver Workspace lock")
+            .entry(workspace)
+            .or_default() += 1;
+        ReceiverOperation {
+            workspaces: self.clone(),
+            workspace,
+        }
+    }
+}
+
+struct ReceiverOperation {
+    workspaces: ReceiverWorkspaces,
+    workspace: WorkspaceId,
+}
+
+impl Drop for ReceiverOperation {
+    fn drop(&mut self) {
+        let mut workspaces = self.workspaces.0.lock().expect("receiver Workspace lock");
+        if let std::collections::btree_map::Entry::Occupied(mut entry) =
+            workspaces.entry(self.workspace)
+        {
+            *entry.get_mut() -= 1;
+            if *entry.get() == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+pub(in crate::manager) struct ScopeServer {
     workspace: WorkspaceRegistration,
     writer: HostId,
     writer_generation: u64,
@@ -166,37 +218,57 @@ impl ProcManager {
         request: RemoteRequest,
     ) -> Result<RemoteFrame, RemoteError> {
         let target = fence.target;
-        let mut state = self.state.lock().await;
-        if target.executor != state.kernel.host() {
-            return Err(RemoteError::Unauthorized);
-        }
-        let workspace = state
-            .kernel
-            .workspace(target.workspace)
-            .cloned()
-            .ok_or(RemoteError::Unauthorized)?;
+        let (workspace, replicas, profile, worktrees, exec_exits, operation) = {
+            let state = self.state.lock().await;
+            if target.executor != state.kernel.host() {
+                return Err(RemoteError::Unauthorized);
+            }
+            let workspace = state
+                .kernel
+                .workspace(target.workspace)
+                .filter(|workspace| workspace.generation == target.checkout_generation)
+                .cloned()
+                .ok_or(RemoteError::Unauthorized)?;
+            state
+                .ensure_workspace_writer(workspace.id)
+                .map_err(|_| RemoteError::Unauthorized)?;
+            let replicas = state
+                .store
+                .exec_replicas()
+                .ok_or(RemoteError::Unauthorized)?;
+            let operation = state.receiver_workspaces.begin(workspace.id);
+            (
+                workspace,
+                replicas,
+                state.profile_root.clone(),
+                state.worktrees.clone(),
+                state.exec_exits.clone(),
+                operation,
+            )
+        };
         connection
             .authorize(workspace.id, workspace.generation, AccessMode::Full)
             .map_err(|_| RemoteError::Unauthorized)?;
-        let origin = state
-            .store
-            .observe_exec_origin(target, fence.authority)
-            .await
-            .map_err(|error| {
-                tracing::debug!(%error, "canonical Session does not authorize remote execution");
-                RemoteError::Unauthorized
-            })?;
-        let journal_root = state.profile_root.join("exec-dispatches");
+        let origin = observe_origin(&replicas, fence).await?;
         verify_effect(&fence, &workspace, &origin, &request, self.now())?;
-        if !allows_exec_workspace(&workspace.root, &state.profile_root) {
+        let journal_root = profile.join("exec-dispatches");
+        if !allows_exec_workspace(&workspace.root, &profile) {
             return Err(RemoteError::Unauthorized);
         }
-        if super::pty::workspace_identity(&workspace.root).ok() != Some(workspace.identity) {
-            return Err(RemoteError::Unauthorized);
-        }
-        connection
-            .authorize(workspace.id, workspace.generation, AccessMode::Full)
-            .map_err(|_| RemoteError::Unauthorized)?;
+        let scope = {
+            let mut state = self.state.lock().await;
+            state.exec_receivers.scope(target.volume)?
+        };
+        let mut scope = match scope.clone().try_lock_owned() {
+            Ok(scope) => scope,
+            Err(_) => {
+                let scope = scope.lock_owned().await;
+                // A preceding request may have held this scope across process I/O.
+                self.verify_effect_current(connection, &replicas, fence, &workspace, &request)
+                    .await?;
+                scope
+            }
+        };
         if let RemoteRequest::ReadWorktreeDiff { key, action_digest } = &request {
             let receipt = DispatchLog::read_receipt(
                 &journal_root,
@@ -213,17 +285,14 @@ impl ProcManager {
             {
                 return Err(RemoteError::Unauthorized);
             }
-            let diff = state
-                .worktrees
+            let diff = worktrees
+                .lock()
+                .await
                 .remote_diff(target.instance, key.effect_id, *action_digest)
                 .await
                 .map_err(|error| RemoteError::from(&error.into()))?;
-            if self.now() >= fence.expires_ms {
-                return Err(RemoteError::Unauthorized);
-            }
-            connection
-                .authorize(workspace.id, workspace.generation, AccessMode::Full)
-                .map_err(|_| RemoteError::Unauthorized)?;
+            self.verify_effect_current(connection, &replicas, fence, &workspace, &request)
+                .await?;
             let bytes = postcard::to_stdvec(&diff)
                 .map_err(|_| RemoteError::Invalid("invalid Worktree diff".into()))?;
             return Ok(RemoteFrame::Response {
@@ -252,8 +321,9 @@ impl ProcManager {
             if !launch.context.is_empty() {
                 let snapshot = RemoteWorktree::decode(&launch.context)
                     .map_err(|error| RemoteError::from(&error.into()))?;
-                let (root, directory) = state
-                    .worktrees
+                let mut owned = worktrees.lock().await;
+                let new_checkout = !owned.contains(target.instance);
+                let prepared = owned
                     .prepare_remote(
                         target.instance,
                         &workspace,
@@ -261,50 +331,137 @@ impl ProcManager {
                         key.effect_id,
                         digest,
                     )
+                    .await;
+                drop(owned);
+                let (root, directory) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        if new_checkout
+                            && let Err(error) = worktrees.lock().await.reap(target.instance).await
+                        {
+                            tracing::debug!(%error, "receiver Worktree cleanup deferred");
+                        }
+                        return Err(RemoteError::from(&error.into()));
+                    }
+                };
+                if let Err(error) = self
+                    .verify_effect_current(connection, &replicas, fence, &workspace, &request)
                     .await
-                    .map_err(|error| RemoteError::from(&error.into()))?;
+                {
+                    drop(directory);
+                    if new_checkout
+                        && let Err(error) = worktrees.lock().await.reap(target.instance).await
+                    {
+                        tracing::debug!(%error, "receiver Worktree cleanup deferred");
+                    }
+                    return Err(error);
+                }
                 managed_directory =
                     Some((*blake3::hash(&launch.context).as_bytes(), root, directory));
             }
-            state
-                .exec_exits
+            exec_exits
+                .lock()
+                .await
                 .register(fence)
                 .map_err(|error| RemoteError::from(&error.into()))?;
         }
-        let server = state.exec_receivers.server(
-            &journal_root,
-            workspace.clone(),
-            fence,
-            matches!(&request, RemoteRequest::Stop { .. }),
-        )?;
         let session = AuthenticatedExecSession {
             scope_id: target.volume,
             fencing_epoch: epoch,
         };
-        let managed = managed.get_or_insert_with(|| RemoteExecConnection::new(session));
-        if managed.session() != session {
+        let mut connection_state = managed
+            .take()
+            .unwrap_or_else(|| RemoteExecConnection::new(session));
+        if connection_state.session() != session {
             return Err(RemoteError::Unauthorized);
         }
-        let now = self.now();
-        if now >= fence.expires_ms {
+        let authorize = connection
+            .workspace_authorizer(workspace.id, workspace.generation, AccessMode::Full)
+            .map_err(|_| RemoteError::Unauthorized)?;
+        let clock = self.clock.clone();
+        let (connection_state, reply) = tokio::task::spawn_blocking(move || {
+            // Keep relocation fenced even when the submitting connection closes.
+            let _operation = operation;
+            let reply = tokio::runtime::Handle::current().block_on(async {
+                if super::pty::workspace_identity(&workspace.root).ok() != Some(workspace.identity)
+                {
+                    return Err(RemoteError::Unauthorized);
+                }
+                let server = ScopeServer::server(
+                    &mut scope,
+                    &journal_root,
+                    workspace,
+                    fence,
+                    matches!(request, RemoteRequest::Stop { .. }),
+                )?;
+                authorize().map_err(|_| RemoteError::Unauthorized)?;
+                let now = clock.now_ms();
+                if now >= fence.expires_ms {
+                    return Err(RemoteError::Unauthorized);
+                }
+                // The sandbox reserves the digest and signed approval before
+                // spawning, and owns the child independently of its connection.
+                server
+                    .executor_mut()
+                    .set_managed_directory(managed_directory);
+                let response = server
+                    .handle(
+                        &mut connection_state,
+                        RemoteFrame::Request { id, request },
+                        now,
+                    )
+                    .await
+                    .map_err(|error| RemoteError::from(&error));
+                server.executor_mut().set_managed_directory(None);
+                response
+            });
+            (connection_state, reply)
+        })
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "receiver execution worker stopped");
+            RemoteError::Invalid("receiver execution worker stopped".into())
+        })?;
+        *managed = Some(connection_state);
+        reply
+    }
+
+    async fn verify_effect_current(
+        &self,
+        connection: &ExecConnection,
+        replicas: &ExecReplicas,
+        fence: OriginFence,
+        workspace: &WorkspaceRegistration,
+        request: &RemoteRequest,
+    ) -> Result<(), RemoteError> {
+        let origin = observe_origin(replicas, fence).await?;
+        {
+            let state = self.state.lock().await;
+            if state.kernel.workspace(workspace.id) != Some(workspace) {
+                return Err(RemoteError::Unauthorized);
+            }
+        }
+        if super::pty::workspace_identity(&workspace.root).ok() != Some(workspace.identity) {
             return Err(RemoteError::Unauthorized);
         }
-        // Grant edits can come from a separate local process during the Hub read.
         connection
             .authorize(workspace.id, workspace.generation, AccessMode::Full)
             .map_err(|_| RemoteError::Unauthorized)?;
-        // The inner sandbox checks the exact launch digest and signed approval
-        // before making the durable reservation and spawning the child.
-        server
-            .executor_mut()
-            .set_managed_directory(managed_directory);
-        let reply = server
-            .handle(managed, RemoteFrame::Request { id, request }, now)
-            .await
-            .map_err(|error| RemoteError::from(&error));
-        server.executor_mut().set_managed_directory(None);
-        reply
+        verify_effect(&fence, workspace, &origin, request, self.now())
     }
+}
+
+async fn observe_origin(
+    replicas: &ExecReplicas,
+    fence: OriginFence,
+) -> Result<ExecOrigin, RemoteError> {
+    replicas
+        .observe_exec_origin(fence.target, fence.authority)
+        .await
+        .map_err(|error| {
+            tracing::debug!(%error, "canonical Session does not authorize remote execution");
+            RemoteError::Unauthorized
+        })
 }
 
 fn allows_exec_workspace(root: &Path, profile: &Path) -> bool {
@@ -443,26 +600,42 @@ fn bounded_terminal_size(size: octoii_sandbox::PtySize) -> bool {
 }
 
 impl ExecReceivers {
-    pub(crate) fn refresh(&mut self) {
-        for server in self.0.values_mut() {
-            if let Err(error) = server.server.refresh_owned() {
+    pub(in crate::manager) fn scopes(&self) -> Vec<Scope> {
+        self.0.values().cloned().collect()
+    }
+
+    pub(in crate::manager) fn refresh(scopes: Vec<Scope>) {
+        for scope in scopes {
+            if let Ok(mut scope) = scope.try_lock()
+                && let Some(server) = scope.as_mut()
+                && let Err(error) = server.server.refresh_owned()
+            {
                 tracing::warn!(?error, "could not journal remote Proc completion");
             }
         }
     }
 
-    fn server(
-        &mut self,
+    fn scope(&mut self, id: [u8; 16]) -> Result<Scope, RemoteError> {
+        if !self.0.contains_key(&id) && self.0.len() >= MAX_SCOPES {
+            return Err(RemoteError::Capacity);
+        }
+        Ok(self.0.entry(id).or_default().clone())
+    }
+}
+
+impl ScopeServer {
+    fn server<'a>(
+        slot: &'a mut Option<Self>,
         root: &Path,
         workspace: WorkspaceRegistration,
         fence: OriginFence,
         exact_stop: bool,
-    ) -> Result<&mut Server, RemoteError> {
+    ) -> Result<&'a mut Server, RemoteError> {
         let scope = fence.target.volume;
         let epoch = fence.authority.lease_epoch;
         let writer = fence.authority.writer;
         let writer_generation = fence.authority.writer_generation;
-        if let Some(current) = self.0.get_mut(&scope) {
+        if let Some(current) = slot.as_mut() {
             let fenced = RemoteError::Fenced {
                 current_epoch: current.epoch,
             };
@@ -482,13 +655,10 @@ impl ExecReceivers {
                 if current.server.has_unresolved() {
                     return Err(fenced);
                 }
-                self.0.remove(&scope);
+                *slot = None;
             }
         }
-        if !self.0.contains_key(&scope) {
-            if self.0.len() >= MAX_SCOPES {
-                return Err(RemoteError::Capacity);
-            }
+        if slot.is_none() {
             let opened = || -> octoii_sandbox::Result<_> {
                 files::private_directory(root)?;
                 let paths = PathPolicy::new([workspace.root.clone()])?;
@@ -524,18 +694,15 @@ impl ExecReceivers {
             let authorization =
                 ApprovalGate::new(ScopeId(scope), DeviceId::from_ed25519_bytes(writer.0));
             let server = ManagedExecServer::restore(config, executor, authorization, log, records)?;
-            self.0.insert(
-                scope,
-                ScopeServer {
-                    workspace: workspace.clone(),
-                    writer,
-                    writer_generation,
-                    epoch,
-                    server,
-                },
-            );
+            *slot = Some(Self {
+                workspace,
+                writer,
+                writer_generation,
+                epoch,
+                server,
+            });
         }
-        let session = self.0.get_mut(&scope).expect("scope was opened");
+        let session = slot.as_mut().expect("scope was opened");
         if epoch != session.epoch {
             if exact_stop {
                 session.server.fence_epoch(epoch)?;

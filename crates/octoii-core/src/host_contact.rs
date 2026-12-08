@@ -8,7 +8,7 @@ use std::{
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{AccessMode, HostId};
+use crate::{AccessMode, HostId, canonical::CanonicalEncoder};
 
 const MAX_CONTACT_BYTES: usize = 16 * 1024;
 const MAX_ENDPOINTS: usize = 32;
@@ -136,7 +136,7 @@ impl HostContact {
             return Err(HostContactError::Signature);
         }
         contact.validate()?;
-        let signature = signer.sign(&contact.digest()?).to_bytes();
+        let signature = signer.sign(&contact.digest()).to_bytes();
         contact
             .signature
             .as_flattened_mut()
@@ -152,7 +152,7 @@ impl HostContact {
             .map_err(|_| HostContactError::Signature)?;
         let signature = Signature::from_slice(self.signature.as_flattened())
             .map_err(|_| HostContactError::Signature)?;
-        key.verify_strict(&self.digest()?, &signature)
+        key.verify_strict(&self.digest(), &signature)
             .map_err(|_| HostContactError::Signature)
     }
 
@@ -174,16 +174,43 @@ impl HostContact {
         Ok(contact)
     }
 
-    fn digest(&self) -> Result<[u8; 32], HostContactError> {
-        let fields = serde_json::to_vec(&(
-            self.host_id,
-            &self.profile,
-            &self.endpoints,
-            &self.pinned_endpoint,
-            self.allow_relay,
-            self.issued_ms,
-        ))?;
-        Ok(blake3::derive_key("octoii/v1/host-contact", &fields))
+    fn digest(&self) -> [u8; 32] {
+        let profile = &self.profile;
+        let mut fields = CanonicalEncoder::default();
+        fields.fixed(&self.host_id.0);
+        fields.fixed(&profile.host_id.0);
+        fields.text(&profile.name);
+        fields.text(&profile.os);
+        fields.text(&profile.arch);
+        fields.text_list(&profile.tags);
+        fields.text_list(&profile.repos);
+        fields.discriminant(u8::from(profile.online));
+        fields.discriminant(match profile.ceiling {
+            AccessMode::ReadOnly => 0,
+            AccessMode::Ask => 1,
+            AccessMode::Auto => 2,
+            AccessMode::Full => 3,
+        });
+        fields.fixed(&profile.updated_at_ms.to_be_bytes());
+        fields.len(self.endpoints.len());
+        for endpoint in &self.endpoints {
+            fields.discriminant(match endpoint {
+                EndpointCandidate::Lan(_) => 0,
+                EndpointCandidate::Tailnet(_) => 1,
+                EndpointCandidate::Public(_) => 2,
+                EndpointCandidate::Relay(_) => 3,
+            });
+            match endpoint {
+                EndpointCandidate::Lan(addr)
+                | EndpointCandidate::Tailnet(addr)
+                | EndpointCandidate::Public(addr) => encode_address(&mut fields, addr),
+                EndpointCandidate::Relay(url) => fields.text(url),
+            }
+        }
+        fields.optional_text(self.pinned_endpoint.as_deref());
+        fields.discriminant(u8::from(self.allow_relay));
+        fields.fixed(&self.issued_ms.to_be_bytes());
+        blake3::derive_key("octoii/v2/host-contact", fields.as_bytes())
     }
 
     fn validate(&self) -> Result<(), HostContactError> {
@@ -223,6 +250,23 @@ impl HostContact {
                         || matches!(candidate, EndpointCandidate::Tailnet(_)))
             }
             EndpointCandidate::Relay(url) => self.allow_relay && valid_relay(url),
+        }
+    }
+}
+
+fn encode_address(fields: &mut CanonicalEncoder, address: &SocketAddr) {
+    match address {
+        SocketAddr::V4(address) => {
+            fields.discriminant(4);
+            fields.fixed(&address.ip().octets());
+            fields.fixed(&address.port().to_be_bytes());
+        }
+        SocketAddr::V6(address) => {
+            fields.discriminant(6);
+            fields.fixed(&address.ip().octets());
+            fields.fixed(&address.port().to_be_bytes());
+            fields.fixed(&address.flowinfo().to_be_bytes());
+            fields.fixed(&address.scope_id().to_be_bytes());
         }
     }
 }
@@ -320,6 +364,32 @@ mod tests {
         let mut altered = contact;
         altered.profile.ceiling = AccessMode::Full;
         assert!(matches!(altered.verify(), Err(HostContactError::Signature)));
+    }
+
+    #[test]
+    fn contact_signature_survives_reordered_json_keys() {
+        let signer = SigningKey::from_bytes(&[42; 32]);
+        let contact =
+            HostContact::sign(profile(&signer), vec![], None, false, 10, &signer).unwrap();
+        assert_eq!(
+            hex::encode(contact.digest()),
+            "b26d8c66d445cad46b76ea04e2643c304ca5372f991ef408a5d46a639b72e8aa"
+        );
+        let encoded = contact.encode().unwrap();
+        let fields: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        let reordered = format!(
+            r#"{{"signature":{},"issued_ms":{},"allow_relay":{},"pinned_endpoint":{},"endpoints":{},"profile":{},"host_id":{}}}"#,
+            fields["signature"],
+            fields["issued_ms"],
+            fields["allow_relay"],
+            fields["pinned_endpoint"],
+            fields["endpoints"],
+            fields["profile"],
+            fields["host_id"],
+        );
+        assert_ne!(reordered.as_bytes(), encoded);
+        let decoded = HostContact::decode(reordered.as_bytes()).unwrap();
+        assert_eq!(decoded.digest(), contact.digest());
     }
 
     #[test]

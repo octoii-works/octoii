@@ -85,6 +85,7 @@ const VOLUME_POINT_READ: u64 = 16;
 const VOLUME_MATERIAL_CHAIN: u64 = 32_768;
 const REQUIRED_CAPABILITIES: u64 = SIGNED_HEAD | REF_WATCH | HEAD_VIEW | VOLUME_MATERIAL_CHAIN;
 const OK: u32 = 0;
+const INVALID_ARGUMENT: u32 = 1;
 const ENGINE_CLOSED: u32 = 2;
 const WATCH_CLOSED: u32 = 4;
 const RESYNC_REQUIRED: u32 = 5;
@@ -272,6 +273,84 @@ pub enum Error {
     WatchLagged,
     #[error("the Siphon request ID is exhausted")]
     IdExhausted,
+}
+
+impl Error {
+    fn for_hub(self, hub: bool) -> Self {
+        // ABI v1 uses the same status for disabled sync and for an unavailable
+        // transport. A configured Hub writer or pull can retry the latter.
+        if hub
+            && matches!(
+                self,
+                Self::Store(crate::StoreError::Unsupported {
+                    operation: crate::UnsupportedOperation::Sync
+                })
+            )
+        {
+            return crate::StoreError::Transient {
+                detail: "Siphon Hub synchronization unavailable".into(),
+            }
+            .into();
+        }
+        self
+    }
+}
+
+impl From<Error> for crate::StoreError {
+    fn from(error: Error) -> Self {
+        use io::ErrorKind;
+
+        fn persistence(detail: impl ToString) -> crate::StoreError {
+            crate::StoreError::Persistence {
+                operation: "access native Siphon volume".into(),
+                detail: detail.to_string(),
+            }
+        }
+
+        match error {
+            Error::Store(error) => error,
+            Error::Io(error) => match error.kind() {
+                ErrorKind::PermissionDenied => Self::Unauthorized,
+                ErrorKind::NotFound => Self::NotFound,
+                ErrorKind::InvalidData => Self::Corrupt {
+                    detail: error.to_string(),
+                },
+                ErrorKind::WouldBlock
+                | ErrorKind::Interrupted
+                | ErrorKind::TimedOut
+                | ErrorKind::ResourceBusy
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::NetworkDown
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::HostUnreachable => Self::Transient {
+                    detail: error.to_string(),
+                },
+                _ => persistence(error),
+            },
+            Error::Status(ENGINE_CLOSED) => Self::EngineClosed,
+            Error::DigestMismatch | Error::ArtifactLock => Self::Corrupt {
+                detail: error.to_string(),
+            },
+            Error::WatchLagged => Self::Transient {
+                detail: error.to_string(),
+            },
+            Error::Status(INVALID_ARGUMENT)
+            | Error::Path
+            | Error::AbiVersion(_)
+            | Error::MissingCapabilities
+            | Error::IdExhausted => Self::InvalidOperation {
+                reason: error.to_string(),
+            },
+            #[cfg(any(target_vendor = "apple", siphon_packaged_static))]
+            Error::LinkedSymbol(_) => persistence(error),
+            Error::Status(status) => {
+                writer::structured_error(status, None).unwrap_or_else(|| persistence(error))
+            }
+            Error::Load(_) | Error::Open | Error::Disconnected => persistence(error),
+        }
+    }
 }
 
 struct Abi {
@@ -584,7 +663,7 @@ impl Engine {
         // SAFETY: The engine, scope and writable pointer live for the call.
         let status = unsafe { (self.abi.view_open)(self.handle.as_ptr(), &scope, &mut handle) };
         if status != OK {
-            return Err(Error::Status(status));
+            return Err(writer::decode_error(status, None));
         }
         Ok(HeadView {
             handle: NonNull::new(handle).ok_or(Error::Disconnected)?,
@@ -647,7 +726,7 @@ impl Engine {
         if status != OK {
             // SAFETY: A rejected submission does not invoke callbacks.
             unsafe { drop(Arc::from_raw(context.cast::<WatchSlot>())) };
-            return Err(Error::Status(status));
+            return Err(writer::decode_error(status, None));
         }
         Ok(WatchData {
             id,
@@ -693,7 +772,7 @@ impl NativeVolumeView {
         // SAFETY: View and writable output survive the call.
         let status = unsafe { (self.api.cursor)(self.handle.as_ptr(), &mut wire) };
         if status != OK {
-            return Err(Error::Status(status));
+            return Err(writer::decode_error(status, None));
         }
         Ok(Cursor::new(
             VolumeId(wire.volume),
@@ -799,7 +878,7 @@ impl HeadView {
         // SAFETY: This object owns the native view until the call returns.
         let status = unsafe { (self.abi.view_read)(self.handle.as_ptr(), &mut bytes) };
         if status != OK {
-            return Err(Error::Status(status));
+            return Err(writer::decode_error(status, None));
         }
         Ok(NativeBytes::take(bytes, self.abi.clone()).map(OwnedBytes))
     }
@@ -853,7 +932,7 @@ impl CallbackRegistry {
             return Ok(());
         }
         self.remove(id);
-        Err(Error::Status(status))
+        Err(writer::decode_error(status, None))
     }
 
     fn finish(&self, id: u64, completion: Completion) {
@@ -1025,7 +1104,13 @@ unsafe extern "C" fn watch_update(context: *mut c_void, _id: u64, status: u32, b
     let event = match status {
         OK => bytes.map(NativeWatchEvent::Head).ok_or(Error::Disconnected),
         RESYNC_REQUIRED => Ok(NativeWatchEvent::ResyncRequired),
-        status => Err(Error::Status(status)),
+        status => {
+            let bytes = bytes.map(OwnedBytes);
+            Err(writer::decode_error(
+                status,
+                bytes.as_ref().map(OwnedBytes::as_slice),
+            ))
+        }
     };
     if let Ok(mut sender) = slot.sender.lock()
         && let Err(error) = sender.try_send(event)
@@ -1038,6 +1123,49 @@ unsafe extern "C" fn watch_update(context: *mut c_void, _id: u64, status: u32, b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_storage_errors_preserve_authority_integrity_and_retry_semantics() {
+        use crate::{FenceState, StoreError};
+
+        for (native, storage) in [
+            (writer::decode_error(7, None), StoreError::Unauthorized),
+            (Error::Status(7), StoreError::Unauthorized),
+            (
+                writer::decode_error(9, Some(&[0])),
+                StoreError::EpochFenced(FenceState::Unobserved),
+            ),
+            (Error::Status(ENGINE_CLOSED), StoreError::EngineClosed),
+            (
+                Error::Io(io::ErrorKind::NotFound.into()),
+                StoreError::NotFound,
+            ),
+        ] {
+            assert_eq!(StoreError::from(native), storage);
+        }
+        for native in [Error::DigestMismatch, writer::decode_error(9, Some(&[2]))] {
+            assert!(matches!(
+                StoreError::from(native),
+                StoreError::Corrupt { .. }
+            ));
+        }
+        assert!(matches!(
+            StoreError::from(writer::decode_error(17, None).for_hub(false)),
+            StoreError::Unsupported {
+                operation: crate::UnsupportedOperation::Sync
+            }
+        ));
+        assert!(matches!(
+            StoreError::from(writer::decode_error(17, None).for_hub(true)),
+            StoreError::Transient { .. }
+        ));
+        for kind in [io::ErrorKind::TimedOut, io::ErrorKind::ResourceBusy] {
+            assert!(matches!(
+                StoreError::from(Error::Io(kind.into())),
+                StoreError::Transient { .. }
+            ));
+        }
+    }
 
     #[test]
     fn volume_access_frames_only_v2_rosters_and_complete_xwing_envelopes() {

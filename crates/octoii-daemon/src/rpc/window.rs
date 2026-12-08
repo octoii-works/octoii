@@ -26,7 +26,7 @@ use tokio::{
     io::AsyncReadExt,
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot, watch},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 use super::window_output;
@@ -40,7 +40,7 @@ use crate::{
 };
 
 const DEADLINE: Duration = Duration::from_secs(4);
-const TICKET_TTL: Duration = Duration::from_secs(12);
+const TICKET_TTL_MS: u64 = 12_000;
 const DISPLAY_REQUESTS: usize = 16;
 
 type Result<T> = std::result::Result<T, WindowError>;
@@ -55,7 +55,7 @@ pub(crate) struct WindowService {
 
 struct Ticket {
     key: [u8; 32],
-    expires: Instant,
+    expires: u64,
 }
 
 struct Peer {
@@ -467,7 +467,7 @@ impl WindowService {
         let key = rand::random();
         *self.ticket.borrow_mut() = Some(Ticket {
             key,
-            expires: Instant::now() + TICKET_TTL,
+            expires: self.runtime.now().saturating_add(TICKET_TTL_MS),
         });
         Ok(key)
     }
@@ -478,7 +478,7 @@ impl WindowService {
         }
         let mut ticket = self.ticket.borrow_mut();
         if !ticket.as_ref().is_some_and(|ticket| {
-            Instant::now() < ticket.expires && bool::from(ticket.key.ct_eq(key))
+            self.runtime.now() < ticket.expires && bool::from(ticket.key.ct_eq(key))
         }) {
             return Err(WindowError::Unauthorized);
         }

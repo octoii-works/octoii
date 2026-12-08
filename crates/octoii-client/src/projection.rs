@@ -8,8 +8,12 @@ use octoii_core::{
 };
 use octoii_storage::{
     BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError,
-    StoreKey, Volume, VolumeReader,
+    Volume, VolumeReader,
 };
+
+use octoii_storage::keys::{APPROVAL_RECENT_PREFIX, META_KEY, PROC_PREFIX, StoreKey};
+
+use crate::records::{APPROVAL_RECEIPT, PROC, PROC_ENTRY, PTY_SNAPSHOT, SESSION};
 
 const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
@@ -140,10 +144,10 @@ pub async fn read_session<R: VolumeReader>(
     let mut after = None;
     loop {
         let page = view
-            .scan_prefix(b"procs/", ScanOrder::Asc, after.as_deref(), PROC_PAGE)
+            .scan_prefix(PROC_PREFIX, ScanOrder::Asc, after.as_deref(), PROC_PAGE)
             .await?;
         for (key, value) in page.entries {
-            let proc: ProcRecord = decode(&value)?;
+            let proc = PROC.decode(&value)?;
             if proc.session_id != id || StoreKey::decode(&key) != Some(StoreKey::Proc(proc.id.0)) {
                 return Err(invalid("Proc record is outside its Session or key"));
             }
@@ -181,7 +185,7 @@ pub async fn read_session<R: VolumeReader>(
             if log_proc != proc.id.0 {
                 return Err(invalid("entry is outside its Proc"));
             }
-            let item: ProcEntry = decode(&value)?;
+            let item = PROC_ENTRY.decode(&value)?;
             positions
                 .entry(item.key.clone())
                 .and_modify(|first: &mut u64| *first = (*first).min(seq))
@@ -231,9 +235,9 @@ pub async fn read_approval_activity(
 }
 
 async fn session_record(view: &impl ReadView, id: SessionId) -> Result<SessionRecord, StoreError> {
-    let session: SessionRecord = decode(
+    let session = SESSION.decode(
         &view
-            .get(b"meta")
+            .get(META_KEY)
             .await?
             .ok_or_else(|| invalid("missing Session record"))?,
     )?;
@@ -281,7 +285,7 @@ async fn read_approvals(
 ) -> Result<(Vec<PendingIntent>, Vec<ApprovalReceipt>), StoreError> {
     let page = view
         .scan_prefix(
-            b"approvals/recent/",
+            APPROVAL_RECENT_PREFIX,
             ScanOrder::Desc,
             None,
             APPROVAL_RECEIPT_LIMIT,
@@ -348,7 +352,7 @@ async fn read_receipt(
 }
 
 fn decode_receipt(key: &[u8], value: &[u8]) -> Result<ApprovalReceipt, StoreError> {
-    let receipt: ApprovalReceipt = decode(value)?;
+    let receipt = APPROVAL_RECEIPT.decode(value)?;
     if StoreKey::decode(key)
         != Some(StoreKey::ApprovalReceipt {
             sender: receipt.sender.0,
@@ -374,7 +378,7 @@ pub async fn read_pty_snapshots(
     after: Option<u64>,
 ) -> Result<PtySnapshotPage, StoreError> {
     let key = StoreKey::Proc(instance.proc_id.0).encode();
-    let proc: ProcRecord = decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
+    let proc = PROC.decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
     if proc.session_id != session
         || proc.instance() != instance
         || !matches!(proc.driver, DriverKind::Pty { .. })
@@ -398,7 +402,7 @@ pub async fn read_pty_snapshots(
         let Some(StoreKey::Log { proc, seq }) = StoreKey::decode(&key) else {
             return Err(invalid("invalid settled PTY snapshot key"));
         };
-        let row: PtySnapshot = decode(&value)?;
+        let row = PTY_SNAPSHOT.decode(&value)?;
         if proc != instance.proc_id.0
             || row.target.proc_id != instance.proc_id
             || !PtySnapshot::valid_text(&row.visible_text)
@@ -419,15 +423,6 @@ pub async fn read_pty_snapshots(
         next_after,
         cold_gap,
     })
-}
-
-pub(crate) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, StoreError> {
-    let (row, rest) =
-        postcard::take_from_bytes(value).map_err(|_| invalid("invalid Proc projection record"))?;
-    if !rest.is_empty() {
-        return Err(invalid("trailing data in Proc projection record"));
-    }
-    Ok(row)
 }
 
 #[cfg(test)]
@@ -465,8 +460,10 @@ mod tests {
             value,
             blobs: Vec::new(),
         };
-        let encode = |row: &SessionRecord| Bytes::from(postcard::to_stdvec(row).unwrap());
-        let mut writes = vec![put(StoreKey::Meta, encode(&session))];
+        let mut writes = vec![put(
+            StoreKey::Meta,
+            SESSION.encode(&session).unwrap().into(),
+        )];
         let key = EntryKey {
             run_id: RunId("one".into()),
             entry_id: EntryId("answer".into()),
@@ -500,7 +497,7 @@ mod tests {
             };
             writes.push(put(
                 StoreKey::Proc(proc.id.0),
-                Bytes::from(postcard::to_stdvec(&proc).unwrap()),
+                Bytes::from(PROC.encode(&proc).unwrap()),
             ));
             if number == 8 {
                 let snapshot = PtySnapshot {
@@ -513,7 +510,7 @@ mod tests {
                         proc: proc.id.0,
                         seq: 1,
                     },
-                    postcard::to_stdvec(&snapshot).unwrap().into(),
+                    PTY_SNAPSHOT.encode(&snapshot).unwrap().into(),
                 ));
                 continue;
             }
@@ -532,7 +529,7 @@ mod tests {
                         proc: proc.id.0,
                         seq: revision,
                     },
-                    Bytes::from(postcard::to_stdvec(&item).unwrap()),
+                    Bytes::from(PROC_ENTRY.encode(&item).unwrap()),
                 ));
             }
         }
@@ -612,7 +609,7 @@ mod tests {
                 None,
                 vec![WriteOp::Put {
                     key: StoreKey::Meta.encode(),
-                    value: postcard::to_stdvec(&session).unwrap().into(),
+                    value: SESSION.encode(&session).unwrap().into(),
                     blobs: Vec::new(),
                 }],
             )
@@ -754,7 +751,7 @@ mod tests {
             status: ApprovalStatus::Executed,
             signed: vec![1, 2, 3],
         };
-        let value = postcard::to_stdvec(&receipt).unwrap();
+        let value = APPROVAL_RECEIPT.encode(&receipt).unwrap();
         for (sender, id) in [([3; 32], receipt.id.0), (receipt.sender.0, [4; 16])] {
             let key = StoreKey::ApprovalReceipt { sender, id }.encode();
             assert!(matches!(
@@ -771,7 +768,7 @@ mod tests {
                 id: receipt.id.0,
             }
             .encode(),
-            value: postcard::to_stdvec(receipt).unwrap().into(),
+            value: APPROVAL_RECEIPT.encode(receipt).unwrap().into(),
             blobs: Vec::new(),
         }
     }

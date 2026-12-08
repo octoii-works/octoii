@@ -5,7 +5,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use nix::{
@@ -71,8 +71,8 @@ fn root() -> PathBuf {
     std::env::temp_dir().join(format!("octoii-chromium-{}", geteuid().as_raw()))
 }
 
-pub(super) fn prune_stale() -> io::Result<()> {
-    prune(&root(), CRASH_GRACE)
+pub(super) fn prune_stale(now_ms: u64) -> io::Result<()> {
+    prune(&root(), CRASH_GRACE, Duration::from_millis(now_ms))
 }
 
 fn owned_private(metadata: &Metadata) -> bool {
@@ -85,7 +85,7 @@ fn profile_name(name: &str) -> bool {
     })
 }
 
-fn prune(root: &Path, grace: Duration) -> io::Result<()> {
+fn prune(root: &Path, grace: Duration, now: Duration) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(root) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -123,8 +123,10 @@ fn prune(root: &Path, grace: Duration) -> io::Result<()> {
             || meta.nlink() != 1
             || !meta
                 .modified()
-                .and_then(|at| at.elapsed().map_err(io::Error::other))
-                .is_ok_and(|age| age >= grace)
+                .ok()
+                .and_then(|at| at.duration_since(UNIX_EPOCH).ok())
+                .and_then(|modified| now.checked_sub(modified))
+                .is_some_and(|age| age >= grace)
         {
             continue;
         }
@@ -179,7 +181,9 @@ mod tests {
         drop(lease);
         let unrelated = root.path().join("Default");
         fs::create_dir(&unrelated).unwrap();
-        prune(root.path(), Duration::ZERO).unwrap();
+        let now = Duration::from_millis(octoii_runtime::HostClock::new().now_ms())
+            + Duration::from_secs(1);
+        prune(root.path(), Duration::ZERO, now).unwrap();
         assert!(active.path().is_dir());
         assert!(running.is_dir());
         assert!(unrelated.is_dir());

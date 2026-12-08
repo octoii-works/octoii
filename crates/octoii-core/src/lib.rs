@@ -3,11 +3,13 @@
 pub mod approval;
 pub mod block;
 pub mod browser;
+mod canonical;
 pub mod declarations;
 pub mod driver;
 pub mod entry;
 pub mod gate;
 mod host_contact;
+mod ids;
 pub mod kernel;
 pub mod llm;
 pub mod memory;

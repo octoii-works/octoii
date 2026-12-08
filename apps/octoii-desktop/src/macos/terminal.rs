@@ -613,9 +613,9 @@ mod tests {
 
     fn pane(id: u8) -> octoii_client::rpc::PaneRef {
         serde_json::from_value(serde_json::json!({
-            "block": {"session_id": vec![1; 16], "id": vec![id; 16]},
-            "kind": {"terminal": vec![id; 16]},
-            "owner": {"proc_id": vec![id; 16], "instance_gen": 1},
+            "block": {"session_id": octoii_core::SessionId([1; 16]), "id": octoii_core::BlockId([id; 16])},
+            "kind": {"terminal": octoii_core::ProcId([id; 16])},
+            "owner": {"proc_id": octoii_core::ProcId([id; 16]), "instance_gen": 1},
             "source_cursor": {"volume": vec![1; 16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![0; 32]},
             "recorded": null,
         })).unwrap()

@@ -16,7 +16,7 @@ impl State {
     }
 
     pub(super) fn ensure_writer(&self) -> Result<()> {
-        if self.read_only {
+        if self.workspace_pending.is_some() {
             Err(GateError::Persistence(
                 "a partial local publication requires daemon recovery".into(),
             )
@@ -95,6 +95,17 @@ impl State {
         let instance = record.instance();
         let operation = operation(instance);
         self.kernel.authorize(principal, operation, now_ms)?;
+        if matches!(
+            operation,
+            Operation::SendProc(_)
+                | Operation::ControlProc(_)
+                | Operation::KillProc(_)
+                | Operation::ConfigureProc(_)
+                | Operation::Wake(_)
+        ) && let Some(claims) = principal.proc_claims()
+        {
+            self.ensure_session_writer(claims.session)?;
+        }
         if record.host != self.kernel.host()
             && !matches!(operation, Operation::ReadProc(_) | Operation::KillProc(_))
         {
@@ -127,7 +138,9 @@ impl State {
         }
         Ok(())
     }
+}
 
+impl LockedState<'_> {
     pub(super) async fn call(
         &mut self,
         principal: &CallerPrincipal,
@@ -161,8 +174,10 @@ impl State {
                     return Err(GateError::InvalidTransition.into());
                 }
                 let record = self.kernel.proc(target)?;
+                self.ensure_session_writer(record.session_id)?;
                 self.checkout_generation(record.session_id)?;
-                self.publish(&self.kernel.snapshot(), next).await?;
+                let old = self.kernel.snapshot();
+                self.publish(&old, next).await?;
                 Ok(SyscallReply::Ack)
             }
             Syscall::RequestApproval {
@@ -182,6 +197,7 @@ impl State {
                 }
                 let instance = self.resolve(principal, &target, Operation::SendProc, now_ms)?;
                 let session = self.delivery_target(instance)?;
+                self.ensure_session_writer(session)?;
                 let record = self.kernel.proc(instance)?;
                 let ticket = self
                     .store
@@ -238,6 +254,7 @@ impl State {
                 let instance =
                     self.resolve(principal, &target, Operation::ConfigureProc, now_ms)?;
                 let record = self.kernel.proc(instance)?;
+                self.ensure_session_writer(record.session_id)?;
                 if record.driver != DriverKind::Builtin || record.state != ProcState::Idle {
                     return Err(GateError::Unsupported(
                         "rewind requires an idle Builtin Proc".into(),
@@ -366,7 +383,9 @@ impl State {
             _ => Err(GateError::InvalidRequest("unexpected Proc request routing".into()).into()),
         }
     }
+}
 
+impl State {
     pub(super) async fn register(
         &mut self,
         principal: &CallerPrincipal,
@@ -406,7 +425,7 @@ impl State {
         next.register_workspace(principal, row.clone())?;
         self.pin_memory_repo(&row).await?;
         if let Err(error) = self.store.write_workspaces(&next.snapshot().workspaces) {
-            self.read_only = true;
+            self.workspace_pending = Some(row.id);
             return Err(error);
         }
         self.kernel = next;
@@ -436,17 +455,69 @@ impl State {
         row: &SessionRecord,
         now_ms: u64,
     ) -> Result<()> {
-        self.ensure_writer()?;
+        self.ensure_workspace_writer(row.workspace)?;
+        self.ensure_session_writer(row.id)?;
         let mut next = Kernel::rehydrate(self.kernel.snapshot())?;
         next.create_session(principal, row.clone(), now_ms)?;
         if let Err(error) = self.store.write_session(row).await {
-            self.read_only = true;
+            self.session_health.failed(row.id, &error, now_ms);
             return Err(error);
         }
         self.kernel = next;
         Ok(())
     }
 
+    pub(super) fn stage_bearer(&mut self, credential: &ProcCredentialRecord) -> Result<()> {
+        let instance = credential.claims.instance;
+        let proc = self.kernel.proc(instance)?;
+        if proc.session_id != credential.claims.session
+            || proc.state != ProcState::Starting
+            || self.kernel.is_stopping(instance)
+        {
+            return Err(GateError::InvalidTransition.into());
+        }
+        let digest = credential.digest;
+        if self.bearers.contains_key(&digest) || self.pending_bearers.contains_key(&digest) {
+            return Err(GateError::AlreadyExists.into());
+        }
+        self.pending_bearers.insert(
+            digest,
+            PendingBearer {
+                instance: credential.claims.instance,
+                expires_ms: credential.claims.expires_ms,
+                activated: watch::channel(()).0,
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn activate_bearer(&mut self, credential: &ProcCredentialRecord) -> Result<()> {
+        let instance = credential.claims.instance;
+        let proc = self.kernel.proc(instance)?;
+        if proc.session_id != credential.claims.session
+            || proc.state != ProcState::Running
+            || self.kernel.is_stopping(instance)
+        {
+            return Err(GateError::InvalidTransition.into());
+        }
+        let pending = self
+            .pending_bearers
+            .remove(&credential.digest)
+            .filter(|pending| pending.instance == instance)
+            .ok_or(GateError::StaleInstance)?;
+        self.bearers
+            .insert(credential.digest, credential.claims.clone());
+        pending.activated.send_replace(());
+        Ok(())
+    }
+
+    fn cancel_pending_bearer(&mut self, instance: ProcInstance) {
+        self.pending_bearers
+            .retain(|_, pending| pending.instance != instance);
+    }
+}
+
+impl LockedState<'_> {
     pub(super) async fn spawn(
         &mut self,
         principal: &CallerPrincipal,
@@ -455,7 +526,7 @@ impl State {
         socket: &Path,
         now_ms: u64,
     ) -> Result<SyscallReply> {
-        self.ensure_writer()?;
+        let now_ms = now_ms.max(self.clock.now_ms());
         let sync_snapshots = matches!(entry, Start::SpawnWithPtySnapshots(_));
         if sync_snapshots
             && (!principal.is_human() || !matches!(spec.driver, DriverKind::Pty { .. }))
@@ -468,6 +539,10 @@ impl State {
             now_ms,
         )?;
         let preferences = self.store.preferences().await?;
+        let entrance = entry.entrance();
+        if let Some(session) = principal.proc_claims().map(|claims| claims.session) {
+            self.ensure_session_writer(session)?;
+        }
         let workspace_id = match &entry {
             Start::Fork(destination) => destination.session.workspace,
             _ => {
@@ -483,6 +558,7 @@ impl State {
                     .workspace
             }
         };
+        self.ensure_workspace_writer(workspace_id)?;
         let workspace = self
             .kernel
             .workspace(workspace_id)
@@ -555,6 +631,9 @@ impl State {
             Start::Fork(destination) => Some(destination.session.clone()),
             Start::Existing(_) | Start::SpawnWithPtySnapshots(_) => None,
         };
+        if let Start::Fork(destination) = &entry {
+            self.ensure_session_writer(destination.source)?;
+        }
         let staged = match entry {
             Start::Existing(entrance) => {
                 next.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
@@ -573,6 +652,7 @@ impl State {
         };
         let instance = staged.instance;
         let session = staged.session_id;
+        self.ensure_session_writer(session)?;
         let request = staged.request;
         let registered = next
             .workspace(staged.workspace_id)
@@ -595,153 +675,287 @@ impl State {
             }
             drivers::Continuation::default()
         };
-        let (next, registered) = self
-            .prepare_isolated_workspace(next, instance, registered, &request.isolation)
-            .await?;
-
-        if let Some(launch) = launch {
-            #[cfg(feature = "harnesses")]
-            let mcp = if matches!(
-                request.driver,
-                DriverKind::Acp { .. } | DriverKind::Direct { .. }
-            ) {
-                let token = ProcToken::from_bytes(rand::random());
-                let claims = next.proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?;
-                let program = std::env::current_exe().map_err(host_error)?;
-                let socket = socket.to_str().ok_or_else(|| {
-                    GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
-                })?;
-                let server = octoii_harness_core::McpStdio {
-                    name: "octoii".into(),
-                    command: program,
-                    args: vec!["exec".into(), "--proc-mcp".into()],
-                    environment: BTreeMap::from([
-                        ("OCTOII_SOCK".into(), socket.into()),
-                        ("OCTOII_TOKEN".into(), token.encode_env().with(Clone::clone)),
-                    ]),
-                };
-                Some((digest(&token), claims, server))
-            } else {
-                None
-            };
-            self.persist_start(&old, next, new_session).await?;
-            #[cfg(feature = "harnesses")]
-            let mcp = mcp.map(|(digest, claims, server)| {
-                self.bearers.insert(digest, claims);
-                server
-            });
-            self.structured.insert(
-                instance,
-                drivers::start(
-                    launch,
-                    request,
-                    registered,
-                    admission,
-                    continuation,
-                    #[cfg(feature = "harnesses")]
-                    mcp,
-                ),
-            );
-            self.index.register(instance);
-            return Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()));
-        }
-        let mut launch = pty::spawn_spec(
-            &request.program,
-            &request.args,
-            &registered,
-            request.initial_pty_size,
-            &request.env_overrides,
-        )
-        .map_err(host_error)?;
-        let record = next.proc(instance)?.clone();
-        if sync_snapshots {
-            pty_snapshots::authorize(&request, request.resolved_role.as_deref(), &launch)?;
-        }
-        launch
-            .env
-            .insert("OCTOII_PROC_ID".into(), record.id.to_string().into());
-        launch
-            .env
-            .insert("OCTOII_SESSION_ID".into(), session.to_string().into());
-        let credential = if sync_snapshots {
-            // No managed credentials may reach a program whose display is published.
-            None
-        } else {
-            make_injection(principal, &record, &request, socket, now_ms, &mut launch)?
-        };
-        self.persist_start(&old, next, new_session).await?;
-        let pty::SpawnedPty {
-            manager,
-            handle,
-            id,
-        } = match (&mut self.pty)
-            .spawn(pty::PtyLaunch {
-                spec: launch,
-                sync_snapshots,
-            })
-            .await
-        {
-            Ok(spawned) => spawned,
-            Err(failure) => {
-                self.transition(instance, failure.state, now_ms).await?;
-                return Err(failure.error);
-            }
-        };
-        let events = handle.subscribe_events();
-        let info = handle.info();
-        let state = LocalProcState {
-            instance,
-            pid: info.identity.pid,
-            start_time: info.identity.start_time,
-            holder_gen: manager.holder_generation(),
-            holder_socket_path: self.pty.socket(manager.holder_generation()),
-            terminal_id: id.0,
-        };
-        let mut terminal = HeldTerminal {
-            handle,
-            binding: state,
-            pgid: info.identity.pgid,
-            credential,
-            checkpoint_position: None,
-        };
-        let position = terminal.checkpoint_position();
-        let mut binding = terminal.binding_record();
-        binding.parser = terminal.handle.checkpoint();
-        self.store.write_binding(&binding)?;
-        terminal.checkpoint_position = Some(position);
-        if let Some(credential) = &terminal.credential {
-            self.bearers
-                .insert(credential.digest, credential.claims.clone());
-        }
-        self.terms.insert(instance, terminal);
-        let old = self.kernel.snapshot();
-        let mut next = Kernel::rehydrate(old.clone())?;
-        next.complete_start(instance, admission, now_ms)?;
-        self.publish(&old, next).await?;
-        self.track_terminal(instance, events, now_ms);
-        if let Some(input) = &request.initial_input {
-            let receipt = self
-                .handle(instance)?
-                .send_injected(
-                    InjectorPrincipal::authorized_by_host(),
-                    input,
-                    octoii_term::DeliveryMode::PasteAndEnter {
-                        paste_gap: Duration::from_millis(80),
+        // Publish the exact starting instance before doing anything that can
+        // create checkout state or an OS process.
+        if let Err(error) = self.persist_start(&old, next, new_session).await {
+            if self.session_health.is_degraded(session) {
+                self.local_outcomes.insert(
+                    instance,
+                    health::LocalOutcome {
+                        session,
+                        status: ProcState::Failed {
+                            reason: "start could not be published".into(),
+                        },
+                        reconcile: false,
                     },
-                )
+                );
+            }
+            return Err(error);
+        }
+        let worktrees = self.worktrees.clone();
+        let isolated = matches!(request.isolation, ProcIsolation::Worktree { .. });
+        let mut orphan = None;
+        let mut failure_state = None;
+        let result = async {
+            let checkout = if let ProcIsolation::Worktree { base_ref } = &request.isolation {
+                let source = registered.clone();
+                let service = worktrees.clone();
+                let checkout = self
+                    .unlocked(async move {
+                        service
+                            .lock()
+                            .await
+                            .create(instance, &source, base_ref.as_deref())
+                            .await
+                    })
+                    .await
+                    .map_err(host_error)?;
+                self.check_start(principal, entrance, instance, &registered)?;
+                let old = self.kernel.snapshot();
+                let mut next = old.clone();
+                let proc = next
+                    .processes
+                    .iter_mut()
+                    .find(|row| row.instance() == instance)
+                    .ok_or(GateError::StaleInstance)?;
+                proc.cwd_hint = checkout.root.to_string_lossy().into_owned();
+                self.publish(&old, Kernel::rehydrate(next)?).await?;
+                checkout
+            } else {
+                registered.clone()
+            };
+            self.check_start(principal, entrance, instance, &registered)?;
+            let now_ms = self.clock.now_ms();
+            if let Some(launch) = launch {
+                #[cfg(feature = "harnesses")]
+                let mcp = if matches!(
+                    request.driver,
+                    DriverKind::Acp { .. } | DriverKind::Direct { .. }
+                ) {
+                    let token = ProcToken::from_bytes(rand::random());
+                    let claims = self
+                        .kernel
+                        .proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?;
+                    let program = std::env::current_exe().map_err(host_error)?;
+                    let socket = socket.to_str().ok_or_else(|| {
+                        GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
+                    })?;
+                    let server = octoii_harness_core::McpStdio {
+                        name: "octoii".into(),
+                        command: program,
+                        args: vec!["exec".into(), "--proc-mcp".into()],
+                        environment: BTreeMap::from([
+                            ("OCTOII_SOCK".into(), socket.into()),
+                            ("OCTOII_TOKEN".into(), token.encode_env().with(Clone::clone)),
+                        ]),
+                    };
+                    Some((digest(&token), claims, server))
+                } else {
+                    None
+                };
+                #[cfg(feature = "harnesses")]
+                let mcp = mcp.map(|(digest, claims, server)| {
+                    self.bearers.insert(digest, claims);
+                    server
+                });
+                self.structured.insert(
+                    instance,
+                    drivers::start(
+                        launch,
+                        request,
+                        checkout,
+                        admission,
+                        continuation,
+                        #[cfg(feature = "harnesses")]
+                        mcp,
+                    ),
+                );
+                self.index.register(instance);
+                return Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()));
+            }
+            let mut launch = pty::spawn_spec(
+                &request.program,
+                &request.args,
+                &checkout,
+                request.initial_pty_size,
+                &request.env_overrides,
+            )
+            .map_err(host_error)?;
+            let record = self.kernel.proc(instance)?.clone();
+            if sync_snapshots {
+                pty_snapshots::authorize(&request, request.resolved_role.as_deref(), &launch)?;
+            }
+            launch
+                .env
+                .insert("OCTOII_PROC_ID".into(), record.id.to_string().into());
+            launch
+                .env
+                .insert("OCTOII_SESSION_ID".into(), session.to_string().into());
+            let credential = if sync_snapshots {
+                // No managed credentials may reach a program whose display is published.
+                None
+            } else {
+                make_injection(principal, &record, &request, socket, now_ms, &mut launch)?
+            };
+            if let Some(credential) = &credential {
+                self.stage_bearer(credential)?;
+            }
+            let pty = self.pty.clone();
+            let spawned = self
+                .unlocked(async move {
+                    let mut pty = pty.lock().await;
+                    let spawned = (&mut *pty)
+                        .spawn(pty::PtyLaunch {
+                            spec: launch,
+                            sync_snapshots,
+                        })
+                        .await?;
+                    let socket = pty.socket(spawned.manager.holder_generation());
+                    Ok::<_, pty::PtyLaunchFailure>((spawned, socket))
+                })
                 .await;
-            if !matches!(receipt, Ok(octoii_term::SendOutcome::Written)) {
-                return Err(GateError::Driver(format!(
-                    "Proc {} started but initial input was not confirmed",
-                    record.display_ref
-                ))
-                .into());
+            let (
+                pty::SpawnedPty {
+                    manager,
+                    handle,
+                    id,
+                },
+                holder_socket_path,
+            ) = match spawned {
+                Ok(spawned) => spawned,
+                Err(failure) => {
+                    failure_state = Some(failure.state);
+                    return Err(failure.error);
+                }
+            };
+            orphan = Some(handle.clone());
+            let events = handle.subscribe_events();
+            let info = handle.info();
+            let state = LocalProcState {
+                instance,
+                pid: info.identity.pid,
+                start_time: info.identity.start_time,
+                holder_gen: manager.holder_generation(),
+                holder_socket_path,
+                terminal_id: id.0,
+            };
+            let mut terminal = HeldTerminal {
+                handle,
+                binding: state,
+                pgid: info.identity.pgid,
+                credential,
+                checkpoint_position: None,
+            };
+            let position = terminal.checkpoint_position();
+            let mut binding = terminal.binding_record();
+            let handle = terminal.handle.clone();
+            let path = self.store.binding_path(instance.proc_id);
+            self.check_start(principal, entrance, instance, &registered)?;
+            self.unlocked(tokio::task::spawn_blocking(move || {
+                binding.parser = handle.checkpoint();
+                StateStore::write_binding_at(&path, &binding)
+            }))
+            .await
+            .map_err(host_error)??;
+            self.check_start(principal, entrance, instance, &registered)?;
+            let old = self.kernel.snapshot();
+            let mut next = self.kernel.clone();
+            next.complete_start(instance, admission, self.clock.now_ms())?;
+            self.publish(&old, next).await?;
+            terminal.checkpoint_position = Some(position);
+            if let Some(credential) = &terminal.credential {
+                self.activate_bearer(credential)?;
+            }
+            let handle = terminal.handle.clone();
+            self.terms.insert(instance, terminal);
+            let now_ms = self.clock.now_ms();
+            self.track_terminal(instance, events, now_ms);
+            orphan = None;
+            failure_state = Some(ProcState::Running);
+            if let Some(input) = &request.initial_input {
+                let receipt = self.unlocked(deliver(&handle, input)).await;
+                if !receipt.is_ok_and(|receipt| receipt == SendReceipt::Written) {
+                    return Err(GateError::Driver(format!(
+                        "Proc {} started but initial input was not confirmed",
+                        record.display_ref
+                    ))
+                    .into());
+                }
+            }
+            let now_ms = self.clock.now_ms();
+            self.refresh(instance, now_ms).await?;
+            Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()))
+        }
+        .await;
+
+        if let Err(error) = &result
+            && failure_state != Some(ProcState::Running)
+        {
+            self.cancel_pending_bearer(instance);
+            let final_state = match orphan {
+                Some(handle) => match self
+                    .unlocked(handle.kill(
+                        ControlPrincipal::authorized_by_host(),
+                        Duration::from_secs(1),
+                    ))
+                    .await
+                {
+                    Ok(receipt) => ProcState::Exited {
+                        code: receipt.exit.code,
+                    },
+                    Err(error) => {
+                        tracing::warn!(%error, proc = %instance.proc_id, "uncommitted PTY termination could not be verified");
+                        ProcState::Unknown
+                    }
+                },
+                None => failure_state.unwrap_or_else(|| ProcState::Failed {
+                    reason: error.to_string(),
+                }),
+            };
+            if isolated && final_state != ProcState::Unknown {
+                let cleanup = self
+                    .unlocked(async move { worktrees.lock().await.reap(instance).await })
+                    .await;
+                if let Err(error) = cleanup {
+                    tracing::debug!(%error, proc = %instance.proc_id, "aborted Worktree cleanup deferred");
+                }
+            }
+            if let Err(error) = self
+                .finish_local_outcome(instance, final_state, false)
+                .await
+            {
+                tracing::debug!(%error, proc = %instance.proc_id, "launch outcome publication deferred");
             }
         }
-        self.refresh(instance, now_ms).await?;
-        Ok(SyscallReply::Spawned(self.kernel.proc(instance)?.clone()))
+        result
     }
 
+    fn check_start(
+        &self,
+        principal: &CallerPrincipal,
+        entrance: ExecutorEntrance,
+        instance: ProcInstance,
+        workspace: &WorkspaceRegistration,
+    ) -> Result<()> {
+        let now = self.clock.now_ms();
+        self.kernel
+            .authorize(principal, Operation::CreateExecutor(entrance), now)?;
+        let record = self.kernel.proc(instance)?;
+        self.ensure_session_writer(record.session_id)?;
+        if self.kernel.is_stopping(instance) || record.state != ProcState::Starting {
+            return Err(GateError::Stopping.into());
+        }
+        if self.kernel.workspace(workspace.id) != Some(workspace)
+            || self.kernel.policy(instance)?.checkout_generation != workspace.generation
+            || pty::workspace_identity(&workspace.root).map_err(host_error)? != workspace.identity
+        {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        Ok(())
+    }
+}
+
+impl State {
     async fn provider_continuation(
         &self,
         principal: &CallerPrincipal,
@@ -847,13 +1061,19 @@ impl State {
         next: Kernel,
         session: Option<SessionRecord>,
     ) -> Result<()> {
-        if let Some(session) = session
-            && let Err(error) = self.store.write_session(&session).await
-        {
-            self.read_only = true;
-            return Err(error);
+        if let Some(session) = session {
+            // The new Session becomes visible as soon as its catalog row is durable.
+            if let Err(error) = self.store.write_session(&session).await {
+                self.session_health
+                    .failed(session.id, &error, self.clock.now_ms());
+                return Err(error);
+            }
+            let mut current = old.clone();
+            current.sessions.push(session);
+            self.kernel = Kernel::rehydrate(current)?;
         }
-        self.publish(old, next).await
+        let published = self.kernel.snapshot();
+        self.publish(&published, next).await
     }
 
     pub(super) async fn complete_structured_start(
@@ -933,7 +1153,7 @@ impl State {
         fresh: bool,
         attachments: Option<Arc<RunAttachments>>,
     ) -> Result<()> {
-        self.ensure_writer()?;
+        self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
         }
@@ -1004,10 +1224,27 @@ impl State {
         let artifact_bytes = attachments
             .as_deref()
             .map_or_else(Vec::new, RunAttachments::artifact_bytes);
-        let dispatch = self
+        let dispatch = match self
             .store
             .reserve_dispatch(record, text, delivery, generation, &artifact_bytes)
-            .await?;
+            .await
+        {
+            Ok(dispatch) => dispatch,
+            Err(error) => {
+                self.session_health.failed(session_id, &error, now_ms);
+                if self.session_health.is_degraded(session_id) {
+                    self.local_outcomes.insert(
+                        instance,
+                        health::LocalOutcome {
+                            session: session_id,
+                            status: ProcState::Idle,
+                            reconcile: true,
+                        },
+                    );
+                }
+                return Err(error);
+            }
+        };
         if let Some(binding) = record.provider_binding.clone() {
             self.kernel.set_provider_binding(
                 instance,
@@ -1023,11 +1260,19 @@ impl State {
                 self.kernel
                     .proc_claims(instance, now_ms.saturating_add(5 * 60 * 1000))?,
             ),
-            socket: self.tool_socket.clone(),
             clock: self.clock.clone(),
         };
-        self.transition(instance, ProcState::Running, now_ms)
-            .await?;
+        if let Err(error) = self.transition(instance, ProcState::Running, now_ms).await {
+            self.local_outcomes.insert(
+                instance,
+                health::LocalOutcome {
+                    session: session_id,
+                    status: ProcState::Idle,
+                    reconcile: true,
+                },
+            );
+            return Err(error);
+        }
         let approval = dispatch.approved_until.map(|_| ApprovalDispatchGate {
             state: self.tool_state.clone(),
             session: session_id,
@@ -1073,7 +1318,9 @@ impl State {
         );
         Ok(())
     }
+}
 
+impl LockedState<'_> {
     pub(super) async fn stop(
         &mut self,
         principal: &CallerPrincipal,
@@ -1081,8 +1328,21 @@ impl State {
         cascade: Cascade,
         now_ms: u64,
     ) -> Result<SyscallReply> {
-        self.ensure_writer()?;
         let instance = self.resolve(principal, target, Operation::KillProc, now_ms)?;
+        self.stop_exact(principal, instance, cascade, now_ms).await
+    }
+
+    pub(super) async fn stop_exact(
+        &mut self,
+        principal: &CallerPrincipal,
+        instance: ProcInstance,
+        cascade: Cascade,
+        now_ms: u64,
+    ) -> Result<SyscallReply> {
+        self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
+        if let Some(claims) = principal.proc_claims() {
+            self.ensure_session_writer(claims.session)?;
+        }
         let old = self.kernel.snapshot();
         let mut next = Kernel::rehydrate(old.clone())?;
         let accepted = next.begin_stop(principal, instance, cascade, now_ms)?;
@@ -1094,85 +1354,211 @@ impl State {
                 .into());
             }
         }
+        if accepted
+            .iter()
+            .any(|instance| self.local_stops.contains(instance))
+        {
+            return Err(GateError::Stopping.into());
+        }
         self.publish(&old, next).await?;
+        let mut jobs = Vec::new();
+        for instance in accepted {
+            self.cancel_pending_bearer(instance);
+            self.local_stops.insert(instance);
+            self.bearers.retain(|_, claims| claims.instance != instance);
+            let structured = self.structured.remove(&instance);
+            let record = self.kernel.proc(instance)?.clone();
+            let session = record.session_id;
+            let builtin = record.driver == DriverKind::Builtin;
+            let journal = if structured.is_some() {
+                self.store.prepare_session_store(session).map(Some)
+            } else {
+                Ok(None)
+            };
+            let term = self.terms.get(&instance).map(|term| term.handle.clone());
+            jobs.push(async move {
+                let had_driver = structured.is_some();
+                if builtin {
+                    match structured {
+                        Some(StructuredProc::Starting { task, .. }) => task.cancel().await,
+                        Some(StructuredProc::Running { task, .. }) => task.cancel().await,
+                        _ => {}
+                    }
+                } else {
+                    drop(structured);
+                }
+                let (status, error) = if let Some(handle) = term {
+                    match handle
+                        .kill(
+                            ControlPrincipal::authorized_by_host(),
+                            Duration::from_secs(1),
+                        )
+                        .await
+                    {
+                        Ok(receipt) => (
+                            ProcState::Exited {
+                                code: receipt.exit.code,
+                            },
+                            None,
+                        ),
+                        Err(error) => (ProcState::Unknown, Some(host_error(error))),
+                    }
+                } else if had_driver && builtin {
+                    (ProcState::Exited { code: None }, None)
+                } else {
+                    (ProcState::Unknown, None)
+                };
+                let reconciled = match journal {
+                    Ok(Some(store)) => store.reconcile_dispatch(&record).await,
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                (instance, session, status, error, reconciled)
+            });
+        }
+        let completed = self.unlocked(futures_util::future::join_all(jobs)).await;
         let mut stopped = Vec::new();
         let mut failure = None;
-        for instance in accepted {
-            match self.stop_local_instance(instance, now_ms).await {
+        for (instance, session, status, effect_error, reconciled) in completed {
+            self.local_stops.remove(&instance);
+            if let Err(error) = reconciled {
+                let now = self.clock.now_ms();
+                self.session_health.failed(session, &error, now);
+                self.local_outcomes.insert(
+                    instance,
+                    health::LocalOutcome {
+                        session,
+                        status,
+                        reconcile: true,
+                    },
+                );
+                failure.get_or_insert(error);
+                continue;
+            }
+            let result = self.finish_local_outcome(instance, status, false).await;
+            match result {
                 Ok(true) => stopped.push(instance),
-                Ok(false) => (),
+                Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(proc = %instance.proc_id, %error, "could not confirm Proc termination");
                     failure.get_or_insert(error);
                 }
             }
+            if let Some(error) = effect_error {
+                failure.get_or_insert(error);
+            }
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(SyscallReply::Stopped(stopped)),
-        }
+        failure.map_or(Ok(SyscallReply::Stopped(stopped)), Err)
     }
+}
 
-    async fn stop_local_instance(&mut self, instance: ProcInstance, now_ms: u64) -> Result<bool> {
-        if let Some(proc) = self.structured.remove(&instance) {
-            let builtin = self.kernel.proc(instance)?.driver == DriverKind::Builtin;
-            if builtin {
-                match proc {
-                    StructuredProc::Starting { task, .. } => task.cancel().await,
-                    StructuredProc::Running { task, .. } => task.cancel().await,
-                    StructuredProc::Idle(_) => {}
-                }
-            } else {
-                drop(proc);
-            }
-            self.store
-                .reconcile_dispatch(self.kernel.proc(instance)?)
-                .await?;
-            if builtin {
-                self.transition(instance, ProcState::Exited { code: None }, now_ms)
+impl State {
+    pub(super) async fn finish_local_outcome(
+        &mut self,
+        instance: ProcInstance,
+        status: ProcState,
+        reconcile_dispatch: bool,
+    ) -> Result<bool> {
+        let proc = self.kernel.proc(instance)?;
+        if proc.state.is_terminal() {
+            self.local_outcomes.remove(&instance);
+            return Ok(matches!(proc.state, ProcState::Exited { .. }));
+        }
+        let session = proc.session_id;
+        let now = self.clock.now_ms();
+        let result = async {
+            self.ensure_session_writer(session)?;
+            if reconcile_dispatch {
+                self.store
+                    .reconcile_dispatch(self.kernel.proc(instance)?)
                     .await?;
-                return Ok(true);
+            }
+            self.transition(instance, status.clone(), now).await
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.local_outcomes.remove(&instance);
+                Ok(matches!(status, ProcState::Exited { .. }))
+            }
+            Err(error) => {
+                self.session_health.failed(session, &error, now);
+                self.local_outcomes.insert(
+                    instance,
+                    health::LocalOutcome {
+                        session,
+                        status,
+                        reconcile: reconcile_dispatch,
+                    },
+                );
+                Err(error)
             }
         }
-        if let Some(term) = self.terms.get(&instance) {
-            let receipt = term
-                .handle
-                .kill(
-                    ControlPrincipal::authorized_by_host(),
-                    Duration::from_secs(1),
-                )
-                .await;
-            match receipt {
-                Ok(receipt) => {
-                    self.transition(
-                        instance,
-                        ProcState::Exited {
-                            code: receipt.exit.code,
-                        },
-                        now_ms,
-                    )
-                    .await?;
-                    return Ok(true);
-                }
-                Err(error) => {
-                    self.transition(instance, ProcState::Unknown, now_ms)
-                        .await?;
-                    return Err(host_error(error));
-                }
-            }
-        }
-        self.transition(instance, ProcState::Unknown, now_ms)
-            .await?;
-        // The remote provider may have performed an external effect before
-        // its local task was cancelled. Preserve that unresolved outcome.
-        Ok(false)
     }
 
     pub(super) async fn publish(&mut self, old: &KernelSnapshot, next: Kernel) -> Result<()> {
-        if let Err(error) = self.store.write_procs(old, &next.snapshot()).await {
-            self.read_only = true;
-            return Err(error);
+        let snapshot = next.snapshot();
+        let writes = StateStore::proc_writes(old, &snapshot)?;
+        for (session, _) in &writes {
+            self.ensure_session_writer(*session)?;
         }
+        let mut committed = Vec::new();
+        for (session, ops) in writes {
+            match self.store.write_session_procs(session, ops).await {
+                Ok(epoch) => {
+                    committed.push(session);
+                    self.session_health.healthy(session, epoch);
+                }
+                Err(error) => {
+                    self.session_health
+                        .failed(session, &error, self.clock.now_ms());
+                    // A cascade can span volumes. Apply the committed prefix and
+                    // leave the failed volume for verified head recovery.
+                    let mut partial = old.clone();
+                    partial.next_display = snapshot.next_display;
+                    for session in committed {
+                        if partial.sessions.iter().all(|row| row.id != session)
+                            && let Some(row) = next.session(session)
+                        {
+                            partial.sessions.push(row.clone());
+                        }
+                        let processes = snapshot
+                            .processes
+                            .iter()
+                            .filter(|row| row.session_id == session)
+                            .cloned()
+                            .collect::<Vec<_>>();
+                        let instances = processes
+                            .iter()
+                            .map(ProcRecord::instance)
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let rows = crate::state::SessionProcs {
+                            processes,
+                            policies: snapshot
+                                .policies
+                                .iter()
+                                .filter(|row| instances.contains(&row.instance))
+                                .cloned()
+                                .collect(),
+                            stopping: snapshot
+                                .stopping
+                                .iter()
+                                .filter(|row| instances.contains(row))
+                                .copied()
+                                .collect(),
+                            next_display: snapshot.next_display,
+                        };
+                        super::health::replace_session_procs(&mut partial, session, rows);
+                    }
+                    self.install_published_kernel(old, Kernel::rehydrate(partial)?);
+                    return Err(error);
+                }
+            }
+        }
+        self.install_published_kernel(old, next);
+        Ok(())
+    }
+
+    pub(super) fn install_published_kernel(&mut self, old: &KernelSnapshot, next: Kernel) {
         if self.changes.receiver_count() != 0 {
             let previous = old
                 .processes
@@ -1188,12 +1574,12 @@ impl State {
             }
         }
         self.kernel = next;
+        self.update_active_local_procs();
         self.idle_since.retain(|instance, _| {
             self.kernel
                 .proc(*instance)
                 .is_ok_and(|row| row.state == ProcState::Idle)
         });
-        Ok(())
     }
 
     pub(super) async fn transition(
@@ -1202,7 +1588,7 @@ impl State {
         status: ProcState,
         now_ms: u64,
     ) -> Result<()> {
-        self.ensure_writer()?;
+        self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
         if self.kernel.proc(instance)?.state == status {
             return Ok(());
         }
@@ -1213,13 +1599,19 @@ impl State {
     }
 
     pub(super) async fn refresh(&mut self, instance: ProcInstance, now_ms: u64) -> Result<()> {
+        if self.local_stops.contains(&instance)
+            || self.local_outcomes.contains_key(&instance)
+            || self
+                .ensure_session_writer(self.kernel.proc(instance)?.session_id)
+                .is_err()
+        {
+            return Ok(());
+        }
         if let Some(proc) = self.structured.remove(&instance) {
             return self.refresh_structured(instance, proc, now_ms).await;
         }
         let record = self.kernel.proc(instance)?;
-        if !self.read_only
-            && let Some(term) = self.terms.get(&instance)
-        {
+        if let Some(term) = self.terms.get(&instance) {
             let background_at =
                 (!self.viewers.keys().any(|(target, _)| *target == instance)).then_some(now_ms);
             while let Some(screen) = term.handle.screen_observation() {
@@ -1252,10 +1644,10 @@ impl State {
     ) -> Result<SyscallReply> {
         use octoii_core::PtySnapshotReceipt;
 
-        self.ensure_writer()?;
         if !principal.is_human() {
             return Err(GateError::Unauthorized.into());
         }
+        self.ensure_session_writer(self.kernel.proc(target)?.session_id)?;
         self.refresh(target, now_ms).await?;
         let record = self.kernel.proc(target)?;
         let text = if let Some(term) = self.terms.get(&target) {
@@ -1288,11 +1680,21 @@ impl State {
                 return match task.finish().await.and_then(|result| result) {
                     Ok((session, caps)) => {
                         admission.caps = caps;
-                        self.complete_structured_start(instance, session, admission, input, now_ms)
-                            .await
+                        let result = self
+                            .complete_structured_start(instance, session, admission, input, now_ms)
+                            .await;
+                        if let Err(error) = &result
+                            && self
+                                .kernel
+                                .proc(instance)
+                                .is_ok_and(|row| row.state == ProcState::Starting)
+                        {
+                            self.abandon_structured(instance, error, now_ms).await?;
+                        }
+                        result
                     }
                     Err(error) => {
-                        self.transition(instance, ProcState::Unknown, now_ms)
+                        self.finish_local_outcome(instance, ProcState::Unknown, false)
                             .await?;
                         Err(error)
                     }
@@ -1344,10 +1746,12 @@ impl State {
                         ))
                     && let Some((Some(session), _)) = finished
                 {
-                    self.transition(instance, ProcState::Idle, now_ms).await?;
                     self.structured
                         .insert(instance, StructuredProc::Idle(session));
-                    return Ok(());
+                    return self
+                        .finish_local_outcome(instance, ProcState::Idle, false)
+                        .await
+                        .map(drop);
                 }
                 let state = match status {
                     NoticeKind::NeedsHandoff => ProcState::NeedsHandoff {
@@ -1355,7 +1759,10 @@ impl State {
                     },
                     _ => ProcState::Unknown,
                 };
-                return self.transition(instance, state, now_ms).await;
+                return self
+                    .finish_local_outcome(instance, state, false)
+                    .await
+                    .map(drop);
             }
             StructuredProc::Running {
                 task,
@@ -1381,7 +1788,10 @@ impl State {
                 );
             }
             StructuredProc::Idle(session) if session.is_closed() => {
-                return self.transition(instance, ProcState::Unknown, now_ms).await;
+                return self
+                    .finish_local_outcome(instance, ProcState::Unknown, false)
+                    .await
+                    .map(drop);
             }
             proc => {
                 self.structured.insert(instance, proc);
@@ -1396,14 +1806,22 @@ impl State {
         error: &RpcError,
         now_ms: u64,
     ) -> Result<()> {
-        if matches!(
-            error,
-            RpcError::Store(octoii_storage::StoreError::EpochFenced(_))
-        ) {
+        let session = self.kernel.proc(instance)?.session_id;
+        self.session_health.failed(session, error, now_ms);
+        if self.session_health.check(session).is_err() {
             // The signed Session state belongs to the current writer. Stop
             // advertising this host's old execution while leaving that state alone.
             self.kernel
                 .transition(instance, ProcState::Unknown, now_ms)?;
+            self.update_active_local_procs();
+            self.local_outcomes.insert(
+                instance,
+                health::LocalOutcome {
+                    session,
+                    status: ProcState::Unknown,
+                    reconcile: true,
+                },
+            );
             if self.changes.receiver_count() != 0 {
                 let _ = self.changes.send(self.kernel.proc(instance)?.clone());
             }
@@ -1411,7 +1829,9 @@ impl State {
         }
         self.transition(instance, ProcState::Unknown, now_ms).await
     }
+}
 
+impl LockedState<'_> {
     pub(super) async fn refresh_index(&mut self) -> Result<()> {
         let Some((instance, after)) = self.index.next_stream() else {
             return Ok(());
@@ -1420,7 +1840,9 @@ impl State {
             self.index.remove(instance);
             return Ok(());
         };
-        let page = match self.store.entries(record, after).await {
+        let record = record.clone();
+        let store = self.store.prepare_session_store(record.session_id)?;
+        let page = match self.unlocked(store.entries(&record, after)).await {
             Ok(page) => page,
             Err(RpcError::Store(
                 octoii_storage::StoreError::Unauthorized
@@ -1431,10 +1853,18 @@ impl State {
             }
             Err(error) => return Err(error),
         };
-        self.index.apply(instance, page);
+        if self
+            .kernel
+            .proc(instance)
+            .is_ok_and(|current| current.session_id == record.session_id)
+        {
+            self.index.apply(instance, page);
+        }
         Ok(())
     }
+}
 
+impl State {
     pub(super) async fn search_entries(
         &self,
         principal: &CallerPrincipal,
@@ -1508,7 +1938,8 @@ impl State {
             }
             if let Some(binding) = self.store.load_binding(instance.proc_id)? {
                 if binding.state.instance != instance
-                    || binding.state.holder_socket_path != self.pty.socket(binding.state.holder_gen)
+                    || binding.state.holder_socket_path
+                        != self.pty.lock().await.socket(binding.state.holder_gen)
                 {
                     if !record.state.is_terminal() {
                         self.transition(instance, ProcState::Unknown, now_ms)
@@ -1525,13 +1956,24 @@ impl State {
                     .await?;
             }
         }
-        let current = self.pty.current_generation().map_err(host_error)?;
+        let current = self
+            .pty
+            .lock()
+            .await
+            .current_generation()
+            .map_err(host_error)?;
         for (generation, mut rows) in groups {
             let checkpoints = rows
                 .iter_mut()
                 .filter_map(|(_, binding)| binding.parser.take())
                 .collect();
-            match self.pty.reclaim(generation, current, checkpoints).await {
+            let reclaimed = self
+                .pty
+                .lock()
+                .await
+                .reclaim(generation, current, checkpoints)
+                .await;
+            match reclaimed {
                 Ok(manager) => {
                     for (record, binding) in rows {
                         self.recover_term(&manager, record, binding, now_ms).await?;

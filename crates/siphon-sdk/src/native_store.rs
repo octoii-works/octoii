@@ -24,7 +24,7 @@ use super::{Engine, Error, NativeVolumeView, NativeVolumeWriter, VolumeReadAcces
 /// roster hashes and sealed credentials from the host's identity store.
 pub struct NativeVolumeStore {
     engine: Rc<Engine>,
-    volumes: BTreeMap<VolumeId, Volume>,
+    volumes: BTreeMap<VolumeId, Rc<Volume>>,
     admin: Option<VolumeId>,
     backup_key: Option<Zeroizing<[u8; 32]>>,
 }
@@ -38,10 +38,13 @@ struct Volume {
     rosters: Vec<Vec<u8>>,
     envelopes: Vec<Vec<u8>>,
     writer: Option<NativeVolumeWriter>,
-    hub_authority: bool,
 }
 
 impl Volume {
+    fn hub_authority(&self) -> bool {
+        self.writer.as_ref().is_some_and(|writer| writer.hub)
+    }
+
     fn access(&self) -> VolumeReadAccess<'_> {
         VolumeReadAccess {
             volume: self.spec.id,
@@ -65,9 +68,9 @@ impl NativeVolumeStore {
     ) -> Result<Option<Cursor>, StoreError> {
         self.writer(lease.volume)?
             .archive_stream(lease, prefix, stream)
-            .map_err(storage_error)?
+            .map_err(StoreError::from)?
             .await
-            .map_err(storage_error)
+            .map_err(StoreError::from)
     }
 
     pub fn new(engine: Rc<Engine>) -> Result<Self, Error> {
@@ -97,7 +100,7 @@ impl NativeVolumeStore {
         access: VolumeReadAccess<'_>,
         signer: Option<&[u8; 32]>,
     ) -> Result<(), StoreError> {
-        self.enroll_with(spec, access, false, |engine, access, policies| {
+        self.enroll_with(spec, access, |engine, access, policies| {
             signer
                 .map(|signer| engine.open_volume_writer(access, signer, policies))
                 .transpose()
@@ -111,19 +114,39 @@ impl NativeVolumeStore {
         signer: &[u8; 32],
         transport: impl super::AuthenticatedHubTransport,
     ) -> Result<(), StoreError> {
-        self.enroll_with(spec, access, true, |engine, access, policies| {
+        self.enroll_with(spec, access, |engine, access, policies| {
             engine
                 .open_hub_volume_writer(access, signer, policies, transport)
                 .map(Some)
         })
     }
 
-    pub async fn refresh_hub(&self, volume: VolumeId) -> Result<(), StoreError> {
-        self.writer(volume)?
-            .refresh_hub()
-            .map_err(storage_error)?
-            .await
-            .map_err(storage_error)
+    /// Submit the native refresh and return a future independent of this borrow.
+    /// The future stays on the same local executor as the native store.
+    pub fn refresh_hub(&self, volume: VolumeId) -> LocalFuture<'static, Result<(), StoreError>> {
+        let refresh = self
+            .writer(volume)
+            .and_then(|writer| writer.refresh_hub().map_err(StoreError::from));
+        Box::pin(async move { refresh?.await.map_err(StoreError::from) })
+    }
+
+    /// Own the current Session enrollment for a read or lease operation that
+    /// outlives this store's borrow. Native lease and roster checks still apply.
+    pub fn session_volume(&self, id: VolumeId) -> Result<Self, StoreError> {
+        let volume = self
+            .volumes
+            .get(&id)
+            .filter(|volume| {
+                volume.spec.privacy == VolumePrivacy::Standard
+                    && volume.spec.merge_rule == crate::volume::MergeRule::Fenced
+            })
+            .ok_or(StoreError::Unauthorized)?;
+        Ok(Self {
+            engine: self.engine.clone(),
+            volumes: BTreeMap::from([(id, volume.clone())]),
+            admin: None,
+            backup_key: None,
+        })
     }
 
     pub fn is_enrolled(&self, volume: VolumeId) -> bool {
@@ -137,9 +160,9 @@ impl NativeVolumeStore {
     ) -> Result<(), StoreError> {
         self.writer(volume)?
             .publish_hub_roster(roster)
-            .map_err(storage_error)?
+            .map_err(StoreError::from)?
             .await
-            .map_err(storage_error)
+            .map_err(StoreError::from)
     }
 
     /// Verify the enrolled successor against the authoritative Hub before
@@ -155,7 +178,7 @@ impl NativeVolumeStore {
         if spec.id != access.volume
             || access.strict != (spec.privacy == VolumePrivacy::Strict)
             || self.volumes.get(&spec.id).is_some_and(|previous| {
-                !previous.hub_authority
+                !previous.hub_authority()
                     || previous.spec != spec
                     || previous.authority != access.authority
                     || previous.device != access.device
@@ -166,25 +189,30 @@ impl NativeVolumeStore {
         let writer = self
             .engine
             .open_hub_volume_writer(access, signer, &spec.archive_policies, transport)
-            .map_err(storage_error)?;
-        if writer.refresh_hub().map_err(storage_error)?.await.is_err() {
+            .map_err(StoreError::from)?;
+        if writer
+            .refresh_hub()
+            .map_err(StoreError::from)?
+            .await
+            .is_err()
+        {
             // The Hub may already authorize the successor while its last
             // committed ref still authenticates against the predecessor.
             // Native lease acquisition advances that ref through the verified
             // roster transition, preserving its historical data and fencing.
             writer
                 .lease(None, transition_lease_ms)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
             writer
                 .refresh_hub()
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
         }
         self.volumes
-            .insert(spec.id, stored_volume(spec, access, Some(writer), true));
+            .insert(spec.id, Rc::new(stored_volume(spec, access, Some(writer))));
         Ok(())
     }
 
@@ -200,33 +228,32 @@ impl NativeVolumeStore {
         let native = self
             .engine
             .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
-            .map_err(storage_error)?
+            .map_err(StoreError::from)?
             .await
-            .map_err(storage_error)?;
+            .map_err(StoreError::from)?;
         NativeReadSnapshot::new(native)
     }
 
     pub async fn rebase_inbox(&self, volume: VolumeId, cutoff_ms: u64) -> Result<(), StoreError> {
         self.writer(volume)?
             .rebase_inbox(cutoff_ms)
-            .map_err(storage_error)?
+            .map_err(StoreError::from)?
             .await
-            .map_err(storage_error)
+            .map_err(StoreError::from)
     }
 
     pub async fn prepare_hub_gc(&self, volume: VolumeId) -> Result<(), StoreError> {
         self.writer(volume)?
             .prepare_hub_gc()
-            .map_err(storage_error)?
+            .map_err(StoreError::from)?
             .await
-            .map_err(storage_error)
+            .map_err(StoreError::from)
     }
 
     fn enroll_with(
         &mut self,
         spec: VolumeSpec,
         access: VolumeReadAccess<'_>,
-        hub_authority: bool,
         bind: impl FnOnce(
             &Rc<Engine>,
             VolumeReadAccess<'_>,
@@ -243,13 +270,14 @@ impl NativeVolumeStore {
                 reason: "volume is already enrolled".into(),
             });
         };
-        let writer = bind(&self.engine, access, &spec.archive_policies).map_err(storage_error)?;
+        let writer =
+            bind(&self.engine, access, &spec.archive_policies).map_err(StoreError::from)?;
         if writer.is_none() {
             self.engine
                 .open_volume_view_with_archive(access, &spec.archive_policies)
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
         }
-        slot.insert(stored_volume(spec, access, writer, hub_authority));
+        slot.insert(Rc::new(stored_volume(spec, access, writer)));
         Ok(())
     }
 
@@ -267,12 +295,15 @@ impl NativeVolumeStore {
     }
 
     fn volume(&self, id: VolumeId) -> Result<&Volume, StoreError> {
-        self.volumes.get(&id).ok_or(StoreError::Unauthorized)
+        self.volumes
+            .get(&id)
+            .map(Rc::as_ref)
+            .ok_or(StoreError::Unauthorized)
     }
 
     async fn read_access(&self, id: VolumeId) -> Result<&Volume, StoreError> {
         let volume = self.volume(id)?;
-        if volume.hub_authority {
+        if volume.hub_authority() {
             self.refresh_hub(id).await?;
         }
         Ok(volume)
@@ -294,7 +325,6 @@ fn stored_volume(
     spec: VolumeSpec,
     access: VolumeReadAccess<'_>,
     writer: Option<NativeVolumeWriter>,
-    hub_authority: bool,
 ) -> Volume {
     Volume {
         spec,
@@ -305,7 +335,6 @@ fn stored_volume(
         rosters: access.rosters.to_vec(),
         envelopes: access.envelopes.to_vec(),
         writer,
-        hub_authority,
     }
 }
 
@@ -318,7 +347,7 @@ pub struct NativeReadSnapshot {
 
 impl NativeReadSnapshot {
     fn new(native: NativeVolumeView) -> Result<Self, StoreError> {
-        let cursor = native.cursor().map_err(storage_error)?;
+        let cursor = native.cursor().map_err(StoreError::from)?;
         Ok(Self { native, cursor })
     }
 }
@@ -343,13 +372,13 @@ impl VolumeReader for NativeVolumeStore {
             let view = self
                 .engine
                 .open_volume_view_async(volume.access(), &volume.spec.archive_policies)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
             let outcome = self
                 .engine
                 .advance_view(from, view)
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
             Ok(match outcome {
                 AdvanceOutcome::UpToDate => AdvanceOutcome::UpToDate,
                 AdvanceOutcome::Advanced(view) => {
@@ -378,13 +407,13 @@ impl VolumeReader for NativeVolumeStore {
                     from.as_ref(),
                     &prefixes,
                 )
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
             let view = NativeReadSnapshot::new(view)?;
             let stream = futures_util::stream::unfold(watch, |mut watch| async move {
                 watch
                     .next()
                     .await
-                    .map(|result| (result.map_err(storage_error), watch))
+                    .map(|result| (result.map_err(StoreError::from), watch))
             });
             Ok((view, Box::pin(stream) as WatchStream))
         })
@@ -401,9 +430,9 @@ impl ReadView for NativeReadSnapshot {
             let value = self
                 .native
                 .get(key)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)?;
+                .map_err(StoreError::from)?;
             Ok(value.map(Bytes::from_owner))
         })
     }
@@ -412,9 +441,9 @@ impl ReadView for NativeReadSnapshot {
         Box::pin(async move {
             self.native
                 .row_blobs(key)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -428,9 +457,9 @@ impl ReadView for NativeReadSnapshot {
         Box::pin(async move {
             self.native
                 .scan_prefix(prefix, order, cursor, limit)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -445,9 +474,9 @@ impl ReadView for NativeReadSnapshot {
         Box::pin(async move {
             self.native
                 .scan_range(start, end, order, cursor, limit)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -455,10 +484,10 @@ impl ReadView for NativeReadSnapshot {
         Box::pin(async move {
             self.native
                 .get_blob(blob)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
                 .map(Bytes::from_owner)
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -469,9 +498,9 @@ impl ReadView for NativeReadSnapshot {
         Box::pin(async move {
             self.native
                 .read_inbox_pending(limit)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 }
@@ -484,9 +513,9 @@ impl VolumeWriter for NativeVolumeStore {
         Box::pin(async move {
             self.writer(guard.volume)?
                 .lease_time(guard)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -498,9 +527,9 @@ impl VolumeWriter for NativeVolumeStore {
         Box::pin(async move {
             self.writer(volume)?
                 .lease(None, ttl_ms)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -512,9 +541,9 @@ impl VolumeWriter for NativeVolumeStore {
         Box::pin(async move {
             self.writer(guard.volume)?
                 .lease(Some(guard), ttl_ms)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -532,9 +561,9 @@ impl VolumeWriter for NativeVolumeStore {
             }
             self.writer(guard.volume)?
                 .commit_optional(guard, expected, ops)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 }
@@ -549,9 +578,9 @@ impl InboxStore for NativeVolumeStore {
         Box::pin(async move {
             self.writer(volume)?
                 .enqueue_inbox(entry, blobs)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
     fn peek_heads<'a>(
@@ -562,9 +591,9 @@ impl InboxStore for NativeVolumeStore {
         Box::pin(async move {
             self.writer(lease.volume)?
                 .peek_inbox_heads(lease, max_heads)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 }
@@ -578,9 +607,9 @@ impl BlobStaging for NativeVolumeStore {
         Box::pin(async move {
             self.writer(volume)?
                 .stage_blob_async(&data)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 }
@@ -601,9 +630,9 @@ impl VolumeAdmin for NativeVolumeStore {
         Box::pin(async move {
             self.writer(volume)?
                 .tombstone()
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -611,9 +640,9 @@ impl VolumeAdmin for NativeVolumeStore {
         Box::pin(async move {
             self.administrator()?
                 .configure_sync(config)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -621,9 +650,9 @@ impl VolumeAdmin for NativeVolumeStore {
         Box::pin(async move {
             self.administrator()?
                 .sync_status()
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -631,9 +660,9 @@ impl VolumeAdmin for NativeVolumeStore {
         Box::pin(async move {
             self.administrator()?
                 .run_gc(volume)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -648,9 +677,9 @@ impl VolumeAdmin for NativeVolumeStore {
             })?;
             self.administrator()?
                 .export_backup(&path, key, options)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -665,9 +694,9 @@ impl VolumeAdmin for NativeVolumeStore {
             })?;
             self.administrator()?
                 .restore_backup(&path, key, options)
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
     }
 
@@ -675,20 +704,9 @@ impl VolumeAdmin for NativeVolumeStore {
         Box::pin(async move {
             self.administrator()?
                 .metrics_snapshot()
-                .map_err(storage_error)?
+                .map_err(StoreError::from)?
                 .await
-                .map_err(storage_error)
+                .map_err(StoreError::from)
         })
-    }
-}
-
-fn storage_error(error: Error) -> StoreError {
-    match error {
-        Error::Store(error) => error,
-        Error::Status(super::ENGINE_CLOSED) => StoreError::EngineClosed,
-        error => StoreError::Persistence {
-            operation: "access native Siphon volume".into(),
-            detail: error.to_string(),
-        },
     }
 }

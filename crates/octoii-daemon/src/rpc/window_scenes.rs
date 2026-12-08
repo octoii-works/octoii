@@ -45,7 +45,7 @@ impl State {
             .authorize(principal, Operation::UiOpen(claims.session), now_ms)?;
         self.kernel
             .authorize(principal, Operation::WriteArtifact(claims.session), now_ms)?;
-        self.ensure_writer()?;
+        self.ensure_session_writer(claims.session)?;
         let args: ViewOpen = serde_json::from_str(arguments)
             .map_err(|_| GateError::InvalidRequest("invalid view.open arguments".into()))?;
         let SceneContent::Scene { packet } = args.content;
@@ -203,7 +203,6 @@ mod tests {
         let mut gateway = ToolGateway {
             state: Rc::downgrade(&runtime.state),
             principal: baseline.clone(),
-            socket: socket.clone(),
             clock: runtime.clock.clone(),
         };
         assert!(matches!(

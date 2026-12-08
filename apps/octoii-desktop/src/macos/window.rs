@@ -2956,9 +2956,9 @@ mod tests {
             dispatcher: driver.app().runtime().module_dispatcher(),
         };
         let pane: PaneRef = serde_json::from_value(serde_json::json!({
-            "block": { "session_id": vec![1; 16], "id": vec![2; 16] },
-            "kind": { "terminal": vec![3; 16] },
-            "owner": { "proc_id": vec![3; 16], "instance_gen": 1 },
+            "block": { "session_id": octoii_core::SessionId([1; 16]), "id": octoii_core::BlockId([2; 16]) },
+            "kind": { "terminal": octoii_core::ProcId([3; 16]) },
+            "owner": { "proc_id": octoii_core::ProcId([3; 16]), "instance_gen": 1 },
             "source_cursor": { "volume": vec![4; 16], "epoch": 1, "seq": 1, "key_epoch": 1, "head_hash": vec![0; 32] },
             "recorded": null,
         })).unwrap();

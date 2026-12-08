@@ -103,9 +103,14 @@ impl Engine {
         });
         if status != OK {
             self.callbacks.remove(id);
-            return Err(decode_error(status, None));
+            return Err(decode_error(status, None).for_hub(true));
         }
-        Ok(Box::pin(async move { receive(response).await.map(drop) }))
+        Ok(Box::pin(async move {
+            receive(response)
+                .await
+                .map(drop)
+                .map_err(|error| error.for_hub(true))
+        }))
     }
 }
 

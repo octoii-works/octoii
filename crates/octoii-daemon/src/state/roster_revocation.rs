@@ -256,7 +256,7 @@ impl StateStore {
             .complete_rotation(rotation)
             .map_err(host_error)?;
         let delegation = (self.issue_desktop_read)(&successor).map_err(host_error)?;
-        let bytes = postcard::to_stdvec(&delegation).map_err(host_error)?;
+        let bytes = encode_record(&delegation)?;
         files::publish(&self.read_grants.join(scoped.record()), &bytes).map_err(host_error)?;
         match scoped {
             ScopedVolume::Session(session) => {
@@ -409,7 +409,7 @@ mod tests {
                 volume,
                 &lease,
                 Some(from.cursor()),
-                vec![put(StoreKey::Meta.encode(), &original).unwrap()],
+                vec![put_typed(StoreKey::Meta.encode(), records::SESSION, &original).unwrap()],
             )
             .await
             .unwrap();
@@ -417,7 +417,14 @@ mod tests {
         store
             .commit(
                 Volume::Catalog,
-                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &vec![session]).unwrap()],
+                vec![
+                    put_typed(
+                        Bytes::from_static(CATALOG_SESSION_INDEX),
+                        records::CATALOG_SESSION_INDEX,
+                        &vec![session],
+                    )
+                    .unwrap(),
+                ],
             )
             .await
             .unwrap();
@@ -471,7 +478,7 @@ mod tests {
                 .join(ScopedVolume::Session(session).record()),
         )
         .unwrap();
-        let grant: ReadGrant = postcard::from_bytes(&grant).unwrap();
+        let grant: ReadGrant = decode_record(&grant).unwrap();
         assert_eq!(grant.trusted_roster, after.trusted_roster);
         assert_eq!(grant.envelopes.len(), 2);
 

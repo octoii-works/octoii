@@ -2,6 +2,7 @@
 use super::*;
 use octoii_client::scoped_reader::ScopedRecipient;
 use octoii_e2ee::XWingSecretKey;
+use octoii_storage::keys::PROC_PREFIX;
 use zeroize::Zeroizing;
 
 impl StateStore {
@@ -44,7 +45,8 @@ impl StateStore {
         let engine = Rc::new(native.open(&pack_path).map_err(host_error)?);
         let backend = NativeVolumeStore::new(engine).map_err(host_error)?;
         let exec_replicas =
-            exec_authority::ExecReplicas::open(profile, &native, &private, &*hub_route)?;
+            exec_authority::ExecReplicas::open(profile, &native, &private, &*hub_route)?
+                .map(Rc::new);
         let enrollment = profile
             .proc_native_enrollment(&private)
             .map_err(host_error)?;
@@ -74,6 +76,9 @@ impl StateStore {
             .public_key();
         let mut store = Self {
             volumes: OctoiiStore::daemon_writer(backend, authority),
+            storage_authority: authority,
+            #[cfg(test)]
+            proc_write_fault: Default::default(),
             exec_replicas,
             hub_route,
             hub_approvers: BTreeMap::new(),
@@ -126,7 +131,7 @@ impl StateStore {
         // Opening a Hub writer's volume refreshes its verified replica first.
         self.volumes.open_volume(volume).await?;
         let delegation = (self.issue_desktop_read)(&grant).map_err(host_error)?;
-        let bytes = postcard::to_stdvec(&delegation).map_err(host_error)?;
+        let bytes = encode_record(&delegation)?;
         files::publish(&self.read_grants.join(scoped_volume.record()), &bytes)
             .map_err(host_error)?;
         Ok(())
@@ -155,7 +160,7 @@ impl StateStore {
             .get(CATALOG_SESSION_INDEX)
             .await
             .map_err(RpcError::Store)?
-            .map(|bytes| decode(&bytes))
+            .map(|bytes| Ok(records::CATALOG_SESSION_INDEX.decode(&bytes)?))
             .transpose()
             .map(Option::unwrap_or_default)
     }
@@ -173,7 +178,7 @@ impl StateStore {
                 .await
                 .map_err(RpcError::Store)?
                 .ok_or_else(|| invalid_store("catalog points to a missing Session record"))?;
-            let session: SessionRecord = decode(&bytes)?;
+            let session = records::SESSION.decode(&bytes)?;
             if session.id != id {
                 return Err(invalid_store("Session record is in the wrong volume"));
             }
@@ -185,74 +190,26 @@ impl StateStore {
     pub(crate) async fn load_kernel(&self, host: HostId) -> Result<Kernel> {
         let workspaces = self.load_workspaces()?;
         let sessions = self.load_sessions().await?;
-        let mut processes = Vec::new();
-        let mut policies = Vec::new();
-        let mut stopping = Vec::new();
-        let mut next_display = 1;
+        let mut rows = SessionProcs::default();
         for session in &sessions {
             let view = self
                 .volumes
                 .open_view(Volume::Session(session.id.0))
-                .await
-                .map_err(RpcError::Store)?;
-            let mut after = None;
-            loop {
-                let page = view
-                    .scan_prefix(b"procs/", ScanOrder::Asc, after.as_deref(), PAGE)
-                    .await
-                    .map_err(RpcError::Store)?;
-                for (key, payload) in page.entries {
-                    let proc: ProcRecord = decode(&payload)?;
-                    if proc.session_id != session.id || key != StoreKey::Proc(proc.id.0).encode() {
-                        return Err(invalid_store("Proc record is in the wrong row or volume"));
-                    }
-                    let key = StoreKey::Driver {
-                        proc: proc.id.0,
-                        key: ADMISSION_KEY,
-                    }
-                    .encode();
-                    let payload = view
-                        .get(&key)
-                        .await
-                        .map_err(RpcError::Store)?
-                        .ok_or_else(|| invalid_store("missing Proc driver admission record"))?;
-                    let admission: StoredAdmission = decode(&payload)?;
-                    if admission.policy.instance != proc.instance() {
-                        return Err(invalid_store(
-                            "Proc admission record is for a different instance",
-                        ));
-                    }
-                    if admission.stopping {
-                        stopping.push(proc.instance());
-                    }
-                    if let Some(ordinal) = proc
-                        .display_ref
-                        .strip_prefix('p')
-                        .and_then(|value| value.parse::<u64>().ok())
-                    {
-                        next_display = next_display.max(
-                            ordinal
-                                .checked_add(1)
-                                .ok_or_else(|| invalid_store("Proc ordinal is exhausted"))?,
-                        );
-                    }
-                    policies.push(admission.policy);
-                    processes.push(proc);
-                }
-                after = page.next_cursor;
-                if after.is_none() {
-                    break;
-                }
-            }
+                .await?;
+            let current = read_session_procs(&view, session.id).await?;
+            rows.next_display = rows.next_display.max(current.next_display);
+            rows.processes.extend(current.processes);
+            rows.policies.extend(current.policies);
+            rows.stopping.extend(current.stopping);
         }
         Kernel::rehydrate(KernelSnapshot {
             host,
-            next_display,
+            next_display: rows.next_display.max(1),
             workspaces,
             sessions,
-            processes,
-            policies,
-            stopping,
+            processes: rows.processes,
+            policies: rows.policies,
+            stopping: rows.stopping,
         })
         .map_err(RpcError::Gate)
     }
@@ -260,25 +217,45 @@ impl StateStore {
     pub(crate) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
         let volume = Volume::Session(session.id.0);
         self.enroll(ScopedVolume::Session(session.id)).await?;
-        self.commit(volume, vec![put(StoreKey::Meta.encode(), session)?])
-            .await?;
+        self.commit(
+            volume,
+            vec![put_typed(
+                StoreKey::Meta.encode(),
+                records::SESSION,
+                session,
+            )?],
+        )
+        .await?;
+        self.index_session(session.id).await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn enroll_test_foreign_session(&mut self, session: SessionId) -> Result<()> {
+        self.enroll(ScopedVolume::Session(session)).await?;
+        self.index_session(session).await
+    }
+
+    async fn index_session(&self, session: SessionId) -> Result<()> {
         let mut ids = self.load_session_index().await?;
-        if !ids.contains(&session.id) {
-            ids.push(session.id);
+        if !ids.contains(&session) {
+            ids.push(session);
             self.commit(
                 Volume::Catalog,
-                vec![put(Bytes::from_static(CATALOG_SESSION_INDEX), &ids)?],
+                vec![put_typed(
+                    Bytes::from_static(CATALOG_SESSION_INDEX),
+                    records::CATALOG_SESSION_INDEX,
+                    &ids,
+                )?],
             )
             .await?;
         }
         Ok(())
     }
 
-    pub(crate) async fn write_procs(
-        &self,
+    pub(crate) fn proc_writes(
         old: &KernelSnapshot,
         new: &KernelSnapshot,
-    ) -> Result<()> {
+    ) -> Result<Vec<(SessionId, Vec<WriteOp>)>> {
         let before: BTreeMap<_, _> = old
             .processes
             .iter()
@@ -314,7 +291,11 @@ impl StateStore {
                 first_session = Some(record.session_id);
             }
             let rows = writes.entry(record.session_id).or_default();
-            rows.push(put(StoreKey::Proc(record.id.0).encode(), record)?);
+            rows.push(put_typed(
+                StoreKey::Proc(record.id.0).encode(),
+                records::PROC,
+                record,
+            )?);
             if !before.contains_key(&instance) {
                 let artifact_id = record.id.to_string();
                 let title = format!("Process {}", record.display_ref);
@@ -342,14 +323,130 @@ impl StateStore {
                 },
             )?);
         }
-        if let Some(session) = first_session
-            && let Some(rows) = writes.remove(&session)
-        {
-            self.commit(Volume::Session(session.0), rows).await?;
-        }
-        for (session, ops) in writes {
-            self.commit(Volume::Session(session.0), ops).await?;
-        }
-        Ok(())
+        let first =
+            first_session.and_then(|session| writes.remove(&session).map(|ops| (session, ops)));
+        Ok(first.into_iter().chain(writes).collect())
     }
+
+    pub(crate) async fn write_session_procs(
+        &self,
+        session: SessionId,
+        ops: Vec<WriteOp>,
+    ) -> Result<u64> {
+        #[cfg(test)]
+        let fault = {
+            let mut fault = self.proc_write_fault.borrow_mut();
+            if fault
+                .as_ref()
+                .is_some_and(|(target, ..)| *target == session)
+            {
+                fault.take().map(|(_, error, after)| (error, after))
+            } else {
+                None
+            }
+        };
+        #[cfg(test)]
+        if let Some((error, false)) = &fault {
+            return Err(error.clone().into());
+        }
+        let epoch = self
+            .commit_with_epoch(Volume::Session(session.0), ops)
+            .await?;
+        #[cfg(test)]
+        if let Some((error, true)) = fault {
+            return Err(error.into());
+        }
+        Ok(epoch)
+    }
+}
+
+impl SessionStore {
+    pub(crate) async fn recover_procs(&self) -> Result<(SessionRecord, SessionProcs, u64)> {
+        let session = self.session;
+        let volume = Volume::Session(session.0);
+        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
+        let view = self.volumes.open_view(volume).await?;
+        if view.cursor().epoch() != lease.epoch {
+            return Err(StoreError::HeadConflict {
+                current_hash: None,
+                current_epoch: Some(view.cursor().epoch()),
+                current_seq: None,
+            }
+            .into());
+        }
+        let row = records::SESSION.decode(
+            &view
+                .get(&StoreKey::Meta.encode())
+                .await?
+                .ok_or_else(|| invalid_store("catalog points to a missing Session record"))?,
+        )?;
+        if row.id != session {
+            return Err(invalid_store("Session record is in the wrong volume"));
+        }
+        let procs = read_session_procs(&view, session).await?;
+        self.volumes.lease_time(&lease).await?;
+        Ok((row, procs, lease.epoch))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SessionProcs {
+    pub(crate) processes: Vec<ProcRecord>,
+    pub(crate) policies: Vec<ProcPolicy>,
+    pub(crate) stopping: Vec<ProcInstance>,
+    pub(crate) next_display: u64,
+}
+
+async fn read_session_procs(view: &impl ReadView, session: SessionId) -> Result<SessionProcs> {
+    let mut rows = SessionProcs::default();
+    let mut after = None;
+    loop {
+        let page = view
+            .scan_prefix(PROC_PREFIX, ScanOrder::Asc, after.as_deref(), PAGE)
+            .await
+            .map_err(RpcError::Store)?;
+        for (key, payload) in page.entries {
+            let proc = records::PROC.decode(&payload)?;
+            if proc.session_id != session || key != StoreKey::Proc(proc.id.0).encode() {
+                return Err(invalid_store("Proc record is in the wrong row or volume"));
+            }
+            let key = StoreKey::Driver {
+                proc: proc.id.0,
+                key: ADMISSION_KEY,
+            }
+            .encode();
+            let payload = view
+                .get(&key)
+                .await
+                .map_err(RpcError::Store)?
+                .ok_or_else(|| invalid_store("missing Proc driver admission record"))?;
+            let admission: StoredAdmission = decode(&payload)?;
+            if admission.policy.instance != proc.instance() {
+                return Err(invalid_store(
+                    "Proc admission record is for a different instance",
+                ));
+            }
+            if admission.stopping {
+                rows.stopping.push(proc.instance());
+            }
+            if let Some(ordinal) = proc
+                .display_ref
+                .strip_prefix('p')
+                .and_then(|value| value.parse::<u64>().ok())
+            {
+                rows.next_display = rows.next_display.max(
+                    ordinal
+                        .checked_add(1)
+                        .ok_or_else(|| invalid_store("Proc ordinal is exhausted"))?,
+                );
+            }
+            rows.policies.push(admission.policy);
+            rows.processes.push(proc);
+        }
+        after = page.next_cursor;
+        if after.is_none() {
+            break;
+        }
+    }
+    Ok(rows)
 }

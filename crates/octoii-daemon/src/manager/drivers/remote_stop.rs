@@ -3,7 +3,7 @@ use octoii_core::{
 };
 use octoii_sandbox::remote::{ManagedState, RemoteRequest, RemoteResponse};
 
-use crate::manager::{ProcManager, Result, host_error};
+use crate::manager::{LockedState, ProcManager, Result, host_error};
 
 use super::remote_origin::exchange_reply;
 
@@ -19,7 +19,16 @@ impl ProcManager {
         let instance = state.resolve(principal, target, Operation::KillProc, now_ms)?;
         let executor = state.kernel.proc(instance)?.host;
         if executor == state.kernel.host() {
-            return state.stop(principal, target, cascade, now_ms).await;
+            drop(state);
+            let state = self.state.clone();
+            let principal = principal.clone();
+            return tokio::task::spawn_local(async move {
+                let mut state = LockedState::lock(&state).await;
+                let now = state.clock.now_ms();
+                state.stop_exact(&principal, instance, cascade, now).await
+            })
+            .await
+            .map_err(host_error)?;
         }
         if !principal.is_human() {
             return Err(GateError::Unauthorized.into());
@@ -30,7 +39,7 @@ impl ProcManager {
         let endpoint = self
             .exec_endpoint()
             .ok_or_else(|| GateError::Unsupported("remote exec endpoint is unavailable".into()))?;
-        state.ensure_writer()?;
+        state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
         let old = state.kernel.snapshot();
         let mut next = state.kernel.clone();
         let accepted = next.begin_stop(principal, instance, cascade, now_ms)?;

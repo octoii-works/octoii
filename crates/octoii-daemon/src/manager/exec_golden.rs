@@ -8,8 +8,10 @@ use octoii_e2ee::{
     DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
 use octoii_runtime::{ExecPeerGrant, ExecReplicaGrant};
+use octoii_storage::{FenceState, OctoiiStore, StoreError, WriteOp};
 use octoii_storage::{
-    HostId as StoreHostId, ReadView, StoreKey, Volume, VolumeReader,
+    HostId as StoreHostId, ReadView, Volume, VolumeReader,
+    keys::StoreKey,
     native::{VolumeReadAccess, load_pack_library},
 };
 
@@ -25,27 +27,37 @@ use super::*;
 #[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
 fn authenticated_remote_exit_converges_after_origin_restart() {
-    run_exec_journey(false);
+    run_exec_journey(ExecJourney::RemoteExit);
 }
 
 #[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
 fn authenticated_dirty_worktree_returns_reviewable_diff() {
-    run_exec_journey(true);
+    run_exec_journey(ExecJourney::DirtyWorktree);
 }
 
-fn run_exec_journey(worktree_only: bool) {
+#[test]
+#[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
+fn explicit_session_recovery_does_not_displace_a_live_foreign_writer() {
+    run_exec_journey(ExecJourney::ForeignLease);
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ExecJourney {
+    RemoteExit,
+    DirtyWorktree,
+    ForeignLease,
+}
+
+fn run_exec_journey(journey: ExecJourney) {
     super::test_hub::run_native_fixture(move || async move {
-        tokio::time::timeout(
-            Duration::from_secs(45),
-            Box::pin(exec_journey(worktree_only)),
-        )
-        .await
-        .expect("remote exec journey timed out");
+        tokio::time::timeout(Duration::from_secs(45), Box::pin(exec_journey(journey)))
+            .await
+            .expect("remote exec journey timed out");
     });
 }
 
-async fn exec_journey(worktree_only: bool) {
+async fn exec_journey(journey: ExecJourney) {
     let root = tempfile::tempdir().unwrap();
     let origin = crate::LocalProfile::init(&root.path().join("origin"))
         .await
@@ -119,6 +131,14 @@ async fn exec_journey(worktree_only: bool) {
             permissions: [Permission::Read, Permission::Write].into(),
         },
     );
+    if journey == ExecJourney::ForeignLease {
+        roster
+            .devices
+            .get_mut(&receiver.device_id())
+            .unwrap()
+            .permissions
+            .insert(Permission::AcquireLease);
+    }
     roster.sign(&authority_key).unwrap();
     let roster_wire = roster.encode().unwrap();
     let envelope = |recipient: &octoii_e2ee::XWingPublicKey| {
@@ -149,17 +169,19 @@ async fn exec_journey(worktree_only: bool) {
         &serde_json::to_vec(&membership).unwrap(),
     )
     .unwrap();
-    let receiver_grant = ExecReplicaGrant {
-        session,
-        authority: hex::encode(authority.0),
-        rosters: vec![hex::encode(&roster_wire)],
-        envelopes: vec![hex::encode(envelope(&receiver_public))],
-    };
-    files::publish(
-        &receiver_private.join("exec-replicas.json"),
-        &serde_json::to_vec(&[receiver_grant]).unwrap(),
-    )
-    .unwrap();
+    if journey != ExecJourney::ForeignLease {
+        let receiver_grant = ExecReplicaGrant {
+            session,
+            authority: hex::encode(authority.0),
+            rosters: vec![hex::encode(&roster_wire)],
+            envelopes: vec![hex::encode(envelope(&receiver_public))],
+        };
+        files::publish(
+            &receiver_private.join("exec-replicas.json"),
+            &serde_json::to_vec(std::slice::from_ref(&receiver_grant)).unwrap(),
+        )
+        .unwrap();
+    }
 
     let hub_root = root.path().join("hub");
     fs::create_dir(&hub_root).unwrap();
@@ -189,15 +211,106 @@ async fn exec_journey(worktree_only: bool) {
     origin_store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
-    origin_store
-        .write_session(&SessionRecord {
-            id: session,
-            workspace,
-            title: "Remote exec fixture".into(),
-            created_ms: origin.clock().now_ms(),
-        })
-        .await
-        .unwrap();
+    let session_row = SessionRecord {
+        id: session,
+        workspace,
+        title: "Remote exec fixture".into(),
+        created_ms: origin.clock().now_ms(),
+    };
+    if journey == ExecJourney::ForeignLease {
+        let seed = profile_recipient_seed(&receiver);
+        let signer = receiver.exec_device_signer();
+        let rosters = [roster_wire.clone()];
+        let envelopes = [envelope(&receiver_public)];
+        let access = VolumeReadAccess {
+            volume,
+            authority: authority.0,
+            trusted_roster: roster.id().unwrap().0,
+            device: receiver.device_id().to_ed25519_bytes(),
+            recipient_seed: &seed,
+            rosters: &rosters,
+            envelopes: &envelopes,
+            strict: false,
+        };
+        let native = load_pack_library(&std::env::current_exe().unwrap()).unwrap();
+        let pack = root.path().join("foreign-writer");
+        fs::create_dir(&pack).unwrap();
+        let (_engine, foreign) = open_device(
+            &native,
+            &pack,
+            scope,
+            access,
+            signer.as_bytes(),
+            Loopback::connect(address, None).unwrap(),
+        );
+        let foreign_store = OctoiiStore::daemon_writer(foreign, authority);
+        let lease = foreign_store.acquire_lease(scope, 20_000).await.unwrap();
+        let view = foreign_store.open_view(scope).await.unwrap();
+        foreign_store
+            .commit(
+                scope,
+                &lease,
+                Some(view.cursor()),
+                vec![WriteOp::Put {
+                    key: StoreKey::Meta.encode(),
+                    value: octoii_client::records::SESSION
+                        .encode(&session_row)
+                        .unwrap()
+                        .into(),
+                    blobs: vec![],
+                }],
+            )
+            .await
+            .unwrap();
+
+        origin_store
+            .enroll_test_foreign_session(session)
+            .await
+            .unwrap();
+        let runtime = ProcManager::open_with_store(&origin, origin_socket, None, origin_store)
+            .await
+            .unwrap();
+        let human = CallerPrincipal::human_root();
+        let error = runtime
+            .call(
+                &human,
+                Syscall::Spawn {
+                    session,
+                    spec: SpawnRequest {
+                        kind: ProcKind::Agent,
+                        driver: DriverKind::Builtin,
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
+            if holder == lease.holder && epoch == lease.epoch),
+            "{error:?}"
+        );
+        let error = runtime
+            .recover_session_writer(&human, session)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, RpcError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
+            if holder == lease.holder && epoch == lease.epoch),
+            "{error:?}"
+        );
+        assert!(matches!(
+            *runtime
+                .observe_session_health(&human, session)
+                .await
+                .unwrap()
+                .borrow(),
+            octoii_client::rpc::SessionHealthView::FenceLost { .. }
+        ));
+        assert!(foreign_store.lease_time(&lease).await.is_ok());
+        return;
+    }
+    origin_store.write_session(&session_row).await.unwrap();
     let mut origin_runtime =
         ProcManager::open_with_store(&origin, origin_socket.clone(), None, origin_store)
             .await
@@ -268,7 +381,7 @@ async fn exec_journey(worktree_only: bool) {
         .unwrap();
     let origin_runtime = Rc::new(origin_runtime);
     let receiver_runtime = Rc::new(receiver_runtime);
-    if !worktree_only {
+    if journey == ExecJourney::RemoteExit {
         Box::pin(super::artifacts::tests::verified_peer_transfer(
             &origin_runtime,
             &receiver_runtime,
@@ -295,7 +408,7 @@ async fn exec_journey(worktree_only: bool) {
         }
     });
 
-    if worktree_only {
+    if journey == ExecJourney::DirtyWorktree {
         Box::pin(verify_dirty_worktree(
             &origin_runtime,
             &receiver_runtime,
@@ -385,14 +498,15 @@ async fn exec_journey(worktree_only: bool) {
     let signed_exit = loop {
         receiver_runtime.tick().await;
         let view = probe.open_view(volume).await.unwrap();
-        let authoritative: ProcRecord = crate::state::decode(
-            &view
-                .get(&StoreKey::Proc(proc.id.0).encode())
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-        .unwrap();
+        let authoritative: ProcRecord = octoii_client::records::PROC
+            .decode(
+                &view
+                    .get(&StoreKey::Proc(proc.id.0).encode())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(authoritative.state, ProcState::Running);
         let heads = view.read_inbox_pending(4).await.unwrap();
         if let Some(batch) = heads.first() {
@@ -453,6 +567,12 @@ async fn exec_journey(worktree_only: bool) {
         .install_exec_endpoint(outbound.clone())
         .await
         .unwrap();
+    let restarted = Rc::new(restarted);
+    let window = Rc::new(
+        crate::rpc::window::WindowService::open(origin.directory().into(), restarted.clone())
+            .unwrap(),
+    );
+    restarted.install_window(&window).await;
     verify_pipe_and_pty_stop(&restarted, session, &receiver_workspace).await;
     Box::pin(verify_dirty_worktree(
         &restarted,
@@ -605,12 +725,33 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
             proc.instance(),
         ));
     }
+    let gateway = ToolGateway {
+        state: Rc::downgrade(&runtime.state),
+        principal: CallerPrincipal::human_root(),
+        clock: runtime.clock.clone(),
+    };
     for (target, instance) in &commands {
-        let stop = || Syscall::Stop {
-            target: target.clone(),
-            cascade: Cascade::No,
-        };
-        let SyscallReply::Stopped(stopped) = call(runtime, stop()).await else {
+        let address = format!("vps/{}", target.handle);
+        let args = serde_json::json!({"target": address}).to_string();
+        let read = gateway
+            .dispatch_proc_tool(&runtime.state, "proc.read", &args)
+            .await
+            .unwrap();
+        if *instance == commands[0].1 {
+            assert!(matches!(read, SyscallReply::Pipe(_)));
+        } else {
+            assert!(matches!(read, SyscallReply::Terminal(_)));
+            let input = serde_json::json!({"target": address, "text": "test input"});
+            assert!(matches!(
+                gateway
+                    .dispatch_proc_tool(&runtime.state, "proc.send", &input.to_string())
+                    .await
+                    .unwrap(),
+                SyscallReply::Sent(octoii_core::SendReceipt::Written)
+            ));
+        }
+        let stop = || gateway.dispatch_proc_tool(&runtime.state, "proc.stop", &args);
+        let SyscallReply::Stopped(stopped) = stop().await.unwrap() else {
             panic!("expected a stop receipt")
         };
         assert_eq!(stopped, [*instance]);
@@ -618,7 +759,7 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
             get(runtime, target.clone()).await.state,
             ProcState::Exited { code: None }
         );
-        let SyscallReply::Stopped(again) = call(runtime, stop()).await else {
+        let SyscallReply::Stopped(again) = stop().await.unwrap() else {
             panic!("expected terminal retry state")
         };
         assert!(again.is_empty());

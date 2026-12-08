@@ -1,6 +1,7 @@
 use octoii_client::rpc::{MountedBlock, PaneRef};
 use octoii_core::{BlockKind, BlockRef, ProcInstance, ProcRecord, SessionId};
-use octoii_storage::{ReadView, StoreKey, Volume, WriteOp};
+use octoii_storage::codec::VersionedRecord;
+use octoii_storage::{ReadView, Volume, WriteOp, keys::StoreKey};
 use serde::{Deserialize, Serialize};
 
 use super::{Result, StateStore, decode, put};
@@ -10,6 +11,10 @@ struct HostScene {
     owner: ProcInstance,
     title: String,
     packet: String,
+}
+
+impl VersionedRecord for HostScene {
+    const SCHEMA_TAG: u16 = 0x1007;
 }
 
 impl StateStore {

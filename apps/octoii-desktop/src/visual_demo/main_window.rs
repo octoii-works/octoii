@@ -250,7 +250,7 @@ fn snapshot(main: ProcRecord) -> WindowSnapshot {
             process(
                 ProcId([4; 16]),
                 IMPORT,
-                "Catalog importer",
+                "Importer",
                 ProcState::Failed {
                     reason: "Missing the category column".into(),
                 },

@@ -11,13 +11,12 @@ use std::{
 };
 
 use octoii_core::{
-    DriverKind, GateError, Kernel, ProcInstance, ProcIsolation, ProcState, WorkspaceIdentity,
-    WorkspaceRegistration,
+    DriverKind, ProcInstance, ProcIsolation, ProcState, WorkspaceIdentity, WorkspaceRegistration,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{process::Command, time::timeout};
 
-use super::{Result, State, drivers::pty, host_error};
+use super::{State, drivers::pty};
 use crate::state::files;
 
 mod patch;
@@ -31,6 +30,8 @@ pub(super) struct Worktrees {
     directory: PathBuf,
     entries: BTreeMap<ProcInstance, Checkout>,
     next_check: u64,
+    #[cfg(test)]
+    pub(super) slow_create: Option<(tokio::sync::oneshot::Sender<()>, Duration)>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -77,6 +78,8 @@ impl Worktrees {
             directory,
             entries,
             next_check: 0,
+            #[cfg(test)]
+            slow_create: None,
         })
     }
 
@@ -86,6 +89,11 @@ impl Worktrees {
         source: &WorkspaceRegistration,
         base_ref: Option<&str>,
     ) -> io::Result<WorkspaceRegistration> {
+        #[cfg(test)]
+        if let Some((started, duration)) = self.slow_create.take() {
+            let _ = started.send(());
+            tokio::time::sleep(duration).await;
+        }
         self.create_checkout(instance, source, base_ref, None).await
     }
 
@@ -171,12 +179,15 @@ impl Worktrees {
         true
     }
 
+    pub(in crate::manager) fn contains(&self, instance: ProcInstance) -> bool {
+        self.entries.contains_key(&instance)
+    }
+
     pub(super) fn completed(&mut self, instance: ProcInstance) {
         self.entries.remove(&instance);
     }
 
-    #[cfg(test)]
-    async fn reap(&mut self, instance: ProcInstance) -> io::Result<()> {
+    pub(super) async fn reap(&mut self, instance: ProcInstance) -> io::Result<()> {
         let Some(checkout) = self.entries.get(&instance) else {
             return Ok(());
         };
@@ -297,40 +308,18 @@ impl Checkout {
 }
 
 impl State {
-    pub(super) async fn prepare_isolated_workspace(
-        &mut self,
-        next: Kernel,
-        instance: ProcInstance,
-        registered: WorkspaceRegistration,
-        isolation: &ProcIsolation,
-    ) -> Result<(Kernel, WorkspaceRegistration)> {
-        let ProcIsolation::Worktree { base_ref } = isolation else {
-            return Ok((next, registered));
-        };
-        let checkout = self
-            .worktrees
-            .create(instance, &registered, base_ref.as_deref())
-            .await
-            .map_err(host_error)?;
-        let mut snapshot = next.snapshot();
-        let record = snapshot
-            .processes
-            .iter_mut()
-            .find(|row| row.instance() == instance && row.state == ProcState::Starting)
-            .ok_or(GateError::InvalidTransition)?;
-        record.cwd_hint = checkout.root.to_string_lossy().into_owned();
-        Ok((Kernel::rehydrate(snapshot)?, checkout))
-    }
-
     pub(super) fn worktree_cleanup(&mut self, now_ms: u64) -> Vec<Cleanup> {
-        if self.read_only || !self.worktrees.due(now_ms) {
+        let Ok(mut worktrees) = self.worktrees.try_lock() else {
+            return Vec::new();
+        };
+        if !worktrees.due(now_ms) {
             return Vec::new();
         }
-        self.worktrees
+        worktrees
             .entries
             .iter()
             .filter(|&(&instance, checkout)| {
-                if checkout.remote.is_some() {
+                if checkout.remote.is_some() || self.workspace_pending == Some(checkout.source.id) {
                     return false;
                 }
                 if let Ok(record) = self.kernel.proc(instance) {
@@ -342,11 +331,7 @@ impl State {
                     record.host == self.kernel.host()
                         && matches!(record.isolation, ProcIsolation::Worktree { .. })
                         && record.cwd_hint
-                            == self
-                                .worktrees
-                                .directory
-                                .join(key(instance))
-                                .to_string_lossy()
+                            == worktrees.directory.join(key(instance)).to_string_lossy()
                         && finished
                         && matches!(record.driver, DriverKind::Builtin | DriverKind::Pty { .. })
                         && !self.structured.contains_key(&instance)
@@ -361,7 +346,7 @@ impl State {
                 }
             })
             .map(|(_, checkout)| Cleanup {
-                directory: self.worktrees.directory.clone(),
+                directory: worktrees.directory.clone(),
                 checkout: checkout.clone(),
             })
             .collect()

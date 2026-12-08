@@ -15,10 +15,12 @@ use octoii_ai::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroize;
 
 use crate::{
     MessageRole, TextKind,
     declarations::{ToolDeclaration, ToolInvocation, script_tools},
+    settings::ProviderKey,
 };
 
 pub use octoii_ai::{
@@ -248,7 +250,47 @@ impl ModelProvider {
 }
 
 #[derive(Default)]
-pub struct CredentialStore(Mutex<BTreeMap<String, Credential>>);
+pub struct CredentialStore(Mutex<BTreeMap<String, StoredCredential>>);
+
+struct StoredCredential(Credential);
+
+impl Drop for StoredCredential {
+    fn drop(&mut self) {
+        match &mut self.0 {
+            Credential::ApiKey { api_key } => api_key.zeroize(),
+            Credential::OAuth(oauth) => {
+                if let Some(tokens) = &mut oauth.tokens {
+                    tokens.access.zeroize();
+                    tokens.refresh.zeroize();
+                }
+            }
+            Credential::None => {}
+        }
+    }
+}
+
+impl CredentialStore {
+    pub fn keep_provider_key(
+        &self,
+        provider: &str,
+        mut key: ProviderKey,
+    ) -> Result<(), Unavailable> {
+        self.keep_owned(
+            provider,
+            StoredCredential(Credential::ApiKey {
+                api_key: std::mem::take(&mut key.0),
+            }),
+        )
+    }
+
+    fn keep_owned(&self, provider: &str, credential: StoredCredential) -> Result<(), Unavailable> {
+        self.0
+            .lock()
+            .map_err(|_| Unavailable("credential lock poisoned".into()))?
+            .insert(provider.into(), credential);
+        Ok(())
+    }
+}
 
 impl Credentials for CredentialStore {
     fn read(&self, provider: &str) -> Result<Option<Credential>, Unavailable> {
@@ -257,14 +299,11 @@ impl Credentials for CredentialStore {
             .lock()
             .map_err(|_| Unavailable("credential lock poisoned".into()))?
             .get(provider)
-            .cloned())
+            .map(|credential| credential.0.clone()))
     }
+
     fn keep(&self, provider: &str, credential: &Credential) -> Result<(), Unavailable> {
-        self.0
-            .lock()
-            .map_err(|_| Unavailable("credential lock poisoned".into()))?
-            .insert(provider.into(), credential.clone());
-        Ok(())
+        self.keep_owned(provider, StoredCredential(credential.clone()))
     }
     fn forget(&self, provider: &str) -> Result<(), Unavailable> {
         self.0

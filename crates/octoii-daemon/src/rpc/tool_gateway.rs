@@ -1,7 +1,4 @@
-use std::{
-    path::PathBuf,
-    rc::{Rc, Weak},
-};
+use std::rc::{Rc, Weak};
 
 use octoii_core::{
     declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
@@ -60,7 +57,6 @@ pub(crate) fn declaration() -> ToolDeclaration {
 pub(crate) struct ToolGateway {
     pub(super) state: Weak<Mutex<State>>,
     pub(super) principal: CallerPrincipal,
-    pub(super) socket: PathBuf,
     pub(super) clock: HostClock,
 }
 
@@ -182,6 +178,7 @@ impl ToolGateway {
             self.clock.now_ms(),
         )?;
         let record = state.kernel.proc(owner)?;
+        state.ensure_session_writer(record.session_id)?;
         let artifact = state.store.save_tool_artifact(record, &encoded).await?;
         Ok(json!({"artifact": artifact}).to_string())
     }
@@ -268,19 +265,29 @@ impl ToolGateway {
             function,
             "memory.request" | "schedule.request" | "script.edit"
         ) {
-            let mut state = state.lock().await;
             let reply = match function {
                 "memory.request" => {
                     let request: octoii_core::memory::MemoryRequest =
                         serde_json::from_str(args).map_err(host_error)?;
-                    SyscallReply::Memory(state.memory(&self.principal, request, now_ms).await?)
+                    SyscallReply::Memory(
+                        state
+                            .lock()
+                            .await
+                            .memory(&self.principal, request, now_ms)
+                            .await?,
+                    )
                 }
                 "schedule.request" => {
                     let request: octoii_core::schedule::ScheduleRequest =
                         serde_json::from_str(args).map_err(host_error)?;
-                    state
-                        .schedule_command(&self.principal, request, now_ms)
-                        .await?
+                    super::schedule::dispatch(
+                        state.clone(),
+                        self.principal.clone(),
+                        request,
+                        now_ms,
+                        None,
+                    )
+                    .await?
                 }
                 _ => {
                     #[derive(Deserialize)]
@@ -291,74 +298,36 @@ impl ToolGateway {
                     }
                     let edit: Edit = serde_json::from_str(args).map_err(host_error)?;
                     state
+                        .lock()
+                        .await
                         .request_script_edit(&self.principal, edit.path, edit.contents, now_ms)
                         .await?
                 }
             };
             return serde_json::to_string(&reply).map_err(host_error);
         }
+        let reply = self.dispatch_proc_tool(state, function, args).await?;
+        serde_json::to_string(&reply).map_err(host_error)
+    }
+
+    pub(super) async fn dispatch_proc_tool(
+        &self,
+        state: &Rc<Mutex<State>>,
+        function: &str,
+        args: &str,
+    ) -> Result<SyscallReply> {
         let syscall = to_syscall(
             function,
             args,
             self.principal.proc_claims().map(|claims| claims.session),
         )?;
-        let reply = match syscall {
-            Syscall::Send {
-                target,
-                text,
-                artifacts,
-                fresh,
-                wait,
-            } => {
-                super::operations::send(
-                    state,
-                    &self.principal,
-                    target,
-                    &text,
-                    &artifacts,
-                    (fresh, wait),
-                    self.clock.clone(),
-                )
-                .await?
-            }
-            Syscall::Wait {
-                targets,
-                mode,
-                timeout_ms,
-            } => {
-                super::operations::wait(
-                    state,
-                    &self.principal,
-                    &targets,
-                    mode,
-                    timeout_ms,
-                    self.clock.clone(),
-                )
-                .await?
-            }
-            Syscall::Read {
-                target,
-                since,
-                history_lines,
-            } => {
-                let mut state = state.lock().await;
-                let instance =
-                    state.resolve(&self.principal, &target, Operation::ReadProc, now_ms)?;
-                state
-                    .read(&self.principal, instance, since, history_lines, now_ms)
-                    .await?
-            }
-            syscall => {
-                Box::pin(
-                    state
-                        .lock()
-                        .await
-                        .call(&self.principal, syscall, &self.socket, now_ms),
-                )
-                .await?
-            }
-        };
-        serde_json::to_string(&reply).map_err(host_error)
+        let manager = state
+            .lock()
+            .await
+            .manager
+            .upgrade()
+            .ok_or(GateError::Stopping)?;
+        manager.call(&self.principal, syscall).await
     }
 }
 

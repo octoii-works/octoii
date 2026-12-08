@@ -79,6 +79,22 @@ pub enum StoreError {
     InjectedFault,
     #[error("the storage engine is closed")]
     EngineClosed,
+    #[error("storage record schema {found:#06x} does not match {expected:#06x}")]
+    SchemaMismatch { expected: u16, found: u16 },
+    #[error(
+        "unsupported storage record version {found} for schema {tag:#06x} (maximum {max_supported})"
+    )]
+    UnsupportedSchemaVersion {
+        tag: u16,
+        found: u16,
+        max_supported: u16,
+    },
+    #[error("storage data is corrupt: {detail}")]
+    Corrupt { detail: String },
+    #[error("temporary storage failure: {detail}")]
+    Transient { detail: String },
+    #[error("storage resource not found")]
+    NotFound,
 }
 
 #[cfg(test)]

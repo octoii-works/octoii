@@ -21,7 +21,7 @@ use octoii_core::{
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 use super::{ProcManager, Result, State, host_chrome::Chrome};
@@ -32,9 +32,9 @@ pub(crate) use peer::HOST_BROWSER_TAG;
 const MAX_HANDLES: usize = 8;
 const OPEN_LIMIT: Duration = Duration::from_secs(15);
 const ACTION_LIMIT: Duration = Duration::from_secs(12);
-const IDLE_LIMIT: Duration = Duration::from_secs(180);
-const LEASE_LIMIT: Duration = Duration::from_secs(900);
-const EVAL_LIMIT: Duration = Duration::from_secs(60);
+const IDLE_LIMIT_MS: u64 = 180_000;
+const LEASE_LIMIT_MS: u64 = 900_000;
+const EVAL_LIMIT_MS: u64 = 60_000;
 
 pub(crate) struct HostBrowsers {
     rows: RefCell<BTreeMap<BrowserHandle, Rc<Row>>>,
@@ -95,15 +95,15 @@ struct Capture {
 struct Row {
     scope: Scope,
     private: Mutex<Browser>,
-    used_at: Cell<Instant>,
-    expires_at: Instant,
+    used_at: Cell<u64>,
+    expires_at_ms: u64,
     cancel: watch::Sender<bool>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Row {
-    fn expired(&self) -> bool {
-        self.expires_at <= Instant::now() || self.used_at.get().elapsed() >= IDLE_LIMIT
+    fn expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms <= now_ms || now_ms.saturating_sub(self.used_at.get()) >= IDLE_LIMIT_MS
     }
 }
 
@@ -111,7 +111,7 @@ struct Browser {
     target: BrowserTarget,
     controller: BrowserOwner,
     state: PageState,
-    eval: Option<([u8; 32], Instant)>,
+    eval: Option<([u8; 32], u64)>,
     engine: Engine,
 }
 
@@ -182,7 +182,7 @@ impl ProcManager {
         };
         let row = self.host_browsers.row(handle)?;
         let mut cancelled = row.cancel.subscribe();
-        if *cancelled.borrow() || row.expired() {
+        if *cancelled.borrow() || row.expired(self.now()) {
             return Err(unknown());
         }
         let closing = matches!(&request, BrowserRequest::Close { .. });
@@ -210,7 +210,7 @@ impl ProcManager {
         let run = async {
             self.authorize_host_browser(principal, row.scope, operation)
                 .await?;
-            if !browser.engine.live() || row.expired() {
+            if !browser.engine.live() || row.expired(self.now()) {
                 return Err(unknown());
             }
             if !principal.is_human()
@@ -222,7 +222,7 @@ impl ProcManager {
             {
                 return Err(BrowserError::HumanControlled.into_gate());
             }
-            row.used_at.set(Instant::now());
+            row.used_at.set(self.now());
             match request {
                 BrowserRequest::Observe { opts, .. } => {
                     let view = self
@@ -241,9 +241,11 @@ impl ProcManager {
                     )
                     .await?;
                     let digest = handle.eval_digest(&expr);
-                    if !browser.eval.take().is_some_and(|(approved, until)| {
-                        approved == digest && until > Instant::now()
-                    }) {
+                    if !browser
+                        .eval
+                        .take()
+                        .is_some_and(|(approved, until)| approved == digest && until > self.now())
+                    {
                         return Err(BrowserError::EvalApprovalRequired { digest }.into_gate());
                     }
                     let view = self
@@ -285,7 +287,7 @@ impl ProcManager {
                     Ok(BrowserReply::Ack)
                 }
                 BrowserRequest::ApproveEval { digest, .. } => {
-                    browser.eval = Some((digest, Instant::now() + EVAL_LIMIT));
+                    browser.eval = Some((digest, self.now().saturating_add(EVAL_LIMIT_MS)));
                     Ok(BrowserReply::Ack)
                 }
                 _ => unreachable!("Host browser request selected above"),
@@ -376,6 +378,7 @@ impl ProcManager {
             &target,
         );
         let (cancel, _) = watch::channel(false);
+        let now_ms = self.now();
         let row = Rc::new(Row {
             scope,
             private: Mutex::new(Browser {
@@ -385,8 +388,8 @@ impl ProcManager {
                 eval: None,
                 engine,
             }),
-            used_at: Cell::new(Instant::now()),
-            expires_at: Instant::now() + LEASE_LIMIT,
+            used_at: Cell::new(now_ms),
+            expires_at_ms: now_ms.saturating_add(LEASE_LIMIT_MS),
             cancel,
             _permit: permit,
         });
@@ -589,7 +592,7 @@ impl ProcManager {
         }
         let state = self.state.lock().await;
         for row in rows {
-            if row.expired()
+            if row.expired(self.now())
                 || !live_scope(&state, row.scope)
                 || row
                     .private

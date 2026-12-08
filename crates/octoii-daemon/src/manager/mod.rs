@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsString,
     io,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     time::Duration,
@@ -26,7 +27,7 @@ use octoii_term::{
     ControlPrincipal, HolderAuthToken, InjectorPrincipal, KeyInput, LaunchError, TermError,
     TermHandle, TermId, TermManager, TermState, TerminalAttachment as PtyAttachment,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 use tokio::sync::{Mutex, broadcast, watch};
 
 use crate::{
@@ -43,6 +44,7 @@ mod browser_auth;
 mod browser_evidence;
 pub(crate) mod browser_port;
 pub(crate) mod drivers;
+mod health;
 pub(crate) mod host_browser;
 mod host_catalog;
 pub(crate) mod host_chrome;
@@ -54,6 +56,8 @@ mod operations;
 pub(crate) mod peer_management;
 mod pty_snapshots;
 mod repo_fingerprint;
+#[cfg(test)]
+mod runtime_regressions;
 mod schedule;
 mod script_approval;
 mod settings;
@@ -96,7 +100,9 @@ const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct ProcManager {
     state: Rc<Mutex<State>>,
+    active_local_procs: Arc<AtomicUsize>,
     host_browsers: host_browser::HostBrowsers,
+    browser_ports: browser_port::PortLeasePool,
     clock: HostClock,
     host_secret: HolderAuthToken,
     operator_signer: ed25519_dalek::SigningKey,
@@ -106,7 +112,7 @@ pub(crate) struct ProcManager {
     release_restart: watch::Sender<()>,
     release_install: Mutex<()>,
     exec_endpoint: Option<crate::exec_peer::ExecEndpoint>,
-    started: std::time::Instant,
+    started_ms: u64,
 }
 
 pub(crate) struct ApprovalDispatchGate {
@@ -121,7 +127,7 @@ impl ApprovalDispatchGate {
     pub(crate) async fn verify(mut self) -> Result<()> {
         let state = self.state.upgrade().ok_or(GateError::Stopping)?;
         let state = state.lock().await;
-        state.ensure_writer()?;
+        state.ensure_session_writer(self.session)?;
         if state.kernel.proc(self.instance)?.state != ProcState::Running
             || state.checkout_generation(self.session)? != self.generation
             || state.kernel.is_stopping(self.instance)
@@ -150,30 +156,87 @@ struct State {
     profile_root: PathBuf,
     applied_script_graph: Option<[u8; 32]>,
     script_retry_ms: u64,
+    schedule_workers: Arc<tokio::sync::Semaphore>,
+    #[cfg(test)]
+    schedule_vm_delay: Option<(tokio::sync::oneshot::Sender<()>, Duration)>,
+    active_schedules: Rc<
+        std::cell::RefCell<
+            std::collections::BTreeSet<(SessionId, octoii_core::schedule::ScheduleId)>,
+        >,
+    >,
     models: Option<(Arc<Models>, String)>,
     store: StateStore,
-    pty: pty::PtyDriver,
+    pty: Rc<Mutex<pty::PtyDriver>>,
     terms: BTreeMap<ProcInstance, HeldTerminal>,
     terminal_activity: terminal_activity::ActivityHub,
     index: EntryIndex,
     delivery: delivery::DeliveryPoll,
     exec_receivers: remote_receiver::ExecReceivers,
-    exec_exits: exec_exits::ExecExits,
+    exec_exits: Rc<Mutex<exec_exits::ExecExits>>,
+    receiver_workspaces: remote_receiver::ReceiverWorkspaces,
     tool_state: Weak<Mutex<State>>,
     tool_socket: PathBuf,
     clock: HostClock,
 
     structured: BTreeMap<ProcInstance, StructuredProc>,
-    worktrees: worktrees::Worktrees,
+    worktrees: Rc<Mutex<worktrees::Worktrees>>,
     idle_since: BTreeMap<ProcInstance, u64>,
     entry_sources: EventHub,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
+    pending_bearers: BTreeMap<[u8; 32], PendingBearer>,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
     remote_terminals: BTreeMap<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
     next_viewer: u64,
-    read_only: bool,
+    active_local_procs: Arc<AtomicUsize>,
+    session_health: health::SessionHealthTable,
+    workspace_pending: Option<WorkspaceId>,
+    local_stops: std::collections::BTreeSet<ProcInstance>,
+    local_outcomes: BTreeMap<ProcInstance, health::LocalOutcome>,
     interrupted: std::collections::BTreeSet<ProcInstance>,
     changes: broadcast::Sender<ProcRecord>,
+}
+
+/// Owns the state guard across a staged operation so slow effects can run
+/// between an admission and a fresh validation of the current state.
+struct LockedState<'a> {
+    state: &'a Mutex<State>,
+    guard: Option<tokio::sync::MutexGuard<'a, State>>,
+}
+
+impl<'a> LockedState<'a> {
+    async fn lock(state: &'a Mutex<State>) -> Self {
+        Self {
+            state,
+            guard: Some(state.lock().await),
+        }
+    }
+
+    async fn unlocked<T>(&mut self, work: impl Future<Output = T>) -> T {
+        drop(self.guard.take());
+        let result = work.await;
+        self.guard = Some(self.state.lock().await);
+        result
+    }
+}
+
+impl Deref for LockedState<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        self.guard.as_deref().expect("State guard is held")
+    }
+}
+
+impl DerefMut for LockedState<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        self.guard.as_deref_mut().expect("State guard is held")
+    }
+}
+
+struct PendingBearer {
+    instance: ProcInstance,
+    expires_ms: u64,
+    activated: watch::Sender<()>,
 }
 
 struct HeldTerminal {
@@ -226,6 +289,7 @@ impl ProcManager {
         let exec_exits = exec_exits::ExecExits::open(&directory, profile.exec_device_signer())
             .map_err(host_error)?;
         let clock = profile.clock();
+        let active_local_procs = Arc::new(AtomicUsize::new(0));
         let state = Rc::new_cyclic(|weak| {
             Mutex::new(State {
                 kernel,
@@ -235,39 +299,57 @@ impl ProcManager {
                 profile_root: directory.clone(),
                 applied_script_graph: None,
                 script_retry_ms: 0,
+                schedule_workers: Arc::new(tokio::sync::Semaphore::new(2)),
+                #[cfg(test)]
+                schedule_vm_delay: None,
+                active_schedules: Default::default(),
                 host_directory,
                 mesh_endpoint: None,
                 peer_grants: profile.exec_peer_grants(),
                 models,
                 store,
-                pty,
+                pty: Rc::new(Mutex::new(pty)),
                 terms: BTreeMap::new(),
                 terminal_activity: terminal_activity::ActivityHub::default(),
                 index: EntryIndex::default(),
                 delivery: delivery::DeliveryPoll::default(),
                 exec_receivers: remote_receiver::ExecReceivers::default(),
-                exec_exits,
+                exec_exits: Rc::new(Mutex::new(exec_exits)),
+                receiver_workspaces: Default::default(),
                 tool_state: weak.clone(),
                 tool_socket: socket.clone(),
                 clock: clock.clone(),
 
                 structured: BTreeMap::new(),
-                worktrees,
+                worktrees: Rc::new(Mutex::new(worktrees)),
                 idle_since: BTreeMap::new(),
                 entry_sources: EventHub::default(),
                 bearers: BTreeMap::new(),
+                pending_bearers: BTreeMap::new(),
                 viewers: BTreeMap::new(),
                 remote_terminals: BTreeMap::new(),
                 next_viewer: 1,
-                read_only: false,
+                active_local_procs: active_local_procs.clone(),
+                session_health: health::SessionHealthTable::new(
+                    profile.device_id().to_ed25519_bytes(),
+                ),
+                workspace_pending: None,
+                local_stops: Default::default(),
+                local_outcomes: BTreeMap::new(),
                 interrupted: std::collections::BTreeSet::new(),
                 changes: broadcast::channel(256).0,
             })
         });
-        state.lock().await.recover(clock.now_ms()).await?;
+        {
+            let mut state = state.lock().await;
+            state.recover(clock.now_ms()).await?;
+            state.update_active_local_procs();
+        }
         Ok(Self {
             state,
+            active_local_procs,
             host_browsers: host_browser::HostBrowsers::default(),
+            browser_ports: Default::default(),
             clock,
             host_secret: host_secret(&directory)?,
             operator_signer: profile.exec_device_signer(),
@@ -277,7 +359,7 @@ impl ProcManager {
             release_restart: watch::channel(()).0,
             release_install: Mutex::new(()),
             exec_endpoint: None,
-            started: std::time::Instant::now(),
+            started_ms: profile.clock().now_ms(),
         })
     }
 
@@ -294,30 +376,51 @@ impl ProcManager {
         state.window = Rc::downgrade(window);
     }
 
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.clock.now_ms()
     }
 
     pub(crate) async fn principal(&self, credential: RpcCredential) -> Result<CallerPrincipal> {
-        match credential {
+        match &credential {
             RpcCredential::Host(bytes)
                 if self
                     .host_secret
-                    .matches(&HolderAuthToken::from_bytes(bytes)) =>
+                    .matches(&HolderAuthToken::from_bytes(*bytes)) =>
             {
                 Ok(CallerPrincipal::human_root())
             }
             RpcCredential::Host(_) | RpcCredential::Window(_) => Err(RpcError::Unauthorized),
             RpcCredential::Proc(token) => {
+                let digest = digest(token);
+                let (instance, expires_ms, mut activated) = {
+                    let state = self.state.lock().await;
+                    if let Some(claims) = state.bearers.get(&digest) {
+                        return authenticated_claims(claims, self.now());
+                    }
+                    let pending = state
+                        .pending_bearers
+                        .get(&digest)
+                        .ok_or(RpcError::Unauthorized)?;
+                    (
+                        pending.instance,
+                        pending.expires_ms,
+                        pending.activated.subscribe(),
+                    )
+                };
+                // An injected token can reach the socket before the PTY launch
+                // returns. Until its exact Running record is durable it has no
+                // Gate authority, and waiting must not hold the State guard.
+                tokio::select! {
+                    ready = activated.changed() => ready.map_err(|_| RpcError::Unauthorized)?,
+                    _ = self.clock.sleep_until(expires_ms) => return Err(GateError::Expired.into()),
+                }
                 let state = self.state.lock().await;
                 let claims = state
                     .bearers
-                    .get(&digest(&token))
+                    .get(&digest)
+                    .filter(|claims| claims.instance == instance)
                     .ok_or(RpcError::Unauthorized)?;
-                if claims.expires_ms <= self.now() {
-                    return Err(GateError::Expired.into());
-                }
-                Ok(CallerPrincipal::from_proc_claims(claims.clone()))
+                authenticated_claims(claims, self.now())
             }
         }
     }
@@ -595,7 +698,6 @@ impl ProcManager {
                 let gateway = ToolGateway {
                     state: Rc::downgrade(&self.state),
                     principal: principal.clone(),
-                    socket: self.socket.clone(),
                     clock: self.clock.clone(),
                 };
                 let json = gateway.execute(&code).await?.to_string();
@@ -781,8 +883,36 @@ impl ProcManager {
                 Ok(SyscallReply::Ack)
             }
             syscall => {
-                let mut state = self.state.lock().await;
-                Box::pin(state.call(principal, syscall, &self.socket, self.now())).await
+                let state = self.state.clone();
+                let principal = principal.clone();
+                let socket = self.socket.clone();
+                let now = self.now();
+                if matches!(
+                    syscall,
+                    Syscall::Spawn { .. }
+                        | Syscall::SpawnWithPtySnapshots { .. }
+                        | Syscall::SessionFork { .. }
+                        | Syscall::SessionHandoff { .. }
+                        | Syscall::Schedule { .. }
+                ) {
+                    // A disconnected request cannot leave a committed start or
+                    // schedule reservation without an owner to reconcile it.
+                    tokio::task::spawn_local(async move {
+                        LockedState::lock(&state)
+                            .await
+                            .call(&principal, syscall, &socket, now)
+                            .await
+                    })
+                    .await
+                    .map_err(host_error)?
+                } else {
+                    Box::pin(
+                        LockedState::lock(&state)
+                            .await
+                            .call(&principal, syscall, &socket, now),
+                    )
+                    .await
+                }
             }
         }
     }
@@ -795,6 +925,9 @@ impl ProcManager {
     ) -> Result<(ProcInstance, TermHandle)> {
         let state = self.state.lock().await;
         let instance = state.resolve(principal, target, operation, self.now())?;
+        if matches!(operation(instance), Operation::ControlProc(_)) {
+            state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
+        }
         Ok((instance, state.handle(instance)?))
     }
 
@@ -809,6 +942,7 @@ impl ProcManager {
         state
             .kernel
             .authorize(principal, Operation::ControlProc(target), self.now())?;
+        state.ensure_session_writer(state.kernel.proc(target)?.session_id)?;
         state.viewer(principal, target, viewer, generation)?;
         state.handle(target)
     }
@@ -949,18 +1083,23 @@ impl ProcManager {
     }
 
     pub(crate) async fn tick(&self) {
-        let mut state = self.state.lock().await;
         let now_ms = self.now();
-        state.reconcile_interrupted(now_ms).await;
-        let ids = state.terms.keys().copied();
-
-        let ids = ids.chain(state.structured.keys().copied());
-        let ids: Vec<_> = ids.collect();
+        let ids = {
+            let mut state = LockedState::lock(&self.state).await;
+            state.reconcile_interrupted(now_ms).await;
+            state
+                .terms
+                .keys()
+                .chain(state.structured.keys())
+                .copied()
+                .collect::<Vec<_>>()
+        };
         let mut checkpoints = Vec::new();
         for instance in ids {
+            let mut state = self.state.lock().await;
             if let Err(error) = state.refresh(instance, now_ms).await {
-                tracing::warn!(%error, "failed to reconcile native Proc");
-                break;
+                tracing::warn!(%error, proc = %instance.proc_id, "failed to reconcile native Proc");
+                continue;
             }
             if let Some(terminal) = state.terms.get(&instance) {
                 let position = terminal.checkpoint_position();
@@ -974,7 +1113,6 @@ impl ProcManager {
                 }
             }
         }
-        drop(state);
 
         if !checkpoints.is_empty() {
             // The maintenance task waits for this batch before scheduling the next.
@@ -1006,7 +1144,9 @@ impl ProcManager {
                 Err(error) => tracing::warn!(%error, "native Proc checkpoint task failed"),
             }
         }
-        let mut state = self.state.lock().await;
+        let mut state = LockedState::lock(&self.state).await;
+        state.recover_write_health(now_ms).await;
+        state.retry_local_outcomes().await;
         state.store.retry_pending_rosters(now_ms).await;
         if state.ensure_writer().is_ok() {
             state.store.maintain_memory(now_ms).await;
@@ -1016,11 +1156,9 @@ impl ProcManager {
         }
         state.poll_deliveries(now_ms).await;
         state.reap_idle_children(now_ms).await;
-        state.exec_receivers.refresh();
-        let State {
-            exec_exits, store, ..
-        } = &mut *state;
-        exec_exits.reconcile(store, now_ms).await;
+        let receivers = state.exec_receivers.scopes();
+        let exec_exits = state.exec_exits.clone();
+        let replicas = state.store.exec_replicas();
         state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "entry index could not advance");
@@ -1031,9 +1169,22 @@ impl ProcManager {
             state.browser_cleanup_at_ms = now_ms.saturating_add(30_000);
         }
         drop(state);
+        if !receivers.is_empty()
+            && let Err(error) = tokio::task::spawn_blocking(move || {
+                remote_receiver::ExecReceivers::refresh(receivers)
+            })
+            .await
+        {
+            tracing::warn!(%error, "receiver maintenance worker stopped");
+        }
+        if let Some(replicas) = replicas {
+            exec_exits.lock().await.reconcile(&replicas, now_ms).await;
+        }
         self.reap_host_browsers().await;
         if prune_chrome {
-            match tokio::task::spawn_blocking(host_chrome_cleanup::prune_stale).await {
+            match tokio::task::spawn_blocking(move || host_chrome_cleanup::prune_stale(now_ms))
+                .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => tracing::warn!(%error, "could not clean stale Chromium profiles"),
                 Err(error) => tracing::warn!(%error, "Chromium profile cleanup worker stopped"),
@@ -1042,7 +1193,10 @@ impl ProcManager {
         for cleanup in cleanups {
             let instance = cleanup.instance();
             match cleanup.reap().await {
-                Ok(true) => self.state.lock().await.worktrees.completed(instance),
+                Ok(true) => {
+                    let worktrees = self.state.lock().await.worktrees.clone();
+                    worktrees.lock().await.completed(instance);
+                }
                 Ok(false) => {}
                 Err(error) => {
                     tracing::debug!(proc = %instance.proc_id, %error, "owned Worktree cleanup deferred")
@@ -1165,6 +1319,13 @@ fn make_injection(
         digest: digest(&token),
         claims,
     }))
+}
+
+fn authenticated_claims(claims: &ProcClaims, now: u64) -> Result<CallerPrincipal> {
+    if claims.expires_ms <= now {
+        return Err(GateError::Expired.into());
+    }
+    Ok(CallerPrincipal::from_proc_claims(claims.clone()))
 }
 
 fn digest(token: &ProcToken) -> [u8; 32] {

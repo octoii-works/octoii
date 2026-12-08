@@ -1,6 +1,7 @@
 use octoii_core::schedule::{ScheduleId, ScheduleRun, ScheduleRunStatus, ScheduleView};
 
 use super::*;
+use octoii_storage::{codec::tags, keys::SCHEDULE_PREFIX};
 
 pub(crate) const SESSION_SCHEDULE_LIMIT: usize = 64;
 
@@ -17,6 +18,10 @@ pub(crate) struct StoredSchedule {
     pub(crate) queued: Option<(u64, bool)>,
     pub(crate) event_watermark: Option<[u8; 32]>,
     pub(crate) webhook_nonces: Vec<([u8; 16], u64)>,
+}
+
+impl VersionedRecord for StoredSchedule {
+    const SCHEMA_TAG: u16 = tags::SCHEDULE;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -41,29 +46,7 @@ impl StateStore {
     }
 
     pub(crate) async fn schedules(&self, session: SessionId) -> Result<Vec<StoredSchedule>> {
-        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
-        let rows = view
-            .scan_prefix(
-                b"schedules/",
-                ScanOrder::Asc,
-                None,
-                SESSION_SCHEDULE_LIMIT + 1,
-            )
-            .await?;
-        if rows.entries.len() > SESSION_SCHEDULE_LIMIT || rows.next_cursor.is_some() {
-            return Err(invalid_store("Session schedule limit exceeded"));
-        }
-        rows.entries
-            .into_iter()
-            .map(|(key, wire)| {
-                let schedule: StoredSchedule = decode(&wire)?;
-                let row = &schedule.view.schedule;
-                if row.session != session || key != StoreKey::Schedule(row.id.0).encode() {
-                    return Err(invalid_store("schedule is in the wrong row or Session"));
-                }
-                Ok(schedule)
-            })
-            .collect()
+        read_schedules(&self.volumes, session).await
     }
 
     pub(crate) async fn schedule(
@@ -100,7 +83,12 @@ impl StateStore {
         let view = self.volumes.open_view(volume).await?;
         if previous.is_none() {
             let rows = view
-                .scan_prefix(b"schedules/", ScanOrder::Asc, None, SESSION_SCHEDULE_LIMIT)
+                .scan_prefix(
+                    SCHEDULE_PREFIX,
+                    ScanOrder::Asc,
+                    None,
+                    SESSION_SCHEDULE_LIMIT,
+                )
                 .await?;
             if rows.entries.len() >= SESSION_SCHEDULE_LIMIT {
                 return Err(octoii_core::GateError::InvalidRequest(
@@ -195,7 +183,7 @@ fn schedule_ops(
         .ok_or_else(|| invalid_store("missing schedule row"))?;
     let key = StoreKey::Schedule(row.view.schedule.id.0).encode();
     if let Some(previous) = previous {
-        let wire = postcard::to_stdvec(previous).map_err(host_error)?;
+        let wire = encode_record(previous)?;
         writes.push(WriteOp::ExpectHash {
             key: key.clone(),
             blake3: *blake3::hash(&wire).as_bytes(),
@@ -208,4 +196,39 @@ fn schedule_ops(
         None => WriteOp::Delete { key },
     });
     Ok(())
+}
+
+impl super::SessionStore {
+    pub(crate) async fn schedules(&self) -> Result<Vec<StoredSchedule>> {
+        read_schedules(&self.volumes, self.session).await
+    }
+}
+
+async fn read_schedules(
+    volumes: &octoii_storage::OctoiiStore<octoii_storage::native::NativeVolumeStore>,
+    session: SessionId,
+) -> Result<Vec<StoredSchedule>> {
+    let view = volumes.open_view(Volume::Session(session.0)).await?;
+    let rows = view
+        .scan_prefix(
+            SCHEDULE_PREFIX,
+            ScanOrder::Asc,
+            None,
+            SESSION_SCHEDULE_LIMIT + 1,
+        )
+        .await?;
+    if rows.entries.len() > SESSION_SCHEDULE_LIMIT || rows.next_cursor.is_some() {
+        return Err(invalid_store("Session schedule limit exceeded"));
+    }
+    rows.entries
+        .into_iter()
+        .map(|(key, wire)| {
+            let schedule: StoredSchedule = decode(&wire)?;
+            let row = &schedule.view.schedule;
+            if row.session != session || key != StoreKey::Schedule(row.id.0).encode() {
+                return Err(invalid_store("schedule is in the wrong row or Session"));
+            }
+            Ok(schedule)
+        })
+        .collect()
 }

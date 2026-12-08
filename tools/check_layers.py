@@ -263,6 +263,24 @@ def check_core_clock(errors):
             )
 
 
+def check_versioned_persistence(errors):
+    paths = [
+        ROOT / "crates/octoii-client/src/projection.rs",
+        *(ROOT / "crates/octoii-runtime/src").rglob("*.rs"),
+        *(ROOT / "crates/octoii-daemon/src/state").rglob("*.rs"),
+        *(ROOT / "crates/octoii-daemon/src/store").rglob("*.rs"),
+    ]
+    raw_postcard = re.compile(r"\bpostcard\s*::\s*(?:to_stdvec|from_bytes|take_from_bytes)\b")
+    for path in sorted(paths):
+        source = path.read_text(encoding="utf-8")
+        for call in raw_postcard.finditer(rust_code(source)):
+            line = source.count("\n", 0, call.start()) + 1
+            errors.append(
+                f"{path.relative_to(ROOT)}:{line} uses unversioned postcard persistence. "
+                "Use octoii_storage::codec."
+            )
+
+
 def check_graphs(errors):
     sdk = tree("all", ("siphon-sdk",))
     reject(errors, "siphon-sdk production graph", {
@@ -348,6 +366,7 @@ def main():
         check_engine_pins(errors, packages, check_private=bool(private_packages) and not args.slice3_exit)
         check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
         check_core_clock(errors)
+        check_versioned_persistence(errors)
         check_harness_syscalls(errors)
         check_graphs(errors)
         check_feature_off_symbols(errors, args.feature_off_artifact)

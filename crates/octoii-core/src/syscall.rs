@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
     future::Future,
     path::PathBuf,
     pin::Pin,
@@ -13,33 +12,7 @@ use super::{
     GateError, NoticeKind, ProcEntry, SkillPrompt,
 };
 
-macro_rules! id_type {
-    ($name:ident, $n:literal) => {
-        #[derive(
-            Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
-        )]
-        pub struct $name(pub [u8; $n]);
-
-        impl fmt::Display for $name {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                for byte in &self.0 {
-                    write!(formatter, "{byte:02x}")?;
-                }
-                Ok(())
-            }
-        }
-
-        impl std::str::FromStr for $name {
-            type Err = hex::FromHexError;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                let mut id = [0; $n];
-                hex::decode_to_slice(value, &mut id)?;
-                Ok(Self(id))
-            }
-        }
-    };
-}
+use crate::ids::id_type;
 
 id_type!(WorkspaceId, 16);
 id_type!(SessionId, 16);

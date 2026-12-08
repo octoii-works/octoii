@@ -25,7 +25,8 @@ use octoii_e2ee::{
 use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
-    ReadView, StoreError, StoreKey, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
+    ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
+    keys::StoreKey,
     native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use octoii_ui::{
@@ -403,7 +404,9 @@ async fn approval_journey(order: ReconnectOrder) {
         .lock()
         .await
         .store
-        .scan_delivery_queue(session, b"ready-deliveries/", None)
+        .prepare_session_store(session)
+        .unwrap()
+        .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
@@ -525,7 +528,9 @@ async fn approval_journey(order: ReconnectOrder) {
         .lock()
         .await
         .store
-        .scan_delivery_queue(session, b"ready-deliveries/", None)
+        .prepare_session_store(session)
+        .unwrap()
+        .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
@@ -603,7 +608,9 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap()
         .unwrap();
     assert_eq!(
-        postcard::from_bytes::<InboxEntry>(&retained).unwrap(),
+        crate::state::records::QUARANTINED_INBOX
+            .decode(&retained)
+            .unwrap(),
         unknown
     );
 
@@ -725,7 +732,9 @@ async fn approval_journey(order: ReconnectOrder) {
     let view = resident_probe.open_view(volume).await.unwrap();
     let key = StoreKey::ApprovalRequest(&expired.id.0).encode();
     let wire = view.get(&key).await.unwrap().unwrap();
-    let mut request: octoii_core::ApprovalRequest = postcard::from_bytes(&wire).unwrap();
+    let mut request: octoii_core::ApprovalRequest = octoii_client::records::APPROVAL_REQUEST
+        .decode(&wire)
+        .unwrap();
     request.ticket.expires_ms = runtime.now().saturating_sub(1);
     resident_probe
         .commit(
@@ -733,7 +742,10 @@ async fn approval_journey(order: ReconnectOrder) {
             Some(view.cursor()),
             vec![WriteOp::Put {
                 key,
-                value: postcard::to_stdvec(&request).unwrap().into(),
+                value: octoii_client::records::APPROVAL_REQUEST
+                    .encode(&request)
+                    .unwrap()
+                    .into(),
                 blobs: Vec::new(),
             }],
         )
@@ -829,7 +841,9 @@ async fn paired_cli_decisions(
         }
         .encode();
         let bytes = view.get(&receipt_key).await.unwrap().unwrap();
-        let receipt: ApprovalReceipt = postcard::from_bytes(&bytes).unwrap();
+        let receipt: ApprovalReceipt = octoii_client::records::APPROVAL_RECEIPT
+            .decode(&bytes)
+            .unwrap();
         let expected = if approved {
             ApprovalChoice::Approve
         } else {

@@ -4,7 +4,7 @@ use octoii_core::{
     ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
     GateError, HostId, ProcClaims, SessionId,
 };
-use octoii_storage::{ReadView, StoreKey, Volume, WriteOp};
+use octoii_storage::{ReadView, Volume, WriteOp, codec::VersionedRecord, keys::StoreKey};
 use serde::{Deserialize, Serialize};
 
 use crate::manager::peer_management::PreparedChange;
@@ -18,6 +18,10 @@ pub(crate) struct OperatorApproval {
     pub(crate) review: ApprovalRequest,
     pub(crate) action: PreparedChange,
     receipt: Option<ApprovalReceipt>,
+}
+
+impl VersionedRecord for OperatorApproval {
+    const SCHEMA_TAG: u16 = 0x1009;
 }
 
 impl OperatorApproval {

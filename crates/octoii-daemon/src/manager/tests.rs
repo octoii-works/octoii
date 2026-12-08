@@ -232,6 +232,12 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
         )
         .await
         .unwrap();
+        let runtime = Rc::new(runtime);
+        let window = Rc::new(
+            crate::rpc::window::WindowService::open(directory.path().into(), runtime.clone())
+                .unwrap(),
+        );
+        runtime.install_window(&window).await;
         let session = workspace_session(&runtime, workspace.path()).await;
         let other = workspace_session(&runtime, workspace.path()).await;
         for version in [2, 1] {

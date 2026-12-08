@@ -1,3 +1,4 @@
+use octoii_storage::codec::{VersionedRecord, decode_record, encode_record};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     exec_protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
-    state::{StateStore, files},
+    state::{ExecReplicas, files},
 };
 
 const LIMIT: usize = super::drivers::remote_receiver::MAX_SCOPES
@@ -34,6 +35,10 @@ struct PendingExit {
     authority: ExecAuthority,
     exit: Option<ExecExit>,
     published: bool,
+}
+
+impl VersionedRecord for PendingExit {
+    const SCHEMA_TAG: u16 = 0x1014;
 }
 
 impl ExecExits {
@@ -124,7 +129,7 @@ impl ExecExits {
         Ok(())
     }
 
-    pub(super) async fn reconcile(&mut self, store: &StateStore, now_ms: u64) {
+    pub(super) async fn reconcile(&mut self, store: &ExecReplicas, now_ms: u64) {
         let start = self.after.map_or(Bound::Unbounded, Bound::Excluded);
         let ids: Vec<_> = self
             .pending
@@ -140,7 +145,7 @@ impl ExecExits {
         }
     }
 
-    async fn publish(&mut self, store: &StateStore, id: [u8; 16], now_ms: u64) -> io::Result<()> {
+    async fn publish(&mut self, store: &ExecReplicas, id: [u8; 16], now_ms: u64) -> io::Result<()> {
         let mut record = self.pending[&id];
         let path = self.path(id);
         let exit = if let Some(exit) = record.exit {
@@ -210,18 +215,11 @@ fn read_record(path: &Path) -> io::Result<Option<PendingExit>> {
     let Some(bytes) = files::read(path, MAX_RECORD)? else {
         return Ok(None);
     };
-    let (record, rest) = postcard::take_from_bytes(&bytes).map_err(io::Error::other)?;
-    if !rest.is_empty() {
-        return Err(invalid_record());
-    }
-    Ok(Some(record))
+    decode_record(&bytes).map(Some).map_err(io::Error::other)
 }
 
 fn write_record(path: &Path, record: PendingExit) -> io::Result<()> {
-    files::publish(
-        path,
-        &postcard::to_stdvec(&record).map_err(io::Error::other)?,
-    )
+    files::publish(path, &encode_record(&record).map_err(io::Error::other)?)
 }
 
 fn invalid_record() -> io::Error {

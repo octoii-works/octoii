@@ -286,7 +286,7 @@ impl State {
         let claims = principal.proc_claims().ok_or(GateError::Unauthorized)?;
         self.kernel
             .authorize(principal, Operation::RequestPeerChange, now_ms)?;
-        self.ensure_writer()?;
+        self.ensure_session_writer(claims.session)?;
         let prepared = self.prepare_peer_change(change).await?;
         let generation = self.checkout_generation(claims.session)?;
         let ticket = self
@@ -647,7 +647,7 @@ impl ProcManager {
                     .decide_approval(principal, locator, approved, review_digest)
                     .await;
             };
-            state.ensure_writer()?;
+            state.ensure_session_writer(session)?;
             let ticket = &pending.review.ticket;
             if ticket.review_digest() != review_digest {
                 return Err(GateError::Unauthorized.into());

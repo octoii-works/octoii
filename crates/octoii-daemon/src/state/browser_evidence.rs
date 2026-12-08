@@ -4,8 +4,9 @@ use octoii_core::{
     ArtifactLink, ArtifactPointer, EntryBody, EntryId, EntryKey, GateError, ProcEntry, RunId,
     browser::BrowserTarget, entry::BrowserEvidence,
 };
+use octoii_storage::codec::{VersionedRecord, encode_record};
 
-use super::{artifacts::StoredArtifact, *};
+use super::{artifacts::StoredArtifact, put_typed, records, *};
 
 pub(crate) const MAX_CAPTURE_PROVENANCE: usize = 512;
 
@@ -16,6 +17,10 @@ pub(crate) struct CaptureProvenance {
     pub(crate) generation: u64,
     pub(crate) peer: HostId,
     pub(crate) pointer: ArtifactPointer,
+}
+
+impl VersionedRecord for CaptureProvenance {
+    const SCHEMA_TAG: u16 = 0x100e;
 }
 
 impl CaptureProvenance {
@@ -41,7 +46,7 @@ impl StateStore {
         let Some(data) = view.get(&key).await? else {
             return Ok(None);
         };
-        let evidence: BrowserEvidence = decode(&data)?;
+        let evidence = records::BROWSER_EVIDENCE.decode(&data)?;
         let kind = BlockKind::Artifact(hex::encode(evidence.artifact.content.digest));
         if evidence.artifact.block != block || BlockRef::for_kind(block.session_id, &kind) != block
         {
@@ -86,7 +91,7 @@ impl StateStore {
         let key = StoreKey::BrowserEvidence(block.id.0).encode();
         let mut writes = Vec::new();
         if let Some(previous) = view.get(&key).await? {
-            let previous: BrowserEvidence = decode(&previous)?;
+            let previous = records::BROWSER_EVIDENCE.decode(&previous)?;
             if previous != evidence {
                 return Err(invalid_store(
                     "this Artifact has different browser provenance",
@@ -97,7 +102,7 @@ impl StateStore {
             }
         } else {
             writes.push(WriteOp::ExpectAbsent { key: key.clone() });
-            writes.push(put(key, &evidence)?);
+            writes.push(put_typed(key, records::BROWSER_EVIDENCE, &evidence)?);
         }
         let manifest_key = StoreKey::ArtifactManifest(pointer.digest).encode();
         if let Some(data) = view.get(&manifest_key).await? {
@@ -171,8 +176,7 @@ impl StateStore {
                 }
             }
         }
-        files::publish(&path, &postcard::to_stdvec(&record).map_err(host_error)?)
-            .map_err(host_error)
+        files::publish(&path, &encode_record(&record)?).map_err(host_error)
     }
 
     pub(crate) fn capture_provenance(

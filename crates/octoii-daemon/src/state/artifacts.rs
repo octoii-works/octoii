@@ -1,3 +1,4 @@
+use octoii_storage::codec::VersionedRecord;
 use std::{
     fs::{self, OpenOptions},
     io,
@@ -19,6 +20,10 @@ pub(super) const INLINE_ENTRY_BYTES: usize = 32 * 1024;
 pub(crate) struct StoredArtifact {
     pub(crate) owner: ProcInstance,
     pub(crate) pointer: ArtifactPointer,
+}
+
+impl VersionedRecord for StoredArtifact {
+    const SCHEMA_TAG: u16 = 0x1006;
 }
 
 impl StateStore {

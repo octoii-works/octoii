@@ -80,7 +80,7 @@ impl StateStore {
                 key: pending.clone(),
             },
             put(dispatch, &record)?,
-            put(pending, &id)?,
+            put_typed(pending, records::PENDING_DISPATCH, &id)?,
         ];
         if let Some(binding) = &proc.provider_binding {
             let mut next = proc.clone();
@@ -88,14 +88,18 @@ impl StateStore {
                 tainted: true,
                 ..binding.clone()
             });
-            writes.push(put(StoreKey::Proc(proc.id.0).encode(), &next)?);
+            writes.push(put_typed(
+                StoreKey::Proc(proc.id.0).encode(),
+                records::PROC,
+                &next,
+            )?);
         }
         if let Some(delivery) = delivery {
             if delivery.target != proc.session_id.0 || delivery.recipient != proc.id.0 {
                 return Err(invalid_store("queued input targets a different Proc"));
             }
             let key = StoreKey::ReadyDelivery(id.0).encode();
-            let encoded = postcard::to_stdvec(delivery).map_err(host_error)?;
+            let encoded = encode_record(delivery)?;
             writes.push(WriteOp::ExpectHash {
                 key: key.clone(),
                 blake3: *blake3::hash(&encoded).as_bytes(),
@@ -163,20 +167,6 @@ impl StateStore {
         Ok(())
     }
 
-    pub(crate) async fn scan_delivery_queue(
-        &self,
-        session: SessionId,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-    ) -> Result<ScanPage> {
-        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
-        let page = view.scan_prefix(prefix, ScanOrder::Asc, after, 16).await?;
-        if let Some(blob) = page.cold_gap {
-            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
-        }
-        Ok(page)
-    }
-
     pub(crate) async fn maintain_dispatch(&self, dispatch: &mut PendingDispatch) -> Result<()> {
         let trusted_time = match self.volumes.lease_time(&dispatch.lease).await {
             Ok(now) => now,
@@ -230,24 +220,7 @@ impl StateStore {
     }
 
     pub(crate) async fn reconcile_dispatch(&self, proc: &ProcRecord) -> Result<()> {
-        let volume = Volume::Session(proc.session_id.0);
-        let view = self.volumes.open_view(volume).await?;
-        let Some(id) = view.get(&pending_key(proc.id)).await? else {
-            return Ok(());
-        };
-        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
-        self.finish_dispatch(
-            proc,
-            &PendingDispatch {
-                id: decode(&id)?,
-                lease,
-                approved_until: None,
-            },
-            NoticeKind::Unknown,
-            &[],
-        )
-        .await
-        .map(|_| ())
+        reconcile_dispatch(&self.volumes, proc).await
     }
 
     async fn close_dispatch(
@@ -258,37 +231,7 @@ impl StateStore {
         entries: &[ProcEntry],
         view: &impl ReadView,
     ) -> Result<Option<ProviderBinding>> {
-        let key = StoreKey::Dispatch(dispatch.id.0).encode();
-        let pending = pending_key(proc.id);
-        let wire = view
-            .get(&key)
-            .await?
-            .ok_or_else(|| invalid_store("missing Proc dispatch reservation"))?;
-        let mut record: DispatchRecord = decode(&wire)?;
-        if record.owner != proc.instance()
-            || record.status.is_some()
-            || (record.epoch != dispatch.lease.epoch
-                && !matches!(status, NoticeKind::Unknown | NoticeKind::Expired))
-        {
-            return Err(invalid_store(
-                "Proc dispatch reservation does not authorize this outcome",
-            ));
-        }
-        record.status = Some(status);
-        let mut writes = vec![
-            WriteOp::ExpectHash {
-                key: pending.clone(),
-                blake3: *blake3::hash(&postcard::to_stdvec(&dispatch.id).map_err(host_error)?)
-                    .as_bytes(),
-            },
-            WriteOp::ExpectHash {
-                key: key.clone(),
-                blake3: *blake3::hash(&wire).as_bytes(),
-            },
-            WriteOp::Delete { key: pending },
-            put(key, &record)?,
-        ];
-        writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
+        let (record, mut writes) = prepare_dispatch_close(view, proc, dispatch, status).await?;
         let mut entries_end = None;
         if !entries.is_empty() {
             let mut last_seq = self
@@ -319,12 +262,13 @@ impl StateStore {
                     last_seq = last_seq
                         .checked_add(1)
                         .ok_or_else(|| invalid_store("Proc log sequence exhausted"))?;
-                    writes.push(put(
+                    writes.push(put_typed(
                         StoreKey::Log {
                             proc: proc.id.0,
                             seq: last_seq,
                         }
                         .encode(),
+                        records::PROC_ENTRY,
                         &checkpoint,
                     )?);
                     entries_end = Some(last_seq);
@@ -336,29 +280,8 @@ impl StateStore {
                 );
             }
         }
-        let binding = proc.provider_binding.clone().map(|mut binding| {
-            match (status, entries_end) {
-                (NoticeKind::Completed, Some(seq)) => {
-                    binding.last_clean_seq = seq;
-                    binding.tainted = false;
-                }
-                (NoticeKind::Expired, _) => binding.tainted = record.prior_taint,
-                (NoticeKind::Cancelled, _)
-                    if matches!(proc.driver, DriverKind::Builtin | DriverKind::Direct { .. }) =>
-                {
-                    // Keep the previous clean checkpoint for handoffs while
-                    // recording the cancellation in the transcript.
-                    binding.tainted = record.prior_taint;
-                }
-                _ => binding.tainted = true,
-            }
-            binding
-        });
-        if let Some(binding) = &binding {
-            let mut next = proc.clone();
-            next.provider_binding = Some(binding.clone());
-            writes.push(put(StoreKey::Proc(proc.id.0).encode(), &next)?);
-        }
+        let binding = closed_dispatch_binding(proc, &record, status, entries_end);
+        write_closed_binding(proc, binding.as_ref(), &mut writes)?;
         self.volumes
             .commit(
                 Volume::Session(proc.session_id.0),
@@ -401,7 +324,7 @@ impl StateStore {
                 seq,
             }
             .encode();
-            let encoded = postcard::to_stdvec(item).map_err(host_error)?;
+            let encoded = records::PROC_ENTRY.encode(item)?;
             if encoded.len() <= super::artifacts::INLINE_ENTRY_BYTES {
                 writes.push(WriteOp::Put {
                     key,
@@ -418,7 +341,7 @@ impl StateStore {
                     .checked_add(1)
                     .ok_or_else(|| invalid_store("Proc entry revision exhausted"))?;
                 summary.body = EntryBody::Artifact(artifact);
-                writes.push(put(key, &summary)?);
+                writes.push(put_typed(key, records::PROC_ENTRY, &summary)?);
             }
         }
         Ok(seq)
@@ -481,15 +404,16 @@ impl StateStore {
         next.provider_binding = Some(binding.clone());
         let entry = Self::checkpoint(summary.clone(), tail, None);
         let mut writes = vec![
-            put(
+            put_typed(
                 StoreKey::Log {
                     proc: proc.id.0,
                     seq,
                 }
                 .encode(),
+                records::PROC_ENTRY,
                 &entry,
             )?,
-            put(StoreKey::Proc(proc.id.0).encode(), &next)?,
+            put_typed(StoreKey::Proc(proc.id.0).encode(), records::PROC, &next)?,
         ];
         if proc.driver == DriverKind::Builtin {
             writes.extend(
@@ -595,7 +519,7 @@ impl StateStore {
             if owner != proc.id.0 || seq > anchor {
                 return Err(invalid_store("handoff entry is outside its clean anchor"));
             }
-            let entry: ProcEntry = decode(&wire)?;
+            let entry = records::PROC_ENTRY.decode(&wire)?;
             match entry.body {
                 EntryBody::Checkpoint { summary, .. } => {
                     if conclusion.is_none() && !summary.is_empty() {
@@ -669,51 +593,200 @@ impl StateStore {
     }
 
     pub(crate) async fn entries(&self, proc: &ProcRecord, after: Option<u64>) -> Result<EntryPage> {
-        if !proc.driver.has_entries() {
-            return Ok(EntryPage {
-                entries: Vec::new(),
-                next_after: None,
-                cold_gap: false,
-            });
+        read_entries(&self.volumes, proc, after).await
+    }
+}
+
+async fn prepare_dispatch_close(
+    view: &impl ReadView,
+    proc: &ProcRecord,
+    dispatch: &PendingDispatch,
+    status: NoticeKind,
+) -> Result<(DispatchRecord, Vec<WriteOp>)> {
+    let key = StoreKey::Dispatch(dispatch.id.0).encode();
+    let pending = pending_key(proc.id);
+    let wire = view
+        .get(&key)
+        .await?
+        .ok_or_else(|| invalid_store("missing Proc dispatch reservation"))?;
+    let mut record: DispatchRecord = decode(&wire)?;
+    if record.owner != proc.instance()
+        || record.status.is_some()
+        || (record.epoch != dispatch.lease.epoch
+            && !matches!(status, NoticeKind::Unknown | NoticeKind::Expired))
+    {
+        return Err(invalid_store(
+            "Proc dispatch reservation does not authorize this outcome",
+        ));
+    }
+    record.status = Some(status);
+    let mut writes = vec![
+        WriteOp::ExpectHash {
+            key: pending.clone(),
+            blake3: *blake3::hash(&records::PENDING_DISPATCH.encode(&dispatch.id)?).as_bytes(),
+        },
+        WriteOp::ExpectHash {
+            key: key.clone(),
+            blake3: *blake3::hash(&wire).as_bytes(),
+        },
+        WriteOp::Delete { key: pending },
+        put(key, &record)?,
+    ];
+    writes.extend(approvals::settlement(view, dispatch.id, proc, status).await?);
+    Ok((record, writes))
+}
+
+fn closed_dispatch_binding(
+    proc: &ProcRecord,
+    record: &DispatchRecord,
+    status: NoticeKind,
+    entries_end: Option<u64>,
+) -> Option<ProviderBinding> {
+    proc.provider_binding.clone().map(|mut binding| {
+        match (status, entries_end) {
+            (NoticeKind::Completed, Some(seq)) => {
+                binding.last_clean_seq = seq;
+                binding.tainted = false;
+            }
+            (NoticeKind::Expired, _) => binding.tainted = record.prior_taint,
+            (NoticeKind::Cancelled, _)
+                if matches!(proc.driver, DriverKind::Builtin | DriverKind::Direct { .. }) =>
+            {
+                // Keep the previous clean checkpoint for handoffs while
+                // recording the cancellation in the transcript.
+                binding.tainted = record.prior_taint;
+            }
+            _ => binding.tainted = true,
         }
+        binding
+    })
+}
+
+fn write_closed_binding(
+    proc: &ProcRecord,
+    binding: Option<&ProviderBinding>,
+    writes: &mut Vec<WriteOp>,
+) -> Result<()> {
+    if let Some(binding) = binding {
+        let mut next = proc.clone();
+        next.provider_binding = Some(binding.clone());
+        writes.push(put_typed(
+            StoreKey::Proc(proc.id.0).encode(),
+            records::PROC,
+            &next,
+        )?);
+    }
+    Ok(())
+}
+
+async fn reconcile_dispatch(
+    volumes: &octoii_storage::OctoiiStore<octoii_storage::native::NativeVolumeStore>,
+    proc: &ProcRecord,
+) -> Result<()> {
+    let volume = Volume::Session(proc.session_id.0);
+    let view = volumes.open_view(volume).await?;
+    let Some(id) = view.get(&pending_key(proc.id)).await? else {
+        return Ok(());
+    };
+    let lease = volumes.acquire_lease(volume, LEASE_MS).await?;
+    let dispatch = PendingDispatch {
+        id: records::PENDING_DISPATCH.decode(&id)?,
+        lease,
+        approved_until: None,
+    };
+    let view = volumes.open_view(volume).await?;
+    // The same exact pending dispatch must still exist. Another worker can
+    // complete it while the lease acquisition is awaiting the Hub.
+    let (record, mut writes) =
+        prepare_dispatch_close(&view, proc, &dispatch, NoticeKind::Unknown).await?;
+    let binding = closed_dispatch_binding(proc, &record, NoticeKind::Unknown, None);
+    write_closed_binding(proc, binding.as_ref(), &mut writes)?;
+    volumes
+        .commit(volume, &dispatch.lease, Some(view.cursor()), writes)
+        .await?;
+    Ok(())
+}
+
+impl super::SessionStore {
+    pub(crate) async fn reconcile_dispatch(&self, proc: &ProcRecord) -> Result<()> {
+        if proc.session_id != self.session {
+            return Err(octoii_core::GateError::UnknownSession.into());
+        }
+        reconcile_dispatch(&self.volumes, proc).await
+    }
+
+    pub(crate) async fn scan_delivery_queue(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+    ) -> Result<ScanPage> {
         let view = self
             .volumes
-            .open_view(Volume::Session(proc.session_id.0))
+            .open_view(Volume::Session(self.session.0))
             .await?;
-        let prefix = StoreKey::log_prefix(proc.id.0);
-        let after = after.map(|seq| {
-            StoreKey::Log {
-                proc: proc.id.0,
-                seq,
-            }
-            .encode()
-        });
-        let page = view
-            .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
-            .await?;
-        let entries = page
-            .entries
-            .into_iter()
-            .map(|(key, value)| {
-                let Some(StoreKey::Log { proc: id, seq }) = StoreKey::decode(&key) else {
-                    return Err(invalid_store("invalid Proc entry key"));
-                };
-                if id != proc.id.0 {
-                    return Err(invalid_store("entry key belongs to another Proc"));
-                }
-                Ok((seq, decode(&value)?))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let cold_gap = page.cold_gap.is_some();
-        let next_after = if page.next_cursor.is_some() || cold_gap {
-            entries.last().map(|(seq, _)| *seq)
-        } else {
-            None
-        };
-        Ok(EntryPage {
-            entries,
-            next_after,
-            cold_gap,
-        })
+        let page = view.scan_prefix(prefix, ScanOrder::Asc, after, 16).await?;
+        if let Some(blob) = page.cold_gap {
+            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
+        }
+        Ok(page)
     }
+
+    pub(crate) async fn entries(&self, proc: &ProcRecord, after: Option<u64>) -> Result<EntryPage> {
+        if proc.session_id != self.session {
+            return Err(octoii_core::GateError::UnknownSession.into());
+        }
+        read_entries(&self.volumes, proc, after).await
+    }
+}
+
+async fn read_entries(
+    volumes: &octoii_storage::OctoiiStore<octoii_storage::native::NativeVolumeStore>,
+    proc: &ProcRecord,
+    after: Option<u64>,
+) -> Result<EntryPage> {
+    if !proc.driver.has_entries() {
+        return Ok(EntryPage {
+            entries: Vec::new(),
+            next_after: None,
+            cold_gap: false,
+        });
+    }
+    let view = volumes
+        .open_view(Volume::Session(proc.session_id.0))
+        .await?;
+    let prefix = StoreKey::log_prefix(proc.id.0);
+    let after = after.map(|seq| {
+        StoreKey::Log {
+            proc: proc.id.0,
+            seq,
+        }
+        .encode()
+    });
+    let page = view
+        .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
+        .await?;
+    let entries = page
+        .entries
+        .into_iter()
+        .map(|(key, value)| {
+            let Some(StoreKey::Log { proc: id, seq }) = StoreKey::decode(&key) else {
+                return Err(invalid_store("invalid Proc entry key"));
+            };
+            if id != proc.id.0 {
+                return Err(invalid_store("entry key belongs to another Proc"));
+            }
+            Ok((seq, records::PROC_ENTRY.decode(&value)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let cold_gap = page.cold_gap.is_some();
+    let next_after = if page.next_cursor.is_some() || cold_gap {
+        entries.last().map(|(seq, _)| *seq)
+    } else {
+        None
+    };
+    Ok(EntryPage {
+        entries,
+        next_after,
+        cold_gap,
+    })
 }

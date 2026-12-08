@@ -659,7 +659,7 @@ mod tests {
             (4, BlockPlacement::Peek, [255, 0, 255, 255], false),
         ] {
             let kind = match id {
-                2 => json!({"terminal": vec![id;16]}),
+                2 => json!({"terminal": octoii_core::ProcId([id; 16])}),
                 _ => json!({"scene": format!("scene-{id}")}),
             };
             let body = json!({
@@ -668,9 +668,9 @@ mod tests {
                 }).to_string();
             let block: MountedBlock = serde_json::from_value(json!({
                 "pane": {
-                    "block": {"session_id": vec![id;16], "id": vec![id;16]},
+                    "block": {"session_id": octoii_core::SessionId([id; 16]), "id": octoii_core::BlockId([id; 16])},
                     "kind": kind,
-                    "owner": {"proc_id": vec![id;16], "instance_gen": 1},
+                    "owner": {"proc_id": octoii_core::ProcId([id; 16]), "instance_gen": 1},
                     "source_cursor": {"volume": vec![id;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![id;32]},
                 },
                 "title": format!("Layer {id}"),
@@ -726,13 +726,13 @@ mod tests {
             ),
             "sensitive subtree was granted capture"
         );
-        let secret = Redacted::new("sentinel for host-only security");
+        let secret = Redacted::new("sentinel for host-only security".to_owned());
         mount_security_surface(
             &display,
             driver.app_mut(),
             window,
             Some(HostSecuritySurface::new(move |_| {
-                let label = secret.with(|value| (*value).to_owned());
+                let label = secret.with(Clone::clone);
                 text(label).background(Color::from_rgb8(255, 255, 0))
             })),
         )
@@ -765,10 +765,10 @@ mod tests {
         let window = driver.launch(octoii_ui::app(display.clone())).unwrap()[0];
         let artifact: MountedBlock = serde_json::from_value(serde_json::json!({
             "pane": {
-                "block": {"session_id": vec![1;16], "id": vec![2;16]},
+                "block": {"session_id": octoii_core::SessionId([1; 16]), "id": octoii_core::BlockId([2; 16])},
                 "kind": {"artifact": "report"},
                 "recorded": null,
-                "owner": {"proc_id": vec![2;16], "instance_gen": 8},
+                "owner": {"proc_id": octoii_core::ProcId([2; 16]), "instance_gen": 8},
                 "source_cursor": {"volume": vec![1;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![1;32]},
             },
             "title": "Process report",

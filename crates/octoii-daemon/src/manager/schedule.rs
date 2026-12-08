@@ -6,7 +6,7 @@ use octoii_core::schedule::{
     ScheduleSpec, ScheduleTarget, ScheduleView, Trigger, Webhook,
 };
 use octoii_core::{DispatchId, EntryBody, EntryId, EntryKey, ProcEntry, RunId, StatusEntry};
-use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, StoreKey, WriteOp};
+use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, WriteOp, keys::StoreKey};
 
 use crate::state::{ActiveScheduleRun, QueuedInput, ScheduledInput, StoredSchedule};
 
@@ -106,7 +106,28 @@ impl State {
         {
             return Err(GateError::Unauthorized.into());
         }
+        // Check the entire plan before publishing any batch.
+        for (session, changes) in &plan.batches {
+            if changes.is_empty() {
+                continue;
+            }
+            self.ensure_session_writer(*session)?;
+            if changes
+                .iter()
+                .filter_map(|(old, new)| old.as_ref().or(new.as_ref()))
+                .any(|row| {
+                    self.active_schedules
+                        .borrow()
+                        .contains(&(*session, row.view.schedule.id))
+                })
+            {
+                return Err(GateError::Stopping.into());
+            }
+        }
         for (session, changes) in plan.batches {
+            if changes.is_empty() {
+                continue;
+            }
             self.store
                 .replace_declared_schedules(session, &changes)
                 .await?;
@@ -115,7 +136,7 @@ impl State {
     }
 }
 
-impl State {
+impl LockedState<'_> {
     pub(crate) async fn schedule_command(
         &mut self,
         principal: &CallerPrincipal,
@@ -245,7 +266,9 @@ impl State {
         };
         Ok(SyscallReply::Schedule(result))
     }
+}
 
+impl State {
     fn new_schedule(
         &self,
         principal: &CallerPrincipal,
@@ -406,9 +429,15 @@ impl State {
         {
             return Err(GateError::Unauthorized.into());
         }
+        self.ensure_session_writer(session)?;
+        if self.active_schedules.borrow().contains(&(session, id)) {
+            return Err(GateError::Stopping.into());
+        }
         Ok(row)
     }
+}
 
+impl LockedState<'_> {
     async fn submit_schedule_webhook(
         &mut self,
         principal: &CallerPrincipal,
@@ -445,7 +474,9 @@ impl State {
         self.fire_schedule(previous, next, webhook.issued_ms, now, false)
             .await
     }
+}
 
+impl State {
     async fn commit_schedule(
         &self,
         previous: Option<&StoredSchedule>,
@@ -454,6 +485,7 @@ impl State {
         update: Option<ScheduleNotice>,
     ) -> Result<()> {
         let row = next.or(previous).expect("schedule commit has a row");
+        self.ensure_session_writer(row.view.schedule.session)?;
         let proc = row
             .anchor
             .and_then(|anchor| self.kernel.proc(anchor).ok())
@@ -503,7 +535,9 @@ impl State {
         )?;
         Ok(principal)
     }
+}
 
+impl LockedState<'_> {
     async fn fire_schedule(
         &mut self,
         previous: StoredSchedule,
@@ -512,6 +546,13 @@ impl State {
         now: u64,
         manual: bool,
     ) -> Result<StoredSchedule> {
+        let coordinate = (row.view.schedule.session, row.view.schedule.id);
+        self.ensure_session_writer(coordinate.0)?;
+        let active = self.active_schedules.clone();
+        if !active.borrow_mut().insert(coordinate) {
+            return Err(GateError::Stopping.into());
+        }
+        let _reservation = ScheduleReservation { active, coordinate };
         let schedule = &row.view.schedule;
         let policy = schedule.policy;
         let live = policy.expires_at_ms.is_none_or(|end| now < end)
@@ -563,6 +604,10 @@ impl State {
                 }
                 OverlapPolicy::CancelPrevious => {
                     if let Some(proc) = row.active.and_then(|active| active.proc) {
+                        let current = self.store.schedule(coordinate.0, coordinate.1).await?;
+                        if current.as_ref() != Some(&previous) {
+                            return Err(GateError::InvalidTransition.into());
+                        }
                         let stop = self
                             .stop(
                                 &principal,
@@ -635,12 +680,12 @@ impl State {
                             },
                             WriteOp::Put {
                                 key,
-                                value: postcard::to_stdvec(&alarm).map_err(host_error)?.into(),
+                                value: octoii_storage::codec::encode_record(&alarm)?.into(),
                                 blobs: Vec::new(),
                             },
                             WriteOp::Put {
                                 key: reference,
-                                value: postcard::to_stdvec(&scheduled).map_err(host_error)?.into(),
+                                value: octoii_storage::codec::encode_record(&scheduled)?.into(),
                                 blobs: Vec::new(),
                             },
                         ],
@@ -677,7 +722,9 @@ impl State {
         .await?;
         Ok(row)
     }
+}
 
+impl State {
     async fn start_schedule_action(
         &self,
         previous: StoredSchedule,
@@ -744,7 +791,9 @@ impl State {
         .await?;
         Ok(row)
     }
+}
 
+impl LockedState<'_> {
     async fn execute_scheduled_spawn(
         &mut self,
         row: &StoredSchedule,
@@ -772,7 +821,9 @@ impl State {
         };
         Ok(Some(proc.instance()))
     }
+}
 
+impl State {
     async fn schedule_spawn_session(
         &mut self,
         row: &StoredSchedule,
@@ -814,45 +865,50 @@ impl State {
         }
         Ok(id)
     }
+}
 
+impl LockedState<'_> {
     async fn execute_schedule_script(
         &mut self,
         row: &StoredSchedule,
         source: &str,
         now: u64,
     ) -> Result<Option<ProcInstance>> {
-        use octoii_script::{
-            Host, Limits, Progress, RunOptions, Script, Settlement, SettlementOutcome, SourceFormat,
-        };
-        let host = Host {
-            namespace: "tools",
-            functions: &["proc.status", "proc.spawn"],
-            search: None,
-            seed: rand::random(),
-            limits: Limits {
-                memory_max: 16 << 20,
-                steps_max: 100_000,
-            },
-        };
-        let time = i64::try_from(now).unwrap_or(i64::MAX);
-        let (mut script, mut progress) = Script::start_configured(
-            source,
-            &host,
-            RunOptions {
-                format: SourceFormat::TypeScript,
-                ..RunOptions::default()
-            },
-            time,
+        use octoii_script::Progress;
+
+        let worker_limit = self.schedule_workers.clone();
+        let permit = self
+            .unlocked(worker_limit.acquire_owned())
+            .await
+            .map_err(host_error)?;
+        #[cfg(test)]
+        let delay = self.schedule_vm_delay.take();
+        let (mut updates, settlements) = start_schedule_vm(
+            source.to_owned(),
+            now,
+            permit,
+            #[cfg(test)]
+            delay,
         );
         let mut proc = None;
         let mut remaining_calls = 16;
         loop {
+            let progress = self
+                .unlocked(updates.recv())
+                .await
+                .ok_or_else(|| host_error("scheduled script worker ended"))?
+                .map_err(host_error)?;
             match progress {
                 Progress::Returned(_) => return Ok(proc),
                 Progress::Waiting(calls)
                     if proc.is_none() && calls.len() == 1 && remaining_calls > 0 =>
                 {
                     remaining_calls -= 1;
+                    let now = self.clock.now_ms();
+                    let active = row.active.ok_or(GateError::InvalidTransition)?;
+                    if !self.can_dispatch_schedule(row, active, now).await? {
+                        return Err(GateError::Expired.into());
+                    }
                     let call = &calls[0];
                     let value = match call.function.as_str() {
                         "proc.status" => {
@@ -890,16 +946,17 @@ impl State {
                         }
                         _ => return Err(GateError::Unauthorized.into()),
                     };
-                    let reply = Settlement {
-                        id: call.id,
-                        outcome: SettlementOutcome::Fulfilled(&value),
-                    };
-                    progress = script.settle(&[reply], time).map_err(host_error)?;
+                    if settlements.try_send((call.id, value)).is_err() {
+                        return proc.map_or_else(
+                            || Err(host_error("scheduled script worker stopped")),
+                            |proc| Ok(Some(proc)),
+                        );
+                    }
                 }
                 Progress::Threw(error) if proc.is_none() => {
                     return Err(GateError::InvalidRequest(error.message).into());
                 }
-                _ if proc.is_some() => return Ok(proc), // The spawned effect already exists and must be tracked.
+                _ if proc.is_some() => return Ok(proc),
                 _ => {
                     return Err(GateError::InvalidRequest(
                         "scheduled script exhausted its execution or spawn budget".into(),
@@ -911,9 +968,16 @@ impl State {
     }
 
     pub(super) async fn poll_schedules(&mut self, session: SessionId, now: u64) -> Result<()> {
-        let rows = self.store.schedules(session).await?;
+        self.ensure_session_writer(session)?;
+        let store = self.store.prepare_session_store(session)?;
+        let rows = self.unlocked(store.schedules()).await?;
+        self.ensure_session_writer(session)?;
         for row in rows {
             if !row.hidden
+                && !self
+                    .active_schedules
+                    .borrow()
+                    .contains(&(session, row.view.schedule.id))
                 && row.view.schedule.host == self.kernel.host()
                 && let Err(error) = self.poll_schedule(row, now).await
             {
@@ -1037,7 +1101,9 @@ impl State {
         }
         Ok(())
     }
+}
 
+impl State {
     fn schedule_event_time(
         &self,
         row: &StoredSchedule,
@@ -1138,6 +1204,104 @@ impl State {
     }
 }
 
+type ScheduleCoordinates = (SessionId, ScheduleId);
+
+struct ScheduleReservation {
+    active: Rc<std::cell::RefCell<std::collections::BTreeSet<ScheduleCoordinates>>>,
+    coordinate: ScheduleCoordinates,
+}
+
+impl Drop for ScheduleReservation {
+    fn drop(&mut self) {
+        self.active.borrow_mut().remove(&self.coordinate);
+    }
+}
+
+type ScriptProgress = std::result::Result<octoii_script::Progress, String>;
+type ScriptSettlement = (u32, String);
+
+fn start_schedule_vm(
+    source: String,
+    now: u64,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    #[cfg(test)] delay: Option<(tokio::sync::oneshot::Sender<()>, Duration)>,
+) -> (
+    tokio::sync::mpsc::Receiver<ScriptProgress>,
+    tokio::sync::mpsc::Sender<ScriptSettlement>,
+) {
+    use octoii_script::{
+        Host, Limits, Progress, RunOptions, Script, Settlement, SettlementOutcome, SourceFormat,
+    };
+
+    let (updates, results) = tokio::sync::mpsc::channel(1);
+    let (settlements, mut replies) = tokio::sync::mpsc::channel::<ScriptSettlement>(1);
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        #[cfg(test)]
+        if let Some((started, duration)) = delay {
+            let _ = started.send(());
+            std::thread::sleep(duration);
+        }
+        let host = Host {
+            namespace: "tools",
+            functions: &["proc.status", "proc.spawn"],
+            search: None,
+            seed: rand::random(),
+            limits: Limits {
+                memory_max: 16 << 20,
+                steps_max: 100_000,
+            },
+        };
+        let time = i64::try_from(now).unwrap_or(i64::MAX);
+        let (mut script, initial) = Script::start_configured(
+            &source,
+            &host,
+            RunOptions {
+                format: SourceFormat::TypeScript,
+                ..RunOptions::default()
+            },
+            time,
+        );
+        let mut progress = Ok(initial);
+        loop {
+            let waiting = matches!(progress, Ok(Progress::Waiting(_)));
+            if updates.blocking_send(progress).is_err() || !waiting {
+                return;
+            }
+            let Some((id, value)) = replies.blocking_recv() else {
+                return;
+            };
+            progress = script
+                .settle(
+                    &[Settlement {
+                        id,
+                        outcome: SettlementOutcome::Fulfilled(&value),
+                    }],
+                    time,
+                )
+                .map_err(|error| error.to_string());
+        }
+    });
+    (results, settlements)
+}
+
+pub(super) async fn dispatch(
+    state: Rc<Mutex<State>>,
+    principal: CallerPrincipal,
+    request: ScheduleRequest,
+    now: u64,
+    expected: Option<Schedule>,
+) -> Result<SyscallReply> {
+    tokio::task::spawn_local(async move {
+        LockedState::lock(&state)
+            .await
+            .schedule_command_exact(&principal, request, now, expected.as_ref())
+            .await
+    })
+    .await
+    .map_err(host_error)?
+}
+
 fn check_schedule_review(expected: Option<&Schedule>, current: &Schedule) -> Result<()> {
     if expected.is_some_and(|expected| expected != current) {
         return Err(GateError::InvalidRequest("The schedule changed after review".into()).into());
@@ -1197,7 +1361,7 @@ fn wake_alarm(
             source: schedule.session.0,
             target: schedule.session.0,
             recipient: target.proc_id.0,
-            payload: postcard::to_stdvec(&input).map_err(host_error)?.into(),
+            payload: octoii_storage::codec::encode_record(&input)?.into(),
         },
     })
 }
@@ -1287,7 +1451,7 @@ mod tests {
                 panic!("expected source Proc")
             };
             let now = runtime.now();
-            let mut state = runtime.state.lock().await;
+            let mut state = LockedState::lock(&runtime.state).await;
             let script = format!(
                 "return await tools.proc.spawn({});",
                 serde_json::to_string(&spec).unwrap()
@@ -1352,7 +1516,7 @@ mod tests {
             drop(runtime);
 
             let runtime = ProcManager::open(&profile, socket, None).await.unwrap();
-            let mut state = runtime.state.lock().await;
+            let mut state = LockedState::lock(&runtime.state).await;
             let second = run_recurring_schedules(&mut state, source.id, &ids, now + 1).await;
             for ((first_session, first_proc), (session, proc)) in first.into_iter().zip(second) {
                 assert_eq!(first_session, session);
@@ -1369,7 +1533,7 @@ mod tests {
     }
 
     async fn run_recurring_schedules(
-        state: &mut State,
+        state: &mut LockedState<'_>,
         source: SessionId,
         ids: &[ScheduleId],
         now: u64,
@@ -1457,7 +1621,7 @@ mod tests {
             };
             let session = session.id;
             let now = runtime.now();
-            let mut state = runtime.state.lock().await;
+            let mut state = LockedState::lock(&runtime.state).await;
             let spec = |title: &str, trigger, max_runs| ScheduleSpec {
                 session,
                 title: title.into(),
@@ -1569,7 +1733,7 @@ mod tests {
             drop(runtime);
 
             let runtime = ProcManager::open(&profile, socket, None).await.unwrap();
-            let mut state = runtime.state.lock().await;
+            let mut state = LockedState::lock(&runtime.state).await;
             assert!(matches!(
                 state
                     .schedule_command(

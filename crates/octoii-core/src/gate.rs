@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     browser::{BrowserError, BrowserOwner},
@@ -12,8 +13,10 @@ use super::{
     WorkspaceId,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Zeroize)]
 pub struct ProcToken(Redacted<[u8; 32]>);
+
+impl ZeroizeOnDrop for ProcToken {}
 
 impl ProcToken {
     /// The trusted host supplies cryptographically random bytes.
@@ -31,9 +34,9 @@ impl ProcToken {
     }
 
     pub fn parse_env(value: &str) -> Result<Self, GateError> {
-        let mut bytes = [0; 32];
-        hex::decode_to_slice(value, &mut bytes).map_err(|_| GateError::Unauthorized)?;
-        Ok(Self::from_bytes(bytes))
+        let mut bytes = Zeroizing::new([0; 32]);
+        hex::decode_to_slice(value, bytes.as_mut()).map_err(|_| GateError::Unauthorized)?;
+        Ok(Self::from_bytes(*bytes))
     }
 }
 

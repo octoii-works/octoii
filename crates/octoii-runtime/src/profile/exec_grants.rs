@@ -12,6 +12,7 @@ use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_e2ee::{
     DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey,
 };
+use octoii_storage::codec::{VersionedRecord, decode_record, encode_record, tags};
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,10 @@ struct GrantRecord {
     revision: [u8; 16],
     workspaces: BTreeMap<WorkspaceId, ExecPeerGrant>,
     roster: Vec<u8>,
+}
+
+impl VersionedRecord for GrantRecord {
+    const SCHEMA_TAG: u16 = tags::EXEC_GRANT;
 }
 
 #[derive(Clone)]
@@ -237,7 +242,7 @@ impl ExecPeerAdministrator {
             },
         );
         roster.sign(&self.authority).map_err(io::Error::other)?;
-        let body = postcard::to_stdvec(&GrantRecord {
+        let body = encode_record(&GrantRecord {
             receiver: store.receiver,
             peer,
             revision,
@@ -287,11 +292,9 @@ impl ExecPeerGrants {
                 &Signature::from_bytes(signature),
             )
             .map_err(|_| invalid_grant())?;
-        let (record, rest) =
-            postcard::take_from_bytes::<GrantRecord>(body).map_err(io::Error::other)?;
+        let record = decode_record::<GrantRecord>(body).map_err(io::Error::other)?;
         let roster = DeviceRoster::decode(&record.roster).map_err(io::Error::other)?;
-        if !rest.is_empty()
-            || record.receiver != self.receiver
+        if record.receiver != self.receiver
             || record.peer != peer
             || roster.scope_id != ScopeId(record.revision)
             || roster.devices.len() != 1

@@ -60,7 +60,6 @@ impl ProcManager {
         pointer: ArtifactPointer,
     ) -> Result<BrowserScreenshot> {
         let state = self.state.lock().await;
-        state.ensure_writer()?;
         state.kernel.authorize(
             principal,
             Operation::BrowserCapture(handle.session, owner),
@@ -70,6 +69,7 @@ impl ProcManager {
             .kernel
             .session(handle.session)
             .ok_or(GateError::UnknownSession)?;
+        state.ensure_session_writer(handle.session)?;
         let target = browser_projection::safe_target(target);
         target.validate().map_err(GateError::Browser)?;
         let origin = match &target {

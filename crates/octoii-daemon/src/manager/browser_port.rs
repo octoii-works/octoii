@@ -9,12 +9,13 @@
 //! revoke that port. The service address is always IPv4 127.0.0.1.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     convert::Infallible,
     io,
     net::{Ipv4Addr, SocketAddrV4},
     path::Path,
     rc::{Rc, Weak},
+    sync::{Arc, Mutex as LeaseLock},
     time::Duration,
 };
 
@@ -34,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq as _;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex, Semaphore, oneshot, watch},
+    sync::{Mutex, OwnedSemaphorePermit, Semaphore, oneshot, watch},
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
@@ -52,7 +53,8 @@ const MAX_PATH: usize = 2048;
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_CONNECTIONS: usize = 6;
-const MAX_LEASE: Duration = Duration::from_secs(30 * 60);
+const MAX_LEASE_MS: u64 = 30 * 60 * 1000;
+const MAX_LEASES: usize = 8;
 const CONNECT_LIMIT: Duration = Duration::from_secs(12);
 const UPSTREAM_LIMIT: Duration = Duration::from_secs(5);
 const LOCAL_LIMIT: Duration = Duration::from_secs(16);
@@ -65,7 +67,63 @@ const ORIGIN_POLICY: &str = concat!(
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
 );
 
-static LEASES: Semaphore = Semaphore::const_new(8);
+pub(super) struct PortLeasePool {
+    permits: Arc<Semaphore>,
+    active: Arc<LeaseLock<BTreeMap<u16, u64>>>,
+}
+
+impl Default for PortLeasePool {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(MAX_LEASES)),
+            active: Arc::default(),
+        }
+    }
+}
+
+impl PortLeasePool {
+    fn reserve(&self) -> Result<PortLease> {
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| GateError::InvalidRequest("too many Browser port leases".into()))?;
+        Ok(PortLease {
+            _permit: permit,
+            active: self.active.clone(),
+            port: None,
+        })
+    }
+}
+
+struct PortLease {
+    _permit: OwnedSemaphorePermit,
+    active: Arc<LeaseLock<BTreeMap<u16, u64>>>,
+    port: Option<u16>,
+}
+
+impl PortLease {
+    fn bind(&mut self, port: u16, expires_ms: u64) -> Result<()> {
+        if self.port.is_some() {
+            return Err(GateError::AlreadyExists.into());
+        }
+        let mut active = self.active.lock().expect("lease map lock");
+        let Entry::Vacant(entry) = active.entry(port) else {
+            return Err(GateError::AlreadyExists.into());
+        };
+        entry.insert(expires_ms);
+        self.port = Some(port);
+        Ok(())
+    }
+}
+
+impl Drop for PortLease {
+    fn drop(&mut self) {
+        if let Some(port) = self.port {
+            self.active.lock().expect("lease map lock").remove(&port);
+        }
+    }
+}
 
 /// Keep the capability and listener on the owning window lease. Only the
 /// native WebView may receive the URL. Dropping the handle cancels in-flight
@@ -201,16 +259,17 @@ impl ProcManager {
             .exec_endpoint()
             .cloned()
             .ok_or(GateError::UnknownHost)?;
-        let permit = LEASES
-            .try_acquire()
-            .map_err(|_| GateError::InvalidRequest("too many Browser port leases".into()))?;
+        let mut lease = self.browser_ports.reserve()?;
         match exchange(&endpoint, scope, PortRequest::Probe).await? {
             Reply::Allowed => (),
             Reply::Denied => return Err(GateError::Unauthorized.into()),
             _ => return Err(host_error("Browser port is unavailable")),
         }
         let listener = TcpListener::bind(loopback(0)).await.map_err(host_error)?;
-        let authority = listener.local_addr().map_err(host_error)?.to_string();
+        let address = listener.local_addr().map_err(host_error)?;
+        let authority = address.to_string();
+        let expires_ms = self.now().saturating_add(MAX_LEASE_MS);
+        lease.bind(address.port(), expires_ms)?;
         let origin = format!("http://{authority}");
         let mut token = [0; 32];
         OsRng.fill_bytes(&mut token);
@@ -225,16 +284,19 @@ impl ProcManager {
             token: token.clone(),
         });
         let (bind_window, window) = oneshot::channel::<watch::Receiver<()>>();
+        let clock = self.clock.clone();
         let listener = tokio::task::spawn_local(async move {
-            let _permit = permit;
+            let _lease = lease;
             let window_closed = async move {
                 if let Ok(mut window) = window.await {
                     let _ = window.wait_for(|_| false).await;
                 }
             };
             tokio::select! {
-                _ = timeout(MAX_LEASE, accept_local(listener, port)) => {}
+                biased;
+                _ = clock.sleep_until(expires_ms) => {}
                 _ = window_closed => {}
+                _ = accept_local(listener, port) => {}
             }
         });
         Ok(BrowserPort {

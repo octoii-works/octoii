@@ -2,10 +2,11 @@ use std::{fmt, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 
+use crate::{canonical::CanonicalEncoder, ids::id_type};
+
 use super::{ProcId, SessionId};
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub struct BlockId(pub [u8; 16]);
+id_type!(BlockId, 16);
 
 /// Identifies content independently of the pane, stage or peek showing it.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -31,14 +32,41 @@ impl BlockRef {
     }
 
     pub fn for_kind(session_id: SessionId, kind: &BlockKind) -> Self {
-        if let BlockKind::Agent(proc) = kind {
-            return Self::agent(session_id, *proc);
+        let mut fields = CanonicalEncoder::default();
+        fields.fixed(&session_id.0);
+        match kind {
+            BlockKind::Terminal(proc) => {
+                fields.discriminant(0);
+                fields.fixed(&proc.0);
+            }
+            BlockKind::Agent(proc) => return Self::agent(session_id, *proc),
+            BlockKind::Diff(diff) => {
+                fields.discriminant(2);
+                fields.text(&diff.path);
+                fields.optional_text(diff.base_revision.as_deref());
+                fields.optional_text(diff.head_revision.as_deref());
+            }
+            BlockKind::File(file) => {
+                fields.discriminant(3);
+                fields.text(&file.path);
+                fields.optional_text(file.revision.as_deref());
+            }
+            BlockKind::Artifact(id) => {
+                fields.discriminant(4);
+                fields.text(id);
+            }
+            BlockKind::Scene(id) => {
+                fields.discriminant(5);
+                fields.text(id);
+            }
+            BlockKind::Browser(handle) => {
+                fields.discriminant(6);
+                fields.fixed(&handle.session.0);
+                fields.fixed(&handle.id);
+            }
         }
-        let mut hash = blake3::Hasher::new_derive_key("octoii/v1/block/kind");
-        hash.update(&session_id.0);
-        hash.update(
-            &serde_json::to_vec(kind).expect("BlockKind has an infallible JSON representation"),
-        );
+        let mut hash = blake3::Hasher::new_derive_key("octoii/v2/block/kind");
+        hash.update(fields.as_bytes());
         Self::from_hash(session_id, hash.finalize())
     }
 
@@ -107,4 +135,38 @@ pub struct DiffRef {
     pub path: String,
     pub base_revision: Option<String>,
     pub head_revision: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_block_hash_has_a_stable_binary_input() {
+        let session = SessionId([0x11; 16]);
+        let kind = BlockKind::Diff(DiffRef {
+            path: "a.rs".into(),
+            base_revision: Some("abc".into()),
+            head_revision: None,
+        });
+
+        let mut expected = session.0.to_vec();
+        expected.extend_from_slice(b"\x02\x00\x00\x00\x00\x00\x00\x00\x04a.rs");
+        expected.extend_from_slice(b"\x01\x00\x00\x00\x00\x00\x00\x00\x03abc\x00");
+        let digest = blake3::derive_key("octoii/v2/block/kind", &expected);
+        assert_eq!(BlockRef::for_kind(session, &kind).id.0, digest[..16]);
+
+        let reordered = br#"{"diff":{"head_revision":null,"base_revision":"abc","path":"a.rs"}}"#;
+        let reordered = serde_json::from_slice(&reordered[..]).unwrap();
+        assert_eq!(
+            BlockRef::for_kind(session, &reordered),
+            BlockRef::for_kind(session, &kind)
+        );
+
+        let proc = ProcId([0x22; 16]);
+        assert_eq!(
+            BlockRef::for_kind(session, &BlockKind::Agent(proc)),
+            BlockRef::agent(session, proc)
+        );
+    }
 }

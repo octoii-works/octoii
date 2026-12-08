@@ -5,10 +5,10 @@ use octara_inspect::{AgentAction, AgentCommand, AgentRequest, HeadlessDriver};
 fn artifact(id: u8, text: &str) -> MountedBlock {
     serde_json::from_value(serde_json::json!({
             "pane": {
-                "block": {"session_id": vec![id;16], "id": vec![id+1;16]},
+                "block": {"session_id": octoii_core::SessionId([id; 16]), "id": octoii_core::BlockId([id+1; 16])},
                 "kind": {"artifact": format!("report-{id}")},
                 "recorded": null,
-                "owner": {"proc_id": vec![id;16], "instance_gen": 8},
+                "owner": {"proc_id": octoii_core::ProcId([id; 16]), "instance_gen": 8},
                 "source_cursor": {"volume": vec![id;16], "epoch": 1, "seq": 1, "key_epoch": 0, "head_hash": vec![id;32]},
             },
             "title": format!("Report {id}"),

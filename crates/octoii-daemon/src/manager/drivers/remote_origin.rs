@@ -2,9 +2,9 @@ use std::{path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use octoii_core::{
-    AccessMode, CallerPrincipal, DriverAdmission, DriverKind, GateError, Operation, PipeChunk,
-    PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcIsolation, ProcRef, ProcState,
-    SpawnRequest, SyscallReply, WorktreeDiff,
+    AccessMode, CallerPrincipal, DriverAdmission, DriverKind, ExecutorEntrance, GateError,
+    Operation, PipeChunk, PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcIsolation,
+    ProcRef, ProcState, SpawnRequest, SyscallReply, WorktreeDiff,
 };
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
 use octoii_sandbox::{
@@ -86,22 +86,39 @@ impl ProcManager {
             None => (ManagedLaunch::pipes(command), DriverKind::RemoteCommand),
         };
         let mut connection = endpoint.dial(executor).await.map_err(host_error)?;
-        let fence = {
-            let mut state = self.state.lock().await;
-            state.ensure_writer()?;
-            if let ProcIsolation::Worktree { base_ref } = &isolation {
-                let workspace = state
+        let prepared_workspace = if let ProcIsolation::Worktree { base_ref } = &isolation {
+            let source = {
+                let state = self.state.lock().await;
+                state.kernel.authorize(
+                    principal,
+                    Operation::CreateExecutor(ExecutorEntrance::Spawn(session)),
+                    self.now(),
+                )?;
+                state.ensure_session_writer(session)?;
+                let session = state
                     .kernel
                     .session(session)
-                    .ok_or(GateError::UnknownSession)?
-                    .workspace;
-                let source = state
+                    .ok_or(GateError::UnknownSession)?;
+                state
                     .kernel
-                    .workspace(workspace)
-                    .ok_or(GateError::UnknownWorkspace)?;
-                launch.context = RemoteWorktree::capture(source, base_ref.as_deref(), sync_dirty)
-                    .await
-                    .map_err(host_error)?;
+                    .workspace(session.workspace)
+                    .ok_or(GateError::UnknownWorkspace)?
+                    .clone()
+            };
+            launch.context = RemoteWorktree::capture(&source, base_ref.as_deref(), sync_dirty)
+                .await
+                .map_err(host_error)?;
+            Some(source)
+        } else {
+            None
+        };
+        let fence = {
+            let mut state = self.state.lock().await;
+            state.ensure_session_writer(session)?;
+            if let Some(source) = prepared_workspace
+                && state.kernel.workspace(source.id) != Some(&source)
+            {
+                return Err(GateError::StaleWorkspace.into());
             }
             let now = self.now();
             let old = state.kernel.snapshot();
@@ -384,8 +401,8 @@ impl State {
         instance: ProcInstance,
         now: u64,
     ) -> Result<OriginFence> {
-        self.ensure_writer()?;
         let record = self.kernel.proc(instance)?;
+        self.ensure_session_writer(record.session_id)?;
         if !record.driver.is_remote() || record.host == self.kernel.host() {
             return Err(GateError::Unsupported("expected a remote command".into()).into());
         }
@@ -421,7 +438,7 @@ impl State {
         observed: ProcState,
         now: u64,
     ) -> Result<()> {
-        self.ensure_writer()?;
+        self.ensure_session_writer(target.session)?;
         let instance = target.instance;
         let record = self.kernel.proc(instance)?;
         let generation = self.kernel.policy(instance)?.checkout_generation;
