@@ -1401,7 +1401,7 @@ mod tests {
             let profile_path = directory.path().join("profile");
             let work = directory.path().join("work");
             std::fs::create_dir(&work).unwrap();
-            let profile = crate::LocalProfile::init(&profile_path).await.unwrap();
+            let profile = crate::test_profile::init(&profile_path).await.unwrap();
             let socket = profile_path.join(octoii_protocol::rpc::SOCKET_NAME);
             let runtime = ProcManager::open(&profile, socket.clone(), None)
                 .await
@@ -1588,7 +1588,7 @@ mod tests {
             let profile_path = directory.path().join("profile");
             let work = directory.path().join("work");
             std::fs::create_dir(&work).unwrap();
-            let profile = crate::LocalProfile::init(&profile_path).await.unwrap();
+            let profile = crate::test_profile::init(&profile_path).await.unwrap();
             let socket = profile_path.join(octoii_protocol::rpc::SOCKET_NAME);
             let runtime = ProcManager::open(&profile, socket.clone(), None)
                 .await

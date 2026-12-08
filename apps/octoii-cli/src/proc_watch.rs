@@ -7,7 +7,7 @@ use std::{
 
 use serde::Serialize;
 use tokio::sync::mpsc;
-use {octoii_client::rpc::OctoiiClient, octoii_protocol::rpc::EntryFrame};
+use {octoii_client::client::OctoiiClient, octoii_protocol::rpc::EntryFrame};
 use {
     octoii_core::{
         EntryApply, EntryDelta, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
@@ -353,7 +353,7 @@ mod tests {
     async fn composer_delivers_to_the_watched_generation_and_accepts_only_a_queued_receipt() {
         use octoii_core::ProcId;
         use {
-            octoii_client::ipc::{read_frame, write_frame},
+            octoii_client::transport::{read_frame, write_frame},
             octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
         };
 
@@ -414,7 +414,7 @@ mod tests {
             SessionId, WorkMode,
         };
         use {
-            octoii_client::ipc::{read_frame, write_frame},
+            octoii_client::transport::{read_frame, write_frame},
             octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
         };
 

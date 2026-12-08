@@ -86,16 +86,16 @@ impl RpcServer {
         runtime: Rc<ProcManager>,
         mut stopping: watch::Receiver<()>,
     ) -> crate::Result<()> {
+        use octoii_runtime::lifecycle::{PowerAssertion, SleepObserver};
+
         let mut sessions = JoinSet::new();
         let mut wake_sample = network::Tracker::default();
-        let mut lifecycle = octoii_runtime::lifecycle::Lifecycle::start()
+        let mut lifecycle = crate::platform::Lifecycle::start()
             .map_err(|error| {
                 tracing::warn!(%error, "native lifecycle observation is unavailable");
             })
             .ok();
-        let mut native_wake = lifecycle
-            .as_ref()
-            .map(octoii_runtime::lifecycle::Lifecycle::subscribe);
+        let mut native_wake = lifecycle.as_ref().map(SleepObserver::subscribe);
         let mut wake_tick = time::interval(RECONCILE_INTERVAL);
         wake_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         let mut recovery: Option<tokio::task::AbortHandle> = None;
@@ -225,8 +225,8 @@ mod tests {
         FenceState, HlcTimestamp, HostId, IntegrityKind, PreconditionKind, StoreError,
     };
     use {
-        octoii_client::ipc::read_frame,
-        octoii_client::rpc::{OctoiiClient, RpcClientError},
+        octoii_client::client::{OctoiiClient, RpcClientError},
+        octoii_client::transport::read_frame,
         octoii_protocol::rpc::{PROTOCOL, RpcCall, RpcCredential, RpcError, RpcRequest},
     };
 

@@ -10,7 +10,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 use {
-    octoii_client::ipc::{read_frame, write_frame},
+    octoii_client::transport::{read_frame, write_frame},
     octoii_protocol::rpc::{EntryFrame, RpcCall, RpcFrame, RpcRequest},
 };
 use {

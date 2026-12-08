@@ -4,7 +4,11 @@ use nix::{
     sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr},
     unistd::geteuid,
 };
-use octoii_runtime::profile::linux::{self, SYSTEMD_PROFILE_KEY, UNLOCK_SOCKET};
+use octoii_runtime::profile::linux::{self, SYSTEMD_PROFILE_KEY};
+
+use crate::credentials::OsCredentialStore;
+
+pub(crate) const UNLOCK_SOCKET: &str = "daemon-unlock.sock";
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -122,7 +126,10 @@ fn check_owner(stream: &UnixStream) -> io::Result<()> {
 }
 
 /// The lock is retained until the resident service exits, including while it waits for a key.
-pub(super) async fn prepare(directory: &Path, systemd: bool) -> io::Result<File> {
+pub(super) async fn prepare(
+    directory: &Path,
+    systemd: bool,
+) -> io::Result<(File, OsCredentialStore)> {
     let directory = profile_directory(directory)?;
     linux::check_encrypted_profile(&directory)?;
     let lock = OpenOptions::new()
@@ -145,9 +152,9 @@ pub(super) async fn prepare(directory: &Path, systemd: bool) -> io::Result<File>
         })?;
         let path = PathBuf::from(credentials).join(SYSTEMD_PROFILE_KEY);
         let key = read_service_key(&path)?;
-        linux::verify_key(&directory, &key)?;
-        linux::unlock(key)?;
-        return Ok(lock);
+        let credentials = OsCredentialStore::unlocked(key);
+        credentials.verify_profile(&directory)?;
+        return Ok((lock, credentials));
     }
     let path = directory.join(UNLOCK_SOCKET);
     match check_socket(&path) {
@@ -171,13 +178,13 @@ pub(super) async fn prepare(directory: &Path, systemd: bool) -> io::Result<File>
         ) {
             continue;
         }
-        if linux::verify_key(&directory, &key).is_err() {
+        let credentials = OsCredentialStore::unlocked(key);
+        if credentials.verify_profile(&directory).is_err() {
             let _ = timeout(EXCHANGE_TIMEOUT, stream.write_all(&[0])).await;
             continue;
         }
-        linux::unlock(key)?;
         let _ = timeout(EXCHANGE_TIMEOUT, stream.write_all(&[1])).await;
-        return Ok(lock);
+        return Ok((lock, credentials));
     }
 }
 

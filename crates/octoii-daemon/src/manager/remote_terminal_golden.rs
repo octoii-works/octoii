@@ -1,6 +1,6 @@
 use std::{path::Path, time::Duration};
 
-use octoii_runtime::ExecPeerGrant;
+use crate::exec_peer::grants::ExecPeerGrant;
 use {
     octoii_core::{
         AccessMode, CallerPrincipal, DriverKind, ProcHost, ProcRef, ProcState, PtySize,
@@ -176,8 +176,7 @@ pub(super) async fn exercise(
         .unwrap()
         .expect("detaching did not stop the child");
     assert_eq!(controller.reply.target, attached.target);
-    receiver
-        .revoke_exec_peer(origin.host_id(), Some(workspace))
+    crate::exec_peer::grants::revoke_exec_peer(receiver, origin.host_id(), Some(workspace))
         .unwrap();
     assert!(
         runtime
@@ -193,17 +192,17 @@ pub(super) async fn exercise(
             .is_err()
     );
     controller.detach(runtime).await;
-    receiver
-        .grant_exec_peer(
-            origin.host_id(),
-            origin.exec_agreement_key(),
-            ExecPeerGrant {
-                workspace,
-                generation: 1,
-                ceiling: AccessMode::Full,
-            },
-        )
-        .unwrap();
+    crate::exec_peer::grants::grant_exec_peer(
+        receiver,
+        origin.host_id(),
+        origin.agreement_key(),
+        ExecPeerGrant {
+            workspace,
+            generation: 1,
+            ceiling: AccessMode::Full,
+        },
+    )
+    .unwrap();
 
     let mut controller = runtime
         .attach_remote_terminal(&principal, &target, ViewerRole::Controller)

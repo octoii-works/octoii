@@ -18,7 +18,7 @@ async fn runtime() -> (
 ) {
     let profile_dir = tempfile::tempdir().unwrap();
     let workspace_dir = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(profile_dir.path()).await.unwrap();
+    let profile = crate::test_profile::init(profile_dir.path()).await.unwrap();
     let runtime = Rc::new(
         ProcManager::open(&profile, profile_dir.path().join("fixture.sock"), None)
             .await
@@ -69,7 +69,7 @@ fn builtin() -> SpawnRequest {
 async fn fixture_server(
     runtime: &Rc<ProcManager>,
 ) -> (
-    octoii_client::rpc::OctoiiClient,
+    octoii_client::client::OctoiiClient,
     tokio::task::JoinHandle<()>,
 ) {
     let listener = crate::ipc::LocalListener::bind(runtime.socket.clone())
@@ -82,7 +82,7 @@ async fn fixture_server(
         )
         .unwrap(),
     );
-    let client = octoii_client::rpc::OctoiiClient::new(
+    let client = octoii_client::client::OctoiiClient::new(
         runtime.socket.clone(),
         RpcCredential::Host(*runtime.host_secret.as_bytes()),
     );
@@ -459,14 +459,14 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
         )
         .await
         .unwrap();
-        let wrong = octoii_client::rpc::OctoiiClient::new(
+        let wrong = octoii_client::client::OctoiiClient::new(
             runtime.socket.clone(),
             RpcCredential::Host([0; 32]),
         );
         assert!(matches!(wrong.observe_session_health(impaired).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
+            Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
         assert!(matches!(wrong.recover_session_writer(impaired).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
+            Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
         let restored = client.recover_session_writer(impaired).await.unwrap();
         assert!(matches!(
             restored,
@@ -537,20 +537,20 @@ fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
         state.bearers.insert(digest(&token), claims);
         drop(state);
         let (_operator, server) = fixture_server(&runtime).await;
-        let reader = octoii_client::rpc::OctoiiClient::new(
+        let reader = octoii_client::client::OctoiiClient::new(
             runtime.socket.clone(),
             RpcCredential::Proc(token),
         );
         let mut feed = reader.observe_session_health(session).await.unwrap();
         assert_eq!(feed.next_frame().await.unwrap().unwrap().session, session);
         assert!(matches!(reader.observe_session_health(unrelated).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
+            Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
         assert!(matches!(reader.recover_session_writer(session).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
+            Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
         runtime.clock.account_for_suspend(Duration::from_secs(61));
         assert!(
             matches!(tokio::time::timeout(Duration::from_secs(1), feed.next_frame()).await.unwrap(),
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Expired)))
+            Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Expired)))
         );
         let mut state = runtime.state.lock().await;
 

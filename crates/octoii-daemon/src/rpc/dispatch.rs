@@ -3,7 +3,7 @@ use std::{future::pending, io, rc::Rc};
 
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
 use {
-    octoii_client::ipc::read_frame,
+    octoii_client::transport::read_frame,
     octoii_protocol::rpc::{
         RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
         SessionHealthView,

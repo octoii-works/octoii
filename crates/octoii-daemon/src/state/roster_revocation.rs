@@ -21,7 +21,7 @@ impl Scope {
         match self {
             Self::Catalog => ScopedVolume::Catalog,
             Self::Memory => ScopedVolume::Memory,
-            Self::Session(session) => ScopedVolume::Session(session),
+            Self::Session(session) => ScopedVolume::Session(session.0),
         }
     }
 }
@@ -261,8 +261,10 @@ impl StateStore {
         files::publish(&self.read_grants.join(scoped.record()), &bytes).map_err(host_error)?;
         match scoped {
             ScopedVolume::Session(session) => {
-                self.hub_approvers
-                    .insert(session, successor.inbox_signers().map_err(host_error)?);
+                self.hub_approvers.insert(
+                    SessionId(session),
+                    successor.inbox_signers().map_err(host_error)?,
+                );
             }
             ScopedVolume::Catalog => self.remove_host_contact(rotation.revoked).await?,
             ScopedVolume::Memory => {}
@@ -297,13 +299,12 @@ mod tests {
         DeviceRoster, KeyEnvelope, KeyError, Permission, RosterDevice, ScopeId, ScopeKey,
         ScopeKeyMode, XWingSecretKey,
     };
-    use octoii_runtime::profile::AUTHORITY_FILE;
 
     #[tokio::test]
     #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
     async fn interrupted_hub_roster_revoke_recovers_exact_successor() {
         let root = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(&root.path().join("owner"))
+        let profile = crate::test_profile::init(&root.path().join("owner"))
             .await
             .unwrap();
         let private = profile.directory().join(PROFILE_DIR);
@@ -314,13 +315,13 @@ mod tests {
         let id = volume.id(authority);
         let scope = ScopeId(id.0);
         let owner = profile.device_id();
-        let revoked = crate::LocalProfile::init(&root.path().join("revoked"))
+        let revoked = crate::test_profile::init(&root.path().join("revoked"))
             .await
             .unwrap();
-        let survivor = crate::LocalProfile::init(&root.path().join("survivor"))
+        let survivor = crate::test_profile::init(&root.path().join("survivor"))
             .await
             .unwrap();
-        let [seed, _] = profile_pair(&profile, AUTHORITY_FILE);
+        let [seed, _] = profile_pair(&profile);
         let signing = SigningKey::from_bytes(&seed);
         let mut genesis = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
         let members = [
@@ -347,7 +348,7 @@ mod tests {
         ];
         let mut envelopes = Vec::new();
         for (member, permissions) in members {
-            let agreement_key = member.exec_agreement_key();
+            let agreement_key = member.agreement_key();
             let envelope = KeyEnvelope::seal(
                 scope,
                 0,
@@ -395,7 +396,10 @@ mod tests {
         let mut store = StateStore::open_with_hub_route(&profile, Box::new(route))
             .await
             .unwrap();
-        store.enroll(ScopedVolume::Session(session)).await.unwrap();
+        store
+            .enroll(ScopedVolume::Session(session.0))
+            .await
+            .unwrap();
         let original = SessionRecord {
             id: session,
             workspace: WorkspaceId([74; 16]),
@@ -476,7 +480,7 @@ mod tests {
         let grant = std::fs::read(
             store
                 .read_grants
-                .join(ScopedVolume::Session(session).record()),
+                .join(ScopedVolume::Session(session.0).record()),
         )
         .unwrap();
         let grant: ReadGrant = decode_record(&grant).unwrap();

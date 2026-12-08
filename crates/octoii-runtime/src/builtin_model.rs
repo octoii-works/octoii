@@ -311,9 +311,7 @@ pub async fn check_builtin_provider(name: &str, stored_key: Option<ProviderKey>)
                 invalid("Configure the provider API key before checking its connection")
             })?;
         let openai = name == "openai";
-        return tokio::task::spawn_blocking(move || check_cloud_model_endpoint(openai, key))
-            .await
-            .map_err(|_| io::Error::other("The provider connection check could not finish"))?;
+        return check_cloud_model_endpoint(openai, key).await;
     }
     #[cfg(not(unix))]
     let _ = stored_key;
@@ -334,45 +332,83 @@ pub async fn check_builtin_provider(name: &str, stored_key: Option<ProviderKey>)
 }
 
 #[cfg(unix)]
-fn check_cloud_model_endpoint(openai: bool, key: ProviderKey) -> Result<()> {
-    use std::time::Duration;
-    use ureq::http::HeaderValue;
-    use zeroize::Zeroizing;
-
-    let bearer = openai.then(|| Zeroizing::new(format!("Bearer {}", key.0)));
-    let value = bearer
-        .as_ref()
-        .map_or(key.0.as_str(), |bearer| bearer.as_str());
-    let mut header =
-        HeaderValue::from_str(value).map_err(|_| invalid("Invalid provider API key"))?;
-    header.set_sensitive(true);
+async fn check_cloud_model_endpoint(openai: bool, key: ProviderKey) -> Result<()> {
     let base = if openai {
         drivers::OPENAI.base_url
     } else {
         drivers::ANTHROPIC.base_url
     };
-    let endpoint = format!("{base}/models");
-    let client: ureq::Agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(0)
-        .timeout_global(Some(Duration::from_secs(4)))
-        .build()
-        .into();
-    let request = client.get(endpoint);
+    let endpoint = url::Url::parse(&format!("{base}/models"))
+        .map_err(|_| invalid("Invalid provider model list endpoint"))?;
+    check_cloud_models(
+        &crate::https::HttpsClient::mozilla()?,
+        &endpoint,
+        openai,
+        key,
+    )
+    .await
+}
+
+#[cfg(unix)]
+fn provider_probe_request(
+    openai: bool,
+    key: ProviderKey,
+) -> Result<hyper::Request<http_body_util::Full<hyper::body::Bytes>>> {
+    use hyper::{
+        Method, Request,
+        body::Bytes,
+        header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue},
+    };
+
+    let secret = if openai {
+        ProviderKey(format!("Bearer {}", key.0))
+    } else {
+        key
+    };
+    // The header owns zeroizing storage so its source buffer is wiped when
+    // Hyper finishes with it, including on errors or cancellation.
+    let mut authorization = HeaderValue::from_maybe_shared(Bytes::from_owner(secret))
+        .map_err(|_| invalid("Invalid provider API key"))?;
+    authorization.set_sensitive(true);
+    let request = Request::builder().method(Method::GET);
     let request = if openai {
-        request.header("authorization", header)
+        request.header(AUTHORIZATION, authorization)
     } else {
         request
-            .header("x-api-key", header)
+            .header("x-api-key", authorization)
             .header(
                 "anthropic-version",
                 octoii_ai::protocols::anthropic::API_VERSION,
             )
-            .header("content-type", "application/json")
+            .header(CONTENT_TYPE, "application/json")
     };
-    match request.call() {
-        Ok(response) if response.status().is_success() => Ok(()),
-        Err(ureq::Error::StatusCode(401 | 403)) => Err(io::Error::new(
+    Ok(request
+        .body(http_body_util::Full::new(Bytes::new()))
+        .expect("constant provider probe headers"))
+}
+
+#[cfg(unix)]
+async fn check_cloud_models(
+    client: &crate::https::HttpsClient,
+    endpoint: &url::Url,
+    openai: bool,
+    key: ProviderKey,
+) -> Result<()> {
+    use hyper::StatusCode;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let status = client
+        .request(
+            endpoint,
+            provider_probe_request(openai, key)?,
+            deadline,
+            async |response| Ok(response.status()),
+        )
+        .await?;
+    match status {
+        status if status.is_success() => Ok(()),
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Provider denied access to its model list",
         )),
@@ -400,4 +436,94 @@ fn builtin_driver(name: &str) -> Option<Arc<dyn Driver>> {
         "google" => Arc::new(drivers::GOOGLE),
         _ => return None,
     })
+}
+
+#[cfg(all(test, unix))]
+mod https_probe_tests {
+    use super::*;
+    use crate::https::tests::TlsFixture;
+    use futures_util::stream;
+    use http_body_util::{Full, StreamBody};
+    use hyper::{
+        Response, StatusCode,
+        body::{Bytes, Frame},
+        header::{AUTHORIZATION, LOCATION},
+    };
+    use std::{convert::Infallible, time::Duration};
+
+    const TEST_KEY: &str = "probe-key-sentinel";
+
+    #[tokio::test]
+    async fn cloud_probe_sends_a_sensitive_header_without_following_redirects() {
+        for (openai, name, value) in [
+            (true, AUTHORIZATION.as_str(), "Bearer probe-key-sentinel"),
+            (false, "x-api-key", TEST_KEY),
+        ] {
+            let request = provider_probe_request(openai, ProviderKey(TEST_KEY.into())).unwrap();
+            let header = &request.headers()[name];
+            assert_eq!(header, value);
+            assert!(header.is_sensitive());
+            assert!(!format!("{request:?}").contains(TEST_KEY));
+
+            let redirect = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let location = format!("http://{}/elsewhere", redirect.local_addr().unwrap());
+            let fixture = TlsFixture::serve(move |request| {
+                let location = location.clone();
+                async move {
+                    assert_eq!(request.uri().path(), "/models");
+                    assert_eq!(request.headers()[name], value);
+                    Response::builder()
+                        .status(StatusCode::TEMPORARY_REDIRECT)
+                        .header(LOCATION, location)
+                        .body(Full::new(Bytes::from_static(b"private-provider-reply")))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let mut endpoint = fixture.endpoint.clone();
+            endpoint.set_path("/models");
+            let failure = check_cloud_models(
+                &fixture.client,
+                &endpoint,
+                openai,
+                ProviderKey(TEST_KEY.into()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.kind(), io::ErrorKind::Other);
+            let detail = format!("{failure:?}");
+            assert!(!detail.contains(TEST_KEY));
+            assert!(!detail.contains("private-provider-reply"));
+            assert!(
+                tokio::time::timeout(Duration::from_millis(25), redirect.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cloud_probe_returns_from_headers_before_body_data() {
+        let fixture = TlsFixture::serve(|_| async {
+            Response::new(StreamBody::new(stream::pending::<
+                std::result::Result<Frame<Bytes>, Infallible>,
+            >()))
+        })
+        .await;
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            check_cloud_models(
+                &fixture.client,
+                &fixture.endpoint,
+                true,
+                ProviderKey(TEST_KEY.into()),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
 }

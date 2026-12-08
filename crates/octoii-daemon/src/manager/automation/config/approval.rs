@@ -342,7 +342,7 @@ mod tests {
     fn config_check_requires_the_operator_and_explicit_declaration_generation() {
         crate::manager::test_hub::run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let runtime = ProcManager::open(&profile, directory.path().join("fixture.sock"), None)
                 .await
                 .unwrap();
@@ -415,12 +415,10 @@ mod tests {
         Box::pin(async {
             let directory = tempfile::tempdir().unwrap();
             let checkout = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let runtime = ProcManager::open(&profile, directory.path().join("sock"), None)
                 .await.unwrap();
-            let host = octoii_runtime::profile::load_credential(
-                directory.path(), octoii_runtime::profile::CredentialKey::Host,
-            ).unwrap();
+            let host = crate::test_profile::load_host(&profile).unwrap();
             let human = runtime.principal(RpcCredential::Host(host)).await.unwrap();
             let SyscallReply::Workspace(workspace) = runtime.call(&human, Syscall::WorkspaceRegister {
                 path: checkout.path().into(), id: None,

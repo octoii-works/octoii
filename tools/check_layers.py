@@ -179,8 +179,28 @@ def check_workspace(errors, require_public_storage):
     for name in ("octoii-core", "octoii-protocol", "octoii-runtime"):
         direct = workspace[name]["dependencies"]
         reject(errors, f"{name} manifest", {
-            dep["name"] for dep in direct if in_family(dep["name"], OS_INTERFACES)
+            dep["name"] for dep in direct
+            if in_family(dep["name"], OS_INTERFACES)
+            and not (
+                name == "octoii-runtime"
+                and dep["name"] in {"core-foundation", "security-framework"}
+                and dep["optional"]
+                and dep["target"] == 'cfg(target_os = "macos")'
+            )
         })
+
+    runtime_features = workspace["octoii-runtime"]["features"]
+    keychain_dependencies = {"dep:core-foundation", "dep:security-framework"}
+    if (
+        set(runtime_features.get("os-keychain", [])) != keychain_dependencies
+        or "os-keychain" in runtime_features.get("default", [])
+        or any(
+            keychain_dependencies.intersection(dependencies)
+            for feature, dependencies in runtime_features.items()
+            if feature != "os-keychain"
+        )
+    ):
+        errors.append("Runtime Keychain APIs must require the explicit macOS os-keychain feature.")
 
     removed_sandbox_features = workspace["octoii-sandbox"]["features"].keys() & {
         "remote", "signed-approval",
@@ -277,6 +297,16 @@ def check_no_path_attrs(errors, packages):
                 errors.append(f"{path.relative_to(ROOT)}:{line} must use standard Rust modules.")
 
 
+def check_no_raw_link_ffi(errors, packages):
+    raw_link = re.compile(r"#\s*\[\s*link\s*\(\s*name\s*=")
+    for package in packages:
+        for path in sorted((ROOT / "crates" / package / "src").rglob("*.rs")):
+            source = path.read_text(encoding="utf-8")
+            for attr in raw_link.finditer(rust_code(source)):
+                line = source.count("\n", 0, attr.start()) + 1
+                errors.append(f"{path.relative_to(ROOT)}:{line} links a native framework directly.")
+
+
 def check_graphs(errors):
     sdk = tree("all", ("siphon-sdk",))
     reject(errors, "siphon-sdk production graph", {
@@ -298,6 +328,21 @@ def check_graphs(errors):
             package for package in graph
             if in_family(package, forbidden_layers)
             or (name == "octoii-core" and package.startswith("octoii-") and package not in CORE_PACKAGES)
+        })
+    runtime = tree("all", ("octoii-runtime",), features=("--all-features",))
+    reject(errors, "runtime production graph", runtime & {"octoii-client", "ureq"})
+    client = tree("all", ("octoii-client",), features=("--all-features",))
+    reject(errors, "client production graph", client & {
+        "octoii-daemon", "octoii-runtime", "octoii-ui", "octoii-script",
+    })
+    for target, features in ((MACOS, ()), (IOS, ("--all-features",))):
+        # The AI provider's TLS library uses system certificate verification.
+        # Application credential custody can only enter through os-keychain.
+        runtime_target = tree(
+            target, ("octoii-runtime",), features=(*features, "--prune", "rustls-platform-verifier"),
+        )
+        reject(errors, f"runtime Keychain APIs on {target}", {
+            name for name in runtime_target if in_family(name, {"core-foundation", "security-framework"})
         })
 
     for target, packages in ((MACOS, ()), (IOS, IOS_LIBRARIES)):
@@ -388,6 +433,9 @@ def main():
         check_ambient_clock(errors)
         check_versioned_persistence(errors)
         check_no_path_attrs(errors, ("octoii-sandbox", "siphon-sdk"))
+        check_no_raw_link_ffi(errors, (
+            "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime",
+        ))
         check_harness_syscalls(errors)
         check_graphs(errors)
         check_feature_off_symbols(errors, args.feature_off_artifact)

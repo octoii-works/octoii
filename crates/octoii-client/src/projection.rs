@@ -166,17 +166,23 @@ pub async fn read_session<R: VolumeReader>(
     })
 }
 
-/// Reads approval activity without scanning Proc records or entry tails.
-pub async fn read_approval_activity(
+/// Project a paired device's activity from a verified live or cached Session view.
+pub async fn read_device_approval_activity(
     view: &impl ReadView,
     session: SessionId,
+    device: HostId,
     now_ms: u64,
 ) -> Result<ApprovalSnapshot, StoreError> {
+    if view.cursor().volume() != Volume::Session(session.0).id(octoii_storage::HostId(device.0)) {
+        return Err(StoreError::Unauthorized);
+    }
     let session = session_record(view, session).await?;
     let (pending, receipts) = read_approvals(view, now_ms).await?;
     Ok(ApprovalSnapshot {
         session,
-        activity: approval_activity(&pending, &receipts).collect(),
+        activity: approval_activity(&pending, &receipts)
+            .filter(|approval| approval.key.sender == device)
+            .collect(),
     })
 }
 

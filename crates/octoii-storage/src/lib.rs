@@ -1,6 +1,7 @@
 //! Agent-OS volume contracts backed by the native Siphon SDK.
 
 pub mod codec;
+pub mod grant;
 pub mod keys;
 #[cfg(any(test, feature = "test-support"))]
 mod mem;

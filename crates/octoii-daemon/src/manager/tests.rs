@@ -10,7 +10,7 @@ const POLL: Duration = Duration::from_millis(100);
 use std::os::unix::fs::PermissionsExt;
 use tokio::time::sleep;
 use {
-    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_client::client::{OctoiiClient, RpcClientError},
     octoii_protocol::rpc::EntryFrame,
 };
 use {
@@ -233,7 +233,7 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
     run_native_fixture(|| async {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let runtime = ProcManager::open(
             &profile,
             directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
@@ -316,7 +316,7 @@ fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
     run_native_fixture(|| async {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let runtime = ProcManager::open(
             &profile,
             directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
@@ -521,7 +521,7 @@ fn acp_stdio_procs_commit_and_reopen_v2_and_v1_runs() {
 async fn acp_stdio_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
@@ -651,7 +651,7 @@ fn entries_replay_once_after_lag_with_credentials_bound_to_the_proc() {
 async fn entry_lag_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = Rc::new(
         ProcManager::open(&profile, socket.clone(), None)
@@ -718,7 +718,7 @@ async fn entry_lag_round_trip() {
     );
 
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-    let client = octoii_client::rpc::OctoiiClient::new(socket, credential);
+    let client = octoii_client::client::OctoiiClient::new(socket, credential);
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let (_closing, receiver) = watch::channel(());
@@ -757,7 +757,7 @@ fn acp_refuses_unverified_native_subagent_barriers_and_never_replays_pending_inp
 async fn acp_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
@@ -835,7 +835,7 @@ fn expired_acp_lease_stops_local_execution_without_fencing_other_sessions() {
 async fn acp_expired_lease() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let runtime = ProcManager::open(
         &profile,
         directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
@@ -892,7 +892,7 @@ fn direct_native_providers_commit_normalized_entries() {
 async fn direct_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let root = profile.directory().canonicalize().unwrap();
     let program = root.join("direct-provider");
     private_file(&program, DIRECT_AGENT, 0o700);
@@ -1139,7 +1139,7 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
 
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let catalogue = octoii_ai::catalogue::bundled();
         let model = catalogue
@@ -1363,7 +1363,7 @@ async fn builtin_round_trip() {
 
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+    let profile = crate::test_profile::init(directory.path()).await.unwrap();
     let catalogue = octoii_ai::catalogue::bundled();
     let model = catalogue
         .iter()
@@ -1503,7 +1503,7 @@ async fn builtin_round_trip() {
     };
     let host_client = OctoiiClient::new(
         runtime.socket.clone(),
-        RpcCredential::Host(load_credential(directory.path(), CredentialKey::Host).unwrap()),
+        RpcCredential::Host(crate::test_profile::load_host(&profile).unwrap()),
     );
     let ticket = host_client.issue_window_ticket().await.unwrap();
     let registering = OctoiiClient::window(directory.path(), &ticket);
@@ -1859,7 +1859,7 @@ async fn builtin_round_trip() {
         .observe_window_entries(first_instance, last_seq)
         .await
         .unwrap();
-    async fn next_frame(feed: &mut octoii_client::rpc::EntryFeed) -> EntryFrame {
+    async fn next_frame(feed: &mut octoii_client::client::EntryFeed) -> EntryFrame {
         tokio::time::timeout(Duration::from_secs(5), feed.next_frame())
             .await
             .unwrap()
@@ -2021,7 +2021,7 @@ fn wait_pins_the_dispatched_turn_and_send_preserves_a_blocked_ticket() {
         Box::pin(async {
             let dir = tempfile::tempdir().unwrap();
             let workspace = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(dir.path()).await.unwrap();
+            let profile = crate::test_profile::init(dir.path()).await.unwrap();
             let runtime = ProcManager::open(
                 &profile,
                 dir.path().join(octoii_protocol::rpc::SOCKET_NAME),

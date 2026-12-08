@@ -15,7 +15,10 @@ use octoii_core::{
     AccessMode, EndpointCandidate, HostContact, HostContactError, HostId, HostProfile, WorkspaceId,
 };
 use octoii_e2ee::Permission;
-use octoii_runtime::{ExecPeerGrants, HostClock, VerifiedExecPeer};
+use octoii_runtime::HostClock;
+
+pub(crate) mod grants;
+use grants::{ExecPeerGrants, VerifiedExecPeer};
 use octoii_tunnel::{
     AdmissionPolicy, AuthDecision, E2eeAuthorizer, FramedStream, Keypair, PeerAddr, PeerId,
     ProtocolHandler, RelayEndpoint, Router, Session, Tunnel, UNAUTHORIZED_CODE,
@@ -157,7 +160,7 @@ impl ExecEndpoint {
         profile: &LocalProfile,
         relays: Vec<RelayEndpoint>,
     ) -> Result<Self, ExecPeerError> {
-        let grants = profile.exec_peer_grants();
+        let grants = ExecPeerGrants::new(profile);
         let publication = HostPublication::load(profile.directory())?;
         let (sessions, incoming) = mpsc::channel(MAX_SESSIONS);
         let router = Router::builder()
@@ -172,7 +175,7 @@ impl ExecEndpoint {
                 },
             )
             .build();
-        let signer = profile.exec_device_signer();
+        let signer = profile.device_signer();
         let relayed = !relays.is_empty();
         let builder = Tunnel::builder(Keypair::from_bytes(signer.to_bytes())).router(&router);
         let tunnel = if relayed {

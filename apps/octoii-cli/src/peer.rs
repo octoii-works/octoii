@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use clap::{Args, Subcommand, ValueEnum};
-use {octoii_client::rpc::RpcClientError, octoii_protocol::rpc::RpcError};
+use {octoii_client::client::RpcClientError, octoii_protocol::rpc::RpcError};
 use {
     octoii_core::{AccessMode, GateError, ProcHost, WorkspaceId},
     octoii_protocol::peer::{PeerChange, PeerReply, PeerRequest, PeerScope},

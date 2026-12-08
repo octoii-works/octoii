@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use octoii_runtime::profile::read_profile_key;
+use octoii_runtime::profile::CredentialKey;
 use octoii_storage::{
     HostId as StoreHostId, Volume,
     native::{
@@ -23,12 +23,18 @@ use octoii_storage::{
 };
 use tokio::time::sleep;
 
-pub(crate) fn profile_pair(profile: &crate::LocalProfile, name: &str) -> [[u8; 32]; 2] {
-    let key = read_profile_key(profile.directory(), name).unwrap();
-    let ([first, second], []) = key.as_chunks::<32>() else {
-        panic!("invalid fixture profile key width");
-    };
-    [*first, *second]
+pub(crate) fn profile_pair(profile: &crate::LocalProfile) -> [[u8; 32]; 2] {
+    let key = profile
+        .credential_store()
+        .load(CredentialKey::authority(profile.directory()))
+        .unwrap()
+        .unwrap();
+    key.with(|secret| {
+        let ([first, second], []) = secret.as_chunks::<32>() else {
+            panic!("invalid fixture profile key width");
+        };
+        [*first, *second]
+    })
 }
 
 pub(crate) fn profile_recipient_seed(

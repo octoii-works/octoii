@@ -4,7 +4,7 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use octoii_client::rpc::RpcClientError;
+use octoii_client::client::RpcClientError;
 use octoii_protocol::{
     config::{CheckedConfig, MAX_SOURCE_BYTES},
     rpc::RpcError,

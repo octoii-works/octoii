@@ -5,11 +5,11 @@ use std::{
     sync::Arc,
 };
 
+use crate::exec_peer::grants::ExecPeerGrant;
 use octoii_ai::{
     drivers,
     models::{Host, Models, Provider},
 };
-use octoii_runtime::ExecPeerGrant;
 use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
@@ -320,7 +320,7 @@ async fn verify_port() {
     publish(&receiver, peer, [scope]);
     let mut pending = start_request(authority, "GET", &format!("{path}hold"), authority, "").await;
     assert!(event(&mut seen).await.starts_with("GET /hold "));
-    receiver.revoke_exec_peer(peer, Some(WORKSPACE)).unwrap();
+    crate::exec_peer::grants::revoke_exec_peer(&receiver, peer, Some(WORKSPACE)).unwrap();
     let mut response = Vec::new();
     timeout(Duration::from_secs(3), pending.read_to_end(&mut response))
         .await
@@ -435,7 +435,7 @@ pub(in crate::manager) async fn node(
     root: &Path,
     label: &str,
 ) -> (LocalProfile, ProcManager, ExecEndpoint) {
-    let profile = LocalProfile::init(&root.join(label)).await.unwrap();
+    let profile = crate::test_profile::init(&root.join(label)).await.unwrap();
     let endpoint = ExecEndpoint::bind(&profile, vec![]).await.unwrap();
     let catalogue = octoii_ai::catalogue::bundled();
     let model = catalogue
@@ -489,17 +489,17 @@ pub(in crate::manager) async fn register(daemon: &ProcManager, path: PathBuf, id
 }
 
 fn grant(receiver: &LocalProfile, caller: &LocalProfile) {
-    receiver
-        .grant_exec_peer(
-            caller.host_id(),
-            caller.exec_agreement_key(),
-            ExecPeerGrant {
-                workspace: WORKSPACE,
-                generation: 1,
-                ceiling: AccessMode::ReadOnly,
-            },
-        )
-        .unwrap();
+    crate::exec_peer::grants::grant_exec_peer(
+        receiver,
+        caller.host_id(),
+        caller.agreement_key(),
+        ExecPeerGrant {
+            workspace: WORKSPACE,
+            generation: 1,
+            ceiling: AccessMode::ReadOnly,
+        },
+    )
+    .unwrap();
 }
 
 fn publish(profile: &LocalProfile, peer: HostId, scopes: impl IntoIterator<Item = Scope>) {

@@ -4,6 +4,8 @@ mod browser;
 mod commands;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod config;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod credentials;
 mod daemon;
 #[cfg(unix)]
 mod exec;
@@ -16,8 +18,6 @@ mod memory;
 mod peer;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod preferences;
-#[cfg(target_os = "macos")]
-mod profile_keychain;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod schedule;
 #[cfg(target_os = "macos")]
@@ -150,10 +150,6 @@ async fn run_cli() -> Result<()> {
         .with_writer(io::stderr)
         .with_ansi(false)
         .init();
-    #[cfg(target_os = "macos")]
-    profile_keychain::install()?;
-    #[cfg(target_os = "linux")]
-    octoii_runtime::profile::linux::install()?;
     run(Cli::parse()).await
 }
 
@@ -179,8 +175,10 @@ async fn run(cli: Cli) -> Result<()> {
             #[cfg(target_os = "linux")]
             host_publication_stdin,
         } => {
+            #[cfg(target_os = "macos")]
+            let credentials = credentials::OsCredentialStore::selected();
             #[cfg(target_os = "linux")]
-            {
+            let credentials = {
                 use octoii_daemon::bootstrap::HostPublication;
 
                 let publication = host_publication_stdin
@@ -193,9 +191,9 @@ async fn run(cli: Cli) -> Result<()> {
                 if seal_service_key {
                     daemon::stage_linux_service_key(&directory, &key)?;
                 }
-                octoii_runtime::profile::linux::unlock(key)?;
-            }
-            init::run(&directory).await
+                credentials::OsCredentialStore::unlocked(key)
+            };
+            init::run(&directory, std::sync::Arc::new(credentials)).await
         }
         Command::Exec(args) => args.run().await,
         Command::Daemon(args) => args.run(&directory).await,

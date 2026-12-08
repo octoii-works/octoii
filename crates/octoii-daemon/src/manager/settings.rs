@@ -309,7 +309,7 @@ mod tests {
     }
 
     async fn mesh_host(path: &std::path::Path) -> (crate::LocalProfile, ProcManager) {
-        let profile = crate::LocalProfile::init(path).await.unwrap();
+        let profile = crate::test_profile::init(path).await.unwrap();
         let mut manager = ProcManager::open(&profile, path.join("socket"), None)
             .await
             .unwrap();
@@ -324,7 +324,7 @@ mod tests {
     fn settings_approval_applies_the_exact_prepared_peer_change_once() {
         run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let mut manager = ProcManager::open(&profile, directory.path().join("socket"), None)
                 .await
                 .unwrap();
@@ -407,7 +407,7 @@ mod tests {
     fn settings_keys_stay_in_secrets_and_preference_patches_preserve_other_fields() {
         run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let socket = directory.path().join("socket");
             let manager = ProcManager::open(&profile, socket.clone(), None)
                 .await
@@ -593,7 +593,7 @@ mod tests {
         run_native_fixture(|| async {
             let profile_dir = tempfile::tempdir().unwrap();
             let workspace_dir = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(profile_dir.path()).await.unwrap();
+            let profile = crate::test_profile::init(profile_dir.path()).await.unwrap();
             let manager = ProcManager::open(&profile, profile_dir.path().join("socket"), None)
                 .await
                 .unwrap();
@@ -678,7 +678,7 @@ mod tests {
     fn settings_memory_cleanup_preserves_pinned_and_visited_notes() {
         run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let manager = ProcManager::open(&profile, directory.path().join("socket"), None)
                 .await
                 .unwrap();

@@ -213,7 +213,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let source_dir = tempfile::tempdir().unwrap();
         let target_dir = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(home.path()).await.unwrap();
+        let profile = crate::test_profile::init(home.path()).await.unwrap();
         let socket = home.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let runtime = ProcManager::open(&profile, socket.clone(), None)
             .await

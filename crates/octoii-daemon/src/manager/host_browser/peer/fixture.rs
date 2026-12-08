@@ -1,9 +1,9 @@
 use std::convert::Infallible;
 
+use crate::exec_peer::grants::ExecPeerGrant;
 use http_body_util::Full;
 use hyper::{Response, header, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use octoii_runtime::ExecPeerGrant;
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
 use {
     octoii_core::{Cascade, ProcHost, ProcRef},
@@ -41,29 +41,29 @@ async fn exercise() {
         )
         .await
         .unwrap();
-    origin
-        .grant_exec_peer(
-            host,
-            receiver.exec_agreement_key(),
+    crate::exec_peer::grants::grant_exec_peer(
+        &origin,
+        host,
+        receiver.agreement_key(),
+        ExecPeerGrant {
+            workspace: WORKSPACE,
+            generation: 1,
+            ceiling: AccessMode::ReadOnly,
+        },
+    )
+    .unwrap();
+    let grant = |ceiling| {
+        crate::exec_peer::grants::grant_exec_peer(
+            &receiver,
+            peer,
+            origin.agreement_key(),
             ExecPeerGrant {
                 workspace: WORKSPACE,
                 generation: 1,
-                ceiling: AccessMode::ReadOnly,
+                ceiling,
             },
         )
-        .unwrap();
-    let grant = |ceiling| {
-        receiver
-            .grant_exec_peer(
-                peer,
-                origin.exec_agreement_key(),
-                ExecPeerGrant {
-                    workspace: WORKSPACE,
-                    generation: 1,
-                    ceiling,
-                },
-            )
-            .unwrap()
+        .unwrap()
     };
 
     let SyscallReply::Session(session) = origin_daemon
@@ -306,7 +306,7 @@ async fn exercise() {
         else {
             panic!("expected a second Host Browser")
         };
-        receiver.revoke_exec_peer(peer, Some(WORKSPACE)).unwrap();
+        crate::exec_peer::grants::revoke_exec_peer(&receiver, peer, Some(WORKSPACE)).unwrap();
         assert_reaped(&origin_daemon, &receiver_daemon, second).await;
     } else {
         eprintln!("system Chrome unavailable, verified authenticated peer scope checks");

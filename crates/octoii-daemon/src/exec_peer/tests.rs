@@ -1,8 +1,8 @@
 use super::*;
+use crate::exec_peer::grants::ExecPeerGrant;
 use crate::exec_protocol::{ExecAuthority, ExecRequest, ExecTarget, OriginFence};
 use octoii_core::{ProcId, ProcInstance, SessionId};
 use octoii_exec_proto::frame::{RemoteFrame, RemoteRequest, RemoteResponse};
-use octoii_runtime::ExecPeerGrant;
 use octoii_tunnel::Via;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
@@ -10,7 +10,7 @@ const WORKSPACE: WorkspaceId = WorkspaceId([0x24; 16]);
 const GENERATION: u64 = 7;
 
 async fn profile(root: &Path, name: &str) -> LocalProfile {
-    LocalProfile::init(&root.join(name)).await.unwrap()
+    crate::test_profile::init(&root.join(name)).await.unwrap()
 }
 
 fn id(profile: &LocalProfile) -> HostId {
@@ -18,17 +18,17 @@ fn id(profile: &LocalProfile) -> HostId {
 }
 
 fn grant(receiver: &LocalProfile, caller: &LocalProfile, ceiling: AccessMode) {
-    receiver
-        .grant_exec_peer(
-            id(caller),
-            caller.exec_agreement_key(),
-            ExecPeerGrant {
-                workspace: WORKSPACE,
-                generation: GENERATION,
-                ceiling,
-            },
-        )
-        .unwrap();
+    crate::exec_peer::grants::grant_exec_peer(
+        receiver,
+        id(caller),
+        caller.agreement_key(),
+        ExecPeerGrant {
+            workspace: WORKSPACE,
+            generation: GENERATION,
+            ceiling,
+        },
+    )
+    .unwrap();
 }
 
 fn direct(endpoint: &ExecEndpoint) -> PeerAddr {
@@ -155,7 +155,7 @@ async fn independent_profiles_exchange_exec_frames_and_revalidate_live_grants() 
     // Regranting the same operation cannot resurrect the connection's old revision.
     let (closed, ()) = tokio::join!(timeout(Duration::from_secs(3), incoming.recv()), async {
         tokio::task::yield_now().await;
-        receiver.revoke_exec_peer(id(&origin), None).unwrap();
+        crate::exec_peer::grants::revoke_exec_peer(&receiver, id(&origin), None).unwrap();
         grant(&receiver, &origin, AccessMode::Full);
     },);
     assert!(matches!(closed, Ok(Err(ExecPeerError::Unauthorized))));
@@ -169,7 +169,7 @@ async fn independent_profiles_exchange_exec_frames_and_revalidate_live_grants() 
             .verify(second_server.peer(), &second_server.challenge(), 1)
             .is_err()
     );
-    origin.revoke_exec_peer(id(&receiver), None).unwrap();
+    crate::exec_peer::grants::revoke_exec_peer(&origin, id(&receiver), None).unwrap();
     assert!(matches!(
         renewed.current_grants(),
         Err(ExecPeerError::Unauthorized)
@@ -259,9 +259,7 @@ async fn exec_rejects_an_enrolled_peer_that_only_offers_classical_key_exchange()
         .retain(|group| group.name() == NamedGroup::X25519);
     let classical = Endpoint::builder(presets::Empty)
         .crypto_provider(Arc::new(provider))
-        .secret_key(SecretKey::from_bytes(
-            &origin.exec_device_signer().to_bytes(),
-        ))
+        .secret_key(SecretKey::from_bytes(&origin.device_signer().to_bytes()))
         .relay_mode(RelayMode::Disabled)
         .bind()
         .await

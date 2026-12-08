@@ -10,8 +10,8 @@ use std::{
 };
 
 use nix::libc;
-use octoii_core::{PtySize, WorkspaceIdentity, WorkspaceRegistration};
-use octoii_runtime::profile::{CredentialKey, load_credential, persist_credential};
+use octoii_core::{PtySize, WorkspaceIdentity, WorkspaceRegistration, secrets::Redacted};
+use octoii_runtime::profile::{CredentialKey, CredentialStore};
 use octoii_term::{
     HolderAuthToken, HolderCredentialStore, HolderLaunchConfig, HolderLauncher, LaunchError,
     TermCheckpoint, TermError, TermManager, TermOptions, TermSpawnSpec,
@@ -153,15 +153,25 @@ pub(crate) fn term_size(size: PtySize) -> octoii_term::PtySize {
     }
 }
 
-struct HolderCredentials(PathBuf);
+struct HolderCredentials {
+    directory: PathBuf,
+    credentials: Arc<dyn CredentialStore>,
+}
 
 impl HolderCredentialStore for HolderCredentials {
     fn load(&self, generation: u64) -> io::Result<HolderAuthToken> {
-        load_credential(&self.0, CredentialKey::Holder(generation)).map(HolderAuthToken::from_bytes)
+        let name = format!("term-holder.{generation}.v1");
+        CredentialKey::named(&self.directory, &name)?
+            .load_32(self.credentials.as_ref())
+            .map(HolderAuthToken::from_bytes)
     }
 
     fn store(&self, generation: u64, token: &HolderAuthToken) -> io::Result<()> {
-        persist_credential(&self.0, CredentialKey::Holder(generation), token.as_bytes())
+        let name = format!("term-holder.{generation}.v1");
+        self.credentials.store(
+            CredentialKey::named(&self.directory, &name)?,
+            &Redacted::new(token.as_bytes().to_vec()),
+        )
     }
 }
 
@@ -172,11 +182,14 @@ pub(crate) struct PtyDriver {
 }
 
 impl PtyDriver {
-    pub(crate) fn new(profile: &Path) -> io::Result<Self> {
+    pub(crate) fn new(profile: &Path, credentials: Arc<dyn CredentialStore>) -> io::Result<Self> {
         let launcher = HolderLauncher::new(
             profile.join("pt"),
             std::env::current_exe()?,
-            Arc::new(HolderCredentials(profile.to_owned())),
+            Arc::new(HolderCredentials {
+                directory: profile.to_owned(),
+                credentials,
+            }),
         )
         .with_entry_argument(HOLDER_ENTRY);
         Ok(Self {
@@ -307,6 +320,37 @@ impl octoii_core::ProcDriver for &mut PtyDriver {
 mod tests {
     use super::*;
     use octoii_core::WorkspaceId;
+
+    #[test]
+    fn holder_custody_preserves_exact_generation_without_replacing_a_token() {
+        use octoii_runtime::profile::MemoryCredentialStore;
+
+        let profile = tempfile::tempdir().unwrap();
+        let credentials = Arc::new(MemoryCredentialStore::default());
+        let holder = HolderCredentials {
+            directory: profile.path().to_owned(),
+            credentials: credentials.clone(),
+        };
+        holder
+            .store(1, &HolderAuthToken::from_bytes([1; 32]))
+            .unwrap();
+        holder
+            .store(2, &HolderAuthToken::from_bytes([2; 32]))
+            .unwrap();
+        holder
+            .store(1, &HolderAuthToken::from_bytes([9; 32]))
+            .unwrap();
+        let restarted = HolderCredentials {
+            directory: profile.path().to_owned(),
+            credentials,
+        };
+        assert_eq!(restarted.load(1).unwrap().as_bytes(), &[1; 32]);
+        assert_eq!(restarted.load(2).unwrap().as_bytes(), &[2; 32]);
+        assert_eq!(
+            restarted.load(3).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 
     #[test]
     fn holder_validates_workspace_inode_before_exec() {

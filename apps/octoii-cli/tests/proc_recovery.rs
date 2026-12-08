@@ -12,9 +12,9 @@ use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 use {
-    octoii_client::ipc::{read_frame, write_frame},
-    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_client::client::{OctoiiClient, RpcClientError},
     octoii_client::scoped_reader::ScopedReader,
+    octoii_client::transport::{read_frame, write_frame},
     octoii_protocol::rpc::{
         RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME,
     },
@@ -1099,7 +1099,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     profile.run(&["proc", "wait", "first-pane"]).await;
     assert!(
         matches!(OctoiiClient::window(&profile.directory, &draft_credential).send_draft( draft).await,
-        Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::DraftTargetUnavailable)))
+        Err(octoii_client::client::RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::DraftTargetUnavailable)))
     );
 
     let denied = profile
@@ -1159,7 +1159,7 @@ fn fixture_png() -> Vec<u8> {
 async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc() {
     use octoii_core::{BlockKind, BlockRef, TerminalKey};
     use {
-        octoii_client::rpc::{RpcClientError, WindowChannel},
+        octoii_client::client::{RpcClientError, WindowChannel},
         octoii_protocol::window::{
             BlockPlacement, BlockTarget, PaneRef, TerminalInput, WindowCommand, WindowCredential,
             WindowError, WindowReply, WindowResponse, WindowResult,
@@ -1416,11 +1416,11 @@ async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_re
         ProcId, TerminalActivity, TerminalActivityFrame, TerminalNotice, TerminalProgramState,
         TerminalProgress, TerminalProgressState, TerminalShellBoundary,
     };
-    use {octoii_client::rpc::TerminalActivityFeed, octoii_protocol::window::WindowCredential};
+    use {octoii_client::client::TerminalActivityFeed, octoii_protocol::window::WindowCredential};
 
     async fn connect_window(
         profile: &Profile,
-    ) -> (octoii_client::rpc::WindowChannel, OctoiiClient) {
+    ) -> (octoii_client::client::WindowChannel, OctoiiClient) {
         let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
         assert!(ticket.status.success());
         let ticket = WindowCredential::new(ticket.stdout.try_into().unwrap());

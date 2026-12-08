@@ -8,10 +8,10 @@ use std::{
 };
 
 use bytes::Bytes;
-use octoii_client::scoped_reader::{
+use octoii_protocol::window::{MountedBlock, PaneRef, RecordedFile};
+use octoii_storage::grant::{
     PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume,
 };
-use octoii_protocol::window::{MountedBlock, PaneRef, RecordedFile};
 use octoii_storage::{
     AdvanceOutcome, Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder,
     ScanPage, StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
@@ -56,7 +56,7 @@ mod sessions;
 pub(crate) use sessions::SessionProcs;
 mod window_scenes;
 pub(crate) use exec_receipts::RemoteExitProjection;
-mod exec_authority;
+pub(crate) mod exec_authority;
 pub(crate) use exec_authority::{ExecOrigin, ExecReplicas};
 mod pty_snapshots;
 
@@ -605,7 +605,7 @@ mod tests {
         use octoii_protocol::window::{AnchoredDraft, CiteRange};
 
         let directory = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let mut store = StateStore::open(&profile).await.unwrap();
         let session = SessionId([8; 16]);
         store
@@ -714,7 +714,7 @@ mod tests {
     #[tokio::test]
     async fn proc_store_reopens_catalog_and_sessions_from_the_signed_pack() {
         let directory = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let host = profile.host_id();
         let workspace = WorkspaceRegistration {
             id: WorkspaceId([61; 16]),
@@ -741,10 +741,13 @@ mod tests {
             .unwrap();
         let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
         let head = wire.as_slice().to_vec();
+        let credentials = profile.credential_store();
         drop(store);
         drop(profile);
 
-        let profile = crate::LocalProfile::open(directory.path()).await.unwrap();
+        let profile = crate::LocalProfile::open(directory.path(), credentials)
+            .await
+            .unwrap();
         let store = StateStore::open(&profile).await.unwrap();
         let wire = observer.head(scope.0).unwrap().await.unwrap().unwrap();
         assert_eq!(wire.as_slice(), head);
@@ -761,7 +764,7 @@ mod tests {
         assert_eq!(snapshot.sessions, std::slice::from_ref(&session));
         assert!(snapshot.pending[&session.id].is_empty());
         let authorized = reader
-            .open_volume(ScopedVolume::Session(session.id))
+            .open_volume(ScopedVolume::Session(session.id.0))
             .unwrap();
         assert!(reader.open_volume(ScopedVolume::Memory).is_ok());
         assert!(matches!(
@@ -770,21 +773,17 @@ mod tests {
                 .await,
             Err(StoreError::Unauthorized)
         ));
-        assert!(
-            reader
-                .open_volume(ScopedVolume::Session(SessionId([99; 16])))
-                .is_err()
-        );
+        assert!(reader.open_volume(ScopedVolume::Session([99; 16])).is_err());
         let grants = directory.path().join(PROFILE_DIR).join(READER_DIR);
         assert!(!grants.join("secrets").exists());
-        let valid = grants.join(ScopedVolume::Session(session.id).record());
+        let valid = grants.join(ScopedVolume::Session(session.id.0).record());
         files::publish(
             &valid,
             &std::fs::read(grants.join(ScopedVolume::Catalog.record())).unwrap(),
         )
         .unwrap();
         assert!(matches!(
-            reader.open_volume(ScopedVolume::Session(session.id)),
+            reader.open_volume(ScopedVolume::Session(session.id.0)),
             Err(octoii_client::scoped_reader::Error::Store(
                 StoreError::IntegrityViolation(_)
             ))
@@ -794,7 +793,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_hub_blocks_daemon_open_but_cached_desktop_grant_still_reads() {
         let directory = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let store = StateStore::open(&profile).await.unwrap();
         let catalog = store.volumes.volume_id(Volume::Catalog);
         let sessions = Vec::<SessionId>::new();
@@ -852,7 +851,7 @@ mod tests {
     #[tokio::test]
     async fn opening_with_a_local_volume_image_preserves_it_and_requires_migration() {
         let directory = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let private = profile.directory().join("proc.v1");
         let local_image_dir = private.join("volumes");
         files::private_directory(&private).unwrap();

@@ -18,7 +18,7 @@ use tokio::{
     time::timeout,
 };
 use {
-    octoii_client::ipc::{read_frame, write_frame},
+    octoii_client::transport::{read_frame, write_frame},
     octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest},
     octoii_protocol::window::{
         PaneRef, TerminalControl, TerminalInput, WindowAction, WindowCommand, WindowError,

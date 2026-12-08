@@ -7,57 +7,61 @@ use chacha20poly1305::{
 };
 use rand::{RngCore, rngs::OsRng};
 use std::{
-    fs,
     io::{self, Write},
     path::Path,
     process::{Command, Stdio},
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
 };
 use zeroize::Zeroizing;
 
-use super::{AUTHORITY_FILE, IDENTITY_FILE, ProfileRootStore, install_profile_root_store, keys};
+use octoii_core::secrets::Redacted;
+
+use super::{CredentialKey, CredentialStore, keys};
 
 pub const SYSTEMD_PROFILE_KEY: &str = "octoii-profile-key";
-pub const UNLOCK_SOCKET: &str = "daemon-unlock.sock";
 const RPC_KEY: &str = "octoii-local-rpc";
 const FORMAT: &[u8] = b"octoii-linux-profile-v1:";
-static ENABLED: AtomicBool = AtomicBool::new(false);
-static UNLOCK_KEY: OnceLock<Zeroizing<[u8; 32]>> = OnceLock::new();
 
-pub fn install() -> io::Result<()> {
-    install_profile_root_store(LinuxStore)?;
-    ENABLED.store(true, Ordering::Release);
-    Ok(())
+/// Linux custody for a resident profile or an RPC-only client.
+pub struct OsCredentialStore {
+    wrapping_key: Option<Zeroizing<[u8; 32]>>,
 }
 
-pub(super) fn enabled() -> bool {
-    ENABLED.load(Ordering::Acquire)
-}
-
-pub fn unlock(key: Zeroizing<[u8; 32]>) -> io::Result<()> {
-    UNLOCK_KEY.set(key).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "Linux profile is already unlocked",
-        )
-    })
-}
-
-pub fn verify_key(directory: &Path, key: &[u8; 32]) -> io::Result<()> {
-    for name in [IDENTITY_FILE, AUTHORITY_FILE] {
-        let record = fs::read(directory.join(name))?;
-        let _ = Zeroizing::new(decode(key, &record)?);
+impl OsCredentialStore {
+    pub fn unlocked(key: Zeroizing<[u8; 32]>) -> Self {
+        Self {
+            wrapping_key: Some(key),
+        }
     }
-    Ok(())
+
+    /// Access only to the native user-scoped RPC credential.
+    pub fn rpc_only() -> Self {
+        Self { wrapping_key: None }
+    }
+
+    pub fn verify_profile(&self, directory: &Path) -> io::Result<()> {
+        for key in [
+            CredentialKey::identity(directory),
+            CredentialKey::authority(directory),
+        ] {
+            self.load(key)?.ok_or_else(missing)?;
+        }
+        Ok(())
+    }
+
+    fn wrapping_key(&self) -> io::Result<&[u8; 32]> {
+        self.wrapping_key.as_deref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "Linux profile is locked")
+        })
+    }
 }
 
 pub fn check_encrypted_profile(directory: &Path) -> io::Result<()> {
-    for name in [IDENTITY_FILE, AUTHORITY_FILE] {
-        let record = fs::read(directory.join(name))?;
-        if !record.starts_with(FORMAT) {
+    for key in [
+        CredentialKey::identity(directory),
+        CredentialKey::authority(directory),
+    ] {
+        let record = keys::read_record(key)?.ok_or_else(missing)?;
+        if !record.with(|record| record.starts_with(FORMAT)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "Linux resident service requires an encrypted profile",
@@ -67,26 +71,51 @@ pub fn check_encrypted_profile(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn key() -> io::Result<&'static [u8; 32]> {
-    UNLOCK_KEY
-        .get()
-        .map(|key| &**key)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "Linux profile is locked"))
+fn missing() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "Linux profile credential is missing",
+    )
 }
 
-struct LinuxStore;
-
-impl ProfileRootStore for LinuxStore {
-    fn put(&self, material: &[u8]) -> io::Result<Vec<u8>> {
-        encode(key()?, material)
+impl CredentialStore for OsCredentialStore {
+    fn load(&self, key: CredentialKey<'_>) -> io::Result<Option<Redacted<Vec<u8>>>> {
+        let open = if key.is_host() {
+            None
+        } else {
+            Some(self.wrapping_key()?)
+        };
+        let Some(record) = keys::read_record(key)? else {
+            return Ok(None);
+        };
+        let secret = record.with(|bytes| match open {
+            Some(wrapping_key) => decode(wrapping_key, bytes),
+            None => systemd_creds("decrypt", RPC_KEY, bytes),
+        })?;
+        Ok(Some(Redacted::new(secret)))
     }
 
-    fn get(&self, record: &[u8]) -> io::Result<Vec<u8>> {
-        decode(key()?, record)
+    fn store(&self, key: CredentialKey<'_>, secret: &Redacted<Vec<u8>>) -> io::Result<()> {
+        let wrapping_key = self.wrapping_key()?;
+        keys::write_record(
+            key,
+            || {
+                let record = secret.with(|secret| {
+                    if key.is_host() {
+                        systemd_creds("encrypt", RPC_KEY, secret)
+                    } else {
+                        encode(wrapping_key, secret)
+                    }
+                })?;
+                Ok(Redacted::new(record))
+            },
+            |_| Ok(()),
+        )
     }
 
-    fn remove(&self, _: &[u8]) -> io::Result<()> {
-        Ok(())
+    fn delete(&self, key: CredentialKey<'_>) -> io::Result<()> {
+        self.wrapping_key()?;
+        keys::delete_record(key)
     }
 }
 
@@ -138,29 +167,6 @@ pub fn seal_service_key(key: &[u8; 32]) -> io::Result<Vec<u8>> {
     systemd_creds("encrypt", SYSTEMD_PROFILE_KEY, key)
 }
 
-pub(super) fn load_rpc_credential(directory: &Path, name: &str) -> io::Result<[u8; 32]> {
-    let encrypted = fs::read(directory.join(name))?;
-    let material = Zeroizing::new(systemd_creds("decrypt", RPC_KEY, &encrypted)?);
-    material.as_slice().try_into().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid local RPC credential length",
-        )
-    })
-}
-
-pub(super) fn persist_rpc_credential(
-    directory: &Path,
-    name: &str,
-    key: &[u8; 32],
-) -> io::Result<()> {
-    if directory.join(name).try_exists()? {
-        return Ok(());
-    }
-    let encrypted = systemd_creds("encrypt", RPC_KEY, key)?;
-    keys::persist_sealed(directory, name, &encrypted)
-}
-
 fn systemd_creds(operation: &str, name: &str, material: &[u8]) -> io::Result<Vec<u8>> {
     if operation == "decrypt" {
         require_scoped_encryption(material)?;
@@ -183,7 +189,7 @@ fn systemd_creds(operation: &str, name: &str, material: &[u8]) -> io::Result<Vec
     let written = input.write_all(material);
     drop(input);
     let output = child.wait_with_output()?;
-    let material = Zeroizing::new(output.stdout);
+    let mut material = Zeroizing::new(output.stdout);
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "systemd-creds {operation} failed ({})",
@@ -194,7 +200,7 @@ fn systemd_creds(operation: &str, name: &str, material: &[u8]) -> io::Result<Vec
     if operation == "encrypt" {
         require_scoped_encryption(&material)?;
     }
-    Ok(material.to_vec())
+    Ok(std::mem::take(&mut *material))
 }
 
 fn require_scoped_encryption(blob: &[u8]) -> io::Result<()> {
@@ -242,6 +248,48 @@ mod tests {
         *record.last_mut().unwrap() ^= 1;
         assert!(decode(&[11; 32], &record).is_err());
         assert!(decode(&[11; 32], &secret).is_err());
+    }
+
+    #[tokio::test]
+    async fn independent_linux_custody_preserves_encrypted_profiles_across_reopen() {
+        use crate::LocalProfile;
+        use std::sync::Arc;
+
+        let directory = tempfile::tempdir().unwrap();
+        let key = |value| Zeroizing::new([value; 32]);
+        let credentials = Arc::new(OsCredentialStore::unlocked(key(11)));
+        let resident = LocalProfile::init(&directory.path().join("profile"), credentials)
+            .await
+            .unwrap();
+        check_encrypted_profile(resident.directory()).unwrap();
+        let reopened = LocalProfile::open(
+            resident.directory(),
+            Arc::new(OsCredentialStore::unlocked(key(11))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resident.host_id(), reopened.host_id());
+        assert!(
+            OsCredentialStore::unlocked(key(12))
+                .verify_profile(resident.directory())
+                .is_err()
+        );
+
+        let rpc_only = OsCredentialStore::rpc_only();
+        let slot = CredentialKey::identity(resident.directory());
+        assert_eq!(
+            rpc_only.load(slot).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let host = CredentialKey::host(resident.directory());
+        assert_eq!(
+            rpc_only
+                .store(host, &Redacted::new(vec![4; 32]))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+        assert!(!host.path().exists());
     }
 
     #[test]

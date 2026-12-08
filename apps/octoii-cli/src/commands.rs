@@ -22,7 +22,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 use {
-    octoii_client::rpc::{OctoiiClient, TerminalFeed},
+    octoii_client::client::{OctoiiClient, TerminalFeed},
     octoii_protocol::rpc::{RpcCredential, SOCKET_NAME},
     octoii_protocol::window::{
         BlockPlacement, BlockTarget, RecordedFile, TerminalTarget, WindowAction,
@@ -40,7 +40,6 @@ use {
 };
 
 use crate::Result;
-use octoii_runtime::profile::{CredentialKey, load_credential};
 
 #[path = "proc_watch.rs"]
 mod watch;
@@ -816,7 +815,7 @@ impl ProcArgs {
 }
 
 fn remote_gate<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a GateError> {
-    use {octoii_client::rpc::RpcClientError, octoii_protocol::rpc::RpcError};
+    use {octoii_client::client::RpcClientError, octoii_protocol::rpc::RpcError};
     match error.downcast_ref::<RpcClientError>() {
         Some(RpcClientError::Remote(error)) => match error.as_ref() {
             RpcError::Gate(gate) => Some(gate),
@@ -1218,11 +1217,12 @@ async fn display_origin(directory: &Path, launch_daemon: bool) -> Result<(PathBu
         let directory = socket.parent().ok_or(GateError::Unauthorized)?.to_owned();
         Ok((directory, credential))
     } else {
-        if launch_daemon {
-            octoii_runtime::ensure_daemon(directory, &crate::daemon::launcher()?).await?;
-        }
-        let credential = load_credential(directory, CredentialKey::Host)?;
-        Ok((directory.to_owned(), RpcCredential::Host(credential)))
+        let credential = if launch_daemon {
+            ensure_started(directory, &crate::daemon::launcher()?).await?
+        } else {
+            RpcCredential::Host(crate::credentials::load_host(directory)?)
+        };
+        Ok((directory.to_owned(), credential))
     }
 }
 
@@ -1235,7 +1235,7 @@ fn ui_argument(message: &'static str) -> Box<dyn std::error::Error> {
 struct StructuredUiError(String);
 
 fn structured_ui_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    use {octoii_client::rpc::RpcClientError, octoii_protocol::rpc::RpcError};
+    use {octoii_client::client::RpcClientError, octoii_protocol::rpc::RpcError};
     let details = match error.downcast_ref::<RpcClientError>() {
         Some(RpcClientError::Remote(error)) => match error.as_ref() {
             RpcError::Window(error) => serde_json::to_value(error).unwrap_or_default(),
@@ -1283,8 +1283,25 @@ pub(crate) async fn client(directory: &Path) -> Result<OctoiiClient> {
     if let Some(client) = managed_environment()? {
         return Ok(client);
     }
-    octoii_runtime::ensure_daemon(directory, &crate::daemon::launcher()?).await?;
-    host_client(directory)
+    let credential = ensure_started(directory, &crate::daemon::launcher()?).await?;
+    Ok(OctoiiClient::new(directory.join(SOCKET_NAME), credential))
+}
+
+pub(crate) async fn ensure_started(
+    directory: &Path,
+    executable: &Path,
+) -> io::Result<RpcCredential> {
+    #[cfg(target_os = "linux")]
+    let unlock_socket = Some(directory.join(crate::daemon::UNLOCK_SOCKET));
+    #[cfg(not(target_os = "linux"))]
+    let unlock_socket: Option<PathBuf> = None;
+    octoii_client::daemon_launch::ensure_daemon(
+        directory,
+        executable,
+        unlock_socket.as_deref(),
+        |directory| crate::credentials::load_host(directory).map(RpcCredential::Host),
+    )
+    .await
 }
 
 pub(crate) fn existing_client(directory: &Path) -> Result<OctoiiClient> {
@@ -1300,7 +1317,7 @@ fn managed_environment() -> Result<Option<OctoiiClient>> {
 }
 
 fn host_client(directory: &Path) -> Result<OctoiiClient> {
-    let credential = load_credential(directory, CredentialKey::Host)?;
+    let credential = crate::credentials::load_host(directory)?;
     Ok(OctoiiClient::new(
         directory.join(SOCKET_NAME),
         RpcCredential::Host(credential),

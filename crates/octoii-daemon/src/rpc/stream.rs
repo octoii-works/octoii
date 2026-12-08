@@ -4,7 +4,7 @@ use std::io;
 use octoii_term::{AttachFrame, TermState};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch};
 use {
-    octoii_client::ipc::write_frame,
+    octoii_client::transport::write_frame,
     octoii_protocol::rpc::{EntryFrame, RpcFrame},
 };
 use {

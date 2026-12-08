@@ -1,144 +1,97 @@
 use std::{
-    fs,
-    io::{self, ErrorKind, Write as _},
-    path::Path,
-    sync::OnceLock,
+    fs::{self, File},
+    io::{self, ErrorKind, Read as _, Write as _},
 };
 
-use crate::Result;
+use octoii_core::secrets::Redacted;
 
-use super::AUTHORITY_FILE;
+use super::CredentialKey;
 
-/// Resident custody for the authority signing key and account root key.
-/// The on-disk authority record holds a reference when the host installs a store.
-pub trait ProfileRootStore: Send + Sync {
-    fn put(&self, material: &[u8]) -> io::Result<Vec<u8>>;
-    fn get(&self, record: &[u8]) -> io::Result<Vec<u8>>;
-    fn remove(&self, record: &[u8]) -> io::Result<()>;
-}
+const MAX_RECORD: u64 = 32 * 1024;
 
-const PORTABLE_AUTHORITY: &[u8] = b"octoii-portable-authority-v1:";
-static HOST_ROOT_STORE: OnceLock<Box<dyn ProfileRootStore>> = OnceLock::new();
-
-// Embedding hosts without a native key store use this distinct record format.
-// The resident macOS entry point binds its Login Keychain before opening profiles.
-struct PortableRootStore;
-
-impl ProfileRootStore for PortableRootStore {
-    fn put(&self, material: &[u8]) -> io::Result<Vec<u8>> {
-        Ok([PORTABLE_AUTHORITY, material].concat())
+pub(super) fn read_record(key: CredentialKey<'_>) -> io::Result<Option<Redacted<Vec<u8>>>> {
+    let path = key.path();
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "profile credential must be a regular file",
+        ));
     }
-
-    fn get(&self, record: &[u8]) -> io::Result<Vec<u8>> {
-        record
-            .strip_prefix(PORTABLE_AUTHORITY)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| {
-                io::Error::new(ErrorKind::InvalidData, "invalid portable authority record")
-            })
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if opened.mode() & 0o077 != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "profile credentials must be private",
+            ));
+        }
+        if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "profile credential changed while opening",
+            ));
+        }
     }
-
-    fn remove(&self, _: &[u8]) -> io::Result<()> {
-        Ok(())
+    if !opened.is_file() || opened.len() > MAX_RECORD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "invalid profile credential record",
+        ));
     }
-}
-
-/// The application entry point installs its store before opening any profile.
-pub fn install_profile_root_store(store: impl ProfileRootStore + 'static) -> io::Result<()> {
-    HOST_ROOT_STORE.set(Box::new(store)).map_err(|_| {
-        io::Error::new(
-            ErrorKind::AlreadyExists,
-            "profile key store already installed",
-        )
-    })
-}
-
-fn host_store() -> &'static dyn ProfileRootStore {
-    HOST_ROOT_STORE
-        .get_or_init(|| Box::new(PortableRootStore))
-        .as_ref()
-}
-
-fn root_store(name: &str) -> Option<&'static dyn ProfileRootStore> {
-    #[cfg(target_os = "linux")]
-    if name == super::IDENTITY_FILE && super::linux::enabled() {
-        return Some(host_store());
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    file.take(MAX_RECORD + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "profile credential record exceeds size limit",
+        ));
     }
-    (name == AUTHORITY_FILE).then(host_store)
+    Ok(Some(Redacted::new(std::mem::take(&mut *bytes))))
 }
 
-#[cfg(unix)]
-pub(crate) fn load_host_secret(directory: &Path, name: &str) -> io::Result<Vec<u8>> {
-    host_store().get(&fs::read(directory.join(name))?)
-}
-
-#[cfg(unix)]
-pub(crate) fn persist_host_secret(directory: &Path, name: &str, material: &[u8]) -> io::Result<()> {
-    persist_record(directory, name, material, Some(host_store()))
-}
-
-#[cfg(target_os = "linux")]
-pub(crate) fn persist_sealed(directory: &Path, name: &str, sealed: &[u8]) -> io::Result<()> {
-    persist_record(directory, name, sealed, None)
-}
-
-pub fn read_profile_key(directory: &Path, name: &str) -> Result<Vec<u8>> {
-    let record = fs::read(directory.join(name))?;
-    match root_store(name) {
-        Some(store) => store.get(&record),
-        None => Ok(record),
-    }
-}
-
-pub fn persist_profile_key(directory: &Path, name: &str, material: &[u8]) -> Result<()> {
-    persist_record(directory, name, material, root_store(name))
-}
-
-fn persist_record(
-    directory: &Path,
-    name: &str,
-    material: &[u8],
-    store: Option<&dyn ProfileRootStore>,
+/// Publish without clobbering an existing record. Release native custody if
+/// the reference could not be installed.
+pub(super) fn write_record(
+    key: CredentialKey<'_>,
+    create: impl FnOnce() -> io::Result<Redacted<Vec<u8>>>,
+    discard: impl FnOnce(&[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
-    let path = directory.join(name);
+    let path = key.path();
     if path.try_exists()? {
         return Ok(());
     }
-    let mut file = tempfile::NamedTempFile::new_in(directory)?;
-    let record = store.map(|store| store.put(material)).transpose()?;
+    let mut file = tempfile::NamedTempFile::new_in(key.directory())?;
+    let record = create()?;
     let published = (|| {
-        file.write_all(record.as_deref().unwrap_or(material))?;
+        record.with(|bytes| file.write_all(bytes))?;
         file.as_file().sync_all()?;
         file.persist_noclobber(path).map_err(|error| error.error)
     })();
     match published {
-        Ok(_) => fs::File::open(directory)?.sync_all()?,
+        Ok(_) => File::open(key.directory())?.sync_all(),
         Err(error) => {
-            if let (Some(store), Some(record)) = (store, record) {
-                store.remove(&record)?;
-            }
-            if error.kind() != ErrorKind::AlreadyExists {
-                return Err(error);
+            record.with(|bytes| discard(bytes))?;
+            if error.kind() == ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
             }
         }
     }
-    Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn portable_authority_rejects_untyped_keys_and_login_references() {
-        let material = [0x3c; 64];
-        let record = PortableRootStore.put(&material).unwrap();
-        assert_eq!(PortableRootStore.get(&record).unwrap(), material);
-        assert!(PortableRootStore.get(&material).is_err());
-        assert!(
-            PortableRootStore
-                .get(b"octoii-login-keychain-v1:00000000000000000000000000000000")
-                .is_err()
-        );
+pub(super) fn delete_record(key: CredentialKey<'_>) -> io::Result<()> {
+    match fs::remove_file(key.path()) {
+        Ok(()) => File::open(key.directory())?.sync_all(),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }

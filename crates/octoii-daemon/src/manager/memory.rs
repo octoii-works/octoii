@@ -211,7 +211,7 @@ mod tests {
 
     async fn exercise() {
         let root = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(&root.path().join("profile"))
+        let profile = crate::test_profile::init(&root.path().join("profile"))
             .await
             .unwrap();
         let first = root.path().join("first");

@@ -2,11 +2,14 @@ use std::{collections::BTreeMap, path::Path, rc::Rc};
 
 use bytes::Bytes;
 use octoii_core::{GateError, ProcPolicy, ProcRecord, SessionId, SessionRecord};
-use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
+use octoii_runtime::DeviceApprover;
+
+pub(crate) mod replica;
 use octoii_storage::{
     InboxEntry, InboxStore, ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter,
     keys::StoreKey,
 };
+use replica::ExecReplicaGrant;
 
 use crate::exec_protocol::{ExecAuthority, ExecExit, ExecTarget};
 
@@ -60,9 +63,7 @@ impl ExecReplicas {
             if volumes.insert(grant.session, id).is_some() {
                 return Err(invalid_store("duplicate Session exec replica"));
             }
-            let grant = profile
-                .exec_replica_credentials(&grant, id.0)
-                .map_err(host_error)?;
+            let grant = replica::credentials(profile, &grant, id.0).map_err(host_error)?;
             let access = VolumeReadAccess {
                 volume: id,
                 authority: grant.authority,
@@ -81,7 +82,7 @@ impl ExecReplicas {
         Ok(Some(Self {
             volumes,
             store,
-            approver: DeviceApprover::new(profile.exec_device_signer()),
+            approver: DeviceApprover::new(profile.device_signer()),
         }))
     }
 

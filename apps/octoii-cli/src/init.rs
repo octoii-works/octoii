@@ -1,7 +1,12 @@
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
-pub(crate) async fn run(directory: &Path) -> crate::Result<()> {
-    let profile = octoii_runtime::LocalProfile::init(directory).await?;
+use octoii_runtime::profile::CredentialStore;
+
+pub(crate) async fn run(
+    directory: &Path,
+    credentials: Arc<dyn CredentialStore>,
+) -> crate::Result<()> {
+    let profile = octoii_runtime::LocalProfile::init(directory, credentials).await?;
     println!("{}", hex::encode(profile.device_id().to_ed25519_bytes()));
     Ok(())
 }

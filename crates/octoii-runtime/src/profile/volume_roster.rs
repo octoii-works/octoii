@@ -383,10 +383,11 @@ mod tests {
     #[tokio::test]
     async fn pending_rotation_binds_exact_host_and_can_finalize_twice() {
         let root = tempfile::tempdir().unwrap();
-        let issuer = LocalProfile::init(&root.path().join("issuer"))
+        let credentials = std::sync::Arc::new(crate::profile::MemoryCredentialStore::default());
+        let issuer = LocalProfile::init(&root.path().join("issuer"), credentials.clone())
             .await
             .unwrap();
-        let revoked = LocalProfile::init(&root.path().join("revoked"))
+        let revoked = LocalProfile::init(&root.path().join("revoked"), credentials)
             .await
             .unwrap();
         let directory = root.path().join("membership");

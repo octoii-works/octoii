@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-use octoii_client::ipc::{read_frame, write_frame};
+use octoii_client::transport::{read_frame, write_frame};
 use {
     octoii_core::memory::MemoryRequest, octoii_core::schedule::ScheduleRequest,
     octoii_protocol::syscall::Syscall,
@@ -63,7 +63,8 @@ pub(crate) async fn service(directory: &Path, action: ServiceAction) -> crate::R
     }
     match action {
         Identity => {
-            let host = octoii_runtime::LocalProfile::local_host_id(directory)?;
+            let credentials = crate::credentials::OsCredentialStore::selected();
+            let host = octoii_runtime::LocalProfile::local_host_id(directory, &credentials)?;
             println!("{}", serde_json::to_string(&host)?);
         }
         Status => {
@@ -84,7 +85,9 @@ pub(crate) async fn service(directory: &Path, action: ServiceAction) -> crate::R
             let keychain_locked = if listening {
                 None
             } else {
-                crate::profile_keychain::locked().ok()
+                crate::credentials::OsCredentialStore::selected()
+                    .locked()
+                    .ok()
             };
             println!(
                 "{}",
@@ -95,10 +98,10 @@ pub(crate) async fn service(directory: &Path, action: ServiceAction) -> crate::R
                 })?
             );
         }
-        Unlock => crate::profile_keychain::unlock()?,
+        Unlock => crate::credentials::OsCredentialStore::selected().unlock()?,
         Start => {
             if !crate::launchd::start(directory)? {
-                octoii_runtime::ensure_daemon(directory, &std::env::current_exe()?).await?;
+                crate::commands::ensure_started(directory, &std::env::current_exe()?).await?;
             }
         }
         Restart => crate::launchd::restart(directory)?,

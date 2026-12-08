@@ -275,7 +275,7 @@ mod tests {
         super::super::test_hub::run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
             let workspace_dir = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
             let runtime = ProcManager::open(&profile, directory.path().join("sock"), None)
                 .await
                 .unwrap();

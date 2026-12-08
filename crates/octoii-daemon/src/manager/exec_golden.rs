@@ -1,14 +1,14 @@
 use crate::error::DaemonError;
-use octoii_runtime::profile::AUTHORITY_FILE;
+
 use std::fs;
 
+use crate::{exec_peer::grants::ExecPeerGrant, state::exec_authority::replica::ExecReplicaGrant};
 use ed25519_dalek::SigningKey;
-use octoii_client::scoped_reader::PROFILE_DIR;
 use octoii_core::{AccessMode, ProcHost, ProcIsolation};
 use octoii_e2ee::{
     DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
-use octoii_runtime::{ExecPeerGrant, ExecReplicaGrant};
+use octoii_storage::grant::PROFILE_DIR;
 use octoii_storage::{FenceState, OctoiiStore, StoreError, WriteOp};
 use octoii_storage::{
     HostId as StoreHostId, ReadView, Volume, VolumeReader,
@@ -60,10 +60,10 @@ fn run_exec_journey(journey: ExecJourney) {
 
 async fn exec_journey(journey: ExecJourney) {
     let root = tempfile::tempdir().unwrap();
-    let origin = crate::LocalProfile::init(&root.path().join("origin"))
+    let origin = crate::test_profile::init(&root.path().join("origin"))
         .await
         .unwrap();
-    let receiver = crate::LocalProfile::init(&root.path().join("receiver"))
+    let receiver = crate::test_profile::init(&root.path().join("receiver"))
         .await
         .unwrap();
     assert_ne!(origin.device_id(), receiver.device_id());
@@ -107,10 +107,10 @@ async fn exec_journey(journey: ExecJourney) {
     let scope = Volume::Session(session.0);
     let authority = StoreHostId(origin.authority_id().to_ed25519_bytes());
     let volume = scope.id(authority);
-    let [authority_seed, _] = profile_pair(&origin, AUTHORITY_FILE);
+    let [authority_seed, _] = profile_pair(&origin);
     let authority_key = SigningKey::from_bytes(&authority_seed);
-    let origin_public = origin.exec_agreement_key();
-    let receiver_public = receiver.exec_agreement_key();
+    let origin_public = origin.agreement_key();
+    let receiver_public = receiver.agreement_key();
     let mut roster = DeviceRoster::new(ScopeId(volume.0), 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         origin.device_id(),
@@ -220,7 +220,7 @@ async fn exec_journey(journey: ExecJourney) {
     };
     if journey == ExecJourney::ForeignLease {
         let seed = profile_recipient_seed(&receiver);
-        let signer = receiver.exec_device_signer();
+        let signer = receiver.device_signer();
         let rosters = [roster_wire.clone()];
         let envelopes = [envelope(&receiver_public)];
         let access = VolumeReadAccess {
@@ -405,28 +405,28 @@ async fn exec_journey(journey: ExecJourney) {
     .await
     .unwrap();
     register(&receiver_runtime, receiver_workspace.clone(), workspace).await;
-    receiver
-        .grant_exec_peer(
-            origin_id,
-            origin.exec_agreement_key(),
-            ExecPeerGrant {
-                workspace,
-                generation: 1,
-                ceiling: AccessMode::Full,
-            },
-        )
-        .unwrap();
-    origin
-        .grant_exec_peer(
-            receiver_id,
-            receiver.exec_agreement_key(),
-            ExecPeerGrant {
-                workspace,
-                generation: 1,
-                ceiling: AccessMode::ReadOnly,
-            },
-        )
-        .unwrap();
+    crate::exec_peer::grants::grant_exec_peer(
+        &receiver,
+        origin_id,
+        origin.agreement_key(),
+        ExecPeerGrant {
+            workspace,
+            generation: 1,
+            ceiling: AccessMode::Full,
+        },
+    )
+    .unwrap();
+    crate::exec_peer::grants::grant_exec_peer(
+        &origin,
+        receiver_id,
+        receiver.agreement_key(),
+        ExecPeerGrant {
+            workspace,
+            generation: 1,
+            ceiling: AccessMode::ReadOnly,
+        },
+    )
+    .unwrap();
     let inbound = ExecEndpoint::bind(&receiver, vec![]).await.unwrap();
     let outbound = ExecEndpoint::bind(&origin, vec![]).await.unwrap();
     origin_runtime
@@ -548,7 +548,7 @@ async fn exec_journey(journey: ExecJourney) {
     // This second pack is a read probe. It never obtains or renews the lease.
     let probe_root = root.path().join("probe");
     fs::create_dir(&probe_root).unwrap();
-    let origin_seed = origin.exec_device_signer().to_bytes();
+    let origin_seed = origin.device_signer().to_bytes();
     let origin_secret = profile_recipient_seed(&origin);
     let native = load_pack_library(&std::env::current_exe().unwrap()).unwrap();
     let (_probe_engine, probe) = open_device(

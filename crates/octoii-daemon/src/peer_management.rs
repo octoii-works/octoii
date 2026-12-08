@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use octoii_runtime::{ExecPeerAdministrator, ExecPeerGrant};
+use crate::exec_peer::grants::{ExecPeerAdministrator, ExecPeerGrant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use {
@@ -40,10 +40,10 @@ impl PeerManager {
     pub(super) fn new(profile: &LocalProfile) -> Self {
         Self {
             pairing: Mutex::new(Pairing::new(
-                profile.exec_device_signer(),
-                profile.exec_agreement_key(),
+                profile.device_signer(),
+                profile.agreement_key(),
             )),
-            admin: profile.exec_peer_administrator(),
+            admin: ExecPeerAdministrator::new(profile),
             settings_reviews: Mutex::new(BTreeMap::new()),
         }
     }
@@ -788,7 +788,7 @@ mod tests {
 
         let scratch = tempfile::tempdir().unwrap();
         let checkout = tempfile::tempdir().unwrap();
-        let profile = LocalProfile::init(scratch.path()).await.unwrap();
+        let profile = crate::test_profile::init(scratch.path()).await.unwrap();
         let publication = profile.directory().join("host-publication.json");
         fs::write(&publication, br#"{"name":"vps-tokyo","ceiling":"Auto"}"#).unwrap();
         fs::set_permissions(&publication, fs::Permissions::from_mode(0o600)).unwrap();
@@ -849,11 +849,7 @@ mod tests {
         profile: &LocalProfile,
         request: PeerRequest,
     ) -> PeerReply {
-        let credential = octoii_runtime::profile::load_credential(
-            profile.directory(),
-            octoii_runtime::profile::CredentialKey::Host,
-        )
-        .unwrap();
+        let credential = crate::test_profile::load_host(profile).unwrap();
         let operator = runtime
             .principal(RpcCredential::Host(credential))
             .await
@@ -884,8 +880,8 @@ mod tests {
     async fn peer_operator_enrollment_enables_authentication_and_revoke_ends_it() {
         let left_dir = tempfile::tempdir().unwrap();
         let right_dir = tempfile::tempdir().unwrap();
-        let left_profile = LocalProfile::init(left_dir.path()).await.unwrap();
-        let right_profile = LocalProfile::init(right_dir.path()).await.unwrap();
+        let left_profile = crate::test_profile::init(left_dir.path()).await.unwrap();
+        let right_profile = crate::test_profile::init(right_dir.path()).await.unwrap();
         let mut left = ProcManager::open(&left_profile, left_dir.path().join("sock"), None)
             .await
             .unwrap();
@@ -1022,7 +1018,7 @@ mod tests {
     async fn auto_and_full_peer_changes_wait_for_the_exact_human_approval() {
         let dir = tempfile::tempdir().unwrap();
         let checkout = tempfile::tempdir().unwrap();
-        let profile = LocalProfile::init(dir.path()).await.unwrap();
+        let profile = crate::test_profile::init(dir.path()).await.unwrap();
         let mut runtime = ProcManager::open(&profile, dir.path().join("sock"), None)
             .await
             .unwrap();
@@ -1031,11 +1027,7 @@ mod tests {
             .install_exec_endpoint(endpoint.clone())
             .await
             .unwrap();
-        let host = octoii_runtime::profile::load_credential(
-            dir.path(),
-            octoii_runtime::profile::CredentialKey::Host,
-        )
-        .unwrap();
+        let host = crate::test_profile::load_host(&profile).unwrap();
         let human = runtime.principal(RpcCredential::Host(host)).await.unwrap();
         let SyscallReply::Workspace(workspace) = runtime
             .call(

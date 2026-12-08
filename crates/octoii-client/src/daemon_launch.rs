@@ -1,14 +1,17 @@
 use std::{io, path::Path, time::Duration};
 
-use octoii_protocol::rpc::SOCKET_NAME;
+use octoii_protocol::rpc::{RpcCredential, SOCKET_NAME};
 use tokio::{net::UnixStream, time::timeout};
-
-use crate::profile::{CredentialKey, load_credential};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Ensure the profile's RPC listener is accepting connections.
-pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()> {
+/// Start the local listener if needed and return the credential supplied by the host.
+pub async fn ensure_daemon(
+    directory: &Path,
+    executable: &Path,
+    unlock_socket: Option<&Path>,
+    read_host: impl Fn(&Path) -> io::Result<RpcCredential>,
+) -> io::Result<RpcCredential> {
     let socket = directory.join(SOCKET_NAME);
     let listening = match UnixStream::connect(&socket).await {
         Ok(_) => true,
@@ -23,8 +26,7 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
         Err(error) => return Err(error),
     };
     if !listening {
-        #[cfg(target_os = "linux")]
-        check_linux_unlock(directory).await?;
+        check_unlock(unlock_socket).await?;
         let mut child = std::process::Command::new(executable)
             .arg("--data-dir")
             .arg(directory)
@@ -40,8 +42,8 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
     timeout(CONNECT_TIMEOUT, async {
         loop {
             match UnixStream::connect(&socket).await {
-                Ok(_) => match load_credential(directory, CredentialKey::Host) {
-                    Ok(_) => return Ok(()),
+                Ok(_) => match read_host(directory) {
+                    Ok(credential) => return Ok(credential),
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error),
                 },
@@ -51,8 +53,7 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
                         io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
                     ) =>
                 {
-                    #[cfg(target_os = "linux")]
-                    check_linux_unlock(directory).await?;
+                    check_unlock(unlock_socket).await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -63,10 +64,10 @@ pub async fn ensure_daemon(directory: &Path, executable: &Path) -> io::Result<()
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "daemon did not start"))?
 }
 
-#[cfg(target_os = "linux")]
-async fn check_linux_unlock(directory: &Path) -> io::Result<()> {
-    let socket = directory.join(crate::profile::linux::UNLOCK_SOCKET);
-    if UnixStream::connect(socket).await.is_ok() {
+async fn check_unlock(socket: Option<&Path>) -> io::Result<()> {
+    if let Some(socket) = socket
+        && UnixStream::connect(socket).await.is_ok()
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "daemon is awaiting the local profile key; run octoii daemon unlock",

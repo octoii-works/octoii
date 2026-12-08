@@ -1,6 +1,6 @@
 use crate::error::DaemonError;
 use super::*;
-use octoii_runtime::profile::AUTHORITY_FILE;
+
 
 use std::{
     fs,
@@ -8,13 +8,14 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
-use {octoii_protocol::projection::{ApprovalSnapshot, PendingState}, octoii_client::projection::read_session, octoii_protocol::window::WindowSnapshot, octoii_client::scoped_reader::{PROFILE_DIR, ScopedReader, ScopedVolume}};
+use {octoii_protocol::projection::{ApprovalSnapshot, PendingState}, octoii_client::projection::{read_device_approval_activity, read_session}, octoii_protocol::window::WindowSnapshot, octoii_client::scoped_reader::ScopedReader, octoii_storage::grant::{PROFILE_DIR, ScopedVolume}};
 use {octoii_protocol::approval::{ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket}, octoii_core::{DispatchId, MessageRole, StatusEntry}};
 use octoii_e2ee::XWingSecretKey;
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
-use octoii_runtime::{DeviceApprover, ExecReplicaGrant};
+use octoii_runtime::DeviceApprover;
+use crate::state::exec_authority::replica::ExecReplicaGrant;
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
     ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
@@ -55,13 +56,13 @@ fn run_approval_journey(order: ReconnectOrder) {
 
 async fn approval_journey(order: ReconnectOrder) {
     let profile_root = tempfile::tempdir().unwrap();
-    let profile = crate::LocalProfile::init(profile_root.path())
+    let profile = crate::test_profile::init(profile_root.path())
         .await
         .unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let mobile_pack = tempfile::tempdir().unwrap();
     let paired_profile_root = tempfile::tempdir().unwrap();
-    let paired_profile = crate::LocalProfile::init(paired_profile_root.path())
+    let paired_profile = crate::test_profile::init(paired_profile_root.path())
         .await
         .unwrap();
     let resident_probe_pack = tempfile::tempdir().unwrap();
@@ -72,17 +73,17 @@ async fn approval_journey(order: ReconnectOrder) {
     let scope = Volume::Session(session.0);
     let authority = StoreHostId(profile.authority_id().to_ed25519_bytes());
     let volume = scope.id(authority);
-    let mobile_key = paired_profile.exec_device_signer();
+    let mobile_key = paired_profile.device_signer();
     let mobile_id = HostId::from_verifying_key(&mobile_key.verifying_key());
     let approver = DeviceApprover::new(mobile_key.clone());
     let mobile_secret = profile_recipient_seed(&paired_profile);
 
-    let resident_seed = profile.exec_device_signer().to_bytes();
+    let resident_seed = profile.device_signer().to_bytes();
     let resident_secret = profile_recipient_seed(&profile);
-    let [authority_seed, _] = profile_pair(&profile, AUTHORITY_FILE);
+    let [authority_seed, _] = profile_pair(&profile);
     let authority_key = SigningKey::from_bytes(&authority_seed);
     let resident = profile.device_id();
-    let resident_public = profile.exec_agreement_key();
+    let resident_public = profile.agreement_key();
     let mobile_public = XWingSecretKey::from_seed(&mobile_secret)
         .unwrap()
         .public_key();
@@ -240,7 +241,7 @@ async fn approval_journey(order: ReconnectOrder) {
         panic!("expected the idle ACP Proc");
     };
     let desktop = ScopedReader::open_locked(profile.directory(), &executable).unwrap();
-    let desktop_store = desktop.open_volume(ScopedVolume::Session(session)).unwrap();
+    let desktop_store = desktop.open_volume(ScopedVolume::Session(session.0)).unwrap();
     let assertions = ApprovalAssertions { session };
 
     let stale_text = "offline input from an earlier lease";
@@ -260,7 +261,7 @@ async fn approval_journey(order: ReconnectOrder) {
     assert!(mobile.refresh_hub(volume).await.is_err());
     let view = mobile.open_cached_view(volume).await.unwrap();
     assert!(matches!(
-        approver.activity(&view, SessionId([58; 16]), now).await,
+        read_device_approval_activity(&view, SessionId([58; 16]), mobile_id, now).await,
         Err(StoreError::Unauthorized)
     ));
     let review = approver.review(&view, stale.id, now).await.unwrap();
@@ -289,8 +290,7 @@ async fn approval_journey(order: ReconnectOrder) {
     };
     assert_eq!(detached.entries, std::slice::from_ref(&stale_entry));
     assertions.device(
-        approver
-            .activity(&offline_view, session, now)
+        read_device_approval_activity(&offline_view, session, mobile_id, now)
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
@@ -315,8 +315,7 @@ async fn approval_journey(order: ReconnectOrder) {
     }
     let cached = mobile.open_cached_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&cached, session, runtime.now())
+        read_device_approval_activity(&cached, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
@@ -334,8 +333,7 @@ async fn approval_journey(order: ReconnectOrder) {
     );
     let cached = mobile.open_cached_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&cached, session, runtime.now())
+        read_device_approval_activity(&cached, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
@@ -396,7 +394,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        approver.activity(&current, session, now).await.unwrap(),
+        read_device_approval_activity(&current, session, mobile_id, now).await.unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
 
     );
@@ -421,8 +419,7 @@ async fn approval_journey(order: ReconnectOrder) {
     assert!(snapshot.proc_entries[0].entries.is_empty());
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&current, session, runtime.now())
+        read_device_approval_activity(&current, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[(stale.id, PendingState::Expired, true)],
@@ -518,8 +515,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&current, session, runtime.now())
+        read_device_approval_activity(&current, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[
@@ -560,8 +556,7 @@ async fn approval_journey(order: ReconnectOrder) {
     assert!(accepted.pending.is_empty());
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&current, session, runtime.now())
+        read_device_approval_activity(&current, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[
@@ -655,8 +650,7 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(overview.pending[&session], receipt_order);
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        approver
-            .activity(&current, session, runtime.now())
+        read_device_approval_activity(&current, session, mobile_id, runtime.now())
             .await
             .unwrap(),
         &[
@@ -712,7 +706,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let view = resident_probe.open_view(volume).await.unwrap();
     let key = StoreKey::ApprovalRequest(&expired.id.0).encode();
     let wire = view.get(&key).await.unwrap().unwrap();
-    let mut request: octoii_protocol::approval::ApprovalRequest = octoii_client::records::APPROVAL_REQUEST
+    let mut request: octoii_protocol::approval::ApprovalRequest = octoii_runtime::APPROVAL_REQUEST
         .decode(&wire)
         .unwrap();
     request.ticket.expires_ms = runtime.now().saturating_sub(1);
@@ -722,7 +716,7 @@ async fn approval_journey(order: ReconnectOrder) {
             Some(view.cursor()),
             vec![WriteOp::Put {
                 key,
-                value: octoii_client::records::APPROVAL_REQUEST
+                value: octoii_runtime::APPROVAL_REQUEST
                     .encode(&request)
                     .unwrap()
                     .into(),

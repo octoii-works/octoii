@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use octoii_runtime::{DeviceApprover, HostClock};
+use octoii_runtime::{APPROVAL_REQUEST, DeviceApprover, HostClock};
 use octoii_storage::{
     BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, Volume, VolumeReader, WriteOp,
     keys::StoreKey,
@@ -192,7 +192,7 @@ impl StateStore {
                 Some(view.cursor()),
                 vec![
                     WriteOp::ExpectAbsent { key: key.clone() },
-                    put_typed(key, records::APPROVAL_REQUEST, &row)?,
+                    put_typed(key, APPROVAL_REQUEST, &row)?,
                 ],
             )
             .await?;
@@ -267,7 +267,7 @@ impl super::SessionStore {
                 let request = view.get(&request_key(id)).await?;
                 let mut status = ApprovalStatus::Rejected;
                 if let Some(wire) = request {
-                    let request = records::APPROVAL_REQUEST.decode(&wire)?;
+                    let request = APPROVAL_REQUEST.decode(&wire)?;
                     let ticket = &request.ticket;
                     if ticket.approver == sender
                         && entry.sender == batch.writer

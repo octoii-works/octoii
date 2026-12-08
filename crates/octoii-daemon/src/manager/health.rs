@@ -677,7 +677,7 @@ mod tests {
         super::super::test_hub::run_native_fixture(|| async {
             let profile_path = tempfile::tempdir().unwrap();
             let checkout = tempfile::tempdir().unwrap();
-            let profile = crate::LocalProfile::init(profile_path.path())
+            let profile = crate::test_profile::init(profile_path.path())
                 .await
                 .unwrap();
             let runtime = Rc::new(

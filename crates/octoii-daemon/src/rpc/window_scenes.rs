@@ -126,7 +126,7 @@ mod tests {
     async fn scene_round_trips_from_the_proc_gateway_under_session_authority() {
         let profile_dir = tempfile::tempdir().unwrap();
         let workspace_dir = tempfile::tempdir().unwrap();
-        let profile = crate::LocalProfile::init(profile_dir.path()).await.unwrap();
+        let profile = crate::test_profile::init(profile_dir.path()).await.unwrap();
         let socket = profile_dir.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let runtime = ProcManager::open(&profile, socket.clone(), None)
             .await

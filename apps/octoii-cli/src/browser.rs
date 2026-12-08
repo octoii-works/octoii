@@ -5,7 +5,7 @@ use std::{
 
 use clap::{Args, Subcommand, ValueEnum};
 use {
-    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_client::client::{OctoiiClient, RpcClientError},
     octoii_protocol::rpc::RpcError,
 };
 use {

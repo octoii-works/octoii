@@ -2,6 +2,7 @@ use clap::{Args, Subcommand};
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[cfg(target_os = "linux")]
@@ -9,7 +10,7 @@ mod systemd;
 #[cfg(target_os = "linux")]
 mod unlock;
 #[cfg(target_os = "linux")]
-pub(crate) use unlock::input_key;
+pub(crate) use unlock::{UNLOCK_SOCKET, input_key};
 
 #[cfg(target_os = "linux")]
 pub(crate) fn stage_linux_service_key(directory: &Path, key: &[u8; 32]) -> io::Result<()> {
@@ -71,8 +72,12 @@ impl DaemonArgs {
         match self.command {
             None => {
                 #[cfg(target_os = "linux")]
-                let _bootstrap = unlock::prepare(directory, self.systemd_credential).await?;
-                let profile = octoii_runtime::LocalProfile::open(directory).await?;
+                let (_bootstrap, credentials) =
+                    unlock::prepare(directory, self.systemd_credential).await?;
+                #[cfg(target_os = "macos")]
+                let credentials = crate::credentials::OsCredentialStore::selected();
+                let profile =
+                    octoii_runtime::LocalProfile::open(directory, Arc::new(credentials)).await?;
                 let relays = if self.no_relay {
                     Vec::new()
                 } else {
@@ -151,7 +156,8 @@ impl DaemonArgs {
             }
             #[cfg(target_os = "macos")]
             Some(DaemonCommand::Install) => {
-                octoii_runtime::LocalProfile::open(directory).await?;
+                let credentials = crate::credentials::OsCredentialStore::selected();
+                octoii_runtime::LocalProfile::open(directory, Arc::new(credentials)).await?;
                 crate::launchd::install(directory, &launcher()?)?;
             }
             #[cfg(target_os = "macos")]
@@ -167,7 +173,8 @@ impl DaemonArgs {
                     .then(|| input_key(unlock_key_stdin))
                     .transpose()?;
                 if let Some(key) = &key {
-                    linux::verify_key(directory, key)?;
+                    crate::credentials::OsCredentialStore::unlocked(key.clone())
+                        .verify_profile(directory)?;
                 }
                 let sealed = key.as_deref().map(linux::seal_service_key).transpose()?;
                 systemd::install(directory, &launcher()?, sealed.as_deref())?;

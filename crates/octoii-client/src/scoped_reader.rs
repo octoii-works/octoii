@@ -13,90 +13,19 @@ use octoii_core::SessionId;
 use octoii_protocol::window::WindowSnapshot;
 use octoii_storage::{
     HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume, VolumeReader,
-    codec::{VersionedRecord, decode_record, tags},
+    codec::decode_record,
+    grant::{
+        PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedRecipient, ScopedVolume,
+    },
     keys::CATALOG_SESSION_INDEX,
     native::{Engine, NativeSiphon, NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{projection::read_session, wire_storage::volume_cursor};
 
-pub const PROFILE_DIR: &str = "proc.v1";
-pub const PACK_DIR: &str = "pack";
-pub const READER_DIR: &str = "desktop-reader.v1";
-pub const RECIPIENT_FILE: &str = "recipient";
 const MAX_GRANT_BYTES: u64 = 3 * 1024 * 1024;
 const ENTRY_TAIL: usize = 128;
-const RECIPIENT_HEADER: [u8; 2] = [2, 1];
-
-/// The scoped reader's private recipient record. The version identifies the
-/// key material format independently of the native library's C ABI.
-pub struct ScopedRecipient {
-    pub authority: [u8; 32],
-    pub seed: Zeroizing<[u8; 32]>,
-}
-
-impl ScopedRecipient {
-    pub const ENCODED_LEN: usize = 2 + 32 + 32;
-
-    pub fn encode(&self) -> Zeroizing<[u8; Self::ENCODED_LEN]> {
-        let mut record = Zeroizing::new([0; Self::ENCODED_LEN]);
-        record[..2].copy_from_slice(&RECIPIENT_HEADER);
-        record[2..34].copy_from_slice(&self.authority);
-        record[34..].copy_from_slice(self.seed.as_ref());
-        record
-    }
-
-    pub fn decode(record: &[u8]) -> Result<Self, Error> {
-        let record = record.strip_prefix(&RECIPIENT_HEADER).ok_or(Error::Grant)?;
-        let ([authority, seed], []) = record.as_chunks::<32>() else {
-            return Err(Error::Grant);
-        };
-        Ok(Self {
-            authority: *authority,
-            seed: Zeroizing::new(*seed),
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ScopedVolume {
-    Catalog,
-    Memory,
-    Session(SessionId),
-}
-
-impl ScopedVolume {
-    pub fn volume(self) -> Volume {
-        match self {
-            Self::Catalog => Volume::Catalog,
-            Self::Memory => Volume::Memory,
-            Self::Session(id) => Volume::Session(id.0),
-        }
-    }
-
-    pub fn record(self) -> String {
-        match self {
-            Self::Catalog => "catalog".into(),
-            Self::Memory => "memory".into(),
-            Self::Session(id) => format!("session-{id}"),
-        }
-    }
-}
-
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
-pub struct ReadGrant {
-    pub authority: [u8; 32],
-    pub volume: [u8; 16],
-    pub trusted_roster: [u8; 32],
-    pub rosters: Vec<Vec<u8>>,
-    pub envelopes: Vec<Vec<u8>>,
-}
-
-impl VersionedRecord for ReadGrant {
-    const SCHEMA_TAG: u16 = tags::READ_GRANT;
-}
 
 pub type ScopedStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
 
@@ -133,7 +62,8 @@ impl ScopedReader {
         if file.read(&mut [0u8; 1])? != 0 {
             return Err(Error::Grant);
         }
-        let ScopedRecipient { authority, seed } = ScopedRecipient::decode(record.as_ref())?;
+        let ScopedRecipient { authority, seed } =
+            ScopedRecipient::decode(record.as_ref()).map_err(|_| Error::Grant)?;
         Ok(Self {
             engine: Rc::new(
                 library
@@ -223,7 +153,7 @@ impl ScopedReader {
         let sessions = crate::records::CATALOG_SESSION_INDEX.decode(&sessions)?;
         let mut snapshot = WindowSnapshot::default();
         for id in sessions {
-            let target = ScopedVolume::Session(id);
+            let target = ScopedVolume::Session(id.0);
             let store = match self.open_volume(target) {
                 Ok(store) => store,
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,

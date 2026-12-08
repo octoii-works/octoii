@@ -1,8 +1,7 @@
 //! Schemas for durable records whose data types are defined outside this crate.
 
 pub(super) use octoii_client::records::{
-    APPROVAL_RECEIPT, APPROVAL_REQUEST, CATALOG_SESSION_INDEX, PROC, PROC_ENTRY, PTY_SNAPSHOT,
-    SESSION,
+    APPROVAL_RECEIPT, CATALOG_SESSION_INDEX, PROC, PROC_ENTRY, PTY_SNAPSHOT, SESSION,
 };
 use octoii_storage::{
     InboxEntry,

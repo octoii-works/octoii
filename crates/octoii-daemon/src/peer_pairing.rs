@@ -2,9 +2,9 @@
 
 use std::{collections::BTreeMap, io};
 
+use crate::exec_peer::grants::ExecPeerGrant;
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use octoii_e2ee::XWingPublicKey;
-use octoii_runtime::ExecPeerGrant;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;

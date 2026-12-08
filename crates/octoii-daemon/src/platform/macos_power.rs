@@ -87,9 +87,9 @@ fn ac_power() -> bool {
 }
 
 #[derive(Default)]
-pub(super) struct PowerAssertion(Option<u32>);
+pub(super) struct IdleSleepAssertion(Option<u32>);
 
-impl PowerAssertion {
+impl IdleSleepAssertion {
     pub(super) fn update(&mut self, working: bool) -> io::Result<()> {
         if !super::should_assert(working, working && ac_power()) {
             return self.release();
@@ -128,7 +128,7 @@ impl PowerAssertion {
     }
 }
 
-impl Drop for PowerAssertion {
+impl Drop for IdleSleepAssertion {
     fn drop(&mut self) {
         let _ = self.release();
     }

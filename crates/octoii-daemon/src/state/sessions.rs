@@ -1,8 +1,8 @@
 //! Session catalog, enrollment and authoritative Proc records.
 use super::*;
 use crate::error::DaemonError;
-use octoii_client::scoped_reader::ScopedRecipient;
 use octoii_e2ee::XWingSecretKey;
+use octoii_storage::grant::ScopedRecipient;
 use octoii_storage::keys::PROC_PREFIX;
 use zeroize::Zeroizing;
 
@@ -96,7 +96,7 @@ impl StateStore {
         store.enroll(ScopedVolume::Memory).await?;
         store.enroll_provider_secrets(false).await?;
         for session in store.load_session_index().await? {
-            store.enroll(ScopedVolume::Session(session)).await?;
+            store.enroll(ScopedVolume::Session(session.0)).await?;
         }
         Ok(store)
     }
@@ -123,8 +123,10 @@ impl StateStore {
                     backend.enroll_hub_writer(spec, access, &grant.signer, transport)?;
                 }
                 if let ScopedVolume::Session(session) = scoped_volume {
-                    self.hub_approvers
-                        .insert(session, grant.inbox_signers().map_err(host_error)?);
+                    self.hub_approvers.insert(
+                        SessionId(session),
+                        grant.inbox_signers().map_err(host_error)?,
+                    );
                 }
             }
             None => backend.enroll(spec, access, Some(&grant.signer))?,
@@ -217,7 +219,7 @@ impl StateStore {
 
     pub(crate) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
         let volume = Volume::Session(session.id.0);
-        self.enroll(ScopedVolume::Session(session.id)).await?;
+        self.enroll(ScopedVolume::Session(session.id.0)).await?;
         self.commit(
             volume,
             vec![put_typed(
@@ -232,7 +234,7 @@ impl StateStore {
 
     #[cfg(test)]
     pub(crate) async fn enroll_test_foreign_session(&mut self, session: SessionId) -> Result<()> {
-        self.enroll(ScopedVolume::Session(session)).await?;
+        self.enroll(ScopedVolume::Session(session.0)).await?;
         self.index_session(session).await
     }
 

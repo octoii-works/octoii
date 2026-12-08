@@ -4,10 +4,11 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io::{self, Read as _},
-    path::PathBuf,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
 };
 
-use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_e2ee::{
     DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey,
@@ -16,7 +17,9 @@ use octoii_storage::codec::{VersionedRecord, decode_record, encode_record, tags}
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
-use super::{LocalProfile, create_private_directory};
+use octoii_runtime::profile::ProfileAuthority;
+
+use crate::LocalProfile;
 
 const GRANT_DOMAIN: &[u8] = b"octoii/v1/exec/grant\0";
 const MAX_RECORD: usize = 64 * 1024;
@@ -52,7 +55,7 @@ pub struct ExecPeerGrants {
 /// The resident holds these signing rights after its profile has opened.
 pub struct ExecPeerAdministrator {
     store: ExecPeerGrants,
-    authority: SigningKey,
+    authority: ProfileAuthority,
 }
 
 pub struct VerifiedExecPeer {
@@ -74,55 +77,24 @@ impl VerifiedExecPeer {
     }
 }
 
-impl LocalProfile {
-    /// Resident daemon identity for the peer transport and exact-operation signatures.
-    pub fn exec_device_signer(&self) -> SigningKey {
-        self.identity.clone()
-    }
-
-    pub fn exec_peer_grants(&self) -> ExecPeerGrants {
-        ExecPeerGrants {
-            directory: self.directory.join("exec-grants"),
-            receiver: self.host_id(),
-            authority: self.authority.verifying_key(),
+impl ExecPeerGrants {
+    pub(crate) fn new(profile: &LocalProfile) -> Self {
+        Self {
+            directory: profile.directory().join("exec-grants"),
+            receiver: profile.host_id(),
+            authority: profile.signing_authority().verifying_key(),
         }
-    }
-
-    pub fn exec_peer_administrator(&self) -> ExecPeerAdministrator {
-        ExecPeerAdministrator {
-            store: self.exec_peer_grants(),
-            authority: self.authority.clone(),
-        }
-    }
-
-    pub fn grant_exec_peer(
-        &self,
-        peer: HostId,
-        agreement_key: XWingPublicKey,
-        grant: ExecPeerGrant,
-    ) -> io::Result<()> {
-        self.exec_peer_administrator()
-            .update(peer, Some(agreement_key), |_, grants| {
-                grants.insert(grant.workspace, grant);
-                Ok(true)
-            })
-    }
-
-    pub fn revoke_exec_peer(&self, peer: HostId, workspace: Option<WorkspaceId>) -> io::Result<()> {
-        self.exec_peer_administrator()
-            .update(peer, None, |revision, grants| {
-                if let Some(workspace) = workspace
-                    && revision.is_some()
-                {
-                    grants.remove(&workspace);
-                    return Ok(true);
-                }
-                Ok(false)
-            })
     }
 }
 
 impl ExecPeerAdministrator {
+    pub(crate) fn new(profile: &LocalProfile) -> Self {
+        Self {
+            store: ExecPeerGrants::new(profile),
+            authority: profile.signing_authority(),
+        }
+    }
+
     pub fn grants(&self) -> &ExecPeerGrants {
         &self.store
     }
@@ -189,7 +161,7 @@ impl ExecPeerAdministrator {
         if peer == store.receiver || peer.verifying_key().map_or(true, |key| key.is_weak()) {
             return Err(invalid_grant());
         }
-        create_private_directory(&store.directory)?;
+        create_directory(&store.directory)?;
         let lock = File::options()
             .create(true)
             .truncate(false)
@@ -241,7 +213,7 @@ impl ExecPeerAdministrator {
                 permissions: [Permission::Read].into(),
             },
         );
-        roster.sign(&self.authority).map_err(io::Error::other)?;
+        self.authority.sign_roster(&mut roster)?;
         let body = encode_record(&GrantRecord {
             receiver: store.receiver,
             peer,
@@ -319,6 +291,27 @@ impl ExecPeerGrants {
     }
 }
 
+fn create_directory(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(path)?;
+    let metadata = path.symlink_metadata()?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "profile path is not a real directory",
+        ));
+    }
+    if metadata.permissions().mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "profile directory may only be writable by its owner",
+        ));
+    }
+    Ok(())
+}
+
 fn invalid_grant() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -327,7 +320,38 @@ fn invalid_grant() -> io::Error {
 }
 
 #[cfg(test)]
+pub(crate) fn grant_exec_peer(
+    profile: &LocalProfile,
+    peer: HostId,
+    agreement_key: XWingPublicKey,
+    grant: ExecPeerGrant,
+) -> io::Result<()> {
+    ExecPeerAdministrator::new(profile).update(peer, Some(agreement_key), |_, grants| {
+        grants.insert(grant.workspace, grant);
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn revoke_exec_peer(
+    profile: &LocalProfile,
+    peer: HostId,
+    workspace: Option<WorkspaceId>,
+) -> io::Result<()> {
+    ExecPeerAdministrator::new(profile).update(peer, None, |revision, grants| {
+        if let Some(workspace) = workspace
+            && revision.is_some()
+        {
+            grants.remove(&workspace);
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
+
+#[cfg(test)]
 mod tests {
+    use ed25519_dalek::SigningKey;
     use octoii_e2ee::XWingSecretKey;
 
     use super::*;
@@ -335,10 +359,10 @@ mod tests {
     #[tokio::test]
     async fn enrollment_and_revision_fences_are_independent_of_workspace_grants() {
         let directory = tempfile::tempdir().unwrap();
-        let profile = LocalProfile::init(directory.path()).await.unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let peer = HostId::from_verifying_key(&SigningKey::from_bytes(&[4; 32]).verifying_key());
         let key = XWingSecretKey::from_seed(&[8; 32]).unwrap().public_key();
-        let administrator = profile.exec_peer_administrator();
+        let administrator = ExecPeerAdministrator::new(&profile);
         let workspace = WorkspaceId([7; 16]);
         administrator.enroll(peer, key, vec![]).unwrap();
         let enrolled = administrator.grants().load(peer).unwrap().unwrap();

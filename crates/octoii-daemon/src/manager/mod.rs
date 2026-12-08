@@ -14,7 +14,7 @@ use octoii_ai::models::Models;
 use octoii_protocol::window::WindowError;
 use octoii_runtime::{
     BuiltinModel, HostClock,
-    profile::{CredentialKey, load_credential, persist_credential},
+    profile::{CredentialKey, CredentialStore},
 };
 use octoii_term::{
     ControlPrincipal, HolderAuthToken, InjectorPrincipal, KeyInput, LaunchError, TermError,
@@ -163,7 +163,7 @@ struct State {
     window: Weak<crate::rpc::window::WindowService>,
     host_directory: crate::exec_peer::HostDirectory,
     mesh_endpoint: Option<crate::exec_peer::ExecEndpoint>,
-    peer_grants: octoii_runtime::ExecPeerGrants,
+    peer_grants: crate::exec_peer::grants::ExecPeerGrants,
     profile_root: PathBuf,
     applied_script_graph: Option<[u8; 32]>,
     script_retry_ms: u64,
@@ -391,10 +391,11 @@ impl ProcManager {
         host_directory
             .replace(store.host_contacts().await?)
             .map_err(host_error)?;
-        let pty = pty::PtyDriver::new(&directory).map_err(host_error)?;
+        let credentials = profile.credential_store();
+        let pty = pty::PtyDriver::new(&directory, credentials.clone()).map_err(host_error)?;
         let worktrees = worktrees::Worktrees::open(&directory).map_err(host_error)?;
-        let exec_exits = exec_exits::ExecExits::open(&directory, profile.exec_device_signer())
-            .map_err(host_error)?;
+        let exec_exits =
+            exec_exits::ExecExits::open(&directory, profile.device_signer()).map_err(host_error)?;
         let clock = profile.clock();
         let active_local_procs = Arc::new(AtomicUsize::new(0));
         let state = Rc::new_cyclic(|weak| {
@@ -412,7 +413,7 @@ impl ProcManager {
                 active_schedules: Default::default(),
                 host_directory,
                 mesh_endpoint: None,
-                peer_grants: profile.exec_peer_grants(),
+                peer_grants: crate::exec_peer::grants::ExecPeerGrants::new(profile),
                 models,
                 store,
                 pty: Rc::new(Mutex::new(pty)),
@@ -458,8 +459,8 @@ impl ProcManager {
             host_browsers: host_browser::HostBrowsers::default(),
             browser_ports: Default::default(),
             clock,
-            host_secret: host_secret(&directory)?,
-            operator_signer: profile.exec_device_signer(),
+            host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,
+            operator_signer: profile.device_signer(),
             peers: peer_management::PeerManager::new(profile),
             socket,
             active_terminal: watch::channel(None).0,
@@ -1450,16 +1451,19 @@ fn digest(token: &ProcToken) -> [u8; 32] {
     token.with_secret(|bytes| blake3::derive_key("octoii/v1/proc-token/bearer", bytes))
 }
 
-fn host_secret(directory: &Path) -> Result<HolderAuthToken> {
-    match load_credential(directory, CredentialKey::Host) {
+fn host_secret(
+    key: CredentialKey<'_>,
+    credentials: &dyn CredentialStore,
+) -> Result<HolderAuthToken> {
+    match key.load_32(credentials) {
         Ok(secret) => Ok(HolderAuthToken::from_bytes(secret)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let secret = HolderAuthToken::generate().map_err(host_error)?;
-            persist_credential(directory, CredentialKey::Host, secret.as_bytes())
-                .map_err(host_error)?;
-            Ok(HolderAuthToken::from_bytes(
-                load_credential(directory, CredentialKey::Host).map_err(host_error)?,
-            ))
+            let secret = octoii_core::secrets::Redacted::new(secret.as_bytes().to_vec());
+            credentials.store(key, &secret).map_err(host_error)?;
+            key.load_32(credentials)
+                .map(HolderAuthToken::from_bytes)
+                .map_err(host_error)
         }
         Err(error) => Err(host_error(error)),
     }
