@@ -203,7 +203,7 @@ impl SettingsHost {
         let host = self.clone();
         let options = WindowOptions {
             titlebar: TitlebarStyle::HiddenInset {
-                traffic_light_offset: None,
+                traffic_light_offset: Some(Point::new(16., 14.)),
             },
             persistence_key: Some("octoii.settings".into()),
             min_size: Some(Size::new(680., 500.)),

@@ -8,7 +8,7 @@ use octara_kit::icons::{ARROW_RIGHT, CARET_RIGHT, DEVICE_MOBILE, PLUS};
 use super::{
     controls::{ActionTone, action_button, frameless_search, keycap},
     surfaces::{FloatingMaterial, floating_panel},
-    theme::DesignTheme,
+    theme::{DesignTheme, InterfaceStyle},
     tokens::CLAMPED_SCROLL_Y,
 };
 
@@ -139,10 +139,15 @@ pub fn command_palette_view(
                 .child(key_hint("palette-action-key", "↩", "Action"))
                 .child(key_hint("palette-dismiss-key", "Esc", "Dismiss")),
         );
-    floating_panel("command-palette", theme, FloatingMaterial::Thick, body)
-        .fill_width()
-        .max_width(480)
-        .min_width(0)
+    floating_panel(
+        "command-palette",
+        theme.style,
+        FloatingMaterial::Thick,
+        body,
+    )
+    .fill_width()
+    .max_width(480)
+    .min_width(0)
 }
 
 #[ui]
@@ -281,7 +286,7 @@ pub fn activity_popover_view(
 ) -> El {
     activity_popover(
         b,
-        theme,
+        theme.style,
         move |_| items.iter().cloned().enumerate().collect(),
         on_select,
     )
@@ -290,7 +295,7 @@ pub fn activity_popover_view(
 #[ui]
 pub(crate) fn activity_popover<T: Clone + PartialEq + 'static>(
     b: &mut BuildCx<'_>,
-    theme: DesignTheme,
+    style: InterfaceStyle,
     mut items: impl FnMut(&mut ReadCx<'_>) -> Vec<(T, ActivityItem)> + 'static,
     on_select: impl Fn(&mut WriteCx<'_>, T) + 'static,
 ) -> El {
@@ -363,7 +368,7 @@ pub(crate) fn activity_popover<T: Clone + PartialEq + 'static>(
             "Filter",
             query.into(),
         ));
-    floating_panel("activity-popover", theme, FloatingMaterial::Regular, body)
+    floating_panel("activity-popover", style, FloatingMaterial::Regular, body)
         .width(360)
         .min_width(0)
 }

@@ -41,12 +41,12 @@ pub struct Palette {
 }
 
 const LIGHT: Palette = Palette {
-    l0: rgb(0xf0f1f3),
+    l0: rgb(0xf0f1f4),
     l1: rgb(0xffffff),
-    l2: rgb(0xf5f5f7),
-    hover: rgb(0xe8e9ec),
-    selected: rgb(0xe0e2e6),
-    pressed: rgb(0xd6d8dd),
+    l2: rgb(0xeeeff3),
+    hover: rgb(0xe6e8ed),
+    selected: rgb(0xdde0e6),
+    pressed: rgb(0xd3d6de),
     text: rgb(0x161618),
     muted: rgb(0x6c6c72),
     subtle: rgb(0x96969c),
@@ -86,9 +86,9 @@ pub(crate) const BADGE_COLORS: [(ColorToken, Color); 8] = [
     (ColorToken::custom("octoii.badge.red"), rgb(0xe03e4b)),
 ];
 /// Reactive window backdrop: reveals native macOS vibrancy in Glass mode
-/// (with a calibrated semantic tint so L0 vs L1 contrast stays crisp in both
-/// Dark and Light appearances) and falls back to opaque L0 in Classic or
-/// Reduce Transparency mode.
+/// (with a calibrated semantic token resolved from the window's active `Theme::scheme`,
+/// never the host OS appearance, so Light windows on Dark macOS never wash out to white)
+/// and falls back to opaque L0 in Classic or Reduce Transparency mode.
 pub fn window_canvas() -> octara::ColorValue {
     ColorToken::Canvas.alpha(0.48)
 }
@@ -96,15 +96,10 @@ pub fn window_canvas() -> octara::ColorValue {
 pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> El<C> {
     let material = b.window_material();
     let reduce = b.env().reduce_transparency;
-    let scheme = b.env().color_scheme;
     root.background(
         move |r: &mut octara::prelude::ReadCx<'_>| -> octara::ColorValue {
             if matches!(r.get(material), WindowMaterial::Vibrancy(_)) && !r.get(reduce) {
-                let alpha = match r.get(scheme) {
-                    ColorScheme::Dark => 0.56,
-                    ColorScheme::Light => 0.78,
-                };
-                ColorToken::Canvas.alpha(alpha)
+                WINDOW_BACKDROP_GLASS.into()
             } else {
                 ColorToken::Canvas.into()
             }
@@ -112,36 +107,12 @@ pub fn window_backdrop<C>(b: &mut octara::prelude::BuildCx<'_>, root: El<C>) -> 
     )
 }
 
-pub(crate) const SETTINGS_CANVAS: ColorToken = ColorToken::custom("octoii.settings.canvas");
-pub(crate) const SETTINGS_SIDEBAR: ColorToken = ColorToken::custom("octoii.settings.sidebar");
-pub(crate) const SETTINGS_CARD: ColorToken = ColorToken::custom("octoii.settings.card");
+pub(crate) const WINDOW_BACKDROP_GLASS: ColorToken =
+    ColorToken::custom("octoii.window.backdrop.glass");
+pub(crate) const CARD_BORDER: ColorToken = ColorToken::custom("octoii.card.border");
+pub(crate) const SEGMENT_ACTIVE: ColorToken = ColorToken::custom("octoii.segment.active");
 pub(crate) const GROUPED_RULE: ColorToken = ColorToken::custom("octoii.grouped.rule");
 pub(crate) const DANGER_ACTION_LABEL: ColorToken = ColorToken::custom("octoii.danger.action.label");
-
-/// Reactive translucent backdrop for the Settings sidebar pane, pairing
-/// native vibrancy with a deep/crisp semantic tint while the right detail
-/// pane stays clean and high-contrast.
-pub(crate) fn settings_sidebar_backdrop<C>(
-    b: &mut octara::prelude::BuildCx<'_>,
-    sidebar: El<C>,
-) -> El<C> {
-    let material = b.window_material();
-    let reduce = b.env().reduce_transparency;
-    let scheme = b.env().color_scheme;
-    sidebar.background(
-        move |r: &mut octara::prelude::ReadCx<'_>| -> octara::ColorValue {
-            if matches!(r.get(material), WindowMaterial::Vibrancy(_)) && !r.get(reduce) {
-                let alpha = match r.get(scheme) {
-                    ColorScheme::Dark => 0.72,
-                    ColorScheme::Light => 0.84,
-                };
-                SETTINGS_SIDEBAR.alpha(alpha)
-            } else {
-                SETTINGS_SIDEBAR.into()
-            }
-        },
-    )
-}
 
 pub(crate) const BADGE_FOREGROUND: ColorToken = ColorToken::custom("octoii.badge.foreground");
 
@@ -277,41 +248,71 @@ impl ThemePack for OctoiiThemePack {
     fn theme(&self, scheme: ColorScheme) -> Theme {
         let design = DesignTheme::new(scheme, self.style);
         let p = design.palette();
-        let rim = if self.style == InterfaceStyle::Glass {
+        let card_rim = if design.is_dark() {
+            Some(Color::WHITE.with_alpha(0.055).into())
+        } else {
+            None
+        };
+        let float_rim = if self.style == InterfaceStyle::Glass {
             Some(
                 Color::WHITE
-                    .with_alpha(if design.is_dark() { 0.032 } else { 0.14 })
+                    .with_alpha(if design.is_dark() { 0.08 } else { 0.24 })
                     .into(),
             )
         } else {
             None
         };
-        let shadow = BoxShadow::new(0.0, 8.0, Color::BLACK.with_alpha(0.17)).blur_radius(20.0);
+        let card_shadows = if design.is_dark() {
+            vec![BoxShadow::new(0.0, 2.0, Color::BLACK.with_alpha(0.30)).blur_radius(10.0)]
+        } else {
+            vec![
+                BoxShadow::new(0.0, 1.0, Color::BLACK.with_alpha(0.055)).blur_radius(3.0),
+                BoxShadow::new(0.0, 4.0, Color::BLACK.with_alpha(0.065)).blur_radius(14.0),
+            ]
+        };
+        let float_shadows = if design.is_dark() {
+            vec![BoxShadow::new(0.0, 10.0, Color::BLACK.with_alpha(0.42)).blur_radius(26.0)]
+        } else {
+            vec![
+                BoxShadow::new(0.0, 8.0, Color::BLACK.with_alpha(0.14)).blur_radius(24.0),
+                BoxShadow::new(0.0, 1.0, Color::BLACK.with_alpha(0.06)).blur_radius(3.0),
+            ]
+        };
         Theme::system(scheme)
             .radius(RadiusToken::Large, PANE_RADIUS as f32)
             .radius(RadiusToken::ExtraLarge, PANE_RADIUS as f32)
             .radius(RadiusToken::Panel, PANE_RADIUS as f32)
             .spacing(4.0)
-            .shadow(Z0, [])
+            .shadow(Z0, card_shadows)
             .shadow(Z1, [])
-            .shadow(Z2, [shadow])
-            .with_rim_highlight(Z0, rim)
-            .with_rim_highlight(Z2, rim)
+            .shadow(Z2, float_shadows)
+            .with_rim_highlight(Z0, card_rim)
+            .with_rim_highlight(Z2, float_rim)
             .color(ColorToken::Surface, p.l1)
             .with_accent(p.accent.discard_alpha().convert())
             .override_with(|theme| {
                 theme.name = self.metadata(scheme).id;
                 theme.set_concentric_radius(RadiusToken::Panel, 0.0);
                 theme.set_color(BADGE_FOREGROUND, Color::WHITE);
-                let (settings_canvas, settings_sidebar, settings_card) = if design.is_dark() {
-                    (rgb(0x0c0e13), rgb(0x111319), rgb(0x171a21))
+                let backdrop_glass = if design.is_dark() {
+                    p.l0.with_alpha(0.56)
                 } else {
-                    (rgb(0xffffff), rgb(0xf6f7f9), rgb(0xf4f5f7))
+                    rgb(0xe5e7ec).with_alpha(0.84)
+                };
+                let card_border = if design.is_dark() {
+                    Color::WHITE.with_alpha(0.06)
+                } else {
+                    Color::BLACK.with_alpha(0.095)
+                };
+                let segment_active = if design.is_dark() {
+                    p.selected
+                } else {
+                    Color::WHITE
                 };
                 for (token, color) in [
-                    (SETTINGS_CANVAS, settings_canvas),
-                    (SETTINGS_SIDEBAR, settings_sidebar),
-                    (SETTINGS_CARD, settings_card),
+                    (WINDOW_BACKDROP_GLASS, backdrop_glass),
+                    (CARD_BORDER, card_border),
+                    (SEGMENT_ACTIVE, segment_active),
                     (
                         GROUPED_RULE,
                         if design.is_dark() {
@@ -430,7 +431,9 @@ mod tests {
             assert!(contrast(p.muted, p.l1) >= 4.5);
             assert_eq!(t.get(ColorToken::OnAccent), Color::WHITE);
             assert!(t.elevations.get(Z1).is_empty());
-            assert!(t.elevations.get(Z0).is_empty());
+            assert!(!t.elevations.get(Z0).is_empty());
+            assert_ne!(t.get(WINDOW_BACKDROP_GLASS), p.l1);
+            assert_ne!(t.get(CARD_BORDER), Color::TRANSPARENT);
             let glass = Material::GlassThin.resolve(&t, false, 0.0, false);
             assert_eq!(glass.backdrop.unwrap().tint, p.l1.with_alpha(0.88));
             assert!(
@@ -447,9 +450,9 @@ mod tests {
             contrast(dark.palette().text, dark.palette().l1)
                 > contrast(dark.palette().text, dark.palette().l0)
         );
-        assert_eq!(light.palette().l0, rgb(0xf0f1f3));
+        assert_eq!(light.palette().l0, rgb(0xf0f1f4));
         assert_eq!(light.palette().l1, rgb(0xffffff));
-        assert_eq!(light.palette().l2, rgb(0xf5f5f7));
+        assert_eq!(light.palette().l2, rgb(0xeeeff3));
         assert_ne!(dark.ansi(), light.ansi());
     }
 }

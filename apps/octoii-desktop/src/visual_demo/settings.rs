@@ -43,7 +43,7 @@ pub(super) fn application(scene: SettingsScene, scheme: ColorScheme) -> AppDefin
     let snapshot = sample_snapshot(scheme);
     let options = WindowOptions {
         titlebar: TitlebarStyle::HiddenInset {
-            traffic_light_offset: None,
+            traffic_light_offset: Some(Point::new(16., 14.)),
         },
         min_size: Some(Size::new(680., 500.)),
         viewport: WindowViewport::new(Size::new(760., 580.), 1.),

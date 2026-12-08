@@ -12,8 +12,8 @@ use crate::{
         navigation::{DeckLayout, DeckStatus, pill_row, session_capsule},
         overlays::key_hint,
         surfaces::{FloatingMaterial, floating_panel},
-        theme::GROUPED_RULE,
-        tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y, Z0},
+        theme::{GROUPED_RULE, SEGMENT_ACTIVE},
+        tokens::{CLAMPED_SCROLL_X, CLAMPED_SCROLL_Y},
     },
     model::{
         Action, BindingSource, Catalog, ChromeMode, NavTarget, Overlay, RadarFilter, RadarStatus,
@@ -480,11 +480,7 @@ fn picker(b: &mut BuildCx<'_>, shell: Shell, palette: bool) -> El {
             w.set_if_changed(shell.picker_selection, 0);
         },
     );
-    let theme = b.read(|r| {
-        r.with(shell.appearance, |prefs| {
-            prefs.design_theme(ColorScheme::Light)
-        })
-    });
+    let style = b.read(|r| r.with(shell.appearance, |prefs| prefs.interface_style));
     let body = vstack()
         .test_id("quick-picker")
         .min_width(0)
@@ -532,7 +528,7 @@ fn picker(b: &mut BuildCx<'_>, shell: Shell, palette: bool) -> El {
         } else {
             "navigation-picker"
         },
-        theme,
+        style,
         FloatingMaterial::Thick,
         body,
     )
@@ -708,9 +704,14 @@ fn chips(shell: Shell) -> El {
                 .style_with(move |r, style| {
                     if r.with(shell.filter, |filter| tab.active(&filter.statuses)) {
                         style
-                            .background(ColorToken::Elevated)
+                            .background(SEGMENT_ACTIVE)
                             .foreground(ColorToken::Label)
-                            .shadow(Z0)
+                            .shadow(Shadows::custom([BoxShadow::new(
+                                0.0,
+                                1.0,
+                                Color::BLACK.with_alpha(0.08),
+                            )
+                            .blur_radius(2.0)]))
                     } else {
                         style
                             .background(Color::TRANSPARENT)

@@ -42,7 +42,7 @@ pub(super) fn remote(b: &mut BuildCx<'_>, cx: &Context) -> El {
         .child(cx.project(
             |s| (s.capabilities.mobile_pairing, s.capabilities.copy_host_install),
             |_, (pair, setup), cx| card("settings-other-devices", "Use Octoii on Other Devices", [
-                hstack().fill_width().wrap(FlexWrap::Wrap).spacing(SPACE_12).padding(SPACE_12)
+                hstack().fill_width().wrap(FlexWrap::Wrap).spacing(SPACE_12).padding(Edges::xy(SPACE_16, SPACE_12))
                     .child(device_option("settings-device-pair", "Use on iOS & iPadOS",
                         "Pair with a one-time QR code and verify the code shown on both devices.", icons::DEVICE_MOBILE,
                         protected_request("settings-device-pair-open", "Pair Device…", ActionTone::Subtle, cx, SettingsAction::StartMobilePairing)

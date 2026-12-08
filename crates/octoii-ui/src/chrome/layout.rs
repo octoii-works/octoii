@@ -17,8 +17,8 @@ use crate::design::{
     },
     theme::GROUPED_RULE,
     tokens::{
-        CLAMPED_SCROLL_Y, ICON_CONTROL, ICON_GLYPH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SPACE_2,
-        SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT, UTILITY_HEIGHT,
+        CLAMPED_SCROLL_Y, ICON_CONTROL, ICON_GLYPH, PANE_GAP, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+        SPACE_2, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16, TOOLBAR_HEIGHT, UTILITY_HEIGHT,
     },
 };
 
@@ -156,13 +156,13 @@ impl Shell {
                                 );
                                 let layout = self.toolbar_layout(r);
                                 style.padding(Edges {
-                                    top: Some(SPACE_6.into()),
-                                    bottom: Some(SPACE_6.into()),
+                                    top: Some(PANE_GAP.into()),
+                                    bottom: Some(PANE_GAP.into()),
                                     left: Some(
                                         if has_sidebar && layout == ToolbarLayout::Left {
                                             0
                                         } else {
-                                            SPACE_6
+                                            PANE_GAP
                                         }
                                         .into(),
                                     ),
@@ -170,7 +170,7 @@ impl Shell {
                                         if has_sidebar && layout == ToolbarLayout::Right {
                                             0
                                         } else {
-                                            SPACE_6
+                                            PANE_GAP
                                         }
                                         .into(),
                                     ),
@@ -426,11 +426,7 @@ impl Shell {
 
     #[ui]
     fn toolbar_menu(self, b: &mut BuildCx<'_>, include_new_session: bool) -> El {
-        let theme = b.read(|r| {
-            r.with(self.appearance, |prefs| {
-                prefs.design_theme(ColorScheme::Light)
-            })
-        });
+        let style = b.read(|r| r.with(self.appearance, |prefs| prefs.interface_style));
         let body = vstack()
             .width(216)
             .padding(SPACE_6)
@@ -454,7 +450,7 @@ impl Shell {
         };
         floating_panel(
             "toolbar-overflow-menu",
-            theme,
+            style,
             FloatingMaterial::Thick,
             body,
         )
@@ -854,8 +850,7 @@ impl Shell {
         }
         .min_width(0)
         .min_height(0)
-        .grow(1.)
-        .clipped();
+        .grow(1.);
         if let Some(block) = mounted {
             root = root.test_id(pane_test_id("mounted-block", &block.pane));
         }

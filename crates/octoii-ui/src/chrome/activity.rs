@@ -72,14 +72,10 @@ impl Shell {
 
     #[ui]
     pub(super) fn activity_panel(self, b: &mut BuildCx<'_>) -> El {
-        let theme = b.read(|r| {
-            r.with(self.appearance, |prefs| {
-                prefs.design_theme(ColorScheme::Light)
-            })
-        });
+        let style = b.read(|r| r.with(self.appearance, |prefs| prefs.interface_style));
         activity_popover(
             b,
-            theme,
+            style,
             move |r| {
                 let terminals = r.get(self.terminals);
                 r.with(self.snapshot, |snapshot| {

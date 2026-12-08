@@ -3,14 +3,14 @@
 use std::{cell::Cell, rc::Rc};
 
 use octara::prelude::*;
-use octara_kit::{
-    icon_button,
-    icons::{ARROW_SQUARE_OUT, ARROWS_OUT_SIMPLE, COLUMNS_PLUS_RIGHT, ROWS_PLUS_BOTTOM, X},
+use octara_kit::icons::{
+    ARROW_SQUARE_OUT, ARROWS_OUT_SIMPLE, COLUMNS_PLUS_RIGHT, ROWS_PLUS_BOTTOM, X,
 };
 
 use super::{
+    controls::action_target,
     icons::{IconState, PhosphorIcon, icon},
-    theme::{DesignTheme, GROUPED_RULE, InterfaceStyle, SETTINGS_CARD},
+    theme::{CARD_BORDER, DesignTheme, GROUPED_RULE, InterfaceStyle},
     tokens::*,
 };
 
@@ -198,7 +198,7 @@ pub(crate) fn pane_frame_with(
             .fixed()
             .align(Align::Center)
             .spacing(SPACE_6)
-            .padding(Edges::horizontal(SPACE_8))
+            .padding(Edges::horizontal(SPACE_16))
             .cursor(CHROME_CURSOR)
             .select_none()
             .style_with(move |r, style| {
@@ -206,7 +206,7 @@ pub(crate) fn pane_frame_with(
                 let style = style
                     .height(settings.density.header_height())
                     .padding(Edges {
-                        left: Some((settings.leading_inset.max(SPACE_8 as f32)).into()),
+                        left: Some((settings.leading_inset.max(SPACE_16 as f32)).into()),
                         ..Edges::default()
                     })
                     .foreground(if active(r) {
@@ -259,6 +259,8 @@ pub(crate) fn pane_frame_with(
             }
         })
         .shadow(Z0)
+        .border(hairline())
+        .border_color(CARD_BORDER)
         .foreground(ColorToken::Label)
         .cursor(CHROME_CURSOR)
         .on_hover(move |write, inside| write.set(hovered, inside))
@@ -285,24 +287,28 @@ fn pane_actions(
                 (PaneAction::Close, Some(close_id)) => close_id.to_owned(),
                 _ => format!("{id}-{suffix}"),
             };
-            icon_button(glyph)
-                .label(label)
-                .test_id(action_id)
-                .icon_size(ICON_GLYPH)
+            let button = hstack()
                 .size(ICON_CONTROL)
-                .min_width(ICON_CONTROL)
-                .min_height(ICON_CONTROL)
-                .padding(0)
-                .border(0)
-                .background(Color::TRANSPARENT)
-                .on_tap(move |write| on_action(write, action))
-                .build()
+                .fixed()
+                .align(Align::Center)
+                .distribute(Distribute::Center)
                 .shape(Shape::Capsule)
-                .cursor(CHROME_CURSOR)
                 .foreground(ColorToken::LabelSecondary)
-                .select_none()
-                .hover(|style| style.background(ColorToken::FillHover))
+                .hover(|style| {
+                    style
+                        .background(ColorToken::FillHover)
+                        .foreground(ColorToken::Label)
+                })
                 .pressed(|style| style.background(ColorToken::FillPressed))
+                .child(icon(
+                    &format!("{action_id}-glyph"),
+                    glyph,
+                    IconState::Idle,
+                    ICON_GLYPH,
+                ));
+            action_target(&action_id, label, button, move |write| {
+                on_action(write, action)
+            })
         }))
 }
 
@@ -314,7 +320,10 @@ pub fn grouped_card(id: &str, heading: &str, rows: impl IntoIterator<Item = El>)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
         .clipped()
-        .background(SETTINGS_CARD)
+        .background(ColorToken::Surface)
+        .shadow(Z0)
+        .border(hairline())
+        .border_color(CARD_BORDER)
         .foreground(ColorToken::Label)
         .cursor(CHROME_CURSOR)
         .children(rows.into_iter().enumerate().flat_map(|(index, row)| {
@@ -395,8 +404,8 @@ pub enum FloatingMaterial {
 }
 
 #[ui]
-pub fn floating_panel(id: &str, theme: DesignTheme, material: FloatingMaterial, body: El) -> El {
-    let floating = match (theme.style, material) {
+pub fn floating_panel(id: &str, style: InterfaceStyle, material: FloatingMaterial, body: El) -> El {
+    let floating = match (style, material) {
         (InterfaceStyle::Glass, FloatingMaterial::Regular) => Material::GlassRegular,
         (InterfaceStyle::Glass, FloatingMaterial::Thick) => Material::GlassThick,
         (InterfaceStyle::Classic, _) => Material::Elevated,
@@ -409,11 +418,13 @@ pub fn floating_panel(id: &str, theme: DesignTheme, material: FloatingMaterial, 
         .clipped()
         .material(floating)
         .shadow(Z2)
+        .border(hairline())
+        .border_color(CARD_BORDER)
         .cursor(CHROME_CURSOR)
         .foreground(ColorToken::Label)
         .child(body);
-    if theme.style == InterfaceStyle::Classic && !theme.is_dark() {
-        panel.background(ColorToken::Surface)
+    if style == InterfaceStyle::Classic {
+        panel.when(StyleCondition::Light, |s| s.background(ColorToken::Surface))
     } else {
         panel
     }

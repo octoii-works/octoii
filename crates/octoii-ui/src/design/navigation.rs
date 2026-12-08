@@ -5,9 +5,9 @@ use octara_kit::icons;
 
 use super::{
     controls::{action_target, selection_reader},
-    icons::{BadgeTone, IconState, PhosphorIcon, badge, badge_gradient, icon},
-    theme::{BADGE_FOREGROUND, DesignTheme, InterfaceStyle, Palette, SETTINGS_CARD},
-    tokens::{BADGE_RADIUS, ICON_SLOT, MOBILE_CONTROL_HEIGHT, PANE_RADIUS, SPACE_16, STATUS_DOT},
+    icons::{BadgeTone, IconState, PhosphorIcon, badge, badge_with_color, icon},
+    theme::{CARD_BORDER, DesignTheme, InterfaceStyle, Palette},
+    tokens::{ICON_SLOT, MOBILE_CONTROL_HEIGHT, PANE_RADIUS, SPACE_16, STATUS_DOT, Z0},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -246,7 +246,10 @@ pub fn daemon_status_card(
         .align(Align::Center)
         .shape(Shape::Concentric)
         .corner_radius(PANE_RADIUS)
-        .background(SETTINGS_CARD)
+        .background(ColorToken::Surface)
+        .border(hairline())
+        .border_color(CARD_BORDER)
+        .shadow(Z0)
         .hover(|p| p.background(ColorToken::FillHover))
         .pressed(|p| p.background(ColorToken::FillPressed))
         .child(
@@ -308,30 +311,7 @@ pub fn settings_nav_row(
     activate: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
     let selected = selection_reader(selected);
-    let glyph_id = format!("{id}-glyph");
-    let badge = hstack()
-        .test_id(format!("{id}-badge"))
-        .size(ICON_SLOT)
-        .shrink(0.)
-        .align(Align::Center)
-        .distribute(Distribute::Center)
-        .shape(Shape::Concentric)
-        .corner_radius(BADGE_RADIUS)
-        .background(badge_gradient(tint))
-        .foreground(BADGE_FOREGROUND)
-        .child(keyed(selected.clone(), move |_, active| {
-            icon(
-                &glyph_id,
-                glyph,
-                if *active {
-                    IconState::Active
-                } else {
-                    IconState::Idle
-                },
-                14,
-            )
-        }))
-        .decorative();
+    let badge = badge_with_color(&format!("{id}-badge"), glyph, tint);
     let row = hstack()
         .fill_width()
         .min_width(0)

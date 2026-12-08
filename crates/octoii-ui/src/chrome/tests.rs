@@ -432,7 +432,7 @@ fn split_resize_and_zoom_preserve_native_mount_and_exact_capture_scope() {
     };
     let terminal = native_node(&driver);
     let gap = bounds(&driver, window, "pane-gap-");
-    assert_eq!(gap.w, 6.);
+    assert_eq!(gap.w, crate::design::tokens::PANE_GAP as f32);
     driver
         .app_mut()
         .update_window(window, |w| w.focus("pane-gap-"))
@@ -457,7 +457,10 @@ fn split_resize_and_zoom_preserve_native_mount_and_exact_capture_scope() {
         },
     )
     .unwrap();
-    assert_eq!(bounds(&driver, window, "pane-gap-").w, 4.);
+    assert_eq!(
+        bounds(&driver, window, "pane-gap-").w,
+        crate::design::tokens::COMPACT_PANE_GAP as f32
+    );
     assert_eq!(native_node(&driver), terminal);
     assert!(capture_pane(&mount, driver.app_mut(), window, &artifact.pane).is_ok());
 

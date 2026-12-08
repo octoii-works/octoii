@@ -11,7 +11,7 @@ use crate::design::{
     icons::toolbar_layout_icon,
     navigation::{ThemeSwatch, VisualPreview, theme_swatch_card, visual_option_card},
     theme::GROUPED_RULE,
-    tokens::{SPACE_4, SPACE_6, SPACE_12},
+    tokens::{SPACE_4, SPACE_6, SPACE_12, SPACE_16},
 };
 
 use super::{Context, SettingsAction, card, edit_text, request, row, secondary, section, segments};
@@ -112,7 +112,7 @@ pub(super) fn interface(b: &mut BuildCx<'_>, cx: &Context) -> El {
                     .wrap(FlexWrap::Wrap)
                     .align(Align::Center)
                     .spacing(SPACE_12)
-                    .padding(Edges::xy(SPACE_12, SPACE_12))
+                    .padding(Edges::xy(SPACE_16, SPACE_12))
                     .child(visual_options(
                         "settings-color-scheme",
                         "Color scheme",
@@ -365,7 +365,7 @@ fn theme_group(cx: &Context, scheme: ColorScheme) -> El {
                 [hstack()
                     .wrap(FlexWrap::Wrap)
                     .spacing(SPACE_6)
-                    .padding(SPACE_12)
+                    .padding(Edges::xy(SPACE_16, SPACE_12))
                     .children(swatches.into_iter().map(|(theme_id, label, swatch)| {
                         let cx = cx.clone();
                         theme_swatch_card(

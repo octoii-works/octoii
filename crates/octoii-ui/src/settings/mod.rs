@@ -10,10 +10,10 @@ use crate::design::{
     icons::BadgeTone,
     navigation::{DaemonStatus, daemon_status_card, settings_nav_row},
     surfaces::{grouped_card, grouped_row},
-    theme::{BADGE_COLORS, GROUPED_RULE, SETTINGS_CANVAS, settings_sidebar_backdrop},
+    theme::{BADGE_COLORS, GROUPED_RULE, window_backdrop},
     tokens::{
         CLAMPED_SCROLL_Y, SETTINGS_SIDEBAR_WIDTH, SPACE_4, SPACE_6, SPACE_8, SPACE_12, SPACE_16,
-        SPACE_24,
+        SPACE_24, TOOLBAR_HEIGHT,
     },
 };
 
@@ -178,7 +178,7 @@ pub fn mount_settings(
     let header = hstack()
         .fill_width()
         .fixed()
-        .min_height(40)
+        .min_height(TOOLBAR_HEIGHT)
         .spacing(SPACE_12)
         .padding(Edges::horizontal(SPACE_24))
         .align(Align::Center)
@@ -192,7 +192,7 @@ pub fn mount_settings(
                 .semantic_role(SemanticRole::Heading)
                 .select_none(),
         );
-    let left_sidebar = sidebar(b, nav, &ctx).style_with(move |r, style| {
+    let left_pane = sidebar(b, nav, &ctx).style_with(move |r, style| {
         style.padding(Edges {
             top: Some(r.get(chrome).titlebar_height.max(12.).into()),
             left: Some(SPACE_12.into()),
@@ -200,12 +200,11 @@ pub fn mount_settings(
             bottom: Some(SPACE_8.into()),
         })
     });
-    let left_pane = settings_sidebar_backdrop(b, left_sidebar);
     let detail_pane = vstack()
         .expand()
         .min_width(0)
         .min_height(0)
-        .background(SETTINGS_CANVAS)
+        .background(ColorToken::Canvas)
         .style_with(move |r, style| {
             style.padding(Edges::top(r.get(chrome).titlebar_height.max(12.)))
         })
@@ -241,29 +240,32 @@ pub fn mount_settings(
                     },
                 )),
         );
-    hstack()
-        .fill()
-        .test_id("settings-window")
-        .child(left_pane)
-        .child(detail_pane)
-        .on_command(REVEAL, move |w| {
-            let Some(port) = w.scroll_port(CONTENT) else {
-                return;
-            };
-            let offset = w
-                .get(nav.target)
-                .and_then(|target| {
-                    Some((
-                        w.named_bounds(target)?,
-                        w.named_bounds(CONTENT)?,
-                        w.scroll_offset_at(port)?,
-                    ))
-                })
-                .map_or(0., |(row, view, current)| {
-                    (row.y - view.y + current.y - SPACE_12 as f32).max(0.)
-                });
-            w.scroll_to(port, Vec2::new(0., offset));
-        })
+    window_backdrop(
+        b,
+        hstack()
+            .fill()
+            .test_id("settings-window")
+            .child(left_pane)
+            .child(detail_pane)
+            .on_command(REVEAL, move |w| {
+                let Some(port) = w.scroll_port(CONTENT) else {
+                    return;
+                };
+                let offset = w
+                    .get(nav.target)
+                    .and_then(|target| {
+                        Some((
+                            w.named_bounds(target)?,
+                            w.named_bounds(CONTENT)?,
+                            w.scroll_offset_at(port)?,
+                        ))
+                    })
+                    .map_or(0., |(row, view, current)| {
+                        (row.y - view.y + current.y - SPACE_12 as f32).max(0.)
+                    });
+                w.scroll_to(port, Vec2::new(0., offset));
+            }),
+    )
 }
 
 #[ui]

@@ -441,7 +441,7 @@ fn choice_menu(
                 }));
             floating_panel(
                 &format!("{id}-menu"),
-                theme,
+                theme.style,
                 FloatingMaterial::Regular,
                 body,
             )

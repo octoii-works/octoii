@@ -7,7 +7,7 @@ use octara_kit::{headless::RovingFocus, icons, search_field, switch, theme::part
 
 use super::{
     icons::{IconState, PhosphorIcon, icon},
-    theme::DANGER_ACTION_LABEL,
+    theme::{DANGER_ACTION_LABEL, SEGMENT_ACTIVE},
     tokens::{CHROME_CURSOR, MOBILE_CONTROL_HEIGHT, TEXT_CURSOR},
 };
 
@@ -219,8 +219,14 @@ pub fn segmented_pill(
                 .foreground(ColorToken::LabelSecondary)
                 .hover(|p| p.background(ColorToken::FillHover))
                 .for_state(State::CHECKED, |p| {
-                    p.background(ColorToken::FillSelected)
+                    p.background(SEGMENT_ACTIVE)
                         .foreground(ColorToken::Label)
+                        .shadow(Shadows::custom([BoxShadow::new(
+                            0.0,
+                            1.0,
+                            Color::BLACK.with_alpha(0.08),
+                        )
+                        .blur_radius(2.0)]))
                 })
                 .pressed(|p| p.background(ColorToken::FillPressed))
                 .for_input_mode(InputMode::Touch, |p| p.min_height(MOBILE_CONTROL_HEIGHT))
@@ -281,8 +287,14 @@ pub(crate) fn segmented_pill_custom(
                 .foreground(ColorToken::LabelSecondary)
                 .hover(|p| p.background(ColorToken::FillHover))
                 .for_state(State::CHECKED, |p| {
-                    p.background(ColorToken::FillSelected)
+                    p.background(SEGMENT_ACTIVE)
                         .foreground(ColorToken::Label)
+                        .shadow(Shadows::custom([BoxShadow::new(
+                            0.0,
+                            1.0,
+                            Color::BLACK.with_alpha(0.08),
+                        )
+                        .blur_radius(2.0)]))
                 })
                 .pressed(|p| p.background(ColorToken::FillPressed))
                 .for_input_mode(InputMode::Touch, |p| p.min_height(MOBILE_CONTROL_HEIGHT))
