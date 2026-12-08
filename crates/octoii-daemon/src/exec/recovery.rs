@@ -248,13 +248,6 @@ impl ExecContext {
         } else {
             None
         };
-        if self.kernel.proc(instance)? != *record
-            || self.kernel.is_stopping(instance)
-            || self.executions.driver(instance, |driver| driver.is_some())
-        {
-            return Err(GateError::StaleInstance.into());
-        }
-        self.ensure_session_writer(record.session_id)?;
         let request = SpawnRequest {
             kind: ProcKind::Agent,
             driver: DriverKind::Builtin,
@@ -263,6 +256,17 @@ impl ExecContext {
             requirements: self.kernel.policy(instance)?.requirements,
             ..SpawnRequest::default()
         };
+        let context = self
+            .store
+            .agent_context(record.session_id, instance)
+            .await?;
+        if self.kernel.proc(instance)? != *record
+            || self.kernel.is_stopping(instance)
+            || self.executions.driver(instance, |driver| driver.is_some())
+        {
+            return Err(GateError::StaleInstance.into());
+        }
+        self.ensure_session_writer(record.session_id)?;
         let launch = drivers::prepare(
             self.models.as_ref(),
             #[cfg(feature = "harnesses")]
@@ -283,6 +287,7 @@ impl ExecContext {
                     ..DriverAdmission::default()
                 },
                 drivers::Continuation::default(),
+                context,
                 #[cfg(feature = "harnesses")]
                 None,
             ),

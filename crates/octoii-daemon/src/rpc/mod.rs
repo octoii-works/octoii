@@ -77,7 +77,18 @@ impl RpcServer {
             Self::serve_local(listener, runtime.clone(), stopping.clone()),
             Self::serve_exec(&exec, runtime.clone(), stopping.clone()),
             Self::serve_config(runtime.clone(), stopping.clone()),
-            Self::serve_automation(runtime.clone(), stopping),
+            Self::serve_automation(runtime.clone(), stopping.clone()),
+            async {
+                crate::synced_home::serve(
+                    runtime.state.profile_root.clone(),
+                    octoii_storage::HostId(runtime.kernel.host().0),
+                    runtime.clock.clone(),
+                    runtime.store.clone(),
+                    stopping,
+                )
+                .await;
+                Ok(())
+            },
         );
         let closed = commands.close().await.map_err(service_error);
         exec.close().await;

@@ -33,6 +33,7 @@ use {
 };
 
 mod actor;
+mod agent_context;
 pub(crate) use actor::{ExecReplicasHandle, StoreActor};
 pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
@@ -56,6 +57,7 @@ mod preferences;
 pub(crate) mod records;
 mod roster_revocation;
 mod sessions;
+mod synced_home;
 pub(crate) use exec_receipts::RemoteExitProjection;
 pub(crate) use sessions::SessionProcs;
 pub(crate) mod exec_authority;

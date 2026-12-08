@@ -43,11 +43,23 @@ pub const PTY_SNAPSHOT_WINDOW_KEY: &[u8] = b"pty-snapshot-window";
 pub const EXEC_LAUNCH_PREFIX: &[u8] = b"exec/launch/";
 pub const EXEC_EXIT_PREFIX: &[u8] = b"exec/exit/";
 pub const HOST_CATALOG_PREFIX: &[u8] = b"mesh/v1/hosts/";
+pub const USER_FILE_PREFIX: &[u8] = b"files/v1/";
 pub const PREFERENCES_KEY: &[u8] = b"octoii/preferences/v1";
 pub const PROVIDER_KEY_PREFIX: &[u8] = b"octoii/provider-key/v1/";
 pub const DRIVER_STATE_PREFIX: &[u8] = b"state/";
 pub const DRIVER_CHECKPOINT_PREFIX: &[u8] = b"ckpt/";
 pub const DRIVER_ASSISTANT_STATE_KEY: &[u8] = b"state/assistant";
+
+pub fn user_file_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\0', '\\']))
+}
+
+pub fn user_file_key(path: &str) -> Option<Bytes> {
+    user_file_path(path).then(|| [USER_FILE_PREFIX, path.as_bytes()].concat().into())
+}
 
 /// The synchronized keys permitted in a Session. Detached Inbox keys belong to `InboxStore`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

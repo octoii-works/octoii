@@ -1,20 +1,20 @@
 //! Read-only configuration publication. Files are checked before exchanging a snapshot.
 
 mod actions;
-mod files;
 
 pub(crate) use actions::{ActionOrigin, ActiveActions};
 
 use std::{
     cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
+    io,
     path::{Path, PathBuf},
     rc::Rc,
 };
 
 use octoii_core::{GateError, HostId, WorkspaceId, WorkspaceIdentity, WorkspaceRegistration};
 use octoii_protocol::{
-    config::{McpServer, OctoiiConfig},
+    config::{MAX_CONFIG_BYTES, McpServer, OctoiiConfig},
     config_rpc::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot, WorkspaceConfigReview},
 };
 use tokio::sync::broadcast;
@@ -26,10 +26,10 @@ use crate::{
     exec::Result,
     kernel_auth::{KernelAuth, config_policy::ConfigPolicy},
     store::{StoreActor, WorkspaceConfigApproval},
+    synced_home::Layer,
 };
 
 const PROFILE_PATH: &str = "octoii.jsonc";
-const WORKSPACE_PATH: &str = ".octoii/octoii.jsonc";
 
 #[derive(Clone)]
 pub(crate) struct ConfigLoader(Rc<Loader>);
@@ -373,7 +373,39 @@ impl ConfigLoader {
     }
 
     async fn read_profile(&self) -> CheckedResult<Checked> {
-        read_checked(self.0.directory.clone(), self.0.identity, PROFILE_PATH).await
+        let root = self.0.directory.clone();
+        let identity = self.0.identity;
+        tokio::task::spawn_blocking(move || {
+            let (shared, local) = Layer::profile(&root, Some(identity)).map_err(config_io)?;
+            let local = config_bytes(Some(&local))?;
+            let shared = config_bytes(shared.as_ref())?;
+            verify_config_root(&root, identity)?;
+            let local = checked_source(local.as_deref().map(Vec::as_slice))?;
+            let Some(shared) = shared else {
+                return Ok(local);
+            };
+            let shared = checked_source(Some(&shared))?;
+            let mut config = shared.config;
+            config.policy = config
+                .policy
+                .restrict(&local.config.policy)
+                .map_err(|error| diagnostic(&error.to_string()))?;
+            override_actions(&mut config, &local.config);
+            config.schema = local.config.schema.or(config.schema);
+            config
+                .validate()
+                .map_err(|error| diagnostic(&error.to_string()))?;
+            let digest = blake3::Hasher::new_derive_key("octoii/v1/layered-profile-config")
+                .update(&shared.digest)
+                .update(&local.digest)
+                .finalize();
+            Ok(Checked {
+                config,
+                digest: *digest.as_bytes(),
+            })
+        })
+        .await
+        .map_err(|_| diagnostic("configuration reader stopped"))?
     }
 }
 
@@ -408,32 +440,56 @@ fn rejected(diagnostic: ConfigDiagnostic) -> DaemonError {
 }
 
 async fn read_workspace(scope: &WorkspaceRegistration) -> CheckedResult<Checked> {
-    read_checked(scope.root.clone(), scope.identity, WORKSPACE_PATH).await
-}
-
-async fn read_checked(
-    root: PathBuf,
-    identity: WorkspaceIdentity,
-    relative: &'static str,
-) -> CheckedResult<Checked> {
+    let scope = scope.clone();
     tokio::task::spawn_blocking(move || {
-        let raw = files::read(&root, identity, Path::new(relative))?;
-        let mut digest = blake3::Hasher::new_derive_key("octoii/v1/config-source");
-        let config = if let Some(raw) = raw {
-            digest.update(&[1]);
-            digest.update(&raw);
-            parse_checked(&raw)?
-        } else {
-            digest.update(&[0]);
-            OctoiiConfig::default()
-        };
-        Ok(Checked {
-            config,
-            digest: *digest.finalize().as_bytes(),
-        })
+        let repo = Layer::workspace(&scope).map_err(config_io)?;
+        let raw = config_bytes(repo.as_ref())?;
+        verify_config_root(&scope.root, scope.identity)?;
+        checked_source(raw.as_deref().map(Vec::as_slice))
     })
     .await
     .map_err(|_| diagnostic("configuration reader stopped"))?
+}
+
+fn config_bytes(layer: Option<&Layer>) -> CheckedResult<Option<zeroize::Zeroizing<Vec<u8>>>> {
+    layer
+        .map(|layer| layer.read(PROFILE_PATH, MAX_CONFIG_BYTES))
+        .transpose()
+        .map(Option::flatten)
+        .map_err(config_io)
+}
+
+fn verify_config_root(root: &Path, expected: WorkspaceIdentity) -> CheckedResult<()> {
+    if crate::platform::workspace::workspace_identity(root).map_err(config_io)? != expected {
+        return Err(config_io(io::ErrorKind::PermissionDenied.into()));
+    }
+    Ok(())
+}
+
+fn config_io(error: io::Error) -> ConfigDiagnostic {
+    diagnostic(match error.kind() {
+        io::ErrorKind::InvalidData => "configuration exceeds its byte limit",
+        io::ErrorKind::PermissionDenied => {
+            "configuration path, ownership, or workspace identity is unsafe"
+        }
+        _ => "could not read the configuration",
+    })
+}
+
+fn checked_source(raw: Option<&[u8]>) -> CheckedResult<Checked> {
+    let mut digest = blake3::Hasher::new_derive_key("octoii/v1/config-source");
+    let config = if let Some(raw) = raw {
+        digest.update(&[1]);
+        digest.update(raw);
+        parse_checked(raw)?
+    } else {
+        digest.update(&[0]);
+        OctoiiConfig::default()
+    };
+    Ok(Checked {
+        config,
+        digest: *digest.finalize().as_bytes(),
+    })
 }
 
 fn scope_digest(
@@ -569,21 +625,27 @@ fn workspace_config(
         .map_err(|error| diagnostic(&error.to_string()))?;
 
     let mut activated = config.clone();
-    activated.mcp.extend(repo.mcp.clone());
-    let mut triggers: BTreeMap<_, _> = activated
-        .triggers
-        .into_iter()
-        .map(|trigger| (trigger.id.clone(), trigger))
-        .collect();
-    for trigger in &repo.triggers {
-        triggers.insert(trigger.id.clone(), trigger.clone());
-    }
-    activated.triggers = triggers.into_values().collect();
+    override_actions(&mut activated, repo);
     activated
         .validate()
         .map_err(|error| diagnostic(&error.to_string()))?;
 
     Ok((config, activated))
+}
+
+fn override_actions(config: &mut OctoiiConfig, overlay: &OctoiiConfig) {
+    config.mcp.extend(overlay.mcp.clone());
+    let mut triggers: BTreeMap<_, _> = std::mem::take(&mut config.triggers)
+        .into_iter()
+        .map(|trigger| (trigger.id.clone(), trigger))
+        .collect();
+    triggers.extend(
+        overlay
+            .triggers
+            .iter()
+            .map(|trigger| (trigger.id.clone(), trigger.clone())),
+    );
+    config.triggers = triggers.into_values().collect();
 }
 
 fn has_actions(config: &OctoiiConfig) -> bool {

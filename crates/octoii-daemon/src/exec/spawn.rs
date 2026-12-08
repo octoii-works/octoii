@@ -64,7 +64,7 @@ impl ExecContext {
             {
                 return Err(GateError::StaleWorkspace.into());
             }
-            super::profiles::resolve(&profile, &checkout.root, human, spec)
+            super::profiles::resolve(&profile, &checkout, human, spec)
         })
         .await
         .map_err(host_error)??;
@@ -309,6 +309,14 @@ impl ExecContext {
             } else {
                 registered.clone()
             };
+            let context = self.load_agent_context(&request, &checkout).await?;
+            let context = if launch.is_some() {
+                self.store
+                    .freeze_agent_context(session, instance, context)
+                    .await?
+            } else {
+                context
+            };
             self.check_start(
                 principal,
                 entrance,
@@ -367,6 +375,7 @@ impl ExecContext {
                         checkout,
                         admission,
                         continuation,
+                        context,
                         #[cfg(feature = "harnesses")]
                         mcp,
                     ),
@@ -399,7 +408,15 @@ impl ExecContext {
                 // No managed credentials may reach a program whose display is published.
                 None
             } else {
-                make_injection(principal, &record, &request, socket, now_ms, &mut launch)?
+                make_injection(
+                    principal,
+                    &record,
+                    &request,
+                    socket,
+                    now_ms,
+                    &mut launch,
+                    &context.prompt(),
+                )?
             };
             let registration = credential
                 .as_ref()

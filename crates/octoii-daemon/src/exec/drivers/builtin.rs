@@ -26,6 +26,7 @@ const MAX_TOOL_CALLS: usize = 16;
 
 pub(crate) struct BuiltinSession {
     model: BuiltinModel,
+    frozen_context: String,
 }
 
 impl BuiltinSession {
@@ -34,11 +35,15 @@ impl BuiltinSession {
         default_model: Option<String>,
         role_model: Option<&str>,
         stored_key: Option<ProviderKey>,
+        frozen_context: String,
     ) -> Result<Self, DaemonError> {
         let model = BuiltinModel::open_with_key(models, default_model, role_model, stored_key)
             .await
             .map_err(host_error)?;
-        Ok(Self { model })
+        Ok(Self {
+            model,
+            frozen_context,
+        })
     }
 
     pub(crate) fn caps() -> DriverCaps {
@@ -125,6 +130,7 @@ impl BuiltinSession {
                 }
                 response = self.model.complete_with_files(
                     "You are Octoii, a local-first personal assistant.".into(),
+                    &self.frozen_context,
                     messages.clone(),
                     tool_gateway::declarations(),
                     files.clone(),

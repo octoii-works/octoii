@@ -115,6 +115,70 @@ async fn human(runtime: &ProcManager, call: Syscall) -> Result<SyscallReply> {
     runtime.call(&CallerPrincipal::human_root(), call).await
 }
 
+#[test]
+fn synced_home_config_is_overlaid_before_workspace_review() {
+    use serde_json::{Value, json};
+
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(None).await;
+        let profile = fixture._directory.path();
+        fs::create_dir(profile.join("home")).unwrap();
+        let server = |command: &str| json!({"transport":"stdio", "command":command});
+        let trigger = |interval: &str| json!({"id":"common","on":interval,"proc":{"kind":"command","program":"/bin/true"}});
+        fs::write(
+            profile.join("home/octoii.jsonc"),
+            json!({
+                "version":1, "mcp":{"common":server("/bin/echo"),"shared":server("/bin/false")},
+                "triggers":[trigger("interval:60s")],
+                "policy":{"max_access_mode":"ask", "deny_tools":[{"tool":"proc.read"}]}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let local = json!({
+            "version":1, "mcp":{"common":server("/bin/true")}, "triggers":[trigger("interval:120s")],
+            "policy":{"max_access_mode":"read_only", "deny_tools":[{"tool":"proc.spawn"}]}
+        });
+        fs::write(profile.join("octoii.jsonc"), local.to_string()).unwrap();
+        fixture
+            .config(ConfigRequest::Reload { workspace: None })
+            .await
+            .unwrap();
+        fs::write(
+            &fixture.repo,
+            json!({"version":1,"mcp":{"common":server("/bin/pwd")}}).to_string(),
+        )
+        .unwrap();
+        let checked = fixture
+            .config(ConfigRequest::Check {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        let effective: Value = serde_json::from_str(&checked.effective_json).unwrap();
+        let pending: Value =
+            serde_json::from_str(&checked.pending.unwrap().candidate_json).unwrap();
+        assert_eq!(effective["mcp"]["common"]["command"], "/bin/true");
+        assert_eq!(effective["mcp"]["shared"]["command"], "/bin/false");
+        assert_eq!(pending["mcp"]["common"]["command"], "/bin/pwd");
+        assert_eq!(effective["triggers"][0]["on"], "interval:120000ms");
+        assert_eq!(effective["policy"]["max_access_mode"], "read_only");
+        let denies = effective["policy"]["deny_tools"].as_array().unwrap();
+        assert!(denies.iter().any(|rule| rule["tool"] == "proc.read"));
+        assert!(denies.iter().any(|rule| rule["tool"] == "proc.spawn"));
+        let mut wider = local;
+        wider["policy"]["max_access_mode"] = json!("full");
+        fs::write(profile.join("octoii.jsonc"), wider.to_string()).unwrap();
+        assert!(
+            fixture
+                .config(ConfigRequest::Check { workspace: None })
+                .await
+                .is_err()
+        );
+        fixture.runtime.shutdown_store().await.unwrap();
+    });
+}
+
 fn command(path: &str, access_mode: AccessMode) -> SpawnRequest {
     SpawnRequest {
         program: path.into(),

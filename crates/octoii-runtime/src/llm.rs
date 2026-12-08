@@ -71,6 +71,7 @@ pub struct LlmRequest {
     pub model: String,
     pub reasoning: Option<ReasoningEffort>,
     pub system: String,
+    pub frozen_context: String,
     pub messages: Vec<LlmMessage>,
     pub tools: Vec<ToolDeclaration>,
     pub max_output_tokens: u32,
@@ -86,7 +87,7 @@ fn provider_tool_name(name: String) -> String {
 
 impl LlmRequest {
     pub fn vocabulary(self) -> Request {
-        let instructions = if self
+        let mut instructions = if self
             .tools
             .iter()
             .any(|tool| tool.name == "execute" && tool.invocation == ToolInvocation::Direct)
@@ -95,6 +96,10 @@ impl LlmRequest {
         } else {
             self.system
         };
+        if !self.frozen_context.is_empty() {
+            instructions.push_str("\n\n");
+            instructions.push_str(&self.frozen_context);
+        }
         let mut input = Vec::new();
         for message in self.messages {
             match message {
@@ -373,6 +378,39 @@ mod tests {
     };
     use serde_json::json;
 
+    #[test]
+    fn frozen_context_appends_after_the_static_instruction_and_tool_prefix() {
+        use octoii_core::declarations::{ToolExposure, ToolSource};
+
+        let request = LlmRequest {
+            model: "fixture".into(),
+            reasoning: None,
+            system: "Static instructions".into(),
+            frozen_context: "Skill\n\nStartup context".into(),
+            messages: Vec::new(),
+            tools: vec![ToolDeclaration {
+                name: "execute".into(),
+                description: "Run code".into(),
+                input_schema: json!({}),
+                output_schema: json!({}),
+                exposure: ToolExposure::Platform,
+                invocation: ToolInvocation::Direct,
+                source: ToolSource::Native,
+            }],
+            max_output_tokens: 128,
+        };
+        let mut base = request.clone();
+        base.frozen_context.clear();
+        let base = base.vocabulary().instructions.unwrap();
+        let first_turn = request.clone().vocabulary().instructions.unwrap();
+        assert_eq!(first_turn, format!("{base}\n\nSkill\n\nStartup context"));
+        let mut next_turn = request;
+        next_turn
+            .messages
+            .push(LlmMessage::User("new content".into()));
+        assert_eq!(next_turn.vocabulary().instructions.unwrap(), first_turn);
+    }
+
     #[tokio::test]
     async fn multimodal_vocabulary_catalogue_and_streaming_transport() {
         let transport = Arc::new(MockTransport::default());
@@ -416,6 +454,7 @@ mod tests {
             model: model.reference(),
             reasoning: None,
             system: "System".into(),
+            frozen_context: String::new(),
             messages: vec![LlmMessage::Content(vec![
                 InputContent::text("Inspect"),
                 InputContent::InputImage {

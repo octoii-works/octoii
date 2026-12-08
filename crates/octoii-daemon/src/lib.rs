@@ -34,6 +34,8 @@ mod service;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod store;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod synced_home;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod worktree;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use exec::drivers::run_term_holder_entry;

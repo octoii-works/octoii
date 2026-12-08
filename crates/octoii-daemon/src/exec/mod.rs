@@ -852,6 +852,50 @@ impl HeldTerminal {
     }
 }
 
+impl ExecContext {
+    async fn load_agent_context(
+        &self,
+        request: &SpawnRequest,
+        workspace: &WorkspaceRegistration,
+    ) -> Result<octoii_storage::AgentContext> {
+        if request.kind != ProcKind::Agent {
+            return Ok(octoii_storage::AgentContext::default());
+        }
+        let role = request
+            .resolved_role
+            .as_ref()
+            .map_or("", |role| role.prompt.as_str());
+        let mut instructions = if request.skill_prompt == octoii_core::SkillPrompt::Default {
+            let profile = self.profile_root.clone();
+            let workspace = workspace.clone();
+            tokio::task::spawn_blocking(move || {
+                crate::synced_home::skill_prompt(&profile, &workspace)
+            })
+            .await
+            .map_err(host_error)?
+            .map_err(host_error)?
+        } else {
+            String::new()
+        };
+        // Preserve the role when a PTY would exceed the single-variable size limit.
+        if matches!(request.driver, DriverKind::Pty { .. })
+            && instructions.len() + role.len() + 1024 > 128 * 1024
+        {
+            instructions.clear();
+        }
+        if !role.is_empty() {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(role);
+        }
+        Ok(octoii_storage::AgentContext {
+            instructions,
+            startup_context: String::new(),
+        })
+    }
+}
+
 fn make_injection(
     principal: &CallerPrincipal,
     record: &ProcRecord,
@@ -859,6 +903,7 @@ fn make_injection(
     socket: &Path,
     now_ms: u64,
     launch: &mut octoii_term::TermSpawnSpec,
+    context: &str,
 ) -> Result<Option<ProcCredentialRecord>> {
     if record.kind != ProcKind::Agent {
         return Ok(None);
@@ -888,18 +933,11 @@ fn make_injection(
             .with(|value| OsString::from(value.as_str())),
     );
     let skill = request.skill_prompt.assemble(&record.budget);
-    let role_prompt = request
-        .resolved_role
-        .as_ref()
-        .map(|role| role.prompt.as_str());
-    let prompt = [
-        skill.as_deref(),
-        role_prompt.filter(|prompt| !prompt.is_empty()),
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join("\n\n");
+    let prompt = [skill.as_deref(), (!context.is_empty()).then_some(context)]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
     if !prompt.is_empty() {
         launch
             .env

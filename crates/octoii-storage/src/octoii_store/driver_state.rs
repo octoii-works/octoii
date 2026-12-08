@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::{DaemonWriter, OctoiiStore, Volume, invalid_operation};
-use crate::codec::{RecordSchema, families};
+use crate::codec::{RecordFamily, RecordSchema, VersionedRecord, families};
 use crate::keys::{
     DRIVER_ASSISTANT_STATE_KEY, DRIVER_CHECKPOINT_PREFIX, DRIVER_STATE_PREFIX, StoreKey,
 };
@@ -23,6 +23,26 @@ struct StateRow {
 }
 
 type DriverState = BTreeMap<Bytes, StateRow>;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentContext {
+    pub instructions: String,
+    pub startup_context: String,
+}
+
+impl VersionedRecord for AgentContext {
+    const FAMILY: RecordFamily = families::AGENT_CONTEXT;
+}
+
+impl AgentContext {
+    pub fn prompt(&self) -> String {
+        [self.instructions.as_str(), self.startup_context.as_str()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    }
+}
 
 impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
     /// Capture Builtin's private state and retain its attachment edges in one CAS.

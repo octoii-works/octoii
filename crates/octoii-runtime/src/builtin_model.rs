@@ -204,13 +204,14 @@ impl BuiltinModel {
         tools: Vec<ToolDeclaration>,
         on_text: impl FnMut(TextKind, String),
     ) -> Result<LlmResponse> {
-        self.complete_with_files(system, messages, tools, None, on_text)
+        self.complete_with_files(system, "", messages, tools, None, on_text)
             .await
     }
 
     pub async fn complete_with_files(
         &self,
         system: String,
+        frozen_context: &str,
         messages: Vec<LlmMessage>,
         tools: Vec<ToolDeclaration>,
         files: Option<Arc<dyn Files>>,
@@ -232,6 +233,7 @@ impl BuiltinModel {
                     model: reference.clone(),
                     reasoning: effort,
                     system,
+                    frozen_context: frozen_context.to_owned(),
                     messages,
                     tools,
                     max_output_tokens: 4096,

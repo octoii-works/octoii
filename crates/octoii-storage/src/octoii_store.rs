@@ -15,6 +15,7 @@ mod delivery;
 mod driver_state;
 mod orchestration;
 pub use delivery::{Alarm, OutboxMessage};
+pub use driver_state::AgentContext;
 pub use orchestration::{
     MAX_MAILBOX_PENDING, MailboxAppend, MailboxRecord, OrchestrationBatch, WorktreeIdentity,
     WorktreeLease, WorktreeLeaseState,

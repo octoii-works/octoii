@@ -450,6 +450,7 @@ pub(crate) struct StructuredLaunch {
     request: SpawnRequest,
     workspace: WorkspaceRegistration,
     continuation: Continuation,
+    context: octoii_storage::AgentContext,
     #[cfg(feature = "harnesses")]
     admission: DriverAdmission,
     #[cfg(feature = "harnesses")]
@@ -482,23 +483,24 @@ impl ProcDriver for Launch {
             ))
         });
         let StructuredLaunch {
+            #[cfg(feature = "harnesses")]
             request,
             workspace,
             continuation,
+            context,
             #[cfg(feature = "harnesses")]
             admission,
             #[cfg(feature = "harnesses")]
             mcp,
+            ..
         } = launch;
         if crate::platform::workspace::workspace_identity(&workspace.root).map_err(host_error)?
             != workspace.identity
         {
             return Err(GateError::StaleWorkspace.into());
         }
-        let role = request.resolved_role.as_deref();
-        let role_prompt = role
-            .filter(|role| !role.prompt.is_empty())
-            .map(|role| role.prompt.clone());
+        let prompt = context.prompt();
+        let role_prompt = (!prompt.is_empty()).then_some(prompt);
         match self {
             Launch::Builtin {
                 models,
@@ -508,7 +510,13 @@ impl ProcDriver for Launch {
             } => {
                 let session = tokio::time::timeout(
                     SESSION_TIMEOUT,
-                    BuiltinSession::open(models, default_model, role_model.as_deref(), stored_key),
+                    BuiltinSession::open(
+                        models,
+                        default_model,
+                        role_model.as_deref(),
+                        stored_key,
+                        role_prompt.unwrap_or_default(),
+                    ),
                 )
                 .await
                 .map_err(host_error)??;
@@ -521,7 +529,7 @@ impl ProcDriver for Launch {
                         native_session_id: None,
                         handoff: continuation.handoff,
                         first_turn: true,
-                        role_prompt,
+                        role_prompt: None,
                         #[cfg(feature = "harnesses")]
                         restart: None,
                     },
@@ -588,6 +596,7 @@ pub(super) fn start(
     workspace: WorkspaceRegistration,
     admission: DriverAdmission,
     continuation: Continuation,
+    context: octoii_storage::AgentContext,
     #[cfg(feature = "harnesses")] mcp: Option<octoii_harness_core::McpStdio>,
 ) -> StructuredProc {
     let input = request.initial_input.take();
@@ -597,6 +606,7 @@ pub(super) fn start(
                 request,
                 workspace,
                 continuation,
+                context,
                 #[cfg(feature = "harnesses")]
                 admission,
                 #[cfg(feature = "harnesses")]
