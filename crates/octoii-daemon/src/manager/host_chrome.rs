@@ -10,12 +10,12 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use octoii_client::browser::{BrowserUpload, MAX_BROWSER_UPLOAD_BYTES};
 use octoii_core::browser::{
     BrowserColorScheme, BrowserDiagnostic, BrowserDiagnosticKind, BrowserError, BrowserModifier,
     BrowserOp, BrowserTarget, BrowserViewport, PageElement, PageState, PageView,
     normalize_http_url,
 };
+use octoii_protocol::browser::{BrowserUpload, MAX_BROWSER_UPLOAD_BYTES};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

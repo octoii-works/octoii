@@ -8,6 +8,7 @@ mod daemon_launch;
 #[cfg(unix)]
 mod hub_transport;
 pub mod lifecycle;
+pub mod llm;
 pub mod profile;
 #[cfg(unix)]
 pub use daemon_launch::ensure_daemon;

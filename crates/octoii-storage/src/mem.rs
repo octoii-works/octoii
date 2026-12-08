@@ -1,16 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::marker::PhantomData;
 use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use bytes::Bytes;
 use futures_util::stream;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tokio::sync::broadcast;
 
 use crate::error::{FenceState, IntegrityKind, PreconditionKind, StoreError, UnsupportedOperation};
-use crate::local::Disk;
 use crate::volume::*;
 
 const CURSOR_HISTORY: usize = 256;
@@ -20,36 +18,23 @@ const INBOX_BYTE_LIMIT: usize = 4 * 1024 * 1024;
 const INBOX_PREFIX: &[u8] = b"_inbox/";
 
 type Result<T> = std::result::Result<T, StoreError>;
-pub(crate) type Clock = Arc<dyn Fn() -> HlcTimestamp + Send + Sync>;
+type Clock = Arc<dyn Fn() -> HlcTimestamp + Send + Sync>;
 
 /// A deterministic backend for local tests and multi-principal simulations.
-pub type MemVolumeStore = Store<Memory>;
-
-#[doc(hidden)]
-pub enum Memory {}
-
-/// Shared storage transactions for the memory and local-file backends.
-pub struct Store<K> {
+#[derive(Clone)]
+pub struct MemVolumeStore {
     engine: Arc<Mutex<Engine>>,
     host: HostId,
     clock: Clock,
-    kind: PhantomData<K>,
-}
-
-impl<K> Clone for Store<K> {
-    fn clone(&self) -> Self {
-        Self {
-            engine: Arc::clone(&self.engine),
-            host: self.host,
-            clock: Arc::clone(&self.clock),
-            kind: PhantomData,
-        }
-    }
 }
 
 impl MemVolumeStore {
     pub fn new(host: HostId, clock: impl Fn() -> HlcTimestamp + Send + Sync + 'static) -> Self {
-        Self::from_image(host, Arc::new(clock), Image::default(), None)
+        Self {
+            engine: Arc::new(Mutex::new(Engine::default())),
+            host,
+            clock: Arc::new(clock),
+        }
     }
 
     /// Shares the simulated volumes with a different authorized host.
@@ -70,44 +55,10 @@ impl MemVolumeStore {
         self.lock()?.fail_next = true;
         Ok(())
     }
-}
-
-impl<K> Store<K> {
-    pub(crate) fn from_image(host: HostId, clock: Clock, image: Image, disk: Option<Disk>) -> Self {
-        let open = image
-            .volumes
-            .iter()
-            .map(|(&id, volume)| (id, Arc::new(AtomicBool::new(volume.tombstoned))))
-            .collect();
-        Self {
-            engine: Arc::new(Mutex::new(Engine {
-                image,
-                disk,
-                open,
-                watch: BTreeMap::new(),
-                snapshots: Vec::new(),
-                staged: BTreeMap::new(),
-                fail_next: false,
-                uncertain: false,
-            })),
-            host,
-            clock,
-            kind: PhantomData,
-        }
-    }
-
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Engine>> {
-        let engine = self
-            .engine
+        self.engine
             .lock()
-            .map_err(|_| persistence("lock", "volume state lock poisoned"))?;
-        if engine.uncertain {
-            return Err(persistence(
-                "open",
-                "publication is uncertain; reopen the local store",
-            ));
-        }
-        Ok(engine)
+            .map_err(|_| persistence("lock", "volume state lock poisoned"))
     }
 
     fn with_volume<T>(
@@ -156,20 +107,19 @@ impl<K> Store<K> {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub(crate) struct Image {
+#[derive(Clone, Default)]
+struct Image {
     volumes: BTreeMap<VolumeId, Arc<Volume>>,
 }
 
+#[derive(Default)]
 struct Engine {
     image: Image,
-    disk: Option<Disk>,
     open: BTreeMap<VolumeId, Arc<AtomicBool>>,
     watch: BTreeMap<VolumeId, broadcast::Sender<WatchEvent>>,
     snapshots: Vec<(VolumeId, Weak<Volume>)>,
     staged: BTreeMap<(VolumeId, BlobRef), Stage>,
     fail_next: bool,
-    uncertain: bool,
 }
 
 struct Stage {
@@ -190,13 +140,9 @@ impl Engine {
 
     fn publish(&mut self, image: Image) -> Result<()> {
         if std::mem::take(&mut self.fail_next) {
-            return Err(StoreError::InjectedFault);
-        }
-        if let Some(disk) = &self.disk
-            && let Err(failure) = disk.save(&image)
-        {
-            self.uncertain = failure.uncertain;
-            return Err(failure.error);
+            return Err(StoreError::Transient {
+                detail: "injected test publication fault".into(),
+            });
         }
         self.image = image;
         Ok(())
@@ -223,7 +169,7 @@ impl Engine {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 struct Volume {
     spec: VolumeSpec,
     cursor: Cursor,
@@ -239,13 +185,13 @@ struct Volume {
     seen: BTreeMap<(HostId, [u8; 16]), [u8; 32]>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 struct Row {
     value: Bytes,
     blobs: Vec<BlobRef>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize)]
 struct ArchiveSegment {
     start: u64,
     end: u64,
@@ -507,7 +453,7 @@ fn archive_position<'a, 'key>(
         .ok_or_else(|| invalid("invalid fixed-width archive key"))
 }
 
-pub(crate) fn persistence(operation: &str, detail: impl ToString) -> StoreError {
+fn persistence(operation: &str, detail: impl ToString) -> StoreError {
     StoreError::Persistence {
         operation: operation.into(),
         detail: detail.to_string(),
@@ -813,7 +759,7 @@ fn sequence(key: &[u8]) -> Result<u64> {
         .ok_or_else(|| invalid("invalid archive sequence"))
 }
 
-impl<K> VolumeReader for Store<K> {
+impl VolumeReader for MemVolumeStore {
     type View = StoreReadView;
 
     fn open_view(&self, volume: VolumeId) -> LocalFuture<'_, Result<Self::View>> {
@@ -1124,7 +1070,7 @@ impl ReadView for StoreReadView {
     }
 }
 
-impl<K> VolumeWriter for Store<K> {
+impl VolumeWriter for MemVolumeStore {
     fn lease_time<'a>(&'a self, lease: &'a LeaseGuard) -> LocalFuture<'a, Result<HlcTimestamp>> {
         Box::pin(async move {
             let clock = (self.clock)();
@@ -1185,7 +1131,7 @@ impl<K> VolumeWriter for Store<K> {
     }
 }
 
-impl<K> InboxStore for Store<K> {
+impl InboxStore for MemVolumeStore {
     fn enqueue(
         &self,
         volume: VolumeId,
@@ -1214,7 +1160,7 @@ impl<K> InboxStore for Store<K> {
     }
 }
 
-impl<K> BlobStaging for Store<K> {
+impl BlobStaging for MemVolumeStore {
     fn stage_blob(&self, volume: VolumeId, data: Bytes) -> LocalFuture<'_, Result<StagedBlob>> {
         Box::pin(async move {
             let mut engine = self.lock()?;
@@ -1243,7 +1189,7 @@ impl<K> BlobStaging for Store<K> {
     }
 }
 
-impl<K> VolumeAdmin for Store<K> {
+impl VolumeAdmin for MemVolumeStore {
     fn open_volume(&self, spec: VolumeSpec) -> LocalFuture<'_, Result<()>> {
         Box::pin(async move {
             let mut engine = self.lock()?;
@@ -1256,9 +1202,6 @@ impl<K> VolumeAdmin for Store<K> {
                         "volume already opened with a different specification",
                     ))
                 };
-            }
-            if engine.disk.is_some() && spec.privacy == VolumePrivacy::Strict {
-                return Err(unsupported(UnsupportedOperation::StrictVolume));
             }
             let id = spec.id;
             let mut image = engine.image.clone();
@@ -1527,7 +1470,9 @@ mod tests {
             store
                 .commit(&lease, Some(initial.cursor()), vec![put(Vec::new())])
                 .await,
-            Err(StoreError::InjectedFault)
+            Err(StoreError::Transient {
+                detail: "injected test publication fault".into()
+            })
         );
         assert!(matches!(
             store.advance(VOLUME, initial.cursor()).await.unwrap(),

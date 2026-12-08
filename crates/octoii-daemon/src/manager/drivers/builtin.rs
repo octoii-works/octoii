@@ -1,16 +1,16 @@
+use crate::error::DaemonError;
 use std::sync::Arc;
 
 use octoii_ai::models::Models;
-use octoii_client::rpc::RpcError;
-use octoii_core::{
-    llm::{Files, InputContent, LlmMessage},
-    settings::ProviderKey,
-    {
+use octoii_runtime::BuiltinModel;
+use {
+    octoii_core::{
         DriverCaps, EntryBody, EntryId, ExecState, FinishedRun, MessageRole, NoticeKind,
         ProcAction, RunBuffer, StatusEntry, TextKind,
     },
+    octoii_protocol::settings::ProviderKey,
+    octoii_runtime::llm::{Files, InputContent, LlmMessage},
 };
-use octoii_runtime::BuiltinModel;
 
 use super::Turn;
 use tokio::sync::watch;
@@ -34,7 +34,7 @@ impl BuiltinSession {
         default_model: Option<String>,
         role_model: Option<&str>,
         stored_key: Option<ProviderKey>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, DaemonError> {
         let model = BuiltinModel::open_with_key(models, default_model, role_model, stored_key)
             .await
             .map_err(host_error)?;

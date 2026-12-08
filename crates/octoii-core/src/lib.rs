@@ -1,6 +1,5 @@
 //! Octoii product state, agent execution, and provider contracts.
 
-pub mod approval;
 pub mod block;
 pub mod browser;
 mod canonical;
@@ -11,24 +10,25 @@ pub mod gate;
 mod host_contact;
 mod ids;
 pub mod kernel;
-pub mod llm;
 pub mod memory;
-pub mod peer;
 pub mod preferences;
+pub mod proc;
 mod remote;
 pub mod schedule;
 pub mod secrets;
-pub mod settings;
-pub mod syscall;
+pub mod session;
+pub mod terminal;
 pub mod verify;
 
-pub use approval::*;
 pub use block::*;
 pub use driver::*;
 pub use entry::*;
 pub use gate::*;
 pub use host_contact::{EndpointCandidate, HostContact, HostContactError, HostProfile};
+pub use ids::{HostId, ProcId, SessionId, WorkspaceId};
 pub use kernel::*;
-pub use syscall::*;
+pub use proc::*;
+pub use session::*;
+pub use terminal::*;
 
 pub use preferences::{Preferences, SecurityPreferences};

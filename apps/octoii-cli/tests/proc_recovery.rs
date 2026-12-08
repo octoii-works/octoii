@@ -1,31 +1,36 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use octoii_client::{
-    ipc::{read_frame, write_frame},
-    rpc::{
-        OctoiiClient, RpcCall, RpcClientError, RpcCredential, RpcError, RpcFrame, RpcReply,
-        RpcRequest, SOCKET_NAME, TerminalTarget,
-    },
-    scoped_reader::ScopedReader,
-};
-use octoii_core::{
-    GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger, SessionId,
-    SpawnRequest, Syscall, SyscallReply,
-    schedule::{
-        ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec,
-        ScheduleTarget, Trigger,
-    },
-};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
+use {
+    octoii_client::ipc::{read_frame, write_frame},
+    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_client::scoped_reader::ScopedReader,
+    octoii_protocol::rpc::{
+        RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME,
+    },
+    octoii_protocol::window::TerminalTarget,
+};
+use {
+    octoii_core::schedule::{
+        ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec,
+        ScheduleTarget, Trigger,
+    },
+    octoii_core::{
+        GateError, ProcRecord, ProcRef, ProcToken, PtySnapshotPage, PtySnapshotTrigger, SessionId,
+        SpawnRequest,
+    },
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 const CLI: &str = env!("CARGO_BIN_EXE_octoii");
 const WAIT: Duration = Duration::from_secs(20);
@@ -113,6 +118,46 @@ async fn memory_and_schedule_commands_use_the_resident_store() {
         "a reminder must use its existing Session"
     );
     daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_check_requires_the_resident_operator() {
+    let profile = Profile::initialize().await;
+    let scripts = profile.directory.join("scripts");
+    fs::DirBuilder::new().mode(0o700).create(&scripts).unwrap();
+    fs::write(
+        scripts.join("init.ts"),
+        "await octoii.config.shortcut({chord: 'mod+alt+n', action: 'chrome.show_navigation'});",
+    )
+    .unwrap();
+    let _daemon = profile.daemon().await;
+
+    let result = profile.run(&["config", "check", "--json"]).await;
+    let checked: serde_json::Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(checked["shortcuts"], 1);
+    assert_eq!(checked["pickers"], 0);
+    assert_eq!(checked["schedules"], 0);
+    let mut digest = [0; 32];
+    hex::decode_to_slice(checked["digest"].as_str().unwrap(), &mut digest).unwrap();
+    let declarations = scripts.join("octoii.d.ts");
+    assert_eq!(
+        fs::read_to_string(&declarations).unwrap(),
+        octoii_protocol::config::declarations(),
+    );
+    assert_eq!(profile.run(&["config", "approved"]).await.trim(), "null");
+
+    fs::remove_file(&declarations).unwrap();
+    let unauthenticated = profile
+        .cli()
+        .args(["config", "check", "--json"])
+        .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))
+        .env("OCTOII_TOKEN", "31".repeat(32))
+        .output()
+        .await
+        .unwrap();
+    assert!(!unauthenticated.status.success());
+    assert!(String::from_utf8_lossy(&unauthenticated.stderr).contains("authentication failed"));
+    assert!(!declarations.exists());
 }
 
 struct Profile {
@@ -829,12 +874,12 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
 
 #[tokio::test]
 async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
-    use octoii_client::rpc::{
+    use octoii_core::BlockKind;
+    use octoii_protocol::window::{
         AnchoredDraft, BlockPlacement, BlockTarget, CiteRange, WindowAction, WindowCommand,
         WindowCredential, WindowError, WindowMode, WindowReply, WindowResponse, WindowResult,
         WindowStatus,
     };
-    use octoii_core::BlockKind;
     use std::sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -1112,11 +1157,14 @@ fn fixture_png() -> Vec<u8> {
 
 #[tokio::test]
 async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc() {
-    use octoii_client::rpc::{
-        BlockPlacement, BlockTarget, PaneRef, RpcClientError, TerminalInput, WindowChannel,
-        WindowCommand, WindowCredential, WindowError, WindowReply, WindowResponse, WindowResult,
-    };
     use octoii_core::{BlockKind, BlockRef, TerminalKey};
+    use {
+        octoii_client::rpc::{RpcClientError, WindowChannel},
+        octoii_protocol::window::{
+            BlockPlacement, BlockTarget, PaneRef, TerminalInput, WindowCommand, WindowCredential,
+            WindowError, WindowReply, WindowResponse, WindowResult,
+        },
+    };
 
     async fn display(profile: &Profile) -> (WindowChannel, WindowCredential) {
         let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
@@ -1136,7 +1184,7 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
         pane: &PaneRef,
     ) -> (UnixStream, RpcFrame) {
         let mut socket =
-            UnixStream::connect(profile.directory.join(octoii_client::rpc::SOCKET_NAME))
+            UnixStream::connect(profile.directory.join(octoii_protocol::rpc::SOCKET_NAME))
                 .await
                 .unwrap();
         write_frame(
@@ -1364,11 +1412,11 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
 
 #[tokio::test]
 async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_replaying_notices() {
-    use octoii_client::rpc::{TerminalActivityFeed, WindowCredential};
     use octoii_core::{
         ProcId, TerminalActivity, TerminalActivityFrame, TerminalNotice, TerminalProgramState,
         TerminalProgress, TerminalProgressState, TerminalShellBoundary,
     };
+    use {octoii_client::rpc::TerminalActivityFeed, octoii_protocol::window::WindowCredential};
 
     async fn connect_window(
         profile: &Profile,

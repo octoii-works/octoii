@@ -77,50 +77,6 @@ pub fn script_tools(tools: &[ToolDeclaration]) -> String {
     }
 }
 
-pub fn script_signature(tool: &ToolDeclaration) -> String {
-    let mut generator = Generator::default();
-    let signature = generator.render_tools(vec![tool]);
-    format!(
-        "{}{signature}",
-        generator.render_new_aliases(&Generator::default())
-    )
-    .trim_end()
-    .to_owned()
-}
-
-pub fn search<'a>(
-    tools: &'a [ToolDeclaration],
-    query: &str,
-    limit: Option<usize>,
-) -> Vec<&'a ToolDeclaration> {
-    let query = query.to_lowercase();
-    let mut matches = tools
-        .iter()
-        .filter(|tool| tool.invocation.script_visible())
-        .filter_map(|tool| {
-            let name = tool.name.to_lowercase();
-            let rank = if name == query {
-                0
-            } else if name.contains(&query) {
-                1
-            } else if tool.description.to_lowercase().contains(&query) {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, tool))
-        })
-        .collect::<Vec<_>>();
-    matches.sort_unstable_by(|(left_rank, left), (right_rank, right)| {
-        (left_rank, &left.name).cmp(&(right_rank, &right.name))
-    });
-    matches
-        .into_iter()
-        .take(limit.unwrap_or(10))
-        .map(|(_, tool)| tool)
-        .collect()
-}
-
 fn render_overflow(names: BTreeSet<&str>) -> String {
     const HINT: &str = "\nsearch(query, limit?) finds matching script tool schemas.\n";
     let mut output = String::from("MCP index:");
@@ -336,14 +292,10 @@ mod tests {
         assert!(text.contains(r#"tools["fixture"]["lookup-name"]("#));
         assert!(text.contains("):Promise<string>;"));
         assert!(text.contains("name.split('.').reduce"));
-        assert_eq!(
-            search(&[tool], "lookup-name", Some(1))[0].name,
-            "fixture.lookup-name"
-        );
     }
 
     #[test]
-    fn overflowing_catalog_has_a_bounded_index_and_search() {
+    fn overflowing_catalog_has_a_bounded_index_and_search_hint() {
         let tools = (0..4000)
             .map(|index| mcp(format!("service_{index}"), json!({"type":"object"})))
             .collect::<Vec<_>>();
@@ -353,6 +305,5 @@ mod tests {
                 <= MCP_BUDGET_BYTES + "<script_tools>\n</script_tools>".len() + SCRIPT_ACCESS.len()
         );
         assert!(pattern.contains("search(query, limit?)"));
-        assert_eq!(search(&tools, "service_23", Some(1))[0].name, "service_23");
     }
 }

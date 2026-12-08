@@ -10,16 +10,15 @@ use octoii_ai::{
     models::{Host, Models, Provider},
     transport::Network,
 };
-use octoii_core::{
-    TextKind,
-    declarations::ToolDeclaration,
-    llm::{
-        CredentialStore, Files, LlmMessage, LlmRequest, LlmResponse, ModelProvider, ReasoningEffort,
-    },
-    settings::ProviderKey,
-};
+use octoii_core::{TextKind, declarations::ToolDeclaration};
+use octoii_protocol::settings::{ProviderKey, ReasoningEffort};
 
-use crate::{HostClock, Result};
+use crate::{
+    HostClock, Result,
+    llm::{
+        CredentialStore, Files, LlmMessage, LlmRequest, LlmResponse, ModelProvider, provider_effort,
+    },
+};
 
 const DEFAULT_MODEL: &str = "openai/gpt-6.1-sol";
 
@@ -166,7 +165,7 @@ impl BuiltinModel {
                 && reasoning
                     .efforts
                     .as_ref()
-                    .is_none_or(|allowed| allowed.contains(effort))
+                    .is_none_or(|allowed| allowed.contains(&provider_effort(*effort)))
         })
         .collect()
     }

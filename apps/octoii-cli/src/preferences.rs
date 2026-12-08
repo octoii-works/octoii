@@ -4,7 +4,10 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use octoii_core::{Preferences, Syscall, SyscallReply};
+use {
+    octoii_core::Preferences,
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 #[derive(Args)]
 pub(crate) struct PreferencesArgs {

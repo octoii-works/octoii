@@ -1,6 +1,7 @@
 //! Kernel transitions, launch admission and recovery.
 use super::attachments::RunAttachments;
 use super::*;
+use crate::error::DaemonError;
 use octoii_core::{ContextMode, ProcIsolation, ProviderBinding};
 
 impl State {
@@ -1803,7 +1804,7 @@ impl State {
     pub(super) async fn abandon_structured(
         &mut self,
         instance: ProcInstance,
-        error: &RpcError,
+        error: &DaemonError,
         now_ms: u64,
     ) -> Result<()> {
         let session = self.kernel.proc(instance)?.session_id;
@@ -1844,7 +1845,7 @@ impl LockedState<'_> {
         let store = self.store.prepare_session_store(record.session_id)?;
         let page = match self.unlocked(store.entries(&record, after)).await {
             Ok(page) => page,
-            Err(RpcError::Store(
+            Err(DaemonError::Store(
                 octoii_storage::StoreError::Unauthorized
                 | octoii_storage::StoreError::VolumeTombstoned,
             )) => {
@@ -1927,7 +1928,7 @@ impl State {
             {
                 if matches!(
                     error,
-                    RpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+                    DaemonError::Store(octoii_storage::StoreError::EpochFenced(_))
                 ) {
                     if !record.state.is_terminal() {
                         self.abandon_structured(instance, &error, now_ms).await?;

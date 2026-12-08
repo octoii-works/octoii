@@ -25,7 +25,6 @@ pub mod tags {
     pub const CATALOG_SESSION_INDEX: u16 = 0x0101;
     pub const APPROVAL_RECEIPT: u16 = 0x0104;
     pub const ALARM: u16 = 0x0201;
-    pub const LOCAL_VOLUME_IMAGE: u16 = 0x0202;
     pub const EXEC_GRANT: u16 = 0x0203;
     pub const READ_GRANT: u16 = 0x0204;
 }

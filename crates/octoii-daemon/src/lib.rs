@@ -2,6 +2,10 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod bootstrap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod error;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod exec;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod exec_peer;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod exec_protocol;

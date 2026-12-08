@@ -2,8 +2,8 @@
 
 use bytes::Bytes;
 use octoii_ai::host::NoSuchFile;
-use octoii_client::rpc::ComposerAttachment;
-use octoii_core::llm::{FileRef, Files, InputContent, Model};
+use octoii_protocol::attachments::ComposerAttachment;
+use octoii_runtime::llm::{FileRef, Files, InputContent, Model};
 
 use super::*;
 
@@ -59,7 +59,7 @@ pub(super) struct RunAttachments {
 impl RunAttachments {
     fn prepare(attachments: Vec<ComposerAttachment>, model: &Model) -> Result<Self> {
         ComposerAttachment::validate(&attachments)
-            .map_err(|error| GateError::InvalidRequest(error.into()))?;
+            .map_err(|error| GateError::InvalidRequest(error.to_string()))?;
         let mut images = 0;
         let mut files = Vec::with_capacity(attachments.len());
         for attachment in attachments {

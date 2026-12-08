@@ -1,6 +1,7 @@
 //! Interrupt uncertain provider turns and refresh verified Session heads on wake.
 
 use super::*;
+use crate::error::DaemonError;
 use std::sync::atomic::Ordering;
 
 impl ProcManager {
@@ -192,7 +193,8 @@ impl LockedState<'_> {
             }
             .await;
             match result {
-                Ok(()) | Err(RpcError::Gate(GateError::StaleInstance | GateError::UnknownProc)) => {
+                Ok(())
+                | Err(DaemonError::Gate(GateError::StaleInstance | GateError::UnknownProc)) => {
                     self.interrupted.remove(&instance);
                 }
                 Err(error) => {

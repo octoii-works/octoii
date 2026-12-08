@@ -1,13 +1,14 @@
 //! Keep native connection details and page credentials outside agent-visible results.
 
-use octoii_client::{browser::BrowserCitation, rpc::RpcError};
+use crate::error::DaemonError;
 use octoii_core::{
     GateError,
     browser::{BrowserError, BrowserTarget, PageState, PageView},
 };
+use octoii_protocol::browser::BrowserCitation;
 use octoii_script::{Host, Limits, Progress, Script};
 
-type Result<T> = std::result::Result<T, RpcError>;
+type Result<T> = std::result::Result<T, DaemonError>;
 
 const ELEMENTS: usize = 256;
 const DIAGNOSTICS: usize = 64;

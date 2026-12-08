@@ -1,5 +1,7 @@
-use octoii_core::{
-    ApprovalChoice, CallerPrincipal, DispatchId, GateError, SessionId, SyscallReply,
+use {
+    octoii_core::{CallerPrincipal, DispatchId, GateError, SessionId},
+    octoii_protocol::approval::ApprovalChoice,
+    octoii_protocol::syscall::SyscallReply,
 };
 
 use super::{Result, State};
@@ -72,7 +74,7 @@ mod tests {
         );
         assert!(matches!(
             ticket_locator(&CallerPrincipal::host_schedule(), &valid),
-            Err(octoii_client::rpc::RpcError::Gate(GateError::Unauthorized))
+            Err(crate::error::DaemonError::Gate(GateError::Unauthorized))
         ));
         for invalid in [hex::encode([2; 16]), format!("{valid}/0")] {
             assert!(ticket_locator(&human, &invalid).is_err());

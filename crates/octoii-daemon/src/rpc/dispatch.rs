@@ -1,14 +1,19 @@
+use crate::error::DaemonError;
 use std::{future::pending, io, rc::Rc};
 
-use octoii_client::{
-    ipc::read_frame,
-    rpc::{
-        RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
-        SessionHealthView, TerminalTarget,
-    },
-};
-use octoii_core::{CallerPrincipal, SessionId, Syscall, SyscallReply, TerminalFrame};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
+use {
+    octoii_client::ipc::read_frame,
+    octoii_protocol::rpc::{
+        RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
+        SessionHealthView,
+    },
+    octoii_protocol::window::TerminalTarget,
+};
+use {
+    octoii_core::{CallerPrincipal, SessionId, TerminalFrame},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 use super::{IO_DEADLINE, stream, window::WindowService};
 use crate::manager::{ProcManager, drivers::remote_terminal::RemoteAttached};
@@ -27,7 +32,7 @@ pub(crate) async fn connection(
     if !request.is_current() {
         return stream::send(
             &mut wire,
-            &RpcFrame::reply(Err(RpcError::UnsupportedProtocol)),
+            &RpcFrame::reply(Err(octoii_protocol::rpc::RpcError::UnsupportedProtocol)),
         )
         .await;
     }
@@ -38,7 +43,7 @@ pub(crate) async fn connection(
                 RpcCredential::Window(token) => window
                     .viewer_lifetime(&token)
                     .map(|active| (CallerPrincipal::human_root(), Some(active)))
-                    .ok_or(RpcError::Unauthorized),
+                    .ok_or(DaemonError::Unauthorized),
                 credential => manager
                     .principal(credential)
                     .await
@@ -59,7 +64,7 @@ pub(crate) async fn connection(
             }
         }
         RpcCall::RecoverSessionWriter { session } => {
-            let result = async {
+            let result: Result<_, DaemonError> = async {
                 let principal = manager.principal(credential).await?;
                 let health = manager.recover_session_writer(&principal, session).await?;
                 Ok(RpcReply::SessionHealth(SessionHealthChanged {
@@ -68,7 +73,7 @@ pub(crate) async fn connection(
                 }))
             }
             .await;
-            stream::send(&mut wire, &RpcFrame::reply(result)).await
+            stream::send(&mut wire, &RpcFrame::reply(result.map_err(Into::into))).await
         }
         RpcCall::WindowObserveTerminalActivity => {
             window
@@ -82,7 +87,7 @@ pub(crate) async fn connection(
                 unreachable!()
             };
             let Some(mut active) = window.viewer_lifetime(&token) else {
-                return stream::send_reply(&mut wire, Err(RpcError::Unauthorized)).await;
+                return stream::send_reply(&mut wire, Err(DaemonError::Unauthorized)).await;
             };
             let principal = CallerPrincipal::human_root();
             let result = tokio::select! {
@@ -113,8 +118,8 @@ pub(crate) async fn connection(
                 RpcCredential::Window(token) => window
                     .viewer_lifetime(&token)
                     .map(|active| (CallerPrincipal::human_root(), Some(active)))
-                    .ok_or(RpcError::Unauthorized),
-                _ if track_turn => Err(RpcError::Unauthorized),
+                    .ok_or(DaemonError::Unauthorized),
+                _ if track_turn => Err(DaemonError::Unauthorized),
                 credential => manager
                     .principal(credential)
                     .await
@@ -141,10 +146,13 @@ pub(crate) async fn connection(
             let (result, active) = match (credential, target) {
                 (RpcCredential::Window(token), TerminalTarget::Pane(pane)) => {
                     let Some(active) = window.viewer_lifetime(&token) else {
-                        return stream::send_reply(&mut wire, Err(RpcError::Unauthorized)).await;
+                        return stream::send_reply(&mut wire, Err(DaemonError::Unauthorized)).await;
                     };
                     (
-                        manager.observe_pane(&pane).await.map_err(RpcError::Window),
+                        manager
+                            .observe_pane(&pane)
+                            .await
+                            .map_err(DaemonError::Window),
                         Some(active),
                     )
                 }
@@ -174,7 +182,7 @@ pub(crate) async fn connection(
                     };
                     (result, None)
                 }
-                _ => (Err(RpcError::Unauthorized), None),
+                _ => (Err(DaemonError::Unauthorized), None),
             };
             let mut attachment = match result {
                 Ok(attachment) => attachment,
@@ -225,12 +233,15 @@ fn display_tool(call: &Syscall) -> bool {
 #[test]
 fn display_tool_allowlist_excludes_other_host_authority() {
     use octoii_core::schedule::ScheduleRequest;
-    use octoii_core::settings::{PreferenceChange, ProviderKey, SettingsRequest};
+    use octoii_protocol::settings::{PreferenceChange, ProviderKey, SettingsRequest};
 
     assert!(display_tool(&Syscall::Schedule {
         request: ScheduleRequest::List { session: None }
     }));
     assert!(display_tool(&Syscall::ApprovedConfig));
+    assert!(!display_tool(&Syscall::CheckConfig {
+        write_declarations: false
+    }));
     assert!(!display_tool(&Syscall::ApproveConfig { digest: [0; 32] }));
     assert!(!display_tool(&Syscall::SetPreferences(Default::default())));
     assert!(!display_tool(&Syscall::ScriptEdit {

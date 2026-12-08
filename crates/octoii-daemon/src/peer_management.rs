@@ -2,15 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use octoii_core::{
-    ApprovalChoice, CallerPrincipal, GateError, HostContact, HostId, HostProfile, Operation,
-    ProcHost, SyscallReply,
-    peer::{PeerChange, PeerReply, PeerRequest, PeerScope, PeerStep},
-    settings::{OperatorReview, SettingsReply, review_digest},
-};
 use octoii_runtime::{ExecPeerAdministrator, ExecPeerGrant};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+use {
+    octoii_core::{
+        CallerPrincipal, GateError, HostContact, HostId, HostProfile, Operation, ProcHost,
+    },
+    octoii_protocol::approval::ApprovalChoice,
+    octoii_protocol::peer::{PeerChange, PeerReply, PeerRequest, PeerScope, PeerStep},
+    octoii_protocol::settings::{OperatorReview, SettingsReply, review_digest},
+    octoii_protocol::syscall::SyscallReply,
+};
 
 use crate::{
     LocalProfile,
@@ -76,7 +79,7 @@ pub(crate) enum PreparedChange {
         revision: Option<[u8; 16]>,
     },
     Bootstrap(BootstrapPlan),
-    Script(super::script_approval::ScriptChange),
+    Script(super::automation::config::ScriptChange),
 }
 
 impl PreparedChange {
@@ -763,12 +766,16 @@ fn describe_contact(contact: &HostContact) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::DaemonError;
     use std::time::Duration;
 
-    use octoii_client::rpc::{RpcCredential, RpcError};
-    use octoii_core::{
-        AccessMode, Capability, DriverAdmission, DriverKind, ExecutorEntrance, ProcId, ProcKind,
-        ProcState, ProcToken, SessionId, SpawnRequest, Syscall, WorkspaceId,
+    use octoii_protocol::rpc::RpcCredential;
+    use {
+        octoii_core::{
+            AccessMode, Capability, DriverAdmission, DriverKind, ExecutorEntrance, ProcId,
+            ProcKind, ProcState, ProcToken, SessionId, SpawnRequest, WorkspaceId,
+        },
+        octoii_protocol::syscall::Syscall,
     };
 
     use crate::exec_peer::ExecEndpoint;
@@ -831,7 +838,7 @@ mod tests {
             );
             assert!(matches!(
                 state.prepare_grants(scope(AccessMode::Full)),
-                Err(RpcError::Gate(GateError::InvalidRequest(_)))
+                Err(DaemonError::Gate(GateError::InvalidRequest(_)))
             ));
         }
         endpoint.close().await;
@@ -935,7 +942,7 @@ mod tests {
         assert!(matches!(
             operator_peer(&right, &right_profile, join(receipt, None)).await,
             PeerReply::Exchange {
-                step: octoii_core::peer::PeerStep::Enrolled,
+                step: octoii_protocol::peer::PeerStep::Enrolled,
                 ..
             }
         ));
@@ -954,7 +961,7 @@ mod tests {
                 })
             )
             .await,
-            PeerReply::Revoked(octoii_core::peer::RosterRevocationReport::default())
+            PeerReply::Revoked(octoii_protocol::peer::RosterRevocationReport::default())
         );
         assert!(!left_endpoint.enrolled(peer));
         assert!(!left_endpoint.connected(peer));
@@ -1071,7 +1078,7 @@ mod tests {
                 Ok(SyscallReply::Peer(PeerReply::Hosts(profiles))) if profiles.len() == 1
             ));
             let error = runtime.call(&agent, invite()).await.unwrap_err();
-            let RpcError::Gate(GateError::ProcBlocked {
+            let DaemonError::Gate(GateError::ProcBlocked {
                 ticket_id: Some(ticket),
             }) = error
             else {
@@ -1087,7 +1094,7 @@ mod tests {
             };
             assert!(matches!(
                 runtime.call(&agent, review()).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
             let SyscallReply::ApprovalReview(approval) =
                 runtime.call(&human, review()).await.unwrap()
@@ -1099,25 +1106,25 @@ mod tests {
             let digest = approval.ticket.review_digest();
             assert!(matches!(
                 runtime.call(&agent, decide(digest)).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
             let mut wrong = digest;
             wrong[0] ^= 1;
             assert!(matches!(
                 runtime.call(&human, decide(wrong)).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
             assert!(matches!(
                 runtime.call(&human, decide(digest)).await,
                 Ok(SyscallReply::Peer(PeerReply::Exchange {
-                    step: octoii_core::peer::PeerStep::ShareInvite,
+                    step: octoii_protocol::peer::PeerStep::ShareInvite,
                     token: Some(_),
                     ..
                 }))
             ));
             assert!(matches!(
                 runtime.call(&human, decide(digest)).await,
-                Err(RpcError::Gate(GateError::AlreadyExists))
+                Err(DaemonError::Gate(GateError::AlreadyExists))
             ));
         }
         for (access, eligible) in [(AccessMode::ReadOnly, true), (AccessMode::Full, false)] {
@@ -1135,19 +1142,19 @@ mod tests {
             ));
             assert!(matches!(
                 runtime.call(&agent, invite()).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
         }
         assert!(matches!(
             runtime.call(&human, invite()).await,
             Ok(SyscallReply::Peer(PeerReply::Exchange {
-                step: octoii_core::peer::PeerStep::ShareInvite,
+                step: octoii_protocol::peer::PeerStep::ShareInvite,
                 ..
             }))
         ));
 
         let agent = actor(&runtime, session.id, AccessMode::Full, true).await;
-        let Err(RpcError::Gate(GateError::ProcBlocked {
+        let Err(DaemonError::Gate(GateError::ProcBlocked {
             ticket_id: Some(ticket),
         })) = runtime.call(&agent, invite()).await
         else {
@@ -1177,7 +1184,7 @@ mod tests {
                 approved: true,
                 review_digest: review.ticket.review_digest(),
             }).await,
-            Err(RpcError::Gate(GateError::InvalidRequest(reason))) if reason.contains("contact changed")
+            Err(DaemonError::Gate(GateError::InvalidRequest(reason))) if reason.contains("contact changed")
         ));
         endpoint.close().await;
     }

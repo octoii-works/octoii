@@ -9,13 +9,13 @@ use std::{
     process::{Command, Stdio},
 };
 
-use octoii_core::{
-    AccessMode,
-    peer::{PeerReply, PeerStep},
-};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+use {
+    octoii_core::AccessMode,
+    octoii_protocol::peer::{PeerReply, PeerStep},
+};
 
 pub use crate::host_publication::HostPublication;
 use crate::release::{ReleaseManifest, VerifiedRelease};

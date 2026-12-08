@@ -2,7 +2,7 @@
 mod stdio;
 
 use clap::Args;
-use octoii_core::{Syscall, SyscallReply};
+use octoii_protocol::syscall::{Syscall, SyscallReply};
 
 #[derive(Args)]
 pub(crate) struct Exec {

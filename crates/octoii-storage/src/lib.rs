@@ -1,15 +1,12 @@
-//! Agent-OS volume contracts and single-machine storage.
-//!
-//! The local and memory implementations share transactional behavior. The
-//! production Proc backend uses the native Siphon SDK.
+//! Agent-OS volume contracts backed by the native Siphon SDK.
 
 pub mod codec;
 pub mod keys;
-mod local;
+#[cfg(any(test, feature = "test-support"))]
 mod mem;
 mod octoii_store;
 
-pub use local::LocalVolumeStore;
+#[cfg(any(test, feature = "test-support"))]
 pub use mem::MemVolumeStore;
 pub use octoii_store::*;
 use siphon_sdk::error;

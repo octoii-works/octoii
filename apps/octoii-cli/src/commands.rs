@@ -16,18 +16,27 @@ use nix::{
     sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr},
     unistd::{read, ttyname},
 };
-use octoii_client::rpc::{OctoiiClient, RpcCredential, SOCKET_NAME, TerminalFeed, TerminalTarget};
-use octoii_core::{
-    AccessMode, AccountSource, Capability, Cascade, ContextMode, DirectProvider, DriverKind,
-    DriverRequirements, GateError, HostId, ProcBudget, ProcHost, ProcInstance, ProcIsolation,
-    ProcKind, ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SendReceipt, SessionId,
-    SkillPrompt, SpawnRequest, Syscall, SyscallReply, TerminalAttachment, TerminalFrame,
-    TerminalKey, ViewerRole, WaitMode, WorkMode, WorkspaceId,
-};
 use serde::Serialize;
 use tokio::{
     io::{AsyncWriteExt, Interest, Stdout, unix::AsyncFd},
     signal::unix::{SignalKind, signal},
+};
+use {
+    octoii_client::rpc::{OctoiiClient, TerminalFeed},
+    octoii_protocol::rpc::{RpcCredential, SOCKET_NAME},
+    octoii_protocol::window::{
+        BlockPlacement, BlockTarget, RecordedFile, TerminalTarget, WindowAction,
+    },
+};
+use {
+    octoii_core::{
+        AccessMode, AccountSource, Capability, Cascade, ContextMode, DirectProvider, DriverKind,
+        DriverRequirements, GateError, HostId, ProcBudget, ProcHost, ProcInstance, ProcIsolation,
+        ProcKind, ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SendReceipt, SessionId,
+        SkillPrompt, SpawnRequest, TerminalAttachment, TerminalFrame, TerminalKey, ViewerRole,
+        WaitMode, WorkMode, WorkspaceId,
+    },
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 use crate::Result;
@@ -404,16 +413,18 @@ impl SpawnArgs {
                 )
                 .into());
             }
-            return Ok(Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
-                session,
-                executor,
-                checkout,
-                name,
-                command,
-                initial_pty_size: pty.then(PtySize::default),
-                isolation,
-                sync_dirty,
-            }));
+            return Ok(Syscall::SpawnRemote(
+                octoii_protocol::syscall::RemoteSpawnRequest {
+                    session,
+                    executor,
+                    checkout,
+                    name,
+                    command,
+                    initial_pty_size: pty.then(PtySize::default),
+                    isolation,
+                    sync_dirty,
+                },
+            ));
         }
         let kind = match (kind, profile.is_some()) {
             (SpawnKind::Command, false) => ProcKind::Command,
@@ -706,15 +717,15 @@ impl ProcArgs {
                 if show {
                     let reference = ProcRef::local(record.id.to_string());
                     let target = if record.driver.has_entries() {
-                        octoii_client::rpc::BlockTarget::Agent(reference)
+                        BlockTarget::Agent(reference)
                     } else {
-                        octoii_client::rpc::BlockTarget::Terminal(reference)
+                        BlockTarget::Terminal(reference)
                     };
                     client
-                        .window_action(octoii_client::rpc::WindowAction::Open {
+                        .window_action(WindowAction::Open {
                             session: record.session_id,
                             target,
-                            place: octoii_client::rpc::BlockPlacement::Right,
+                            place: BlockPlacement::Right,
                             focus: Some(false),
                         })
                         .await?;
@@ -805,7 +816,7 @@ impl ProcArgs {
 }
 
 fn remote_gate<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a GateError> {
-    use octoii_client::rpc::{RpcClientError, RpcError};
+    use {octoii_client::rpc::RpcClientError, octoii_protocol::rpc::RpcError};
     match error.downcast_ref::<RpcClientError>() {
         Some(RpcClientError::Remote(error)) => match error.as_ref() {
             RpcError::Gate(gate) => Some(gate),
@@ -1084,8 +1095,6 @@ impl UiArgs {
     }
 
     async fn execute(self, directory: &Path) -> Result<()> {
-        use octoii_client::rpc::WindowAction;
-        use octoii_ui::model::Action;
         if self.skill {
             if self.command.is_some() {
                 return Err(ui_argument("--skill expects no display command"));
@@ -1120,7 +1129,6 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
                 seq,
                 path,
             } => {
-                use octoii_client::rpc::{BlockPlacement, BlockTarget, RecordedFile};
                 let target = match kind {
                     UiKind::Terminal => BlockTarget::Terminal(target.parse()?),
                     UiKind::Agent => BlockTarget::Agent(target.parse()?),
@@ -1154,14 +1162,12 @@ Use ui shot [PATH] to export the active authorized Artifact pane.",
                 }
             }
             UiVerb::Focus { block } => WindowAction::Focus { block },
-            UiVerb::Action { id, enabled } => match (id.parse::<Action>(), enabled) {
-                (Ok(Action::FocusToggle), None) => WindowAction::ToggleFocus,
-                (Ok(Action::FocusFollow { enabled: default }), enabled) => {
-                    WindowAction::FocusFollow {
-                        enabled: enabled.unwrap_or(default),
-                    }
-                }
-                (Ok(Action::FocusToggle), Some(_)) => {
+            UiVerb::Action { id, enabled } => match (id.as_str(), enabled) {
+                ("chrome.focus", None) => WindowAction::ToggleFocus,
+                ("chrome.follow", enabled) => WindowAction::FocusFollow {
+                    enabled: enabled.unwrap_or(true),
+                },
+                ("chrome.focus", Some(_)) => {
                     return Err(ui_argument("chrome.focus takes no argument"));
                 }
                 _ => {
@@ -1229,7 +1235,7 @@ fn ui_argument(message: &'static str) -> Box<dyn std::error::Error> {
 struct StructuredUiError(String);
 
 fn structured_ui_error(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
-    use octoii_client::rpc::{RpcClientError, RpcError};
+    use {octoii_client::rpc::RpcClientError, octoii_protocol::rpc::RpcError};
     let details = match error.downcast_ref::<RpcClientError>() {
         Some(RpcClientError::Remote(error)) => match error.as_ref() {
             RpcError::Window(error) => serde_json::to_value(error).unwrap_or_default(),

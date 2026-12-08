@@ -10,12 +10,10 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-UI_EDGES = {"octoii-ui": {"octoii-client"}}
-UI_STATE = {"octoii-client", "octoii-core"}
-IOS_LIBRARIES = ("octoii-client", "octoii-runtime", *UI_EDGES)
-CORE_PACKAGES = {"octoii-core", "octoii-shell", "octoii-ai", "octoii-e2ee"}
-HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-desktop"}
-OCTARA_HOST_PACKAGES = {"octara-host", "octara-modules", "octara-tui-kit"}
+IOS_LIBRARIES = ("octoii-core", "octoii-protocol", "octoii-storage", "octoii-client", "octoii-runtime")
+CORE_PACKAGES = {"octoii-core"}
+HOST_PACKAGES = {"octoii-cli", "octoii-daemon"}
+ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell"}
 MACOS = "aarch64-apple-darwin"
 IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
@@ -174,33 +172,11 @@ def check_workspace(errors, require_public_storage):
                 (package["name"], dep["name"]) != ("octoii-storage", "siphon-sdk"))
         }
         reject(errors, "Slice 3 workspace manifests", remaining)
-    actual_ui = {name for name in workspace if in_family(name, {"octoii-ui"})}
-    if actual_ui != UI_EDGES.keys():
-        errors.append(f"Expected the authored UI package, found {', '.join(sorted(actual_ui))}")
-    for name, dependencies in UI_EDGES.items():
-        if name not in workspace:
-            continue
-        allowed = dependencies | UI_STATE
-        direct = workspace[name]["dependencies"]
-        required = {
-            dep["name"] for dep in direct
-            if dep["kind"] is None and dep["target"] is None and not dep["optional"]
-            and dep["name"] in workspace
-            and dep.get("path") == str(Path(workspace[dep["name"]]["manifest_path"]).parent)
-        }
-        if missing := dependencies - required:
-            errors.append(f"{name} is missing direct dependencies: {', '.join(sorted(missing))}")
-        forbidden = {
-            dep["name"] for dep in direct
-            if (in_family(dep["name"], {"octoii-ui"}) and dep["name"] not in allowed)
-            or (dep["name"] in workspace and dep["name"] not in allowed)
-            or in_family(dep["name"], OS_INTERFACES | HOST_PACKAGES | HARNESS_PACKAGES)
-            or in_family(dep["name"], OCTARA_HOST_PACKAGES)
-            or (in_family(dep["name"], {"octara"}) and "platform" in dep["features"])
-        }
-        reject(errors, f"{name} manifest", forbidden)
-
-    for name in ("octoii-core", "octoii-runtime", "octoii-shell"):
+    reject(errors, "archived workspace packages", workspace.keys() & ARCHIVED_PACKAGES)
+    for directory in ("crates/octoii-ui", "apps/octoii-desktop", "crates/octoii-shell"):
+        if (ROOT / directory).exists():
+            errors.append(f"{directory} belongs to the archived UI or removed shell")
+    for name in ("octoii-core", "octoii-protocol", "octoii-runtime"):
         direct = workspace[name]["dependencies"]
         reject(errors, f"{name} manifest", {
             dep["name"] for dep in direct if in_family(dep["name"], OS_INTERFACES)
@@ -252,8 +228,12 @@ def check_harness_syscalls(errors):
             errors.append(f"HARNESS.md references an unknown syscall: {family}.{verb}")
 
 
-def check_core_clock(errors):
-    for path in sorted((ROOT / "crates/octoii-core/src").rglob("*.rs")):
+def check_ambient_clock(errors):
+    paths = [
+        *(ROOT / "crates/octoii-core/src").rglob("*.rs"),
+        *(ROOT / "crates/octoii-protocol/src").rglob("*.rs"),
+    ]
+    for path in sorted(paths):
         source = path.read_text(encoding="utf-8")
         for call in AMBIENT_TIME.finditer(rust_code(source)):
             line = source.count("\n", 0, call.start()) + 1
@@ -295,7 +275,7 @@ def check_graphs(errors):
         })
         or (package.startswith("octoii-") and package not in {"octoii-storage", "octoii-e2ee"})
     })
-    forbidden_layers = UI_FRAMEWORKS | UI_EDGES.keys() | HOST_PACKAGES | HARNESS_PACKAGES
+    forbidden_layers = UI_FRAMEWORKS | ARCHIVED_PACKAGES | HOST_PACKAGES | HARNESS_PACKAGES
     for name in ("octoii-core", "octoii-runtime"):
         graph = tree("all", (name,), features=("--all-features",))
         reject(errors, f"{name} production graph", {
@@ -305,10 +285,6 @@ def check_graphs(errors):
         })
 
     for target, packages in ((MACOS, ()), (IOS, IOS_LIBRARIES)):
-        ui = tree(target, tuple(UI_EDGES))
-        reject(errors, f"{target} authored UI graph", {
-            package for package in ui if in_family(package, OCTARA_HOST_PACKAGES | {"portable-pty", "vt100"})
-        })
         default = tree(target, packages, edges="normal,build,dev")
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, GPU_FALLBACKS)
@@ -320,6 +296,21 @@ def check_graphs(errors):
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, HARNESS_PACKAGES)
         })
+
+    core = tree("all", ("octoii-core",), edges="normal", features=("--no-default-features",))
+    reject(errors, "core production dependencies", core & {"http", "bytes", "tokio", "octoii-protocol"})
+    storage_runtime = tree("all", ("octoii-storage",), edges="normal", features=("--no-default-features",))
+    reject(errors, "storage production dependencies", storage_runtime & {"tempfile", "tokio"})
+    protocol = tree("all", ("octoii-protocol",), edges="normal,build")
+    reject(errors, "protocol dependency graph", {
+        name for name in protocol
+        if in_family(name, UI_FRAMEWORKS | {"octara", "siphon-sdk", "tokio", "libloading"}
+                     | {"octoii-storage", "octoii-client", "octoii-runtime"})
+    })
+    script = tree("all", ("octoii-script",))
+    reject(errors, "script VM dependencies", script & {"octoii-core", "octoii-protocol", "rustix", "tokio"})
+    cli_runtime = tree(MACOS, ("octoii-cli",), features=("--all-features",))
+    reject(errors, "CLI archived UI dependencies", cli_runtime & ARCHIVED_PACKAGES)
 
     cli = tree(MACOS, ("octoii-cli",), features=("--all-features",))
     reject(errors, "CLI terminal graph", cli & {"portable-pty", "vt100"})
@@ -365,7 +356,7 @@ def main():
             reject(errors, "Slice 3 lockfile", private_packages)
         check_engine_pins(errors, packages, check_private=bool(private_packages) and not args.slice3_exit)
         check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
-        check_core_clock(errors)
+        check_ambient_clock(errors)
         check_versioned_persistence(errors)
         check_harness_syscalls(errors)
         check_graphs(errors)

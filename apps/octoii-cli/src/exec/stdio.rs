@@ -1,5 +1,5 @@
 use octoii_client::rpc::OctoiiClient;
-use octoii_core::{Syscall, SyscallReply};
+use octoii_protocol::syscall::{Syscall, SyscallReply};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io;

@@ -1,6 +1,6 @@
 use std::{io, path::Path, time::Duration};
 
-use octoii_client::rpc::SOCKET_NAME;
+use octoii_protocol::rpc::SOCKET_NAME;
 use tokio::{net::UnixStream, time::timeout};
 
 use crate::profile::{CredentialKey, load_credential};

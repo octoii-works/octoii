@@ -459,7 +459,7 @@ async fn exchange(endpoint: &ExecEndpoint, scope: Scope, request: PortRequest) -
     .map_err(host_error)?
 }
 
-fn peer_error(error: ExecPeerError) -> octoii_client::rpc::RpcError {
+fn peer_error(error: ExecPeerError) -> crate::error::DaemonError {
     match error {
         ExecPeerError::Unauthorized | ExecPeerError::WrongPeer => GateError::Unauthorized.into(),
         _ => host_error(error),
@@ -525,8 +525,7 @@ impl LocalPort {
                 }
                 reply(status, content_type.as_deref(), body)
             }
-            Ok(Reply::Denied)
-            | Err(octoii_client::rpc::RpcError::Gate(GateError::Unauthorized)) => {
+            Ok(Reply::Denied) | Err(crate::error::DaemonError::Gate(GateError::Unauthorized)) => {
                 reply(StatusCode::FORBIDDEN, None, Bytes::new())
             }
             _ => reply(StatusCode::BAD_GATEWAY, None, Bytes::new()),

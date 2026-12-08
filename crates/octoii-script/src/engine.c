@@ -41,7 +41,7 @@ typedef SearchStatus EngineSearchFn(const void *binding, const char *query, size
                                     EngineTextFn *receive, void *to);
 typedef bool EngineModuleFn(const void *binding, const char *name, size_t name_len,
                             EngineTextFn *receive, void *to);
-typedef bool EngineNormalizeModuleFn(EngineName base, EngineName name, EngineTextFn *receive, void *to);
+typedef bool EngineNormalizeModuleFn(const void *binding, EngineName base, EngineName name, EngineTextFn *receive, void *to);
 
 /* Bytes the engine owns, ended by a NUL. */
 typedef struct Text {
@@ -133,7 +133,7 @@ static void free_call(Engine *engine, Call *call) {
   JS_FreeValue(engine->context, call->resolve);
   JS_FreeValue(engine->context, call->reject);
   js_free_rt(engine->runtime, call->arguments.bytes);
-  free(call->source_file.bytes);
+  js_free_rt(engine->runtime, call->source_file.bytes);
   js_free_rt(engine->runtime, call);
 }
 
@@ -217,20 +217,13 @@ static void receive_module_name(void *to, const char *bytes, size_t len) {
 
 static char *module_name(JSContext *context, const char *base, const char *name, void *opaque) {
   Engine *engine = opaque;
-  if (engine->normalize_module) {
-    ModuleNameResult result = {context, NULL};
-    if (base && name && engine->normalize_module((EngineName){base, strlen(base)}, (EngineName){name, strlen(name)},
-                                                 receive_module_name, &result)) return result.name;
-    JS_ThrowReferenceError(context, "script imports must be relative TypeScript paths within scripts/");
-    return NULL;
+  ModuleNameResult result = {context, NULL};
+  if (engine->module_binding && base && name &&
+      engine->normalize_module(engine->module_binding, (EngineName){base, strlen(base)},
+                               (EngineName){name, strlen(name)}, receive_module_name, &result)) {
+    return result.name;
   }
-  if (strlen(name) != 71 || memcmp(name, "blake3:", 7)) goto invalid;
-  for (const char *hex = name + 7; *hex; hex++) {
-    if (!(*hex >= '0' && *hex <= '9') && !(*hex >= 'a' && *hex <= 'f')) goto invalid;
-  }
-  return js_strdup(context, name);
-invalid:
-  JS_ThrowReferenceError(context, "module specifier must be a frozen BLAKE3 identity");
+  JS_ThrowReferenceError(context, "script module specifier is unavailable");
   return NULL;
 }
 
@@ -238,7 +231,7 @@ static JSModuleDef *load_module(JSContext *context, const char *name, void *opaq
   Engine *engine = opaque;
   ModuleResult result = {context, name, JS_EXCEPTION};
   if (!engine->module_binding || !engine->module(engine->module_binding, name, strlen(name), compile_module, &result)) {
-    JS_ThrowReferenceError(context, "module is not in the frozen module catalog: %s", name);
+    JS_ThrowReferenceError(context, "script module source is unavailable: %s", name);
     return NULL;
   }
   if (JS_IsException(result.value)) return NULL;
@@ -510,24 +503,39 @@ static void note_location(Engine *engine, JSValueConst stack, uint32_t *line, ui
   JS_FreeCString(engine->context, text);
 }
 
-static void note_config_location(Engine *engine, JSValueConst stack, Call *call) {
+static void note_module_location(Engine *engine, JSValueConst stack, Call *call) {
   if (!JS_IsString(stack)) return;
   const char *text = JS_ToCString(engine->context, stack);
   if (!text) return;
-  const char *start = strstr(text, "scripts/");
-  if (start) {
-    const char *line_start = strchr(start, ':');
-    if (line_start && line_start - start < 256) {
-      char *end;
-      unsigned long line = strtoul(line_start + 1, &end, 10);
-      if (*end == ':' && line > 0 && line <= UINT32_MAX) {
-        unsigned long col = strtoul(end + 1, NULL, 10);
-        if (col <= UINT32_MAX && !text_of(&call->source_file, start, line_start - start)) {
-          call->line = (uint32_t)line;
-          call->col = col ? (uint32_t)col : 1;
+  for (const char *frame = text; *frame;) {
+    const char *end = strchr(frame, '\n');
+    if (!end) end = frame + strlen(frame);
+    const char *open = end;
+    while (open > frame && open[-1] != '(') open--;
+    if (open > frame && end > open && end[-1] == ')' && *open != '<') {
+      const char *column = end - 1;
+      while (column > open && column[-1] >= '0' && column[-1] <= '9') column--;
+      if (column > open && column < end - 1 && column[-1] == ':') {
+        const char *line = column - 1;
+        while (line > open && line[-1] >= '0' && line[-1] <= '9') line--;
+        if (line > open + 1 && line < column - 1 && line[-1] == ':' && line - open - 1 < 256) {
+          unsigned long row = strtoul(line, NULL, 10);
+          unsigned long col = strtoul(column, NULL, 10);
+          if (row > 0 && row <= UINT32_MAX && col <= UINT32_MAX) {
+            size_t length = (size_t)(line - open - 1);
+            char *filename = js_malloc_rt(engine->runtime, length + 1);
+            if (!filename) break;
+            memcpy(filename, open, length);
+            filename[length] = 0;
+            call->source_file = (Text){filename, length};
+            call->line = (uint32_t)row;
+            call->col = col ? (uint32_t)col : 1;
+            break;
+          }
         }
       }
     }
+    frame = *end ? end + 1 : end;
   }
   JS_FreeCString(engine->context, text);
 }
@@ -590,7 +598,7 @@ static JSValue call_function(JSContext *context, JSValueConst this_value, int ar
   call->resolve = resolving[0];
   call->reject = resolving[1];
   if (argc > 1) {
-    if (engine->normalize_module) note_config_location(engine, argv[1], call);
+    if (!JS_IsUndefined(engine->entry)) note_module_location(engine, argv[1], call);
     else note_location(engine, argv[1], &call->line, &call->col);
   }
   JSValue pair = JS_NewArray(context);

@@ -5,13 +5,16 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::rpc::{EntryFrame, OctoiiClient};
-use octoii_core::{
-    EntryApply, EntryDelta, EntryPosition, EntryProjection, ProcEntry, ProcInstance, ProcRecord,
-    ProcRef, SendReceipt, Syscall, SyscallReply,
-};
 use serde::Serialize;
 use tokio::sync::mpsc;
+use {octoii_client::rpc::OctoiiClient, octoii_protocol::rpc::EntryFrame};
+use {
+    octoii_core::{
+        EntryApply, EntryDelta, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
+        ProcRecord, ProcRef, SendReceipt,
+    },
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 use super::{Result, invalid_reply};
 
@@ -348,11 +351,11 @@ mod tests {
 
     #[tokio::test]
     async fn composer_delivers_to_the_watched_generation_and_accepts_only_a_queued_receipt() {
-        use octoii_client::{
-            ipc::{read_frame, write_frame},
-            rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
-        };
         use octoii_core::ProcId;
+        use {
+            octoii_client::ipc::{read_frame, write_frame},
+            octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
+        };
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();
         let socket = directory.path().join("p.sock");
@@ -406,13 +409,13 @@ mod tests {
 
     #[tokio::test]
     async fn follows_live_updates_and_replays_committed_items_after_lag() {
-        use octoii_client::{
-            ipc::{read_frame, write_frame},
-            rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
-        };
         use octoii_core::{
             AccessMode, AccountSource, EntryPatch, HostId, ProcId, ProcKind, ProcRecord, ProcState,
             SessionId, WorkMode,
+        };
+        use {
+            octoii_client::ipc::{read_frame, write_frame},
+            octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
         };
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();

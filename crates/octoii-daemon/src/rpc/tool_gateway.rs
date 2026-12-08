@@ -1,18 +1,19 @@
 use std::rc::{Rc, Weak};
 
-use octoii_core::{
-    declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
-    peer::{PeerChange, PeerReply},
-    {
-        CallerPrincipal, Cascade, GateError, Operation, ProcHost, ProcInstance, ProcRef,
-        ProcTarget, SessionId, SpawnRequest, Syscall, SyscallReply, WaitMode,
-    },
-};
 use octoii_runtime::HostClock;
 use octoii_script::{Host, Limits, Progress, Script, Settlement, SettlementOutcome};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
+use {
+    octoii_core::declarations::{ToolDeclaration, ToolExposure, ToolInvocation, ToolSource},
+    octoii_core::{
+        CallerPrincipal, Cascade, GateError, Operation, ProcHost, ProcInstance, ProcRef,
+        ProcTarget, SessionId, SpawnRequest, WaitMode,
+    },
+    octoii_protocol::peer::{PeerChange, PeerReply},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 use super::{Result, State, host_error};
 
@@ -113,7 +114,7 @@ impl ToolGateway {
                                 .bound_result(&state, owner, json)
                                 .await
                                 .map_err(|error| error.to_string()),
-                            Err(octoii_client::rpc::RpcError::Gate(error)) => {
+                            Err(crate::error::DaemonError::Gate(error)) => {
                                 Err(serde_json::to_string(&error)
                                     .unwrap_or_else(|_| error.to_string()))
                             }

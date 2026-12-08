@@ -1,11 +1,13 @@
-use std::{path::PathBuf, rc::Rc};
+use std::{future::Future, path::PathBuf, pin::Pin};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Capability, FinishedRun, GateError, ProcBudget, ProcFuture, ProcId, ProcInstance, ProcToken,
-    ScreenSnapshot, SessionId, SpawnRequest, SyscallHandler, ViewerId, ViewerRole, WorkspaceId,
+    Capability, FinishedRun, GateError, ProcBudget, ProcId, ProcInstance, ProcToken,
+    ScreenSnapshot, SessionId, SpawnRequest, ViewerId, ViewerRole, WorkspaceId,
 };
+
+pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 mod context;
 mod profiles;
@@ -137,7 +139,6 @@ pub struct AgentInjection {
     pub uds_path: PathBuf,
     pub mcp_endpoint: Option<PathBuf>,
     pub skill_prompt: Option<String>,
-    pub direct_syscall: Option<Rc<dyn SyscallHandler>>,
 }
 
 pub struct ProcSpawnSpec {

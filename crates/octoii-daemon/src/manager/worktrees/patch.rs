@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, fs::File};
 
 use bytes::Bytes;
-use octoii_core::WorktreeDiff;
+use octoii_protocol::syscall::WorktreeDiff;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;

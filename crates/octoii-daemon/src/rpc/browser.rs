@@ -4,10 +4,6 @@ use super::browser_projection as projection;
 
 use std::{collections::BTreeMap, rc::Rc};
 
-use octoii_client::{
-    browser::{BrowserCitation, BrowserCommand, BrowserCommandReply, BrowserPane},
-    rpc::{AnchoredDraft, BlockPlacement, PaneRef, WindowCommand, WindowError, WindowReply},
-};
 use octoii_core::{
     BlockKind, CallerPrincipal, GateError, Operation, ProcInstance, SessionId,
     browser::{
@@ -17,9 +13,15 @@ use octoii_core::{
     },
 };
 use tokio::sync::Mutex;
+use {
+    octoii_protocol::browser::{BrowserCitation, BrowserCommand, BrowserCommandReply, BrowserPane},
+    octoii_protocol::window::{
+        AnchoredDraft, BlockPlacement, PaneRef, WindowCommand, WindowError, WindowReply,
+    },
+};
 
 use crate::manager::browser_port::BrowserPort;
-type Result<T> = std::result::Result<T, octoii_client::rpc::RpcError>;
+type Result<T> = std::result::Result<T, crate::error::DaemonError>;
 
 use super::WindowService;
 

@@ -1,23 +1,24 @@
 //! Authorize native display operations against the current Session and Proc generation.
 
+use crate::error::DaemonError;
 use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Component};
 
 use nix::{
     fcntl::{OFlag, openat},
     sys::stat::Mode,
 };
-use octoii_client::{
-    browser::{BrowserPane, BrowserUpload, MAX_BROWSER_UPLOAD_BYTES},
-    rpc::MountedBlock,
-};
 use octoii_core::{
     BlockKind,
     browser::{BrowserError, BrowserLocation, BrowserOwner, BrowserReply, BrowserRequest},
 };
+use {
+    octoii_protocol::browser::{BrowserPane, BrowserUpload, MAX_BROWSER_UPLOAD_BYTES},
+    octoii_protocol::window::MountedBlock,
+};
 
 use super::*;
 
-pub(super) fn browser_unavailable() -> RpcError {
+pub(super) fn browser_unavailable() -> DaemonError {
     GateError::Browser(BrowserError::ClientUnavailable).into()
 }
 
@@ -131,7 +132,7 @@ impl ProcManager {
         session: SessionId,
         target: ProcInstance,
         text: String,
-    ) -> Result<octoii_client::rpc::AnchoredDraft> {
+    ) -> Result<octoii_protocol::window::AnchoredDraft> {
         let state = self.state.lock().await;
         let proc = state.kernel.proc(target)?;
         if proc.session_id != session || !proc.driver.has_entries() || !proc.state.accepts_input() {
@@ -370,7 +371,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(
-                octoii_client::rpc::AnchoredDraft::cite(&block, draft.range),
+                octoii_protocol::window::AnchoredDraft::cite(&block, draft.range),
                 Some(draft)
             );
         });

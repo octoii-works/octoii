@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use octoii_core::HostId;
 mod approval_golden {
     include!("approval_golden.rs");
@@ -6,14 +7,22 @@ mod approval_golden {
 use super::{test_hub::run_native_fixture, *};
 const POLL: Duration = Duration::from_millis(100);
 
-use octoii_client::rpc::{EntryFrame, OctoiiClient, RpcClientError};
-use octoii_core::{
-    AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody, EntryPage,
-    EntryPosition, EntryProjection, NoticeKind, ProcEntry, WorkMode,
-    schedule::{ScheduleReply, ScheduleRequest, ScheduleSpec, ScheduleTarget, Trigger},
-};
 use std::os::unix::fs::PermissionsExt;
 use tokio::time::sleep;
+use {
+    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_protocol::rpc::EntryFrame,
+};
+use {
+    octoii_core::schedule::{
+        ScheduleReply, ScheduleRequest, ScheduleSpec, ScheduleTarget, Trigger,
+    },
+    octoii_core::{
+        AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody,
+        EntryPosition, EntryProjection, NoticeKind, ProcEntry, WorkMode,
+    },
+    octoii_protocol::syscall::EntryPage,
+};
 
 const ACP_AGENT: &str = r#"
 import json, os, sys
@@ -227,7 +236,7 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
         let runtime = ProcManager::open(
             &profile,
-            directory.path().join(octoii_client::rpc::SOCKET_NAME),
+            directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
             None,
         )
         .await
@@ -275,7 +284,7 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
                         }
                     )
                     .await,
-                Err(RpcError::Gate(GateError::Driver(_)))
+                Err(DaemonError::Gate(GateError::Driver(_)))
             ));
             call(
                 &runtime,
@@ -294,7 +303,7 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
                         }
                     )
                     .await,
-                Err(RpcError::Gate(
+                Err(DaemonError::Gate(
                     GateError::Unauthorized | GateError::Stopping
                 ))
             ));
@@ -310,7 +319,7 @@ fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
         let runtime = ProcManager::open(
             &profile,
-            directory.path().join(octoii_client::rpc::SOCKET_NAME),
+            directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
             None,
         )
         .await
@@ -513,7 +522,7 @@ async fn acp_stdio_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-    let socket = directory.path().join(octoii_client::rpc::SOCKET_NAME);
+    let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
         .unwrap();
@@ -643,7 +652,7 @@ async fn entry_lag_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-    let socket = directory.path().join(octoii_client::rpc::SOCKET_NAME);
+    let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = Rc::new(
         ProcManager::open(&profile, socket.clone(), None)
             .await
@@ -664,7 +673,7 @@ async fn entry_lag_round_trip() {
     );
     assert!(matches!(
         runtime.principal(RpcCredential::Host([0; 32])).await,
-        Err(RpcError::Unauthorized)
+        Err(DaemonError::Unauthorized)
     ));
     let credential = RpcCredential::Proc(token);
     let principal = runtime.principal(credential.clone()).await.unwrap();
@@ -675,7 +684,7 @@ async fn entry_lag_round_trip() {
     for denied in [other, stale] {
         assert!(matches!(
             runtime.open_entries(&principal, denied, None).await,
-            Err(RpcError::Gate(GateError::Unauthorized))
+            Err(DaemonError::Gate(GateError::Unauthorized))
         ));
     }
     let mut slow = runtime
@@ -749,7 +758,7 @@ async fn acp_recovery() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-    let socket = directory.path().join(octoii_client::rpc::SOCKET_NAME);
+    let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
     let runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
         .unwrap();
@@ -772,7 +781,7 @@ async fn acp_recovery() {
         .unwrap_err();
     assert!(matches!(
         error,
-        RpcError::Gate(GateError::NativeSubagentsUnverified)
+        DaemonError::Gate(GateError::NativeSubagentsUnverified)
     ));
     let target = spawn(&runtime, session, 2).await;
     wait_idle(&runtime, &target).await;
@@ -829,7 +838,7 @@ async fn acp_expired_lease() {
     let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
     let runtime = ProcManager::open(
         &profile,
-        directory.path().join(octoii_client::rpc::SOCKET_NAME),
+        directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
         None,
     )
     .await
@@ -866,7 +875,7 @@ async fn acp_expired_lease() {
         .unwrap_err();
     assert!(matches!(
         error,
-        RpcError::Store(octoii_storage::StoreError::EpochFenced(_))
+        DaemonError::Store(octoii_storage::StoreError::EpochFenced(_))
     ));
     let SyscallReply::Process(proc) = call(&runtime, request).await else {
         panic!("expected a Proc");
@@ -887,7 +896,7 @@ async fn direct_round_trip() {
     let root = profile.directory().canonicalize().unwrap();
     let program = root.join("direct-provider");
     private_file(&program, DIRECT_AGENT, 0o700);
-    let socket = root.join(octoii_client::rpc::SOCKET_NAME);
+    let socket = root.join(octoii_protocol::rpc::SOCKET_NAME);
     let mut runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
         .unwrap();
@@ -1125,13 +1134,13 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
             drivers as provider_drivers,
             models::{Host, Provider},
         };
-        use octoii_client::rpc::ComposerAttachment;
-        use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
+        use octoii_protocol::attachments::ComposerAttachment;
+        use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
 
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
-        let socket = directory.path().join(octoii_client::rpc::SOCKET_NAME);
+        let socket = directory.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let catalogue = octoii_ai::catalogue::bundled();
         let model = catalogue
             .iter()
@@ -1205,7 +1214,7 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
 
         let denied = |result| {
             assert!(matches!(result, Err(RpcClientError::Remote(error))
-            if matches!(*error, RpcError::Window(WindowError::Unauthorized))))
+            if matches!(*error, octoii_protocol::rpc::RpcError::Window(WindowError::Unauthorized))))
         };
         denied(
             root.window_send_with_attachments(instance, String::new(), attachments.clone())
@@ -1227,7 +1236,7 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
         };
         assert!(matches!(
             client.window_send_with_attachments(stale, String::new(), attachments.clone()).await,
-            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::StaleInstance))
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::StaleInstance))
         ));
         let forged = serde_json::from_value(serde_json::json!({
             "name": "/private/unauthorized.txt",
@@ -1236,11 +1245,11 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
         .unwrap();
         assert!(matches!(
             client.window_send_with_attachments(instance, String::new(), vec![attachments[0].clone(), forged]).await,
-            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::InvalidRequest(_)))
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidRequest(_)))
         ));
         assert!(matches!(
             client.window_send_with_attachments(instance, "x".repeat(drivers::MAX_PROMPT_BYTES + 1), attachments.clone()).await,
-            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::InvalidRequest(_)))
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidRequest(_)))
         ));
         assert!(transport.requests.lock().unwrap().is_empty());
         let image_digest = *blake3::hash(image).as_bytes();
@@ -1319,8 +1328,8 @@ async fn builtin_round_trip() {
         models::{Host, Models, Provider},
         transport::{Body, Transport, TransportError},
     };
-    use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
     use octoii_core::memory::{MemoryDraft, MemoryRequest, MemoryScope};
+    use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
     use std::sync::Arc;
     const PROMPT_TOKENS: u64 = 50_000;
     const HOLD: &str = "Hold the response for cancellation";
@@ -1421,7 +1430,7 @@ async fn builtin_round_trip() {
     let runtime = Rc::new(
         ProcManager::open(
             &profile,
-            directory.path().join(octoii_client::rpc::SOCKET_NAME),
+            directory.path().join(octoii_protocol::rpc::SOCKET_NAME),
             Some((models.clone(), model)),
         )
         .await
@@ -1500,7 +1509,7 @@ async fn builtin_round_trip() {
     let registering = OctoiiClient::window(directory.path(), &ticket);
     assert!(matches!(
         registering.window_model(first_instance, None).await,
-        Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Window(WindowError::Unauthorized))
+        Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Window(WindowError::Unauthorized))
     ));
     let (channel, credential) = registering.attach_window().await.unwrap();
     let window_client = OctoiiClient::window(directory.path(), &credential);
@@ -1531,7 +1540,7 @@ async fn builtin_round_trip() {
         runtime
             .window_model(first_instance, Some(selected.clone()), old_lifetime)
             .await,
-        Err(RpcError::Unauthorized)
+        Err(DaemonError::Unauthorized)
     ));
     let cross_provider = ModelSelection {
         reference: "anthropic/claude-sonnet-4".into(),
@@ -1545,7 +1554,7 @@ async fn builtin_round_trip() {
                 window_lifetime.clone()
             )
             .await,
-        Err(RpcError::Gate(GateError::InvalidRequest(_)))
+        Err(DaemonError::Gate(GateError::InvalidRequest(_)))
     ));
     let sibling_record = proc_record(&runtime, &sibling).await;
     assert_eq!(
@@ -1560,7 +1569,7 @@ async fn builtin_round_trip() {
         runtime
             .window_model(stale, Some(selected.clone()), window_lifetime.clone())
             .await,
-        Err(RpcError::Gate(GateError::StaleInstance))
+        Err(DaemonError::Gate(GateError::StaleInstance))
     ));
     let model_info = window_client
         .window_model(first_instance, Some(selected.clone()))
@@ -1583,7 +1592,7 @@ async fn builtin_round_trip() {
                 }
             )
             .await,
-        Err(RpcError::Gate(GateError::StaleInstance))
+        Err(DaemonError::Gate(GateError::StaleInstance))
     ));
     assert!(matches!(
         runtime
@@ -1596,7 +1605,7 @@ async fn builtin_round_trip() {
                 }
             )
             .await,
-        Err(RpcError::Gate(GateError::StaleInstance))
+        Err(DaemonError::Gate(GateError::StaleInstance))
     ));
     let configure = |work_mode, access_mode| Syscall::ConfigureExact {
         target: first_instance,
@@ -1656,13 +1665,13 @@ async fn builtin_round_trip() {
                 window_lifetime.clone()
             )
             .await,
-        Err(RpcError::Gate(GateError::InvalidTransition))
+        Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
     assert!(matches!(
         runtime
             .call(&human, configure(WorkMode::Execute, AccessMode::Full))
             .await,
-        Err(RpcError::Gate(GateError::InvalidTransition))
+        Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
     let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
     wait_idle(&runtime, &first).await;
@@ -1875,13 +1884,13 @@ async fn builtin_round_trip() {
         ));
         assert!(matches!(
             host_client.window_cancel_turn(first_instance, dispatch).await,
-            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
         ));
         if let Some(stale_dispatch) = previous {
             assert!(matches!(
                 window_client.window_cancel_turn(first_instance, stale_dispatch).await,
                 Err(RpcClientError::Remote(error))
-                    if matches!(*error, RpcError::Gate(GateError::InvalidTransition))
+                    if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidTransition))
             ));
         }
         window_client
@@ -2015,7 +2024,7 @@ fn wait_pins_the_dispatched_turn_and_send_preserves_a_blocked_ticket() {
             let profile = crate::LocalProfile::init(dir.path()).await.unwrap();
             let runtime = ProcManager::open(
                 &profile,
-                dir.path().join(octoii_client::rpc::SOCKET_NAME),
+                dir.path().join(octoii_protocol::rpc::SOCKET_NAME),
                 None,
             )
             .await
@@ -2076,7 +2085,7 @@ fn wait_pins_the_dispatched_turn_and_send_preserves_a_blocked_ticket() {
                 .unwrap();
             assert!(matches!(
                 runtime.call(&principal, send()).await,
-                Err(RpcError::Gate(GateError::ProcBlocked { ticket_id: Some(ticket) }))
+                Err(DaemonError::Gate(GateError::ProcBlocked { ticket_id: Some(ticket) }))
                     if ticket == "exact-ticket"
             ));
             assert_eq!(read_entries(&runtime, &target, None).await, entries);

@@ -1,5 +1,6 @@
 //! Bounded live delivery alongside the authoritative, paged Proc log.
 
+use crate::error::DaemonError;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -7,11 +8,11 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::rpc::{EntryFrame, RpcError};
 use octoii_core::{
     CallerPrincipal, DispatchId, EntryApply, EntryDelta, EntryPatch, EntryProjection, ProcEntry,
     ProcInstance,
 };
+use octoii_protocol::rpc::EntryFrame;
 use tokio::sync::broadcast::{self, error::RecvError};
 
 use crate::manager::{ProcManager, drivers::MAX_RUN_BYTES};
@@ -247,7 +248,7 @@ impl EntryTail {
     pub(crate) async fn next(
         &mut self,
         runtime: &ProcManager,
-    ) -> Result<Option<EntryFrame>, RpcError> {
+    ) -> Result<Option<EntryFrame>, DaemonError> {
         while !self.closed {
             if self.replay && self.committed.is_empty() {
                 let (page, terminal) = runtime
@@ -309,7 +310,7 @@ impl EntryTail {
         Ok(None)
     }
 
-    fn close(&mut self, frame: EntryFrame) -> Result<Option<EntryFrame>, RpcError> {
+    fn close(&mut self, frame: EntryFrame) -> Result<Option<EntryFrame>, DaemonError> {
         self.closed = true;
         Ok(Some(frame))
     }

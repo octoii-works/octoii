@@ -58,14 +58,13 @@ impl<T: Zeroize> Serialize for Redacted<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ProcToken, settings::ProviderKey};
+    use crate::ProcToken;
 
     #[test]
     fn credentials_guarantee_zeroizing_drop() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<Redacted<String>>();
         assert_zeroize_on_drop::<ProcToken>();
-        assert_zeroize_on_drop::<ProviderKey>();
 
         let mut token = ProcToken::from_bytes([42; 32]);
         token.zeroize();

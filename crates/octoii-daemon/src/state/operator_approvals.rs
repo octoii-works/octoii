@@ -1,11 +1,13 @@
 //! Durable, one-use local approval records for exact operator changes.
 
-use octoii_core::{
-    ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
-    GateError, HostId, ProcClaims, SessionId,
-};
 use octoii_storage::{ReadView, Volume, WriteOp, codec::VersionedRecord, keys::StoreKey};
 use serde::{Deserialize, Serialize};
+use {
+    octoii_core::{DispatchId, GateError, HostId, ProcClaims, SessionId},
+    octoii_protocol::approval::{
+        ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket,
+    },
+};
 
 use crate::manager::peer_management::PreparedChange;
 

@@ -1,5 +1,6 @@
 //! Daemon-side authorization and routing for the active native display.
 
+use crate::error::DaemonError;
 use std::{
     cell::{Cell, RefCell},
     io,
@@ -8,18 +9,6 @@ use std::{
     time::Duration,
 };
 
-use octoii_client::{
-    ipc::{read_frame, write_frame},
-    rpc::{
-        PaneRef, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, TerminalControl,
-        TerminalInput, WindowAction, WindowCommand, WindowError, WindowReply, WindowRequest,
-        WindowResponse, WindowResult, WindowStatus,
-    },
-};
-use octoii_core::{
-    CallerPrincipal, Operation, SendReceipt, SessionId, Syscall, SyscallReply,
-    TerminalActivityFrame,
-};
 use octoii_term::TermState;
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -27,6 +16,18 @@ use tokio::{
     net::UnixStream,
     sync::{broadcast, mpsc, oneshot, watch},
     time::timeout,
+};
+use {
+    octoii_client::ipc::{read_frame, write_frame},
+    octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest},
+    octoii_protocol::window::{
+        PaneRef, TerminalControl, TerminalInput, WindowAction, WindowCommand, WindowError,
+        WindowReply, WindowRequest, WindowResponse, WindowResult, WindowStatus,
+    },
+};
+use {
+    octoii_core::{CallerPrincipal, Operation, SendReceipt, SessionId, TerminalActivityFrame},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 use super::window_output;
@@ -130,7 +131,7 @@ impl WindowService {
                 Ok(principal) if principal.is_human() => RpcFrame::reply(
                     self.issue()
                         .map(RpcReply::WindowTicket)
-                        .map_err(RpcError::Window),
+                        .map_err(octoii_protocol::rpc::RpcError::Window),
                 ),
                 _ => RpcFrame::window(Err(WindowError::Unauthorized)),
             },
@@ -198,7 +199,8 @@ impl WindowService {
                             wait: false,
                         },
                     )
-                    .await,
+                    .await
+                    .map_err(Into::into),
             ),
             RpcCall::WindowSendAttachments {
                 target,
@@ -207,7 +209,8 @@ impl WindowService {
             } if window.is_some() => RpcFrame::syscall(
                 self.runtime
                     .send_attachments(&CallerPrincipal::human_root(), target, text, attachments)
-                    .await,
+                    .await
+                    .map_err(Into::into),
             ),
             RpcCall::WindowCancelTurn { target, dispatch } => {
                 let result = match window.and_then(|token| self.viewer_lifetime(&token)) {
@@ -216,9 +219,9 @@ impl WindowService {
                             .window_cancel_turn(target, dispatch, active)
                             .await
                     }
-                    None => Err(RpcError::Unauthorized),
+                    None => Err(DaemonError::Unauthorized),
                 };
-                RpcFrame::syscall(result)
+                RpcFrame::syscall(result.map_err(Into::into))
             }
             RpcCall::WindowConfigure {
                 target,
@@ -234,7 +237,8 @@ impl WindowService {
                             access_mode,
                         },
                     )
-                    .await,
+                    .await
+                    .map_err(Into::into),
             ),
             RpcCall::WindowInspectModel { target } => {
                 RpcFrame::window(self.window_model(window, target, None).await)
@@ -266,7 +270,11 @@ impl WindowService {
             _ => None,
         };
         let Some(mut active) = active else {
-            return send(&mut stream, &RpcFrame::syscall(Err(RpcError::Unauthorized))).await;
+            return send(
+                &mut stream,
+                &RpcFrame::syscall(Err(octoii_protocol::rpc::RpcError::Unauthorized)),
+            )
+            .await;
         };
         tokio::select! {
             biased;
@@ -308,7 +316,7 @@ impl WindowService {
         &self,
         token: Option<[u8; 32]>,
         target: octoii_core::ProcInstance,
-        selection: Option<octoii_client::rpc::ModelSelection>,
+        selection: Option<octoii_protocol::settings::ModelSelection>,
     ) -> Result<WindowResult> {
         let active = token
             .as_ref()

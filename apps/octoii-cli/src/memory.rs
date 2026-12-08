@@ -4,12 +4,13 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use octoii_core::{
-    Syscall, SyscallReply, WorkspaceId,
-    memory::{
+use {
+    octoii_core::WorkspaceId,
+    octoii_core::memory::{
         BODY_LIMIT, MemoryContext, MemoryDraft, MemoryReply, MemoryRequest, MemoryScope,
         MemorySummary,
     },
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 #[derive(Args)]

@@ -1,0 +1,284 @@
+//! Authenticated Agent-OS operations and their typed replies.
+
+use std::path::PathBuf;
+
+use octoii_core::{
+    AccessMode, AgentProfile, Cascade, DispatchId, DriverKind, HostId, PipeRead, ProcEntry,
+    ProcHost, ProcInstance, ProcIsolation, ProcRecord, ProcRef, ProcTarget, ProcWait, PtyRead,
+    PtySize, PtySnapshotPage, PtySnapshotReceipt, SendReceipt, SessionId, SessionRecord,
+    SpawnRequest, TerminalAttachment, TerminalKey, ViewerId, WaitMode, WorkMode, WorkspaceId,
+    WorkspaceRegistration,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub name: String,
+    pub description: Option<String>,
+    pub driver: DriverKind,
+}
+
+impl From<&AgentProfile> for AgentSummary {
+    fn from(profile: &AgentProfile) -> Self {
+        Self {
+            name: profile.name.clone(),
+            description: profile.description.clone(),
+            driver: profile.driver.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteSpawnRequest {
+    pub session: SessionId,
+    pub executor: ProcHost,
+    pub checkout: PathBuf,
+    pub name: Option<String>,
+    pub command: Vec<String>,
+    pub initial_pty_size: Option<PtySize>,
+    pub isolation: ProcIsolation,
+    pub sync_dirty: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WorktreeDiff {
+    pub base: String,
+    pub patch: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EntryPage {
+    pub entries: Vec<(u64, ProcEntry)>,
+    pub next_after: Option<u64>,
+    pub cold_gap: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EntryMatch {
+    pub session: SessionId,
+    pub proc: ProcInstance,
+    pub seq: u64,
+}
+
+/// Local callers share these authenticated operation envelopes.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Syscall {
+    Preferences,
+    SetPreferences(octoii_core::Preferences),
+    ScriptEdit {
+        path: String,
+        contents: Option<String>,
+    },
+    ApprovedConfig,
+    ApproveConfig {
+        digest: [u8; 32],
+    },
+
+    WorkspaceRegister {
+        path: PathBuf,
+        #[serde(default)]
+        id: Option<WorkspaceId>,
+    },
+    Spawn {
+        session: SessionId,
+        spec: SpawnRequest,
+    },
+    List {
+        session: Option<SessionId>,
+    },
+    Get {
+        target: ProcRef,
+    },
+    Send {
+        target: ProcTarget,
+        text: String,
+        artifacts: Vec<String>,
+        fresh: bool,
+        wait: bool,
+    },
+    Interrupt {
+        target: ProcRef,
+    },
+    Wait {
+        targets: Vec<ProcRef>,
+        mode: WaitMode,
+        timeout_ms: Option<u64>,
+    },
+    Read {
+        target: ProcRef,
+        since: Option<u64>,
+        history_lines: usize,
+    },
+    Detach {
+        target: ProcInstance,
+        viewer: ViewerId,
+        attachment_gen: u64,
+    },
+    SetOwner {
+        target: ProcInstance,
+        viewer: ViewerId,
+        attachment_gen: u64,
+    },
+    Keys {
+        target: ProcInstance,
+        viewer: ViewerId,
+        attachment_gen: u64,
+        owner_epoch: u64,
+        keys: Vec<TerminalKey>,
+    },
+    Resize {
+        target: ProcInstance,
+        viewer: ViewerId,
+        attachment_gen: u64,
+        owner_epoch: u64,
+        size: PtySize,
+    },
+    Stop {
+        target: ProcRef,
+        cascade: Cascade,
+    },
+    Agents,
+    SessionList,
+    SessionRead {
+        session: SessionId,
+    },
+    SessionCreate {
+        workspace: WorkspaceId,
+        title: String,
+    },
+    SessionFork {
+        session: SessionId,
+        title: String,
+        spec: SpawnRequest,
+    },
+    SessionHandoff {
+        target: ProcRef,
+        spec: SpawnRequest,
+    },
+    Schedule {
+        request: octoii_core::schedule::ScheduleRequest,
+    },
+    SearchEntries {
+        query: String,
+    },
+    RewindBuiltin {
+        target: ProcRef,
+        checkpoint: u64,
+    },
+    /// Persist input in its source Session until it can be delivered to a local Proc.
+    EnqueueInput {
+        source: SessionId,
+        target: ProcRef,
+        id: DispatchId,
+        text: String,
+    },
+    ExecuteProc {
+        code: String,
+    },
+    ReviewApproval {
+        ticket: String,
+    },
+    DecideApproval {
+        ticket: String,
+        approved: bool,
+        review_digest: [u8; 32],
+    },
+    RequestApproval {
+        target: ProcRef,
+        approver: HostId,
+        text: String,
+    },
+    SpawnWithPtySnapshots {
+        session: SessionId,
+        spec: SpawnRequest,
+    },
+    PublishPtySnapshot {
+        target: ProcInstance,
+    },
+    PtySnapshots {
+        target: ProcInstance,
+        after: Option<u64>,
+    },
+    SpawnRemote(RemoteSpawnRequest),
+    ReadWorktreeDiff {
+        target: ProcRef,
+    },
+    WorkspaceRelocate {
+        workspace: WorkspaceId,
+        destination: PathBuf,
+    },
+    /// Request a mode from the live driver of one exact Proc instance.
+    ConfigureExact {
+        target: ProcInstance,
+        work_mode: WorkMode,
+        access_mode: AccessMode,
+    },
+    HostStatus,
+    ReadArtifact {
+        session: Option<SessionId>,
+        host: Option<ProcHost>,
+        digest: [u8; 32],
+    },
+    Peer {
+        request: super::peer::PeerRequest,
+    },
+    Memory {
+        request: octoii_core::memory::MemoryRequest,
+    },
+    Browser {
+        request: octoii_core::browser::BrowserRequest,
+    },
+    Settings {
+        request: super::settings::SettingsRequest,
+    },
+    /// Check the resident script graph. Only the host operator may inspect it
+    /// or request generation of its TypeScript declarations.
+    CheckConfig {
+        write_declarations: bool,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostStatus {
+    pub working: u32,
+    pub peers: Vec<octoii_core::HostProfile>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SyscallReply {
+    Schedule(octoii_core::schedule::ScheduleReply),
+    Preferences(octoii_core::Preferences),
+    ApprovedConfig(Option<Vec<u8>>),
+
+    HostStatus(HostStatus),
+    ArtifactData(Vec<u8>),
+    WorktreeDiff(WorktreeDiff),
+    Workspace(WorkspaceRegistration),
+    Spawned(ProcRecord),
+    Processes(Vec<ProcRecord>),
+    Process(ProcRecord),
+    Sent(SendReceipt),
+    Terminal(PtyRead),
+    Pipe(PipeRead),
+    Attached(TerminalAttachment),
+    OwnerEpoch(u64),
+    Stopped(Vec<ProcInstance>),
+    Sessions(Vec<SessionRecord>),
+    Session(SessionRecord),
+    Profiles(Vec<AgentSummary>),
+    Ack,
+    Entries(EntryPage),
+    EntryMatches(Vec<EntryMatch>),
+    ToolValue { json: String },
+    Approval(super::approval::ApprovalTicket),
+    ApprovalReview(super::approval::ApprovalRequest),
+    ScriptApprovalReview(super::approval::ApprovalRequest),
+    PtySnapshotPublished(PtySnapshotReceipt),
+    PtySnapshots(PtySnapshotPage),
+    Waited(ProcWait),
+    Peer(super::peer::PeerReply),
+    Memory(octoii_core::memory::MemoryReply),
+    Browser(octoii_core::browser::BrowserReply),
+    Settings(Box<super::settings::SettingsReply>),
+    CheckedConfig(Box<crate::config::CheckedConfig>),
+}

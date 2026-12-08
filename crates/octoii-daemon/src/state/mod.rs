@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use std::{
     collections::BTreeMap,
     io,
@@ -7,19 +8,13 @@ use std::{
 };
 
 use bytes::Bytes;
-use octoii_client::rpc::{MountedBlock, PaneRef, RecordedFile};
-use octoii_client::{
-    rpc::RpcError,
-    scoped_reader::{PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume},
+use octoii_client::scoped_reader::{
+    PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume,
 };
-use octoii_core::{
-    BlockKind, BlockRef, DiffLineKind, DiffRef, EntryPage, HostId, Kernel, KernelSnapshot,
-    LocalProcState, ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId,
-    SessionRecord, WorkspaceRegistration,
-};
+use octoii_protocol::window::{MountedBlock, PaneRef, RecordedFile};
 use octoii_storage::{
-    AdvanceOutcome, Alarm, Cursor, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView,
-    ScanOrder, ScanPage, StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
+    AdvanceOutcome, Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder,
+    ScanPage, StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
     codec::{RecordSchema, VersionedRecord, decode_record, encode_record},
     keys::{ADMISSION_KEY, CATALOG_SESSION_INDEX, PENDING_DISPATCH_KEY, StoreKey},
     native::{
@@ -29,6 +24,15 @@ use octoii_storage::{
 };
 use octoii_term::TermCheckpoint;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use {
+    crate::exec::LocalProcState,
+    octoii_core::{
+        BlockKind, BlockRef, DiffLineKind, DiffRef, HostId, Kernel, KernelSnapshot, ProcClaims,
+        ProcId, ProcInstance, ProcPolicy, ProcRecord, SessionId, SessionRecord,
+        WorkspaceRegistration,
+    },
+    octoii_protocol::syscall::EntryPage,
+};
 
 pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
@@ -97,7 +101,7 @@ const WORKSPACE_RECORD_LIMIT: usize = 8 * 1024 * 1024;
 const BINDING_RECORD_LIMIT: usize = 16 * 1024 * 1024;
 const PAGE: usize = 256;
 
-type Result<T> = std::result::Result<T, RpcError>;
+type Result<T> = std::result::Result<T, DaemonError>;
 type ReadIssuer = dyn Fn(&octoii_runtime::ProcVolumeCredentials) -> io::Result<ReadGrant>;
 
 pub(crate) struct StateStore {
@@ -146,7 +150,7 @@ impl StateStore {
         session: SessionId,
         kind: BlockKind,
         owner: ProcInstance,
-        browser: octoii_client::browser::BrowserPane,
+        browser: octoii_protocol::browser::BrowserPane,
     ) -> Result<MountedBlock> {
         let view = self.volumes.open_view(Volume::Session(session.0)).await?;
         Ok(MountedBlock {
@@ -154,7 +158,7 @@ impl StateStore {
                 block: BlockRef::for_kind(session, &kind),
                 kind,
                 owner,
-                source_cursor: view.cursor().clone(),
+                source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                 recorded: None,
             },
             title: "Browser".into(),
@@ -168,8 +172,8 @@ impl StateStore {
         &self,
         target: &ProcRecord,
         text: String,
-    ) -> Result<octoii_client::rpc::AnchoredDraft> {
-        use octoii_client::rpc::{AnchoredDraft, CiteRange};
+    ) -> Result<octoii_protocol::window::AnchoredDraft> {
+        use octoii_protocol::window::{AnchoredDraft, CiteRange};
 
         let session = target.session_id;
         let id = format!("browser-cite-{}", hex::encode(rand::random::<[u8; 16]>()));
@@ -231,7 +235,7 @@ impl StateStore {
                 block,
                 kind,
                 owner,
-                source_cursor: view.cursor().clone(),
+                source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                 recorded: None,
             },
             title,
@@ -259,7 +263,7 @@ impl StateStore {
                 block: BlockRef::for_kind(proc.session_id, &kind),
                 kind,
                 owner: proc.instance(),
-                source_cursor: view.cursor().clone(),
+                source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                 recorded: None,
             },
             text: None,
@@ -334,7 +338,7 @@ impl StateStore {
                     block: BlockRef::for_kind(proc.session_id, &kind),
                     kind,
                     owner: proc.instance(),
-                    source_cursor: view.cursor().clone(),
+                    source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                     recorded: Some(diff.clone()),
                 },
                 title: file.path,
@@ -370,7 +374,7 @@ impl StateStore {
                 block: BlockRef::recorded_diff(proc.session_id, proc.id, diff.seq, &diff.path),
                 kind,
                 owner: proc.instance(),
-                source_cursor: view.cursor().clone(),
+                source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                 recorded: Some(diff.clone()),
             },
             title: file.path,
@@ -425,11 +429,15 @@ impl StateStore {
         Ok(async move { Ok(refresh.await?) })
     }
 
-    pub(crate) async fn verifies_cursor(&self, session: SessionId, from: &Cursor) -> Result<bool> {
-        let advanced = self
-            .volumes
-            .advance(Volume::Session(session.0), from)
-            .await?;
+    pub(crate) async fn verifies_cursor(
+        &self,
+        session: SessionId,
+        from: &octoii_protocol::storage::VolumeCursor,
+    ) -> Result<bool> {
+        let volume = Volume::Session(session.0);
+        let from =
+            octoii_client::wire_storage::storage_cursor(from, self.volumes.volume_id(volume))?;
+        let advanced = self.volumes.advance(volume, &from).await?;
         Ok(matches!(
             advanced,
             AdvanceOutcome::UpToDate | AdvanceOutcome::Advanced(_)
@@ -445,16 +453,16 @@ impl StateStore {
             .volumes
             .acquire_lease(volume, LEASE_MS)
             .await
-            .map_err(RpcError::Store)?;
+            .map_err(DaemonError::Store)?;
         let view = self
             .volumes
             .open_view(volume)
             .await
-            .map_err(RpcError::Store)?;
+            .map_err(DaemonError::Store)?;
         self.volumes
             .commit(volume, &lease, Some(view.cursor()), writes)
             .await
-            .map_err(RpcError::Store)?;
+            .map_err(DaemonError::Store)?;
         Ok(lease.epoch)
     }
 
@@ -562,19 +570,19 @@ pub(crate) fn decode<T: VersionedRecord>(bytes: &[u8]) -> Result<T> {
     Ok(decode_record(bytes)?)
 }
 
-fn invalid_store(reason: &str) -> RpcError {
-    RpcError::Store(StoreError::InvalidOperation {
+fn invalid_store(reason: &str) -> DaemonError {
+    DaemonError::Store(StoreError::InvalidOperation {
         reason: reason.into(),
     })
 }
 
-pub(crate) fn host_error(error: impl std::fmt::Display) -> RpcError {
-    RpcError::Host {
+pub(crate) fn host_error(error: impl std::fmt::Display) -> DaemonError {
+    DaemonError::Host {
         message: error.to_string(),
     }
 }
 
-pub(crate) fn service_error(error: RpcError) -> io::Error {
+pub(crate) fn service_error(error: DaemonError) -> io::Error {
     io::Error::other(error.to_string())
 }
 
@@ -589,11 +597,11 @@ mod tests {
 
     #[tokio::test]
     async fn file_and_diff_bind_to_the_exact_committed_recording() {
-        use octoii_client::rpc::{AnchoredDraft, CiteRange};
         use octoii_core::{
             AccessMode, AccountSource, DiffLine, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
             ProcAction, ProcKind, ProcState, RunId, WorkMode,
         };
+        use octoii_protocol::window::{AnchoredDraft, CiteRange};
 
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(directory.path()).await.unwrap();
@@ -826,7 +834,7 @@ mod tests {
             .err()
             .expect("offline Hub must block writer startup");
         assert!(
-            matches!(error, RpcError::Store(StoreError::Transient { .. })),
+            matches!(error, DaemonError::Store(StoreError::Transient { .. })),
             "{error:?}"
         );
         let reader =
@@ -853,7 +861,7 @@ mod tests {
 
         assert!(matches!(
             StateStore::open(&profile).await,
-            Err(RpcError::Store(StoreError::InvalidOperation { reason }))
+            Err(DaemonError::Store(StoreError::InvalidOperation { reason }))
                 if reason.contains("requires migration")
         ));
         assert_eq!(std::fs::read(image).unwrap(), b"existing image");

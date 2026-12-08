@@ -1,15 +1,18 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use octoii_core::{
-    ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket, DispatchId,
-    GateError, HostId, NoticeKind, ProcRecord, SessionId, is_approval_intent,
-};
 use octoii_runtime::{DeviceApprover, HostClock};
 use octoii_storage::{
     BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, Volume, VolumeReader, WriteOp,
     keys::StoreKey,
     native::{NativeReadSnapshot, NativeVolumeStore},
+};
+use {
+    octoii_core::{DispatchId, GateError, HostId, NoticeKind, ProcRecord, SessionId},
+    octoii_protocol::approval::{
+        ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket,
+        is_approval_intent,
+    },
 };
 
 use super::{

@@ -9,8 +9,8 @@ use std::os::unix::{
 use std::path::{Component, Path, PathBuf};
 
 use nix::libc;
-use octoii_client::rpc::{Screenshot, WindowError};
 use octoii_core::WorkspaceRegistration;
+use octoii_protocol::window::{Screenshot, WindowError};
 
 const MAX_PNG_BYTES: usize = 12 * 1024 * 1024;
 const MAX_PIXELS: u64 = 16 * 1024 * 1024;

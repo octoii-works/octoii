@@ -3,16 +3,14 @@ resolver = "3"
 members = [
     "crates/siphon-sdk",
     "crates/octoii-script",
-    "crates/octoii-shell",
     "crates/octoii-sandbox",
     "crates/octoii-core",
+    "crates/octoii-protocol",
     "crates/octoii-storage",
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
-    "crates/octoii-ui",
     "apps/octoii-cli",
-    "apps/octoii-desktop",
 ]
 
 [workspace.package]
@@ -37,14 +35,6 @@ octoii-tunnel = { version = "0.0.3", features = ["e2ee", "h3-transport"] }
 
 # Platform-agnostic UI and native host
 octara = "=0.7.0"
-octara-kit = "=0.7.0"
-octara-host-native = "=0.7.0"
-octara-inspect = "=0.7.0"
-octara-render-metal = "=0.7.0"
-octara-modules = { version = "=0.7.0", default-features = false }
-octara-markdown = "=0.7.0"
-octara-pipeline = "=0.7.0"
-octara-render = "=0.7.0"
 octara-host-tui = "=0.7.0"
 octara-tui-kit = "=0.7.0"
 
@@ -52,12 +42,12 @@ octara-tui-kit = "=0.7.0"
 octoii-script = { path = "crates/octoii-script" }
 octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
 octoii-core = { path = "crates/octoii-core" }
+octoii-protocol = { path = "crates/octoii-protocol" }
 octoii-storage = { path = "crates/octoii-storage" }
 octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-daemon = { path = "crates/octoii-daemon" }
-octoii-ui = { path = "crates/octoii-ui" }
 
 # Pure-Rust ecosystem crates
 blake3 = { version = "1.8", features = ["pure"] }

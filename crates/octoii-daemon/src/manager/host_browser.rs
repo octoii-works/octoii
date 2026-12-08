@@ -688,20 +688,20 @@ fn engine_action(executor: HostId, op: BrowserOp) -> Result<BrowserOp> {
 }
 
 trait BrowserFailure {
-    fn into_gate(self) -> octoii_client::rpc::RpcError;
+    fn into_gate(self) -> crate::error::DaemonError;
 }
 
 impl BrowserFailure for BrowserError {
-    fn into_gate(self) -> octoii_client::rpc::RpcError {
+    fn into_gate(self) -> crate::error::DaemonError {
         GateError::Browser(self).into()
     }
 }
 
-fn unavailable() -> octoii_client::rpc::RpcError {
+fn unavailable() -> crate::error::DaemonError {
     BrowserError::HostUnsupported.into_gate()
 }
 
-fn unknown() -> octoii_client::rpc::RpcError {
+fn unknown() -> crate::error::DaemonError {
     BrowserError::UnknownHandle.into_gate()
 }
 

@@ -1,0 +1,24 @@
+[package]
+name = "octoii-protocol"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Portable Octoii process, daemon, and host contracts."
+
+[dependencies]
+blake3.workspace = true
+ed25519-dalek.workspace = true
+octoii-e2ee.workspace = true
+octoii-core.workspace = true
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+postcard.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,7 @@
 //! Write admission and retry timing for each locally owned Session.
 
-use octoii_client::rpc::SessionHealthView;
+use crate::error::DaemonError;
+use octoii_protocol::rpc::SessionHealthView;
 use octoii_storage::{FenceState, StoreError};
 
 use super::*;
@@ -83,7 +84,7 @@ impl SessionHealthTable {
         match self.rows.get(&session).unwrap_or(&INITIAL) {
             SessionHealth::Healthy { .. } => Ok(()),
             SessionHealth::Degraded { reason, .. } | SessionHealth::FenceLost { reason, .. } => {
-                Err(RpcError::Store(reason.clone()))
+                Err(DaemonError::Store(reason.clone()))
             }
         }
     }
@@ -104,8 +105,8 @@ impl SessionHealthTable {
         }
     }
 
-    pub(super) fn failed(&mut self, session: SessionId, error: &RpcError, now: u64) {
-        let RpcError::Store(reason) = error else {
+    pub(super) fn failed(&mut self, session: SessionId, error: &DaemonError, now: u64) {
+        let DaemonError::Store(reason) = error else {
             return;
         };
         if matches!(
@@ -142,7 +143,6 @@ impl SessionHealthTable {
                         | StoreError::Transient { .. }
                         | StoreError::HeadConflict { .. }
                         | StoreError::EngineClosed
-                        | StoreError::InjectedFault
                 ) =>
                 {
                     (now, 0)
@@ -430,7 +430,7 @@ mod tests {
         let first = SessionId([1; 16]);
         let second = SessionId([2; 16]);
         let mut health = SessionHealthTable::new([1; 32]);
-        let transient = RpcError::Store(StoreError::Transient {
+        let transient = DaemonError::Store(StoreError::Transient {
             detail: "offline".into(),
         });
         health.failed(first, &transient, 100);
@@ -451,7 +451,7 @@ mod tests {
         health.healthy(first, 3);
         assert!(health.check(first).is_ok());
 
-        let fence = RpcError::Store(StoreError::EpochFenced(FenceState::Held {
+        let fence = DaemonError::Store(StoreError::EpochFenced(FenceState::Held {
             holder: HostId([2; 32]),
             epoch: 4,
             expires_hlc: HlcTimestamp {

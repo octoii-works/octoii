@@ -1,5 +1,6 @@
 //! Session-fenced scheduling built on the resident delivery poll.
 
+use crate::error::DaemonError;
 use octoii_core::schedule::{
     MIN_AGENT_INTERVAL_MS, OverlapPolicy, RECENT_RUNS, Schedule, ScheduleEvent, ScheduleId,
     ScheduleNotice, ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSource,
@@ -24,7 +25,7 @@ pub(crate) struct ScriptSchedulePlan {
 impl State {
     pub(crate) async fn script_schedule_plan(
         &self,
-        checked: &octoii_script::config::CheckedConfig,
+        checked: &octoii_protocol::config::CheckedConfig,
         now: u64,
     ) -> Result<ScriptSchedulePlan> {
         self.ensure_writer()?;
@@ -763,13 +764,13 @@ impl State {
             Err(error) => {
                 tracing::warn!(%error, "scheduled action did not complete");
                 match error {
-                    RpcError::Gate(
+                    DaemonError::Gate(
                         GateError::Unauthorized
                         | GateError::AccessEscalation
                         | GateError::StaleWorkspace
                         | GateError::Expired,
                     ) => ScheduleRunStatus::Blocked,
-                    RpcError::Gate(GateError::InvalidRequest(_) | GateError::Unsupported(_)) => {
+                    DaemonError::Gate(GateError::InvalidRequest(_) | GateError::Unsupported(_)) => {
                         ScheduleRunStatus::Failed
                     }
                     _ => ScheduleRunStatus::Unknown,
@@ -1401,7 +1402,7 @@ mod tests {
             let work = directory.path().join("work");
             std::fs::create_dir(&work).unwrap();
             let profile = crate::LocalProfile::init(&profile_path).await.unwrap();
-            let socket = profile_path.join(octoii_client::rpc::SOCKET_NAME);
+            let socket = profile_path.join(octoii_protocol::rpc::SOCKET_NAME);
             let runtime = ProcManager::open(&profile, socket.clone(), None)
                 .await
                 .unwrap();
@@ -1588,7 +1589,7 @@ mod tests {
             let work = directory.path().join("work");
             std::fs::create_dir(&work).unwrap();
             let profile = crate::LocalProfile::init(&profile_path).await.unwrap();
-            let socket = profile_path.join(octoii_client::rpc::SOCKET_NAME);
+            let socket = profile_path.join(octoii_protocol::rpc::SOCKET_NAME);
             let runtime = ProcManager::open(&profile, socket.clone(), None)
                 .await
                 .unwrap();
@@ -1716,7 +1717,7 @@ mod tests {
                         now
                     )
                     .await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
             state
                 .schedule_command(
@@ -1742,7 +1743,7 @@ mod tests {
                         now + 100
                     )
                     .await,
-                Err(RpcError::Gate(GateError::AlreadyExists))
+                Err(DaemonError::Gate(GateError::AlreadyExists))
             ));
             let row = state
                 .store
@@ -1753,16 +1754,16 @@ mod tests {
             assert_eq!(row.view.runs, 1);
             assert_eq!(row.view.recent[0].status, ScheduleRunStatus::Done);
 
-            let checked = octoii_script::config::CheckedConfig {
+            let checked = octoii_protocol::config::CheckedConfig {
                 digest: [3; 32],
-                schedules: vec![octoii_script::config::ScheduleRegistration {
+                schedules: vec![octoii_protocol::config::ScheduleRegistration {
                     id: "removable".into(),
                     spec: spec(
                         "Declared notice",
                         Trigger::Once { at_ms: now + 5_000 },
                         Some(1),
                     ),
-                    source: octoii_script::config::SourceLocation {
+                    source: octoii_protocol::config::SourceLocation {
                         path: "init.ts".into(),
                         line: 1,
                     },

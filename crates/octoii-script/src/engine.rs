@@ -76,8 +76,13 @@ pub(crate) type ModuleFn = unsafe extern "C" fn(
     receive: TextFn,
     to: *mut c_void,
 ) -> bool;
-pub(crate) type NormalizeModuleFn =
-    unsafe extern "C" fn(base: Name, name: Name, receive: TextFn, to: *mut c_void) -> bool;
+pub(crate) type NormalizeModuleFn = unsafe extern "C" fn(
+    binding: *const c_void,
+    base: Name,
+    name: Name,
+    receive: TextFn,
+    to: *mut c_void,
+) -> bool;
 pub(crate) type ProgressFn =
     unsafe extern "C" fn(to: *mut c_void, id: u32, bytes: *const c_char, len: usize);
 pub(crate) type IdFn = unsafe extern "C" fn(to: *mut c_void, id: u32);
@@ -103,7 +108,7 @@ unsafe extern "C" {
         search_binding: *const c_void,
         module: ModuleFn,
         module_binding: *const c_void,
-        normalize_module: Option<NormalizeModuleFn>,
+        normalize_module: NormalizeModuleFn,
         host_tools: Name,
     ) -> *mut Engine;
     pub(crate) fn engine_run(
@@ -125,7 +130,6 @@ unsafe extern "C" {
         line: *mut u32,
         col: *mut u32,
     ) -> bool;
-    #[cfg(unix)]
     pub(crate) fn engine_call_source(
         engine: *const Engine,
         id: u32,

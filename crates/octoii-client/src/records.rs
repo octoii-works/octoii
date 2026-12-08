@@ -1,8 +1,7 @@
 //! Shared schemas for records written by the resident and read by clients.
 
-use octoii_core::{
-    ApprovalReceipt, ApprovalRequest, ProcEntry, ProcRecord, PtySnapshot, SessionId, SessionRecord,
-};
+use octoii_core::{ProcEntry, ProcRecord, PtySnapshot, SessionId, SessionRecord};
+use octoii_protocol::approval::{ApprovalReceipt, ApprovalRequest};
 use octoii_storage::codec::{RecordSchema, tags};
 
 pub const SESSION: RecordSchema<SessionRecord> = RecordSchema::new(tags::SESSION);

@@ -5,11 +5,12 @@ use std::{
 };
 
 use clap::{Args, Subcommand};
-use octoii_core::{
-    SessionId, Syscall, SyscallReply,
-    schedule::{ScheduleId, ScheduleReply, ScheduleRequest, ScheduleView},
-};
 use serde::de::DeserializeOwned;
+use {
+    octoii_core::SessionId,
+    octoii_core::schedule::{ScheduleId, ScheduleReply, ScheduleRequest, ScheduleView},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 use crate::Result;
 

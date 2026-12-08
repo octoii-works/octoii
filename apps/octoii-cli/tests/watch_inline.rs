@@ -2,21 +2,23 @@
 
 use std::{io, time::Duration};
 
-use octoii_client::{
-    ipc::{read_frame, write_frame},
-    rpc::{EntryFrame, RpcCall, RpcFrame, RpcRequest},
-};
-use octoii_core::{
-    AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry, ProcId,
-    ProcKind, ProcRecord, ProcState, RunId, SendReceipt, SessionId, Syscall, SyscallReply,
-    WorkMode,
-};
 use octoii_term::{PtySize, TermSpawnSpec, process::PtyProcess};
 use tokio::{
     net::{UnixListener, UnixStream},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::{sleep, timeout},
+};
+use {
+    octoii_client::ipc::{read_frame, write_frame},
+    octoii_protocol::rpc::{EntryFrame, RpcCall, RpcFrame, RpcRequest},
+};
+use {
+    octoii_core::{
+        AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry,
+        ProcId, ProcKind, ProcRecord, ProcState, RunId, SendReceipt, SessionId, WorkMode,
+    },
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 const CLI: &str = env!("CARGO_BIN_EXE_octoii");
@@ -103,6 +105,7 @@ impl Fixture {
                     stream = self.listener.accept() => {
                         let (mut stream, _) = stream.unwrap();
                         let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+                        assert!(request.is_current());
                         let response = match request.call {
                             RpcCall::Syscall(Syscall::Get { .. }) => SyscallReply::Process(proc.clone()),
                             RpcCall::Syscall(Syscall::List { session }) if interactive => {
@@ -304,6 +307,7 @@ async fn proc_send_uses_exit_two_for_exact_blocked_ticket() {
     let serve = async {
         let (mut stream, _) = listener.accept().await.unwrap();
         let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+        assert!(request.is_current());
         assert!(matches!(
             request.call,
             RpcCall::Syscall(Syscall::Send { wait: true, .. })
@@ -337,4 +341,55 @@ async fn proc_send_uses_exit_two_for_exact_blocked_ticket() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn watch_reports_the_protocol_storage_fence() {
+    use octoii_protocol::{
+        rpc::RpcError,
+        storage::{FenceState, HlcTimestamp, StorageError},
+    };
+
+    let fixture = Fixture::new();
+    let spec = fixture.cli();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = fixture.listener.accept().await.unwrap();
+        let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+        assert!(request.is_current());
+        assert!(matches!(
+            request.call,
+            RpcCall::Syscall(Syscall::Get { .. })
+        ));
+        write_frame(
+            &mut stream,
+            &RpcFrame::syscall(Err(RpcError::Store(StorageError::EpochFenced(
+                FenceState::Held {
+                    holder: HostId([0x25; 32]),
+                    epoch: 3,
+                    expires_hlc: HlcTimestamp {
+                        physical_ms: 10,
+                        logical: 0,
+                        node_id: 1,
+                    },
+                },
+            )))),
+        )
+        .await
+        .unwrap();
+    });
+    let output = timeout(
+        WAIT,
+        tokio::process::Command::new(CLI)
+            .args(spec.args)
+            .arg("--json")
+            .envs(spec.env)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    server.await.unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("lease fenced"), "{error}");
 }

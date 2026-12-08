@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 #[cfg(feature = "harnesses")]
 mod acp;
 mod builtin;
@@ -38,11 +39,10 @@ use crate::{
     manager::{ApprovalDispatchGate, attachments::RunAttachments, tool_gateway::ToolGateway},
     state::{PendingDispatch, host_error},
 };
-use octoii_client::rpc::RpcError;
 use octoii_core::{ProcDriver, ProcFuture, StructuredSurface};
 use octoii_runtime::BuiltinModel;
 
-type Result<T> = std::result::Result<T, RpcError>;
+type Result<T> = std::result::Result<T, DaemonError>;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -54,7 +54,7 @@ pub(crate) enum Launch {
     Builtin {
         models: Option<(Arc<Models>, String)>,
         default_model: Option<String>,
-        stored_key: Option<octoii_core::settings::ProviderKey>,
+        stored_key: Option<octoii_protocol::settings::ProviderKey>,
     },
     #[cfg(feature = "harnesses")]
     Acp,
@@ -83,8 +83,8 @@ pub(crate) fn supports(driver: &DriverKind) -> bool {
 
 pub(crate) fn settings_providers(
     root: &std::path::Path,
-) -> Vec<octoii_core::settings::ProviderSettings> {
-    use octoii_core::{DirectProvider, settings::ProviderSettings};
+) -> Vec<octoii_protocol::settings::ProviderSettings> {
+    use {octoii_core::DirectProvider, octoii_protocol::settings::ProviderSettings};
 
     let labels = [
         (DirectProvider::Codex, "codex", "Codex Direct"),
@@ -132,7 +132,7 @@ pub(crate) fn prepare(
     principal: &CallerPrincipal,
     request: &SpawnRequest,
     default_model: Option<String>,
-    stored_key: Option<octoii_core::settings::ProviderKey>,
+    stored_key: Option<octoii_protocol::settings::ProviderKey>,
 ) -> Result<Launch> {
     if !principal.is_human() && request.driver != DriverKind::Builtin {
         return Err(GateError::Unauthorized.into());
@@ -471,7 +471,7 @@ pub(crate) struct StructuredLaunch {
 impl ProcDriver for Launch {
     type Launch = StructuredLaunch;
     type Handle = (Session, DriverCaps);
-    type Error = RpcError;
+    type Error = DaemonError;
 
     async fn spawn(self, launch: StructuredLaunch) -> Result<Self::Handle> {
         if launch.continuation.native.is_some()

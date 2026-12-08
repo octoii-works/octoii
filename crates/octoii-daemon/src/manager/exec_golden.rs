@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use octoii_runtime::profile::AUTHORITY_FILE;
 use std::fs;
 
@@ -201,7 +202,7 @@ async fn exec_journey(journey: ExecJourney) {
     let mut origin_store = StateStore::open_with_hub_route(&origin, Box::new(route))
         .await
         .unwrap();
-    let origin_socket = origin.directory().join(octoii_client::rpc::SOCKET_NAME);
+    let origin_socket = origin.directory().join(octoii_protocol::rpc::SOCKET_NAME);
     let registration =
         ProcManager::open_with_store(&origin, origin_socket.clone(), None, origin_store)
             .await
@@ -286,7 +287,7 @@ async fn exec_journey(journey: ExecJourney) {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, RpcError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
+            matches!(error, DaemonError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
             if holder == lease.holder && epoch == lease.epoch),
             "{error:?}"
         );
@@ -295,7 +296,7 @@ async fn exec_journey(journey: ExecJourney) {
             .await
             .unwrap_err();
         assert!(
-            matches!(error, RpcError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
+            matches!(error, DaemonError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
             if holder == lease.holder && epoch == lease.epoch),
             "{error:?}"
         );
@@ -305,7 +306,7 @@ async fn exec_journey(journey: ExecJourney) {
                 .await
                 .unwrap()
                 .borrow(),
-            octoii_client::rpc::SessionHealthView::FenceLost { .. }
+            octoii_protocol::rpc::SessionHealthView::FenceLost { .. }
         ));
         assert!(foreign_store.lease_time(&lease).await.is_ok());
         return;
@@ -321,7 +322,7 @@ async fn exec_journey(journey: ExecJourney) {
         .unwrap();
     let mut receiver_runtime = ProcManager::open_with_store(
         &receiver,
-        receiver.directory().join(octoii_client::rpc::SOCKET_NAME),
+        receiver.directory().join(octoii_protocol::rpc::SOCKET_NAME),
         None,
         receiver_store,
     )
@@ -425,7 +426,7 @@ async fn exec_journey(journey: ExecJourney) {
 
     let SyscallReply::Spawned(proc) = call(
         &origin_runtime,
-        Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+        Syscall::SpawnRemote(octoii_protocol::syscall::RemoteSpawnRequest {
             session,
             executor: ProcHost::Name("vps".into()),
             checkout: receiver_workspace.clone(),
@@ -630,7 +631,7 @@ async fn verify_dirty_worktree(
     fs::write(origin_workspace.join("task.txt"), "origin dirty\n").unwrap();
     fs::write(origin_workspace.join("added.txt"), "staged input\n").unwrap();
     git_fixture(origin_workspace, &["add", "--", "added.txt"]);
-    let SyscallReply::Spawned(proc) = call(origin, Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+    let SyscallReply::Spawned(proc) = call(origin, Syscall::SpawnRemote(octoii_protocol::syscall::RemoteSpawnRequest {
         session,
         executor: ProcHost::Name("vps".into()),
         checkout: receiver_workspace.to_owned(),
@@ -704,7 +705,7 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
         };
         let SyscallReply::Spawned(proc) = call(
             runtime,
-            Syscall::SpawnRemote(octoii_core::RemoteSpawnRequest {
+            Syscall::SpawnRemote(octoii_protocol::syscall::RemoteSpawnRequest {
                 session,
                 executor: ProcHost::Name("vps".into()),
                 checkout: checkout.to_owned(),

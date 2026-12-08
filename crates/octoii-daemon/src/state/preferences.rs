@@ -1,15 +1,15 @@
 use bytes::Bytes;
-use octoii_core::{
-    Preferences,
-    settings::{PreferenceChange, ProviderKey},
-};
-use octoii_script::config::CheckedConfig;
+use octoii_protocol::config::CheckedConfig;
 use octoii_storage::{ReadView, Volume};
 use octoii_storage::{
     codec::VersionedRecord,
     keys::{APPROVED_SCRIPTS_KEY, PREFERENCES_KEY, PROVIDER_KEY_PREFIX},
 };
 use serde::{Deserialize, Serialize};
+use {
+    octoii_core::Preferences,
+    octoii_protocol::settings::{PreferenceChange, ProviderKey},
+};
 
 use super::{Result, StateStore, decode, host_error, put, put_typed, records};
 

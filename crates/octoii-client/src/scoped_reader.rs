@@ -10,6 +10,7 @@ use std::{
 };
 
 use octoii_core::SessionId;
+use octoii_protocol::window::WindowSnapshot;
 use octoii_storage::{
     HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume, VolumeReader,
     codec::{VersionedRecord, decode_record, tags},
@@ -19,7 +20,7 @@ use octoii_storage::{
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::{projection::read_session, rpc::WindowSnapshot};
+use crate::{projection::read_session, wire_storage::volume_cursor};
 
 pub const PROFILE_DIR: &str = "proc.v1";
 pub const PACK_DIR: &str = "pack";
@@ -79,7 +80,7 @@ impl ScopedVolume {
         match self {
             Self::Catalog => "catalog".into(),
             Self::Memory => "memory".into(),
-            Self::Session(id) => format!("session-{}", hex::encode(id.0)),
+            Self::Session(id) => format!("session-{id}"),
         }
     }
 }
@@ -245,7 +246,9 @@ impl ScopedReader {
                     .map(|approval| approval.state)
                     .collect(),
             );
-            snapshot.session_cursors.insert(id, projection.cursor);
+            snapshot
+                .session_cursors
+                .insert(id, volume_cursor(&projection.cursor));
             snapshot.sessions.push(projection.session);
             snapshot.processes.extend(projection.procs);
             snapshot.proc_entries.extend(

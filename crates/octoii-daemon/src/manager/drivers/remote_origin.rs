@@ -1,11 +1,6 @@
 use std::{path::PathBuf, time::Duration};
 
 use bytes::Bytes;
-use octoii_core::{
-    AccessMode, CallerPrincipal, DriverAdmission, DriverKind, ExecutorEntrance, GateError,
-    Operation, PipeChunk, PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcIsolation,
-    ProcRef, ProcState, SpawnRequest, SyscallReply, WorktreeDiff,
-};
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
 use octoii_sandbox::{
     CommandSpec,
@@ -13,6 +8,14 @@ use octoii_sandbox::{
         ManagedLaunch, ManagedState, OutputStream, RemoteFrame, RemoteRequest, RemoteResponse,
         managed_action_digest,
     },
+};
+use {
+    octoii_core::{
+        AccessMode, CallerPrincipal, DriverAdmission, DriverKind, ExecutorEntrance, GateError,
+        Operation, PipeChunk, PipeRead, ProcDriver, ProcHost, ProcId, ProcInstance, ProcIsolation,
+        ProcRef, ProcState, SpawnRequest,
+    },
+    octoii_protocol::syscall::{SyscallReply, WorktreeDiff},
 };
 
 use crate::{
@@ -29,9 +32,9 @@ impl ProcManager {
     pub(crate) async fn spawn_remote_command(
         &self,
         principal: &CallerPrincipal,
-        spec: octoii_core::RemoteSpawnRequest,
+        spec: octoii_protocol::syscall::RemoteSpawnRequest,
     ) -> Result<SyscallReply> {
-        let octoii_core::RemoteSpawnRequest {
+        let octoii_protocol::syscall::RemoteSpawnRequest {
             session,
             executor,
             checkout,
@@ -324,7 +327,7 @@ struct RemoteDriver<'a> {
 impl ProcDriver for RemoteDriver<'_> {
     type Launch = RemoteRequest;
     type Handle = ManagedState;
-    type Error = octoii_client::rpc::RpcError;
+    type Error = crate::error::DaemonError;
 
     async fn spawn(self, request: RemoteRequest) -> Result<ManagedState> {
         exchange(self.endpoint, self.connection, self.fence, request).await

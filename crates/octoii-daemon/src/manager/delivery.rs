@@ -1,13 +1,16 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use octoii_core::{
-    CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, ProcState, SessionId,
-    SyscallReply,
-};
 use octoii_storage::{
     Alarm, OutboxMessage,
     keys::{ALARM_PREFIX, OUTBOX_PREFIX, READY_DELIVERY_PREFIX, StoreKey},
+};
+use {
+    octoii_core::{
+        CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, ProcState,
+        SessionId,
+    },
+    octoii_protocol::syscall::SyscallReply,
 };
 
 use super::{LockedState, Result, State, StructuredProc, drivers, host_error};
@@ -193,9 +196,7 @@ impl LockedState<'_> {
         if let Err(error) = result {
             if !matches!(
                 error,
-                octoii_client::rpc::RpcError::Store(
-                    octoii_storage::StoreError::HeadConflict { .. }
-                )
+                crate::error::DaemonError::Store(octoii_storage::StoreError::HeadConflict { .. })
             ) {
                 self.session_health.failed(session, &error, now_ms);
             }

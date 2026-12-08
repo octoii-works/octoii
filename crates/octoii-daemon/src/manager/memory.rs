@@ -186,17 +186,20 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::DaemonError;
     use std::{collections::BTreeSet, path::Path};
 
-    use octoii_core::{
-        AccessMode, Capability, DriverAdmission, DriverKind, ProcId, ProcKind, ProcState,
-        SessionId, SpawnRequest, Syscall, SyscallReply,
-        memory::{MemoryDraft, RepoFingerprint},
+    use {
+        octoii_core::memory::{MemoryDraft, RepoFingerprint},
+        octoii_core::{
+            AccessMode, Capability, DriverAdmission, DriverKind, ProcId, ProcKind, ProcState,
+            SessionId, SpawnRequest,
+        },
+        octoii_protocol::syscall::{Syscall, SyscallReply},
     };
 
     use super::super::{ProcManager, test_hub::run_native_fixture, worktrees::git};
     use super::*;
-    use octoii_client::rpc::RpcError;
 
     const OLD_MS: u64 = 1_000;
     const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -326,7 +329,7 @@ mod tests {
         ] {
             assert!(matches!(
                 request(&runtime, principal, request_).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
         }
         set_origin(&first, "https://git.example/team/two.git").await;
@@ -335,7 +338,7 @@ mod tests {
         let before = std::fs::read(&git_config).unwrap();
         assert!(matches!(
             request(&runtime, &reader, exact_repo(foreign)).await,
-            Err(RpcError::Gate(GateError::Unauthorized))
+            Err(DaemonError::Gate(GateError::Unauthorized))
         ));
 
         let MemoryReply::Note { note, .. } = request(

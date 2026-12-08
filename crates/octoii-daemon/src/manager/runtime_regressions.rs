@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use octoii_core::{
     AccessMode, ProcIsolation,
     schedule::{
@@ -288,7 +289,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
         let mut feed = client.observe_session_health(impaired).await.unwrap();
         assert!(matches!(
             feed.next_frame().await.unwrap().unwrap().health,
-            octoii_client::rpc::SessionHealthView::Healthy { .. }
+            octoii_protocol::rpc::SessionHealthView::Healthy { .. }
         ));
         *runtime
             .state
@@ -312,7 +313,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
                 }
             )
             .await,
-            Err(RpcError::Store(StoreError::Transient { .. }))
+            Err(DaemonError::Store(StoreError::Transient { .. }))
         ));
         assert!(
             runtime
@@ -326,7 +327,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
         assert_eq!(update.session, impaired);
         assert!(matches!(
             update.health,
-            octoii_client::rpc::SessionHealthView::Degraded { attempts: 0, .. }
+            octoii_protocol::rpc::SessionHealthView::Degraded { attempts: 0, .. }
         ));
         call(
             &runtime,
@@ -341,7 +342,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
         runtime.tick().await;
         assert!(matches!(
             feed.next_frame().await.unwrap().unwrap().health,
-            octoii_client::rpc::SessionHealthView::Healthy { .. }
+            octoii_protocol::rpc::SessionHealthView::Healthy { .. }
         ));
 
         {
@@ -394,12 +395,12 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
                     }
                 )
                 .await,
-                Err(RpcError::Store(StoreError::EpochFenced(_))),
+                Err(DaemonError::Store(StoreError::EpochFenced(_))),
             ));
         }
         assert!(matches!(
             feed.next_frame().await.unwrap().unwrap().health,
-            octoii_client::rpc::SessionHealthView::FenceLost { .. }
+            octoii_protocol::rpc::SessionHealthView::FenceLost { .. }
         ));
         let host = runtime.state.lock().await.kernel.host();
         let pointer = octoii_core::ArtifactPointer {
@@ -424,7 +425,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
         };
         assert!(matches!(
             capture(impaired).await,
-            Err(RpcError::Store(StoreError::EpochFenced(_)))
+            Err(DaemonError::Store(StoreError::EpochFenced(_)))
         ));
         capture(healthy).await.unwrap();
         {
@@ -463,13 +464,13 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
             RpcCredential::Host([0; 32]),
         );
         assert!(matches!(wrong.observe_session_health(impaired).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)));
+            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
         assert!(matches!(wrong.recover_session_writer(impaired).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)));
+            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)));
         let restored = client.recover_session_writer(impaired).await.unwrap();
         assert!(matches!(
             restored,
-            octoii_client::rpc::SessionHealthView::Healthy { .. }
+            octoii_protocol::rpc::SessionHealthView::Healthy { .. }
         ));
         assert_eq!(feed.next_frame().await.unwrap().unwrap().health, restored);
         call(
@@ -543,13 +544,13 @@ fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
         let mut feed = reader.observe_session_health(session).await.unwrap();
         assert_eq!(feed.next_frame().await.unwrap().unwrap().session, session);
         assert!(matches!(reader.observe_session_health(unrelated).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::Unauthorized))));
+            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
         assert!(matches!(reader.recover_session_writer(session).await,
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::Unauthorized))));
+            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))));
         runtime.clock.account_for_suspend(Duration::from_secs(61));
         assert!(
             matches!(tokio::time::timeout(Duration::from_secs(1), feed.next_frame()).await.unwrap(),
-            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, RpcError::Gate(GateError::Expired)))
+            Err(octoii_client::rpc::RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Expired)))
         );
         let mut state = runtime.state.lock().await;
 
@@ -636,7 +637,10 @@ fn pending_native_bearer_activates_after_durable_start_or_closes_on_stop() {
                 )
                 .await
                 .unwrap();
-                assert!(matches!(auth.await.unwrap(), Err(RpcError::Unauthorized)));
+                assert!(matches!(
+                    auth.await.unwrap(),
+                    Err(DaemonError::Unauthorized)
+                ));
             }
         }
     });

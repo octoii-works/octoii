@@ -9,12 +9,15 @@ use octoii_ai::{
     drivers,
     models::{Host, Models, Provider},
 };
-use octoii_core::llm::{Credential, CredentialStore, Credentials, MockTransport};
-use octoii_core::{Capability, DriverKind, ProcKind, SpawnRequest, Syscall, SyscallReply};
 use octoii_runtime::ExecPeerGrant;
+use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     sync::mpsc,
+};
+use {
+    octoii_core::{Capability, DriverKind, ProcKind, SpawnRequest},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 use super::*;
@@ -357,7 +360,7 @@ async fn verify_port() {
         origin_daemon
             .open_browser_port(&agent, other_session.id, host, allowed)
             .await,
-        Err(octoii_client::rpc::RpcError::Gate(GateError::Unauthorized))
+        Err(crate::error::DaemonError::Gate(GateError::Unauthorized))
     ));
     let mut browser = origin_daemon
         .open_browser_port(&agent, session.id, host, allowed)
@@ -461,7 +464,7 @@ pub(in crate::manager) async fn node(
     ));
     let mut daemon = ProcManager::open(
         &profile,
-        profile.directory().join(octoii_client::rpc::SOCKET_NAME),
+        profile.directory().join(octoii_protocol::rpc::SOCKET_NAME),
         Some((models, model)),
     )
     .await

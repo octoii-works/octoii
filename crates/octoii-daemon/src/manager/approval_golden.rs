@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use super::*;
 use octoii_runtime::profile::AUTHORITY_FILE;
 
@@ -7,17 +8,8 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
-use octara::prelude::{AppDefinition, WindowDefinition, WindowId, WindowOptions};
-use octara_inspect::HeadlessDriver;
-use octoii_client::{
-    projection::{ApprovalSnapshot, PendingState, read_session},
-    rpc::WindowSnapshot,
-    scoped_reader::{PROFILE_DIR, ScopedReader, ScopedVolume},
-};
-use octoii_core::{
-    ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket, DispatchId, MessageRole,
-    StatusEntry,
-};
+use {octoii_protocol::projection::{ApprovalSnapshot, PendingState}, octoii_client::projection::read_session, octoii_protocol::window::WindowSnapshot, octoii_client::scoped_reader::{PROFILE_DIR, ScopedReader, ScopedVolume}};
+use {octoii_protocol::approval::{ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket}, octoii_core::{DispatchId, MessageRole, StatusEntry}};
 use octoii_e2ee::XWingSecretKey;
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
@@ -28,10 +20,6 @@ use octoii_storage::{
     ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
     keys::StoreKey,
     native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
-};
-use octoii_ui::{
-    WindowMount,
-    approval::{self, ApprovalMount, ApprovalPresentation},
 };
 use tokio::time::sleep;
 
@@ -188,7 +176,7 @@ async fn approval_journey(order: ReconnectOrder) {
         &mobile_key.to_bytes(),
         Loopback::connect(address, Some(online.clone())).unwrap(),
     );
-    let socket = profile.directory().join(octoii_client::rpc::SOCKET_NAME);
+    let socket = profile.directory().join(octoii_protocol::rpc::SOCKET_NAME);
     let registration_runtime = ProcManager::open(&profile, socket.clone(), None)
         .await
         .unwrap();
@@ -253,7 +241,7 @@ async fn approval_journey(order: ReconnectOrder) {
     };
     let desktop = ScopedReader::open_locked(profile.directory(), &executable).unwrap();
     let desktop_store = desktop.open_volume(ScopedVolume::Session(session)).unwrap();
-    let mut screens = ApprovalScreens::new(session);
+    let assertions = ApprovalAssertions { session };
 
     let stale_text = "offline input from an earlier lease";
     let stale = request_ticket(&runtime, &target, mobile_id, stale_text).await;
@@ -300,16 +288,15 @@ async fn approval_journey(order: ReconnectOrder) {
         blobs: Vec::new(),
     };
     assert_eq!(detached.entries, std::slice::from_ref(&stale_entry));
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&offline_view, session, now)
             .await
             .unwrap(),
-        true,
         &[(stale.id, PendingState::PendingHost, false)],
-        &["Pending host"],
+
     );
-    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
+    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
     drop((view, offline_view));
 
     // The service clock runs independently of Tokio time.
@@ -327,16 +314,15 @@ async fn approval_journey(order: ReconnectOrder) {
         }
     }
     let cached = mobile.open_cached_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&cached, session, runtime.now())
             .await
             .unwrap(),
-        true,
         &[(stale.id, PendingState::PendingHost, false)],
-        &["Pending host"],
+
     );
-    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
+    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
     drop(cached);
     resident_probe.prepare_hub_gc(volume).await.unwrap();
     let cutoff = gc_cutoff(hub_pack.path(), volume).await;
@@ -347,16 +333,15 @@ async fn approval_journey(order: ReconnectOrder) {
         "the Hub must fence resident publication while GC is pending",
     );
     let cached = mobile.open_cached_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&cached, session, runtime.now())
             .await
             .unwrap(),
-        true,
         &[(stale.id, PendingState::PendingHost, false)],
-        &["Pending host"],
+
     );
-    screens.desktop(desktop.window_overview(runtime.now()).await.unwrap(), None);
+    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
 
     drop(cached);
     let reconnect_mobile = async || {
@@ -410,15 +395,14 @@ async fn approval_journey(order: ReconnectOrder) {
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver.activity(&current, session, now).await.unwrap(),
-        false,
         &[(stale.id, PendingState::PendingHost, false)],
-        &["Pending host"],
+
     );
-    screens.desktop(
+    assertions.window(
         desktop.window_overview(runtime.now()).await.unwrap(),
-        Some("Pending host (1)"),
+        &[PendingState::PendingHost],
     );
 
     drop(current);
@@ -436,18 +420,17 @@ async fn approval_journey(order: ReconnectOrder) {
     assert!(snapshot.pending.is_empty());
     assert!(snapshot.proc_entries[0].entries.is_empty());
     let current = mobile.open_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&current, session, runtime.now())
             .await
             .unwrap(),
-        false,
         &[(stale.id, PendingState::Expired, true)],
-        &["Expired"],
+
     );
-    screens.desktop(
+    assertions.window(
         desktop.window_overview(runtime.now()).await.unwrap(),
-        Some("Expired (1)"),
+        &[PendingState::Expired],
     );
     assert!(matches!(
         approver.review(&current, stale.id, runtime.now()).await,
@@ -534,22 +517,21 @@ async fn approval_journey(order: ReconnectOrder) {
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&current, session, runtime.now())
             .await
             .unwrap(),
-        false,
         &[
             (stale.id, PendingState::Expired, true),
             (valid.id, PendingState::PendingHost, false),
             (altered.id, PendingState::PendingHost, false),
         ],
-        &["Expired", "Pending host", "Pending host"],
+
     );
-    screens.desktop(
+    assertions.window(
         desktop.window_overview(runtime.now()).await.unwrap(),
-        Some("Pending host (2) · Expired (1)"),
+        &[PendingState::PendingHost, PendingState::PendingHost, PendingState::Expired],
     );
 
     drop(current);
@@ -577,22 +559,21 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(accepted.approval_receipts, expected);
     assert!(accepted.pending.is_empty());
     let current = mobile.open_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&current, session, runtime.now())
             .await
             .unwrap(),
-        false,
         &[
             (stale.id, PendingState::Expired, true),
             (valid.id, PendingState::Accepted, true),
             (altered.id, PendingState::Rejected, true),
         ],
-        &["Expired", "Accepted", "Rejected"],
+
     );
-    screens.desktop(
+    assertions.window(
         desktop.window_overview(runtime.now()).await.unwrap(),
-        Some("Expired (1) · Accepted (1) · Rejected (1)"),
+        &[PendingState::Expired, PendingState::Accepted, PendingState::Rejected],
     );
     drop(current);
     let view = desktop_store.open_view(volume).await.unwrap();
@@ -673,20 +654,19 @@ async fn approval_journey(order: ReconnectOrder) {
     let overview = desktop.window_overview(runtime.now()).await.unwrap();
     assert_eq!(overview.pending[&session], receipt_order);
     let current = mobile.open_view(volume).await.unwrap();
-    screens.mobile(
+    assertions.device(
         approver
             .activity(&current, session, runtime.now())
             .await
             .unwrap(),
-        false,
         &[
             (stale.id, PendingState::Expired, true),
             (valid.id, PendingState::Executed, true),
             (altered.id, PendingState::Rejected, true),
         ],
-        &["Expired", "Executed", "Rejected"],
+
     );
-    screens.desktop(overview, Some("Expired (1) · Rejected (1) · Executed (1)"));
+    assertions.window(overview, &[PendingState::Expired, PendingState::Rejected, PendingState::Executed]);
 
     let paired_private = paired_profile.directory().join(PROFILE_DIR);
     crate::state::files::private_directory(&paired_private).unwrap();
@@ -732,7 +712,7 @@ async fn approval_journey(order: ReconnectOrder) {
     let view = resident_probe.open_view(volume).await.unwrap();
     let key = StoreKey::ApprovalRequest(&expired.id.0).encode();
     let wire = view.get(&key).await.unwrap().unwrap();
-    let mut request: octoii_core::ApprovalRequest = octoii_client::records::APPROVAL_REQUEST
+    let mut request: octoii_protocol::approval::ApprovalRequest = octoii_client::records::APPROVAL_REQUEST
         .decode(&wire)
         .unwrap();
     request.ticket.expires_ms = runtime.now().saturating_sub(1);
@@ -764,7 +744,7 @@ async fn approval_journey(order: ReconnectOrder) {
                     }
                 )
                 .await,
-            Err(RpcError::Gate(GateError::Expired))
+            Err(DaemonError::Gate(GateError::Expired))
         ));
     }
     assert!(
@@ -802,13 +782,13 @@ async fn paired_cli_decisions(
         };
         assert!(matches!(
             origin.call(&human, review()).await,
-            Err(RpcError::Gate(GateError::Unauthorized))
+            Err(DaemonError::Gate(GateError::Unauthorized))
         ));
         assert!(matches!(
             approver
                 .call(&CallerPrincipal::host_schedule(), review())
                 .await,
-            Err(RpcError::Gate(GateError::Unauthorized))
+            Err(DaemonError::Gate(GateError::Unauthorized))
         ));
         let SyscallReply::ApprovalReview(request) = approver.call(&human, review()).await.unwrap()
         else {
@@ -817,7 +797,7 @@ async fn paired_cli_decisions(
         assert_eq!(request.ticket, ticket);
         assert!(matches!(
             approver.call(&human, decide(approved, [0; 32])).await,
-            Err(RpcError::Gate(GateError::Unauthorized))
+            Err(DaemonError::Gate(GateError::Unauthorized))
         ));
         assert!(matches!(
             approver
@@ -830,7 +810,7 @@ async fn paired_cli_decisions(
             approver
                 .call(&human, decide(!approved, ticket.review_digest()))
                 .await,
-            Err(RpcError::Gate(GateError::AlreadyExists))
+            Err(DaemonError::Gate(GateError::AlreadyExists))
         ));
         origin.tick().await;
         wait_idle(origin, target).await;
@@ -874,101 +854,40 @@ async fn paired_cli_decisions(
             approver
                 .call(&human, decide(approved, ticket.review_digest()))
                 .await,
-            Err(RpcError::Gate(GateError::AlreadyExists))
+            Err(DaemonError::Gate(GateError::AlreadyExists))
         ));
     }
 }
 
-struct ApprovalScreens {
-    mobile: (ApprovalMount, HeadlessDriver, WindowId),
-    desktop: (WindowMount, HeadlessDriver, WindowId),
+struct ApprovalAssertions {
+    session: SessionId,
 }
 
-impl ApprovalScreens {
-    fn new(session: SessionId) -> Self {
-        let mobile = ApprovalMount::new(session);
-        let mut phone = HeadlessDriver::default();
-        let phone_window = phone.launch(approval::app(mobile.clone())).unwrap()[0];
-        let desktop = WindowMount::default();
-        let mut computer = HeadlessDriver::default();
-        let desktop_window = computer.launch(octoii_ui::app(desktop.clone())).unwrap()[0];
-        Self {
-            mobile: (mobile, phone, phone_window),
-            desktop: (desktop, computer, desktop_window),
-        }
-    }
-
-    fn mobile(
-        &mut self,
-        snapshot: ApprovalSnapshot,
-        cached: bool,
-        expected: &[(DispatchId, PendingState, bool)],
-        labels: &[&str],
-    ) {
+impl ApprovalAssertions {
+    fn device(&self, snapshot: ApprovalSnapshot, expected: &[(DispatchId, PendingState, bool)]) {
+        assert_eq!(snapshot.session.id, self.session);
         assert_eq!(snapshot.activity.len(), expected.len());
         for &(id, state, settled) in expected {
-            let row = snapshot
-                .activity
-                .iter()
-                .find(|row| row.key.id == id)
-                .unwrap();
+            let row = snapshot.activity.iter().find(|row| row.key.id == id).unwrap();
             assert_eq!((row.state, row.settled_by_host), (state, settled));
         }
-        let (mount, driver, window) = &mut self.mobile;
-        let state = if cached {
-            ApprovalPresentation::Cached(snapshot)
-        } else {
-            ApprovalPresentation::Ready(snapshot)
-        };
-        mount.update(driver.app_mut(), *window, state).unwrap();
-        let mut rendered = rendered_text(driver, *window, "mobile-approval-state");
-        rendered.sort_unstable();
-        let mut labels = labels.to_vec();
-        labels.sort_unstable();
-        assert_eq!(rendered, labels);
-        assert_eq!(
-            rendered_text(driver, *window, "mobile-approval-notice"),
-            if cached {
-                vec!["Offline · Showing verified activity on this device"]
-            } else {
-                vec![]
-            }
-        );
     }
 
-    fn desktop(&mut self, snapshot: WindowSnapshot, expected: Option<&str>) {
-        let (mount, driver, window) = &mut self.desktop;
-        octoii_ui::chrome::update(mount, driver.app_mut(), *window, snapshot).unwrap();
-        assert_eq!(
-            rendered_text(driver, *window, "session-approval-status"),
-            expected.into_iter().collect::<Vec<_>>()
-        );
+    fn window(&self, snapshot: WindowSnapshot, expected: &[PendingState]) {
+        let states = snapshot.pending.get(&self.session).map(Vec::as_slice).unwrap_or_default();
+        assert_eq!(states.len(), expected.len());
+        for state in expected {
+            assert_eq!(
+                states.iter().filter(|item| *item == state).count(),
+                expected.iter().filter(|item| *item == state).count()
+            );
+        }
     }
 }
 
-fn rendered_text<'a>(driver: &'a HeadlessDriver, window: WindowId, id: &str) -> Vec<&'a str> {
-    let tree = driver.app().runtime().window(window).unwrap().tree();
-    tree.test_ids(id)
-        .iter()
-        .filter(|node| tree.is_shown(**node))
-        .map(|node| tree.text(*node).unwrap().text.as_ref())
-        .collect()
-}
-
-fn assert_review_text(request: octoii_core::ApprovalRequest, expected: &str) {
-    let mut driver = HeadlessDriver::default();
-    let window = driver
-        .launch(
-            AppDefinition::new()
-                .window(WindowDefinition::new(WindowOptions::default(), move |_| {
-                    approval::review_content(&request)
-                })),
-        )
-        .unwrap()[0];
-    assert_eq!(
-        rendered_text(&driver, window, "mobile-approval-review-input"),
-        [expected]
-    );
+fn assert_review_text(request: octoii_protocol::approval::ApprovalRequest, expected: &str) {
+    assert_eq!(request.text, expected);
+    assert_eq!(request.ticket.input_digest, octoii_protocol::approval::ApprovalRequest::digest(expected));
 }
 
 async fn request_ticket(

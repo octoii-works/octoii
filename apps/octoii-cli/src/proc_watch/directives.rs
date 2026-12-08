@@ -3,57 +3,36 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_markdown::{BlockSlot, BlockSlotRenderer, BlockSlotRendererKey};
 use octara_tui_kit::{
     CodeOptions, DiffLayout, DiffOptions, DiffSource, KeyValue, SparklineOptions, code_view,
     diff_view, key_value_view, markdown_view, sparkline,
 };
 use octoii_core::{BlockKind, BlockRef, DriverKind, ProcHost, ProcId, ProcRecord, SessionId};
-use octoii_ui::{
-    directives::{Chart, ChartKind, Directive, DirectiveIndex},
-    model::{Catalog, PeekTarget},
+use octoii_protocol::directives::{
+    Chart, ChartKind, Directive, Part, ReferenceTarget, parse_document,
 };
 
 pub(super) fn message(markdown: String, session: SessionId, records: Arc<[ProcRecord]>) -> View {
     scoped(move |b| {
-        let mut index = DirectiveIndex::new();
-        index.update(&markdown, true);
-        b.provide_env::<BlockSlotRendererKey>(Arc::new(HistorySlots {
-            index,
-            session,
-            records,
-        }));
-        markdown_view(b, markdown)
+        let renderer = History { session, records };
+        let mut document = vstack().min_width(0);
+        for part in parse_document(&markdown) {
+            document = match part {
+                Part::Markdown(text) if text.trim().is_empty() => document,
+                Part::Markdown(text) => document.child(markdown_view(b, text.to_owned())),
+                Part::Directive(directive) => document.child(renderer.render(b, directive)),
+            };
+        }
+        document
     })
 }
 
-struct HistorySlots {
-    index: DirectiveIndex,
+struct History {
     session: SessionId,
     records: Arc<[ProcRecord]>,
 }
 
-impl BlockSlotRenderer for HistorySlots {
-    fn render_slot(&self, b: &mut BuildCx<'_>, slot: &BlockSlot) -> Option<El> {
-        let BlockSlot::Directive {
-            id,
-            name,
-            attrs,
-            body,
-            is_complete,
-            ..
-        } = slot
-        else {
-            return None;
-        };
-        // Each history message is mounted from an immutable committed snapshot.
-        let (body, complete) = b.read(|r| (r.get(*body), r.get(*is_complete)));
-        let directive = self.index.parse_slot(id, name, attrs, &body, complete);
-        Some(self.render(b, directive))
-    }
-}
-
-impl HistorySlots {
+impl History {
     fn render(&self, b: &mut BuildCx<'_>, directive: Directive) -> El {
         match directive {
             Directive::Metrics(metrics) => key_values(
@@ -115,19 +94,19 @@ impl HistorySlots {
 
 /// Resolves a unique target in the caller's authorized session snapshot.
 pub(super) fn reference_status(
-    target: &PeekTarget,
+    target: &ReferenceTarget,
     session: SessionId,
     records: &[ProcRecord],
 ) -> Option<&'static str> {
     let proc_id = match target {
-        PeekTarget::Proc(reference) => reference.handle.parse::<ProcId>().ok(),
-        PeekTarget::Block(block) if block.session_id != session => return None,
-        PeekTarget::Block(_) => None,
+        ReferenceTarget::Proc(reference) => reference.handle.parse::<ProcId>().ok(),
+        ReferenceTarget::Block(block) if block.session_id != session => return None,
+        ReferenceTarget::Block(_) => None,
     };
     let mut matches = records.iter().filter(|record| {
         record.session_id == session
             && match target {
-                PeekTarget::Block(block) => {
+                ReferenceTarget::Block(block) => {
                     let kind = if matches!(record.driver, DriverKind::Pty { .. }) {
                         BlockKind::Terminal(record.id)
                     } else {
@@ -135,7 +114,7 @@ pub(super) fn reference_status(
                     };
                     *block == BlockRef::for_kind(session, &kind)
                 }
-                PeekTarget::Proc(reference) => {
+                ReferenceTarget::Proc(reference) => {
                     let host_matches = match &reference.host {
                         None => true,
                         Some(ProcHost::Id(host)) => *host == record.host,
@@ -156,15 +135,17 @@ pub(super) fn reference_status(
     if matches.next().is_some() {
         return None;
     }
-    let catalog = Catalog {
-        sequence: 0,
-        hosts: &[],
-        workspaces: &[],
-        sessions: &[],
-        procs: records,
-        terminal: &Default::default(),
-    };
-    Some(catalog.status(record).label())
+    use octoii_core::ProcState;
+    Some(match record.state {
+        ProcState::Blocked { .. } | ProcState::NeedsHandoff { .. } => "Blocked",
+        ProcState::Starting | ProcState::Running => "Working",
+        ProcState::Exited { code: Some(0) } => "Done",
+        ProcState::Failed { .. }
+        | ProcState::Lost
+        | ProcState::Unknown
+        | ProcState::Exited { .. } => "Error",
+        ProcState::Idle => "Idle",
+    })
 }
 
 fn chart_view(b: &mut BuildCx<'_>, chart: Chart) -> El {

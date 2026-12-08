@@ -1,13 +1,16 @@
 use std::{
-    env,
     io::{self, Read},
     path::Path,
 };
 
 use clap::{Args, Subcommand};
-use octoii_client::rpc::{RpcClientError, RpcError};
-use octoii_core::{ApprovalRequest, GateError, Syscall, SyscallReply};
-use octoii_script::config::{self, CheckedConfig};
+use octoii_client::rpc::RpcClientError;
+use octoii_protocol::{
+    config::{CheckedConfig, MAX_SOURCE_BYTES},
+    rpc::RpcError,
+    syscall::{Syscall, SyscallReply},
+};
+use {octoii_core::GateError, octoii_protocol::approval::ApprovalRequest};
 
 #[derive(Args)]
 pub(crate) struct ConfigArgs {
@@ -17,7 +20,7 @@ pub(crate) struct ConfigArgs {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// Check scripts in the bounded configuration VM.
+    /// Check the resident script graph and generate TypeScript declarations.
     Check {
         #[arg(long)]
         json: bool,
@@ -42,17 +45,21 @@ enum ConfigCommand {
 
 impl ConfigArgs {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
-        let root = directory.join("scripts");
         match self.command {
             ConfigCommand::Check { json } => {
-                let checked = config::check_graph(&root)?;
-                if !managed_invocation() && root.is_dir() {
-                    config::write_declarations(&root)?;
-                }
+                let client = crate::commands::client(directory).await?;
+                let reply = client
+                    .call_syscall(Syscall::CheckConfig {
+                        write_declarations: true,
+                    })
+                    .await?;
+                let SyscallReply::CheckedConfig(checked) = reply else {
+                    return Err(io::Error::other("unexpected config check reply").into());
+                };
                 if json {
                     println!(
                         "{}",
-                        serde_json::to_string(&CheckedSummary::from(&checked))?
+                        serde_json::to_string(&CheckedSummary::from(checked.as_ref()))?
                     );
                 } else {
                     println!(
@@ -67,9 +74,9 @@ impl ConfigArgs {
                 let mut source = String::new();
                 io::stdin()
                     .lock()
-                    .take((config::MAX_SOURCE_BYTES + 1) as u64)
+                    .take((MAX_SOURCE_BYTES + 1) as u64)
                     .read_to_string(&mut source)?;
-                if source.len() > config::MAX_SOURCE_BYTES {
+                if source.len() > MAX_SOURCE_BYTES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "script source exceeds 64 KiB",
@@ -174,6 +181,7 @@ async fn edit(directory: &Path, path: String, contents: Option<String>) -> crate
     }
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn managed_invocation() -> bool {
     [
         "OCTOII_SOCK",
@@ -182,7 +190,7 @@ pub(crate) fn managed_invocation() -> bool {
         "OCTOII_SESSION_ID",
     ]
     .iter()
-    .any(|key| env::var_os(key).is_some())
+    .any(|key| std::env::var_os(key).is_some())
 }
 
 #[derive(serde::Serialize)]

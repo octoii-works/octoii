@@ -1,15 +1,15 @@
 use std::collections::BTreeSet;
 
-use octoii_core::{
-    memory::MemoryScope,
-    schedule::ScheduleRequest,
-    settings::{
-        ModelSettings, PeerSettings, ProviderSettings, ScheduleEdit, ScriptGeneration,
-        SettingsReply, SettingsRequest, SettingsStatus,
-    },
-};
 use octoii_runtime::{
     BUILTIN_PROVIDERS, builtin_environment_configured, builtin_provider, check_builtin_provider,
+};
+use {
+    octoii_core::memory::MemoryScope,
+    octoii_core::schedule::ScheduleRequest,
+    octoii_protocol::settings::{
+        ModelProfile, PeerSettings, ProviderSettings, ScheduleEdit, ScriptGeneration,
+        SettingsReply, SettingsRequest, SettingsStatus,
+    },
 };
 
 use super::{
@@ -203,7 +203,7 @@ impl State {
         let models = models
             .into_iter()
             .filter(|model| builtin_provider(&model.provider).is_some())
-            .map(|model| ModelSettings {
+            .map(|model| ModelProfile {
                 reference: model.reference(),
                 efforts: BuiltinModel::efforts(&model),
                 label: model.name,
@@ -263,13 +263,14 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use octoii_client::rpc::RpcError;
-    use octoii_core::{
-        AccessMode, Syscall,
-        memory::{MemoryDraft, NoteAuthor},
-        peer::{PeerChange, PeerReply, PeerScope, PeerStep},
-        schedule::{ScheduleReply, ScheduleSpec, ScheduleTarget, Trigger},
-        settings::{PreferenceChange, ProviderKey},
+    use crate::error::DaemonError;
+    use {
+        octoii_core::AccessMode,
+        octoii_core::memory::{MemoryDraft, NoteAuthor},
+        octoii_core::schedule::{ScheduleReply, ScheduleSpec, ScheduleTarget, Trigger},
+        octoii_protocol::peer::{PeerChange, PeerReply, PeerScope, PeerStep},
+        octoii_protocol::settings::{PreferenceChange, ProviderKey},
+        octoii_protocol::syscall::Syscall,
     };
 
     use super::*;
@@ -353,7 +354,7 @@ mod tests {
             wrong[0] ^= 1;
             assert!(matches!(
                 call(&manager, decide(wrong, true)).await,
-                Err(RpcError::Gate(GateError::Unauthorized))
+                Err(DaemonError::Gate(GateError::Unauthorized))
             ));
             let now = manager.now();
             let issued = call(&manager, decide(review.digest, true)).await.unwrap();
@@ -368,7 +369,7 @@ mod tests {
             ));
             assert!(matches!(
                 call(&manager, decide(review.digest, true)).await,
-                Err(RpcError::Gate(GateError::Expired))
+                Err(DaemonError::Gate(GateError::Expired))
             ));
             let SettingsReply::Review(review) = call(&manager, review_invite()).await.unwrap()
             else {
@@ -397,7 +398,7 @@ mod tests {
                     }
                 )
                 .await,
-                Err(RpcError::Gate(GateError::Expired))
+                Err(DaemonError::Gate(GateError::Expired))
             ));
         });
     }
@@ -669,7 +670,7 @@ mod tests {
                 },
             };
             assert!(matches!(manager.call(&human, attempted).await,
-                Err(RpcError::Gate(GateError::InvalidRequest(message))) if message == "The schedule changed after review"));
+                Err(DaemonError::Gate(GateError::InvalidRequest(message))) if message == "The schedule changed after review"));
         });
     }
 

@@ -1,5 +1,6 @@
 //! Read large artifacts through the authenticated execution tunnel.
 
+use crate::error::DaemonError;
 use std::io;
 
 use bytes::Bytes;
@@ -223,7 +224,7 @@ impl State {
     }
 }
 
-fn unavailable() -> RpcError {
+fn unavailable() -> DaemonError {
     GateError::InvalidRequest("artifact unavailable for this host and Session".into()).into()
 }
 

@@ -1,9 +1,9 @@
-use octoii_client::rpc::{
-    AnchoredDraft, BlockTarget, MountedBlock, PaneRef, TerminalHistory, WindowError,
-};
 use octoii_core::{
     BlockKind, BlockRef, CallerPrincipal, DriverKind, GateError, Operation, ProcRef, SessionId,
     ViewerRole, WorkspaceRegistration,
+};
+use octoii_protocol::window::{
+    AnchoredDraft, BlockTarget, MountedBlock, PaneRef, TerminalHistory, WindowError,
 };
 
 use super::{ActiveTerminal, Attached, ProcManager, deliver, window_error};
@@ -158,8 +158,8 @@ impl ProcManager {
         })
         .await
         .map_err(|error| match error {
-            super::RpcError::Gate(GateError::InvalidProcRef) => WindowError::PaneChanged,
-            super::RpcError::Gate(GateError::StaleInstance) if role == ViewerRole::Observer => {
+            super::DaemonError::Gate(GateError::InvalidProcRef) => WindowError::PaneChanged,
+            super::DaemonError::Gate(GateError::StaleInstance) if role == ViewerRole::Observer => {
                 WindowError::PaneChanged
             }
             error => window_error(error),

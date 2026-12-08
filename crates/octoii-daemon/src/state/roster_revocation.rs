@@ -1,7 +1,8 @@
 //! Recoverable local authority roster rotations for native Hub volumes.
 
-use octoii_core::{HostId, peer::RosterRevocationReport};
+use crate::error::DaemonError;
 use octoii_runtime::{ProcVolumeCredentials, profile::RosterRotation};
+use {octoii_core::HostId, octoii_protocol::peer::RosterRevocationReport};
 
 use super::*;
 
@@ -86,7 +87,7 @@ impl StateStore {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(LEASE_MS + 5_000);
         loop {
             match self.try_pending_rosters().await {
-                Err(RpcError::Store(StoreError::EpochFenced(FenceState::Held { .. })))
+                Err(DaemonError::Store(StoreError::EpochFenced(FenceState::Held { .. })))
                     if tokio::time::Instant::now() < deadline =>
                 {
                     tokio::time::sleep(Duration::from_millis(250)).await;
@@ -146,7 +147,7 @@ impl StateStore {
         &mut self,
         journal: Vec<Pending>,
         report: &mut RosterRevocationReport,
-    ) -> (Vec<Pending>, Option<RpcError>) {
+    ) -> (Vec<Pending>, Option<DaemonError>) {
         let mut remaining = Vec::new();
         let mut failure = None;
         for pending in journal {

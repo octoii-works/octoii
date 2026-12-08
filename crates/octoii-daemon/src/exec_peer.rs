@@ -227,8 +227,8 @@ impl ExecEndpoint {
         self.0.direct_dialer.as_ref().unwrap_or(&self.0.tunnel)
     }
 
-    pub(crate) fn settings_status(&self) -> octoii_core::settings::MeshSettings {
-        octoii_core::settings::MeshSettings {
+    pub(crate) fn settings_status(&self) -> octoii_protocol::settings::MeshSettings {
+        octoii_protocol::settings::MeshSettings {
             lan_discovery: self.0.discovery.is_some(),
             tailnet_bound: self.0.tunnel.addr().direct.into_iter().any(|address| {
                 matches!(
@@ -240,8 +240,8 @@ impl ExecEndpoint {
         }
     }
 
-    pub(crate) fn settings_routes(&self) -> BTreeMap<HostId, octoii_core::settings::PeerPath> {
-        use octoii_core::settings::{PeerPath, PeerRoute};
+    pub(crate) fn settings_routes(&self) -> BTreeMap<HostId, octoii_protocol::settings::PeerPath> {
+        use octoii_protocol::settings::{PeerPath, PeerRoute};
         use octoii_tunnel::Via;
 
         let mut paths = BTreeMap::<_, PeerPath>::new();

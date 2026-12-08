@@ -1,5 +1,6 @@
 //! Read a human-controlled role or a workspace declaration without granting authority.
 
+use crate::error::DaemonError;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read},
@@ -8,16 +9,16 @@ use std::{
 };
 
 use nix::{libc, unistd::geteuid};
-use octoii_client::rpc::RpcError;
-use octoii_core::{
-    AgentProfile, AgentSummary, GateError, ProcBudget, ProcIsolation, ProcKind, SpawnRequest,
+use {
+    octoii_core::{AgentProfile, GateError, ProcBudget, ProcIsolation, ProcKind, SpawnRequest},
+    octoii_protocol::syscall::AgentSummary,
 };
 
 use crate::state::host_error;
 
 const PROFILE_LIMIT: u64 = 128 * 1024;
 
-type Result<T> = std::result::Result<T, RpcError>;
+type Result<T> = std::result::Result<T, DaemonError>;
 
 pub(crate) fn list(root: &Path) -> Result<Vec<AgentSummary>> {
     let root = root.join("agents");

@@ -1,11 +1,14 @@
 use std::{path::Path, time::Duration};
 
-use octoii_core::{
-    AccessMode, CallerPrincipal, DriverKind, ProcHost, ProcRef, ProcState, PtySize,
-    RemoteSpawnRequest, SendReceipt, SessionId, Syscall, SyscallReply, TerminalAttachment,
-    TerminalFrame, TerminalKey, ViewerRole, WorkspaceId,
-};
 use octoii_runtime::ExecPeerGrant;
+use {
+    octoii_core::{
+        AccessMode, CallerPrincipal, DriverKind, ProcHost, ProcRef, ProcState, PtySize,
+        SendReceipt, SessionId, TerminalAttachment, TerminalFrame, TerminalKey, ViewerRole,
+        WorkspaceId,
+    },
+    octoii_protocol::syscall::{RemoteSpawnRequest, Syscall, SyscallReply},
+};
 
 use super::ProcManager;
 

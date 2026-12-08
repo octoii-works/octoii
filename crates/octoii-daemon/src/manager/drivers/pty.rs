@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use std::{
     collections::BTreeMap,
     ffi::{OsStr, OsString},
@@ -9,7 +10,6 @@ use std::{
 };
 
 use nix::libc;
-use octoii_client::rpc::RpcError;
 use octoii_core::{PtySize, WorkspaceIdentity, WorkspaceRegistration};
 use octoii_runtime::profile::{CredentialKey, load_credential, persist_credential};
 use octoii_term::{
@@ -209,7 +209,7 @@ impl PtyDriver {
         Ok(manager)
     }
 
-    pub(crate) async fn primary(&mut self) -> Result<TermManager, RpcError> {
+    pub(crate) async fn primary(&mut self) -> Result<TermManager, DaemonError> {
         use crate::state::host_error;
         if let Some(manager) = &self.active {
             match tokio::time::timeout(std::time::Duration::from_secs(5), manager.holder_stats())
@@ -248,7 +248,7 @@ pub(crate) struct SpawnedPty {
 
 pub(crate) struct PtyLaunchFailure {
     pub(crate) state: octoii_core::ProcState,
-    pub(crate) error: RpcError,
+    pub(crate) error: DaemonError,
 }
 
 impl octoii_core::ProcDriver for &mut PtyDriver {

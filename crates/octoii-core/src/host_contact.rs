@@ -304,14 +304,18 @@ fn valid_pin(endpoint: &str) -> bool {
     })
 }
 
-fn valid_relay(url: &str) -> bool {
-    url.len() <= 256
-        && url.parse::<http::Uri>().is_ok_and(|uri| {
-            uri.scheme_str() == Some("https")
-                && uri.query().is_none()
-                && uri
-                    .authority()
-                    .is_some_and(|authority| !authority.as_str().contains('@'))
+fn valid_relay(value: &str) -> bool {
+    value.len() <= 256
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace() || byte == b'\\')
+        && value.split_once("://").is_some_and(|(scheme, rest)| {
+            scheme.eq_ignore_ascii_case("https")
+                && !rest.split('/').next().unwrap_or_default().contains('@')
+                && !rest.starts_with('/')
+        })
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.host().is_some() && url.query().is_none() && url.fragment().is_none()
         })
 }
 

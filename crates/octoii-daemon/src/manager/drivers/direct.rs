@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -18,7 +19,6 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::{hub::entry_stream::Publisher, state::host_error};
-use octoii_client::rpc::RpcError;
 
 use super::Turn;
 
@@ -42,7 +42,7 @@ impl DirectAccount {
         account: &str,
         model: Option<&str>,
         preferred: Option<&str>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, DaemonError> {
         let (executable, profile) =
             crate::harness::direct_account(root, provider, account).map_err(host_error)?;
         let name = match provider {
@@ -77,7 +77,7 @@ impl DirectSession {
         cwd: &Path,
         mcp: Option<McpStdio>,
         resume: Option<String>,
-    ) -> Result<Self, RpcError> {
+    ) -> Result<Self, DaemonError> {
         let DirectAccount {
             provider,
             executable,

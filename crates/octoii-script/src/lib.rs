@@ -4,16 +4,19 @@
 //! steps and memory; its clock and its random numbers the host's. Given the same times, seed, search binding and
 //! settlements, a script runs alike, as a host that replays it needs. A script stays on the thread it was started on.
 
-#[cfg(unix)]
-pub mod config;
 mod engine;
+mod modules;
 mod typescript;
 
-use std::collections::BTreeMap;
-use std::ffi::{c_char, c_void};
+use std::ffi::{CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+
+use modules::{
+    ModuleBinding, invalid_module_name, load_module, normalize_module, valid_module_name,
+};
+pub use modules::{ModuleLoader, ModuleSource};
 
 /// What a script may spend: the bytes of its memory, and its steps — the engine's interrupt ticks and searches,
 /// counted so a script stops at the same point every time.
@@ -54,36 +57,13 @@ pub enum EntryPoint {
     Module,
 }
 
-/// Pinned ES modules keyed by the BLAKE3 digest of their original bytes.
-#[derive(Debug, Default)]
-pub struct ModuleCatalog {
-    sources: BTreeMap<String, String>,
-    relative: bool,
-}
-
-impl ModuleCatalog {
-    pub fn insert(&mut self, source: &str, format: SourceFormat) -> Result<String, Thrown> {
-        let specifier = format!("blake3:{}", blake3::hash(source.as_bytes()));
-        let std::collections::btree_map::Entry::Vacant(entry) =
-            self.sources.entry(specifier.clone())
-        else {
-            return Err(Thrown {
-                name: "ModuleError".into(),
-                message: "duplicate script module identity".into(),
-                stack: String::new(),
-                tool_error: None,
-            });
-        };
-        entry.insert(prepare(source, format, EntryPoint::Module, &specifier)?);
-        Ok(specifier)
-    }
-}
-
 #[derive(Debug, Default)]
 pub struct RunOptions<'a> {
     pub format: SourceFormat,
     pub entry: EntryPoint,
-    pub modules: Option<Rc<ModuleCatalog>>,
+    pub modules: Option<Rc<dyn ModuleLoader>>,
+    /// Canonical name for an ES module entry point.
+    pub module_name: Option<&'a str>,
     pub state: Option<&'a str>,
     pub call_base: u32,
 }
@@ -163,7 +143,7 @@ pub struct Script<'a> {
     engine: Option<NonNull<engine::Engine>>,
     // The engine keeps a pointer to this allocation while it is live.
     _search: Option<Box<SearchBinding<'a>>>,
-    _modules: Option<Rc<ModuleCatalog>>,
+    _modules: Option<Box<ModuleBinding>>,
 }
 
 #[derive(Debug)]
@@ -233,24 +213,18 @@ impl<'a> Script<'a> {
         if host.limits.memory_max == 0 {
             return (empty, out_of_memory());
         }
-        let relative = options
-            .modules
-            .as_ref()
-            .is_some_and(|modules| modules.relative);
-        let filename = if relative {
-            c"scripts/init.ts"
-        } else {
-            c"script.js"
+        let filename = match options.entry {
+            EntryPoint::AsyncBody => "script.js",
+            EntryPoint::Module => options.module_name.unwrap_or("script.js"),
         };
-        let source = match prepare(
-            source,
-            options.format,
-            options.entry,
-            filename.to_str().expect("ASCII entry name"),
-        ) {
+        if !valid_module_name(filename) {
+            return (empty, Progress::Threw(invalid_module_name()));
+        }
+        let source = match prepare(source, options.format, options.entry, filename) {
             Ok(source) => source,
             Err(error) => return (empty, Progress::Threw(error)),
         };
+        let filename = CString::new(filename).expect("validated module name");
         let functions: Vec<engine::Name> = host
             .functions
             .iter()
@@ -260,10 +234,12 @@ impl<'a> Script<'a> {
         let binding = search
             .as_deref()
             .map_or(ptr::null(), |binding| ptr::from_ref(binding).cast());
-        let module_binding = options
+        let modules = options
             .modules
-            .as_ref()
-            .map_or(ptr::null(), |modules| Rc::as_ptr(modules).cast());
+            .map(|loader| Box::new(ModuleBinding(loader)));
+        let module_binding = modules
+            .as_deref()
+            .map_or(ptr::null(), |binding| ptr::from_ref(binding).cast());
         const HOST_TOOLS: &str = concat!(include_str!("host.js"), "\0");
         // SAFETY: the names are copied during this call. The module and search bindings outlive the engine.
         let made = unsafe {
@@ -278,14 +254,14 @@ impl<'a> Script<'a> {
                 binding,
                 load_module,
                 module_binding,
-                relative.then_some(normalize_module),
+                normalize_module,
                 engine::Name::of(&HOST_TOOLS[..HOST_TOOLS.len() - 1]),
             )
         };
         let mut script = Self {
             engine: NonNull::new(made),
             _search: search,
-            _modules: options.modules,
+            _modules: modules,
         };
         let Some(engine) = script.engine else {
             return (script, out_of_memory());
@@ -366,8 +342,9 @@ impl<'a> Script<'a> {
             .then_some((line, col))
     }
 
-    #[cfg(unix)]
-    fn call_source(&self, id: u32) -> Option<String> {
+    /// The canonical module name of a pending host call.
+    #[must_use]
+    pub fn call_source(&self, id: u32) -> Option<String> {
         let engine = self.engine?;
         let mut source = Vec::new();
         // SAFETY: the engine and destination outlive the callback.
@@ -527,6 +504,16 @@ impl<'a> Script<'a> {
     }
 }
 
+/// Check that the configured source can be prepared for the VM.
+pub fn validate_source(
+    source: &str,
+    format: SourceFormat,
+    entry: EntryPoint,
+    filename: &str,
+) -> Result<(), Thrown> {
+    prepare(source, format, entry, filename).map(drop)
+}
+
 fn prepare(
     source: &str,
     format: SourceFormat,
@@ -587,77 +574,6 @@ unsafe extern "C" fn search_host(
             engine::SearchStatus::Failed
         }
     }
-}
-
-unsafe extern "C" fn load_module(
-    binding: *const c_void,
-    name: *const c_char,
-    len: usize,
-    receive: engine::TextFn,
-    to: *mut c_void,
-) -> bool {
-    // SAFETY: the VM holds the catalog for this callback and names are read only for the call.
-    let catalog = unsafe { &*binding.cast::<ModuleCatalog>() };
-    let Ok(name) = str::from_utf8(unsafe { std::slice::from_raw_parts(name.cast::<u8>(), len) })
-    else {
-        return false;
-    };
-    let Some(source) = catalog.sources.get(name) else {
-        return false;
-    };
-    // SAFETY: the engine copies module bytes during the callback.
-    unsafe { receive(to, source.as_ptr().cast(), source.len()) };
-    true
-}
-
-unsafe extern "C" fn normalize_module(
-    base: engine::Name,
-    name: engine::Name,
-    receive: engine::TextFn,
-    to: *mut c_void,
-) -> bool {
-    // SAFETY: the host owns both C strings for this call.
-    let (Some(base), Some(name)) = (unsafe { base.as_str() }, unsafe { name.as_str() }) else {
-        return false;
-    };
-    if !(name.starts_with("./") || name.starts_with("../")) || name.len() > 240 {
-        return false;
-    }
-    let Some(base) = base.strip_prefix("scripts/") else {
-        return false;
-    };
-    let base = base.rsplit_once('/').map_or("", |(parent, _)| parent);
-    let mut parts: Vec<&str> = base.split('/').filter(|part| !part.is_empty()).collect();
-    for part in name.split('/') {
-        match part {
-            "." => {}
-            ".." if parts.pop().is_some() => {}
-            part if valid_module_component(part) => parts.push(part),
-            _ => return false,
-        }
-    }
-    let Some(file) = parts.last() else {
-        return false;
-    };
-    if !file.ends_with(".ts") || file.ends_with(".d.ts") {
-        return false;
-    }
-    let normalized = format!("scripts/{}", parts.join("/"));
-    if normalized.len() >= 256 {
-        return false;
-    }
-    // SAFETY: the engine copies these bytes during the callback.
-    unsafe { receive(to, normalized.as_ptr().cast(), normalized.len()) };
-    true
-}
-
-fn valid_module_component(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && part
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
 /// The text of `len` bytes at `bytes`, as UTF-8, what is not read as U+FFFD.
@@ -1236,11 +1152,36 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
         );
     }
     #[test]
-    fn module_catalog_loads_only_content_pinned_es_modules() {
-        use super::{EntryPoint, ModuleCatalog, RunOptions, SourceFormat};
-        use std::rc::Rc;
+    fn injected_loader_accepts_only_known_content_pins() {
+        use super::{EntryPoint, ModuleLoader, ModuleSource, RunOptions, SourceFormat, Thrown};
+        use std::{collections::BTreeMap, rc::Rc};
 
-        let mut modules = ModuleCatalog::default();
+        #[derive(Debug, Default)]
+        struct PinnedModules(BTreeMap<String, ModuleSource>);
+
+        impl PinnedModules {
+            fn insert(&mut self, source: &str, format: SourceFormat) -> Result<String, Thrown> {
+                let name = format!("blake3:{}", blake3::hash(source.as_bytes()));
+                self.0
+                    .insert(name.clone(), ModuleSource::prepare(source, format, &name)?);
+                Ok(name)
+            }
+        }
+
+        impl ModuleLoader for PinnedModules {
+            fn resolve(&self, _: &str, requested: &str) -> Option<String> {
+                self.0.contains_key(requested).then(|| requested.into())
+            }
+
+            fn load(&self, canonical: &str) -> Result<ModuleSource, Thrown> {
+                self.0
+                    .get(canonical)
+                    .cloned()
+                    .ok_or_else(super::invalid_module_name)
+            }
+        }
+
+        let mut modules = PinnedModules::default();
         let nested = modules
             .insert("export const n: number = 7;", SourceFormat::TypeScript)
             .unwrap();
@@ -1267,6 +1208,42 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
             TIME,
         );
         assert_eq!(thrown(progress).name, "ReferenceError");
+    }
+
+    #[test]
+    fn module_loader_panics_cannot_escape_the_vm() {
+        use super::{EntryPoint, ModuleLoader, ModuleSource, RunOptions, Thrown};
+        use std::rc::Rc;
+
+        #[derive(Debug)]
+        struct PanicLoader {
+            resolve_panics: bool,
+        }
+
+        impl ModuleLoader for PanicLoader {
+            fn resolve(&self, _: &str, _: &str) -> Option<String> {
+                assert!(!self.resolve_panics, "resolve panic");
+                Some("snapshot:module".into())
+            }
+
+            fn load(&self, _: &str) -> Result<ModuleSource, Thrown> {
+                panic!("load panic")
+            }
+        }
+
+        for resolve_panics in [true, false] {
+            let (_, progress) = Script::start_configured(
+                "import 'module';",
+                &host(&[], Limits::default()),
+                RunOptions {
+                    entry: EntryPoint::Module,
+                    modules: Some(Rc::new(PanicLoader { resolve_panics })),
+                    ..Default::default()
+                },
+                TIME,
+            );
+            assert_eq!(thrown(progress).name, "ReferenceError");
+        }
     }
 
     #[test]

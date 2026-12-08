@@ -6,8 +6,8 @@ use std::{
 };
 
 use bytes::Bytes;
-use octoii_core::{HostId, peer::PeerUpgradeResult};
 use serde::{Deserialize, Serialize};
+use {octoii_core::HostId, octoii_protocol::peer::PeerUpgradeResult};
 
 use super::*;
 use crate::{

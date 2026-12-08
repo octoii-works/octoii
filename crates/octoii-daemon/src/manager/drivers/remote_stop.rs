@@ -1,7 +1,8 @@
-use octoii_core::{
-    CallerPrincipal, Cascade, GateError, Operation, ProcRef, ProcState, SyscallReply,
-};
 use octoii_sandbox::remote::{ManagedState, RemoteRequest, RemoteResponse};
+use {
+    octoii_core::{CallerPrincipal, Cascade, GateError, Operation, ProcRef, ProcState},
+    octoii_protocol::syscall::SyscallReply,
+};
 
 use crate::manager::{LockedState, ProcManager, Result, host_error};
 

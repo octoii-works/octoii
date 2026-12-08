@@ -1,5 +1,6 @@
 //! Session catalog, enrollment and authoritative Proc records.
 use super::*;
+use crate::error::DaemonError;
 use octoii_client::scoped_reader::ScopedRecipient;
 use octoii_e2ee::XWingSecretKey;
 use octoii_storage::keys::PROC_PREFIX;
@@ -69,7 +70,7 @@ impl StateStore {
             }
         };
         if read_recipient.authority != authority.0 {
-            return Err(RpcError::Unauthorized);
+            return Err(DaemonError::Unauthorized);
         }
         let read_public = XWingSecretKey::from_seed(&read_recipient.seed)
             .map_err(host_error)?
@@ -155,11 +156,11 @@ impl StateStore {
             .volumes
             .open_view(Volume::Catalog)
             .await
-            .map_err(RpcError::Store)?;
+            .map_err(DaemonError::Store)?;
         catalog
             .get(CATALOG_SESSION_INDEX)
             .await
-            .map_err(RpcError::Store)?
+            .map_err(DaemonError::Store)?
             .map(|bytes| Ok(records::CATALOG_SESSION_INDEX.decode(&bytes)?))
             .transpose()
             .map(Option::unwrap_or_default)
@@ -172,11 +173,11 @@ impl StateStore {
                 .volumes
                 .open_view(Volume::Session(id.0))
                 .await
-                .map_err(RpcError::Store)?;
+                .map_err(DaemonError::Store)?;
             let bytes = view
                 .get(&StoreKey::Meta.encode())
                 .await
-                .map_err(RpcError::Store)?
+                .map_err(DaemonError::Store)?
                 .ok_or_else(|| invalid_store("catalog points to a missing Session record"))?;
             let session = records::SESSION.decode(&bytes)?;
             if session.id != id {
@@ -211,7 +212,7 @@ impl StateStore {
             policies: rows.policies,
             stopping: rows.stopping,
         })
-        .map_err(RpcError::Gate)
+        .map_err(DaemonError::Gate)
     }
 
     pub(crate) async fn write_session(&mut self, session: &SessionRecord) -> Result<()> {
@@ -404,7 +405,7 @@ async fn read_session_procs(view: &impl ReadView, session: SessionId) -> Result<
         let page = view
             .scan_prefix(PROC_PREFIX, ScanOrder::Asc, after.as_deref(), PAGE)
             .await
-            .map_err(RpcError::Store)?;
+            .map_err(DaemonError::Store)?;
         for (key, payload) in page.entries {
             let proc = records::PROC.decode(&payload)?;
             if proc.session_id != session || key != StoreKey::Proc(proc.id.0).encode() {
@@ -418,7 +419,7 @@ async fn read_session_procs(view: &impl ReadView, session: SessionId) -> Result<
             let payload = view
                 .get(&key)
                 .await
-                .map_err(RpcError::Store)?
+                .map_err(DaemonError::Store)?
                 .ok_or_else(|| invalid_store("missing Proc driver admission record"))?;
             let admission: StoredAdmission = decode(&payload)?;
             if admission.policy.instance != proc.instance() {

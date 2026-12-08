@@ -89,14 +89,14 @@ impl DaemonArgs {
             }
             Some(DaemonCommand::Status) => {
                 match tokio::net::UnixStream::connect(
-                    directory.join(octoii_client::rpc::SOCKET_NAME),
+                    directory.join(octoii_protocol::rpc::SOCKET_NAME),
                 )
                 .await
                 {
                     Ok(_) => {
                         #[cfg(any(target_os = "macos", target_os = "linux"))]
                         {
-                            use octoii_core::{Syscall, SyscallReply};
+                            use octoii_protocol::syscall::{Syscall, SyscallReply};
                             let client = match crate::commands::existing_client(directory) {
                                 Ok(client) => client,
                                 Err(error)

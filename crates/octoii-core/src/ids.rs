@@ -57,6 +57,31 @@ macro_rules! id_type {
 
 pub(crate) use id_type;
 
+id_type!(WorkspaceId, 16);
+id_type!(SessionId, 16);
+id_type!(ProcId, 16);
+id_type!(HostId, 32);
+
+impl HostId {
+    pub fn from_verifying_key(key: &ed25519_dalek::VerifyingKey) -> Self {
+        Self::from_verification_bytes(key.to_bytes())
+    }
+
+    pub const fn from_verification_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn matches_verifying_key(self, key: &ed25519_dalek::VerifyingKey) -> bool {
+        self == Self::from_verifying_key(key)
+    }
+
+    pub fn verifying_key(
+        self,
+    ) -> Result<ed25519_dalek::VerifyingKey, ed25519_dalek::SignatureError> {
+        ed25519_dalek::VerifyingKey::from_bytes(&self.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::{BlockId, DispatchId, HostId, ProcId, SessionId, WorkspaceId};

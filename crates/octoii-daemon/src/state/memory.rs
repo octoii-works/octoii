@@ -1,5 +1,6 @@
 //! Scoped Memory index and Markdown bodies in the encrypted Memory volume.
 
+use crate::error::DaemonError;
 use std::collections::BTreeSet;
 
 use octoii_core::memory::{
@@ -717,7 +718,7 @@ fn check_quota(row: &IndexEntry, existing: &[IndexEntry], new: bool) -> Result<(
     Ok(())
 }
 
-fn memory_error(message: &str) -> RpcError {
+fn memory_error(message: &str) -> DaemonError {
     octoii_core::GateError::InvalidRequest(message.into()).into()
 }
 

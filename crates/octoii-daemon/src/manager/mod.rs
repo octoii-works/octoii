@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -9,16 +10,7 @@ use std::{
 };
 
 use octoii_ai::models::Models;
-use octoii_client::rpc::WindowError;
-use octoii_client::rpc::{ModelChoice, ModelInfo, ModelSelection, RpcCredential, RpcError};
-use octoii_core::{
-    AccountSource, CallerPrincipal, Cascade, DispatchId, DriverAdmission, DriverKind, EntryPage,
-    ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, LocalProcState,
-    Operation, ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord,
-    ProcRef, ProcState, ProcTarget, ProcToken, PtySize, SessionId, SessionRecord, SpawnRequest,
-    Syscall, SyscallReply, TerminalKey, TerminalSurface, ViewerId, ViewerRole, WaitMode,
-    WorkspaceId, WorkspaceRegistration,
-};
+use octoii_protocol::window::WindowError;
 use octoii_runtime::{
     BuiltinModel, HostClock,
     profile::{CredentialKey, load_credential, persist_credential},
@@ -29,6 +21,22 @@ use octoii_term::{
 };
 use std::sync::{Arc, atomic::AtomicUsize};
 use tokio::sync::{Mutex, broadcast, watch};
+use {
+    crate::exec::LocalProcState,
+    octoii_core::{
+        AccountSource, CallerPrincipal, Cascade, DispatchId, DriverAdmission, DriverKind,
+        ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, Operation,
+        ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef,
+        ProcState, ProcTarget, ProcToken, PtySize, SessionId, SessionRecord, SpawnRequest,
+        TerminalKey, TerminalSurface, ViewerId, ViewerRole, WaitMode, WorkspaceId,
+        WorkspaceRegistration,
+    },
+    octoii_protocol::syscall::{EntryPage, Syscall, SyscallReply},
+};
+use {
+    octoii_protocol::rpc::RpcCredential,
+    octoii_protocol::settings::{ModelInfo, ModelProfile, ModelSelection},
+};
 
 use crate::{
     hub::{
@@ -40,6 +48,7 @@ use crate::{
 mod approval_commands;
 mod artifacts;
 mod attachments;
+mod automation;
 mod browser_auth;
 mod browser_evidence;
 pub(crate) mod browser_port;
@@ -59,7 +68,6 @@ mod repo_fingerprint;
 #[cfg(test)]
 mod runtime_regressions;
 mod schedule;
-mod script_approval;
 mod settings;
 mod state;
 mod terminal_activity;
@@ -76,7 +84,7 @@ use {
     octoii_core::{NoticeKind, SendReceipt},
 };
 
-type Result<T> = std::result::Result<T, RpcError>;
+type Result<T> = std::result::Result<T, DaemonError>;
 #[path = "delivery.rs"]
 mod delivery;
 #[path = "exec_exits.rs"]
@@ -389,7 +397,7 @@ impl ProcManager {
             {
                 Ok(CallerPrincipal::human_root())
             }
-            RpcCredential::Host(_) | RpcCredential::Window(_) => Err(RpcError::Unauthorized),
+            RpcCredential::Host(_) | RpcCredential::Window(_) => Err(DaemonError::Unauthorized),
             RpcCredential::Proc(token) => {
                 let digest = digest(token);
                 let (instance, expires_ms, mut activated) = {
@@ -400,7 +408,7 @@ impl ProcManager {
                     let pending = state
                         .pending_bearers
                         .get(&digest)
-                        .ok_or(RpcError::Unauthorized)?;
+                        .ok_or(DaemonError::Unauthorized)?;
                     (
                         pending.instance,
                         pending.expires_ms,
@@ -411,7 +419,7 @@ impl ProcManager {
                 // returns. Until its exact Running record is durable it has no
                 // Gate authority, and waiting must not hold the State guard.
                 tokio::select! {
-                    ready = activated.changed() => ready.map_err(|_| RpcError::Unauthorized)?,
+                    ready = activated.changed() => ready.map_err(|_| DaemonError::Unauthorized)?,
                     _ = self.clock.sleep_until(expires_ms) => return Err(GateError::Expired.into()),
                 }
                 let state = self.state.lock().await;
@@ -419,7 +427,7 @@ impl ProcManager {
                     .bearers
                     .get(&digest)
                     .filter(|claims| claims.instance == instance)
-                    .ok_or(RpcError::Unauthorized)?;
+                    .ok_or(DaemonError::Unauthorized)?;
                 authenticated_claims(claims, self.now())
             }
         }
@@ -492,7 +500,7 @@ impl ProcManager {
     ) -> Result<Option<ModelInfo>> {
         let state = self.state.lock().await;
         if active_window.has_changed().unwrap_or(true) {
-            return Err(RpcError::Unauthorized);
+            return Err(DaemonError::Unauthorized);
         }
         let principal = CallerPrincipal::human_root();
         let operation = if selection.is_some() {
@@ -545,7 +553,7 @@ impl ProcManager {
         let choices = model
             .choices()
             .into_iter()
-            .map(|choice| ModelChoice {
+            .map(|choice| ModelProfile {
                 reference: choice.reference(),
                 efforts: BuiltinModel::efforts(&choice),
                 label: choice.name,
@@ -566,7 +574,7 @@ impl ProcManager {
     ) -> Result<SyscallReply> {
         let state = self.state.lock().await;
         if active_window.has_changed().unwrap_or(true) {
-            return Err(RpcError::Unauthorized);
+            return Err(DaemonError::Unauthorized);
         }
         state.ensure_writer()?;
         state.authorize_composer(
@@ -629,6 +637,11 @@ impl ProcManager {
                 Ok(SyscallReply::Preferences(preferences))
             }
             Syscall::Settings { request } => self.settings(principal, request).await,
+            Syscall::CheckConfig { write_declarations } => self
+                .check_script_config(principal, write_declarations)
+                .await
+                .map(Box::new)
+                .map(SyscallReply::CheckedConfig),
             Syscall::ScriptEdit { path, contents } => {
                 self.state
                     .lock()
@@ -664,10 +677,9 @@ impl ProcManager {
                     .into_iter()
                     .filter(|profile| profile.host_id != local)
                     .collect();
-                Ok(SyscallReply::HostStatus(octoii_core::HostStatus {
-                    working,
-                    peers,
-                }))
+                Ok(SyscallReply::HostStatus(
+                    octoii_protocol::syscall::HostStatus { working, peers },
+                ))
             }
             Syscall::Peer { request } => self.peer(principal, request).await,
             Syscall::Memory { request } => {
@@ -996,7 +1008,7 @@ impl ProcManager {
             state
                 .kernel
                 .authorize(&principal, operation, self.now())
-                .map_err(RpcError::Gate)
+                .map_err(DaemonError::Gate)
                 .map(|()| {
                     state.viewers.insert(
                         (instance, viewer.0),
@@ -1217,16 +1229,15 @@ async fn deliver(handle: &TermHandle, text: &str) -> Result<octoii_core::SendRec
     Ok(terminal::send_receipt(receipt))
 }
 
-pub(crate) fn window_error(error: RpcError) -> WindowError {
+pub(crate) fn window_error(error: DaemonError) -> WindowError {
     match error {
-        RpcError::Unauthorized => WindowError::Unauthorized,
-        RpcError::UnsupportedProtocol => WindowError::Host {
-            message: error.to_string(),
-        },
-        RpcError::Window(error) => error,
-        RpcError::Gate(error) => WindowError::Gate(error),
-        RpcError::Store(error) => WindowError::Store(error),
-        RpcError::Host { message } => WindowError::Host { message },
+        DaemonError::Unauthorized => WindowError::Unauthorized,
+        DaemonError::Window(error) => error,
+        DaemonError::Gate(error) => WindowError::Gate(error),
+        DaemonError::Store(error) => {
+            WindowError::Store(octoii_client::wire_storage::storage_error(error))
+        }
+        DaemonError::Host { message } => WindowError::Host { message },
     }
 }
 

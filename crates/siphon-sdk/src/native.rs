@@ -6,12 +6,12 @@ use octoii_e2ee::{DeviceId, DeviceRoster, KeyEnvelope, XWingSecretKey};
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
-    ffi::{CString, c_char, c_void},
+    ffi::{CString, OsString, c_char, c_void},
     future::Future,
     io::{self, Read},
     marker::PhantomData,
-    os::unix::ffi::OsStrExt,
-    path::Path,
+    os::unix::ffi::{OsStrExt, OsStringExt},
+    path::{Path, PathBuf},
     pin::Pin,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
@@ -381,12 +381,35 @@ struct Abi {
 enum NativeLibrary {
     Verified {
         library: Library,
-        _directory: tempfile::TempDir,
+        _directory: LibraryDirectory,
     },
     #[cfg(all(target_vendor = "apple", not(siphon_packaged_static)))]
     MainImage,
     #[cfg(siphon_packaged_static)]
     Linked,
+}
+
+/// Owning lease for the verified library copy. Unix creates the randomized
+/// directory atomically with owner-only permissions.
+struct LibraryDirectory(PathBuf);
+
+impl LibraryDirectory {
+    fn new() -> io::Result<Self> {
+        let template = std::env::temp_dir().join("siphon-verified.XXXXXX");
+        let mut path = CString::new(template.as_os_str().as_bytes())?.into_bytes_with_nul();
+        // SAFETY: mkdtemp mutates this writable NUL-terminated buffer in place.
+        if unsafe { libc::mkdtemp(path.as_mut_ptr().cast()) }.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        path.pop();
+        Ok(Self(PathBuf::from(OsString::from_vec(path))))
+    }
+}
+
+impl Drop for LibraryDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl NativeLibrary {
@@ -464,8 +487,8 @@ impl NativeSiphon {
     /// copy of the verified bytes so changes to the source path cannot race loading.
     pub fn load_verified(path: &Path, sha256: [u8; 32]) -> Result<Self, Error> {
         let mut source = std::fs::File::open(path)?;
-        let directory = tempfile::tempdir()?;
-        let copy = directory.path().join(path.file_name().ok_or(Error::Path)?);
+        let directory = LibraryDirectory::new()?;
+        let copy = directory.0.join(path.file_name().ok_or(Error::Path)?);
         let mut output = std::fs::File::create_new(&copy)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
@@ -1213,6 +1236,18 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn verified_copy_directory_is_private_and_scoped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = LibraryDirectory::new().unwrap();
+        let path = directory.0.clone();
+        let permissions = std::fs::metadata(&path).unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o077, 0);
+        drop(directory);
+        assert!(!path.exists());
     }
 
     #[test]

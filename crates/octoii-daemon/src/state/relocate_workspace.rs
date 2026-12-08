@@ -3,10 +3,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use octoii_core::{
-    CallerPrincipal, GateError, Operation, SyscallReply, WorkspaceId, WorkspaceRegistration,
-};
 use serde::{Deserialize, Serialize};
+use {
+    octoii_core::{CallerPrincipal, GateError, Operation, WorkspaceId, WorkspaceRegistration},
+    octoii_protocol::syscall::SyscallReply,
+};
 
 use crate::state::files;
 
@@ -205,7 +206,7 @@ fn remove(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::manager::ProcManager;
-    use octoii_core::Syscall;
+    use octoii_protocol::syscall::Syscall;
 
     #[tokio::test]
     async fn workspace_recovery_finishes_the_record_without_reusing_its_generation() {
@@ -213,7 +214,7 @@ mod tests {
         let source_dir = tempfile::tempdir().unwrap();
         let target_dir = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(home.path()).await.unwrap();
-        let socket = home.path().join(octoii_client::rpc::SOCKET_NAME);
+        let socket = home.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let runtime = ProcManager::open(&profile, socket.clone(), None)
             .await
             .unwrap();

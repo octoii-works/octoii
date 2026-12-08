@@ -1,3 +1,4 @@
+use crate::error::DaemonError;
 use std::fmt::Write as _;
 
 use super::*;
@@ -343,7 +344,7 @@ async fn finish_wait(
                 clock.now_ms(),
             )?;
         }
-        Ok::<_, RpcError>(())
+        Ok::<_, DaemonError>(())
     };
     admit().await?;
     let timeout_ms = match (timeout_ms, principal.proc_claims()) {

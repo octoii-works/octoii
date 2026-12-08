@@ -11,7 +11,6 @@ harnesses = ["octoii-daemon/harnesses"]
 
 [dependencies]
 octara.workspace = true
-octara-markdown.workspace = true
 octara-host-tui.workspace = true
 octara-tui-kit = { workspace = true, features = ["markdown", "syntax-highlight"] }
 clap.workspace = true
@@ -20,8 +19,8 @@ octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-daemon.workspace = true
 octoii-e2ee.workspace = true
+octoii-protocol.workspace = true
 octoii-runtime.workspace = true
-octoii-ui.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,7 +32,6 @@ tracing-subscriber.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "0.31", features = ["term", "user"] }
-octoii-script.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 zeroize = "1"

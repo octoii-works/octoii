@@ -3,15 +3,15 @@
 use std::{collections::BTreeMap, io};
 
 use ed25519_dalek::{Signature, Signer, SigningKey};
-use octoii_core::{
-    HostContact, HostId,
-    peer::{PeerReply, PeerStep},
-};
 use octoii_e2ee::XWingPublicKey;
 use octoii_runtime::ExecPeerGrant;
 use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
+use {
+    octoii_core::{HostContact, HostId},
+    octoii_protocol::peer::{PeerReply, PeerStep},
+};
 
 pub(crate) const TTL_MS: u64 = 5 * 60 * 1000;
 const MAX_PENDING: usize = 32;

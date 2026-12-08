@@ -1,5 +1,5 @@
-use octoii_client::rpc::{MountedBlock, PaneRef};
 use octoii_core::{BlockKind, BlockRef, ProcInstance, ProcRecord, SessionId};
+use octoii_protocol::window::{MountedBlock, PaneRef};
 use octoii_storage::codec::VersionedRecord;
 use octoii_storage::{ReadView, Volume, WriteOp, keys::StoreKey};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ impl StateStore {
                 block: BlockRef::for_kind(session, &kind),
                 kind,
                 owner,
-                source_cursor: view.cursor().clone(),
+                source_cursor: octoii_client::wire_storage::volume_cursor(view.cursor()),
                 recorded: None,
             },
         }))

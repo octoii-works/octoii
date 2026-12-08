@@ -3,9 +3,12 @@ use std::convert::Infallible;
 use http_body_util::Full;
 use hyper::{Response, header, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use octoii_core::{Cascade, ProcHost, ProcRef, Syscall, SyscallReply};
 use octoii_runtime::ExecPeerGrant;
 use tokio::{net::TcpListener, task::JoinSet, time::sleep};
+use {
+    octoii_core::{Cascade, ProcHost, ProcRef},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
 
 use super::*;
 use crate::manager::{
@@ -171,7 +174,7 @@ async fn exercise() {
     ] {
         assert!(matches!(
             RemoteChrome::open(&outbound, forged, target.clone(), None).await,
-            Err(octoii_client::rpc::RpcError::Gate(GateError::Unauthorized))
+            Err(crate::error::DaemonError::Gate(GateError::Unauthorized))
         ));
     }
 
@@ -202,7 +205,7 @@ async fn exercise() {
                             break view;
                         }
                     }
-                    Err(octoii_client::rpc::RpcError::Gate(GateError::Browser(
+                    Err(crate::error::DaemonError::Gate(GateError::Browser(
                         BrowserError::StaleElement,
                     ))) => (),
                     result => panic!("observing loaded peer page failed: {result:?}"),

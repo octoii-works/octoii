@@ -1,14 +1,17 @@
 //! Session data from a single verified read-only volume snapshot.
-use std::{cmp::Reverse, collections::BinaryHeap, fmt};
+use std::{cmp::Reverse, collections::BinaryHeap};
 
 use octoii_core::{
-    ApprovalReceipt, ApprovalStatus, DispatchId, DriverKind, EntryPosition, EntryProjection,
-    HostId, ProcEntry, ProcInstance, ProcRecord, PtySnapshot, PtySnapshotPage, SessionId,
-    SessionRecord, is_approval_intent,
+    DispatchId, DriverKind, EntryPosition, EntryProjection, HostId, ProcEntry, ProcInstance,
+    ProcRecord, PtySnapshot, PtySnapshotPage, SessionId, SessionRecord,
+};
+use octoii_protocol::approval::{ApprovalReceipt, is_approval_intent};
+use octoii_protocol::projection::{
+    ApprovalActivity, ApprovalKey, ApprovalSnapshot, PendingState, ProcEntries,
 };
 use octoii_storage::{
-    BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError,
-    Volume, VolumeReader,
+    Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError, Volume,
+    VolumeReader,
 };
 
 use octoii_storage::keys::{APPROVAL_RECENT_PREFIX, META_KEY, PROC_PREFIX, StoreKey};
@@ -20,69 +23,9 @@ const INBOX_HEAD_LIMIT: usize = 16;
 const APPROVAL_RECEIPT_LIMIT: usize = 64;
 
 /// Inbox and approval-receipt states displayed by the native window.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PendingState {
-    PendingHost,
-    Expired,
-    Accepted,
-    Rejected,
-    Executed,
-    Failed,
-    Unknown,
-}
-
-impl From<ApprovalStatus> for PendingState {
-    fn from(status: ApprovalStatus) -> Self {
-        match status {
-            ApprovalStatus::Accepted => Self::Accepted,
-            ApprovalStatus::Expired => Self::Expired,
-            ApprovalStatus::Rejected => Self::Rejected,
-            ApprovalStatus::Executed => Self::Executed,
-            ApprovalStatus::Failed => Self::Failed,
-            ApprovalStatus::Unknown => Self::Unknown,
-        }
-    }
-}
-
 pub struct PendingIntent {
     pub intent: InboxEntry,
     pub state: PendingState,
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct ApprovalKey {
-    pub sender: HostId,
-    pub id: DispatchId,
-}
-
-impl fmt::Display for ApprovalKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.sender, hex::encode(self.id.0))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ApprovalActivity {
-    pub key: ApprovalKey,
-    pub state: PendingState,
-    /// True when the state comes from a committed resident receipt.
-    pub settled_by_host: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ApprovalSnapshot {
-    pub session: SessionRecord,
-    pub activity: Vec<ApprovalActivity>,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct ProcEntries {
-    pub instance: ProcInstance,
-    pub entries: Vec<(u64, ProcEntry)>,
-    pub provisional: Vec<ProcEntry>,
-    pub cold_gap: Option<BlobRef>,
-    /// The tail stopped at the read limit before reaching the oldest record.
-    pub has_older_items: bool,
 }
 
 pub struct SessionProjection {
@@ -205,7 +148,10 @@ pub async fn read_session<R: VolumeReader>(
                 .map(|item| (positions[&item.key], item))
                 .collect(),
             provisional: Vec::new(),
-            cold_gap: page.cold_gap,
+            cold_gap: page
+                .cold_gap
+                .as_ref()
+                .map(crate::wire_storage::cold_segment),
             has_older_items: page.next_cursor.is_some(),
         });
     }
@@ -433,6 +379,7 @@ mod tests {
         AccessMode, AccountSource, DispatchId, EntryBody, EntryId, EntryKey, HostId as ProcHost,
         MessageRole, ProcId, ProcKind, ProcState, PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
     };
+    use octoii_protocol::approval::ApprovalStatus;
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
 
     #[tokio::test]

@@ -339,7 +339,7 @@ impl ProcManager {
             }
             let reply = match result {
                 Ok(Ok(reply)) => reply,
-                Ok(Err(octoii_client::rpc::RpcError::Gate(GateError::Browser(error)))) => {
+                Ok(Err(crate::error::DaemonError::Gate(GateError::Browser(error)))) => {
                     Reply::Error(public_browser_error(error))
                 }
                 Ok(Err(_)) => {
@@ -573,7 +573,7 @@ fn checked_reply(reply: Reply) -> Result<Reply> {
     }
 }
 
-fn peer_error(error: ExecPeerError) -> octoii_client::rpc::RpcError {
+fn peer_error(error: ExecPeerError) -> crate::error::DaemonError {
     match error {
         ExecPeerError::Unauthorized | ExecPeerError::WrongPeer => GateError::Unauthorized.into(),
         _ => unavailable(),

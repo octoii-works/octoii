@@ -8,7 +8,7 @@ mod window_output;
 
 use std::{io, rc::Rc, time::Duration};
 
-use octoii_client::rpc::SOCKET_NAME;
+use octoii_protocol::rpc::SOCKET_NAME;
 use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
@@ -218,16 +218,16 @@ fn log_connection(result: Result<io::Result<()>, tokio::task::JoinError>) {
 mod tests {
     use super::stream::send_reply;
     use super::*;
+    use crate::error::DaemonError;
     use bytes::Bytes;
-    use octoii_client::{
-        ipc::read_frame,
-        rpc::{
-            OctoiiClient, PROTOCOL, RpcCall, RpcClientError, RpcCredential, RpcError, RpcRequest,
-        },
-    };
-    use octoii_core::Syscall;
+    use octoii_protocol::syscall::Syscall;
     use octoii_storage::{
         FenceState, HlcTimestamp, HostId, IntegrityKind, PreconditionKind, StoreError,
+    };
+    use {
+        octoii_client::ipc::read_frame,
+        octoii_client::rpc::{OctoiiClient, RpcClientError},
+        octoii_protocol::rpc::{PROTOCOL, RpcCall, RpcCredential, RpcError, RpcRequest},
     };
 
     #[tokio::test]
@@ -276,7 +276,7 @@ mod tests {
                     request.call,
                     RpcCall::Syscall(Syscall::List { session: None })
                 ));
-                send_reply(&mut socket, Err(RpcError::from(error.clone())))
+                send_reply(&mut socket, Err(DaemonError::from(error.clone())))
                     .await
                     .unwrap();
             }
@@ -288,7 +288,8 @@ mod tests {
                     .await
                     .unwrap_err();
                 assert!(matches!(error, RpcClientError::Remote(remote)
-                        if matches!(remote.as_ref(), RpcError::Store(actual) if actual == expected)));
+                        if matches!(remote.as_ref(), RpcError::Store(actual)
+                            if *actual == octoii_client::wire_storage::storage_error(expected.clone()))));
             }
         };
         tokio::join!(serve, check);

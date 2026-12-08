@@ -8,13 +8,8 @@ description = "Agent-OS Proc kernel, authorization, driver contracts and tool vo
 
 [dependencies]
 blake3.workspace = true
-bytes.workspace = true
 ed25519-dalek.workspace = true
-futures-util.workspace = true
 hex = "0.4"
-octoii-ai.workspace = true
-octoii-e2ee.workspace = true
-http = "1"
 jiff = { version = "0.2", default-features = false, features = ["std"] }
 jiff-tzdb = "0.1"
 serde.workspace = true
@@ -25,7 +20,6 @@ zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 postcard.workspace = true
-tokio.workspace = true
 
 [lints]
 workspace = true

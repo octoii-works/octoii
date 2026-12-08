@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 
-use octoii_core::{
-    EntryBody, EntryMatch, EntryPage, MessageRole, ProcInstance, ProcRecord, SessionId,
+use {
+    octoii_core::{EntryBody, MessageRole, ProcInstance, ProcRecord, SessionId},
+    octoii_protocol::syscall::{EntryMatch, EntryPage},
 };
 
 const MAX_QUERY_BYTES: usize = 1024;

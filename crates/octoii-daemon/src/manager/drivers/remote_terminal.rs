@@ -3,16 +3,19 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use bytes::Bytes;
-use octoii_core::{
-    CallerPrincipal, DriverKind, GateError, Operation, ProcInstance, ProcRef, PtyRead, PtySize,
-    SendReceipt, SyscallReply, TerminalAttachment, TerminalFrame, TerminalKey, TerminalLine,
-    TerminalMetadata, ViewerId, ViewerRole,
-};
 use octoii_sandbox::remote::{
     OutputChunk, OutputStream, RemoteRequest, RemoteResponse, validate_terminal_line,
 };
 use octoii_term::vt::Vt;
 use tokio::sync::Mutex;
+use {
+    octoii_core::{
+        CallerPrincipal, DriverKind, GateError, Operation, ProcInstance, ProcRef, PtyRead, PtySize,
+        SendReceipt, TerminalAttachment, TerminalFrame, TerminalKey, TerminalLine,
+        TerminalMetadata, ViewerId, ViewerRole,
+    },
+    octoii_protocol::syscall::SyscallReply,
+};
 
 use super::{remote_origin::exchange_reply, terminal};
 use crate::{
@@ -161,7 +164,7 @@ fn contiguous(chunk: &OutputChunk, expected: u64) -> bool {
     chunk.base_offset <= expected && chunk.offset == expected
 }
 
-fn history_gap() -> octoii_client::rpc::RpcError {
+fn history_gap() -> crate::error::DaemonError {
     GateError::Unsupported("remote terminal history is incomplete".into()).into()
 }
 

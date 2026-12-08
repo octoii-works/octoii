@@ -1,7 +1,10 @@
 use std::{io, path::Path};
 
 use octoii_client::ipc::{read_frame, write_frame};
-use octoii_core::{Syscall, memory::MemoryRequest, schedule::ScheduleRequest};
+use {
+    octoii_core::memory::MemoryRequest, octoii_core::schedule::ScheduleRequest,
+    octoii_protocol::syscall::Syscall,
+};
 
 pub(crate) async fn operator(directory: &Path) -> crate::Result<()> {
     let call = read_frame(&mut tokio::io::stdin()).await?;
@@ -64,7 +67,7 @@ pub(crate) async fn service(directory: &Path, action: ServiceAction) -> crate::R
             println!("{}", serde_json::to_string(&host)?);
         }
         Status => {
-            let socket = directory.join(octoii_client::rpc::SOCKET_NAME);
+            let socket = directory.join(octoii_protocol::rpc::SOCKET_NAME);
             let listening = match tokio::net::UnixStream::connect(socket).await {
                 Ok(_) => true,
                 Err(error)

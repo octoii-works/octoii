@@ -4,15 +4,19 @@ use std::{
 };
 
 use clap::{Args, Subcommand, ValueEnum};
-use octoii_client::rpc::{OctoiiClient, RpcClientError, RpcError};
-use octoii_core::{
-    BlockRef, GateError, HostId, ProcHost, SessionId, Syscall, SyscallReply,
-    browser::{
+use {
+    octoii_client::rpc::{OctoiiClient, RpcClientError},
+    octoii_protocol::rpc::RpcError,
+};
+use {
+    octoii_core::browser::{
         BrowserColorScheme, BrowserError, BrowserHandle, BrowserLocation, BrowserModifier,
         BrowserOp, BrowserProfile, BrowserReply, BrowserRequest, BrowserTarget, BrowserViewport,
         ObserveOptions, normalize_http_url,
     },
-    peer::{PeerReply, PeerRequest},
+    octoii_core::{BlockRef, GateError, HostId, ProcHost, SessionId},
+    octoii_protocol::peer::{PeerReply, PeerRequest},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
 #[derive(Args)]

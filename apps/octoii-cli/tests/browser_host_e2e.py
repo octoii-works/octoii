@@ -203,7 +203,7 @@ class Node:
         )
         session = self.cli("session", "create", "--workspace", WORKSPACE,
                            "--workspace-id", workspace, "--title", "Browser fixture").stdout
-        return bytes(profile["host_id"]).hex(), session.decode().strip()
+        return profile["host_id"], session.decode().strip()
 
 
 def pair(receiver, origin, workspace):
@@ -231,7 +231,7 @@ def pair(receiver, origin, workspace):
 
 
 def browser_handle(opened, session):
-    assert bytes(opened["session"]).hex() == session
+    assert opened["session"] == session
     return f'{session}/{bytes(opened["id"]).hex()}'
 
 
@@ -240,7 +240,7 @@ def check_capture(origin, handle, receiver_id, dimensions):
     capture = view["screenshot"]
     assert (capture["width"], capture["height"]) == dimensions
     content = capture["evidence"]["artifact"]["content"]
-    assert bytes(content["origin"]).hex() == receiver_id
+    assert content["origin"] == receiver_id
     digest = bytes(content["digest"]).hex()
     png = origin.cli("proc", "read", f"{receiver_id}/artifact:{digest}").stdout
     assert len(png) == content["size"]

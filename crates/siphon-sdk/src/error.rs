@@ -75,8 +75,6 @@ pub enum StoreError {
     Persistence { operation: String, detail: String },
     #[error("inbox entry expired")]
     Expired,
-    #[error("injected storage fault")]
-    InjectedFault,
     #[error("the storage engine is closed")]
     EngineClosed,
     #[error("storage record schema {found:#06x} does not match {expected:#06x}")]

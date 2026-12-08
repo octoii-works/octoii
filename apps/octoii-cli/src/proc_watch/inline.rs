@@ -19,7 +19,7 @@ use octara_tui_kit::{
 use octoii_core::{
     EntryBody, EntryKey, MessageRole, ProcAction, ProcEntry, ProcRecord, SessionId, StatusEntry,
 };
-use octoii_ui::directives::{
+use octoii_protocol::directives::{
     Choice, ChoiceMode, Reference, choice_reply, committed_choices, committed_references,
 };
 use tokio::sync::{

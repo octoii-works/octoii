@@ -1,8 +1,10 @@
 use ed25519_dalek::SigningKey;
-use octoii_client::projection::{ApprovalSnapshot, read_approval_activity};
+use octoii_client::projection::read_approval_activity;
 use octoii_client::records::APPROVAL_REQUEST;
-use octoii_core::{
-    ApprovalChoice, ApprovalRequest, ApprovalTicket, DispatchId, HostId as DeviceHostId, SessionId,
+use octoii_core::{DispatchId, HostId as DeviceHostId, SessionId};
+use octoii_protocol::{
+    approval::{ApprovalChoice, ApprovalRequest, ApprovalTicket},
+    projection::ApprovalSnapshot,
 };
 use octoii_storage::keys::StoreKey;
 use octoii_storage::{Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, Volume};
@@ -209,7 +211,7 @@ impl DeviceApprover {
 
 #[cfg(test)]
 mod tests {
-    use octoii_core::{ApprovalTicket, ProcId, ProcInstance};
+    use octoii_core::{ProcId, ProcInstance};
     use octoii_storage::{
         HlcTimestamp, MemVolumeStore, PreconditionKind, VolumeAdmin, VolumeReader, VolumeWriter,
         WriteOp,

@@ -1,9 +1,6 @@
-use octara::{WriteCx, declarative::ScenePacket};
-use octoii_client::{
-    rpc::{MountedBlock, WindowError},
-    scene::check_static_packet,
-};
 use octoii_core::{CallerPrincipal, GateError, Operation, SessionId};
+use octoii_protocol::scene::check_static_packet;
+use octoii_protocol::window::{MountedBlock, WindowError};
 use serde::Deserialize;
 use serde_json::json;
 
@@ -26,11 +23,7 @@ fn check_scene(title: &str, packet: &str) -> std::result::Result<(), GateError> 
     if title.trim().is_empty() || title.len() > 512 || title.chars().any(char::is_control) {
         return Err(GateError::InvalidRequest("invalid scene title".into()));
     }
-    check_static_packet(packet).map_err(|error| GateError::InvalidRequest(error.into()))?;
-    ScenePacket::parse(packet)
-        .and_then(|scene| scene.into_view::<fn(&mut WriteCx<'_>)>(|_| None))
-        .map(drop)
-        .map_err(|_| GateError::InvalidRequest("invalid octara.scene/1 packet".into()))
+    check_static_packet(packet).map_err(|error| GateError::InvalidRequest(error.into()))
 }
 
 impl State {
@@ -87,15 +80,16 @@ impl State {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::DaemonError;
     use std::rc::Rc;
 
-    use octoii_client::{
-        rpc::RpcError,
-        rpc::{AnchoredDraft, BlockTarget, CiteRange},
-    };
-    use octoii_core::{
-        AccessMode, BlockKind, BlockRef, Capability, DriverAdmission, ProcClaims, ProcId, ProcKind,
-        SpawnRequest, Syscall, SyscallReply,
+    use octoii_protocol::window::{AnchoredDraft, BlockTarget, CiteRange};
+    use {
+        octoii_core::{
+            AccessMode, BlockKind, BlockRef, Capability, DriverAdmission, ProcClaims, ProcId,
+            ProcKind, SpawnRequest,
+        },
+        octoii_protocol::syscall::{Syscall, SyscallReply},
     };
 
     use super::{
@@ -133,7 +127,7 @@ mod tests {
         let profile_dir = tempfile::tempdir().unwrap();
         let workspace_dir = tempfile::tempdir().unwrap();
         let profile = crate::LocalProfile::init(profile_dir.path()).await.unwrap();
-        let socket = profile_dir.path().join(octoii_client::rpc::SOCKET_NAME);
+        let socket = profile_dir.path().join(octoii_protocol::rpc::SOCKET_NAME);
         let runtime = ProcManager::open(&profile, socket.clone(), None)
             .await
             .unwrap();
@@ -207,13 +201,13 @@ mod tests {
         };
         assert!(matches!(
             gateway.execute(&script).await,
-            Err(RpcError::Gate(GateError::Driver(_)))
+            Err(DaemonError::Gate(GateError::Driver(_)))
         ));
         claims.capabilities.insert(Capability::WriteArtifact);
         gateway.principal = CallerPrincipal::from_proc_claims(claims.clone());
         assert!(matches!(
             gateway.execute(r#"return await tools.view.open({title: 'Preview', content: {kind: 'browser', page: 'file:///tmp/preview.html'}})"#).await,
-            Err(RpcError::Gate(GateError::Driver(_)))
+            Err(DaemonError::Gate(GateError::Driver(_)))
         ));
         let reply = gateway.execute(&script).await.unwrap();
         let id = reply["value"]["view_id"].as_str().unwrap().to_owned();
