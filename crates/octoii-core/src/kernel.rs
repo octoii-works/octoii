@@ -29,6 +29,16 @@ pub struct ProcPolicy {
     pub granted_caps: BTreeSet<Capability>,
     /// Evidence is cleared when a transition needs another verified driver admission.
     pub verified_caps: Option<DriverCaps>,
+    pub peer_messaging: bool,
+    pub usage: ProcUsage,
+    /// The live modes were explicitly configured by a human after admission.
+    pub operator_configured: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcUsage {
+    pub turns: u32,
+    pub cost_micros: u64,
 }
 
 /// A host can persist these canonical logical records and policy metadata separately
@@ -246,7 +256,7 @@ impl Kernel {
         Ok(record)
     }
 
-    fn descendants(&self, parent: ProcId) -> impl Iterator<Item = &ProcRecord> {
+    pub(crate) fn descendants(&self, parent: ProcId) -> impl Iterator<Item = &ProcRecord> {
         let mut stack: Vec<_> = self
             .indices
             .children
@@ -354,6 +364,12 @@ impl Kernel {
             if request.access_mode > parent.access_mode {
                 return Err(GateError::AccessEscalation);
             }
+            if parent.work_mode == WorkMode::Plan && request.work_mode != WorkMode::Plan {
+                return Err(GateError::AccessEscalation);
+            }
+            if request.peer_messaging && !self.policy(parent.instance())?.peer_messaging {
+                return Err(GateError::Unauthorized);
+            }
             self.delegated_budget(parent, &requested)?
         } else {
             requested
@@ -376,6 +392,9 @@ impl Kernel {
             request
                 .granted_caps
                 .retain(|capability| role.requested_caps.contains(capability));
+        }
+        if budget.max_depth == 0 {
+            request.granted_caps.remove(&Capability::Spawn);
         }
         if self.procs.records.contains_key(&id)
             || request.name.as_deref().is_some_and(|name| {
@@ -500,6 +519,8 @@ impl Kernel {
             return Err(self.child_quota(parent, active, concurrent_limit, true));
         }
         let mut total_remaining = requested.max_total_spawns;
+        let mut turns_remaining = requested.max_turns;
+        let mut cost_remaining = requested.max_cost_micros;
         for ancestor in self.ancestry(Some(parent.id)) {
             // Proc records outlive execution. Counting the recorded subtree
             // keeps charges durable across restarts without cross-session writes.
@@ -516,6 +537,14 @@ impl Kernel {
                 return Err(self.child_quota(parent, spent, limit, false));
             }
             total_remaining = total_remaining.min(limit - spent - 1);
+            let usage = self.policy(ancestor.instance())?.usage;
+            turns_remaining =
+                turns_remaining.min(ancestor.budget.max_turns.saturating_sub(usage.turns));
+            let available = ancestor
+                .budget
+                .max_cost_micros
+                .map(|limit| limit.saturating_sub(usage.cost_micros));
+            cost_remaining = min_limit(available, cost_remaining);
         }
         Ok(ProcBudget {
             max_concurrent_children: requested
@@ -523,7 +552,9 @@ impl Kernel {
                 .min(parent.budget.max_concurrent_children - active as u16),
             max_depth: requested.max_depth.min(parent.budget.max_depth - 1),
             max_total_spawns: total_remaining,
-            idle_ttl_secs: cap_ttl(parent.budget.idle_ttl_secs, requested.idle_ttl_secs),
+            max_turns: turns_remaining,
+            max_cost_micros: cost_remaining,
+            idle_ttl_secs: min_limit(parent.budget.idle_ttl_secs, requested.idle_ttl_secs),
         })
     }
 
@@ -669,6 +700,8 @@ impl Kernel {
             }
         }
         let mut budgets = BTreeSet::new();
+        let mut usage_increases = BTreeMap::<ProcId, (u64, u128)>::new();
+        let mut child_increases = BTreeMap::<ProcId, (u64, u128)>::new();
         for (&id, change) in &delta.procs {
             let after = change
                 .after
@@ -682,18 +715,50 @@ impl Kernel {
             if after.stopping && row.state.is_terminal() {
                 return Err(invalid_snapshot("stop fence has no live target"));
             }
+            let previous = change
+                .before
+                .as_ref()
+                .map(|before| before.policy.usage)
+                .unwrap_or_default();
+            let usage = after.policy.usage;
+            let turns = usage
+                .turns
+                .checked_sub(previous.turns)
+                .ok_or_else(|| invalid_snapshot("process turn charges went backwards"))?;
+            let cost = usage
+                .cost_micros
+                .checked_sub(previous.cost_micros)
+                .ok_or_else(|| invalid_snapshot("process cost charges went backwards"))?;
+            if turns != 0 || cost != 0 {
+                let delta = (u64::from(turns), u128::from(cost));
+                usage_increases.insert(id, delta);
+                if let Some(parent) = row.spawned_by {
+                    let children = child_increases.entry(parent).or_default();
+                    children.0 += delta.0;
+                    children.1 += delta.1;
+                }
+            }
             budgets.insert(id);
             budgets.extend(self.ancestry(row.spawned_by).map(|ancestor| ancestor.id));
             // Parent constraints are directional. A change in state, verified
             // evidence, or cwd does not invalidate any descendant's grant.
             if change.before.as_ref().is_some_and(|before| {
                 before.record.access_mode != row.access_mode
+                    || before.record.work_mode != row.work_mode
                     || before.record.budget != row.budget
                     || before.policy.granted_caps != after.policy.granted_caps
             }) {
                 for child in self.indices.children.get(&id).into_iter().flatten() {
                     self.verify_record(&self.procs.records[child])?;
                 }
+            }
+        }
+        for (parent, children) in child_increases {
+            let usage = usage_increases.get(&parent).copied().unwrap_or_default();
+            if children.0 > usage.0 || children.1 > usage.1 {
+                return Err(invalid_snapshot(
+                    "process usage did not charge its ancestors",
+                ));
             }
         }
         for id in budgets {
@@ -749,7 +814,20 @@ impl Kernel {
             || policy.checkout_generation == 0
             || policy.checkout_generation > registered.generation
             || !record.state.is_terminal() && policy.checkout_generation != registered.generation
-            || record.state.accepts_input() != policy.verified_caps.is_some()
+            || record.state.requires_verified_admission() != policy.verified_caps.is_some()
+            || policy.usage.turns > record.budget.max_turns
+            || record
+                .budget
+                .max_cost_micros
+                .is_some_and(|limit| policy.usage.cost_micros > limit)
+            || policy.operator_configured
+                && (record.host != self.host
+                    || record.kind != ProcKind::Agent
+                    || record.driver != DriverKind::Builtin
+                    || record
+                        .work_mode
+                        .validate_builtin_access(record.access_mode)
+                        .is_err())
             || policy.verified_caps.is_some_and(|caps| {
                 !caps.blocks_native_subagents
                     && (policy.requirements.blocks_native_subagents
@@ -764,22 +842,36 @@ impl Kernel {
                 "inconsistent process state or checkout generation",
             ));
         }
+        if let ProcState::Waiting { pending_children } = &record.state
+            && (record.kind != ProcKind::Agent
+                || pending_children.iter().any(|child| {
+                    self.procs
+                        .records
+                        .get(child)
+                        .is_none_or(|row| row.spawned_by != Some(record.id))
+                }))
+        {
+            return Err(invalid_snapshot("invalid waiting process lineage"));
+        }
         if let Some(spawner) = record.spawned_by {
             let parent = self
                 .procs
                 .records
                 .get(&spawner)
                 .ok_or_else(|| invalid_snapshot("missing spawning process"))?;
+            let parent_policy = self.policy(parent.instance())?;
             if parent.depth().checked_add(1) != Some(record.depth())
                 || parent.budget.max_depth <= record.budget.max_depth
                 || parent.budget.max_total_spawns <= record.budget.max_total_spawns
                 || parent.budget.max_concurrent_children == 0
                 || parent.budget.max_concurrent_children < record.budget.max_concurrent_children
-                || cap_ttl(parent.budget.idle_ttl_secs, record.budget.idle_ttl_secs)
+                || parent.budget.max_turns < record.budget.max_turns
+                || min_limit(parent.budget.max_cost_micros, record.budget.max_cost_micros)
+                    != record.budget.max_cost_micros
+                || policy.peer_messaging && !parent_policy.peer_messaging
+                || min_limit(parent.budget.idle_ttl_secs, record.budget.idle_ttl_secs)
                     != record.budget.idle_ttl_secs
-                || !policy
-                    .granted_caps
-                    .is_subset(&self.policy(parent.instance())?.granted_caps)
+                || !policy.granted_caps.is_subset(&parent_policy.granted_caps)
                 || policy.granted_caps.iter().any(|cap| {
                     !matches!(
                         cap,
@@ -790,7 +882,9 @@ impl Kernel {
                 || self
                     .session(parent.session_id)
                     .is_none_or(|session| session.workspace != registered.id)
-                || parent.access_mode < record.access_mode
+                || !policy.operator_configured
+                    && (parent.access_mode < record.access_mode
+                        || parent.work_mode == WorkMode::Plan && record.work_mode != WorkMode::Plan)
             {
                 return Err(invalid_snapshot("invalid process delegation"));
             }
@@ -912,7 +1006,7 @@ fn valid_isolation(isolation: &ProcIsolation) -> bool {
     }
 }
 
-fn cap_ttl(parent: Option<u64>, requested: Option<u64>) -> Option<u64> {
+fn min_limit(parent: Option<u64>, requested: Option<u64>) -> Option<u64> {
     match (parent, requested) {
         (Some(parent), Some(requested)) => Some(parent.min(requested)),
         (parent, requested) => parent.or(requested),

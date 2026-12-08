@@ -16,7 +16,7 @@ use {
 use {
     octoii_core::{
         AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry,
-        ProcId, ProcKind, ProcRecord, ProcState, RunId, SendReceipt, SessionId, WorkMode,
+        ProcId, ProcKind, ProcRecord, ProcState, ProcWait, RunId, SendReceipt, SessionId, WorkMode,
     },
     octoii_protocol::syscall::{Syscall, SyscallReply},
 };
@@ -25,6 +25,31 @@ const CLI: &str = env!("CARGO_BIN_EXE_octoii");
 const WAIT: Duration = Duration::from_secs(12);
 const HISTORY: &str = "NATIVE_HISTORY_SENTINEL";
 const INPUT: &str = "an explicit ordinary reply";
+
+fn fixture_proc(state: ProcState) -> ProcRecord {
+    ProcRecord {
+        id: ProcId([1; 16]),
+        instance_gen: 4,
+        display_ref: "p1".into(),
+        name: None,
+        depth: 0,
+        budget: Default::default(),
+        isolation: Default::default(),
+        session_id: SessionId([2; 16]),
+        kind: ProcKind::Agent,
+        spawned_by: None,
+        host: HostId([3; 32]),
+        driver: DriverKind::Builtin,
+        provider_binding: None,
+        account_source: Default::default(),
+        access_mode: AccessMode::Full,
+        work_mode: WorkMode::Execute,
+        state,
+        cwd_hint: String::new(),
+        created_ms: 1,
+        exited_ms: None,
+    }
+}
 
 struct Fixture {
     directory: tempfile::TempDir,
@@ -77,28 +102,7 @@ impl Fixture {
     ) -> JoinHandle<()> {
         tokio::spawn(async move {
             let _directory = self.directory;
-            let proc = ProcRecord {
-                id: ProcId([1; 16]),
-                instance_gen: 4,
-                display_ref: "p1".into(),
-                name: None,
-                depth: 0,
-                budget: Default::default(),
-                isolation: Default::default(),
-                session_id: SessionId([2; 16]),
-                kind: ProcKind::Agent,
-                spawned_by: None,
-                host: HostId([3; 32]),
-                driver: DriverKind::Builtin,
-                provider_binding: None,
-                account_source: Default::default(),
-                access_mode: AccessMode::Full,
-                work_mode: WorkMode::Execute,
-                state: ProcState::Idle,
-                cwd_hint: String::new(),
-                created_ms: 1,
-                exited_ms: None,
-            };
+            let proc = fixture_proc(ProcState::Idle);
             let mut feed: Option<UnixStream> = None;
             loop {
                 tokio::select! {
@@ -344,6 +348,55 @@ async fn proc_send_uses_exit_two_for_exact_blocked_ticket() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn proc_wait_returns_a_waiting_parent_without_a_blocked_ticket() {
+    let fixture = Fixture::new();
+    let socket = fixture.listener.local_addr().unwrap();
+    let pending_children = [ProcId([8; 16])].into();
+    let reply = ProcWait {
+        processes: vec![fixture_proc(ProcState::Waiting { pending_children })],
+        turn: None,
+    };
+    let serve = async {
+        let (mut stream, _) = fixture.listener.accept().await.unwrap();
+        let request: RpcRequest = read_frame(&mut stream).await.unwrap();
+        assert!(request.is_current());
+        assert!(matches!(
+            request.call,
+            RpcCall::Syscall(call) if matches!(*call, Syscall::Wait { .. })
+        ));
+        write_frame(
+            &mut stream,
+            &RpcFrame::syscall(Ok(SyscallReply::Waited(reply.clone()))),
+        )
+        .await
+        .unwrap();
+    };
+    let run = async {
+        let output = tokio::process::Command::new(CLI)
+            .env("OCTOII_SOCK", socket.as_pathname().unwrap())
+            .env("OCTOII_TOKEN", "31".repeat(32))
+            .args(["proc", "wait", "p1", "--json"])
+            .kill_on_drop(true)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<ProcWait>(&output.stdout).unwrap(),
+            reply
+        );
+    };
+    timeout(WAIT, async { tokio::join!(serve, run) })
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

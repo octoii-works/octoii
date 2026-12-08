@@ -1,3 +1,5 @@
+mod orchestration;
+
 use std::path::PathBuf;
 
 use super::*;
@@ -462,6 +464,7 @@ fn sibling_spawns_share_durable_ancestor_quota() {
                 max_depth: 2,
                 max_total_spawns: 3,
                 idle_ttl_secs: Some(90),
+                ..ProcBudget::default()
             }),
             granted_caps: [
                 Capability::Spawn,
@@ -504,6 +507,7 @@ fn sibling_spawns_share_durable_ancestor_quota() {
             max_depth: 1,
             max_total_spawns: 2,
             idle_ttl_secs: Some(90),
+            ..ProcBudget::default()
         }
     );
     kernel
@@ -651,13 +655,12 @@ fn agent_can_stop_only_owned_descendants_including_forked_sessions() {
         ProcKind::Agent,
         AccessMode::ReadOnly,
     );
+    assert_eq!(
+        kernel.authorize(&root_caller, Operation::ReadProc(grandchild), NOW),
+        Ok(())
+    );
     for operation in [
-        Operation::ReadProc(grandchild),
         Operation::SendProc(grandchild),
-    ] {
-        assert_eq!(kernel.authorize(&root_caller, operation, NOW), Ok(()));
-    }
-    for operation in [
         Operation::SendProc(unrelated),
         Operation::KillProc(unrelated),
         Operation::KillProc(root),

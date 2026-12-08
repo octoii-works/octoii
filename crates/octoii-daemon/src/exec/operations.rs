@@ -178,6 +178,9 @@ pub(super) async fn send(
         }
         state.refresh(instance, now).await?;
         let record = state.kernel.proc(instance)?;
+        if matches!(record.state, ProcState::Waiting { .. }) {
+            return Err(GateError::InvalidTransition.into());
+        }
         if matches!(record.state, ProcState::Blocked { .. }) {
             return Err(GateError::ProcBlocked {
                 ticket_id: record.state.blocked_ticket().map(str::to_owned),
@@ -282,6 +285,9 @@ pub(super) async fn send_remote(
             .kernel
             .authorize(principal, Operation::SendProc(instance), runtime.now())?;
         let status = &state.kernel.proc(instance)?.state;
+        if matches!(status, ProcState::Waiting { .. }) {
+            return Err(GateError::InvalidTransition.into());
+        }
         if matches!(status, ProcState::Blocked { .. }) {
             return Err(GateError::ProcBlocked {
                 ticket_id: status.blocked_ticket().map(str::to_owned),

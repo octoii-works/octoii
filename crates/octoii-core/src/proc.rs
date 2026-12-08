@@ -180,6 +180,10 @@ pub enum ProcState {
     },
     Lost,
     Unknown,
+    Waiting {
+        /// Live children from this turn. An empty set waits for any new mailbox envelope.
+        pending_children: BTreeSet<ProcId>,
+    },
 }
 
 impl ProcState {
@@ -189,6 +193,10 @@ impl ProcState {
 
     pub fn accepts_input(&self) -> bool {
         matches!(self, Self::Running | Self::Blocked { .. } | Self::Idle)
+    }
+
+    pub(crate) fn requires_verified_admission(&self) -> bool {
+        self.accepts_input() || matches!(self, Self::Waiting { .. })
     }
 
     pub fn blocked_ticket(&self) -> Option<&str> {
@@ -204,6 +212,7 @@ impl ProcState {
         }
     }
 
+    /// The current turn or command has settled, including a parked turn.
     pub fn is_settled(&self) -> bool {
         !matches!(self, Self::Starting | Self::Running)
     }
@@ -219,6 +228,10 @@ pub struct ProcBudget {
     pub max_depth: u8,
     /// Lifetime number of admitted descendants in this subtree.
     pub max_total_spawns: u32,
+    /// Lifetime structured turns charged to this Proc and its descendants.
+    pub max_turns: u32,
+    /// Optional lifetime cost ceiling in millionths of a US dollar.
+    pub max_cost_micros: Option<u64>,
     pub idle_ttl_secs: Option<u64>,
 }
 
@@ -232,6 +245,8 @@ impl Default for ProcBudget {
             max_concurrent_children: 4,
             max_depth: 1,
             max_total_spawns: 24,
+            max_turns: 64,
+            max_cost_micros: None,
             idle_ttl_secs: None,
         }
     }
@@ -335,6 +350,8 @@ pub struct SpawnRequest {
     pub skill_prompt: SkillPrompt,
     pub env_overrides: BTreeMap<String, String>,
     pub granted_caps: BTreeSet<Capability>,
+    /// Opt into direct sibling messages within the same Session.
+    pub peer_messaging: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

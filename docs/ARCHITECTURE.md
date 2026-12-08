@@ -35,6 +35,8 @@ The resident tool registry serves CodeMode, authenticated clients, and the CLI. 
 
 CodeMode journals a run in its Session before evaluating, records call intent before effects, and stages each settlement batch before resuming QuickJS. The terminal entry and journal deletion commit together. Restart recovery resumes verified effects under the original Proc's authority. If the owner is unavailable, a builtin-only run can still replay its recorded settlements and report unknown in-flight effects. New effects require a currently authorized Proc.
 
+The kernel represents a parked Agent as `Waiting` and retains its verified driver admission. It validates direct-child wait sets, checks a full cascade against each target's current authority before staging any stops, and charges turn and cost usage to the Proc and its ancestors in one transaction. Structured Mailbox routing has an explicit sender. Upward messages may reach a more privileged parent through that structured route. Raw input keeps its Session and access checks. [RFC-0013](rfcs/0013-multi-agent-orchestration-and-mailbox.md)
+
 Browser automation lives in the independent MCP server. Its output can be stored through the ordinary Artifact contract. [octoii-browser](https://github.com/octoii-works/octoii-browser)
 
 The host renders terminal output through a portable VT parser. Control requests bind the exact Proc, Session, attachment generation, and owner epoch for an authenticated terminal feed. The daemon owns PTY processes and native holders. Layout and rendering belong to client applications.

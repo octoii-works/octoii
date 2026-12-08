@@ -142,6 +142,7 @@ pub(super) fn reference_status(
         | ProcState::Unknown
         | ProcState::Exited { .. } => "Error",
         ProcState::Idle => "Idle",
+        ProcState::Waiting { .. } => "Waiting",
     })
 }
 
@@ -297,6 +298,19 @@ mod tests {
         assert!(output.contains("p7 · Unavailable"), "{output}");
         assert!(output.contains("test-host/p7 · Working"), "{output}");
         assert!(output.contains("p9 · Unavailable"), "{output}");
+    }
+
+    #[test]
+    fn proc_reference_reports_waiting_for_children() {
+        let waiting = proc_record(
+            SESSION,
+            7,
+            ProcState::Waiting {
+                pending_children: [ProcId([8; 16])].into(),
+            },
+        );
+        let output = message(":::ref proc=p7\n:::\n", SESSION, &[waiting]);
+        assert!(output.contains("p7 · Waiting"), "{output}");
     }
 
     #[test]

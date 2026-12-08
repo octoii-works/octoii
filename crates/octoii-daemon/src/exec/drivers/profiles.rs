@@ -112,6 +112,11 @@ fn cap_budget(base: &ProcBudget, cap: &ProcBudget) -> ProcBudget {
             .min(cap.max_concurrent_children),
         max_depth: base.max_depth.min(cap.max_depth),
         max_total_spawns: base.max_total_spawns.min(cap.max_total_spawns),
+        max_turns: base.max_turns.min(cap.max_turns),
+        max_cost_micros: match (base.max_cost_micros, cap.max_cost_micros) {
+            (Some(base), Some(cap)) => Some(base.min(cap)),
+            (base, cap) => base.or(cap),
+        },
         idle_ttl_secs: match (base.idle_ttl_secs, cap.idle_ttl_secs) {
             (Some(base), Some(cap)) => Some(base.min(cap)),
             (base, cap) => base.or(cap),

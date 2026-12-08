@@ -634,6 +634,149 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
 }
 
 #[test]
+fn waiting_proc_survives_native_reopen_and_rejects_direct_input() {
+    use std::sync::Arc;
+
+    use octoii_ai::{
+        drivers,
+        models::{Host, Models, Provider},
+    };
+    use octoii_runtime::llm::{CredentialStore, MockTransport};
+
+    crate::test_support::hub::run_native_fixture(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
+        let socket = directory.path().join("fixture.sock");
+        let catalogue = octoii_ai::catalogue::bundled();
+        let model = catalogue
+            .iter()
+            .find(|item| item.provider == "openai")
+            .unwrap()
+            .reference();
+        let transport = Arc::new(MockTransport::default());
+        let models = Arc::new(Models::new(
+            Host {
+                credentials: Arc::new(CredentialStore::default()),
+                transport: transport.clone(),
+                new_id: Arc::new(|| "fixture".into()),
+                clock: Arc::new(|| 0),
+            },
+            vec![Provider::of(Arc::new(drivers::OPENAI))],
+            catalogue,
+        ));
+        let runtime = ProcManager::open(&profile, socket.clone(), Some((models, model)))
+            .await
+            .unwrap();
+        let SyscallReply::Workspace(workspace) = call(
+            &runtime,
+            Syscall::WorkspaceRegister {
+                path: workspace.path().to_owned(),
+                id: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Workspace")
+        };
+        let session = new_session(&runtime, workspace.id, "Waiting fixture").await;
+        let SyscallReply::Spawned(proc) = call(
+            &runtime,
+            Syscall::Spawn {
+                session,
+                spec: builtin(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Builtin Proc")
+        };
+        let instance = proc.instance();
+        let mut state = ExecContext::clone(&runtime.state);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let current = state.kernel.proc(instance).unwrap().state;
+                if current == ProcState::Idle {
+                    break;
+                }
+                assert_eq!(current, ProcState::Starting);
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let driver_evidence = state.kernel.policy(instance).unwrap().verified_caps;
+        assert!(driver_evidence.is_some());
+
+        let now = runtime.now();
+        let (_, delta) = state
+            .kernel
+            .stage(|tx| tx.park_waiting(instance, Default::default(), now))
+            .unwrap();
+        state.publish(delta).await.unwrap();
+        runtime.tick().await;
+        assert!(!runtime.local_working());
+        let parked = state.kernel.proc(instance).unwrap();
+        assert_eq!(
+            parked.state,
+            ProcState::Waiting {
+                pending_children: Default::default()
+            }
+        );
+        assert!(!parked.state.accepts_input());
+        assert!(!parked.state.is_terminal());
+        assert_eq!(parked.state.blocked_ticket(), None);
+
+        let send = Syscall::Send {
+            target: ProcTarget::Exact(instance),
+            text: "fixture input".into(),
+            artifacts: vec![],
+            fresh: false,
+            wait: false,
+        };
+        assert!(matches!(
+            call(&runtime, send.clone()).await,
+            Err(DaemonError::Gate(GateError::InvalidTransition))
+        ));
+        assert!(transport.requests.lock().unwrap().is_empty());
+        runtime.shutdown_store().await.unwrap();
+        drop(state);
+        drop(runtime);
+
+        let reopened = ProcManager::open(&profile, socket, None).await.unwrap();
+        reopened.tick().await;
+        let SyscallReply::Waited(waited) = call(
+            &reopened,
+            Syscall::Wait {
+                targets: vec![instance.proc_id.to_string().parse().unwrap()],
+                mode: WaitMode::All,
+                timeout_ms: Some(1000),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected parked Proc receipt")
+        };
+        assert_eq!(waited.processes, [parked]);
+        assert!(waited.turn.is_none());
+        assert_eq!(
+            reopened
+                .state
+                .kernel
+                .policy(instance)
+                .unwrap()
+                .verified_caps,
+            driver_evidence
+        );
+        assert!(matches!(
+            call(&reopened, send).await,
+            Err(DaemonError::Gate(GateError::InvalidTransition))
+        ));
+    });
+}
+
+#[test]
 fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
     crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;

@@ -916,16 +916,18 @@ impl ExecContext {
         if self.local_stops.contains(&instance)
             || self.local_outcomes.contains_key(&instance)
             || self.executions.refreshing(instance)
-            || self
-                .ensure_session_writer(self.kernel.proc(instance)?.session_id)
-                .is_err()
         {
             return Ok(());
         }
-        if let Some((proc, _guard)) = self.executions.take_for_refresh(instance) {
+        let record = self.kernel.proc(instance)?;
+        if self.ensure_session_writer(record.session_id).is_err() {
+            return Ok(());
+        }
+        if !matches!(record.state, ProcState::Waiting { .. })
+            && let Some((proc, _guard)) = self.executions.take_for_refresh(instance)
+        {
             return self.refresh_structured(instance, proc, now_ms).await;
         }
-        let record = self.kernel.proc(instance)?;
         if let Some(term) = self.executions.terminal(instance) {
             let background_at = (!self
                 .terminal_attachments

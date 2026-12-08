@@ -21,6 +21,15 @@ impl ExecContext {
                 continue;
             }
 
+            // A parked turn has no in-flight dispatch to reclaim. Preserve
+            // its canonical state without starting a provider on recovery.
+            if matches!(record.state, ProcState::Waiting { .. })
+                && record.driver.has_entries()
+                && !self.kernel.is_stopping(instance)
+            {
+                continue;
+            }
+
             if matches!(
                 record.driver,
                 DriverKind::Acp { .. } | DriverKind::Direct { .. } | DriverKind::Builtin

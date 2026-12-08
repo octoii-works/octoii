@@ -309,11 +309,67 @@ pub enum GateError {
     InvalidSnapshot(String),
     #[error("policy requires operator approval for {tool}")]
     PolicyApprovalRequired { tool: String },
+    #[error("the process turn budget is exhausted ({used}/{limit})")]
+    TurnBudgetExceeded { used: u32, limit: u32 },
+    #[error("the process cost budget is exhausted ({spent}/{limit} micros)")]
+    CostBudgetExceeded { spent: u64, limit: u64 },
 }
 
 pub struct Gate;
 
 impl Gate {
+    /// Authorize a structured message. Legacy raw input still uses SendProc.
+    pub fn assert_message_route(
+        kernel: &Kernel,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        now_ms: u64,
+    ) -> Result<(), GateError> {
+        let target = kernel.proc(target)?;
+        match &principal.0 {
+            Principal::Human => Ok(()),
+            Principal::HostSchedule => Err(GateError::Unauthorized),
+            Principal::Proc(claims) => {
+                let actor = Self::authenticated_proc(kernel, claims, now_ms)?;
+                Self::require(actor, claims, Capability::SendInput)?;
+                Self::message_route(kernel, actor, target)
+            }
+        }
+    }
+
+    /// Return the full authorized stop plan before a transaction writes any fence.
+    pub fn assert_stoppable(
+        kernel: &Kernel,
+        principal: &CallerPrincipal,
+        instance: ProcInstance,
+        cascade: crate::Cascade,
+        now_ms: u64,
+    ) -> Result<Vec<ProcInstance>, GateError> {
+        Self::authorize(kernel, principal, Operation::KillProc(instance), now_ms)?;
+        let target = kernel.proc(instance)?;
+        let mut plan = Vec::new();
+        if !target.state.is_terminal() {
+            plan.push(instance);
+        }
+        if cascade == crate::Cascade::All {
+            let mut descendants = kernel
+                .descendants(target.id)
+                .filter(|row| !row.state.is_terminal())
+                .collect::<Vec<_>>();
+            descendants.sort_unstable_by_key(|row| (row.depth(), row.id));
+            for row in descendants {
+                Self::authorize(
+                    kernel,
+                    principal,
+                    Operation::KillProc(row.instance()),
+                    now_ms,
+                )?;
+                plan.push(row.instance());
+            }
+        }
+        Ok(plan)
+    }
+
     pub fn authorize(
         kernel: &Kernel,
         principal: &CallerPrincipal,
@@ -465,6 +521,21 @@ impl Gate {
                 if target.id == actor.id || !owned {
                     return Err(GateError::Unauthorized);
                 }
+                let authority = kernel.policy(actor.instance())?;
+                let protected = kernel.policy(target.instance())?;
+                if target.access_mode > actor.access_mode
+                    || actor.work_mode == WorkMode::Plan && target.work_mode != WorkMode::Plan
+                    || !protected.granted_caps.is_subset(&authority.granted_caps)
+                {
+                    return Err(GateError::Unauthorized);
+                }
+                return Ok(());
+            }
+            if capability == Capability::SendInput {
+                if target.session_id != actor.session_id {
+                    return Err(GateError::Unauthorized);
+                }
+                Self::message_route(kernel, actor, target)?;
                 return Self::target_ceiling(actor, target);
             }
             if target.session_id != actor.session_id {
@@ -472,22 +543,40 @@ impl Gate {
             }
             let scoped = matches!(
                 capability,
-                Capability::ReadProcess | Capability::SendInput | Capability::CaptureTerminal
+                Capability::ReadProcess | Capability::CaptureTerminal
             );
             if scoped && !owned {
                 return Err(GateError::Unauthorized);
             }
             if matches!(
                 capability,
-                Capability::SendInput
-                    | Capability::ControlTerminal
-                    | Capability::Configure
-                    | Capability::Schedule
+                Capability::ControlTerminal | Capability::Configure | Capability::Schedule
             ) {
                 Self::target_ceiling(actor, target)?;
             }
         }
         Ok(())
+    }
+
+    fn message_route(
+        kernel: &Kernel,
+        actor: &ProcRecord,
+        target: &ProcRecord,
+    ) -> Result<(), GateError> {
+        if actor.spawned_by == Some(target.id) {
+            return Ok(());
+        }
+        let child = target.spawned_by == Some(actor.id);
+        let peers = actor.session_id == target.session_id
+            && actor.id != target.id
+            && actor.spawned_by.is_some()
+            && actor.spawned_by == target.spawned_by
+            && kernel.policy(actor.instance())?.peer_messaging
+            && kernel.policy(target.instance())?.peer_messaging;
+        if !child && !peers {
+            return Err(GateError::Unauthorized);
+        }
+        Self::target_ceiling(actor, target)
     }
 
     fn target_ceiling(actor: &ProcRecord, target: &ProcRecord) -> Result<(), GateError> {

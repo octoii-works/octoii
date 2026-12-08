@@ -251,6 +251,7 @@ impl KernelTransaction<'_> {
             .ok_or(GateError::UnknownProc)?;
         row.record.work_mode = work_mode;
         row.record.access_mode = access_mode;
+        row.policy.operator_configured = true;
         self.put_proc(instance.proc_id, Some(row))
     }
 
@@ -279,12 +280,92 @@ impl KernelTransaction<'_> {
         }
         if record.state.is_terminal()
             || matches!(state, ProcState::Starting)
+            || matches!(state, ProcState::Waiting { .. })
+            || matches!(record.state, ProcState::Waiting { .. })
+                && state.requires_verified_admission()
             || matches!(record.state, ProcState::Starting | ProcState::Unknown)
-                && state.accepts_input()
+                && state.requires_verified_admission()
         {
             return Err(GateError::InvalidTransition);
         }
         self.write_state(instance, state, now_ms)
+    }
+
+    pub fn park_waiting(
+        &mut self,
+        instance: ProcInstance,
+        pending_children: std::collections::BTreeSet<ProcId>,
+        now_ms: u64,
+    ) -> Result<(), GateError> {
+        let record = self.proc(instance)?;
+        if record.kind != ProcKind::Agent
+            || !matches!(record.state, ProcState::Idle | ProcState::Running)
+            || self.is_stopping(instance)
+            || pending_children.iter().any(|child| {
+                self.procs.records.get(child).is_none_or(|row| {
+                    row.spawned_by != Some(instance.proc_id) || row.state.is_terminal()
+                })
+            })
+        {
+            return Err(GateError::InvalidTransition);
+        }
+        self.write_state(instance, ProcState::Waiting { pending_children }, now_ms)
+    }
+
+    pub fn wake_waiting(&mut self, instance: ProcInstance, now_ms: u64) -> Result<(), GateError> {
+        let record = self.proc(instance)?;
+        if self.is_stopping(instance) || !matches!(record.state, ProcState::Waiting { .. }) {
+            return Err(GateError::InvalidTransition);
+        }
+        self.write_state(instance, ProcState::Idle, now_ms)
+    }
+
+    /// Charge a turn and its exact cost to every ancestor before updating any row.
+    pub fn charge_turn(
+        &mut self,
+        instance: ProcInstance,
+        cost_micros: u64,
+    ) -> Result<(), GateError> {
+        let record = self.proc(instance)?;
+        if record.kind != ProcKind::Agent
+            || self.is_stopping(instance)
+            || !matches!(record.state, ProcState::Idle | ProcState::Running)
+        {
+            return Err(GateError::InvalidTransition);
+        }
+        let mut charges = Vec::new();
+        for ancestor in self.ancestry(Some(instance.proc_id)) {
+            let usage = self.policy(ancestor.instance())?.usage;
+            let budget = &ancestor.budget;
+            if usage.turns >= budget.max_turns {
+                return Err(GateError::TurnBudgetExceeded {
+                    used: usage.turns,
+                    limit: budget.max_turns,
+                });
+            }
+            let limit = budget.max_cost_micros.unwrap_or(u64::MAX);
+            let cost = usage
+                .cost_micros
+                .checked_add(cost_micros)
+                .filter(|&cost| cost <= limit)
+                .ok_or(GateError::CostBudgetExceeded {
+                    spent: usage.cost_micros,
+                    limit,
+                })?;
+            charges.push((
+                ancestor.id,
+                super::ProcUsage {
+                    turns: usage.turns + 1,
+                    cost_micros: cost,
+                },
+            ));
+        }
+        for (id, usage) in charges {
+            let mut row = self.proc_row(id).ok_or(GateError::UnknownProc)?;
+            row.policy.usage = usage;
+            self.put_proc(id, Some(row))?;
+        }
+        Ok(())
     }
 
     pub fn begin_stop(
@@ -294,23 +375,7 @@ impl KernelTransaction<'_> {
         cascade: Cascade,
         now_ms: u64,
     ) -> Result<Vec<ProcInstance>, GateError> {
-        self.authorize(principal, Operation::KillProc(instance), now_ms)?;
-        let target = self.proc(instance)?;
-        let mut plan = Vec::new();
-        if !target.state.is_terminal() {
-            plan.push(instance);
-        }
-        if cascade == Cascade::All {
-            let mut descendants: Vec<_> = self
-                .descendants(target.id)
-                .filter(|row| !row.state.is_terminal())
-                .collect();
-            descendants.sort_by_key(|row| (row.depth(), row.id));
-            for row in descendants {
-                self.authorize(principal, Operation::KillProc(row.instance()), now_ms)?;
-                plan.push(row.instance());
-            }
-        }
+        let plan = Gate::assert_stoppable(self, principal, instance, cascade, now_ms)?;
         for target in &plan {
             let mut row = self
                 .proc_row(target.proc_id)
@@ -342,6 +407,9 @@ impl KernelTransaction<'_> {
                 requirements: spawn.spec.request.requirements,
                 granted_caps: spawn.spec.request.granted_caps.clone(),
                 verified_caps: None,
+                peer_messaging: spawn.spec.request.peer_messaging,
+                usage: Default::default(),
+                operator_configured: false,
             },
             stopping: false,
         };
@@ -377,7 +445,7 @@ impl KernelTransaction<'_> {
             row.record.exited_ms = Some(now_ms.max(row.record.created_ms));
             row.stopping = false;
         }
-        if !state.accepts_input() {
+        if !state.requires_verified_admission() {
             row.policy.verified_caps = None;
         }
         row.record.state = state;

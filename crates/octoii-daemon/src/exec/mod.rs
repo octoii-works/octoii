@@ -629,6 +629,9 @@ impl ProcManager {
             .authorize(principal, Operation::ControlProc(target), self.now())?;
         let handle = state.terminal_attachment(principal, target, session, id, generation)?;
         state.ensure_session_writer(session)?;
+        if matches!(state.kernel.proc(target)?.state, ProcState::Waiting { .. }) {
+            return Err(GateError::InvalidTransition.into());
+        }
         Ok(handle)
     }
 

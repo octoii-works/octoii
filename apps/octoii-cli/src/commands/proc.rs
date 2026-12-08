@@ -345,7 +345,9 @@ impl ProcArgs {
                     || records.iter().any(|record| {
                         !matches!(
                             record.state,
-                            ProcState::Idle | ProcState::Exited { code: Some(0) }
+                            ProcState::Idle
+                                | ProcState::Waiting { .. }
+                                | ProcState::Exited { code: Some(0) }
                         )
                     })
                 {

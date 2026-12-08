@@ -111,6 +111,9 @@ impl ExecContext {
             );
         }
         let record = self.kernel.proc(instance)?;
+        if matches!(record.state, ProcState::Waiting { .. }) {
+            return Err(GateError::InvalidTransition.into());
+        }
         let workspace = self.policy_workspace(record.session_id)?;
         self.ensure_policy_workspace(&workspace).await?;
         self.workspace_policy(&workspace)?
