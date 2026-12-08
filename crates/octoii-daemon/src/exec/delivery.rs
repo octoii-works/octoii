@@ -1,52 +1,15 @@
-use bytes::Bytes;
-use octoii_storage::{
-    Alarm, OutboxMessage,
-    keys::{ALARM_PREFIX, OUTBOX_PREFIX, READY_DELIVERY_PREFIX, StoreKey},
+//! Authenticated Session inbox relay. Local turns are delivered by the mailbox.
+
+use octoii_core::{
+    CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, SessionId,
 };
-use {
-    octoii_core::{
-        CallerPrincipal, DispatchId, GateError, Operation, ProcInstance, ProcRef, ProcState,
-        SessionId,
-    },
-    octoii_protocol::syscall::SyscallReply,
-};
+use octoii_protocol::syscall::SyscallReply;
 
-use super::{ExecContext, Result, StructuredProc, drivers, host_error};
-use crate::store::{QueuedInput, decode};
-
-const WAKE_INPUT: &str =
-    "The scheduled wake for this process fired. Continue the work associated with the wake.";
-
-#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
-enum Queue {
-    Alarms,
-    Outbox,
-    Ready,
-}
-
-impl Queue {
-    fn prefix(self) -> &'static [u8] {
-        match self {
-            Self::Alarms => ALARM_PREFIX,
-            Self::Outbox => OUTBOX_PREFIX,
-            Self::Ready => READY_DELIVERY_PREFIX,
-        }
-    }
-
-    fn id(self, key: &[u8]) -> Option<[u8; 16]> {
-        match (self, StoreKey::decode(key)) {
-            (Self::Alarms, Some(StoreKey::Alarm(id)))
-            | (Self::Outbox, Some(StoreKey::Outbox(id)))
-            | (Self::Ready, Some(StoreKey::ReadyDelivery(id))) => Some(id),
-            _ => None,
-        }
-    }
-}
+use super::{ExecContext, Result, drivers, host_error};
 
 #[derive(Clone, Default)]
 pub(super) struct DeliveryPoll {
     session: std::rc::Rc<std::cell::Cell<Option<SessionId>>>,
-    after: super::slots::Map<(SessionId, Queue), Bytes>,
 }
 
 impl ExecContext {
@@ -59,45 +22,43 @@ impl ExecContext {
         text: String,
         now_ms: u64,
     ) -> Result<SyscallReply> {
-        self.ensure_writer()?;
         self.kernel
             .authorize(principal, Operation::ReadSession(source), now_ms)?;
         self.kernel
             .session(source)
             .ok_or(GateError::UnknownSession)?;
-        let target = self
-            .check_ref_tool(principal, target, Operation::SendProc, "proc.send")
-            .await?;
-        let destination = self.delivery_target(target)?;
-        self.ensure_session_writer(source)?;
-        self.ensure_session_writer(destination)?;
-        if source == destination {
-            return Err(
-                GateError::InvalidRequest("queued input requires two Sessions".into()).into(),
-            );
-        }
-        if text.is_empty() || text.len() > drivers::MAX_PROMPT_BYTES {
-            return Err(GateError::InvalidRequest(
-                "queued input is empty or exceeds its budget".into(),
-            )
-            .into());
-        }
-        let message = message(
-            id,
-            source,
-            destination,
-            QueuedInput {
-                target,
-                text: Some(text),
-            },
+        let target = self.resolve_mailbox_target(
+            principal,
+            &octoii_core::ProcTarget::Ref(target.clone()),
+            now_ms,
         )?;
-        self.store.enqueue_input(&message).await?;
+        let effect = postcard::to_stdvec(&(source, id)).map_err(host_error)?;
+        self.post_mailbox(
+            principal,
+            octoii_protocol::orchestration::ProcSendRequest {
+                target: octoii_core::ProcTarget::Exact(target),
+                body: text,
+                artifacts: Vec::new(),
+                steer: false,
+            },
+            Some(format!("dispatch/{id}")),
+            Some(blake3::derive_key("octoii/v1/queued-message", &effect)),
+            now_ms,
+        )
+        .await?;
         Ok(SyscallReply::Ack)
     }
 
     pub(crate) fn delivery_target(&self, instance: ProcInstance) -> Result<SessionId> {
         let proc = self.kernel.proc(instance)?;
-        if proc.host != self.kernel.host() || !drivers::supports(&proc.driver) {
+        if proc.host != self.kernel.host()
+            || !drivers::supports(&proc.driver)
+            || !self
+                .kernel
+                .policy(instance)?
+                .verified_caps
+                .is_some_and(|caps| caps.structured_events)
+        {
             return Err(GateError::Unsupported(
                 "durable input requires a local structured Proc".into(),
             )
@@ -180,6 +141,11 @@ impl ExecContext {
                         record.session_id == session
                             && record.host == core.host()
                             && drivers::supports(&record.driver)
+                            && core.policy(record.instance()).is_ok_and(|policy| {
+                                policy
+                                    .verified_caps
+                                    .is_some_and(|caps| caps.structured_events)
+                            })
                             && !record.state.is_terminal()
                             && !core.is_stopping(record.instance())
                     })
@@ -235,133 +201,6 @@ impl ExecContext {
                 return;
             }
         }
-        for queue in [Queue::Alarms, Queue::Outbox, Queue::Ready] {
-            if let Err(error) = self.poll_queue(session, queue, now_ms).await {
-                self.session_health.failed(session, &error, now_ms);
-                tracing::debug!(%error, "Proc delivery queue could not advance");
-                if self.ensure_session_writer(session).is_err() {
-                    break;
-                }
-            }
-        }
+        self.poll_session_mailboxes(session, now_ms).await;
     }
-    async fn poll_queue(&mut self, session: SessionId, queue: Queue, now_ms: u64) -> Result<()> {
-        let coordinate = (session, queue);
-        let after = self.delivery.after.get(&coordinate);
-        let store = self.store.session(session);
-        let page = store
-            .scan_delivery_queue(queue.prefix(), after.as_deref())
-            .await?;
-        self.ensure_session_writer(session)?;
-        if let Some(next) = page.next_cursor {
-            self.delivery.after.insert(coordinate, next);
-        } else {
-            self.delivery.after.remove(&coordinate);
-        }
-        for (key, value) in page.entries {
-            let Some(id) = queue.id(&key) else {
-                continue;
-            };
-            let outcome = self
-                .handle_queued_entry(session, queue, id, &value, now_ms)
-                .await;
-            if let Err(error) = outcome {
-                tracing::debug!(%error, "Proc delivery remains pending");
-            }
-        }
-        Ok(())
-    }
-}
-
-impl ExecContext {
-    async fn handle_queued_entry(
-        &mut self,
-        session: SessionId,
-        queue: Queue,
-        id: [u8; 16],
-        value: &[u8],
-        now_ms: u64,
-    ) -> Result<()> {
-        let store = self.store.clone();
-        match queue {
-            Queue::Alarms => {
-                let alarm: Alarm = decode(value)?;
-                if alarm.message.source == session.0
-                    && alarm.message.dispatch_id == id
-                    && alarm.due.physical_ms <= now_ms
-                {
-                    store.fire_alarm(&alarm).await?;
-                }
-            }
-            Queue::Outbox => {
-                let message: OutboxMessage = decode(value)?;
-                let target = SessionId(message.target);
-                if message.source == session.0
-                    && message.dispatch_id == id
-                    && self.ensure_session_writer(target).is_ok()
-                    && let Err(error) = store.relay_input(&message).await
-                {
-                    // Relay acquires both leases. Its error does not identify
-                    // which of the two volumes failed.
-                    tracing::debug!(%session, %target, %error, "queued input relay deferred");
-                }
-            }
-            Queue::Ready => {
-                let message: OutboxMessage = decode(value)?;
-                if self
-                    .dispatch_declared_delivery(session, id, &message, value, now_ms)
-                    .await?
-                {
-                    return Ok(());
-                }
-                let input: QueuedInput = decode(&message.payload)?;
-                if message.target != session.0
-                    || message.dispatch_id != id
-                    || input.target.proc_id.0 != message.recipient
-                {
-                    return Ok(());
-                }
-                let generation = self.checkout_generation(session).ok();
-                if store
-                    .expire_ready_approval(&message, generation, now_ms)
-                    .await?
-                {
-                    return Ok(());
-                }
-                if self.executions.driver(input.target, |driver| {
-                    matches!(driver, Some(StructuredProc::Idle(_)))
-                }) && self
-                    .delivery_target(input.target)
-                    .is_ok_and(|target| target == session)
-                    && self.kernel.proc(input.target)?.state == ProcState::Idle
-                {
-                    let Some(mode) = self
-                        .scheduled_input_mode(session, DispatchId(id), &input, now_ms)
-                        .await?
-                    else {
-                        return Ok(());
-                    };
-                    let text = input.text.as_deref().unwrap_or(WAKE_INPUT);
-                    self.start_queued_run(input.target, text, now_ms, Some(&message), mode)
-                        .await?;
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-fn message(
-    id: DispatchId,
-    source: SessionId,
-    target: SessionId,
-    input: QueuedInput,
-) -> Result<OutboxMessage> {
-    Ok(OutboxMessage {
-        dispatch_id: id.0,
-        source: source.0,
-        target: target.0,
-        recipient: input.target.proc_id.0,
-        payload: octoii_storage::codec::encode_record(&input)?.into(),
-    })
 }

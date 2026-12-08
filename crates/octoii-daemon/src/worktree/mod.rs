@@ -18,6 +18,10 @@ use crate::store::files;
 
 mod patch;
 pub(crate) use patch::RemoteWorktree;
+mod owned;
+pub(crate) use owned::CollectedWorktree;
+mod resident;
+pub(crate) use resident::retained_lease;
 mod service;
 pub(crate) use service::WorktreeService;
 
@@ -80,20 +84,6 @@ impl Worktrees {
             #[cfg(test)]
             slow_create: None,
         })
-    }
-
-    pub(super) async fn create(
-        &mut self,
-        instance: ProcInstance,
-        source: &WorkspaceRegistration,
-        base_ref: Option<&str>,
-    ) -> io::Result<WorkspaceRegistration> {
-        #[cfg(test)]
-        if let Some((started, duration)) = self.slow_create.take() {
-            let _ = started.send(());
-            tokio::time::sleep(duration).await;
-        }
-        self.create_checkout(instance, source, base_ref, None).await
     }
 
     async fn create_checkout(
@@ -171,7 +161,7 @@ impl Worktrees {
     }
 
     fn due(&mut self, now_ms: u64) -> bool {
-        if now_ms < self.next_check || self.entries.is_empty() {
+        if now_ms < self.next_check {
             return false;
         }
         self.next_check = now_ms.saturating_add(CHECK_INTERVAL_MS);
@@ -201,22 +191,14 @@ impl Worktrees {
     }
 }
 
-pub(crate) struct Cleanup {
+struct Cleanup {
     directory: PathBuf,
     checkout: Checkout,
 }
 
 impl Cleanup {
-    pub(crate) fn instance(&self) -> ProcInstance {
+    fn instance(&self) -> ProcInstance {
         self.checkout.instance
-    }
-
-    pub(crate) fn workspace(&self) -> octoii_core::WorkspaceId {
-        self.checkout.source.id
-    }
-
-    pub(crate) fn path(&self) -> PathBuf {
-        self.directory.join(key(self.instance()))
     }
 
     async fn reap(self) -> io::Result<bool> {
@@ -523,15 +505,63 @@ mod tests {
         .unwrap();
     }
 
+    fn proc_for_checkout(
+        id: u8,
+        source: &WorkspaceRegistration,
+        base: Option<&str>,
+    ) -> octoii_core::ProcRecord {
+        use octoii_core::{HostId, ProcIsolation, ProcKind, ProcState, SessionId};
+        let proc = instance(id);
+        octoii_core::ProcRecord {
+            id: proc.proc_id,
+            instance_gen: proc.instance_gen,
+            display_ref: "p1".into(),
+            name: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: ProcIsolation::Worktree {
+                base_ref: base.map(str::to_owned),
+            },
+            kind: ProcKind::Agent,
+            session_id: SessionId([2; 16]),
+            spawned_by: None,
+            host: HostId([3; 32]),
+            driver: octoii_core::DriverKind::Builtin,
+            provider_binding: None,
+            account_source: Default::default(),
+            access_mode: Default::default(),
+            work_mode: Default::default(),
+            state: ProcState::Starting,
+            cwd_hint: source.root.to_string_lossy().into_owned(),
+            created_ms: 1,
+            exited_ms: None,
+        }
+    }
+
+    async fn create_owned(
+        worktrees: &mut Worktrees,
+        source: &WorkspaceRegistration,
+        id: u8,
+        base: Option<&str>,
+    ) -> (octoii_storage::WorktreeLease, WorkspaceRegistration) {
+        let record = proc_for_checkout(id, source, base);
+        let mut lease = worktrees
+            .plan_owned(&record, source, None, 1)
+            .await
+            .unwrap();
+        lease.checkout_identity = Some(worktrees.pin_owned(&lease).await.unwrap());
+        let checkout = worktrees.populate_owned(&lease).await.unwrap();
+        lease.state = octoii_storage::WorktreeLeaseState::Active;
+        (lease, checkout)
+    }
+
     #[tokio::test]
-    async fn creates_detached_worktree_and_reclaims_it_after_reopening() {
+    async fn creates_owned_branch_and_reclaims_exact_checkout_after_reopening() {
         let (_temporary, profile, source) = fixture().await;
         let mut worktrees = Worktrees::open(&profile).unwrap();
         fs::write(source.root.join("content"), "uncommitted original\n").unwrap();
-        let checkout = worktrees
-            .create(instance(1), &source, Some("refs/heads/main"))
-            .await
-            .unwrap();
+        let (lease, checkout) =
+            create_owned(&mut worktrees, &source, 1, Some("refs/heads/main")).await;
         assert_eq!(
             fs::read_to_string(checkout.root.join("content")).unwrap(),
             "base\n"
@@ -544,13 +574,36 @@ mod tests {
             git_text(&checkout.root, &["rev-parse", "--abbrev-ref", "HEAD"])
                 .await
                 .unwrap(),
-            "HEAD"
+            lease.branch
         );
+        assert!(lease.branch.starts_with("octoii/wt/"));
         drop(worktrees);
-        let mut restored = Worktrees::open(&profile).unwrap();
-        restored.reap(instance(1)).await.unwrap();
-        assert!(!checkout.root.exists());
-        assert!(restored.entries.is_empty());
+        let restored = Worktrees::open(&profile).unwrap();
+        let target = checkout.root.clone();
+        assert!(
+            restored
+                .collect_owned(lease.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        restored.reap_owned(&lease).await.unwrap();
+        assert!(!target.exists());
+        assert!(
+            !git(
+                &source.root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{}", lease.branch)
+                ]
+            )
+            .status()
+            .await
+            .unwrap()
+            .success()
+        );
         assert!(source.root.join("content").exists());
     }
 
@@ -586,35 +639,308 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preserves_ignored_output_and_new_detached_commits() {
+    async fn owned_output_retains_ignored_files_and_exports_committed_and_untracked_changes() {
         let (_temporary, profile, source) = fixture().await;
         let mut worktrees = Worktrees::open(&profile).unwrap();
-        let dirty = worktrees.create(instance(2), &source, None).await.unwrap();
+        let (dirty_lease, dirty) = create_owned(&mut worktrees, &source, 2, None).await;
         fs::write(dirty.root.join("ignored"), "preserve generated output").unwrap();
-        worktrees.reap(instance(2)).await.unwrap();
+        let ignored = worktrees.collect_owned(dirty_lease).await.unwrap().unwrap();
+        assert!(ignored.patch.is_none());
         assert!(dirty.root.join("ignored").exists());
 
-        let committed = worktrees.create(instance(3), &source, None).await.unwrap();
-        fs::write(committed.root.join("content"), "local result").unwrap();
+        let (committed_lease, committed) = create_owned(&mut worktrees, &source, 3, None).await;
+        fs::write(committed.root.join("content"), "local result\n").unwrap();
         checked(&mut git(&committed.root, &["add", "--", "content"]))
             .await
             .unwrap();
         commit(&committed.root).await;
-        worktrees.reap(instance(3)).await.unwrap();
-        assert_eq!(
-            fs::read_to_string(committed.root.join("content")).unwrap(),
-            "local result"
+        fs::write(committed.root.join("new-note"), "untracked result\n").unwrap();
+        let collected = worktrees
+            .collect_owned(committed_lease)
+            .await
+            .unwrap()
+            .unwrap();
+        let patch = String::from_utf8(collected.patch.unwrap().to_vec()).unwrap();
+        assert!(patch.contains("-base\n+local result\n"));
+        assert!(patch.contains("+untracked result\n"));
+        assert!(collected.delivery.diff_stat.contains("new-note"));
+        assert_ne!(
+            collected.delivery.head_commit,
+            collected.delivery.base_commit
         );
-        assert_eq!(worktrees.entries.len(), 2);
+        assert!(
+            git_text(&committed.root, &["ls-files", "--", "new-note"])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(committed.root.exists());
+    }
+
+    #[tokio::test]
+    async fn nested_checkout_uses_the_verified_parent_head() {
+        let (_temporary, profile, source) = fixture().await;
+        let mut worktrees = Worktrees::open(&profile).unwrap();
+        let (parent, root) = create_owned(&mut worktrees, &source, 10, None).await;
+        fs::write(root.root.join("content"), "parent commit\n").unwrap();
+        checked(&mut git(&root.root, &["add", "--", "content"]))
+            .await
+            .unwrap();
+        commit(&root.root).await;
+        fs::write(root.root.join("content"), "uncommitted parent change\n").unwrap();
+        let mut child = proc_for_checkout(11, &source, None);
+        child.spawned_by = Some(ProcId(parent.proc));
+        let mut lease = worktrees
+            .plan_owned(&child, &source, Some(&parent), 2)
+            .await
+            .unwrap();
+        lease.checkout_identity = Some(worktrees.pin_owned(&lease).await.unwrap());
+        let child = worktrees.populate_owned(&lease).await.unwrap();
+        assert_ne!(lease.base_commit, parent.base_commit);
+        assert_eq!(
+            fs::read_to_string(child.root.join("content")).unwrap(),
+            "parent commit\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_never_deletes_a_preexisting_branch() {
+        let (_temporary, profile, source) = fixture().await;
+        let mut worktrees = Worktrees::open(&profile).unwrap();
+        let record = proc_for_checkout(12, &source, None);
+        let mut lease = worktrees
+            .plan_owned(&record, &source, None, 1)
+            .await
+            .unwrap();
+        checked(&mut git(
+            &source.root,
+            &["branch", "--", &lease.branch, &lease.base_commit],
+        ))
+        .await
+        .unwrap();
+        lease.checkout_identity = Some(worktrees.pin_owned(&lease).await.unwrap());
+        assert!(worktrees.populate_owned(&lease).await.is_err());
+        worktrees.reap_owned(&lease).await.unwrap();
+        assert!(!lease.path.exists());
+        assert_eq!(
+            git_text(&source.root, &["rev-parse", "--verify", &lease.branch])
+                .await
+                .unwrap(),
+            lease.base_commit
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_path_does_not_authorize_reclaiming_a_foreign_git_registration() {
+        use octoii_storage::WorktreeIdentity;
+
+        let (_temporary, profile, source) = fixture().await;
+        let worktrees = Worktrees::open(&profile).unwrap();
+        let record = proc_for_checkout(14, &source, None);
+        let mut lease = worktrees
+            .plan_owned(&record, &source, None, 1)
+            .await
+            .unwrap();
+        checked(
+            git(&source.root, &["worktree", "add", "--detach", "--"])
+                .arg(&lease.path)
+                .arg(&lease.base_commit),
+        )
+        .await
+        .unwrap();
+        let identity = crate::platform::workspace::workspace_identity(&lease.path).unwrap();
+        let moved = lease.path.with_extension("moved");
+        fs::rename(&lease.path, &moved).unwrap();
+
+        worktrees.reap_owned(&lease).await.unwrap();
+        lease.checkout_identity = Some(WorktreeIdentity {
+            device: identity.device,
+            inode: identity.inode,
+        });
+        assert!(worktrees.reap_owned(&lease).await.is_err());
+        let listing = git_text(&source.root, &["worktree", "list", "--porcelain"])
+            .await
+            .unwrap();
+        assert!(listing.contains(&format!("worktree {}", lease.path.display())));
+        assert_eq!(fs::read_to_string(moved.join("content")).unwrap(), "base\n");
+    }
+
+    #[test]
+    fn retained_session_lease_survives_restart_and_reaps_on_explicit_stop() {
+        assert_retained_session_lifecycle(None);
+    }
+
+    #[test]
+    fn retained_session_lease_reaps_only_after_its_deadline() {
+        assert_retained_session_lifecycle(Some(1));
+    }
+
+    fn assert_retained_session_lifecycle(ttl_secs: Option<u64>) {
+        use octoii_core::{
+            CallerPrincipal, Cascade, DriverAdmission, ProcBudget, ProcIsolation, ProcRef,
+            ProcState, SpawnRequest,
+        };
+        use octoii_protocol::syscall::{Syscall, SyscallReply};
+        use octoii_storage::WorktreeLeaseState;
+
+        crate::test_support::hub::run_native_fixture(move || async move {
+            let (_repository, _, source) = fixture().await;
+            let directory = tempfile::tempdir().unwrap();
+            let profile = crate::test_profile::init(directory.path()).await.unwrap();
+            let socket = directory.path().join("fixture.sock");
+            let runtime = crate::exec::ProcManager::open(&profile, socket.clone(), None)
+                .await
+                .unwrap();
+            let human = CallerPrincipal::human_root();
+            let SyscallReply::Workspace(workspace) = runtime
+                .call(
+                    &human,
+                    Syscall::WorkspaceRegister {
+                        path: source.root,
+                        id: None,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Workspace")
+            };
+            let SyscallReply::Session(session) = runtime
+                .call(
+                    &human,
+                    Syscall::SessionCreate {
+                        workspace: workspace.id,
+                        title: "Owned checkout".into(),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Session")
+            };
+            let mut state = runtime.state.clone();
+            let instance = instance(13);
+            let now = runtime.now();
+            let (_, delta) = state
+                .kernel
+                .stage(|tx| {
+                    tx.begin_spawn(
+                        &human,
+                        session.id,
+                        SpawnRequest {
+                            program: "/bin/true".into(),
+                            isolation: ProcIsolation::Worktree { base_ref: None },
+                            budget: Some(ProcBudget {
+                                idle_ttl_secs: ttl_secs,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        DriverAdmission::native_pty(),
+                        instance.proc_id,
+                        now,
+                    )
+                })
+                .unwrap();
+            state.publish(delta).await.unwrap();
+            let (checkout, active, creation) = state
+                .create_owned_worktree(session.id, instance, None, &workspace)
+                .await
+                .unwrap();
+            assert_eq!(active.state, WorktreeLeaseState::Active);
+            assert_eq!(
+                state
+                    .store
+                    .worktree_lease(session.id, instance)
+                    .await
+                    .unwrap(),
+                Some(active.clone())
+            );
+            fs::write(checkout.root.join("content"), "reviewed output\n").unwrap();
+            let (_, delta) = state
+                .kernel
+                .stage(|tx| {
+                    tx.set_cwd_hint(instance, checkout.root.to_string_lossy().into_owned())?;
+                    tx.complete_start(instance, DriverAdmission::native_pty(), now)?;
+                    tx.transition(instance, ProcState::Exited { code: Some(0) }, now)
+                })
+                .unwrap();
+            state.publish(delta).await.unwrap();
+            drop(creation);
+            state.maintain_worktrees(now).await.unwrap();
+            let retained = state
+                .store
+                .worktree_lease(session.id, instance)
+                .await
+                .unwrap()
+                .unwrap();
+            let WorktreeLeaseState::Retained {
+                published_ms,
+                expires_ms,
+            } = retained.state
+            else {
+                panic!("expected Retained Worktree")
+            };
+            assert_eq!(expires_ms, ttl_secs.map(|ttl| published_ms + ttl * 1_000));
+            runtime.shutdown_store().await.unwrap();
+            drop(state);
+            drop(runtime);
+
+            let reopened = crate::exec::ProcManager::open(&profile, socket, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                reopened
+                    .store
+                    .worktree_lease(session.id, instance)
+                    .await
+                    .unwrap(),
+                Some(retained)
+            );
+            assert_eq!(
+                fs::read_to_string(checkout.root.join("content")).unwrap(),
+                "reviewed output\n"
+            );
+            if let Some(expiry) = expires_ms {
+                reopened.state.maintain_worktrees(expiry - 1).await.unwrap();
+                assert!(checkout.root.exists());
+                reopened
+                    .state
+                    .maintain_worktrees(expiry + CHECK_INTERVAL_MS)
+                    .await
+                    .unwrap();
+            } else {
+                reopened
+                    .call(
+                        &human,
+                        Syscall::Stop {
+                            target: ProcRef::local(instance.proc_id.to_string()),
+                            cascade: Cascade::No,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            assert!(!checkout.root.exists());
+            assert!(
+                reopened
+                    .store
+                    .worktree_lease(session.id, instance)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
     }
 
     #[tokio::test]
     async fn rejects_option_refs_filters_and_replaced_checkout_paths() {
         let (_temporary, profile, source) = fixture().await;
         let mut worktrees = Worktrees::open(&profile).unwrap();
+        let invalid = proc_for_checkout(4, &source, Some("--force"));
         assert!(
             worktrees
-                .create(instance(4), &source, Some("--force"))
+                .plan_owned(&invalid, &source, None, 1)
                 .await
                 .is_err()
         );
@@ -624,7 +950,13 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert!(worktrees.create(instance(4), &source, None).await.is_err());
+        let record = proc_for_checkout(4, &source, None);
+        assert!(
+            worktrees
+                .plan_owned(&record, &source, None, 1)
+                .await
+                .is_err()
+        );
         assert!(worktrees.entries.is_empty());
         checked(&mut git(
             &source.root,
@@ -633,12 +965,12 @@ mod tests {
         .await
         .unwrap();
 
-        let checkout = worktrees.create(instance(4), &source, None).await.unwrap();
+        let (lease, checkout) = create_owned(&mut worktrees, &source, 4, None).await;
         let original = checkout.root.with_extension("moved");
         fs::rename(&checkout.root, &original).unwrap();
         fs::create_dir(&checkout.root).unwrap();
         fs::write(checkout.root.join("unrelated"), "unrelated").unwrap();
-        assert!(worktrees.reap(instance(4)).await.is_err());
+        assert!(worktrees.reap_owned(&lease).await.is_err());
         assert!(checkout.root.join("unrelated").exists());
         assert!(original.join("content").exists());
     }

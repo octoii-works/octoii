@@ -1,5 +1,8 @@
 //! Fenced dispatch reservations, entries and delivery records.
-use super::*;
+use super::{
+    mailbox::{MailboxDispatch, stage_mailbox_consume},
+    *,
+};
 use octoii_core::{EntryId, EntryKey, ProviderBinding, RunId};
 
 const CONTEXT_BYTES: usize = 16 * 1024;
@@ -35,27 +38,49 @@ impl StateStore {
         &self,
         proc: &ProcRecord,
         prompt: &str,
-        delivery: Option<&OutboxMessage>,
+        mailbox: Option<&MailboxDispatch>,
         checkout_generation: u64,
         artifacts: &[Bytes],
     ) -> Result<PendingDispatch> {
-        let id = delivery.map_or_else(
-            || DispatchId(rand::random()),
-            |row| DispatchId(row.dispatch_id),
-        );
+        if let Some(mailbox) = mailbox {
+            mailbox.validate(proc.session_id, proc.instance())?;
+        }
+        let id = mailbox.map_or_else(|| DispatchId(rand::random()), |batch| batch.id);
         let volume = Volume::Session(proc.session_id.0);
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
         let view = self.volumes.open_view(volume).await?;
-        let approved_until = if let Some(delivery) = delivery {
-            self.verify_approved_dispatch(
-                delivery,
-                prompt,
-                proc,
-                checkout_generation,
-                &lease,
-                &view,
-            )
-            .await?
+        let mut orchestration = if let Some(mailbox) = mailbox {
+            let mut batch = self.volumes.orchestration_batch(proc.session_id.0, &view)?;
+            let consumed_ms = self.volumes.lease_time(&lease).await?.physical_ms;
+            stage_mailbox_consume(&mut batch, proc.instance(), &mailbox.envelopes, consumed_ms)
+                .await?;
+            Some(batch)
+        } else {
+            None
+        };
+        let approved_until = if mailbox.is_some_and(MailboxDispatch::is_approval) {
+            match self
+                .verify_approved_dispatch(id, prompt, proc, checkout_generation, &lease, &view)
+                .await
+            {
+                Ok(Some(deadline)) => Some(deadline),
+                Ok(None) => return Err(invalid_store("approval wake has no decision")),
+                Err(error @ DaemonError::Gate(octoii_core::GateError::Expired)) => {
+                    let writes =
+                        approvals::settlement(&view, id, proc, NoticeKind::Expired).await?;
+                    self.volumes
+                        .commit_orchestration(
+                            &lease,
+                            orchestration
+                                .take()
+                                .expect("approved dispatch has a mailbox batch"),
+                            writes,
+                        )
+                        .await?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
         } else {
             None
         };
@@ -94,18 +119,6 @@ impl StateStore {
                 &next,
             )?);
         }
-        if let Some(delivery) = delivery {
-            if delivery.target != proc.session_id.0 || delivery.recipient != proc.id.0 {
-                return Err(invalid_store("queued input targets a different Proc"));
-            }
-            let key = StoreKey::ReadyDelivery(id.0).encode();
-            let encoded = encode_record(delivery)?;
-            writes.push(WriteOp::ExpectHash {
-                key: key.clone(),
-                blake3: *blake3::hash(&encoded).as_bytes(),
-            });
-            writes.push(WriteOp::Delete { key });
-        }
         let mut staged = std::collections::BTreeSet::new();
         for bytes in artifacts {
             let digest = *blake3::hash(bytes).as_bytes();
@@ -121,50 +134,20 @@ impl StateStore {
                 self.stage_artifact(proc, bytes, "Composer attachment".into(), &mut writes)?;
             }
         }
-        self.volumes
-            .commit(volume, &lease, Some(view.cursor()), writes)
-            .await?;
+        if let Some(batch) = orchestration {
+            self.volumes
+                .commit_orchestration(&lease, batch, writes)
+                .await?;
+        } else {
+            self.volumes
+                .commit(volume, &lease, Some(view.cursor()), writes)
+                .await?;
+        }
         Ok(PendingDispatch {
             id,
             lease,
             approved_until,
         })
-    }
-
-    pub(crate) async fn enqueue_input(&self, message: &OutboxMessage) -> Result<()> {
-        let lease = self
-            .volumes
-            .acquire_lease(Volume::Session(message.source), LEASE_MS)
-            .await?;
-        self.volumes.enqueue_outbox(&lease, message).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn fire_alarm(&self, alarm: &Alarm) -> Result<()> {
-        let source = alarm.message.source;
-        let lease = self
-            .volumes
-            .acquire_lease(Volume::Session(source), LEASE_MS)
-            .await?;
-        self.volumes
-            .fire_alarm(source, alarm.message.dispatch_id, &lease)
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn relay_input(&self, message: &OutboxMessage) -> Result<()> {
-        let source = self
-            .volumes
-            .acquire_lease(Volume::Session(message.source), LEASE_MS)
-            .await?;
-        let target = self
-            .volumes
-            .acquire_lease(Volume::Session(message.target), LEASE_MS)
-            .await?;
-        self.volumes
-            .deliver_outbox(message.source, message.dispatch_id, &source, &target)
-            .await?;
-        Ok(())
     }
 
     pub(crate) async fn maintain_dispatch(&self, dispatch: &mut PendingDispatch) -> Result<()> {
@@ -712,22 +695,6 @@ impl super::SessionStore {
             return Err(octoii_core::GateError::UnknownSession.into());
         }
         reconcile_dispatch(&self.volumes, proc).await
-    }
-
-    pub(crate) async fn scan_delivery_queue(
-        &self,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-    ) -> Result<ScanPage> {
-        let view = self
-            .volumes
-            .open_view(Volume::Session(self.session.0))
-            .await?;
-        let page = view.scan_prefix(prefix, ScanOrder::Asc, after, 16).await?;
-        if let Some(blob) = page.cold_gap {
-            return Err(StoreError::ColdSegmentUnavailable { blob }.into());
-        }
-        Ok(page)
     }
 
     pub(crate) async fn entries(&self, proc: &ProcRecord, after: Option<u64>) -> Result<EntryPage> {

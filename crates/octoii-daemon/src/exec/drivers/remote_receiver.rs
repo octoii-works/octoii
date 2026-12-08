@@ -844,6 +844,8 @@ mod tests {
                 granted_caps: Default::default(),
                 verified_caps: None,
                 usage: Default::default(),
+                spawn_turn: None,
+                settled_turn: None,
                 operator_configured: false,
             },
             stopping: false,

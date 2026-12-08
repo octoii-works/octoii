@@ -13,6 +13,7 @@ const OTHER_SESSION: [u8; 16] = [44; 16];
 const PROC: [u8; 16] = *b"id/with/slashes\0";
 const OTHER_PROC: [u8; 16] = [46; 16];
 const VOLUME: Volume = Volume::Session(SESSION);
+const GENERATION: NonZeroU64 = NonZeroU64::new(7).unwrap();
 type Record = MailboxRecord<u64>;
 
 async fn fixture() -> (OctoiiStore<MemVolumeStore>, LeaseGuard, Arc<AtomicU64>) {
@@ -41,11 +42,13 @@ fn mailbox(proc: [u8; 16], value: u64) -> StoreKey<'static> {
     }
 }
 
-fn head(value: u64) -> Record {
+fn head(value: u64, pending: &[u64]) -> Record {
     Record::Head {
         session: SESSION,
         proc: PROC,
+        instance_gen: GENERATION,
         high_water: seq(value),
+        pending: pending.iter().map(|&seq_no| seq(seq_no)).collect(),
     }
 }
 
@@ -53,6 +56,7 @@ fn envelope(value: u64) -> Record {
     Record::Envelope {
         session: SESSION,
         proc: PROC,
+        instance_gen: GENERATION,
         seq: seq(value),
         envelope: value,
     }
@@ -138,12 +142,12 @@ fn orchestration_keys_use_exact_binary_coordinates_and_numeric_order() {
 
 #[test]
 fn v1_schemas_require_exact_kind_coordinate_and_complete_payload() {
-    let head = head(7);
+    let head = head(7, &[]);
     let envelope = envelope(7);
     let head_wire = encode_record(&head).unwrap();
     let envelope_wire = encode_record(&envelope).unwrap();
-    assert_eq!(&head_wire[..7], b"O1\x00\x23\x00\x01\x00");
-    assert_eq!(&envelope_wire[..7], b"O1\x00\x23\x00\x01\x01");
+    assert_eq!(&head_wire[..7], b"O1\x00\x21\x00\x01\x00");
+    assert_eq!(&envelope_wire[..7], b"O1\x00\x21\x00\x01\x01");
     assert_eq!(
         Record::decode_at(SESSION, StoreKey::MailboxHead(PROC), &head_wire),
         Ok(head)
@@ -168,7 +172,7 @@ fn v1_schemas_require_exact_kind_coordinate_and_complete_payload() {
     newer[5] = 2;
     assert!(matches!(
         Record::decode_at(SESSION, mailbox(PROC, 7), &newer),
-        Err(StoreError::UnsupportedSchemaVersion { tag: 0x23, .. })
+        Err(StoreError::UnsupportedSchemaVersion { tag: 0x21, .. })
     ));
     for wire in [
         &envelope_wire[..envelope_wire.len() - 1],
@@ -182,13 +186,13 @@ fn v1_schemas_require_exact_kind_coordinate_and_complete_payload() {
     }
     let worktree = worktree();
     let wire = encode_record(&worktree).unwrap();
-    assert_eq!(&wire[..6], b"O1\x00\x24\x00\x01");
+    assert_eq!(&wire[..6], b"O1\x00\x22\x00\x01");
     assert_eq!(WorktreeLease::decode_at(SESSION, PROC, &wire), Ok(worktree));
     assert!(matches!(
         WorktreeLease::decode_at(SESSION, PROC, &head_wire),
         Err(StoreError::SchemaMismatch {
-            expected: 0x24,
-            found: 0x23
+            expected: 0x22,
+            found: 0x21
         })
     ));
     assert!(matches!(
@@ -209,7 +213,7 @@ async fn one_batch_orders_high_sequences_and_retention_never_rewinds() {
             Some(view.cursor()),
             vec![put(
                 StoreKey::MailboxHead(PROC).encode(),
-                encode_record(&head(254)).unwrap().into(),
+                encode_record(&head(254, &[])).unwrap().into(),
             )],
         )
         .await
@@ -218,24 +222,33 @@ async fn one_batch_orders_high_sequences_and_retention_never_rewinds() {
     let mut batch = store.orchestration_batch(SESSION, &view).unwrap();
     assert_eq!(
         batch
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(255)
+        MailboxAppend {
+            seq: seq(255),
+            appended: true
+        }
     );
     assert_eq!(
         batch
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(256)
+        MailboxAppend {
+            seq: seq(256),
+            appended: true
+        }
     );
     assert_eq!(
         batch
-            .append_mailbox(OTHER_PROC, |seq| Ok(seq.get()))
+            .append_mailbox(OTHER_PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(1)
+        MailboxAppend {
+            seq: seq(1),
+            appended: true
+        }
     );
     store
         .commit_orchestration(&lease, batch, vec![])
@@ -276,6 +289,18 @@ async fn one_batch_orders_high_sequences_and_retention_never_rewinds() {
         );
     }
 
+    let mut consumed = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    for value in [255, 256] {
+        consumed
+            .consume_mailbox(PROC, GENERATION, seq(value), value, value + 1)
+            .await
+            .unwrap();
+    }
+    store
+        .commit_orchestration(&lease, consumed, vec![])
+        .await
+        .unwrap();
+    let view = store.open_view(VOLUME).await.unwrap();
     // Model retention of all message rows by the backend. The head remains live.
     store
         .substrate_mut()
@@ -293,10 +318,13 @@ async fn one_batch_orders_high_sequences_and_retention_never_rewinds() {
     let mut batch = store.orchestration_batch(SESSION, &view).unwrap();
     assert_eq!(
         batch
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(257)
+        MailboxAppend {
+            seq: seq(257),
+            appended: true
+        }
     );
     store
         .commit_orchestration(&lease, batch, vec![])
@@ -310,7 +338,7 @@ async fn one_batch_orders_high_sequences_and_retention_never_rewinds() {
         .unwrap();
     assert_eq!(
         Record::decode_at(SESSION, StoreKey::MailboxHead(PROC), &wire),
-        Ok(head(257))
+        Ok(head(257, &[257]))
     );
 }
 
@@ -325,7 +353,7 @@ async fn sequence_exhaustion_and_missing_or_rewound_heads_fail_before_building()
             Some(view.cursor()),
             vec![put(
                 StoreKey::MailboxHead(PROC).encode(),
-                encode_record(&head(u64::MAX)).unwrap().into(),
+                encode_record(&head(u64::MAX, &[])).unwrap().into(),
             )],
         )
         .await
@@ -334,7 +362,9 @@ async fn sequence_exhaustion_and_missing_or_rewound_heads_fail_before_building()
     let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
     assert_eq!(
         batch
-            .append_mailbox(PROC, |_| panic!("overflow called builder"))
+            .append_mailbox(PROC, GENERATION, None, |_| panic!(
+                "overflow called builder"
+            ))
             .await,
         Err(invalid_operation("mailbox sequence exhausted"))
     );
@@ -364,7 +394,9 @@ async fn sequence_exhaustion_and_missing_or_rewound_heads_fail_before_building()
     let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
     assert!(matches!(
         batch
-            .append_mailbox(PROC, |_| panic!("missing head called builder"))
+            .append_mailbox(PROC, GENERATION, None, |_| panic!(
+                "missing head called builder"
+            ))
             .await,
         Err(StoreError::Corrupt { .. })
     ));
@@ -375,7 +407,7 @@ async fn sequence_exhaustion_and_missing_or_rewound_heads_fail_before_building()
             Some(view.cursor()),
             vec![put(
                 StoreKey::MailboxHead(PROC).encode(),
-                encode_record(&head(9)).unwrap().into(),
+                encode_record(&head(9, &[])).unwrap().into(),
             )],
         )
         .await
@@ -384,7 +416,9 @@ async fn sequence_exhaustion_and_missing_or_rewound_heads_fail_before_building()
     let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
     assert!(matches!(
         batch
-            .append_mailbox(PROC, |_| panic!("rewound head called builder"))
+            .append_mailbox(PROC, GENERATION, None, |_| panic!(
+                "rewound head called builder"
+            ))
             .await,
         Err(StoreError::Corrupt { .. })
     ));
@@ -413,22 +447,28 @@ async fn publication_has_exact_head_lease_and_scope_without_partial_effects() {
     let mut stale = store.orchestration_batch(SESSION, &view).unwrap();
     let mut stale_other_proc = store.orchestration_batch(SESSION, &view).unwrap();
     stale_other_proc
-        .append_mailbox(OTHER_PROC, |seq| Ok(seq.get()))
+        .append_mailbox(OTHER_PROC, GENERATION, None, |seq| Ok(seq.get()))
         .await
         .unwrap();
     assert_eq!(
         current
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(1)
+        MailboxAppend {
+            seq: seq(1),
+            appended: true
+        }
     );
     assert_eq!(
         stale
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(1)
+        MailboxAppend {
+            seq: seq(1),
+            appended: true
+        }
     );
     assert_eq!(
         store.commit_orchestration(&other, current, vec![]).await,
@@ -437,7 +477,7 @@ async fn publication_has_exact_head_lease_and_scope_without_partial_effects() {
 
     let mut failed = store.orchestration_batch(SESSION, &view).unwrap();
     failed
-        .append_mailbox(PROC, |seq| Ok(seq.get()))
+        .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
         .await
         .unwrap();
     store.substrate_mut().fail_next_publication().unwrap();
@@ -448,10 +488,13 @@ async fn publication_has_exact_head_lease_and_scope_without_partial_effects() {
     let mut current = store.orchestration_batch(SESSION, &view).unwrap();
     assert_eq!(
         current
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(1)
+        MailboxAppend {
+            seq: seq(1),
+            appended: true
+        }
     );
     let ordinary = StoreKey::Proc(PROC).encode();
     store
@@ -517,7 +560,7 @@ async fn publication_has_exact_head_lease_and_scope_without_partial_effects() {
     clock.store(21, Ordering::Relaxed);
     let mut expired = store.orchestration_batch(SESSION, &view).unwrap();
     expired
-        .append_mailbox(PROC, |seq| Ok(seq.get()))
+        .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
         .await
         .unwrap();
     assert!(matches!(
@@ -529,10 +572,13 @@ async fn publication_has_exact_head_lease_and_scope_without_partial_effects() {
     let mut batch = store.orchestration_batch(SESSION, &view).unwrap();
     assert_eq!(
         batch
-            .append_mailbox(PROC, |seq| Ok(seq.get()))
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
             .await
             .unwrap(),
-        seq(2)
+        MailboxAppend {
+            seq: seq(2),
+            appended: true
+        }
     );
     store
         .commit_orchestration(&replacement, batch, vec![])
@@ -643,4 +689,191 @@ async fn worktree_lease_requires_its_host_and_immutable_checkout_coordinate() {
         .unwrap();
     let view = store.open_view(VOLUME).await.unwrap();
     assert_eq!(view.get(&key).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn consumption_requires_the_exact_pending_row_and_frees_only_its_slot() {
+    let (store, lease, _) = fixture().await;
+    let view = store.open_view(VOLUME).await.unwrap();
+    let mut batch = store.orchestration_batch(SESSION, &view).unwrap();
+    for index in 1..=MAX_MAILBOX_PENDING as u64 {
+        let append = batch
+            .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
+            .await
+            .unwrap();
+        assert_eq!(append.seq, seq(index));
+    }
+    assert_eq!(
+        batch
+            .append_mailbox(PROC, GENERATION, None, |_| panic!(
+                "full mailbox called builder"
+            ))
+            .await,
+        Err(invalid_operation("mailbox pending limit reached"))
+    );
+    store
+        .commit_orchestration(&lease, batch, vec![])
+        .await
+        .unwrap();
+
+    let view = store.open_view(VOLUME).await.unwrap();
+    let mut wrong = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    wrong
+        .consume_mailbox(PROC, GENERATION, seq(2), 900, 0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.commit_orchestration(&lease, wrong, vec![]).await,
+        Err(StoreError::PreconditionFailed {
+            kind: PreconditionKind::HashMismatch,
+            ..
+        })
+    ));
+    let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    batch
+        .consume_mailbox(PROC, GENERATION, seq(2), 2, 0)
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.consume_mailbox(PROC, GENERATION, seq(2), 2, 0).await,
+        Err(invalid_operation("mailbox envelope is not pending"))
+    );
+    let next = batch
+        .append_mailbox(PROC, GENERATION, None, |seq| Ok(seq.get()))
+        .await
+        .unwrap();
+    assert_eq!(next.seq.get(), MAX_MAILBOX_PENDING as u64 + 1);
+    store
+        .commit_orchestration(&lease, batch, vec![])
+        .await
+        .unwrap();
+    let view = store.open_view(VOLUME).await.unwrap();
+    let key = StoreKey::MailboxHead(PROC);
+    let wire = view.get(&key.encode()).await.unwrap().unwrap();
+    let MailboxRecord::Head {
+        high_water,
+        pending,
+        ..
+    } = Record::decode_at(SESSION, key, &wire).unwrap()
+    else {
+        panic!("unexpected mailbox record")
+    };
+    assert_eq!(high_water, next.seq);
+    assert_eq!(pending.len(), MAX_MAILBOX_PENDING);
+    assert!(pending.contains(&seq(1)));
+    assert!(!pending.contains(&seq(2)));
+    assert!(pending.contains(&next.seq));
+
+    let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    let newer = seq(GENERATION.get() + 1);
+    assert_eq!(
+        batch
+            .append_mailbox(PROC, newer, None, |seq| Ok(seq.get()))
+            .await
+            .unwrap()
+            .seq
+            .get(),
+        next.seq.get() + 1
+    );
+    assert_eq!(
+        batch.consume_mailbox(PROC, GENERATION, seq(1), 1, 0).await,
+        Err(invalid_operation("mailbox target generation is stale"))
+    );
+    store
+        .commit_orchestration(&lease, batch, vec![])
+        .await
+        .unwrap();
+    let view = store.open_view(VOLUME).await.unwrap();
+    let wire = view.get(&key.encode()).await.unwrap().unwrap();
+    let MailboxRecord::Head {
+        instance_gen,
+        pending,
+        ..
+    } = Record::decode_at(SESSION, key, &wire).unwrap()
+    else {
+        panic!("unexpected mailbox record")
+    };
+    assert_eq!(instance_gen, newer);
+    assert_eq!(pending, [seq(next.seq.get() + 1)]);
+}
+
+#[tokio::test]
+async fn mailbox_effect_survives_consumption_and_physical_retention() {
+    let (mut store, lease, _) = fixture().await;
+    let effect = [91; 32];
+    let view = store.open_view(VOLUME).await.unwrap();
+    let mut batch = store.orchestration_batch(SESSION, &view).unwrap();
+    let first = batch
+        .append_mailbox(PROC, GENERATION, Some(effect), |seq| Ok(seq.get()))
+        .await
+        .unwrap();
+    let duplicate = batch
+        .append_mailbox(PROC, GENERATION, Some(effect), |_| {
+            panic!("duplicate effect")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate,
+        MailboxAppend {
+            seq: first.seq,
+            appended: false
+        }
+    );
+    store
+        .commit_orchestration(&lease, batch, vec![])
+        .await
+        .unwrap();
+
+    let view = store.open_view(VOLUME).await.unwrap();
+    let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    batch
+        .consume_mailbox(PROC, GENERATION, first.seq, first.seq.get(), 0)
+        .await
+        .unwrap();
+    store
+        .commit_orchestration(&lease, batch, vec![])
+        .await
+        .unwrap();
+    let view = store.open_view(VOLUME).await.unwrap();
+    store
+        .substrate_mut()
+        .commit(
+            &lease,
+            Some(view.cursor()),
+            vec![WriteOp::Delete {
+                key: StoreKey::Mailbox {
+                    proc: PROC,
+                    seq: first.seq,
+                }
+                .encode(),
+            }],
+        )
+        .await
+        .unwrap();
+    let view = store.open_view(VOLUME).await.unwrap();
+    let mut batch = store.orchestration_batch::<u64>(SESSION, &view).unwrap();
+    let duplicate = batch
+        .append_mailbox(PROC, GENERATION, Some(effect), |_| {
+            panic!("retained effect was replayed")
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        duplicate,
+        MailboxAppend {
+            seq: first.seq,
+            appended: false
+        }
+    );
+    assert_eq!(
+        batch
+            .append_mailbox(PROC, seq(GENERATION.get() + 1), Some(effect), |_| panic!(
+                "foreign effect was replayed"
+            ))
+            .await,
+        Err(invalid_operation(
+            "mailbox effect belongs to a different Proc generation"
+        ))
+    );
 }

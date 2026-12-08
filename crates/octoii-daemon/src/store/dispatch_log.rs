@@ -628,7 +628,7 @@ mod tests {
             .join(hex::encode(SCOPE))
             .join(receipt_name(KEY.effect_id));
         let mut encoded = std::fs::read(&path).unwrap();
-        assert_eq!(&encoded[..6], b"O1\x00\x20\x00\x01");
+        assert_eq!(&encoded[..6], b"O1\x00\x1e\x00\x01");
         let read = || DispatchLog::read_receipt(dir.path(), SCOPE, workspace, 1, KEY.effect_id);
         assert_eq!(read().unwrap(), Some(record));
         std::fs::write(&path, &encoded[..5]).unwrap();

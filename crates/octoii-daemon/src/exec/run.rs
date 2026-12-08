@@ -1,6 +1,6 @@
 //! Structured driver admission, context and dispatch reservations.
 use super::{attachments::RunAttachments, *};
-use crate::automation::schedule::ScheduledInputMode;
+use crate::{automation::schedule::TurnInputMode, store::mailbox::MailboxDispatch};
 use octoii_core::ProviderBinding;
 
 impl ExecContext {
@@ -49,25 +49,26 @@ impl ExecContext {
         now_ms: u64,
         fresh: bool,
     ) -> Result<()> {
-        self.start_queued_run(
+        self.start_run(
             instance,
             text,
             now_ms,
             None,
-            ScheduledInputMode::Plain { fresh },
+            TurnInputMode::Plain { fresh },
+            None,
         )
         .await
     }
 
-    pub(super) async fn start_queued_run(
+    pub(super) async fn start_mailbox_run(
         &mut self,
         instance: ProcInstance,
         text: &str,
         now_ms: u64,
-        delivery: Option<&octoii_storage::OutboxMessage>,
-        mode: ScheduledInputMode,
+        delivery: &MailboxDispatch,
+        mode: TurnInputMode,
     ) -> Result<()> {
-        self.start_run(instance, text, now_ms, delivery, mode, None)
+        self.start_run(instance, text, now_ms, Some(delivery), mode, None)
             .await
     }
 
@@ -83,7 +84,7 @@ impl ExecContext {
             text,
             now_ms,
             None,
-            ScheduledInputMode::Plain { fresh: false },
+            TurnInputMode::Plain { fresh: false },
             Some(attachments),
         )
         .await
@@ -94,11 +95,11 @@ impl ExecContext {
         instance: ProcInstance,
         text: &str,
         now_ms: u64,
-        delivery: Option<&octoii_storage::OutboxMessage>,
-        mode: ScheduledInputMode,
+        delivery: Option<&MailboxDispatch>,
+        mode: TurnInputMode,
         attachments: Option<Arc<RunAttachments>>,
     ) -> Result<()> {
-        let fresh = matches!(mode, ScheduledInputMode::Plain { fresh: true });
+        let fresh = matches!(mode, TurnInputMode::Plain { fresh: true });
         self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
@@ -111,7 +112,7 @@ impl ExecContext {
             );
         }
         let record = self.kernel.proc(instance)?;
-        if matches!(record.state, ProcState::Waiting { .. }) {
+        if matches!(record.state, ProcState::Waiting { .. }) && delivery.is_none() {
             return Err(GateError::InvalidTransition.into());
         }
         let workspace = self.policy_workspace(record.session_id)?;
@@ -122,11 +123,7 @@ impl ExecContext {
             return Err(GateError::StaleInstance.into());
         }
 
-        if fresh
-            && (record.spawned_by.is_none()
-                || record.state != ProcState::Idle
-                || delivery.is_some())
-        {
+        if fresh && (record.spawned_by.is_none() || record.state != ProcState::Idle) {
             return Err(GateError::InvalidRequest(
                 "fresh input requires an idle structured child".into(),
             )
@@ -145,6 +142,16 @@ impl ExecContext {
         }
         let session_id = record.session_id;
         let generation = self.checkout_generation(session_id)?;
+        // Charge the durable lineage before admitting a provider effect.
+        // Paid execution cannot be admitted under a monetary ceiling without a driver quote.
+        if self
+            .kernel
+            .inspect(|kernel| kernel.has_turn_cost_ceiling(instance))?
+        {
+            return Err(GateError::CostAccountingUnavailable.into());
+        }
+        let (_, charge) = self.kernel.stage(|tx| tx.charge_turn(instance, 0))?;
+        self.publish(charge).await?;
         // The journal and provider binding are a single same-Session effect.
         let reservation = self.kernel.reserve_session(session_id).ok_or_else(|| {
             octoii_storage::StoreError::Transient {
@@ -194,9 +201,9 @@ impl ExecContext {
                 return Err(error);
             }
         };
-        if matches!(mode, ScheduledInputMode::Declared)
+        if let TurnInputMode::Declared { schedule } = mode
             && let Err(error) = self
-                .recheck_declared_prompt(session_id, instance, dispatch.id)
+                .recheck_declared_prompt(session_id, instance, dispatch.id, schedule)
                 .await
         {
             if let Err(cleanup) = store
@@ -237,7 +244,19 @@ impl ExecContext {
             ),
         );
         drop(reservation);
-        if let Err(error) = self.transition(instance, ProcState::Running, now_ms).await {
+        let transition = async {
+            if matches!(record.state, ProcState::Waiting { .. }) {
+                let (_, delta) = self.kernel.stage(|tx| {
+                    tx.wake_waiting(instance, now_ms)?;
+                    tx.transition(instance, ProcState::Running, now_ms)
+                })?;
+                self.publish(delta).await
+            } else {
+                self.transition(instance, ProcState::Running, now_ms).await
+            }
+        }
+        .await;
+        if let Err(error) = transition {
             self.local_outcomes.insert(
                 instance,
                 health::LocalOutcome {
@@ -295,6 +314,182 @@ impl ExecContext {
                 cancel,
             },
         );
+        Ok(())
+    }
+
+    pub(super) async fn refresh_structured(
+        &mut self,
+        instance: ProcInstance,
+        proc: StructuredProc,
+        now_ms: u64,
+    ) -> Result<()> {
+        let store = self.store.clone();
+        match proc {
+            StructuredProc::Starting {
+                task,
+                mut admission,
+                input,
+            } if task.is_finished() => {
+                return match task.finish().await.and_then(|result| result) {
+                    Ok((session, caps)) => {
+                        admission.caps = caps;
+                        let result = self
+                            .complete_structured_start(instance, session, admission, input, now_ms)
+                            .await;
+                        if let Err(error) = &result
+                            && self
+                                .kernel
+                                .proc(instance)
+                                .is_ok_and(|row| row.state == ProcState::Starting)
+                        {
+                            self.abandon_structured(instance, error, now_ms).await?;
+                        }
+                        result
+                    }
+                    Err(error) => {
+                        self.finish_local_outcome(instance, ProcState::Unknown, false)
+                            .await?;
+                        Err(error)
+                    }
+                };
+            }
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+                ..
+            } if task.is_finished() => {
+                let finished = task.finish().await.ok();
+                let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
+                let (status, entries) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
+                    (run.status, run.entries.as_slice())
+                });
+                if status != NoticeKind::Expired
+                    && let Err(error) = store.maintain_dispatch(&mut dispatch).await
+                {
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                let mut record = self.kernel.proc(instance)?.clone();
+                if let Some((Some(session), _)) = &finished
+                    && let Some(binding) = &mut record.provider_binding
+                {
+                    binding.native_session_id = session.native_session_id.clone();
+                }
+                let binding = match store
+                    .finish_dispatch(&record, &dispatch, status, entries)
+                    .await
+                {
+                    Ok(binding) => binding,
+                    Err(error) => {
+                        self.abandon_structured(instance, &error, now_ms).await?;
+                        return Err(error);
+                    }
+                };
+                if let Some(binding) = binding {
+                    self.kernel
+                        .mutate(|tx| tx.set_provider_binding(instance, binding))?;
+                }
+                live.commit(entries);
+                if (matches!(status, NoticeKind::Completed | NoticeKind::Expired)
+                    || status == NoticeKind::Cancelled
+                        && matches!(
+                            record.driver,
+                            DriverKind::Builtin | DriverKind::Direct { .. }
+                        ))
+                    && let Some((Some(session), _)) = finished
+                {
+                    self.executions
+                        .insert_driver(instance, StructuredProc::Idle(session));
+                    let pending_children: std::collections::BTreeSet<_> = self
+                        .kernel
+                        .processes()
+                        .filter(|child| {
+                            child.spawned_by == Some(instance.proc_id)
+                                && !self.child_has_settled(child)
+                                && self
+                                    .kernel
+                                    .policy(child.instance())
+                                    .is_ok_and(|policy| policy.spawn_turn == Some(dispatch.id))
+                        })
+                        .map(|child| child.id)
+                        .collect();
+                    let next = if status == NoticeKind::Completed && !pending_children.is_empty() {
+                        ProcState::Waiting { pending_children }
+                    } else {
+                        ProcState::Idle
+                    };
+                    if status == NoticeKind::Completed {
+                        let settled = octoii_core::SettledTurn {
+                            dispatch: dispatch.id,
+                            notified_parent: self.mailbox_parent_messages.get(&instance)
+                                == Some(dispatch.id),
+                        };
+                        let (_, delta) = self.kernel.stage(|tx| {
+                            tx.record_settled_turn(instance, settled)?;
+                            match next {
+                                ProcState::Waiting { pending_children } => {
+                                    tx.park_waiting(instance, pending_children, now_ms)
+                                }
+                                state => tx.transition(instance, state, now_ms),
+                            }
+                        })?;
+                        if let Err(error) = self.publish(delta).await {
+                            self.abandon_structured(instance, &error, now_ms).await?;
+                            return Err(error);
+                        }
+                        self.mailbox_parent_messages.remove(&instance);
+                        return Ok(());
+                    }
+                    return self
+                        .finish_local_outcome(instance, next, false)
+                        .await
+                        .map(drop);
+                }
+                let state = match status {
+                    NoticeKind::NeedsHandoff => ProcState::NeedsHandoff {
+                        reason: "Provider interaction requires handoff".into(),
+                    },
+                    _ => ProcState::Unknown,
+                };
+                return self
+                    .finish_local_outcome(instance, state, false)
+                    .await
+                    .map(drop);
+            }
+            StructuredProc::Running {
+                task,
+                mut dispatch,
+                live,
+                model,
+                cancel,
+            } => {
+                if let Err(error) = store.maintain_dispatch(&mut dispatch).await {
+                    drop(task);
+                    self.abandon_structured(instance, &error, now_ms).await?;
+                    return Err(error);
+                }
+                self.executions.insert_driver(
+                    instance,
+                    StructuredProc::Running {
+                        task,
+                        dispatch,
+                        live,
+                        model,
+                        cancel,
+                    },
+                );
+            }
+            StructuredProc::Idle(session) if session.is_closed() => {
+                return self
+                    .finish_local_outcome(instance, ProcState::Unknown, false)
+                    .await
+                    .map(drop);
+            }
+            proc => {
+                self.executions.insert_driver(instance, proc);
+            }
+        }
         Ok(())
     }
 }

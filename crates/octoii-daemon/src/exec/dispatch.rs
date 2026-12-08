@@ -28,6 +28,23 @@ impl ProcManager {
                 .tool_request(principal, request)
                 .await
                 .map(SyscallReply::Tool),
+            Syscall::MailboxSend(request) => {
+                let now = self.now();
+                let mut state = self.state.clone();
+                let target = state.resolve_mailbox_target(principal, &request.target, now)?;
+                let receipt = state
+                    .post_mailbox(principal, request, None, None, now)
+                    .await?;
+                if let Err(error) = state.admit_mailbox(target, now, Some(receipt.seq)).await {
+                    tracing::debug!(%error, "accepted mailbox message is pending");
+                }
+                Ok(SyscallReply::MailboxSent(receipt))
+            }
+            Syscall::MailboxRead(request) => self
+                .read_mailbox_proc(principal, request)
+                .await
+                .map(Box::new)
+                .map(SyscallReply::MailboxRead),
             Syscall::List { session } => self
                 .kernel
                 .list(principal, session, self.now())
@@ -167,6 +184,15 @@ impl ProcManager {
                 fresh,
                 wait,
             } => {
+                let message_target =
+                    self.state
+                        .resolve_mailbox_target(principal, &target, self.now())?;
+                let record = self.kernel.proc(message_target)?;
+                if record.host == self.kernel.host() && record.driver.has_entries() {
+                    return self
+                        .send_to_mailbox(principal, message_target, &text, &artifacts, fresh, wait)
+                        .await;
+                }
                 let state = self.state.clone();
                 let mut paths: Vec<_> = artifacts.iter().map(String::as_str).collect();
                 let instance = match &target {

@@ -58,19 +58,6 @@ pub(crate) struct ActiveScheduleRun {
 }
 
 impl StateStore {
-    pub(crate) async fn schedule_delivery(
-        &self,
-        session: SessionId,
-        id: DispatchId,
-    ) -> Result<Option<ScheduledInput>> {
-        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
-        view.get(&StoreKey::ScheduleDelivery(id.0).encode())
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()
-    }
-
     pub(crate) async fn schedules(&self, session: SessionId) -> Result<Vec<StoredSchedule>> {
         read_schedules(&self.volumes, session).await
     }
@@ -92,12 +79,12 @@ impl StateStore {
         Ok(row)
     }
 
-    pub(crate) async fn write_schedule(
+    pub(crate) async fn write_schedule_with_mailbox(
         &self,
         previous: Option<&StoredSchedule>,
         next: Option<&StoredSchedule>,
-        mut writes: Vec<WriteOp>,
         notice: Option<(&ProcRecord, ProcEntry)>,
+        mailbox: Option<(ProcInstance, super::mailbox::MailboxInput)>,
     ) -> Result<()> {
         let coordinate = &next
             .or(previous)
@@ -123,6 +110,7 @@ impl StateStore {
                 .into());
             }
         }
+        let mut writes = Vec::new();
         schedule_ops(previous, next, &mut writes)?;
         if let Some((proc, entry)) = notice {
             if proc.session_id != coordinate.session {
@@ -131,9 +119,21 @@ impl StateStore {
             self.append_entries(proc, None, &[entry], &view, &mut writes)
                 .await?;
         }
-        self.volumes
-            .commit(volume, &lease, Some(view.cursor()), writes)
-            .await?;
+        if let Some((target, mut input)) = mailbox {
+            let mut batch = self
+                .volumes
+                .orchestration_batch::<octoii_core::MailboxEnvelope>(coordinate.session.0, &view)?;
+            self.externalize_mailbox_body(&batch, target, &mut input, &mut writes)
+                .await?;
+            super::mailbox::stage_mailbox(&mut batch, target, input).await?;
+            self.volumes
+                .commit_orchestration(&lease, batch, writes)
+                .await?;
+        } else {
+            self.volumes
+                .commit(volume, &lease, Some(view.cursor()), writes)
+                .await?;
+        }
         Ok(())
     }
 

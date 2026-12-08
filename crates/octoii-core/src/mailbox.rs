@@ -224,6 +224,7 @@ impl SystemEvent {
                     }
                     BlockReason::Quota { window, .. } => window,
                     BlockReason::Budget { rule } => rule,
+                    BlockReason::NeedsHandoff { reason } => reason,
                     BlockReason::Terminal => return Ok(()),
                 };
                 valid_label(detail, MAX_MAILBOX_EVENT_BYTES)

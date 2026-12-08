@@ -18,6 +18,7 @@ use crate::{
     keys::StoreKey,
 };
 
+pub const MAX_MAILBOX_PENDING: usize = 64;
 const MAX_MAILBOX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_WORKTREE_RECORD_BYTES: usize = 16 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
@@ -30,13 +31,23 @@ pub enum MailboxRecord<E> {
     Head {
         session: [u8; 16],
         proc: [u8; 16],
+        instance_gen: NonZeroU64,
         high_water: NonZeroU64,
+        pending: Vec<NonZeroU64>,
     },
     Envelope {
         session: [u8; 16],
         proc: [u8; 16],
+        instance_gen: NonZeroU64,
         seq: NonZeroU64,
         envelope: E,
+    },
+    Effect {
+        session: [u8; 16],
+        proc: [u8; 16],
+        instance_gen: NonZeroU64,
+        effect: [u8; 32],
+        seq: NonZeroU64,
     },
 }
 
@@ -56,10 +67,18 @@ impl<E: Serialize + DeserializeOwned> MailboxRecord<E> {
                 Self::Head {
                     session: stored,
                     proc,
+                    high_water,
+                    pending,
                     ..
                 },
                 StoreKey::MailboxHead(owner),
-            ) => *stored == session && *proc == owner,
+            ) => {
+                *stored == session
+                    && *proc == owner
+                    && pending.len() <= MAX_MAILBOX_PENDING
+                    && pending.windows(2).all(|pair| pair[0] < pair[1])
+                    && pending.last().is_none_or(|seq| seq <= high_water)
+            }
             (
                 Self::Envelope {
                     session: stored,
@@ -72,6 +91,18 @@ impl<E: Serialize + DeserializeOwned> MailboxRecord<E> {
                     seq: index,
                 },
             ) => *stored == session && *proc == owner && *seq == index,
+            (
+                Self::Effect {
+                    session: stored,
+                    proc,
+                    effect,
+                    ..
+                },
+                StoreKey::MailboxEffect {
+                    proc: owner,
+                    effect: key_effect,
+                },
+            ) => *stored == session && *proc == owner && *effect == key_effect,
             _ => false,
         };
         if !matches {
@@ -220,16 +251,25 @@ pub struct OrchestrationBatch<'a, V, E> {
     session: [u8; 16],
     view: &'a V,
     heads: BTreeMap<[u8; 16], StagedHead>,
+    effects: BTreeMap<([u8; 16], [u8; 32]), (NonZeroU64, NonZeroU64)>,
     writes: Vec<WriteOp>,
     worktrees: BTreeSet<[u8; 16]>,
     worktree_host: Option<HostId>,
     envelope: PhantomData<fn() -> E>,
 }
 
+#[derive(Clone)]
 struct StagedHead {
     previous: Option<Bytes>,
-    high_water: NonZeroU64,
-    value: Bytes,
+    instance_gen: NonZeroU64,
+    high_water: Option<NonZeroU64>,
+    pending: Vec<NonZeroU64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MailboxAppend {
+    pub seq: NonZeroU64,
+    pub appended: bool,
 }
 
 impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
@@ -245,6 +285,7 @@ impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
             session,
             view,
             heads: BTreeMap::new(),
+            effects: BTreeMap::new(),
             writes: Vec::new(),
             worktrees: BTreeSet::new(),
             worktree_host: None,
@@ -256,7 +297,7 @@ impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
 impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
     /// Publish the entire batch or none of it. A head conflict leaves sequence
     /// allocation uncommitted and the caller may rebuild from a fresh view.
-    pub async fn commit_orchestration<E>(
+    pub async fn commit_orchestration<E: Serialize + DeserializeOwned>(
         &self,
         lease: &LeaseGuard,
         batch: OrchestrationBatch<'_, S::View, E>,
@@ -275,75 +316,195 @@ impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {
         for (proc, head) in batch.heads {
             let key = StoreKey::MailboxHead(proc).encode();
             ops.push(expect(key.clone(), head.previous.as_deref()));
-            ops.push(put(key, head.value));
+            let value = MailboxRecord::<E>::Head {
+                session: batch.session,
+                proc,
+                instance_gen: head.instance_gen,
+                high_water: head
+                    .high_water
+                    .expect("a staged mailbox head has allocated a sequence"),
+                pending: head.pending,
+            };
+            ops.push(put(key, write_bounded(&value, MAX_MAILBOX_RECORD_BYTES)?));
         }
         self.substrate.commit(lease, Some(cursor), ops).await
     }
 }
 
 impl<V: ReadView, E: Serialize + DeserializeOwned> OrchestrationBatch<'_, V, E> {
-    /// Reserve the next sequence and build the envelope in this batch.
-    /// Consecutive appends to one Proc share the same initial head precondition.
+    /// Reserve a sequence in one exact Proc generation. Starting a newer
+    /// generation drops older pending indexes while retaining the high-watermark.
     pub async fn append_mailbox(
         &mut self,
         proc: [u8; 16],
+        instance_gen: NonZeroU64,
+        effect: Option<[u8; 32]>,
         build: impl FnOnce(NonZeroU64) -> Result<E, StoreError>,
-    ) -> Result<NonZeroU64, StoreError> {
-        let (last, previous) = if let Some(staged) = self.heads.get(&proc) {
-            (staged.high_water.get(), None)
-        } else {
-            self.read_head(proc).await?
-        };
-        let seq = last
+    ) -> Result<MailboxAppend, StoreError> {
+        if let Some(effect) = effect
+            && let Some(seq) = self.effect_seq(proc, instance_gen, effect).await?
+        {
+            if Some(seq) > self.read_head(proc, instance_gen).await?.high_water {
+                return Err(corrupt(
+                    "mailbox effect exceeds its persisted high-watermark",
+                ));
+            }
+            return Ok(MailboxAppend {
+                seq,
+                appended: false,
+            });
+        }
+        let mut head = self.read_head(proc, instance_gen).await?;
+        if instance_gen < head.instance_gen {
+            return Err(invalid_operation("mailbox target generation is stale"));
+        }
+        if instance_gen > head.instance_gen {
+            if self.heads.contains_key(&proc) {
+                return Err(invalid_operation(
+                    "one batch cannot append to multiple Proc generations",
+                ));
+            }
+            head.instance_gen = instance_gen;
+            head.pending.clear();
+        }
+        if head.pending.len() == MAX_MAILBOX_PENDING {
+            return Err(invalid_operation("mailbox pending limit reached"));
+        }
+        let seq = head
+            .high_water
+            .map_or(0, NonZeroU64::get)
             .checked_add(1)
             .and_then(NonZeroU64::new)
             .ok_or_else(|| invalid_operation("mailbox sequence exhausted"))?;
-        let key = StoreKey::Mailbox { proc, seq }.encode();
         let envelope = MailboxRecord::Envelope {
             session: self.session,
             proc,
+            instance_gen,
             seq,
             envelope: build(seq)?,
         };
         let value = write_bounded(&envelope, MAX_MAILBOX_RECORD_BYTES)?;
-        let head = MailboxRecord::<E>::Head {
-            session: self.session,
-            proc,
-            high_water: seq,
-        };
-        let head_value = write_bounded(&head, MAX_MAILBOX_RECORD_BYTES)?;
-        self.writes.push(expect(key.clone(), None));
-        self.writes.push(put(key, value));
-        if let Some(staged) = self.heads.get_mut(&proc) {
-            staged.high_water = seq;
-            staged.value = head_value;
-        } else {
-            self.heads.insert(
+        if let Some(effect) = effect {
+            let record = MailboxRecord::<E>::Effect {
+                session: self.session,
                 proc,
-                StagedHead {
-                    high_water: seq,
-                    previous,
-                    value: head_value,
-                },
-            );
+                instance_gen,
+                effect,
+                seq,
+            };
+            let value = write_bounded(&record, MAX_MAILBOX_RECORD_BYTES)?;
+            let key = StoreKey::MailboxEffect { proc, effect }.encode();
+            self.writes
+                .extend([expect(key.clone(), None), put(key, value)]);
+            self.effects.insert((proc, effect), (instance_gen, seq));
         }
-        Ok(seq)
+        let key = StoreKey::Mailbox { proc, seq }.encode();
+        self.writes
+            .extend([expect(key.clone(), None), put(key, value)]);
+        head.pending.push(seq);
+        head.high_water = Some(seq);
+        self.heads.insert(proc, head);
+        Ok(MailboxAppend {
+            seq,
+            appended: true,
+        })
     }
 
-    async fn read_head(&self, proc: [u8; 16]) -> Result<(u64, Option<Bytes>), StoreError> {
+    /// Replace one exact pending envelope and remove its index in this head CAS.
+    /// The envelope owner validates the business-level consumed state.
+    pub async fn consume_mailbox(
+        &mut self,
+        proc: [u8; 16],
+        instance_gen: NonZeroU64,
+        seq: NonZeroU64,
+        previous: E,
+        consumed: E,
+    ) -> Result<(), StoreError> {
+        let mut head = self.read_head(proc, instance_gen).await?;
+        if instance_gen != head.instance_gen {
+            return Err(invalid_operation("mailbox target generation is stale"));
+        }
+        let index = head
+            .pending
+            .binary_search(&seq)
+            .map_err(|_| invalid_operation("mailbox envelope is not pending"))?;
+        let record = |envelope| MailboxRecord::Envelope {
+            session: self.session,
+            proc,
+            instance_gen,
+            seq,
+            envelope,
+        };
+        let previous = write_bounded(&record(previous), MAX_MAILBOX_RECORD_BYTES)?;
+        let consumed = write_bounded(&record(consumed), MAX_MAILBOX_RECORD_BYTES)?;
+        let key = StoreKey::Mailbox { proc, seq }.encode();
+        self.writes
+            .extend([expect(key.clone(), Some(&previous)), put(key, consumed)]);
+        head.pending.remove(index);
+        self.heads.insert(proc, head);
+        Ok(())
+    }
+
+    async fn effect_seq(
+        &self,
+        proc: [u8; 16],
+        instance_gen: NonZeroU64,
+        effect: [u8; 32],
+    ) -> Result<Option<NonZeroU64>, StoreError> {
+        let key = StoreKey::MailboxEffect { proc, effect };
+        let observed = if let Some(effect) = self.effects.get(&(proc, effect)) {
+            *effect
+        } else {
+            let Some(wire) = self.view.get(&key.encode()).await? else {
+                return Ok(None);
+            };
+            let MailboxRecord::Effect {
+                instance_gen, seq, ..
+            } = MailboxRecord::<E>::decode_at(self.session, key, &wire)?
+            else {
+                return Err(corrupt("mailbox effect has the wrong record kind"));
+            };
+            (instance_gen, seq)
+        };
+        if observed.0 != instance_gen {
+            return Err(invalid_operation(
+                "mailbox effect belongs to a different Proc generation",
+            ));
+        }
+        Ok(Some(observed.1))
+    }
+
+    async fn read_head(
+        &self,
+        proc: [u8; 16],
+        instance_gen: NonZeroU64,
+    ) -> Result<StagedHead, StoreError> {
+        if let Some(staged) = self.heads.get(&proc) {
+            return Ok(staged.clone());
+        }
         let key = StoreKey::MailboxHead(proc);
         let previous = self.view.get(&key.encode()).await?;
-        let last = match &previous {
-            Some(bytes) => match MailboxRecord::<E>::decode_at(self.session, key, bytes)? {
-                MailboxRecord::Head { high_water, .. } => high_water.get(),
-                MailboxRecord::Envelope { .. } => {
-                    return Err(corrupt("mailbox head contains an envelope"));
-                }
-            },
-            None => 0,
+        let mut head = StagedHead {
+            previous,
+            instance_gen,
+            high_water: None,
+            pending: Vec::new(),
         };
-        // The record remains authoritative even after every envelope was reclaimed.
-        // Reject an inconsistent live tail instead of reconstructing a lower head.
+        if let Some(bytes) = &head.previous {
+            let MailboxRecord::Head {
+                instance_gen,
+                high_water,
+                pending,
+                ..
+            } = MailboxRecord::<E>::decode_at(self.session, key, bytes)?
+            else {
+                return Err(corrupt("mailbox head has the wrong record kind"));
+            };
+            head.instance_gen = instance_gen;
+            head.high_water = Some(high_water);
+            head.pending = pending;
+        }
+        // Reject a live tail without its authoritative high-watermark.
         let prefix = StoreKey::mailbox_prefix(proc);
         let tail = self
             .view
@@ -354,17 +515,25 @@ impl<V: ReadView, E: Serialize + DeserializeOwned> OrchestrationBatch<'_, V, E> 
         }
         if let Some((key, _)) = tail.entries.first()
             && !matches!(StoreKey::decode(key), Some(StoreKey::Mailbox { proc: owner, seq })
-                if owner == proc && seq.get() <= last)
+                if owner == proc && Some(seq) <= head.high_water)
         {
             return Err(corrupt(
                 "mailbox tail exceeds its persisted high-water mark",
             ));
         }
-        Ok((last, previous))
+        Ok(head)
     }
 }
 
 impl<V, E> OrchestrationBatch<'_, V, E> {
+    pub fn session(&self) -> [u8; 16] {
+        self.session
+    }
+
+    pub fn view(&self) -> &V {
+        self.view
+    }
+
     /// Stage a new worktree lease or replace exactly the supplied previous lease.
     pub fn put_worktree(
         &mut self,

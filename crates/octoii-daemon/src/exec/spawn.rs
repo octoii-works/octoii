@@ -17,7 +17,6 @@ impl ExecContext {
             Start::DeclaredSchedule { binding, .. } => Some(binding.clone()),
             _ => None,
         };
-        let sandbox_command = declaration.is_some() && spec.kind == ProcKind::Command;
         if sync_snapshots
             && (!principal.is_human() || !matches!(spec.driver, DriverKind::Pty { .. }))
         {
@@ -79,6 +78,12 @@ impl ExecContext {
         self.ensure_policy_workspace(&workspace).await?;
         self.workspace_policy(&workspace)?.cap_budget(&mut spec);
         self.check_spawn_policy(&workspace, principal, &spec, None)?;
+        let caller_isolation = principal
+            .proc_claims()
+            .map(|claims| self.kernel.proc(claims.instance).map(|proc| proc.isolation))
+            .transpose()?;
+        let sandbox_command = delegated_worktree_command(caller_isolation.as_ref(), &spec)?
+            || (declaration.is_some() && spec.kind == ProcKind::Command);
         let launch = if drivers::supports(&spec.driver) {
             let stored_key = if spec.driver == DriverKind::Builtin && self.models.is_none() {
                 let model =
@@ -131,6 +136,15 @@ impl ExecContext {
             _ => ProcId(rand::random()),
         };
         let policy = self.workspace_policy(&workspace)?;
+        let spawn_turn = principal.proc_claims().and_then(|claims| {
+            self.executions
+                .driver(claims.instance, |driver| match driver {
+                    Some(StructuredProc::Running { dispatch, .. }) => {
+                        Some((claims.instance, dispatch.id))
+                    }
+                    _ => None,
+                })
+        });
         let ((staged, registered), mut delta) = self.kernel.stage(|tx| {
             policy.check_children(tx, principal, None)?;
             let staged = match entry {
@@ -149,6 +163,9 @@ impl ExecContext {
                     tx.begin_fork(principal, destination, spec, admission, proc_id, now_ms)?
                 }
             };
+            if let Some((parent, turn)) = spawn_turn {
+                tx.link_spawn_turn(staged.instance, parent, turn)?;
+            }
             let registered = tx
                 .workspace(staged.workspace_id)
                 .ok_or(GateError::UnknownWorkspace)?;
@@ -212,18 +229,16 @@ impl ExecContext {
             }
             return Err(error);
         }
-        let worktrees = self.worktrees.clone();
-        let isolated = matches!(request.isolation, ProcIsolation::Worktree { .. });
+        let mut owned_worktree = None;
         let mut orphan = None;
         let mut failure_state = None;
         let result = async {
-            let checkout = if let ProcIsolation::Worktree { base_ref } = &request.isolation {
-                let source = registered.clone();
-                let service = worktrees.clone();
-                let checkout = service
-                    .create(instance, source, base_ref.clone())
-                    .await
-                    .map_err(host_error)?;
+            let checkout = if matches!(request.isolation, ProcIsolation::Worktree { .. }) {
+                let parent = principal.proc_claims().map(|claims| claims.instance);
+                let (checkout, lease, creation) = self
+                    .create_owned_worktree(session, instance, parent, &registered)
+                    .await?;
+                owned_worktree = Some((lease, creation));
                 self.check_start(
                     principal,
                     entrance,
@@ -256,7 +271,7 @@ impl ExecContext {
                 let mut request = request;
                 if declaration.is_some() {
                     // The schedule submits and tracks its initial turn through
-                    // the exact occurrence's durable ReadyDelivery.
+                    // the exact occurrence's durable Mailbox envelope.
                     request.initial_input = None;
                 }
                 #[cfg(feature = "harnesses")]
@@ -317,7 +332,7 @@ impl ExecContext {
             .map_err(host_error)?;
             let record = self.kernel.proc(instance)?.clone();
             if sandbox_command {
-                pty::confine_declared_command(&mut launch);
+                pty::confine_workspace_command(&mut launch);
             }
             if sync_snapshots {
                 pty_snapshots::authorize(&request, request.resolved_role.as_deref(), &launch)?;
@@ -490,11 +505,10 @@ impl ExecContext {
                     reason: error.to_string(),
                 }),
             };
-            if isolated && final_state != ProcState::Unknown {
-                let cleanup = worktrees.reap(instance).await;
-                if let Err(error) = cleanup {
-                    tracing::debug!(%error, proc = %instance.proc_id, "aborted Worktree cleanup deferred");
-                }
+            if let Some((lease, _)) = &owned_worktree
+                && final_state != ProcState::Unknown
+            {
+                self.abort_owned_worktree(lease).await;
             }
             if let Err(error) = self
                 .publish_start_or_stop_outcome(instance, final_state)
@@ -678,5 +692,63 @@ impl ExecContext {
             .into());
         }
         Ok((drivers::Continuation { native, handoff }, spend))
+    }
+}
+
+fn delegated_worktree_command(
+    caller: Option<&ProcIsolation>,
+    request: &SpawnRequest,
+) -> Result<bool> {
+    let Some(caller) = caller else {
+        return Ok(false);
+    };
+    if request.isolation == ProcIsolation::Shared {
+        if matches!(caller, ProcIsolation::Worktree { .. }) {
+            return Err(GateError::Unsupported(
+                "a Proc in a Worktree must spawn into an isolated checkout".into(),
+            )
+            .into());
+        }
+        return Ok(false);
+    }
+    match (&request.driver, request.kind) {
+        (DriverKind::Builtin, ProcKind::Agent) => Ok(false),
+        (DriverKind::Pty { agent: None }, ProcKind::Command) => Ok(true),
+        _ => Err(GateError::Unsupported(
+            "delegated Worktree driver has no checkout confinement".into(),
+        )
+        .into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegated_worktree_cannot_target_the_source_or_launch_an_unconfined_driver() {
+        let isolated = ProcIsolation::Worktree { base_ref: None };
+        let mut request = SpawnRequest::default();
+        assert!(matches!(
+            delegated_worktree_command(Some(&isolated), &request),
+            Err(DaemonError::Gate(GateError::Unsupported(_)))
+        ));
+        assert!(!delegated_worktree_command(Some(&ProcIsolation::Shared), &request).unwrap());
+
+        request.isolation = isolated.clone();
+        assert!(delegated_worktree_command(Some(&isolated), &request).unwrap());
+        assert!(!delegated_worktree_command(None, &request).unwrap());
+
+        request.kind = ProcKind::Agent;
+        request.driver = DriverKind::Pty {
+            agent: Some("external".into()),
+        };
+        assert!(matches!(
+            delegated_worktree_command(Some(&isolated), &request),
+            Err(DaemonError::Gate(GateError::Unsupported(_)))
+        ));
+
+        request.driver = DriverKind::Builtin;
+        assert!(!delegated_worktree_command(Some(&isolated), &request).unwrap());
     }
 }

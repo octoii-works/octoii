@@ -161,6 +161,9 @@ pub enum BlockReason {
     Budget {
         rule: String,
     },
+    NeedsHandoff {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

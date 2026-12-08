@@ -1,7 +1,6 @@
 use std::{fs, path::Path, sync::Arc, time::Duration};
 
 use octoii_protocol::{config_rpc::ConfigRequest, syscall::Syscall};
-use octoii_storage::{codec::decode_record, keys::ALARM_PREFIX};
 
 use super::*;
 use crate::test_support::hub::run_native_fixture;
@@ -99,12 +98,12 @@ fn declared_ready_is_exact_and_duplicate_occurrences_do_not_spawn() {
         state.poll_schedules(other.id, runtime.now()).await.unwrap();
         assert!(state.store.schedules(other.id).await.unwrap().is_empty());
         state.poll_schedules(session, runtime.now()).await.unwrap();
-        let alarm = alarm(&state, session).await;
-        assert!(state.store.fire_alarm(&alarm).await.is_ok());
-        let value = encode_record(&alarm.message).unwrap();
+        let queued = state.store.schedules(session).await.unwrap().remove(0);
+        let occurrence = queued.active.unwrap().run.id;
         assert_eq!(state.kernel.processes().count(), 0);
         let launched = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
+                state.poll_schedules(session, runtime.now()).await.unwrap();
                 runtime.tick().await;
                 if let Some(proc) = state.kernel.processes().next() {
                     break proc;
@@ -122,15 +121,9 @@ fn declared_ready_is_exact_and_duplicate_occurrences_do_not_spawn() {
 
         assert!(
             state
-                .dispatch_declared_delivery(
-                    session,
-                    alarm.message.dispatch_id,
-                    &alarm.message,
-                    &value,
-                    runtime.now()
-                )
+                .launch_declared_occurrence(queued, runtime.now())
                 .await
-                .unwrap()
+                .is_err()
         );
         state.poll_schedules(session, runtime.now()).await.unwrap();
         assert_eq!(state.kernel.processes().count(), 1);
@@ -140,7 +133,7 @@ fn declared_ready_is_exact_and_duplicate_occurrences_do_not_spawn() {
                 state.poll_schedules(session, runtime.now()).await.unwrap();
                 let row = state.store.schedules(session).await.unwrap().remove(0);
                 if row.view.recent[0].status == ScheduleRunStatus::Done {
-                    assert_eq!(row.view.recent[0].id.0, alarm.message.dispatch_id);
+                    assert_eq!(row.view.recent[0].id.0, occurrence.0);
                     assert_eq!(row.view.runs, 1);
                     break;
                 }
@@ -260,23 +253,12 @@ fn revoked_occurrence_is_consumed_without_spawn() {
             .poll_schedules(session.id, runtime.now())
             .await
             .unwrap();
-        let alarm = alarm(&state, session.id).await;
         fs::remove_file(repo).unwrap();
-        state.store.fire_alarm(&alarm).await.unwrap();
-        let value = encode_record(&alarm.message).unwrap();
         for _ in 0..2 {
-            assert!(
-                state
-                    .dispatch_declared_delivery(
-                        session.id,
-                        alarm.message.dispatch_id,
-                        &alarm.message,
-                        &value,
-                        runtime.now()
-                    )
-                    .await
-                    .unwrap()
-            );
+            state
+                .poll_schedules(session.id, runtime.now())
+                .await
+                .unwrap();
         }
         assert_eq!(state.kernel.processes().count(), 0);
         let schedules = state.store.schedules(session.id).await.unwrap();
@@ -343,15 +325,4 @@ async fn approve(
         )
         .await
         .unwrap();
-}
-
-async fn alarm(state: &ExecContext, session: SessionId) -> Alarm {
-    let page = state
-        .store
-        .session(session)
-        .scan_delivery_queue(ALARM_PREFIX, None)
-        .await
-        .unwrap();
-    assert_eq!(page.entries.len(), 1);
-    decode_record(&page.entries[0].1).unwrap()
 }

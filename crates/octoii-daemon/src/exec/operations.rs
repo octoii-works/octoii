@@ -110,7 +110,7 @@ impl ExecContext {
         }))
     }
 
-    async fn input_with_artifacts(
+    pub(super) async fn input_with_artifacts(
         &self,
         principal: &CallerPrincipal,
         session: SessionId,
@@ -187,45 +187,16 @@ pub(super) async fn send(
             }
             .into());
         }
-        if record.driver.has_entries() {
-            let text = if artifacts.is_empty() {
-                std::borrow::Cow::Borrowed(text)
-            } else {
-                std::borrow::Cow::Owned(
-                    state
-                        .input_with_artifacts(principal, record.session_id, text, artifacts, now)
-                        .await?,
-                )
-            };
-            state
-                .start_structured_run(instance, &text, now, fresh)
-                .await?;
-            if !wait {
-                return Ok(SyscallReply::Sent(SendReceipt::Queued));
-            }
-            let dispatch = state
-                .executions
-                .driver(instance, |driver| match driver {
-                    Some(StructuredProc::Running { dispatch, .. }) => Some(dispatch.id),
-                    _ => None,
-                })
-                .ok_or(GateError::InvalidTransition)?;
-            let mut wait = Wait::new(&state, vec![instance], WaitMode::All)?;
-            wait.dispatch = Some(dispatch);
-            (None, Some(wait))
-        } else {
-            if fresh || !artifacts.is_empty() {
-                return Err(GateError::Unsupported(
-                    "fresh input and artifacts require a structured agent".into(),
-                )
-                .into());
-            }
-            let handle = state.handle(instance)?;
-            let completion = wait
-                .then(|| Wait::new(&state, vec![instance], WaitMode::All))
-                .transpose()?;
-            (Some(handle), completion)
+        if record.driver.has_entries() || fresh || !artifacts.is_empty() {
+            return Err(
+                GateError::Unsupported("structured input requires a mailbox".into()).into(),
+            );
         }
+        let handle = state.handle(instance)?;
+        let completion = wait
+            .then(|| Wait::new(&state, vec![instance], WaitMode::All))
+            .transpose()?;
+        (Some(handle), completion)
     };
     if let Some(handle) = handle {
         let receipt = deliver(&handle, text).await?;
@@ -373,6 +344,18 @@ impl Wait {
             }
         }
     }
+}
+
+pub(super) async fn wait_for_mailbox_dispatch(
+    state: &ExecContext,
+    principal: &CallerPrincipal,
+    instance: ProcInstance,
+    id: DispatchId,
+    clock: HostClock,
+) -> Result<SyscallReply> {
+    let mut wait = Wait::new(state, vec![instance], WaitMode::All)?;
+    wait.dispatch = Some(id);
+    finish_wait(state, principal, wait, None, clock).await
 }
 
 async fn finish_wait(

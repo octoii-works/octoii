@@ -1,30 +1,17 @@
 //! Kernel transitions, launch admission and recovery.
 use super::*;
 use crate::error::DaemonError;
-use octoii_core::{KernelDelta, ProcIsolation};
+use octoii_core::KernelDelta;
 
 impl ExecContext {
-    pub(super) fn can_reap_worktree(&self, checkout: &crate::worktree::Cleanup) -> bool {
-        if self.workspace_pending.current() == Some(checkout.workspace()) {
-            return false;
-        }
-        let instance = checkout.instance();
-        let Ok(record) = self.kernel.proc(instance) else {
-            return !self
-                .kernel
-                .processes()
-                .any(|record| record.id == instance.proc_id);
-        };
+    pub(crate) fn worktree_execution_finished(&self, record: &ProcRecord) -> bool {
+        let instance = record.instance();
         // Lost and Unknown carry no proof of process exit. External drivers
-        // without a confirmed reap receipt cannot release their checkouts.
-        let finished = matches!(record.state, ProcState::Exited { .. })
-            || matches!(record.state, ProcState::Failed { .. })
-                && matches!(record.driver, DriverKind::Pty { .. });
-        record.host == self.kernel.host()
-            && matches!(record.isolation, ProcIsolation::Worktree { .. })
-            && record.cwd_hint == checkout.path().to_string_lossy()
-            && finished
-            && matches!(record.driver, DriverKind::Builtin | DriverKind::Pty { .. })
+        // without a verified reap receipt cannot release their checkouts.
+        matches!(
+            record.state,
+            ProcState::Exited { .. } | ProcState::Failed { .. }
+        ) && matches!(record.driver, DriverKind::Builtin | DriverKind::Pty { .. })
             && !self.executions.driver(instance, |driver| driver.is_some())
             && self.executions.terminal(instance).is_none_or(|term| {
                 matches!(term.handle.info().state, octoii_term::TermState::Exited(_))
@@ -585,6 +572,7 @@ impl ExecContext {
             }
         }
         publication?;
+        let target_was_terminal = !accepted.contains(&instance);
         let mut jobs = Vec::new();
         for instance in accepted {
             self.local_stops.insert(instance);
@@ -658,7 +646,12 @@ impl ExecContext {
             }
             let result = self.publish_start_or_stop_outcome(instance, status).await;
             match result {
-                Ok(true) => stopped.push(instance),
+                Ok(true) => {
+                    stopped.push(instance);
+                    if let Err(error) = self.reap_owned_worktree(session, instance).await {
+                        tracing::debug!(%error, proc = %instance.proc_id, "stopped Worktree cleanup deferred");
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => {
                     failure.get_or_insert(error);
@@ -668,12 +661,23 @@ impl ExecContext {
                 failure.get_or_insert(error);
             }
         }
+        if target_was_terminal {
+            let target = self.kernel.proc(instance)?;
+            self.kernel.authorize(
+                principal,
+                Operation::KillProc(instance),
+                self.clock.now_ms(),
+            )?;
+            if let Err(error) = self.reap_owned_worktree(target.session_id, instance).await {
+                failure.get_or_insert(error);
+            }
+        }
         failure.map_or(Ok(SyscallReply::Stopped(stopped)), Err)
     }
 }
 
 impl ExecContext {
-    pub(super) async fn publish_start_or_stop_outcome(
+    pub(crate) async fn publish_start_or_stop_outcome(
         &mut self,
         instance: ProcInstance,
         status: ProcState,
@@ -751,7 +755,23 @@ impl ExecContext {
     }
 
     pub(crate) async fn publish(&mut self, mut delta: KernelDelta) -> Result<()> {
-        let writes = StateStore::proc_writes(&delta)?;
+        let mut writes = StateStore::proc_writes(&delta)?;
+        if writes.len() > 1 {
+            // A turn can charge ancestors in other Sessions. Publish the
+            // ancestor charges first so a fenced suffix cannot leave durable
+            // child usage without its corresponding ancestor usage.
+            let mut depths = BTreeMap::<SessionId, u8>::new();
+            for change in delta.procs() {
+                if let (Some(before), Some(after)) = (&change.before, &change.after)
+                    && before.policy.usage != after.policy.usage
+                {
+                    let depth = after.record.depth();
+                    let entry = depths.entry(after.record.session_id).or_insert(depth);
+                    *entry = (*entry).min(depth);
+                }
+            }
+            writes.sort_by_key(|(session, _)| depths.get(session).copied().unwrap_or(u8::MAX));
+        }
         for (session, _) in &writes {
             self.ensure_session_writer(*session)?;
         }
@@ -906,7 +926,12 @@ impl ExecContext {
             return Ok(());
         }
         let (_, delta) = self.kernel.stage(|tx| {
-            tx.transition(instance, status, now_ms)?;
+            match status {
+                ProcState::Waiting { pending_children } => {
+                    tx.park_waiting(instance, pending_children, now_ms)?
+                }
+                state => tx.transition(instance, state, now_ms)?,
+            }
             Ok(())
         })?;
         self.publish(delta).await
@@ -989,142 +1014,6 @@ impl ExecContext {
             PtySnapshotReceipt::Unavailable
         };
         Ok(SyscallReply::PtySnapshotPublished(receipt))
-    }
-
-    pub(super) async fn refresh_structured(
-        &mut self,
-        instance: ProcInstance,
-        proc: StructuredProc,
-        now_ms: u64,
-    ) -> Result<()> {
-        let store = self.store.clone();
-        match proc {
-            StructuredProc::Starting {
-                task,
-                mut admission,
-                input,
-            } if task.is_finished() => {
-                return match task.finish().await.and_then(|result| result) {
-                    Ok((session, caps)) => {
-                        admission.caps = caps;
-                        let result = self
-                            .complete_structured_start(instance, session, admission, input, now_ms)
-                            .await;
-                        if let Err(error) = &result
-                            && self
-                                .kernel
-                                .proc(instance)
-                                .is_ok_and(|row| row.state == ProcState::Starting)
-                        {
-                            self.abandon_structured(instance, error, now_ms).await?;
-                        }
-                        result
-                    }
-                    Err(error) => {
-                        self.finish_local_outcome(instance, ProcState::Unknown, false)
-                            .await?;
-                        Err(error)
-                    }
-                };
-            }
-            StructuredProc::Running {
-                task,
-                mut dispatch,
-                live,
-                ..
-            } if task.is_finished() => {
-                let finished = task.finish().await.ok();
-                let run = finished.as_ref().and_then(|(_, run)| run.as_ref());
-                let (status, entries) = run.map_or((NoticeKind::Unknown, &[][..]), |run| {
-                    (run.status, run.entries.as_slice())
-                });
-                if status != NoticeKind::Expired
-                    && let Err(error) = store.maintain_dispatch(&mut dispatch).await
-                {
-                    self.abandon_structured(instance, &error, now_ms).await?;
-                    return Err(error);
-                }
-                let mut record = self.kernel.proc(instance)?.clone();
-                if let Some((Some(session), _)) = &finished
-                    && let Some(binding) = &mut record.provider_binding
-                {
-                    binding.native_session_id = session.native_session_id.clone();
-                }
-                let binding = match store
-                    .finish_dispatch(&record, &dispatch, status, entries)
-                    .await
-                {
-                    Ok(binding) => binding,
-                    Err(error) => {
-                        self.abandon_structured(instance, &error, now_ms).await?;
-                        return Err(error);
-                    }
-                };
-                if let Some(binding) = binding {
-                    self.kernel
-                        .mutate(|tx| tx.set_provider_binding(instance, binding))?;
-                }
-                live.commit(entries);
-                if (matches!(status, NoticeKind::Completed | NoticeKind::Expired)
-                    || status == NoticeKind::Cancelled
-                        && matches!(
-                            record.driver,
-                            DriverKind::Builtin | DriverKind::Direct { .. }
-                        ))
-                    && let Some((Some(session), _)) = finished
-                {
-                    self.executions
-                        .insert_driver(instance, StructuredProc::Idle(session));
-                    return self
-                        .finish_local_outcome(instance, ProcState::Idle, false)
-                        .await
-                        .map(drop);
-                }
-                let state = match status {
-                    NoticeKind::NeedsHandoff => ProcState::NeedsHandoff {
-                        reason: "Provider interaction requires handoff".into(),
-                    },
-                    _ => ProcState::Unknown,
-                };
-                return self
-                    .finish_local_outcome(instance, state, false)
-                    .await
-                    .map(drop);
-            }
-            StructuredProc::Running {
-                task,
-                mut dispatch,
-                live,
-                model,
-                cancel,
-            } => {
-                if let Err(error) = store.maintain_dispatch(&mut dispatch).await {
-                    drop(task);
-                    self.abandon_structured(instance, &error, now_ms).await?;
-                    return Err(error);
-                }
-                self.executions.insert_driver(
-                    instance,
-                    StructuredProc::Running {
-                        task,
-                        dispatch,
-                        live,
-                        model,
-                        cancel,
-                    },
-                );
-            }
-            StructuredProc::Idle(session) if session.is_closed() => {
-                return self
-                    .finish_local_outcome(instance, ProcState::Unknown, false)
-                    .await
-                    .map(drop);
-            }
-            proc => {
-                self.executions.insert_driver(instance, proc);
-            }
-        }
-        Ok(())
     }
 
     pub(super) async fn abandon_structured(

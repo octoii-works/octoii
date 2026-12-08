@@ -59,6 +59,7 @@ pub(crate) mod drivers;
 mod handles;
 mod health;
 mod idle;
+mod mailbox;
 mod maintenance;
 mod operations;
 pub(crate) mod policy;
@@ -210,6 +211,8 @@ pub(crate) struct ExecFields {
 
     pub(crate) worktrees: crate::worktree::WorktreeService,
     idle_since: slots::Map<ProcInstance, u64>,
+    mailbox_notices: slots::Map<ProcId, [u8; 32]>,
+    mailbox_parent_messages: slots::Map<ProcInstance, DispatchId>,
     entry_sources: EventHub,
     pub(crate) bearers: Bearers,
     terminal_attachments: slots::Map<(ProcInstance, u64), AttachmentGrant>,
@@ -311,6 +314,8 @@ impl ProcManager {
 
             worktrees,
             idle_since: Default::default(),
+            mailbox_notices: Default::default(),
+            mailbox_parent_messages: Default::default(),
             entry_sources: EventHub::default(),
             bearers: bearers.clone(),
             terminal_attachments: Default::default(),

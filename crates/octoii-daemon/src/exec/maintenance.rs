@@ -76,7 +76,6 @@ impl ProcManager {
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "entry index could not advance");
         }
-        let worktrees = state.worktrees.clone();
         drop(state);
         if !receivers.is_empty()
             && let Err(error) = tokio::task::spawn_blocking(move || {
@@ -87,21 +86,8 @@ impl ProcManager {
             tracing::warn!(%error, "receiver maintenance worker stopped");
         }
         exec_exits.lock().await.reconcile(&replicas, now_ms).await;
-        let candidates = match worktrees.candidates(now_ms).await {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::debug!(%error, "could not read Worktree cleanup candidates");
-                return;
-            }
-        };
-        for cleanup in candidates {
-            if !self.state.clone().can_reap_worktree(&cleanup) {
-                continue;
-            }
-            let instance = cleanup.instance();
-            if let Err(error) = worktrees.reap(instance).await {
-                tracing::debug!(proc = %instance.proc_id, %error, "owned Worktree cleanup deferred");
-            }
+        if let Err(error) = self.state.maintain_worktrees(now_ms).await {
+            tracing::debug!(%error, "could not maintain Worktree leases");
         }
     }
 }

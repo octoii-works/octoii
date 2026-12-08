@@ -4,10 +4,10 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use bytes::Bytes;
 use octoii_core::{
-    ArtifactLink, ArtifactPointer, DispatchId, GateError, HostContact, HostId, Kernel, NoticeKind,
-    Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance, ProcRecord, ProviderBinding,
-    PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger, SessionId, SessionRecord,
-    WorkspaceRegistration,
+    ArtifactLink, ArtifactPointer, DispatchId, GateError, HostContact, HostId, Kernel,
+    MailboxEnvelope, NoticeKind, Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance,
+    ProcRecord, ProviderBinding, PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger,
+    SessionId, SessionRecord, WorkspaceRegistration,
     schedule::{ScheduleId, ScheduleRunStatus},
 };
 use octoii_protocol::{
@@ -17,14 +17,16 @@ use octoii_protocol::{
     syscall::EntryPage,
 };
 use octoii_runtime::HostClock;
-use octoii_storage::{Alarm, LeaseGuard, OutboxMessage, ScanPage, WriteOp};
+use octoii_storage::{LeaseGuard, MailboxAppend, WriteOp};
 
 use crate::{
     peer_mesh::peer_management::PreparedChange,
     peer_mesh::protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
     store::{
-        ExecOrigin, LocalBinding, PendingDispatch, RemoteExitProjection, ScheduledInput,
-        SessionProcs, StoredSchedule, artifacts::StoredArtifact,
+        ExecOrigin, LocalBinding, PendingDispatch, RemoteExitProjection, SessionProcs,
+        StoredSchedule,
+        artifacts::StoredArtifact,
+        mailbox::{MailboxDispatch, MailboxInput, MailboxWorktreeMutation},
         operator_approvals::OperatorApproval,
     },
 };
@@ -74,23 +76,6 @@ impl StoreActor {
             Box::pin(async move {
                 store
                     .request_approval(&target, approver, checkout_generation, text)
-                    .await
-            })
-        })
-        .await
-    }
-
-    pub(crate) async fn expire_ready_approval(
-        &self,
-        delivery: &OutboxMessage,
-        generation: Option<u64>,
-        now_hint: u64,
-    ) -> Result<bool> {
-        let delivery = delivery.clone();
-        self.call(move |store| {
-            Box::pin(async move {
-                store
-                    .expire_ready_approval(&delivery, generation, now_hint)
                     .await
             })
         })
@@ -153,13 +138,13 @@ impl StoreActor {
         &self,
         proc: &ProcRecord,
         prompt: &str,
-        delivery: Option<&OutboxMessage>,
+        mailbox: Option<&MailboxDispatch>,
         checkout_generation: u64,
         artifacts: &[Bytes],
     ) -> Result<PendingDispatch> {
         let proc = proc.clone();
         let prompt = prompt.to_owned();
-        let delivery = delivery.cloned();
+        let mailbox = mailbox.cloned();
         let artifacts = artifacts.to_vec();
         self.call(move |store| {
             Box::pin(async move {
@@ -167,7 +152,7 @@ impl StoreActor {
                     .reserve_dispatch(
                         &proc,
                         &prompt,
-                        delivery.as_ref(),
+                        mailbox.as_ref(),
                         checkout_generation,
                         &artifacts,
                     )
@@ -177,22 +162,64 @@ impl StoreActor {
         .await
     }
 
-    pub(crate) async fn enqueue_input(&self, message: &OutboxMessage) -> Result<()> {
-        let message = message.clone();
-        self.call(move |store| Box::pin(async move { store.enqueue_input(&message).await }))
-            .await
+    pub(crate) async fn append_mailbox(
+        &self,
+        session: SessionId,
+        target: ProcInstance,
+        input: MailboxInput,
+        worktree: Option<MailboxWorktreeMutation>,
+    ) -> Result<MailboxAppend> {
+        self.call(move |store| {
+            Box::pin(async move { store.append_mailbox(session, target, input, worktree).await })
+        })
+        .await
     }
 
-    pub(crate) async fn fire_alarm(&self, alarm: &Alarm) -> Result<()> {
-        let alarm = alarm.clone();
-        self.call(move |store| Box::pin(async move { store.fire_alarm(&alarm).await }))
-            .await
+    pub(crate) async fn append_mailbox_with_artifact(
+        &self,
+        session: SessionId,
+        target: ProcInstance,
+        input: MailboxInput,
+        worktree: Option<MailboxWorktreeMutation>,
+        patch: (SessionId, Bytes),
+    ) -> Result<MailboxAppend> {
+        self.call(move |store| {
+            Box::pin(async move {
+                store
+                    .append_mailbox_with_artifact(session, target, input, worktree, patch)
+                    .await
+            })
+        })
+        .await
     }
 
-    pub(crate) async fn relay_input(&self, message: &OutboxMessage) -> Result<()> {
-        let message = message.clone();
-        self.call(move |store| Box::pin(async move { store.relay_input(&message).await }))
-            .await
+    pub(crate) async fn pending_mailbox(
+        &self,
+        session: SessionId,
+        target: ProcInstance,
+    ) -> Result<Vec<MailboxEnvelope>> {
+        self.call(move |store| {
+            Box::pin(async move { store.pending_mailbox(session, target).await })
+        })
+        .await
+    }
+
+    pub(crate) async fn consume_mailbox(
+        &self,
+        session: SessionId,
+        target: ProcInstance,
+        envelopes: &[MailboxEnvelope],
+        consumed_ms: u64,
+    ) -> Result<()> {
+        let envelopes = envelopes.to_vec();
+        self.call(move |store| {
+            Box::pin(async move {
+                store
+                    .consume_mailbox(session, target, &envelopes, consumed_ms)
+                    .await
+            })
+        })
+        .await
     }
 
     pub(crate) async fn finish_dispatch(
@@ -476,15 +503,6 @@ impl StoreActor {
             .await
     }
 
-    pub(crate) async fn schedule_delivery(
-        &self,
-        session: SessionId,
-        id: DispatchId,
-    ) -> Result<Option<ScheduledInput>> {
-        self.call(move |store| Box::pin(async move { store.schedule_delivery(session, id).await }))
-            .await
-    }
-
     pub(crate) async fn schedules(&self, session: SessionId) -> Result<Vec<StoredSchedule>> {
         self.call(move |store| Box::pin(async move { store.schedules(session).await }))
             .await
@@ -499,12 +517,12 @@ impl StoreActor {
             .await
     }
 
-    pub(crate) async fn write_schedule(
+    pub(crate) async fn write_schedule_with_mailbox(
         &self,
         previous: Option<&StoredSchedule>,
         next: Option<&StoredSchedule>,
-        writes: Vec<WriteOp>,
         notice: Option<(&ProcRecord, ProcEntry)>,
+        mailbox: Option<(ProcInstance, crate::store::mailbox::MailboxInput)>,
     ) -> Result<()> {
         let previous = previous.cloned();
         let next = next.cloned();
@@ -512,11 +530,11 @@ impl StoreActor {
         self.call(move |store| {
             Box::pin(async move {
                 store
-                    .write_schedule(
+                    .write_schedule_with_mailbox(
                         previous.as_ref(),
                         next.as_ref(),
-                        writes,
                         notice_proc.as_ref().zip(notice_entry),
+                        mailbox,
                     )
                     .await
             })
@@ -660,19 +678,6 @@ impl SessionStoreHandle {
         let proc = proc.clone();
         self.call(move |store| Box::pin(async move { store.reconcile_dispatch(&proc).await }))
             .await
-    }
-
-    pub(crate) async fn scan_delivery_queue(
-        &self,
-        prefix: &[u8],
-        after: Option<&[u8]>,
-    ) -> Result<ScanPage> {
-        let prefix = prefix.to_vec();
-        let after = after.map(<[u8]>::to_vec);
-        self.call(move |store| {
-            Box::pin(async move { store.scan_delivery_queue(&prefix, after.as_deref()).await })
-        })
-        .await
     }
 
     pub(crate) async fn entries(&self, proc: &ProcRecord, after: Option<u64>) -> Result<EntryPage> {

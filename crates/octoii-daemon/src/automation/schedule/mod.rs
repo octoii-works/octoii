@@ -7,7 +7,7 @@ use crate::{
     exec::{ExecContext, ProcManager, Result},
     store::host_error,
 };
-use effects::{cancel_queued, notice, remember, wake_alarm};
+use effects::{cancel_queued, notice, remember, wake_input};
 use octoii_core::schedule::{
     MIN_AGENT_INTERVAL_MS, OverlapPolicy, Schedule, ScheduleEvent, ScheduleId, ScheduleNotice,
     ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec, ScheduleTarget,
@@ -19,9 +19,8 @@ use octoii_core::{
     StatusEntry,
 };
 use octoii_protocol::syscall::SyscallReply;
-use octoii_storage::{WriteOp, keys::StoreKey};
 
-use crate::store::{ActiveScheduleRun, QueuedInput, ScheduledInput, StoredSchedule};
+use crate::store::{ActiveScheduleRun, StoredSchedule, mailbox::MailboxInput};
 
 mod declared;
 mod effects;
@@ -29,9 +28,9 @@ mod runner;
 
 const WEBHOOK_WINDOW_LIMIT: usize = 256;
 
-pub(crate) enum ScheduledInputMode {
+pub(crate) enum TurnInputMode {
     Plain { fresh: bool },
-    Declared,
+    Declared { schedule: ScheduleId },
 }
 
 impl ProcManager {
@@ -167,7 +166,7 @@ impl ExecContext {
                     }
                     row = existing;
                 } else {
-                    self.commit_schedule(None, Some(&row), Vec::new(), Some(notice(&row, None)))
+                    self.commit_schedule(None, Some(&row), Some(notice(&row, None)))
                         .await?;
                 }
                 ScheduleReply::Item(Box::new(row.view))
@@ -192,12 +191,10 @@ impl ExecContext {
                     return Err(GateError::Expired.into());
                 }
                 next.view.schedule.enabled = enabled;
-                let writes = if enabled {
-                    Vec::new()
-                } else {
-                    self.cancel_unstarted_schedule(&mut next, now_ms).await?
-                };
-                self.commit_schedule(Some(&previous), Some(&next), writes, None)
+                if !enabled {
+                    self.cancel_unstarted_schedule(&mut next, now_ms).await?;
+                }
+                self.commit_schedule(Some(&previous), Some(&next), None)
                     .await?;
                 ScheduleReply::Item(Box::new(next.view))
             }
@@ -214,10 +211,7 @@ impl ExecContext {
                 let previous = self.manage_schedule(principal, session, id, now_ms).await?;
                 let _reservation =
                     ScheduleReservation::acquire(&self.automation.active_schedules, (session, id))?;
-                let mut copy = previous.clone();
-                let writes = self.cancel_unstarted_schedule(&mut copy, now_ms).await?;
-                self.commit_schedule(Some(&previous), None, writes, None)
-                    .await?;
+                self.commit_schedule(Some(&previous), None, None).await?;
                 ScheduleReply::Removed
             }
             ScheduleRequest::SubmitWebhook { webhook } => ScheduleReply::Item(Box::new(
@@ -483,8 +477,18 @@ impl ExecContext {
         &mut self,
         previous: Option<&StoredSchedule>,
         next: Option<&StoredSchedule>,
-        writes: Vec<octoii_storage::WriteOp>,
         update: Option<ScheduleNotice>,
+    ) -> Result<()> {
+        self.commit_schedule_input(previous, next, update, None)
+            .await
+    }
+
+    async fn commit_schedule_input(
+        &mut self,
+        previous: Option<&StoredSchedule>,
+        next: Option<&StoredSchedule>,
+        update: Option<ScheduleNotice>,
+        mailbox: Option<(ProcInstance, MailboxInput)>,
     ) -> Result<()> {
         let row = next.or(previous).expect("schedule commit has a row");
         self.ensure_session_writer(row.view.schedule.session)?;
@@ -513,7 +517,9 @@ impl ExecContext {
         });
         let entry = entry.as_ref().map(|(proc, item)| (proc, item.clone()));
         let store = self.store.clone();
-        store.write_schedule(previous, next, writes, entry).await
+        store
+            .write_schedule_with_mailbox(previous, next, entry, mailbox)
+            .await
     }
 }
 
@@ -576,8 +582,8 @@ impl ExecContext {
             row.view.schedule.enabled = false;
             row.view.next_at_ms = None;
             row.queued = None;
-            let writes = self.cancel_unstarted_schedule(&mut row, now).await?;
-            self.commit_schedule(Some(&previous), Some(&row), writes, None)
+            self.cancel_unstarted_schedule(&mut row, now).await?;
+            self.commit_schedule(Some(&previous), Some(&row), None)
                 .await?;
             return Ok(row);
         }
@@ -599,13 +605,8 @@ impl ExecContext {
             _ => {
                 run.status = ScheduleRunStatus::Blocked;
                 remember(&mut row, run);
-                self.commit_schedule(
-                    Some(&previous),
-                    Some(&row),
-                    Vec::new(),
-                    Some(notice(&row, Some(run))),
-                )
-                .await?;
+                self.commit_schedule(Some(&previous), Some(&row), Some(notice(&row, Some(run))))
+                    .await?;
                 return Ok(row);
             }
         };
@@ -670,9 +671,7 @@ impl ExecContext {
                     }
                 }
                 ScheduleTarget::Wake {
-                    target,
-                    message,
-                    fresh,
+                    target, message, ..
                 } => {
                     run.status = ScheduleRunStatus::Queued;
                     row.active = Some(ActiveScheduleRun {
@@ -682,33 +681,12 @@ impl ExecContext {
                         prompt_queued: false,
                     });
                     remember(&mut row, run);
-                    let alarm = wake_alarm(&row, target, message, now, run.id)?;
-                    let key = StoreKey::Alarm(run.id.0).encode();
-                    let reference = StoreKey::ScheduleDelivery(run.id.0).encode();
-                    let scheduled = ScheduledInput::Wake {
-                        id: row.view.schedule.id,
-                        fresh,
-                    };
-                    self.commit_schedule(
+                    let input = wake_input(coordinate.1, run.id, message.unwrap_or_default(), now);
+                    self.commit_schedule_input(
                         Some(&previous),
                         Some(&row),
-                        vec![
-                            WriteOp::ExpectAbsent { key: key.clone() },
-                            WriteOp::ExpectAbsent {
-                                key: reference.clone(),
-                            },
-                            WriteOp::Put {
-                                key,
-                                value: octoii_storage::codec::encode_record(&alarm)?.into(),
-                                blobs: Vec::new(),
-                            },
-                            WriteOp::Put {
-                                key: reference,
-                                value: octoii_storage::codec::encode_record(&scheduled)?.into(),
-                                blobs: Vec::new(),
-                            },
-                        ],
                         Some(notice(&row, Some(run))),
+                        Some((target, input)),
                     )
                     .await?;
                     return Ok(row);
@@ -733,13 +711,8 @@ impl ExecContext {
             }
         }
         remember(&mut row, run);
-        self.commit_schedule(
-            Some(&previous),
-            Some(&row),
-            Vec::new(),
-            Some(notice(&row, Some(run))),
-        )
-        .await?;
+        self.commit_schedule(Some(&previous), Some(&row), Some(notice(&row, Some(run))))
+            .await?;
         Ok(row)
     }
 }
@@ -760,7 +733,7 @@ impl ExecContext {
             prompt_queued: false,
         });
         remember(&mut row, run);
-        self.commit_schedule(Some(&previous), Some(&row), Vec::new(), None)
+        self.commit_schedule(Some(&previous), Some(&row), None)
             .await?;
         Ok(row)
     }
@@ -802,7 +775,6 @@ impl ExecContext {
         self.commit_schedule(
             Some(&previous),
             Some(&row),
-            Vec::new(),
             matches!(
                 status,
                 ScheduleRunStatus::Failed | ScheduleRunStatus::Blocked | ScheduleRunStatus::Unknown
@@ -844,19 +816,15 @@ impl ExecContext {
             (prior.view.schedule.session, prior.view.schedule.id),
         )?;
         if let Some(active) = prior.active {
-            let mut writes = Vec::new();
             let status = match &prior.view.schedule.target {
                 ScheduleTarget::Spawn { .. }
                     if prior.declaration.is_some()
                         && active.run.status == ScheduleRunStatus::Queued =>
                 {
-                    ScheduleRunStatus::Queued
+                    return self.launch_declared_occurrence(prior, now).await;
                 }
                 ScheduleTarget::Spawn { spec } if prior.declaration.is_some() => {
-                    if let Some((status, prompt_writes)) =
-                        self.reconcile_declared_run(&prior, active, spec).await?
-                    {
-                        writes = prompt_writes;
+                    if let Some(status) = self.reconcile_declared_run(&prior, active, spec).await? {
                         status
                     } else {
                         return Ok(());
@@ -868,8 +836,8 @@ impl ExecContext {
                         .await?;
                     if status.is_none() && !self.can_dispatch_schedule(&prior, active, now).await? {
                         let mut next = prior.clone();
-                        let writes = cancel_queued(&mut next);
-                        self.commit_schedule(Some(&prior), Some(&next), writes, None)
+                        cancel_queued(&mut next);
+                        self.commit_schedule(Some(&prior), Some(&next), None)
                             .await?;
                         return Ok(());
                     }
@@ -911,7 +879,6 @@ impl ExecContext {
                 self.commit_schedule(
                     Some(&prior),
                     Some(&next),
-                    writes,
                     visible.then(|| notice(&next, Some(run))),
                 )
                 .await?;
@@ -929,8 +896,8 @@ impl ExecContext {
         if (exhausted || expired) && next.view.schedule.enabled {
             next.view.schedule.enabled = false;
             next.view.next_at_ms = None;
-            let writes = cancel_queued(&mut next);
-            self.commit_schedule(Some(&prior), Some(&next), writes, None)
+            cancel_queued(&mut next);
+            self.commit_schedule(Some(&prior), Some(&next), None)
                 .await?;
             return Ok(());
         }
@@ -959,7 +926,7 @@ impl ExecContext {
                         status: ScheduleRunStatus::Skipped,
                     },
                 );
-                self.commit_schedule(Some(&prior), Some(&next), Vec::new(), None)
+                self.commit_schedule(Some(&prior), Some(&next), None)
                     .await?;
             }
             return Ok(());
@@ -995,7 +962,7 @@ impl ExecContext {
             self.fire_reserved_schedule(prior, next, at, now, false)
                 .await?;
         } else {
-            self.commit_schedule(Some(&prior), Some(&next), Vec::new(), None)
+            self.commit_schedule(Some(&prior), Some(&next), None)
                 .await?;
         }
         Ok(())
@@ -1054,56 +1021,40 @@ impl ExecContext {
             && self.schedule_principal(row, now).is_ok())
     }
 
-    pub(crate) async fn scheduled_input_mode(
+    pub(crate) async fn scheduled_mailbox_mode(
         &mut self,
         session: SessionId,
+        schedule: ScheduleId,
         id: DispatchId,
-        input: &QueuedInput,
+        target: ProcInstance,
         now: u64,
-    ) -> Result<Option<ScheduledInputMode>> {
-        let store = self.store.clone();
-        let Some(scheduled) = store.schedule_delivery(session, id).await? else {
-            return Ok(Some(ScheduledInputMode::Plain { fresh: false }));
-        };
-        let (schedule, fresh, digest) = match scheduled {
-            ScheduledInput::Wake { id, fresh } => (id, fresh, None),
-            ScheduledInput::TriggerPrompt { id, digest } => (id, false, Some(digest)),
-            ScheduledInput::Spawn { .. } => return Ok(None),
-        };
+    ) -> Result<Option<TurnInputMode>> {
         let Some(row) = self.read_schedule(session, schedule).await? else {
             return Ok(None);
         };
         let Some(active) = row
             .active
-            .filter(|active| active.run.id == id && active.proc == Some(input.target))
+            .filter(|active| active.run.id == id && active.proc == Some(target))
         else {
             return Ok(None);
         };
-        if let Some(digest) = digest
-            && (!active.prompt_queued
-                || row
-                    .declaration
-                    .as_ref()
-                    .is_none_or(|binding| binding.digest != digest)
-                || !matches!(&row.view.schedule.target, ScheduleTarget::Spawn { spec } if spec.initial_input == input.text))
-        {
+        if !self.can_dispatch_schedule(&row, active, now).await? {
             return Ok(None);
         }
-        Ok(self
-            .can_dispatch_schedule(&row, active, now)
-            .await?
-            .then_some(if digest.is_some() {
-                ScheduledInputMode::Declared
-            } else {
-                ScheduledInputMode::Plain { fresh }
-            }))
+        Ok(match row.view.schedule.target {
+            ScheduleTarget::Wake { fresh, .. } => Some(TurnInputMode::Plain { fresh }),
+            ScheduleTarget::Spawn { .. } if row.declaration.is_some() && active.prompt_queued => {
+                Some(TurnInputMode::Declared { schedule })
+            }
+            _ => None,
+        })
     }
 
     async fn cancel_unstarted_schedule(
         &mut self,
         row: &mut StoredSchedule,
         now: u64,
-    ) -> Result<Vec<WriteOp>> {
+    ) -> Result<()> {
         if let Some(mut active) = row
             .active
             .filter(|active| active.run.status == ScheduleRunStatus::Queued)
@@ -1116,7 +1067,8 @@ impl ExecContext {
             row.active = (status == ScheduleRunStatus::Running).then_some(active);
             remember(row, active.run);
         }
-        Ok(cancel_queued(row))
+        cancel_queued(row);
+        Ok(())
     }
 }
 

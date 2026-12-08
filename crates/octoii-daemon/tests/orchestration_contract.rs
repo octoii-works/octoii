@@ -1,5 +1,7 @@
 //! Cross-layer contract for a scoped message and its leased v1 storage record.
 
+use std::num::NonZeroU64;
+
 use octoii_core::{
     ArtifactLink, ArtifactPointer, EnvelopeKind, EnvelopeSender, MailboxEnvelope, ProcId,
     ProcInstance, ProcTarget, SessionId,
@@ -76,14 +78,19 @@ async fn scoped_message_round_trips_and_stale_leased_writes_cannot_reuse_its_seq
         store.orchestration_batch::<MailboxEnvelope>([9; 16], &view),
         Err(StoreError::Unauthorized)
     ));
+    let generation = NonZeroU64::new(recipient.instance_gen).unwrap();
     let mut first = store.orchestration_batch(session.0, &view).unwrap();
     first
-        .append_mailbox(recipient.proc_id.0, |seq| Ok(envelope(seq.get())))
+        .append_mailbox(recipient.proc_id.0, generation, None, |seq| {
+            Ok(envelope(seq.get()))
+        })
         .await
         .unwrap();
     let mut stale = store.orchestration_batch(session.0, &view).unwrap();
     stale
-        .append_mailbox(recipient.proc_id.0, |seq| Ok(envelope(seq.get())))
+        .append_mailbox(recipient.proc_id.0, generation, None, |seq| {
+            Ok(envelope(seq.get()))
+        })
         .await
         .unwrap();
     let meta = |value: &'static [u8]| WriteOp::Put {
@@ -109,7 +116,9 @@ async fn scoped_message_round_trips_and_stale_leased_writes_cannot_reuse_its_seq
     );
     let mut second = store.orchestration_batch(session.0, &view).unwrap();
     second
-        .append_mailbox(recipient.proc_id.0, |seq| Ok(envelope(seq.get())))
+        .append_mailbox(recipient.proc_id.0, generation, None, |seq| {
+            Ok(envelope(seq.get()))
+        })
         .await
         .unwrap();
     store
@@ -131,12 +140,13 @@ async fn scoped_message_round_trips_and_stale_leased_writes_cannot_reuse_its_seq
     for (index, (key, bytes)) in page.entries.iter().enumerate() {
         let expected = (index + 1) as u64;
         assert_eq!(&key[key.len() - 8..], &expected.to_be_bytes());
-        assert_eq!(&bytes[..6], b"O1\0\x23\0\x01");
+        assert_eq!(&bytes[..6], b"O1\0\x21\0\x01");
         let coordinate = StoreKey::decode(key).unwrap();
         let record =
             MailboxRecord::<MailboxEnvelope>::decode_at(session.0, coordinate, bytes).unwrap();
         assert!(
-            matches!(record, MailboxRecord::Envelope { envelope: stored, .. } if stored == envelope(expected))
+            matches!(record, MailboxRecord::Envelope { instance_gen, envelope: stored, .. }
+                if instance_gen == generation && stored == envelope(expected))
         );
         assert!(MailboxRecord::<MailboxEnvelope>::decode_at([9; 16], coordinate, bytes).is_err());
     }

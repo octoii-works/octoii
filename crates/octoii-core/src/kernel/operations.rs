@@ -220,6 +220,20 @@ impl KernelTransaction<'_> {
         self.verify_driver(instance, admission)
     }
 
+    /// Reattach driver evidence for a parked instance without admitting input.
+    pub fn reattach_waiting_driver(
+        &mut self,
+        instance: ProcInstance,
+        admission: DriverAdmission,
+    ) -> Result<(), GateError> {
+        if !matches!(self.proc(instance)?.state, ProcState::Waiting { .. })
+            || self.is_stopping(instance)
+        {
+            return Err(GateError::InvalidTransition);
+        }
+        self.verify_driver(instance, admission)
+    }
+
     /// Stages a mode change without replacing the authenticated driver or its admission.
     pub fn configure_builtin(
         &mut self,
@@ -265,6 +279,43 @@ impl KernelTransaction<'_> {
             .proc_row(instance.proc_id)
             .ok_or(GateError::UnknownProc)?;
         row.record.cwd_hint = cwd_hint;
+        self.put_proc(instance.proc_id, Some(row))
+    }
+
+    pub fn link_spawn_turn(
+        &mut self,
+        child: ProcInstance,
+        parent: ProcInstance,
+        dispatch: crate::DispatchId,
+    ) -> Result<(), GateError> {
+        let record = self.proc(child)?;
+        if record.spawned_by != Some(parent.proc_id)
+            || record.state != ProcState::Starting
+            || self.proc(parent)?.state != ProcState::Running
+            || dispatch.0 == [0; 16]
+        {
+            return Err(GateError::InvalidTransition);
+        }
+        let mut row = self.proc_row(child.proc_id).ok_or(GateError::UnknownProc)?;
+        if row.policy.spawn_turn.is_some() {
+            return Err(GateError::AlreadyExists);
+        }
+        row.policy.spawn_turn = Some(dispatch);
+        self.put_proc(child.proc_id, Some(row))
+    }
+
+    pub fn record_settled_turn(
+        &mut self,
+        instance: ProcInstance,
+        settled: super::SettledTurn,
+    ) -> Result<(), GateError> {
+        if self.proc(instance)?.state != ProcState::Running || self.is_stopping(instance) {
+            return Err(GateError::InvalidTransition);
+        }
+        let mut row = self
+            .proc_row(instance.proc_id)
+            .ok_or(GateError::UnknownProc)?;
+        row.policy.settled_turn = Some(settled);
         self.put_proc(instance.proc_id, Some(row))
     }
 
@@ -329,7 +380,13 @@ impl KernelTransaction<'_> {
         let record = self.proc(instance)?;
         if record.kind != ProcKind::Agent
             || self.is_stopping(instance)
-            || !matches!(record.state, ProcState::Idle | ProcState::Running)
+            || !matches!(
+                record.state,
+                ProcState::Idle
+                    | ProcState::Running
+                    | ProcState::Waiting { .. }
+                    | ProcState::Blocked { .. }
+            )
         {
             return Err(GateError::InvalidTransition);
         }
@@ -408,6 +465,8 @@ impl KernelTransaction<'_> {
                 granted_caps: spawn.spec.request.granted_caps.clone(),
                 verified_caps: None,
                 usage: Default::default(),
+                spawn_turn: None,
+                settled_turn: None,
                 operator_configured: false,
             },
             stopping: false,

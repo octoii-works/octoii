@@ -3,12 +3,15 @@ use std::collections::BTreeSet;
 use bytes::Bytes;
 use octoii_runtime::{APPROVAL_REQUEST, DeviceApprover, HostClock};
 use octoii_storage::{
-    BlobAttach, LeaseGuard, OutboxMessage, ReadView, StoreError, Volume, VolumeReader, WriteOp,
+    BlobAttach, LeaseGuard, ReadView, StoreError, Volume, VolumeReader, WriteOp,
     keys::StoreKey,
     native::{NativeReadSnapshot, NativeVolumeStore},
 };
 use {
-    octoii_core::{DispatchId, GateError, HostId, NoticeKind, ProcRecord, SessionId},
+    octoii_core::{
+        DispatchId, EnvelopeKind, EnvelopeSender, GateError, HostId, MailboxEnvelope, NoticeKind,
+        ProcRecord, SessionId, SystemEvent,
+    },
     octoii_protocol::approval::{
         ApprovalChoice, ApprovalReceipt, ApprovalRequest, ApprovalStatus, ApprovalTicket,
         is_approval_intent,
@@ -16,8 +19,10 @@ use {
 };
 
 use super::{
-    ADMISSION_KEY, LEASE_MS, QueuedInput, Result, StateStore, StoredAdmission, decode,
-    encode_record, exec_authority::observe_replica_lease, host_error, invalid_store, put,
+    ADMISSION_KEY, LEASE_MS, Result, StateStore, StoredAdmission, decode,
+    exec_authority::observe_replica_lease,
+    host_error, invalid_store,
+    mailbox::{MailboxInput, stage_mailbox},
     put_typed, records,
 };
 
@@ -221,6 +226,9 @@ impl super::SessionStore {
             let now = self.volumes.lease_time(&lease).await?.physical_ms;
             let view = self.volumes.open_view(volume).await?;
             let mut writes = Vec::new();
+            let mut mailbox = self
+                .volumes
+                .orchestration_batch::<MailboxEnvelope>(session.0, &view)?;
             let mut committed_exits = Vec::new();
             let mut seen = BTreeSet::new();
             for entry in batch.entries {
@@ -278,7 +286,6 @@ impl super::SessionStore {
                         && entry.blobs.is_empty()
                         && let Ok(choice) = ticket.verify_intent(&entry.payload)
                     {
-                        let ready_key = StoreKey::ReadyDelivery(id.0).encode();
                         if !lease_matches(ticket, &lease)
                             || now >= ticket.expires_ms
                             || checkout_generation != Some(ticket.checkout_generation)
@@ -287,7 +294,6 @@ impl super::SessionStore {
                         } else if choice == ApprovalChoice::Approve
                             && eligible.contains(&ticket.target)
                             && view.get(&decision_key(id)).await?.is_none()
-                            && view.get(&ready_key).await?.is_none()
                             && view
                                 .get(&StoreKey::Dispatch(id.0).encode())
                                 .await?
@@ -299,21 +305,24 @@ impl super::SessionStore {
                                 records::APPROVAL_TICKET,
                                 ticket,
                             )?);
-                            let ready = OutboxMessage {
-                                dispatch_id: id.0,
-                                source: session.0,
-                                target: session.0,
-                                recipient: ticket.target.proc_id.0,
-                                payload: encode_record(&QueuedInput {
-                                    target: ticket.target,
-                                    text: Some(request.text),
-                                })?
-                                .into(),
-                            };
-                            writes.push(WriteOp::ExpectAbsent {
-                                key: ready_key.clone(),
-                            });
-                            writes.push(put(ready_key, &ready)?);
+                            stage_mailbox(
+                                &mut mailbox,
+                                ticket.target,
+                                MailboxInput {
+                                    from: EnvelopeSender::System,
+                                    kind: EnvelopeKind::System {
+                                        event: SystemEvent::Wakeup {
+                                            source: "approval".into(),
+                                        },
+                                    },
+                                    body: String::new(),
+                                    artifacts: Vec::new(),
+                                    correlation: Some(hex::encode(id.0)),
+                                    created_ms: now,
+                                    effect: None,
+                                },
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -345,7 +354,7 @@ impl super::SessionStore {
                 return Err(GateError::StaleWorkspace.into());
             }
             self.volumes
-                .commit(volume, &lease, Some(view.cursor()), writes)
+                .commit_orchestration(&lease, mailbox, writes)
                 .await?;
             exits.extend(committed_exits);
         }
@@ -356,14 +365,13 @@ impl super::SessionStore {
 impl StateStore {
     pub(crate) async fn verify_approved_dispatch(
         &self,
-        delivery: &OutboxMessage,
+        id: DispatchId,
         text: &str,
         proc: &ProcRecord,
         checkout_generation: u64,
         lease: &LeaseGuard,
         view: &impl ReadView,
     ) -> Result<Option<u64>> {
-        let id = DispatchId(delivery.dispatch_id);
         let Some(wire) = view.get(&decision_key(id)).await? else {
             return Ok(None);
         };
@@ -387,73 +395,32 @@ impl StateStore {
             }
             return Ok(Some(ticket.expires_ms));
         }
-        self.expire_ready(&ticket, delivery, lease, view).await?;
         Err(GateError::Expired.into())
     }
 
-    pub(crate) async fn expire_ready_approval(
-        &self,
-        delivery: &OutboxMessage,
-        generation: Option<u64>,
-        now_hint: u64,
-    ) -> Result<bool> {
-        let volume = Volume::Session(delivery.target);
-        let id = DispatchId(delivery.dispatch_id);
-        let view = self.volumes.open_view(volume).await?;
-        let Some(wire) = view.get(&decision_key(id)).await? else {
-            return Ok(false);
-        };
-        let ticket = records::APPROVAL_TICKET.decode(&wire)?;
-        if ticket.id != id
-            || ticket.session.0 != delivery.target
-            || ticket.volume != self.volumes.volume_id(volume).0
+    async fn approved_prompt(&self, session: SessionId, id: DispatchId) -> Result<String> {
+        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
+        let wire = view
+            .get(&request_key(id))
+            .await?
+            .ok_or(GateError::Unauthorized)?;
+        let request = APPROVAL_REQUEST.decode(&wire)?;
+        if request.ticket.session != session || request.ticket.id != id || !request.matches_ticket()
         {
-            return Err(invalid_store("approval and ready delivery do not match"));
+            return Err(GateError::Unauthorized.into());
         }
-        if generation == Some(ticket.checkout_generation)
-            && view.cursor().epoch() == ticket.lease_epoch
-            && now_hint < ticket.expires_ms
-        {
-            return Ok(false);
-        }
-        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
-        let now = self.volumes.lease_time(&lease).await?.physical_ms;
-        if lease_matches(&ticket, &lease)
-            && generation == Some(ticket.checkout_generation)
-            && now < ticket.expires_ms
-        {
-            return Ok(false);
-        }
-        let view = self.volumes.open_view(volume).await?;
-        self.expire_ready(&ticket, delivery, &lease, &view).await?;
-        Ok(true)
+        Ok(request.text)
     }
+}
 
-    async fn expire_ready(
+impl super::StoreActor {
+    pub(crate) async fn approved_prompt(
         &self,
-        ticket: &ApprovalTicket,
-        delivery: &OutboxMessage,
-        lease: &LeaseGuard,
-        view: &impl ReadView,
-    ) -> Result<()> {
-        let (receipt, receipt_wire) = accepted_receipt(view, ticket).await?;
-        let mut writes = receipt_ops(receipt, &receipt_wire, ApprovalStatus::Expired)?;
-        let key = StoreKey::ReadyDelivery(ticket.id.0).encode();
-        let encoded = encode_record(delivery)?;
-        writes.push(WriteOp::ExpectHash {
-            key: key.clone(),
-            blake3: *blake3::hash(&encoded).as_bytes(),
-        });
-        writes.push(WriteOp::Delete { key });
-        self.volumes
-            .commit(
-                Volume::Session(ticket.session.0),
-                lease,
-                Some(view.cursor()),
-                writes,
-            )
-            .await?;
-        Ok(())
+        session: SessionId,
+        id: DispatchId,
+    ) -> Result<String> {
+        self.call(move |store| Box::pin(async move { store.approved_prompt(session, id).await }))
+            .await
     }
 }
 

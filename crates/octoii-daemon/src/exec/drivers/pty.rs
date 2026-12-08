@@ -75,7 +75,7 @@ fn spawn_in_workspace(spec: &TermSpawnSpec) -> process::Result<PtyProcess> {
     )
 }
 
-pub(crate) fn confine_declared_command(spec: &mut TermSpawnSpec) {
+pub(crate) fn confine_workspace_command(spec: &mut TermSpawnSpec) {
     spec.interactive_shell = false;
     spec.env
         .retain(|name, _| matches!(name.to_str(), Some(DEVICE_MARKER | INODE_MARKER)));
@@ -383,14 +383,16 @@ mod tests {
     }
 
     #[test]
-    fn declared_command_uses_native_workspace_confinement_without_credentials() {
+    fn native_workspace_confinement_excludes_repository_metadata_and_credentials() {
         use std::{
             fs,
             time::{Duration, Instant},
         };
 
         let directory = tempfile::tempdir().unwrap();
-        let outside = directory.path().join("private");
+        let original_git = directory.path().join("original/.git");
+        fs::create_dir_all(&original_git).unwrap();
+        let outside = original_git.join("config");
         fs::write(&outside, b"private").unwrap();
         let root = directory.path().canonicalize().unwrap().join("checkout");
         fs::create_dir(&root).unwrap();
@@ -415,7 +417,7 @@ mod tests {
         let mut spec = spawn_spec("/bin/sh", &args, &registration, None, &BTreeMap::new()).unwrap();
         spec.env
             .insert("OCTOII_TOKEN".into(), "fixture-token".into());
-        confine_declared_command(&mut spec);
+        confine_workspace_command(&mut spec);
         let mut process = spawn_in_workspace(&spec).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let exit = loop {

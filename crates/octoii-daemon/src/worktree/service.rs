@@ -1,18 +1,21 @@
 //! A bounded queue owns linked checkout operations independently of the RPC executor.
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     future::Future,
     io,
     path::{Path, PathBuf},
     pin::Pin,
+    sync::{Arc, Mutex},
 };
 
-use octoii_core::{ProcInstance, WorkspaceRegistration};
+use octoii_core::{ProcInstance, ProcRecord, WorkspaceRegistration};
 use octoii_protocol::syscall::WorktreeDiff;
+use octoii_storage::{WorktreeIdentity, WorktreeLease};
 use tokio::sync::{mpsc, oneshot};
 
-use super::{Cleanup, RemoteWorktree, Worktrees};
+use super::{CollectedWorktree, RemoteWorktree, Worktrees};
 
 const CAPACITY: usize = 32;
 
@@ -23,6 +26,21 @@ type Job =
 #[derive(Clone)]
 pub(crate) struct WorktreeService {
     jobs: mpsc::Sender<Job>,
+    creating: Arc<Mutex<BTreeSet<ProcInstance>>>,
+}
+
+pub(crate) struct WorktreeCreation {
+    creating: Arc<Mutex<BTreeSet<ProcInstance>>>,
+    instance: ProcInstance,
+}
+
+impl Drop for WorktreeCreation {
+    fn drop(&mut self) {
+        self.creating
+            .lock()
+            .expect("Worktree creation lock")
+            .remove(&self.instance);
+    }
 }
 
 impl WorktreeService {
@@ -56,19 +74,77 @@ impl WorktreeService {
                 }
             })?;
         ready.recv().map_err(|_| stopped())??;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            creating: Default::default(),
+        })
     }
 
-    pub(crate) async fn create(
+    pub(super) fn begin_creation(&self, instance: ProcInstance) -> io::Result<WorktreeCreation> {
+        if !self
+            .creating
+            .lock()
+            .expect("Worktree creation lock")
+            .insert(instance)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Worktree creation is pending",
+            ));
+        }
+        Ok(WorktreeCreation {
+            creating: self.creating.clone(),
+            instance,
+        })
+    }
+
+    pub(super) fn creating(&self, instance: ProcInstance) -> bool {
+        self.creating
+            .lock()
+            .expect("Worktree creation lock")
+            .contains(&instance)
+    }
+
+    pub(super) async fn plan_owned(
         &self,
-        instance: ProcInstance,
+        record: ProcRecord,
         source: WorkspaceRegistration,
-        base: Option<String>,
-    ) -> io::Result<WorkspaceRegistration> {
+        parent: Option<WorktreeLease>,
+        now: u64,
+    ) -> io::Result<WorktreeLease> {
         self.request(move |tree| {
-            Box::pin(async move { tree.create(instance, &source, base.as_deref()).await })
+            Box::pin(async move {
+                tree.plan_owned(&record, &source, parent.as_ref(), now)
+                    .await
+            })
         })
         .await
+    }
+
+    pub(super) async fn pin_owned(&self, lease: WorktreeLease) -> io::Result<WorktreeIdentity> {
+        self.request(move |tree| Box::pin(async move { tree.pin_owned(&lease).await }))
+            .await
+    }
+
+    pub(super) async fn populate_owned(
+        &self,
+        lease: WorktreeLease,
+    ) -> io::Result<WorkspaceRegistration> {
+        self.request(move |tree| Box::pin(async move { tree.populate_owned(&lease).await }))
+            .await
+    }
+
+    pub(super) async fn collect_owned(
+        &self,
+        lease: WorktreeLease,
+    ) -> io::Result<Option<CollectedWorktree>> {
+        self.request(move |tree| Box::pin(tree.collect_owned(lease)))
+            .await
+    }
+
+    pub(super) async fn reap_owned(&self, lease: WorktreeLease) -> io::Result<()> {
+        self.request(move |tree| Box::pin(async move { tree.reap_owned(&lease).await }))
+            .await
     }
 
     pub(crate) async fn prepare_remote(
@@ -114,24 +190,9 @@ impl WorktreeService {
             .await
     }
 
-    pub(crate) async fn candidates(&self, now_ms: u64) -> io::Result<Vec<Cleanup>> {
-        self.request(move |tree| {
-            Box::pin(async move {
-                if !tree.due(now_ms) {
-                    return Ok(Vec::new());
-                }
-                Ok(tree
-                    .entries
-                    .values()
-                    .filter(|checkout| checkout.remote.is_none())
-                    .map(|checkout| Cleanup {
-                        directory: tree.directory.clone(),
-                        checkout: checkout.clone(),
-                    })
-                    .collect())
-            })
-        })
-        .await
+    pub(super) async fn cleanup_due(&self, now_ms: u64) -> io::Result<bool> {
+        self.request(move |tree| Box::pin(async move { Ok(tree.due(now_ms)) }))
+            .await
     }
 
     async fn request<T: Send + 'static>(
@@ -169,8 +230,12 @@ impl WorktreeService {
 
     #[cfg(test)]
     pub(crate) async fn contains(&self, instance: ProcInstance) -> io::Result<bool> {
-        self.request(move |tree| Box::pin(async move { Ok(tree.contains(instance)) }))
-            .await
+        self.request(move |tree| {
+            Box::pin(async move {
+                Ok(tree.contains(instance) || tree.directory.join(super::key(instance)).exists())
+            })
+        })
+        .await
     }
 }
 

@@ -251,6 +251,8 @@ pub enum Syscall {
     },
     Config(ConfigRequest),
     Tool(crate::tools::ToolRequest),
+    MailboxSend(crate::orchestration::ProcSendRequest),
+    MailboxRead(crate::orchestration::ProcReadRequest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -295,4 +297,6 @@ pub enum SyscallReply {
     Settings(Box<super::settings::SettingsReply>),
     Config(Box<ConfigSnapshot>),
     Tool(crate::tools::ToolResponse),
+    MailboxSent(crate::orchestration::ProcSendReply),
+    MailboxRead(Box<crate::orchestration::ProcReadReply>),
 }

@@ -3,10 +3,6 @@ use octoii_core::{
     schedule::SchedulePolicy,
 };
 use octoii_protocol::config::{PolicyRules, TriggerProc, TriggerSource, TriggerSpec};
-use octoii_storage::{
-    Alarm, HlcTimestamp, OutboxMessage, StoreError,
-    codec::{encode_record, families},
-};
 
 use crate::{
     config::ActionOrigin,
@@ -65,7 +61,6 @@ impl ExecContext {
             row.view.schedule.id = id;
             row.declaration = Some(declaration);
 
-            let mut writes = Vec::new();
             if let Some(previous) = previous {
                 // Leave consumed occurrences and webhook nonces durable when
                 // replaying the same timing rule under newly checked bytes.
@@ -79,10 +74,9 @@ impl ExecContext {
                 row.webhook_nonces.clone_from(&previous.webhook_nonces);
                 row.active = previous.active;
                 row.last_spawned = previous.last_spawned;
-                writes = cancel_queued(&mut row);
+                cancel_queued(&mut row);
             }
-            self.commit_schedule(previous, Some(&row), writes, None)
-                .await?;
+            self.commit_schedule(previous, Some(&row), None).await?;
             if let Some(index) = existing {
                 rows[index] = row;
             } else {
@@ -179,20 +173,13 @@ impl ExecContext {
         session: SessionId,
         proc: ProcInstance,
         dispatch: DispatchId,
+        id: ScheduleId,
     ) -> Result<()> {
-        let Some(ScheduledInput::TriggerPrompt { id, digest }) =
-            self.store.schedule_delivery(session, dispatch).await?
-        else {
-            return Err(GateError::Unauthorized.into());
-        };
         let row = self
             .read_schedule(session, id)
             .await?
             .ok_or(GateError::Unauthorized)?;
-        let declaration = row
-            .declaration
-            .filter(|binding| binding.digest == digest)
-            .ok_or(GateError::Unauthorized)?;
+        let declaration = row.declaration.ok_or(GateError::Unauthorized)?;
         if !row.active.is_some_and(|run| {
             run.proc == Some(proc) && run.run.id == dispatch && run.prompt_queued
         }) {
@@ -207,28 +194,8 @@ impl ExecContext {
         previous: StoredSchedule,
         mut row: StoredSchedule,
         mut run: ScheduleRun,
-        now: u64,
+        _now: u64,
     ) -> Result<StoredSchedule> {
-        let schedule = &row.view.schedule;
-        let payload = ScheduledInput::Spawn {
-            id: schedule.id,
-            digest: row.declaration.as_ref().expect("declared spawn").digest,
-        };
-        let alarm = Alarm {
-            due: HlcTimestamp {
-                physical_ms: now,
-                logical: 0,
-                node_id: 0,
-            },
-            message: OutboxMessage {
-                dispatch_id: run.id.0,
-                source: schedule.session.0,
-                target: schedule.session.0,
-                recipient: schedule.id.0,
-                payload: encode_record(&payload)?.into(),
-            },
-        };
-        let key = StoreKey::Alarm(run.id.0).encode();
         run.status = ScheduleRunStatus::Queued;
         row.active = Some(ActiveScheduleRun {
             run,
@@ -237,83 +204,29 @@ impl ExecContext {
             prompt_queued: false,
         });
         remember(&mut row, run);
-        self.commit_schedule(
-            Some(&previous),
-            Some(&row),
-            vec![
-                WriteOp::ExpectAbsent { key: key.clone() },
-                WriteOp::Put {
-                    key,
-                    value: encode_record(&alarm)?.into(),
-                    blobs: Vec::new(),
-                },
-            ],
-            Some(notice(&row, Some(run))),
-        )
-        .await?;
+        self.commit_schedule(Some(&previous), Some(&row), Some(notice(&row, Some(run))))
+            .await?;
         Ok(row)
     }
 
-    // Route on the validated record tag. Only the exact queued-input tag is
-    // handled by the ordinary Proc input delivery path.
-    pub(crate) async fn dispatch_declared_delivery(
+    pub(super) async fn launch_declared_occurrence(
         &mut self,
-        session: SessionId,
-        coordinate: [u8; 16],
-        message: &OutboxMessage,
-        value: &[u8],
+        previous: StoredSchedule,
         now: u64,
-    ) -> Result<bool> {
-        let delivery =
-            match octoii_storage::codec::decode_record::<ScheduledInput>(&message.payload) {
-                Ok(delivery) => delivery,
-                Err(StoreError::SchemaMismatch { found, .. })
-                    if found == families::QUEUED_INPUT.tag() =>
-                {
-                    return Ok(false);
-                }
-                Err(error) => return Err(error.into()),
-            };
-        let ScheduledInput::Spawn { id, digest } = delivery else {
-            return Err(GateError::InvalidTransition.into());
-        };
-        if message.source != session.0
-            || message.target != session.0
-            || message.dispatch_id != coordinate
-            || message.recipient != id.0
-        {
-            return Err(GateError::Unauthorized.into());
-        }
-        let _reservation =
-            ScheduleReservation::acquire(&self.automation.active_schedules, (session, id))?;
-        let Some(previous) = self.read_schedule(session, id).await? else {
-            return Ok(true);
-        };
+    ) -> Result<()> {
         let Some(active) = previous.active.filter(|active| {
-            active.run.id.0 == coordinate
-                && active.run.status == ScheduleRunStatus::Queued
+            active.run.status == ScheduleRunStatus::Queued
                 && active.proc.is_none()
                 && !active.manual
         }) else {
-            return Ok(true);
+            return Ok(());
         };
         let ScheduleTarget::Spawn { spec } = previous.view.schedule.target.clone() else {
             return Err(GateError::InvalidTransition.into());
         };
         let mut row = previous.clone();
         let mut run = active.run;
-        let key = StoreKey::ReadyDelivery(coordinate).encode();
-        let writes = vec![
-            WriteOp::ExpectHash {
-                key: key.clone(),
-                blake3: *blake3::hash(value).as_bytes(),
-            },
-            WriteOp::Delete { key },
-        ];
-        let allowed = previous
-            .declaration
-            .as_ref()
-            .is_some_and(|binding| binding.digest == digest)
+        let allowed = previous.declaration.is_some()
             && self.can_dispatch_schedule(&previous, active, now).await?;
         run.observed_ms = self.clock.now_ms().max(now);
         run.status = if allowed {
@@ -322,7 +235,7 @@ impl ExecContext {
             ScheduleRunStatus::Blocked
         };
         row.active = allowed.then(|| {
-            let digest = blake3::derive_key("octoii/v1/declared-schedule-occurrence", &coordinate);
+            let digest = blake3::derive_key("octoii/v1/declared-schedule-occurrence", &run.id.0);
             let proc = ProcInstance {
                 proc_id: ProcId(*digest.first_chunk().expect("Proc ID digest prefix")),
                 instance_gen: 1,
@@ -335,20 +248,14 @@ impl ExecContext {
             }
         });
         remember(&mut row, run);
-        self.commit_schedule(
-            Some(&previous),
-            Some(&row),
-            writes,
-            Some(notice(&row, Some(run))),
-        )
-        .await?;
+        self.commit_schedule(Some(&previous), Some(&row), Some(notice(&row, Some(run))))
+            .await?;
         if allowed {
-            // The Ready record and the exact Queued occurrence were consumed
-            // together. Recovery can report Unknown but cannot launch it twice.
+            // The occurrence and exact Proc are durable before launch.
             let outcome = self.execute_scheduled_spawn(&row, *spec, now).await;
             self.record_schedule_action(row, outcome, now).await?;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -358,7 +265,7 @@ impl ExecContext {
         row: &StoredSchedule,
         mut active: ActiveScheduleRun,
         spec: &SpawnRequest,
-    ) -> Result<Option<(ScheduleRunStatus, Vec<WriteOp>)>> {
+    ) -> Result<Option<ScheduleRunStatus>> {
         let schedule = &row.view.schedule;
         let proc = active
             .proc
@@ -375,33 +282,13 @@ impl ExecContext {
                 }))
         {
             let binding = row.declaration.as_ref().expect("declared Agent schedule");
-            let ready = StoreKey::ReadyDelivery(active.run.id.0).encode();
-            let reference = StoreKey::ScheduleDelivery(active.run.id.0).encode();
             if active.prompt_queued
                 && let Some(status) = self
                     .dispatch_status(schedule.session, active.run.id, Some(target))
                     .await?
             {
-                let writes = if status == ScheduleRunStatus::Running {
-                    Vec::new()
-                } else {
-                    vec![WriteOp::Delete { key: reference }]
-                };
-                return Ok(Some((status, writes)));
+                return Ok(Some(status));
             }
-
-            let message = OutboxMessage {
-                dispatch_id: active.run.id.0,
-                source: schedule.session.0,
-                target: schedule.session.0,
-                recipient: target.proc_id.0,
-                payload: encode_record(&QueuedInput {
-                    target,
-                    text: Some(prompt.clone()),
-                })?
-                .into(),
-            };
-            let value = encode_record(&message)?;
             let allowed = match self.declared_policy(schedule.session, binding).await {
                 Ok(rules) => ConfigPolicy::new(rules, None)
                     .check_tool("proc.send", &[])
@@ -414,50 +301,20 @@ impl ExecContext {
                     .as_ref()
                     .is_none_or(|proc| proc.state.is_terminal() || proc.state == ProcState::Unknown)
             {
-                let writes = if active.prompt_queued {
-                    vec![
-                        WriteOp::ExpectHash {
-                            key: ready.clone(),
-                            blake3: *blake3::hash(&value).as_bytes(),
-                        },
-                        WriteOp::Delete { key: ready },
-                        WriteOp::Delete { key: reference },
-                    ]
-                } else {
-                    Vec::new()
-                };
-                return Ok(Some((ScheduleRunStatus::Blocked, writes)));
+                return Ok(Some(ScheduleRunStatus::Blocked));
             }
             if !active.prompt_queued {
                 let mut next = row.clone();
                 active.prompt_queued = true;
                 next.active = Some(active);
-                self.commit_schedule(
-                    Some(row),
-                    Some(&next),
-                    vec![
-                        WriteOp::ExpectAbsent { key: ready.clone() },
-                        WriteOp::ExpectAbsent {
-                            key: reference.clone(),
-                        },
-                        WriteOp::Put {
-                            key: ready,
-                            value: value.into(),
-                            blobs: Vec::new(),
-                        },
-                        WriteOp::Put {
-                            key: reference,
-                            value: encode_record(&ScheduledInput::TriggerPrompt {
-                                id: schedule.id,
-                                digest: binding.digest,
-                            })?
-                            .into(),
-                            blobs: Vec::new(),
-                        },
-                    ],
-                    None,
-                )
-                .await?;
+                let input = wake_input(
+                    schedule.id,
+                    active.run.id,
+                    prompt.clone(),
+                    active.run.observed_ms,
+                );
+                self.commit_schedule_input(Some(row), Some(&next), None, Some((target, input)))
+                    .await?;
                 return Ok(None);
             }
         }
@@ -467,7 +324,7 @@ impl ExecContext {
             Some(ProcState::Unknown | ProcState::Lost) | None => ScheduleRunStatus::Unknown,
             _ => ScheduleRunStatus::Running,
         };
-        Ok(Some((status, Vec::new())))
+        Ok(Some(status))
     }
 
     pub(super) fn observe_scoped_event(

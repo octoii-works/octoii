@@ -16,7 +16,8 @@ mod driver_state;
 mod orchestration;
 pub use delivery::{Alarm, OutboxMessage};
 pub use orchestration::{
-    MailboxRecord, OrchestrationBatch, WorktreeIdentity, WorktreeLease, WorktreeLeaseState,
+    MAX_MAILBOX_PENDING, MailboxAppend, MailboxRecord, OrchestrationBatch, WorktreeIdentity,
+    WorktreeLease, WorktreeLeaseState,
 };
 
 #[cfg(all(unix, feature = "native"))]

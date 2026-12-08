@@ -30,6 +30,10 @@ pub struct ProcPolicy {
     /// Evidence is cleared when a transition needs another verified driver admission.
     pub verified_caps: Option<DriverCaps>,
     pub usage: ProcUsage,
+    /// The spawning Agent's exact turn, when this child came from a running turn.
+    pub spawn_turn: Option<crate::DispatchId>,
+    /// Last completed turn and whether it already messaged the spawning Proc.
+    pub settled_turn: Option<SettledTurn>,
     /// The live modes were explicitly configured by a human after admission.
     pub operator_configured: bool,
 }
@@ -38,6 +42,12 @@ pub struct ProcPolicy {
 pub struct ProcUsage {
     pub turns: u32,
     pub cost_micros: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SettledTurn {
+    pub dispatch: crate::DispatchId,
+    pub notified_parent: bool,
 }
 
 /// A host can persist these canonical logical records and policy metadata separately
@@ -493,6 +503,14 @@ impl Kernel {
         Ok(())
     }
 
+    /// Check whether this turn needs an authenticated preflight cost bound.
+    pub fn has_turn_cost_ceiling(&self, instance: ProcInstance) -> Result<bool, GateError> {
+        self.proc(instance)?;
+        Ok(self
+            .ancestry(Some(instance.proc_id))
+            .any(|proc| proc.budget.max_cost_micros.is_some()))
+    }
+
     fn active_child_count(&self, parent: ProcId) -> u32 {
         u32::try_from(
             self.indices
@@ -806,6 +824,9 @@ impl Kernel {
                 .checked_add(record.budget.max_depth)
                 .is_none_or(|depth| depth > ProcBudget::DEPTH_LIMIT)
             || record.kind != ProcKind::Agent && !policy.granted_caps.is_empty()
+            || policy
+                .spawn_turn
+                .is_some_and(|turn| record.spawned_by.is_none() || turn.0 == [0; 16])
             || policy.instance != record.instance()
             || policy.checkout_generation == 0
             || policy.checkout_generation > registered.generation

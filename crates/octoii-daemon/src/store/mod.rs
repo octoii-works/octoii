@@ -12,8 +12,8 @@ use octoii_storage::grant::{
     PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume,
 };
 use octoii_storage::{
-    Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder, ScanPage,
-    StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
+    HostId as StoreHostId, OctoiiStore, ReadView, ScanOrder, StoreError, Volume, VolumeId,
+    VolumePrivacy, WriteOp,
     codec::{RecordFamily, RecordSchema, VersionedRecord, decode_record, encode_record, families},
     keys::{ADMISSION_KEY, CATALOG_SESSION_INDEX, PENDING_DISPATCH_KEY, StoreKey},
     native::{
@@ -50,6 +50,7 @@ pub(crate) mod dispatch_log;
 mod entries;
 mod exec_receipts;
 mod host_catalog;
+pub(crate) mod mailbox;
 mod operator_approvals;
 mod preferences;
 pub(crate) mod records;
@@ -60,6 +61,7 @@ pub(crate) use sessions::SessionProcs;
 pub(crate) mod exec_authority;
 pub(crate) use exec_authority::{ExecOrigin, ExecReplicas};
 mod pty_snapshots;
+mod worktree;
 
 type HubRoute = dyn Fn(VolumeId) -> io::Result<Option<HubTransport>>;
 
@@ -71,36 +73,6 @@ impl AuthenticatedHubTransport for HubTransport {
     }
 }
 mod hub_endpoints;
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct QueuedInput {
-    pub(crate) target: ProcInstance,
-    pub(crate) text: Option<String>,
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) enum ScheduledInput {
-    Wake {
-        id: octoii_core::schedule::ScheduleId,
-        fresh: bool,
-    },
-    Spawn {
-        id: octoii_core::schedule::ScheduleId,
-        digest: [u8; 32],
-    },
-    TriggerPrompt {
-        id: octoii_core::schedule::ScheduleId,
-        digest: [u8; 32],
-    },
-}
-
-impl VersionedRecord for QueuedInput {
-    const FAMILY: RecordFamily = families::QUEUED_INPUT;
-}
-
-impl VersionedRecord for ScheduledInput {
-    const FAMILY: RecordFamily = families::SCHEDULED_INPUT;
-}
 
 use {
     octoii_core::{DispatchId, DriverKind, EntryBody, MessageRole, NoticeKind, ProcEntry},

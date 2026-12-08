@@ -15,6 +15,7 @@ pub const PROC_PREFIX: &[u8] = b"procs/";
 pub const LOG_PREFIX: &[u8] = b"log/";
 pub const MAILBOX_PREFIX: &[u8] = b"proc_mailbox/";
 pub const MAILBOX_HEAD_PREFIX: &[u8] = b"proc_mailbox_head/";
+pub const MAILBOX_EFFECT_PREFIX: &[u8] = b"proc_mailbox_effect/";
 pub const WORKTREE_LEASE_PREFIX: &[u8] = b"proc_worktree/";
 pub const DRIVER_PREFIX: &[u8] = b"driver/";
 pub const APPROVAL_REQUEST_PREFIX: &[u8] = b"approvals/req/";
@@ -31,7 +32,6 @@ pub const DELIVERY_PREFIX: &[u8] = b"deliveries/";
 pub const READY_DELIVERY_PREFIX: &[u8] = b"ready-deliveries/";
 pub const ALARM_PREFIX: &[u8] = b"alarms/";
 pub const SCHEDULE_PREFIX: &[u8] = b"schedules/";
-pub const SCHEDULE_DELIVERY_PREFIX: &[u8] = b"schedule-deliveries/";
 pub const ARTIFACT_PREFIX: &[u8] = b"artifacts/";
 pub const ARTIFACT_MANIFEST_PREFIX: &[u8] = b"artifact-manifests/";
 pub const SCRATCH_PREFIX: &[u8] = b"scratch/";
@@ -64,6 +64,10 @@ pub enum StoreKey<'a> {
         seq: NonZeroU64,
     },
     MailboxHead([u8; PROC_ID_LEN]),
+    MailboxEffect {
+        proc: [u8; PROC_ID_LEN],
+        effect: [u8; 32],
+    },
     WorktreeLease([u8; PROC_ID_LEN]),
     ApprovalRequest(&'a [u8]),
     ApprovalDecision(&'a [u8]),
@@ -89,7 +93,6 @@ pub enum StoreKey<'a> {
     ReadyDelivery([u8; 16]),
     Alarm([u8; 16]),
     Schedule([u8; 16]),
-    ScheduleDelivery([u8; 16]),
     Artifact(&'a [u8]),
     ArtifactManifest([u8; 32]),
     Scratch(&'a [u8]),
@@ -108,6 +111,7 @@ impl<'a> StoreKey<'a> {
             Self::Log { proc, seq } => proc_key(LOG_PREFIX, proc, &seq.to_be_bytes()),
             Self::Mailbox { proc, seq } => proc_key(MAILBOX_PREFIX, proc, &seq.get().to_be_bytes()),
             Self::MailboxHead(proc) => prefixed(MAILBOX_HEAD_PREFIX, &proc),
+            Self::MailboxEffect { proc, effect } => proc_key(MAILBOX_EFFECT_PREFIX, proc, &effect),
             Self::WorktreeLease(proc) => prefixed(WORKTREE_LEASE_PREFIX, &proc),
             Self::ApprovalRequest(id) => prefixed(APPROVAL_REQUEST_PREFIX, id),
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
@@ -136,7 +140,6 @@ impl<'a> StoreKey<'a> {
             Self::ReadyDelivery(id) => prefixed(READY_DELIVERY_PREFIX, &id),
             Self::Alarm(id) => prefixed(ALARM_PREFIX, &id),
             Self::Schedule(id) => prefixed(SCHEDULE_PREFIX, &id),
-            Self::ScheduleDelivery(id) => prefixed(SCHEDULE_DELIVERY_PREFIX, &id),
             Self::Artifact(id) => prefixed(ARTIFACT_PREFIX, id),
             Self::ArtifactManifest(digest) => prefixed(ARTIFACT_MANIFEST_PREFIX, &digest),
             Self::Scratch(key) => prefixed(SCRATCH_PREFIX, key),
@@ -174,6 +177,13 @@ impl<'a> StoreKey<'a> {
                 Some(Self::Mailbox { proc, seq })
             }
             MAILBOX_HEAD_PREFIX => Some(Self::MailboxHead(suffix.try_into().ok()?)),
+            MAILBOX_EFFECT_PREFIX => {
+                let (proc, effect) = split_proc(suffix)?;
+                Some(Self::MailboxEffect {
+                    proc,
+                    effect: effect.try_into().ok()?,
+                })
+            }
             WORKTREE_LEASE_PREFIX => Some(Self::WorktreeLease(suffix.try_into().ok()?)),
             APPROVAL_REQUEST_PREFIX => Some(Self::ApprovalRequest(suffix)),
             APPROVAL_DECISION_PREFIX => Some(Self::ApprovalDecision(suffix)),
@@ -203,7 +213,6 @@ impl<'a> StoreKey<'a> {
             READY_DELIVERY_PREFIX => Some(Self::ReadyDelivery(suffix.try_into().ok()?)),
             ALARM_PREFIX => Some(Self::Alarm(suffix.try_into().ok()?)),
             SCHEDULE_PREFIX => Some(Self::Schedule(suffix.try_into().ok()?)),
-            SCHEDULE_DELIVERY_PREFIX => Some(Self::ScheduleDelivery(suffix.try_into().ok()?)),
             ARTIFACT_PREFIX => Some(Self::Artifact(suffix)),
             ARTIFACT_MANIFEST_PREFIX => Some(Self::ArtifactManifest(suffix.try_into().ok()?)),
             SCRATCH_PREFIX => Some(Self::Scratch(suffix)),
@@ -246,9 +255,14 @@ impl<'a> StoreKey<'a> {
 }
 
 pub(crate) fn orchestration_key(key: &[u8]) -> bool {
-    [MAILBOX_PREFIX, MAILBOX_HEAD_PREFIX, WORKTREE_LEASE_PREFIX]
-        .iter()
-        .any(|prefix| key.starts_with(prefix))
+    [
+        MAILBOX_PREFIX,
+        MAILBOX_HEAD_PREFIX,
+        MAILBOX_EFFECT_PREFIX,
+        WORKTREE_LEASE_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| key.starts_with(prefix))
 }
 
 fn prefixed(prefix: &[u8], suffix: &[u8]) -> Bytes {

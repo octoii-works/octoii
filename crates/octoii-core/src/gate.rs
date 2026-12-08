@@ -313,6 +313,8 @@ pub enum GateError {
     TurnBudgetExceeded { used: u32, limit: u32 },
     #[error("the process cost budget is exhausted ({spent}/{limit} micros)")]
     CostBudgetExceeded { spent: u64, limit: u64 },
+    #[error("the driver cannot prove a cost bound for the Proc budget")]
+    CostAccountingUnavailable,
 }
 
 pub struct Gate;

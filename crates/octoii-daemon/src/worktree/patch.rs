@@ -223,6 +223,111 @@ async fn read_patch(root: &Path, base: &str) -> io::Result<String> {
     Ok(patch)
 }
 
+pub(super) async fn read_owned_patch(root: &Path, base: &str) -> io::Result<(String, Vec<u8>)> {
+    let changed = run_bounded(
+        &mut git(
+            root,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--name-only",
+                "-z",
+                base,
+                "--",
+            ],
+        ),
+        None,
+    )
+    .await?;
+    let untracked = run_bounded(
+        &mut git(root, &["ls-files", "--others", "--exclude-standard", "-z"]),
+        None,
+    )
+    .await?;
+    let paths: BTreeSet<_> = [&changed, &untracked]
+        .into_iter()
+        .flat_map(|list| list.split(|&byte| byte == 0))
+        .filter(|path| !path.is_empty())
+        .map(check_path)
+        .collect::<io::Result<_>>()?;
+    if paths.len() > MAX_FILES {
+        return Err(invalid("Worktree output contains too many paths"));
+    }
+    if paths.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let mut total = 0u64;
+    for name in &paths {
+        match fs::symlink_metadata(root.join(name)) {
+            Ok(metadata) if metadata.is_file() && metadata.nlink() == 1 => {
+                total = total.saturating_add(metadata.len());
+                if total > MAX_PATCH as u64 {
+                    return Err(invalid("Worktree files exceed the patch budget"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                return Err(invalid(
+                    "Worktree patch requires regular, singly linked files",
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    // Stage only the approved paths into a private temporary index, so
+    // untracked files can be exported without changing the checkout's index.
+    let scratch = tempfile::tempdir_in(
+        root.parent()
+            .ok_or_else(|| invalid("missing Worktree owner directory"))?,
+    )?;
+    let index = scratch.path().join("index");
+    run_bounded(
+        git(root, &["read-tree", base]).env("GIT_INDEX_FILE", &index),
+        None,
+    )
+    .await?;
+    run_bounded(
+        git(root, &["add", "-A", "--"])
+            .args(&paths)
+            .env("GIT_INDEX_FILE", &index),
+        None,
+    )
+    .await?;
+    let patch = run_bounded(
+        git(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--no-renames",
+                "--ignore-submodules=none",
+                "--full-index",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                base,
+                "--",
+            ],
+        )
+        .env("GIT_INDEX_FILE", &index),
+        None,
+    )
+    .await?;
+    let text = std::str::from_utf8(&patch).map_err(|_| invalid("Worktree patch must be UTF-8"))?;
+    if !check_patch(root, text).await?.is_subset(&paths) {
+        return Err(invalid("Worktree paths changed while capturing the patch"));
+    }
+    let stats = run_bounded(&mut git(root, &["apply", "--stat", "-"]), Some(&patch)).await?;
+    let mut stats = String::from_utf8(stats).map_err(io::Error::other)?;
+    stats.truncate(stats.floor_char_boundary(octoii_core::MAX_WORKTREE_STAT_BYTES));
+    Ok((stats, patch))
+}
+
 async fn check_patch(root: &Path, patch: &str) -> io::Result<BTreeSet<String>> {
     check_text(patch)?;
     if patch.is_empty() {
@@ -362,7 +467,10 @@ fn check_text(patch: &str) -> io::Result<()> {
     Ok(())
 }
 
-async fn run_bounded(command: &mut Command, input: Option<&[u8]>) -> io::Result<Vec<u8>> {
+pub(super) async fn run_bounded(
+    command: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()

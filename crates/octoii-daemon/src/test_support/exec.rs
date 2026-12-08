@@ -317,7 +317,7 @@ fn acp_mounts_a_per_instance_gateway_with_session_scoped_access() {
 }
 
 #[test]
-fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
+fn mailbox_message_and_schedule_dispatch_once_to_the_existing_instance() {
     run_native_fixture(|| async {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();

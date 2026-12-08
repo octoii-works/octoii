@@ -3,17 +3,13 @@
 use std::io;
 
 use octoii_core::{
-    DispatchId, ProcInstance,
-    schedule::{RECENT_RUNS, ScheduleNotice, ScheduleRun, ScheduleRunStatus, ScheduleTarget},
-};
-use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, WriteOp, keys::StoreKey};
-
-use crate::{
-    error::DaemonError,
-    store::{QueuedInput, StoredSchedule},
+    DispatchId, EnvelopeKind, EnvelopeSender, SystemEvent,
+    schedule::{
+        RECENT_RUNS, ScheduleId, ScheduleNotice, ScheduleRun, ScheduleRunStatus, ScheduleTarget,
+    },
 };
 
-type Result<T> = std::result::Result<T, DaemonError>;
+use crate::store::{StoredSchedule, mailbox::MailboxInput};
 
 #[cfg(test)]
 use std::time::Duration;
@@ -56,13 +52,13 @@ pub(crate) fn remember(row: &mut StoredSchedule, run: ScheduleRun) {
     row.view.recent.truncate(RECENT_RUNS);
 }
 
-pub(crate) fn cancel_queued(row: &mut StoredSchedule) -> Vec<WriteOp> {
+pub(crate) fn cancel_queued(row: &mut StoredSchedule) {
     row.queued = None;
     let Some(active) = row
         .active
         .filter(|active| active.run.status == ScheduleRunStatus::Queued)
     else {
-        return Vec::new();
+        return;
     };
     row.active = None;
     remember(
@@ -72,39 +68,27 @@ pub(crate) fn cancel_queued(row: &mut StoredSchedule) -> Vec<WriteOp> {
             ..active.run
         },
     );
-    vec![
-        WriteOp::Delete {
-            key: StoreKey::Alarm(active.run.id.0).encode(),
-        },
-        WriteOp::Delete {
-            key: StoreKey::ReadyDelivery(active.run.id.0).encode(),
-        },
-    ]
 }
 
-pub(crate) fn wake_alarm(
-    row: &StoredSchedule,
-    target: ProcInstance,
-    text: Option<String>,
-    now: u64,
+pub(crate) fn wake_input(
+    schedule: ScheduleId,
     id: DispatchId,
-) -> Result<Alarm> {
-    let schedule = &row.view.schedule;
-    let input = QueuedInput { target, text };
-    Ok(Alarm {
-        due: HlcTimestamp {
-            physical_ms: now,
-            logical: 0,
-            node_id: 0,
+    body: String,
+    now: u64,
+) -> MailboxInput {
+    MailboxInput {
+        from: EnvelopeSender::System,
+        kind: EnvelopeKind::System {
+            event: SystemEvent::Wakeup {
+                source: "schedule".into(),
+            },
         },
-        message: OutboxMessage {
-            dispatch_id: id.0,
-            source: schedule.session.0,
-            target: schedule.session.0,
-            recipient: target.proc_id.0,
-            payload: octoii_storage::codec::encode_record(&input)?.into(),
-        },
-    })
+        body,
+        artifacts: Vec::new(),
+        correlation: Some(format!("{schedule}/{}", hex::encode(id.0))),
+        created_ms: now,
+        effect: None,
+    }
 }
 
 pub(crate) fn notice(row: &StoredSchedule, run: Option<ScheduleRun>) -> ScheduleNotice {

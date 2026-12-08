@@ -407,8 +407,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .state
         .clone()
         .store
-        .session(session)
-        .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
+        .pending_mailbox(session, stale.target)
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
@@ -526,8 +525,7 @@ async fn approval_journey(order: ReconnectOrder) {
         .state
         .clone()
         .store
-        .session(session)
-        .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
+        .pending_mailbox(session, stale.target)
         .await
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
@@ -860,10 +858,14 @@ async fn paired_cli_decisions(
         } else {
             assert_eq!(receipt.status, ApprovalStatus::Rejected);
             assert!(
-                view.get(&StoreKey::ReadyDelivery(ticket.id.0).encode())
+                !origin
+                    .store
+                    .pending_mailbox(session, ticket.target)
                     .await
                     .unwrap()
-                    .is_none()
+                    .iter()
+                    .any(|envelope| envelope.correlation.as_deref()
+                        == Some(&hex::encode(ticket.id.0)))
             );
             assert!(
                 view.get(&StoreKey::Dispatch(ticket.id.0).encode())

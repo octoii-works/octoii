@@ -633,41 +633,66 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
     });
 }
 
-#[test]
-fn waiting_proc_survives_native_reopen_and_rejects_direct_input() {
+fn mailbox_models() -> (
+    std::sync::Arc<octoii_ai::models::Models>,
+    String,
+    std::sync::Arc<octoii_runtime::llm::MockTransport>,
+) {
     use std::sync::Arc;
 
     use octoii_ai::{
         drivers,
         models::{Host, Models, Provider},
     };
-    use octoii_runtime::llm::{CredentialStore, MockTransport};
+    use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
 
+    let catalogue = octoii_ai::catalogue::bundled();
+    let model = catalogue
+        .iter()
+        .find(|item| item.provider == "openai")
+        .unwrap()
+        .reference();
+    let credentials = Arc::new(CredentialStore::default());
+    credentials
+        .keep(
+            "openai",
+            &Credential::ApiKey {
+                api_key: "fixture".into(),
+            },
+        )
+        .unwrap();
+    let transport = Arc::new(MockTransport::default());
+    transport.responses.lock().unwrap().push_back(vec![
+        bytes::Bytes::from_static(b"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"mailbox-turn\",\"status\":\"completed\",\"output\":[]}}\n\n")
+    ]);
+    let models = Arc::new(Models::new(
+        Host {
+            credentials,
+            transport: transport.clone(),
+            new_id: Arc::new(|| "fixture".into()),
+            clock: Arc::new(|| 0),
+        },
+        vec![Provider::of(Arc::new(drivers::OPENAI))],
+        catalogue,
+    ));
+    (models, model, transport)
+}
+
+#[test]
+fn waiting_proc_resumes_durable_mail_after_native_reopen() {
     crate::test_support::hub::run_native_fixture(|| async {
         let directory = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let socket = directory.path().join("fixture.sock");
-        let catalogue = octoii_ai::catalogue::bundled();
-        let model = catalogue
-            .iter()
-            .find(|item| item.provider == "openai")
-            .unwrap()
-            .reference();
-        let transport = Arc::new(MockTransport::default());
-        let models = Arc::new(Models::new(
-            Host {
-                credentials: Arc::new(CredentialStore::default()),
-                transport: transport.clone(),
-                new_id: Arc::new(|| "fixture".into()),
-                clock: Arc::new(|| 0),
-            },
-            vec![Provider::of(Arc::new(drivers::OPENAI))],
-            catalogue,
-        ));
-        let runtime = ProcManager::open(&profile, socket.clone(), Some((models, model)))
-            .await
-            .unwrap();
+        let (models, model, transport) = mailbox_models();
+        let runtime = ProcManager::open(
+            &profile,
+            socket.clone(),
+            Some((models.clone(), model.clone())),
+        )
+        .await
+        .unwrap();
         let SyscallReply::Workspace(workspace) = call(
             &runtime,
             Syscall::WorkspaceRegister {
@@ -728,24 +753,34 @@ fn waiting_proc_survives_native_reopen_and_rejects_direct_input() {
         assert!(!parked.state.is_terminal());
         assert_eq!(parked.state.blocked_ticket(), None);
 
-        let send = Syscall::Send {
-            target: ProcTarget::Exact(instance),
-            text: "fixture input".into(),
-            artifacts: vec![],
-            fresh: false,
-            wait: false,
-        };
-        assert!(matches!(
-            call(&runtime, send.clone()).await,
-            Err(DaemonError::Gate(GateError::InvalidTransition))
-        ));
+        for body in ["fixture input", "durable follow-up"] {
+            runtime
+                .store
+                .append_mailbox(
+                    session,
+                    instance,
+                    crate::store::mailbox::MailboxInput {
+                        from: octoii_core::EnvelopeSender::Human,
+                        kind: octoii_core::EnvelopeKind::Message,
+                        body: body.into(),
+                        artifacts: Vec::new(),
+                        correlation: None,
+                        created_ms: now,
+                        effect: None,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
         assert!(transport.requests.lock().unwrap().is_empty());
         runtime.shutdown_store().await.unwrap();
         drop(state);
         drop(runtime);
 
-        let reopened = ProcManager::open(&profile, socket, None).await.unwrap();
-        reopened.tick().await;
+        let reopened = ProcManager::open(&profile, socket, Some((models, model)))
+            .await
+            .unwrap();
         let SyscallReply::Waited(waited) = call(
             &reopened,
             Syscall::Wait {
@@ -769,10 +804,29 @@ fn waiting_proc_survives_native_reopen_and_rejects_direct_input() {
                 .verified_caps,
             driver_evidence
         );
-        assert!(matches!(
-            call(&reopened, send).await,
-            Err(DaemonError::Gate(GateError::InvalidTransition))
-        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transport.requests.lock().unwrap().is_empty() {
+                reopened.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            let body = std::str::from_utf8(requests[0].body()).unwrap();
+            assert!(body.contains("fixture input") && body.contains("durable follow-up"));
+        }
+        assert!(
+            reopened
+                .store
+                .pending_mailbox(session, instance)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        reopened.shutdown_store().await.unwrap();
     });
 }
 
@@ -1152,5 +1206,269 @@ fn cancelling_native_spawn_revokes_pending_bearer_without_the_manager_lock() {
                 .unwrap()
                 .is_none()
         );
+    });
+}
+
+#[test]
+fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice() {
+    use octoii_core::{CallerPrincipal, Capability, EnvelopeSender};
+    use octoii_protocol::orchestration::{ProcReadRequest, ProcSendRequest};
+
+    crate::test_support::hub::run_native_fixture(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
+        let (models, model, transport) = mailbox_models();
+        let runtime = ProcManager::open(
+            &profile,
+            directory.path().join("mailbox.sock"),
+            Some((models, model)),
+        )
+        .await
+        .unwrap();
+        let SyscallReply::Workspace(home_workspace) = call(
+            &runtime,
+            Syscall::WorkspaceRegister {
+                path: checkout.path().to_owned(),
+                id: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected home Workspace");
+        };
+        let home = new_session(&runtime, home_workspace.id, "Mailbox sender").await;
+        let other_checkout = tempfile::tempdir().unwrap();
+        let SyscallReply::Workspace(other) = call(
+            &runtime,
+            Syscall::WorkspaceRegister {
+                path: other_checkout.path().to_owned(),
+                id: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected other Workspace");
+        };
+        let destination = new_session(&runtime, other.id, "Mailbox target").await;
+        let SyscallReply::Spawned(parent) = call(
+            &runtime,
+            Syscall::Spawn {
+                session: home,
+                spec: SpawnRequest {
+                    granted_caps: [Capability::SendInput, Capability::Spawn].into(),
+                    ..builtin()
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected mailbox sender");
+        };
+        let SyscallReply::Spawned(target) = call(
+            &runtime,
+            Syscall::Spawn {
+                session: destination,
+                spec: builtin(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected mailbox target");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while [parent.instance(), target.instance()]
+                .into_iter()
+                .any(|instance| runtime.kernel.proc(instance).unwrap().state != ProcState::Idle)
+            {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let now = runtime.now();
+        let mut state = ExecContext::clone(&runtime.state);
+        state
+            .transition(
+                target.instance(),
+                ProcState::Blocked {
+                    reason: octoii_core::BlockReason::Terminal,
+                    summary: "fixture barrier".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let caller = CallerPrincipal::from_proc_claims(
+            runtime
+                .kernel
+                .proc_claims(parent.instance(), now + 60_000)
+                .unwrap(),
+        );
+        assert!(
+            runtime
+                .kernel
+                .authorize(
+                    &caller,
+                    octoii_core::Operation::SendProc(target.instance()),
+                    now
+                )
+                .is_err()
+        );
+        let SyscallReply::MailboxSent(accepted) = runtime
+            .call(
+                &caller,
+                Syscall::MailboxSend(ProcSendRequest {
+                    target: ProcTarget::Exact(target.instance()),
+                    body: "cross-workspace review".into(),
+                    artifacts: Vec::new(),
+                    steer: true,
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected mailbox acceptance");
+        };
+        let queued = runtime
+            .store
+            .pending_mailbox(destination, target.instance())
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].seq, accepted.seq);
+        assert_eq!(queued[0].from, EnvelopeSender::Proc(parent.instance()));
+        assert!(!accepted.steered);
+
+        let SyscallReply::Spawned(child) = runtime
+            .call(
+                &caller,
+                Syscall::Spawn {
+                    session: home,
+                    spec: builtin(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected child");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.kernel.proc(child.instance()).unwrap().state != ProcState::Idle {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        state
+            .transition(
+                child.instance(),
+                ProcState::Exited { code: Some(0) },
+                runtime.now(),
+            )
+            .await
+            .unwrap();
+        let SyscallReply::MailboxRead(read) = runtime
+            .call(
+                &caller,
+                Syscall::MailboxRead(ProcReadRequest {
+                    target: ProcTarget::Exact(child.instance()),
+                    include_mailbox: false,
+                    tail_lines: Some(10),
+                }),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected child result");
+        };
+        assert_eq!(read.process.state, ProcState::Exited { code: Some(0) });
+        assert!(
+            runtime
+                .store
+                .pending_mailbox(home, parent.instance())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        runtime.tick().await;
+        assert!(
+            runtime
+                .store
+                .pending_mailbox(home, parent.instance())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let SyscallReply::Spawned(reusable) = runtime
+            .call(
+                &caller,
+                Syscall::Spawn {
+                    session: home,
+                    spec: builtin(),
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected reusable child");
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.kernel.proc(reusable.instance()).unwrap().state != ProcState::Idle {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let now = runtime.now();
+        let (_, parked) = state
+            .kernel
+            .stage(|tx| tx.park_waiting(parent.instance(), [reusable.id].into(), now))
+            .unwrap();
+        state.publish(parked).await.unwrap();
+        let (_, settled) = state
+            .kernel
+            .stage(|tx| {
+                tx.transition(reusable.instance(), ProcState::Running, now)?;
+                tx.record_settled_turn(
+                    reusable.instance(),
+                    SettledTurn {
+                        dispatch: DispatchId([41; 16]),
+                        notified_parent: false,
+                    },
+                )?;
+                tx.transition(reusable.instance(), ProcState::Idle, now)
+            })
+            .unwrap();
+        state.publish(settled).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while transport.requests.lock().unwrap().is_empty() {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            runtime.kernel.proc(reusable.instance()).unwrap().state,
+            ProcState::Idle
+        );
+        assert!(
+            runtime
+                .store
+                .pending_mailbox(home, parent.instance())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        {
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(String::from_utf8_lossy(requests[0].body()).contains("child_settled"));
+        }
+        runtime.shutdown_store().await.unwrap();
     });
 }
