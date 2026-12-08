@@ -563,67 +563,99 @@ fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
     });
 }
 
+async fn pending_native_bearer(
+    runtime: &ProcManager,
+    session: SessionId,
+    lifetime_ms: u64,
+) -> (ProcInstance, ProcToken, PendingBearerRegistration) {
+    let SyscallReply::Spawned(proc) = call(
+        runtime,
+        Syscall::Spawn {
+            session,
+            spec: builtin(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected a Starting Proc");
+    };
+    let instance = proc.instance();
+    let token = ProcToken::from_bytes(rand::random());
+    let credential = ProcCredentialRecord {
+        digest: digest(&token),
+        claims: ProcClaims::pty(instance, session, runtime.now() + lifetime_ms),
+    };
+    let registration = runtime
+        .state
+        .lock()
+        .await
+        .stage_bearer(&credential)
+        .unwrap();
+    (instance, token, registration)
+}
+
+fn wait_for_native_bearer(
+    process: &Rc<ProcManager>,
+    token: &ProcToken,
+) -> tokio::task::JoinHandle<Result<CallerPrincipal>> {
+    let process = process.clone();
+    let token = token.clone();
+    tokio::task::spawn_local(async move { process.principal(RpcCredential::Proc(token)).await })
+}
+
+async fn wait_for_bearer_waiter_count(runtime: &ProcManager, digest: [u8; 32], count: usize) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let state = runtime.state.lock().await;
+            assert!(!state.bearers.contains_key(&digest));
+            let waiters = state.pending_bearers.0.borrow()[&digest]
+                .ready
+                .receiver_count();
+            if waiters == count {
+                break;
+            }
+            drop(state);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("bearer waiter count was not reached");
+}
+
+async fn publish_native_start(state: &mut State, instance: ProcInstance, now: u64) {
+    let old = state.kernel.snapshot();
+    let mut next = state.kernel.clone();
+    next.complete_start(instance, DriverAdmission::native_pty(), now)
+        .unwrap();
+    state.publish(&old, next).await.unwrap();
+}
+
 #[test]
 fn pending_native_bearer_activates_after_durable_start_or_closes_on_stop() {
     super::test_hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace) = runtime().await;
         let session = new_session(&runtime, workspace, "Pending native bearer").await;
         for should_start in [true, false] {
-            let SyscallReply::Spawned(proc) = call(
-                &runtime,
-                Syscall::Spawn {
-                    session,
-                    spec: builtin(),
-                },
-            )
-            .await
-            .unwrap() else {
-                panic!("expected a Starting Proc");
-            };
-            let instance = proc.instance();
-            let token = ProcToken::from_bytes(rand::random());
-            let credential = ProcCredentialRecord {
-                digest: digest(&token),
-                claims: ProcClaims::pty(instance, session, runtime.now() + 60_000),
-            };
-            runtime
-                .state
-                .lock()
-                .await
-                .stage_bearer(&credential)
-                .unwrap();
-            let process = runtime.clone();
-            let auth = tokio::task::spawn_local(async move {
-                process.principal(RpcCredential::Proc(token)).await
-            });
-            tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    let state = runtime.state.lock().await;
-                    assert!(!state.bearers.contains_key(&credential.digest));
-                    if state.pending_bearers[&credential.digest]
-                        .activated
-                        .receiver_count()
-                        == 1
-                    {
-                        break;
-                    }
-                    drop(state);
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            let (instance, token, registration) =
+                pending_native_bearer(&runtime, session, 60_000).await;
+            let auth = wait_for_native_bearer(&runtime, &token);
+            wait_for_bearer_waiter_count(&runtime, registration.digest, 1).await;
             assert!(!auth.is_finished());
+            assert!(matches!(
+                runtime
+                    .principal(RpcCredential::Proc(ProcToken::from_bytes(rand::random())))
+                    .await,
+                Err(DaemonError::Unauthorized)
+            ));
 
             if should_start {
                 let mut state = runtime.state.lock().await;
-                assert!(state.activate_bearer(&credential).is_err());
-                let old = state.kernel.snapshot();
-                let mut next = state.kernel.clone();
-                next.complete_start(instance, DriverAdmission::native_pty(), runtime.now())
-                    .unwrap();
-                state.publish(&old, next).await.unwrap();
-                state.activate_bearer(&credential).unwrap();
+                assert!(matches!(
+                    state.activate_bearer(&registration),
+                    Err(DaemonError::Gate(GateError::InvalidTransition))
+                ));
+                publish_native_start(&mut state, instance, runtime.now()).await;
+                state.activate_bearer(&registration).unwrap();
                 drop(state);
                 let principal = auth.await.unwrap().unwrap();
                 assert_eq!(principal.proc_claims().unwrap().instance, instance);
@@ -638,10 +670,194 @@ fn pending_native_bearer_activates_after_durable_start_or_closes_on_stop() {
                 .await
                 .unwrap();
                 assert!(matches!(
-                    auth.await.unwrap(),
+                    tokio::time::timeout(Duration::from_secs(1), auth)
+                        .await
+                        .unwrap()
+                        .unwrap(),
                     Err(DaemonError::Unauthorized)
                 ));
             }
         }
+    });
+}
+
+#[test]
+fn pending_native_bearer_caps_waiters_and_rejects_late_activation() {
+    super::test_hub::run_native_fixture(|| async {
+        let (_profile, _work, runtime, workspace) = runtime().await;
+        let session = new_session(&runtime, workspace, "Bounded bearer").await;
+        let (instance, token, registration) =
+            pending_native_bearer(&runtime, session, 60_000).await;
+        let duplicate = ProcCredentialRecord {
+            digest: digest(&ProcToken::from_bytes(rand::random())),
+            claims: registration.activation.claims.clone(),
+        };
+        assert!(matches!(
+            runtime.state.lock().await.stage_bearer(&duplicate),
+            Err(DaemonError::Gate(GateError::AlreadyExists))
+        ));
+        let mut waiters = (0..MAX_PENDING_BEARER_WAITERS)
+            .map(|_| wait_for_native_bearer(&runtime, &token))
+            .collect::<Vec<_>>();
+        wait_for_bearer_waiter_count(&runtime, registration.digest, MAX_PENDING_BEARER_WAITERS)
+            .await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), runtime.principal(RpcCredential::Proc(token.clone()))).await.unwrap(),
+            Err(DaemonError::Gate(GateError::InvalidRequest(message))) if message.contains("too many requests")
+        ));
+        let cancelled = waiters.pop().unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        waiters.push(wait_for_native_bearer(&runtime, &token));
+        wait_for_bearer_waiter_count(&runtime, registration.digest, MAX_PENDING_BEARER_WAITERS)
+            .await;
+
+        runtime
+            .clock
+            .account_for_suspend(Duration::from_millis(BEARER_ACTIVATION_MS));
+        for waiter in waiters {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), waiter)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                Err(DaemonError::Gate(GateError::Expired))
+            ));
+        }
+        let mut state = runtime.state.lock().await;
+        publish_native_start(&mut state, instance, runtime.now()).await;
+        assert!(matches!(
+            state.activate_bearer(&registration),
+            Err(DaemonError::Gate(GateError::Expired))
+        ));
+        assert!(!state.bearers.contains_key(&registration.digest));
+        assert!(
+            !state
+                .pending_bearers
+                .0
+                .borrow()
+                .contains_key(&registration.digest)
+        );
+    });
+}
+
+#[test]
+fn pending_native_bearer_honors_original_expiry_and_rechecks_after_activation() {
+    super::test_hub::run_native_fixture(|| async {
+        let (_profile, _work, runtime, workspace) = runtime().await;
+        let session = new_session(&runtime, workspace, "Bearer deadline").await;
+
+        let (instance, token, registration) = pending_native_bearer(&runtime, session, 2_000).await;
+        let auth = wait_for_native_bearer(&runtime, &token);
+        wait_for_bearer_waiter_count(&runtime, registration.digest, 1).await;
+        assert_eq!(
+            registration.activation.deadline_ms,
+            registration.activation.claims.expires_ms
+        );
+        runtime.clock.account_for_suspend(Duration::from_secs(2));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), auth)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(DaemonError::Gate(GateError::Expired))
+        ));
+        {
+            let mut state = runtime.state.lock().await;
+            publish_native_start(&mut state, instance, runtime.now()).await;
+            assert!(matches!(
+                state.activate_bearer(&registration),
+                Err(DaemonError::Gate(GateError::Expired))
+            ));
+        }
+
+        let (instance, token, registration) =
+            pending_native_bearer(&runtime, session, 60_000).await;
+        let auth = wait_for_native_bearer(&runtime, &token);
+        wait_for_bearer_waiter_count(&runtime, registration.digest, 1).await;
+        let mut state = runtime.state.lock().await;
+        publish_native_start(&mut state, instance, runtime.now()).await;
+        state.activate_bearer(&registration).unwrap();
+        // The ready event is now visible, but authorization still has to
+        // reacquire State and must honor the pending request's deadline.
+        tokio::task::yield_now().await;
+        runtime
+            .clock
+            .account_for_suspend(Duration::from_millis(BEARER_ACTIVATION_MS));
+        drop(state);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), auth)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(DaemonError::Gate(GateError::Expired))
+        ));
+        assert!(runtime.principal(RpcCredential::Proc(token)).await.is_ok());
+    });
+}
+
+#[test]
+fn cancelling_native_spawn_revokes_pending_bearer_without_the_manager_lock() {
+    super::test_hub::run_native_fixture(|| async {
+        let (_profile, _work, runtime, workspace) = runtime().await;
+        let session = new_session(&runtime, workspace, "Cancelled native bearer").await;
+        let pty = runtime.state.lock().await.pty.clone();
+        // Hold the driver before launching any external process so the real
+        // spawn suspends after registration but before creating a PTY.
+        let _driver = pty.lock().await;
+        let actor = runtime.clone();
+        let task = tokio::task::spawn_local(async move {
+            // The RPC owner deliberately detaches admitted launches. Cancel the
+            // actual lifecycle task so its pending registration is dropped.
+            let mut state = LockedState::lock(&actor.state).await;
+            state
+                .spawn(
+                    &CallerPrincipal::human_root(),
+                    Start::Existing(ExecutorEntrance::Spawn(session)),
+                    SpawnRequest {
+                        program: "/bin/sh".into(),
+                        kind: ProcKind::Agent,
+                        ..Default::default()
+                    },
+                    &actor.socket,
+                    actor.now(),
+                )
+                .await
+        });
+        let (instance, digest, mut waiting) = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let state = runtime.state.lock().await;
+                let digest = state.pending_bearers.0.borrow().keys().next().copied();
+                if let Some(digest) = digest {
+                    let (activation, waiting) = state
+                        .pending_bearers
+                        .subscribe(&digest, runtime.now())
+                        .unwrap();
+                    break (activation.claims.instance, digest, waiting);
+                }
+                drop(state);
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("native spawn did not stage its bearer");
+        let state = runtime.state.lock().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!state.pending_bearers.0.borrow().contains_key(&digest));
+        assert!(!state.bearers.contains_key(&digest));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), waiting.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            state
+                .store
+                .load_binding(instance.proc_id)
+                .unwrap()
+                .is_none()
+        );
     });
 }

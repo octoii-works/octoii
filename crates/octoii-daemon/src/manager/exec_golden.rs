@@ -272,6 +272,32 @@ async fn exec_journey(journey: ExecJourney) {
             .await
             .unwrap();
         let human = CallerPrincipal::human_root();
+        {
+            let mut state = runtime.state.lock().await;
+            state.session_health.failed(
+                session,
+                &DaemonError::Store(StoreError::EpochFenced(FenceState::Unobserved)),
+                runtime.now(),
+            );
+            assert!(state.session_health.is_degraded(session));
+        }
+        let error = runtime
+            .recover_session_writer(&human, session)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DaemonError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
+            if holder == lease.holder && epoch == lease.epoch),
+            "{error:?}"
+        );
+        assert!(matches!(
+            *runtime
+                .observe_session_health(&human, session)
+                .await
+                .unwrap()
+                .borrow(),
+            octoii_protocol::rpc::SessionHealthView::FenceLost { .. }
+        ));
         let error = runtime
             .call(
                 &human,
@@ -291,24 +317,74 @@ async fn exec_journey(journey: ExecJourney) {
             if holder == lease.holder && epoch == lease.epoch),
             "{error:?}"
         );
-        let error = runtime
+        assert!(foreign_store.lease_time(&lease).await.is_ok());
+
+        let updated = SessionRecord {
+            title: "Renamed by the verified writer".into(),
+            ..session_row
+        };
+        let view = foreign_store.open_view(scope).await.unwrap();
+        foreign_store
+            .commit(
+                scope,
+                &lease,
+                Some(view.cursor()),
+                vec![WriteOp::Put {
+                    key: StoreKey::Meta.encode(),
+                    value: octoii_client::records::SESSION
+                        .encode(&updated)
+                        .unwrap()
+                        .into(),
+                    blobs: Vec::new(),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            runtime
+                .state
+                .lock()
+                .await
+                .kernel
+                .session(session)
+                .unwrap()
+                .title,
+            updated.title
+        );
+        tokio::time::timeout(Duration::from_secs(25), async {
+            loop {
+                match foreign_store.lease_time(&lease).await {
+                    Ok(now) => {
+                        tokio::time::sleep(Duration::from_millis(
+                            lease
+                                .expires_hlc
+                                .physical_ms
+                                .saturating_sub(now.physical_ms)
+                                .max(10),
+                        ))
+                        .await;
+                    }
+                    Err(StoreError::EpochFenced(FenceState::NoLease {
+                        observed_epoch: Some(epoch),
+                    })) if epoch == lease.epoch => break,
+                    result => panic!("foreign lease expiry did not verify: {result:?}"),
+                }
+            }
+        })
+        .await
+        .expect("foreign lease did not expire");
+        let recovered = runtime
             .recover_session_writer(&human, session)
             .await
-            .unwrap_err();
-        assert!(
-            matches!(error, DaemonError::Store(StoreError::EpochFenced(FenceState::Held { holder, epoch, .. }))
-            if holder == lease.holder && epoch == lease.epoch),
-            "{error:?}"
-        );
+            .unwrap();
         assert!(matches!(
-            *runtime
-                .observe_session_health(&human, session)
-                .await
-                .unwrap()
-                .borrow(),
-            octoii_protocol::rpc::SessionHealthView::FenceLost { .. }
+            recovered,
+            octoii_protocol::rpc::SessionHealthView::Healthy { lease_gen } if lease_gen > lease.epoch
         ));
-        assert!(foreign_store.lease_time(&lease).await.is_ok());
+        assert_eq!(
+            runtime.state.lock().await.kernel.session(session),
+            Some(&updated)
+        );
         return;
     }
     origin_store.write_session(&session_row).await.unwrap();

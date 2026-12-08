@@ -1,5 +1,6 @@
 use crate::error::DaemonError;
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
     ffi::OsString,
     io,
@@ -104,6 +105,8 @@ mod window_blocks;
 mod window_scenes;
 use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
+const BEARER_ACTIVATION_MS: u64 = 15_000;
+const MAX_PENDING_BEARER_WAITERS: usize = 16;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct ProcManager {
@@ -191,7 +194,7 @@ struct State {
     idle_since: BTreeMap<ProcInstance, u64>,
     entry_sources: EventHub,
     bearers: BTreeMap<[u8; 32], ProcClaims>,
-    pending_bearers: BTreeMap<[u8; 32], PendingBearer>,
+    pending_bearers: PendingBearers,
     viewers: BTreeMap<(ProcInstance, u64), ViewerGrant>,
     remote_terminals: BTreeMap<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
     next_viewer: u64,
@@ -241,10 +244,105 @@ impl DerefMut for LockedState<'_> {
     }
 }
 
+#[derive(Clone, Default)]
+struct PendingBearers(Rc<RefCell<BTreeMap<[u8; 32], PendingBearer>>>);
+
+struct BearerActivation {
+    claims: ProcClaims,
+    deadline_ms: u64,
+}
+
 struct PendingBearer {
-    instance: ProcInstance,
-    expires_ms: u64,
-    activated: watch::Sender<()>,
+    activation: Rc<BearerActivation>,
+    ready: watch::Sender<()>,
+}
+
+/// Owns the exact pending slot, independently of the manager lock. In
+/// particular a cancelled spawn can drop it while the State guard is held.
+struct PendingBearerRegistration {
+    registry: PendingBearers,
+    digest: [u8; 32],
+    activation: Rc<BearerActivation>,
+}
+
+impl Drop for PendingBearerRegistration {
+    fn drop(&mut self) {
+        self.registry.take(self);
+    }
+}
+
+impl PendingBearers {
+    fn register(
+        &self,
+        credential: &ProcCredentialRecord,
+        deadline_ms: u64,
+    ) -> Result<PendingBearerRegistration> {
+        let mut entries = self.0.borrow_mut();
+        if entries.contains_key(&credential.digest)
+            || entries
+                .values()
+                .any(|pending| pending.activation.claims.instance == credential.claims.instance)
+        {
+            return Err(GateError::AlreadyExists.into());
+        }
+        let activation = Rc::new(BearerActivation {
+            claims: credential.claims.clone(),
+            deadline_ms,
+        });
+        entries.insert(
+            credential.digest,
+            PendingBearer {
+                activation: activation.clone(),
+                ready: watch::channel(()).0,
+            },
+        );
+        Ok(PendingBearerRegistration {
+            registry: self.clone(),
+            digest: credential.digest,
+            activation,
+        })
+    }
+
+    fn subscribe(
+        &self,
+        digest: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<(Rc<BearerActivation>, watch::Receiver<()>)> {
+        let mut entries = self.0.borrow_mut();
+        let pending = entries.get(digest).ok_or(DaemonError::Unauthorized)?;
+        if pending.activation.deadline_ms <= now_ms {
+            entries.remove(digest);
+            return Err(GateError::Expired.into());
+        }
+        if pending.ready.receiver_count() >= MAX_PENDING_BEARER_WAITERS {
+            return Err(GateError::InvalidRequest(
+                "too many requests waiting for this process credential to activate".into(),
+            )
+            .into());
+        }
+        Ok((pending.activation.clone(), pending.ready.subscribe()))
+    }
+
+    fn take(&self, registration: &PendingBearerRegistration) -> Option<PendingBearer> {
+        let mut entries = self.0.borrow_mut();
+        let pending = entries.get(&registration.digest)?;
+        if !Rc::ptr_eq(&pending.activation, &registration.activation) {
+            return None;
+        }
+        entries.remove(&registration.digest)
+    }
+
+    fn cancel_instance(&self, instance: ProcInstance) {
+        self.0
+            .borrow_mut()
+            .retain(|_, pending| pending.activation.claims.instance != instance);
+    }
+
+    fn expire(&self, now_ms: u64) {
+        self.0
+            .borrow_mut()
+            .retain(|_, pending| pending.activation.deadline_ms > now_ms);
+    }
 }
 
 struct HeldTerminal {
@@ -253,6 +351,7 @@ struct HeldTerminal {
     pgid: i32,
     credential: Option<ProcCredentialRecord>,
     checkpoint_position: Option<(u64, u64)>,
+    credential_binding_write: std::sync::Weak<()>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -333,7 +432,7 @@ impl ProcManager {
                 idle_since: BTreeMap::new(),
                 entry_sources: EventHub::default(),
                 bearers: BTreeMap::new(),
-                pending_bearers: BTreeMap::new(),
+                pending_bearers: PendingBearers::default(),
                 viewers: BTreeMap::new(),
                 remote_terminals: BTreeMap::new(),
                 next_viewer: 1,
@@ -400,35 +499,40 @@ impl ProcManager {
             RpcCredential::Host(_) | RpcCredential::Window(_) => Err(DaemonError::Unauthorized),
             RpcCredential::Proc(token) => {
                 let digest = digest(token);
-                let (instance, expires_ms, mut activated) = {
+                let (registry, activation, mut ready) = {
                     let state = self.state.lock().await;
+                    let now = self.now();
                     if let Some(claims) = state.bearers.get(&digest) {
-                        return authenticated_claims(claims, self.now());
+                        return authenticated_claims(claims, now);
                     }
-                    let pending = state
-                        .pending_bearers
-                        .get(&digest)
-                        .ok_or(DaemonError::Unauthorized)?;
-                    (
-                        pending.instance,
-                        pending.expires_ms,
-                        pending.activated.subscribe(),
-                    )
+                    let registry = state.pending_bearers.clone();
+                    let (activation, ready) = registry.subscribe(&digest, now)?;
+                    (registry, activation, ready)
                 };
-                // An injected token can reach the socket before the PTY launch
-                // returns. Until its exact Running record is durable it has no
-                // Gate authority, and waiting must not hold the State guard.
-                tokio::select! {
-                    ready = activated.changed() => ready.map_err(|_| DaemonError::Unauthorized)?,
-                    _ = self.clock.sleep_until(expires_ms) => return Err(GateError::Expired.into()),
+                // Gate authority starts only after the exact Running record is durable.
+                let notified = tokio::select! {
+                    _ = self.clock.sleep_until(activation.deadline_ms) => None,
+                    result = ready.changed() => Some(result),
+                };
+                let now = self.now();
+                if now >= activation.deadline_ms {
+                    registry.expire(now);
+                    return Err(GateError::Expired.into());
                 }
+                notified
+                    .ok_or(GateError::Expired)?
+                    .map_err(|_| DaemonError::Unauthorized)?;
                 let state = self.state.lock().await;
+                let now = self.now();
+                if now >= activation.deadline_ms {
+                    return Err(GateError::Expired.into());
+                }
                 let claims = state
                     .bearers
                     .get(&digest)
-                    .filter(|claims| claims.instance == instance)
+                    .filter(|claims| **claims == activation.claims)
                     .ok_or(DaemonError::Unauthorized)?;
-                authenticated_claims(claims, self.now())
+                authenticated_claims(claims, now)
             }
         }
     }
@@ -1115,7 +1219,9 @@ impl ProcManager {
             }
             if let Some(terminal) = state.terms.get(&instance) {
                 let position = terminal.checkpoint_position();
-                if terminal.checkpoint_position != Some(position) {
+                if terminal.checkpoint_position != Some(position)
+                    && terminal.credential_binding_write.strong_count() == 0
+                {
                     checkpoints.push((
                         position,
                         state.store.binding_path(instance.proc_id),
@@ -1172,6 +1278,7 @@ impl ProcManager {
         let exec_exits = state.exec_exits.clone();
         let replicas = state.store.exec_replicas();
         state.bearers.retain(|_, claims| claims.expires_ms > now_ms);
+        state.pending_bearers.expire(self.now());
         if let Err(error) = state.refresh_index().await {
             tracing::debug!(%error, "entry index could not advance");
         }

@@ -468,7 +468,10 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn stage_bearer(&mut self, credential: &ProcCredentialRecord) -> Result<()> {
+    pub(super) fn stage_bearer(
+        &self,
+        credential: &ProcCredentialRecord,
+    ) -> Result<PendingBearerRegistration> {
         let instance = credential.claims.instance;
         let proc = self.kernel.proc(instance)?;
         if proc.session_id != credential.claims.session
@@ -477,25 +480,35 @@ impl State {
         {
             return Err(GateError::InvalidTransition.into());
         }
-        let digest = credential.digest;
-        if self.bearers.contains_key(&digest) || self.pending_bearers.contains_key(&digest) {
+        let now_ms = self.clock.now_ms();
+        if credential.claims.expires_ms <= now_ms {
+            return Err(GateError::Expired.into());
+        }
+        if self.bearers.contains_key(&credential.digest) {
             return Err(GateError::AlreadyExists.into());
         }
-        self.pending_bearers.insert(
-            digest,
-            PendingBearer {
-                instance: credential.claims.instance,
-                expires_ms: credential.claims.expires_ms,
-                activated: watch::channel(()).0,
-            },
-        );
-        Ok(())
+        self.pending_bearers.expire(now_ms);
+        self.pending_bearers.register(
+            credential,
+            credential
+                .claims
+                .expires_ms
+                .min(now_ms.saturating_add(BEARER_ACTIVATION_MS)),
+        )
     }
 
-    pub(super) fn activate_bearer(&mut self, credential: &ProcCredentialRecord) -> Result<()> {
-        let instance = credential.claims.instance;
+    pub(super) fn activate_bearer(
+        &mut self,
+        registration: &PendingBearerRegistration,
+    ) -> Result<()> {
+        let activation = &registration.activation;
+        if activation.deadline_ms <= self.clock.now_ms() {
+            self.pending_bearers.take(registration);
+            return Err(GateError::Expired.into());
+        }
+        let instance = activation.claims.instance;
         let proc = self.kernel.proc(instance)?;
-        if proc.session_id != credential.claims.session
+        if proc.session_id != activation.claims.session
             || proc.state != ProcState::Running
             || self.kernel.is_stopping(instance)
         {
@@ -503,18 +516,12 @@ impl State {
         }
         let pending = self
             .pending_bearers
-            .remove(&credential.digest)
-            .filter(|pending| pending.instance == instance)
+            .take(registration)
             .ok_or(GateError::StaleInstance)?;
         self.bearers
-            .insert(credential.digest, credential.claims.clone());
-        pending.activated.send_replace(());
+            .insert(registration.digest, activation.claims.clone());
+        pending.ready.send_replace(());
         Ok(())
-    }
-
-    fn cancel_pending_bearer(&mut self, instance: ProcInstance) {
-        self.pending_bearers
-            .retain(|_, pending| pending.instance != instance);
     }
 }
 
@@ -798,9 +805,10 @@ impl LockedState<'_> {
             } else {
                 make_injection(principal, &record, &request, socket, now_ms, &mut launch)?
             };
-            if let Some(credential) = &credential {
-                self.stage_bearer(credential)?;
-            }
+            let registration = credential
+                .as_ref()
+                .map(|credential| self.stage_bearer(credential))
+                .transpose()?;
             let pty = self.pty.clone();
             let spawned = self
                 .unlocked(async move {
@@ -844,10 +852,13 @@ impl LockedState<'_> {
                 handle,
                 binding: state,
                 pgid: info.identity.pgid,
-                credential,
+                credential: None,
                 checkpoint_position: None,
+                credential_binding_write: std::sync::Weak::new(),
             };
             let position = terminal.checkpoint_position();
+            // Keep enough identity to recover the PTY even if launch is
+            // interrupted. A pending credential must never be recovered.
             let mut binding = terminal.binding_record();
             let handle = terminal.handle.clone();
             let path = self.store.binding_path(instance.proc_id);
@@ -864,15 +875,32 @@ impl LockedState<'_> {
             next.complete_start(instance, admission, self.clock.now_ms())?;
             self.publish(&old, next).await?;
             terminal.checkpoint_position = Some(position);
-            if let Some(credential) = &terminal.credential {
-                self.activate_bearer(credential)?;
-            }
+            let credential_binding = if let Some(registration) = &registration {
+                self.activate_bearer(registration)?;
+                terminal.credential = credential;
+                let write = Arc::new(());
+                terminal.credential_binding_write = Arc::downgrade(&write);
+                Some((write, terminal.binding_record()))
+            } else {
+                None
+            };
             let handle = terminal.handle.clone();
             self.terms.insert(instance, terminal);
             let now_ms = self.clock.now_ms();
             self.track_terminal(instance, events, now_ms);
             orphan = None;
             failure_state = Some(ProcState::Running);
+            if let Some((write, mut binding)) = credential_binding {
+                let path = self.store.binding_path(instance.proc_id);
+                let handle = handle.clone();
+                self.unlocked(tokio::task::spawn_blocking(move || {
+                    let _write = write;
+                    binding.parser = handle.checkpoint();
+                    StateStore::write_binding_at(&path, &binding)
+                }))
+                .await
+                .map_err(host_error)??;
+            }
             if let Some(input) = &request.initial_input {
                 let receipt = self.unlocked(deliver(&handle, input)).await;
                 if !receipt.is_ok_and(|receipt| receipt == SendReceipt::Written) {
@@ -892,7 +920,6 @@ impl LockedState<'_> {
         if let Err(error) = &result
             && failure_state != Some(ProcState::Running)
         {
-            self.cancel_pending_bearer(instance);
             let final_state = match orphan {
                 Some(handle) => match self
                     .unlocked(handle.kill(
@@ -1361,10 +1388,15 @@ impl LockedState<'_> {
         {
             return Err(GateError::Stopping.into());
         }
-        self.publish(&old, next).await?;
+        let publication = self.publish(&old, next).await;
+        for &instance in &accepted {
+            if self.kernel.is_stopping(instance) {
+                self.pending_bearers.cancel_instance(instance);
+            }
+        }
+        publication?;
         let mut jobs = Vec::new();
         for instance in accepted {
-            self.cancel_pending_bearer(instance);
             self.local_stops.insert(instance);
             self.bearers.retain(|_, claims| claims.instance != instance);
             let structured = self.structured.remove(&instance);
@@ -2052,6 +2084,7 @@ impl State {
                 pgid: binding.pgid,
                 credential: binding.credential,
                 checkpoint_position: None,
+                credential_binding_write: std::sync::Weak::new(),
             },
         );
         self.track_terminal(instance, events, now_ms);

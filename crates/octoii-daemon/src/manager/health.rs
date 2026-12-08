@@ -1,5 +1,7 @@
 //! Write admission and retry timing for each locally owned Session.
 
+use std::{cell::RefCell, collections::BTreeSet};
+
 use crate::error::DaemonError;
 use octoii_protocol::rpc::SessionHealthView;
 use octoii_storage::{FenceState, StoreError};
@@ -51,7 +53,85 @@ pub(super) struct SessionHealthTable {
     writer: [u8; 32],
     rows: BTreeMap<SessionId, SessionHealth>,
     streams: BTreeMap<SessionId, watch::Sender<SessionHealthView>>,
-    recovering: std::collections::BTreeSet<SessionId>,
+    recovering: Rc<RefCell<BTreeSet<SessionId>>>,
+}
+
+struct RecoveryPermit {
+    session: SessionId,
+    recovering: Rc<RefCell<BTreeSet<SessionId>>>,
+}
+
+impl Drop for RecoveryPermit {
+    fn drop(&mut self) {
+        self.recovering.borrow_mut().remove(&self.session);
+    }
+}
+
+struct RecoverySnapshot {
+    session: SessionId,
+    row: Option<SessionRecord>,
+    expected: SessionHealth,
+    workspaces: BTreeMap<WorkspaceId, WorkspaceRegistration>,
+}
+
+impl RecoverySnapshot {
+    fn new(
+        kernel: &Kernel,
+        session: SessionId,
+        row: Option<SessionRecord>,
+        expected: SessionHealth,
+    ) -> Self {
+        let workspace =
+            |registration: &WorkspaceRegistration| (registration.id, registration.clone());
+        // Catalog recovery may discover a Session whose local row has not been installed.
+        let workspaces = match &row {
+            Some(row) => kernel
+                .workspace(row.workspace)
+                .into_iter()
+                .map(workspace)
+                .collect(),
+            None => kernel.workspaces().map(workspace).collect(),
+        };
+        Self {
+            session,
+            row,
+            expected,
+            workspaces,
+        }
+    }
+
+    fn check_current(&self, kernel: &Kernel, health: &SessionHealthTable) -> Result<()> {
+        if health.rows.get(&self.session) != Some(&self.expected)
+            || kernel.session(self.session) != self.row.as_ref()
+            || self
+                .row
+                .as_ref()
+                .is_some_and(|row| !self.workspace_matches(kernel, row.workspace))
+        {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        Ok(())
+    }
+
+    fn check_canonical(&self, kernel: &Kernel, canonical: &SessionRecord) -> Result<()> {
+        // The verified head can update metadata for the same Session and Workspace.
+        if canonical.id != self.session
+            || self
+                .row
+                .as_ref()
+                .is_some_and(|row| row.workspace != canonical.workspace)
+            || !self.workspace_matches(kernel, canonical.workspace)
+        {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        Ok(())
+    }
+
+    fn workspace_matches(&self, kernel: &Kernel, id: WorkspaceId) -> bool {
+        self.workspaces
+            .get(&id)
+            .is_some_and(|workspace| kernel.workspace(id) == Some(workspace))
+    }
 }
 
 pub(super) struct LocalOutcome {
@@ -160,12 +240,26 @@ impl SessionHealthTable {
         self.replace(session, health);
     }
 
+    fn begin_recovery(&self, session: SessionId) -> Result<RecoveryPermit> {
+        if !self.recovering.borrow_mut().insert(session) {
+            return Err(StoreError::Transient {
+                detail: "Session write recovery is already in progress".into(),
+            }
+            .into());
+        }
+        Ok(RecoveryPermit {
+            session,
+            recovering: self.recovering.clone(),
+        })
+    }
+
     pub(super) fn retry_due(&self, now: u64) -> Vec<SessionId> {
+        let recovering = self.recovering.borrow();
         self.rows
             .iter()
             .filter_map(|(&session, health)| match health {
                 SessionHealth::Degraded { next_retry_ms, .. }
-                    if *next_retry_ms <= now && !self.recovering.contains(&session) =>
+                    if *next_retry_ms <= now && !recovering.contains(&session) =>
                 {
                     Some(session)
                 }
@@ -287,8 +381,6 @@ impl LockedState<'_> {
             }
             if let Err(error) = self.recover_session(session, row, expected, false).await {
                 tracing::debug!(%session, %error, "Session write recovery deferred");
-                let now = self.clock.now_ms();
-                self.session_health.failed(session, &error, now);
             }
         }
     }
@@ -300,34 +392,36 @@ impl LockedState<'_> {
         expected: SessionHealth,
         explicit: bool,
     ) -> Result<SessionHealthView> {
-        let workspace = row
-            .as_ref()
-            .and_then(|row| self.kernel.workspace(row.workspace))
-            .cloned();
-        let store = self.store.prepare_session_store(session)?;
-        if !self.session_health.recovering.insert(session) {
-            return Err(GateError::Stopping.into());
+        let _permit = self.session_health.begin_recovery(session)?;
+        let snapshot = RecoverySnapshot::new(&self.kernel, session, row, expected);
+        let recovered = match self.store.prepare_session_store(session) {
+            Ok(store) => {
+                self.unlocked(async move {
+                    tokio::time::timeout(Duration::from_secs(5), store.recover_procs())
+                        .await
+                        .map_err(|_| StoreError::Transient {
+                            detail: "Session write recovery timed out".into(),
+                        })?
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
+
+        snapshot.check_current(&self.kernel, &self.session_health)?;
+        if let Some(row) = &snapshot.row {
+            self.ensure_workspace_writer(row.workspace)?;
         }
-        let recovered = self
-            .unlocked(async move {
-                tokio::time::timeout(Duration::from_secs(5), store.recover_procs())
-                    .await
-                    .map_err(|_| octoii_storage::StoreError::Transient {
-                        detail: "Session write recovery timed out".into(),
-                    })?
-            })
-            .await;
-        self.session_health.recovering.remove(&session);
-        let (canonical_row, procs, generation) = recovered?;
-        if self.session_health.rows.get(&session) != Some(&expected)
-            || self.kernel.session(session) != row.as_ref()
-            || workspace
-                .as_ref()
-                .is_some_and(|workspace| self.kernel.workspace(workspace.id) != Some(workspace))
-            || row.as_ref().is_some_and(|row| row != &canonical_row)
-        {
-            return Err(GateError::StaleWorkspace.into());
-        }
+
+        let (canonical_row, procs, generation) = match recovered {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                let now = self.clock.now_ms();
+                self.session_health.failed(session, &error, now);
+                return Err(error);
+            }
+        };
+        snapshot.check_canonical(&self.kernel, &canonical_row)?;
         self.ensure_workspace_writer(canonical_row.workspace)?;
         let old = self.kernel.snapshot();
         let mut next = old.clone();
@@ -465,5 +559,231 @@ mod tests {
         assert!(health.check(first).is_err());
         assert!(health.check(second).is_ok());
         assert!(health.retry_due(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn canonical_title_may_change_while_the_local_scope_is_unchanged() {
+        let session = SessionId([1; 16]);
+        let workspace = WorkspaceId([2; 16]);
+        let other = WorkspaceId([3; 16]);
+        let registration = |id, root: &str, inode| WorkspaceRegistration {
+            id,
+            root: root.into(),
+            generation: 1,
+            identity: octoii_core::WorkspaceIdentity { device: 1, inode },
+        };
+        let previous = SessionRecord {
+            id: session,
+            workspace,
+            title: "Cached title".into(),
+            created_ms: 1,
+        };
+        let mut kernel_rows = Kernel::new(octoii_core::HostId([4; 32])).snapshot();
+        kernel_rows
+            .workspaces
+            .push(registration(workspace, "/current", 1));
+        kernel_rows
+            .workspaces
+            .push(registration(other, "/other", 2));
+        kernel_rows.sessions.push(previous.clone());
+        let kernel = Kernel::rehydrate(kernel_rows.clone()).unwrap();
+
+        let mut health = SessionHealthTable::new([4; 32]);
+        let unobserved = DaemonError::Store(StoreError::EpochFenced(FenceState::Unobserved));
+        health.failed(session, &unobserved, 10);
+        let snapshot = RecoverySnapshot::new(
+            &kernel,
+            session,
+            Some(previous.clone()),
+            health.rows[&session].clone(),
+        );
+        let canonical = SessionRecord {
+            title: "Verified foreign title".into(),
+            ..previous
+        };
+        assert!(snapshot.check_current(&kernel, &health).is_ok());
+        assert!(snapshot.check_canonical(&kernel, &canonical).is_ok());
+
+        let changed_binding = SessionRecord {
+            workspace: other,
+            ..canonical.clone()
+        };
+        assert!(matches!(
+            snapshot.check_canonical(&kernel, &changed_binding),
+            Err(DaemonError::Gate(GateError::StaleWorkspace)),
+        ));
+
+        let mut changed_local = kernel_rows.clone();
+        changed_local.sessions[0].title = "Local metadata changed while waiting".into();
+        assert!(matches!(
+            snapshot.check_current(&Kernel::rehydrate(changed_local).unwrap(), &health),
+            Err(DaemonError::Gate(GateError::StaleWorkspace)),
+        ));
+
+        kernel_rows.workspaces[0].generation += 1;
+        let relocated = Kernel::rehydrate(kernel_rows).unwrap();
+        assert!(matches!(
+            snapshot.check_current(&relocated, &health),
+            Err(DaemonError::Gate(GateError::StaleWorkspace)),
+        ));
+        assert!(matches!(
+            snapshot.check_canonical(&relocated, &canonical),
+            Err(DaemonError::Gate(GateError::StaleWorkspace)),
+        ));
+    }
+
+    #[test]
+    fn observed_foreign_fence_promotes_unobserved_before_retry_and_sticks() {
+        let session = SessionId([1; 16]);
+        let mut health = SessionHealthTable::new([4; 32]);
+        let mut updates = health.observe(session);
+        let unobserved = DaemonError::Store(StoreError::EpochFenced(FenceState::Unobserved));
+        health.failed(session, &unobserved, 10);
+        assert_eq!(
+            *updates.borrow_and_update(),
+            SessionHealthView::Degraded {
+                since_ms: 10,
+                attempts: 0,
+                next_retry_ms: 1_010,
+            }
+        );
+
+        let foreign = StoreError::EpochFenced(FenceState::Held {
+            holder: HostId([5; 32]),
+            epoch: 7,
+            expires_hlc: HlcTimestamp {
+                physical_ms: 20_000,
+                logical: 0,
+                node_id: 0,
+            },
+        });
+        health.failed(session, &DaemonError::Store(foreign.clone()), 20);
+        assert_eq!(
+            *updates.borrow_and_update(),
+            SessionHealthView::FenceLost { observed_at_ms: 20 }
+        );
+
+        health.failed(session, &unobserved, 32_000);
+        health.healthy(session, 8);
+        assert!(
+            matches!(health.check(session), Err(DaemonError::Store(error)) if error == foreign)
+        );
+        assert!(!updates.has_changed().unwrap());
+        assert!(health.retry_due(u64::MAX).is_empty());
+    }
+
+    #[test]
+    fn cancelling_recovery_releases_only_its_session_permit() {
+        super::super::test_hub::run_native_fixture(|| async {
+            let profile_path = tempfile::tempdir().unwrap();
+            let checkout = tempfile::tempdir().unwrap();
+            let profile = crate::LocalProfile::init(profile_path.path())
+                .await
+                .unwrap();
+            let runtime = Rc::new(
+                ProcManager::open(&profile, profile_path.path().join("fixture.sock"), None)
+                    .await
+                    .unwrap(),
+            );
+            let human = CallerPrincipal::human_root();
+            let SyscallReply::Workspace(workspace) = runtime
+                .call(
+                    &human,
+                    Syscall::WorkspaceRegister {
+                        path: checkout.path().to_owned(),
+                        id: None,
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected Workspace");
+            };
+            let mut ids = Vec::new();
+            for title in ["Cancelled recovery", "Independent recovery"] {
+                let SyscallReply::Session(row) = runtime
+                    .call(
+                        &human,
+                        Syscall::SessionCreate {
+                            workspace: workspace.id,
+                            title: title.into(),
+                        },
+                    )
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected Session");
+                };
+                ids.push(row.id);
+            }
+            let [session, other] = ids.try_into().expect("two Sessions");
+            let other_permit = {
+                let mut state = runtime.state.lock().await;
+                let unobserved =
+                    DaemonError::Store(StoreError::EpochFenced(FenceState::Unobserved));
+                state.session_health.failed(session, &unobserved, 1);
+                state.session_health.failed(other, &unobserved, 1);
+                state.session_health.begin_recovery(other).unwrap()
+            };
+
+            let (started, waiting) = tokio::sync::oneshot::channel();
+            let state = runtime.state.clone();
+            let recovering = tokio::task::spawn_local(async move {
+                let mut state = LockedState::lock(&state).await;
+                let _permit = state.session_health.begin_recovery(session).unwrap();
+                state
+                    .unlocked(async move {
+                        started.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    })
+                    .await;
+            });
+            waiting.await.unwrap();
+
+            assert!(matches!(
+                runtime.recover_session_writer(&human, session).await,
+                Err(DaemonError::Store(StoreError::Transient { .. })),
+            ));
+            {
+                let state = runtime.state.lock().await;
+                assert!(state.session_health.retry_due(u64::MAX).is_empty());
+                assert!(matches!(
+                    state.session_health.check(session),
+                    Err(DaemonError::Store(StoreError::EpochFenced(
+                        FenceState::Unobserved
+                    ))),
+                ));
+            }
+
+            recovering.abort();
+            assert!(recovering.await.unwrap_err().is_cancelled());
+            assert_eq!(
+                runtime
+                    .state
+                    .lock()
+                    .await
+                    .session_health
+                    .retry_due(u64::MAX),
+                [session]
+            );
+            assert!(matches!(
+                runtime.recover_session_writer(&human, session).await,
+                Ok(SessionHealthView::Healthy { .. }),
+            ));
+            assert!(matches!(
+                runtime.recover_session_writer(&human, other).await,
+                Err(DaemonError::Store(StoreError::Transient { .. })),
+            ));
+            drop(other_permit);
+            assert_eq!(
+                runtime
+                    .state
+                    .lock()
+                    .await
+                    .session_health
+                    .retry_due(u64::MAX),
+                [other]
+            );
+        });
     }
 }
