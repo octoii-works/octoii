@@ -185,30 +185,27 @@ pub enum EnvelopeKind {
   - 父 → 子默认 `ContextMode::Fresh` + 结构化 `Brief`（目标、验收标准、约束、只读文件/Artifact 指针）；仅在显式需要延续上下文时使用 `ContextMode::Fork`；
   - 彻底放弃隐式猜测裁剪跨 Provider 全量历史的重型 `ContextHandoff` 引擎。
 
-### 4.2 Worktree 四步交付闭环
+### 4.2 Worktree 极简三步租约闭环（内核只管租约，不管合并）
 
 ```text
-Acquire（基于父 HEAD 原子建 worktree）
+Acquire（基于父 HEAD 原子建 worktree 与临时分支 octoii/wt/<id>）
    │
    ▼
-Execute（子 Proc 在隔离目录内编码、测试、可选本地 commit）
+Execute（子 Proc 在隔离目录内编码、测试、本地 commit）
    │
    ▼
 Deliver（子结束时内核自动采集 WorktreeDelivery 附入父 Mailbox）
-   │   • branch / base_commit / head_commit / dirty_files / diff_stat
+   │   • branch / worktree_path / base_commit / head_commit / dirty_files / diff_stat
    │   • 完整 patch 落盘为 ArtifactRef
    ▼
-Settle（合入权永远归父或人类：workspace.merge / workspace.discard → 自动回收目录与租约）
+Reclaim（合入与冲突裁决完全交给父 Agent 或人类原生 git 处理；
+         内核仅在 proc.stop / Session 清理 / 空闲 TTL 时自动回收 worktree 目录与租约）
 ```
 
-- **并行合入与冲突裁决规则**：
-  - 提供唯一结算命令对 `workspace.merge { child, dry_run?: bool, strategy?: FastForward | ThreeWay | Squash }` 与 `workspace.discard { child }`（仅父 `Proc` 或人类可调用，过 `Gate` 校验）；
-  - `dry_run: true` 在临时索引预检是否可无冲突合入并返回冲突文件列表，零污染父工作区；
-  - 无冲突时原子合入父分支并自动执行 `git worktree remove --force` 与临时分支清理；
-  - **遇冲突绝不破坏父工作区、绝不让子在隔离目录盲改**：直接返回结构化 `{ conflicted_files, base_commit, child_commit, diff_artifact }`，由父 Agent（或父专门派出的 `resolver` 子 `Proc`）在父分支干净裁决冲突后，再调 `workspace.discard(child)` 释放租约。
+- **明确边界**：内核**不提供** `workspace.merge` / `workspace.discard` 包装层，也不重复造一套 `git merge` 冲突预检机。父 Agent 收到 `WorktreeDelivery` 中的 `branch` 与 `diff_stat` 后，直接使用原生 `git diff` / `git merge` / `git cherry-pick` 自行决定合入方式与冲突裁决；
 - **自动清理防泄漏**：
-  - 子 `Proc` 失败、被 `stop` 取消、或产出零改动且超过 `idle_ttl_secs` 时，内核自动执行 `git worktree remove --force` 与临时分支清理；
-  - 有未合入改动的 worktree 保留到父或人类显式 `Settle`（或整棵 Session 归档/清理）后回收。
+  - 子 `Proc` 失败、被 `stop` 取消、或产出零改动时，内核立即执行 `git worktree remove --force` 与临时分支清理；
+  - 有产出的 worktree 保留到父或人类完成处理（`proc.stop` / Session 归档 / `idle_ttl_secs` 到期）后由内核兜底回收，避免孤儿目录泄漏。
 
 ---
 
@@ -216,7 +213,7 @@ Settle（合入权永远归父或人类：workspace.merge / workspace.discard �
 
 ### 5.1 权限单调不增（Monotonic Attenuation + 锁内复核）
 
-在 `KernelTransaction` 事务锁内对每一次 `proc.spawn`、`proc.send`、`proc.stop` 强制执行 4 条硬不变量：
+在 `KernelTransaction` 事务锁内对每一次 `proc.spawn`、`proc.send`、`proc.stop` 强制执行 6 条硬不变量：
 
 1. **访问级别不增**：`child.access_mode <= parent.access_mode`（`ReadOnly < Ask < Auto < Full`）；若未显式指定且 `inherit_access == true`，继承父级并向下对齐到目标驱动支持的上界。
 2. **工作模式不增**：父为 `WorkMode::Plan` 时，子不可提权为 `WorkMode::Execute`。
@@ -277,8 +274,6 @@ pub struct OrchestrationDriverCaps {
 | `proc.inspect` | `{ target, include_mailbox?: bool, tail_lines?: usize }` | `{ record, latest_summary, artifacts, worktree_delivery? }` |
 | `proc.stop` | `{ target, cascade?: bool, reason? }` | `{ stopped: Vec<ProcInstance> }` |
 
-> 注：Worktree 结算复用同一 `CommandRegistry` 暴露极简命令对 `workspace.merge`（含 `dry_run` 冲突预检）与 `workspace.discard`，不引入独立工作区子引擎。
-
 ### 7.2 零内核扩展组合 5 种高频编排范式
 
 | 编排范式 | 如何用 5 个原语组合（零新增内核引擎） |
@@ -319,7 +314,7 @@ pub struct OrchestrationDriverCaps {
 
 - **Phase O1（L0 纯内核）**：在 `octoii-core` 实现 `ProcState::Waiting`、`MailboxEnvelope`、权限单调衰减扩展、`assert_stoppable` 与 `StateVerifier` 校验；补全纯确定性单元测试。
 - **Phase O2（L0/L1 协议与存储）**：在 `octoii-protocol` 与 `octoii-storage` 落盘版本化 `Mailbox` / `WorktreeLease` 键空间与 5 原语 DTO。
-- **Phase O3（L2 Daemon 调度与隔离）**：在 `octoii-daemon` 实现 `MailboxScheduler`（批量合并唤醒 + 读即 Ack）、`Question` 自动冒泡、`Approval` 穿透、`WorktreeManager` 四步闭环与重启 `ChildInterrupted` 恢复。
+- **Phase O3（L2 Daemon 调度与隔离）**：在 `octoii-daemon` 实现 `MailboxScheduler`（批量合并唤醒 + 读即 Ack）、`Question` 自动冒泡、`Approval` 穿透、`WorktreeManager` 租约闭环（建/交/回收）与重启 `ChildInterrupted` 恢复。
 - **Phase O4（表面整合与安全黄金测试）**：将 5 原语接入 RFC-0012 `CommandRegistry` 四向投影，并补充端到端安全与编排黄金测试（并行 Fan-Out 合并唤醒、Coder↔Reviewer 闭环、Swarm 兄弟通信、低权父无法杀提权子、Approval 绝不可代批、重启恢复无孤儿 worktree）。
 
 **每阶段验收门禁**：
@@ -338,4 +333,4 @@ UI 层绝不持有编排状态机，只消费 `octoii-protocol` 推送的进程�
 
 1. **主会话流默认折叠进程树**：`Attached` / `Detached` 子 `Proc` 默认以紧凑单行状态条挂在父 Turn 下方（展示角色名、运行态/耗时与 `Worktree` 标识），点击后在侧栏或详情抽屉展开完整日志与 `Artifact`，不把子 Agent 几万字工具调用刷进主聊天流。
 2. **高危阻塞穿透浮卡**：任意深度的子 `Proc` 进入 `Blocked(Approval | Secret | NeedsHandoff)` 时，在当前会话流顶部与底部输入区上方穿透弹出带路径面包的审批/接管卡片（例如 `root → coder-1 · Approval`），用户一键处理后子 `Proc` 立即恢复。
-3. **Worktree 交付自然收口**：子 `Proc` 完成后以紧凑 diff 统计卡（`+142 / -28 · 4 files`）附着在父汇总消息下，支持一键查看 patch、合入（`workspace.merge`）或丢弃（`workspace.discard`）。
+3. **Worktree 交付自然收口**：子 `Proc` 完成后以紧凑 diff 统计卡（`+142 / -28 · 4 files · octoii/wt/a1b2`）附着在父汇总消息下，支持一键展开完整 patch（合并与冲突裁决由父 Agent 或用户直接按原生 git 处理）。
