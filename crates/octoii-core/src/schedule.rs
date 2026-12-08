@@ -98,14 +98,7 @@ pub struct Schedule {
     pub trigger: Trigger,
     pub target: ScheduleTarget,
     pub policy: SchedulePolicy,
-    pub source: ScheduleSource,
     pub enabled: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ScheduleSource {
-    User,
-    Script { id: String },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

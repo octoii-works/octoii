@@ -39,7 +39,7 @@ use hub_endpoints::HubEndpoints;
 
 mod approvals;
 mod schedules;
-pub(crate) use schedules::{ActiveScheduleRun, SESSION_SCHEDULE_LIMIT, StoredSchedule};
+pub(crate) use schedules::{ActiveScheduleRun, StoredSchedule};
 mod artifacts;
 mod browser_evidence;
 pub(crate) use browser_evidence::CaptureProvenance;

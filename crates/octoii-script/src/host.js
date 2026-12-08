@@ -168,7 +168,7 @@
       if (signal !== undefined && !controller) throw new TypeError("Tool signal must be an AbortSignal");
       if (controller?.aborted) return PromiseType.reject(controller.reason);
       if (active?.cancelled) return PromiseType.reject(abortError());
-      const [promise, nativeCancel] = nativeTool(argument, new ErrorType().stack);
+      const [promise, nativeCancel] = nativeTool(argument);
       const branch = record();
       let pending = true;
       function cancel() { if (pending) nativeCancel(); }

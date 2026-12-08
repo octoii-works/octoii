@@ -38,7 +38,6 @@ const FUNCTIONS: &[&str] = &[
     "peer.request",
     "memory.request",
     "schedule.request",
-    "script.edit",
     "session.list",
     "session.read",
     "view.open",
@@ -47,7 +46,7 @@ const FUNCTIONS: &[&str] = &[
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.browser.open, tools.browser.observe, tools.browser.act, tools.browser.close, tools.browser.list, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request, tools.schedule.request, tools.script.edit and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.browser.open, tools.browser.observe, tools.browser.act, tools.browser.close, tools.browser.list, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request, tools.schedule.request and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -227,19 +226,6 @@ impl ToolGateway {
             "schedule.request" => Syscall::Schedule {
                 request: serde_json::from_str(args).map_err(host_error)?,
             },
-            "script.edit" => {
-                #[derive(Deserialize)]
-                #[serde(deny_unknown_fields)]
-                struct Edit {
-                    path: String,
-                    contents: Option<String>,
-                }
-                let edit: Edit = serde_json::from_str(args).map_err(host_error)?;
-                Syscall::ScriptEdit {
-                    path: edit.path,
-                    contents: edit.contents,
-                }
-            }
             _ => {
                 return serde_json::to_string(&self.dispatch_proc_tool(function, args).await?)
                     .map_err(host_error);

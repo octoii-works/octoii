@@ -3,7 +3,7 @@ use octoii_core::schedule::{ScheduleId, ScheduleRun, ScheduleRunStatus, Schedule
 use super::*;
 use octoii_storage::{codec::tags, keys::SCHEDULE_PREFIX};
 
-pub(crate) const SESSION_SCHEDULE_LIMIT: usize = 64;
+const SESSION_SCHEDULE_LIMIT: usize = 64;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StoredSchedule {
@@ -11,8 +11,6 @@ pub(crate) struct StoredSchedule {
     pub(crate) owner: Option<ProcInstance>,
     pub(crate) anchor: Option<ProcInstance>,
     pub(crate) checkout_generation: u64,
-    pub(crate) graph: Option<[u8; 32]>,
-    pub(crate) hidden: bool,
     pub(crate) last_admitted_ms: Option<u64>,
     pub(crate) active: Option<ActiveScheduleRun>,
     pub(crate) queued: Option<(u64, bool)>,
@@ -22,6 +20,7 @@ pub(crate) struct StoredSchedule {
 
 impl VersionedRecord for StoredSchedule {
     const SCHEMA_TAG: u16 = tags::SCHEDULE;
+    const CURRENT_VERSION: u16 = 2;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -104,65 +103,6 @@ impl StateStore {
             }
             self.append_entries(proc, None, &[entry], &view, &mut writes)
                 .await?;
-        }
-        self.volumes
-            .commit(volume, &lease, Some(view.cursor()), writes)
-            .await?;
-        Ok(())
-    }
-
-    pub(crate) async fn replace_declared_schedules(
-        &self,
-        session: SessionId,
-        changes: &[(Option<StoredSchedule>, Option<StoredSchedule>)],
-    ) -> Result<()> {
-        if changes.is_empty() {
-            return Ok(());
-        }
-        let volume = Volume::Session(session.0);
-        let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
-        let view = self.volumes.open_view(volume).await?;
-        let mut resulting: std::collections::BTreeSet<_> = scan_schedules(&view, session)
-            .await?
-            .into_iter()
-            .map(|row| row.view.schedule.id)
-            .collect();
-        let mut writes = Vec::new();
-        for (previous, next) in changes {
-            if previous
-                .iter()
-                .chain(next.iter())
-                .any(|row| row.view.schedule.session != session)
-            {
-                return Err(invalid_store("script schedule belongs to another Session"));
-            }
-            if let Some(active) = previous.as_ref().and_then(|row| row.active)
-                && active.run.status == ScheduleRunStatus::Queued
-                && next
-                    .as_ref()
-                    .and_then(|row| row.active)
-                    .map(|run| run.run.id)
-                    != Some(active.run.id)
-            {
-                writes.push(WriteOp::Delete {
-                    key: StoreKey::Alarm(active.run.id.0).encode(),
-                });
-                writes.push(WriteOp::Delete {
-                    key: StoreKey::ReadyDelivery(active.run.id.0).encode(),
-                });
-            }
-            schedule_ops(previous.as_ref(), next.as_ref(), &mut writes)?;
-            if let Some(next) = next {
-                resulting.insert(next.view.schedule.id);
-            } else if let Some(previous) = previous {
-                resulting.remove(&previous.view.schedule.id);
-            }
-        }
-        if resulting.len() > SESSION_SCHEDULE_LIMIT {
-            return Err(octoii_core::GateError::InvalidRequest(
-                "Session schedule limit reached".into(),
-            )
-            .into());
         }
         self.volumes
             .commit(volume, &lease, Some(view.cursor()), writes)

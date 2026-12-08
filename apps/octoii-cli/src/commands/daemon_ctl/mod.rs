@@ -49,11 +49,20 @@ enum DaemonCommand {
     },
 }
 
+fn managed_invocation() -> bool {
+    [
+        "OCTOII_SOCK",
+        "OCTOII_TOKEN",
+        "OCTOII_PROC_ID",
+        "OCTOII_SESSION_ID",
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some())
+}
+
 impl DaemonArgs {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
-        if !matches!(&self.command, DaemonCommand::Status)
-            && crate::commands::config::managed_invocation()
-        {
+        if !matches!(&self.command, DaemonCommand::Status) && managed_invocation() {
             return Err(octoii_core::GateError::Unauthorized.into());
         }
         match self.command {

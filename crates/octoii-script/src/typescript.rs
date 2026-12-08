@@ -7,16 +7,15 @@ use swc_common::{
 };
 use swc_ts_fast_strip::{Options, operate};
 
-use crate::{EntryPoint, Thrown};
+use crate::Thrown;
 
 const OPEN: &str = "(async () => {";
 const CLOSE: &str = "\n})";
+const FILENAME: &str = "script.js";
 
 struct Diagnostics {
     source_map: Lrc<SourceMap>,
     first: Rc<RefCell<Option<Thrown>>>,
-    filename: String,
-    first_column_offset: usize,
 }
 
 impl Emitter for Diagnostics {
@@ -31,13 +30,9 @@ impl Emitter for Diagnostics {
             .filter(|span| !span.is_dummy())
             .map(|span| {
                 let location = self.source_map.lookup_char_pos(span.lo());
-                let offset = if location.line == 1 {
-                    self.first_column_offset
-                } else {
-                    0
-                };
+                let offset = if location.line == 1 { OPEN.len() } else { 0 };
                 let column = location.col.0.saturating_sub(offset) + 1;
-                format!("    at {}:{}:{column}\n", self.filename, location.line)
+                format!("    at {FILENAME}:{}:{column}\n", location.line)
             })
             .unwrap_or_default();
         *first = Some(Thrown {
@@ -49,7 +44,7 @@ impl Emitter for Diagnostics {
     }
 }
 
-pub(crate) fn strip(source: &str, entry: EntryPoint, filename: &str) -> Result<String, Thrown> {
+pub(crate) fn strip(source: &str) -> Result<String, Thrown> {
     if source.len() > 1024 * 1024 {
         return Err(Thrown {
             name: "SyntaxError".into(),
@@ -58,12 +53,7 @@ pub(crate) fn strip(source: &str, entry: EntryPoint, filename: &str) -> Result<S
             tool_error: None,
         });
     }
-    let body = entry == EntryPoint::AsyncBody;
-    let input = if body {
-        format!("{OPEN}{source}{CLOSE}")
-    } else {
-        source.to_owned()
-    };
+    let input = format!("{OPEN}{source}{CLOSE}");
     let source_map = Lrc::new(SourceMap::default());
     let first = Rc::new(RefCell::new(None));
     let handler = Handler::with_emitter(
@@ -72,13 +62,11 @@ pub(crate) fn strip(source: &str, entry: EntryPoint, filename: &str) -> Result<S
         Box::new(Diagnostics {
             source_map: source_map.clone(),
             first: first.clone(),
-            filename: filename.into(),
-            first_column_offset: if body { OPEN.len() } else { 0 },
         }),
     );
     let options = Options {
-        module: Some(!body),
-        filename: Some(filename.into()),
+        module: Some(false),
+        filename: Some(FILENAME.into()),
         deprecated_ts_module_as_error: Some(true),
         ..Options::default()
     };
@@ -92,9 +80,6 @@ pub(crate) fn strip(source: &str, entry: EntryPoint, filename: &str) -> Result<S
             })
         })?
         .code;
-    if !body {
-        return Ok(output);
-    }
     output
         .strip_prefix(OPEN)
         .and_then(|output| output.strip_suffix(CLOSE))

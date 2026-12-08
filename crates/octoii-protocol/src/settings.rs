@@ -154,7 +154,6 @@ pub struct SettingsStatus {
     pub peers: Option<Vec<PeerSettings>>,
     pub providers: Vec<ProviderSettings>,
     pub models: Vec<ModelProfile>,
-    pub script_generation: Option<ScriptGeneration>,
     pub profiles: Option<Vec<String>>,
 }
 
@@ -201,13 +200,6 @@ pub struct ModelProfile {
     pub reference: String,
     pub label: String,
     pub efforts: Vec<ReasoningEffort>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct ScriptGeneration {
-    pub digest: [u8; 32],
-    pub approved_at_ms: u64,
-    pub applied: bool,
 }
 
 /// Short-lived desktop review binds one daemon and the exact reviewed text.

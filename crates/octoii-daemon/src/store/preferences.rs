@@ -1,30 +1,15 @@
 use bytes::Bytes;
-use octoii_protocol::config::CheckedConfig;
+use octoii_storage::keys::{PREFERENCES_KEY, PROVIDER_KEY_PREFIX};
 use octoii_storage::{ReadView, Volume};
-use octoii_storage::{
-    codec::VersionedRecord,
-    keys::{APPROVED_SCRIPTS_KEY, PREFERENCES_KEY, PROVIDER_KEY_PREFIX},
-};
-use serde::{Deserialize, Serialize};
 use {
     octoii_core::Preferences,
     octoii_protocol::settings::{PreferenceChange, ProviderKey},
 };
 
-use super::{Result, StateStore, decode, host_error, put, put_typed, records};
+use super::{Result, StateStore, host_error, put_typed, records};
 
 fn provider_key_path(provider: &str) -> Vec<u8> {
     [PROVIDER_KEY_PREFIX, provider.as_bytes()].concat()
-}
-
-#[derive(Deserialize, Serialize)]
-pub(crate) struct ApprovedScripts {
-    pub(crate) config: CheckedConfig,
-    pub(crate) approved_at_ms: u64,
-}
-
-impl VersionedRecord for ApprovedScripts {
-    const SCHEMA_TAG: u16 = 0x100a;
 }
 
 impl StateStore {
@@ -162,39 +147,5 @@ impl StateStore {
             .commit(volume, &lease, Some(view.cursor()), vec![write])
             .await?;
         Ok(preferences)
-    }
-
-    pub(crate) async fn approved_scripts(&self) -> Result<Option<ApprovedScripts>> {
-        let view = self.volumes.open_view(Volume::Catalog).await?;
-        view.get(APPROVED_SCRIPTS_KEY)
-            .await?
-            .as_deref()
-            .map(decode)
-            .transpose()
-    }
-
-    pub(crate) async fn approved_config(&self) -> Result<Option<CheckedConfig>> {
-        Ok(self
-            .approved_scripts()
-            .await?
-            .map(|approved| approved.config))
-    }
-
-    pub(crate) async fn approve_config(
-        &self,
-        config: CheckedConfig,
-        approved_at_ms: u64,
-    ) -> Result<()> {
-        self.commit(
-            Volume::Catalog,
-            vec![put(
-                Bytes::from_static(APPROVED_SCRIPTS_KEY),
-                &ApprovedScripts {
-                    config,
-                    approved_at_ms,
-                },
-            )?],
-        )
-        .await
     }
 }

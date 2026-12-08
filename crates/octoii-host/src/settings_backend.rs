@@ -11,7 +11,6 @@ use std::{
 use octoii_client::{client::OctoiiClient, daemon_launch::ensure_daemon};
 use octoii_core::WorkspaceRegistration;
 use octoii_protocol::{
-    config::PublishedConfig,
     peer::PeerChange,
     rpc::{RpcCredential, SOCKET_NAME},
     settings::{OperatorReview, SettingsReply, SettingsRequest, SettingsStatus},
@@ -186,36 +185,6 @@ impl SettingsBackend {
             approved,
         })
         .await
-    }
-
-    pub async fn check_config(&self) -> Result<PublishedConfig> {
-        match self
-            .call(
-                Syscall::CheckConfig {
-                    write_declarations: false,
-                },
-                OPERATOR_TIMEOUT,
-            )
-            .await?
-        {
-            SyscallReply::CheckedConfig(config) => Ok(PublishedConfig::from(config.as_ref())),
-            _ => Err(HostError::InvalidReply),
-        }
-    }
-
-    pub async fn approve_config(&self, reviewed_digest: [u8; 32]) -> Result<()> {
-        match self
-            .call(
-                Syscall::ApproveConfig {
-                    digest: reviewed_digest,
-                },
-                OPERATOR_TIMEOUT,
-            )
-            .await?
-        {
-            SyscallReply::Ack => Ok(()),
-            _ => Err(HostError::InvalidReply),
-        }
     }
 
     pub async fn register_workspace(&self, path: &Path) -> Result<WorkspaceRegistration> {

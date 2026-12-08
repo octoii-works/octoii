@@ -39,9 +39,6 @@ enum Command {
     /// Open, observe, and control browser sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Browser(commands::browser::BrowserArgs),
-    /// Check the script configuration or submit an edit for review.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Config(commands::config::ConfigArgs),
     /// Initialize your local identity and encrypted store.
     Init {
         /// Read the 64-hex-digit Linux profile key from standard input.
@@ -132,8 +129,6 @@ async fn run(cli: Cli) -> Result<()> {
     }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Config(args) => args.run(&directory).await,
         Command::Init {
             #[cfg(target_os = "linux")]
             unlock_key_stdin,

@@ -39,7 +39,6 @@ impl StateStore {
         };
         let private = profile.directory().join(PROFILE_DIR);
         files::private_directory(&private).map_err(host_error)?;
-        files::private_directory(&profile.directory().join("scripts")).map_err(host_error)?;
         if private
             .join("volumes/volumes.v1")
             .try_exists()

@@ -315,7 +315,6 @@ fn parse_requested_caps(list: &str) -> Result<BTreeSet<Capability>, AgentProfile
                 "memory.read" => Ok(Capability::ReadMemory),
                 "memory.write" => Ok(Capability::WriteMemory),
                 "schedule.create" => Ok(Capability::Schedule),
-                "script.change" => Ok(Capability::RequestScriptChange),
                 _ => Err(invalid("requested_caps")),
             }
         })

@@ -18,7 +18,6 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
 | `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
-| `tools.script.edit` | Submit a confined TypeScript edit for exact human review. |
 | `tools.browser.open`, `tools.browser.observe`, `tools.browser.act`, `tools.browser.close`, `tools.browser.list` | Open, inspect, control and release Browser handles within the caller’s grants. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
@@ -54,6 +53,4 @@ Use `octoii memory list`, `search`, and `get` to find durable knowledge availabl
 
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 
-`octoii config check` validates the profile’s `scripts/` graph in the bounded TypeScript VM. `octoii config edit <path> --stdin` and `octoii config remove <path>` submit changes from an eligible Proc for review. The operator reviews the exact diff with `octoii proc approve <session>/<ticket>`. The daemon verifies the signed approval and checks the file and graph again before publishing the reviewed snapshot.
-
-`GetApprovedConfig` reads that snapshot through authenticated UDS. `ObserveConfigEvents` sends an initial snapshot and subsequent successful publications. A failed check leaves the last approved config active and sends a sanitized diagnostic. These calls require a local Host operator or an active Window credential. A Window subscription ends when its display detaches.
+CodeMode evaluates one script per invocation. A script can await authorized tool calls in that invocation, and the VM releases its state when the invocation ends.

@@ -18,7 +18,7 @@
 
 enum {
   ENGINE_WAITING = 0, ENGINE_RETURNED = 1, ENGINE_THREW = 2,
-  ENGINE_OUT_OF_STEPS = 3, ENGINE_CONTINUED = 4, ENGINE_ABORTED = 5
+  ENGINE_OUT_OF_STEPS = 3, ENGINE_ABORTED = 4
 };
 
 /* Bytes the host gives: not ended by a NUL. */
@@ -39,10 +39,6 @@ typedef void EngineThrownFn(void *to, const char *name, size_t name_len, const c
 typedef enum { SEARCH_OK, SEARCH_INVALID_QUERY, SEARCH_FAILED } SearchStatus;
 typedef SearchStatus EngineSearchFn(const void *binding, const char *query, size_t query_len, size_t limit,
                                     EngineTextFn *receive, void *to);
-typedef bool EngineModuleFn(const void *binding, const char *name, size_t name_len,
-                            EngineTextFn *receive, void *to);
-typedef bool EngineNormalizeModuleFn(const void *binding, EngineName base, EngineName name, EngineTextFn *receive, void *to);
-
 /* Bytes the engine owns, ended by a NUL. */
 typedef struct Text {
   char *bytes;
@@ -61,9 +57,6 @@ typedef struct Call {
   JSValue resolve;
   JSValue reject;
   int reported;
-  uint32_t line;
-  uint32_t col;
-  Text source_file;
   struct Call *next;
 } Call;
 
@@ -85,7 +78,6 @@ typedef struct Engine {
   JSContext *context;
   JSValue body;
   JSValue images;
-  JSValue entry;
   JSAtom argument_error;
   uint32_t image_count;
   char *namespace_name;
@@ -93,9 +85,6 @@ typedef struct Engine {
   size_t function_count;
   EngineSearchFn *search;
   const void *search_binding;
-  EngineModuleFn *module;
-  EngineNormalizeModuleFn *normalize_module;
-  const void *module_binding;
   /* The calls it waits on, oldest first. */
   Call *calls;
   Call *last_call;
@@ -111,7 +100,6 @@ typedef struct Engine {
   uint64_t steps_max;
   int out_of_steps;
   int state;
-  JsonText continuation;
   Text returned;
   Text thrown_name;
   Text thrown_message;
@@ -133,7 +121,6 @@ static void free_call(Engine *engine, Call *call) {
   JS_FreeValue(engine->context, call->resolve);
   JS_FreeValue(engine->context, call->reject);
   js_free_rt(engine->runtime, call->arguments.bytes);
-  js_free_rt(engine->runtime, call->source_file.bytes);
   js_free_rt(engine->runtime, call);
 }
 
@@ -182,62 +169,6 @@ static JSValue parse_json(JSContext *context, const char *bytes, size_t len, con
   JSValue value = JS_ParseJSON(context, terminated, len, name);
   js_free(context, terminated);
   return value;
-}
-
-typedef struct ModuleResult {
-  JSContext *context;
-  const char *name;
-  JSValue value;
-} ModuleResult;
-
-static void compile_module(void *to, const char *bytes, size_t len) {
-  ModuleResult *result = to;
-  JSContext *context = result->context;
-  char *terminated = js_malloc(context, len + 1);
-  if (!terminated) return;
-  memcpy(terminated, bytes, len);
-  terminated[len] = 0;
-  result->value = JS_Eval(context, terminated, len, result->name, JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
-  js_free(context, terminated);
-}
-
-typedef struct ModuleNameResult {
-  JSContext *context;
-  char *name;
-} ModuleNameResult;
-
-static void receive_module_name(void *to, const char *bytes, size_t len) {
-  ModuleNameResult *result = to;
-  result->name = js_malloc(result->context, len + 1);
-  if (result->name) {
-    memcpy(result->name, bytes, len);
-    result->name[len] = 0;
-  }
-}
-
-static char *module_name(JSContext *context, const char *base, const char *name, void *opaque) {
-  Engine *engine = opaque;
-  ModuleNameResult result = {context, NULL};
-  if (engine->module_binding && base && name &&
-      engine->normalize_module(engine->module_binding, (EngineName){base, strlen(base)},
-                               (EngineName){name, strlen(name)}, receive_module_name, &result)) {
-    return result.name;
-  }
-  JS_ThrowReferenceError(context, "script module specifier is unavailable");
-  return NULL;
-}
-
-static JSModuleDef *load_module(JSContext *context, const char *name, void *opaque) {
-  Engine *engine = opaque;
-  ModuleResult result = {context, name, JS_EXCEPTION};
-  if (!engine->module_binding || !engine->module(engine->module_binding, name, strlen(name), compile_module, &result)) {
-    JS_ThrowReferenceError(context, "script module source is unavailable: %s", name);
-    return NULL;
-  }
-  if (JS_IsException(result.value)) return NULL;
-  JSModuleDef *module = JS_VALUE_GET_PTR(result.value);
-  JS_FreeValue(context, result.value);
-  return module;
 }
 
 typedef struct SearchResult {
@@ -499,44 +430,7 @@ static void note_location(Engine *engine, JSValueConst stack, uint32_t *line, ui
   if (!JS_IsString(stack)) return;
   const char *text = JS_ToCString(engine->context, stack);
   if (!text) return;
-  get_location(text, JS_IsUndefined(engine->entry), line, col);
-  JS_FreeCString(engine->context, text);
-}
-
-static void note_module_location(Engine *engine, JSValueConst stack, Call *call) {
-  if (!JS_IsString(stack)) return;
-  const char *text = JS_ToCString(engine->context, stack);
-  if (!text) return;
-  for (const char *frame = text; *frame;) {
-    const char *end = strchr(frame, '\n');
-    if (!end) end = frame + strlen(frame);
-    const char *open = end;
-    while (open > frame && open[-1] != '(') open--;
-    if (open > frame && end > open && end[-1] == ')' && *open != '<') {
-      const char *column = end - 1;
-      while (column > open && column[-1] >= '0' && column[-1] <= '9') column--;
-      if (column > open && column < end - 1 && column[-1] == ':') {
-        const char *line = column - 1;
-        while (line > open && line[-1] >= '0' && line[-1] <= '9') line--;
-        if (line > open + 1 && line < column - 1 && line[-1] == ':' && line - open - 1 < 256) {
-          unsigned long row = strtoul(line, NULL, 10);
-          unsigned long col = strtoul(column, NULL, 10);
-          if (row > 0 && row <= UINT32_MAX && col <= UINT32_MAX) {
-            size_t length = (size_t)(line - open - 1);
-            char *filename = js_malloc_rt(engine->runtime, length + 1);
-            if (!filename) break;
-            memcpy(filename, open, length);
-            filename[length] = 0;
-            call->source_file = (Text){filename, length};
-            call->line = (uint32_t)row;
-            call->col = col ? (uint32_t)col : 1;
-            break;
-          }
-        }
-      }
-    }
-    frame = *end ? end + 1 : end;
-  }
+  get_location(text, true, line, col);
   JS_FreeCString(engine->context, text);
 }
 
@@ -562,7 +456,6 @@ static JSValue call_function(JSContext *context, JSValueConst this_value, int ar
   (void)this_value;
   Engine *engine = JS_GetContextOpaque(context);
   if (engine->state != ENGINE_WAITING) return JS_ThrowTypeError(context, "script has ended");
-  if (engine->continuation.bytes) return JS_ThrowTypeError(context, "script generation is sealed");
   if (engine->next_id == UINT32_MAX) return JS_ThrowRangeError(context, "script call IDs exhausted");
   JSValue json = JS_JSONStringify(context, argc > 0 ? argv[0] : JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED);
   if (JS_IsException(json)) return json;
@@ -597,10 +490,6 @@ static JSValue call_function(JSContext *context, JSValueConst this_value, int ar
   call->arguments = (Text){copy, len};
   call->resolve = resolving[0];
   call->reject = resolving[1];
-  if (argc > 1) {
-    if (!JS_IsUndefined(engine->entry)) note_module_location(engine, argv[1], call);
-    else note_location(engine, argv[1], &call->line, &call->col);
-  }
   JSValue pair = JS_NewArray(context);
   JSValue call_id = JS_NewUint32(context, call->id);
   JSValue cancel = JS_NewCFunctionData(context, cancel_function, 0, 0, 1, &call_id);
@@ -679,7 +568,6 @@ static JSValue image_output(JSContext *context, JSValueConst this_value, int arg
 static JSValue emit_progress(JSContext *context, JSValueConst this_value, int argc, JSValueConst *argv) {
   (void)this_value;
   Engine *engine = JS_GetContextOpaque(context);
-  if (engine->continuation.bytes) return JS_ThrowTypeError(context, "script generation is sealed");
   if (engine->next_progress_id == UINT32_MAX) return JS_ThrowRangeError(context, "script progress IDs exhausted");
   if (argc != 1) return JS_ThrowTypeError(context, "progress expects a JSON value");
   JSValue json = JS_JSONStringify(context, argv[0], JS_UNDEFINED, JS_UNDEFINED);
@@ -706,31 +594,6 @@ static JSValue emit_progress(JSContext *context, JSValueConst this_value, int ar
   engine->progress_bytes += bytes;
   engine->progress_count++;
   return JS_UNDEFINED;
-}
-
-static JSValue continue_as_new(JSContext *context, JSValueConst this_value, int argc, JSValueConst *argv) {
-  (void)this_value;
-  Engine *engine = JS_GetContextOpaque(context);
-  if (engine->calls) return JS_ThrowTypeError(context, "continue_as_new requires all child calls to settle or abort");
-  if (engine->continuation.bytes) return JS_ThrowTypeError(context, "script generation is sealed");
-  if (argc != 1) return JS_ThrowTypeError(context, "continue_as_new expects a JSON state value");
-  JSValue json = JS_JSONStringify(context, argv[0], JS_UNDEFINED, JS_UNDEFINED);
-  if (JS_IsException(json)) return json;
-  if (JS_IsUndefined(json)) return JS_ThrowTypeError(context, "continue_as_new expects a JSON state value");
-  size_t len = 0;
-  const char *value = JS_ToCStringLen(context, &len, json);
-  JS_FreeValue(context, json);
-  if (!value) return JS_EXCEPTION;
-  /* Serialization can call user code. Recheck that it neither dispatched nor sealed a generation. */
-  if (engine->calls || engine->continuation.bytes) {
-    JS_FreeCString(context, value);
-    return JS_ThrowTypeError(context, "continue_as_new is not at a safe boundary");
-  }
-  engine->continuation = (JsonText){value, len};
-  JSValue error = JS_NewError(context);
-  if (JS_IsException(error)) return error;
-  JS_SetUncatchableError(context, error);
-  return JS_Throw(context, error);
 }
 
 /* The object at `path` — `a.b` — under `root`, made without inherited properties where it is missing. */
@@ -783,7 +646,6 @@ static int install(Engine *engine, JSContext *context, EngineName host_tools) {
   JS_SetPropertyStr(context, global, "text", JS_NewCFunction(context, console_line, "text", 1));
   JS_SetPropertyStr(context, global, "image", JS_NewCFunction(context, image_output, "image", 1));
   JS_SetPropertyStr(context, global, "progress", JS_NewCFunction(context, emit_progress, "progress", 1));
-  JS_SetPropertyStr(context, global, "continue_as_new", JS_NewCFunction(context, continue_as_new, "continue_as_new", 1));
   JSValue console = JS_NewObject(context);
   const char *levels[] = {"log", "info", "warn", "error", "debug"};
   for (size_t i = 0; i < sizeof levels / sizeof levels[0]; i++)
@@ -809,20 +671,15 @@ void engine_free(Engine *engine);
    binding. NULL with no memory. */
 Engine *engine_new(EngineName namespace_name, const EngineName *functions, size_t function_count, size_t memory_max,
                    uint64_t steps_max, uint64_t seed, EngineSearchFn *search, const void *search_binding,
-                   EngineModuleFn *module, const void *module_binding, EngineNormalizeModuleFn *normalize_module,
                    EngineName host_tools) {
   Engine *engine = calloc(1, sizeof(Engine));
   if (!engine) return NULL;
   engine->body = JS_UNDEFINED;
   engine->images = JS_UNDEFINED;
-  engine->entry = JS_UNDEFINED;
   engine->steps_max = steps_max;
   engine->state = ENGINE_WAITING;
   engine->search = search;
   engine->search_binding = search_binding;
-  engine->module = module;
-  engine->module_binding = module_binding;
-  engine->normalize_module = normalize_module;
   seed_random(engine, seed);
   engine->namespace_name = copied(namespace_name);
   engine->functions = calloc(function_count ? function_count : 1, sizeof(char *));
@@ -837,7 +694,6 @@ Engine *engine_new(EngineName namespace_name, const EngineName *functions, size_
   JS_SetMaxStackSize(engine->runtime, 256 * 1024);
   JS_SetCanBlock(engine->runtime, false);
   JS_SetInterruptHandler(engine->runtime, interrupt, engine);
-  JS_SetModuleLoaderFunc(engine->runtime, module_name, load_module, engine);
   engine->context = JS_NewContext(engine->runtime);
   if (!engine->context) goto fail;
   JS_SetContextOpaque(engine->context, engine);
@@ -865,7 +721,6 @@ static void throw_with(Engine *engine, const char *name, const char *message) {
 
 /* The state the script is in once an exception came: out of its steps, or what it threw. */
 static int failed(Engine *engine) {
-  if (engine->continuation.bytes) return engine->state = ENGINE_CONTINUED;
   if (engine->out_of_steps) return engine->state = ENGINE_OUT_OF_STEPS;
   JSValue error = JS_GetException(engine->context);
   keep_thrown(engine, error);
@@ -876,16 +731,7 @@ static int failed(Engine *engine) {
 /* Keep an explicit return as JSON. Undefined has no output; values JSON cannot hold are errors. */
 static int keep_returned(Engine *engine) {
   JSContext *context = engine->context;
-  JSValue value;
-  if (JS_IsUndefined(engine->entry)) {
-    value = JS_PromiseResult(context, engine->body);
-  } else {
-    JSValue exports = JS_GetModuleNamespace(context, JS_VALUE_GET_PTR(engine->entry));
-    if (JS_IsException(exports)) return failed(engine);
-    value = JS_GetPropertyStr(context, exports, "default");
-    JS_FreeValue(context, exports);
-    if (JS_IsException(value)) return failed(engine);
-  }
+  JSValue value = JS_PromiseResult(context, engine->body);
   if (JS_IsUndefined(value)) {
     JS_FreeValue(context, value);
     return engine->state = ENGINE_RETURNED;
@@ -920,7 +766,6 @@ int engine_step(Engine *engine, int64_t time) {
   JS_UpdateStackTop(engine->runtime);
   engine->now = time;
   for (;;) {
-    if (engine->continuation.bytes) return engine->state = ENGINE_CONTINUED;
     JSContext *context;
     int ran = JS_ExecutePendingJob(engine->runtime, &context);
     if (ran == 0) break;
@@ -951,27 +796,9 @@ static const char closing[] = "\n})";
 static const char first_line[] = "script.js:1:";
 
 /* Runs `source`, JavaScript, from its start, its clock telling `time`, as engine_step runs it on. */
-int engine_run(Engine *engine, EngineName source, bool module, const char *filename, EngineName state, int64_t time,
-               uint32_t call_base) {
+int engine_run(Engine *engine, EngineName source, int64_t time) {
   JS_UpdateStackTop(engine->runtime);
   engine->now = time;
-  engine->next_id = call_base;
-  JSContext *context = engine->context;
-  JSValue input = state.len ? parse_json(context, state.bytes, state.len, "script state") : JS_UNDEFINED;
-  if (JS_IsException(input)) return failed(engine);
-  JSValue global = JS_GetGlobalObject(context);
-  int installed = JS_DefinePropertyValueStr(context, global, "state", input, 0);
-  JS_FreeValue(context, global);
-  if (installed < 0) return failed(engine);
-  if (module) {
-    ModuleResult result = {context, filename, JS_EXCEPTION};
-    compile_module(&result, source.bytes, source.len);
-    if (JS_IsException(result.value)) return failed(engine);
-    engine->entry = JS_DupValue(context, result.value);
-    engine->body = JS_EvalFunction(context, result.value);
-    if (JS_IsException(engine->body)) return failed(engine);
-    return engine_step(engine, time);
-  }
   Buffer wrapped = {0};
   if (append(engine->runtime, &wrapped, opening, sizeof opening - 1) || append(engine->runtime, &wrapped, source.bytes, source.len) ||
       append(engine->runtime, &wrapped, closing, sizeof closing - 1)) {
@@ -1008,26 +835,6 @@ typedef enum { SETTLEMENT_REJECTED = 0, SETTLEMENT_FULFILLED = 1, SETTLEMENT_DET
 int engine_has_call(const Engine *engine, uint32_t id) {
   for (const Call *call = engine->calls; call; call = call->next) if (call->id == id) return 1;
   return 0;
-}
-
-bool engine_call_location(const Engine *engine, uint32_t id, uint32_t *line, uint32_t *col) {
-  for (const Call *call = engine->calls; call; call = call->next) {
-    if (call->id == id && call->line && call->col) {
-      *line = call->line;
-      *col = call->col;
-      return true;
-    }
-  }
-  return false;
-}
-
-void engine_call_source(const Engine *engine, uint32_t id, EngineTextFn *receive, void *to) {
-  for (const Call *call = engine->calls; call; call = call->next) {
-    if (call->id == id && call->source_file.bytes) {
-      receive(to, call->source_file.bytes, call->source_file.len);
-      return;
-    }
-  }
 }
 
 /* Settles call `id`: with JSON `text` when fulfilled, else rejected with an Error whose message is `text`. 0, or -1
@@ -1090,10 +897,6 @@ static void property_text(JSContext *context, JSValueConst object, const char *n
 
 /* An error's stack, a column on the body's first line told as the script's own: less the opening's, from 1. */
 static void stack_text(Engine *engine, JSValueConst error) {
-  if (!JS_IsUndefined(engine->entry)) {
-    property_text(engine->context, error, "stack", &engine->thrown_stack);
-    return;
-  }
   Text raw = {0};
   property_text(engine->context, error, "stack", &raw);
   const char *stack = raw.bytes ? raw.bytes : "";
@@ -1167,10 +970,6 @@ void engine_returned(Engine *engine, EngineTextFn *each, void *to) {
   if (engine->state == ENGINE_RETURNED && engine->returned.bytes) each(to, engine->returned.bytes, engine->returned.len);
 }
 
-void engine_continued(Engine *engine, EngineTextFn *each, void *to) {
-  if (engine->state == ENGINE_CONTINUED) each(to, engine->continuation.bytes, engine->continuation.len);
-}
-
 /* Hands the host what the script threw — an error's name, message and stack — where it threw. */
 void engine_thrown(Engine *engine, EngineThrownFn *each, void *to) {
   if (engine->state != ENGINE_THREW) return;
@@ -1227,8 +1026,6 @@ void engine_cancelled(Engine *engine, EngineIdFn *each, void *to) {
   engine->last_cancelled = NULL;
 }
 
-uint32_t engine_call_cursor(const Engine *engine) { return engine->next_id; }
-
 uint64_t engine_steps(const Engine *engine) { return engine->steps; }
 
 /* Frees the engine and all it holds. */
@@ -1252,11 +1049,9 @@ void engine_free(Engine *engine) {
     js_free_rt(engine->runtime, event);
   }
   if (engine->context) {
-    JS_FreeCString(engine->context, engine->continuation.bytes);
     JS_FreeAtom(engine->context, engine->argument_error);
     JS_FreeValue(engine->context, engine->body);
     JS_FreeValue(engine->context, engine->images);
-    JS_FreeValue(engine->context, engine->entry);
     JS_FreeContext(engine->context);
   }
   if (engine->runtime) {

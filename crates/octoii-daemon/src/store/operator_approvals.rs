@@ -176,7 +176,7 @@ impl StateStore {
         Ok(approved.then_some(row.action))
     }
 
-    pub(crate) async fn operator_effect_lease(
+    async fn operator_effect_lease(
         &self,
         host: HostId,
         ticket: &ApprovalTicket,

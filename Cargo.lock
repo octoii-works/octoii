@@ -3770,7 +3770,6 @@ dependencies = [
 name = "octoii-script"
 version = "0.0.1"
 dependencies = [
- "blake3",
  "cc",
  "serde_json",
  "swc_common",

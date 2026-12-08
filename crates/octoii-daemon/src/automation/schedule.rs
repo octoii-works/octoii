@@ -1,63 +1,19 @@
 //! Bounded QuickJS jobs for scheduled actions.
 
-use std::{collections::BTreeMap, io};
+use std::io;
 
 use octoii_core::{
-    DispatchId, GateError, HostId, ProcInstance,
-    schedule::{
-        RECENT_RUNS, ScheduleId, ScheduleNotice, ScheduleRun, ScheduleRunStatus, ScheduleSource,
-        ScheduleTarget,
-    },
+    DispatchId, ProcInstance,
+    schedule::{RECENT_RUNS, ScheduleNotice, ScheduleRun, ScheduleRunStatus, ScheduleTarget},
 };
 use octoii_storage::{Alarm, HlcTimestamp, OutboxMessage, WriteOp, keys::StoreKey};
 
 use crate::{
     error::DaemonError,
-    store::{QueuedInput, SESSION_SCHEDULE_LIMIT, StoredSchedule},
+    store::{QueuedInput, StoredSchedule},
 };
 
 type Result<T> = std::result::Result<T, DaemonError>;
-
-pub(crate) type ScheduleChange = (Option<StoredSchedule>, Option<StoredSchedule>);
-
-pub(crate) fn declaration_changes(
-    host: HostId,
-    digest: [u8; 32],
-    current: Vec<StoredSchedule>,
-    mut desired: BTreeMap<ScheduleId, StoredSchedule>,
-) -> Result<Vec<ScheduleChange>> {
-    let mut changes = Vec::new();
-    let mut kept = 0;
-    for previous in current {
-        let coordinate = &previous.view.schedule;
-        if coordinate.host != host || !matches!(coordinate.source, ScheduleSource::Script { .. }) {
-            kept += 1;
-            continue;
-        }
-        if let Some(mut next) = desired.remove(&coordinate.id) {
-            next.view.schedule.enabled = coordinate.enabled;
-            if next.view.schedule == *coordinate
-                && next.checkout_generation == previous.checkout_generation
-            {
-                next = StoredSchedule {
-                    graph: Some(digest),
-                    ..previous.clone()
-                };
-            }
-            kept += 1;
-            if next != previous {
-                changes.push((Some(previous), Some(next)));
-            }
-        } else {
-            changes.push((Some(previous), None));
-        }
-    }
-    if kept + desired.len() > SESSION_SCHEDULE_LIMIT {
-        return Err(GateError::InvalidRequest("Session schedule limit reached".into()).into());
-    }
-    changes.extend(desired.into_values().map(|next| (None, Some(next))));
-    Ok(changes)
-}
 
 #[cfg(test)]
 use std::time::Duration;
@@ -71,7 +27,7 @@ pub(crate) async fn start_schedule_vm(
     super::worker_pool::ScriptSession,
     super::worker_pool::ScriptUpdate,
 )> {
-    use octoii_script::{Host, Limits, RunOptions, Script, SourceFormat};
+    use octoii_script::{Host, Limits, Script};
 
     pool.start_script(move || {
         #[cfg(test)]
@@ -89,15 +45,7 @@ pub(crate) async fn start_schedule_vm(
                 steps_max: 100_000,
             },
         };
-        Script::start_configured(
-            &source,
-            &host,
-            RunOptions {
-                format: SourceFormat::TypeScript,
-                ..RunOptions::default()
-            },
-            time_ms,
-        )
+        Script::start_typescript(&source, &host, time_ms)
     })
     .await
 }

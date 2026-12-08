@@ -1,7 +1,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
 use std::fs;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -164,52 +163,6 @@ async fn memory_and_schedule_commands_use_the_resident_store() {
         "a reminder must use its existing Session"
     );
     daemon.kill().await.unwrap();
-}
-
-#[tokio::test]
-async fn config_check_requires_the_resident_operator() {
-    let profile = Profile::initialize().await;
-    let scripts = profile.directory.join("scripts");
-    fs::DirBuilder::new().mode(0o700).create(&scripts).unwrap();
-    fs::write(
-        scripts.join("init.ts"),
-        "await octoii.config.shortcut({chord: 'mod+alt+n', action: 'chrome.show_navigation'});",
-    )
-    .unwrap();
-    let _daemon = profile.daemon().await;
-
-    let result = profile.run(&["config", "check", "--json"]).await;
-    let checked: serde_json::Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(checked["shortcuts"], 1);
-    assert_eq!(checked["pickers"], 0);
-    assert_eq!(checked["schedules"], 0);
-    let mut digest = [0; 32];
-    hex::decode_to_slice(checked["digest"].as_str().unwrap(), &mut digest).unwrap();
-    let declarations = scripts.join("octoii.d.ts");
-    assert_eq!(
-        fs::read_to_string(&declarations).unwrap(),
-        octoii_protocol::config::declarations(),
-    );
-    let retired = profile
-        .cli()
-        .args(["config", "approved"])
-        .output()
-        .await
-        .unwrap();
-    assert!(!retired.status.success());
-
-    fs::remove_file(&declarations).unwrap();
-    let unauthenticated = profile
-        .cli()
-        .args(["config", "check", "--json"])
-        .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))
-        .env("OCTOII_TOKEN", "31".repeat(32))
-        .output()
-        .await
-        .unwrap();
-    assert!(!unauthenticated.status.success());
-    assert!(String::from_utf8_lossy(&unauthenticated.stderr).contains("authentication failed"));
-    assert!(!declarations.exists());
 }
 
 struct Profile {

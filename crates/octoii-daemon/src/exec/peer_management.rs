@@ -85,7 +85,6 @@ pub(crate) enum PreparedChange {
         revision: Option<[u8; 16]>,
     },
     Bootstrap(BootstrapPlan),
-    Script(crate::automation::init_config::approval::ScriptChange),
 }
 
 impl PreparedChange {
@@ -106,7 +105,6 @@ impl PreparedChange {
             lines
         };
         let summary = match self {
-            Self::Script(change) => change.review_text(),
             Self::Upgrade { releases } => {
                 use std::fmt::Write as _;
                 let mut review =
@@ -481,8 +479,6 @@ impl ProcManager {
         let mut pairing = self.peers.pairing.clone().lock_owned().await;
         let mut expires_at_ms = None;
         let reply = match change {
-            PreparedChange::Script(_) => return Err(GateError::Unauthorized.into()),
-
             PreparedChange::Bootstrap(plan) => {
                 drop(pairing);
                 let releases = {
@@ -674,11 +670,7 @@ impl ProcManager {
                 .operator_approval(state.kernel.host(), session, id, self.now())
                 .await?
         {
-            return Ok(if matches!(pending.action, PreparedChange::Script(_)) {
-                SyscallReply::ScriptApprovalReview(pending.review)
-            } else {
-                SyscallReply::ApprovalReview(pending.review)
-            });
+            return Ok(SyscallReply::ApprovalReview(pending.review));
         }
         state.review_approval(principal, locator).await
     }
@@ -691,7 +683,7 @@ impl ProcManager {
         review_digest: [u8; 32],
     ) -> Result<SyscallReply> {
         let (session, id) = ticket_locator(principal, locator)?;
-        let (action, ticket) = {
+        let action = {
             let state = super::ExecContext::clone(&self.state);
             let host = state.kernel.host();
             let store = state.store.clone();
@@ -723,12 +715,9 @@ impl ProcManager {
                 let requester = CallerPrincipal::from_proc_claims(
                     state.kernel.proc_claims(ticket.target, ticket.expires_ms)?,
                 );
-                let operation = if matches!(pending.action, PreparedChange::Script(_)) {
-                    Operation::RequestScriptChange
-                } else {
-                    Operation::RequestPeerChange
-                };
-                state.kernel.authorize(&requester, operation, now)?;
+                state
+                    .kernel
+                    .authorize(&requester, Operation::RequestPeerChange, now)?;
             }
             let choice = if approved {
                 ApprovalChoice::Approve
@@ -738,13 +727,11 @@ impl ProcManager {
             let signed = ticket
                 .sign(&self.operator_signer, choice, now)
                 .map_err(host_error)?;
-            let action = store
+            store
                 .decide_operator_effect(host, ticket, signed, review_digest, now)
-                .await?;
-            (action, ticket.clone())
+                .await?
         };
         match action {
-            Some(PreparedChange::Script(change)) => self.apply_script_change(change, &ticket).await,
             Some(action) => self.apply_peer_change(action).await,
             None => Ok(SyscallReply::Ack),
         }

@@ -44,7 +44,6 @@ pub const MEMORY_WORKSPACE_REPO_PREFIX: &[u8] = b"memory/workspace-repo/";
 pub const HOST_CATALOG_PREFIX: &[u8] = b"mesh/v1/hosts/";
 pub const PREFERENCES_KEY: &[u8] = b"octoii/preferences/v1";
 pub const PROVIDER_KEY_PREFIX: &[u8] = b"octoii/provider-key/v1/";
-pub const APPROVED_SCRIPTS_KEY: &[u8] = b"octoii/approved-scripts/v1";
 pub const DRIVER_STATE_PREFIX: &[u8] = b"state/";
 pub const DRIVER_CHECKPOINT_PREFIX: &[u8] = b"ckpt/";
 pub const DRIVER_ASSISTANT_STATE_KEY: &[u8] = b"state/assistant";

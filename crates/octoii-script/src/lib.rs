@@ -5,18 +5,11 @@
 //! settlements, a script runs alike, as a host that replays it needs. A script stays on the thread it was started on.
 
 mod engine;
-mod modules;
 mod typescript;
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
-use std::rc::Rc;
-
-use modules::{
-    ModuleBinding, invalid_module_name, load_module, normalize_module, valid_module_name,
-};
-pub use modules::{ModuleLoader, ModuleSource};
 
 /// What a script may spend: the bytes of its memory, and its steps — the engine's interrupt ticks and searches,
 /// counted so a script stops at the same point every time.
@@ -39,33 +32,6 @@ impl Default for Limits {
 pub trait Search: std::fmt::Debug {
     /// Returns up to `limit` matches as a serialized JSON array, without side effects.
     fn search(&self, query: &str, limit: usize) -> String;
-}
-
-/// Format selected by the host before the invocation starts.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum SourceFormat {
-    #[default]
-    JavaScript,
-    TypeScript,
-}
-
-/// How the entry point exports a result. An ES module uses its default export.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub enum EntryPoint {
-    #[default]
-    AsyncBody,
-    Module,
-}
-
-#[derive(Debug, Default)]
-pub struct RunOptions<'a> {
-    pub format: SourceFormat,
-    pub entry: EntryPoint,
-    pub modules: Option<Rc<dyn ModuleLoader>>,
-    /// Canonical name for an ES module entry point.
-    pub module_name: Option<&'a str>,
-    pub state: Option<&'a str>,
-    pub call_base: u32,
 }
 
 /// What a script is given: the global object the host's functions are under, by its name, as Math holds its own, and
@@ -108,7 +74,6 @@ pub enum Progress {
     Returned(Option<String>),
     Threw(Thrown),
     OutOfSteps,
-    Continued(String),
     Aborted,
 }
 
@@ -143,33 +108,12 @@ pub struct Script<'a> {
     engine: Option<NonNull<engine::Engine>>,
     // The engine keeps a pointer to this allocation while it is live.
     _search: Option<Box<SearchBinding<'a>>>,
-    _modules: Option<Box<ModuleBinding>>,
 }
 
+/// A stable allocation gives C a thin pointer to the Rust trait object.
 #[derive(Debug)]
-enum SearchBinding<'a> {
-    Borrowed(&'a dyn Search),
-    Owned(Rc<dyn Search>),
-}
-
-impl Script<'static> {
-    /// Starts a VM that can live between independent host dispatches.
-    #[must_use]
-    pub fn start_resident(
-        source: &str,
-        host: &Host<'_>,
-        search: Rc<dyn Search>,
-        options: RunOptions<'_>,
-        time_ms: i64,
-    ) -> (Self, Progress) {
-        Self::start_with(
-            source,
-            host,
-            Some(SearchBinding::Owned(search)),
-            options,
-            time_ms,
-        )
-    }
+struct SearchBinding<'a> {
+    search: &'a dyn Search,
 }
 
 impl<'a> Script<'a> {
@@ -179,69 +123,20 @@ impl<'a> Script<'a> {
     /// Initialization that exceeds the memory budget returns a thrown memory error.
     #[must_use]
     pub fn start(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
-        Self::start_configured(source, host, RunOptions::default(), time_ms)
-    }
-
-    #[must_use]
-    pub fn start_configured(
-        source: &str,
-        host: &Host<'a>,
-        options: RunOptions<'_>,
-        time_ms: i64,
-    ) -> (Self, Progress) {
-        Self::start_with(
-            source,
-            host,
-            host.search.map(SearchBinding::Borrowed),
-            options,
-            time_ms,
-        )
-    }
-
-    fn start_with(
-        source: &str,
-        host: &Host<'_>,
-        search: Option<SearchBinding<'a>>,
-        options: RunOptions<'_>,
-        time_ms: i64,
-    ) -> (Self, Progress) {
-        let empty = Self {
-            engine: None,
-            _search: None,
-            _modules: None,
-        };
         if host.limits.memory_max == 0 {
-            return (empty, out_of_memory());
+            return Self::failed(out_of_memory());
         }
-        let filename = match options.entry {
-            EntryPoint::AsyncBody => "script.js",
-            EntryPoint::Module => options.module_name.unwrap_or("script.js"),
-        };
-        if !valid_module_name(filename) {
-            return (empty, Progress::Threw(invalid_module_name()));
-        }
-        let source = match prepare(source, options.format, options.entry, filename) {
-            Ok(source) => source,
-            Err(error) => return (empty, Progress::Threw(error)),
-        };
-        let filename = CString::new(filename).expect("validated module name");
-        let functions: Vec<engine::Name> = host
+        let functions: Vec<_> = host
             .functions
             .iter()
             .map(|function| engine::Name::of(function))
             .collect();
-        let search = search.map(Box::new);
+        let search = host.search.map(|search| Box::new(SearchBinding { search }));
         let binding = search
             .as_deref()
             .map_or(ptr::null(), |binding| ptr::from_ref(binding).cast());
-        let modules = options
-            .modules
-            .map(|loader| Box::new(ModuleBinding(loader)));
-        let module_binding = modules
-            .as_deref()
-            .map_or(ptr::null(), |binding| ptr::from_ref(binding).cast());
         const HOST_TOOLS: &str = concat!(include_str!("host.js"), "\0");
-        // SAFETY: the names are copied during this call. The module and search bindings outlive the engine.
+        // SAFETY: the names are copied during this call. The search binding outlives the engine.
         let made = unsafe {
             engine::engine_new(
                 engine::Name::of(host.namespace),
@@ -252,34 +147,43 @@ impl<'a> Script<'a> {
                 host.seed,
                 search_host,
                 binding,
-                load_module,
-                module_binding,
-                normalize_module,
                 engine::Name::of(&HOST_TOOLS[..HOST_TOOLS.len() - 1]),
             )
         };
         let mut script = Self {
             engine: NonNull::new(made),
             _search: search,
-            _modules: modules,
         };
         let Some(engine) = script.engine else {
             return (script, out_of_memory());
         };
         // SAFETY: the engine is the script's, and the source outlives the call.
-        let status = unsafe {
-            engine::engine_run(
-                engine.as_ptr(),
-                engine::Name::of(&source),
-                options.entry == EntryPoint::Module,
-                filename.as_ptr(),
-                engine::Name::of(options.state.unwrap_or_default()),
-                time_ms,
-                options.call_base,
-            )
-        };
+        let status =
+            unsafe { engine::engine_run(engine.as_ptr(), engine::Name::of(source), time_ms) };
         let step = script.progress_of(status);
         (script, step)
+    }
+
+    /// Erase TypeScript from a single script body, then start it at the host's clock.
+    #[must_use]
+    pub fn start_typescript(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
+        if host.limits.memory_max == 0 {
+            return Self::failed(out_of_memory());
+        }
+        match typescript::strip(source) {
+            Ok(source) => Self::start(&source, host, time_ms),
+            Err(error) => Self::failed(Progress::Threw(error)),
+        }
+    }
+
+    fn failed(progress: Progress) -> (Self, Progress) {
+        (
+            Self {
+                engine: None,
+                _search: None,
+            },
+            progress,
+        )
     }
 
     /// Runs it on, its clock telling `time_ms`, until it waits on calls, returns, throws or spends its steps. A script
@@ -321,37 +225,6 @@ impl<'a> Script<'a> {
             unsafe { engine::engine_cancelled(engine.as_ptr(), push_id, (&raw mut ids).cast()) };
         }
         ids
-    }
-
-    #[must_use]
-    pub fn call_cursor(&self) -> u32 {
-        // SAFETY: the engine is the script's.
-        self.engine.map_or(0, |engine| unsafe {
-            engine::engine_call_cursor(engine.as_ptr())
-        })
-    }
-
-    /// The source position of a pending host call.
-    #[must_use]
-    pub fn call_location(&self, id: u32) -> Option<(u32, u32)> {
-        let engine = self.engine?;
-        let mut line = 0;
-        let mut col = 0;
-        // SAFETY: the engine and output slots are live for this call.
-        unsafe { engine::engine_call_location(engine.as_ptr(), id, &raw mut line, &raw mut col) }
-            .then_some((line, col))
-    }
-
-    /// The canonical module name of a pending host call.
-    #[must_use]
-    pub fn call_source(&self, id: u32) -> Option<String> {
-        let engine = self.engine?;
-        let mut source = Vec::new();
-        // SAFETY: the engine and destination outlive the callback.
-        unsafe {
-            engine::engine_call_source(engine.as_ptr(), id, push_text, (&raw mut source).cast())
-        };
-        source.pop()
     }
 
     /// Settles call `id`: with the JSON `Ok` holds, or rejected with an Error whose message `Err` holds. JSON that does
@@ -492,37 +365,9 @@ impl<'a> Script<'a> {
                 thrown.tool_error = details.pop();
                 Progress::Threw(thrown)
             }
-            engine::CONTINUED => {
-                let mut states: Vec<String> = Vec::new();
-                // SAFETY: as above.
-                unsafe { engine::engine_continued(engine, push_text, (&raw mut states).cast()) };
-                Progress::Continued(states.pop().expect("the sealed generation has state"))
-            }
             engine::ABORTED => Progress::Aborted,
             _ => Progress::OutOfSteps,
         }
-    }
-}
-
-/// Check that the configured source can be prepared for the VM.
-pub fn validate_source(
-    source: &str,
-    format: SourceFormat,
-    entry: EntryPoint,
-    filename: &str,
-) -> Result<(), Thrown> {
-    prepare(source, format, entry, filename).map(drop)
-}
-
-fn prepare(
-    source: &str,
-    format: SourceFormat,
-    entry: EntryPoint,
-    filename: &str,
-) -> Result<String, Thrown> {
-    match format {
-        SourceFormat::JavaScript => Ok(source.to_owned()),
-        SourceFormat::TypeScript => typescript::strip(source, entry, filename),
     }
 }
 
@@ -553,10 +398,7 @@ unsafe extern "C" fn search_host(
     to: *mut c_void,
 ) -> engine::SearchStatus {
     // SAFETY: the script holds the binding until the engine is freed, and the engine holds the query for this call.
-    let search = match unsafe { &*binding.cast::<SearchBinding<'_>>() } {
-        SearchBinding::Borrowed(search) => *search,
-        SearchBinding::Owned(search) => search.as_ref(),
-    };
+    let search = unsafe { &*binding.cast::<SearchBinding<'_>>() }.search;
     // SAFETY: QuickJS gave the engine a non-null string of this length, which it has yet to free.
     let bytes = unsafe { std::slice::from_raw_parts(query.cast::<u8>(), query_len) };
     let Ok(query) = std::str::from_utf8(bytes) else {
@@ -1066,6 +908,73 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
     }
 
     #[test]
+    fn keyed_collections_replay_across_a_host_settlement() {
+        let source = r#"
+const data = JSON.parse('{"alpha":2,"beta":5,"gamma":11}');
+const entries = new Map(Object.entries(data));
+const selected = new Set([...entries.keys()].filter(key => /^[ab]/u.test(key)));
+const before = [Date.now(), Math.random(), [...selected]];
+const reply = await host.t.lookup([...selected]);
+for (const key of selected) data[key] = entries.get(key) + reply.increment;
+entries.clear();
+selected.clear();
+return { before, time: Date.now(), after: Math.random(), data,
+         sizes: [entries.size, selected.size] };
+"#;
+        let replay = || {
+            let (mut script, pending) = started(source, &["t.lookup"]);
+            assert_eq!(
+                pending,
+                Progress::Waiting(vec![call(1, "t.lookup", r#"["alpha","beta"]"#)])
+            );
+            let before = script.steps();
+            script
+                .resolve(1, SettlementOutcome::Fulfilled(r#"{"increment":3}"#))
+                .unwrap();
+            let Progress::Returned(Some(json)) = script.resume(TIME + 7) else {
+                panic!("collection replay did not finish");
+            };
+            (json, before, script.steps())
+        };
+        let first = replay();
+        assert_eq!(first, replay());
+        let output: serde_json::Value = serde_json::from_str(&first.0).unwrap();
+        assert_eq!(output["before"][0], TIME);
+        assert_eq!(output["time"], TIME + 7);
+        assert_eq!(
+            output["data"],
+            serde_json::json!({"alpha":5,"beta":8,"gamma":11})
+        );
+        assert_eq!(output["sizes"], serde_json::json!([0, 0]));
+    }
+
+    #[test]
+    fn collection_workload_stops_at_the_same_step_budget_on_replay() {
+        let source = r"
+const values = new Map();
+for (let i = 0; i < 32768; i++) values.set(String(i), { index: i });
+return values.size;
+";
+        let bounded = || {
+            let (script, result) = Script::start(
+                source,
+                &host(
+                    &[],
+                    Limits {
+                        memory_max: 16 * 1024 * 1024,
+                        steps_max: 8,
+                    },
+                ),
+                TIME,
+            );
+            (result, script.steps())
+        };
+        let first = bounded();
+        assert_eq!(first.0, Progress::OutOfSteps);
+        assert_eq!(first, bounded());
+    }
+
+    #[test]
     fn a_failures_stack_tells_the_scripts_places_its_lines_and_on_its_first_line_its_columns_as_on_any_other()
      {
         for (source, stack) in [
@@ -1152,116 +1061,22 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
         );
     }
     #[test]
-    fn injected_loader_accepts_only_known_content_pins() {
-        use super::{EntryPoint, ModuleLoader, ModuleSource, RunOptions, SourceFormat, Thrown};
-        use std::{collections::BTreeMap, rc::Rc};
-
-        #[derive(Debug, Default)]
-        struct PinnedModules(BTreeMap<String, ModuleSource>);
-
-        impl PinnedModules {
-            fn insert(&mut self, source: &str, format: SourceFormat) -> Result<String, Thrown> {
-                let name = format!("blake3:{}", blake3::hash(source.as_bytes()));
-                self.0
-                    .insert(name.clone(), ModuleSource::prepare(source, format, &name)?);
-                Ok(name)
-            }
-        }
-
-        impl ModuleLoader for PinnedModules {
-            fn resolve(&self, _: &str, requested: &str) -> Option<String> {
-                self.0.contains_key(requested).then(|| requested.into())
-            }
-
-            fn load(&self, canonical: &str) -> Result<ModuleSource, Thrown> {
-                self.0
-                    .get(canonical)
-                    .cloned()
-                    .ok_or_else(super::invalid_module_name)
-            }
-        }
-
-        let mut modules = PinnedModules::default();
-        let nested = modules
-            .insert("export const n: number = 7;", SourceFormat::TypeScript)
-            .unwrap();
-        let module = modules
-            .insert(
-                &format!("import {{ n }} from '{nested}'; export default n + 5;"),
-                SourceFormat::JavaScript,
-            )
-            .unwrap();
-        let (_, progress) = Script::start_configured(
-            &format!("import result from '{module}'; export default await result;"),
-            &host(&[], Limits::default()),
-            RunOptions {
-                entry: EntryPoint::Module,
-                modules: Some(Rc::new(modules)),
-                ..Default::default()
-            },
-            TIME,
+    fn a_single_script_has_no_ambient_module_loader_or_continuation() {
+        let (_, progress) = started("return [typeof state, typeof continue_as_new];", &[]);
+        assert_eq!(
+            progress,
+            Progress::Returned(Some(r#"["undefined","undefined"]"#.into()))
         );
-        assert_eq!(progress, Progress::Returned(Some("12".into())));
-        let (_, progress) = Script::start(
+        let (_, progress) = started(
             "return await import('file:///tmp/octoii-script-module.js');",
-            &host(&[], Limits::default()),
-            TIME,
+            &[],
         );
         assert_eq!(thrown(progress).name, "ReferenceError");
     }
 
     #[test]
-    fn module_loader_panics_cannot_escape_the_vm() {
-        use super::{EntryPoint, ModuleLoader, ModuleSource, RunOptions, Thrown};
-        use std::rc::Rc;
-
-        #[derive(Debug)]
-        struct PanicLoader {
-            resolve_panics: bool,
-        }
-
-        impl ModuleLoader for PanicLoader {
-            fn resolve(&self, _: &str, _: &str) -> Option<String> {
-                assert!(!self.resolve_panics, "resolve panic");
-                Some("snapshot:module".into())
-            }
-
-            fn load(&self, _: &str) -> Result<ModuleSource, Thrown> {
-                panic!("load panic")
-            }
-        }
-
-        for resolve_panics in [true, false] {
-            let (_, progress) = Script::start_configured(
-                "import 'module';",
-                &host(&[], Limits::default()),
-                RunOptions {
-                    entry: EntryPoint::Module,
-                    modules: Some(Rc::new(PanicLoader { resolve_panics })),
-                    ..Default::default()
-                },
-                TIME,
-            );
-            assert_eq!(thrown(progress).name, "ReferenceError");
-        }
-    }
-
-    #[test]
     fn typescript_erases_without_changing_source_positions() {
-        use super::{RunOptions, SourceFormat};
-
-        let run = |source| {
-            Script::start_configured(
-                source,
-                &host(&[], Limits::default()),
-                RunOptions {
-                    format: SourceFormat::TypeScript,
-                    ..Default::default()
-                },
-                TIME,
-            )
-            .1
-        };
+        let run = |source| Script::start_typescript(source, &host(&[], Limits::default()), TIME).1;
         assert_eq!(
             run(
                 "type Count = number;\nconst next = (value: Count): Count => value + 1;\nreturn next(6 as Count);"
@@ -1329,50 +1144,6 @@ return [before, Date.now(), new Later() instanceof Date, Date.UTC(2026, 0, 1), D
         script.abort();
         assert_eq!(script.cancelled_calls(), vec![2]);
         assert_eq!(script.resume(TIME), Progress::Aborted);
-    }
-
-    #[test]
-    fn continue_seals_a_generation_and_keeps_only_explicit_state() {
-        use super::RunOptions;
-
-        let source = r#"
-            if (typeof state === 'undefined') {
-                const value = await host.read("first");
-                progress(value);
-                continue_as_new({ value });
-                await host.read("unreachable");
-            }
-            return await host.read(state.value);
-        "#;
-        let host = host(&["read"], Limits::default());
-        let (mut first, progress) = Script::start(source, &host, TIME);
-        assert!(matches!(progress, Progress::Waiting(_)));
-        let continued = first
-            .settle(
-                &[Settlement {
-                    id: 1,
-                    outcome: SettlementOutcome::Fulfilled("123"),
-                }],
-                TIME + 1,
-            )
-            .unwrap();
-        let Progress::Continued(state) = continued else {
-            panic!("{continued:?}");
-        };
-        assert_eq!(state, r#"{"value":123}"#);
-        assert_eq!(first.call_cursor(), 1);
-        assert_eq!(first.progress_events()[0].id, 1);
-        let (_, next) = Script::start_configured(
-            source,
-            &host,
-            RunOptions {
-                state: Some(&state),
-                call_base: first.call_cursor(),
-                ..Default::default()
-            },
-            TIME + 2,
-        );
-        assert_eq!(next, Progress::Waiting(vec![call(2, "read", "123")]));
     }
 
     #[test]

@@ -14,7 +14,6 @@ use crate::Result;
 
 mod approval;
 pub(crate) mod browser;
-pub(crate) mod config;
 pub(crate) mod daemon_ctl;
 pub(crate) mod memory;
 pub(crate) mod peer;
@@ -48,7 +47,6 @@ Use browser act HANDLE OP only on your own unclaimed ephemeral Browser, and brow
 Use browser list --json to find visible Browser handles. HostPort needs a receiver-approved port in the same workspace.
 Use browser observe HANDLE --screenshot --json to record authorized Host evidence. Read the PNG with proc read HOST/artifact:DIGEST.
 Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
-Use config edit FILE.ts --stdin to request a reviewed script change. A separate human signs the exact diff.
 Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",

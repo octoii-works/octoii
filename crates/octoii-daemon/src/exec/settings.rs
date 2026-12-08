@@ -7,8 +7,8 @@ use {
     octoii_core::memory::MemoryScope,
     octoii_core::schedule::ScheduleRequest,
     octoii_protocol::settings::{
-        ModelProfile, PeerSettings, ProviderSettings, ScheduleEdit, ScriptGeneration,
-        SettingsReply, SettingsRequest, SettingsStatus,
+        ModelProfile, PeerSettings, ProviderSettings, ScheduleEdit, SettingsReply, SettingsRequest,
+        SettingsStatus,
     },
 };
 
@@ -253,7 +253,6 @@ impl ExecContext {
                 label: model.name,
             })
             .collect();
-        let scripts = store.approved_scripts().await?;
         Ok(SettingsStatus {
             version: octoii_protocol::release::BUILD_VERSION.into(),
             uptime_secs,
@@ -280,11 +279,6 @@ impl ExecContext {
             peers,
             providers,
             models,
-            script_generation: scripts.map(|scripts| ScriptGeneration {
-                digest: scripts.config.digest,
-                approved_at_ms: scripts.approved_at_ms,
-                applied: self.automation.applied(scripts.config.digest),
-            }),
             profiles,
         })
     }

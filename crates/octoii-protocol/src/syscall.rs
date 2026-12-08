@@ -65,14 +65,6 @@ pub struct EntryMatch {
 pub enum Syscall {
     Preferences,
     SetPreferences(octoii_core::Preferences),
-    ScriptEdit {
-        path: String,
-        contents: Option<String>,
-    },
-    ApproveConfig {
-        digest: [u8; 32],
-    },
-
     WorkspaceRegister {
         path: PathBuf,
         #[serde(default)]
@@ -230,11 +222,6 @@ pub enum Syscall {
     Settings {
         request: super::settings::SettingsRequest,
     },
-    /// Check the resident script graph. Only the host operator may inspect it
-    /// or request generation of its TypeScript declarations.
-    CheckConfig {
-        write_declarations: bool,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -270,7 +257,6 @@ pub enum SyscallReply {
     ToolValue { json: String },
     Approval(super::approval::ApprovalTicket),
     ApprovalReview(super::approval::ApprovalRequest),
-    ScriptApprovalReview(super::approval::ApprovalRequest),
     PtySnapshotPublished(PtySnapshotReceipt),
     PtySnapshots(PtySnapshotPage),
     Waited(ProcWait),
@@ -278,5 +264,4 @@ pub enum SyscallReply {
     Memory(octoii_core::memory::MemoryReply),
     Browser(octoii_core::browser::BrowserReply),
     Settings(Box<super::settings::SettingsReply>),
-    CheckedConfig(Box<crate::config::CheckedConfig>),
 }

@@ -1,8 +1,6 @@
 //! Headless application controllers for the authenticated Octoii resident.
 
 pub mod browser;
-#[cfg(unix)]
-pub mod config_watcher;
 pub mod live_entries;
 pub mod platform;
 pub mod runtime;

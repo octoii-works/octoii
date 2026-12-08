@@ -62,17 +62,6 @@ impl ProcManager {
                 ))
             }),
             Syscall::Settings { request } => self.settings(principal, request).await,
-            Syscall::CheckConfig { write_declarations } => self
-                .check_script_config(principal, write_declarations)
-                .await
-                .map(Box::new)
-                .map(SyscallReply::CheckedConfig),
-            Syscall::ScriptEdit { path, contents } => {
-                self.request_script_edit(principal, path, contents).await
-            }
-            Syscall::ApproveConfig { digest } => {
-                self.approve_script_config(principal, digest).await
-            }
             Syscall::HostStatus => {
                 let (working, local) = {
                     let state = self.state.clone();

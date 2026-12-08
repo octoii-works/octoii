@@ -148,7 +148,6 @@ pub(crate) fn prepare(
                     capability,
                     octoii_core::Capability::ReadMemory
                         | octoii_core::Capability::WriteMemory
-                        | octoii_core::Capability::RequestScriptChange
                         | octoii_core::Capability::Schedule
                         | octoii_core::Capability::BrowserOpen
                         | octoii_core::Capability::BrowserRead

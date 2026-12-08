@@ -40,32 +40,88 @@ impl ProcToken {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-// Proc bindings persist these discriminants through Postcard. Append new grants.
-pub enum Capability {
-    ReadProcess,
-    ReadSession,
-    ReadArtifact,
-    WriteArtifact,
-    OpenView,
-    CaptureView,
-    Spawn,
-    SendInput,
-    ControlTerminal,
-    KillProcess,
-    ReadMemory,
-    Configure,
-    Schedule,
-    ReadProfiles,
-    CaptureTerminal,
-    BrowserRead,
-    CapturePreview,
-    RequestPeerChange,
-    RequestScriptChange,
-    WriteMemory,
-    BrowserOpen,
-    BrowserAct,
+// Durable Proc policy and bearer records assign each grant a stable byte.
+// Removing a grant must never reinterpret it as a different authority.
+macro_rules! capabilities {
+    ($($variant:ident = $tag:literal => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+        #[repr(u8)]
+        pub enum Capability {
+            $($variant = $tag),+
+        }
+
+        impl Serialize for Capability {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                if serializer.is_human_readable() {
+                    serializer.serialize_str(match self {
+                        $(Self::$variant => $name),+
+                    })
+                } else {
+                    serializer.serialize_u8(*self as u8)
+                }
+            }
+        }
+
+        impl<'de> Deserialize<'de> for Capability {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                if deserializer.is_human_readable() {
+                    let name = String::deserialize(deserializer)?;
+                    match name.as_str() {
+                        $($name => Ok(Self::$variant),)+
+                        _ => Err(serde::de::Error::custom("unknown capability name")),
+                    }
+                } else {
+                    match u8::deserialize(deserializer)? {
+                        $($tag => Ok(Self::$variant),)+
+                        _ => Err(serde::de::Error::custom("unknown capability tag")),
+                    }
+                }
+            }
+        }
+    };
+}
+
+capabilities! {
+    ReadProcess = 0 => "read_process",
+    ReadSession = 1 => "read_session",
+    ReadArtifact = 2 => "read_artifact",
+    WriteArtifact = 3 => "write_artifact",
+    OpenView = 4 => "open_view",
+    CaptureView = 5 => "capture_view",
+    Spawn = 6 => "spawn",
+    SendInput = 7 => "send_input",
+    ControlTerminal = 8 => "control_terminal",
+    KillProcess = 9 => "kill_process",
+    ReadMemory = 10 => "read_memory",
+    Configure = 11 => "configure",
+    Schedule = 12 => "schedule",
+    ReadProfiles = 13 => "read_profiles",
+    CaptureTerminal = 14 => "capture_terminal",
+    BrowserRead = 15 => "browser_read",
+    CapturePreview = 16 => "capture_preview",
+    RequestPeerChange = 17 => "request_peer_change",
+    WriteMemory = 19 => "write_memory",
+    BrowserOpen = 20 => "browser_open",
+    BrowserAct = 21 => "browser_act",
+}
+
+#[cfg(test)]
+mod capability_encoding {
+    use super::Capability;
+
+    #[test]
+    fn a_retired_grant_never_decodes_as_a_surviving_authority() {
+        assert!(postcard::from_bytes::<Capability>(&[18]).is_err());
+        assert_eq!(
+            postcard::from_bytes::<Capability>(&[19]).unwrap(),
+            Capability::WriteMemory
+        );
+        assert_eq!(postcard::to_stdvec(&Capability::WriteMemory).unwrap(), [19]);
+        assert_eq!(
+            serde_json::to_string(&Capability::WriteMemory).unwrap(),
+            r#""write_memory""#
+        );
+    }
 }
 
 impl Capability {
@@ -80,7 +136,6 @@ impl Capability {
                 | Self::Configure
                 | Self::Schedule
                 | Self::RequestPeerChange
-                | Self::RequestScriptChange
                 | Self::WriteMemory
                 | Self::BrowserOpen
                 | Self::BrowserAct
@@ -177,7 +232,6 @@ pub enum ExecutorEntrance {
 pub enum Operation {
     ReadPeers,
     RequestPeerChange,
-    RequestScriptChange,
     RegisterWorkspace,
     CreateExecutor(ExecutorEntrance),
     ListProcesses,
@@ -391,7 +445,6 @@ impl Gate {
         let (capability, target, session) = match operation {
             Operation::ReadPeers => (Capability::ReadSession, None, None),
             Operation::RequestPeerChange => (Capability::RequestPeerChange, None, None),
-            Operation::RequestScriptChange => (Capability::RequestScriptChange, None, None),
             Operation::ListProcesses => (Capability::ReadProcess, None, None),
             Operation::ListSessions => (Capability::ReadSession, None, None),
             Operation::ReadProfiles => (Capability::ReadProfiles, None, None),

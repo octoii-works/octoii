@@ -9,14 +9,12 @@ use octoii_core::{
 };
 use octoii_host::{
     HostRuntime, PlatformAdapter, Result,
-    config_watcher::ConfigWatcher,
     platform::{FilePickerRequest, HostNotification, SubscriptionGuard, SystemAppearance},
     session_host::{DisplayEffects, SessionHost},
     settings_backend::{OperatorSlot, SettingsBackend},
     terminal::{TerminalControlSession, TerminalObserver, TerminalSnapshot},
 };
 use octoii_protocol::{
-    config::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot, PublishedConfig},
     rpc::{RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME},
     settings::{OperatorReview, SettingsReply, SettingsRequest},
     storage::{VolumeCursor, VolumeId},
@@ -31,7 +29,7 @@ use octoii_wire::framing::{read_frame, write_frame};
 use tokio::{
     io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
-    sync::{mpsc, oneshot},
+    sync::oneshot,
     time::timeout,
 };
 
@@ -239,69 +237,6 @@ fn window_preserves_partial_frames_and_binds_terminal_control_to_its_credential(
         assert!(!access.is_connected());
         control.closed().await;
         service.await.unwrap();
-    });
-}
-
-#[test]
-fn config_subscription_consumes_the_initial_snapshot_and_preserves_it_on_diagnostic() {
-    fixture(async |handle, directory, socket| {
-        let snapshot = ConfigSnapshot {
-            approved: Some(PublishedConfig {
-                digest: [9; 32],
-                shortcuts: Vec::new(),
-                pickers: Vec::new(),
-                schedules: Vec::new(),
-            }),
-        };
-        let (post, mut events) = mpsc::channel(1);
-        let service = handle.spawn({
-            let snapshot = snapshot.clone();
-            async move {
-                let (mut stream, rpc) = request(&socket).await;
-                assert!(matches!(&rpc.credential, RpcCredential::Host(bearer) if *bearer == HOST));
-                assert!(matches!(rpc.call, RpcCall::ObserveConfigEvents));
-                write_frame(&mut stream, &RpcFrame::syscall(Ok(SyscallReply::Ack)))
-                    .await
-                    .unwrap();
-                write_frame(
-                    &mut stream,
-                    &RpcFrame::Config(Box::new(ConfigEvent::Snapshot(snapshot))),
-                )
-                .await
-                .unwrap();
-                while let Some(event) = events.recv().await {
-                    write_frame(&mut stream, &RpcFrame::Config(Box::new(event)))
-                        .await
-                        .unwrap();
-                }
-            }
-        });
-        let watcher = ConfigWatcher::connect(handle, operator(&directory))
-            .await
-            .unwrap();
-        assert_eq!(watcher.latest().snapshot, snapshot);
-        let mut changes = watcher.subscribe();
-        post.send(ConfigEvent::Diagnostic(ConfigDiagnostic::StaleReview))
-            .await
-            .unwrap();
-        let state = changes
-            .wait_for(|state| state.diagnostic.is_some())
-            .await
-            .unwrap()
-            .clone();
-        assert_eq!(state.snapshot, snapshot);
-        post.send(ConfigEvent::Snapshot(ConfigSnapshot::default()))
-            .await
-            .unwrap();
-        let state = changes
-            .wait_for(|state| state.snapshot.approved.is_none())
-            .await
-            .unwrap()
-            .clone();
-        assert_eq!(state.diagnostic, None);
-        drop(post);
-        service.await.unwrap();
-        changes.wait_for(|state| !state.connected).await.unwrap();
     });
 }
 

@@ -14,7 +14,6 @@ use octoii_core::{
 };
 use octoii_protocol::{
     approval::{ApprovalChoice, ApprovalRequest, ApprovalTicket},
-    config::CheckedConfig,
     peer::RosterRevocationReport,
     settings::{PreferenceChange, ProviderKey},
     storage::VolumeCursor,
@@ -30,7 +29,6 @@ use crate::{
         ArtifactRecord, CaptureProvenance, ExecOrigin, HostScene, LocalBinding, PendingDispatch,
         RemoteExitProjection, ScheduledInput, SessionProcs, StoredSchedule,
         artifacts::StoredArtifact, operator_approvals::OperatorApproval,
-        preferences::ApprovedScripts,
     },
 };
 
@@ -612,18 +610,6 @@ impl StoreActor {
         .await
     }
 
-    pub(crate) async fn check_operator_effect_fence(
-        &self,
-        host: HostId,
-        ticket: &ApprovalTicket,
-    ) -> Result<()> {
-        let ticket = ticket.clone();
-        self.call(move |store| {
-            Box::pin(async move { store.operator_effect_lease(host, &ticket).await.map(drop) })
-        })
-        .await
-    }
-
     pub(crate) async fn provider_key_status(&self, providers: &[&str]) -> Result<Vec<bool>> {
         let providers: Vec<_> = providers.iter().map(|item| (*item).to_owned()).collect();
         self.call(move |store| {
@@ -663,27 +649,6 @@ impl StoreActor {
     pub(crate) async fn change_preference(&self, change: PreferenceChange) -> Result<Preferences> {
         self.call(move |store| Box::pin(async move { store.change_preference(change).await }))
             .await
-    }
-
-    pub(crate) async fn approved_scripts(&self) -> Result<Option<ApprovedScripts>> {
-        self.call(move |store| Box::pin(async move { store.approved_scripts().await }))
-            .await
-    }
-
-    pub(crate) async fn approved_config(&self) -> Result<Option<CheckedConfig>> {
-        self.call(move |store| Box::pin(async move { store.approved_config().await }))
-            .await
-    }
-
-    pub(crate) async fn approve_config(
-        &self,
-        config: CheckedConfig,
-        approved_at_ms: u64,
-    ) -> Result<()> {
-        self.call(move |store| {
-            Box::pin(async move { store.approve_config(config, approved_at_ms).await })
-        })
-        .await
     }
 
     pub(crate) async fn append_pty_snapshot(
@@ -768,18 +733,6 @@ impl StoreActor {
                     )
                     .await
             })
-        })
-        .await
-    }
-
-    pub(crate) async fn replace_declared_schedules(
-        &self,
-        session: SessionId,
-        changes: &[(Option<StoredSchedule>, Option<StoredSchedule>)],
-    ) -> Result<()> {
-        let changes = changes.to_vec();
-        self.call(move |store| {
-            Box::pin(async move { store.replace_declared_schedules(session, &changes).await })
         })
         .await
     }

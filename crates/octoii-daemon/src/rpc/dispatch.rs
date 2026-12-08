@@ -1,18 +1,12 @@
 use crate::error::DaemonError;
 use std::{future::pending, io, rc::Rc};
 
-use tokio::{
-    io::AsyncReadExt,
-    net::UnixStream,
-    sync::{broadcast, watch},
-    time::timeout,
-};
+use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
 use {
     octoii_core::{CallerPrincipal, SessionId, TerminalFrame},
     octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 use {
-    octoii_protocol::config::ConfigEvent,
     octoii_protocol::rpc::{
         RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
         SessionHealthView,
@@ -22,7 +16,6 @@ use {
 };
 
 use super::{IO_DEADLINE, stream, window::WindowService};
-use crate::automation::config_events::ConfigEvents;
 use crate::exec::{ProcManager, drivers::remote_terminal::RemoteAttached};
 
 pub(crate) async fn connection(
@@ -45,19 +38,6 @@ pub(crate) async fn connection(
     }
     let (credential, call) = (request.credential, request.call);
     match call {
-        call @ (RpcCall::GetApprovedConfig | RpcCall::ObserveConfigEvents) => {
-            let active = match config_access(credential, &manager, &window).await {
-                Ok(active) => active,
-                Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
-            };
-            let events = manager.config_events();
-            let subscribe = matches!(call, RpcCall::ObserveConfigEvents);
-            tokio::select! {
-                biased;
-                _ = detached(active) => Ok(()),
-                result = config_reply(&mut wire, events, subscribe, closing) => result,
-            }
-        }
         RpcCall::ObserveSessionHealth { session } => {
             let authorized = match credential {
                 RpcCredential::Window(token) => window
@@ -227,61 +207,6 @@ pub(crate) async fn connection(
     }
 }
 
-async fn config_access(
-    credential: RpcCredential,
-    manager: &ProcManager,
-    window: &WindowService,
-) -> Result<Option<watch::Receiver<()>>, DaemonError> {
-    if let RpcCredential::Window(token) = &credential {
-        return window
-            .viewer_lifetime(token)
-            .map(Some)
-            .ok_or(DaemonError::Unauthorized);
-    }
-    if !matches!(credential, RpcCredential::Host(_))
-        || !manager.principal(credential).await?.is_human()
-    {
-        return Err(DaemonError::Unauthorized);
-    }
-    Ok(None)
-}
-
-async fn config_reply(
-    wire: &mut UnixStream,
-    events: ConfigEvents,
-    subscribe: bool,
-    mut closing: watch::Receiver<()>,
-) -> io::Result<()> {
-    if !subscribe {
-        return stream::send(
-            wire,
-            &RpcFrame::reply(Ok(RpcReply::ApprovedConfig(Box::new(events.snapshot())))),
-        )
-        .await;
-    }
-
-    let (snapshot, mut updates) = events.subscribe();
-    stream::send_reply(wire, Ok(SyscallReply::Ack)).await?;
-    let mut event = ConfigEvent::Snapshot(snapshot);
-    loop {
-        stream::send(wire, &RpcFrame::Config(Box::new(event))).await?;
-        event = tokio::select! {
-            biased;
-            _ = closing.changed() => return Ok(()),
-            _ = wire.read_u8() => return Ok(()),
-            next = updates.recv() => match next {
-                Ok(event) => event,
-                Err(broadcast::error::RecvError::Closed) => return Ok(()),
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    let (snapshot, current) = events.subscribe();
-                    updates = current;
-                    ConfigEvent::Snapshot(snapshot)
-                }
-            },
-        };
-    }
-}
-
 fn display_tool(call: &Syscall) -> bool {
     use octoii_core::schedule::ScheduleRequest;
 
@@ -312,15 +237,7 @@ fn display_tool_allowlist_excludes_other_host_authority() {
     assert!(display_tool(&Syscall::Schedule {
         request: ScheduleRequest::List { session: None }
     }));
-    assert!(!display_tool(&Syscall::CheckConfig {
-        write_declarations: false
-    }));
-    assert!(!display_tool(&Syscall::ApproveConfig { digest: [0; 32] }));
     assert!(!display_tool(&Syscall::SetPreferences(Default::default())));
-    assert!(!display_tool(&Syscall::ScriptEdit {
-        path: "init.ts".into(),
-        contents: None
-    }));
     for request in [SettingsRequest::Status, SettingsRequest::Memory] {
         assert!(display_tool(&Syscall::Settings { request }));
     }

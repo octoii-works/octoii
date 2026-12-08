@@ -9,9 +9,8 @@ fn main() {
     let engine = Path::new(&manifest).join("src/engine.c");
     let sources =
         ["dtoa.c", "libregexp.c", "libunicode.c", "quickjs.c"].map(|file| quickjs.join(file));
-    for file in sources.iter().chain([&engine]) {
-        println!("cargo:rerun-if-changed={}", file.display());
-    }
+    println!("cargo:rerun-if-changed={}", quickjs.display());
+    println!("cargo:rerun-if-changed={}", engine.display());
     let build = || {
         let mut build = cc::Build::new();
         build
@@ -22,7 +21,11 @@ fn main() {
         build
     };
     // The library is built as its own build builds it; its warnings are its own.
-    build().files(&sources).warnings(false).compile("quickjs");
+    build()
+        .files(&sources)
+        .define("QJS_ENABLE_REF_COUNT_SATURATION", Some("1"))
+        .warnings(false)
+        .compile("quickjs");
     build()
         .file(&engine)
         .warnings(true)

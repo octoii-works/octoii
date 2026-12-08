@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Bounded deterministic QuickJS-NG v0.18.0 execution and replay."
+description = "Bounded deterministic QuickJS-NG execution and replay."
 
 [dependencies]
 swc_common = { version = "28", features = ["sourcemap"] }
@@ -15,7 +15,6 @@ thiserror.workspace = true
 cc = "1"
 
 [dev-dependencies]
-blake3.workspace = true
 serde_json.workspace = true
 
 [lints]

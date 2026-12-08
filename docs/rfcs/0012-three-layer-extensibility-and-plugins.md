@@ -202,13 +202,13 @@ pub struct ToolDescriptor {
 
 ### Phase E1：QuickJS-ng 安全升级 + 收缩为纯无状态 CodeMode
 - 升级 `crates/octoii-script/vendor/quickjs-ng` 至 `v0.19.0+`（或 `master@6ec23107+`），开启 `#1956` 引用计数饱和宏，补齐 UAF / HashDoS / 确定性步数测试；
-- 物理移除 `octoii-script` 内一切非无状态 CodeMode 的遗留配置/插件逻辑；
+- 物理移除 `octoii-script` 的多模块加载与跨调用状态，同时删除唯一依赖旧加载器的 `scripts/init.ts` 注册、审批、持久记录、声明文件与客户端入口；
 - **门禁**：`cargo test -p octoii-script --all-features` 与 `cargo clippy -p octoii-script --all-targets -- -D warnings` 全绿。
 
-### Phase E2：只读 `octoii.jsonc` + 声明式 `Gate` Policy + 物理清退 `scripts/init.ts`
+### Phase E2：只读 `octoii.jsonc` + 声明式 `Gate` Policy
 - 在 `octoii-protocol` 落地 `ToolDescriptor` / `TriggerSpec` / `PolicyRules` / 4 键 `OctoiiConfig` / Key Chord 冲突校验 / 只读 `parse_jsonc` / `octoii.schema.json`；
 - 在 `octoii-daemon` 落地全局 + 仓库受限合并、明文密钥拒止、Check-then-Swap 热重载与 `Gate` 声明式 `PolicyRules` 求值；
-- **物理删除**旧 `scripts/init.ts`、`config.d.ts` 及全部旧脚本配置加载与测试；
+- 新装配数据通过已认证的 `ObserveConfigEvents` 发布；旧脚本配置已在 E1 随模块加载器移除；
 - **门禁**：仓库提权/明文密钥/未审批 `mcp`/`triggers` 阻断黄金测试 + `tools/check_layers.py --slice3-exit` 全绿。
 
 ### Phase E3：唯一 `ToolRegistry`（Builtin + 沙箱 MCP + 无状态 CodeMode）+ `Trigger → Proc` + CLI

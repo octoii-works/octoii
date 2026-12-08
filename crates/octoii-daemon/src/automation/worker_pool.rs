@@ -138,11 +138,6 @@ impl WorkerPool {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn submit(&self, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        self.reserve().await?.submit(job)
-    }
-
     pub(crate) async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> T + Send + 'static,

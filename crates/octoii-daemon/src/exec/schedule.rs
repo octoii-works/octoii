@@ -1,15 +1,13 @@
 //! Session-fenced scheduling built on the resident delivery poll.
 
 use crate::{
-    automation::schedule::{
-        ScheduleChange, cancel_queued, declaration_changes, notice, remember, wake_alarm,
-    },
+    automation::schedule::{cancel_queued, notice, remember, wake_alarm},
     error::DaemonError,
 };
 use octoii_core::schedule::{
     MIN_AGENT_INTERVAL_MS, OverlapPolicy, Schedule, ScheduleEvent, ScheduleId, ScheduleNotice,
-    ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSource, ScheduleSpec,
-    ScheduleTarget, ScheduleView, Trigger, Webhook,
+    ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec, ScheduleTarget,
+    ScheduleView, Trigger, Webhook,
 };
 use octoii_core::{DispatchId, EntryBody, EntryId, EntryKey, ProcEntry, RunId, StatusEntry};
 use octoii_storage::{WriteOp, keys::StoreKey};
@@ -26,11 +24,6 @@ impl ProcManager {
     pub(crate) async fn tick_automation(&self) {
         let now = self.now();
         let mut state = ExecContext::clone(&self.state);
-        if state.ensure_writer().is_ok()
-            && let Err(error) = state.refresh_script_schedules(now).await
-        {
-            tracing::warn!(%error, "approved script schedule reconciliation deferred");
-        }
         let last = state.automation.last_polled_session();
         let next = state.kernel.inspect(|kernel| {
             last.and_then(|last| {
@@ -49,123 +42,6 @@ impl ProcManager {
                 tracing::debug!(%error, "Session schedules could not advance");
             }
         }
-    }
-}
-
-pub(crate) struct ScriptSchedulePlan {
-    digest: [u8; 32],
-    batches: Vec<(SessionId, u64, Vec<ScheduleChange>)>,
-}
-
-impl ExecContext {
-    pub(crate) async fn script_schedule_plan(
-        &mut self,
-        checked: &octoii_protocol::config::CheckedConfig,
-        now: u64,
-    ) -> Result<ScriptSchedulePlan> {
-        self.ensure_writer()?;
-        let digest = checked.digest;
-        let mut desired = BTreeMap::<_, BTreeMap<_, _>>::new();
-        for declaration in &checked.schedules {
-            let row = self.new_schedule(
-                &CallerPrincipal::human_root(),
-                declaration.spec.clone(),
-                ScheduleSource::Script {
-                    id: declaration.id.clone(),
-                },
-                Some(digest),
-                now,
-            )?;
-            let spec = &row.view.schedule;
-            if desired
-                .entry(spec.session)
-                .or_default()
-                .insert(spec.id, row)
-                .is_some()
-            {
-                return Err(GateError::AlreadyExists.into());
-            }
-        }
-        let sessions: Vec<_> = self.kernel.inspect(|kernel| {
-            kernel
-                .sessions()
-                .map(|session| {
-                    let generation = kernel
-                        .workspace(session.workspace)
-                        .map(|workspace| workspace.generation);
-                    (session.id, generation)
-                })
-                .collect()
-        });
-        let store = self.store.clone();
-        let mut plans = Vec::new();
-        let host = self.kernel.host();
-        for (session, generation) in sessions {
-            let current = store.schedules(session).await?;
-            let changes = declaration_changes(
-                host,
-                digest,
-                current,
-                desired.remove(&session).unwrap_or_default(),
-            )?;
-            if !changes.is_empty() {
-                plans.push((
-                    session,
-                    generation.ok_or(GateError::UnknownWorkspace)?,
-                    changes,
-                ));
-            }
-        }
-        Ok(ScriptSchedulePlan {
-            digest,
-            batches: plans,
-        })
-    }
-
-    fn check_script_schedule_plan(&self, plan: &ScriptSchedulePlan) -> Result<()> {
-        self.ensure_writer()?;
-        for (session, generation, _) in &plan.batches {
-            self.ensure_session_writer(*session)?;
-            if self.checkout_generation(*session)? != *generation {
-                return Err(GateError::StaleWorkspace.into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn apply_script_schedule_plan(
-        &mut self,
-        plan: ScriptSchedulePlan,
-    ) -> Result<()> {
-        let store = self.store.clone();
-        if !store
-            .approved_config()
-            .await?
-            .is_some_and(|approved| approved.digest == plan.digest)
-        {
-            return Err(GateError::Unauthorized.into());
-        }
-        self.check_script_schedule_plan(&plan)?;
-        let mut reservations = Vec::new();
-        for (session, _, changes) in &plan.batches {
-            for row in changes
-                .iter()
-                .filter_map(|(old, new)| old.as_ref().or(new.as_ref()))
-            {
-                reservations.push(ScheduleReservation::acquire(
-                    &self.active_schedules,
-                    (*session, row.view.schedule.id),
-                )?);
-            }
-        }
-        for (session, generation, changes) in plan.batches {
-            self.ensure_session_writer(session)?;
-            if self.checkout_generation(session)? != generation {
-                return Err(GateError::StaleWorkspace.into());
-            }
-            store.replace_declared_schedules(session, &changes).await?;
-        }
-        Ok(())
     }
 }
 
@@ -220,7 +96,7 @@ impl ExecContext {
                 {
                     visible.extend(
                         rows.into_iter()
-                            .filter(|row| !row.hidden && self.owns_schedule(principal, row))
+                            .filter(|row| self.owns_schedule(principal, row))
                             .map(|row| row.view),
                     );
                 }
@@ -230,8 +106,7 @@ impl ExecContext {
         self.ensure_writer()?;
         let result = match request {
             ScheduleRequest::Create { schedule } => {
-                let mut row =
-                    self.new_schedule(principal, schedule, ScheduleSource::User, None, now_ms)?;
+                let mut row = self.new_schedule(principal, schedule, now_ms)?;
                 let coordinate = &row.view.schedule;
                 let existing = self
                     .read_schedule(coordinate.session, coordinate.id)
@@ -298,15 +173,8 @@ impl ExecContext {
                     ScheduleReservation::acquire(&self.active_schedules, (session, id))?;
                 let mut copy = previous.clone();
                 let writes = self.cancel_unstarted_schedule(&mut copy, now_ms).await?;
-                if matches!(copy.view.schedule.source, ScheduleSource::Script { .. }) {
-                    copy.hidden = true;
-                    copy.view.schedule.enabled = false;
-                    self.commit_schedule(Some(&previous), Some(&copy), writes, None)
-                        .await?;
-                } else {
-                    self.commit_schedule(Some(&previous), None, writes, None)
-                        .await?;
-                }
+                self.commit_schedule(Some(&previous), None, writes, None)
+                    .await?;
                 ScheduleReply::Removed
             }
             ScheduleRequest::SubmitWebhook { webhook } => ScheduleReply::Item(Box::new(
@@ -325,8 +193,6 @@ impl ExecContext {
         &self,
         principal: &CallerPrincipal,
         spec: ScheduleSpec,
-        source: ScheduleSource,
-        graph: Option<[u8; 32]>,
         now: u64,
     ) -> Result<StoredSchedule> {
         let owner = principal.proc_claims().map(|claims| claims.instance);
@@ -356,11 +222,7 @@ impl ExecContext {
             .into());
         }
         let generation = self.checkout_generation(spec.session)?;
-        let wire = match &source {
-            ScheduleSource::User => postcard::to_stdvec(&(&spec, host, owner, generation)),
-            ScheduleSource::Script { id } => postcard::to_stdvec(&(host, spec.session, id)),
-        }
-        .map_err(host_error)?;
+        let wire = postcard::to_stdvec(&(&spec, host, owner, generation)).map_err(host_error)?;
         let digest = blake3::derive_key("octoii/v1/schedule", &wire);
         let id = ScheduleId(*digest.first_chunk().expect("schedule digest prefix"));
         let next_at_ms = spec.trigger.first_due(now)?;
@@ -383,7 +245,6 @@ impl ExecContext {
                     trigger: spec.trigger,
                     target: spec.target,
                     policy: spec.policy,
-                    source,
                     enabled: true,
                 },
                 next_at_ms,
@@ -393,8 +254,6 @@ impl ExecContext {
             owner,
             anchor,
             checkout_generation: generation,
-            graph,
-            hidden: false,
             last_admitted_ms: None,
             active: None,
             queued: None,
@@ -499,10 +358,7 @@ impl ExecContext {
             Operation::ScheduleSession(session),
             now.max(self.clock.now_ms()),
         )?;
-        if row.hidden
-            || row.view.schedule.host != self.kernel.host()
-            || !self.owns_schedule(principal, &row)
-        {
+        if row.view.schedule.host != self.kernel.host() || !self.owns_schedule(principal, &row) {
             return Err(GateError::Unauthorized.into());
         }
         self.ensure_session_writer(session)?;
@@ -655,8 +511,6 @@ impl ExecContext {
                 .await?;
             return Ok(row);
         }
-        let approved = self.approved_schedule_graph(&row).await?;
-        self.ensure_session_writer(coordinate.0)?;
         let admission_now = now.max(self.clock.now_ms());
         let execution = self.schedule_principal(&row, admission_now);
         let in_agent_cooldown = row.owner.is_some()
@@ -671,7 +525,7 @@ impl ExecContext {
             status: ScheduleRunStatus::Skipped,
         };
         match execution {
-            Ok(_) if approved && policy.expires_at_ms.is_none_or(|end| admission_now < end) => {}
+            Ok(_) if policy.expires_at_ms.is_none_or(|end| admission_now < end) => {}
             _ => {
                 run.status = ScheduleRunStatus::Blocked;
                 remember(&mut row, run);
@@ -698,9 +552,6 @@ impl ExecContext {
                         let current = self.read_schedule(coordinate.0, coordinate.1).await?;
                         if current.as_ref() != Some(&previous) {
                             return Err(GateError::InvalidTransition.into());
-                        }
-                        if !self.approved_schedule_graph(&row).await? {
-                            return Err(GateError::Expired.into());
                         }
                         let now = now.max(self.clock.now_ms());
                         self.ensure_session_writer(coordinate.0)?;
@@ -895,11 +746,10 @@ impl ExecContext {
         let rows = store.schedules().await?;
         self.ensure_session_writer(session)?;
         for row in rows {
-            if !row.hidden
-                && !self
-                    .active_schedules
-                    .borrow()
-                    .contains(&(session, row.view.schedule.id))
+            if !self
+                .active_schedules
+                .borrow()
+                .contains(&(session, row.view.schedule.id))
                 && row.view.schedule.host == self.kernel.host()
                 && let Err(error) = self.poll_schedule(row, now).await
             {
@@ -1067,10 +917,8 @@ impl ExecContext {
     ) -> Result<bool> {
         let schedule = &row.view.schedule;
         let current = self.read_schedule(schedule.session, schedule.id).await?;
-        let approved = self.approved_schedule_graph(row).await?;
         let now = now.max(self.clock.now_ms());
         Ok(current.as_ref() == Some(row)
-            && approved
             && (schedule.enabled || active.manual)
             && schedule
                 .policy
@@ -1104,17 +952,6 @@ impl ExecContext {
             .can_dispatch_schedule(&row, active, now)
             .await?
             .then_some(scheduled.fresh))
-    }
-
-    async fn approved_schedule_graph(&mut self, row: &StoredSchedule) -> Result<bool> {
-        let Some(graph) = row.graph else {
-            return Ok(true);
-        };
-        let store = self.store.clone();
-        Ok(store
-            .approved_config()
-            .await?
-            .is_some_and(|approved| approved.digest == graph))
     }
 
     async fn cancel_unstarted_schedule(
@@ -1555,50 +1392,6 @@ mod tests {
                 .unwrap();
             assert_eq!(row.view.runs, 1);
             assert_eq!(row.view.recent[0].status, ScheduleRunStatus::Done);
-
-            let checked = octoii_protocol::config::CheckedConfig {
-                digest: [3; 32],
-                schedules: vec![octoii_protocol::config::ScheduleRegistration {
-                    id: "removable".into(),
-                    spec: spec(
-                        "Declared notice",
-                        Trigger::Once { at_ms: now + 5_000 },
-                        Some(1),
-                    ),
-                    source: octoii_protocol::config::SourceLocation {
-                        path: "init.ts".into(),
-                        line: 1,
-                    },
-                }],
-                ..Default::default()
-            };
-            drop(state);
-            runtime
-                .store
-                .approve_config(checked.clone(), now)
-                .await
-                .unwrap();
-            runtime.tick_automation().await;
-            let mut state = ExecContext::clone(&runtime.state);
-            assert!(state.automation.applied(checked.digest));
-            let declared = state
-                .store
-                .schedules(session)
-                .await
-                .unwrap()
-                .into_iter()
-                .find(|row| matches!(row.view.schedule.source, ScheduleSource::Script { .. }))
-                .unwrap();
-            let id = declared.view.schedule.id;
-            state
-                .schedule_command(&human, ScheduleRequest::Remove { session, id }, now)
-                .await
-                .unwrap();
-            let plan = state.script_schedule_plan(&checked, now).await.unwrap();
-            state.apply_script_schedule_plan(plan).await.unwrap();
-            let hidden = state.store.schedule(session, id).await.unwrap().unwrap();
-            assert!(hidden.hidden);
-            assert!(!hidden.view.schedule.enabled);
         });
     }
 }

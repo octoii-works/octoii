@@ -85,9 +85,6 @@ pub(super) struct SpawnArgs {
     /// Allow this profile to request human approval for peer changes.
     #[arg(long)]
     grant_peer_changes: bool,
-    /// Request human approval for extension script edits.
-    #[arg(long)]
-    grant_script_changes: bool,
     /// Allow this Agent to create schedules within its existing budget.
     #[arg(long)]
     grant_schedule: bool,
@@ -192,7 +189,6 @@ impl SpawnArgs {
             grant_send,
             grant_stop,
             grant_peer_changes,
-            grant_script_changes,
             grant_schedule,
             grant_artifact_write,
             grant_memory_read,
@@ -249,7 +245,6 @@ impl SpawnArgs {
                 || grant_send
                 || grant_stop
                 || grant_peer_changes
-                || grant_script_changes
                 || grant_schedule
                 || grant_artifact_write
                 || grant_memory_read
@@ -300,7 +295,6 @@ impl SpawnArgs {
                 || grant_send
                 || grant_stop
                 || grant_peer_changes
-                || grant_script_changes
                 || grant_schedule
                 || grant_artifact_write
                 || grant_memory_read
@@ -371,7 +365,6 @@ impl SpawnArgs {
                 .chain(grant_send.then_some(Capability::SendInput))
                 .chain(grant_stop.then_some(Capability::KillProcess))
                 .chain(grant_peer_changes.then_some(Capability::RequestPeerChange))
-                .chain(grant_script_changes.then_some(Capability::RequestScriptChange))
                 .chain(grant_schedule.then_some(Capability::Schedule))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                 .chain(grant_memory_read.then_some(Capability::ReadMemory))
