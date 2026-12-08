@@ -49,7 +49,7 @@ pub(crate) fn profile_recipient_seed(
         .recipient_seed
 }
 
-pub(super) fn open_device(
+pub(crate) fn open_device(
     native: &NativeSiphon,
     directory: &Path,
     scope: Volume,
@@ -181,7 +181,7 @@ impl AuthenticatedHubTransport for Loopback {
 
 /// Run fixtures that combine resident futures and the native engine outside the
 /// default two-megabyte libtest worker stack. Production runtime stacks are unchanged.
-pub(super) fn run_native_fixture<F>(fixture: impl FnOnce() -> F + Send + 'static)
+pub(crate) fn run_native_fixture<F>(fixture: impl FnOnce() -> F + Send + 'static)
 where
     F: std::future::Future<Output = ()> + 'static,
 {

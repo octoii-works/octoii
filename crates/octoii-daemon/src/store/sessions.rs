@@ -99,7 +99,6 @@ impl StateStore {
             hub_approvers: BTreeMap::new(),
             enrollment,
             roster_retry_ms: 0,
-            memory: super::memory::MemoryMaintenance::new(profile.host_id()),
             issue_desktop_read: Box::new(profile.desktop_read_issuer(read_public)),
             read_grants,
             private,
@@ -107,7 +106,6 @@ impl StateStore {
         };
         store.recover_pending_rosters().await?;
         store.enroll(ScopedVolume::Catalog).await?;
-        store.enroll(ScopedVolume::Memory).await?;
         store.enroll_provider_secrets(false).await?;
         for session in store.load_session_index().await? {
             store.enroll(ScopedVolume::Session(session.0)).await?;

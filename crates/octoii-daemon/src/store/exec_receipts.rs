@@ -2,7 +2,7 @@ use bytes::Bytes;
 use octoii_core::{GateError, HostId, ProcInstance, ProcState};
 use octoii_storage::{InboxEntry, LeaseGuard, ReadView, Volume, WriteOp, keys::StoreKey};
 use octoii_storage::{
-    codec::VersionedRecord,
+    codec::{RecordFamily, VersionedRecord, families},
     keys::{EXEC_EXIT_PREFIX, EXEC_LAUNCH_PREFIX},
 };
 use serde::{Deserialize, Serialize};
@@ -18,7 +18,7 @@ struct LaunchReservation {
 }
 
 impl VersionedRecord for LaunchReservation {
-    const SCHEMA_TAG: u16 = 0x1008;
+    const FAMILY: RecordFamily = families::LAUNCH_RESERVATION;
 }
 
 pub(crate) struct RemoteExitProjection {

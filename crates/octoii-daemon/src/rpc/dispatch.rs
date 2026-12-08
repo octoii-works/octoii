@@ -1,12 +1,12 @@
 use crate::error::DaemonError;
 use std::{io, rc::Rc};
 
+use crate::rpc::transport::read_frame;
 use octoii_core::{CallerPrincipal, SessionId, TerminalActivityFrame, TerminalFrame};
 use octoii_protocol::{
     rpc::{RpcCall, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged, SessionHealthView},
     syscall::{Syscall, SyscallReply},
 };
-use octoii_wire::framing::read_frame;
 use tokio::{
     io::AsyncReadExt,
     net::UnixStream,

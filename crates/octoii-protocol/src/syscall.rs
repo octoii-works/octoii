@@ -245,9 +245,6 @@ pub enum Syscall {
     Peer {
         request: super::peer::PeerRequest,
     },
-    Memory {
-        request: octoii_core::memory::MemoryRequest,
-    },
     Settings {
         request: super::settings::SettingsRequest,
     },
@@ -292,6 +289,5 @@ pub enum SyscallReply {
     PtySnapshots(PtySnapshotPage),
     Waited(ProcWait),
     Peer(super::peer::PeerReply),
-    Memory(octoii_core::memory::MemoryReply),
     Settings(Box<super::settings::SettingsReply>),
 }

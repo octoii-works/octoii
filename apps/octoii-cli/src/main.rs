@@ -61,9 +61,6 @@ enum Command {
     /// Create and manage durable Session schedules.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Schedule(commands::schedule::ScheduleArgs),
-    /// Read and edit long-term, scoped Memory.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Memory(commands::memory::MemoryArgs),
     /// Read or replace encrypted profile preferences.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Preferences(commands::preferences::PreferencesArgs),
@@ -147,8 +144,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Schedule(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Memory(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Proc(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

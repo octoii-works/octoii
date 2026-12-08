@@ -46,7 +46,7 @@ type Scope = Arc<tokio::sync::Mutex<Option<ScopeServer>>>;
 pub(crate) struct ExecReceivers(Arc<SyncMutex<BTreeMap<[u8; 16], Scope>>>);
 
 #[derive(Clone, Default)]
-pub(in crate::exec) struct ReceiverWorkspaces(Arc<SyncMutex<BTreeMap<WorkspaceId, usize>>>);
+pub(crate) struct ReceiverWorkspaces(Arc<SyncMutex<BTreeMap<WorkspaceId, usize>>>);
 
 impl ReceiverWorkspaces {
     pub(in crate::exec) fn is_active(&self, workspace: WorkspaceId) -> bool {
@@ -56,7 +56,7 @@ impl ReceiverWorkspaces {
             .contains_key(&workspace)
     }
 
-    pub(in crate::exec) fn begin(&self, workspace: WorkspaceId) -> ReceiverOperation {
+    pub(crate) fn begin(&self, workspace: WorkspaceId) -> ReceiverOperation {
         *self
             .0
             .lock()
@@ -70,7 +70,7 @@ impl ReceiverWorkspaces {
     }
 }
 
-pub(in crate::exec) struct ReceiverOperation {
+pub(crate) struct ReceiverOperation {
     workspaces: ReceiverWorkspaces,
     workspace: WorkspaceId,
 }

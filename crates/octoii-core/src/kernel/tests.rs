@@ -277,10 +277,6 @@ fn credentials_are_expiring_scoped_and_ceiling_checked() {
         Err(GateError::Unauthorized)
     );
     assert_eq!(
-        kernel.authorize(&default, Operation::ReadMemory, NOW),
-        Err(GateError::Unauthorized)
-    );
-    assert_eq!(
         kernel.authorize(&default, Operation::ReadSession(HOME), NOW + 10),
         Err(GateError::Expired)
     );

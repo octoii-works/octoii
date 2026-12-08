@@ -7,7 +7,7 @@ mod direct;
 pub(crate) mod profiles;
 pub(crate) mod pty;
 mod remote_origin;
-pub(super) mod remote_receiver;
+pub(crate) mod remote_receiver;
 mod remote_stop;
 pub(crate) mod remote_terminal;
 pub(crate) mod terminal;
@@ -143,14 +143,10 @@ pub(crate) fn prepare(
         || request.initial_pty_size.is_some()
         || !request.env_overrides.is_empty()
         || (request.driver != DriverKind::Builtin
-            && request.granted_caps.iter().any(|capability| {
-                !matches!(
-                    capability,
-                    octoii_core::Capability::ReadMemory
-                        | octoii_core::Capability::WriteMemory
-                        | octoii_core::Capability::Schedule
-                )
-            }))
+            && request
+                .granted_caps
+                .iter()
+                .any(|capability| !matches!(capability, octoii_core::Capability::Schedule)))
         || matches!(request.skill_prompt, SkillPrompt::Custom(_))
     {
         return Err(GateError::Unsupported("structured driver launch policy".into()).into());
@@ -343,7 +339,6 @@ pub(super) struct RunInput {
     pub(super) prompt: String,
     pub(super) previous: Option<String>,
     pub(super) fresh: bool,
-    pub(super) memory: Option<String>,
     pub(super) attachments: Option<Arc<RunAttachments>>,
     pub(super) cancel: Option<watch::Receiver<bool>>,
 }
@@ -386,10 +381,6 @@ pub(super) fn start_run(
             None
         };
         session.first_turn = false;
-        let project = input
-            .memory
-            .as_deref()
-            .map(|text| octoii_core::ProjectContext { path: None, text });
         let handoff = if session.model.is_none() {
             session
                 .handoff
@@ -400,7 +391,7 @@ pub(super) fn start_run(
         };
         let context = octoii_core::ContextBuilder {
             os_prompt: None,
-            project: project.as_slice(),
+            project: &[],
             native_context_files: &[],
             role,
             handoff: handoff.as_deref(),

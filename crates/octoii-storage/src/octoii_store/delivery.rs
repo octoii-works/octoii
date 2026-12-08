@@ -2,7 +2,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::{DaemonWriter, OctoiiStore, Volume, invalid_operation};
-use crate::codec::{VersionedRecord, decode_record, encode_record, tags};
+use crate::codec::{RecordFamily, VersionedRecord, decode_record, encode_record, families};
 use crate::keys::StoreKey;
 use crate::{HlcTimestamp, LeaseGuard, ReadView, StoreError, VolumeReader, VolumeWriter, WriteOp};
 
@@ -24,11 +24,11 @@ pub struct Alarm {
 }
 
 impl VersionedRecord for OutboxMessage {
-    const SCHEMA_TAG: u16 = tags::OUTBOX;
+    const FAMILY: RecordFamily = families::OUTBOX;
 }
 
 impl VersionedRecord for Alarm {
-    const SCHEMA_TAG: u16 = tags::ALARM;
+    const FAMILY: RecordFamily = families::ALARM;
 }
 
 impl<S: VolumeReader + VolumeWriter> OctoiiStore<S, DaemonWriter> {

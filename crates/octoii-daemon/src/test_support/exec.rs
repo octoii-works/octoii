@@ -1,10 +1,19 @@
 use crate::error::DaemonError;
-use octoii_core::HostId;
-mod approval_golden {
-    include!("approval_golden.rs");
-}
 
-use super::{test_hub::run_native_fixture, *};
+use crate::hub::entry_stream::EntryTail;
+use crate::{
+    exec::{ExecContext, ProcManager, digest, drivers},
+    test_support::hub::run_native_fixture,
+};
+use octoii_ai::models::Models;
+use octoii_core::*;
+use octoii_protocol::{
+    rpc::RpcCredential,
+    settings::ModelSelection,
+    syscall::{Syscall, SyscallReply},
+};
+use std::{path::Path, rc::Rc, sync::Arc, time::Duration};
+use tokio::sync::watch;
 const POLL: Duration = Duration::from_millis(100);
 
 use std::os::unix::fs::PermissionsExt;
@@ -161,7 +170,7 @@ for line in sys.stdin:
             send(type="result", session_id=session, subtype="success", is_error=False)
 "#;
 
-async fn call(runtime: &ProcManager, syscall: Syscall) -> SyscallReply {
+pub(super) async fn call(runtime: &ProcManager, syscall: Syscall) -> SyscallReply {
     runtime
         .call(&CallerPrincipal::human_root(), syscall)
         .await
@@ -194,7 +203,7 @@ async fn workspace_session(runtime: &ProcManager, path: &Path) -> SessionId {
     session.id
 }
 
-fn acp_spec(version: u8) -> SpawnRequest {
+pub(super) fn acp_spec(version: u8) -> SpawnRequest {
     SpawnRequest {
         program: "/usr/bin/env".into(),
         args: vec![
@@ -410,7 +419,7 @@ fn queued_input_and_alarm_dispatch_once_to_the_existing_instance() {
     });
 }
 
-async fn wait_idle(runtime: &ProcManager, target: &ProcRef) {
+pub(super) async fn wait_idle(runtime: &ProcManager, target: &ProcRef) {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let SyscallReply::Process(proc) = call(
@@ -1313,7 +1322,6 @@ async fn builtin_round_trip() {
         models::{Host, Models, Provider},
         transport::{Body, Transport, TransportError},
     };
-    use octoii_core::memory::{MemoryDraft, MemoryRequest, MemoryScope};
     use octoii_runtime::llm::{Credential, CredentialStore, Credentials, MockTransport};
     use std::sync::Arc;
     const PROMPT_TOKENS: u64 = 50_000;
@@ -1423,40 +1431,6 @@ async fn builtin_round_trip() {
     );
     let _commands = runtime.start_tool_commands().await.unwrap();
     let session = workspace_session(&runtime, workspace.path()).await;
-    for (id, title, body, pinned) in [
-        (
-            "test.pinned",
-            "Pinned fixture note",
-            "pinned Markdown fixture",
-            true,
-        ),
-        (
-            "test.index",
-            "Indexed fixture note",
-            "unrequested fixture body",
-            false,
-        ),
-    ] {
-        assert!(matches!(
-            call(
-                &runtime,
-                Syscall::Memory {
-                    request: MemoryRequest::Set {
-                        note: MemoryDraft {
-                            id: id.into(),
-                            title: title.into(),
-                            body: body.into(),
-                            scope: MemoryScope::Global,
-                            pinned,
-                            tags: Vec::new(),
-                        },
-                    },
-                }
-            )
-            .await,
-            SyscallReply::Memory(_)
-        ));
-    }
     let first = spawn_builtin(
         &runtime,
         session,
@@ -1523,7 +1497,13 @@ async fn builtin_round_trip() {
     };
     assert!(matches!(
         runtime
-            .proc_model(&human, first_instance, Some(cross_provider))
+            .call(
+                &human,
+                Syscall::SelectModel {
+                    target: first_instance,
+                    selection: cross_provider
+                }
+            )
             .await,
         Err(DaemonError::Gate(GateError::InvalidRequest(_)))
     ));
@@ -1538,7 +1518,13 @@ async fn builtin_round_trip() {
     };
     assert!(matches!(
         runtime
-            .proc_model(&human, stale, Some(selected.clone()))
+            .call(
+                &human,
+                Syscall::SelectModel {
+                    target: stale,
+                    selection: selected.clone()
+                }
+            )
             .await,
         Err(DaemonError::Gate(GateError::StaleInstance))
     ));
@@ -1629,7 +1615,13 @@ async fn builtin_round_trip() {
     );
     assert!(matches!(
         runtime
-            .proc_model(&human, first_instance, Some(selected.clone()))
+            .call(
+                &human,
+                Syscall::SelectModel {
+                    target: first_instance,
+                    selection: selected.clone()
+                }
+            )
             .await,
         Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
@@ -1898,12 +1890,6 @@ async fn builtin_round_trip() {
     }));
     server.abort();
     let requests = transport.requests.lock().unwrap();
-    let startup = std::str::from_utf8(requests[0].body()).unwrap();
-    assert!(startup.contains("pinned Markdown fixture"));
-    assert!(startup.contains("Indexed fixture note"));
-    assert!(!startup.contains("unrequested fixture body"));
-    let followup = std::str::from_utf8(requests[2].body()).unwrap();
-    assert!(!followup.contains("pinned Markdown fixture"));
     let first = serde_json::from_slice::<serde_json::Value>(requests[0].body()).unwrap();
     let intended = models.model(&selected.reference).unwrap();
     assert_eq!(first["model"], intended.id);
@@ -1932,7 +1918,6 @@ async fn builtin_round_trip() {
         .find(|request| request.contains("Independent task"))
         .unwrap();
     assert!(!fresh.contains("child prior context"));
-    assert!(fresh.contains("pinned Markdown fixture"));
 }
 
 fn proc_client(runtime: &ProcManager, target: ProcInstance) -> OctoiiClient {

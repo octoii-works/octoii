@@ -1,4 +1,9 @@
-use super::*;
+use super::exec::{acp_spec, call, wait_idle};
+use crate::{exec::ProcManager, store::StoreActor};
+use octoii_core::*;
+use octoii_protocol::syscall::{Syscall, SyscallReply};
+use std::{io, path::Path, sync::Arc, time::Duration};
+
 use crate::error::DaemonError;
 
 use std::{
@@ -31,10 +36,10 @@ use {
     octoii_protocol::approval::{ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket},
 };
 
-use crate::exec::test_hub::{
+use crate::store::HubTransport;
+use crate::test_support::hub::{
     Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub,
 };
-use crate::store::HubTransport;
 
 enum ReconnectOrder {
     MobileFirst,
@@ -54,7 +59,7 @@ fn approver_reconnects_after_resident_after_hub_gc() {
 }
 
 fn run_approval_journey(order: ReconnectOrder) {
-    crate::exec::test_hub::run_native_fixture(move || async move {
+    crate::test_support::hub::run_native_fixture(move || async move {
         tokio::time::timeout(Duration::from_secs(75), Box::pin(approval_journey(order)))
             .await
             .expect("approval journey timed out");
@@ -838,7 +843,7 @@ async fn paired_cli_decisions(
         }
         .encode();
         let bytes = view.get(&receipt_key).await.unwrap().unwrap();
-        let receipt: ApprovalReceipt = octoii_wire::records::APPROVAL_RECEIPT
+        let receipt: ApprovalReceipt = crate::store::records::APPROVAL_RECEIPT
             .decode(&bytes)
             .unwrap();
         let expected = if approved {

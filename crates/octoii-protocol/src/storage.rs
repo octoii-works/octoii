@@ -15,55 +15,6 @@ pub struct HlcTimestamp {
     pub node_id: u32,
 }
 
-/// A verified head coordinate bound to exactly one volume.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct VolumeCursor {
-    volume: VolumeId,
-    epoch: u64,
-    seq: u64,
-    key_epoch: u32,
-    head_hash: [u8; 32],
-}
-
-impl VolumeCursor {
-    /// Construct a coordinate from a store's verified head.
-    pub fn new(
-        volume: VolumeId,
-        epoch: u64,
-        seq: u64,
-        key_epoch: u32,
-        head_hash: [u8; 32],
-    ) -> Self {
-        Self {
-            volume,
-            epoch,
-            seq,
-            key_epoch,
-            head_hash,
-        }
-    }
-
-    pub fn volume(&self) -> VolumeId {
-        self.volume
-    }
-
-    pub fn epoch(&self) -> u64 {
-        self.epoch
-    }
-
-    pub fn seq(&self) -> u64 {
-        self.seq
-    }
-
-    pub fn key_epoch(&self) -> u32 {
-        self.key_epoch
-    }
-
-    pub fn head_hash(&self) -> [u8; 32] {
-        self.head_hash
-    }
-}
-
 /// An unavailable archive segment. Its access capability stays with the store.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ColdSegment {

@@ -19,9 +19,10 @@ use octoii_storage::{
 };
 use zeroize::Zeroizing;
 
-use octoii_wire::records;
-
-use crate::projection::{SessionProjection, read_session};
+use crate::{
+    projection::{SessionProjection, read_session},
+    records::CATALOG_SESSION_INDEX as INDEX_SCHEMA,
+};
 
 const MAX_GRANT_BYTES: u64 = 3 * 1024 * 1024;
 
@@ -145,7 +146,7 @@ impl ScopedReader {
         let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
             return Ok(Vec::new());
         };
-        let sessions = records::CATALOG_SESSION_INDEX.decode(&sessions)?;
+        let sessions = INDEX_SCHEMA.decode(&sessions)?;
         let mut projections = Vec::new();
         for id in sessions {
             let store = match self.open_volume(ScopedVolume::Session(id.0)) {

@@ -8,7 +8,6 @@ pub mod gate;
 mod host_contact;
 mod ids;
 pub mod kernel;
-pub mod memory;
 pub mod preferences;
 pub mod proc;
 mod remote;

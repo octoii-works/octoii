@@ -1,4 +1,6 @@
-use octoii_storage::codec::{VersionedRecord, decode_record, encode_record};
+use octoii_storage::codec::{
+    RecordFamily, VersionedRecord, decode_record, encode_record, families,
+};
 use std::{
     collections::BTreeMap,
     fs, io,
@@ -40,7 +42,7 @@ struct PendingExit {
 }
 
 impl VersionedRecord for PendingExit {
-    const SCHEMA_TAG: u16 = 0x1014;
+    const FAMILY: RecordFamily = families::PENDING_EXIT;
 }
 
 impl ExecExits {

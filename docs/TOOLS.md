@@ -16,7 +16,6 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
 | `tools.peer.list`, `tools.peer.status` | Read authorized Host profiles and authenticated connectivity. |
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
-| `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
 
 ## Browser automation
@@ -31,9 +30,7 @@ A host collects protected input outside CodeMode. `octoii proc send <proc> --app
 
 Peer discovery is read-only for authorized Procs. A peer mutation submitted by an eligible Proc creates a blocked approval ticket. The approval digest binds the verb, target, requested ceiling and endpoint policy. A separate human principal must approve that exact digest before the daemon executes the mutation.
 
-## Memory, roles, and extensions
-
-Use `octoii memory list`, `search`, and `get` to find durable knowledge available to the current workspace. `octoii memory scopes` shows the exact scope selectors. To share a note, use `octoii memory set <id> --scope <scope> --title <title> --stdin`. Scopes are `global`, `repo:<fingerprint>`, and `workspace:<id>`. The Gate checks write access and the daemon scans proposed content for likely credentials before storing it. Put secrets in `Volume::Secrets` and temporary drafts in Session storage.
+## Roles and extensions
 
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 

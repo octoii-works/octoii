@@ -16,7 +16,7 @@ use crate::{
 
 pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
-const FRAME_REVISION: u8 = 15;
+const FRAME_REVISION: u8 = 16;
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub enum RpcCredential {
@@ -201,9 +201,9 @@ mod tests {
         assert!(postcard::from_bytes::<(&str, RpcCredential, RpcCall)>(&current).is_err());
         let decoded: RpcRequest = postcard::from_bytes(&current).unwrap();
         assert!(decoded.is_current());
-        assert_eq!(decoded.revision, 15);
+        assert_eq!(decoded.revision, 16);
         let prior = RpcRequest {
-            revision: 14,
+            revision: 15,
             ..decoded
         };
         let prior = postcard::to_allocvec(&prior).unwrap();

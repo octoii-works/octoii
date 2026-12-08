@@ -4,7 +4,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use super::{DaemonWriter, OctoiiStore, Volume, invalid_operation};
-use crate::codec::{RecordSchema, tags};
+use crate::codec::{RecordSchema, families};
 use crate::keys::{
     DRIVER_ASSISTANT_STATE_KEY, DRIVER_CHECKPOINT_PREFIX, DRIVER_STATE_PREFIX, StoreKey,
 };
@@ -13,7 +13,7 @@ use crate::{
     VolumeWriter, WriteOp,
 };
 
-const DRIVER_STATE: RecordSchema<DriverState> = RecordSchema::new(tags::DRIVER_STATE);
+const DRIVER_STATE: RecordSchema<DriverState> = RecordSchema::for_family(families::DRIVER_STATE);
 const PAGE: usize = 128;
 
 #[derive(Serialize, Deserialize)]

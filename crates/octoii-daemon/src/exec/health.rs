@@ -74,14 +74,14 @@ impl RecoverySnapshot {
 }
 
 #[derive(Clone)]
-pub(super) struct LocalOutcome {
-    pub(super) session: SessionId,
-    pub(super) status: ProcState,
-    pub(super) reconcile: bool,
+pub(crate) struct LocalOutcome {
+    pub(crate) session: SessionId,
+    pub(crate) status: ProcState,
+    pub(crate) reconcile: bool,
 }
 
 impl ExecContext {
-    pub(super) fn ensure_session_writer(&self, session: SessionId) -> Result<()> {
+    pub(crate) fn ensure_session_writer(&self, session: SessionId) -> Result<()> {
         if self.kernel.publication_pending(session) {
             return Err(StoreError::Transient {
                 detail: "Session publication is in progress".into(),
@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn cancelling_recovery_releases_only_its_session_permit() {
-        super::super::test_hub::run_native_fixture(|| async {
+        crate::test_support::hub::run_native_fixture(|| async {
             let profile_path = tempfile::tempdir().unwrap();
             let checkout = tempfile::tempdir().unwrap();
             let profile = crate::test_profile::init(profile_path.path())

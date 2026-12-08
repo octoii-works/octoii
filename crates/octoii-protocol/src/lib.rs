@@ -3,6 +3,7 @@
 pub mod approval;
 pub mod attachments;
 pub mod directives;
+pub mod framing;
 pub mod peer;
 pub mod projection;
 pub mod release;

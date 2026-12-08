@@ -41,43 +41,33 @@ use crate::{
         entry_stream::{EntryTail, EventHub},
         search::EntryIndex,
     },
+    peer_mesh::peer_management::PeerManager,
     store::{
         LocalBinding, PendingDispatch, ProcCredentialRecord, StateStore, StoreActor, host_error,
     },
 };
 mod local_state;
 pub(crate) use local_state::LocalProcState;
-mod approval_commands;
-mod bearers;
+pub(crate) mod approval_commands;
+pub(crate) mod bearers;
 use bearers::{Bearers, Lookup as BearerLookup, PendingBearerRegistration};
-mod artifacts;
+pub(crate) mod artifacts;
 pub(crate) use artifacts::FETCH_TAG;
 mod attachments;
 pub(crate) mod command_dispatch;
 pub(crate) mod drivers;
 mod handles;
 mod health;
-mod host_catalog;
 mod idle;
 mod maintenance;
-mod memory;
 mod operations;
-pub(crate) mod peer_management;
 mod pty_snapshots;
 mod recovery;
 mod run;
-#[cfg(test)]
-mod runtime_regressions;
-mod schedule;
-mod settings;
 mod slots;
 mod spawn;
 mod state;
 mod terminal_activity;
-#[cfg(test)]
-pub(crate) mod test_hub;
-mod upgrade;
-pub(crate) use upgrade::RELEASE_TAG;
 mod wake;
 use drivers::{profiles, pty, remote_receiver, terminal};
 
@@ -86,36 +76,32 @@ use {
     octoii_core::{NoticeKind, SendReceipt},
 };
 
-type Result<T> = std::result::Result<T, DaemonError>;
+pub(crate) type Result<T> = std::result::Result<T, DaemonError>;
 mod delivery;
 mod dispatch;
 mod exec_exits;
-#[cfg(test)]
-mod exec_golden;
 mod relocate_workspace;
-#[cfg(test)]
-mod remote_terminal_golden;
 pub(crate) mod tool_gateway;
 use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
-const BEARER_ACTIVATION_MS: u64 = 15_000;
+pub(crate) const BEARER_ACTIVATION_MS: u64 = 15_000;
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(8);
 
 pub(crate) struct ProcManager {
-    kernel: crate::kernel_auth::KernelAuth,
+    pub(crate) kernel: crate::kernel_auth::KernelAuth,
     bearers: Bearers,
-    store: StoreActor,
-    state: ExecContext,
+    pub(crate) store: StoreActor,
+    pub(crate) state: ExecContext,
     active_local_procs: Arc<AtomicUsize>,
-    clock: HostClock,
+    pub(crate) clock: HostClock,
     host_secret: HolderAuthToken,
-    operator_signer: ed25519_dalek::SigningKey,
-    peers: peer_management::PeerManager,
-    socket: PathBuf,
-    release_restart: watch::Sender<()>,
-    release_install: Mutex<()>,
-    exec_endpoint: Option<crate::peer_mesh::transport::ExecEndpoint>,
-    started_ms: u64,
+    pub(crate) operator_signer: ed25519_dalek::SigningKey,
+    pub(crate) peers: PeerManager,
+    pub(crate) socket: PathBuf,
+    pub(crate) release_restart: watch::Sender<()>,
+    pub(crate) release_install: Mutex<()>,
+    pub(crate) exec_endpoint: Option<crate::peer_mesh::transport::ExecEndpoint>,
+    pub(crate) started_ms: u64,
 }
 
 pub(crate) struct ApprovalDispatchGate {
@@ -185,7 +171,7 @@ impl DispatchScope {
 }
 
 #[derive(Clone)]
-struct ExecContext(Rc<ExecFields>);
+pub(crate) struct ExecContext(Rc<ExecFields>);
 
 impl Deref for ExecContext {
     type Target = ExecFields;
@@ -195,50 +181,40 @@ impl Deref for ExecContext {
     }
 }
 
-#[cfg(test)]
-type ScheduledVmPause = (tokio::sync::oneshot::Sender<()>, Duration);
-
-struct ExecFields {
-    kernel: crate::kernel_auth::KernelAuth,
+pub(crate) struct ExecFields {
+    pub(crate) kernel: crate::kernel_auth::KernelAuth,
     tool_commands: slots::Value<Option<command_dispatch::CommandSender>>,
-    host_directory: slots::Value<crate::peer_mesh::transport::HostDirectory>,
-    mesh_endpoint: slots::Value<Option<crate::peer_mesh::transport::ExecEndpoint>>,
-    peer_grants: crate::peer_mesh::transport::grants::ExecPeerGrants,
-    profile_root: PathBuf,
-    automation: crate::automation::AutomationService,
-    #[cfg(test)]
-    schedule_vm_delay: Rc<std::cell::RefCell<Option<ScheduledVmPause>>>,
-    active_schedules: Rc<
-        std::cell::RefCell<
-            std::collections::BTreeSet<(SessionId, octoii_core::schedule::ScheduleId)>,
-        >,
-    >,
-    models: Option<(Arc<Models>, String)>,
-    store: StoreActor,
-    pty: Rc<Mutex<pty::PtyDriver>>,
-    executions: handles::ExecutionTable,
+    pub(crate) host_directory: slots::Value<crate::peer_mesh::transport::HostDirectory>,
+    pub(crate) mesh_endpoint: slots::Value<Option<crate::peer_mesh::transport::ExecEndpoint>>,
+    pub(crate) peer_grants: crate::peer_mesh::transport::grants::ExecPeerGrants,
+    pub(crate) profile_root: PathBuf,
+    pub(crate) automation: crate::automation::AutomationService,
+    pub(crate) models: Option<(Arc<Models>, String)>,
+    pub(crate) store: StoreActor,
+    pub(crate) pty: Rc<Mutex<pty::PtyDriver>>,
+    pub(crate) executions: handles::ExecutionTable,
     terminal_activity: terminal_activity::ActivityHub,
-    index: EntryIndex,
+    pub(crate) index: EntryIndex,
     delivery: delivery::DeliveryPoll,
     exec_receivers: remote_receiver::ExecReceivers,
     exec_exits: Rc<Mutex<exec_exits::ExecExits>>,
-    receiver_workspaces: remote_receiver::ReceiverWorkspaces,
-    tool_socket: PathBuf,
-    clock: HostClock,
+    pub(crate) receiver_workspaces: remote_receiver::ReceiverWorkspaces,
+    pub(crate) tool_socket: PathBuf,
+    pub(crate) clock: HostClock,
 
-    worktrees: crate::worktree::WorktreeService,
+    pub(crate) worktrees: crate::worktree::WorktreeService,
     idle_since: slots::Map<ProcInstance, u64>,
     entry_sources: EventHub,
-    bearers: Bearers,
+    pub(crate) bearers: Bearers,
     terminal_attachments: slots::Map<(ProcInstance, u64), AttachmentGrant>,
     remote_terminals:
         slots::Map<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
     next_attachment: Rc<std::cell::Cell<u64>>,
     active_local_procs: Arc<AtomicUsize>,
-    session_health: crate::kernel_auth::health::SessionHealthTable,
-    workspace_pending: crate::kernel_auth::WorkspaceFence,
+    pub(crate) session_health: crate::kernel_auth::health::SessionHealthTable,
+    pub(crate) workspace_pending: crate::kernel_auth::WorkspaceFence,
     local_stops: slots::Set<ProcInstance>,
-    local_outcomes: slots::Map<ProcInstance, health::LocalOutcome>,
+    pub(crate) local_outcomes: slots::Map<ProcInstance, health::LocalOutcome>,
     interrupted: slots::Set<ProcInstance>,
     changes: broadcast::Sender<ProcRecord>,
 }
@@ -278,7 +254,7 @@ impl ProcManager {
         Self::open_with_store(profile, socket, models, store).await
     }
 
-    async fn open_with_store(
+    pub(crate) async fn open_with_store(
         profile: &crate::LocalProfile,
         socket: PathBuf,
         models: Option<(Arc<Models>, String)>,
@@ -305,9 +281,6 @@ impl ProcManager {
             tool_commands: Default::default(),
             profile_root: directory.clone(),
             automation,
-            #[cfg(test)]
-            schedule_vm_delay: Default::default(),
-            active_schedules: Default::default(),
             host_directory: slots::Value::new(host_directory),
             mesh_endpoint: Default::default(),
             peer_grants: crate::peer_mesh::transport::grants::ExecPeerGrants::new(profile),
@@ -356,7 +329,7 @@ impl ProcManager {
             clock,
             host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,
             operator_signer: profile.device_signer(),
-            peers: peer_management::PeerManager::new(profile),
+            peers: PeerManager::new(profile),
             socket,
             release_restart: watch::channel(()).0,
             release_install: Mutex::new(()),
@@ -369,7 +342,7 @@ impl ProcManager {
         self.exec_endpoint.as_ref()
     }
 
-    async fn tool_gateway(&self, principal: CallerPrincipal) -> ToolGateway {
+    pub(crate) async fn tool_gateway(&self, principal: CallerPrincipal) -> ToolGateway {
         let (commands, workers) = {
             let state = self.state.clone();
             (state.tool_commands.get(), state.automation.workers.clone())
@@ -783,7 +756,7 @@ async fn deliver(handle: &TermHandle, text: &str) -> Result<octoii_core::SendRec
     Ok(terminal::send_receipt(receipt))
 }
 
-enum Start {
+pub(crate) enum Start {
     Existing(ExecutorEntrance),
     Fork(ForkDestination),
     SpawnWithPtySnapshots(SessionId),
@@ -881,7 +854,7 @@ fn authenticated_claims(claims: &ProcClaims, now: u64) -> Result<CallerPrincipal
     Ok(CallerPrincipal::from_proc_claims(claims.clone()))
 }
 
-fn digest(token: &ProcToken) -> [u8; 32] {
+pub(crate) fn digest(token: &ProcToken) -> [u8; 32] {
     token.with_secret(|bytes| blake3::derive_key("octoii/v1/proc-token/bearer", bytes))
 }
 
@@ -939,6 +912,3 @@ fn term_key(key: TerminalKey) -> KeyInput {
         TerminalKey::Backspace => KeyInput::Backspace,
     }
 }
-
-#[cfg(all(test, feature = "harnesses"))]
-mod tests;

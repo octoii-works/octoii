@@ -11,12 +11,11 @@ Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `
 | Layer | Component | Responsibility |
 | --- | --- | --- |
 | 0 | `octoii-core` | Proc kernel, Gate, domain contracts, typed entries and Block identity. |
-| 0 | `octoii-protocol` | Portable RPC, Syscall, Window, configuration, and signed approval contracts. |
+| 0 | `octoii-protocol` | Portable RPC framing, process and terminal operations, and signed approval contracts. |
 | 0 | `siphon-sdk` | Portable volume contracts and an optional adapter for the pinned native Siphon ABI. |
 | 0 | `octoii-sandbox`, `octoii-script` | Local process isolation and descriptor-confined filesystem access, plus the bounded QuickJS VM as a separate leaf. |
 | 0 | `octoii-term` | Terminal emulation and PTY transport with an independently running holder. |
-| 1 | `octoii-storage` | Scoped volume access, canonical store keys, and one versioned record codec. |
-| 1 | `octoii-wire` | Shared frame codec, storage and wire conversions, record bindings, and PTY snapshot projection. |
+| 1 | `octoii-storage` | Scoped volume access, record-family versions, canonical store keys, and the shared record codec. |
 | 1 | `octoii-exec-proto` | Peer execution frames, authenticated managed execution, and the dispatch journal interface. |
 | 1 | `octoii-runtime` | Profile identity, injected credential stores, model connections, and authenticated Hub transport. |
 | 1 | `octoii-client` | Authenticated UDS RPC, daemon discovery and launch, and scoped read-only volumes. |

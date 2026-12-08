@@ -1,7 +1,10 @@
 use octoii_core::schedule::{ScheduleId, ScheduleRun, ScheduleRunStatus, ScheduleView};
 
 use super::*;
-use octoii_storage::{codec::tags, keys::SCHEDULE_PREFIX};
+use octoii_storage::{
+    codec::{RecordFamily, families},
+    keys::SCHEDULE_PREFIX,
+};
 
 const SESSION_SCHEDULE_LIMIT: usize = 64;
 
@@ -19,8 +22,7 @@ pub(crate) struct StoredSchedule {
 }
 
 impl VersionedRecord for StoredSchedule {
-    const SCHEMA_TAG: u16 = tags::SCHEDULE;
-    const CURRENT_VERSION: u16 = 2;
+    const FAMILY: RecordFamily = families::SCHEDULE;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -3,6 +3,7 @@
 pub(crate) mod dispatch;
 mod network;
 mod stream;
+pub(crate) mod transport;
 
 use std::{io, rc::Rc, time::Duration};
 
@@ -243,9 +244,9 @@ mod tests {
         FenceState, HlcTimestamp, HostId, IntegrityKind, PreconditionKind, StoreError,
     };
     use {
+        crate::rpc::transport::read_frame,
         octoii_client::client::{OctoiiClient, RpcClientError},
         octoii_protocol::rpc::{PROTOCOL, RpcCall, RpcCredential, RpcError, RpcRequest},
-        octoii_wire::framing::read_frame,
     };
 
     #[tokio::test]
@@ -336,7 +337,7 @@ mod tests {
                     .unwrap_err();
                 assert!(matches!(error, RpcClientError::Remote(remote)
                         if matches!(remote.as_ref(), RpcError::Store(actual)
-                            if *actual == octoii_wire::wire_storage::storage_error(expected.clone()))));
+                            if *actual == crate::error::storage_error(expected.clone()))));
             }
         };
         tokio::join!(serve, check);

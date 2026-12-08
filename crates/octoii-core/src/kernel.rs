@@ -367,7 +367,6 @@ impl Kernel {
                 Capability::Spawn,
                 Capability::SendInput,
                 Capability::KillProcess,
-                Capability::ReadMemory,
             ]
             .into_iter()
             .filter(|cap| claims.capabilities.contains(cap) && ceiling.contains(cap))
@@ -758,10 +757,7 @@ impl Kernel {
                 || policy.granted_caps.iter().any(|cap| {
                     !matches!(
                         cap,
-                        Capability::Spawn
-                            | Capability::SendInput
-                            | Capability::KillProcess
-                            | Capability::ReadMemory
+                        Capability::Spawn | Capability::SendInput | Capability::KillProcess
                     )
                 })
                 || parent.kind != ProcKind::Agent

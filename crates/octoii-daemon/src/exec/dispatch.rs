@@ -78,12 +78,6 @@ impl ProcManager {
                 ))
             }
             Syscall::Peer { request } => self.peer(principal, request).await,
-            Syscall::Memory { request } => {
-                let reply = ExecContext::clone(&self.state)
-                    .memory(principal, request, self.now())
-                    .await?;
-                Ok(SyscallReply::Memory(reply))
-            }
             Syscall::ReviewApproval { ticket } => {
                 self.review_operator_approval(principal, &ticket).await
             }

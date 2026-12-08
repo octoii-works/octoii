@@ -1,7 +1,9 @@
 //! Durable, one-use local approval records for exact operator changes.
 
 use octoii_storage::{
-    LeaseGuard, ReadView, Volume, WriteOp, codec::VersionedRecord, keys::StoreKey,
+    LeaseGuard, ReadView, Volume, WriteOp,
+    codec::{RecordFamily, VersionedRecord, families},
+    keys::StoreKey,
 };
 use serde::{Deserialize, Serialize};
 use {
@@ -11,7 +13,7 @@ use {
     },
 };
 
-use crate::exec::peer_management::PreparedChange;
+use crate::peer_mesh::peer_management::PreparedChange;
 
 use super::{LEASE_MS, Result, StateStore, decode, host_error, put};
 
@@ -25,7 +27,7 @@ pub(crate) struct OperatorApproval {
 }
 
 impl VersionedRecord for OperatorApproval {
-    const SCHEMA_TAG: u16 = 0x1009;
+    const FAMILY: RecordFamily = families::OPERATOR_APPROVAL;
 }
 
 impl OperatorApproval {

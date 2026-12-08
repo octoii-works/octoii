@@ -87,13 +87,11 @@ capabilities! {
     SendInput = 7 => "send_input",
     ControlTerminal = 8 => "control_terminal",
     KillProcess = 9 => "kill_process",
-    ReadMemory = 10 => "read_memory",
     Configure = 11 => "configure",
     Schedule = 12 => "schedule",
     ReadProfiles = 13 => "read_profiles",
     CaptureTerminal = 14 => "capture_terminal",
     RequestPeerChange = 17 => "request_peer_change",
-    WriteMemory = 19 => "write_memory",
 }
 
 #[cfg(test)]
@@ -102,12 +100,14 @@ mod capability_encoding {
 
     #[test]
     fn a_retired_grant_never_decodes_as_a_surviving_authority() {
-        for tag in [4, 5, 15, 16, 18, 20, 21] {
+        for tag in [4, 5, 10, 15, 16, 18, 19, 20, 21] {
             assert!(postcard::from_bytes::<Capability>(&[tag]).is_err());
         }
         for name in [
             "open_view",
             "capture_view",
+            "read_memory",
+            "write_memory",
             "browser_read",
             "capture_preview",
             "browser_open",
@@ -117,13 +117,16 @@ mod capability_encoding {
             assert!(serde_json::from_str::<Capability>(&encoded).is_err());
         }
         assert_eq!(
-            postcard::from_bytes::<Capability>(&[19]).unwrap(),
-            Capability::WriteMemory
+            postcard::from_bytes::<Capability>(&[17]).unwrap(),
+            Capability::RequestPeerChange
         );
-        assert_eq!(postcard::to_stdvec(&Capability::WriteMemory).unwrap(), [19]);
         assert_eq!(
-            serde_json::to_string(&Capability::WriteMemory).unwrap(),
-            r#""write_memory""#
+            postcard::to_stdvec(&Capability::RequestPeerChange).unwrap(),
+            [17]
+        );
+        assert_eq!(
+            serde_json::to_string(&Capability::RequestPeerChange).unwrap(),
+            r#""request_peer_change""#
         );
     }
 }
@@ -140,7 +143,6 @@ impl Capability {
                 | Self::Configure
                 | Self::Schedule
                 | Self::RequestPeerChange
-                | Self::WriteMemory
         )
     }
 }
@@ -249,8 +251,6 @@ pub enum Operation {
     ReadArtifact(SessionId),
     WriteArtifact(SessionId),
     CaptureTerminal(SessionId, ProcInstance),
-    ReadMemory,
-    WriteMemory,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -451,8 +451,6 @@ impl Gate {
             Operation::CaptureTerminal(session, target) => {
                 (Capability::CaptureTerminal, Some(target), Some(session))
             }
-            Operation::ReadMemory => (Capability::ReadMemory, None, None),
-            Operation::WriteMemory => (Capability::WriteMemory, None, None),
             Operation::RegisterWorkspace | Operation::CreateExecutor(_) => {
                 return Err(GateError::Unauthorized);
             }

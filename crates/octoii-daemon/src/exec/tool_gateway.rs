@@ -31,7 +31,6 @@ const FUNCTIONS: &[&str] = &[
     "peer.list",
     "peer.status",
     "peer.request",
-    "memory.request",
     "schedule.request",
     "session.list",
     "session.read",
@@ -40,7 +39,7 @@ const FUNCTIONS: &[&str] = &[
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request and tools.schedule.request.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request and tools.schedule.request.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -197,9 +196,6 @@ impl ToolGateway {
             "peer.request" => Syscall::Peer {
                 request: PeerRequest::Change(serde_json::from_str(args).map_err(host_error)?),
             },
-            "memory.request" => Syscall::Memory {
-                request: serde_json::from_str(args).map_err(host_error)?,
-            },
             "schedule.request" => Syscall::Schedule {
                 request: serde_json::from_str(args).map_err(host_error)?,
             },
@@ -212,7 +208,7 @@ impl ToolGateway {
         serde_json::to_string(&reply).map_err(host_error)
     }
 
-    pub(super) async fn dispatch_proc_tool(
+    pub(crate) async fn dispatch_proc_tool(
         &self,
         function: &str,
         args: &str,

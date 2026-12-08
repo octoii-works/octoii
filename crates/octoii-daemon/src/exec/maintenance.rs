@@ -66,11 +66,6 @@ impl ProcManager {
         if let Err(error) = store.retry_pending_rosters(now_ms).await {
             tracing::debug!(%error, "could not advance pending Hub rosters");
         }
-        if state.ensure_writer().is_ok()
-            && let Err(error) = store.maintain_memory(now_ms).await
-        {
-            tracing::debug!(%error, "could not advance Memory maintenance");
-        }
         state.poll_deliveries(now_ms).await;
         state.reap_idle_children(now_ms).await;
         let receivers = state.exec_receivers.scopes();

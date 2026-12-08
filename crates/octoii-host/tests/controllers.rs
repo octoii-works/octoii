@@ -3,6 +3,7 @@
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use octoii_client::client::OctoiiClient;
+use octoii_client::transport::{read_frame, write_frame};
 use octoii_core::{
     ProcId, ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId, TerminalAttachment,
     TerminalAttachmentId, TerminalKey, TerminalRole, secrets::Redacted,
@@ -20,7 +21,6 @@ use octoii_protocol::{
     syscall::{Syscall, SyscallReply},
 };
 use octoii_runtime::profile::{CredentialKey, CredentialStore};
-use octoii_wire::framing::{read_frame, write_frame};
 use tokio::{
     io::AsyncReadExt,
     net::{UnixListener, UnixStream},

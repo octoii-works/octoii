@@ -1,21 +1,29 @@
 //! Session-fenced scheduling built on the resident delivery poll.
 
+use std::rc::Rc;
+
 use crate::{
-    automation::schedule::{cancel_queued, notice, remember, wake_alarm},
     error::DaemonError,
+    exec::{ExecContext, ProcManager, Result},
+    store::host_error,
 };
+use effects::{cancel_queued, notice, remember, wake_alarm};
 use octoii_core::schedule::{
     MIN_AGENT_INTERVAL_MS, OverlapPolicy, Schedule, ScheduleEvent, ScheduleId, ScheduleNotice,
     ScheduleReply, ScheduleRequest, ScheduleRun, ScheduleRunStatus, ScheduleSpec, ScheduleTarget,
     ScheduleView, Trigger, Webhook,
 };
-use octoii_core::{DispatchId, EntryBody, EntryId, EntryKey, ProcEntry, RunId, StatusEntry};
+use octoii_core::{
+    CallerPrincipal, Cascade, DispatchId, EntryBody, EntryId, EntryKey, ExecutorEntrance,
+    GateError, Operation, ProcEntry, ProcInstance, ProcKind, ProcRef, ProcState, RunId, SessionId,
+    StatusEntry,
+};
+use octoii_protocol::syscall::SyscallReply;
 use octoii_storage::{WriteOp, keys::StoreKey};
 
 use crate::store::{ActiveScheduleRun, QueuedInput, ScheduledInput, StoredSchedule};
 
-use super::*;
-
+mod effects;
 mod runner;
 
 const WEBHOOK_WINDOW_LIMIT: usize = 256;
@@ -56,7 +64,7 @@ impl ExecContext {
             .await
     }
 
-    pub(super) async fn schedule_command_exact(
+    async fn schedule_command_exact(
         &mut self,
         principal: &CallerPrincipal,
         request: ScheduleRequest,
@@ -137,7 +145,7 @@ impl ExecContext {
                 let previous = self.manage_schedule(principal, session, id, now_ms).await?;
                 check_schedule_review(expected, &previous.view.schedule)?;
                 let _reservation =
-                    ScheduleReservation::acquire(&self.active_schedules, (session, id))?;
+                    ScheduleReservation::acquire(&self.automation.active_schedules, (session, id))?;
                 let mut next = previous.clone();
                 let policy = next.view.schedule.policy;
                 if enabled
@@ -170,7 +178,7 @@ impl ExecContext {
             ScheduleRequest::Remove { session, id } => {
                 let previous = self.manage_schedule(principal, session, id, now_ms).await?;
                 let _reservation =
-                    ScheduleReservation::acquire(&self.active_schedules, (session, id))?;
+                    ScheduleReservation::acquire(&self.automation.active_schedules, (session, id))?;
                 let mut copy = previous.clone();
                 let writes = self.cancel_unstarted_schedule(&mut copy, now_ms).await?;
                 self.commit_schedule(Some(&previous), None, writes, None)
@@ -362,7 +370,12 @@ impl ExecContext {
             return Err(GateError::Unauthorized.into());
         }
         self.ensure_session_writer(session)?;
-        if self.active_schedules.borrow().contains(&(session, id)) {
+        if self
+            .automation
+            .active_schedules
+            .borrow()
+            .contains(&(session, id))
+        {
             return Err(GateError::Stopping.into());
         }
         Ok(row)
@@ -483,7 +496,8 @@ impl ExecContext {
         manual: bool,
     ) -> Result<StoredSchedule> {
         let coordinate = (row.view.schedule.session, row.view.schedule.id);
-        let _reservation = ScheduleReservation::acquire(&self.active_schedules, coordinate)?;
+        let _reservation =
+            ScheduleReservation::acquire(&self.automation.active_schedules, coordinate)?;
         self.fire_reserved_schedule(previous, row, at, now, manual)
             .await
     }
@@ -740,13 +754,14 @@ impl ExecContext {
 }
 
 impl ExecContext {
-    pub(super) async fn poll_schedules(&mut self, session: SessionId, now: u64) -> Result<()> {
+    async fn poll_schedules(&mut self, session: SessionId, now: u64) -> Result<()> {
         self.ensure_session_writer(session)?;
         let store = self.store.session(session);
         let rows = store.schedules().await?;
         self.ensure_session_writer(session)?;
         for row in rows {
             if !self
+                .automation
                 .active_schedules
                 .borrow()
                 .contains(&(session, row.view.schedule.id))
@@ -761,7 +776,7 @@ impl ExecContext {
 
     async fn poll_schedule(&mut self, mut prior: StoredSchedule, now: u64) -> Result<()> {
         let _reservation = ScheduleReservation::acquire(
-            &self.active_schedules,
+            &self.automation.active_schedules,
             (prior.view.schedule.session, prior.view.schedule.id),
         )?;
         if let Some(active) = prior.active {
@@ -928,7 +943,7 @@ impl ExecContext {
             && self.schedule_principal(row, now).is_ok())
     }
 
-    pub(super) async fn scheduled_input_fresh(
+    pub(crate) async fn scheduled_input_fresh(
         &mut self,
         session: SessionId,
         id: DispatchId,
@@ -1003,7 +1018,7 @@ impl Drop for ScheduleReservation {
     }
 }
 
-pub(super) async fn dispatch(
+pub(crate) async fn dispatch(
     state: ExecContext,
     principal: CallerPrincipal,
     request: ScheduleRequest,
@@ -1029,13 +1044,15 @@ fn check_schedule_review(expected: Option<&Schedule>, current: &Schedule) -> Res
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey};
+    use octoii_core::{DriverKind, SpawnRequest};
     use octoii_core::{HostId, schedule::SchedulePolicy};
+    use octoii_protocol::syscall::Syscall;
 
     use super::*;
 
     #[test]
     fn recurring_spawn_and_script_reuse_dedicated_sessions_across_restart() {
-        super::super::test_hub::run_native_fixture(|| async {
+        crate::test_support::hub::run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
             let profile_path = directory.path().join("profile");
             let work = directory.path().join("work");
@@ -1222,7 +1239,7 @@ mod tests {
 
     #[test]
     fn schedule_occurrences_and_signed_webhook_dedup_survive_restart() {
-        super::super::test_hub::run_native_fixture(|| async {
+        crate::test_support::hub::run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
             let profile_path = directory.path().join("profile");
             let work = directory.path().join("work");

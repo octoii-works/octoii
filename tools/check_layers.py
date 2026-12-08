@@ -11,12 +11,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 IOS_LIBRARIES = (
-    "octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire", "octoii-client",
+    "octoii-core", "octoii-protocol", "octoii-storage", "octoii-client",
     "octoii-runtime", "octoii-host",
 )
 CORE_PACKAGES = {"octoii-core"}
 HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-host"}
-ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell"}
+ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell", "octoii-wire"}
 WORKSPACE_EDGES = {
     "siphon-sdk": set(),
     "octoii-core": set(),
@@ -25,15 +25,14 @@ WORKSPACE_EDGES = {
     "octoii-protocol": {"octoii-core"},
     "octoii-storage": {"siphon-sdk"},
     "octoii-exec-proto": {"octoii-sandbox"},
-    "octoii-wire": {"octoii-core", "octoii-protocol", "octoii-storage"},
-    "octoii-client": {"octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire"},
+    "octoii-client": {"octoii-core", "octoii-protocol", "octoii-storage"},
     "octoii-runtime": {"octoii-core", "octoii-protocol", "octoii-storage"},
     "octoii-host": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime"},
     "octoii-daemon": {
-        "octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire", "octoii-runtime",
+        "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime",
         "octoii-sandbox", "octoii-exec-proto", "octoii-script",
     },
-    "octoii-cli": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime", "octoii-wire"},
+    "octoii-cli": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime"},
 }
 MACOS = "aarch64-apple-darwin"
 IOS = "aarch64-apple-ios"
@@ -194,9 +193,9 @@ def check_workspace(errors, require_public_storage):
         for dep in package["dependencies"]
         if in_family(dep["name"], {"octara"})
     })
-    for directory in ("crates/octoii-ui", "apps/octoii-desktop", "crates/octoii-shell"):
+    for directory in ("crates/octoii-ui", "apps/octoii-desktop", "crates/octoii-shell", "crates/octoii-wire"):
         if (ROOT / directory).exists():
-            errors.append(f"{directory} belongs to the archived UI or removed shell")
+            errors.append(f"{directory} is outside the active workspace")
     for name in ("octoii-core", "octoii-protocol", "octoii-runtime"):
         direct = workspace[name]["dependencies"]
         reject(errors, f"{name} manifest", {
@@ -434,12 +433,6 @@ def check_graphs(errors):
     client = tree("all", ("octoii-client",), features=("--all-features",))
     reject(errors, "client production graph", client & {
         "octoii-daemon", "octoii-runtime", "octoii-ui", "octoii-script",
-    })
-    wire = tree("all", ("octoii-wire",), features=("--all-features",))
-    reject(errors, "wire production graph", {
-        name for name in wire if name.startswith("octoii-") and name not in {
-            "octoii-wire", "octoii-core", "octoii-protocol", "octoii-storage", "octoii-e2ee",
-        }
     })
     daemon = tree("all", ("octoii-daemon",), features=("--all-features",))
     reject(errors, "daemon production graph", daemon & {"octoii-client", "octoii-host", "octoii-ui"})

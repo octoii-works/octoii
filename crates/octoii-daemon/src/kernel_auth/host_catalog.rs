@@ -2,8 +2,11 @@
 
 use octoii_core::{GateError, HostContact, HostId, HostProfile};
 
-use super::{ExecContext, ProcManager, Result, host_error};
 use crate::peer_mesh::transport::ExecEndpoint;
+use crate::{
+    exec::{ExecContext, ProcManager, Result},
+    store::host_error,
+};
 
 impl ProcManager {
     pub(crate) async fn install_exec_endpoint(&mut self, endpoint: ExecEndpoint) -> Result<()> {
@@ -76,7 +79,7 @@ impl ProcManager {
             .map_err(host_error)
     }
 
-    pub(super) async fn set_local_host_label(&self, label: String) -> Result<()> {
+    pub(crate) async fn set_local_host_label(&self, label: String) -> Result<()> {
         let endpoint = self.exec_endpoint().ok_or_else(unavailable)?;
         if !endpoint.can_edit_name() {
             return Err(GateError::Unsupported(
@@ -161,7 +164,7 @@ impl ProcManager {
 }
 
 impl ExecContext {
-    pub(super) fn local_host_contact(&self) -> Result<HostContact> {
+    pub(crate) fn local_host_contact(&self) -> Result<HostContact> {
         self.host_directory
             .get()
             .get(self.kernel.host())

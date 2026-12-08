@@ -19,13 +19,13 @@ type Result<T> = std::result::Result<T, DaemonError>;
 use std::time::Duration;
 
 pub(crate) async fn start_schedule_vm(
-    pool: &super::worker_pool::WorkerPool,
+    pool: &crate::automation::worker_pool::WorkerPool,
     source: String,
     time_ms: i64,
     #[cfg(test)] delay: Option<(tokio::sync::oneshot::Sender<()>, Duration)>,
 ) -> io::Result<(
-    super::worker_pool::ScriptSession,
-    super::worker_pool::ScriptUpdate,
+    crate::automation::worker_pool::ScriptSession,
+    crate::automation::worker_pool::ScriptUpdate,
 )> {
     use octoii_script::{Host, Limits, Script};
 

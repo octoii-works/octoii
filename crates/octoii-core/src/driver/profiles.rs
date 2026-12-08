@@ -306,8 +306,6 @@ fn parse_requested_caps(list: &str) -> Result<BTreeSet<Capability>, AgentProfile
                 "artifact.read" => Ok(Capability::ReadArtifact),
                 "artifact.write" => Ok(Capability::WriteArtifact),
                 "terminal:capture" => Ok(Capability::CaptureTerminal),
-                "memory.read" => Ok(Capability::ReadMemory),
-                "memory.write" => Ok(Capability::WriteMemory),
                 "schedule.create" => Ok(Capability::Schedule),
                 _ => Err(invalid("requested_caps")),
             }
@@ -351,7 +349,7 @@ mod tests {
 
     #[test]
     fn role_declarations_are_intersected_with_host_grants_and_access() {
-        let profile = AgentProfile::parse("local", "---\ncommand: 'tool --mode review'\nrequested_caps:\n  - proc.spawn\n  - artifact.read\n  - memory.read\nsync_snapshot: true\n---\nInspect the change.\n").unwrap();
+        let profile = AgentProfile::parse("local", "---\ncommand: 'tool --mode review'\nrequested_caps:\n  - proc.spawn\n  - artifact.read\n  - session.read\nsync_snapshot: true\n---\nInspect the change.\n").unwrap();
         let grants = BTreeSet::from([Capability::Spawn, Capability::ReadArtifact]);
         assert_eq!(profile.command.as_deref(), Some("tool --mode review"));
         assert_eq!(profile.prompt, "Inspect the change.\n");

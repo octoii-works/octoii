@@ -89,12 +89,6 @@ pub(super) struct SpawnArgs {
     /// Authorize this managed terminal profile to write Session artifacts.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
-    /// Allow this managed Agent to read authorized Memory scopes.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_memory_read: bool,
-    /// Allow this managed Agent to change authorized Memory scopes.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_memory_write: bool,
     /// Allow eligible visible screens from this PTY profile to sync with its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct", "initial_input", "skill_prompt"])]
     sync_snapshot: bool,
@@ -176,8 +170,6 @@ impl SpawnArgs {
             grant_peer_changes,
             grant_schedule,
             grant_artifact_write,
-            grant_memory_read,
-            grant_memory_write,
             sync_snapshot,
             initial_input,
             no_skill_prompt,
@@ -228,8 +220,6 @@ impl SpawnArgs {
                 || grant_peer_changes
                 || grant_schedule
                 || grant_artifact_write
-                || grant_memory_read
-                || grant_memory_write
                 || sync_snapshot
                 || no_skill_prompt
                 || skill_prompt.is_some()
@@ -274,8 +264,6 @@ impl SpawnArgs {
                 || grant_peer_changes
                 || grant_schedule
                 || grant_artifact_write
-                || grant_memory_read
-                || grant_memory_write
                 || sync_snapshot)
         {
             return Err(io::Error::new(
@@ -340,8 +328,6 @@ impl SpawnArgs {
                 .chain(grant_peer_changes.then_some(Capability::RequestPeerChange))
                 .chain(grant_schedule.then_some(Capability::Schedule))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
-                .chain(grant_memory_read.then_some(Capability::ReadMemory))
-                .chain(grant_memory_write.then_some(Capability::WriteMemory))
                 .collect(),
             ..SpawnRequest::default()
         };

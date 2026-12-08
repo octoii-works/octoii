@@ -13,9 +13,9 @@ use tokio::time::{sleep, timeout};
 use {
     octoii_client::client::{OctoiiClient, RpcClientError},
     octoii_client::scoped_reader::ScopedReader,
+    octoii_client::transport::{read_frame, write_frame},
     octoii_protocol::release::DAEMON_EXECUTABLE,
     octoii_protocol::rpc::{RpcCall, RpcCredential, RpcError, RpcFrame, RpcRequest, SOCKET_NAME},
-    octoii_wire::framing::{read_frame, write_frame},
 };
 use {
     octoii_core::schedule::{
@@ -79,7 +79,7 @@ async fn initialized_profile_keeps_its_identity_and_refuses_a_different_bearer()
 }
 
 #[tokio::test]
-async fn memory_and_schedule_commands_use_the_resident_store() {
+async fn preferences_and_schedules_use_the_resident_store() {
     let profile = Profile::initialize().await;
     let mut daemon = profile.daemon().await;
     let session = profile.create_session("Reminder source").await;
@@ -107,22 +107,6 @@ async fn memory_and_schedule_commands_use_the_resident_store() {
     let reloaded: octoii_core::Preferences =
         serde_json::from_str(&profile.run(&["preferences", "get"]).await).unwrap();
     assert_eq!(reloaded, preferences);
-    profile
-        .run(&[
-            "memory",
-            "set",
-            "build",
-            "--scope",
-            "global",
-            "--title",
-            "Build tips",
-            "--body",
-            "Use the locked build.",
-        ])
-        .await;
-    let body = profile.run(&["memory", "get", "build"]).await;
-    assert_eq!(body.trim(), "Use the locked build.");
-
     let spec = ScheduleSpec {
         session,
         title: "Review next build".into(),
@@ -130,7 +114,7 @@ async fn memory_and_schedule_commands_use_the_resident_store() {
         trigger: Trigger::Interval { every_ms: 60_000 },
         target: ScheduleTarget::Notify {
             title: "Build".into(),
-            body: body.trim().into(),
+            body: "Use the locked build.".into(),
         },
         policy: Default::default(),
     };

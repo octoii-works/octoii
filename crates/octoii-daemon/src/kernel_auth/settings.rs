@@ -1,10 +1,8 @@
-use std::collections::BTreeSet;
-
 use octoii_runtime::{
-    BUILTIN_PROVIDERS, builtin_environment_configured, builtin_provider, check_builtin_provider,
+    BUILTIN_PROVIDERS, BuiltinModel, builtin_environment_configured, builtin_provider,
+    check_builtin_provider,
 };
 use {
-    octoii_core::memory::MemoryScope,
     octoii_core::schedule::ScheduleRequest,
     octoii_protocol::settings::{
         ModelProfile, PeerSettings, ProviderSettings, ScheduleEdit, SettingsReply, SettingsRequest,
@@ -12,13 +10,15 @@ use {
     },
 };
 
-use super::{
-    BuiltinModel, CallerPrincipal, ExecContext, GateError, ProcManager, Result, SyscallReply,
-    WorkspaceRegistration, host_error,
+use crate::{
+    exec::{ExecContext, ProcManager, Result, drivers},
+    store::host_error,
 };
+use octoii_core::{CallerPrincipal, GateError, WorkspaceRegistration};
+use octoii_protocol::syscall::SyscallReply;
 
 impl ProcManager {
-    pub(super) async fn settings(
+    pub(crate) async fn settings(
         &self,
         principal: &CallerPrincipal,
         request: SettingsRequest,
@@ -38,7 +38,7 @@ impl ProcManager {
                     },
                     ScheduleEdit::Run => ScheduleRequest::Run { session, id },
                 };
-                return super::schedule::dispatch(
+                return crate::automation::schedule::dispatch(
                     self.state.clone(),
                     principal.clone(),
                     request,
@@ -56,13 +56,6 @@ impl ProcManager {
                     .await?;
                 state.check_settings_workspaces(&workspaces)?;
                 SettingsReply::Status(status)
-            }
-            SettingsRequest::Memory => {
-                let mut state = ExecContext::clone(&self.state);
-                let (scopes, workspaces) = state.settings_memory_scopes().await?;
-                let notes = self.store.list_memory(&scopes, true).await?;
-                state.check_settings_workspaces(&workspaces)?;
-                SettingsReply::Memory(notes)
             }
             SettingsRequest::SetPreference(change) => {
                 let state = ExecContext::clone(&self.state);
@@ -85,19 +78,6 @@ impl ProcManager {
                 self.store.set_provider_key(&provider, key).await?;
                 state.ensure_writer()?;
                 SettingsReply::Ack
-            }
-            SettingsRequest::ArchiveExpiredMemory => {
-                let mut state = ExecContext::clone(&self.state);
-                state.ensure_writer()?;
-                let (scopes, workspaces) = state.settings_memory_scopes().await?;
-                state.ensure_writer()?;
-                let archived = self
-                    .store
-                    .archive_unused_memory(&scopes, self.now())
-                    .await?;
-                state.check_settings_workspaces(&workspaces)?;
-                state.ensure_writer()?;
-                SettingsReply::ArchivedMemory(archived)
             }
             SettingsRequest::SetClientLabel(label) => {
                 self.set_local_host_label(label).await?;
@@ -171,8 +151,8 @@ impl ProcManager {
                         }
                     }
                 }
-                let upgrade_available =
-                    profile.online && super::upgrade::peer_release(&profile_root, &profile).is_ok();
+                let upgrade_available = profile.online
+                    && crate::peer_mesh::upgrade::peer_release(&profile_root, &profile).is_ok();
                 let path = paths.remove(&profile.host_id);
                 peers.push(PeerSettings {
                     profile,
@@ -231,8 +211,8 @@ impl ExecContext {
             .collect();
         let profile_root = self.profile_root.clone();
         let (registered_providers, profiles) = tokio::task::spawn_blocking(move || {
-            let providers = super::drivers::settings_providers(&profile_root);
-            let profiles = super::drivers::profiles::list(&profile_root)
+            let providers = drivers::settings_providers(&profile_root);
+            let profiles = drivers::profiles::list(&profile_root)
                 .ok()
                 .map(|rows| rows.into_iter().map(|profile| profile.name).collect());
             (providers, profiles)
@@ -283,22 +263,6 @@ impl ExecContext {
         })
     }
 
-    async fn settings_memory_scopes(
-        &mut self,
-    ) -> Result<(Vec<MemoryScope>, Vec<WorkspaceRegistration>)> {
-        let store = self.store.clone();
-        let workspaces: Vec<_> = self.kernel.workspaces().collect();
-        let mut scopes = BTreeSet::from([MemoryScope::Global]);
-        for workspace in &workspaces {
-            scopes.insert(MemoryScope::Workspace(workspace.id));
-            if let Some(repo) = store.memory_repo_binding(workspace).await?.flatten() {
-                scopes.insert(MemoryScope::Repo(repo));
-            }
-        }
-        self.check_settings_workspaces(&workspaces)?;
-        Ok((scopes.into_iter().collect(), workspaces))
-    }
-
     fn check_settings_workspaces(&self, expected: &[WorkspaceRegistration]) -> Result<()> {
         if !self.kernel.workspaces().eq(expected.iter().cloned()) {
             return Err(GateError::StaleWorkspace.into());
@@ -312,7 +276,6 @@ mod tests {
     use crate::error::DaemonError;
     use {
         octoii_core::AccessMode,
-        octoii_core::memory::{MemoryDraft, NoteAuthor},
         octoii_core::schedule::{ScheduleReply, ScheduleSpec, ScheduleTarget, Trigger},
         octoii_protocol::peer::{PeerChange, PeerReply, PeerScope, PeerStep},
         octoii_protocol::settings::{PreferenceChange, ProviderKey},
@@ -320,7 +283,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::exec::test_hub::run_native_fixture;
+    use crate::test_support::hub::run_native_fixture;
 
     async fn call(manager: &ProcManager, request: SettingsRequest) -> Result<SettingsReply> {
         let reply = manager
@@ -718,61 +681,6 @@ mod tests {
             };
             assert!(matches!(manager.call(&human, attempted).await,
                 Err(DaemonError::Gate(GateError::InvalidRequest(message))) if message == "The schedule changed after review"));
-        });
-    }
-
-    #[test]
-    fn settings_memory_cleanup_preserves_pinned_and_visited_notes() {
-        run_native_fixture(|| async {
-            let directory = tempfile::tempdir().unwrap();
-            let profile = crate::test_profile::init(directory.path()).await.unwrap();
-            let manager = ProcManager::open(&profile, directory.path().join("socket"), None)
-                .await
-                .unwrap();
-            {
-                let state = manager.state.clone();
-                let scope = MemoryScope::Global;
-                for (id, pinned) in [("unused", false), ("visited", false), ("pinned", true)] {
-                    state
-                        .store
-                        .set_memory(
-                            MemoryDraft {
-                                id: id.into(),
-                                scope,
-                                pinned,
-                                title: id.into(),
-                                body: "Fixture note".into(),
-                                tags: Vec::new(),
-                            },
-                            NoteAuthor::Human,
-                            1_000,
-                        )
-                        .await
-                        .unwrap();
-                }
-                state
-                    .store
-                    .get_memory(&[scope], "visited", Some(2_000))
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(
-                call(&manager, SettingsRequest::ArchiveExpiredMemory)
-                    .await
-                    .unwrap(),
-                SettingsReply::ArchivedMemory(1)
-            );
-            let SettingsReply::Memory(notes) =
-                call(&manager, SettingsRequest::Memory).await.unwrap()
-            else {
-                panic!("missing Memory projection");
-            };
-            let archived: Vec<_> = notes
-                .iter()
-                .filter(|note| note.archived_at_ms.is_some())
-                .map(|note| note.id.as_str())
-                .collect();
-            assert_eq!(archived, ["unused"]);
         });
     }
 }

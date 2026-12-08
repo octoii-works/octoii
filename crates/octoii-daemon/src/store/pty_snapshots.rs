@@ -1,10 +1,10 @@
 use octoii_core::{
-    DriverKind, GateError, ProcRecord, PtySnapshot, PtySnapshotPage, PtySnapshotReceipt,
-    PtySnapshotTrigger,
+    DriverKind, GateError, ProcInstance, ProcRecord, PtySnapshot, PtySnapshotPage,
+    PtySnapshotReceipt, PtySnapshotTrigger, SessionId,
 };
 use octoii_storage::{ReadView, ScanOrder, StoreError, Volume, WriteOp, keys::StoreKey};
 use octoii_storage::{
-    codec::VersionedRecord,
+    codec::{RecordFamily, VersionedRecord, families},
     keys::{PTY_SNAPSHOT_PREFIX, PTY_SNAPSHOT_WINDOW_KEY},
 };
 use serde::{Deserialize, Serialize};
@@ -22,7 +22,7 @@ struct BackgroundWindow {
 }
 
 impl VersionedRecord for BackgroundWindow {
-    const SCHEMA_TAG: u16 = 0x100d;
+    const FAMILY: RecordFamily = families::PTY_SNAPSHOT_BACKGROUND;
 }
 
 impl BackgroundWindow {
@@ -156,9 +156,70 @@ impl StateStore {
             .volumes
             .open_view(Volume::Session(proc.session_id.0))
             .await?;
-        octoii_wire::projection::read_pty_snapshots(&view, proc.session_id, proc.instance(), after)
+        read_pty_snapshots(&view, proc.session_id, proc.instance(), after)
             .await
             .map_err(Into::into)
+    }
+}
+
+/// Pages an exact PTY instance from a verified Session read view.
+async fn read_pty_snapshots(
+    view: &impl ReadView,
+    session: SessionId,
+    instance: ProcInstance,
+    after: Option<u64>,
+) -> std::result::Result<PtySnapshotPage, StoreError> {
+    let key = StoreKey::Proc(instance.proc_id.0).encode();
+    let proc = records::PROC.decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
+    if proc.session_id != session
+        || proc.instance() != instance
+        || !matches!(proc.driver, DriverKind::Pty { .. })
+    {
+        return Err(StoreError::Unauthorized);
+    }
+    let prefix = StoreKey::log_prefix(instance.proc_id.0);
+    let after = after.map(|seq| {
+        StoreKey::Log {
+            proc: instance.proc_id.0,
+            seq,
+        }
+        .encode()
+    });
+    let page = view
+        .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
+        .await?;
+    let mut snapshots = Vec::with_capacity(page.entries.len());
+    let mut scanned = None;
+    for (key, value) in page.entries {
+        let Some(StoreKey::Log { proc, seq }) = StoreKey::decode(&key) else {
+            return Err(invalid("invalid settled PTY snapshot key"));
+        };
+        let row = records::PTY_SNAPSHOT.decode(&value)?;
+        if proc != instance.proc_id.0
+            || row.target.proc_id != instance.proc_id
+            || !PtySnapshot::valid_text(&row.visible_text)
+        {
+            return Err(invalid("invalid settled PTY snapshot row"));
+        }
+        if row.target == instance {
+            snapshots.push((seq, row));
+        }
+        scanned = Some(seq);
+    }
+    let cold_gap = page.cold_gap.is_some();
+    let next_after = (page.next_cursor.is_some() || cold_gap)
+        .then_some(scanned)
+        .flatten();
+    Ok(PtySnapshotPage {
+        snapshots,
+        next_after,
+        cold_gap,
+    })
+}
+
+fn invalid(reason: &str) -> StoreError {
+    StoreError::InvalidOperation {
+        reason: reason.into(),
     }
 }
 
@@ -179,6 +240,87 @@ fn log_sequence(proc: &ProcRecord, key: &[u8]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pty_pages_advance_past_old_rows_without_granting_the_old_instance() {
+        use octoii_core::{ProcId, ProcKind, ProcState, SessionRecord, WorkspaceId};
+
+        let directory = tempfile::tempdir().unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
+        let mut store = StateStore::open(&profile).await.unwrap();
+        let session_id = SessionId([42; 16]);
+        store
+            .write_session(&SessionRecord {
+                id: session_id,
+                workspace: WorkspaceId([1; 16]),
+                title: "Terminal history".into(),
+                created_ms: 1,
+            })
+            .await
+            .unwrap();
+        let proc = ProcRecord {
+            id: ProcId([43; 16]),
+            instance_gen: 2,
+            display_ref: "p1".into(),
+            name: None,
+            session_id,
+            kind: ProcKind::Command,
+            spawned_by: None,
+            depth: 0,
+            budget: Default::default(),
+            isolation: Default::default(),
+            host: profile.host_id(),
+            driver: DriverKind::default(),
+            provider_binding: None,
+            account_source: Default::default(),
+            access_mode: Default::default(),
+            work_mode: Default::default(),
+            state: ProcState::Running,
+            cwd_hint: String::new(),
+            created_ms: 1,
+            exited_ms: None,
+        };
+        let old = ProcRecord {
+            instance_gen: 1,
+            ..proc.clone()
+        };
+        let proc_key = StoreKey::Proc(proc.id.0).encode();
+        let mut operations = vec![put_typed(proc_key, records::PROC, &proc).unwrap()];
+        for seq in 1..=17 {
+            let key = StoreKey::Log {
+                proc: proc.id.0,
+                seq,
+            }
+            .encode();
+            let row = PtySnapshot {
+                target: if seq <= 16 {
+                    old.instance()
+                } else {
+                    proc.instance()
+                },
+                trigger: PtySnapshotTrigger::Manual,
+                visible_text: format!("line {seq}"),
+            };
+            operations.push(put_typed(key, records::PTY_SNAPSHOT, &row).unwrap());
+        }
+        store
+            .write_session_procs(session_id, operations)
+            .await
+            .unwrap();
+        let page = store.pty_snapshots(&proc, None).await.unwrap();
+        assert!(page.snapshots.is_empty());
+        assert_eq!(page.next_after, Some(16));
+        let tail = store.pty_snapshots(&proc, page.next_after).await.unwrap();
+        assert_eq!(tail.snapshots.len(), 1);
+        assert_eq!(tail.snapshots[0].0, 17);
+        assert_eq!(tail.snapshots[0].1.target, proc.instance());
+        assert_eq!(tail.snapshots[0].1.visible_text, "line 17");
+        assert_eq!(tail.next_after, None);
+        assert!(matches!(
+            store.pty_snapshots(&old, None).await,
+            Err(crate::error::DaemonError::Store(StoreError::Unauthorized))
+        ));
+    }
 
     #[test]
     fn unattended_snapshots_cannot_exceed_the_durable_window() {

@@ -26,7 +26,6 @@ octoii-ai.workspace = true
 octoii-core.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
-octoii-wire.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true

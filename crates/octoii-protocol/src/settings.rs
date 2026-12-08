@@ -6,14 +6,12 @@ use zeroize::ZeroizeOnDrop;
 use crate::peer::{PeerChange, PeerReply};
 
 use octoii_core::{
-    AccessMode, HostId, HostProfile, Preferences, ProcBudget, WorkspaceId, memory::MemorySummary,
-    schedule::Schedule,
+    AccessMode, HostId, HostProfile, Preferences, ProcBudget, WorkspaceId, schedule::Schedule,
 };
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SettingsRequest {
     Status,
-    Memory,
     SetPreference(PreferenceChange),
     StoreProviderKey {
         provider: String,
@@ -28,7 +26,6 @@ pub enum SettingsRequest {
         digest: [u8; 32],
         approved: bool,
     },
-    ArchiveExpiredMemory,
     SetClientLabel(String),
     EditSchedule {
         expected: Box<Schedule>,
@@ -40,7 +37,6 @@ impl std::fmt::Debug for SettingsRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status => f.write_str("Status"),
-            Self::Memory => f.write_str("Memory"),
             Self::SetPreference(change) => f.debug_tuple("SetPreference").field(change).finish(),
             Self::StoreProviderKey { .. } => f.write_str("StoreProviderKey([redacted])"),
             Self::CheckProvider { provider } => {
@@ -48,7 +44,6 @@ impl std::fmt::Debug for SettingsRequest {
             }
             Self::ReviewPeer(_) => f.write_str("ReviewPeer([redacted])"),
             Self::DecidePeer { .. } => f.write_str("DecidePeer([redacted])"),
-            Self::ArchiveExpiredMemory => f.write_str("ArchiveExpiredMemory"),
             Self::SetClientLabel(label) => f.debug_tuple("SetClientLabel").field(label).finish(),
             Self::EditSchedule { expected, edit } => f
                 .debug_tuple("EditSchedule")
@@ -67,7 +62,7 @@ pub enum ScheduleEdit {
 
 impl SettingsRequest {
     pub fn is_projection(&self) -> bool {
-        matches!(self, Self::Status | Self::Memory)
+        matches!(self, Self::Status)
     }
 }
 
@@ -108,7 +103,6 @@ impl std::fmt::Debug for ProviderKey {
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SettingsReply {
     Status(SettingsStatus),
-    Memory(Vec<MemorySummary>),
     Preferences(Preferences),
     ProviderReachable,
     Review(OperatorReview),
@@ -116,7 +110,6 @@ pub enum SettingsReply {
         reply: PeerReply,
         expires_at_ms: Option<u64>,
     },
-    ArchivedMemory(u32),
     Ack,
 }
 
@@ -124,12 +117,10 @@ impl std::fmt::Debug for SettingsReply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Status(value) => f.debug_tuple("Status").field(value).finish(),
-            Self::Memory(value) => f.debug_tuple("Memory").field(value).finish(),
             Self::Preferences(value) => f.debug_tuple("Preferences").field(value).finish(),
             Self::ProviderReachable => f.write_str("ProviderReachable"),
             Self::Review(_) => f.write_str("Review([redacted])"),
             Self::Peer { .. } => f.write_str("Peer([redacted])"),
-            Self::ArchivedMemory(count) => f.debug_tuple("ArchivedMemory").field(count).finish(),
             Self::Ack => f.write_str("Ack"),
         }
     }

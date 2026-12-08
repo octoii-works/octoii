@@ -1,8 +1,8 @@
 use std::{io, time::Duration};
 
 use crate::{
-    exec::{FETCH_TAG, ProcManager, RELEASE_TAG},
-    peer_mesh::transport::ExecConnection,
+    exec::{FETCH_TAG, ProcManager},
+    peer_mesh::{transport::ExecConnection, upgrade::RELEASE_TAG},
 };
 
 const FIRST_REQUEST_LIMIT: Duration = Duration::from_secs(15);

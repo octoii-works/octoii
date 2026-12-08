@@ -19,13 +19,20 @@ use octoii_storage::{
 };
 
 use crate::{
-    exec::test_hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
     peer_mesh::protocol::ExecExit,
     peer_mesh::transport::ExecEndpoint,
     store::{HubTransport, files},
+    test_support::hub::{Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub},
 };
 
-use super::*;
+use crate::{exec::ProcManager, store::StoreActor};
+use octoii_core::*;
+use octoii_protocol::syscall::{Syscall, SyscallReply};
+use std::{
+    path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
+};
 
 #[test]
 #[ignore = "requires OCTOII_SIPHON_LOCK and SIPHON_HUB_TEST_BINARY"]
@@ -53,7 +60,7 @@ enum ExecJourney {
 }
 
 fn run_exec_journey(journey: ExecJourney) {
-    super::test_hub::run_native_fixture(move || async move {
+    crate::test_support::hub::run_native_fixture(move || async move {
         tokio::time::timeout(Duration::from_secs(45), Box::pin(exec_journey(journey)))
             .await
             .expect("remote exec journey timed out");
@@ -257,7 +264,7 @@ async fn exec_journey(journey: ExecJourney) {
                 Some(view.cursor()),
                 vec![WriteOp::Put {
                     key: StoreKey::Meta.encode(),
-                    value: octoii_wire::records::SESSION
+                    value: crate::store::records::SESSION
                         .encode(&session_row)
                         .unwrap()
                         .into(),
@@ -334,7 +341,7 @@ async fn exec_journey(journey: ExecJourney) {
                 Some(view.cursor()),
                 vec![WriteOp::Put {
                     key: StoreKey::Meta.encode(),
-                    value: octoii_wire::records::SESSION
+                    value: crate::store::records::SESSION
                         .encode(&updated)
                         .unwrap()
                         .into(),
@@ -455,7 +462,7 @@ async fn exec_journey(journey: ExecJourney) {
     let origin_runtime = Rc::new(origin_runtime);
     let receiver_runtime = Rc::new(receiver_runtime);
     if journey == ExecJourney::RemoteExit {
-        Box::pin(super::artifacts::tests::verified_peer_transfer(
+        Box::pin(crate::exec::artifacts::tests::verified_peer_transfer(
             &origin_runtime,
             &receiver_runtime,
             &outbound,
@@ -572,7 +579,7 @@ async fn exec_journey(journey: ExecJourney) {
     let signed_exit = loop {
         receiver_runtime.tick().await;
         let view = probe.open_view(volume).await.unwrap();
-        let authoritative: ProcRecord = octoii_wire::records::PROC
+        let authoritative: ProcRecord = crate::store::records::PROC
             .decode(
                 &view
                     .get(&StoreKey::Proc(proc.id.0).encode())
@@ -652,7 +659,7 @@ async fn exec_journey(journey: ExecJourney) {
         &receiver_workspace,
     ))
     .await;
-    super::remote_terminal_golden::exercise(
+    super::remote_terminal::exercise(
         &restarted,
         &origin,
         &receiver,

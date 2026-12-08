@@ -109,7 +109,7 @@ impl ExecContext {
         }
     }
 
-    pub(super) fn working_count(&self) -> u32 {
+    pub(crate) fn working_count(&self) -> u32 {
         let count = self
             .kernel
             .processes()

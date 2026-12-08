@@ -4,13 +4,13 @@ use octoii_core::DispatchId;
 use octoii_core::{HostId as DeviceHostId, SessionId};
 use octoii_protocol::approval::{ApprovalChoice, ApprovalRequest, ApprovalTicket};
 use octoii_storage::{
-    codec::{RecordSchema, tags},
+    codec::{RecordSchema, families},
     keys::StoreKey,
 };
 
 /// Canonical persisted request used by the writer and the paired-device approver.
 pub const APPROVAL_REQUEST: RecordSchema<ApprovalRequest> =
-    RecordSchema::new(tags::APPROVAL_REQUEST);
+    RecordSchema::for_family(families::APPROVAL_REQUEST);
 use octoii_storage::{Cursor, HostId, InboxEntry, InboxStore, ReadView, StoreError, Volume};
 
 /// A paired device's signing identity, supplied by the mobile host's secure UI.

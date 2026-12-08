@@ -3,7 +3,7 @@ use super::*;
 use octoii_core::{ContextMode, ProcIsolation, ProviderBinding};
 
 impl ExecContext {
-    pub(super) async fn spawn(
+    pub(crate) async fn spawn(
         &mut self,
         principal: &CallerPrincipal,
         entry: Start,
@@ -100,11 +100,6 @@ impl ExecContext {
             None
         };
         let (spec, admission) = if let Some(launch) = &launch {
-            let mut spec = spec;
-            if principal.is_human() {
-                spec.granted_caps
-                    .insert(octoii_core::Capability::ReadMemory);
-            }
             (
                 spec,
                 DriverAdmission {

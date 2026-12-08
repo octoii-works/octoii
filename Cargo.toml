@@ -8,7 +8,6 @@ members = [
     "crates/octoii-core",
     "crates/octoii-protocol",
     "crates/octoii-storage",
-    "crates/octoii-wire",
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-host",
@@ -44,7 +43,6 @@ octoii-core = { path = "crates/octoii-core" }
 octoii-protocol = { path = "crates/octoii-protocol" }
 octoii-storage = { path = "crates/octoii-storage" }
 octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
-octoii-wire = { path = "crates/octoii-wire" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 

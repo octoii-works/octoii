@@ -12,10 +12,10 @@ use crate::{error::DaemonError, store::ProcCredentialRecord};
 
 use super::Result;
 
-pub(super) const MAX_PENDING_WAITERS: usize = 16;
+pub(crate) const MAX_PENDING_WAITERS: usize = 16;
 
 #[derive(Clone, Default)]
-pub(super) struct Bearers(Arc<Mutex<Table>>);
+pub(crate) struct Bearers(Arc<Mutex<Table>>);
 
 #[derive(Default)]
 struct Table {
@@ -23,9 +23,9 @@ struct Table {
     pending: BTreeMap<[u8; 32], PendingBearer>,
 }
 
-pub(super) struct BearerActivation {
-    pub(super) claims: ProcClaims,
-    pub(super) deadline_ms: u64,
+pub(crate) struct BearerActivation {
+    pub(crate) claims: ProcClaims,
+    pub(crate) deadline_ms: u64,
 }
 
 struct PendingBearer {
@@ -33,16 +33,16 @@ struct PendingBearer {
     ready: watch::Sender<()>,
 }
 
-pub(super) enum Lookup {
+pub(crate) enum Lookup {
     Active(ProcClaims),
     Pending(Arc<BearerActivation>, watch::Receiver<()>),
 }
 
 /// Dropping an interrupted launch removes only its exact pending slot.
-pub(super) struct PendingBearerRegistration {
+pub(crate) struct PendingBearerRegistration {
     registry: Bearers,
-    pub(super) digest: [u8; 32],
-    pub(super) activation: Arc<BearerActivation>,
+    pub(crate) digest: [u8; 32],
+    pub(crate) activation: Arc<BearerActivation>,
 }
 
 impl Drop for PendingBearerRegistration {
@@ -85,7 +85,7 @@ impl Bearers {
         })
     }
 
-    pub(super) fn lookup(&self, digest: &[u8; 32], now: u64) -> Result<Lookup> {
+    pub(crate) fn lookup(&self, digest: &[u8; 32], now: u64) -> Result<Lookup> {
         let mut table = self.0.lock().expect("credential table");
         if let Some(claims) = table.active.get(digest) {
             return Ok(Lookup::Active(claims.clone()));
@@ -144,7 +144,7 @@ impl Bearers {
             .retain(|_, pending| pending.activation.deadline_ms > now);
     }
 
-    pub(super) fn insert(&self, digest: [u8; 32], claims: ProcClaims) {
+    pub(crate) fn insert(&self, digest: [u8; 32], claims: ProcClaims) {
         self.0
             .lock()
             .expect("credential table")
@@ -170,7 +170,7 @@ impl Bearers {
     }
 
     #[cfg(test)]
-    pub(super) fn contains_key(&self, digest: &[u8; 32]) -> bool {
+    pub(crate) fn contains_key(&self, digest: &[u8; 32]) -> bool {
         self.0
             .lock()
             .expect("credential table")
@@ -179,7 +179,7 @@ impl Bearers {
     }
 
     #[cfg(test)]
-    pub(super) fn pending_waiters(&self, digest: &[u8; 32]) -> Option<usize> {
+    pub(crate) fn pending_waiters(&self, digest: &[u8; 32]) -> Option<usize> {
         self.0
             .lock()
             .expect("credential table")
@@ -189,7 +189,7 @@ impl Bearers {
     }
 
     #[cfg(test)]
-    pub(super) fn pending_key(&self) -> Option<[u8; 32]> {
+    pub(crate) fn pending_key(&self) -> Option<[u8; 32]> {
         self.0
             .lock()
             .expect("credential table")

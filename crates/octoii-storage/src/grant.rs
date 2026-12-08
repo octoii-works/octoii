@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     StoreError, Volume,
-    codec::{VersionedRecord, tags},
+    codec::{RecordFamily, VersionedRecord, families},
 };
 
 pub const PROFILE_DIR: &str = "proc.v1";
@@ -52,7 +52,6 @@ impl ScopedRecipient {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ScopedVolume {
     Catalog,
-    Memory,
     Session([u8; 16]),
 }
 
@@ -60,7 +59,6 @@ impl ScopedVolume {
     pub fn volume(self) -> Volume {
         match self {
             Self::Catalog => Volume::Catalog,
-            Self::Memory => Volume::Memory,
             Self::Session(id) => Volume::Session(id),
         }
     }
@@ -68,7 +66,6 @@ impl ScopedVolume {
     pub fn record(self) -> String {
         match self {
             Self::Catalog => "catalog".into(),
-            Self::Memory => "memory".into(),
             Self::Session(id) => format!("session-{}", hex::encode(id)),
         }
     }
@@ -84,5 +81,5 @@ pub struct ReadGrant {
 }
 
 impl VersionedRecord for ReadGrant {
-    const SCHEMA_TAG: u16 = tags::READ_GRANT;
+    const FAMILY: RecordFamily = families::READ_GRANT;
 }

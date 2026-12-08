@@ -8,7 +8,6 @@ use octoii_core::{
     Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance, ProcRecord, ProviderBinding,
     PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger, SessionId, SessionRecord,
     WorkspaceRegistration,
-    memory::{MemoryDraft, MemoryReply, MemoryScope, MemorySummary, NoteAuthor, RepoFingerprint},
     schedule::{ScheduleId, ScheduleRunStatus},
 };
 use octoii_protocol::{
@@ -21,7 +20,7 @@ use octoii_runtime::HostClock;
 use octoii_storage::{Alarm, LeaseGuard, OutboxMessage, ScanPage, WriteOp};
 
 use crate::{
-    exec::peer_management::PreparedChange,
+    peer_mesh::peer_management::PreparedChange,
     peer_mesh::protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
     store::{
         ExecOrigin, LocalBinding, PendingDispatch, RemoteExitProjection, ScheduledInput,
@@ -330,122 +329,6 @@ impl StoreActor {
             .await
     }
 
-    pub(crate) async fn memory_repo_binding(
-        &self,
-        workspace: &WorkspaceRegistration,
-    ) -> Result<Option<Option<RepoFingerprint>>> {
-        let workspace = workspace.clone();
-        self.call(move |store| Box::pin(async move { store.memory_repo_binding(&workspace).await }))
-            .await
-    }
-
-    pub(crate) async fn bind_memory_repo(
-        &self,
-        workspace: &WorkspaceRegistration,
-        fingerprint: Option<RepoFingerprint>,
-    ) -> Result<()> {
-        let workspace = workspace.clone();
-        self.call(move |store| {
-            Box::pin(async move { store.bind_memory_repo(&workspace, fingerprint).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn list_memory(
-        &self,
-        scopes: &[MemoryScope],
-        include_archived: bool,
-    ) -> Result<Vec<MemorySummary>> {
-        let scopes = scopes.to_vec();
-        self.call(move |store| {
-            Box::pin(async move { store.list_memory(&scopes, include_archived).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn search_memory(
-        &self,
-        scopes: &[MemoryScope],
-        query: &str,
-        include_archived: bool,
-    ) -> Result<Vec<MemorySummary>> {
-        let scopes = scopes.to_vec();
-        let query = query.to_owned();
-        self.call(move |store| {
-            Box::pin(async move { store.search_memory(&scopes, &query, include_archived).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn get_memory(
-        &self,
-        scopes: &[MemoryScope],
-        note_id: &str,
-        hit_at: Option<u64>,
-    ) -> Result<MemoryReply> {
-        let scopes = scopes.to_vec();
-        let note_id = note_id.to_owned();
-        self.call(move |store| {
-            Box::pin(async move { store.get_memory(&scopes, &note_id, hit_at).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn set_memory(
-        &self,
-        draft: MemoryDraft,
-        author: NoteAuthor,
-        now_ms: u64,
-    ) -> Result<MemoryReply> {
-        self.call(move |store| {
-            Box::pin(async move { store.set_memory(draft, author, now_ms).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn archive_memory(
-        &self,
-        scope: MemoryScope,
-        id: &str,
-        archived: bool,
-        author: NoteAuthor,
-        now_ms: u64,
-    ) -> Result<MemoryReply> {
-        let id = id.to_owned();
-        self.call(move |store| {
-            Box::pin(async move {
-                store
-                    .archive_memory(scope, &id, archived, author, now_ms)
-                    .await
-            })
-        })
-        .await
-    }
-
-    pub(crate) async fn remove_memory(&self, scope: MemoryScope, id: &str) -> Result<()> {
-        let id = id.to_owned();
-        self.call(move |store| Box::pin(async move { store.remove_memory(scope, &id).await }))
-            .await
-    }
-
-    pub(crate) async fn memory_context(&self, scopes: &[MemoryScope]) -> Result<Option<String>> {
-        let scopes = scopes.to_vec();
-        self.call(move |store| Box::pin(async move { store.memory_context(&scopes).await }))
-            .await
-    }
-
-    pub(crate) async fn archive_unused_memory(
-        &self,
-        scopes: &[MemoryScope],
-        now_ms: u64,
-    ) -> Result<u32> {
-        let scopes = scopes.to_vec();
-        self.call(move |store| {
-            Box::pin(async move { store.archive_unused_memory(&scopes, now_ms).await })
-        })
-        .await
-    }
-
     pub(crate) async fn artifact_text(
         &self,
         session_id: SessionId,
@@ -730,16 +613,6 @@ impl StoreActor {
         self.call(move |store| Box::pin(async move { Ok(store.can_read_session(session).await) }))
             .await
             .unwrap_or(false)
-    }
-
-    pub(crate) async fn maintain_memory(&self, now_ms: u64) -> Result<()> {
-        self.call(move |store| {
-            Box::pin(async move {
-                store.maintain_memory(now_ms).await;
-                Ok(())
-            })
-        })
-        .await
     }
 
     pub(crate) async fn retry_pending_rosters(&self, now_ms: u64) -> Result<()> {

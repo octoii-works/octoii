@@ -7,7 +7,7 @@ use {
 use super::{ExecContext, Result};
 
 impl ExecContext {
-    pub(super) async fn review_approval(
+    pub(crate) async fn review_approval(
         &self,
         principal: &CallerPrincipal,
         locator: &str,
@@ -20,7 +20,7 @@ impl ExecContext {
         Ok(SyscallReply::ApprovalReview(request))
     }
 
-    pub(super) async fn decide_approval(
+    pub(crate) async fn decide_approval(
         &self,
         principal: &CallerPrincipal,
         locator: &str,
@@ -41,7 +41,7 @@ impl ExecContext {
     }
 }
 
-pub(super) fn ticket_locator(
+pub(crate) fn ticket_locator(
     principal: &CallerPrincipal,
     locator: &str,
 ) -> Result<(SessionId, DispatchId)> {

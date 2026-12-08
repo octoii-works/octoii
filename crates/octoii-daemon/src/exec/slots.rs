@@ -6,7 +6,7 @@ use std::{
     sync::RwLock,
 };
 
-pub(super) struct Map<K, V>(Rc<RwLock<BTreeMap<K, V>>>);
+pub(crate) struct Map<K, V>(Rc<RwLock<BTreeMap<K, V>>>);
 
 impl<K, V> Clone for Map<K, V> {
     fn clone(&self) -> Self {
@@ -21,14 +21,14 @@ impl<K, V> Default for Map<K, V> {
 }
 
 impl<K: Ord + Clone, V> Map<K, V> {
-    pub(super) fn get(&self, key: &K) -> Option<V>
+    pub(crate) fn get(&self, key: &K) -> Option<V>
     where
         V: Clone,
     {
         self.0.read().expect("slot map read").get(key).cloned()
     }
 
-    pub(super) fn contains_key(&self, key: &K) -> bool {
+    pub(crate) fn contains_key(&self, key: &K) -> bool {
         self.0.read().expect("slot map read").contains_key(key)
     }
 
@@ -65,7 +65,7 @@ impl<K: Ord + Clone, V> Map<K, V> {
             .collect()
     }
 
-    pub(super) fn update<T>(&self, change: impl FnOnce(&mut BTreeMap<K, V>) -> T) -> T {
+    pub(crate) fn update<T>(&self, change: impl FnOnce(&mut BTreeMap<K, V>) -> T) -> T {
         change(&mut self.0.write().expect("slot map write"))
     }
 }
@@ -108,7 +108,7 @@ impl<T: Ord + Clone> Set<T> {
 }
 
 #[derive(Clone)]
-pub(super) struct Value<T>(Rc<RwLock<T>>);
+pub(crate) struct Value<T>(Rc<RwLock<T>>);
 
 impl<T: Default> Default for Value<T> {
     fn default() -> Self {
@@ -121,14 +121,14 @@ impl<T> Value<T> {
         Self(Rc::new(RwLock::new(value)))
     }
 
-    pub(super) fn get(&self) -> T
+    pub(crate) fn get(&self) -> T
     where
         T: Clone,
     {
         self.0.read().expect("slot value read").clone()
     }
 
-    pub(super) fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
+    pub(crate) fn update<R>(&self, change: impl FnOnce(&mut T) -> R) -> R {
         change(&mut self.0.write().expect("slot value write"))
     }
 }

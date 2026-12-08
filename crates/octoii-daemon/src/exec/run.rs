@@ -88,16 +88,13 @@ impl ExecContext {
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
         }
-        let first_turn = self
-            .executions
-            .driver(instance, |driver| match driver {
-                Some(StructuredProc::Idle(session)) => Some(session.first_turn),
-                _ => None,
-            })
-            .ok_or_else(|| {
-                GateError::Unsupported("structured session is busy or unavailable".into())
-            })?;
-        let inject_memory = first_turn || fresh;
+        if !self.executions.driver(instance, |driver| {
+            matches!(driver, Some(StructuredProc::Idle(_)))
+        }) {
+            return Err(
+                GateError::Unsupported("structured session is busy or unavailable".into()).into(),
+            );
+        }
         let record = self.kernel.proc(instance)?;
         if fresh
             && (record.spawned_by.is_none()
@@ -129,28 +126,6 @@ impl ExecContext {
             }
         })?;
         let store = self.store.clone();
-        let memory = if inject_memory
-            && self
-                .kernel
-                .proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?
-                .capabilities
-                .contains(&octoii_core::Capability::ReadMemory)
-        {
-            let workspace = self
-                .kernel
-                .session(session_id)
-                .ok_or(GateError::UnknownSession)?
-                .workspace;
-            match self.launch_memory(workspace).await {
-                Ok(memory) => memory,
-                Err(error) => {
-                    tracing::debug!(%error, "Memory context unavailable for the provider turn");
-                    None
-                }
-            }
-        } else {
-            None
-        };
         if fresh {
             let record = self.kernel.proc(instance)?;
             let binding = store.reset_context(&record, String::new()).await?;
@@ -258,7 +233,6 @@ impl ExecContext {
                 prompt: text.to_owned(),
                 previous,
                 fresh,
-                memory,
                 attachments,
                 cancel: signal,
             },

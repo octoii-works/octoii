@@ -1,4 +1,4 @@
-use octoii_storage::codec::VersionedRecord;
+use octoii_storage::codec::{RecordFamily, VersionedRecord, families};
 use std::{
     fs::{self, OpenOptions},
     io,
@@ -23,7 +23,7 @@ pub(crate) struct StoredArtifact {
 }
 
 impl VersionedRecord for StoredArtifact {
-    const SCHEMA_TAG: u16 = 0x1006;
+    const FAMILY: RecordFamily = families::ARTIFACT_MANIFEST;
 }
 
 impl StateStore {

@@ -23,7 +23,6 @@ use crate::keys::StoreKey;
 pub enum Volume {
     Catalog,
     Secrets,
-    Memory,
     Session([u8; 16]),
 }
 
@@ -32,7 +31,6 @@ impl Volume {
         let (domain, coordinate): (&[u8], &[u8]) = match &self {
             Self::Catalog => (b"octoii/v1/volume/catalog", &authority.0),
             Self::Secrets => (b"octoii/v1/volume/secrets", &authority.0),
-            Self::Memory => (b"octoii/v1/volume/memory", &authority.0),
             Self::Session(id) => (b"octoii/v1/volume/session", id),
         };
         let hash = blake3::Hasher::new()
@@ -44,7 +42,7 @@ impl Volume {
 
     pub fn spec(self, authority: HostId) -> VolumeSpec {
         let (privacy, merge_rule) = match self {
-            Self::Catalog | Self::Memory => (VolumePrivacy::Standard, MergeRule::LastWriteWins),
+            Self::Catalog => (VolumePrivacy::Standard, MergeRule::LastWriteWins),
             Self::Secrets => (VolumePrivacy::Strict, MergeRule::Fenced),
             Self::Session(_) => (VolumePrivacy::Standard, MergeRule::Fenced),
         };
@@ -399,11 +397,6 @@ mod tests {
             (
                 Volume::Secrets,
                 b"octoii/v1/volume/secrets".as_slice(),
-                authority.0.as_slice(),
-            ),
-            (
-                Volume::Memory,
-                b"octoii/v1/volume/memory".as_slice(),
                 authority.0.as_slice(),
             ),
             (

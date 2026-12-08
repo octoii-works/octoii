@@ -25,12 +25,15 @@ use crate::{
     peer_mesh::pairing::{Pairing, describe_token, invite_deadline, is_invite},
 };
 
-use super::{
-    ExecContext, ProcManager, Result, approval_commands::ticket_locator,
-    drivers::remote_receiver::ReceiverOperation, host_error,
+use crate::{
+    exec::{
+        ExecContext, ProcManager, Result, approval_commands::ticket_locator,
+        drivers::remote_receiver::ReceiverOperation,
+    },
+    store::host_error,
 };
 
-pub(super) struct PeerManager {
+pub(crate) struct PeerManager {
     pairing: Arc<Mutex<Pairing>>,
     admin: Arc<ExecPeerAdministrator>,
     settings_reviews: Mutex<BTreeMap<[u8; 32], PendingSettingsReview>>,
@@ -43,7 +46,7 @@ struct PendingSettingsReview {
 }
 
 impl PeerManager {
-    pub(super) fn new(profile: &LocalProfile) -> Self {
+    pub(crate) fn new(profile: &LocalProfile) -> Self {
         Self {
             pairing: Arc::new(Mutex::new(Pairing::new(
                 profile.device_signer(),
@@ -169,7 +172,7 @@ impl PreparedChange {
 }
 
 impl ProcManager {
-    pub(super) async fn review_settings_peer(
+    pub(crate) async fn review_settings_peer(
         &self,
         principal: &CallerPrincipal,
         change: PeerChange,
@@ -204,7 +207,7 @@ impl ProcManager {
         Ok(SettingsReply::Review(OperatorReview { id, digest, text }))
     }
 
-    pub(super) async fn decide_settings_peer(
+    pub(crate) async fn decide_settings_peer(
         &self,
         id: [u8; 32],
         digest: [u8; 32],
@@ -237,7 +240,7 @@ impl ProcManager {
         })
     }
 
-    pub(super) async fn peer(
+    pub(crate) async fn peer(
         &self,
         principal: &CallerPrincipal,
         request: PeerRequest,
@@ -657,7 +660,7 @@ impl ProcManager {
         .map_err(host_error)
     }
 
-    pub(super) async fn review_operator_approval(
+    pub(crate) async fn review_operator_approval(
         &self,
         principal: &CallerPrincipal,
         locator: &str,
@@ -675,7 +678,7 @@ impl ProcManager {
         state.review_approval(principal, locator).await
     }
 
-    pub(super) async fn decide_operator_approval(
+    pub(crate) async fn decide_operator_approval(
         &self,
         principal: &CallerPrincipal,
         locator: &str,
@@ -684,7 +687,7 @@ impl ProcManager {
     ) -> Result<SyscallReply> {
         let (session, id) = ticket_locator(principal, locator)?;
         let action = {
-            let state = super::ExecContext::clone(&self.state);
+            let state = ExecContext::clone(&self.state);
             let host = state.kernel.host();
             let store = state.store.clone();
             let pending = if state.kernel.session(session).is_some() {
@@ -1071,7 +1074,7 @@ mod tests {
         state.publish(delta).await.unwrap();
         let token = ProcToken::from_bytes(rand::random());
         let claims = state.kernel.proc_claims(instance, now + 60_000).unwrap();
-        state.bearers.insert(super::super::digest(&token), claims);
+        state.bearers.insert(crate::exec::digest(&token), claims);
         drop(state);
         runtime.principal(RpcCredential::Proc(token)).await.unwrap()
     }

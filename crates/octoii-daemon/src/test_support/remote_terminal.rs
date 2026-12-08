@@ -10,7 +10,7 @@ use {
     octoii_protocol::syscall::{RemoteSpawnRequest, Syscall, SyscallReply},
 };
 
-use super::ProcManager;
+use crate::exec::ProcManager;
 
 pub(super) async fn exercise(
     runtime: &ProcManager,
@@ -251,7 +251,7 @@ pub(super) async fn exercise(
 }
 
 async fn await_output(
-    controller: &mut super::drivers::remote_terminal::RemoteAttached,
+    controller: &mut crate::exec::drivers::remote_terminal::RemoteAttached,
     runtime: &ProcManager,
     expected: &[u8],
 ) {

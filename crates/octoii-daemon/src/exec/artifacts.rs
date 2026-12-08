@@ -285,7 +285,7 @@ fn unavailable() -> DaemonError {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) async fn verified_peer_transfer(

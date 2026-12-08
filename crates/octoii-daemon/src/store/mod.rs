@@ -14,7 +14,7 @@ use octoii_storage::grant::{
 use octoii_storage::{
     Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder, ScanPage,
     StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
-    codec::{RecordSchema, VersionedRecord, decode_record, encode_record},
+    codec::{RecordFamily, RecordSchema, VersionedRecord, decode_record, encode_record, families},
     keys::{ADMISSION_KEY, CATALOG_SESSION_INDEX, PENDING_DISPATCH_KEY, StoreKey},
     native::{
         AuthenticatedHubTransport, NativeSiphon, NativeVolumeStore, VolumeReadAccess,
@@ -45,7 +45,6 @@ pub(crate) mod dispatch_log;
 mod entries;
 mod exec_receipts;
 mod host_catalog;
-mod memory;
 mod operator_approvals;
 mod preferences;
 pub(crate) mod records;
@@ -81,11 +80,11 @@ pub(crate) struct ScheduledInput {
 }
 
 impl VersionedRecord for QueuedInput {
-    const SCHEMA_TAG: u16 = 0x1000;
+    const FAMILY: RecordFamily = families::QUEUED_INPUT;
 }
 
 impl VersionedRecord for ScheduledInput {
-    const SCHEMA_TAG: u16 = 0x1001;
+    const FAMILY: RecordFamily = families::SCHEDULED_INPUT;
 }
 
 use {
@@ -116,7 +115,6 @@ pub(crate) struct StateStore {
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     enrollment: octoii_runtime::profile::NativeEnrollment,
     roster_retry_ms: u64,
-    memory: memory::MemoryMaintenance,
     issue_desktop_read: Box<ReadIssuer>,
     read_grants: PathBuf,
     private: PathBuf,
@@ -143,7 +141,7 @@ pub(crate) struct LocalBinding {
 }
 
 impl VersionedRecord for LocalBinding {
-    const SCHEMA_TAG: u16 = 0x1002;
+    const FAMILY: RecordFamily = families::LOCAL_BINDING;
 }
 
 impl StateStore {
@@ -276,7 +274,7 @@ struct DispatchRecord {
 }
 
 impl VersionedRecord for DispatchRecord {
-    const SCHEMA_TAG: u16 = 0x1003;
+    const FAMILY: RecordFamily = families::DISPATCH_RECORD;
 }
 
 fn pending_key(proc: ProcId) -> Bytes {
@@ -295,7 +293,7 @@ struct HostArtifact {
 }
 
 impl VersionedRecord for HostArtifact {
-    const SCHEMA_TAG: u16 = 0x1004;
+    const FAMILY: RecordFamily = families::HOST_ARTIFACT;
 }
 
 #[derive(Deserialize, Serialize)]
@@ -305,7 +303,7 @@ struct StoredAdmission {
 }
 
 impl VersionedRecord for StoredAdmission {
-    const SCHEMA_TAG: u16 = 0x1005;
+    const FAMILY: RecordFamily = families::STORED_ADMISSION;
 }
 
 fn put(key: Bytes, value: &impl VersionedRecord) -> Result<WriteOp> {
@@ -512,7 +510,6 @@ mod tests {
         let authorized = reader
             .open_volume(ScopedVolume::Session(session.id.0))
             .unwrap();
-        assert!(reader.open_volume(ScopedVolume::Memory).is_ok());
         assert!(matches!(
             authorized
                 .open_view(authorized.volume_id(Volume::Secrets))

@@ -20,7 +20,9 @@ use octoii_exec_proto::{
     managed::{ManagedExecJournal, ManagedExecRecord},
 };
 use octoii_sandbox::{PtySize, Result, SandboxError, fs::read_regular_bounded_checked};
-use octoii_storage::codec::{VersionedRecord, decode_record, encode_record};
+use octoii_storage::codec::{
+    RecordFamily, VersionedRecord, decode_record, encode_record, families,
+};
 use rustix::{
     fs::{AtFlags, Dir, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat},
     io::Errno,
@@ -68,7 +70,7 @@ struct Receipt {
 }
 
 impl VersionedRecord for Receipt {
-    const SCHEMA_TAG: u16 = 0x1015;
+    const FAMILY: RecordFamily = families::DISPATCH_RECEIPT;
 }
 
 impl DispatchLog {

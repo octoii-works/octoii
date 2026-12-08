@@ -50,7 +50,7 @@ pub(super) struct DeliveryPoll {
 }
 
 impl ExecContext {
-    pub(super) async fn enqueue_input(
+    pub(crate) async fn enqueue_input(
         &self,
         principal: &CallerPrincipal,
         source: SessionId,
@@ -93,7 +93,7 @@ impl ExecContext {
         Ok(SyscallReply::Ack)
     }
 
-    pub(super) fn delivery_target(&self, instance: ProcInstance) -> Result<SessionId> {
+    pub(crate) fn delivery_target(&self, instance: ProcInstance) -> Result<SessionId> {
         let proc = self.kernel.proc(instance)?;
         if proc.host != self.kernel.host() || !drivers::supports(&proc.driver) {
             return Err(GateError::Unsupported(
@@ -116,7 +116,7 @@ impl ExecContext {
             .collect()
     }
 
-    pub(super) fn checkout_generation(&self, session: SessionId) -> Result<u64> {
+    pub(crate) fn checkout_generation(&self, session: SessionId) -> Result<u64> {
         let session = self
             .kernel
             .session(session)

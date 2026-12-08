@@ -63,10 +63,10 @@ fn serve(root: &Path, key: &SigningKey, roster_file: &Path) -> (LocalHub, Socket
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let output = fs::read_to_string(&log).unwrap();
-        if let Some(address) = output
-            .lines()
-            .find_map(|line| line.strip_prefix("Siphon sync hub listening on "))
-        {
+        if let Some(address) = output.split_inclusive('\n').find_map(|line| {
+            line.strip_suffix('\n')?
+                .strip_prefix("Siphon sync hub listening on ")
+        }) {
             let address: SocketAddr = address.parse().unwrap();
             assert!(address.ip().is_loopback());
             return (process, address);

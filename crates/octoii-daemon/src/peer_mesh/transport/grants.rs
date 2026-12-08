@@ -14,7 +14,9 @@ use octoii_core::{AccessMode, HostId, WorkspaceId};
 use octoii_e2ee::{
     DeviceId, DeviceRoster, Permission, RosterDevice, ScopeId, ScopeKeyMode, XWingPublicKey,
 };
-use octoii_storage::codec::{VersionedRecord, decode_record, encode_record, tags};
+use octoii_storage::codec::{
+    RecordFamily, VersionedRecord, decode_record, encode_record, families,
+};
 use rand::{RngCore as _, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
@@ -46,7 +48,7 @@ struct GrantRecord {
 }
 
 impl VersionedRecord for GrantRecord {
-    const SCHEMA_TAG: u16 = tags::EXEC_GRANT;
+    const FAMILY: RecordFamily = families::EXEC_GRANT;
 }
 
 #[derive(Clone)]

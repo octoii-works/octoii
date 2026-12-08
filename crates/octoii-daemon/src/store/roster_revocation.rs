@@ -12,7 +12,6 @@ const JOURNAL_LIMIT: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Scope {
     Catalog,
-    Memory,
     Session(SessionId),
 }
 
@@ -20,7 +19,6 @@ impl Scope {
     fn scoped(self) -> ScopedVolume {
         match self {
             Self::Catalog => ScopedVolume::Catalog,
-            Self::Memory => ScopedVolume::Memory,
             Self::Session(session) => ScopedVolume::Session(session.0),
         }
     }
@@ -52,7 +50,7 @@ impl StateStore {
             ..RosterRevocationReport::default()
         };
         let mut journal = Vec::new();
-        for scope in [Scope::Catalog, Scope::Memory].into_iter().chain(
+        for scope in std::iter::once(Scope::Catalog).chain(
             self.load_session_index()
                 .await?
                 .into_iter()
@@ -268,7 +266,6 @@ impl StateStore {
                 );
             }
             ScopedVolume::Catalog => self.remove_host_contact(rotation.revoked).await?,
-            ScopedVolume::Memory => {}
         }
         Ok(())
     }
@@ -293,7 +290,7 @@ fn access<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::exec::test_hub::{Loopback, profile_pair, serve_hub};
+    use crate::test_support::hub::{Loopback, profile_pair, serve_hub};
     use ed25519_dalek::SigningKey;
     use octoii_core::WorkspaceId;
     use octoii_e2ee::{
@@ -490,9 +487,9 @@ mod tests {
 
         let local = std::fs::read(private.join("membership.json")).unwrap();
         let local: serde_json::Value = serde_json::from_slice(&local).unwrap();
-        let survivor_seed = crate::exec::test_hub::profile_recipient_seed(&survivor);
+        let survivor_seed = crate::test_support::hub::profile_recipient_seed(&survivor);
         let survivor_secret = XWingSecretKey::from_seed(&survivor_seed).unwrap();
-        let revoked_seed = crate::exec::test_hub::profile_recipient_seed(&revoked);
+        let revoked_seed = crate::test_support::hub::profile_recipient_seed(&revoked);
         let revoked_secret = XWingSecretKey::from_seed(&revoked_seed).unwrap();
         let mut survivor_receives = false;
         for grant in local["scopes"].as_array().unwrap() {

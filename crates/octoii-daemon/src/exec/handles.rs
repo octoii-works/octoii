@@ -11,7 +11,7 @@ use octoii_core::ProcInstance;
 use super::{HeldTerminal, StructuredProc};
 
 #[derive(Clone, Default)]
-pub(super) struct ExecutionTable(Rc<RwLock<Rows>>);
+pub(crate) struct ExecutionTable(Rc<RwLock<Rows>>);
 
 #[derive(Default)]
 struct Rows {
@@ -38,12 +38,12 @@ impl Drop for RefreshPermit {
 
 impl ExecutionTable {
     #[cfg(test)]
-    pub(super) fn observe_while_locked(&self, observe: impl FnOnce()) {
+    pub(crate) fn observe_while_locked(&self, observe: impl FnOnce()) {
         let _guard = self.0.write().expect("execution table write");
         observe();
     }
 
-    pub(super) fn driver<T>(
+    pub(crate) fn driver<T>(
         &self,
         instance: ProcInstance,
         read: impl FnOnce(Option<&StructuredProc>) -> T,

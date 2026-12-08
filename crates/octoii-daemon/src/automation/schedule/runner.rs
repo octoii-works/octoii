@@ -1,6 +1,9 @@
 //! Dispatch reserved schedule actions to the execution and QuickJS workers.
 
-use crate::automation::{schedule::start_schedule_vm, worker_pool::ScriptSettlement};
+use crate::{automation::worker_pool::ScriptSettlement, exec::Start};
+use octoii_core::{SessionRecord, SpawnRequest};
+
+use super::effects::start_schedule_vm;
 
 use super::*;
 
@@ -96,7 +99,7 @@ impl ExecContext {
 
         let pool = self.automation.workers.clone();
         #[cfg(test)]
-        let delay = self.schedule_vm_delay.take();
+        let delay = self.automation.schedule_vm_delay.take();
         let time_ms = i64::try_from(now).unwrap_or(i64::MAX);
         let (mut script, mut update) = start_schedule_vm(
             &pool,

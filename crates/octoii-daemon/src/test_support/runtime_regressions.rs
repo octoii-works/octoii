@@ -8,7 +8,21 @@ use octoii_core::{
 use octoii_storage::{FenceState, HlcTimestamp, StoreError};
 use tokio::sync::oneshot;
 
-use super::*;
+use crate::{
+    exec::{
+        BEARER_ACTIVATION_MS, ExecContext, ProcManager, Result, Start,
+        bearers::{self, Lookup as BearerLookup, PendingBearerRegistration},
+        digest, drivers,
+    },
+    store::ProcCredentialRecord,
+};
+use octoii_core::*;
+use octoii_protocol::{
+    rpc::RpcCredential,
+    syscall::{Syscall, SyscallReply},
+};
+use std::{rc::Rc, time::Duration};
+use tokio::sync::watch;
 
 async fn runtime() -> (
     tempfile::TempDir,
@@ -127,7 +141,7 @@ async fn assert_list_latency(runtime: &Rc<ProcManager>, host: [u8; 32]) {
 
 #[test]
 fn slow_durable_publication_releases_the_execution_guard() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "Storage latency").await;
         let (started, admitted) = tokio::sync::oneshot::channel();
@@ -185,7 +199,7 @@ fn stopped_worktree_start_settles_when_cleanup_overlaps_the_stop_publication() {
 }
 
 fn assert_stopped_worktree_start(overlap: bool) {
-    super::test_hub::run_native_fixture(move || async move {
+    crate::test_support::hub::run_native_fixture(move || async move {
         let (profile, work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "Worktree latency").await;
         for args in [
@@ -344,7 +358,7 @@ fn assert_stopped_worktree_start(overlap: bool) {
 
 #[test]
 fn scheduled_quickjs_worker_does_not_block_rpc() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "QuickJS latency").await;
         let SyscallReply::Schedule(ScheduleReply::Item(schedule)) = call(
@@ -374,6 +388,7 @@ fn scheduled_quickjs_worker_does_not_block_rpc() {
         runtime
             .state
             .clone()
+            .automation
             .schedule_vm_delay
             .replace(Some((started, Duration::from_secs(2))));
         let caller = runtime.clone();
@@ -408,7 +423,7 @@ fn scheduled_quickjs_worker_does_not_block_rpc() {
 
 #[test]
 fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
         let impaired = new_session(&runtime, workspace, "Impaired").await;
         let healthy = new_session(&runtime, workspace, "Healthy").await;
@@ -620,7 +635,7 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
 
 #[test]
 fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "Wake count").await;
         let unrelated = new_session(&runtime, workspace, "Unrelated Session").await;
@@ -767,7 +782,7 @@ async fn publish_native_start(state: &mut ExecContext, instance: ProcInstance, n
 
 #[test]
 fn pending_native_bearer_activates_after_durable_start_or_closes_on_stop() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, _host) = runtime().await;
         let session = new_session(&runtime, workspace, "Pending native bearer").await;
         for should_start in [true, false] {
@@ -818,7 +833,7 @@ fn pending_native_bearer_activates_after_durable_start_or_closes_on_stop() {
 
 #[test]
 fn pending_native_bearer_caps_waiters_and_rejects_late_activation() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, _host) = runtime().await;
         let session = new_session(&runtime, workspace, "Bounded bearer").await;
         let (instance, token, registration) =
@@ -831,15 +846,11 @@ fn pending_native_bearer_caps_waiters_and_rejects_late_activation() {
             runtime.state.clone().stage_bearer(&duplicate),
             Err(DaemonError::Gate(GateError::AlreadyExists))
         ));
-        let mut waiters = (0..super::bearers::MAX_PENDING_WAITERS)
+        let mut waiters = (0..bearers::MAX_PENDING_WAITERS)
             .map(|_| wait_for_native_bearer(&runtime, &token))
             .collect::<Vec<_>>();
-        wait_for_bearer_waiter_count(
-            &runtime,
-            registration.digest,
-            super::bearers::MAX_PENDING_WAITERS,
-        )
-        .await;
+        wait_for_bearer_waiter_count(&runtime, registration.digest, bearers::MAX_PENDING_WAITERS)
+            .await;
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(1), runtime.principal(RpcCredential::Proc(token.clone()))).await.unwrap(),
             Err(DaemonError::Gate(GateError::InvalidRequest(message))) if message.contains("too many requests")
@@ -848,12 +859,8 @@ fn pending_native_bearer_caps_waiters_and_rejects_late_activation() {
         cancelled.abort();
         assert!(cancelled.await.unwrap_err().is_cancelled());
         waiters.push(wait_for_native_bearer(&runtime, &token));
-        wait_for_bearer_waiter_count(
-            &runtime,
-            registration.digest,
-            super::bearers::MAX_PENDING_WAITERS,
-        )
-        .await;
+        wait_for_bearer_waiter_count(&runtime, registration.digest, bearers::MAX_PENDING_WAITERS)
+            .await;
 
         runtime
             .clock
@@ -885,7 +892,7 @@ fn pending_native_bearer_caps_waiters_and_rejects_late_activation() {
 
 #[test]
 fn pending_native_bearer_honors_original_expiry_and_rechecks_after_activation() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, _host) = runtime().await;
         let session = new_session(&runtime, workspace, "Bearer deadline").await;
 
@@ -939,7 +946,7 @@ fn pending_native_bearer_honors_original_expiry_and_rechecks_after_activation() 
 
 #[test]
 fn cancelling_native_spawn_revokes_pending_bearer_without_the_manager_lock() {
-    super::test_hub::run_native_fixture(|| async {
+    crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, _host) = runtime().await;
         let session = new_session(&runtime, workspace, "Cancelled native bearer").await;
         let pty = runtime.state.clone().pty.clone();

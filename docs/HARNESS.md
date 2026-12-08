@@ -39,9 +39,9 @@ Authorized agents can read host profiles with `octoii peer list --json` and insp
 
 Use the separate browser tool server for browser automation. The Octoii peer transport continues to handle authenticated execution and verified Artifact retrieval. [octoii-browser](https://github.com/octoii-works/octoii-browser) · [RFC-0011.1](rfcs/0011.1-kernel-slimming-and-dewindowing.md)
 
-## Memory and scheduled work
+## Scheduled work
 
-Builtin, Direct, and ACP receive bounded contextual Memory at turn startup. Pinned notes provide context and the remaining notes appear in a title index for later lookup. Repository scope is bound to the fingerprint captured at human workspace registration. Re-register an existing checkout to enroll its verified repository identity. Driver adapters use the Proc’s own context handoff and leave provider configuration files alone.
+Driver adapters use the Proc’s own context handoff and leave provider configuration files alone.
 
 `octoii schedule list --json` shows Session tasks and recent runs. Pass a specification file to `octoii schedule create`, or use `-` to read it from stdin. `pause`, `resume`, `run`, `history`, and `rm` take the schedule ID and `--session`. The `--grant-schedule` launch flag authorizes the Agent to request schedules. A periodic Agent schedule requires root Proc depth, at least 60 seconds between runs, and a bounded run budget or expiry. `octoii schedule webhook` accepts a signed envelope bound to the exact task. The scheduler deduplicates authenticated events and keeps the payload digest out of the task’s executable input.
 

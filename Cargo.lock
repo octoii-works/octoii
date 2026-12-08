@@ -3438,7 +3438,6 @@ dependencies = [
  "octoii-protocol",
  "octoii-runtime",
  "octoii-term",
- "octoii-wire",
  "plist",
  "pulldown-cmark",
  "rand 0.8.8",
@@ -3462,7 +3461,7 @@ dependencies = [
  "octoii-core",
  "octoii-protocol",
  "octoii-storage",
- "octoii-wire",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
@@ -3516,7 +3515,6 @@ dependencies = [
  "octoii-storage",
  "octoii-term",
  "octoii-tunnel",
- "octoii-wire",
  "postcard",
  "rand 0.8.8",
  "rustix",
@@ -3614,7 +3612,6 @@ dependencies = [
  "octoii-core",
  "octoii-protocol",
  "octoii-runtime",
- "octoii-wire",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -3815,19 +3812,6 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
- "zeroize",
-]
-
-[[package]]
-name = "octoii-wire"
-version = "0.0.1"
-dependencies = [
- "octoii-core",
- "octoii-protocol",
- "octoii-storage",
- "postcard",
- "serde",
- "tokio",
  "zeroize",
 ]
 

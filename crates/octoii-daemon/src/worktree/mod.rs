@@ -18,7 +18,6 @@ use crate::store::files;
 
 mod patch;
 pub(crate) use patch::RemoteWorktree;
-pub(crate) mod repo_fingerprint;
 mod service;
 pub(crate) use service::WorktreeService;
 

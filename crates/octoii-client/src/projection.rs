@@ -6,20 +6,18 @@ use octoii_core::{
     SessionId, SessionRecord,
 };
 use octoii_protocol::approval::{ApprovalReceipt, is_approval_intent};
-use octoii_protocol::projection::{
-    ApprovalActivity, ApprovalKey, ApprovalSnapshot, PendingState, ProcEntries,
+use octoii_protocol::{
+    projection::{ApprovalActivity, ApprovalKey, ApprovalSnapshot, PendingState, ProcEntries},
+    storage::ColdSegment,
 };
 use octoii_storage::{
-    Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError, Volume,
-    VolumeReader,
+    BlobRef, Cursor, InboxEntry, OctoiiStore, ReadOnlyEnvelope, ReadView, ScanOrder, StoreError,
+    Volume, VolumeReader,
 };
 
 use octoii_storage::keys::{APPROVAL_RECENT_PREFIX, META_KEY, PROC_PREFIX, StoreKey};
 
-use octoii_wire::{
-    records::{APPROVAL_RECEIPT, PROC, PROC_ENTRY, SESSION},
-    wire_storage::cold_segment,
-};
+use crate::records::{APPROVAL_RECEIPT, PROC, PROC_ENTRY, SESSION};
 
 const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
@@ -316,6 +314,14 @@ fn decode_receipt(key: &[u8], value: &[u8]) -> Result<ApprovalReceipt, StoreErro
     Ok(receipt)
 }
 
+fn cold_segment(blob: &BlobRef) -> ColdSegment {
+    ColdSegment {
+        id: *blob.capability().0,
+        key_epoch: blob.key_epoch(),
+        size: blob.size(),
+    }
+}
+
 fn invalid(reason: &str) -> StoreError {
     StoreError::InvalidOperation {
         reason: reason.into(),
@@ -328,12 +334,26 @@ mod tests {
     use bytes::Bytes;
     use octoii_core::{
         AccessMode, AccountSource, DispatchId, DriverKind, EntryBody, EntryId, EntryKey,
-        HostId as ProcHost, MessageRole, ProcId, ProcKind, ProcState, PtySnapshot,
-        PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
+        HostId as ProcHost, MessageRole, ProcId, ProcKind, ProcState, RunId, WorkMode, WorkspaceId,
     };
     use octoii_protocol::approval::ApprovalStatus;
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
-    use octoii_wire::{projection::read_pty_snapshots, records::PTY_SNAPSHOT};
+
+    #[test]
+    fn history_cold_gap_never_exports_a_blob_key() {
+        let key = [0xfe; 32];
+        let gap = cold_segment(&BlobRef::new([23; 32], key, 35, 2048));
+        assert_eq!(
+            gap,
+            ColdSegment {
+                id: [23; 32],
+                key_epoch: 35,
+                size: 2048
+            }
+        );
+        let frame = octoii_protocol::framing::encode_frame(&gap).unwrap();
+        assert!(!frame.windows(key.len()).any(|bytes| bytes == key));
+    }
 
     #[tokio::test]
     async fn reader_folds_each_proc_and_keeps_an_expired_intent_unexecuted() {
@@ -368,7 +388,7 @@ mod tests {
             run_id: RunId("one".into()),
             entry_id: EntryId("answer".into()),
         };
-        for number in [5, 6, 8] {
+        for number in [5, 6] {
             let proc = ProcRecord {
                 id: ProcId([number; 16]),
                 instance_gen: 1,
@@ -381,11 +401,7 @@ mod tests {
                 kind: ProcKind::Agent,
                 spawned_by: None,
                 host: ProcHost(host.0),
-                driver: if number == 8 {
-                    DriverKind::Pty { agent: None }
-                } else {
-                    DriverKind::Builtin
-                },
+                driver: DriverKind::Builtin,
                 provider_binding: None,
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::ReadOnly,
@@ -399,21 +415,6 @@ mod tests {
                 StoreKey::Proc(proc.id.0),
                 Bytes::from(PROC.encode(&proc).unwrap()),
             ));
-            if number == 8 {
-                let snapshot = PtySnapshot {
-                    target: proc.instance(),
-                    trigger: PtySnapshotTrigger::Done,
-                    visible_text: "offline screen".into(),
-                };
-                writes.push(put(
-                    StoreKey::Log {
-                        proc: proc.id.0,
-                        seq: 1,
-                    },
-                    PTY_SNAPSHOT.encode(&snapshot).unwrap().into(),
-                ));
-                continue;
-            }
             for revision in [1, 2] {
                 let item = ProcEntry {
                     key: key.clone(),
@@ -461,16 +462,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             [(ProcId([5; 16]), 1, 2), (ProcId([6; 16]), 1, 2)]
         );
-        let pty = ProcInstance {
-            proc_id: ProcId([8; 16]),
-            instance_gen: 1,
-        };
-        let screen_view = reader.open_view(reader.volume_id(volume)).await.unwrap();
-        let screens = read_pty_snapshots(&screen_view, session.id, pty, None)
-            .await
-            .unwrap();
-        assert_eq!(screens.snapshots[0].1.visible_text, "offline screen");
-        assert_eq!(screens.snapshots[0].1.target, pty);
         assert_eq!(view.pending.len(), 1);
         assert_eq!(view.pending[0].state, PendingState::Expired);
         assert_eq!(view.pending[0].intent.payload.as_ref(), b"offline request");

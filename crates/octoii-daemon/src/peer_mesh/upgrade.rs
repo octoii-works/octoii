@@ -3,17 +3,24 @@
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    time::Duration,
 };
 
 use bytes::Bytes;
 use octoii_protocol::release::{DAEMON_EXECUTABLE, DAEMON_MANIFEST};
 use serde::{Deserialize, Serialize};
-use {octoii_core::HostId, octoii_protocol::peer::PeerUpgradeResult};
+use tokio::sync::watch;
+use {
+    octoii_core::{GateError, HostId, ProcHost},
+    octoii_protocol::peer::PeerUpgradeResult,
+};
 
-use super::*;
 use crate::{
+    exec::{ProcManager, Result},
     peer_mesh::transport::{ExecConnection, ExecEndpoint},
     release::{ReleaseManifest, build_version, local_target},
+    store::host_error,
 };
 
 pub(crate) const RELEASE_TAG: &[u8] = b"octoii/exec/v1/release\0";
@@ -44,7 +51,7 @@ enum Reply {
     Rejected,
 }
 
-pub(super) fn peer_release(
+pub(crate) fn peer_release(
     profile_root: &Path,
     profile: &octoii_core::HostProfile,
 ) -> Result<PeerUpgrade> {

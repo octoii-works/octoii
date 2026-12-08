@@ -4,6 +4,7 @@ use bytes::Bytes;
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use octoii_core::{AccessMode, HostId, ProcInstance, SessionId, WorkspaceId};
 use octoii_exec_proto::frame::{MAX_REMOTE_FRAME_LEN, RemoteEffectKey, RemoteFrame};
+use octoii_storage::codec::{RecordFamily, VersionedRecord, families};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
@@ -18,8 +19,8 @@ pub struct ExecAuthority {
     pub lease_epoch: u64,
 }
 
-impl octoii_storage::codec::VersionedRecord for ExecAuthority {
-    const SCHEMA_TAG: u16 = 0x100f;
+impl VersionedRecord for ExecAuthority {
+    const FAMILY: RecordFamily = families::EXEC_AUTHORITY;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

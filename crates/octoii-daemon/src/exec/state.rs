@@ -42,7 +42,7 @@ impl ExecContext {
         Ok(self.kernel.proc(target)?)
     }
 
-    pub(super) fn ensure_writer(&self) -> Result<()> {
+    pub(crate) fn ensure_writer(&self) -> Result<()> {
         if self.workspace_pending.current().is_some() {
             Err(GateError::Persistence(
                 "a partial local publication requires daemon recovery".into(),
@@ -438,7 +438,6 @@ impl ExecContext {
             if existing.identity != identity || id.is_some_and(|id| id != existing.id) {
                 return Err(GateError::StaleWorkspace.into());
             }
-            self.pin_memory_repo(&existing).await?;
             return Ok(SyscallReply::Workspace(existing));
         }
         let row = WorkspaceRegistration {
@@ -453,7 +452,6 @@ impl ExecContext {
             let workspaces = tx.workspaces().cloned().collect::<Vec<_>>();
             Ok(workspaces)
         })?;
-        self.pin_memory_repo(&row).await?;
         if let Err(error) = self.store.write_workspaces(&workspaces).await {
             self.workspace_pending.set(Some(row.id));
             return Err(error);
@@ -479,7 +477,7 @@ impl ExecContext {
         Ok(SyscallReply::Session(row))
     }
 
-    pub(super) async fn persist_new_session(
+    pub(crate) async fn persist_new_session(
         &mut self,
         principal: &CallerPrincipal,
         row: &SessionRecord,
@@ -496,7 +494,7 @@ impl ExecContext {
 }
 
 impl ExecContext {
-    pub(super) fn stage_bearer(
+    pub(crate) fn stage_bearer(
         &self,
         credential: &ProcCredentialRecord,
     ) -> Result<PendingBearerRegistration> {
@@ -522,7 +520,7 @@ impl ExecContext {
         )
     }
 
-    pub(super) fn activate_bearer(
+    pub(crate) fn activate_bearer(
         &mut self,
         registration: &PendingBearerRegistration,
     ) -> Result<()> {
@@ -544,7 +542,7 @@ impl ExecContext {
 }
 
 impl ExecContext {
-    pub(super) async fn stop(
+    pub(crate) async fn stop(
         &mut self,
         principal: &CallerPrincipal,
         target: &ProcRef,
@@ -754,7 +752,7 @@ impl ExecContext {
         }
     }
 
-    pub(super) async fn publish(&mut self, mut delta: KernelDelta) -> Result<()> {
+    pub(crate) async fn publish(&mut self, mut delta: KernelDelta) -> Result<()> {
         let writes = StateStore::proc_writes(&delta)?;
         for (session, _) in &writes {
             self.ensure_session_writer(*session)?;
@@ -899,7 +897,7 @@ impl ExecContext {
 }
 
 impl ExecContext {
-    pub(super) async fn transition(
+    pub(crate) async fn transition(
         &mut self,
         instance: ProcInstance,
         status: ProcState,
@@ -916,7 +914,7 @@ impl ExecContext {
         self.publish(delta).await
     }
 
-    pub(super) async fn refresh(&mut self, instance: ProcInstance, now_ms: u64) -> Result<()> {
+    pub(crate) async fn refresh(&mut self, instance: ProcInstance, now_ms: u64) -> Result<()> {
         if self.local_stops.contains(&instance)
             || self.local_outcomes.contains_key(&instance)
             || self.executions.refreshing(instance)
