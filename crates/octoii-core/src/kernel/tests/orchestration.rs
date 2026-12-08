@@ -1,6 +1,6 @@
 use super::*;
 
-fn owner(kernel: &mut Kernel, human: &CallerPrincipal, peer_messaging: bool) -> ProcInstance {
+fn owner(kernel: &mut Kernel, human: &CallerPrincipal) -> ProcInstance {
     spawn_spec(
         kernel,
         human,
@@ -12,7 +12,6 @@ fn owner(kernel: &mut Kernel, human: &CallerPrincipal, peer_messaging: bool) -> 
                 Capability::KillProcess,
             ]
             .into(),
-            peer_messaging,
             budget: Some(ProcBudget {
                 max_depth: 3,
                 ..ProcBudget::default()
@@ -25,74 +24,109 @@ fn owner(kernel: &mut Kernel, human: &CallerPrincipal, peer_messaging: bool) -> 
 }
 
 #[test]
-fn mailbox_routes_preserve_raw_input_authority_and_require_peer_consent() {
+fn structured_mailbox_crosses_workspaces_without_opening_raw_input() {
     let (mut kernel, human) = fixture();
-    let root = owner(&mut kernel, &human, true);
+    let root = owner(&mut kernel, &human);
     let root_caller = durable_principal(&kernel, root);
-    let child = |peer_messaging| SpawnRequest {
-        peer_messaging,
-        ..request(ProcKind::Agent, AccessMode::Ask)
-    };
-    let left = spawn_spec(&mut kernel, &root_caller, HOME, child(true), 31).unwrap();
-    let right = spawn_spec(&mut kernel, &root_caller, HOME, child(true), 32).unwrap();
-    let closed = spawn_spec(&mut kernel, &root_caller, HOME, child(false), 33).unwrap();
+    let left = spawn_spec(
+        &mut kernel,
+        &root_caller,
+        HOME,
+        request(ProcKind::Agent, AccessMode::Ask),
+        31,
+    )
+    .unwrap();
+    let right = spawn_spec(
+        &mut kernel,
+        &root_caller,
+        HOME,
+        request(ProcKind::Agent, AccessMode::Ask),
+        32,
+    )
+    .unwrap();
+    let unrelated = spawn_spec(
+        &mut kernel,
+        &human,
+        HOME,
+        request(ProcKind::Agent, AccessMode::Ask),
+        33,
+    )
+    .unwrap();
+    let other_workspace = WorkspaceId([51; 16]);
+    let other_session = SessionId([52; 16]);
+    let root_path = if cfg!(windows) { "C:\\other" } else { "/other" };
+    kernel
+        .mutate(|tx| {
+            tx.register_workspace(
+                &human,
+                WorkspaceRegistration {
+                    id: other_workspace,
+                    root: root_path.into(),
+                    generation: 1,
+                    identity: WorkspaceIdentity {
+                        device: 1,
+                        inode: 52,
+                    },
+                },
+            )?;
+            tx.create_session(
+                &human,
+                SessionRecord {
+                    workspace: other_workspace,
+                    ..session(other_session)
+                },
+                NOW,
+            )
+        })
+        .unwrap();
+    let foreign = spawn_spec(
+        &mut kernel,
+        &human,
+        other_session,
+        request(ProcKind::Agent, AccessMode::Full),
+        34,
+    )
+    .unwrap();
     let caller = durable_principal(&kernel, left);
 
-    assert_eq!(
-        Gate::assert_message_route(&kernel, &caller, root, NOW),
-        Ok(())
-    );
+    for target in [root, right, unrelated, foreign] {
+        assert_eq!(
+            Gate::assert_message_route(&kernel, &caller, target, NOW),
+            Ok(())
+        );
+        assert!(
+            kernel
+                .authorize(&caller, Operation::SendProc(target), NOW)
+                .is_err()
+        );
+    }
     assert_eq!(
         kernel.authorize(&caller, Operation::SendProc(root), NOW),
         Err(GateError::AccessEscalation)
     );
     assert_eq!(
-        Gate::assert_message_route(&kernel, &root_caller, left, NOW),
+        kernel.authorize(&root_caller, Operation::SendProc(left), NOW),
         Ok(())
-    );
-    assert_eq!(
-        Gate::assert_message_route(&kernel, &caller, right, NOW),
-        Ok(())
-    );
-    assert_eq!(
-        Gate::assert_message_route(&kernel, &caller, closed, NOW),
-        Err(GateError::Unauthorized)
     );
     assert_eq!(
         Gate::assert_message_route(&kernel, &caller, left, NOW),
         Err(GateError::Unauthorized)
     );
-    let closed_caller = durable_principal(&kernel, closed);
     assert_eq!(
-        spawn_spec(&mut kernel, &closed_caller, HOME, child(true), 34),
-        Err(GateError::Unauthorized),
-    );
-    let fork = kernel
-        .mutate(|tx| {
-            tx.begin_fork(
-                &root_caller,
-                crate::ForkDestination {
-                    source: HOME,
-                    session: session(SessionId([8; 16])),
-                },
-                child(true),
-                DriverAdmission::native_pty(),
-                ProcId([35; 16]),
-                NOW,
-            )
-        })
-        .unwrap()
-        .instance;
-    assert_eq!(
-        Gate::assert_message_route(&kernel, &caller, fork, NOW),
-        Err(GateError::Unauthorized)
-    );
-    assert_eq!(
-        Gate::assert_message_route(&kernel, &root_caller, fork, NOW),
+        Gate::assert_message_route(&kernel, &human, foreign, NOW),
         Ok(())
     );
     assert_eq!(
-        kernel.authorize(&root_caller, Operation::SendProc(fork), NOW),
+        Gate::assert_message_route(&kernel, &CallerPrincipal::host_schedule(), foreign, NOW),
+        Err(GateError::Unauthorized)
+    );
+    assert_eq!(
+        Gate::assert_message_route(&kernel, &caller, foreign, NOW + 10),
+        Err(GateError::Expired)
+    );
+    let no_send = principal(&kernel, left, []);
+    assert_eq!(
+        Gate::assert_message_route(&kernel, &no_send, foreign, NOW),
         Err(GateError::Unauthorized)
     );
 }
@@ -100,7 +134,7 @@ fn mailbox_routes_preserve_raw_input_authority_and_require_peer_consent() {
 #[test]
 fn cascade_rejects_an_operator_elevated_grandchild_before_staging_any_stop() {
     let (mut kernel, human) = fixture();
-    let root = owner(&mut kernel, &human, false);
+    let root = owner(&mut kernel, &human);
     let root_caller = durable_principal(&kernel, root);
     let middle = spawn_spec(
         &mut kernel,
@@ -270,7 +304,7 @@ fn a_grandchild_charges_the_same_turn_and_cost_budget_as_its_sibling() {
 #[test]
 fn waiting_validates_direct_children_and_preserves_verified_admission() {
     let (mut kernel, human) = fixture();
-    let root = owner(&mut kernel, &human, false);
+    let root = owner(&mut kernel, &human);
     let caller = durable_principal(&kernel, root);
     let child = spawn_spec(
         &mut kernel,

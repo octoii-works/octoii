@@ -10,6 +10,7 @@ use crate::{
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcRef {
     pub host: Option<ProcHost>,
     pub handle: String,
@@ -67,6 +68,7 @@ impl std::str::FromStr for ProcRef {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProcInstance {
     pub proc_id: ProcId,
     pub instance_gen: u64,
@@ -140,6 +142,7 @@ pub enum ProcKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum BlockReason {
     Approval {
         approval_id: String,
@@ -161,6 +164,7 @@ pub enum BlockReason {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ProcState {
     Starting,
     Running,
@@ -253,7 +257,7 @@ impl Default for ProcBudget {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum ProcIsolation {
     #[default]
     Shared,
@@ -296,6 +300,7 @@ pub struct ProviderBinding {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ContextMode {
     #[default]
     Fresh,
@@ -350,8 +355,6 @@ pub struct SpawnRequest {
     pub skill_prompt: SkillPrompt,
     pub env_overrides: BTreeMap<String, String>,
     pub granted_caps: BTreeSet<Capability>,
-    /// Opt into direct sibling messages within the same Session.
-    pub peer_messaging: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

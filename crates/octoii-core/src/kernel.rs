@@ -29,7 +29,6 @@ pub struct ProcPolicy {
     pub granted_caps: BTreeSet<Capability>,
     /// Evidence is cleared when a transition needs another verified driver admission.
     pub verified_caps: Option<DriverCaps>,
-    pub peer_messaging: bool,
     pub usage: ProcUsage,
     /// The live modes were explicitly configured by a human after admission.
     pub operator_configured: bool,
@@ -366,9 +365,6 @@ impl Kernel {
             }
             if parent.work_mode == WorkMode::Plan && request.work_mode != WorkMode::Plan {
                 return Err(GateError::AccessEscalation);
-            }
-            if request.peer_messaging && !self.policy(parent.instance())?.peer_messaging {
-                return Err(GateError::Unauthorized);
             }
             self.delegated_budget(parent, &requested)?
         } else {
@@ -868,7 +864,6 @@ impl Kernel {
                 || parent.budget.max_turns < record.budget.max_turns
                 || min_limit(parent.budget.max_cost_micros, record.budget.max_cost_micros)
                     != record.budget.max_cost_micros
-                || policy.peer_messaging && !parent_policy.peer_messaging
                 || min_limit(parent.budget.idle_ttl_secs, record.budget.idle_ttl_secs)
                     != record.budget.idle_ttl_secs
                 || !policy.granted_caps.is_subset(&parent_policy.granted_caps)

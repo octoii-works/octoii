@@ -325,14 +325,17 @@ impl Gate {
         target: ProcInstance,
         now_ms: u64,
     ) -> Result<(), GateError> {
-        let target = kernel.proc(target)?;
         match &principal.0 {
-            Principal::Human => Ok(()),
+            Principal::Human => kernel.proc(target).map(drop),
             Principal::HostSchedule => Err(GateError::Unauthorized),
             Principal::Proc(claims) => {
                 let actor = Self::authenticated_proc(kernel, claims, now_ms)?;
                 Self::require(actor, claims, Capability::SendInput)?;
-                Self::message_route(kernel, actor, target)
+                let target = kernel.proc(target).map_err(|_| GateError::Unauthorized)?;
+                if actor.id == target.id {
+                    return Err(GateError::Unauthorized);
+                }
+                Ok(())
             }
         }
     }
@@ -532,10 +535,11 @@ impl Gate {
                 return Ok(());
             }
             if capability == Capability::SendInput {
-                if target.session_id != actor.session_id {
+                let direct =
+                    actor.spawned_by == Some(target.id) || target.spawned_by == Some(actor.id);
+                if target.session_id != actor.session_id || !direct {
                     return Err(GateError::Unauthorized);
                 }
-                Self::message_route(kernel, actor, target)?;
                 return Self::target_ceiling(actor, target);
             }
             if target.session_id != actor.session_id {
@@ -556,27 +560,6 @@ impl Gate {
             }
         }
         Ok(())
-    }
-
-    fn message_route(
-        kernel: &Kernel,
-        actor: &ProcRecord,
-        target: &ProcRecord,
-    ) -> Result<(), GateError> {
-        if actor.spawned_by == Some(target.id) {
-            return Ok(());
-        }
-        let child = target.spawned_by == Some(actor.id);
-        let peers = actor.session_id == target.session_id
-            && actor.id != target.id
-            && actor.spawned_by.is_some()
-            && actor.spawned_by == target.spawned_by
-            && kernel.policy(actor.instance())?.peer_messaging
-            && kernel.policy(target.instance())?.peer_messaging;
-        if !child && !peers {
-            return Err(GateError::Unauthorized);
-        }
-        Self::target_ceiling(actor, target)
     }
 
     fn target_ceiling(actor: &ProcRecord, target: &ProcRecord) -> Result<(), GateError> {

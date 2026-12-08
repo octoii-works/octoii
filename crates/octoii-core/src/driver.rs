@@ -15,6 +15,7 @@ pub use context::{ContextBuilder, ProjectContext};
 pub use profiles::{AgentProfile, AgentProfileError, StopMode, SubmitMode};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum DriverKind {
     Pty { agent: Option<String> },
     Acp { extension_id: String },

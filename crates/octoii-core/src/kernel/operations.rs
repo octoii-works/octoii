@@ -407,7 +407,6 @@ impl KernelTransaction<'_> {
                 requirements: spawn.spec.request.requirements,
                 granted_caps: spawn.spec.request.granted_caps.clone(),
                 verified_caps: None,
-                peer_messaging: spawn.spec.request.peer_messaging,
                 usage: Default::default(),
                 operator_configured: false,
             },

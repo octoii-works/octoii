@@ -7,6 +7,7 @@ pub mod config_rpc;
 pub mod directives;
 pub mod framing;
 pub mod jsonc;
+pub mod orchestration;
 pub mod peer;
 pub mod projection;
 pub mod release;

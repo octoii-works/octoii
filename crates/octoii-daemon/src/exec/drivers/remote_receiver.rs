@@ -843,7 +843,6 @@ mod tests {
                 requirements: Default::default(),
                 granted_caps: Default::default(),
                 verified_caps: None,
-                peer_messaging: false,
                 usage: Default::default(),
                 operator_configured: false,
             },

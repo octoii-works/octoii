@@ -13,11 +13,15 @@ use crate::volume::{
 
 mod delivery;
 mod driver_state;
+mod orchestration;
 pub use delivery::{Alarm, OutboxMessage};
+pub use orchestration::{
+    MailboxRecord, OrchestrationBatch, WorktreeIdentity, WorktreeLease, WorktreeLeaseState,
+};
 
 #[cfg(all(unix, feature = "native"))]
 use crate::keys::LOG_PREFIX;
-use crate::keys::StoreKey;
+use crate::keys::{StoreKey, orchestration_key};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Volume {
@@ -299,6 +303,9 @@ impl<S: VolumeWriter> OctoiiStore<S, DaemonWriter> {
         }
         let ops = match volume {
             Volume::Session(_) => session_ops(ops, expected)?,
+            _ if ops.iter().filter_map(operation_key).any(orchestration_key) => {
+                return Err(StoreError::Unauthorized);
+            }
             _ => ops,
         };
         self.substrate.commit(lease, expected, ops).await
@@ -338,14 +345,12 @@ fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<Write
     let mut decisions = BTreeSet::new();
     let mut checked = Vec::with_capacity(ops.len());
     for op in ops {
-        let key = match &op {
-            WriteOp::Put { key, .. }
-            | WriteOp::Delete { key }
-            | WriteOp::ExpectAbsent { key }
-            | WriteOp::ExpectHash { key, .. } => Some(key),
-            WriteOp::AckInboxHead { .. } => None,
-        };
-        if let Some(key) = key {
+        if let Some(key) = operation_key(&op) {
+            if orchestration_key(key) {
+                return Err(invalid_operation(
+                    "Session orchestration keys require a typed head-CAS batch",
+                ));
+            }
             match (StoreKey::decode(key), &op) {
                 (None, _) => return Err(invalid_operation("invalid Session key")),
                 (Some(StoreKey::Authority), WriteOp::Put { .. } | WriteOp::Delete { .. })
@@ -358,7 +363,7 @@ fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<Write
                 (Some(StoreKey::ApprovalDecision(_)), WriteOp::Delete { .. }) => {
                     return Err(invalid_operation("approval decisions cannot be deleted"));
                 }
-                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Put { .. }) => {
+                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Put { key, .. }) => {
                     if !decisions.insert(key.clone()) {
                         return Err(invalid_operation(
                             "duplicate approval decision in one commit",
@@ -372,6 +377,16 @@ fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<Write
         checked.push(op);
     }
     Ok(checked)
+}
+
+fn operation_key(op: &WriteOp) -> Option<&[u8]> {
+    match op {
+        WriteOp::Put { key, .. }
+        | WriteOp::Delete { key }
+        | WriteOp::ExpectAbsent { key }
+        | WriteOp::ExpectHash { key, .. } => Some(key),
+        WriteOp::AckInboxHead { .. } => None,
+    }
 }
 
 fn invalid_operation(reason: &'static str) -> StoreError {

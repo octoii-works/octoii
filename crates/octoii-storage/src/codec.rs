@@ -70,6 +70,8 @@ pub mod families {
     pub const DISPATCH_RECEIPT: RecordFamily = RecordFamily::new(0x0020, 1);
     pub const WORKSPACE_CONFIG_APPROVAL: RecordFamily = RecordFamily::new(0x0021, 1);
     pub const CODE_MODE_JOURNAL: RecordFamily = RecordFamily::new(0x0022, 1);
+    pub const MAILBOX_ENVELOPE: RecordFamily = RecordFamily::new(0x0023, 1);
+    pub const WORKTREE_LEASE: RecordFamily = RecordFamily::new(0x0024, 1);
 }
 
 /// Implement for a record in the crate that defines its persisted type.

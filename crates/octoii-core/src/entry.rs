@@ -172,6 +172,7 @@ pub enum InteractionKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactLink {
     pub session_id: SessionId,
     pub title: String,
@@ -186,6 +187,7 @@ impl ArtifactLink {
 
 /// The synchronized address of an artifact whose bytes remain on its origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ArtifactPointer {
     pub origin: HostId,
     pub digest: [u8; 32],

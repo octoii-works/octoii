@@ -1,5 +1,7 @@
 //! Canonical keys and prefixes for Octoii volumes.
 
+use std::num::NonZeroU64;
+
 use bytes::Bytes;
 
 use crate::{ArchivePolicy, MergeRule};
@@ -11,6 +13,9 @@ pub const AUTHORITY_KEY: &[u8] = b"authority";
 pub const META_KEY: &[u8] = b"meta";
 pub const PROC_PREFIX: &[u8] = b"procs/";
 pub const LOG_PREFIX: &[u8] = b"log/";
+pub const MAILBOX_PREFIX: &[u8] = b"proc_mailbox/";
+pub const MAILBOX_HEAD_PREFIX: &[u8] = b"proc_mailbox_head/";
+pub const WORKTREE_LEASE_PREFIX: &[u8] = b"proc_worktree/";
 pub const DRIVER_PREFIX: &[u8] = b"driver/";
 pub const APPROVAL_REQUEST_PREFIX: &[u8] = b"approvals/req/";
 pub const APPROVAL_DECISION_PREFIX: &[u8] = b"approvals/dec/";
@@ -54,6 +59,12 @@ pub enum StoreKey<'a> {
         proc: [u8; PROC_ID_LEN],
         seq: u64,
     },
+    Mailbox {
+        proc: [u8; PROC_ID_LEN],
+        seq: NonZeroU64,
+    },
+    MailboxHead([u8; PROC_ID_LEN]),
+    WorktreeLease([u8; PROC_ID_LEN]),
     ApprovalRequest(&'a [u8]),
     ApprovalDecision(&'a [u8]),
     OperatorApproval([u8; 16]),
@@ -95,6 +106,9 @@ impl<'a> StoreKey<'a> {
             Self::Meta => Bytes::from_static(META_KEY),
             Self::Proc(proc) => prefixed(PROC_PREFIX, &proc),
             Self::Log { proc, seq } => proc_key(LOG_PREFIX, proc, &seq.to_be_bytes()),
+            Self::Mailbox { proc, seq } => proc_key(MAILBOX_PREFIX, proc, &seq.get().to_be_bytes()),
+            Self::MailboxHead(proc) => prefixed(MAILBOX_HEAD_PREFIX, &proc),
+            Self::WorktreeLease(proc) => prefixed(WORKTREE_LEASE_PREFIX, &proc),
             Self::ApprovalRequest(id) => prefixed(APPROVAL_REQUEST_PREFIX, id),
             Self::ApprovalDecision(id) => prefixed(APPROVAL_DECISION_PREFIX, id),
             Self::OperatorApproval(id) => prefixed(OPERATOR_APPROVAL_PREFIX, &id),
@@ -154,6 +168,13 @@ impl<'a> StoreKey<'a> {
                 let seq = u64::from_be_bytes(sequence.try_into().ok()?);
                 Some(Self::Log { proc, seq })
             }
+            MAILBOX_PREFIX => {
+                let (proc, sequence) = split_proc(suffix)?;
+                let seq = NonZeroU64::new(u64::from_be_bytes(sequence.try_into().ok()?))?;
+                Some(Self::Mailbox { proc, seq })
+            }
+            MAILBOX_HEAD_PREFIX => Some(Self::MailboxHead(suffix.try_into().ok()?)),
+            WORKTREE_LEASE_PREFIX => Some(Self::WorktreeLease(suffix.try_into().ok()?)),
             APPROVAL_REQUEST_PREFIX => Some(Self::ApprovalRequest(suffix)),
             APPROVAL_DECISION_PREFIX => Some(Self::ApprovalDecision(suffix)),
             OPERATOR_APPROVAL_PREFIX => Some(Self::OperatorApproval(suffix.try_into().ok()?)),
@@ -198,6 +219,10 @@ impl<'a> StoreKey<'a> {
         proc_key(LOG_PREFIX, proc, b"")
     }
 
+    pub fn mailbox_prefix(proc: [u8; PROC_ID_LEN]) -> Bytes {
+        proc_key(MAILBOX_PREFIX, proc, b"")
+    }
+
     pub fn driver_prefix(proc: [u8; PROC_ID_LEN]) -> Bytes {
         proc_key(DRIVER_PREFIX, proc, b"")
     }
@@ -218,6 +243,12 @@ impl<'a> StoreKey<'a> {
             _ => MergeRule::Fenced,
         }
     }
+}
+
+pub(crate) fn orchestration_key(key: &[u8]) -> bool {
+    [MAILBOX_PREFIX, MAILBOX_HEAD_PREFIX, WORKTREE_LEASE_PREFIX]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
 }
 
 fn prefixed(prefix: &[u8], suffix: &[u8]) -> Bytes {
