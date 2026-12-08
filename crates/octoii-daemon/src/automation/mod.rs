@@ -3,8 +3,10 @@
 use std::{cell::Cell, io, rc::Rc, sync::Arc};
 
 use octoii_core::SessionId;
+use octoii_protocol::config::ConfigSnapshot;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+pub(crate) mod config_events;
 pub(crate) mod init_config;
 pub(crate) mod schedule;
 pub(crate) mod worker_pool;
@@ -14,6 +16,7 @@ use worker_pool::WorkerPool;
 #[derive(Clone)]
 pub(crate) struct AutomationService {
     pub(crate) workers: WorkerPool,
+    pub(crate) events: config_events::ConfigEvents,
     config: Rc<ConfigState>,
     schedule_cursor: Rc<Cell<Option<SessionId>>>,
 }
@@ -25,9 +28,10 @@ struct ConfigState {
 }
 
 impl AutomationService {
-    pub(crate) fn start() -> io::Result<Self> {
+    pub(crate) fn start(snapshot: ConfigSnapshot) -> io::Result<Self> {
         Ok(Self {
             workers: WorkerPool::start()?,
+            events: config_events::ConfigEvents::new(snapshot),
             config: Rc::new(ConfigState {
                 publication: Arc::new(Semaphore::new(1)),
                 applied: Cell::new(None),

@@ -1,6 +1,6 @@
 //! Real Blind Hub replica fixtures.
 
-#![cfg(unix)]
+#![cfg(all(unix, not(target_os = "ios")))]
 
 mod reconnect;
 

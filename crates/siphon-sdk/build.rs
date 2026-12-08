@@ -15,13 +15,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rustc-check-cfg=cfg(siphon_packaged_static)");
     println!("cargo::rerun-if-env-changed={ARCHIVE}");
     println!("cargo::rerun-if-env-changed={PIN}");
+    if env::var_os("CARGO_FEATURE_NATIVE").is_none() {
+        return Ok(());
+    }
     let (archive, pin) = match (env::var_os(ARCHIVE), env::var_os(PIN)) {
         (None, None) => return Ok(()),
         (Some(archive), Some(pin)) => (PathBuf::from(archive), pin),
         _ => return Err(format!("{ARCHIVE} and {PIN} must be provided together").into()),
     };
-    if !matches!(env::var("CARGO_CFG_TARGET_OS")?.as_str(), "linux" | "macos") {
-        return Err("packaged static Siphon archives require a Linux or macOS target".into());
+    if !matches!(
+        env::var("CARGO_CFG_TARGET_OS")?.as_str(),
+        "linux" | "macos" | "ios"
+    ) {
+        return Err("packaged static Siphon archives require a Linux, macOS, or iOS target".into());
     }
 
     let mut digest = [0; 32];

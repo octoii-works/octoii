@@ -190,7 +190,13 @@ async fn config_check_requires_the_resident_operator() {
         fs::read_to_string(&declarations).unwrap(),
         octoii_protocol::config::declarations(),
     );
-    assert_eq!(profile.run(&["config", "approved"]).await.trim(), "null");
+    let retired = profile
+        .cli()
+        .args(["config", "approved"])
+        .output()
+        .await
+        .unwrap();
+    assert!(!retired.status.success());
 
     fs::remove_file(&declarations).unwrap();
     let unauthenticated = profile
@@ -983,6 +989,15 @@ async fn assert_derived_process_cannot_create_executors(profile: &Profile, sessi
 }
 
 #[tokio::test]
+async fn ui_ticket_requires_a_running_daemon() {
+    let profile = Profile::initialize().await;
+    let output = profile.cli().args(["ui", "ticket"]).output().await.unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(!profile.directory.join(SOCKET_NAME).exists());
+}
+
+#[tokio::test]
 async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     use octoii_core::BlockKind;
     use octoii_protocol::window::{
@@ -1003,7 +1018,7 @@ async fn display_follow_preserves_draft_target_and_enforces_capture_scope() {
     let second = profile.spawn_echo(b, "second-pane").await;
     profile.screen_containing("first-pane", "ready").await;
     profile.screen_containing("second-pane", "ready").await;
-    let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
+    let ticket = profile.cli().args(["ui", "ticket"]).output().await.unwrap();
     assert!(ticket.status.success());
     let ticket = WindowCredential::new(
         ticket
@@ -1277,7 +1292,7 @@ async fn display_terminal_control_binds_input_and_detaches_without_stopping_proc
     };
 
     async fn display(profile: &Profile) -> (WindowChannel, WindowCredential) {
-        let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
+        let ticket = profile.cli().args(["ui", "ticket"]).output().await.unwrap();
         assert!(ticket.status.success());
         OctoiiClient::window(
             &profile.directory,
@@ -1531,7 +1546,7 @@ async fn terminal_activity_is_metadata_only_and_recovers_standard_osc_without_re
     async fn connect_window(
         profile: &Profile,
     ) -> (octoii_client::client::WindowChannel, OctoiiClient) {
-        let ticket = profile.cli().arg("__window-ticket").output().await.unwrap();
+        let ticket = profile.cli().args(["ui", "ticket"]).output().await.unwrap();
         assert!(ticket.status.success());
         let ticket = WindowCredential::new(ticket.stdout.try_into().unwrap());
         assert!(matches!(

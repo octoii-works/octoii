@@ -79,15 +79,6 @@ pub(crate) fn start(data_dir: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-pub(crate) fn restart(data_dir: &Path) -> io::Result<()> {
-    let agent = LaunchAgent::current_user()?;
-    let _lock = agent.lock()?;
-    let registration = agent.registration()?;
-    require_profile(&registration, &data_dir.canonicalize()?)?;
-    agent.stop(&registration)?;
-    agent.load()
-}
-
 pub(crate) fn stop(data_dir: &Path) -> io::Result<()> {
     let agent = LaunchAgent::current_user()?;
     let _lock = agent.lock()?;

@@ -51,7 +51,9 @@ enum DaemonCommand {
 
 impl DaemonArgs {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
-        if !matches!(&self.command, DaemonCommand::Status) && crate::config::managed_invocation() {
+        if !matches!(&self.command, DaemonCommand::Status)
+            && crate::commands::config::managed_invocation()
+        {
             return Err(octoii_core::GateError::Unauthorized.into());
         }
         match self.command {

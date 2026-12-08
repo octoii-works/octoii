@@ -5,7 +5,7 @@ mod builtin_model;
 mod clock;
 #[cfg(unix)]
 mod https;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-storage"))]
 mod hub_transport;
 pub mod lifecycle;
 pub mod llm;
@@ -17,7 +17,7 @@ pub use builtin_model::{
     builtin_provider, check_builtin_provider,
 };
 pub use clock::HostClock;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-storage"))]
 pub use hub_transport::HttpsHub;
 pub use profile::{LocalProfile, ProcVolumeCredentials};
 

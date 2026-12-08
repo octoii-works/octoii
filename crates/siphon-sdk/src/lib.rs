@@ -3,11 +3,11 @@
 pub mod error;
 pub mod volume;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 pub mod native;
 
 pub use error::{FenceState, IntegrityKind, PreconditionKind, StoreError, UnsupportedOperation};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 pub use native::{
     AuthenticatedHubTransport, Engine, Error, NativeReadSnapshot, NativeSiphon, NativeVolumeStore,
     VolumeReadAccess,

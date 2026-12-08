@@ -11,6 +11,7 @@ use zeroize::ZeroizeOnDrop;
 
 use crate::{
     attachments::ComposerAttachment,
+    config::{ConfigEvent, ConfigSnapshot},
     settings::ModelSelection,
     storage::StorageError,
     syscall::{Syscall, SyscallReply},
@@ -22,7 +23,7 @@ use crate::{
 
 pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
-const FRAME_REVISION: u8 = 11;
+const FRAME_REVISION: u8 = 12;
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub enum RpcCredential {
@@ -209,6 +210,8 @@ pub enum RpcCall {
     RecoverSessionWriter {
         session: SessionId,
     },
+    GetApprovedConfig,
+    ObserveConfigEvents,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -217,6 +220,7 @@ pub enum RpcReply {
     Window(WindowResult),
     WindowTicket([u8; 32]),
     SessionHealth(SessionHealthChanged),
+    ApprovedConfig(Box<ConfigSnapshot>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -229,6 +233,7 @@ pub enum RpcFrame {
     Entry(EntryFrame),
     TerminalActivity(Box<TerminalActivityFrame>),
     SessionHealthChanged(SessionHealthChanged),
+    Config(Box<ConfigEvent>),
 }
 
 impl RpcFrame {

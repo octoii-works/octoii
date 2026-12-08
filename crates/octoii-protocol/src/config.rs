@@ -68,6 +68,64 @@ pub struct CheckedConfig {
     pub schedules: Vec<ScheduleRegistration>,
 }
 
+/// The resident's last successfully published configuration.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSnapshot {
+    pub approved: Option<PublishedConfig>,
+}
+
+/// Host-facing configuration data. Executable schedule bodies stay resident.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PublishedConfig {
+    pub digest: [u8; 32],
+    pub shortcuts: Vec<ShortcutRegistration>,
+    pub pickers: Vec<PickerRegistration>,
+    pub schedules: Vec<PublishedSchedule>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PublishedSchedule {
+    pub id: String,
+    pub title: String,
+}
+
+impl From<&CheckedConfig> for PublishedConfig {
+    fn from(checked: &CheckedConfig) -> Self {
+        Self {
+            digest: checked.digest,
+            shortcuts: checked.shortcuts.clone(),
+            pickers: checked.pickers.clone(),
+            schedules: checked
+                .schedules
+                .iter()
+                .map(|schedule| PublishedSchedule {
+                    id: schedule.id.clone(),
+                    title: schedule.spec.title.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
+pub enum ConfigDiagnostic {
+    #[error("the candidate configuration failed validation")]
+    InvalidCandidate,
+    #[error("the candidate configuration changed after review")]
+    StaleReview,
+    #[error("the approved configuration could not be published")]
+    PublicationFailed,
+    #[error("the published configuration could not yet be reconciled")]
+    ReconcileFailed,
+}
+
+/// Diagnostics are advisory and never replace the last published snapshot.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ConfigEvent {
+    Snapshot(ConfigSnapshot),
+    Diagnostic(ConfigDiagnostic),
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[error("{0}")]
 pub struct ConfigError(String);
@@ -247,4 +305,42 @@ pub fn declarations() -> String {
         .collect::<Vec<_>>()
         .join(" | ");
     include_str!("config.d.ts").replace("__ACTION_IDS__", &actions)
+}
+
+#[cfg(test)]
+mod tests {
+    use octoii_core::SessionId;
+
+    use super::*;
+
+    #[test]
+    fn published_configuration_excludes_schedule_source() {
+        let private = "private scheduled body";
+        let checked = CheckedConfig {
+            digest: [1; 32],
+            schedules: vec![ScheduleRegistration {
+                id: "daily-check".into(),
+                spec: ScheduleSpec {
+                    session: SessionId([2; 16]),
+                    title: "Daily check".into(),
+                    host: None,
+                    trigger: Trigger::Interval { every_ms: 60_000 },
+                    target: ScheduleTarget::Script {
+                        source: private.into(),
+                    },
+                    policy: SchedulePolicy::default(),
+                },
+                source: SourceLocation {
+                    path: "init.ts".into(),
+                    line: 1,
+                },
+            }],
+            ..Default::default()
+        };
+        let published = PublishedConfig::from(&checked);
+        assert_eq!(published.digest, checked.digest);
+        assert_eq!(published.schedules[0].id, "daily-check");
+        assert_eq!(published.schedules[0].title, "Daily check");
+        assert!(!serde_json::to_string(&published).unwrap().contains(private));
+    }
 }

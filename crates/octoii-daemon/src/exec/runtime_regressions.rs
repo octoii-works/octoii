@@ -107,6 +107,97 @@ async fn fixture_server(
     (client, server)
 }
 
+#[test]
+fn config_feed_publishes_only_approved_snapshots_and_detaches_with_the_display() {
+    use octoii_client::client::{OctoiiClient, RpcClientError};
+    use octoii_protocol::{
+        config::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot},
+        rpc::RpcError,
+    };
+
+    super::test_hub::run_native_fixture(|| async {
+        let (_profile, _work, runtime, _, host) = runtime().await;
+        let (client, server) = fixture_server(&runtime, host).await;
+        let unauthorized = OctoiiClient::new(runtime.socket.clone(), RpcCredential::Host([0; 32]));
+        assert!(matches!(
+            unauthorized.observe_config_events().await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, RpcError::Unauthorized)
+        ));
+
+        let ticket = client.issue_window_ticket().await.unwrap();
+        let directory = runtime.socket.parent().unwrap();
+        let issued = OctoiiClient::new(
+            runtime.socket.clone(),
+            RpcCredential::Window(*ticket.bytes()),
+        );
+        assert!(issued.approved_config().await.is_err());
+        let (channel, credential) = issued.attach_window().await.unwrap();
+        let display = OctoiiClient::new(
+            runtime.socket.clone(),
+            RpcCredential::Window(*credential.bytes()),
+        );
+        let mut updates = display.observe_config_events().await.unwrap();
+        assert_eq!(
+            updates.next().await.unwrap(),
+            Some(ConfigEvent::Snapshot(ConfigSnapshot::default()))
+        );
+
+        let path = directory.join("scripts/init.ts");
+        std::fs::write(
+            &path,
+            "await octoii.config.shortcut({chord:'mod+alt+n', action:'chrome.show_navigation'});",
+        )
+        .unwrap();
+        let check = Syscall::CheckConfig {
+            write_declarations: false,
+        };
+        let SyscallReply::CheckedConfig(checked) =
+            client.call_syscall(check.clone()).await.unwrap()
+        else {
+            panic!("expected a checked configuration")
+        };
+        assert!(client.approved_config().await.unwrap().approved.is_none());
+        assert_eq!(
+            client
+                .call_syscall(Syscall::ApproveConfig {
+                    digest: checked.digest
+                })
+                .await
+                .unwrap(),
+            SyscallReply::Ack
+        );
+        let expected = ConfigSnapshot {
+            approved: Some(checked.as_ref().into()),
+        };
+        assert_eq!(
+            updates.next().await.unwrap(),
+            Some(ConfigEvent::Snapshot(expected.clone()))
+        );
+        assert_eq!(display.approved_config().await.unwrap(), expected);
+
+        std::fs::write(&path, "let =").unwrap();
+        assert!(client.call_syscall(check).await.is_err());
+        assert_eq!(
+            updates.next().await.unwrap(),
+            Some(ConfigEvent::Diagnostic(ConfigDiagnostic::InvalidCandidate))
+        );
+        let mut late = client.observe_config_events().await.unwrap();
+        assert_eq!(
+            late.next().await.unwrap(),
+            Some(ConfigEvent::Snapshot(expected))
+        );
+        drop(channel);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), updates.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
+    });
+}
+
 async fn assert_list_latency(runtime: &Rc<ProcManager>, host: [u8; 32]) {
     const SAMPLES: usize = 100;
     let (client, server) = fixture_server(runtime, host).await;

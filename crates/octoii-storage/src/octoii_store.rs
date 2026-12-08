@@ -15,7 +15,9 @@ mod delivery;
 mod driver_state;
 pub use delivery::{Alarm, OutboxMessage};
 
-use crate::keys::{LOG_PREFIX, StoreKey};
+#[cfg(all(unix, feature = "native"))]
+use crate::keys::LOG_PREFIX;
+use crate::keys::StoreKey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Volume {
@@ -123,7 +125,7 @@ impl<R> OctoiiStore<R, ReadOnlyEnvelope> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
     /// Open a pack observer using the per-volume grants issued to this reader.
     pub fn open_read_only(
@@ -234,7 +236,7 @@ impl<S: VolumeAdmin> OctoiiStore<S, DaemonWriter> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 impl OctoiiStore<crate::native::NativeVolumeStore, DaemonWriter> {
     pub async fn seal_entries(
         &self,

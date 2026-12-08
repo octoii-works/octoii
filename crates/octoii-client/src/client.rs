@@ -13,6 +13,7 @@ use octoii_core::{
 use octoii_protocol::{
     attachments::ComposerAttachment,
     browser::BrowserCitation,
+    config::{ConfigEvent, ConfigSnapshot},
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME,
         SessionHealthChanged, SessionHealthView,
@@ -319,6 +320,23 @@ impl OctoiiClient {
         }
     }
 
+    pub async fn approved_config(&self) -> Result<ConfigSnapshot, RpcClientError> {
+        let (frame, _) = self.exchange(RpcCall::GetApprovedConfig).await?;
+        match reply(frame)? {
+            RpcReply::ApprovedConfig(snapshot) => Ok(*snapshot),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    /// Opens an authenticated feed whose first event is the current snapshot.
+    pub async fn observe_config_events(&self) -> Result<ConfigFeed, RpcClientError> {
+        let (frame, stream) = self.exchange(RpcCall::ObserveConfigEvents).await?;
+        match syscall_result(frame)? {
+            SyscallReply::Ack => Ok(ConfigFeed { stream }),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
     /// Observe the current write health and subsequent changes for one Session.
     pub async fn observe_session_health(
         &self,
@@ -426,6 +444,20 @@ impl TerminalActivityFeed {
     }
 }
 
+pub struct ConfigFeed {
+    stream: UnixStream,
+}
+
+impl ConfigFeed {
+    pub async fn next(&mut self) -> Result<Option<ConfigEvent>, RpcClientError> {
+        read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::Config(event) => Some(*event),
+            _ => None,
+        })
+        .await
+    }
+}
+
 pub struct SessionHealthFeed {
     stream: UnixStream,
     session: SessionId,
@@ -478,6 +510,11 @@ pub struct TerminalController {
 }
 
 impl TerminalController {
+    /// The resident's exact binding for this terminal input stream.
+    pub fn control(&self) -> TerminalControl {
+        self.control
+    }
+
     /// Cancelled input exchanges must close the controller with the socket.
     pub async fn send_keys(&mut self, keys: Vec<TerminalKey>) -> Result<(), RpcClientError> {
         timeout(REQUEST_TIMEOUT, async {

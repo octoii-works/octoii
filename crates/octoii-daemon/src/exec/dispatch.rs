@@ -70,18 +70,6 @@ impl ProcManager {
             Syscall::ScriptEdit { path, contents } => {
                 self.request_script_edit(principal, path, contents).await
             }
-            Syscall::ApprovedConfig => {
-                if !principal.is_human() {
-                    return Err(GateError::Unauthorized.into());
-                }
-                let config = self.store.approved_config().await?;
-                let response = config
-                    .as_ref()
-                    .map(serde_json::to_vec)
-                    .transpose()
-                    .map_err(host_error)?;
-                Ok(SyscallReply::ApprovedConfig(response))
-            }
             Syscall::ApproveConfig { digest } => {
                 self.approve_script_config(principal, digest).await
             }

@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Read-only Octoii profile projections and runtime client."
 
+[features]
+native-read = ["octoii-storage/native", "dep:zeroize"]
+
 [dependencies]
 octoii-core.workspace = true
 octoii-protocol.workspace = true
@@ -13,7 +16,7 @@ octoii-storage.workspace = true
 octoii-wire.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-zeroize = { version = "1", features = ["derive"] }
+zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
 bytes.workspace = true

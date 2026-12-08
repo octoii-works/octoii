@@ -7,6 +7,7 @@ license.workspace = true
 description = "Octoii volume contracts and native storage adapter"
 
 [features]
+native = ["siphon-sdk/native"]
 test-support = ["dep:tokio"]
 
 [dependencies]

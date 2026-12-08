@@ -1,5 +1,7 @@
 # RFC-0003：`octoii-term` 独立开源 Crate 详细协议规格
 
+> 当前终端 Holder 由独立 `octoii-daemon` 启动。终端宿主控制器与协议边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Proposed（面向 Slice 1 实施基线；独立开源 MIT OR Apache-2.0）
 - **日期**：2026-12-04
 - **协议基线**：`octoii-term/v1`（零历史包袱，全套初始化 `v1` 基线）

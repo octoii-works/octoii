@@ -1,6 +1,6 @@
 //! Real native-library lifecycle, fencing, and storage fixtures.
 
-#![cfg(unix)]
+#![cfg(all(unix, not(target_os = "ios")))]
 
 use std::rc::Rc;
 

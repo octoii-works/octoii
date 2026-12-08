@@ -1,5 +1,7 @@
 # RFC-0007：双端协作浏览器、常驻无头运维与 Proc 弹性编排规格（Phase 5B）
 
+> 当前 BrowserService、PeerIngressRouter 与宿主连接边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Draft（架构对齐中，待 M3B / M4 收口后分里程碑落地）
 - **日期**：2026-12-06
 - **前置基线**：`main` `2a11590`（PQC-3 + M3A `octara 0.7.0` 单壳）

@@ -6,15 +6,23 @@ rust-version.workspace = true
 license.workspace = true
 description = "Safe Rust bindings for the Siphon native engine"
 
+[features]
+native = [
+    "dep:futures-channel", "dep:hex", "dep:libloading", "dep:libc",
+    "dep:octoii-e2ee", "dep:postcard", "dep:sha2", "dep:zeroize",
+]
+
 [target.'cfg(unix)'.dependencies]
-futures-channel = "0.3"
-hex = "0.4"
-libloading = "0.8.9"
-libc = "0.2"
-octoii-e2ee.workspace = true
-postcard.workspace = true
-sha2 = "0.10"
-zeroize = "1"
+futures-channel = { version = "0.3", optional = true }
+libc = { version = "0.2", optional = true }
+octoii-e2ee = { workspace = true, optional = true }
+postcard = { workspace = true, optional = true }
+zeroize = { version = "1", optional = true }
+
+[target.'cfg(all(unix, not(target_os = "ios")))'.dependencies]
+hex = { version = "0.4", optional = true }
+libloading = { version = "0.8.9", optional = true }
+sha2 = { version = "0.10", optional = true }
 
 [dependencies]
 bytes = { workspace = true, features = ["serde"] }
@@ -34,6 +42,14 @@ rand.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true
+
+[[test]]
+name = "native_ffi"
+required-features = ["native"]
+
+[[test]]
+name = "native_hub"
+required-features = ["native"]
 
 [lints]
 workspace = true

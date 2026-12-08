@@ -77,7 +77,7 @@ fn initialize(directory: &Path) -> io::Result<HostId> {
 }
 
 fn invoke_initializer(directory: &Path, token: Redacted<Vec<u8>>) -> io::Result<()> {
-    let sibling = crate::daemon::launcher()?;
+    let sibling = crate::commands::daemon_ctl::launcher()?;
     let executable = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

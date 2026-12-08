@@ -1,5 +1,7 @@
 # RFC-0004：Octara Display Server（`octoii ui`）与终端双向联动规格
 
+> 旧原生窗口位于 `backup/ui-phase-r1`。当前 Window 协议与无头宿主控制器见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Proposed（Slice 3 冻结结构化事件形状，Slice 4 接入统一 Block 展示）
 - **4A 进展**：`octoii/v1` 使用类型化 Block 请求和 `BlockRef`。Stage 支持右侧、下方和 Peek 放置，原生终端由显式控制权和焦点共同约束输入。Agent Block 支持实时增量及已提交事件去重，File/Diff 评语绑定原始记录。Scene 从已签名的 Session 读取。Browser 已接入宿主批准的静态预览快照，实时导航和 DOM/console 调试待接入。
 - **日期**：2026-12-04

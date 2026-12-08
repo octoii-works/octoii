@@ -1,5 +1,7 @@
 # RFC-0006：基于 Octara 0.7 的统一单壳 UI、生成式 Directive 与终端伴侣规格（Phase 5A M3–M4）
 
+> 旧 Octara 0.7 单壳位于 `backup/ui-phase-r1`。当前 Directive 协议、CLI 终端表现与宿主边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Accepted（交由 M3A / M3B / M4 分步实施）
 - **日期**：2026-12-06
 - **渲染基线**：`octara* 0.7.0`（含 `octara-kit`、`octara-markdown`、`octara-modules`、`octara-host-native`、`octara-host-tui`、`octara-tui-kit`、`octara-render-metal`）

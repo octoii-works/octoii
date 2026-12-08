@@ -2,27 +2,36 @@
 
 Octoii runs agents and commands as Procs in Sessions attached to registered Workspaces. A Session owns its canonical records and detached Inbox. The Proc kernel authorizes execution and tracks exact Proc instances. The UI composes Blocks independently of the executing Proc.
 
-The current contracts are defined in [Proc kernel RFC](rfcs/0001-agent-os-proc-kernel.md), [state store RFC](rfcs/0002-siphon-slimming-and-state-store.md), [terminal RFC](rfcs/0003-octoii-term-spec.md), and [display RFC](rfcs/0004-octara-display-server.md).
+The Proc, volume, terminal and display contracts remain rooted in [RFC-0001](rfcs/0001-agent-os-proc-kernel.md), [RFC-0002](rfcs/0002-siphon-slimming-and-state-store.md), [RFC-0003](rfcs/0003-octoii-term-spec.md) and [RFC-0004](rfcs/0004-octara-display-server.md). [RFC-0011](rfcs/0011-non-ui-architecture-overhaul.md) defines the current workspace boundaries.
 
-The Rust workspace uses edition 2024 and MSRV 1.100. The UI and native host use `octara* 0.7.0` from `crates.io`. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
+The Rust workspace uses edition 2024 and MSRV 1.100. It is headless. The old desktop and shared UI are preserved on `backup/ui-phase-r1`, and `octoii-shell` has been removed. Future native shells can reuse `octoii-host`. Workspace builds have no Octara dependencies. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
 
 Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `octoii-e2ee 0.0.2`. Native Exec peers use `octoii-tunnel 0.0.3` and require TLS 1.3 `X25519MLKEM768` before the Exec challenge. Ed25519 remains the peer and signing identity. Siphon still reports C ABI major 1 and takes a 32-byte X-Wing `recipient_seed`.
 
-| Component | Responsibility |
-| --- | --- |
-| `octoii-core` | Kernel, Gate, Syscall, driver contracts, typed Proc entries and Block identity. |
-| `octoii-daemon` | Resident `manager`, `state`, `hub` and `rpc` for driver lifetimes, fenced storage, subscriptions and authenticated local control. |
-| `octoii-storage` and `siphon-sdk` | Typed volume operations and `StoreKey` backed by the pinned Siphon C ABI. |
-| `octoii-runtime` | Embedded runtime and sole owner of profile credentials, model connections and synchronization. |
-| `octoii-client` | `OctoiiClient` for the `octoii/v1` socket and `ScopedReader` for read-only volume projections. |
-| `octoii-ui` | Shared native window, Session navigation, and Block surfaces. |
-| `octoii-desktop` | Native window, Metal export, terminal rendering and trusted UI. |
-| `octoii-term` | PTY and terminal engine with an independently resident holder. |
-| `octoii-sandbox` | Local isolation and managed execution contracts. |
-| `octoii-script` | Budgeted QuickJS execution. |
+| Layer | Component | Responsibility |
+| --- | --- | --- |
+| 0 | `octoii-core` | Proc kernel, Gate, domain contracts, typed entries and Block identity. |
+| 0 | `octoii-protocol` | Portable RPC, Syscall, Window, configuration, and signed approval contracts. |
+| 0 | `siphon-sdk` | Portable volume contracts and an optional adapter for the pinned native Siphon ABI. |
+| 0 | `octoii-sandbox`, `octoii-script` | Local process isolation and descriptor-confined filesystem access, plus the bounded QuickJS VM as a separate leaf. |
+| 0 | `octoii-term` | Terminal emulation and PTY transport with an independently running holder. |
+| 1 | `octoii-storage` | Scoped volume access, canonical store keys, and one versioned record codec. |
+| 1 | `octoii-wire` | Shared frame codec, storage and wire conversions, record bindings, and PTY snapshot projection. |
+| 1 | `octoii-exec-proto` | Peer execution frames, authenticated managed execution, and the dispatch journal interface. |
+| 1 | `octoii-runtime` | Profile identity, injected credential stores, model connections, and authenticated Hub transport. |
+| 1 | `octoii-client` | Authenticated UDS RPC, daemon discovery and launch, and scoped read-only volumes. |
+| 2 | `octoii-daemon` | Independent resident with kernel authorization, execution, worktree, Browser, peer mesh, and automation services. |
+| 2 | `octoii-host` | UI-independent session, Browser, terminal, Settings, and event controllers on one shared Tokio runtime. |
+| 3 | `octoii-cli` | Operator commands and terminal transcript presentation through the client. |
 
-The daemon owns writes to canonical Session state. The desktop connects to the daemon for authorized control and uses reader envelopes for direct reads. Secrets are isolated from desktop grants and Blind Hub content reads. Committed Proc entries and authority receipts provide durable history. Terminal output and provisional entry deltas use their own live paths.
+The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles, Browser leases, grants and display tickets. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside display grants and Blind Hub content reads.
+
+The host renders terminal output through a portable VT parser and sends input through the daemon’s bound terminal channel. The daemon owns PTY processes and native holders.
+
+The installed binaries are sibling `octoii` and `octoii-daemon`. The resident provides `serve` and the independently running terminal holder. On macOS, the CLI owns its bearer and the resident owns the Host secrets. A one-time provisioning pipe gives the resident enough information to persist a verifier. Older profiles require explicit custody migration. Linux uses the injected service credential store.
+
+The supported Linux baseline is **6.12 LTS or newer**, including 7.0+. Older kernels retain limited support based on their available isolation facilities. Whole-group restart recovery requires verified pidfd group signaling, which is available from 6.9. On older kernels the operation returns `Unsupported`. Live children and authenticated terminal holders can still clean up their owned groups.
 
 Local and remote execution authority is checked at dispatch. Remote execution additionally needs an authenticated peer route, a host grant and a signed origin fence bound to the receiver and current Session lease. The cross-host recovery and workspace migration gates are specified in [RFC-0001](rfcs/0001-agent-os-proc-kernel.md).
 
-See [Native window](UI_DESIGN.md), [tools](TOOLS.md) and [provider adapters](HARNESS.md) for the product surfaces. `tools/check_layers.py --slice3-exit` checks the layer boundary and the absence of private Siphon Git dependencies.
+See [tools](TOOLS.md) and [provider adapters](HARNESS.md) for authenticated operations. [UI design](UI_DESIGN.md) records the archived native work. `tools/check_layers.py --slice3-exit` checks production dependency direction, portable target boundaries, clock and record codecs, module conventions, and source size.

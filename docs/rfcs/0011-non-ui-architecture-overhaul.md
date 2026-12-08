@@ -145,7 +145,8 @@ Octoii 当前处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0
 │   ├── octoii-storage    类型化卷操作 + StoreKey 唯一常量 + RecordEnvelope     │
 │   │                     (仅依赖 siphon-sdk + octoii-e2ee；无 local/mem 生产态)│
 │   ├── octoii-exec-proto 分布式远端执行协议（RemoteFrame / ManagedExecServer / │
-│   │                     RemoteExecutor / DispatchLog / SignedApproval）       │
+│   │                     RemoteExecutor / ManagedExecJournal / SignedApproval）│
+│   ├── octoii-wire       帧编解码 / 记录绑定 / 存储投影 / PTY 快照读取           │
 │   ├── octoii-runtime    纯便携身份 + 注入式 CredentialStore(macOS/Linux对称)  │
 │   │                     + HostClock + DeviceApprover + 异步 HttpsHub          │
 │   │                     (零 octoii-client 依赖、零 IOKit FFI、零 daemon 启动) │
@@ -182,10 +183,11 @@ Octoii 当前处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0
 | `octoii-storage` | L1 | `siphon-sdk` | 生产态禁止 `tempfile`、`tokio`、`octoii-core`、`octara*` |
 | `octoii-exec-proto` | L1 | `octoii-sandbox` | `octoii-daemon`、`octoii-ui`、`octoii-client` |
 | `octoii-runtime` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage` | `octoii-client`、`octoii-daemon`、`octoii-ui`、`ureq`、raw `#[link(name = "IOKit")]` |
-| `octoii-client` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage` | `octoii-daemon`、`octoii-runtime`、`octoii-ui`、`octoii-script` |
+| `octoii-wire` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage` | `octoii-client`、`octoii-runtime`、`octoii-daemon` |
+| `octoii-client` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage`, `octoii-wire` | `octoii-daemon`、`octoii-runtime`、`octoii-ui`、`octoii-script` |
 | `octoii-host` | L2 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime` | `octoii-daemon`、`octoii-script`、`octoii-ui`、`octara*`、`objc2*`、`appkit`、`metal` |
-| `octoii-daemon` | L2 | `octoii-core`, `octoii-protocol`, `octoii-storage`, `octoii-runtime`, `octoii-sandbox`, `octoii-exec-proto`, `octoii-script` | `octoii-client`、`octoii-ui`、`octoii-host` |
-| `octoii-cli` | L3 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime` | `octoii-daemon`、`octoii-ui`、`octoii-script`、`portable-pty`、`vt100` |
+| `octoii-daemon` | L2 | `octoii-core`, `octoii-protocol`, `octoii-storage`, `octoii-wire`, `octoii-runtime`, `octoii-sandbox`, `octoii-exec-proto`, `octoii-script` | `octoii-client`、`octoii-ui`、`octoii-host` |
+| `octoii-cli` | L3 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime`, `octoii-wire` | `octoii-daemon`、`octoii-ui`、`octoii-script`、`portable-pty`、`vt100`、`libloading` |
 | *（后续新建）* `octoii-ui` | L2 | `octoii-core`, `octoii-protocol` | `octoii-client`、`octoii-storage`、`siphon-sdk`、`libloading`、`tokio`、`OS_INTERFACES` |
 | *（后续新建）* `octoii-desktop` | L3 | `octoii-core`, `octoii-protocol`, `octoii-host`, `octoii-ui` | `octoii-daemon`、`octoii-script`、`octoii-storage` |
 
@@ -274,7 +276,7 @@ crates/octoii-protocol/src/
 ### 3.4 `crates/octoii-sandbox`：纯无状态 OS 隔离叶 crate（根治 `D-19`, `D-20`, `D-28`）
 
 1. **剥离全部 5,479 LOC 分布式远端执行代码**：
-   - 将 `remote.rs`、`remote/managed.rs`、`remote/output.rs`、`remote/dispatch_log.rs`、`approval.rs` 整块迁入 Layer 1 新建的 `crates/octoii-exec-proto`；
+   - 将远端协议、执行状态机、输出和审批迁入 `crates/octoii-exec-proto`。派发日志的 `ManagedExecJournal` 契约归执行协议，落盘实现归 `octoii-daemon::store::dispatch_log`，复用唯一的卷记录编码器。
    - 删除 `Cargo.toml` 中的 `remote` / `signed-approval` features 以及 `octoii-e2ee`、`postcard`、`blake3`、`hex`、`serde`、`bytes` 依赖；
    - 彻底清理 `lib.rs` 中全部 16 处 `#[cfg(feature = "remote")]` 条件分支，`Executor` / `ChildProcess` / `LocalExecutor` 回归纯粹的本地进程与 PTY 隔离契约；
    - 消除 `process/unix.rs` 中 4 处 `#[path = "..."]`，改用标准子模块目录组织（`process/mod.rs` + `process/capture.rs` / `linux.rs` / `macos.rs` / `pty.rs`）。
@@ -283,7 +285,7 @@ crates/octoii-protocol/src/
    - **macOS `open_leaf` 防设备节点/FIFO 阻塞（`path.rs:291-305`）**：`openat` 强制附加 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`，打开后立即执行 `fstat(fd)` 校验 `S_ISREG(st.st_mode)` 且比对 `(st_dev, st_ino)`，非普通文件立即关闭并返回 `SandboxError::NonRegularFile`，再清掉 `O_NONBLOCK`；
    - **Linux seccomp 策略升级与内核兼容降级（`process/linux.rs:133-283`）**：
      - 将硬编码架构 syscall 号黑名单替换为按架构表驱动的**显式最小权限 Allowlist + 分级拒绝策略**（覆盖 `x86_64` 与 `aarch64`），禁止未知新 syscall 默认放行；
-     - `signal_orphan` 在运行期探测 `PR_SET_PDEATHSIG` / `pidfd` 能力：Linux ≥ 6.9 启用新内核原语，`< 6.9` LTS 内核自动回退到经过验证的 `PR_SET_PDEATHSIG(SIGKILL)` + 进程组孤儿清扫路径并记录结构化审计事件，不再硬崩溃。
+     - Linux 宿主机基线为 6.12 LTS 及更新版本，包括 7.0+。活进程由拥有者在回收 leader 前清理进程组，持久会话由认证 Holder 清理。跨重启孤儿只通过验证过的 pidfd 执行组信号。低于 6.9 的内核缺少这项能力时返回结构化 `Unsupported`。
 3. **统一安全读文件原语（协同 `D-28`）**：
    - 由 `octoii-sandbox::fs::read_regular_bounded(dir_fd, rel_path, max_bytes)` 提供全仓唯一的 `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat(S_ISREG)` 限长读文件函数，替代散落在 `daemon` / `script` / `cli` 的 3 份重复实现。
 
@@ -376,12 +378,12 @@ crates/octoii-exec-proto/src/
 ├── managed.rs        // ManagedExecServer / ManagedLaunch / ManagedExit（原 remote/managed.rs）
 ├── client.rs         // RemoteExecutor / RemoteChild（原 remote.rs 客户端侧）
 ├── output.rs         // ProcessOutput / OutputStream / 有界环形输出缓冲
-├── dispatch_log.rs   // 落盘派发日志（使用 RecordEnvelope 封装）
-└── signed_approval.rs// 原 sandbox/src/approval.rs（绑定 octoii-e2ee 验签）
+└── approval.rs       // 绑定 octoii-e2ee 验签
 ```
 
 - **唯一依赖**：仅依赖 `octoii-sandbox`（复用本地隔离进程执行器）+ `octoii-e2ee` + `postcard` + `blake3` + `bytes` + `serde`。
 - **零反向污染**：`octoii-sandbox` 完全不知道 `octoii-exec-proto` 的存在，本地 `Executor` trait 不再包含任何 `#[cfg(feature = "remote")]` 方法。
+- 由 `octoii-daemon::store::dispatch_log` 实现 `ManagedExecJournal`。执行协议不依赖存储层。
 
 ### 4.3 `crates/octoii-runtime`：真正的跨端便携身份与密钥运行时（根治 `D-21`, `D-22`）
 
@@ -634,7 +636,7 @@ pub trait PlatformAdapter: Send + Sync + 'static {
 
 ### 6.3 `apps/octoii-cli`：彻底瘦身与按领域拆分 `commands.rs`（根治 `D-03`, `D-15`, `D-23`）
 
-1. **切断 3 条重型错误依赖（预计编译耗时与二进制体积瘦身 > 70%）**：
+1. **切断 3 条重型错误依赖**：
    - 移除 `octoii-daemon`：daemon 进程改为独立 `octoii-daemon` 二进制（§5.1），CLI 仅通过 `octoii-client` 与 `launchd`/`systemd` 管理它；
    - 移除 `octoii-ui`：`proc_watch/directives.rs` 与 `inline.rs` 改用 `octoii-protocol::directives`（删除伪造空 `Catalog` 只为 `.status().label()` 的 hack），`commands.rs:1088` 的 `Action` 改用 `octoii-protocol::window::WindowAction`；
    - 移除 `octoii-script`：`apps/octoii-cli/src/config.rs` 改用 `octoii-protocol::config` + 调用 daemon 的 `RpcCall::CheckConfig` / `ApproveConfig` RPC，CLI 不再链接 QuickJS C 与 SWC；
@@ -765,7 +767,8 @@ pub trait PlatformAdapter: Send + Sync + 'static {
   - `cargo check --target aarch64-apple-ios -p octoii-core -p octoii-protocol -p octoii-storage -p octoii-runtime -p octoii-client -p octoii-host` 全绿；
   - `cargo check --target aarch64-unknown-linux-gnu -p octoii-daemon -p octoii-cli -p octoii-host` 全绿；
   - `cargo fmt --check` & `cargo clippy --workspace --all-targets -- -D warnings` 零告警；
-  - 验证实测指标：`octoii-cli` Release 二进制体积与增量编译时间较基线 `f35915a` 下降 > 70%，全仓 0 处 `#[path]`，空载 `octoii-host` 进程 `octoii` 子进程 spawn 次数为 0。
+  - 同机对比 `f35915a` 的 macOS ARM64 Release 单体和新双二进制合计大小。热缓存下分别测量 CLI 命令、daemon 和 Window 协议单行修改的增量编译中位数与实际重编集合。daemon 修改必须使 CLI 零重编，协议修改须保持 daemon、QuickJS 与 SWC 在 CLI 图之外。
+  - 全仓 0 处 `#[path]`，空载 `octoii-host` 创建 `octoii` 子进程的次数为 0。CLI 生产图与 iOS 原生静态 SDK 图均不引入 `libloading`。
 
 ---
 

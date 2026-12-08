@@ -7,9 +7,6 @@ license.workspace = true
 description = "Octoii CLI for the resident daemon and local read-only profile."
 
 [dependencies]
-octara.workspace = true
-octara-host-tui.workspace = true
-octara-tui-kit = { workspace = true, features = ["markdown", "syntax-highlight"] }
 clap.workspace = true
 hex = "0.4"
 octoii-client.workspace = true
@@ -18,6 +15,7 @@ octoii-e2ee.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
 octoii-wire.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
@@ -25,6 +23,8 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+unicode-segmentation = "1"
+unicode-width = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 nix = { version = "0.31", features = ["term", "user"] }
@@ -40,6 +40,7 @@ plist = "1"
 
 [dev-dependencies]
 octoii-ai.workspace = true
+octoii-client = { workspace = true, features = ["native-read"] }
 octoii-term.workspace = true
 
 [[bin]]

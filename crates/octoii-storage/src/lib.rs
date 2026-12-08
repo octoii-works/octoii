@@ -17,7 +17,7 @@ pub use siphon_sdk::error::{
 pub use siphon_sdk::volume;
 pub use volume::*;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native"))]
 pub mod native {
     use std::path::Path;
 

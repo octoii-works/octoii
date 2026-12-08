@@ -1,12 +1,7 @@
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod browser;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod commands;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod config;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod credentials;
-mod daemon;
 #[cfg(unix)]
 mod exec;
 #[cfg(any(target_os = "linux", test))]
@@ -15,15 +10,9 @@ mod init;
 #[cfg(target_os = "macos")]
 mod launchd;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod memory;
+mod proc_watch;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-mod peer;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod preferences;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod schedule;
-#[cfg(target_os = "macos")]
-mod settings;
+mod tty;
 
 use std::{io, path::PathBuf};
 
@@ -49,10 +38,10 @@ struct Cli {
 enum Command {
     /// Open, observe, and control browser sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Browser(browser::BrowserArgs),
+    Browser(commands::browser::BrowserArgs),
     /// Check the script configuration or submit an edit for review.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Config(config::ConfigArgs),
+    Config(commands::config::ConfigArgs),
     /// Initialize your local identity and encrypted store.
     Init {
         /// Read the 64-hex-digit Linux profile key from standard input.
@@ -71,43 +60,28 @@ enum Command {
     /// Execute a bounded script as the current Proc.
     Exec(exec::Exec),
     /// Run the local daemon or manage its resident service.
-    Daemon(daemon::DaemonArgs),
+    Daemon(commands::daemon_ctl::DaemonArgs),
     /// Configure authenticated cross-machine execution peers.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Peer(peer::PeerArgs),
+    Peer(commands::peer::PeerArgs),
     /// Create and manage durable Session schedules.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Schedule(schedule::ScheduleArgs),
+    Schedule(commands::schedule::ScheduleArgs),
     /// Read and edit long-term, scoped Memory.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Memory(memory::MemoryArgs),
+    Memory(commands::memory::MemoryArgs),
     /// Read or replace encrypted profile preferences.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Preferences(preferences::PreferencesArgs),
+    Preferences(commands::preferences::PreferencesArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Proc(commands::ProcArgs),
+    Proc(commands::proc::ProcArgs),
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Session(commands::SessionArgs),
-    /// Control the running Octara Display Server.
+    Session(commands::session::SessionArgs),
+    /// Control the running Display Server.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Ui(commands::UiArgs),
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[command(name = "__window-ticket", hide = true)]
-    WindowTicket {
-        #[arg(long)]
-        existing: bool,
-    },
-    #[cfg(target_os = "macos")]
-    #[command(name = "__settings-operator", hide = true)]
-    SettingsOperator,
-    #[cfg(target_os = "macos")]
-    #[command(name = "__settings-service", hide = true)]
-    SettingsService {
-        #[arg(value_enum)]
-        action: settings::ServiceAction,
-    },
+    Ui(commands::window::UiArgs),
 }
 
 fn main() {
@@ -175,12 +149,12 @@ async fn run(cli: Cli) -> Result<()> {
                 let publication = host_publication_stdin
                     .then(|| host_publication::read_bootstrap(std::io::stdin().lock()))
                     .transpose()?;
-                let key = daemon::input_key(unlock_key_stdin)?;
+                let key = commands::daemon_ctl::input_key(unlock_key_stdin)?;
                 if let Some(publication) = publication {
                     host_publication::install(&publication, &directory)?;
                 }
                 if seal_service_key {
-                    daemon::stage_linux_service_key(&directory, &key)?;
+                    commands::daemon_ctl::stage_linux_service_key(&directory, &key)?;
                 }
                 credentials::OsCredentialStore::unlocked(key)
             };
@@ -205,14 +179,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Session(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Ui(_) => unreachable!("display commands are handled before profile startup"),
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::WindowTicket { existing } => {
-            commands::issue_window_ticket(&directory, !existing).await
-        }
-        #[cfg(target_os = "macos")]
-        Command::SettingsOperator => settings::operator(&directory).await,
-        #[cfg(target_os = "macos")]
-        Command::SettingsService { action } => settings::service(&directory, action).await,
     }
 }
 

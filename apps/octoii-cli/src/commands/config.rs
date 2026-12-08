@@ -34,8 +34,6 @@ enum ConfigCommand {
     /// Submit removal of a script for operator review.
     Remove { path: String },
     #[command(hide = true)]
-    Approved,
-    #[command(hide = true)]
     Approve { digest: String },
     #[command(hide = true)]
     ReviewTicket { ticket: String },
@@ -86,18 +84,6 @@ impl ConfigArgs {
                 edit(directory, path, Some(source)).await?;
             }
             ConfigCommand::Remove { path } => edit(directory, path, None).await?,
-            ConfigCommand::Approved => {
-                let client = crate::commands::existing_client(directory)?;
-                let SyscallReply::ApprovedConfig(data) =
-                    client.call_syscall(Syscall::ApprovedConfig).await?
-                else {
-                    return Err(io::Error::other("unexpected approved config reply").into());
-                };
-                match data {
-                    Some(data) => io::Write::write_all(&mut io::stdout().lock(), &data)?,
-                    None => println!("null"),
-                }
-            }
             ConfigCommand::Approve { digest } => {
                 let mut approved = [0; 32];
                 hex::decode_to_slice(digest, &mut approved)?;

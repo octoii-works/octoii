@@ -1,5 +1,7 @@
 use ed25519_dalek::SigningKey;
-use octoii_core::{DispatchId, HostId as DeviceHostId, SessionId};
+use octoii_core::DispatchId;
+#[cfg(any(test, feature = "native-storage"))]
+use octoii_core::{HostId as DeviceHostId, SessionId};
 use octoii_protocol::approval::{ApprovalChoice, ApprovalRequest, ApprovalTicket};
 use octoii_storage::{
     codec::{RecordSchema, tags},
@@ -106,6 +108,7 @@ impl DeviceApprover {
 
     /// Refresh the Session and publish the detached approvals after reconnecting.
     /// A publication fence returns the trusted cutoff for a later retry.
+    #[cfg(feature = "native-storage")]
     pub async fn reconnect(
         &self,
         store: &octoii_storage::native::NativeVolumeStore,

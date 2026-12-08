@@ -314,7 +314,12 @@ impl ProcManager {
         let credentials = profile.credential_store();
         let pty = pty::PtyDriver::new(&directory, credentials.clone()).map_err(host_error)?;
         let worktrees = crate::worktree::WorktreeService::open(&directory).map_err(host_error)?;
-        let automation = crate::automation::AutomationService::start().map_err(host_error)?;
+        let approved = store.approved_config().await?;
+        let automation =
+            crate::automation::AutomationService::start(octoii_protocol::config::ConfigSnapshot {
+                approved: approved.as_ref().map(Into::into),
+            })
+            .map_err(host_error)?;
         let browser_workers = automation.workers.clone();
         let exec_exits =
             exec_exits::ExecExits::open(&directory, profile.device_signer()).map_err(host_error)?;

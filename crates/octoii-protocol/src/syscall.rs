@@ -69,7 +69,6 @@ pub enum Syscall {
         path: String,
         contents: Option<String>,
     },
-    ApprovedConfig,
     ApproveConfig {
         digest: [u8; 32],
     },
@@ -248,7 +247,6 @@ pub struct HostStatus {
 pub enum SyscallReply {
     Schedule(octoii_core::schedule::ScheduleReply),
     Preferences(octoii_core::Preferences),
-    ApprovedConfig(Option<Vec<u8>>),
 
     HostStatus(HostStatus),
     ArtifactData(Vec<u8>),

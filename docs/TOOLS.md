@@ -4,7 +4,7 @@
 
 ## Proc tool gateway
 
-Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` transport. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
+Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` transport. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. ToolGateway sends typed calls through ExecRouter to the same resident operations used by authenticated clients. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
 
 | Method | Purpose |
 | --- | --- |
@@ -22,11 +22,11 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.browser.open`, `tools.browser.observe`, `tools.browser.act`, `tools.browser.close`, `tools.browser.list` | Open, inspect, control and release Browser handles within the caller’s grants. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
-Scene publication takes `{ title, content: { kind: "scene", packet } }`. The returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
+Scene publication takes `{ title, content: { kind: "scene", packet } }`. With an attached display, the returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
 
 ## Client Browser
 
-`octoii browser open --client <url>` opens a native pane. Use `browser observe <handle> --json` for the current page and stable element refs. Pass `--after <cursor>` for subsequent diagnostics. Use `browser act <handle> click <ref>` to apply a typed operation. Open, read, and act have separate Proc grants. An Agent’s window opens without taking focus. Taking human control or switching to a named persistent profile blocks Agent mutations immediately. Cookie access and authorization headers stay outside the Browser contract.
+`octoii browser open --client <url>` opens a pane on an attached display. Use `browser observe <handle> --json` for the current page and stable element refs. Pass `--after <cursor>` for subsequent diagnostics. Use `browser act <handle> click <ref>` to apply a typed operation. Open, read, and act have separate Proc grants. An Agent’s window opens without taking focus. Taking human control or switching to a named persistent profile blocks Agent mutations immediately. Cookie access and authorization headers stay outside the Browser contract.
 
 `browser act <handle> eval <expression>` is human-only. The first call returns a digest and exits 2. Review the expression, then use `browser approve-eval <handle> <digest>` to authorize that exact expression once. The bounded evaluator sees the sanitized page projection. It has no browser, network, credential, or filesystem APIs. Human uploads are limited to 128 KiB of regular files beneath the Session’s registered workspace.
 
@@ -38,7 +38,7 @@ Use `octoii browser open --host <host> --session <id> --port <port>` for a recei
 
 `browser observe <handle> --screenshot --json` requires `preview:capture` and returns a signed Session Artifact pointer with a handoff target. Retrieve and verify the PNG with `octoii proc read <origin>/artifact:<digest>`. The Browser response carries the reference and dimensions. Chromium authentication stores and request headers stay outside the Browser tool API. Eval uses the same one-use approval and sanitized projection as Client.
 
-Use `octoii browser handoff <block>` or the verified Browser Evidence card in the desktop to open that recorded target in a human-controlled Client pane. The daemon derives the target from signed evidence for the exact Block.
+Use `octoii browser handoff <block>` with an attached display to open that recorded target in a human-controlled Client pane. The daemon derives the target from signed evidence for the exact Block.
 
 ## Authority and receipts
 
@@ -54,4 +54,6 @@ Use `octoii memory list`, `search`, and `get` to find durable knowledge availabl
 
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 
-`octoii config check` validates the profile’s `scripts/` graph in the bounded TypeScript VM. `octoii config edit <path> --stdin` and `octoii config remove <path>` submit changes from an eligible Proc for review. The operator reviews the exact diff from the desktop’s Scripts menu or with `octoii proc approve <session>/<ticket>`. The daemon verifies the signed approval and checks the file and graph again before activating the reviewed snapshot. A failed check leaves the last approved config active.
+`octoii config check` validates the profile’s `scripts/` graph in the bounded TypeScript VM. `octoii config edit <path> --stdin` and `octoii config remove <path>` submit changes from an eligible Proc for review. The operator reviews the exact diff with `octoii proc approve <session>/<ticket>`. The daemon verifies the signed approval and checks the file and graph again before publishing the reviewed snapshot.
+
+`GetApprovedConfig` reads that snapshot through authenticated UDS. `ObserveConfigEvents` sends an initial snapshot and subsequent successful publications. A failed check leaves the last approved config active and sends a sanitized diagnostic. These calls require a local Host operator or an active Window credential. A Window subscription ends when its display detaches.

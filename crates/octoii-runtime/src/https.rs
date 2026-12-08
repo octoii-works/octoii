@@ -8,18 +8,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use hyper::{
     Request, Response,
     body::{Bytes, Incoming},
     client::conn::http1,
-    header::{CONNECTION, CONTENT_LENGTH, HOST, HeaderValue},
+    header::{CONNECTION, HOST, HeaderValue},
 };
 use hyper_util::rt::TokioIo;
 use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerName};
 use tokio::{net::TcpStream, time};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use url::{Host, Position, Url};
+#[cfg(feature = "native-storage")]
+use {http_body_util::BodyExt, hyper::header::CONTENT_LENGTH};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -160,6 +162,7 @@ impl HttpsClient {
     }
 }
 
+#[cfg(feature = "native-storage")]
 pub(super) async fn bounded_body(
     response: Response<Incoming>,
     limit: usize,
@@ -190,6 +193,7 @@ pub(super) async fn bounded_body(
     Ok(bytes)
 }
 
+#[cfg(feature = "native-storage")]
 fn body_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,

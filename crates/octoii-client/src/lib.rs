@@ -4,5 +4,5 @@ pub mod client;
 #[cfg(unix)]
 pub mod daemon_launch;
 pub mod projection;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "native-read"))]
 pub mod scoped_reader;

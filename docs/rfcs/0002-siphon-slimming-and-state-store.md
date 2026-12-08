@@ -1,5 +1,7 @@
 # RFC-0002：Siphon 瘦身与 `VolumeStore` / `OctoiiStore` 适配规格
 
+> 当前 Store 所有者线程、持久化信封和 SDK 模块边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Accepted。`siphon_abi_v1` 已在 Slice 3 退出时冻结。
 - **Slice 3 落地**：已配置的 daemon 卷经 SDK 使用 Blind Hub 租约、可信时钟和 CAS。真实 Hub 验收覆盖历史信封、换钥 GC 后冷附件复读，以及从嵌入式移动签批入口经 daemon 到桌面投影的两种重连顺序。失效签批保留原始签名且不会派发，合法签批完成后才投影为 `Executed`。
 - **执行边界**：本地隔离、旧受管进程的输出捕获和 `octoii/exec/v1` 由 `octoii-sandbox` 持有。持久 PTY holder 继续由 `octoii-term` 持有。标准工具通过 Octoii 的存储接口接收快照和 SDK Blob pin。

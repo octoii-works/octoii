@@ -1,4 +1,8 @@
-use octoii_protocol::{approval::ApprovalTicket, config::CheckedConfig};
+use octoii_protocol::{
+    approval::ApprovalTicket,
+    config::{CheckedConfig, ConfigDiagnostic, ConfigSnapshot},
+};
+use tokio::sync::OwnedSemaphorePermit;
 
 use crate::automation::init_config::{approval::ScriptChange, check_graph, write_declarations};
 
@@ -15,6 +19,9 @@ impl ExecContext {
             return Ok(());
         };
         let digest = approved.config.digest;
+        automation.events.publish(ConfigSnapshot {
+            approved: Some((&approved.config).into()),
+        });
         if automation.applied(digest) {
             return Ok(());
         }
@@ -28,6 +35,10 @@ impl ExecContext {
 }
 
 impl ProcManager {
+    pub(crate) fn config_events(&self) -> crate::automation::config_events::ConfigEvents {
+        self.state.automation.events.clone()
+    }
+
     pub(in crate::exec) async fn check_script_config(
         &self,
         principal: &CallerPrincipal,
@@ -36,14 +47,12 @@ impl ProcManager {
         if !principal.is_human() {
             return Err(GateError::Unauthorized.into());
         }
-        let (root, workers) = {
+        let (root, automation) = {
             let state = self.state.clone();
-            (
-                state.profile_root.join("scripts"),
-                state.automation.workers.clone(),
-            )
+            (state.profile_root.join("scripts"), state.automation.clone())
         };
-        workers
+        let result = automation
+            .workers
             .run(move || {
                 let checked = check_graph(&root).map_err(host_error)?;
                 if generate && root.is_dir() {
@@ -52,7 +61,14 @@ impl ProcManager {
                 Ok(checked)
             })
             .await
-            .map_err(host_error)?
+            .map_err(host_error)
+            .and_then(|checked| checked);
+        if result.is_err() {
+            automation
+                .events
+                .diagnostic(ConfigDiagnostic::InvalidCandidate);
+        }
+        result
     }
 
     pub(in crate::exec) async fn request_script_edit(
@@ -111,22 +127,37 @@ impl ProcManager {
         let mut state = ExecContext::clone(&self.state);
         state.ensure_writer()?;
         let automation = state.automation.clone();
-        let _reservation = automation.reserve_config().await;
+        let reservation = Arc::new(automation.reserve_config().await);
         let root = state.profile_root.join("scripts");
         let config = automation
             .workers
             .run(move || check_graph(&root))
             .await
             .map_err(host_error)?
-            .map_err(host_error)?;
+            .map_err(|error| {
+                automation
+                    .events
+                    .diagnostic(ConfigDiagnostic::InvalidCandidate);
+                host_error(error)
+            })?;
         if config.digest != digest {
+            automation.events.diagnostic(ConfigDiagnostic::StaleReview);
             return Err(
                 GateError::InvalidRequest("script graph changed after review".into()).into(),
             );
         }
         let now = self.now();
-        let plan = state.script_schedule_plan(&config, now).await?;
-        state.publish_script_config(config, now, plan).await?;
+        let plan = state
+            .script_schedule_plan(&config, now)
+            .await
+            .inspect_err(|_| {
+                automation
+                    .events
+                    .diagnostic(ConfigDiagnostic::InvalidCandidate);
+            })?;
+        state
+            .publish_script_config(config, now, plan, reservation)
+            .await?;
         Ok(SyscallReply::Ack)
     }
 
@@ -162,7 +193,9 @@ impl ProcManager {
             .await
             .map_err(host_error)??;
         state.verify_script_effect(ticket).await?;
-        state.publish_script_config(checked, now, plan).await?;
+        state
+            .publish_script_config(checked, now, plan, reservation)
+            .await?;
         Ok(SyscallReply::Ack)
     }
 }
@@ -206,14 +239,41 @@ impl ExecContext {
         config: CheckedConfig,
         now: u64,
         plan: schedule::ScriptSchedulePlan,
+        reservation: Arc<OwnedSemaphorePermit>,
     ) -> Result<()> {
         self.ensure_writer()?;
         let digest = config.digest;
-        let store = self.store.clone();
-        store.approve_config(config, now).await?;
-        self.apply_script_schedule_plan(plan).await?;
-        self.automation.mark_applied(digest);
-        Ok(())
+        let mut state = self.clone();
+        // The store owns an accepted write even if the requesting connection goes away.
+        // Keep the publication permit through acknowledgment and its observable projection.
+        tokio::task::spawn_local(async move {
+            let _reservation = reservation;
+            let events = &state.automation.events;
+            let snapshot = ConfigSnapshot {
+                approved: Some((&config).into()),
+            };
+            state
+                .store
+                .approve_config(config, now)
+                .await
+                .inspect_err(|_| {
+                    events.diagnostic(ConfigDiagnostic::PublicationFailed);
+                })?;
+            events.publish(snapshot);
+            state
+                .apply_script_schedule_plan(plan)
+                .await
+                .inspect_err(|_| {
+                    state
+                        .automation
+                        .events
+                        .diagnostic(ConfigDiagnostic::ReconcileFailed);
+                })?;
+            state.automation.mark_applied(digest);
+            Ok(())
+        })
+        .await
+        .map_err(host_error)?
     }
 }
 

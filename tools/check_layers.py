@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the Octoii workspace's Zone A–C and native build boundaries."""
+"""Check Octoii's architecture, native build boundaries, and source conventions."""
 
 import argparse
 import json
@@ -12,11 +12,29 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 IOS_LIBRARIES = (
     "octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire", "octoii-client",
-    "octoii-runtime",
+    "octoii-runtime", "octoii-host",
 )
 CORE_PACKAGES = {"octoii-core"}
-HOST_PACKAGES = {"octoii-cli", "octoii-daemon"}
+HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-host"}
 ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell"}
+WORKSPACE_EDGES = {
+    "siphon-sdk": set(),
+    "octoii-core": set(),
+    "octoii-sandbox": set(),
+    "octoii-script": set(),
+    "octoii-protocol": {"octoii-core"},
+    "octoii-storage": {"siphon-sdk"},
+    "octoii-exec-proto": {"octoii-sandbox"},
+    "octoii-wire": {"octoii-core", "octoii-protocol", "octoii-storage"},
+    "octoii-client": {"octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire"},
+    "octoii-runtime": {"octoii-core", "octoii-protocol", "octoii-storage"},
+    "octoii-host": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime"},
+    "octoii-daemon": {
+        "octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire", "octoii-runtime",
+        "octoii-sandbox", "octoii-exec-proto", "octoii-script",
+    },
+    "octoii-cli": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime", "octoii-wire"},
+}
 MACOS = "aarch64-apple-darwin"
 IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
@@ -130,25 +148,9 @@ def check_engine_pins(errors, packages, *, check_private):
                 f"Cargo.lock must resolve all {engine} packages from {expected}\n"
                 f"  Found {', '.join(sorted(mismatches))}"
             )
-    octara_coord = re.search(r"`octara\* (\d+\.\d+\.\d+)` from `crates\.io`", architecture)
-    if octara_coord is None:
-        errors.append("docs/ARCHITECTURE.md is missing the canonical octara crates.io coordinate")
-    else:
-        octara_version = octara_coord.group(1)
-        crates_io = "registry+https://github.com/rust-lang/crates.io-index"
-        octara_entries = [entry for entry in packages if in_family(entry["name"], {"octara"})]
-        if not any(entry["name"] == "octara" for entry in octara_entries):
-            errors.append("Cargo.lock is missing the octara package")
-        octara_mismatches = [
-            f"{entry['name']} {entry.get('version', '?')} ({entry.get('source', 'local path')})"
-            for entry in octara_entries
-            if entry.get("version") != octara_version or entry.get("source") != crates_io
-        ]
-        if octara_mismatches:
-            errors.append(
-                f"Cargo.lock must resolve all octara packages at {octara_version} from crates.io\n"
-                f"  Found {', '.join(sorted(octara_mismatches))}"
-            )
+    reject(errors, "headless workspace lockfile", {
+        entry["name"] for entry in packages if in_family(entry["name"], {"octara"})
+    })
     for adapter in sorted(HARNESS_CRATES):
         matches = [package for package in packages if package["name"] == adapter]
         if len(matches) != 1 or matches[0].get("version") != "0.0.2" or matches[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
@@ -158,6 +160,16 @@ def check_engine_pins(errors, packages, *, check_private):
 def check_workspace(errors, require_public_storage):
     metadata = json.loads(run("cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"))
     workspace = {package["name"]: package for package in metadata["packages"]}
+    reject(errors, "unclassified workspace packages", workspace.keys() - WORKSPACE_EDGES.keys())
+    for name, allowed in WORKSPACE_EDGES.items():
+        if name not in workspace:
+            errors.append(f"workspace is missing {name}")
+            continue
+        direct = {
+            dep["name"] for dep in workspace[name]["dependencies"]
+            if dep["kind"] != "dev" and dep["name"] in workspace
+        }
+        reject(errors, f"{name} workspace production edges", direct - allowed)
     sdk_path = str(Path(workspace["siphon-sdk"]["manifest_path"]).parent)
     if not any(
         dep["name"] == "siphon-sdk" and dep.get("path") == sdk_path
@@ -176,6 +188,12 @@ def check_workspace(errors, require_public_storage):
         }
         reject(errors, "Slice 3 workspace manifests", remaining)
     reject(errors, "archived workspace packages", workspace.keys() & ARCHIVED_PACKAGES)
+    reject(errors, "headless workspace manifests", {
+        f"{name} -> {dep['name']}"
+        for name, package in workspace.items()
+        for dep in package["dependencies"]
+        if in_family(dep["name"], {"octara"})
+    })
     for directory in ("crates/octoii-ui", "apps/octoii-desktop", "crates/octoii-shell"):
         if (ROOT / directory).exists():
             errors.append(f"{directory} belongs to the archived UI or removed shell")
@@ -263,7 +281,7 @@ def check_ambient_clock(errors):
         *(ROOT / "crates/octoii-protocol/src").rglob("*.rs"),
     ]
     sources = [(path, rust_code(path.read_text(encoding="utf-8"))) for path in portable]
-    sources.extend(daemon_production_sources())
+    sources.extend(production_sources(ROOT / "crates/octoii-daemon/src"))
     for path, source in sorted(sources):
         for call in AMBIENT_TIME.finditer(source):
             line = source.count("\n", 0, call.start()) + 1
@@ -279,8 +297,11 @@ TEST_MODULE = re.compile(
 )
 
 
-def daemon_production_sources():
-    root = ROOT / "crates/octoii-daemon/src"
+def workspace_source_roots():
+    return sorted(ROOT.glob("crates/*/src")) + sorted(ROOT.glob("apps/*/src"))
+
+
+def production_sources(root):
     sources = {path: rust_code(path.read_text(encoding="utf-8")) for path in root.rglob("*.rs")}
     test_paths = set()
     for path, source in sources.items():
@@ -314,10 +335,24 @@ def daemon_production_sources():
         yield path, "".join(chunks)
 
 
-def check_daemon_file_lengths(errors):
-    for path, source in daemon_production_sources():
-        if sum(bool(line.strip()) for line in source.splitlines()) > 1200:
-            errors.append(f"{path.relative_to(ROOT)} exceeds 1200 production source lines.")
+def check_file_lengths(errors):
+    commands = ROOT / "apps/octoii-cli/src/commands"
+    for root in workspace_source_roots():
+        for path, source in production_sources(root):
+            limit = 500 if commands in path.parents else 1200
+            if sum(bool(line.strip()) for line in source.splitlines()) > limit:
+                errors.append(f"{path.relative_to(ROOT)} exceeds {limit} production source lines.")
+
+
+def check_host_hygiene(errors):
+    host = ROOT / "crates/octoii-host/src"
+    forbidden = re.compile(r"\b(?:new_current_thread|Command\s*::\s*new)\b")
+    for path, source in production_sources(host):
+        for match in forbidden.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(
+                f"{path.relative_to(ROOT)}:{line} must use the shared HostRuntime and direct RPC."
+            )
 
 
 def check_daemon_ownership(errors):
@@ -326,7 +361,7 @@ def check_daemon_ownership(errors):
         r"(?:State|ExecContext|ExecFields|ProcManager)\b"
         r"|\bWeak\s*<\s*(?:\w+::)*(?:ProcManager|WindowService)\b"
     )
-    for path, source in daemon_production_sources():
+    for path, source in production_sources(ROOT / "crates/octoii-daemon/src"):
         for match in resident_root_lock.finditer(source):
             line = source.count("\n", 0, match.start()) + 1
             errors.append(f"{path.relative_to(ROOT)}:{line} retains a coarse resident lock or service back-edge.")
@@ -336,7 +371,6 @@ def check_versioned_persistence(errors):
     paths = [
         ROOT / "crates/octoii-client/src/projection.rs",
         *(ROOT / "crates/octoii-runtime/src").rglob("*.rs"),
-        *(ROOT / "crates/octoii-daemon/src/state").rglob("*.rs"),
         *(ROOT / "crates/octoii-daemon/src/store").rglob("*.rs"),
     ]
     raw_postcard = re.compile(r"\bpostcard\s*::\s*(?:to_stdvec|from_bytes|take_from_bytes)\b")
@@ -350,10 +384,10 @@ def check_versioned_persistence(errors):
             )
 
 
-def check_no_path_attrs(errors, packages):
+def check_no_path_attrs(errors):
     path_attribute = re.compile(r"#\s*\[\s*path\s*=")
-    for package in packages:
-        for path in sorted((ROOT / "crates" / package).rglob("*.rs")):
+    for root in workspace_source_roots():
+        for path in sorted(root.rglob("*.rs")):
             source = path.read_text(encoding="utf-8")
             for attr in path_attribute.finditer(rust_code(source)):
                 line = source.count("\n", 0, attr.start()) + 1
@@ -372,6 +406,9 @@ def check_no_raw_link_ffi(errors, packages):
 
 def check_graphs(errors):
     sdk = tree("all", ("siphon-sdk",))
+    reject(errors, "portable SDK graph", sdk & {"libloading"})
+    ios_sdk = tree(IOS, ("siphon-sdk",), features=("--all-features",))
+    reject(errors, "iOS SDK graph", ios_sdk & {"libloading"})
     reject(errors, "siphon-sdk production graph", {
         package for package in sdk if in_family(package, {"siphon"}) and package != "siphon-sdk"
     })
@@ -406,6 +443,13 @@ def check_graphs(errors):
     })
     daemon = tree("all", ("octoii-daemon",), features=("--all-features",))
     reject(errors, "daemon production graph", daemon & {"octoii-client", "octoii-host", "octoii-ui"})
+    host = tree("all", ("octoii-host",), features=("--all-features",))
+    reject(errors, "host production graph", {
+        name for name in host
+        if in_family(name, UI_FRAMEWORKS | {
+            "objc2", "metal", "octoii-daemon", "octoii-script", "octoii-cli",
+        })
+    })
     for target, features in ((MACOS, ()), (IOS, ("--all-features",))):
         # The AI provider's TLS library uses system certificate verification.
         # Application credential custody can only enter through os-keychain.
@@ -421,10 +465,6 @@ def check_graphs(errors):
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, GPU_FALLBACKS)
         })
-        # Cargo profiles do not change dependency resolution. Normal and build
-        # edges are the production graph, with test-only dev edges excluded.
-        release = tree(target, packages)
-        reject(errors, f"{target} Release graph", release & {"octara-devtools"})
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, HARNESS_PACKAGES)
         })
@@ -454,13 +494,15 @@ def check_graphs(errors):
         or (name.startswith("octoii-")
             and name not in {"octoii-exec-proto", "octoii-sandbox", "octoii-e2ee"})
     })
-    cli_runtime = tree(MACOS, ("octoii-cli",), features=("--all-features",))
-    reject(errors, "CLI production graph", cli_runtime & (ARCHIVED_PACKAGES | {
-        "octoii-daemon", "octoii-script",
-    }))
-
-    cli = tree(MACOS, ("octoii-cli",), features=("--all-features",))
-    reject(errors, "CLI terminal graph", cli & {"portable-pty", "vt100"})
+    cli = tree("all", ("octoii-cli",), features=("--all-features",))
+    reject(errors, "CLI production graph", {
+        name for name in cli
+        if in_family(name, ARCHIVED_PACKAGES | {
+            "octoii-daemon", "octoii-script", "portable-pty", "vt100",
+            "swc", "libloading",
+        })
+        or name.startswith("swc_")
+    })
 
     linux_default = tree(LINUX, ("octoii-daemon",))
     reject(errors, f"{LINUX} default graph", {
@@ -504,12 +546,13 @@ def main():
         check_engine_pins(errors, packages, check_private=bool(private_packages) and not args.slice3_exit)
         check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
         check_ambient_clock(errors)
-        check_daemon_file_lengths(errors)
+        check_file_lengths(errors)
         check_daemon_ownership(errors)
+        check_host_hygiene(errors)
         check_versioned_persistence(errors)
-        check_no_path_attrs(errors, ("octoii-sandbox", "siphon-sdk", "octoii-daemon"))
+        check_no_path_attrs(errors)
         check_no_raw_link_ffi(errors, (
-            "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime",
+            "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime", "octoii-host",
         ))
         check_harness_syscalls(errors)
         check_graphs(errors)

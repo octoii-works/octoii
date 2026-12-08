@@ -1,5 +1,7 @@
 # RFC-0008：跨 Agent 记忆、零心智多机网状互联、移动端与统一扩展面规格（Phase 5B–5C）
 
+> 当前 Memory 与 Schedule 的 resident 边界及移动端可复用的无头控制器见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Accepted（Phase 5B–5C 架构总纲）
 - **日期**：2026-12-06
 - **前置基线**：`main` `ede80a8`（PQC-3 + M3A `octara 0.7.0` 单壳 + RFC-0006 + RFC-0007）

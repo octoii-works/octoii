@@ -59,7 +59,9 @@ The local resident executes schedules under the source workspace’s authority. 
 
 A scheduled TypeScript preflight can call `tools.proc.status` with an exact local Proc instance in the source Session. It can return quietly or call `tools.proc.spawn` once. Quiet runs record history without creating a Session or raising a notification.
 
-Profile scripts declare shortcuts, picker data, and schedules through the generated `octoii.d.ts`. Use `octoii config check` to evaluate the confined graph before approval. Disk edits take effect after the host reviews the checked graph. A Proc needs `RequestScriptChange` to propose a source change, and a separate human signs its exact diff in Auto and Full mode alike.
+Profile scripts declare shortcuts, picker data, and schedules through the generated `octoii.d.ts`. Use `octoii config check` to evaluate the confined graph before approval. Disk edits take effect after the host reviews the checked graph. A Proc needs `RequestScriptChange` to propose a source change, and a separate human signs its exact diff in Auto and Full mode alike. ToolGateway routes calls from all providers through the resident ExecRouter and the same authorization gates.
+
+The host subscribes on authenticated UDS with `ObserveConfigEvents`. It receives the current approved snapshot at subscription and updates after publication. `GetApprovedConfig` is available for a one-shot read. Failed checks send diagnostics and preserve the last approved snapshot.
 
 ## Signed headless releases
 

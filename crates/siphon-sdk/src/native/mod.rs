@@ -6,12 +6,12 @@ use octoii_e2ee::{DeviceId, DeviceRoster, KeyEnvelope, XWingSecretKey};
 use std::{
     cell::Cell,
     collections::{BTreeMap, btree_map::Entry},
-    ffi::{CString, OsString, c_char, c_void},
+    ffi::{CString, c_char, c_void},
     future::Future,
-    io::{self, Read},
+    io,
     marker::PhantomData,
-    os::unix::ffi::{OsStrExt, OsStringExt},
-    path::{Path, PathBuf},
+    os::unix::ffi::OsStrExt,
+    path::Path,
     pin::Pin,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
@@ -20,18 +20,23 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(not(target_os = "ios"))]
+use std::{ffi::OsString, io::Read, os::unix::ffi::OsStringExt, path::PathBuf};
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
-use libloading::Library;
-use sha2::{Digest, Sha256};
 use zeroize::Zeroize;
+#[cfg(not(target_os = "ios"))]
+use {
+    libloading::Library,
+    sha2::{Digest, Sha256},
+};
 
 use crate::volume::{BlobRef, Cursor, VolumeId};
 
 // Resolve each symbol through the same typed v1 table in all deployment modes.
 // In packaged builds the direct address also keeps the archive member linked.
-#[cfg(siphon_packaged_static)]
+#[cfg(any(target_os = "ios", siphon_packaged_static))]
 macro_rules! native_symbol {
     ($library:expr, $symbol:ident) => {{
         unsafe extern "C" {
@@ -45,7 +50,7 @@ macro_rules! native_symbol {
     }};
 }
 
-#[cfg(not(siphon_packaged_static))]
+#[cfg(not(any(target_os = "ios", siphon_packaged_static)))]
 macro_rules! native_symbol {
     ($library:expr, $symbol:ident) => {
         $library.get(stringify!($symbol).as_bytes())
@@ -238,10 +243,13 @@ impl VolumeReadAccess<'_> {
 pub enum Error {
     #[error(transparent)]
     Io(#[from] io::Error),
+    #[cfg(not(target_os = "ios"))]
     #[error("Siphon library SHA-256 does not match")]
     DigestMismatch,
+    #[cfg(not(target_os = "ios"))]
     #[error("invalid siphon-sdk.lock (expected ABI v1 and a SHA-256 digest)")]
     ArtifactLock,
+    #[cfg(not(target_os = "ios"))]
     #[error("cannot load the Siphon library: {0}")]
     Load(#[from] libloading::Error),
     #[cfg(any(target_vendor = "apple", siphon_packaged_static))]
@@ -322,6 +330,7 @@ impl From<Error> for crate::StoreError {
                 _ => persistence(error),
             },
             Error::Status(ENGINE_CLOSED) => Self::EngineClosed,
+            #[cfg(not(target_os = "ios"))]
             Error::DigestMismatch | Error::ArtifactLock => Self::Corrupt {
                 detail: error.to_string(),
             },
@@ -340,7 +349,9 @@ impl From<Error> for crate::StoreError {
             Error::Status(status) => {
                 writer::structured_error(status, None).unwrap_or_else(|| persistence(error))
             }
-            Error::Load(_) | Error::Open | Error::Disconnected => persistence(error),
+            #[cfg(not(target_os = "ios"))]
+            Error::Load(_) => persistence(error),
+            Error::Open | Error::Disconnected => persistence(error),
         }
     }
 }
@@ -371,20 +382,26 @@ struct Abi {
 }
 
 enum NativeLibrary {
+    #[cfg(not(target_os = "ios"))]
     Verified {
         library: Library,
         _directory: LibraryDirectory,
     },
-    #[cfg(all(target_vendor = "apple", not(siphon_packaged_static)))]
+    #[cfg(all(
+        target_vendor = "apple",
+        not(any(target_os = "ios", siphon_packaged_static))
+    ))]
     MainImage,
-    #[cfg(siphon_packaged_static)]
+    #[cfg(any(target_os = "ios", siphon_packaged_static))]
     Linked,
 }
 
 /// Owning lease for the verified library copy. Unix creates the randomized
 /// directory atomically with owner-only permissions.
+#[cfg(not(target_os = "ios"))]
 struct LibraryDirectory(PathBuf);
 
+#[cfg(not(target_os = "ios"))]
 impl LibraryDirectory {
     fn new() -> io::Result<Self> {
         let template = std::env::temp_dir().join("siphon-verified.XXXXXX");
@@ -398,6 +415,7 @@ impl LibraryDirectory {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 impl Drop for LibraryDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -409,11 +427,15 @@ impl NativeLibrary {
     unsafe fn get<T: Copy>(
         &self,
         name: &[u8],
-        #[cfg(siphon_packaged_static)] linked: *const c_void,
+        #[cfg(any(target_os = "ios", siphon_packaged_static))] linked: *const c_void,
     ) -> Result<T, Error> {
         match self {
+            #[cfg(not(target_os = "ios"))]
             Self::Verified { library, .. } => Ok(*unsafe { library.get(name)? }),
-            #[cfg(all(target_vendor = "apple", not(siphon_packaged_static)))]
+            #[cfg(all(
+                target_vendor = "apple",
+                not(any(target_os = "ios", siphon_packaged_static))
+            ))]
             Self::MainImage => {
                 let symbol = CString::new(name).map_err(|_| Error::Path)?;
                 // SAFETY: Look up SDK constants in the linked executable only. The
@@ -421,7 +443,7 @@ impl NativeLibrary {
                 let pointer = unsafe { libc::dlsym(libc::RTLD_MAIN_ONLY, symbol.as_ptr()) };
                 unsafe { linked_symbol(name, pointer) }
             }
-            #[cfg(siphon_packaged_static)]
+            #[cfg(any(target_os = "ios", siphon_packaged_static))]
             Self::Linked => unsafe { linked_symbol(name, linked) },
         }
     }
@@ -442,7 +464,7 @@ pub struct NativeSiphon(Arc<Abi>);
 
 impl NativeSiphon {
     /// Load the library selected by the host's build and deployment.
-    /// Packaged Linux and macOS builds use `OCTOII_STATIC_SIPHON_ARCHIVE` and
+    /// Packaged Linux and Apple builds use `OCTOII_STATIC_SIPHON_ARCHIVE` and
     /// `OCTOII_STATIC_SIPHON_SHA256` at build time. They require no sidecar.
     pub fn load_packaged(executable: &Path) -> Result<Self, Error> {
         #[cfg(any(target_os = "ios", siphon_packaged_static))]
@@ -461,6 +483,7 @@ impl NativeSiphon {
     }
 
     /// Load the native artifact beside a trusted deployment lock file.
+    #[cfg(not(target_os = "ios"))]
     pub fn load_locked(lock: &Path) -> Result<Self, Error> {
         let mut contents = String::new();
         std::fs::File::open(lock)?
@@ -477,6 +500,7 @@ impl NativeSiphon {
 
     /// Verify the exact binary specified by a trusted SHA-256 pin. Load a private
     /// copy of the verified bytes so changes to the source path cannot race loading.
+    #[cfg(not(target_os = "ios"))]
     pub fn load_verified(path: &Path, sha256: [u8; 32]) -> Result<Self, Error> {
         let mut source = std::fs::File::open(path)?;
         let directory = LibraryDirectory::new()?;
@@ -511,9 +535,9 @@ impl NativeSiphon {
     /// For Apple hosts without packaged linkage, the host verifies the archive pin.
     #[cfg(any(target_vendor = "apple", siphon_packaged_static))]
     pub fn load_linked() -> Result<Self, Error> {
-        #[cfg(siphon_packaged_static)]
+        #[cfg(any(target_os = "ios", siphon_packaged_static))]
         let library = NativeLibrary::Linked;
-        #[cfg(not(siphon_packaged_static))]
+        #[cfg(not(any(target_os = "ios", siphon_packaged_static)))]
         let library = NativeLibrary::MainImage;
         Self::from_library(library)
     }
@@ -606,6 +630,7 @@ impl NativeSiphon {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn artifact_digest(contents: &str) -> Result<[u8; 32], Error> {
     let digest = contents
         .strip_prefix("siphon_abi_v1\nsha256 ")

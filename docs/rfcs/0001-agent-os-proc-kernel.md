@@ -1,5 +1,7 @@
 # RFC-0001：Octoii Agent-OS 内核与 Siphon 边界设计
 
+> 当前内核增量事务、协议归属与 daemon 并发边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Proposed（面向 Slice 1 实施基线；不影响当前 [ARCHITECTURE.md](../ARCHITECTURE.md) 活跃里程碑代码与锁文件）
 - **日期**：2026-12-04
 - **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [HARNESS.md](../HARNESS.md) · [TOOLS.md](../TOOLS.md) · [UI_DESIGN.md](../UI_DESIGN.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0004](0004-octara-display-server.md)

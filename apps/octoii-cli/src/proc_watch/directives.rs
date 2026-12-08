@@ -1,93 +1,109 @@
-//! Terminal presentation of shared Markdown directives in watch history.
+//! Terminal presentation of the protocol's shared Markdown directives.
 
-use std::sync::Arc;
+use std::fmt::Write as _;
 
-use octara::prelude::*;
-use octara_tui_kit::{
-    CodeOptions, DiffLayout, DiffOptions, DiffSource, KeyValue, SparklineOptions, code_view,
-    diff_view, key_value_view, markdown_view, sparkline,
-};
 use octoii_core::{BlockKind, BlockRef, DriverKind, ProcHost, ProcId, ProcRecord, SessionId};
 use octoii_protocol::directives::{
     Chart, ChartKind, Directive, Part, ReferenceTarget, parse_document,
 };
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-pub(super) fn message(markdown: String, session: SessionId, records: Arc<[ProcRecord]>) -> View {
-    scoped(move |b| {
-        let renderer = History { session, records };
-        let mut document = vstack().min_width(0);
-        for part in parse_document(&markdown) {
-            document = match part {
-                Part::Markdown(text) if text.trim().is_empty() => document,
-                Part::Markdown(text) => document.child(markdown_view(b, text.to_owned())),
-                Part::Directive(directive) => document.child(renderer.render(b, directive)),
-            };
+use super::clean;
+
+pub(super) fn message(markdown: &str, session: SessionId, records: &[ProcRecord]) -> String {
+    let mut output = String::new();
+    for part in parse_document(markdown) {
+        match part {
+            Part::Markdown(text) => render_markdown(&mut output, text),
+            Part::Directive(directive) => {
+                render_directive(&mut output, directive, session, records)
+            }
         }
-        document
-    })
+    }
+    output
 }
 
-struct History {
+fn render_markdown(output: &mut String, text: &str) {
+    for event in Parser::new(text) {
+        match event {
+            Event::Text(text) | Event::Code(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                output.push_str(&clean(&text));
+            }
+            Event::SoftBreak | Event::HardBreak => output.push('\n'),
+            Event::Start(Tag::Item) => output.push_str("- "),
+            Event::End(
+                TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::CodeBlock | TagEnd::Item,
+            ) => {
+                if !output.ends_with('\n') {
+                    output.push('\n');
+                }
+            }
+            Event::Rule => output.push_str("───\n"),
+            _ => {}
+        }
+    }
+}
+
+fn render_directive(
+    output: &mut String,
+    directive: Directive,
     session: SessionId,
-    records: Arc<[ProcRecord]>,
-}
-
-impl History {
-    fn render(&self, b: &mut BuildCx<'_>, directive: Directive) -> El {
-        match directive {
-            Directive::Metrics(metrics) => key_values(
-                b,
-                metrics.into_iter().map(|metric| {
-                    KeyValue::new(
-                        safe_text(&metric.label),
-                        format!(
-                            "{} · {}",
-                            safe_text(&metric.value),
-                            safe_text(&metric.detail)
-                        ),
-                    )
-                }),
-            ),
-            Directive::Chart(chart) => chart_view(b, chart),
-            Directive::Diff(diff) => diff_view(
-                b,
-                DiffSource::Patch(safe_text(&diff.patch).into()),
-                DiffOptions {
-                    title: safe_text(&diff.path).into(),
-                    layout: DiffLayout::Unified,
-                },
-            ),
-            Directive::Choice(choice) => vstack()
-                .min_width(0)
-                .semantic_role(SemanticRole::List)
-                .child(text(choice.title.as_deref().map_or_else(
-                    || format!("Choice {}", safe_text(&choice.id)),
-                    safe_text,
-                )))
-                .children(choice.options.into_iter().map(|option| {
-                    text(format!(
-                        "[{}] {}",
-                        safe_text(&option.id),
-                        safe_text(&option.label)
-                    ))
-                    .semantic_role(SemanticRole::Item)
-                })),
-            Directive::Ref(reference) => {
-                let status = reference_status(&reference.target, self.session, &self.records)
-                    .unwrap_or("Unavailable");
-                text(format!("{} · {status}", safe_text(&reference.label)))
+    records: &[ProcRecord],
+) {
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
+    match directive {
+        Directive::Metrics(metrics) => {
+            for metric in metrics {
+                let _ = writeln!(
+                    output,
+                    "{}: {} · {}",
+                    clean(&metric.label),
+                    clean(&metric.value),
+                    clean(&metric.detail)
+                );
             }
-            Directive::Scene(scene) => {
-                // The shared parser verifies both the static host policy and
-                // the native ScenePacket before it can construct this variant.
-                let title = scene
-                    .title
-                    .as_deref()
-                    .map_or_else(|| "Scene".into(), safe_text);
-                text(format!("{title} · View on desktop"))
+        }
+        Directive::Chart(chart) => chart_view(output, chart),
+        Directive::Diff(diff) => {
+            let _ = writeln!(output, "{}", clean(&diff.path));
+            for line in clean(&diff.patch).lines() {
+                if let Some(removed) = line.strip_prefix('-').filter(|_| !line.starts_with("---")) {
+                    let _ = writeln!(output, "− {removed}");
+                } else if let Some(added) =
+                    line.strip_prefix('+').filter(|_| !line.starts_with("+++"))
+                {
+                    let _ = writeln!(output, "+ {added}");
+                } else {
+                    let _ = writeln!(output, "{line}");
+                }
             }
-            Directive::Code { name, body } => literal(b, &name, &body),
-            Directive::Pending(message) => text(message).semantic_role(SemanticRole::Status),
+        }
+        Directive::Choice(choice) => {
+            let title = choice
+                .title
+                .as_deref()
+                .map_or_else(|| format!("Choice {}", clean(&choice.id)), clean);
+            let _ = writeln!(output, "{title}");
+            for option in choice.options {
+                let _ = writeln!(output, "[{}] {}", clean(&option.id), clean(&option.label));
+            }
+        }
+        Directive::Ref(reference) => {
+            let status =
+                reference_status(&reference.target, session, records).unwrap_or("Unavailable");
+            let _ = writeln!(output, "{} · {status}", clean(&reference.label));
+        }
+        Directive::Scene(scene) => {
+            let title = scene.title.as_deref().map_or_else(|| "Scene".into(), clean);
+            let _ = writeln!(output, "{title} · View on desktop");
+        }
+        Directive::Code { name, body } => {
+            let _ = writeln!(output, ":::{}\n{}", clean(&name), clean(&body));
+        }
+        Directive::Pending(message) => {
+            let _ = writeln!(output, "{}", clean(message));
         }
     }
 }
@@ -148,49 +164,44 @@ pub(super) fn reference_status(
     })
 }
 
-fn chart_view(b: &mut BuildCx<'_>, chart: Chart) -> El {
+fn chart_view(output: &mut String, chart: Chart) {
     let title = chart
         .title
         .as_deref()
-        .map_or_else(|| chart.kind.label().into(), safe_text);
-    let mut view = vstack().min_width(0).child(text(title.clone()));
+        .map_or_else(|| chart.kind.label().into(), clean);
+    let _ = writeln!(output, "{title}");
+    let numbers = chart.points.iter().map(|point| point.value);
+    let magnitude = numbers.clone().map(f64::abs).fold(0.0, f64::max);
     if chart.kind == ChartKind::Bar {
-        let numbers = chart.points.iter().map(|point| point.value);
         let negative = numbers.clone().any(|value| value < 0.0);
-        let magnitude = numbers.map(f64::abs).fold(0.0, f64::max);
-        let rows = chart.points.into_iter().map(|point| {
+        for point in chart.points {
             let bar = signed_bar(point.value, magnitude, negative);
-            KeyValue::new(
-                safe_text(&point.label),
-                format!("{bar} {}", safe_text(&point.number)),
-            )
-        });
-        return view.child(key_values(b, rows));
+            let _ = writeln!(
+                output,
+                "{}: {bar} {}",
+                clean(&point.label),
+                clean(&point.number)
+            );
+        }
+    } else {
+        let scale = if magnitude > 0.0 { magnitude } else { 1.0 };
+        let scaled = numbers.map(|number| number / scale);
+        let low = scaled.clone().fold(f64::INFINITY, f64::min);
+        let high = scaled.clone().fold(f64::NEG_INFINITY, f64::max);
+        let levels = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+        for value in scaled {
+            let index = if high > low {
+                (((value - low) / (high - low) * 7.0).round() as usize).min(7)
+            } else {
+                0
+            };
+            output.push(levels[index]);
+        }
+        output.push('\n');
+        for point in chart.points {
+            let _ = writeln!(output, "{}: {}", clean(&point.label), clean(&point.number));
+        }
     }
-
-    let numbers = b.signal(
-        chart
-            .points
-            .iter()
-            .map(|point| point.value)
-            .collect::<Vec<_>>(),
-    );
-    view = view.child(sparkline(
-        b,
-        title,
-        numbers.read_only(),
-        SparklineOptions {
-            rows: if chart.kind == ChartKind::Line { 2 } else { 1 },
-            ..Default::default()
-        },
-    ));
-    view.child(key_values(
-        b,
-        chart
-            .points
-            .into_iter()
-            .map(|point| KeyValue::new(safe_text(&point.label), safe_text(&point.number))),
-    ))
 }
 
 fn signed_bar(value: f64, magnitude: f64, negative: bool) -> String {
@@ -210,54 +221,13 @@ fn signed_bar(value: f64, magnitude: f64, negative: bool) -> String {
     }
 }
 
-fn key_values(b: &mut BuildCx<'_>, items: impl Iterator<Item = KeyValue>) -> El {
-    let rows = b.list_from(items.enumerate());
-    key_value_view(b, rows)
-}
-
-fn literal(b: &mut BuildCx<'_>, name: &str, body: &str) -> El {
-    vstack()
-        .min_width(0)
-        .semantic_role(SemanticRole::Code)
-        .child(text(format!(":::{}", safe_text(name))))
-        .child(code_view(
-            b,
-            safe_text(body),
-            CodeOptions {
-                wrap: true,
-                ..Default::default()
-            },
-        ))
-}
-
-fn safe_text(value: &str) -> String {
-    value
-        .chars()
-        .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
-    use octara_host_tui::{Capabilities, ScreenMode, TuiOptions, testing::TestHarness};
     use octoii_core::{HostId, ProcKind, ProcState};
 
     use super::*;
 
     const SESSION: SessionId = SessionId([1; 16]);
-
-    fn render(markdown: String, records: Vec<ProcRecord>) -> TestHarness {
-        TestHarness::new(
-            TuiOptions {
-                screen: ScreenMode::MainScreen { height: 48 },
-                ..Default::default()
-            },
-            Capabilities::default(),
-            (96, 48),
-            move |_| message(markdown, SESSION, records.into()),
-        )
-        .unwrap()
-    }
 
     fn proc_record(session_id: SessionId, id: u8, state: ProcState) -> ProcRecord {
         ProcRecord {
@@ -297,11 +267,11 @@ mod tests {
             ":::scene title=Overview\n",
             "{\"format\":\"octara.scene/1\",\"nodes\":[{\"content\":{\"kind\":\"text\",\"value\":\"Scene contents\"}}]}\n:::\n",
         );
-        let harness = render(
-            markdown.into(),
-            vec![proc_record(SESSION, 7, ProcState::Idle)],
+        let output = message(
+            markdown,
+            SESSION,
+            &[proc_record(SESSION, 7, ProcState::Idle)],
         );
-        let output = harness.snapshot().unwrap().plain_text();
         for expected in [
             "24 · +3",
             "████████│ -8",
@@ -335,9 +305,10 @@ mod tests {
         let markdown = format!(
             ":::ref proc=p7\n:::\n\n:::ref proc=test-host/p7\n:::\n\n:::ref block={matching_block}\n:::\n\n:::ref block={outside_block}\n:::\n"
         );
-        let harness = render(
-            markdown,
-            vec![
+        let output = message(
+            &markdown,
+            SESSION,
+            &[
                 target,
                 also,
                 proc_record(
@@ -349,7 +320,6 @@ mod tests {
                 ),
             ],
         );
-        let output = harness.snapshot().unwrap().plain_text();
         assert!(output.contains("p7 · Unavailable"), "{output}");
         assert!(output.contains("test-host/p7 · Working"), "{output}");
         assert!(
@@ -374,21 +344,14 @@ mod tests {
             "Normal text {injected}\n\n{}{invalid_scene}\n\n:::approval\nLiteral {injected}\n:::\n\n:::metrics\nOverflow | 99 | success\n:::\n",
             ":::metrics\nCount | 1 | +1\n:::\n\n".repeat(6),
         );
-        let harness = render(markdown, vec![]);
-        let output = harness.snapshot().unwrap().plain_text();
+        let output = message(&markdown, SESSION, &[]);
         assert!(output.contains(":::scene"), "{output}");
         assert!(!output.contains("View on desktop"), "{output}");
         assert!(output.contains(":::approval"), "{output}");
         assert!(output.contains(":::metrics"), "{output}");
         assert!(output.contains("Overflow | 99 | success"), "{output}");
-        for line in harness.cast().lines().skip(1) {
-            let event: serde_json::Value = serde_json::from_str(line).unwrap();
-            if event[1] == "o" {
-                let emitted = event[2].as_str().unwrap();
-                assert!(!emitted.contains("\x1b]52;c;SGVsbG8="));
-                assert!(!emitted.contains('\u{009b}'));
-                assert!(!emitted.contains('\x07'));
-            }
-        }
+        assert!(!output.contains("\x1b]52;c;SGVsbG8="));
+        assert!(!output.contains('\u{009b}'));
+        assert!(!output.contains('\x07'));
     }
 }

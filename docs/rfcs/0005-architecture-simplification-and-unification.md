@@ -1,5 +1,7 @@
 # RFC-0005：全仓架构精简、协议统一与命名收口规格（Phase 5A M2.5）
 
+> 当前目录、分层、独立 daemon 与依赖方向见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
+
 - **状态**：Approved（Phase 5A M2.5 实施基线，位于 M2 `6f27856` 之后、M3A 原生单壳 UI 之前）
 - **日期**：2026-12-05
 - **协议基线**：`octoii/v1`（统一本地控制与窗口协议）· `octoii/exec/v1`（远端围栏执行）

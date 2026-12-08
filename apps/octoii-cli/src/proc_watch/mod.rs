@@ -16,11 +16,9 @@ use {
     octoii_protocol::syscall::{Syscall, SyscallReply},
 };
 
-use super::{Result, invalid_reply};
+use crate::{Result, commands::invalid_reply};
 
-#[path = "proc_watch/directives.rs"]
 mod directives;
-#[path = "proc_watch/inline.rs"]
 mod inline;
 
 const RETRY: Duration = Duration::from_millis(250);
@@ -165,7 +163,7 @@ async fn interactive(client: &OctoiiClient, target: ProcRef, after: Option<u64>)
     let (updates, incoming) = mpsc::channel(32);
     let (commands, outgoing) = mpsc::channel(8);
     send_update(&updates, Update::Procs(Arc::from([proc.clone()]))).await?;
-    let mut host = tokio::task::spawn_blocking(move || inline::run(host_proc, incoming, commands));
+    let host = inline::run(host_proc, incoming, commands);
 
     let stream = async {
         let result = follow(client, instance, after, async |event, projection| {
@@ -196,18 +194,18 @@ async fn interactive(client: &OctoiiClient, target: ProcRef, after: Option<u64>)
     };
     let input = handle_commands(client, instance, outgoing, &updates);
     let status = track_procs(client, proc, &updates);
-    tokio::pin!(stream, input, status);
+    tokio::pin!(stream, input, status, host);
     // The stream owns its partial reads. Other input and polling futures can
     // run while it is quiet without cancelling a frame read.
     tokio::select! {
         biased;
         result = &mut stream => {
-            host.await??;
+            host.await?;
             result
         }
-        result = &mut host => Ok(result??),
-        () = &mut input => Ok(host.await??),
-        () = &mut status => Ok(host.await??),
+        result = &mut host => Ok(result?),
+        () = &mut input => Ok(host.await?),
+        () = &mut status => Ok(host.await?),
     }
 }
 
