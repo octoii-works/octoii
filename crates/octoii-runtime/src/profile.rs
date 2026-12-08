@@ -126,17 +126,6 @@ struct VolumeGrant {
 }
 
 impl LocalProfile {
-    /// Derive the public local Host ID without opening the profile authority.
-    pub fn local_host_id(
-        directory: &Path,
-        credentials: &dyn CredentialStore,
-    ) -> Result<octoii_core::HostId> {
-        let (identity, _) = read_identity(credentials, &directory.canonicalize()?)?;
-        Ok(octoii_core::HostId::from_verifying_key(
-            &identity.verifying_key(),
-        ))
-    }
-
     pub async fn init(directory: &Path, credentials: Arc<dyn CredentialStore>) -> Result<Self> {
         create_private_directory(directory)?;
         let directory = directory.canonicalize()?;

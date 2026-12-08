@@ -17,8 +17,11 @@ use {
     octoii_protocol::peer::{PeerReply, PeerStep},
 };
 
-pub use crate::host_publication::HostPublication;
-use crate::release::{ReleaseManifest, VerifiedRelease};
+use crate::release::{Artifact, ReleaseManifest, VerifiedRelease};
+use octoii_protocol::{
+    peer::HostPublication,
+    release::{CLI_EXECUTABLE, CLI_MANIFEST, DAEMON_EXECUTABLE, DAEMON_MANIFEST},
+};
 
 const TARGETS: [&str; 2] = ["aarch64-linux", "x86_64-linux"];
 const MAX_REPLY: u64 = 64 * 1024;
@@ -110,9 +113,37 @@ impl std::fmt::Display for SshTarget {
 #[serde(deny_unknown_fields)]
 pub struct BootstrapPlan {
     target: String,
-    packages: Vec<ReleaseManifest>,
+    packages: Vec<BootstrapPackage>,
     unlock: Unlock,
     publication: HostPublication,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BootstrapPackage {
+    cli: ReleaseManifest,
+    daemon: ReleaseManifest,
+}
+
+struct VerifiedPackage<'a> {
+    cli: VerifiedRelease<'a>,
+    daemon: VerifiedRelease<'a>,
+}
+
+impl BootstrapPackage {
+    fn check_version(&self) -> io::Result<()> {
+        if self.cli.version != self.daemon.version {
+            return Err(invalid("CLI and daemon release versions differ"));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, target: &str) -> io::Result<VerifiedPackage<'_>> {
+        self.check_version()?;
+        Ok(VerifiedPackage {
+            cli: self.cli.verify_artifact(Artifact::Cli, target, None)?,
+            daemon: self.daemon.verify(target, None)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -135,13 +166,16 @@ impl BootstrapPlan {
         publication.validate()?;
         let mut packages = Vec::new();
         for arch in TARGETS {
-            let manifest = match owned_file(&releases.join(arch).join("manifest.json")) {
+            let directory = releases.join(arch);
+            let daemon = match owned_file(&directory.join(DAEMON_MANIFEST)) {
                 Ok(file) => ReleaseManifest::read(file)?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            manifest.verify(arch, None)?;
-            packages.push(manifest);
+            let cli = ReleaseManifest::read(owned_file(&directory.join(CLI_MANIFEST))?)?;
+            let package = BootstrapPackage { cli, daemon };
+            package.verify(arch)?;
+            packages.push(package);
         }
         if packages.is_empty() {
             return Err(io::Error::new(
@@ -166,11 +200,12 @@ impl BootstrapPlan {
             .packages
             .iter()
             .map(|package| {
-                let [major, minor, patch] = package.version;
+                let [major, minor, patch] = package.daemon.version;
                 format!(
-                    "{} {major}.{minor}.{patch} SHA-256 {}",
-                    package.target,
-                    hex::encode(package.sha256)
+                    "{} {major}.{minor}.{patch}\n{CLI_EXECUTABLE} SHA-256 {}\n{DAEMON_EXECUTABLE} SHA-256 {}",
+                    package.daemon.target,
+                    hex::encode(package.cli.sha256),
+                    hex::encode(package.daemon.sha256),
                 )
             })
             .collect::<Vec<_>>()
@@ -201,18 +236,20 @@ impl BootstrapPlan {
         self.publication.validate()?;
         let mut ssh = OpenSsh;
         let arch = probe(&mut ssh, &target)?;
-        let manifest = self
+        let package = self
             .packages
             .iter()
-            .find(|item| item.target == arch)
-            .ok_or_else(|| invalid("the SSH host architecture has no approved release package"))?;
-        let verified = manifest.verify(arch, None)?;
-        let binary = owned_file(&releases.join(arch).join("octoii"))?;
+            .find(|item| item.daemon.target == arch)
+            .ok_or_else(|| invalid("the SSH host architecture has no approved release package"))?
+            .verify(arch)?;
+        let directory = releases.join(arch);
+        let cli = owned_file(&directory.join(CLI_EXECUTABLE))?;
+        let daemon = owned_file(&directory.join(DAEMON_EXECUTABLE))?;
         install_verified(
             &mut ssh,
             &target,
-            &verified,
-            binary,
+            &package,
+            [cli, daemon],
             self.unlock,
             &self.publication,
         )
@@ -280,7 +317,7 @@ impl OpenSsh {
         // The SSH protocol executes a command string on the receiver. Only
         // immutable programs enter it; data travels on encrypted stdin.
         let preamble = "PATH=/usr/bin:/bin\nexport PATH\numask 077\n\
-            unset OCTOII_DAEMON OCTOII_HOME OCTOII_SOCK OCTOII_TOKEN \
+            unset OCTOII_HOME OCTOII_SOCK OCTOII_TOKEN \
             OCTOII_PROC_ID OCTOII_SESSION_ID OCTOII_SIPHON_LOCK";
         let program = format!("{preamble}\n{}", step.program()).replace('\'', "'\\''");
         let command = format!(
@@ -385,15 +422,27 @@ fn probe(ssh: &mut impl SshTransport, target: &SshTarget) -> io::Result<&'static
 fn install_verified(
     ssh: &mut impl SshTransport,
     target: &SshTarget,
-    release: &VerifiedRelease<'_>,
-    binary: impl Read,
+    package: &VerifiedPackage<'_>,
+    [cli, daemon]: [impl Read; 2],
     unlock: Unlock,
     publication: &HostPublication,
 ) -> io::Result<PeerReply> {
-    let binary = release.stage_transfer(binary)?;
-    let manifest = release.manifest();
-    let header = format!("{}\n{}\n", hex::encode(manifest.sha256), manifest.size);
-    ssh.run(target, Step::Upload, &mut header.as_bytes().chain(binary))?;
+    let cli = package.cli.stage_transfer(cli)?;
+    let daemon = package.daemon.stage_transfer(daemon)?;
+    let cli_manifest = package.cli.manifest();
+    let daemon_manifest = package.daemon.manifest();
+    let header = format!(
+        "{}\n{}\n{}\n{}\n",
+        hex::encode(cli_manifest.sha256),
+        cli_manifest.size,
+        hex::encode(daemon_manifest.sha256),
+        daemon_manifest.size,
+    );
+    ssh.run(
+        target,
+        Step::Upload,
+        &mut header.as_bytes().chain(cli).chain(daemon),
+    )?;
 
     let mut key = Zeroizing::new([0u8; 32]);
     rand::rngs::OsRng.fill_bytes(key.as_mut());
@@ -419,7 +468,7 @@ fn install_verified(
     let reply = ssh.run(target, Step::Invite, &mut io::empty())?;
     let enrollment = serde_json::from_slice::<PeerReply>(&reply)
         .map_err(|_| invalid("SSH host did not return a peer invite"))?;
-    if !matches!(&enrollment, PeerReply::Exchange { step: PeerStep::ShareInvite, peer: None, token: Some(token), sas: None } if crate::peer_pairing::is_invite(token).unwrap_or(false))
+    if !matches!(&enrollment, PeerReply::Exchange { step: PeerStep::ShareInvite, peer: None, token: Some(token), sas: None } if crate::peer_mesh::pairing::is_invite(token).unwrap_or(false))
     {
         return Err(invalid(
             "SSH host did not return a signed enrollment invite",
@@ -455,23 +504,47 @@ mod tests {
     use octoii_e2ee::XWingSecretKey;
     use sha2::{Digest, Sha256};
 
-    const BINARY: &[u8] = b"the signed Linux release fixture";
+    const CLI_BINARY: &[u8] = b"the signed Linux CLI fixture";
+    const DAEMON_BINARY: &[u8] = b"the signed Linux resident fixture";
 
-    fn signed_release() -> (SigningKey, ReleaseManifest) {
+    fn signed_release() -> (SigningKey, BootstrapPackage) {
         let key = SigningKey::from_bytes(&[61; 32]);
-        let mut manifest = ReleaseManifest {
-            version: [1, 2, 3],
-            target: TARGETS[0].into(),
-            size: BINARY.len() as u64,
-            sha256: Sha256::digest(BINARY).into(),
-            signature: [[0; 32]; 2],
+        let sign = |artifact, binary: &[u8]| {
+            let mut manifest = ReleaseManifest {
+                version: [1, 2, 3],
+                target: TARGETS[0].into(),
+                size: binary.len() as u64,
+                sha256: Sha256::digest(binary).into(),
+                signature: [[0; 32]; 2],
+            };
+            let transcript = manifest.signed_bytes(artifact).unwrap();
+            manifest
+                .signature
+                .as_flattened_mut()
+                .copy_from_slice(&key.sign(&transcript).to_bytes());
+            manifest
         };
-        let transcript = manifest.signed_bytes().unwrap();
-        manifest
-            .signature
-            .as_flattened_mut()
-            .copy_from_slice(&key.sign(&transcript).to_bytes());
-        (key, manifest)
+        let package = BootstrapPackage {
+            cli: sign(Artifact::Cli, CLI_BINARY),
+            daemon: sign(Artifact::Daemon, DAEMON_BINARY),
+        };
+        (key, package)
+    }
+
+    fn verify_fixture<'a>(
+        key: &SigningKey,
+        package: &'a BootstrapPackage,
+    ) -> io::Result<VerifiedPackage<'a>> {
+        package.check_version()?;
+        let public = key.verifying_key();
+        Ok(VerifiedPackage {
+            cli: package
+                .cli
+                .verify_with(&public, Artifact::Cli, TARGETS[0], None)?,
+            daemon: package
+                .daemon
+                .verify_with(&public, Artifact::Daemon, TARGETS[0], None)?,
+        })
     }
 
     fn invite() -> PeerReply {
@@ -500,7 +573,7 @@ mod tests {
         let agreement = XWingSecretKey::from_seed(&[51; XWingSecretKey::SEED_LEN])
             .unwrap()
             .public_key();
-        crate::peer_pairing::Pairing::new(signer, agreement)
+        crate::peer_mesh::pairing::Pairing::new(signer, agreement)
             .invite(contact, vec![], 1_000)
             .unwrap()
     }
@@ -540,13 +613,15 @@ mod tests {
                     return Ok(b"Linux aarch64\n".to_vec());
                 }
                 Step::Upload => {
-                    let mut lines = bytes.splitn(3, |byte| *byte == b'\n');
-                    assert_eq!(
-                        lines.next().unwrap(),
-                        hex::encode(Sha256::digest(BINARY)).as_bytes()
-                    );
-                    assert_eq!(lines.next().unwrap(), BINARY.len().to_string().as_bytes());
-                    assert_eq!(lines.next().unwrap(), BINARY);
+                    let mut lines = bytes.splitn(5, |byte| *byte == b'\n');
+                    for binary in [CLI_BINARY, DAEMON_BINARY] {
+                        assert_eq!(
+                            lines.next().unwrap(),
+                            hex::encode(Sha256::digest(binary)).as_bytes()
+                        );
+                        assert_eq!(lines.next().unwrap(), binary.len().to_string().as_bytes());
+                    }
+                    assert_eq!(lines.next().unwrap(), [CLI_BINARY, DAEMON_BINARY].concat());
                 }
                 Step::Initialize(_) => {
                     let newline = bytes.iter().position(|&byte| byte == b'\n').unwrap();
@@ -634,11 +709,16 @@ mod tests {
             assert!(!args.last().unwrap().contains("test.invalid"));
             assert!(command.get_envs().next().is_none());
         }
-        assert!(Step::Upload.program().contains("sha256sum < \"$stage\""));
+        assert!(Step::Upload.program().contains(r#"sha256sum < "$1""#));
         assert!(
             Step::Upload
                 .program()
-                .contains("ln -T -- \"$stage\" \"$bin/octoii\"")
+                .contains(r#"ln -L -T -- "$daemon_stage" "$daemon""#)
+        );
+        assert!(
+            Step::Upload
+                .program()
+                .contains(r#"ln -L -T -- "$cli_stage" "$cli""#)
         );
     }
 
@@ -658,10 +738,17 @@ mod tests {
         let restored: BootstrapPlan = postcard::from_bytes(&approved).unwrap();
         let summary = restored.review_summary();
         assert!(summary.contains("ssh://operator@test.invalid:2202"));
-        assert!(summary.contains("aarch64-linux 1.2.3 SHA-256"));
+        assert!(summary.contains("aarch64-linux 1.2.3"));
         assert!(summary.contains("Host name vps-tokyo"));
         assert!(summary.contains("Workspace grant ceiling Auto"));
-        assert!(summary.contains(&hex::encode(plan.packages[0].sha256)));
+        assert!(summary.contains(&format!(
+            "{CLI_EXECUTABLE} SHA-256 {}",
+            hex::encode(plan.packages[0].cli.sha256)
+        )));
+        assert!(summary.contains(&format!(
+            "{DAEMON_EXECUTABLE} SHA-256 {}",
+            hex::encode(plan.packages[0].daemon.sha256)
+        )));
 
         let mut another_target = plan.clone();
         another_target.target = "ssh://operator@test.invalid:2203".into();
@@ -685,7 +772,7 @@ mod tests {
         assert_ne!(postcard::to_stdvec(&raised).unwrap(), approved);
 
         let mut another_package = plan;
-        another_package.packages[0].sha256[0] ^= 1;
+        another_package.packages[0].daemon.sha256[0] ^= 1;
         assert_ne!(postcard::to_stdvec(&another_package).unwrap(), approved);
     }
 
@@ -694,15 +781,15 @@ mod tests {
         let target = SshTarget::parse("ssh://operator@test.invalid:2202").unwrap();
         let (signer, manifest) = signed_release();
         let mut altered = manifest.clone();
-        altered.sha256[0] ^= 1;
-        assert!(
-            altered
-                .verify_with(&signer.verifying_key(), TARGETS[0], None)
-                .is_err()
-        );
-        let release = manifest
-            .verify_with(&signer.verifying_key(), TARGETS[0], None)
-            .unwrap();
+        altered.daemon.sha256[0] ^= 1;
+        assert!(verify_fixture(&signer, &altered).is_err());
+        let mut swapped = manifest.clone();
+        std::mem::swap(&mut swapped.cli, &mut swapped.daemon);
+        assert!(verify_fixture(&signer, &swapped).is_err());
+        let mut mismatched = manifest.clone();
+        mismatched.cli.version[2] += 1;
+        assert!(verify_fixture(&signer, &mismatched).is_err());
+        let release = verify_fixture(&signer, &manifest).unwrap();
         let enrollment = invite();
         let mut fixture = Fixture::new(enrollment.clone());
         let publication = HostPublication::default();
@@ -712,7 +799,7 @@ mod tests {
                 &mut fixture,
                 &target,
                 &release,
-                b"tampered".as_slice(),
+                [CLI_BINARY, b"tampered".as_slice()],
                 Unlock::Systemd,
                 &publication,
             )
@@ -724,7 +811,7 @@ mod tests {
                 &mut fixture,
                 &target,
                 &release,
-                BINARY,
+                [CLI_BINARY, DAEMON_BINARY],
                 Unlock::Systemd,
                 &publication
             )
@@ -753,7 +840,7 @@ mod tests {
                 &mut invalid,
                 &target,
                 &release,
-                BINARY,
+                [CLI_BINARY, DAEMON_BINARY],
                 Unlock::Systemd,
                 &publication
             )
@@ -765,9 +852,7 @@ mod tests {
     fn manual_bootstrap_delivers_the_key_to_init_and_the_unlock_socket() {
         let target = SshTarget::parse("ssh://operator@test.invalid:2202").unwrap();
         let (signer, manifest) = signed_release();
-        let release = manifest
-            .verify_with(&signer.verifying_key(), TARGETS[0], None)
-            .unwrap();
+        let release = verify_fixture(&signer, &manifest).unwrap();
         let enrollment = invite();
         let mut fixture = Fixture::new(enrollment.clone());
         let publication = HostPublication {
@@ -779,7 +864,7 @@ mod tests {
                 &mut fixture,
                 &target,
                 &release,
-                BINARY,
+                [CLI_BINARY, DAEMON_BINARY],
                 Unlock::Manual,
                 &publication
             )
@@ -806,14 +891,16 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn receiver_verifies_sha_before_publishing_the_binary() {
+    fn receiver_verifies_both_payloads_and_preserves_preexisting_executables() {
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let profile = tempfile::tempdir().unwrap();
-        let destination = profile.path().join(".local/bin/octoii");
-        let upload = |expected: &[u8]| {
+        let bin = profile.path().join(".local/bin");
+        let cli = bin.join(CLI_EXECUTABLE);
+        let daemon = bin.join(DAEMON_EXECUTABLE);
+        let upload = |program: &str, expected_daemon: &[u8]| {
             let mut child = Command::new("/bin/sh")
-                .args(["-c", Step::Upload.program()])
+                .args(["-c", program])
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .env("HOME", profile.path())
@@ -823,28 +910,54 @@ mod tests {
                 .spawn()
                 .unwrap();
             let header = format!(
-                "{}\n{}\n",
-                hex::encode(Sha256::digest(expected)),
-                BINARY.len()
+                "{}\n{}\n{}\n{}\n",
+                hex::encode(Sha256::digest(CLI_BINARY)),
+                CLI_BINARY.len(),
+                hex::encode(Sha256::digest(expected_daemon)),
+                DAEMON_BINARY.len(),
             );
-            let mut input = header.as_bytes().chain(BINARY);
-            io::copy(&mut input, &mut child.stdin.take().unwrap()).unwrap();
-            child.wait().unwrap().success()
+            let mut input = header.as_bytes().chain(CLI_BINARY).chain(DAEMON_BINARY);
+            let written = io::copy(&mut input, &mut child.stdin.take().unwrap());
+            let success = child.wait().unwrap().success();
+            if success {
+                written.unwrap();
+            }
+            success
         };
-        assert!(!upload(b"a different digest"));
-        assert!(!destination.exists());
+        let receiver = Step::Upload.program();
+        assert!(!upload(receiver, b"a different digest"));
+        assert!(!cli.exists() && !daemon.exists());
 
         let existing = profile.path().join(".octoii");
         fs::create_dir(&existing).unwrap();
         fs::set_permissions(&existing, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(existing.join("identity"), b"existing identity").unwrap();
-        assert!(!upload(BINARY));
-        assert!(!destination.exists());
+        assert!(!upload(receiver, DAEMON_BINARY));
+        assert!(!cli.exists() && !daemon.exists());
         fs::remove_dir_all(existing).unwrap();
 
-        assert!(upload(BINARY));
-        assert_eq!(fs::read(&destination).unwrap(), BINARY);
-        assert!(!upload(BINARY));
-        assert_eq!(fs::read(&destination).unwrap(), BINARY);
+        let competing_cli = receiver.replace(
+            r#"ln -L -T -- "$cli_stage" "$cli""#,
+            r#"printf 'competing CLI' > "$cli"
+ln -L -T -- "$cli_stage" "$cli""#,
+        );
+        assert!(!upload(&competing_cli, DAEMON_BINARY));
+        assert!(!daemon.exists());
+        assert_eq!(fs::read(&cli).unwrap(), b"competing CLI");
+        fs::remove_file(&cli).unwrap();
+
+        let overwritten_stage = receiver.replace(
+            r#"ln -L -T -- "$daemon_stage" "$daemon""#,
+            r#"mv -- "$stage/daemon" "$stage/original"
+printf 'wrong staged bytes' > "$stage/daemon"
+ln -L -T -- "$daemon_stage" "$daemon"
+rm -- "$stage/original""#,
+        );
+        assert!(upload(&overwritten_stage, DAEMON_BINARY));
+        assert_eq!(fs::read(&cli).unwrap(), CLI_BINARY);
+        assert_eq!(fs::read(&daemon).unwrap(), DAEMON_BINARY);
+        assert!(!upload(receiver, DAEMON_BINARY));
+        assert_eq!(fs::read(&cli).unwrap(), CLI_BINARY);
+        assert_eq!(fs::read(&daemon).unwrap(), DAEMON_BINARY);
     }
 }

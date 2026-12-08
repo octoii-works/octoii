@@ -1,5 +1,7 @@
 //! Peer operations use the same authenticated syscall channel as the resident.
 
+use std::io;
+
 use serde::{Deserialize, Serialize};
 
 use octoii_core::{AccessMode, HostId, HostProfile, ProcHost, WorkspaceId};
@@ -91,4 +93,40 @@ pub enum PeerStep {
     ConfirmPeer,
     ShareReceipt,
     Enrolled,
+}
+
+pub const HOST_PUBLICATION_FILE: &str = "host-publication.json";
+pub const MAX_HOST_PUBLICATION_BYTES: u64 = 512;
+
+/// Optional public Host name and workspace grant ceiling provisioned at enrollment.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostPublication {
+    pub name: Option<String>,
+    pub ceiling: Option<AccessMode>,
+}
+
+impl HostPublication {
+    pub fn validate(&self) -> io::Result<()> {
+        if self
+            .name
+            .as_deref()
+            .is_some_and(|name| !HostProfile::valid_name(name))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Host name must be 1–63 ASCII letters, digits, hyphens or underscores and start with a letter or digit",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn apply(&self, profile: &mut HostProfile) {
+        if let Some(name) = &self.name {
+            profile.name.clone_from(name);
+        }
+        if let Some(ceiling) = self.ceiling {
+            profile.ceiling = ceiling;
+        }
+    }
 }

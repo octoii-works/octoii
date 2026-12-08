@@ -2,7 +2,6 @@ use clap::{Args, Subcommand};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 #[cfg(target_os = "linux")]
@@ -20,24 +19,14 @@ pub(crate) fn stage_linux_service_key(directory: &Path, key: &[u8; 32]) -> io::R
 
 #[derive(Args)]
 pub(crate) struct DaemonArgs {
-    /// Relay URL for the authenticated exec tunnel. May be repeated.
-    #[arg(long, value_name = "URL")]
-    exec_relay: Vec<String>,
-    /// Keep authenticated exec traffic off network relays.
-    #[arg(long, conflicts_with = "exec_relay")]
-    no_relay: bool,
-    /// Publish this direct endpoint in the signed Host contact.
-    #[arg(long, value_name = "HOST:PORT", value_parser = clap::builder::NonEmptyStringValueParser::new())]
-    pin_endpoint: Option<String>,
-    #[cfg(target_os = "linux")]
-    #[arg(long, hide = true)]
-    systemd_credential: bool,
     #[command(subcommand)]
-    command: Option<DaemonCommand>,
+    command: DaemonCommand,
 }
 
 #[derive(Subcommand)]
 enum DaemonCommand {
+    Start,
+    Stop,
     Status,
     #[cfg(target_os = "macos")]
     Install,
@@ -62,37 +51,18 @@ enum DaemonCommand {
 
 impl DaemonArgs {
     pub(crate) async fn run(self, directory: &Path) -> crate::Result<()> {
-        if self.pin_endpoint.is_some() && self.command.is_some() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--pin-endpoint is a daemon startup option",
-            )
-            .into());
+        if !matches!(&self.command, DaemonCommand::Status) && crate::config::managed_invocation() {
+            return Err(octoii_core::GateError::Unauthorized.into());
         }
         match self.command {
-            None => {
-                #[cfg(target_os = "linux")]
-                let (_bootstrap, credentials) =
-                    unlock::prepare(directory, self.systemd_credential).await?;
+            DaemonCommand::Start => start(directory).await?,
+            DaemonCommand::Stop => {
                 #[cfg(target_os = "macos")]
-                let credentials = crate::credentials::OsCredentialStore::selected();
-                let profile =
-                    octoii_runtime::LocalProfile::open(directory, Arc::new(credentials)).await?;
-                let relays = if self.no_relay {
-                    Vec::new()
-                } else {
-                    self.exec_relay
-                        .iter()
-                        .map(|url| url.parse())
-                        .collect::<Result<_, _>>()?
-                };
-                octoii_daemon::Daemon::new(profile)
-                    .with_exec_relays(relays)
-                    .with_publish_pin(self.pin_endpoint)
-                    .run()
-                    .await?;
+                crate::launchd::stop(directory)?;
+                #[cfg(target_os = "linux")]
+                systemd::stop(directory)?;
             }
-            Some(DaemonCommand::Status) => {
+            DaemonCommand::Status => {
                 match tokio::net::UnixStream::connect(
                     directory.join(octoii_protocol::rpc::SOCKET_NAME),
                 )
@@ -155,18 +125,33 @@ impl DaemonArgs {
                 systemd::status(directory)?;
             }
             #[cfg(target_os = "macos")]
-            Some(DaemonCommand::Install) => {
+            DaemonCommand::Install => {
+                use octoii_runtime::profile::{
+                    CredentialStore,
+                    keychain::{ClientKind, read_host_identity},
+                };
+
+                read_host_identity(directory)?;
                 let credentials = crate::credentials::OsCredentialStore::selected();
-                octoii_runtime::LocalProfile::open(directory, Arc::new(credentials)).await?;
+                if !credentials
+                    .load(ClientKind::Cli.slot(directory))?
+                    .is_some_and(|token| token.with(|bytes| bytes.len() == 32))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "profile lacks a valid CLI provisioning record",
+                    )
+                    .into());
+                }
                 crate::launchd::install(directory, &launcher()?)?;
             }
             #[cfg(target_os = "macos")]
-            Some(DaemonCommand::Uninstall) => crate::launchd::uninstall()?,
+            DaemonCommand::Uninstall => crate::launchd::uninstall()?,
             #[cfg(target_os = "linux")]
-            Some(DaemonCommand::Install {
+            DaemonCommand::Install {
                 manual_unlock,
                 unlock_key_stdin,
-            }) => {
+            } => {
                 use octoii_runtime::profile::linux;
                 linux::check_encrypted_profile(directory)?;
                 let key = (!manual_unlock)
@@ -180,9 +165,9 @@ impl DaemonArgs {
                 systemd::install(directory, &launcher()?, sealed.as_deref())?;
             }
             #[cfg(target_os = "linux")]
-            Some(DaemonCommand::Uninstall) => systemd::uninstall(directory)?,
+            DaemonCommand::Uninstall => systemd::uninstall(directory)?,
             #[cfg(target_os = "linux")]
-            Some(DaemonCommand::Unlock { unlock_key_stdin }) => {
+            DaemonCommand::Unlock { unlock_key_stdin } => {
                 unlock::submit(directory, unlock_key_stdin).await?
             }
         }
@@ -190,10 +175,32 @@ impl DaemonArgs {
     }
 }
 
+pub(crate) async fn start(directory: &Path) -> crate::Result<()> {
+    #[cfg(target_os = "macos")]
+    if crate::launchd::start(directory)? {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if systemd::start(directory)? {
+        return Ok(());
+    }
+
+    match crate::commands::ensure_started(directory, &launcher()?).await {
+        Ok(_) => Ok(()),
+        #[cfg(target_os = "linux")]
+        Err(error)
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && unlock::waiting(directory).await =>
+        {
+            println!("Daemon waiting for unlock");
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(crate) fn launcher() -> io::Result<PathBuf> {
-    std::env::var_os("OCTOII_DAEMON")
-        .map(PathBuf::from)
-        .map_or_else(std::env::current_exe, Ok)
+    Ok(std::env::current_exe()?.with_file_name(octoii_protocol::release::DAEMON_EXECUTABLE))
 }
 
 #[cfg(test)]
@@ -203,32 +210,11 @@ mod tests {
     use crate::Cli;
 
     #[test]
-    fn daemon_no_relay_conflicts_with_relay_urls() {
-        assert!(Cli::try_parse_from(["octoii", "daemon", "--no-relay"]).is_ok());
-        assert!(
-            Cli::try_parse_from([
-                "octoii",
-                "daemon",
-                "--no-relay",
-                "--exec-relay",
-                "https://relay.invalid"
-            ])
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn daemon_accepts_a_direct_contact_pin_alongside_no_relay() {
-        assert!(
-            Cli::try_parse_from([
-                "octoii",
-                "daemon",
-                "--no-relay",
-                "--pin-endpoint",
-                "host.test:4242",
-            ])
-            .is_ok()
-        );
-        assert!(Cli::try_parse_from(["octoii", "daemon", "--pin-endpoint", ""]).is_err());
+    fn daemon_subcommand_requires_a_lifecycle_action() {
+        for action in ["start", "stop", "status"] {
+            assert!(Cli::try_parse_from(["octoii", "daemon", action]).is_ok());
+        }
+        assert!(Cli::try_parse_from(["octoii", "daemon"]).is_err());
+        assert!(Cli::try_parse_from(["octoii", "daemon", "--no-relay"]).is_err());
     }
 }

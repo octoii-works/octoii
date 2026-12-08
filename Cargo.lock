@@ -3594,12 +3594,13 @@ dependencies = [
  "octoii-ai",
  "octoii-client",
  "octoii-core",
- "octoii-daemon",
  "octoii-e2ee",
  "octoii-protocol",
  "octoii-runtime",
  "octoii-term",
+ "octoii-wire",
  "plist",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "tempfile",
@@ -3618,8 +3619,7 @@ dependencies = [
  "octoii-core",
  "octoii-protocol",
  "octoii-storage",
- "postcard",
- "serde",
+ "octoii-wire",
  "thiserror 2.0.21",
  "tokio",
  "zeroize",
@@ -3650,6 +3650,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "bytes",
+ "clap",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
@@ -3675,6 +3676,7 @@ dependencies = [
  "octoii-storage",
  "octoii-term",
  "octoii-tunnel",
+ "octoii-wire",
  "png",
  "postcard",
  "rand 0.8.8",
@@ -3689,6 +3691,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "zeroize",
 ]
@@ -3958,6 +3961,19 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "octoii-wire"
+version = "0.0.1"
+dependencies = [
+ "octoii-core",
+ "octoii-protocol",
+ "octoii-storage",
+ "postcard",
+ "serde",
+ "tokio",
  "zeroize",
 ]
 

@@ -353,8 +353,8 @@ mod tests {
     async fn composer_delivers_to_the_watched_generation_and_accepts_only_a_queued_receipt() {
         use octoii_core::ProcId;
         use {
-            octoii_client::transport::{read_frame, write_frame},
             octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
+            octoii_wire::framing::{read_frame, write_frame},
         };
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();
@@ -414,8 +414,8 @@ mod tests {
             SessionId, WorkMode,
         };
         use {
-            octoii_client::transport::{read_frame, write_frame},
             octoii_protocol::rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest},
+            octoii_wire::framing::{read_frame, write_frame},
         };
 
         let directory = tempfile::tempdir_in("/tmp").unwrap();

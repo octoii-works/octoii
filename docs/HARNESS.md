@@ -63,7 +63,9 @@ Profile scripts declare shortcuts, picker data, and schedules through the genera
 
 ## Signed headless releases
 
-Place each package at `<profile>/releases/<arch>-<os>/octoii` with its signed `manifest.json`. The release build links the SHA-256-pinned Siphon archive supplied through `OCTOII_STATIC_SIPHON_ARCHIVE` and `OCTOII_STATIC_SIPHON_SHA256`. `OCTOII_BUILD_RELEASE_VERSION` sets the version reported by that executable. Use `tools/sign_release.swift` on the signing host to sign the built binary with the publisher key in its Keychain. The verifier contains the matching public key.
+Place each resident release at `<profile>/releases/<arch>-<os>/octoii-daemon` with its signed `daemon-manifest.json`. First-time SSH provisioning also requires `octoii` and `cli-manifest.json` in the same directory, signed for the same version and target. Use `tools/sign_release.swift` on the signing host to sign each executable under its packaged basename. The verifier binds that basename and contains the publisher public key.
+
+Build and install both sibling executables together. Set `OCTOII_STATIC_SIPHON_ARCHIVE` and `OCTOII_STATIC_SIPHON_SHA256` for releases that embed the pinned Siphon archive. Set `OCTOII_BUILD_RELEASE_VERSION` consistently when building both executables. For CLI-only integration runs, build the sibling first with `cargo build -p octoii-daemon --bin octoii-daemon` and then run `cargo test -p octoii-cli`.
 
 On Linux, `octoii peer bootstrap ssh://user@host --name vps --ceiling full` checks the signed package before sending any binary bytes over strict host-key-verified SSH. It returns a signed SAS enrollment invitation. The named ceiling limits future workspace grants. It grants no workspace on its own. Systemd user-scoped encrypted credentials require systemd 256 or later. The manual-unlock mode leaves the daemon locked after a restart until an operator unlocks it.
 

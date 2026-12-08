@@ -1,6 +1,6 @@
 """Exercise the released CLI against two disposable direct-only Linux Hosts.
 
-Run with a Linux Octoii binary linked to the pinned Siphon archive, and an
+Run with sibling Linux octoii and octoii-daemon binaries, a daemon linked to the pinned Siphon archive, and an
 ARM64 or AMD64 image containing system Chromium, systemd 256+, Python 3,
 b3sum and a non-root fixture user. Set --docker-host to a disposable endpoint.
 """
@@ -23,6 +23,7 @@ FRAME_PORT = 8911
 DIRECTORY = "/home/fixture"
 PROFILE = f"{DIRECTORY}/profile"
 BINARY = f"{DIRECTORY}/octoii"
+DAEMON = f"{DIRECTORY}/octoii-daemon"
 WORKSPACE = f"{DIRECTORY}/workspace"
 TIMEOUT = 25
 
@@ -188,8 +189,8 @@ class Node:
         self.cli("init", "--unlock-key-stdin", input_bytes=key)
         self.run(
             "sh", "-c",
-            'export RUST_LOG=octoii_daemon=debug; exec "$1" --data-dir "$2" daemon --no-relay > "$3" 2>&1',
-            "start-daemon", BINARY, PROFILE, f"{DIRECTORY}/daemon.log", detached=True,
+            'export RUST_LOG=octoii_daemon=debug; exec "$1" serve --data-dir "$2" --no-relay > "$3" 2>&1',
+            "start-daemon", DAEMON, PROFILE, f"{DIRECTORY}/daemon.log", detached=True,
         )
 
         def unlock():
@@ -362,6 +363,9 @@ def main():
         help="Permit Chromium to establish its own namespace sandbox inside the disposable VM",
     )
     args = parser.parse_args()
+    sibling_daemon = args.binary.with_name("octoii-daemon")
+    if not sibling_daemon.is_file():
+        parser.error(f"missing sibling resident executable {sibling_daemon}")
     docker = Docker(args.docker_host)
     prefix = f"octoii-browser-e2e-{secrets.token_hex(5)}"
     with contextlib.ExitStack() as cleanup:
@@ -380,6 +384,7 @@ def main():
             )
             cleanup.callback(docker.run, "rm", "--force", "--volumes", name)
             docker.copy(args.binary, name, BINARY)
+            docker.copy(sibling_daemon, name, DAEMON)
             docker.copy(pathlib.Path(__file__).resolve(), name, f"{DIRECTORY}/fixture.py")
             nodes.append(Node(docker, name))
         engine = nodes[1].run("chromium", "--version").stdout.decode().strip()

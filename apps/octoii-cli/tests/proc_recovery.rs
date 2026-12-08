@@ -14,11 +14,11 @@ use tokio::time::{sleep, timeout};
 use {
     octoii_client::client::{OctoiiClient, RpcClientError},
     octoii_client::scoped_reader::ScopedReader,
-    octoii_client::transport::{read_frame, write_frame},
     octoii_protocol::rpc::{
         RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME,
     },
-    octoii_protocol::window::TerminalTarget,
+    octoii_protocol::{release::DAEMON_EXECUTABLE, window::TerminalTarget},
+    octoii_wire::framing::{read_frame, write_frame},
 };
 use {
     octoii_core::schedule::{
@@ -34,6 +34,52 @@ use {
 
 const CLI: &str = env!("CARGO_BIN_EXE_octoii");
 const WAIT: Duration = Duration::from_secs(20);
+#[cfg(target_os = "linux")]
+const FIXTURE_KEY: &[u8] = b"c361c361c361c361c361c361c361c361c361c361c361c361c361c361c361c361\n";
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn initialized_profile_keeps_its_identity_and_refuses_a_different_bearer() {
+    let profile = Profile::initialize().await;
+    let files = [
+        "identity",
+        "authority",
+        "proc-client.v1",
+        "proc-host.v1",
+        "host-identity.v1",
+    ];
+    let before = files.map(|name| fs::read(profile.directory.join(name)).unwrap());
+    for length in [31, 32, 33] {
+        let mut child = profile
+            .command(Path::new(CLI).with_file_name(DAEMON_EXECUTABLE))
+            .arg(octoii_protocol::release::INIT_PROFILE_ENTRY)
+            .arg("--data-dir")
+            .arg(&profile.directory)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(&[0xe4; 33][..length])
+            .await
+            .unwrap();
+        assert!(
+            !timeout(WAIT, child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+    profile.run(&["init"]).await;
+    assert_eq!(
+        before,
+        files.map(|name| fs::read(profile.directory.join(name)).unwrap())
+    );
+}
 
 #[tokio::test]
 async fn memory_and_schedule_commands_use_the_resident_store() {
@@ -181,8 +227,14 @@ impl Profile {
             workspace,
         };
         #[cfg(target_os = "macos")]
-        profile.create_test_keychain().await;
-        profile.run(&["init"]).await;
+        {
+            profile.create_test_keychain().await;
+            profile.run(&["init"]).await;
+        }
+        #[cfg(target_os = "linux")]
+        profile
+            .run_with_fixture_key(&["init", "--unlock-key-stdin"])
+            .await;
         profile
     }
 
@@ -247,13 +299,71 @@ impl Profile {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    async fn daemon(&self) -> Child {
+    #[cfg(target_os = "linux")]
+    async fn run_with_fixture_key(&self, args: &[&str]) {
         let mut child = self
             .cli()
-            .arg("daemon")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(FIXTURE_KEY)
+            .await
+            .unwrap();
+        let output = timeout(WAIT, child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "fixture command {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    async fn daemon(&self) -> Child {
+        let executable = Path::new(CLI).with_file_name(DAEMON_EXECUTABLE);
+        assert!(
+            executable.is_file(),
+            "missing sibling daemon {}; build with cargo build -p octoii-daemon --bin octoii-daemon before package-only tests",
+            executable.display()
+        );
+        let mut launcher = self.command(executable);
+        if let Some(lock) = std::env::var_os("OCTOII_SIPHON_LOCK") {
+            launcher.env("OCTOII_SIPHON_LOCK", lock);
+        }
+        let mut child = launcher
+            .arg("serve")
+            .arg("--data-dir")
+            .arg(&self.directory)
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            let unlock = self
+                .directory
+                .join(octoii_protocol::release::LINUX_UNLOCK_SOCKET);
+            timeout(WAIT, async {
+                while UnixStream::connect(&unlock).await.is_err() {
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "daemon exited before unlock"
+                    );
+                    sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            self.run_with_fixture_key(&["daemon", "unlock", "--unlock-key-stdin"])
+                .await;
+        }
         timeout(WAIT, async {
             loop {
                 assert!(

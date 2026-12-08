@@ -22,7 +22,9 @@ use octoii_storage::{
 };
 use zeroize::Zeroizing;
 
-use crate::{projection::read_session, wire_storage::volume_cursor};
+use octoii_wire::{records, wire_storage::volume_cursor};
+
+use crate::projection::read_session;
 
 const MAX_GRANT_BYTES: u64 = 3 * 1024 * 1024;
 const ENTRY_TAIL: usize = 128;
@@ -150,7 +152,7 @@ impl ScopedReader {
         let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
             return Ok(WindowSnapshot::default());
         };
-        let sessions = crate::records::CATALOG_SESSION_INDEX.decode(&sessions)?;
+        let sessions = records::CATALOG_SESSION_INDEX.decode(&sessions)?;
         let mut snapshot = WindowSnapshot::default();
         for id in sessions {
             let target = ScopedVolume::Session(id.0);

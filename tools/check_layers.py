@@ -10,7 +10,10 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
-IOS_LIBRARIES = ("octoii-core", "octoii-protocol", "octoii-storage", "octoii-client", "octoii-runtime")
+IOS_LIBRARIES = (
+    "octoii-core", "octoii-protocol", "octoii-storage", "octoii-wire", "octoii-client",
+    "octoii-runtime",
+)
 CORE_PACKAGES = {"octoii-core"}
 HOST_PACKAGES = {"octoii-cli", "octoii-daemon"}
 ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell"}
@@ -255,18 +258,78 @@ def check_harness_syscalls(errors):
 
 
 def check_ambient_clock(errors):
-    paths = [
+    portable = [
         *(ROOT / "crates/octoii-core/src").rglob("*.rs"),
         *(ROOT / "crates/octoii-protocol/src").rglob("*.rs"),
     ]
-    for path in sorted(paths):
-        source = path.read_text(encoding="utf-8")
-        for call in AMBIENT_TIME.finditer(rust_code(source)):
+    sources = [(path, rust_code(path.read_text(encoding="utf-8"))) for path in portable]
+    sources.extend(daemon_production_sources())
+    for path, source in sorted(sources):
+        for call in AMBIENT_TIME.finditer(source):
             line = source.count("\n", 0, call.start()) + 1
             errors.append(
                 f"{path.relative_to(ROOT)}:{line} uses ambient time ({call.group().strip()}). "
                 "Pass an explicit timestamp or clock from the host boundary."
             )
+
+
+TEST_MODULE = re.compile(
+    r"#\s*\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\s*,[^\n]*\))\s*\)\s*\]\s*"
+    r"(?:pub\s*(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])"
+)
+
+
+def daemon_production_sources():
+    root = ROOT / "crates/octoii-daemon/src"
+    sources = {path: rust_code(path.read_text(encoding="utf-8")) for path in root.rglob("*.rs")}
+    test_paths = set()
+    for path, source in sources.items():
+        base = path.parent if path.name in {"lib.rs", "main.rs", "mod.rs"} else path.with_suffix("")
+        for test in TEST_MODULE.finditer(source):
+            if test.group(2) == ";":
+                module = base / test.group(1)
+                test_paths.add(module)
+                test_paths.add(module.with_suffix(".rs"))
+
+    for path, source in sources.items():
+        if path in test_paths or any(parent in test_paths for parent in path.parents):
+            continue
+        chunks = []
+        start = 0
+        for test in TEST_MODULE.finditer(source):
+            if test.start() < start or test.group(2) != "{":
+                continue
+            depth = 1
+            for brace in re.finditer(r"[{}]", source[test.end():]):
+                depth += 1 if brace.group() == "{" else -1
+                if depth == 0:
+                    end = test.end() + brace.end()
+                    break
+            else:
+                end = len(source)
+            chunks.append(source[start:test.start()])
+            chunks.append(re.sub(r"[^\n]", " ", source[test.start():end]))
+            start = end
+        chunks.append(source[start:])
+        yield path, "".join(chunks)
+
+
+def check_daemon_file_lengths(errors):
+    for path, source in daemon_production_sources():
+        if sum(bool(line.strip()) for line in source.splitlines()) > 1200:
+            errors.append(f"{path.relative_to(ROOT)} exceeds 1200 production source lines.")
+
+
+def check_daemon_ownership(errors):
+    resident_root_lock = re.compile(
+        r"(?:Rc|Arc)\s*<\s*(?:\w+::)*(?:Mutex|RwLock)\s*<\s*"
+        r"(?:State|ExecContext|ExecFields|ProcManager)\b"
+        r"|\bWeak\s*<\s*(?:\w+::)*(?:ProcManager|WindowService)\b"
+    )
+    for path, source in daemon_production_sources():
+        for match in resident_root_lock.finditer(source):
+            line = source.count("\n", 0, match.start()) + 1
+            errors.append(f"{path.relative_to(ROOT)}:{line} retains a coarse resident lock or service back-edge.")
 
 
 def check_versioned_persistence(errors):
@@ -335,6 +398,14 @@ def check_graphs(errors):
     reject(errors, "client production graph", client & {
         "octoii-daemon", "octoii-runtime", "octoii-ui", "octoii-script",
     })
+    wire = tree("all", ("octoii-wire",), features=("--all-features",))
+    reject(errors, "wire production graph", {
+        name for name in wire if name.startswith("octoii-") and name not in {
+            "octoii-wire", "octoii-core", "octoii-protocol", "octoii-storage", "octoii-e2ee",
+        }
+    })
+    daemon = tree("all", ("octoii-daemon",), features=("--all-features",))
+    reject(errors, "daemon production graph", daemon & {"octoii-client", "octoii-host", "octoii-ui"})
     for target, features in ((MACOS, ()), (IOS, ("--all-features",))):
         # The AI provider's TLS library uses system certificate verification.
         # Application credential custody can only enter through os-keychain.
@@ -384,7 +455,9 @@ def check_graphs(errors):
             and name not in {"octoii-exec-proto", "octoii-sandbox", "octoii-e2ee"})
     })
     cli_runtime = tree(MACOS, ("octoii-cli",), features=("--all-features",))
-    reject(errors, "CLI archived UI dependencies", cli_runtime & ARCHIVED_PACKAGES)
+    reject(errors, "CLI production graph", cli_runtime & (ARCHIVED_PACKAGES | {
+        "octoii-daemon", "octoii-script",
+    }))
 
     cli = tree(MACOS, ("octoii-cli",), features=("--all-features",))
     reject(errors, "CLI terminal graph", cli & {"portable-pty", "vt100"})
@@ -431,8 +504,10 @@ def main():
         check_engine_pins(errors, packages, check_private=bool(private_packages) and not args.slice3_exit)
         check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
         check_ambient_clock(errors)
+        check_daemon_file_lengths(errors)
+        check_daemon_ownership(errors)
         check_versioned_persistence(errors)
-        check_no_path_attrs(errors, ("octoii-sandbox", "siphon-sdk"))
+        check_no_path_attrs(errors, ("octoii-sandbox", "siphon-sdk", "octoii-daemon"))
         check_no_raw_link_ffi(errors, (
             "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime",
         ))

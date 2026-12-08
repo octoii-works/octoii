@@ -10,15 +10,15 @@ use tokio::{
     time::{sleep, timeout},
 };
 use {
-    octoii_client::transport::{read_frame, write_frame},
-    octoii_protocol::rpc::{EntryFrame, RpcCall, RpcFrame, RpcRequest},
-};
-use {
     octoii_core::{
         AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry,
         ProcId, ProcKind, ProcRecord, ProcState, RunId, SendReceipt, SessionId, WorkMode,
     },
     octoii_protocol::syscall::{Syscall, SyscallReply},
+};
+use {
+    octoii_protocol::rpc::{EntryFrame, RpcCall, RpcFrame, RpcRequest},
+    octoii_wire::framing::{read_frame, write_frame},
 };
 
 const CLI: &str = env!("CARGO_BIN_EXE_octoii");

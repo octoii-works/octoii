@@ -2,9 +2,8 @@
 
 use crate::error::DaemonError;
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
-    rc::{Rc, Weak},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
@@ -15,58 +14,61 @@ use octoii_core::{
 use octoii_protocol::rpc::EntryFrame;
 use tokio::sync::broadcast::{self, error::RecvError};
 
-use crate::manager::{ProcManager, drivers::MAX_RUN_BYTES};
+use crate::exec::{ProcManager, drivers::MAX_RUN_BYTES};
 
 const QUEUE_CAPACITY: usize = 64;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Default)]
-pub(crate) struct EventHub(BTreeMap<ProcInstance, Weak<Source>>);
+#[derive(Clone, Default)]
+pub(crate) struct EventHub(Arc<Mutex<BTreeMap<ProcInstance, Weak<Source>>>>);
 
 impl EventHub {
-    fn get(&mut self, target: ProcInstance) -> Rc<Source> {
-        if let Some(source) = self.0.get(&target).and_then(Weak::upgrade) {
+    fn get(&self, target: ProcInstance) -> Arc<Source> {
+        let mut sources = self.0.lock().expect("event hub sources");
+        if let Some(source) = sources.get(&target).and_then(Weak::upgrade) {
             return source;
         }
-        self.0.retain(|_, source| source.strong_count() != 0);
-        let source = Rc::new(Source {
+        sources.retain(|_, source| source.strong_count() != 0);
+        let source = Arc::new(Source {
             updates: broadcast::channel(QUEUE_CAPACITY).0,
-            active: RefCell::new(None),
+            active: Mutex::new(None),
         });
-        self.0.insert(target, Rc::downgrade(&source));
+        sources.insert(target, Arc::downgrade(&source));
         source
     }
 
     pub(crate) fn start(
-        &mut self,
+        &self,
         target: ProcInstance,
         dispatch: DispatchId,
         cancellable: bool,
     ) -> LiveRun {
         let source = self.get(target);
-        *source.active.borrow_mut() = Some(Active {
-            dispatch,
-            cancellable,
-            projection: Some(EntryProjection::default()),
-            remaining: MAX_RUN_BYTES,
-        });
-        if cancellable {
-            let _ = source.updates.send(Update::TurnChanged);
-        }
+        let lease = source.start(dispatch, cancellable);
         LiveRun {
-            publisher: Publisher { source, dispatch },
+            publisher: Publisher {
+                source,
+                dispatch,
+                lease,
+            },
             committed: false,
         }
     }
 
     pub(crate) fn publish_checkpoint(&self, target: ProcInstance) {
-        if let Some(source) = self.0.get(&target).and_then(Weak::upgrade) {
+        let source = self
+            .0
+            .lock()
+            .expect("event hub sources")
+            .get(&target)
+            .and_then(Weak::upgrade);
+        if let Some(source) = source {
             let _ = source.updates.send(Update::Committed);
         }
     }
 
     pub(crate) fn subscribe(
-        &mut self,
+        &self,
         principal: CallerPrincipal,
         target: ProcInstance,
         after: Option<u64>,
@@ -94,7 +96,7 @@ impl EventHub {
 
 #[derive(Clone)]
 enum Update {
-    Live(Rc<EntryDelta>),
+    Live(Arc<EntryDelta>),
     TurnChanged,
     Committed,
     Reset,
@@ -102,20 +104,46 @@ enum Update {
 
 struct Source {
     updates: broadcast::Sender<Update>,
-    active: RefCell<Option<Active>>,
+    active: Mutex<Option<Active>>,
 }
 
 struct Active {
     dispatch: DispatchId,
+    lease: Arc<()>,
     cancellable: bool,
     projection: Option<EntryProjection>,
     remaining: usize,
 }
 
 impl Source {
+    fn start(&self, dispatch: DispatchId, cancellable: bool) -> Arc<()> {
+        let lease = Arc::new(());
+        let mut active = self.active.lock().expect("live entry source");
+        *active = Some(Active {
+            dispatch,
+            lease: lease.clone(),
+            cancellable,
+            projection: Some(EntryProjection::default()),
+            remaining: MAX_RUN_BYTES,
+        });
+        if cancellable {
+            let _ = self.updates.send(Update::TurnChanged);
+        }
+        lease
+    }
+
+    fn active_turn(&self) -> Option<DispatchId> {
+        self.active
+            .lock()
+            .expect("live entry source")
+            .as_ref()
+            .filter(|turn| turn.cancellable)
+            .map(|turn| turn.dispatch)
+    }
+
     fn subscribe(&self) -> (broadcast::Receiver<Update>, VecDeque<EntryDelta>) {
+        let active = self.active.lock().expect("live entry source");
         let updates = self.updates.subscribe();
-        let active = self.active.borrow();
         let snapshot = active
             .as_ref()
             .and_then(|active| active.projection.as_ref())
@@ -132,24 +160,24 @@ impl Source {
         (updates, snapshot)
     }
 
-    fn finish(&self, dispatch: DispatchId, entries: &[ProcEntry], committed: bool) {
-        let mut active = self.active.borrow_mut();
+    fn finish(&self, lease: &Arc<()>, entries: &[ProcEntry], committed: bool) {
+        let keys: BTreeSet<_> = entries.iter().map(|item| &item.key).collect();
+        let mut active = self.active.lock().expect("live entry source");
         if active
             .as_ref()
-            .is_none_or(|active| active.dispatch != dispatch)
+            .is_none_or(|active| !Arc::ptr_eq(lease, &active.lease))
         {
             return;
         }
-        let active = active.take().expect("checked dispatch");
-        let keys: BTreeSet<_> = entries.iter().map(|item| &item.key).collect();
-        if active
+        let finished = active.take().expect("checked dispatch");
+        if finished
             .projection
             .is_some_and(|projection| projection.entries().any(|item| !keys.contains(&item.key)))
         {
             let _ = self.updates.send(Update::Reset);
         } else if committed {
             let _ = self.updates.send(Update::Committed);
-        } else if active.cancellable {
+        } else if finished.cancellable {
             let _ = self.updates.send(Update::TurnChanged);
         }
     }
@@ -169,7 +197,7 @@ impl LiveRun {
         self.committed = true;
         self.publisher
             .source
-            .finish(self.publisher.dispatch, entries, true);
+            .finish(&self.publisher.lease, entries, true);
     }
 }
 
@@ -178,15 +206,16 @@ impl Drop for LiveRun {
         if !self.committed {
             self.publisher
                 .source
-                .finish(self.publisher.dispatch, &[], false);
+                .finish(&self.publisher.lease, &[], false);
         }
     }
 }
 
 #[derive(Clone)]
 pub(crate) struct Publisher {
-    source: Rc<Source>,
+    source: Arc<Source>,
     dispatch: DispatchId,
+    lease: Arc<()>,
 }
 
 impl Publisher {
@@ -194,24 +223,23 @@ impl Publisher {
         let Some(delta) = delta.filter(|delta| delta.dispatch_id == Some(self.dispatch)) else {
             return;
         };
-        let mut active = self.source.active.borrow_mut();
+        let size = postcard::experimental::serialized_size(&delta).ok();
+        let mut active = self.source.active.lock().expect("live entry source");
         let Some(active) = active
             .as_mut()
-            .filter(|active| active.dispatch == self.dispatch)
+            .filter(|active| Arc::ptr_eq(&self.lease, &active.lease))
         else {
             return;
         };
         let Some(projection) = &mut active.projection else {
             return;
         };
-        let remaining = postcard::experimental::serialized_size(&delta)
-            .ok()
-            .and_then(|size| active.remaining.checked_sub(size));
+        let remaining = size.and_then(|size| active.remaining.checked_sub(size));
         if let Some(remaining) = remaining {
             match projection.apply_live(delta.clone()) {
                 EntryApply::Updated => {
                     active.remaining = remaining;
-                    let _ = self.source.updates.send(Update::Live(Rc::new(delta)));
+                    let _ = self.source.updates.send(Update::Live(Arc::new(delta)));
                     return;
                 }
                 EntryApply::Unchanged => return,
@@ -224,13 +252,13 @@ impl Publisher {
 }
 
 pub(crate) struct EntryTail {
-    source: Rc<Source>,
+    source: Arc<Source>,
     principal: CallerPrincipal,
     target: ProcInstance,
     after: Option<u64>,
     updates: broadcast::Receiver<Update>,
     snapshot: VecDeque<EntryDelta>,
-    pending_live: Option<Rc<EntryDelta>>,
+    pending_live: Option<Arc<EntryDelta>>,
     committed: VecDeque<(u64, ProcEntry)>,
     replay: bool,
     terminal: bool,
@@ -262,13 +290,11 @@ impl EntryTail {
 
             let terminal = runtime.check_entries(&self.principal, self.target).await?;
             if self.track_turn {
-                let active_turn = self
-                    .source
-                    .active
-                    .borrow()
-                    .as_ref()
-                    .filter(|turn| turn.cancellable && !terminal)
-                    .map(|turn| turn.dispatch);
+                let active_turn = if terminal {
+                    None
+                } else {
+                    self.source.active_turn()
+                };
                 if self.active_turn != active_turn {
                     self.active_turn = active_turn;
                     return Ok(Some(EntryFrame::ActiveTurn(active_turn)));
@@ -293,7 +319,7 @@ impl EntryTail {
                 return Ok(Some(EntryFrame::Live(delta)));
             }
             if let Some(delta) = self.pending_live.take() {
-                return Ok(Some(EntryFrame::Live(Rc::unwrap_or_clone(delta))));
+                return Ok(Some(EntryFrame::Live(Arc::unwrap_or_clone(delta))));
             }
 
             match tokio::time::timeout(CHECK_INTERVAL, self.updates.recv()).await {
@@ -313,5 +339,57 @@ impl EntryTail {
     fn close(&mut self, frame: EntryFrame) -> Result<Option<EntryFrame>, DaemonError> {
         self.closed = true;
         Ok(Some(frame))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::{EntryBody, EntryId, EntryKey, MessageRole, ProcId, RunId};
+
+    #[test]
+    fn replacing_a_dispatch_fences_its_previous_publisher_and_keeps_one_snapshot() {
+        let hub = EventHub::default();
+        let target = ProcInstance {
+            proc_id: ProcId([1; 16]),
+            instance_gen: 1,
+        };
+        let dispatch = DispatchId([2; 16]);
+        let delta = |markdown: &str| EntryDelta {
+            key: EntryKey {
+                run_id: RunId("run".into()),
+                entry_id: EntryId("message".into()),
+            },
+            dispatch_id: Some(dispatch),
+            revision: 1,
+            update: EntryPatch::Replace(EntryBody::Message {
+                role: MessageRole::Assistant,
+                markdown: markdown.into(),
+            }),
+        };
+
+        let previous = hub.start(target, dispatch, true);
+        let stale = previous.publisher();
+        let mut tail = hub.subscribe(CallerPrincipal::human_root(), target, Some(1));
+        let replacement = hub.clone().start(target, dispatch, true);
+        drop(previous);
+        stale.emit(Some(delta("stale")));
+        assert_eq!(tail.source.active_turn(), Some(dispatch));
+        assert!(matches!(tail.updates.try_recv(), Ok(Update::TurnChanged)));
+        assert!(matches!(
+            tail.updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let current = delta("current");
+        replacement.publisher().emit(Some(current.clone()));
+        assert!(matches!(tail.updates.try_recv(), Ok(Update::Live(delta)) if *delta == current));
+        let mut late = hub.subscribe(CallerPrincipal::human_root(), target, Some(1));
+        assert_eq!(late.snapshot.pop_front(), Some(current));
+        assert!(late.snapshot.is_empty());
+        assert!(matches!(
+            late.updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
     }
 }

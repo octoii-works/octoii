@@ -119,11 +119,19 @@ fn profile_matches(value: &Value, directory: &Path) -> bool {
     else {
         return false;
     };
-    let [_, option, profile, command] = arguments else {
+    let [executable, command, option, profile] = arguments else {
         return false;
     };
-    option.as_string() == Some("--data-dir")
-        && command.as_string() == Some("daemon")
+    executable
+        .as_string()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .and_then(Path::file_name)
+        == Some(std::ffi::OsStr::new(
+            octoii_protocol::release::DAEMON_EXECUTABLE,
+        ))
+        && option.as_string() == Some("--data-dir")
+        && command.as_string() == Some("serve")
         && profile.as_string().map(Path::new) == Some(directory)
 }
 
@@ -295,9 +303,9 @@ fn definition(executable: &Path, data_dir: &Path) -> io::Result<Value> {
     }
     let arguments = [
         path_string(executable)?,
+        "serve".into(),
         "--data-dir".into(),
         path_string(data_dir)?,
-        "daemon".into(),
     ];
     Ok(Value::Dictionary(
         [
@@ -368,7 +376,7 @@ mod tests {
     #[test]
     fn plist_contains_absolute_program_and_data_arguments() {
         let directory = tempfile::tempdir().unwrap();
-        let executable = directory.path().join("App & Tools/octoii");
+        let executable = directory.path().join("App & Tools/octoii-daemon");
         let data_dir = directory.path().join("profile <1>");
         let plist = directory.path().join("LaunchAgents").join(FILENAME);
         let expected = definition(&executable, &data_dir).unwrap();
@@ -394,9 +402,9 @@ mod tests {
             arguments,
             [
                 executable.to_str().unwrap(),
+                "serve",
                 "--data-dir",
                 data_dir.to_str().unwrap(),
-                "daemon",
             ]
         );
         assert_eq!(
@@ -416,7 +424,11 @@ mod tests {
             service: String::new(),
         };
         let profile = directory.path().canonicalize().unwrap();
-        let expected = definition(&profile.join("octoii"), &profile).unwrap();
+        let expected = definition(
+            &profile.join(octoii_protocol::release::DAEMON_EXECUTABLE),
+            &profile,
+        )
+        .unwrap();
         let absent = Registration {
             definition: None,
             loaded: false,
@@ -448,14 +460,26 @@ mod tests {
         };
         let other_profile = other.path().canonicalize().unwrap();
         let other_agent = Registration {
-            definition: Some(definition(&other_profile.join("octoii"), &other_profile).unwrap()),
+            definition: Some(
+                definition(
+                    &other_profile.join(octoii_protocol::release::DAEMON_EXECUTABLE),
+                    &other_profile,
+                )
+                .unwrap(),
+            ),
             loaded: true,
         };
         let unmanaged_agent = Registration {
             definition: None,
             loaded: true,
         };
-        let definition = definition(&selected.path().join("octoii"), selected.path()).unwrap();
+        let definition = definition(
+            &selected
+                .path()
+                .join(octoii_protocol::release::DAEMON_EXECUTABLE),
+            selected.path(),
+        )
+        .unwrap();
         for registration in [other_agent, unmanaged_agent] {
             assert_eq!(
                 agent

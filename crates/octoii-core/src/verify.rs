@@ -7,6 +7,14 @@ impl StateVerifier {
         kernel.verify()
     }
 
+    /// Check the exact staged rows and indexed dependencies of a mutation.
+    pub fn verify_mutation(
+        kernel: &crate::Kernel,
+        delta: &crate::KernelDelta,
+    ) -> Result<(), crate::GateError> {
+        kernel.verify_changes(delta)
+    }
+
     pub(crate) fn proc_budgets(kernel: &crate::Kernel) -> Result<(), crate::GateError> {
         let mut active = BTreeMap::<_, u64>::new();
         let mut spent = BTreeMap::<_, u64>::new();

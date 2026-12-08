@@ -10,8 +10,7 @@ description = "Read-only Octoii profile projections and runtime client."
 octoii-core.workspace = true
 octoii-protocol.workspace = true
 octoii-storage.workspace = true
-postcard.workspace = true
-serde.workspace = true
+octoii-wire.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize = { version = "1", features = ["derive"] }

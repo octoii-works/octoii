@@ -12,7 +12,10 @@ use octoii_protocol::rpc::SOCKET_NAME;
 use tokio::{sync::watch, task::JoinSet, time};
 
 use crate::{
-    exec_peer::ExecEndpoint, ipc::LocalListener, manager::ProcManager, state::service_error,
+    exec::{ProcManager, command_dispatch::CommandOwner},
+    ipc::LocalListener,
+    peer_mesh::transport::ExecEndpoint,
+    store::service_error,
 };
 use window::WindowService;
 
@@ -26,6 +29,7 @@ pub(crate) struct RpcServer {
     runtime: Rc<ProcManager>,
     window: Rc<WindowService>,
     exec: ExecEndpoint,
+    commands: CommandOwner,
 }
 
 impl RpcServer {
@@ -53,12 +57,13 @@ impl RpcServer {
             .map_err(service_error)?;
         let runtime = Rc::new(runtime);
         let window = Rc::new(WindowService::open(directory, runtime.clone())?);
-        runtime.install_window(&window).await;
+        let commands = runtime.start_tool_commands().await.map_err(service_error)?;
         Ok(Self {
             listener,
             runtime,
             window,
             exec,
+            commands,
         })
     }
 
@@ -72,13 +77,32 @@ impl RpcServer {
             runtime,
             window,
             exec,
+            commands,
         } = self;
         let result = tokio::try_join!(
             Self::serve_local(listener, runtime.clone(), window, stopping.clone()),
-            Self::serve_exec(&exec, runtime, stopping),
+            Self::serve_exec(&exec, runtime.clone(), stopping.clone()),
+            Self::serve_automation(runtime.clone(), stopping),
         );
+        let closed = commands.close().await.map_err(service_error);
         exec.close().await;
-        result.map(|_| ())
+        let shutdown = runtime.shutdown_store().await.map_err(service_error);
+        result.map(|_| ()).and(closed).and(shutdown)
+    }
+
+    async fn serve_automation(
+        runtime: Rc<ProcManager>,
+        mut stopping: watch::Receiver<()>,
+    ) -> crate::Result<()> {
+        let mut tick = time::interval(RECONCILE_INTERVAL);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return Ok(()),
+                _ = tick.tick() => runtime.tick_automation().await,
+            }
+        }
     }
 
     async fn serve_exec(
@@ -167,7 +191,8 @@ impl RpcServer {
         let follow_closing = closing.clone();
         clients.spawn_local(async move { follower.watch_follow(follow_closing).await });
         let mut tick_closing = closing.clone();
-        let worker = tokio::task::spawn_local(async move {
+        let mut worker = JoinSet::new();
+        worker.spawn_local(async move {
             let mut tick = time::interval(RECONCILE_INTERVAL);
             tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
             loop {
@@ -196,8 +221,12 @@ impl RpcServer {
         while let Some(joined) = clients.join_next().await {
             log_connection(joined);
         }
-        worker.await.map_err(io::Error::other)?;
-        result
+        let maintenance = worker
+            .join_next()
+            .await
+            .expect("maintenance task was started")
+            .map_err(io::Error::other);
+        result.and(maintenance)
     }
 }
 
@@ -226,9 +255,38 @@ mod tests {
     };
     use {
         octoii_client::client::{OctoiiClient, RpcClientError},
-        octoii_client::transport::read_frame,
         octoii_protocol::rpc::{PROTOCOL, RpcCall, RpcCredential, RpcError, RpcRequest},
+        octoii_wire::framing::read_frame,
     };
+
+    #[tokio::test]
+    async fn shutdown_releases_the_store_even_with_a_retained_runtime_handle() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let directory = tempfile::tempdir().unwrap();
+                let profile = crate::test_profile::init(directory.path()).await.unwrap();
+                let server = RpcServer::open(&profile, Vec::new(), None).await.unwrap();
+                let old_runtime = server.runtime.clone();
+                let (stop, stopping) = watch::channel(());
+                stop.send(()).unwrap();
+                time::timeout(IO_DEADLINE, server.serve(stopping))
+                    .await
+                    .unwrap()
+                    .unwrap();
+
+                // Keep the old actor sender alive to verify explicit shutdown
+                // released the writer rather than relying on its final drop.
+                let reopened = RpcServer::open(&profile, Vec::new(), None).await.unwrap();
+                assert!(old_runtime.host_profiles().await.is_err());
+                let (stop, stopping) = watch::channel(());
+                stop.send(()).unwrap();
+                time::timeout(IO_DEADLINE, reopened.serve(stopping))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            })
+            .await;
+    }
 
     #[tokio::test]
     async fn structured_store_errors_survive_proc_socket_round_trip() {
@@ -289,7 +347,7 @@ mod tests {
                     .unwrap_err();
                 assert!(matches!(error, RpcClientError::Remote(remote)
                         if matches!(remote.as_ref(), RpcError::Store(actual)
-                            if *actual == octoii_client::wire_storage::storage_error(expected.clone()))));
+                            if *actual == octoii_wire::wire_storage::storage_error(expected.clone()))));
             }
         };
         tokio::join!(serve, check);

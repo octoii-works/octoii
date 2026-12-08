@@ -1,9 +1,9 @@
 //! Runtime failures retain the native store evidence until they cross RPC.
 
-use octoii_client::wire_storage::storage_error;
 use octoii_core::GateError;
 use octoii_protocol::{rpc::RpcError, window::WindowError};
 use octoii_storage::StoreError;
+use octoii_wire::wire_storage::storage_error;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonError {

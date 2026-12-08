@@ -9,6 +9,8 @@ mod credentials;
 mod daemon;
 #[cfg(unix)]
 mod exec;
+#[cfg(any(target_os = "linux", test))]
+mod host_publication;
 mod init;
 #[cfg(target_os = "macos")]
 mod launchd;
@@ -31,8 +33,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Parser)]
 #[command(about = "Local-first personal assistant")]
-#[cfg_attr(any(target_os = "macos", target_os = "linux"), command(version = octoii_daemon::release::BUILD_VERSION))]
-#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), command(version))]
+#[command(version = octoii_protocol::release::BUILD_VERSION)]
 #[cfg_attr(
     any(target_os = "macos", target_os = "linux"),
     command(after_help = "Run octoii --skill for the Agent-OS command guide.")
@@ -113,17 +114,9 @@ fn main() {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let mut args = std::env::args_os().skip(1);
-        if let Some(first) = args.next() {
-            if first == "__term-holder" {
-                if let Err(error) = octoii_daemon::run_term_holder_entry(args) {
-                    exit_with_error(error);
-                }
-                return;
-            }
-            if first == "--skill" && args.next().is_none() {
-                commands::print_skill();
-                return;
-            }
+        if args.next().is_some_and(|argument| argument == "--skill") && args.next().is_none() {
+            commands::print_skill();
+            return;
         }
     }
     if let Err(error) = run_cli() {
@@ -176,23 +169,22 @@ async fn run(cli: Cli) -> Result<()> {
             host_publication_stdin,
         } => {
             #[cfg(target_os = "macos")]
-            let credentials = credentials::OsCredentialStore::selected();
+            return init::run(&directory).await;
             #[cfg(target_os = "linux")]
             let credentials = {
-                use octoii_daemon::bootstrap::HostPublication;
-
                 let publication = host_publication_stdin
-                    .then(|| HostPublication::read_bootstrap(std::io::stdin().lock()))
+                    .then(|| host_publication::read_bootstrap(std::io::stdin().lock()))
                     .transpose()?;
                 let key = daemon::input_key(unlock_key_stdin)?;
                 if let Some(publication) = publication {
-                    publication.install(&directory)?;
+                    host_publication::install(&publication, &directory)?;
                 }
                 if seal_service_key {
                     daemon::stage_linux_service_key(&directory, &key)?;
                 }
                 credentials::OsCredentialStore::unlocked(key)
             };
+            #[cfg(target_os = "linux")]
             init::run(&directory, std::sync::Arc::new(credentials)).await
         }
         Command::Exec(args) => args.run().await,

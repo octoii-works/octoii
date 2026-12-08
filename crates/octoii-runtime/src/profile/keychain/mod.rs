@@ -10,6 +10,9 @@ use octoii_core::secrets::Redacted;
 use super::{CredentialKey, CredentialStore, keys};
 use security_framework::{base::Error, os::macos::keychain::SecKeychain};
 
+mod provision;
+pub use provision::{ClientKind, prepare_profile, publish_host_identity, read_host_identity};
+
 const SERVICE: &str = "com.octoii.profile-authority";
 const REFERENCE: &[u8] = b"octoii-login-keychain-v1:";
 const ITEM_NOT_FOUND: i32 = -25300;

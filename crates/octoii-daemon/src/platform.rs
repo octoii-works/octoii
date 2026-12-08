@@ -74,3 +74,5 @@ mod tests {
         lifecycle.set_working(false).unwrap();
     }
 }
+
+pub(crate) mod workspace;

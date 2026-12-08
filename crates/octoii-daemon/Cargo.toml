@@ -19,14 +19,15 @@ harnesses = [
 url = "=2.5.9"
 blake3.workspace = true
 bytes.workspace = true
+clap.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
 hex = "0.4"
 octoii-ai.workspace = true
-octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
+octoii-wire.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -35,6 +36,10 @@ subtle = "2.6"
 tempfile = "3"
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+octoii-runtime = { workspace = true, features = ["os-keychain"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 base64 = "0.22"
@@ -66,6 +71,7 @@ octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
 
 [dev-dependencies]
+octoii-client.workspace = true
 octoii-runtime = { workspace = true, features = ["test-support"] }
 octoii-storage = { workspace = true, features = ["test-support"] }
 iroh = { package = "octoii-net", version = "=1.5.0", default-features = false }

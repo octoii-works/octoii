@@ -3,20 +3,20 @@ use std::{future::pending, io, rc::Rc};
 
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch, time::timeout};
 use {
-    octoii_client::transport::read_frame,
+    octoii_core::{CallerPrincipal, SessionId, TerminalFrame},
+    octoii_protocol::syscall::{Syscall, SyscallReply},
+};
+use {
     octoii_protocol::rpc::{
         RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged,
         SessionHealthView,
     },
     octoii_protocol::window::TerminalTarget,
-};
-use {
-    octoii_core::{CallerPrincipal, SessionId, TerminalFrame},
-    octoii_protocol::syscall::{Syscall, SyscallReply},
+    octoii_wire::framing::read_frame,
 };
 
 use super::{IO_DEADLINE, stream, window::WindowService};
-use crate::manager::{ProcManager, drivers::remote_terminal::RemoteAttached};
+use crate::exec::{ProcManager, drivers::remote_terminal::RemoteAttached};
 
 pub(crate) async fn connection(
     mut wire: UnixStream,

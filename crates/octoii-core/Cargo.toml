@@ -21,5 +21,9 @@ zeroize = { version = "1", features = ["derive"] }
 [dev-dependencies]
 postcard.workspace = true
 
+[[bench]]
+name = "kernel_delta"
+harness = false
+
 [lints]
 workspace = true

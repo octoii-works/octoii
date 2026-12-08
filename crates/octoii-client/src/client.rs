@@ -27,7 +27,7 @@ use octoii_protocol::{
 };
 use tokio::{net::UnixStream, time::timeout};
 
-use crate::transport::{read_frame, write_frame};
+use octoii_wire::framing::{read_frame, write_frame};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);

@@ -7,6 +7,7 @@ pub mod config;
 pub mod directives;
 pub mod peer;
 pub mod projection;
+pub mod release;
 pub mod rpc;
 pub mod scene;
 pub mod settings;

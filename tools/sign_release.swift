@@ -56,6 +56,10 @@ private func sign(binary: URL, version: String, target: String, output: URL) thr
           ["aarch64-macos", "x86_64-macos", "aarch64-linux", "x86_64-linux"].contains(target) else {
         throw SigningError("Expected a numeric release version and an Octoii platform")
     }
+    let artifact = binary.lastPathComponent
+    guard ["octoii", "octoii-daemon"].contains(artifact) else {
+        throw SigningError("Expected an octoii or octoii-daemon release executable")
+    }
     let stream = try FileHandle(forReadingFrom: binary)
     defer { try? stream.close() }
     var hasher = SHA256()
@@ -68,7 +72,7 @@ private func sign(binary: URL, version: String, target: String, output: URL) thr
     guard total > 0 else { throw SigningError("Release binary is empty") }
     let digest = Array(hasher.finalize())
     let normalized = numbers.map(String.init).joined(separator: ".")
-    let message = "octoii/release/v1\n\(normalized)\n\(target)\n\(total)\n\(hex(digest))\n"
+    let message = "octoii/release/v2\n\(artifact)\n\(normalized)\n\(target)\n\(total)\n\(hex(digest))\n"
     let key = try publisher(create: false)
     let signature = try key.signature(for: Data(message.utf8))
     let encoder = JSONEncoder()

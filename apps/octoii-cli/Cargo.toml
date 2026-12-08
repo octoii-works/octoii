@@ -6,9 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii CLI for the resident daemon and local read-only profile."
 
-[features]
-harnesses = ["octoii-daemon/harnesses"]
-
 [dependencies]
 octara.workspace = true
 octara-host-tui.workspace = true
@@ -17,10 +14,10 @@ clap.workspace = true
 hex = "0.4"
 octoii-client.workspace = true
 octoii-core.workspace = true
-octoii-daemon.workspace = true
 octoii-e2ee.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
+octoii-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
@@ -36,6 +33,8 @@ nix = { version = "0.31", features = ["term", "user"] }
 zeroize = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+nix = { version = "0.31", features = ["fs", "process"] }
+rand.workspace = true
 octoii-runtime = { workspace = true, features = ["os-keychain"] }
 plist = "1"
 

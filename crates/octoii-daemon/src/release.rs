@@ -8,17 +8,29 @@ use std::{
 };
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use octoii_protocol::release::{BUILD_VERSION, CLI_EXECUTABLE, DAEMON_EXECUTABLE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const DOMAIN: &str = "octoii/release/v1";
+const DOMAIN: &str = "octoii/release/v2";
 const PUBLISHER_KEY: &str = include_str!("../release-ed25519.pub");
-pub const BUILD_VERSION: &str = match option_env!("OCTOII_BUILD_RELEASE_VERSION") {
-    Some(version) => version,
-    None => env!("CARGO_PKG_VERSION"),
-};
 const MANIFEST_LIMIT: u64 = 4096;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Artifact {
+    Cli,
+    Daemon,
+}
+
+impl Artifact {
+    fn basename(self) -> &'static str {
+        match self {
+            Self::Cli => CLI_EXECUTABLE,
+            Self::Daemon => DAEMON_EXECUTABLE,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -49,16 +61,26 @@ impl ReleaseManifest {
         target: &str,
         current_version: Option<[u32; 3]>,
     ) -> io::Result<VerifiedRelease<'_>> {
+        self.verify_artifact(Artifact::Daemon, target, current_version)
+    }
+
+    pub(crate) fn verify_artifact(
+        &self,
+        artifact: Artifact,
+        target: &str,
+        current_version: Option<[u32; 3]>,
+    ) -> io::Result<VerifiedRelease<'_>> {
         let configured = PUBLISHER_KEY.trim();
         let mut key = [0; 32];
         hex::decode_to_slice(configured, &mut key).map_err(io::Error::other)?;
         let key = VerifyingKey::from_bytes(&key).map_err(io::Error::other)?;
-        self.verify_with(&key, target, current_version)
+        self.verify_with(&key, artifact, target, current_version)
     }
 
     pub(crate) fn verify_with(
         &self,
         key: &VerifyingKey,
+        artifact: Artifact,
         target: &str,
         current_version: Option<[u32; 3]>,
     ) -> io::Result<VerifiedRelease<'_>> {
@@ -75,17 +97,18 @@ impl ReleaseManifest {
         }
         let signature =
             Signature::from_slice(self.signature.as_flattened()).map_err(io::Error::other)?;
-        key.verify_strict(&self.signed_bytes()?, &signature)
+        key.verify_strict(&self.signed_bytes(artifact)?, &signature)
             .map_err(|_| {
                 io::Error::new(io::ErrorKind::PermissionDenied, "invalid release signature")
             })?;
         Ok(VerifiedRelease { manifest: self })
     }
 
-    pub(crate) fn signed_bytes(&self) -> io::Result<Vec<u8>> {
+    pub(crate) fn signed_bytes(&self, artifact: Artifact) -> io::Result<Vec<u8>> {
         let [major, minor, patch] = self.version;
         Ok(format!(
-            "{DOMAIN}\n{major}.{minor}.{patch}\n{}\n{}\n{}\n",
+            "{DOMAIN}\n{}\n{major}.{minor}.{patch}\n{}\n{}\n{}\n",
+            artifact.basename(),
             self.target,
             self.size,
             hex::encode(self.sha256),
@@ -101,6 +124,7 @@ impl VerifiedRelease<'_> {
 
     /// Verify bytes in a private file and return only an immutable-size staged copy.
     /// The destination is replaced only after both independent checks succeed.
+    #[cfg(test)]
     pub fn install(&self, binary: impl Read, destination: &Path) -> io::Result<()> {
         self.install_guarded(binary, destination, || Ok(()))
     }
@@ -209,6 +233,22 @@ mod tests {
     const TARGET: &str = "x86_64-linux";
     const BINARY: &[u8] = b"an authenticated fixture";
 
+    #[test]
+    fn signatures_bind_the_exact_executable_role() {
+        let (key, manifest) = signed_manifest();
+        let public = key.verifying_key();
+        assert!(
+            manifest
+                .verify_with(&public, Artifact::Daemon, TARGET, None)
+                .is_ok()
+        );
+        assert!(
+            manifest
+                .verify_with(&public, Artifact::Cli, TARGET, None)
+                .is_err()
+        );
+    }
+
     fn signed_manifest() -> (SigningKey, ReleaseManifest) {
         let key = SigningKey::from_bytes(&[71; 32]);
         let mut manifest = ReleaseManifest {
@@ -218,7 +258,7 @@ mod tests {
             sha256: Sha256::digest(BINARY).into(),
             signature: [[0; 32]; 2],
         };
-        let sig = key.sign(&manifest.signed_bytes().unwrap());
+        let sig = key.sign(&manifest.signed_bytes(Artifact::Daemon).unwrap());
         manifest
             .signature
             .as_flattened_mut()
@@ -233,7 +273,12 @@ mod tests {
         fs::write(&dest, b"existing executable").unwrap();
         let (key, manifest) = signed_manifest();
         let verified = manifest
-            .verify_with(&key.verifying_key(), TARGET, Some([1, 9, 0]))
+            .verify_with(
+                &key.verifying_key(),
+                Artifact::Daemon,
+                TARGET,
+                Some([1, 9, 0]),
+            )
             .unwrap();
         assert!(verified.install(&b"bad bytes"[..], &dest).is_err());
         assert_eq!(fs::read(&dest).unwrap(), b"existing executable");
@@ -247,15 +292,17 @@ mod tests {
         let public = key.verifying_key();
         assert!(
             manifest
-                .verify_with(&public, "aarch64-linux", None)
+                .verify_with(&public, Artifact::Daemon, "aarch64-linux", None)
                 .is_err()
         );
         assert!(
             manifest
-                .verify_with(&public, TARGET, Some([2, 0, 0]))
+                .verify_with(&public, Artifact::Daemon, TARGET, Some([2, 0, 0]))
                 .is_err()
         );
-        let verified = manifest.verify_with(&public, TARGET, None).unwrap();
+        let verified = manifest
+            .verify_with(&public, Artifact::Daemon, TARGET, None)
+            .unwrap();
         let mut transfer = verified.stage_transfer(BINARY).unwrap();
         let mut bytes = Vec::new();
         transfer.read_to_end(&mut bytes).unwrap();
@@ -269,6 +316,10 @@ mod tests {
         changed[0] ^= 1;
         assert!(verified.stage_transfer(changed.as_slice()).is_err());
         manifest.sha256[0] ^= 1;
-        assert!(manifest.verify_with(&public, TARGET, None).is_err());
+        assert!(
+            manifest
+                .verify_with(&public, Artifact::Daemon, TARGET, None)
+                .is_err()
+        );
     }
 }

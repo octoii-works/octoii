@@ -580,6 +580,8 @@ pub enum BrowserError {
     InvalidRequest(String),
     #[error("browser operation failed: {0}")]
     Driver(String),
+    #[error("file upload is unsupported in a scoped peer browser")]
+    UnsupportedInScopedBrowser,
 }
 
 fn invalid(message: &str) -> BrowserError {
@@ -748,14 +750,16 @@ mod tests {
             ),
             Ok(())
         );
-        kernel = kernel
-            .configure_builtin(
-                &CallerPrincipal::human_root(),
-                instance,
-                crate::WorkMode::Plan,
-                AccessMode::ReadOnly,
-                NOW,
-            )
+        kernel
+            .mutate(|tx| {
+                tx.configure_builtin(
+                    &CallerPrincipal::human_root(),
+                    instance,
+                    crate::WorkMode::Plan,
+                    AccessMode::ReadOnly,
+                    NOW,
+                )
+            })
             .unwrap();
         assert_eq!(
             kernel.authorize(&caller, Operation::BrowserAct(session, owner), NOW),
@@ -777,60 +781,68 @@ mod tests {
         let workspace = WorkspaceId([2; 16]);
         let session = SessionId([3; 16]);
         kernel
-            .register_workspace(
-                &human,
-                WorkspaceRegistration {
-                    id: workspace,
-                    root: std::env::current_dir().unwrap(),
-                    generation: 1,
-                    identity: WorkspaceIdentity {
-                        device: 1,
-                        inode: 1,
+            .mutate(|tx| {
+                tx.register_workspace(
+                    &human,
+                    WorkspaceRegistration {
+                        id: workspace,
+                        root: std::env::current_dir().unwrap(),
+                        generation: 1,
+                        identity: WorkspaceIdentity {
+                            device: 1,
+                            inode: 1,
+                        },
                     },
-                },
-            )
+                )
+            })
             .unwrap();
         kernel
-            .create_session(
-                &human,
-                SessionRecord {
-                    id: session,
-                    workspace,
-                    title: "Browser".into(),
-                    created_ms: 1,
-                },
-                1,
-            )
+            .mutate(|tx| {
+                tx.create_session(
+                    &human,
+                    SessionRecord {
+                        id: session,
+                        workspace,
+                        title: "Browser".into(),
+                        created_ms: 1,
+                    },
+                    1,
+                )
+            })
             .unwrap();
         let admission = DriverAdmission {
             account_authorized: true,
             ..DriverAdmission::default()
         };
         let instance = kernel
-            .begin_spawn(
-                &human,
-                session,
-                SpawnRequest {
-                    kind: ProcKind::Agent,
-                    driver: DriverKind::Builtin,
-                    access_mode: mode,
-                    granted_caps: [
-                        Capability::BrowserOpen,
-                        Capability::BrowserRead,
-                        Capability::BrowserAct,
-                    ]
-                    .into(),
-                    ..SpawnRequest::default()
-                },
-                admission,
-                ProcId([4; 16]),
-                1,
-            )
+            .mutate(|tx| {
+                tx.begin_spawn(
+                    &human,
+                    session,
+                    SpawnRequest {
+                        kind: ProcKind::Agent,
+                        driver: DriverKind::Builtin,
+                        access_mode: mode,
+                        granted_caps: [
+                            Capability::BrowserOpen,
+                            Capability::BrowserRead,
+                            Capability::BrowserAct,
+                        ]
+                        .into(),
+                        ..SpawnRequest::default()
+                    },
+                    admission,
+                    ProcId([4; 16]),
+                    1,
+                )
+            })
             .unwrap()
             .instance;
-        kernel.complete_start(instance, admission, 2).unwrap();
         kernel
-            .transition(instance, crate::ProcState::Idle, 2)
+            .mutate(|tx| tx.complete_start(instance, admission, 2))
+            .unwrap();
+        kernel
+            .mutate(|tx| tx.transition(instance, crate::ProcState::Idle, 2))
             .unwrap();
         let caller = CallerPrincipal::from_proc_claims(kernel.proc_claims(instance, 100).unwrap());
         (kernel, session, caller)

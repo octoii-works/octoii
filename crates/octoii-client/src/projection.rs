@@ -2,8 +2,8 @@
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 use octoii_core::{
-    DispatchId, DriverKind, EntryPosition, EntryProjection, HostId, ProcEntry, ProcInstance,
-    ProcRecord, PtySnapshot, PtySnapshotPage, SessionId, SessionRecord,
+    DispatchId, EntryPosition, EntryProjection, HostId, ProcEntry, ProcInstance, ProcRecord,
+    SessionId, SessionRecord,
 };
 use octoii_protocol::approval::{ApprovalReceipt, is_approval_intent};
 use octoii_protocol::projection::{
@@ -16,7 +16,10 @@ use octoii_storage::{
 
 use octoii_storage::keys::{APPROVAL_RECENT_PREFIX, META_KEY, PROC_PREFIX, StoreKey};
 
-use crate::records::{APPROVAL_RECEIPT, PROC, PROC_ENTRY, PTY_SNAPSHOT, SESSION};
+use octoii_wire::{
+    records::{APPROVAL_RECEIPT, PROC, PROC_ENTRY, SESSION},
+    wire_storage::cold_segment,
+};
 
 const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
@@ -148,10 +151,7 @@ pub async fn read_session<R: VolumeReader>(
                 .map(|item| (positions[&item.key], item))
                 .collect(),
             provisional: Vec::new(),
-            cold_gap: page
-                .cold_gap
-                .as_ref()
-                .map(crate::wire_storage::cold_segment),
+            cold_gap: page.cold_gap.as_ref().map(cold_segment),
             has_older_items: page.next_cursor.is_some(),
         });
     }
@@ -322,71 +322,18 @@ fn invalid(reason: &str) -> StoreError {
     }
 }
 
-/// Pages an exact PTY instance from a verified Session read view.
-pub async fn read_pty_snapshots(
-    view: &impl ReadView,
-    session: SessionId,
-    instance: ProcInstance,
-    after: Option<u64>,
-) -> Result<PtySnapshotPage, StoreError> {
-    let key = StoreKey::Proc(instance.proc_id.0).encode();
-    let proc = PROC.decode(&view.get(&key).await?.ok_or(StoreError::Unauthorized)?)?;
-    if proc.session_id != session
-        || proc.instance() != instance
-        || !matches!(proc.driver, DriverKind::Pty { .. })
-    {
-        return Err(StoreError::Unauthorized);
-    }
-    let prefix = StoreKey::log_prefix(instance.proc_id.0);
-    let after = after.map(|seq| {
-        StoreKey::Log {
-            proc: instance.proc_id.0,
-            seq,
-        }
-        .encode()
-    });
-    let page = view
-        .scan_prefix(&prefix, ScanOrder::Asc, after.as_deref(), 16)
-        .await?;
-    let mut snapshots = Vec::with_capacity(page.entries.len());
-    let mut scanned = None;
-    for (key, value) in page.entries {
-        let Some(StoreKey::Log { proc, seq }) = StoreKey::decode(&key) else {
-            return Err(invalid("invalid settled PTY snapshot key"));
-        };
-        let row = PTY_SNAPSHOT.decode(&value)?;
-        if proc != instance.proc_id.0
-            || row.target.proc_id != instance.proc_id
-            || !PtySnapshot::valid_text(&row.visible_text)
-        {
-            return Err(invalid("invalid settled PTY snapshot row"));
-        }
-        if row.target == instance {
-            snapshots.push((seq, row));
-        }
-        scanned = Some(seq);
-    }
-    let cold_gap = page.cold_gap.is_some();
-    let next_after = (page.next_cursor.is_some() || cold_gap)
-        .then_some(scanned)
-        .flatten();
-    Ok(PtySnapshotPage {
-        snapshots,
-        next_after,
-        cold_gap,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use bytes::Bytes;
     use octoii_core::{
-        AccessMode, AccountSource, DispatchId, EntryBody, EntryId, EntryKey, HostId as ProcHost,
-        MessageRole, ProcId, ProcKind, ProcState, PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
+        AccessMode, AccountSource, DispatchId, DriverKind, EntryBody, EntryId, EntryKey,
+        HostId as ProcHost, MessageRole, ProcId, ProcKind, ProcState, PtySnapshot,
+        PtySnapshotTrigger, RunId, WorkMode, WorkspaceId,
     };
     use octoii_protocol::approval::ApprovalStatus;
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
+    use octoii_wire::{projection::read_pty_snapshots, records::PTY_SNAPSHOT};
 
     #[tokio::test]
     async fn reader_folds_each_proc_and_keeps_an_expired_intent_unexecuted() {

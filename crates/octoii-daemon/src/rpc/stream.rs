@@ -4,18 +4,18 @@ use std::io;
 use octoii_term::{AttachFrame, TermState};
 use tokio::{io::AsyncReadExt, net::UnixStream, sync::watch};
 use {
-    octoii_client::transport::write_frame,
-    octoii_protocol::rpc::{EntryFrame, RpcFrame},
-};
-use {
     octoii_core::{TerminalFrame, TerminalMetadata},
     octoii_protocol::syscall::SyscallReply,
+};
+use {
+    octoii_protocol::rpc::{EntryFrame, RpcFrame},
+    octoii_wire::framing::write_frame,
 };
 
 use super::{ATTACH_CHECK, IO_DEADLINE};
 use crate::{
+    exec::{Attached, ProcManager, drivers::terminal as term},
     hub::entry_stream::EntryTail,
-    manager::{Attached, ProcManager, drivers::terminal as term},
 };
 use tokio::time::{self, timeout};
 

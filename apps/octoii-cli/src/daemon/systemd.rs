@@ -68,13 +68,11 @@ pub(super) fn install(profile: &Path, executable: &Path, sealed: Option<&[u8]>) 
     } else {
         false
     };
-    if !unit_exists {
-        if let Err(error) = publish(&service.unit, definition.as_bytes()) {
-            if key_created {
-                let _ = fs::remove_file(&credential);
-            }
-            return Err(error);
+    if !unit_exists && let Err(error) = publish(&service.unit, definition.as_bytes()) {
+        if key_created {
+            let _ = fs::remove_file(&credential);
         }
+        return Err(error);
     }
     systemctl(&["daemon-reload"])?;
     systemctl(&["enable", "--now", UNIT])?;
@@ -109,6 +107,49 @@ pub(super) fn uninstall(profile: &Path) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn start(profile: &Path) -> io::Result<bool> {
+    control(profile, "start")
+}
+
+pub(super) fn stop(profile: &Path) -> io::Result<()> {
+    if !control(profile, "stop")? {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "this profile has no matching daemon service registration",
+        ));
+    }
+    Ok(())
+}
+
+fn control(profile: &Path, action: &str) -> io::Result<bool> {
+    let service = Service::current()?;
+    let _lock = service.lock()?;
+    let Some(installed) = service.installed()? else {
+        return Ok(false);
+    };
+    let profile = profile.canonicalize()?;
+    let marker = format!("# Octoii profile {}", quote(&profile)?);
+    if installed.lines().next() != Some(marker.as_str()) {
+        return Ok(false);
+    }
+    let executable = octoii_protocol::release::DAEMON_EXECUTABLE;
+    let endpoint = format!("/{executable}\" serve --data-dir {}", quote(&profile)?);
+    if !installed.lines().any(|line| {
+        line.starts_with("ExecStart=:\"/")
+            && line
+                .strip_suffix(" --systemd-credential")
+                .unwrap_or(line)
+                .ends_with(&endpoint)
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the profile does not have a current daemon service definition",
+        ));
+    }
+    systemctl(&[action, UNIT])?;
+    Ok(true)
 }
 
 pub(super) fn status(profile: &Path) -> io::Result<()> {
@@ -285,7 +326,7 @@ fn definition(profile: &Path, executable: &Path, encrypted: bool) -> io::Result<
         ""
     };
     let mut unit = format!(
-        "# Octoii profile {profile_arg}\n[Unit]\nDescription=Octoii daemon\n\n[Service]\nType=simple\nExecStart=:{executable} --data-dir {profile_arg} daemon{startup}\nRestart=on-failure\nKillMode=process\nUMask=0077\n"
+        "# Octoii profile {profile_arg}\n[Unit]\nDescription=Octoii daemon\n\n[Service]\nType=simple\nExecStart=:{executable} serve --data-dir {profile_arg}{startup}\nRestart=on-failure\nKillMode=process\nUMask=0077\n"
     );
     if encrypted {
         unit.push_str(&format!(
@@ -304,14 +345,14 @@ mod tests {
     #[test]
     fn unit_keeps_procs_and_places_only_encrypted_credential_paths() {
         let profile = Path::new("/home/Name & \"Tools\"/$repo%test");
-        let binary = Path::new("/opt/My bin/octoii");
+        let binary = Path::new("/opt/My bin/octoii-daemon");
         let manual = definition(profile, binary, false).unwrap();
         assert!(manual.contains("KillMode=process\n"));
         assert!(manual.contains("Restart=on-failure\n"));
-        assert!(manual.contains(r#"ExecStart=:"/opt/My bin/octoii" --data-dir "/home/Name & \"Tools\"/$repo%%test" daemon"#));
+        assert!(manual.contains(r#"ExecStart=:"/opt/My bin/octoii-daemon" serve --data-dir "/home/Name & \"Tools\"/$repo%%test""#));
         assert!(!manual.contains("Credential"));
         let automatic = definition(profile, binary, true).unwrap();
-        assert!(automatic.contains(" daemon --systemd-credential\n"));
+        assert!(automatic.contains(" --systemd-credential\n"));
         assert!(automatic.contains(r#"LoadCredentialEncrypted=octoii-profile-key:/home/Name & "Tools"/$repo%%test/daemon-profile-key.cred"#));
         assert!(definition(Path::new("/path\n[Service]"), binary, false).is_err());
     }

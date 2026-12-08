@@ -28,9 +28,9 @@ pub async fn ensure_daemon(
     if !listening {
         check_unlock(unlock_socket).await?;
         let mut child = std::process::Command::new(executable)
+            .arg("serve")
             .arg("--data-dir")
             .arg(directory)
-            .arg("daemon")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .spawn()?;

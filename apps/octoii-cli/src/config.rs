@@ -181,7 +181,6 @@ async fn edit(directory: &Path, path: String, contents: Option<String>) -> crate
     }
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn managed_invocation() -> bool {
     [
         "OCTOII_SOCK",
