@@ -115,7 +115,7 @@ pub(crate) struct StateStore {
     hub_approvers: BTreeMap<SessionId, Vec<[u8; 32]>>,
     enrollment: octoii_runtime::profile::NativeEnrollment,
     roster_retry_ms: u64,
-    issue_desktop_read: Box<ReadIssuer>,
+    issue_scoped_read: Box<ReadIssuer>,
     read_grants: PathBuf,
     private: PathBuf,
     bindings: PathBuf,
@@ -534,7 +534,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_hub_blocks_daemon_open_but_cached_desktop_grant_still_reads() {
+    async fn unavailable_hub_blocks_daemon_open_but_cached_scoped_grant_still_reads() {
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::test_profile::init(directory.path()).await.unwrap();
         let store = StateStore::open(&profile).await.unwrap();
@@ -589,25 +589,5 @@ mod tests {
             records::CATALOG_SESSION_INDEX.decode(&value).unwrap(),
             sessions
         );
-    }
-
-    #[tokio::test]
-    async fn opening_with_a_local_volume_image_preserves_it_and_requires_migration() {
-        let directory = tempfile::tempdir().unwrap();
-        let profile = crate::test_profile::init(directory.path()).await.unwrap();
-        let private = profile.directory().join("proc.v1");
-        let local_image_dir = private.join("volumes");
-        files::private_directory(&private).unwrap();
-        files::private_directory(&local_image_dir).unwrap();
-        let image = local_image_dir.join("volumes.v1");
-        std::fs::write(&image, b"existing image").unwrap();
-
-        assert!(matches!(
-            StateStore::open(&profile).await,
-            Err(DaemonError::Store(StoreError::InvalidOperation { reason }))
-                if reason.contains("requires migration")
-        ));
-        assert_eq!(std::fs::read(image).unwrap(), b"existing image");
-        assert!(!private.join("pack").exists());
     }
 }

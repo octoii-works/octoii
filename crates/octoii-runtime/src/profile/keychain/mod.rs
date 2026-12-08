@@ -95,7 +95,7 @@ impl CredentialStore for OsCredentialStore {
     fn load(&self, key: CredentialKey<'_>) -> io::Result<Option<Redacted<Vec<u8>>>> {
         let record = keys::read_record(key)?;
         if key.is_identity() {
-            // macOS v2 identity lives in its private on-disk slot.
+            // The device identity lives in its private on-disk slot.
             return Ok(record);
         }
         record

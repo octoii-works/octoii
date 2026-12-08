@@ -193,7 +193,7 @@ pub struct ModelProfile {
     pub efforts: Vec<ReasoningEffort>,
 }
 
-/// Short-lived desktop review binds one daemon and the exact reviewed text.
+/// Short-lived operator review binds one daemon and the exact reviewed text.
 pub fn review_digest(host: HostId, id: &[u8; 32], text: &str) -> [u8; 32] {
     let mut hash = blake3::Hasher::new_derive_key("octoii/v1/native-settings-review");
     hash.update(&host.0);

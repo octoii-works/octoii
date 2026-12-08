@@ -42,7 +42,7 @@ pub enum Error {
     Io(#[from] io::Error),
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("invalid desktop read grant")]
+    #[error("invalid scoped read grant")]
     Grant,
 }
 

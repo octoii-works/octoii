@@ -83,15 +83,15 @@ capabilities! {
     ReadSession = 1 => "read_session",
     ReadArtifact = 2 => "read_artifact",
     WriteArtifact = 3 => "write_artifact",
-    Spawn = 6 => "spawn",
-    SendInput = 7 => "send_input",
-    ControlTerminal = 8 => "control_terminal",
-    KillProcess = 9 => "kill_process",
-    Configure = 11 => "configure",
-    Schedule = 12 => "schedule",
-    ReadProfiles = 13 => "read_profiles",
-    CaptureTerminal = 14 => "capture_terminal",
-    RequestPeerChange = 17 => "request_peer_change",
+    Spawn = 4 => "spawn",
+    SendInput = 5 => "send_input",
+    ControlTerminal = 6 => "control_terminal",
+    KillProcess = 7 => "kill_process",
+    Configure = 8 => "configure",
+    Schedule = 9 => "schedule",
+    ReadProfiles = 10 => "read_profiles",
+    CaptureTerminal = 11 => "capture_terminal",
+    RequestPeerChange = 12 => "request_peer_change",
 }
 
 #[cfg(test)]
@@ -99,34 +99,23 @@ mod capability_encoding {
     use super::Capability;
 
     #[test]
-    fn a_retired_grant_never_decodes_as_a_surviving_authority() {
-        for tag in [4, 5, 10, 15, 16, 18, 19, 20, 21] {
-            assert!(postcard::from_bytes::<Capability>(&[tag]).is_err());
-        }
-        for name in [
-            "open_view",
-            "capture_view",
-            "read_memory",
-            "write_memory",
-            "browser_read",
-            "capture_preview",
-            "browser_open",
-            "browser_act",
-        ] {
-            let encoded = serde_json::to_string(name).unwrap();
-            assert!(serde_json::from_str::<Capability>(&encoded).is_err());
-        }
+    fn initial_grant_tags_are_stable_and_unknown_tags_are_rejected() {
         assert_eq!(
-            postcard::from_bytes::<Capability>(&[17]).unwrap(),
+            postcard::from_bytes::<Capability>(&[0]).unwrap(),
+            Capability::ReadProcess
+        );
+        assert_eq!(
+            postcard::from_bytes::<Capability>(&[12]).unwrap(),
             Capability::RequestPeerChange
         );
         assert_eq!(
             postcard::to_stdvec(&Capability::RequestPeerChange).unwrap(),
-            [17]
+            [12]
         );
+        assert!(postcard::from_bytes::<Capability>(&[13]).is_err());
         assert_eq!(
             serde_json::to_string(&Capability::RequestPeerChange).unwrap(),
-            r#""request_peer_change""#
+            r#""request_peer_change""#,
         );
     }
 }

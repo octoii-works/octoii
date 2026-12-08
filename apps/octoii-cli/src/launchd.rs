@@ -212,7 +212,7 @@ impl LaunchAgent {
     }
 
     fn lock(&self) -> io::Result<fs::File> {
-        // A stable inode serializes profile checks and mutations across the CLI and desktop.
+        // A stable inode serializes checks and mutations for this profile.
         let path = self.plist.with_file_name(LOCK_FILENAME);
         fs::create_dir_all(path.parent().ok_or_else(|| {
             io::Error::new(

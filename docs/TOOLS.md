@@ -4,7 +4,7 @@ Proc authority, structured drivers, leases and cross-host execution use the auth
 
 ## Proc tool gateway
 
-Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` transport. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. ToolGateway sends typed calls through ExecRouter to the same resident operations used by authenticated clients. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
+Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/rpc/v1` transport. ACP and Direct map the Proc-scoped tool entry points onto their local MCP endpoints. ToolGateway sends typed calls through ExecRouter to the same resident operations used by authenticated clients. The daemon rechecks the Proc instance and its current permissions before every host call. The QuickJS environment binds only the functions registered by the gateway.
 
 | Method | Purpose |
 | --- | --- |

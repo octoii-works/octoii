@@ -1,9 +1,9 @@
 //! Sans-I/O frames for approved, fenced remote execution.
 //!
-//! # Version 3 wire format
+//! # Version 1 wire format
 //!
-//! All integers are little-endian. The eight-byte header is `"RE" | version:u8
-//! (3) | kind:u8 | body_len:u32`. The body is `request_id:u64 | opcode:u8 |
+//! All integers are little-endian. The eight-byte header is `"OE" | version:u8
+//! (1) | kind:u8 | body_len:u32`. The body is `request_id:u64 | opcode:u8 |
 //! fields`. Kind `1` is a request and kind `2` is a response. A response echoes
 //! the request ID. The session using this codec authenticates peers and matches
 //! responses to requests. Kind `3` pushes output using a subscription ID in
@@ -20,7 +20,7 @@
 //! | Record | Fields in order |
 //! | --- | --- |
 //! | Command | program path, list of argument strings, list of environment entries (key text, value text), optional working directory path |
-//! | Launch | mode tag (`u8`), PTY rows and columns (each `u16`, PTY mode only), command |
+//! | Launch | mode tag (`u8`), PTY rows and columns (each `u16`, PTY mode only), command, context byte string |
 //! | Process | pid (`u32`), start time (`u64`) |
 //! | Exit | optional code (`i32`), optional signal (`i32`) |
 //!
@@ -29,24 +29,31 @@
 //!
 //! | Request opcode | Fields in order | Successful response |
 //! | --- | --- | --- |
-//! | 15 StartManaged | effect key, launch, approval byte string | Managed |
-//! | 16 Attach | effect key | Managed |
-//! | 17 Poll | effect key | Managed |
-//! | 18 Reap | effect key, process | Managed |
-//! | 19 ReadOutput | effect key, stream, offset (`u64`), max bytes (`u32`) | Output |
-//! | 20 SubscribeOutput | effect key, stream, offset (`u64`), subscription ID (`u64`), initial credit (`u32`) | Ack |
-//! | 21 GrantOutput | subscription ID (`u64`), cumulative credit (`u64`) | Ack |
-//! | 22 UnsubscribeOutput | subscription ID (`u64`) | Ack |
-//! | 23 WriteStdin | effect key, input byte string | InputWritten |
-//! | 24 Resize | effect key, PTY rows and columns (each `u16`) | Ack |
+//! | 1 StartManaged | effect key, launch, approval byte string | Managed |
+//! | 2 Attach | effect key | Managed |
+//! | 3 Poll | effect key | Managed |
+//! | 4 Reap | effect key, process | Managed |
+//! | 5 ReadOutput | effect key, stream, offset (`u64`), max bytes (`u32`) | Output |
+//! | 6 SubscribeOutput | effect key, stream, offset (`u64`), subscription ID (`u64`), initial credit (`u32`) | Ack |
+//! | 7 GrantOutput | subscription ID (`u64`), cumulative credit (`u64`) | Ack |
+//! | 8 UnsubscribeOutput | subscription ID (`u64`) | Ack |
+//! | 9 WriteStdin | effect key, input byte string | InputWritten |
+//! | 10 Resize | effect key, PTY rows and columns (each `u16`) | Ack |
+//! | 11 AttachTerminal | effect key, control flag (`u8`, 0 or 1) | TerminalAttached |
+//! | 12 ReleaseTerminal | effect key | Ack |
+//! | 13 InjectTerminalLine | effect key, line byte string | Ack |
+//! | 14 Stop | effect key, action digest (32 bytes) | Managed |
+//! | 15 ReadWorktreeDiff | effect key, action digest (32 bytes) | WorktreeDiff |
 //!
 //! | Response opcode | Fields in order |
 //! | --- | --- |
-//! | 9 Error | error tag (`u8`), error fields |
-//! | 11 Managed | managed state, stdout, stderr, and terminal watermarks (each `u64`) |
-//! | 12 Output | output chunk |
-//! | 13 Ack | empty |
-//! | 14 InputWritten | accepted bytes (`u32`) |
+//! | 1 Error | error tag (`u8`), error fields |
+//! | 2 Managed | managed state, stdout, stderr, and terminal watermarks (each `u64`) |
+//! | 3 Output | output chunk |
+//! | 4 Ack | empty |
+//! | 5 InputWritten | accepted bytes (`u32`) |
+//! | 6 TerminalAttached | PTY rows and columns (each `u16`) |
+//! | 7 WorktreeDiff | diff byte string |
 //!
 //! Launch mode is `0` for pipes or `1` for PTY. Dimensions are positive.
 //! Input is bounded by [`MAX_STDIN_CHUNK_BYTES`]. A stdin write may accept
@@ -88,8 +95,8 @@ use octoii_sandbox::{
     validate_terminal_line,
 };
 
-const MAGIC: [u8; 2] = *b"RE";
-const VERSION: u8 = 3;
+const MAGIC: [u8; 2] = *b"OE";
+const VERSION: u8 = 1;
 const REQUEST: u8 = 1;
 const RESPONSE: u8 = 2;
 const PUSH: u8 = 3;
@@ -255,7 +262,7 @@ pub(crate) fn start_action_digest(
         return Err(SandboxError::Overflow);
     }
     Ok(blake3::derive_key(
-        "siphon/v2/remote-exec/managed-start",
+        "octoii/v1/remote-exec/managed-start",
         &out.0,
     ))
 }
@@ -533,20 +540,20 @@ impl RemoteRequest {
                 out.effect_key(key)?;
                 out.launch(launch)?;
                 out.bytes(approval)?;
-                15
+                1
             }
             Self::Attach { key } => {
                 out.effect_key(key)?;
-                16
+                2
             }
             Self::Poll { key } => {
                 out.effect_key(key)?;
-                17
+                3
             }
             Self::Reap { key, process } => {
                 out.effect_key(key)?;
                 out.process(process)?;
-                18
+                4
             }
             Self::ReadOutput {
                 key,
@@ -558,7 +565,7 @@ impl RemoteRequest {
                 out.output_stream(*stream)?;
                 out.fixed(&offset.to_le_bytes())?;
                 out.fixed(&max_bytes.to_le_bytes())?;
-                19
+                5
             }
             Self::SubscribeOutput {
                 key,
@@ -572,7 +579,7 @@ impl RemoteRequest {
                 out.fixed(&offset.to_le_bytes())?;
                 out.fixed(&subscription.to_le_bytes())?;
                 out.fixed(&credit.to_le_bytes())?;
-                20
+                6
             }
             Self::GrantOutput {
                 subscription,
@@ -580,95 +587,95 @@ impl RemoteRequest {
             } => {
                 out.fixed(&subscription.to_le_bytes())?;
                 out.fixed(&credit.to_le_bytes())?;
-                21
+                7
             }
             Self::UnsubscribeOutput { subscription } => {
                 out.fixed(&subscription.to_le_bytes())?;
-                22
+                8
             }
             Self::WriteStdin { key, data } => {
                 out.effect_key(key)?;
                 out.bytes(data)?;
-                23
+                9
             }
             Self::Resize { key, size } => {
                 out.effect_key(key)?;
                 out.pty_size(*size)?;
-                24
+                10
             }
             Self::AttachTerminal { key, control } => {
                 out.effect_key(key)?;
                 out.fixed(&[u8::from(*control)])?;
-                25
+                11
             }
             Self::ReleaseTerminal { key } => {
                 out.effect_key(key)?;
-                26
+                12
             }
             Self::InjectTerminalLine { key, line } => {
                 out.effect_key(key)?;
                 out.bytes(line)?;
-                29
+                13
             }
             Self::Stop { key, action_digest } => {
                 out.effect_key(key)?;
                 out.fixed(action_digest)?;
-                28
+                14
             }
             Self::ReadWorktreeDiff { key, action_digest } => {
                 out.effect_key(key)?;
                 out.fixed(action_digest)?;
-                30
+                15
             }
         })
     }
 
     fn decode(body: &mut Decoder) -> Result<Self> {
         let request = match body.byte()? {
-            15 => Self::StartManaged {
+            1 => Self::StartManaged {
                 key: body.effect_key()?,
                 launch: body.launch()?,
                 approval: body.bytes()?,
             },
-            16 => Self::Attach {
+            2 => Self::Attach {
                 key: body.effect_key()?,
             },
-            17 => Self::Poll {
+            3 => Self::Poll {
                 key: body.effect_key()?,
             },
-            18 => Self::Reap {
+            4 => Self::Reap {
                 key: body.effect_key()?,
                 process: body.process()?,
             },
-            19 => Self::ReadOutput {
+            5 => Self::ReadOutput {
                 key: body.effect_key()?,
                 stream: body.output_stream()?,
                 offset: u64::from_le_bytes(body.array()?),
                 max_bytes: u32::from_le_bytes(body.array()?),
             },
-            20 => Self::SubscribeOutput {
+            6 => Self::SubscribeOutput {
                 key: body.effect_key()?,
                 stream: body.output_stream()?,
                 offset: u64::from_le_bytes(body.array()?),
                 subscription: u64::from_le_bytes(body.array()?),
                 credit: u32::from_le_bytes(body.array()?),
             },
-            21 => Self::GrantOutput {
+            7 => Self::GrantOutput {
                 subscription: u64::from_le_bytes(body.array()?),
                 credit: u64::from_le_bytes(body.array()?),
             },
-            22 => Self::UnsubscribeOutput {
+            8 => Self::UnsubscribeOutput {
                 subscription: u64::from_le_bytes(body.array()?),
             },
-            23 => Self::WriteStdin {
+            9 => Self::WriteStdin {
                 key: body.effect_key()?,
                 data: body.bytes()?,
             },
-            24 => Self::Resize {
+            10 => Self::Resize {
                 key: body.effect_key()?,
                 size: body.pty_size()?,
             },
-            25 => Self::AttachTerminal {
+            11 => Self::AttachTerminal {
                 key: body.effect_key()?,
                 control: match body.byte()? {
                     0 => false,
@@ -676,18 +683,18 @@ impl RemoteRequest {
                     _ => return Err(SandboxError::Invalid("invalid terminal control flag")),
                 },
             },
-            26 => Self::ReleaseTerminal {
+            12 => Self::ReleaseTerminal {
                 key: body.effect_key()?,
             },
-            29 => Self::InjectTerminalLine {
+            13 => Self::InjectTerminalLine {
                 key: body.effect_key()?,
                 line: body.bytes()?,
             },
-            28 => Self::Stop {
+            14 => Self::Stop {
                 key: body.effect_key()?,
                 action_digest: body.array()?,
             },
-            30 => Self::ReadWorktreeDiff {
+            15 => Self::ReadWorktreeDiff {
                 key: body.effect_key()?,
                 action_digest: body.array()?,
             },
@@ -703,44 +710,44 @@ impl RemoteResponse {
         Ok(match self {
             Self::Error(error) => {
                 error.encode(out)?;
-                9
+                1
             }
             Self::Managed(status) => {
                 out.managed_state(status.state)?;
                 out.fixed(&status.output.stdout_bytes.to_le_bytes())?;
                 out.fixed(&status.output.stderr_bytes.to_le_bytes())?;
                 out.fixed(&status.output.terminal_bytes.to_le_bytes())?;
-                11
+                2
             }
             Self::Output(chunk) => {
                 out.output_chunk(chunk)?;
-                12
+                3
             }
-            Self::Ack => 13,
+            Self::Ack => 4,
             Self::InputWritten(bytes) => {
                 stdin_write_limit(*bytes as usize)?;
                 out.fixed(&bytes.to_le_bytes())?;
-                14
+                5
             }
             Self::TerminalAttached(size) => {
                 validate_pty_size(*size)?;
                 out.pty_size(*size)?;
-                27
+                6
             }
             Self::WorktreeDiff(bytes) => {
                 if bytes.len() > MAX_EXEC_CONTEXT_BYTES {
                     return Err(SandboxError::Overflow);
                 }
                 out.bytes(bytes)?;
-                31
+                7
             }
         })
     }
 
     fn decode(body: &mut Decoder) -> Result<Self> {
         Ok(match body.byte()? {
-            9 => Self::Error(RemoteError::decode(body)?),
-            11 => Self::Managed(ManagedStatus {
+            1 => Self::Error(RemoteError::decode(body)?),
+            2 => Self::Managed(ManagedStatus {
                 state: body.managed_state()?,
                 output: OutputWatermarks {
                     stdout_bytes: u64::from_le_bytes(body.array()?),
@@ -748,19 +755,19 @@ impl RemoteResponse {
                     terminal_bytes: u64::from_le_bytes(body.array()?),
                 },
             }),
-            12 => Self::Output(body.output_chunk()?),
-            13 => Self::Ack,
-            14 => {
+            3 => Self::Output(body.output_chunk()?),
+            4 => Self::Ack,
+            5 => {
                 let bytes = u32::from_le_bytes(body.array()?);
                 stdin_write_limit(bytes as usize)?;
                 Self::InputWritten(bytes)
             }
-            27 => {
+            6 => {
                 let size = body.pty_size()?;
                 validate_pty_size(size)?;
                 Self::TerminalAttached(size)
             }
-            31 => {
+            7 => {
                 let bytes = body.bytes()?;
                 if bytes.len() > MAX_EXEC_CONTEXT_BYTES {
                     return Err(SandboxError::Overflow);
@@ -1296,17 +1303,17 @@ mod tests {
         .concat();
         for (opcode, value) in [
             (
-                15,
+                1,
                 RemoteRequest::StartManaged {
                     key,
                     launch: ManagedLaunch::pipes(command.clone()),
                     approval: Bytes::from_static(b"proof"),
                 },
             ),
-            (16, RemoteRequest::Attach { key }),
-            (17, RemoteRequest::Poll { key }),
+            (2, RemoteRequest::Attach { key }),
+            (3, RemoteRequest::Poll { key }),
             (
-                18,
+                4,
                 RemoteRequest::Reap {
                     key,
                     process: PROCESS,
@@ -1349,7 +1356,7 @@ mod tests {
                 },
             }));
             let wire = frame.encode().unwrap();
-            assert_eq!(&wire[FIELDS_OFFSET - 1..=FIELDS_OFFSET], &[11, tag]);
+            assert_eq!(&wire[FIELDS_OFFSET - 1..=FIELDS_OFFSET], &[2, tag]);
             assert_roundtrip(frame);
         }
         for error in [
@@ -1455,12 +1462,6 @@ mod tests {
             unchanged_after_error(wire),
             SandboxError::Invalid("invalid output EOF tag")
         ));
-        let mut previous_version = response(RemoteResponse::Ack).encode().unwrap().to_vec();
-        previous_version[2] = 2;
-        assert!(matches!(
-            unchanged_after_error(previous_version),
-            SandboxError::Invalid("unknown remote frame magic or version")
-        ));
     }
 
     #[cfg(unix)]
@@ -1484,7 +1485,7 @@ mod tests {
         let second_wire = second.encode().unwrap();
         assert_eq!(
             &first_wire[..FIELDS_OFFSET],
-            b"RE\x03\x01\x41\0\0\0\x01\x02\x03\x04\x05\x06\x07\x08\x10"
+            b"OE\x01\x01\x41\0\0\0\x01\x02\x03\x04\x05\x06\x07\x08\x02"
         );
         let mut stream = Bytes::from([first_wire.as_ref(), second_wire.as_ref()].concat());
         assert!(RemoteFrame::decode(stream.clone()).is_err());
@@ -1501,7 +1502,7 @@ mod tests {
     }
 
     fn frame_with_fields(kind: u8, opcode: u8, fields: &[u8]) -> Vec<u8> {
-        let mut wire = vec![b'R', b'E', VERSION, kind];
+        let mut wire = vec![MAGIC[0], MAGIC[1], VERSION, kind];
         wire.put_u32_le((MIN_BODY_LEN + fields.len()) as u32);
         wire.put_u64_le(ID);
         wire.put_u8(opcode);
@@ -1519,8 +1520,8 @@ mod tests {
 
     #[test]
     fn rejects_bad_headers_and_fields_without_consuming() {
-        let frame = frame_with_fields(RESPONSE, 11, &[5]);
-        for (offset, value) in [(0, b'Q'), (2, 0), (3, 4), (4, 8), (FIELDS_OFFSET - 1, 0xff)] {
+        let frame = frame_with_fields(RESPONSE, 2, &[5]);
+        for (offset, value) in [(0, b'Q'), (2, 0), (2, 2), (3, 4), (4, 8)] {
             let mut wire = frame.clone();
             wire[offset] = value;
             assert!(matches!(
@@ -1530,14 +1531,14 @@ mod tests {
         }
         for wire in [
             frame_with_fields(REQUEST, 0xff, b""),
-            frame_with_fields(REQUEST, 16, &[0; 55]), // truncated effect key
-            frame_with_fields(RESPONSE, 11, &[5, 0]), // trailing status data
-            frame_with_fields(RESPONSE, 9, b"\xff"),  // unknown error tag
-            frame_with_fields(RESPONSE, 11, b"\xff"), // unknown status tag
-            frame_with_fields(RESPONSE, 9, b"\x01\x02"), // noncanonical option tag
-            frame_with_fields(RESPONSE, 9, b"\x01\x01\0"), // truncated OS code
-            frame_with_fields(RESPONSE, 9, b"\x03\xff\xff\xff\xff"), // impossible byte length
-            frame_with_fields(RESPONSE, 9, b"\x03\x01\0\0\0\xff"), // invalid UTF-8
+            frame_with_fields(REQUEST, 2, &[0; 55]), // truncated effect key
+            frame_with_fields(RESPONSE, 2, &[5, 0]), // trailing status data
+            frame_with_fields(RESPONSE, 1, b"\xff"), // unknown error tag
+            frame_with_fields(RESPONSE, 2, b"\xff"), // unknown status tag
+            frame_with_fields(RESPONSE, 1, b"\x01\x02"), // noncanonical option tag
+            frame_with_fields(RESPONSE, 1, b"\x01\x01\0"), // truncated OS code
+            frame_with_fields(RESPONSE, 1, b"\x03\xff\xff\xff\xff"), // impossible byte length
+            frame_with_fields(RESPONSE, 1, b"\x03\x01\0\0\0\xff"), // invalid UTF-8
         ] {
             assert!(matches!(
                 unchanged_after_error(wire),
@@ -1547,14 +1548,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_retired_opcodes_without_consuming() {
-        for opcode in 1..=14 {
+    fn rejects_out_of_range_opcodes_without_consuming() {
+        for opcode in [0, 16] {
             assert!(matches!(
                 unchanged_after_error(frame_with_fields(REQUEST, opcode, b"")),
                 SandboxError::Invalid("unknown remote request opcode")
             ));
         }
-        for opcode in (1..=8).chain([10]) {
+        for opcode in [0, 8] {
             assert!(matches!(
                 unchanged_after_error(frame_with_fields(RESPONSE, opcode, b"")),
                 SandboxError::Invalid("unknown remote response opcode")
@@ -1576,7 +1577,7 @@ mod tests {
                 command.put_u32_le(0);
             }
             command.put_u8(0); // cwd
-            let wire = frame_with_fields(REQUEST, 15, &command);
+            let wire = frame_with_fields(REQUEST, 1, &command);
             assert!(matches!(
                 unchanged_after_error(wire),
                 SandboxError::Invalid("noncanonical remote environment order")
@@ -1592,7 +1593,7 @@ mod tests {
 
     #[test]
     fn enforces_frame_list_and_approval_limits() {
-        let mut oversized_header = frame_with_fields(RESPONSE, 11, b"");
+        let mut oversized_header = frame_with_fields(RESPONSE, 2, b"");
         oversized_header.truncate(HEADER_LEN);
         oversized_header[4..].copy_from_slice(&u32::MAX.to_le_bytes());
         let too_many = MAX_REMOTE_ITEMS + 1;
@@ -1613,8 +1614,8 @@ mod tests {
         encoder.bytes(&[0; MAX_APPROVAL_LEN + 1]).unwrap();
         for wire in [
             oversized_header,
-            frame_with_fields(REQUEST, 15, &oversized_list),
-            frame_with_fields(REQUEST, 15, &encoder.0),
+            frame_with_fields(REQUEST, 1, &oversized_list),
+            frame_with_fields(REQUEST, 1, &encoder.0),
         ] {
             assert!(matches!(
                 unchanged_after_error(wire),
@@ -1708,7 +1709,7 @@ mod tests {
         let mut invalid = encoded_key();
         invalid.extend_from_slice(&[0, 0, 87, 0]);
         assert!(matches!(
-            unchanged_after_error(frame_with_fields(REQUEST, 24, &invalid)),
+            unchanged_after_error(frame_with_fields(REQUEST, 10, &invalid)),
             SandboxError::Invalid("empty PTY dimensions")
         ));
         let oversized_input = Bytes::from(vec![0; MAX_STDIN_CHUNK_BYTES as usize + 1]);
@@ -1723,11 +1724,11 @@ mod tests {
         let mut invalid = Encoder(encoded_key());
         invalid.bytes(&oversized_input).unwrap();
         assert!(matches!(
-            unchanged_after_error(frame_with_fields(REQUEST, 23, &invalid.0)),
+            unchanged_after_error(frame_with_fields(REQUEST, 9, &invalid.0)),
             SandboxError::Overflow
         ));
         assert!(matches!(
-            unchanged_after_error(frame_with_fields(RESPONSE, 9, &[8, 1])),
+            unchanged_after_error(frame_with_fields(RESPONSE, 1, &[8, 1])),
             SandboxError::Invalid("truncated remote frame field")
         ));
     }

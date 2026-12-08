@@ -51,7 +51,9 @@ impl std::fmt::Display for UninitializedProfile {
 
 impl std::error::Error for UninitializedProfile {}
 
-const IDENTITY_VERSION: u8 = 2;
+const IDENTITY_VERSION: u8 = 1;
+const IDENTITY_HEADER: [u8; 3] = [b'O', b'I', IDENTITY_VERSION];
+const IDENTITY_PAYLOAD_LEN: usize = 32 + XWingSecretKey::SEED_LEN + XWingPublicKey::ENCODED_LEN;
 const MEMBERSHIP: &str = "membership.json";
 
 pub struct LocalProfile {
@@ -135,10 +137,8 @@ impl LocalProfile {
                 let identity = SigningKey::generate(&mut OsRng);
                 let recipient = XWingSecretKey::generate(&mut OsRng).map_err(io::Error::other)?;
                 let public = recipient.public_key();
-                let mut record = Vec::with_capacity(
-                    1 + 32 + XWingSecretKey::SEED_LEN + XWingPublicKey::ENCODED_LEN,
-                );
-                record.push(IDENTITY_VERSION);
+                let mut record = Vec::with_capacity(IDENTITY_HEADER.len() + IDENTITY_PAYLOAD_LEN);
+                record.extend_from_slice(&IDENTITY_HEADER);
                 record.extend_from_slice(identity.as_bytes());
                 record.extend_from_slice(recipient.as_seed());
                 record.extend_from_slice(public.as_bytes());
@@ -234,7 +234,7 @@ impl LocalProfile {
     }
 
     #[cfg(unix)]
-    pub fn desktop_read_issuer(
+    pub fn scoped_read_issuer(
         &self,
         recipient: XWingPublicKey,
     ) -> impl Fn(&ProcVolumeCredentials) -> Result<octoii_storage::grant::ReadGrant> + use<> {
@@ -297,9 +297,10 @@ fn read_identity(
 ) -> Result<(SigningKey, XWingSecretKey)> {
     let material = load_required(credentials, CredentialKey::identity(directory))?;
     material.with(|material| {
-        let invalid_identity = || invalid("profile requires a v2 X-Wing device identity");
+        let invalid_identity = || invalid("invalid device identity record");
         let material = material
-            .strip_prefix(&[IDENTITY_VERSION])
+            .strip_prefix(&IDENTITY_HEADER)
+            .filter(|payload| payload.len() == IDENTITY_PAYLOAD_LEN)
             .ok_or_else(invalid_identity)?;
         let (signer, material) = material
             .split_first_chunk::<32>()
@@ -307,8 +308,8 @@ fn read_identity(
         let (seed, public) = material
             .split_first_chunk::<{ XWingSecretKey::SEED_LEN }>()
             .ok_or_else(invalid_identity)?;
-        let recipient = XWingSecretKey::from_seed(seed).map_err(io::Error::other)?;
-        let public = XWingPublicKey::decode(public).map_err(io::Error::other)?;
+        let recipient = XWingSecretKey::from_seed(seed).map_err(|_| invalid_identity())?;
+        let public = XWingPublicKey::decode(public).map_err(|_| invalid_identity())?;
         if recipient.public_key() != public {
             return Err(invalid_identity());
         }
@@ -411,33 +412,65 @@ mod tests {
         let material = credentials.load(key).unwrap().unwrap();
         let mut tampered = material.with(|secret| secret.clone());
         let public = b.recipient.public_key();
-        tampered[1 + 32 + XWingSecretKey::SEED_LEN..].copy_from_slice(public.as_bytes());
+        tampered[IDENTITY_HEADER.len() + 32 + XWingSecretKey::SEED_LEN..]
+            .copy_from_slice(public.as_bytes());
+        let tampered = Redacted::new(tampered);
         credentials.delete(key).unwrap();
-        credentials.store(key, &Redacted::new(tampered)).unwrap();
+        credentials.store(key, &tampered).unwrap();
         assert!(
-            LocalProfile::open(a.directory(), credentials)
+            LocalProfile::open(a.directory(), credentials.clone())
                 .await
                 .is_err()
         );
+        assert!(
+            LocalProfile::init(a.directory(), credentials.clone())
+                .await
+                .is_err()
+        );
+        assert_eq!(credentials.load(key).unwrap(), Some(tampered));
     }
 
     #[tokio::test]
-    async fn initialization_rejects_unversioned_device_material_without_rewriting_it() {
+    async fn initialization_requires_the_exact_identity_header_version_and_length() {
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("profile");
-        create_private_directory(&path).unwrap();
-        let directory = path.canonicalize().unwrap();
         let credentials: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::default());
-        let key = CredentialKey::identity(&directory);
-        let old_material = Redacted::new(vec![7; 64]);
-        credentials.store(key, &old_material).unwrap();
-        assert!(
-            LocalProfile::init(&directory, credentials.clone())
+        let profile = LocalProfile::init(&directory.path().join("profile"), credentials.clone())
+            .await
+            .unwrap();
+        let key = CredentialKey::identity(profile.directory());
+        let authority = CredentialKey::authority(profile.directory());
+        let valid = credentials.load(key).unwrap().unwrap();
+        let authority_before = credentials.load(authority).unwrap();
+        valid.with(|record| {
+            assert_eq!(&record[..3], b"OI\x01");
+            assert_eq!(record.len(), IDENTITY_HEADER.len() + IDENTITY_PAYLOAD_LEN);
+        });
+
+        let corruptions: [fn(&mut Vec<u8>); 5] = [
+            |record| record[0] = b'X',
+            |record| record[2] = 0,
+            |record| record[2] = 2,
+            |record| {
+                record.pop();
+            },
+            |record| record.push(0),
+        ];
+        for corrupt in corruptions {
+            let malformed = valid.with(|record| {
+                let mut record = record.clone();
+                corrupt(&mut record);
+                Redacted::new(record)
+            });
+            credentials.delete(key).unwrap();
+            credentials.store(key, &malformed).unwrap();
+            let error = LocalProfile::init(profile.directory(), credentials.clone())
                 .await
-                .is_err()
-        );
-        assert_eq!(credentials.load(key).unwrap(), Some(old_material));
-        assert!(!CredentialKey::authority(&directory).path().exists());
+                .err()
+                .expect("malformed identity must fail initialization");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(credentials.load(key).unwrap(), Some(malformed));
+            assert_eq!(credentials.load(authority).unwrap(), authority_before);
+        }
     }
 
     #[tokio::test]

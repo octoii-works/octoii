@@ -301,7 +301,7 @@ impl<T> RemoteExecClient<T> {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "local", any(target_os = "linux", target_os = "macos")))]
     pub(crate) fn transport_mut(&mut self) -> &mut T {
         &mut self.transport
     }

@@ -45,18 +45,20 @@ mod tests {
             }),
         };
         let bytes = PROC_ENTRY.encode(&entry).unwrap();
-        assert_eq!(&bytes[..6], b"O2\x00\x03\x00\x02");
+        assert_eq!(&bytes[..6], b"O1\x00\x03\x00\x01");
         assert_eq!(PROC_ENTRY.decode(&bytes).unwrap(), entry);
 
-        let mut old = bytes.clone();
-        old[4..6].copy_from_slice(&1_u16.to_be_bytes());
-        assert_eq!(
-            PROC_ENTRY.decode(&old),
-            Err(StoreError::UnsupportedSchemaVersion {
-                tag: families::PROC_ENTRY.tag(),
-                found: 1,
-                max_supported: 2,
-            })
-        );
+        for found in [0_u16, 2] {
+            let mut wrong_version = bytes.clone();
+            wrong_version[4..6].copy_from_slice(&found.to_be_bytes());
+            assert_eq!(
+                PROC_ENTRY.decode(&wrong_version),
+                Err(StoreError::UnsupportedSchemaVersion {
+                    tag: families::PROC_ENTRY.tag(),
+                    found,
+                    max_supported: 1,
+                })
+            );
+        }
     }
 }

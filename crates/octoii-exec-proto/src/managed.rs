@@ -909,12 +909,14 @@ mod tests {
 
     use futures_executor::block_on;
 
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
+    use crate::frame::OutputStream;
     use crate::{
         client::{
             LocalExecClient, ManagedExecError, ManagedExecutor, ManagedResult, RemoteExecClient,
             RemoteExecTransport,
         },
-        frame::{OutputStream, managed_action_digest},
+        frame::managed_action_digest,
     };
     use octoii_sandbox::{CommandSpec, ProcessExit};
 

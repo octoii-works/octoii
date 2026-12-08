@@ -33,9 +33,4 @@ fn daemon_accepts_the_independent_serve_entrypoint() {
         .output()
         .unwrap();
     assert!(!conflicting.status.success());
-    let legacy = Command::new(DAEMON)
-        .args(["--data-dir", "/unused", "daemon"])
-        .output()
-        .unwrap();
-    assert!(!legacy.status.success());
 }

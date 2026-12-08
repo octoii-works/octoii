@@ -12,7 +12,7 @@ use octoii_protocol::release::{BUILD_VERSION, CLI_EXECUTABLE, DAEMON_EXECUTABLE}
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const DOMAIN: &str = "octoii/release/v2";
+const DOMAIN: &str = "octoii/signed-release/v1";
 const PUBLISHER_KEY: &str = include_str!("../release-ed25519.pub");
 const MANIFEST_LIMIT: u64 = 4096;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
@@ -237,6 +237,10 @@ mod tests {
     fn signatures_bind_the_exact_executable_role() {
         let (key, manifest) = signed_manifest();
         let public = key.verifying_key();
+        assert_eq!(
+            manifest.signed_bytes(Artifact::Daemon).unwrap(),
+            b"octoii/signed-release/v1\noctoii-daemon\n2.0.0\nx86_64-linux\n24\nc11e5cca6e9f2fcf0ccf0e6421aceb107cef192154877d4b555897fb5ad7b643\n"
+        );
         assert!(
             manifest
                 .verify_with(&public, Artifact::Daemon, TARGET, None)

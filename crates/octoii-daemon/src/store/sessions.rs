@@ -39,15 +39,6 @@ impl StateStore {
         };
         let private = profile.directory().join(PROFILE_DIR);
         files::private_directory(&private).map_err(host_error)?;
-        if private
-            .join("volumes/volumes.v1")
-            .try_exists()
-            .map_err(host_error)?
-        {
-            return Err(invalid_store(
-                "the local Proc volume image requires migration before opening the Siphon backend",
-            ));
-        }
         let native = configured_native_library()?;
         let bindings = private.join("pty");
         files::private_directory(&bindings).map_err(host_error)?;
@@ -99,7 +90,7 @@ impl StateStore {
             hub_approvers: BTreeMap::new(),
             enrollment,
             roster_retry_ms: 0,
-            issue_desktop_read: Box::new(profile.desktop_read_issuer(read_public)),
+            issue_scoped_read: Box::new(profile.scoped_read_issuer(read_public)),
             read_grants,
             private,
             bindings,
@@ -145,7 +136,7 @@ impl StateStore {
         }
         // Opening a Hub writer's volume refreshes its verified replica first.
         self.volumes.open_volume(volume).await?;
-        let delegation = (self.issue_desktop_read)(&grant).map_err(host_error)?;
+        let delegation = (self.issue_scoped_read)(&grant).map_err(host_error)?;
         let bytes = encode_record(&delegation)?;
         files::publish(&self.read_grants.join(scoped_volume.record()), &bytes)
             .map_err(host_error)?;

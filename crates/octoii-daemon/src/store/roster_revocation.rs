@@ -255,7 +255,7 @@ impl StateStore {
         self.enrollment
             .complete_rotation(rotation)
             .map_err(host_error)?;
-        let delegation = (self.issue_desktop_read)(&successor).map_err(host_error)?;
+        let delegation = (self.issue_scoped_read)(&successor).map_err(host_error)?;
         let bytes = encode_record(&delegation)?;
         files::publish(&self.read_grants.join(scoped.record()), &bytes).map_err(host_error)?;
         match scoped {

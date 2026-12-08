@@ -39,7 +39,7 @@ Authorized agents can use peer list and peer status. Peer changes require explic
 Use memory list or memory search QUERY to find scoped notes, then memory get ID for the body.
 Use proc spawn --profile NAME to load a declared Agent role within the current access and budget.
 Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
-Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
+Use octoii exec --help for CodeMode.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",
         env!("CARGO_PKG_VERSION")

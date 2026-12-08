@@ -72,7 +72,7 @@ private func sign(binary: URL, version: String, target: String, output: URL) thr
     guard total > 0 else { throw SigningError("Release binary is empty") }
     let digest = Array(hasher.finalize())
     let normalized = numbers.map(String.init).joined(separator: ".")
-    let message = "octoii/release/v2\n\(artifact)\n\(normalized)\n\(target)\n\(total)\n\(hex(digest))\n"
+    let message = "octoii/signed-release/v1\n\(artifact)\n\(normalized)\n\(target)\n\(total)\n\(hex(digest))\n"
     let key = try publisher(create: false)
     let signature = try key.signature(for: Data(message.utf8))
     let encoder = JSONEncoder()

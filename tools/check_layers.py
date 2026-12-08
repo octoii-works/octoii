@@ -54,6 +54,10 @@ UI_FRAMEWORKS = {
     "appkit", "cocoa", "egui", "gtk", "gtk4", "iced", "objc2-app-kit", "objc2-ui-kit",
     "octara", "slint", "uikit", *GPU_FALLBACKS,
 }
+BROWSER_ENGINES = {
+    "chrome-devtools", "chromium", "chromiumoxide", "fantoccini", "headless-chrome",
+    "octoii-browser",
+}
 
 # Recognize calls and function references to ambient clocks and local timezone
 # discovery. Explicit timestamps, bundled zones and injected Clock are valid.
@@ -149,6 +153,10 @@ def check_engine_pins(errors, packages, *, check_private):
             )
     reject(errors, "headless workspace lockfile", {
         entry["name"] for entry in packages if in_family(entry["name"], {"octara"})
+    })
+    reject(errors, "embedded browser dependencies", {
+        entry["name"] for entry in packages
+        if in_family(entry["name"].replace("_", "-"), BROWSER_ENGINES)
     })
     for adapter in sorted(HARNESS_CRATES):
         matches = [package for package in packages if package["name"] == adapter]
@@ -354,11 +362,59 @@ def check_host_hygiene(errors):
             )
 
 
+def check_headless_boundaries(errors):
+    retired_paths = (
+        "crates/octoii-core/src/block.rs", "crates/octoii-core/src/browser.rs",
+        "crates/octoii-core/src/memory.rs", "crates/octoii-protocol/src/browser.rs",
+        "crates/octoii-protocol/src/scene.rs", "crates/octoii-protocol/src/window.rs",
+        "crates/octoii-daemon/src/browser", "crates/octoii-daemon/src/display.rs",
+        "crates/octoii-daemon/src/exec/memory.rs", "crates/octoii-daemon/src/rpc/window",
+        "crates/octoii-daemon/src/store/memory.rs", "crates/octoii-daemon/src/store/window_scenes.rs",
+        "crates/octoii-daemon/src/worktree/repo_fingerprint.rs", "crates/octoii-host/src/browser",
+        "apps/octoii-cli/src/commands/browser.rs", "apps/octoii-cli/src/commands/memory.rs",
+        "apps/octoii-cli/src/commands/window.rs",
+    )
+    for relative in retired_paths:
+        if (ROOT / relative).exists():
+            errors.append(f"{relative} restores a retired subsystem.")
+
+    retired_symbols = re.compile(
+        r"\b(?:Window(?:Service|Mount|Snapshot|Action|Actions|Command|Credential|Channel|"
+        r"Request|Response|Result|Ticket|Error)|DisplayPort|MountedBlock|PaneRef|"
+        r"Block(?:Id|Kind|Placement|Ref|Target)|PaintedCapture|HostScene|ScenePacket|SceneRouter|"
+        r"OpenView|CaptureView|CapturePreview|"
+        r"ViewerId|ViewerRole|HostBrowser\w*|HostChrome\w*|Chrome\w*|Chromium\w*|"
+        r"Browser(?:Service|Port|Request|Reply|Command|Handle|Evidence|Owner|Read|Open|Act)|PortLeasePool|"
+        r"Memory(?:Scope|Request|Reply|Draft|Summary|Note|Maintenance)|RepoFingerprint|"
+        r"ReadMemory|WriteMemory|ArchiveExpiredMemory)\b"
+        r"|\b(?:Scoped)?Volume\s*::\s*Memory\b"
+    )
+    terminal_adapter = ROOT / "crates/octoii-daemon/src/exec/drivers/terminal.rs"
+    native_terminal_types = re.compile(r"\boctoii_term\s*::\s*Viewer(?:Id|Role)\b")
+    headless_packages = {
+        "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime",
+        "octoii-client", "octoii-daemon", "octoii-host", "octoii-cli",
+    }
+    for root in workspace_source_roots():
+        if root.parent.name not in headless_packages:
+            continue
+        for path, source in production_sources(root):
+            if path == terminal_adapter:
+                source = native_terminal_types.sub(
+                    lambda match: re.sub(r"[^\n]", " ", match.group()), source,
+                )
+            for match in retired_symbols.finditer(source):
+                line = source.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{path.relative_to(ROOT)}:{line} restores retired symbol {match.group()}."
+                )
+
+
 def check_daemon_ownership(errors):
     resident_root_lock = re.compile(
         r"(?:Rc|Arc)\s*<\s*(?:\w+::)*(?:Mutex|RwLock)\s*<\s*"
         r"(?:State|ExecContext|ExecFields|ProcManager)\b"
-        r"|\bWeak\s*<\s*(?:\w+::)*(?:ProcManager|WindowService)\b"
+        r"|\bWeak\s*<\s*(?:\w+::)*ProcManager\b"
     )
     for path, source in production_sources(ROOT / "crates/octoii-daemon/src"):
         for match in resident_root_lock.finditer(source):
@@ -542,6 +598,7 @@ def main():
         check_file_lengths(errors)
         check_daemon_ownership(errors)
         check_host_hygiene(errors)
+        check_headless_boundaries(errors)
         check_versioned_persistence(errors)
         check_no_path_attrs(errors)
         check_no_raw_link_ffi(errors, (

@@ -15,8 +15,8 @@ use crate::{
 };
 
 pub const SOCKET_NAME: &str = "octoii.sock";
-pub const PROTOCOL: &str = "octoii/v1";
-const FRAME_REVISION: u8 = 16;
+pub const PROTOCOL: &str = "octoii/rpc/v1";
+const FRAME_REVISION: u8 = 1;
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub enum RpcCredential {
@@ -182,33 +182,42 @@ mod tests {
     }
 
     #[test]
-    fn retired_display_credentials_do_not_decode_as_caller_authority() {
-        let mut retired = [0; 33];
-        retired[0] = 2;
-        assert!(postcard::from_bytes::<RpcCredential>(&retired).is_err());
+    fn unknown_credential_tags_do_not_decode_as_caller_authority() {
+        let mut unknown = [0; 33];
+        unknown[0] = 2;
+        assert!(postcard::from_bytes::<RpcCredential>(&unknown).is_err());
     }
 
     #[test]
-    fn incompatible_request_layouts_cannot_select_an_operation() {
-        let credential = RpcCredential::Host([0; 32]);
-        let call = RpcCall::Syscall(Box::new(Syscall::List { session: None }));
-        let old = postcard::to_allocvec(&(PROTOCOL, &credential, &call)).unwrap();
-        if let Ok(request) = postcard::from_bytes::<RpcRequest>(&old) {
-            assert!(!request.is_current());
-        }
-        let request = RpcRequest::new(credential, call);
-        let current = postcard::to_allocvec(&request).unwrap();
-        assert!(postcard::from_bytes::<(&str, RpcCredential, RpcCall)>(&current).is_err());
-        let decoded: RpcRequest = postcard::from_bytes(&current).unwrap();
+    fn request_admission_requires_the_canonical_label_and_initial_revision() {
+        let request = RpcRequest::new(
+            RpcCredential::Host([0; 32]),
+            RpcCall::Syscall(Box::new(Syscall::List { session: None })),
+        );
+        let wire = postcard::to_allocvec(&request).unwrap();
+        let decoded: RpcRequest = postcard::from_bytes(&wire).unwrap();
+        assert_eq!(decoded.protocol, "octoii/rpc/v1");
+        assert_eq!(decoded.revision, 1);
         assert!(decoded.is_current());
-        assert_eq!(decoded.revision, 16);
-        let prior = RpcRequest {
-            revision: 15,
-            ..decoded
+
+        for revision in [0, 2] {
+            let mut invalid = postcard::from_bytes::<RpcRequest>(&wire).unwrap();
+            invalid.revision = revision;
+            let invalid = postcard::to_allocvec(&invalid).unwrap();
+            assert!(
+                !postcard::from_bytes::<RpcRequest>(&invalid)
+                    .unwrap()
+                    .is_current()
+            );
+        }
+
+        let invalid = RpcRequest {
+            protocol: "octoii/v1".into(),
+            ..request
         };
-        let prior = postcard::to_allocvec(&prior).unwrap();
+        let invalid = postcard::to_allocvec(&invalid).unwrap();
         assert!(
-            !postcard::from_bytes::<RpcRequest>(&prior)
+            !postcard::from_bytes::<RpcRequest>(&invalid)
                 .unwrap()
                 .is_current()
         );

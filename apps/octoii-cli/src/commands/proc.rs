@@ -626,8 +626,5 @@ mod tests {
                 command: ProcCommand::Stop { cascade: true, .. },
             })
         ));
-        for legacy in ["get", "ls", "kill", "entries", "spawn-remote"] {
-            assert!(Cli::try_parse_from(["octoii", "proc", legacy, "reviewer"]).is_err());
-        }
     }
 }

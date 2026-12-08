@@ -10,9 +10,9 @@ use crate::{
 
 pub const PROFILE_DIR: &str = "proc.v1";
 pub const PACK_DIR: &str = "pack";
-pub const READER_DIR: &str = "desktop-reader.v1";
+pub const READER_DIR: &str = "reader.v1";
 pub const RECIPIENT_FILE: &str = "recipient";
-const RECIPIENT_HEADER: [u8; 2] = [2, 1];
+const RECIPIENT_HEADER: [u8; 2] = *b"G1";
 
 /// The scoped reader's private recipient record. The version identifies the
 /// key material format independently of the native library's C ABI.
@@ -82,4 +82,28 @@ pub struct ReadGrant {
 
 impl VersionedRecord for ReadGrant {
     const FAMILY: RecordFamily = families::READ_GRANT;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_recipient_requires_an_exact_versioned_record() {
+        let recipient = ScopedRecipient {
+            authority: [17; 32],
+            seed: Zeroizing::new([29; 32]),
+        };
+        let mut encoded = recipient.encode();
+        assert_eq!(&encoded[..2], b"G1");
+        let decoded = ScopedRecipient::decode(encoded.as_ref()).unwrap();
+        assert_eq!(decoded.authority, recipient.authority);
+        assert_eq!(decoded.seed.as_ref(), recipient.seed.as_ref());
+        assert!(ScopedRecipient::decode(&encoded[..ScopedRecipient::ENCODED_LEN - 1]).is_err());
+        let mut oversized = Zeroizing::new([0; ScopedRecipient::ENCODED_LEN + 1]);
+        oversized[..ScopedRecipient::ENCODED_LEN].copy_from_slice(encoded.as_ref());
+        assert!(ScopedRecipient::decode(oversized.as_ref()).is_err());
+        encoded[1] = b'2';
+        assert!(ScopedRecipient::decode(encoded.as_ref()).is_err());
+    }
 }

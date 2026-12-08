@@ -78,7 +78,7 @@ impl<'a> Loopback<'a> {
 fn read_frame(socket: &mut TcpStream) -> sandbox::Result<Bytes> {
     let mut header = [0; 8];
     socket.read_exact(&mut header)?;
-    assert_eq!(&header[..3], b"RE\x03");
+    assert_eq!(&header[..3], b"OE\x01");
     let body_len = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
     let size = header.len() + body_len;
     assert!(size <= MAX_REMOTE_FRAME_LEN);

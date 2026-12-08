@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use crate::StoreError;
 
-pub const ENVELOPE_MAGIC: [u8; 2] = *b"O2";
+pub const ENVELOPE_MAGIC: [u8; 2] = *b"O1";
 const HEADER_LEN: usize = 6;
 
 /// A stable on-disk family and its current payload version.
@@ -38,36 +38,36 @@ pub mod families {
 
     pub const SESSION: RecordFamily = RecordFamily::new(0x0001, 1);
     pub const PROC: RecordFamily = RecordFamily::new(0x0002, 1);
-    pub const PROC_ENTRY: RecordFamily = RecordFamily::new(0x0003, 2);
+    pub const PROC_ENTRY: RecordFamily = RecordFamily::new(0x0003, 1);
     pub const APPROVAL_REQUEST: RecordFamily = RecordFamily::new(0x0004, 1);
     pub const DRIVER_STATE: RecordFamily = RecordFamily::new(0x0005, 1);
     pub const OUTBOX: RecordFamily = RecordFamily::new(0x0006, 1);
     pub const PTY_SNAPSHOT: RecordFamily = RecordFamily::new(0x0007, 1);
-    pub const SCHEDULE: RecordFamily = RecordFamily::new(0x0008, 2);
-    pub const ROSTER_REVOCATION: RecordFamily = RecordFamily::new(0x000a, 1);
-    pub const CATALOG_SESSION_INDEX: RecordFamily = RecordFamily::new(0x0101, 1);
-    pub const APPROVAL_RECEIPT: RecordFamily = RecordFamily::new(0x0104, 1);
-    pub const APPROVAL_TICKET: RecordFamily = RecordFamily::new(0x0105, 1);
-    pub const ALARM: RecordFamily = RecordFamily::new(0x0201, 1);
-    pub const EXEC_GRANT: RecordFamily = RecordFamily::new(0x0203, 1);
-    pub const READ_GRANT: RecordFamily = RecordFamily::new(0x0204, 1);
-    pub const QUEUED_INPUT: RecordFamily = RecordFamily::new(0x1000, 1);
-    pub const SCHEDULED_INPUT: RecordFamily = RecordFamily::new(0x1001, 1);
-    pub const LOCAL_BINDING: RecordFamily = RecordFamily::new(0x1002, 1);
-    pub const DISPATCH_RECORD: RecordFamily = RecordFamily::new(0x1003, 1);
-    pub const HOST_ARTIFACT: RecordFamily = RecordFamily::new(0x1004, 1);
-    pub const STORED_ADMISSION: RecordFamily = RecordFamily::new(0x1005, 1);
-    pub const ARTIFACT_MANIFEST: RecordFamily = RecordFamily::new(0x1006, 1);
-    pub const LAUNCH_RESERVATION: RecordFamily = RecordFamily::new(0x1008, 1);
-    pub const OPERATOR_APPROVAL: RecordFamily = RecordFamily::new(0x1009, 1);
-    pub const PTY_SNAPSHOT_BACKGROUND: RecordFamily = RecordFamily::new(0x100d, 1);
-    pub const EXEC_AUTHORITY: RecordFamily = RecordFamily::new(0x100f, 1);
-    pub const PENDING_DISPATCH: RecordFamily = RecordFamily::new(0x1010, 1);
-    pub const PTY_SNAPSHOT_SEQUENCE: RecordFamily = RecordFamily::new(0x1011, 1);
-    pub const PREFERENCES: RecordFamily = RecordFamily::new(0x1012, 1);
-    pub const QUARANTINED_INBOX: RecordFamily = RecordFamily::new(0x1013, 1);
-    pub const PENDING_EXIT: RecordFamily = RecordFamily::new(0x1014, 1);
-    pub const DISPATCH_RECEIPT: RecordFamily = RecordFamily::new(0x1015, 1);
+    pub const SCHEDULE: RecordFamily = RecordFamily::new(0x0008, 1);
+    pub const ROSTER_REVOCATION: RecordFamily = RecordFamily::new(0x0009, 1);
+    pub const CATALOG_SESSION_INDEX: RecordFamily = RecordFamily::new(0x000a, 1);
+    pub const APPROVAL_RECEIPT: RecordFamily = RecordFamily::new(0x000b, 1);
+    pub const APPROVAL_TICKET: RecordFamily = RecordFamily::new(0x000c, 1);
+    pub const ALARM: RecordFamily = RecordFamily::new(0x000d, 1);
+    pub const EXEC_GRANT: RecordFamily = RecordFamily::new(0x000e, 1);
+    pub const READ_GRANT: RecordFamily = RecordFamily::new(0x000f, 1);
+    pub const QUEUED_INPUT: RecordFamily = RecordFamily::new(0x0010, 1);
+    pub const SCHEDULED_INPUT: RecordFamily = RecordFamily::new(0x0011, 1);
+    pub const LOCAL_BINDING: RecordFamily = RecordFamily::new(0x0012, 1);
+    pub const DISPATCH_RECORD: RecordFamily = RecordFamily::new(0x0013, 1);
+    pub const HOST_ARTIFACT: RecordFamily = RecordFamily::new(0x0014, 1);
+    pub const STORED_ADMISSION: RecordFamily = RecordFamily::new(0x0015, 1);
+    pub const ARTIFACT_MANIFEST: RecordFamily = RecordFamily::new(0x0016, 1);
+    pub const LAUNCH_RESERVATION: RecordFamily = RecordFamily::new(0x0017, 1);
+    pub const OPERATOR_APPROVAL: RecordFamily = RecordFamily::new(0x0018, 1);
+    pub const PTY_SNAPSHOT_BACKGROUND: RecordFamily = RecordFamily::new(0x0019, 1);
+    pub const EXEC_AUTHORITY: RecordFamily = RecordFamily::new(0x001a, 1);
+    pub const PENDING_DISPATCH: RecordFamily = RecordFamily::new(0x001b, 1);
+    pub const PTY_SNAPSHOT_SEQUENCE: RecordFamily = RecordFamily::new(0x001c, 1);
+    pub const PREFERENCES: RecordFamily = RecordFamily::new(0x001d, 1);
+    pub const QUARANTINED_INBOX: RecordFamily = RecordFamily::new(0x001e, 1);
+    pub const PENDING_EXIT: RecordFamily = RecordFamily::new(0x001f, 1);
+    pub const DISPATCH_RECEIPT: RecordFamily = RecordFamily::new(0x0020, 1);
 }
 
 /// Implement for a record in the crate that defines its persisted type.
@@ -174,22 +174,22 @@ mod tests {
     struct Record(u8);
 
     impl VersionedRecord for Record {
-        const FAMILY: RecordFamily = RecordFamily::new(0x1234, 2);
+        const FAMILY: RecordFamily = families::DISPATCH_RECEIPT;
     }
 
     #[test]
     fn envelope_binds_magic_tag_version_and_entire_payload() {
         let wire = encode_record(&Record(42)).unwrap();
-        assert_eq!(wire, *b"O2\x12\x34\x00\x02\x2a");
+        assert_eq!(wire, *b"O1\x00\x20\x00\x01\x2a");
         assert_eq!(decode_record::<Record>(&wire), Ok(Record(42)));
         assert_eq!(
-            RecordSchema::<u8>::for_family(RecordFamily::new(0x1235, 1)).decode(&wire),
+            RecordSchema::<u8>::for_family(families::SESSION).decode(&wire),
             Err(StoreError::SchemaMismatch {
-                expected: 0x1235,
-                found: 0x1234
+                expected: 1,
+                found: 32
             })
         );
-        for found in [0_u16, 1, 3] {
+        for found in [0_u16, 2] {
             let mut damaged = wire.clone();
             damaged[4..6].copy_from_slice(&found.to_be_bytes());
             assert_eq!(
@@ -197,7 +197,7 @@ mod tests {
                 Err(StoreError::UnsupportedSchemaVersion {
                     tag: Record::FAMILY.tag(),
                     found,
-                    max_supported: 2
+                    max_supported: 1
                 })
             );
         }

@@ -210,7 +210,7 @@ impl HostContact {
         fields.optional_text(self.pinned_endpoint.as_deref());
         fields.discriminant(u8::from(self.allow_relay));
         fields.fixed(&self.issued_ms.to_be_bytes());
-        blake3::derive_key("octoii/v2/host-contact", fields.as_bytes())
+        blake3::derive_key("octoii/v1/signed-host-contact", fields.as_bytes())
     }
 
     fn validate(&self) -> Result<(), HostContactError> {
@@ -377,7 +377,7 @@ mod tests {
             HostContact::sign(profile(&signer), vec![], None, false, 10, &signer).unwrap();
         assert_eq!(
             hex::encode(contact.digest()),
-            "b26d8c66d445cad46b76ea04e2643c304ca5372f991ef408a5d46a639b72e8aa"
+            "9153cdd6a0eb8c1c5939592adc8bf736457d026cd5fc2dd8172d543e61ef33e7"
         );
         let encoded = contact.encode().unwrap();
         let fields: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
