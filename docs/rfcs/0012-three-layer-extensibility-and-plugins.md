@@ -41,8 +41,8 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严守「**我们只是在搭建
 │ • agents/*.md       │         │ • 沙箱隔离 MCP/CLI   │         │ • proc.done / hook  │
 │                     │         │                     │         │                     │
 │ 零运行时·零私有SDK   │         │ 统一过 Gate Policy   │         │ 唯一动作：spawn Proc │
-│ Agent 读懂即会执行   │         │ 3向投影：Agent / CLI │         │ (Command 或 Agent)  │
-│                     │         │ / Key Chords        │         │ 复用唯一进程模型     │
+│ Agent 读懂即会执行   │         │ 2向投影：Agent / CLI │         │ (Command 或 Agent)  │
+│                     │         │                     │         │ 复用唯一进程模型     │
 └─────────────────────┘         └──────────┬──────────┘         └─────────────────────┘
                                            │
                                            ▼
@@ -92,10 +92,9 @@ pub struct ToolDescriptor {
 }
 ```
 
-- **一处注册、三向投影**：
+- **一处注册、两向投影**（前端快捷键属于 UI 客户端本地配置，不进入 Headless Daemon）：
   1. **Agent 工具面**：通过极简 Durable CodeMode（`search_tools` + `execute`）按需发现并调用 `callers.contains(AGENT)` 的工具，避免上百个工具 Schema 撑爆上下文；
-  2. **CLI（`octoii do <tool> [json]`）**：直接调用允许 `HUMAN` / `SYSTEM` 的工具，统一 `--json` 输出；
-  3. **快捷键 / Key Chords**：`octoii.jsonc` 的 `shortcuts` 可绑定任意 `ToolId` + 可选静态 `args`。
+  2. **CLI（`octoii do <tool> [json]`）**：直接调用允许 `HUMAN` / `SYSTEM` 的工具，统一 `--json` 输出。
 - **声明式 `Gate` Policy（取代同步 JS `before()`）**：
   - 所有工具调用在 `Gate` 鉴权后过声明式 `PolicyRules`（支持精确/通配 `ToolId` 匹配与参数路径/前缀匹配）：
     - `deny`：直接拒绝（如禁止任何读工具访问 `**/.env`、`**/.env.*`）；
@@ -117,7 +116,7 @@ pub struct ToolDescriptor {
 - **触发目标（仅两种标准 `ProcKind`）**：
   - `kind: "command"`：0-Token 沙箱命令（例如跑检测脚本，有异常时由脚本调 `octoii do` 或退出码通知）；
   - `kind: "agent"`：直接以指定 `profile` + `prompt` 启动一个受 `Gate` 和 `ProcBudget` 约束的 `Proc`。
-- **防炸护栏**：仓库级 `triggers` 默认不自动激活，须人类显式确认；单触发器受 `overlap: skip_if_running` 与并发上限约束。
+- **防炸护栏**：仓库级 `triggers` 默认不自动激活，须人类显式确认；单触发器受 `overlap: skip_if_running` 与并发上限约束；物理移除历史 `ScheduleTarget::Script` 路径，QuickJS 唯一只服务于 Durable CodeMode。
 
 ### 2.4 `octoii-script`：极简 Durable CodeMode 求值器（QuickJS-ng v0.19+）
 `octoii-script` 收缩为**单段脚本的确定性沙箱求值器**，结合 daemon 侧极薄持久化结算日志实现**跨审批暂停与跨 Daemon 重启的 Durable Replay**，只服务于 Agent CodeMode 的两大核心价值：
@@ -141,7 +140,7 @@ pub struct ToolDescriptor {
 
 ## 3. 极薄只读装配表（`octoii.jsonc`）
 
-基础用户偏好、动态日常提醒与密钥继续留在 **Siphon `StateStore`**（跨设备 E2EE 同步）。`octoii.jsonc` 仅保留 **4 个纯声明顶层键**，内核**只读解析、校验与热重载（Check-then-Swap）**，不实现复杂的词法级保注释回写引擎：
+基础用户偏好、动态日常提醒与密钥继续留在 **Siphon `StateStore`**（跨设备 E2EE 同步）。`octoii.jsonc` 仅保留 **3 个纯后端声明顶层键（`mcp` / `triggers` / `policy`）**，前端快捷键交由 UI 客户端本地管理；内核**只读解析、校验与热重载（Check-then-Swap）**，不实现复杂的词法级保注释回写引擎：
 
 ```jsonc
 {
@@ -170,12 +169,7 @@ pub struct ToolDescriptor {
     }
   ],
 
-  // 3. 快捷键与 Key Chords（指向任意 ToolId，null 解绑）
-  "shortcuts": [
-    { "chord": "ctrl+space>g", "tool": "mcp.github.list_prs", "args": { "state": "open" } }
-  ],
-
-  // 4. 声明式 Gate 风控与上限（仓库级只允许严格单调收紧）
+  // 3. 声明式 Gate 风控与上限（仓库级只允许严格单调收紧）
   "policy": {
     "max_access_mode": "auto",
     "max_concurrent_children": 6,
@@ -189,7 +183,7 @@ pub struct ToolDescriptor {
 **加载优先级与安全护栏**：
 - 合并顺序：内置默认值 → `~/.octoii/octoii.jsonc` → `<workspace>/.octoii/octoii.jsonc`；
 - 仓库级 `mcp` / `triggers` 绝不静默激活（标 `PendingApproval` 待人类确认）；仓库级 `policy` 仅允许单调收紧（`min` / 并集追加 `deny_tools`）；全层扫描明文密钥并立即拒绝；
-- 启用 `#[serde(deny_unknown_fields)]`、单文件 ≤ `256 KiB`、`MAX_MCP_SERVERS = 32`、`MAX_TRIGGERS = 32`、`MAX_SHORTCUTS = 128`；热重载校验失败保留 Last-Known-Good 并通过 `ObserveConfigEvents` 广播诊断。
+- 启用 `#[serde(deny_unknown_fields)]`、单文件 ≤ `256 KiB`、`MAX_MCP_SERVERS = 32`、`MAX_TRIGGERS = 32`；热重载校验失败保留 Last-Known-Good 并通过 `ObserveConfigEvents` 广播诊断。
 
 ---
 
@@ -197,7 +191,7 @@ pub struct ToolDescriptor {
 
 | Crate | 层级 | 本 RFC 职责 | 严守边界 |
 |---|---|---|---|
-| `octoii-protocol` | L0 | `ToolDescriptor` / `TriggerSpec` / `PolicyRules` / `OctoiiConfig`（4 键 + Key Chord 校验 + JSON Schema）+ 轻量只读 `parse_jsonc` | 纯叶 crate：零 I/O、零 `tokio`、零 `octoii-script`、无 `patch_jsonc` |
+| `octoii-protocol` | L0 | `ToolDescriptor` / `TriggerSpec` / `PolicyRules` / `OctoiiConfig`（3 键 + JSON Schema）+ 轻量只读 `parse_jsonc` | 纯叶 crate：零 I/O、零 `tokio`、零 `octoii-script`、无 `patch_jsonc`、无前端快捷键 |
 | `octoii-script` | L0 | QuickJS-ng v0.19+ 安全升级 + 纯单段确定性 CodeMode 求值器（宿主时钟/随机种子/步数/原子结算） | 纯 VM 叶 crate：零 `octoii-core`、零插件加载器、零直接 FS |
 | `octoii-daemon` | L2 | 唯一 `ToolRegistry`（Builtin + 沙箱 MCP + Durable CodeMode `CodeModeJournal` 与 `search_tools`/`execute`）、声明式 `Gate` Policy 求值、`Trigger` → `Proc` 派发、`ConfigLoader`（只读热重载 + `PendingApproval`） | 物理删除 `scripts/init.ts`；绝不持锁跨 QuickJS 或磁盘 I/O |
 | `octoii-host` | L2 | 订阅 `ObserveConfigEvents`，暴露 `ListTools` / `RunTool` / `GetConfig` / `ReloadConfig` / `ApproveWorkspaceConfig` | 零 `octoii-script`、零 `octara*` |

@@ -137,9 +137,9 @@ pub enum SystemEvent {
 3. **高危审批穿透直达人类（永不代批）**：
    - 子 `Proc` 触发 `BlockReason::Approval` / `Secret` / `NeedsHandoff` 时，**直接穿透推给人类 UI/CLI 处置**，任何父 Agent 绝无权代批；内核仅向父邮箱投递只读 `SystemEvent::ChildBlocked` 提示。
    - 业务歧义提问不再做内核专用状态机——子 Agent 自己用 `proc.send(parent, ...)` 问父，父自己判断回答还是继续问人。
-4. **通信拓扑与统一总预算防死循环**：
-   - 默认仅允许父 ↔ 子互相 `proc.send`；仅当显式开启 `peer_messaging: true` 时允许同 Session 兄弟互发；
-   - **不发明专用消息对计数器**：任何死循环（无论工具死循环还是 Swarm 兄弟互发死循环）统一由每个 `Proc` 的 **`ProcBudget`（`max_turns` / `max_total_spawns` / 成本上限）** 兜底熔断。
+4. **极简跨 Session 结构化通信与统一总预算防死循环**：
+   - 彻底取消 `peer_messaging` 开关与「仅直接父子 / 直接兄弟 / 同 Session」拓扑限制：认证通过且具 `Capability::SendInput` 的 `Proc` 只要持有精确目标 `ProcInstance`，即可向**任意 Session / Workspace 内的其他 `Proc`** 递送带内核签注发送方（`from: EnvelopeSender::Proc(...)`）的结构化 `Mailbox` 信封；协作礼仪与汇报分工完全交由提示词 / Skill 引导；
+   - **四条硬安全红线不松动**：① 跨 Session 或低权 `Mailbox` 仅以结构化信封投递给 `structured_events` Agent 驱动，**绝不可注入高权原生 PTY 原始按键流**（legacy `SendProc` 保持同 Session + `AccessMode` 防线）；② 继续校验 `ArtifactLink` 目标 Session 作用域防走私；③ `assert_stoppable` / 控制 / 配置 / 派生单调不增不变；④ **不发明专用消息对计数器**，防死循环统一由 `ProcBudget`（`max_turns` / `max_total_spawns` / `max_cost_micros`）兜底，需要封禁外发时走 RFC-0012 声明式 `PolicyRules`（`proc.send`）。
 
 ---
 
@@ -152,8 +152,8 @@ pub enum SystemEvent {
 
 | `ToolId` | 核心入参 | 语义 |
 |---|---|---|
-| `proc.spawn` | `{ brief, profile?, model?, driver?, isolation?, context?, peer_messaging?, budget?, access_mode?, name? }` | 异步派生子 `Proc`，立即返回 `{ instance, display_ref, worktree_branch? }`（默认 `ContextMode::Fresh + Brief`，拒绝隐式全历史裁剪） |
-| `proc.send` | `{ target, body, artifacts?, steer?: bool }` | 向目标 `Mailbox` 投递 `Message`（运行中按 `can_steer` 插话或排队；支持子问父、父答子、Swarm 兄弟互发） |
+| `proc.spawn` | `{ brief, profile?, model?, driver?, isolation?, context?, budget?, access_mode?, name? }` | 异步派生子 `Proc`，立即返回 `{ instance, display_ref, worktree_branch? }`（默认 `ContextMode::Fresh + Brief`，拒绝隐式全历史裁剪） |
+| `proc.send` | `{ target, body, artifacts?, steer?: bool }` | 向目标 `Mailbox` 投递带真实发送方来源的 `Message`（运行中按 `can_steer` 插话或排队；支持父子、兄弟及跨 Session 协作） |
 | `proc.read` | `{ target, include_mailbox?: bool, tail_lines?: usize }` | 只读查询进程状态、最新摘要、Artifact 与 `WorktreeDelivery`（读到终态即自动消费对应退出信封） |
 | `proc.stop` | `{ target, cascade?: bool, reason? }` | 带 `assert_stoppable` 锁内校验的终止（可选级联子树并清理其 worktree） |
 
@@ -161,7 +161,7 @@ pub enum SystemEvent {
 - **主从 Subagent**：`proc.spawn(Shared)` → 结束 Turn 等 `Mailbox` 唤醒；
 - **并行分片重构**：连调 N 次 `proc.spawn(Worktree)` → 等齐收到 N 份 `WorktreeDelivery` → 父自己用原生 git 合并/解冲突；
 - **Coder ↔ Reviewer 闭环**：`coder = spawn(Worktree)` → `reviewer = spawn(Shared, diff)` → 有问题 `proc.send(coder, findings)` 原地续改；
-- **Swarm 协作**：同 Session 开启 `peer_messaging: true`，兄弟互相 `proc.send` + 共享 `board.md` Artifact；
+- **Swarm 与跨会话协作**：通过提示词 / Skill 约定分工，任意同 Session 或跨 Session Agent 直接互调 `proc.send` + 共享 `Artifact`；
 - **长周期定时/事件流水线**：用 RFC-0012 `Trigger`（cron / `proc.done`）自动 `proc.spawn`，必要时在无状态 CodeMode 脚本中并发编排。
 
 ---
@@ -185,8 +185,8 @@ Daemon 启动扫描非终态 `Proc`：遗留 `Running` / `Starting` 标记为中
 ### 6.4 落地阶段与门禁（紧接 RFC-0011/RFC-0012 后）
 - **Phase O1（L0 纯内核）**：`Waiting`、`MailboxEnvelope`、`assert_stoppable`、`ProcBudget` 熔断与确定性单测；
 - **Phase O2（L0/L1 协议与存储）**：版本化 `Mailbox` / `WorktreeLease` 键空间与 4 原语 DTO；
-- **Phase O3（L2 Daemon 调度）**：`MailboxScheduler`、`WorktreeManager`（建/交/回收）与重启 `ChildInterrupted` 恢复；
-- **Phase O4（整合与黄金测试）**：接入 RFC-0012 `ToolRegistry`，补齐并行合并唤醒、子问父 `proc.send`、Swarm 预算熔断、低权父无法杀提权子、Approval 穿透不可代批、重启恢复黄金测试。
+- **Phase O3（L2 Daemon 调度与输入队列大一统）**：`MailboxScheduler`（合并唤醒、读即消费与跨 Session 投递）、`WorktreeManager`（建/交/回收）与重启 `ChildInterrupted` 恢复；**物理删除重复的 `QUEUED_INPUT` 与 `SCHEDULED_INPUT` 队列**，排队输入与定时唤醒全部收编进唯一 `Mailbox`；
+- **Phase O4（整合、架构减负收口与黄金测试）**：接入 RFC-0012 `ToolRegistry`，并同步收掉最后两处历史冗余（从 Headless Daemon / `octoii.jsonc` 物理删除 UI 专属 `shortcuts`/`KeyChord` 收口为纯 3 键配置；从调度器物理删除 `ScheduleTarget::Script` 让 QuickJS 唯一服务于 Durable CodeMode）；补齐并行合并唤醒、子问父/跨 Session `proc.send`、Swarm 预算熔断、低权父无法杀提权子、Approval 穿透不可代批、重启恢复黄金测试。
 
 ```bash
 cargo fmt --all -- --check
