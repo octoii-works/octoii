@@ -4,11 +4,10 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use bytes::Bytes;
 use octoii_core::{
-    ArtifactLink, ArtifactPointer, BlockRef, BrowserEvidence, DispatchId, FileEdit, GateError,
-    HostContact, HostId, Kernel, NoticeKind, Preferences, ProcClaims, ProcEntry, ProcId,
-    ProcInstance, ProcRecord, ProviderBinding, PtySnapshotPage, PtySnapshotReceipt,
-    PtySnapshotTrigger, SessionId, SessionRecord, WorkspaceRegistration,
-    browser::BrowserTarget,
+    ArtifactLink, ArtifactPointer, DispatchId, FileEdit, GateError, HostContact, HostId, Kernel,
+    NoticeKind, Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance, ProcRecord,
+    ProviderBinding, PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger, SessionId,
+    SessionRecord, WorkspaceRegistration,
     memory::{MemoryDraft, MemoryReply, MemoryScope, MemorySummary, NoteAuthor, RepoFingerprint},
     schedule::{ScheduleId, ScheduleRunStatus},
 };
@@ -26,9 +25,9 @@ use crate::{
     exec::peer_management::PreparedChange,
     peer_mesh::protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
     store::{
-        ArtifactRecord, CaptureProvenance, ExecOrigin, HostScene, LocalBinding, PendingDispatch,
-        RemoteExitProjection, ScheduledInput, SessionProcs, StoredSchedule,
-        artifacts::StoredArtifact, operator_approvals::OperatorApproval,
+        ArtifactRecord, ExecOrigin, HostScene, LocalBinding, PendingDispatch, RemoteExitProjection,
+        ScheduledInput, SessionProcs, StoredSchedule, artifacts::StoredArtifact,
+        operator_approvals::OperatorApproval,
     },
 };
 
@@ -138,49 +137,6 @@ impl StoreActor {
         let bytes = bytes.to_vec();
         self.call(move |store| Box::pin(async move { store.cache_artifact(pointer, &bytes) }))
             .await
-    }
-
-    pub(crate) async fn browser_evidence(
-        &self,
-        block: BlockRef,
-    ) -> Result<Option<BrowserEvidence>> {
-        self.call(move |store| Box::pin(async move { store.browser_evidence(block).await }))
-            .await
-    }
-
-    pub(crate) async fn write_browser_evidence(
-        &self,
-        session: SessionId,
-        proc: Option<&ProcRecord>,
-        target: BrowserTarget,
-        pointer: ArtifactPointer,
-    ) -> Result<BrowserEvidence> {
-        let proc = proc.cloned();
-        self.call(move |store| {
-            Box::pin(async move {
-                store
-                    .write_browser_evidence(session, proc.as_ref(), target, pointer)
-                    .await
-            })
-        })
-        .await
-    }
-
-    pub(crate) async fn record_capture_provenance(&self, record: CaptureProvenance) -> Result<()> {
-        self.call(move |store| Box::pin(async move { store.record_capture_provenance(record) }))
-            .await
-    }
-
-    pub(crate) async fn capture_provenance(
-        &self,
-        session: SessionId,
-        peer: HostId,
-        digest: [u8; 32],
-    ) -> Result<Option<CaptureProvenance>> {
-        self.call(move |store| {
-            Box::pin(async move { store.capture_provenance(session, peer, digest) })
-        })
-        .await
     }
 
     pub(crate) async fn dispatch_outcome(
@@ -494,18 +450,6 @@ impl StoreActor {
     pub(crate) async fn session_cursor(&self, session: SessionId) -> Result<Cursor> {
         self.call(move |store| Box::pin(async move { store.session_cursor(session).await }))
             .await
-    }
-
-    pub(crate) async fn record_browser_citation(
-        &self,
-        target: &ProcRecord,
-        text: String,
-    ) -> Result<String> {
-        let target = target.clone();
-        self.call(move |store| {
-            Box::pin(async move { store.record_browser_citation(&target, text).await })
-        })
-        .await
     }
 
     pub(crate) async fn artifact_record(

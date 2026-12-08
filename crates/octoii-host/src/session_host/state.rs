@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc};
 
-use octoii_core::{BlockKind, BlockRef, SessionId, browser::BrowserOwner};
+use octoii_core::{BlockRef, SessionId};
 use octoii_protocol::window::{
     BlockPlacement, MountedBlock, PaneRef, WindowCommand, WindowError, WindowMode, WindowReply,
     WindowStatus,
@@ -75,52 +75,6 @@ impl SessionState {
         self.visible().any(|current| current.block.pane == *pane)
     }
 
-    pub(crate) fn mounted_browsers(&self) -> impl Iterator<Item = &PaneRef> {
-        self.layouts
-            .values()
-            .flat_map(|layout| &layout.panes)
-            .chain(self.peek.iter())
-            .filter(|pane| pane.block.browser.is_some())
-            .map(|pane| &pane.block.pane)
-    }
-
-    pub(crate) fn update_browser(
-        &mut self,
-        pane: &PaneRef,
-        config: octoii_protocol::browser::BrowserPane,
-    ) {
-        for current in self
-            .layouts
-            .values_mut()
-            .flat_map(|layout| &mut layout.panes)
-            .chain(self.peek.iter_mut())
-            .filter(|current| current.block.pane == *pane)
-        {
-            Arc::make_mut(&mut current.block).browser = Some(Box::new(config.clone()));
-        }
-    }
-
-    pub(crate) fn close_browser(&mut self, pane: &PaneRef) {
-        for layout in self.layouts.values_mut() {
-            layout.panes.retain(|current| current.block.pane != *pane);
-            if layout.focused == Some(pane.block)
-                && !layout
-                    .panes
-                    .iter()
-                    .any(|current| current.block.pane.block == pane.block)
-            {
-                layout.focused = layout.panes.first().map(|current| current.block.pane.block);
-            }
-        }
-        if self
-            .peek
-            .as_ref()
-            .is_some_and(|current| current.block.pane == *pane)
-        {
-            self.peek = None;
-        }
-    }
-
     fn check_scope(&self, scope: Option<SessionId>) -> Result<()> {
         if scope.is_some_and(|scope| {
             self.visible()
@@ -188,13 +142,7 @@ impl SessionState {
                 if scope.is_some_and(|session| block.pane.block.session_id != session) {
                     return Err(WindowError::Unauthorized);
                 }
-                crate::browser::validate_mount(&block)?;
-                let activate = focus
-                    && scope.is_none()
-                    && block
-                        .browser
-                        .as_ref()
-                        .is_none_or(|browser| browser.controller == BrowserOwner::Human);
+                let activate = focus && scope.is_none();
                 self.put(block, place, activate);
                 activate
             }
@@ -239,15 +187,11 @@ impl SessionState {
                         .is_none_or(|scope| scope == block.pane.block.session_id)
                     && !self.contains(&block.pane)
                 {
-                    if matches!(block.pane.kind, BlockKind::Browser(_)) || block.browser.is_some() {
-                        return Err(WindowError::PaneChanged);
-                    }
                     self.put(block, BlockPlacement::Replace, false);
                 }
                 false
             }
             WindowCommand::Capture { .. } => return Err(WindowError::CaptureUnavailable),
-            WindowCommand::Browser { .. } => return Err(WindowError::WindowUnavailable),
         };
         Ok((WindowReply::Ack, activate))
     }
@@ -256,7 +200,7 @@ impl SessionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::{ProcId, ProcInstance};
+    use octoii_core::{BlockKind, ProcId, ProcInstance};
     use octoii_protocol::storage::{VolumeCursor, VolumeId};
 
     fn block(session: SessionId, proc: u8) -> MountedBlock {
@@ -275,8 +219,6 @@ mod tests {
             },
             title: "fixture".into(),
             text: None,
-            browser: None,
-            browser_evidence: None,
         }
     }
 

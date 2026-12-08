@@ -26,8 +26,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use {
     crate::exec::LocalProcState,
     octoii_core::{
-        BlockKind, BlockRef, HostId, Kernel, KernelSnapshot, ProcClaims, ProcId, ProcInstance,
-        ProcPolicy, ProcRecord, SessionId, SessionRecord, WorkspaceRegistration,
+        HostId, Kernel, KernelSnapshot, ProcClaims, ProcId, ProcInstance, ProcPolicy, ProcRecord,
+        SessionId, SessionRecord, WorkspaceRegistration,
     },
     octoii_protocol::syscall::EntryPage,
 };
@@ -41,8 +41,6 @@ mod approvals;
 mod schedules;
 pub(crate) use schedules::{ActiveScheduleRun, StoredSchedule};
 mod artifacts;
-mod browser_evidence;
-pub(crate) use browser_evidence::CaptureProvenance;
 pub(crate) mod dispatch_log;
 mod entries;
 mod exec_receipts;
@@ -159,30 +157,6 @@ impl StateStore {
         Ok(view.cursor().clone())
     }
 
-    pub(crate) async fn record_browser_citation(
-        &self,
-        target: &ProcRecord,
-        text: String,
-    ) -> Result<String> {
-        let session = target.session_id;
-        let id = format!("browser-cite-{}", hex::encode(rand::random::<[u8; 16]>()));
-        let key = StoreKey::Artifact(id.as_bytes()).encode();
-        let artifact = HostArtifact {
-            owner: target.instance(),
-            title: "Browser citation".into(),
-            text,
-        };
-        self.commit(
-            Volume::Session(session.0),
-            vec![
-                WriteOp::ExpectAbsent { key: key.clone() },
-                put(key, &artifact)?,
-            ],
-        )
-        .await?;
-        Ok(id)
-    }
-
     pub(crate) async fn artifact_record(
         &self,
         session_id: SessionId,
@@ -210,15 +184,11 @@ impl StateStore {
             );
             (manifest.owner, title, text)
         };
-        let kind = BlockKind::Artifact(artifact_id.into());
-        let block = BlockRef::for_kind(session_id, &kind);
-        let browser_evidence = self.browser_evidence(block).await?.map(Box::new);
         Ok(Some(ArtifactRecord {
             cursor: view.cursor().clone(),
             owner,
             title,
             text,
-            browser_evidence,
         }))
     }
 
@@ -409,7 +379,6 @@ pub(crate) struct ArtifactRecord {
     pub(crate) owner: ProcInstance,
     pub(crate) title: String,
     pub(crate) text: String,
-    pub(crate) browser_evidence: Option<Box<octoii_core::BrowserEvidence>>,
 }
 
 #[derive(Deserialize, Serialize)]

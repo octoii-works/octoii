@@ -149,10 +149,6 @@ pub(crate) fn prepare(
                     octoii_core::Capability::ReadMemory
                         | octoii_core::Capability::WriteMemory
                         | octoii_core::Capability::Schedule
-                        | octoii_core::Capability::BrowserOpen
-                        | octoii_core::Capability::BrowserRead
-                        | octoii_core::Capability::BrowserAct
-                        | octoii_core::Capability::CapturePreview
                 )
             }))
         || matches!(request.skill_prompt, SkillPrompt::Custom(_))

@@ -843,6 +843,18 @@ mod tests {
             .await
             .unwrap();
         let endpoint = ExecEndpoint::bind(&profile, Vec::new()).await.unwrap();
+        let mut cached = endpoint.default_profile();
+        cached.tags.push("fixture-capability".into());
+        let cached = HostContact::sign(
+            cached,
+            Vec::new(),
+            None,
+            false,
+            runtime.now(),
+            &profile.device_signer(),
+        )
+        .unwrap();
+        runtime.store.put_host_contact(&cached).await.unwrap();
         runtime
             .install_exec_endpoint(endpoint.clone())
             .await
@@ -866,10 +878,9 @@ mod tests {
                 workspaces: vec![workspace.id],
                 ceiling,
             };
-            assert_eq!(
-                state.local_host_contact().unwrap().profile.ceiling,
-                AccessMode::Auto
-            );
+            let contact = state.local_host_contact().unwrap();
+            assert!(contact.profile.tags.is_empty());
+            assert_eq!(contact.profile.ceiling, AccessMode::Auto);
             assert!(
                 state
                     .prepare_grants(PeerScope {

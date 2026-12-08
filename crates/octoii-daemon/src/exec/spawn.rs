@@ -436,7 +436,7 @@ impl ExecContext {
                 }
             }
             if let Err(error) = self
-                .finish_local_outcome(instance, final_state, false)
+                .publish_start_or_stop_outcome(instance, final_state)
                 .await
             {
                 tracing::debug!(%error, proc = %instance.proc_id, "launch outcome publication deferred");

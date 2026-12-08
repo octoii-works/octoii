@@ -146,12 +146,6 @@ impl ProcManager {
         connection: &ExecConnection,
         request: Request,
     ) -> Result<Vec<u8>> {
-        if let Some(bytes) = self
-            .browser_capture_for_peer(connection, request.session, request.digest)
-            .await?
-        {
-            return Ok(bytes);
-        }
         let scope = self.artifact_scope(request.session);
         let workspace = scope.checkout.as_ref().ok_or(GateError::Unauthorized)?;
         let authorize_peer = || {

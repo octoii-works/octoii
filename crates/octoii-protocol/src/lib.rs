@@ -2,7 +2,6 @@
 
 pub mod approval;
 pub mod attachments;
-pub mod browser;
 pub mod directives;
 pub mod peer;
 pub mod projection;

@@ -82,12 +82,6 @@ impl ProcManager {
             tracing::debug!(%error, "entry index could not advance");
         }
         let worktrees = state.worktrees.clone();
-        let prune_chrome = now_ms >= state.browser_cleanup_at_ms.get();
-        if prune_chrome {
-            state
-                .browser_cleanup_at_ms
-                .set(now_ms.saturating_add(30_000));
-        }
         drop(state);
         if !receivers.is_empty()
             && let Err(error) = tokio::task::spawn_blocking(move || {
@@ -98,16 +92,6 @@ impl ProcManager {
             tracing::warn!(%error, "receiver maintenance worker stopped");
         }
         exec_exits.lock().await.reconcile(&replicas, now_ms).await;
-        self.reap_host_browsers().await;
-        if prune_chrome {
-            match tokio::task::spawn_blocking(move || host_chrome_cleanup::prune_stale(now_ms))
-                .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => tracing::warn!(%error, "could not clean stale Chromium profiles"),
-                Err(error) => tracing::warn!(%error, "Chromium profile cleanup worker stopped"),
-            }
-        }
         let candidates = match worktrees.candidates(now_ms).await {
             Ok(candidates) => candidates,
             Err(error) => {

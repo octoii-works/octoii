@@ -97,18 +97,6 @@ pub(super) struct SpawnArgs {
     /// Allow this managed Agent to change authorized Memory scopes.
     #[arg(long, conflicts_with = "sync_snapshot")]
     grant_memory_write: bool,
-    /// Allow an Agent to open a browser in its own Session.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_browser_open: bool,
-    /// Allow an Agent to inspect its own browser.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_browser_read: bool,
-    /// Allow an Agent to control its own unclaimed browser.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_browser_act: bool,
-    /// Allow eligible screenshots of an Agent's own browser.
-    #[arg(long, conflicts_with = "sync_snapshot")]
-    grant_preview_capture: bool,
     /// Allow eligible visible screens from this PTY profile to sync with its Session.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct", "initial_input", "skill_prompt"])]
     sync_snapshot: bool,
@@ -193,10 +181,6 @@ impl SpawnArgs {
             grant_artifact_write,
             grant_memory_read,
             grant_memory_write,
-            grant_browser_open,
-            grant_browser_read,
-            grant_browser_act,
-            grant_preview_capture,
             sync_snapshot,
             initial_input,
             no_skill_prompt,
@@ -249,10 +233,6 @@ impl SpawnArgs {
                 || grant_artifact_write
                 || grant_memory_read
                 || grant_memory_write
-                || grant_browser_open
-                || grant_browser_read
-                || grant_browser_act
-                || grant_preview_capture
                 || sync_snapshot
                 || no_skill_prompt
                 || skill_prompt.is_some()
@@ -299,10 +279,6 @@ impl SpawnArgs {
                 || grant_artifact_write
                 || grant_memory_read
                 || grant_memory_write
-                || grant_browser_open
-                || grant_browser_read
-                || grant_browser_act
-                || grant_preview_capture
                 || sync_snapshot)
         {
             return Err(io::Error::new(
@@ -369,10 +345,6 @@ impl SpawnArgs {
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                 .chain(grant_memory_read.then_some(Capability::ReadMemory))
                 .chain(grant_memory_write.then_some(Capability::WriteMemory))
-                .chain(grant_browser_open.then_some(Capability::BrowserOpen))
-                .chain(grant_browser_read.then_some(Capability::BrowserRead))
-                .chain(grant_browser_act.then_some(Capability::BrowserAct))
-                .chain(grant_preview_capture.then_some(Capability::CapturePreview))
                 .collect(),
             ..SpawnRequest::default()
         };

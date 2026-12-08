@@ -16,7 +16,6 @@ harnesses = [
 ]
 
 [dependencies]
-url = "=2.5.9"
 blake3.workspace = true
 bytes.workspace = true
 clap.workspace = true
@@ -42,10 +41,6 @@ tracing-subscriber.workspace = true
 octoii-runtime = { workspace = true, features = ["os-keychain"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-base64 = "0.22"
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
 mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
 octoii-e2ee.workspace = true
 octoii-exec-proto = { workspace = true, features = ["local"] }
@@ -72,6 +67,7 @@ octoii-harness-codex = { workspace = true, optional = true }
 octoii-harness-claude = { workspace = true, optional = true }
 
 [dev-dependencies]
+http = "1"
 octoii-client = { workspace = true, features = ["native-read"] }
 octoii-runtime = { workspace = true, features = ["test-support"] }
 octoii-storage = { workspace = true, features = ["test-support"] }

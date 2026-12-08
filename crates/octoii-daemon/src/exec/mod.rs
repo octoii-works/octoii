@@ -54,17 +54,11 @@ use bearers::{Bearers, Lookup as BearerLookup, PendingBearerRegistration};
 mod artifacts;
 pub(crate) use artifacts::FETCH_TAG;
 mod attachments;
-mod browser_auth;
-mod browser_evidence;
-pub(crate) mod browser_port;
 pub(crate) mod command_dispatch;
 pub(crate) mod drivers;
 mod handles;
 mod health;
-pub(crate) mod host_browser;
 mod host_catalog;
-pub(crate) mod host_chrome;
-mod host_chrome_cleanup;
 mod idle;
 mod maintenance;
 mod memory;
@@ -116,7 +110,6 @@ pub(crate) struct ProcManager {
     store: StoreActor,
     state: ExecContext,
     active_local_procs: Arc<AtomicUsize>,
-    pub(crate) browsers: crate::browser::BrowserService,
     pub(crate) display: crate::display::DisplayPort,
     clock: HostClock,
     host_secret: HolderAuthToken,
@@ -220,7 +213,6 @@ type ScheduledVmPause = (tokio::sync::oneshot::Sender<()>, Duration);
 struct ExecFields {
     kernel: crate::kernel_auth::KernelAuth,
     tool_commands: slots::Value<Option<command_dispatch::CommandSender>>,
-    browser_cleanup_at_ms: Rc<std::cell::Cell<u64>>,
     host_directory: slots::Value<crate::peer_mesh::transport::HostDirectory>,
     mesh_endpoint: slots::Value<Option<crate::peer_mesh::transport::ExecEndpoint>>,
     peer_grants: crate::peer_mesh::transport::grants::ExecPeerGrants,
@@ -314,7 +306,6 @@ impl ProcManager {
         let pty = pty::PtyDriver::new(&directory, credentials.clone()).map_err(host_error)?;
         let worktrees = crate::worktree::WorktreeService::open(&directory).map_err(host_error)?;
         let automation = crate::automation::AutomationService::start().map_err(host_error)?;
-        let browser_workers = automation.workers.clone();
         let exec_exits =
             exec_exits::ExecExits::open(&directory, profile.device_signer()).map_err(host_error)?;
         let clock = profile.clock();
@@ -323,7 +314,6 @@ impl ProcManager {
         let state = ExecContext(Rc::new(ExecFields {
             kernel: kernel.clone(),
             tool_commands: Default::default(),
-            browser_cleanup_at_ms: Default::default(),
             profile_root: directory.clone(),
             automation,
             #[cfg(test)]
@@ -373,11 +363,6 @@ impl ProcManager {
             store,
             state,
             active_local_procs,
-            browsers: crate::browser::BrowserService::new(
-                clock.clone(),
-                Default::default(),
-                browser_workers,
-            ),
             display: crate::display::DisplayPort::new(clock.clone()),
             clock,
             host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,

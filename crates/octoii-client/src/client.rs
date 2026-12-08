@@ -12,7 +12,6 @@ use octoii_core::{
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
-    browser::BrowserCitation,
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME,
         SessionHealthChanged, SessionHealthView,
@@ -222,26 +221,6 @@ impl OctoiiClient {
     pub async fn send_draft(&self, draft: AnchoredDraft) -> Result<(), RpcClientError> {
         match window_result(self.exchange(RpcCall::WindowSendDraft { draft }).await?.0)? {
             WindowResult::Ack => Ok(()),
-            _ => Err(RpcClientError::InvalidReply),
-        }
-    }
-
-    pub async fn cite_browser(
-        &self,
-        pane: PaneRef,
-        target: ProcInstance,
-        citation: BrowserCitation,
-    ) -> Result<AnchoredDraft, RpcClientError> {
-        match window_result(
-            self.exchange(RpcCall::WindowBrowserCite {
-                pane,
-                target,
-                citation: Box::new(citation),
-            })
-            .await?
-            .0,
-        )? {
-            WindowResult::BrowserDraft(draft) => Ok(*draft),
             _ => Err(RpcClientError::InvalidReply),
         }
     }

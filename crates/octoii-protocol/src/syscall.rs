@@ -216,9 +216,6 @@ pub enum Syscall {
     Memory {
         request: octoii_core::memory::MemoryRequest,
     },
-    Browser {
-        request: octoii_core::browser::BrowserRequest,
-    },
     Settings {
         request: super::settings::SettingsRequest,
     },
@@ -262,6 +259,5 @@ pub enum SyscallReply {
     Waited(ProcWait),
     Peer(super::peer::PeerReply),
     Memory(octoii_core::memory::MemoryReply),
-    Browser(octoii_core::browser::BrowserReply),
     Settings(Box<super::settings::SettingsReply>),
 }

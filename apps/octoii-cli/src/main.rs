@@ -36,9 +36,6 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Open, observe, and control browser sessions.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Browser(commands::browser::BrowserArgs),
     /// Initialize your local identity and encrypted store.
     Init {
         /// Read the 64-hex-digit Linux profile key from standard input.
@@ -158,8 +155,6 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Command::Exec(args) => args.run().await,
         Command::Daemon(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Browser(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Peer(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]

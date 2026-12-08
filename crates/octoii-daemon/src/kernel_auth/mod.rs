@@ -3,7 +3,7 @@
 pub(crate) mod health;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, RwLock},
 };
 
@@ -12,6 +12,7 @@ use octoii_core::{
     Operation, ProcClaims, ProcInstance, ProcPolicy, ProcRecord, SessionId, SessionRecord,
     WorkspaceId, WorkspaceRegistration,
 };
+use tokio::sync::watch;
 
 #[derive(Clone)]
 pub(crate) struct KernelAuth(Arc<Authority>);
@@ -23,7 +24,7 @@ struct Authority {
 
 #[derive(Default)]
 struct PublicationState {
-    sessions: BTreeSet<SessionId>,
+    sessions: BTreeMap<SessionId, Option<watch::Sender<()>>>,
     allocating: bool,
 }
 
@@ -40,12 +41,17 @@ impl Drop for PublicationPermit {
             .publications
             .lock()
             .expect("publication lock");
+        let mut released = Vec::new();
         for session in &self.sessions {
-            active.sessions.remove(session);
+            if let Some(waiters) = active.sessions.remove(session).flatten() {
+                released.push(waiters);
+            }
         }
         if self.allocating {
             active.allocating = false;
         }
+        drop(active);
+        drop(released);
     }
 }
 
@@ -63,7 +69,22 @@ impl KernelAuth {
             .lock()
             .expect("publication lock")
             .sessions
-            .contains(&session)
+            .contains_key(&session)
+    }
+
+    /// A waiter is notified when the exact Session reservation is released.
+    pub(crate) fn observe_publication(&self, session: SessionId) -> Option<watch::Receiver<()>> {
+        self.0
+            .publications
+            .lock()
+            .expect("publication lock")
+            .sessions
+            .get_mut(&session)
+            .map(|released| {
+                released
+                    .get_or_insert_with(|| watch::channel(()).0)
+                    .subscribe()
+            })
     }
 
     /// Only one durable publication may claim a Session or display allocation.
@@ -94,10 +115,14 @@ impl KernelAuth {
         allocating: bool,
     ) -> Option<PublicationPermit> {
         let mut active = self.0.publications.lock().expect("publication lock");
-        if (allocating && active.allocating) || !active.sessions.is_disjoint(&sessions) {
+        if (allocating && active.allocating)
+            || sessions.iter().any(|id| active.sessions.contains_key(id))
+        {
             return None;
         }
-        active.sessions.extend(&sessions);
+        active
+            .sessions
+            .extend(sessions.iter().map(|&id| (id, None)));
         active.allocating |= allocating;
         Some(PublicationPermit {
             authority: self.0.clone(),

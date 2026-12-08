@@ -246,9 +246,11 @@ mod tests {
                 .tool_gateway(CallerPrincipal::from_proc_claims(claims.clone()))
                 .await;
             assert!(matches!(
-            gateway.execute(r#"return await tools.view.open({title: 'Preview', content: {kind: 'browser', page: 'file:///tmp/preview.html'}})"#).await,
-            Err(DaemonError::Gate(GateError::Driver(_)))
-        ));
+                gateway
+                    .execute(r#"return await tools.view.open({title: 'Preview', content: {kind: 'file', path: '/tmp/preview.txt'}})"#)
+                    .await,
+                Err(DaemonError::Gate(GateError::Driver(_)))
+            ));
             let reply = gateway.execute(&script).await.unwrap();
             let id = reply["value"]["view_id"].as_str().unwrap().to_owned();
             let target = BlockTarget::Scene(id.clone());

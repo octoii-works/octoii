@@ -13,7 +13,6 @@ use serde::Serialize;
 use crate::Result;
 
 mod approval;
-pub(crate) mod browser;
 pub(crate) mod daemon_ctl;
 pub(crate) mod memory;
 pub(crate) mod peer;
@@ -42,10 +41,6 @@ Authorized agents can use peer list and peer status. Peer changes require explic
 Use memory list or memory search QUERY to find scoped notes, then memory get ID for the body.
 Use memory set ID --scope SCOPE --title TITLE --stdin to share durable knowledge. Keep credentials out of Memory.
 Use proc spawn --profile NAME to load a declared Agent role within the current access and budget.
-Use browser open --client URL or browser open --host HOST --port PORT, then browser observe HANDLE for element refs and diagnostics.
-Use browser act HANDLE OP only on your own unclaimed ephemeral Browser, and browser close HANDLE to release it.
-Use browser list --json to find visible Browser handles. HostPort needs a receiver-approved port in the same workspace.
-Use browser observe HANDLE --screenshot --json to record authorized Host evidence. Read the PNG with proc read HOST/artifact:DIGEST.
 Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
 Use octoii exec --help for CodeMode. Run octoii ui --skill for the desktop guide.
 

@@ -28,7 +28,6 @@ pub const SCHEDULE_PREFIX: &[u8] = b"schedules/";
 pub const SCHEDULE_DELIVERY_PREFIX: &[u8] = b"schedule-deliveries/";
 pub const ARTIFACT_PREFIX: &[u8] = b"artifacts/";
 pub const ARTIFACT_MANIFEST_PREFIX: &[u8] = b"artifact-manifests/";
-pub const EVIDENCE_PREFIX: &[u8] = b"browser-evidence/";
 pub const VIEW_PREFIX: &[u8] = b"views/";
 pub const SCRATCH_PREFIX: &[u8] = b"scratch/";
 pub const CATALOG_SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
@@ -84,7 +83,6 @@ pub enum StoreKey<'a> {
     ScheduleDelivery([u8; 16]),
     Artifact(&'a [u8]),
     ArtifactManifest([u8; 32]),
-    BrowserEvidence([u8; 16]),
     View(&'a [u8]),
     Scratch(&'a [u8]),
     Driver {
@@ -129,7 +127,6 @@ impl<'a> StoreKey<'a> {
             Self::ScheduleDelivery(id) => prefixed(SCHEDULE_DELIVERY_PREFIX, &id),
             Self::Artifact(id) => prefixed(ARTIFACT_PREFIX, id),
             Self::ArtifactManifest(digest) => prefixed(ARTIFACT_MANIFEST_PREFIX, &digest),
-            Self::BrowserEvidence(id) => prefixed(EVIDENCE_PREFIX, &id),
             Self::View(id) => prefixed(VIEW_PREFIX, id),
             Self::Scratch(key) => prefixed(SCRATCH_PREFIX, key),
             Self::Driver { proc, key } => proc_key(DRIVER_PREFIX, proc, key),
@@ -190,7 +187,6 @@ impl<'a> StoreKey<'a> {
             SCHEDULE_DELIVERY_PREFIX => Some(Self::ScheduleDelivery(suffix.try_into().ok()?)),
             ARTIFACT_PREFIX => Some(Self::Artifact(suffix)),
             ARTIFACT_MANIFEST_PREFIX => Some(Self::ArtifactManifest(suffix.try_into().ok()?)),
-            EVIDENCE_PREFIX => Some(Self::BrowserEvidence(suffix.try_into().ok()?)),
             VIEW_PREFIX => Some(Self::View(suffix)),
             SCRATCH_PREFIX => Some(Self::Scratch(suffix)),
             DRIVER_PREFIX => {

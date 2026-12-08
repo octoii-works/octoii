@@ -3509,16 +3509,13 @@ name = "octoii-daemon"
 version = "0.0.1"
 dependencies = [
  "agent-client-protocol",
- "base64 0.22.1",
  "blake3",
  "bytes",
  "clap",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
- "http-body-util",
- "hyper",
- "hyper-util",
+ "http",
  "mdns-sd",
  "nix",
  "noq",
@@ -3554,7 +3551,6 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "url",
  "zeroize",
 ]
 
@@ -3634,23 +3630,17 @@ dependencies = [
 name = "octoii-host"
 version = "0.0.1"
 dependencies = [
- "hex",
  "octoii-client",
  "octoii-core",
  "octoii-protocol",
  "octoii-runtime",
  "octoii-wire",
- "rand 0.8.8",
- "serde",
- "serde_json",
- "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "url",
  "vt100",
  "vte",
- "zeroize",
 ]
 
 [[package]]

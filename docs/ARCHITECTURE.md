@@ -20,11 +20,13 @@ Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `
 | 1 | `octoii-exec-proto` | Peer execution frames, authenticated managed execution, and the dispatch journal interface. |
 | 1 | `octoii-runtime` | Profile identity, injected credential stores, model connections, and authenticated Hub transport. |
 | 1 | `octoii-client` | Authenticated UDS RPC, daemon discovery and launch, and scoped read-only volumes. |
-| 2 | `octoii-daemon` | Independent resident with kernel authorization, execution, worktree, Browser, peer mesh, and automation services. |
-| 2 | `octoii-host` | UI-independent session, Browser, terminal, Settings, and event controllers on one shared Tokio runtime. |
+| 2 | `octoii-daemon` | Independent resident with kernel authorization, execution, worktree, peer mesh, and automation services. |
+| 2 | `octoii-host` | UI-independent session, terminal, Settings, and event controllers on one shared Tokio runtime. |
 | 3 | `octoii-cli` | Operator commands and terminal transcript presentation through the client. |
 
-The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles, Browser leases, grants and display tickets. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside display grants and Blind Hub content reads.
+The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles, grants and display tickets. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside display grants and Blind Hub content reads.
+
+Browser automation lives in the independent MCP server. Its output can be stored through the ordinary Artifact contract. [octoii-browser](https://github.com/octoii-works/octoii-browser)
 
 The host renders terminal output through a portable VT parser and sends input through the daemon’s bound terminal channel. The daemon owns PTY processes and native holders.
 

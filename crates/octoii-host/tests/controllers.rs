@@ -10,7 +10,7 @@ use octoii_core::{
 use octoii_host::{
     HostRuntime, PlatformAdapter, Result,
     platform::{FilePickerRequest, HostNotification, SubscriptionGuard, SystemAppearance},
-    session_host::{DisplayEffects, SessionHost},
+    session_host::{CaptureFuture, CaptureSource, CapturedFrame, DisplayEffects, SessionHost},
     settings_backend::{OperatorSlot, SettingsBackend},
     terminal::{TerminalControlSession, TerminalObserver, TerminalSnapshot},
 };
@@ -37,6 +37,22 @@ const WAIT: Duration = Duration::from_secs(5);
 const HOST: [u8; 32] = [1; 32];
 const TICKET: [u8; 32] = [2; 32];
 const WINDOW: [u8; 32] = [3; 32];
+const CAPTURE_BYTES: &[u8] = b"fixture capture";
+
+struct FixtureCapture;
+
+impl CaptureSource for FixtureCapture {
+    fn capture(&self, panes: Vec<PaneRef>) -> CaptureFuture {
+        Box::pin(async move {
+            Ok(CapturedFrame {
+                panes,
+                width: 32,
+                height: 24,
+                png: CAPTURE_BYTES.to_vec(),
+            })
+        })
+    }
+}
 
 struct FixtureStore;
 
@@ -150,8 +166,6 @@ fn terminal(block_session: SessionId) -> MountedBlock {
             source_cursor: VolumeCursor::new(VolumeId([5; 16]), 1, 0, 1, [8; 32]),
         },
         text: None,
-        browser: None,
-        browser_evidence: None,
     }
 }
 
@@ -182,6 +196,16 @@ fn window_preserves_partial_frames_and_binds_terminal_control_to_its_credential(
                 };
                 assert_eq!(reply.id, 1);
                 assert_eq!(reply.result, Ok(WindowReply::Ack));
+                write_frame(&mut display, &RpcFrame::WindowRequest(Box::new(WindowRequest {
+                    id: 2, command: WindowCommand::Capture { panes: vec![pane.clone()] },
+                }))).await.unwrap();
+                let RpcFrame::WindowResponse(reply) = read_frame(&mut display).await.unwrap() else {
+                    panic!("expected capture response");
+                };
+                assert_eq!(reply.id, 2);
+                assert_eq!(reply.result, Ok(WindowReply::Capture {
+                    panes: vec![pane.clone()], width: 32, height: 24, png: CAPTURE_BYTES.to_vec(),
+                }));
                 write_frame(&mut follow, &RpcFrame::window(Ok(WindowResult::Ack))).await.unwrap();
 
                 let (mut control, rpc) = request(&socket).await;
@@ -213,7 +237,9 @@ fn window_preserves_partial_frames_and_binds_terminal_control_to_its_credential(
             handle.clone(),
             directory.clone(),
             operator(&directory),
-            DisplayEffects::default(),
+            DisplayEffects {
+                capture: Some(Arc::new(FixtureCapture)),
+            },
         )
         .await
         .unwrap();

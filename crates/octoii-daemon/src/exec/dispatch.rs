@@ -21,9 +21,6 @@ impl ProcManager {
                 .list(principal, session, self.now())
                 .map(SyscallReply::Processes)
                 .map_err(DaemonError::from),
-            Syscall::Browser { request } => Box::pin(self.browser_request(principal, request))
-                .await
-                .map(SyscallReply::Browser),
             Syscall::Preferences => {
                 self.kernel
                     .authorize(principal, Operation::ListSessions, self.now())?;

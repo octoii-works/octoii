@@ -7,7 +7,6 @@ use octoii_core::{
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
-    browser::{BrowserCitation, BrowserCommand, BrowserCommandReply},
     settings::{ModelInfo, ModelSelection},
     syscall::{Syscall, SyscallReply},
     window::{
@@ -23,7 +22,6 @@ use tokio::{
 
 use crate::{
     HostError, Result,
-    browser::BrowserBridge,
     runtime::{AbortOnDrop, on_runtime},
 };
 
@@ -117,18 +115,6 @@ impl WindowAccess {
             .await
     }
 
-    pub async fn cite_browser(
-        &self,
-        pane: PaneRef,
-        target: ProcInstance,
-        citation: BrowserCitation,
-    ) -> Result<AnchoredDraft> {
-        self.call(
-            move |client| async move { Ok(client.cite_browser(pane, target, citation).await?) },
-        )
-        .await
-    }
-
     pub async fn cancel_turn(&self, target: ProcInstance, dispatch: DispatchId) -> Result<()> {
         self.call(
             move |client| async move { Ok(client.window_cancel_turn(target, dispatch).await?) },
@@ -174,7 +160,6 @@ pub trait CaptureSource: Send + Sync + 'static {
 
 #[derive(Default)]
 pub struct DisplayEffects {
-    pub browser: Option<BrowserBridge>,
     pub capture: Option<Arc<dyn CaptureSource>>,
 }
 
@@ -355,7 +340,7 @@ async fn serve(
     mut channel: WindowChannel,
     updates: watch::Sender<SessionState>,
     activation: broadcast::Sender<()>,
-    mut effects: DisplayEffects,
+    effects: DisplayEffects,
     mut local: mpsc::Receiver<LocalRequest>,
 ) -> Result<()> {
     let mut state = SessionState::default();
@@ -373,7 +358,6 @@ async fn serve(
                         if action.applied.is_closed() { continue; }
                         let result = action.command.apply(&mut state);
                         if result.is_ok() {
-                            retain_browsers(&state, &mut effects);
                             updates.send_replace(state.clone());
                         }
                         let _ = action.applied.send(result);
@@ -385,7 +369,7 @@ async fn serve(
             return Err(HostError::InvalidReply);
         }
         last = id;
-        let result = timeout(COMMAND_TIMEOUT, dispatch(&mut state, &mut effects, command))
+        let result = timeout(COMMAND_TIMEOUT, dispatch(&mut state, &effects, command))
             .await
             .unwrap_or(Err(WindowError::WindowUnavailable));
         let response = match result {
@@ -415,7 +399,7 @@ async fn serve(
 
 async fn dispatch(
     state: &mut SessionState,
-    effects: &mut DisplayEffects,
+    effects: &DisplayEffects,
     command: WindowCommand,
 ) -> std::result::Result<(WindowReply, bool), WindowError> {
     match command {
@@ -444,58 +428,6 @@ async fn dispatch(
                 false,
             ))
         }
-        WindowCommand::Browser { pane, command } => {
-            if !state.contains(&pane) {
-                return Err(WindowError::PaneChanged);
-            }
-            let update = match command.as_ref() {
-                BrowserCommand::Update(config) => Some(config.clone()),
-                _ => None,
-            };
-            let close = matches!(command.as_ref(), BrowserCommand::Close { .. });
-            let reply = match effects.browser.as_mut() {
-                Some(bridge) => bridge.command(&pane, *command).await,
-                None => Err(octoii_core::browser::BrowserError::ClientUnavailable),
-            };
-            if matches!(reply, Ok(BrowserCommandReply::Ack)) {
-                if let Some(update) = update {
-                    state.update_browser(&pane, update);
-                }
-                if close {
-                    state.close_browser(&pane);
-                }
-            }
-            Ok((WindowReply::Browser(reply), false))
-        }
-        command => {
-            let browser = match &command {
-                WindowCommand::Open { block, .. } => block
-                    .browser
-                    .as_deref()
-                    .map(|config| (block.pane.clone(), config.clone())),
-                _ => None,
-            };
-            let mut candidate = state.clone();
-            let result = candidate.apply(command)?;
-            if let Some((pane, config)) = browser {
-                let bridge = effects
-                    .browser
-                    .as_mut()
-                    .ok_or(WindowError::WindowUnavailable)?;
-                bridge
-                    .mount(pane, config)
-                    .await
-                    .map_err(|_| WindowError::PaneChanged)?;
-            }
-            retain_browsers(&candidate, effects);
-            *state = candidate;
-            Ok(result)
-        }
-    }
-}
-
-fn retain_browsers(state: &SessionState, effects: &mut DisplayEffects) {
-    if let Some(bridge) = effects.browser.as_mut() {
-        bridge.retain(state.mounted_browsers());
+        command => state.apply(command),
     }
 }

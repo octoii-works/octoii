@@ -183,7 +183,16 @@ fn slow_durable_publication_releases_the_execution_guard() {
 
 #[test]
 fn slow_worktree_does_not_block_rpc_and_stopped_start_is_cleaned_up() {
-    super::test_hub::run_native_fixture(|| async {
+    assert_stopped_worktree_start(false);
+}
+
+#[test]
+fn stopped_worktree_start_settles_when_cleanup_overlaps_the_stop_publication() {
+    assert_stopped_worktree_start(true);
+}
+
+fn assert_stopped_worktree_start(overlap: bool) {
+    super::test_hub::run_native_fixture(move || async move {
         let (profile, work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "Worktree latency").await;
         for args in [
@@ -232,25 +241,67 @@ fn slow_worktree_does_not_block_rpc_and_stopped_start_is_cleaned_up() {
             .await
             .unwrap()
             .unwrap();
+        let pending = runtime.kernel.processes().next().unwrap().instance();
+        let created = overlap.then(|| {
+            let worktrees = worktrees.clone();
+            tokio::task::spawn_local(async move { worktrees.contains(pending).await })
+        });
         assert_list_latency(&runtime, host).await;
-        let pending = {
-            let state = runtime.state.clone();
-            let proc = state.kernel.processes().next().unwrap();
-            assert_eq!(proc.state, ProcState::Starting);
-            proc.instance()
-        };
+        assert_eq!(
+            runtime.kernel.proc(pending).unwrap().state,
+            ProcState::Starting
+        );
         let target = ProcRef::local(pending.proc_id.to_string());
-        call(
+        let stop = call(
             &runtime,
             Syscall::Stop {
-                target: target.clone(),
+                target,
                 cascade: Cascade::No,
             },
-        )
-        .await
+        );
+        let stopped = if let Some(created) = created {
+            let (started, held) = oneshot::channel();
+            let (release, released) = oneshot::channel();
+            let store = runtime.store.clone();
+            let owner = tokio::task::spawn_local(async move {
+                store
+                    .call(move |_| {
+                        Box::pin(async move {
+                            let _ = started.send(());
+                            let _ = released.await;
+                            Ok(())
+                        })
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(5), held)
+                .await
+                .unwrap()
+                .unwrap();
+            let (stopped, ()) = tokio::join!(stop, async {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !runtime.kernel.publication_pending(session) {
+                        tokio::task::yield_now().await;
+                    }
+                    // The first query was queued behind creation and before
+                    // Stop. Keep the Store owner held until cleanup finishes.
+                    assert!(created.await.unwrap().unwrap());
+                    while worktrees.contains(pending).await.unwrap() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("detached Worktree cleanup was not completed");
+                release.send(()).unwrap();
+                owner.await.unwrap().unwrap();
+            });
+            stopped
+        } else {
+            stop.await
+        }
         .unwrap();
         waiting.abort();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let state = runtime.state.clone();
                 if state.kernel.proc(pending).unwrap().state.is_terminal() {
@@ -261,8 +312,32 @@ fn slow_worktree_does_not_block_rpc_and_stopped_start_is_cleaned_up() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .expect("detached start did not settle");
+        .await;
+        if settled.is_err() {
+            let state = runtime.state.clone();
+            let outcome = state.local_outcomes.get(&pending);
+            panic!(
+                "detached start did not settle: stop={stopped:?}, state={:?}, stopping={}, publication_pending={}, writer={:?}, outcome={:?}",
+                state.kernel.proc(pending).unwrap().state,
+                state.kernel.is_stopping(pending),
+                state.kernel.publication_pending(session),
+                state.session_health.check(session),
+                outcome.map(|outcome| (outcome.status, outcome.reconcile)),
+            );
+        }
+        if overlap {
+            let stored = runtime
+                .store
+                .load_kernel(runtime.kernel.host())
+                .await
+                .unwrap();
+            assert!(matches!(
+                stored.proc(pending).unwrap().state,
+                ProcState::Failed { .. }
+            ));
+            assert!(!stored.is_stopping(pending));
+            assert!(!runtime.state.local_outcomes.contains_key(&pending));
+        }
         assert!(!worktrees.contains(pending).await.unwrap());
         let entries = std::fs::read_dir(profile.path().join("proc.v1/worktrees"))
             .unwrap()
@@ -414,15 +489,25 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
                     .driver(abandoned.instance(), |driver| driver.is_some())
             );
         }
-        call(
-            &runtime,
-            Syscall::Spawn {
-                session: impaired,
-                spec: builtin(),
-            },
-        )
-        .await
-        .unwrap();
+        let publish_tool_owner = async |session| {
+            let SyscallReply::Spawned(proc) = call(
+                &runtime,
+                Syscall::Spawn {
+                    session,
+                    spec: builtin(),
+                },
+            )
+            .await
+            .unwrap() else {
+                panic!("expected a Starting Proc");
+            };
+            // Complete the fixture start without opening a model connection.
+            let mut state = ExecContext::clone(&runtime.state);
+            publish_native_start(&mut state, proc.instance(), runtime.now()).await;
+            proc.instance()
+        };
+        let impaired_owner = publish_tool_owner(impaired).await;
+        let healthy_owner = publish_tool_owner(healthy).await;
 
         let fault = (
             impaired,
@@ -464,51 +549,41 @@ fn transient_commit_recovers_its_session_and_fence_loss_stays_local() {
             feed.next_frame().await.unwrap().unwrap().health,
             octoii_protocol::rpc::SessionHealthView::FenceLost { .. }
         ));
-        let host = runtime.state.clone().kernel.host();
-        let pointer = octoii_core::ArtifactPointer {
-            origin: host,
-            digest: [7; 32],
-            size: 64,
+        let commands = runtime.start_tool_commands().await.unwrap();
+        let gateway = |owner| {
+            let claims = runtime
+                .kernel
+                .proc_claims(owner, runtime.now() + 60_000)
+                .unwrap();
+            runtime.tool_gateway(CallerPrincipal::from_proc_claims(claims))
         };
-        let human = CallerPrincipal::human_root();
-        let target = octoii_core::browser::BrowserTarget::Url("https://example.test/page".into());
-        let capture = |session| {
-            runtime.record_host_browser_capture(
-                &human,
-                octoii_core::browser::BrowserHandle {
-                    session,
-                    id: [2; 16],
-                },
-                octoii_core::browser::BrowserOwner::Human,
-                &target,
-                (1, 1),
-                pointer,
-            )
-        };
-        assert!(matches!(
-            capture(impaired).await,
-            Err(DaemonError::Store(StoreError::EpochFenced(_)))
-        ));
-        capture(healthy).await.unwrap();
-        {
-            let state = runtime.state.clone();
-            assert!(
-                state
-                    .store
-                    .artifact_manifest(impaired, pointer.digest, false)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
-            assert!(
-                state
-                    .store
-                    .artifact_manifest(healthy, pointer.digest, false)
-                    .await
-                    .unwrap()
-                    .is_some()
-            );
-        }
+        let code = r#"return "fixture".repeat(4000)"#;
+        let denied = gateway(impaired_owner).await.execute(code).await;
+        assert!(
+            matches!(denied, Err(DaemonError::Store(StoreError::EpochFenced(_)))),
+            "{denied:?}"
+        );
+        let reply = gateway(healthy_owner).await.execute(code).await.unwrap();
+        let artifact: octoii_core::ArtifactLink =
+            serde_json::from_value(reply["value"]["artifact"].clone()).unwrap();
+        let pointer = artifact.content;
+        assert!(
+            runtime
+                .store
+                .artifact_manifest(impaired, pointer.digest, false)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let manifest = runtime
+            .store
+            .artifact_manifest(healthy, pointer.digest, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(manifest.owner, healthy_owner);
+        assert_eq!(manifest.pointer, pointer);
+        commands.close().await.unwrap();
         call(&runtime, Syscall::SessionRead { session: impaired })
             .await
             .unwrap();

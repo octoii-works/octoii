@@ -20,7 +20,6 @@ pub mod tags {
     pub const OUTBOX: u16 = 0x0006;
     pub const PTY_SNAPSHOT: u16 = 0x0007;
     pub const SCHEDULE: u16 = 0x0008;
-    pub const BROWSER_EVIDENCE: u16 = 0x0009;
     pub const ROSTER_REVOCATION: u16 = 0x000a;
     pub const CATALOG_SESSION_INDEX: u16 = 0x0101;
     pub const APPROVAL_RECEIPT: u16 = 0x0104;

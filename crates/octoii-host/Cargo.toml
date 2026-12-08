@@ -11,17 +11,11 @@ octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
-hex = "0.4"
-rand.workspace = true
-serde.workspace = true
-serde_json.workspace = true
-subtle = "2.6"
 thiserror.workspace = true
 tokio.workspace = true
 url = "=2.5.9"
 vt100 = "0.18.1"
 vte = "0.15.0"
-zeroize = "1"
 
 [dev-dependencies]
 octoii-wire.workspace = true

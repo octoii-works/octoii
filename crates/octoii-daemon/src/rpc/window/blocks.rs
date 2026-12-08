@@ -23,7 +23,6 @@ pub(crate) async fn artifact(
         owner,
         title,
         text,
-        browser_evidence,
     }) = store.artifact_record(session, id).await?
     else {
         return Ok(None);
@@ -39,8 +38,6 @@ pub(crate) async fn artifact(
         },
         title,
         text: Some(text),
-        browser: None,
-        browser_evidence,
     }))
 }
 
@@ -63,8 +60,6 @@ pub(crate) async fn proc(
             recorded: None,
         },
         text: None,
-        browser: None,
-        browser_evidence: None,
     })
 }
 
@@ -85,8 +80,6 @@ pub(crate) fn scene(
         },
         title: scene.title,
         text: Some(scene.packet),
-        browser: None,
-        browser_evidence: None,
     }
 }
 
@@ -126,8 +119,6 @@ pub(crate) fn recorded_file(
             },
             title: file.path,
             text: Some(patch.after),
-            browser: None,
-            browser_evidence: None,
         });
     }
     let mut text = String::new();
@@ -162,7 +153,5 @@ pub(crate) fn recorded_file(
         },
         title: file.path,
         text: Some(text),
-        browser: None,
-        browser_evidence: None,
     })
 }

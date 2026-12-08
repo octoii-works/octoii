@@ -1,7 +1,6 @@
 //! Octoii product state, agent execution, and provider contracts.
 
 pub mod block;
-pub mod browser;
 mod canonical;
 pub mod declarations;
 pub mod driver;

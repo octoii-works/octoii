@@ -1,6 +1,5 @@
 //! Headless application controllers for the authenticated Octoii resident.
 
-pub mod browser;
 pub mod live_entries;
 pub mod platform;
 pub mod runtime;

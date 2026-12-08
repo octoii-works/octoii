@@ -641,7 +641,7 @@ impl ExecContext {
                 failure.get_or_insert(error);
                 continue;
             }
-            let result = self.finish_local_outcome(instance, status, false).await;
+            let result = self.publish_start_or_stop_outcome(instance, status).await;
             match result {
                 Ok(true) => stopped.push(instance),
                 Ok(false) => {}
@@ -658,6 +658,34 @@ impl ExecContext {
 }
 
 impl ExecContext {
+    pub(super) async fn publish_start_or_stop_outcome(
+        &mut self,
+        instance: ProcInstance,
+        status: ProcState,
+    ) -> Result<bool> {
+        loop {
+            let proc = self.kernel.proc(instance)?;
+            if !proc.state.is_terminal()
+                && let Some(mut released) = self.kernel.observe_publication(proc.session_id)
+            {
+                let _ = released.changed().await;
+                continue;
+            }
+            // A Stop without a handle also has no evidence to replace a
+            // verified terminal outcome whose storage write was deferred.
+            if status == ProcState::Unknown
+                && !proc.state.is_terminal()
+                && self
+                    .local_outcomes
+                    .get(&instance)
+                    .is_some_and(|pending| pending.status.is_terminal())
+            {
+                return Ok(false);
+            }
+            return self.finish_local_outcome(instance, status, false).await;
+        }
+    }
+
     pub(super) async fn finish_local_outcome(
         &mut self,
         instance: ProcInstance,

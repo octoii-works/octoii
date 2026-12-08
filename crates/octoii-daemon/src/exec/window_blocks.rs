@@ -377,11 +377,9 @@ impl ProcManager {
     ) -> Result<Option<WorkspaceRegistration>> {
         let session = pane.block.session_id;
         let state = self.state.clone();
-        if !matches!(pane.kind, BlockKind::Browser(_)) {
-            state
-                .kernel
-                .authorize(principal, Operation::ReadArtifact(session), self.now())?;
-        }
+        state
+            .kernel
+            .authorize(principal, Operation::ReadArtifact(session), self.now())?;
         state
             .kernel
             .authorize(principal, Operation::UiShot(session), self.now())?;
@@ -393,7 +391,6 @@ impl ProcManager {
             | BlockKind::Diff(_)
             | BlockKind::File(_)
             | BlockKind::Scene(_) => {}
-            BlockKind::Browser(_) => return Err(WindowError::CaptureUnavailable),
             BlockKind::Agent(_) => {
                 state
                     .kernel

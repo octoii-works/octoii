@@ -25,9 +25,7 @@ use {
 
 use super::window_output;
 pub(crate) mod blocks;
-mod browser;
 use crate::{
-    browser::BrowserService,
     display::{DEADLINE, DisplayCall, DisplayConnection, DisplayPort},
     error::DaemonError,
     exec::{ActiveTerminal, ProcManager, window_error},
@@ -40,17 +38,6 @@ pub(crate) struct WindowService {
     runtime: Rc<ProcManager>,
     exports: window_output::ExportRoot,
     display: DisplayPort,
-}
-
-struct BrowserDisconnection<'a> {
-    browsers: &'a BrowserService,
-    token: [u8; 32],
-}
-
-impl Drop for BrowserDisconnection<'_> {
-    fn drop(&mut self) {
-        self.browsers.disconnect_display(self.token);
-    }
 }
 
 impl WindowService {
@@ -157,16 +144,6 @@ impl WindowService {
                     .send_anchored_draft(draft)
                     .await
                     .map(|()| WindowResult::Ack),
-            ),
-            RpcCall::WindowBrowserCite {
-                pane,
-                target,
-                citation,
-            } if window.is_some() => RpcFrame::window(
-                self.browser_cite(pane, target, *citation)
-                    .await
-                    .map(|draft| WindowResult::BrowserDraft(Box::new(draft)))
-                    .map_err(window_error),
             ),
             RpcCall::WindowSend { target, text } if window.is_some() => RpcFrame::syscall(
                 self.runtime
@@ -448,12 +425,6 @@ impl WindowService {
             Ok(connection) => connection,
             Err(error) => return send(&mut stream, &RpcFrame::window(Err(error))).await,
         };
-        let _browsers = BrowserDisconnection {
-            browsers: &self.runtime.browsers,
-            token: connection.token(),
-        };
-        // serve_display owns the registration so it closes the viewer lifetime
-        // before the browser rows are revoked, including on cancellation.
         serve_display(stream, connection, closing).await
     }
 
@@ -630,10 +601,6 @@ impl WindowService {
                 }
                 Ok(())
             }
-            BlockKind::Browser(handle) => self
-                .authorize_browser_pane(principal, handle, pane)
-                .await
-                .map_err(window_error),
             _ => {
                 self.runtime
                     .authorize_ui(principal, Operation::ReadProc(pane.owner))

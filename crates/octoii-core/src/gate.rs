@@ -3,10 +3,7 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use crate::{
-    browser::{BrowserError, BrowserOwner},
-    secrets::Redacted,
-};
+use crate::secrets::Redacted;
 
 use super::{
     AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, ProcRef, SessionId, WorkMode,
@@ -97,12 +94,8 @@ capabilities! {
     Schedule = 12 => "schedule",
     ReadProfiles = 13 => "read_profiles",
     CaptureTerminal = 14 => "capture_terminal",
-    BrowserRead = 15 => "browser_read",
-    CapturePreview = 16 => "capture_preview",
     RequestPeerChange = 17 => "request_peer_change",
     WriteMemory = 19 => "write_memory",
-    BrowserOpen = 20 => "browser_open",
-    BrowserAct = 21 => "browser_act",
 }
 
 #[cfg(test)]
@@ -111,7 +104,18 @@ mod capability_encoding {
 
     #[test]
     fn a_retired_grant_never_decodes_as_a_surviving_authority() {
-        assert!(postcard::from_bytes::<Capability>(&[18]).is_err());
+        for tag in [15, 16, 18, 20, 21] {
+            assert!(postcard::from_bytes::<Capability>(&[tag]).is_err());
+        }
+        for name in [
+            "browser_read",
+            "capture_preview",
+            "browser_open",
+            "browser_act",
+        ] {
+            let encoded = serde_json::to_string(name).unwrap();
+            assert!(serde_json::from_str::<Capability>(&encoded).is_err());
+        }
         assert_eq!(
             postcard::from_bytes::<Capability>(&[19]).unwrap(),
             Capability::WriteMemory
@@ -137,8 +141,6 @@ impl Capability {
                 | Self::Schedule
                 | Self::RequestPeerChange
                 | Self::WriteMemory
-                | Self::BrowserOpen
-                | Self::BrowserAct
         )
     }
 }
@@ -252,13 +254,6 @@ pub enum Operation {
     CaptureTerminal(SessionId, ProcInstance),
     ReadMemory,
     WriteMemory,
-    BrowserOpen(SessionId),
-    BrowserList(SessionId),
-    BrowserRead(SessionId, BrowserOwner),
-    BrowserAct(SessionId, BrowserOwner),
-    BrowserCapture(SessionId, BrowserOwner),
-    BrowserManage(SessionId),
-    BrowserEval(SessionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -319,8 +314,6 @@ pub enum GateError {
     Persistence(String),
     #[error("the process table failed state verification: {0}")]
     InvalidSnapshot(String),
-    #[error(transparent)]
-    Browser(#[from] BrowserError),
 }
 
 pub struct Gate;
@@ -465,25 +458,9 @@ impl Gate {
             }
             Operation::ReadMemory => (Capability::ReadMemory, None, None),
             Operation::WriteMemory => (Capability::WriteMemory, None, None),
-            Operation::BrowserOpen(session) => (Capability::BrowserOpen, None, Some(session)),
-            Operation::BrowserList(session) => (Capability::BrowserRead, None, Some(session)),
-            Operation::BrowserRead(session, BrowserOwner::Proc(owner))
-                if owner == actor.instance() =>
-            {
-                (Capability::BrowserRead, None, Some(session))
+            Operation::RegisterWorkspace | Operation::CreateExecutor(_) => {
+                return Err(GateError::Unauthorized);
             }
-            Operation::BrowserAct(session, BrowserOwner::Proc(owner))
-                if owner == actor.instance() =>
-            {
-                (Capability::BrowserAct, None, Some(session))
-            }
-            Operation::BrowserCapture(session, BrowserOwner::Proc(owner))
-                if owner == actor.instance() =>
-            {
-                Self::require(actor, claims, Capability::BrowserRead)?;
-                (Capability::CapturePreview, None, Some(session))
-            }
-            _ => return Err(GateError::Unauthorized),
         };
         Self::require(actor, claims, capability)?;
         if session.is_some_and(|session| session != actor.session_id) {

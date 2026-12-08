@@ -1,5 +1,7 @@
 # RFC-0007：双端协作浏览器、常驻无头运维与 Proc 弹性编排规格（Phase 5B）
 
+> 主仓内置浏览器设计已由外置 MCP 接入方式取代。见 [RFC-0011.1](0011.1-kernel-slimming-and-dewindowing.md)。
+
 > 当前 BrowserService、PeerIngressRouter 与宿主连接边界见 [RFC-0011](0011-non-ui-architecture-overhaul.md)。
 
 - **状态**：Draft（架构对齐中，待 M3B / M4 收口后分里程碑落地）

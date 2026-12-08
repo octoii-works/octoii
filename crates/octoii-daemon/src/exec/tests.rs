@@ -1322,7 +1322,6 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
 
 async fn builtin_round_trip() {
     use futures_util::{StreamExt, future::BoxFuture, stream};
-    use hyper::http;
     use octoii_ai::{
         drivers,
         models::{Host, Models, Provider},

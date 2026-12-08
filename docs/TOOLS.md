@@ -18,26 +18,13 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
 | `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
-| `tools.browser.open`, `tools.browser.observe`, `tools.browser.act`, `tools.browser.close`, `tools.browser.list` | Open, inspect, control and release Browser handles within the caller’s grants. |
 | `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
 
 Scene publication takes `{ title, content: { kind: "scene", packet } }`. With an attached display, the returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
 
-## Client Browser
+## Browser automation
 
-`octoii browser open --client <url>` opens a pane on an attached display. Use `browser observe <handle> --json` for the current page and stable element refs. Pass `--after <cursor>` for subsequent diagnostics. Use `browser act <handle> click <ref>` to apply a typed operation. Open, read, and act have separate Proc grants. An Agent’s window opens without taking focus. Taking human control or switching to a named persistent profile blocks Agent mutations immediately. Cookie access and authorization headers stay outside the Browser contract.
-
-`browser act <handle> eval <expression>` is human-only. The first call returns a digest and exits 2. Review the expression, then use `browser approve-eval <handle> <digest>` to authorize that exact expression once. The bounded evaluator sees the sanitized page projection. It has no browser, network, credential, or filesystem APIs. Human uploads are limited to 128 KiB of regular files beneath the Session’s registered workspace.
-
-The native Cite gesture stages element evidence as an immutable Session artifact in the selected Agent’s draft. Sending the draft requires a separate human action. The pinned WebView does not provide a live frame to PaintedCapture, so screenshot requests fail closed. Other independently authorized Block layers remain exportable.
-
-## Headless Host Browser
-
-Use `octoii browser open --host <host> --session <id> --port <port>` for a receiver-approved development service. A local Host Browser can also open an explicit HTTP(S) URL. The Host starts its system Chromium with a fresh temporary profile and sends CDP messages on a private pipe. The same Browser handle supports `observe`, `act`, and `close` without an open desktop.
-
-`browser observe <handle> --screenshot --json` requires `preview:capture` and returns a signed Session Artifact pointer with a handoff target. Retrieve and verify the PNG with `octoii proc read <origin>/artifact:<digest>`. The Browser response carries the reference and dimensions. Chromium authentication stores and request headers stay outside the Browser tool API. Eval uses the same one-use approval and sanitized projection as Client.
-
-Use `octoii browser handoff <block>` with an attached display to open that recorded target in a human-controlled Client pane. The daemon derives the target from signed evidence for the exact Block.
+Browser automation is supplied by the separate `octoii-browser` MCP server. RFC-0012 defines how external MCP tools enter the Octoii tool registry. [octoii-browser](https://github.com/octoii-works/octoii-browser) · [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
 
 ## Authority and receipts
 

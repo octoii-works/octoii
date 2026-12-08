@@ -22,7 +22,7 @@ use crate::{
 
 pub const SOCKET_NAME: &str = "octoii.sock";
 pub const PROTOCOL: &str = "octoii/v1";
-const FRAME_REVISION: u8 = 13;
+const FRAME_REVISION: u8 = 14;
 
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 pub enum RpcCredential {
@@ -152,11 +152,6 @@ pub enum RpcCall {
     WindowSendDraft {
         draft: AnchoredDraft,
     },
-    WindowBrowserCite {
-        pane: PaneRef,
-        target: ProcInstance,
-        citation: Box<crate::browser::BrowserCitation>,
-    },
     WindowControlTerminal {
         pane: PaneRef,
     },
@@ -270,8 +265,9 @@ mod tests {
         assert!(postcard::from_bytes::<(&str, RpcCredential, RpcCall)>(&current).is_err());
         let decoded: RpcRequest = postcard::from_bytes(&current).unwrap();
         assert!(decoded.is_current());
+        assert_eq!(decoded.revision, 14);
         let prior = RpcRequest {
-            revision: FRAME_REVISION - 1,
+            revision: 13,
             ..decoded
         };
         let prior = postcard::to_allocvec(&prior).unwrap();

@@ -59,11 +59,6 @@ impl BlockRef {
                 fields.discriminant(5);
                 fields.text(id);
             }
-            BlockKind::Browser(handle) => {
-                fields.discriminant(6);
-                fields.fixed(&handle.session.0);
-                fields.fixed(&handle.id);
-            }
         }
         let mut hash = blake3::Hasher::new_derive_key("octoii/v2/block/kind");
         hash.update(fields.as_bytes());
@@ -121,7 +116,6 @@ pub enum BlockKind {
     File(FileRef),
     Artifact(String),
     Scene(String),
-    Browser(crate::browser::BrowserHandle),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

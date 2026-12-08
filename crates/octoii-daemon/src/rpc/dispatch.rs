@@ -215,8 +215,7 @@ fn display_tool(call: &Syscall) -> bool {
     }
     matches!(
         call,
-        Syscall::Browser { .. }
-            | Syscall::Memory { .. }
+        Syscall::Memory { .. }
             | Syscall::Preferences
             | Syscall::Schedule {
                 request: ScheduleRequest::List { .. }

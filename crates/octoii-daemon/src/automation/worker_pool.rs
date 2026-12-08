@@ -16,8 +16,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 const WORKERS: usize = 2;
 const MAX_SCRIPTS: usize = 64;
 // Each script can queue one step and one drop. Admission is held until its
-// drop is processed. One-shot jobs are independently bounded by WORKERS.
-const QUEUE_CAPACITY: usize = 2 * MAX_SCRIPTS + WORKERS;
+// drop is processed.
+const QUEUE_CAPACITY: usize = 2 * MAX_SCRIPTS;
 
 type Scripts = HashMap<u64, Script<'static>>;
 type Job = Box<dyn FnOnce(&mut Scripts) + Send>;
@@ -29,7 +29,6 @@ struct Pool {
     workers: Vec<Worker>,
     next_worker: AtomicUsize,
     next_script: AtomicU64,
-    jobs: Arc<Semaphore>,
     scripts: Arc<Semaphore>,
 }
 
@@ -63,11 +62,6 @@ impl Worker {
                 mpsc::error::TrySendError::Closed(_) => stopped(),
             })
     }
-}
-
-pub(crate) struct WorkerSlot {
-    pool: WorkerPool,
-    permit: OwnedSemaphorePermit,
 }
 
 pub(crate) struct ScriptSession {
@@ -110,7 +104,6 @@ impl WorkerPool {
             workers,
             next_worker: AtomicUsize::new(0),
             next_script: AtomicU64::new(0),
-            jobs: Arc::new(Semaphore::new(WORKERS)),
             scripts: Arc::new(Semaphore::new(MAX_SCRIPTS)),
         })))
     }
@@ -122,27 +115,6 @@ impl WorkerPool {
             .chain(&self.0.workers[..first])
             .min_by_key(|worker| worker.load.load(Ordering::Relaxed))
             .expect("the pool has dedicated workers")
-    }
-
-    pub(crate) async fn reserve(&self) -> io::Result<WorkerSlot> {
-        let permit = self
-            .0
-            .jobs
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| stopped())?;
-        Ok(WorkerSlot {
-            pool: self.clone(),
-            permit,
-        })
-    }
-
-    pub(crate) async fn run<T: Send + 'static>(
-        &self,
-        job: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<T> {
-        self.reserve().await?.run(job).await
     }
 
     pub(crate) async fn start_script(
@@ -173,29 +145,6 @@ impl WorkerPool {
             permit: Some(permit),
         };
         Ok((session, reply.await.map_err(|_| stopped())?))
-    }
-}
-
-impl WorkerSlot {
-    fn submit(self, job: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        let Self { pool, permit } = self;
-        pool.worker().enqueue(move |_| {
-            let _permit = permit;
-            job();
-        })
-    }
-
-    pub(crate) async fn run<T: Send + 'static>(
-        self,
-        job: impl FnOnce() -> T + Send + 'static,
-    ) -> io::Result<T> {
-        let (send, result) = oneshot::channel();
-        self.submit(move || {
-            if !send.is_closed() {
-                let _ = send.send(job());
-            }
-        })?;
-        result.await.map_err(|_| stopped())
     }
 }
 
@@ -306,14 +255,16 @@ mod tests {
     #[tokio::test]
     async fn worker_panic_releases_capacity_for_the_next_jobs() {
         let pool = WorkerPool::start().unwrap();
-        let failed = pool
-            .run(|| panic!("fixture worker failed"))
-            .await
-            .unwrap_err();
+        let Err(failed) = pool.start_script(|| panic!("fixture worker failed")).await else {
+            panic!("expected script start to fail");
+        };
         assert_eq!(failed.kind(), io::ErrorKind::BrokenPipe);
-        let (first, second) = tokio::join!(pool.run(|| 1), pool.run(|| 2));
-        assert_eq!(first.unwrap(), 1);
-        assert_eq!(second.unwrap(), 2);
+        let (first, second) = tokio::join!(
+            pool.start_script(awaiting_tool),
+            pool.start_script(awaiting_tool),
+        );
+        assert!(matches!(first.unwrap().1.progress, Progress::Waiting(_)));
+        assert!(matches!(second.unwrap().1.progress, Progress::Waiting(_)));
     }
 
     #[tokio::test]
@@ -326,7 +277,6 @@ mod tests {
             );
             let (first, first_update) = first.unwrap();
             let (second, second_update) = second.unwrap();
-            assert_eq!(pool.run(|| 99).await.unwrap(), 99);
             let (nested, nested_update) = pool.start_script(awaiting_tool).await.unwrap();
             let (_, nested_done) = nested
                 .settle(settlement(nested_update.progress, 3), 0)

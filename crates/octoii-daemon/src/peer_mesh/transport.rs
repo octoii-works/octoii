@@ -310,9 +310,6 @@ impl ExecEndpoint {
             updated_at_ms: 0,
         };
         self.0.publication.apply(&mut profile);
-        if crate::exec::host_chrome::available() {
-            profile.tags.push("chromium".into());
-        }
         profile
     }
 
@@ -337,6 +334,8 @@ impl ExecEndpoint {
         issued_ms: u64,
     ) -> Result<HostContact, HostContactError> {
         self.0.publication.apply(&mut profile);
+        // Generate local capability tags from this build, independent of cached contacts.
+        profile.tags.clear();
         let online = self.0.tunnel.addr();
         let allow_relay = self.0.direct_dialer.is_some();
         if let Some(discovery) = &self.0.discovery {

@@ -169,13 +169,6 @@ impl DisplayPort {
             .is_some_and(|peer| peer.matches(token))
     }
 
-    pub(crate) fn current_viewer(&self) -> Option<([u8; 32], watch::Receiver<()>)> {
-        self.lock()
-            .peer
-            .as_ref()
-            .map(|peer| (peer.token, peer.active.subscribe()))
-    }
-
     pub(crate) fn viewer_lifetime(&self, token: &[u8; 32]) -> Option<watch::Receiver<()>> {
         self.lock()
             .peer

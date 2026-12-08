@@ -30,8 +30,6 @@ pub struct MountedBlock {
     /// Static authorized content. A Scene carries a validated `octara.scene/1` packet.
     /// Terminal and Agent Blocks use their own feeds.
     pub text: Option<String>,
-    pub browser: Option<Box<crate::browser::BrowserPane>>,
-    pub browser_evidence: Option<Box<octoii_core::entry::BrowserEvidence>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -217,7 +215,6 @@ pub enum WindowResult {
     Ack,
     TerminalControl(TerminalControl),
     Model(Option<Box<ModelInfo>>),
-    BrowserDraft(Box<AnchoredDraft>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -300,10 +297,6 @@ pub enum WindowCommand {
     Capture {
         panes: Vec<PaneRef>,
     },
-    Browser {
-        pane: PaneRef,
-        command: Box<crate::browser::BrowserCommand>,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -322,7 +315,6 @@ pub enum WindowReply {
         png: Vec<u8>,
     },
     Ack,
-    Browser(crate::browser::BrowserCommandResult),
 }
 
 #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
