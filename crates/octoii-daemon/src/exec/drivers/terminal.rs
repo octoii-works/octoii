@@ -1,14 +1,18 @@
 use octoii_core::{
-    IncompleteReason, InputCancellation, ProcState, ScreenSnapshot, SendReceipt, TerminalFrame,
-    TerminalMetadata, TerminalProgramState, TerminalProgramStatus, TerminalProgress,
-    TerminalProgressState, ViewerRole,
+    IncompleteReason, InputCancellation, ProcState, ScreenSnapshot, SendReceipt,
+    TerminalAttachmentId, TerminalFrame, TerminalMetadata, TerminalProgramState,
+    TerminalProgramStatus, TerminalProgress, TerminalProgressState, TerminalRole,
 };
 use octoii_term::{AttachFrame, CancelReason, SendOutcome, TermState};
 
-pub(crate) fn term_role(role: ViewerRole) -> octoii_term::ViewerRole {
+pub(in crate::exec) fn viewer_id(id: TerminalAttachmentId) -> octoii_term::ViewerId {
+    octoii_term::ViewerId(id.0)
+}
+
+pub(crate) fn term_role(role: TerminalRole) -> octoii_term::ViewerRole {
     match role {
-        ViewerRole::Observer => octoii_term::ViewerRole::Observer,
-        ViewerRole::Controller => octoii_term::ViewerRole::Controller,
+        TerminalRole::Observer => octoii_term::ViewerRole::Observer,
+        TerminalRole::Controller => octoii_term::ViewerRole::Controller,
     }
 }
 
@@ -114,22 +118,18 @@ impl octoii_core::TerminalSurface for PtyTerminal<'_> {
 
     async fn attach(
         &self,
-        viewer: octoii_core::ViewerId,
-        role: ViewerRole,
+        id: TerminalAttachmentId,
+        role: TerminalRole,
     ) -> Result<Self::Attachment, Self::Error> {
-        self.0
-            .attach(octoii_term::ViewerId(viewer.0), term_role(role))
-            .await
+        self.0.attach(viewer_id(id), term_role(role)).await
     }
 
     async fn detach(
         &self,
-        viewer: octoii_core::ViewerId,
+        id: TerminalAttachmentId,
         attachment_gen: u64,
     ) -> Result<(), Self::Error> {
-        self.0
-            .detach(octoii_term::ViewerId(viewer.0), attachment_gen)
-            .await
+        self.0.detach(viewer_id(id), attachment_gen).await
     }
 
     fn read_screen(&self, history_lines: usize) -> ScreenSnapshot {

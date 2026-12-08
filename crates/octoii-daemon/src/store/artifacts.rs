@@ -7,7 +7,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use octoii_core::{ArtifactLink, ArtifactPointer, BlockKind, BlockRef, GateError, ProcInstance};
+use octoii_core::{ArtifactLink, ArtifactPointer, GateError, ProcInstance};
 use octoii_storage::VolumeReader as _;
 
 use super::*;
@@ -54,10 +54,7 @@ impl StateStore {
             &manifest,
         )?);
         Ok(ArtifactLink {
-            block: BlockRef::for_kind(
-                proc.session_id,
-                &BlockKind::Artifact(hex::encode(pointer.digest)),
-            ),
+            session_id: proc.session_id,
             title,
             content: pointer,
         })

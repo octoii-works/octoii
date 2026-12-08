@@ -5,12 +5,13 @@ use serde::{Deserialize, Serialize};
 use crate::{ProcInstance, SessionId};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-pub struct ViewerId(pub u64);
+pub struct TerminalAttachmentId(pub u64);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ViewerRole {
-    Observer,
-    Controller,
+#[repr(u8)]
+pub enum TerminalRole {
+    Observer = 0,
+    Controller = 1,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -132,7 +133,8 @@ pub enum PtySnapshotReceipt {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalAttachment {
     pub target: ProcInstance,
-    pub viewer: ViewerId,
+    pub session: SessionId,
+    pub attachment_id: TerminalAttachmentId,
     pub attachment_gen: u64,
     pub owner_epoch: Option<u64>,
     pub size: PtySize,
@@ -189,7 +191,7 @@ pub struct TerminalMetadata {
     pub progress: Option<TerminalProgress>,
 }
 
-/// An exact Proc instance's display state, independent of any PTY viewer.
+/// An exact Proc instance's display state, independent of any PTY attachment.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalActivity {
     pub target: ProcInstance,
@@ -220,4 +222,17 @@ pub enum TerminalFrame {
     Data { stream_offset: u64, bytes: Vec<u8> },
     ResyncRequired,
     Metadata(TerminalMetadata),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_roles_keep_their_stream_tags() {
+        for (role, tag) in [(TerminalRole::Observer, 0), (TerminalRole::Controller, 1)] {
+            assert_eq!(postcard::to_stdvec(&role).unwrap(), [tag]);
+            assert_eq!(postcard::from_bytes::<TerminalRole>(&[tag]).unwrap(), role);
+        }
+    }
 }

@@ -720,16 +720,9 @@ async fn entry_lag_round_trip() {
     let serve = async {
         let (stream, _) = listener.accept().await.unwrap();
         let (_closing, receiver) = watch::channel(());
-        crate::rpc::dispatch::connection(
-            stream,
-            runtime.clone(),
-            Rc::new(
-                crate::rpc::window::WindowService::open(directory.path().into(), runtime).unwrap(),
-            ),
-            receiver,
-        )
-        .await
-        .unwrap();
+        crate::rpc::dispatch::connection(stream, runtime.clone(), receiver)
+            .await
+            .unwrap();
     };
     let replay = async {
         let mut resumed = client.observe_entries(instance, Some(2)).await.unwrap();
@@ -1083,10 +1076,15 @@ async fn direct_round_trip() {
             panic!("expected a cancellable Direct dispatch");
         };
         expect_live_message(&runtime, &mut live, "native output").await;
-        let (_active, window) = watch::channel(());
         assert_eq!(
             runtime
-                .window_cancel_turn(instance, dispatch, window)
+                .call(
+                    &CallerPrincipal::human_root(),
+                    Syscall::CancelTurn {
+                        target: instance,
+                        dispatch
+                    }
+                )
                 .await
                 .unwrap(),
             SyscallReply::Ack,
@@ -1128,7 +1126,7 @@ fn builtin_rewind_changes_only_the_selected_proc_context() {
 }
 
 #[test]
-fn composer_attachments_require_active_display_and_dispatch_exact_session_artifacts() {
+fn composer_attachments_require_host_authority_and_dispatch_exact_session_artifacts() {
     run_native_fixture(async || {
         use octoii_ai::{
             drivers as provider_drivers,
@@ -1187,15 +1185,12 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
             ComposerAttachment::new("selected.txt".into(), text.to_vec()).unwrap(),
         ];
         assert!(!format!("{attachments:?}").contains("selected"));
-        let root = OctoiiClient::new(
+        let client = OctoiiClient::new(
             socket.clone(),
             RpcCredential::Host(crate::test_profile::load_host(&profile).unwrap()),
         );
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-        let window = Rc::new(
-            crate::rpc::window::WindowService::open(directory.path().into(), runtime.clone())
-                .unwrap(),
-        );
+
         let (_closing, closing) = watch::channel(());
         let daemon = tokio::task::spawn_local({
             let runtime = runtime.clone();
@@ -1205,37 +1200,28 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
                     tokio::task::spawn_local(crate::rpc::dispatch::connection(
                         stream,
                         runtime.clone(),
-                        window.clone(),
                         closing.clone(),
                     ));
                 }
             }
         });
 
-        let denied = |result| {
-            assert!(matches!(result, Err(RpcClientError::Remote(error))
-            if matches!(*error, octoii_protocol::rpc::RpcError::Window(WindowError::Unauthorized))))
-        };
-        denied(
-            root.window_send_with_attachments(instance, String::new(), attachments.clone())
-                .await,
-        );
-        let ticket = root.issue_window_ticket().await.unwrap();
-        let ticket_client =
-            OctoiiClient::new(socket.clone(), RpcCredential::Window(*ticket.bytes()));
-        denied(
-            ticket_client
-                .window_send_with_attachments(instance, String::new(), attachments.clone())
-                .await,
-        );
-        let (_display, credential) = ticket_client.attach_window().await.unwrap();
-        let client = OctoiiClient::new(socket, RpcCredential::Window(*credential.bytes()));
+        let invalid = OctoiiClient::new(socket, RpcCredential::Host([0; 32]));
+        let managed = proc_client(&runtime, instance);
+        assert!(matches!(
+            invalid.send_with_attachments(instance, String::new(), attachments.clone()).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
+        ));
+        assert!(matches!(
+            managed.send_with_attachments(instance, String::new(), attachments.clone()).await,
+            Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::Unauthorized))
+        ));
         let stale = ProcInstance {
             instance_gen: instance.instance_gen + 1,
             ..instance
         };
         assert!(matches!(
-            client.window_send_with_attachments(stale, String::new(), attachments.clone()).await,
+            client.send_with_attachments(stale, String::new(), attachments.clone()).await,
             Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::StaleInstance))
         ));
         let forged = serde_json::from_value(serde_json::json!({
@@ -1244,11 +1230,11 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
         }))
         .unwrap();
         assert!(matches!(
-            client.window_send_with_attachments(instance, String::new(), vec![attachments[0].clone(), forged]).await,
+            client.send_with_attachments(instance, String::new(), vec![attachments[0].clone(), forged]).await,
             Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidRequest(_)))
         ));
         assert!(matches!(
-            client.window_send_with_attachments(instance, "x".repeat(drivers::MAX_PROMPT_BYTES + 1), attachments.clone()).await,
+            client.send_with_attachments(instance, "x".repeat(drivers::MAX_PROMPT_BYTES + 1), attachments.clone()).await,
             Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidRequest(_)))
         ));
         assert!(transport.requests.lock().unwrap().is_empty());
@@ -1266,7 +1252,7 @@ fn composer_attachments_require_active_display_and_dispatch_exact_session_artifa
 
         assert_eq!(
             client
-                .window_send_with_attachments(instance, String::new(), attachments)
+                .send_with_attachments(instance, String::new(), attachments)
                 .await
                 .unwrap(),
             SendReceipt::Queued
@@ -1485,17 +1471,13 @@ async fn builtin_round_trip() {
     let listener = tokio::net::UnixListener::bind(&runtime.socket).unwrap();
     let server = {
         let runtime = Rc::clone(&runtime);
-        let window = Rc::new(
-            crate::rpc::window::WindowService::open(directory.path().into(), runtime.clone())
-                .unwrap(),
-        );
+
         tokio::task::spawn_local(async move {
             let (_keep_open, closing) = watch::channel(());
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::task::spawn_local(crate::rpc::dispatch::connection(
                     stream,
                     runtime.clone(),
-                    window.clone(),
                     closing.clone(),
                 ));
             }
@@ -1505,17 +1487,14 @@ async fn builtin_round_trip() {
         runtime.socket.clone(),
         RpcCredential::Host(crate::test_profile::load_host(&profile).unwrap()),
     );
-    let ticket = host_client.issue_window_ticket().await.unwrap();
-    let registering = OctoiiClient::window(directory.path(), &ticket);
+    let managed = proc_client(&runtime, first_instance);
     assert!(matches!(
-        registering.window_model(first_instance, None).await,
-        Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Window(WindowError::Unauthorized))
+        managed.model(first_instance, None).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
     ));
-    let (channel, credential) = registering.attach_window().await.unwrap();
-    let window_client = OctoiiClient::window(directory.path(), &credential);
-    let (_window, window_lifetime) = watch::channel(());
-    let available = window_client
-        .window_model(first_instance, None)
+    let human = CallerPrincipal::human_root();
+    let available = host_client
+        .model(first_instance, None)
         .await
         .unwrap()
         .unwrap();
@@ -1534,13 +1513,9 @@ async fn builtin_round_trip() {
         reference: choice.reference.clone(),
         effort: choice.efforts.last().copied(),
     };
-    let (old_window, old_lifetime) = watch::channel(());
-    drop(old_window);
     assert!(matches!(
-        runtime
-            .window_model(first_instance, Some(selected.clone()), old_lifetime)
-            .await,
-        Err(DaemonError::Unauthorized)
+        managed.model(first_instance, Some(selected.clone())).await,
+        Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
     ));
     let cross_provider = ModelSelection {
         reference: "anthropic/claude-sonnet-4".into(),
@@ -1548,11 +1523,7 @@ async fn builtin_round_trip() {
     };
     assert!(matches!(
         runtime
-            .window_model(
-                first_instance,
-                Some(cross_provider),
-                window_lifetime.clone()
-            )
+            .proc_model(&human, first_instance, Some(cross_provider))
             .await,
         Err(DaemonError::Gate(GateError::InvalidRequest(_)))
     ));
@@ -1567,18 +1538,17 @@ async fn builtin_round_trip() {
     };
     assert!(matches!(
         runtime
-            .window_model(stale, Some(selected.clone()), window_lifetime.clone())
+            .proc_model(&human, stale, Some(selected.clone()))
             .await,
         Err(DaemonError::Gate(GateError::StaleInstance))
     ));
-    let model_info = window_client
-        .window_model(first_instance, Some(selected.clone()))
+    let model_info = host_client
+        .model(first_instance, Some(selected.clone()))
         .await
         .unwrap()
         .unwrap();
     assert_eq!(model_info.selected, selected);
     assert_eq!(model_info.context_percent, None);
-    let human = CallerPrincipal::human_root();
     assert!(matches!(
         runtime
             .call(
@@ -1659,11 +1629,7 @@ async fn builtin_round_trip() {
     );
     assert!(matches!(
         runtime
-            .window_model(
-                first_instance,
-                Some(selected.clone()),
-                window_lifetime.clone()
-            )
+            .proc_model(&human, first_instance, Some(selected.clone()))
             .await,
         Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
@@ -1675,8 +1641,8 @@ async fn builtin_round_trip() {
     ));
     let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
     wait_idle(&runtime, &first).await;
-    let info = window_client
-        .window_model(first_instance, None)
+    let info = host_client
+        .model(first_instance, None)
         .await
         .unwrap()
         .unwrap();
@@ -1855,8 +1821,8 @@ async fn builtin_round_trip() {
     let prior = read_entries(&runtime, &first, None).await;
     let last_seq = prior.entries.last().map(|(seq, _)| *seq);
     let prior_record = proc_record(&runtime, &first).await;
-    let mut feed = window_client
-        .observe_window_entries(first_instance, last_seq)
+    let mut feed = host_client
+        .observe_entries(first_instance, last_seq)
         .await
         .unwrap();
     async fn next_frame(feed: &mut octoii_client::client::EntryFeed) -> EntryFrame {
@@ -1869,10 +1835,7 @@ async fn builtin_round_trip() {
     let mut previous = None;
     for _ in 0..2 {
         assert_eq!(
-            window_client
-                .window_send(first_instance, HOLD.into())
-                .await
-                .unwrap(),
+            host_client.send(first_instance, HOLD.into()).await.unwrap(),
             SendReceipt::Queued,
         );
         let EntryFrame::ActiveTurn(Some(dispatch)) = next_frame(&mut feed).await else {
@@ -1883,18 +1846,18 @@ async fn builtin_round_trip() {
                 if matches!(delta.update, octoii_core::EntryPatch::Append { ref text, .. } if text == PARTIAL)
         ));
         assert!(matches!(
-            host_client.window_cancel_turn(first_instance, dispatch).await,
+            managed.cancel_turn(first_instance, dispatch).await,
             Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
         ));
         if let Some(stale_dispatch) = previous {
             assert!(matches!(
-                window_client.window_cancel_turn(first_instance, stale_dispatch).await,
+                host_client.cancel_turn(first_instance, stale_dispatch).await,
                 Err(RpcClientError::Remote(error))
                     if matches!(*error, octoii_protocol::rpc::RpcError::Gate(GateError::InvalidTransition))
             ));
         }
-        window_client
-            .window_cancel_turn(first_instance, dispatch)
+        host_client
+            .cancel_turn(first_instance, dispatch)
             .await
             .unwrap();
         wait_idle(&runtime, &first).await;
@@ -1923,8 +1886,8 @@ async fn builtin_round_trip() {
                 frame => panic!("expected the active dispatch to clear, got {frame:?}"),
             }
         }
-        feed = window_client
-            .observe_window_entries(first_instance, page.entries.last().map(|(seq, _)| *seq))
+        feed = host_client
+            .observe_entries(first_instance, page.entries.last().map(|(seq, _)| *seq))
             .await
             .unwrap();
         previous = Some(dispatch);
@@ -1933,7 +1896,6 @@ async fn builtin_round_trip() {
     assert!(read_entries(&runtime, &first, last_seq).await.entries.iter().any(|(_, entry)| {
         matches!(&entry.body, EntryBody::Message { markdown, .. } if markdown == "answer after cancellation")
     }));
-    drop(channel);
     server.abort();
     let requests = transport.requests.lock().unwrap();
     let startup = std::str::from_utf8(requests[0].body()).unwrap();
@@ -1971,6 +1933,17 @@ async fn builtin_round_trip() {
         .unwrap();
     assert!(!fresh.contains("child prior context"));
     assert!(fresh.contains("pinned Markdown fixture"));
+}
+
+fn proc_client(runtime: &ProcManager, target: ProcInstance) -> OctoiiClient {
+    let state = runtime.state.clone();
+    let token = ProcToken::from_bytes(rand::random());
+    let claims = state
+        .kernel
+        .proc_claims(target, runtime.now() + 60_000)
+        .unwrap();
+    state.bearers.insert(digest(&token), claims);
+    OctoiiClient::new(runtime.socket.clone(), RpcCredential::Proc(token))
 }
 
 async fn spawn_builtin(

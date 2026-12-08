@@ -20,7 +20,6 @@ pub(crate) mod preferences;
 pub(crate) mod proc;
 pub(crate) mod schedule;
 pub(crate) mod session;
-pub(crate) mod window;
 mod workspace;
 
 pub(crate) fn print_skill() {
@@ -35,7 +34,7 @@ Use proc wait REF... --any or --all to await a group. Use proc read REF --since 
 A settled command exits 0 on success, 1 on failure, or 2 when blocked on input.
 Use proc stop REF --cascade to stop the entire descendant tree.
 Use proc watch to open the Inline companion for a structured Proc.
-Use proc attach to follow a terminal. Ctrl+] detaches the viewer.
+Use proc attach to follow a terminal. Ctrl+] detaches.
 Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
 Authorized agents can use peer list and peer status. Peer changes require explicit human approval.
 Use memory list or memory search QUERY to find scoped notes, then memory get ID for the body.

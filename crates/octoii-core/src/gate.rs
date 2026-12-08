@@ -83,8 +83,6 @@ capabilities! {
     ReadSession = 1 => "read_session",
     ReadArtifact = 2 => "read_artifact",
     WriteArtifact = 3 => "write_artifact",
-    OpenView = 4 => "open_view",
-    CaptureView = 5 => "capture_view",
     Spawn = 6 => "spawn",
     SendInput = 7 => "send_input",
     ControlTerminal = 8 => "control_terminal",
@@ -104,10 +102,12 @@ mod capability_encoding {
 
     #[test]
     fn a_retired_grant_never_decodes_as_a_surviving_authority() {
-        for tag in [15, 16, 18, 20, 21] {
+        for tag in [4, 5, 15, 16, 18, 20, 21] {
             assert!(postcard::from_bytes::<Capability>(&[tag]).is_err());
         }
         for name in [
+            "open_view",
+            "capture_view",
             "browser_read",
             "capture_preview",
             "browser_open",
@@ -163,7 +163,6 @@ impl ProcClaims {
                 Capability::ReadProcess,
                 Capability::ReadSession,
                 Capability::ReadArtifact,
-                Capability::OpenView,
             ]),
             expires_ms,
         }
@@ -249,8 +248,6 @@ pub enum Operation {
     ConfigureProc(ProcInstance),
     ReadArtifact(SessionId),
     WriteArtifact(SessionId),
-    UiOpen(SessionId),
-    UiShot(SessionId),
     CaptureTerminal(SessionId, ProcInstance),
     ReadMemory,
     WriteMemory,
@@ -451,8 +448,6 @@ impl Gate {
             Operation::ConfigureProc(target) => (Capability::Configure, Some(target), None),
             Operation::ReadArtifact(session) => (Capability::ReadArtifact, None, Some(session)),
             Operation::WriteArtifact(session) => (Capability::WriteArtifact, None, Some(session)),
-            Operation::UiOpen(session) => (Capability::OpenView, None, Some(session)),
-            Operation::UiShot(session) => (Capability::CaptureView, None, Some(session)),
             Operation::CaptureTerminal(session, target) => {
                 (Capability::CaptureTerminal, Some(target), Some(session))
             }

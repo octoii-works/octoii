@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use octoii_core::{BlockKind, BlockRef, DriverKind, ProcHost, ProcId, ProcRecord, SessionId};
+use octoii_core::{ProcHost, ProcId, ProcRecord, SessionId};
 use octoii_protocol::directives::{
     Chart, ChartKind, Directive, Part, ReferenceTarget, parse_document,
 };
@@ -95,10 +95,6 @@ fn render_directive(
                 reference_status(&reference.target, session, records).unwrap_or("Unavailable");
             let _ = writeln!(output, "{} · {status}", clean(&reference.label));
         }
-        Directive::Scene(scene) => {
-            let title = scene.title.as_deref().map_or_else(|| "Scene".into(), clean);
-            let _ = writeln!(output, "{title} · View on desktop");
-        }
         Directive::Code { name, body } => {
             let _ = writeln!(output, ":::{}\n{}", clean(&name), clean(&body));
         }
@@ -114,38 +110,23 @@ pub(super) fn reference_status(
     session: SessionId,
     records: &[ProcRecord],
 ) -> Option<&'static str> {
-    let proc_id = match target {
-        ReferenceTarget::Proc(reference) => reference.handle.parse::<ProcId>().ok(),
-        ReferenceTarget::Block(block) if block.session_id != session => return None,
-        ReferenceTarget::Block(_) => None,
-    };
+    let ReferenceTarget::Proc(reference) = target;
+    let proc_id = reference.handle.parse::<ProcId>().ok();
     let mut matches = records.iter().filter(|record| {
+        let host_matches = match &reference.host {
+            None => true,
+            Some(ProcHost::Id(host)) => *host == record.host,
+            Some(ProcHost::Name(name)) => record
+                .display_ref
+                .split_once('/')
+                .is_some_and(|(host, _)| host == name),
+        };
+        let handle = reference.handle.as_str();
         record.session_id == session
-            && match target {
-                ReferenceTarget::Block(block) => {
-                    let kind = if matches!(record.driver, DriverKind::Pty { .. }) {
-                        BlockKind::Terminal(record.id)
-                    } else {
-                        BlockKind::Agent(record.id)
-                    };
-                    *block == BlockRef::for_kind(session, &kind)
-                }
-                ReferenceTarget::Proc(reference) => {
-                    let host_matches = match &reference.host {
-                        None => true,
-                        Some(ProcHost::Id(host)) => *host == record.host,
-                        Some(ProcHost::Name(name)) => record
-                            .display_ref
-                            .split_once('/')
-                            .is_some_and(|(host, _)| host == name),
-                    };
-                    let handle = reference.handle.as_str();
-                    host_matches
-                        && (record.display_ref.rsplit('/').next() == Some(handle)
-                            || record.name.as_deref() == Some(handle)
-                            || proc_id == Some(record.id))
-                }
-            }
+            && host_matches
+            && (record.display_ref.rsplit('/').next() == Some(handle)
+                || record.name.as_deref() == Some(handle)
+                || proc_id == Some(record.id))
     });
     let record = matches.next()?;
     if matches.next().is_some() {
@@ -242,7 +223,7 @@ mod tests {
             kind: ProcKind::Command,
             spawned_by: None,
             host: HostId([7; 32]),
-            driver: DriverKind::Builtin,
+            driver: octoii_core::DriverKind::Builtin,
             provider_binding: None,
             account_source: Default::default(),
             access_mode: Default::default(),
@@ -264,8 +245,6 @@ mod tests {
             ":::diff path=test.txt\n@@ -1 +1 @@\n-before\n+after\n:::\n\n",
             ":::choice id=deploy mode=single title=Target\n- [dev] Development\n:::\n\n",
             ":::ref proc=p7\n:::\n\n",
-            ":::scene title=Overview\n",
-            "{\"format\":\"octara.scene/1\",\"nodes\":[{\"content\":{\"kind\":\"text\",\"value\":\"Scene contents\"}}]}\n:::\n",
         );
         let output = message(
             markdown,
@@ -283,14 +262,12 @@ mod tests {
             "+ after",
             "[dev] Development",
             "p7 · Idle",
-            "Overview · View on desktop",
         ] {
             assert!(
                 output.contains(expected),
                 "missing {expected:?} in:\n{output}"
             );
         }
-        assert!(!output.contains("Scene contents"));
         assert!(!output.contains(":::"));
     }
 
@@ -300,13 +277,10 @@ mod tests {
         let target = proc_record(SESSION, 7, ProcState::Running);
         let mut also = proc_record(SESSION, 8, ProcState::Idle);
         also.display_ref = "other-host/p7".into();
-        let matching_block = BlockRef::agent(SESSION, target.id);
-        let outside_block = BlockRef::agent(outside, ProcId([9; 16]));
-        let markdown = format!(
-            ":::ref proc=p7\n:::\n\n:::ref proc=test-host/p7\n:::\n\n:::ref block={matching_block}\n:::\n\n:::ref block={outside_block}\n:::\n"
-        );
+        let markdown =
+            ":::ref proc=p7\n:::\n\n:::ref proc=test-host/p7\n:::\n\n:::ref proc=p9\n:::\n";
         let output = message(
-            &markdown,
+            markdown,
             SESSION,
             &[
                 target,
@@ -322,31 +296,18 @@ mod tests {
         );
         assert!(output.contains("p7 · Unavailable"), "{output}");
         assert!(output.contains("test-host/p7 · Working"), "{output}");
-        assert!(
-            output.contains(&format!("{matching_block} · Working")),
-            "{output}"
-        );
-        assert!(
-            output.contains(&format!("{outside_block} · Unavailable")),
-            "{output}"
-        );
+        assert!(output.contains("p9 · Unavailable"), "{output}");
     }
 
     #[test]
     fn overflow_and_forbidden_slots_fall_back_without_emitting_controls() {
         let injected = "\x1b]52;c;SGVsbG8=\x07\u{009b}2J";
-        let invalid_scene = concat!(
-            ":::scene\n",
-            r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"box"},"press":"invoke"}]}"#,
-            "\n:::",
-        );
         let markdown = format!(
-            "Normal text {injected}\n\n{}{invalid_scene}\n\n:::approval\nLiteral {injected}\n:::\n\n:::metrics\nOverflow | 99 | success\n:::\n",
-            ":::metrics\nCount | 1 | +1\n:::\n\n".repeat(6),
+            "Normal text {injected}\n\n{}:::approval\nLiteral {injected}\n:::\n\n:::metrics\nOverflow | 99 | success\n:::\n",
+            ":::metrics\nCount | 1 | +1\n:::\n\n"
+                .repeat(octoii_protocol::directives::MAX_DIRECTIVES),
         );
         let output = message(&markdown, SESSION, &[]);
-        assert!(output.contains(":::scene"), "{output}");
-        assert!(!output.contains("View on desktop"), "{output}");
         assert!(output.contains(":::approval"), "{output}");
         assert!(output.contains(":::metrics"), "{output}");
         assert!(output.contains("Overflow | 99 | success"), "{output}");

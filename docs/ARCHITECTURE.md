@@ -24,11 +24,11 @@ Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `
 | 2 | `octoii-host` | UI-independent session, terminal, Settings, and event controllers on one shared Tokio runtime. |
 | 3 | `octoii-cli` | Operator commands and terminal transcript presentation through the client. |
 
-The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles, grants and display tickets. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside display grants and Blind Hub content reads.
+The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles and peer grants. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside scoped reads and Blind Hub content reads.
 
 Browser automation lives in the independent MCP server. Its output can be stored through the ordinary Artifact contract. [octoii-browser](https://github.com/octoii-works/octoii-browser)
 
-The host renders terminal output through a portable VT parser and sends input through the daemon’s bound terminal channel. The daemon owns PTY processes and native holders.
+The host renders terminal output through a portable VT parser. Control requests bind the exact Proc, Session, attachment generation, and owner epoch for an authenticated terminal feed. The daemon owns PTY processes and native holders. Layout and rendering belong to client applications.
 
 The installed binaries are sibling `octoii` and `octoii-daemon`. The resident provides `serve` and the independently running terminal holder. On macOS, the CLI owns its bearer and the resident owns the Host secrets. A one-time provisioning pipe gives the resident enough information to persist a verifier. Older profiles require explicit custody migration. Linux uses the injected service credential store.
 

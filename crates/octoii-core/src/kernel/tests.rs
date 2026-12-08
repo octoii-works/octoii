@@ -273,7 +273,7 @@ fn credentials_are_expiring_scoped_and_ceiling_checked() {
         Err(GateError::Unauthorized)
     );
     assert_eq!(
-        kernel.authorize(&default, Operation::UiShot(HOME), NOW),
+        kernel.authorize(&default, Operation::CaptureTerminal(HOME, agent), NOW),
         Err(GateError::Unauthorized)
     );
     assert_eq!(

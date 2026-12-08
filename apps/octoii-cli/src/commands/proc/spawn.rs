@@ -60,8 +60,6 @@ pub(super) struct SpawnArgs {
     pty: bool,
     #[arg(long)]
     pub(super) json: bool,
-    #[arg(long)]
-    pub(super) show: bool,
     #[arg(long, value_enum)]
     access: Option<SpawnAccess>,
     /// Start Builtin in read-only Plan mode.
@@ -88,7 +86,7 @@ pub(super) struct SpawnArgs {
     /// Allow this Agent to create schedules within its existing budget.
     #[arg(long)]
     grant_schedule: bool,
-    /// Allow a managed terminal profile to publish Scene blocks in its Session.
+    /// Authorize this managed terminal profile to write Session artifacts.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
     /// Allow this managed Agent to read authorized Memory scopes.
@@ -168,7 +166,6 @@ impl SpawnArgs {
             checkout,
             pty,
             json: _,
-            show: _,
             access,
             plan,
             block_native_subagents,

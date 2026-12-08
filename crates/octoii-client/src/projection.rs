@@ -25,7 +25,7 @@ const PROC_PAGE: usize = 64;
 const INBOX_HEAD_LIMIT: usize = 16;
 const APPROVAL_RECEIPT_LIMIT: usize = 64;
 
-/// Inbox and approval-receipt states displayed by the native window.
+/// Inbox and approval-receipt states for a granted Session.
 pub struct PendingIntent {
     pub intent: InboxEntry,
     pub state: PendingState,

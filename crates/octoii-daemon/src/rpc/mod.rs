@@ -3,8 +3,6 @@
 pub(crate) mod dispatch;
 mod network;
 mod stream;
-pub(crate) mod window;
-mod window_output;
 
 use std::{io, rc::Rc, time::Duration};
 
@@ -17,7 +15,6 @@ use crate::{
     peer_mesh::transport::ExecEndpoint,
     store::service_error,
 };
-use window::WindowService;
 
 const IO_DEADLINE: Duration = Duration::from_secs(5);
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
@@ -27,7 +24,6 @@ const MAX_CONNECTIONS: usize = 128;
 pub(crate) struct RpcServer {
     listener: LocalListener,
     runtime: Rc<ProcManager>,
-    window: Rc<WindowService>,
     exec: ExecEndpoint,
     commands: CommandOwner,
 }
@@ -56,12 +52,10 @@ impl RpcServer {
             .await
             .map_err(service_error)?;
         let runtime = Rc::new(runtime);
-        let window = Rc::new(WindowService::open(directory, runtime.clone())?);
         let commands = runtime.start_tool_commands().await.map_err(service_error)?;
         Ok(Self {
             listener,
             runtime,
-            window,
             exec,
             commands,
         })
@@ -75,12 +69,11 @@ impl RpcServer {
         let Self {
             listener,
             runtime,
-            window,
             exec,
             commands,
         } = self;
         let result = tokio::try_join!(
-            Self::serve_local(listener, runtime.clone(), window, stopping.clone()),
+            Self::serve_local(listener, runtime.clone(), stopping.clone()),
             Self::serve_exec(&exec, runtime.clone(), stopping.clone()),
             Self::serve_automation(runtime.clone(), stopping),
         );
@@ -181,15 +174,11 @@ impl RpcServer {
     async fn serve_local(
         listener: LocalListener,
         runtime: Rc<ProcManager>,
-        window: Rc<WindowService>,
         mut stopping: watch::Receiver<()>,
     ) -> crate::Result<()> {
         let mut clients = JoinSet::new();
         let (close, closing) = watch::channel(());
         let maintenance_runtime = runtime.clone();
-        let follower = window.clone();
-        let follow_closing = closing.clone();
-        clients.spawn_local(async move { follower.watch_follow(follow_closing).await });
         let mut tick_closing = closing.clone();
         let mut worker = JoinSet::new();
         worker.spawn_local(async move {
@@ -208,7 +197,7 @@ impl RpcServer {
                 _ = stopping.changed() => break Ok(()),
                 stream = listener.accept() => match stream {
                     Ok(stream) if clients.len() < MAX_CONNECTIONS => {
-                        clients.spawn_local(dispatch::connection(stream, runtime.clone(), window.clone(), closing.clone()));
+                        clients.spawn_local(dispatch::connection(stream, runtime.clone(), closing.clone()));
                     }
                     Ok(_) => {}
                     Err(error) => break Err(error),
@@ -332,7 +321,7 @@ mod tests {
                 assert_eq!(request.protocol, PROTOCOL);
                 assert!(matches!(
                     request.call,
-                    RpcCall::Syscall(Syscall::List { session: None })
+                    RpcCall::Syscall(call) if matches!(*call, Syscall::List { session: None })
                 ));
                 send_reply(&mut socket, Err(DaemonError::from(error.clone())))
                     .await

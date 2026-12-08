@@ -28,7 +28,6 @@ struct Message {
 enum Command {
     CheckOwner(Reply<()>),
     Syscall(Box<Syscall>, Reply<SyscallReply>),
-    ViewOpen(String, Reply<String>),
     SaveOutput(String, Reply<ArtifactLink>),
 }
 
@@ -37,7 +36,6 @@ impl Command {
         match self {
             Self::CheckOwner(reply) => reply.is_closed(),
             Self::Syscall(_, reply) => reply.is_closed(),
-            Self::ViewOpen(_, reply) => reply.is_closed(),
             Self::SaveOutput(_, reply) => reply.is_closed(),
         }
     }
@@ -48,9 +46,6 @@ impl Command {
                 let _ = reply.send(Err(error));
             }
             Self::Syscall(_, reply) => {
-                let _ = reply.send(Err(error));
-            }
-            Self::ViewOpen(_, reply) => {
                 let _ = reply.send(Err(error));
             }
             Self::SaveOutput(_, reply) => {
@@ -86,10 +81,6 @@ impl ExecRouter {
     pub(super) async fn call(&self, syscall: Syscall) -> Result<SyscallReply> {
         self.send(|reply| Command::Syscall(Box::new(syscall), reply))
             .await
-    }
-
-    pub(super) async fn view_open(&self, args: String) -> Result<String> {
-        self.send(|reply| Command::ViewOpen(args, reply)).await
     }
 
     pub(super) async fn save_output(&self, output: String) -> Result<ArtifactLink> {
@@ -192,15 +183,6 @@ async fn dispatch(runtime: &ProcManager, caller: &CallerPrincipal, command: Comm
         }
         Command::Syscall(request, reply) => {
             let _ = reply.send(call(runtime, caller, *request).await);
-        }
-        Command::ViewOpen(args, reply) => {
-            let result = async {
-                let mut state = super::ExecContext::clone(&runtime.state);
-                check_owner(runtime, caller)?;
-                state.publish_scene(caller, &args, runtime.now()).await
-            }
-            .await;
-            let _ = reply.send(result);
         }
         Command::SaveOutput(output, reply) => {
             let result = async {

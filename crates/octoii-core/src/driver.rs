@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Capability, FinishedRun, GateError, ProcBudget, ProcId, ProcInstance, ProcToken,
-    ScreenSnapshot, SessionId, SpawnRequest, ViewerId, ViewerRole, WorkspaceId,
+    ScreenSnapshot, SessionId, SpawnRequest, TerminalAttachmentId, TerminalRole, WorkspaceId,
 };
 
 pub type ProcFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
@@ -180,12 +180,12 @@ pub trait TerminalSurface {
 
     fn attach(
         &self,
-        viewer: ViewerId,
-        role: ViewerRole,
+        attachment_id: TerminalAttachmentId,
+        role: TerminalRole,
     ) -> impl std::future::Future<Output = Result<Self::Attachment, Self::Error>>;
     fn detach(
         &self,
-        viewer: ViewerId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
     ) -> impl std::future::Future<Output = Result<(), Self::Error>>;
     fn read_screen(&self, history_lines: usize) -> ScreenSnapshot;

@@ -1,14 +1,11 @@
 //! Keep bounded committed entries and provisional updates for one Proc instance.
 
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::VecDeque;
 
 use octoii_core::{
     DispatchId, EntryApply, EntryPosition, EntryProjection, ProcEntry, ProcInstance,
 };
-use octoii_protocol::{projection::ProcEntries, rpc::EntryFrame, window::WindowSnapshot};
+use octoii_protocol::rpc::EntryFrame;
 
 const CAPACITY: usize = 128;
 
@@ -29,51 +26,6 @@ pub struct LiveEntrySnapshot {
     pub provisional: Vec<ProcEntry>,
     pub active_turn: Option<DispatchId>,
     pub connection: EntryConnection,
-}
-
-impl LiveEntrySnapshot {
-    pub fn merge(&self, snapshot: &mut WindowSnapshot) {
-        let Some(base) = snapshot
-            .proc_entries
-            .get(&self.target)
-            .filter(|base| base.instance == self.target)
-        else {
-            return;
-        };
-
-        let mut fold = EntryProjection::default();
-        let mut seqs = BTreeMap::new();
-        for (seq, item) in base.entries.iter().chain(&self.committed) {
-            seqs.entry(item.key.clone()).or_insert(*seq);
-            fold.apply_committed(position(*seq), item.clone());
-        }
-        let entries = fold
-            .into_entries()
-            .map(|item| (seqs[&item.key], item))
-            .collect();
-        let provisional = self
-            .provisional
-            .iter()
-            .filter(|item| !seqs.contains_key(&item.key))
-            .cloned()
-            .collect();
-        snapshot.proc_entries.insert(
-            self.target,
-            Arc::new(ProcEntries {
-                instance: self.target,
-                entries,
-                provisional,
-                cold_gap: base.cold_gap.clone(),
-                has_older_items: base.has_older_items,
-            }),
-        );
-        if snapshot
-            .active_turn
-            .is_none_or(|(target, _)| target == self.target)
-        {
-            snapshot.active_turn = self.active_turn.map(|id| (self.target, id));
-        }
-    }
 }
 
 pub struct EntryTimeline {
@@ -177,7 +129,7 @@ mod connection {
     use crate::{
         HostError, Result,
         runtime::{AbortOnDrop, on_runtime},
-        session_host::WindowAccess,
+        session_host::SessionAccess,
     };
     use tokio::sync::watch;
 
@@ -188,18 +140,18 @@ mod connection {
 
     impl LiveEntries {
         pub async fn connect(
-            window: &WindowAccess,
+            access: &SessionAccess,
             target: ProcInstance,
             after: Option<u64>,
         ) -> Result<Self> {
-            let handle = window.handle.clone();
-            let client = window.client.clone();
-            let mut lifetime = window.lifetime.clone();
+            let handle = access.handle.clone();
+            let client = access.client.clone();
+            let mut lifetime = access.lifetime.clone();
             on_runtime(&handle.clone(), async move {
                 let mut feed = tokio::select! {
                     biased;
                     _ = lifetime.changed() => return Err(HostError::Disconnected),
-                    feed = client.observe_window_entries(target, after) => feed?,
+                    feed = client.observe_entries(target, after) => feed?,
                 };
                 let mut timeline = EntryTimeline::new(target, after);
                 let (publish, state) = watch::channel(timeline.latest().clone());
@@ -226,7 +178,7 @@ mod connection {
                                 feed = tokio::select! {
                                     biased;
                                     _ = lifetime.changed() => break,
-                                    feed = client.observe_window_entries(target, after) => {
+                                    feed = client.observe_entries(target, after) => {
                                         let Ok(feed) = feed else { break; };
                                         feed
                                     },

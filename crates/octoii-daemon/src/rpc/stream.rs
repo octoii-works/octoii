@@ -64,13 +64,16 @@ pub(super) async fn terminal(
     attached: &mut Attached,
     mut closing: watch::Receiver<()>,
 ) -> io::Result<()> {
+    if !runtime.can_stream(attached) {
+        return send_reply(stream, Err(DaemonError::Unauthorized)).await;
+    }
     send(
         stream,
         &RpcFrame::syscall(Ok(SyscallReply::Attached(attached.reply.clone()))),
     )
     .await?;
     let mut metadata = term::metadata(&attached.handle);
-    if metadata != TerminalMetadata::default() && runtime.can_stream(attached).await {
+    if metadata != TerminalMetadata::default() && runtime.can_stream(attached) {
         send(
             stream,
             &RpcFrame::Terminal(TerminalFrame::Metadata(metadata.clone())),
@@ -86,17 +89,17 @@ pub(super) async fn terminal(
             _ = stream.read(&mut inbound) => return Ok(()),
             frame = attached.terminal.next_frame() => {
                 let Some(frame) = frame else { return Ok(()); };
-                if !runtime.can_stream(attached).await {
+                if !runtime.can_stream(attached) {
                     return Ok(());
                 }
                 if frame == AttachFrame::ResyncRequired {
-                    let _ = runtime.detach(&attached.principal, attached.reply.target, attached.reply.viewer, attached.reply.attachment_gen).await;
+                    runtime.release_attachment(attached).await;
                     return send(stream, &RpcFrame::Terminal(TerminalFrame::ResyncRequired)).await;
                 }
                 send(stream, &RpcFrame::Terminal(term::frame(frame))).await?;
             }
             _ = check.tick() => {
-                if attached.handle.info().state != TermState::Running || !runtime.can_stream(attached).await {
+                if attached.handle.info().state != TermState::Running || !runtime.can_stream(attached) {
                     return Ok(());
                 }
                 let current = term::metadata(&attached.handle);

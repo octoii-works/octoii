@@ -1,6 +1,6 @@
 # Tools and execution
 
-[RFC-0001](rfcs/0001-agent-os-proc-kernel.md) defines Proc authority, structured drivers, leases and cross-host execution. [RFC-0004](rfcs/0004-octara-display-server.md) defines the display protocol and host-owned interactions.
+Proc authority, structured drivers, leases and cross-host execution use the authenticated resident control plane. [RFC-0001](rfcs/0001-agent-os-proc-kernel.md) · [RFC-0011.1](rfcs/0011.1-kernel-slimming-and-dewindowing.md)
 
 ## Proc tool gateway
 
@@ -18,9 +18,6 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/v1` 
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
 | `tools.memory.request` | List, search or read scoped notes. Write operations require `WriteMemory`. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
-| `tools.view.open` | Publish a bounded `octara.scene/1` packet to the caller’s signed Session volume, with explicit view and artifact write permission. |
-
-Scene publication takes `{ title, content: { kind: "scene", packet } }`. With an attached display, the returned view ID opens a Scene Block with `octoii ui open scene`. The packet carries no host command bindings or automation IDs.
 
 ## Browser automation
 

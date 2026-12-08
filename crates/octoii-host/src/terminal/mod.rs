@@ -256,7 +256,7 @@ fn complete_redraw(bytes: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::{ProcId, ProcInstance, ViewerId};
+    use octoii_core::{ProcId, ProcInstance, SessionId, TerminalAttachmentId};
 
     fn attachment() -> TerminalAttachment {
         TerminalAttachment {
@@ -264,7 +264,8 @@ mod tests {
                 proc_id: ProcId([1; 16]),
                 instance_gen: 2,
             },
-            viewer: ViewerId(3),
+            session: SessionId([4; 16]),
+            attachment_id: TerminalAttachmentId(3),
             attachment_gen: 4,
             owner_epoch: None,
             size: PtySize { cols: 80, rows: 24 },

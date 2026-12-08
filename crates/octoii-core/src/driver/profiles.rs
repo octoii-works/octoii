@@ -305,8 +305,6 @@ fn parse_requested_caps(list: &str) -> Result<BTreeSet<Capability>, AgentProfile
                 "session.read" => Ok(Capability::ReadSession),
                 "artifact.read" => Ok(Capability::ReadArtifact),
                 "artifact.write" => Ok(Capability::WriteArtifact),
-                "ui.open" => Ok(Capability::OpenView),
-                "ui.shot" => Ok(Capability::CaptureView),
                 "terminal:capture" => Ok(Capability::CaptureTerminal),
                 "memory.read" => Ok(Capability::ReadMemory),
                 "memory.write" => Ok(Capability::WriteMemory),

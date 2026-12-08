@@ -1,11 +1,17 @@
-use octoii_core::{TerminalAttachment, TerminalKey};
-use octoii_protocol::window::{PaneRef, TerminalControl, TerminalHistory, TerminalTarget};
-use tokio::sync::{mpsc, oneshot, watch};
+use std::future::Future;
+
+use octoii_client::client::OctoiiClient;
+use octoii_core::{
+    ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId, TerminalAttachment, TerminalFrame,
+    TerminalKey, TerminalRole,
+};
+use octoii_protocol::terminal::TerminalHistory;
+use tokio::sync::watch;
 
 use crate::{
     HostError, Result,
     runtime::{AbortOnDrop, on_runtime},
-    session_host::WindowAccess,
+    session_host::SessionAccess,
 };
 
 use super::{FrameOutcome, TerminalPresentation, TerminalSnapshot};
@@ -17,51 +23,49 @@ pub struct TerminalObserver {
 }
 
 impl TerminalObserver {
-    pub async fn connect(window: &WindowAccess, pane: PaneRef) -> Result<Self> {
-        let handle = window.handle.clone();
-        let client = window.client.clone();
-        let mut lifetime = window.lifetime.clone();
-        on_runtime(&handle.clone(), async move {
-            let mut feed = tokio::select! {
-                biased;
-                _ = lifetime.changed() => return Err(HostError::Disconnected),
-                feed = client.observe_terminal(TerminalTarget::Pane(pane)) => feed?,
-            };
-            let attachment = feed.attachment.clone();
-            let mut presentation = TerminalPresentation::start(&attachment)?;
-            let fence = presentation.fence();
-            let (publish, state) = watch::channel(presentation.snapshot());
-            let clear = ClearSnapshot(publish);
-            let task = handle.spawn(async move {
-                loop {
-                    let frame = tokio::select! {
-                        biased;
-                        _ = lifetime.changed() => break,
-                        frame = feed.next_frame() => frame,
-                    };
-                    let Ok(Some(frame)) = frame else {
-                        break;
-                    };
-                    if presentation.apply(&fence, &frame) != FrameOutcome::Applied {
-                        break;
-                    }
-                    let current = presentation.snapshot();
-                    clear.0.send_if_modified(|last| {
-                        if *last == current {
-                            return false;
+    pub async fn connect(access: &SessionAccess, target: ProcInstance) -> Result<Self> {
+        let handle = access.handle.clone();
+        let mut lifetime = access.lifetime.clone();
+        access
+            .call(move |client| async move {
+                let mut feed = client
+                    .observe_terminal(ProcTarget::Exact(target), TerminalRole::Observer)
+                    .await?;
+                let attachment = feed.attachment.clone();
+                let mut presentation = TerminalPresentation::start(&attachment)?;
+                let fence = presentation.fence();
+                let (publish, state) = watch::channel(presentation.snapshot());
+                let clear = ClearSnapshot(publish);
+                let task = handle.spawn(async move {
+                    loop {
+                        let frame = tokio::select! {
+                            biased;
+                            _ = lifetime.changed() => break,
+                            frame = feed.next_frame() => frame,
+                        };
+                        let Ok(Some(frame)) = frame else {
+                            break;
+                        };
+                        if presentation.apply(&fence, &frame) != FrameOutcome::Applied {
+                            break;
                         }
-                        *last = current;
-                        true
-                    });
-                }
-            });
-            Ok(Self {
-                attachment,
-                state,
-                _task: AbortOnDrop(task.abort_handle()),
+                        let current = presentation.snapshot();
+                        clear.0.send_if_modified(|last| {
+                            if *last == current {
+                                return false;
+                            }
+                            *last = current;
+                            true
+                        });
+                    }
+                });
+                Ok(Self {
+                    attachment,
+                    state,
+                    _task: AbortOnDrop(task.abort_handle()),
+                })
             })
-        })
-        .await
+            .await
     }
 
     pub fn attachment(&self) -> &TerminalAttachment {
@@ -77,21 +81,19 @@ impl TerminalObserver {
     }
 
     pub async fn history(
-        window: &WindowAccess,
-        pane: PaneRef,
+        access: &SessionAccess,
+        session: SessionId,
+        target: ProcInstance,
         before_line: u64,
         limit: u16,
     ) -> Result<TerminalHistory> {
-        let client = window.client.clone();
-        let mut lifetime = window.lifetime.clone();
-        on_runtime(&window.handle, async move {
-            tokio::select! {
-                biased;
-                _ = lifetime.changed() => Err(HostError::Disconnected),
-                result = client.terminal_history(pane, before_line, limit) => Ok(result?),
-            }
-        })
-        .await
+        access
+            .call(move |client| async move {
+                Ok(client
+                    .terminal_history(session, target, before_line, limit)
+                    .await?)
+            })
+            .await
     }
 }
 
@@ -103,88 +105,106 @@ impl Drop for ClearSnapshot {
     }
 }
 
-struct Input {
-    keys: Vec<TerminalKey>,
-    reply: oneshot::Sender<Result<()>>,
-}
-
+/// The resident grants control to one exact attachment. Leaving the Host or
+/// dropping the controller closes its feed and releases the resident seat.
 pub struct TerminalControlSession {
-    control: TerminalControl,
-    input: mpsc::Sender<Input>,
+    attachment: TerminalAttachment,
+    lifetime: watch::Receiver<()>,
+    access: SessionAccess,
     _task: AbortOnDrop,
 }
 
 impl TerminalControlSession {
-    pub async fn connect(window: &WindowAccess, pane: PaneRef) -> Result<Self> {
-        let handle = window.handle.clone();
-        let client = window.client.clone();
-        let mut lifetime = window.lifetime.clone();
-        on_runtime(&handle.clone(), async move {
-            let mut controller = tokio::select! {
-                biased;
-                _ = lifetime.changed() => return Err(HostError::Disconnected),
-                control = client.control_terminal(pane) => control?,
-            };
-            let control = controller.control();
-            let (input, mut requests) = mpsc::channel::<Input>(16);
-            let task = handle.spawn(async move {
-                loop {
-                    let input = tokio::select! {
-                        biased;
-                        _ = lifetime.changed() => break,
-                        _ = controller.closed() => break,
-                        input = requests.recv() => input,
-                    };
-                    let Some(Input { keys, reply }) = input else {
-                        break;
-                    };
-                    if reply.is_closed() {
-                        continue;
-                    }
-                    let result = tokio::select! {
-                        biased;
-                        _ = lifetime.changed() => Err(HostError::Disconnected),
-                        result = controller.send_keys(keys) => result.map_err(HostError::from),
-                    };
-                    let failed = result.is_err();
-                    let _ = reply.send(result);
-                    if failed {
-                        break;
-                    }
+    pub async fn connect(access: &SessionAccess, target: ProcInstance) -> Result<Self> {
+        let owner = access.clone();
+        access
+            .call(move |client| async move {
+                let mut feed = client
+                    .observe_terminal(ProcTarget::Exact(target), TerminalRole::Controller)
+                    .await?;
+                let attachment = feed.attachment.clone();
+                if attachment.owner_epoch.is_none() {
+                    return Err(HostError::TerminalBusy);
                 }
-            });
-            Ok(Self {
-                control,
-                input,
-                _task: AbortOnDrop(task.abort_handle()),
+                let lifetime = feed.lifetime();
+                let mut host = owner.lifetime.clone();
+                let task = owner.handle.spawn(async move {
+                    loop {
+                        let frame = tokio::select! {
+                            biased;
+                            _ = host.changed() => break,
+                            frame = feed.next_frame() => frame,
+                        };
+                        match frame {
+                            Ok(Some(TerminalFrame::ResyncRequired)) | Ok(None) | Err(_) => break,
+                            Ok(Some(_)) => {}
+                        }
+                    }
+                });
+                Ok(Self {
+                    attachment,
+                    lifetime,
+                    access: owner,
+                    _task: AbortOnDrop(task.abort_handle()),
+                })
             })
+            .await
+    }
+
+    pub fn attachment(&self) -> &TerminalAttachment {
+        &self.attachment
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.lifetime.has_changed().is_ok() && self.access.lifetime.has_changed().is_ok()
+    }
+
+    pub async fn closed(&self) {
+        let mut host = self.access.lifetime.clone();
+        let mut terminal = self.lifetime.clone();
+        tokio::select! {
+            _ = host.changed() => {}
+            _ = terminal.changed() => {}
+        }
+    }
+
+    pub async fn send_keys(&self, keys: Vec<TerminalKey>) -> Result<SendReceipt> {
+        self.call(move |client, attachment| async move {
+            Ok(client.terminal_keys(&attachment, keys).await?)
         })
         .await
     }
 
-    pub fn control(&self) -> TerminalControl {
-        self.control
+    pub async fn resize(&self, size: PtySize) -> Result<()> {
+        self.call(move |client, attachment| async move {
+            Ok(client.resize_terminal(&attachment, size).await?)
+        })
+        .await
     }
 
-    pub fn is_connected(&self) -> bool {
-        !self.input.is_closed()
-    }
-
-    pub async fn closed(&self) {
-        self.input.closed().await;
-    }
-
-    pub async fn send_keys(&self, keys: Vec<TerminalKey>) -> Result<()> {
-        let (reply, response) = oneshot::channel();
-        self.input
-            .send(Input { keys, reply })
+    async fn call<T, F>(
+        &self,
+        request: impl FnOnce(OctoiiClient, TerminalAttachment) -> F + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let attachment = self.attachment.clone();
+        let mut lifetime = self.lifetime.clone();
+        self.access
+            .call(move |client| async move {
+                tokio::select! {
+                    biased;
+                    _ = lifetime.changed() => Err(HostError::Disconnected),
+                    result = request(client, attachment) => result,
+                }
+            })
             .await
-            .map_err(|_| HostError::Disconnected)?;
-        response.await.map_err(|_| HostError::Disconnected)?
     }
 }
 
-/// Terminal hints do not take control or open a viewer. Notifications are
+/// Terminal hints do not take control or open an attachment. Notifications are
 /// transient events and never enter the snapshot or replay on a new feed.
 pub struct TerminalActivity {
     state: watch::Receiver<
@@ -195,11 +215,11 @@ pub struct TerminalActivity {
 }
 
 impl TerminalActivity {
-    pub async fn connect(window: &WindowAccess) -> Result<Self> {
+    pub async fn connect(access: &SessionAccess) -> Result<Self> {
         use octoii_core::TerminalActivityFrame;
-        let handle = window.handle.clone();
-        let client = window.client.clone();
-        let mut lifetime = window.lifetime.clone();
+        let handle = access.handle.clone();
+        let client = access.client.clone();
+        let mut lifetime = access.lifetime.clone();
         on_runtime(&handle.clone(), async move {
             let mut feed = tokio::select! {
                 biased;

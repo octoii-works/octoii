@@ -1,6 +1,5 @@
 //! Octoii product state, agent execution, and provider contracts.
 
-pub mod block;
 mod canonical;
 pub mod declarations;
 pub mod driver;
@@ -19,7 +18,6 @@ pub mod session;
 pub mod terminal;
 pub mod verify;
 
-pub use block::*;
 pub use driver::*;
 pub use entry::*;
 pub use gate::*;

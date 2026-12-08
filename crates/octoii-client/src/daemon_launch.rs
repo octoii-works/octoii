@@ -34,7 +34,7 @@ pub async fn ensure_daemon(
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .spawn()?;
-        // A native window or short-lived CLI does not own the daemon's lifetime.
+        // Local clients can exit independently of the daemon.
         std::thread::spawn(move || {
             let _ = child.wait();
         });

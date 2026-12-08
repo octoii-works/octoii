@@ -1,4 +1,4 @@
-//! Authority-issued pack access for the local desktop reader.
+//! Authority-issued pack access for the local scoped reader.
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -6,11 +6,8 @@ use std::{
     io::{self, Read},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
 };
 
-use octoii_core::SessionId;
-use octoii_protocol::window::WindowSnapshot;
 use octoii_storage::{
     HostId, OctoiiStore, ReadOnlyEnvelope, ReadView, StoreError, Volume, VolumeReader,
     codec::decode_record,
@@ -22,12 +19,11 @@ use octoii_storage::{
 };
 use zeroize::Zeroizing;
 
-use octoii_wire::{records, wire_storage::volume_cursor};
+use octoii_wire::records;
 
-use crate::projection::read_session;
+use crate::projection::{SessionProjection, read_session};
 
 const MAX_GRANT_BYTES: u64 = 3 * 1024 * 1024;
-const ENTRY_TAIL: usize = 128;
 
 pub type ScopedStore = OctoiiStore<NativeVolumeStore, ReadOnlyEnvelope>;
 
@@ -136,60 +132,29 @@ impl ScopedReader {
         )?)
     }
 
-    pub async fn window_overview(&self, now_ms: u64) -> Result<WindowSnapshot, Error> {
-        self.window_snapshot(now_ms, &Default::default()).await
-    }
-
-    pub async fn window_snapshot(
+    /// Load the Session projections for which this reader has a pack grant.
+    pub async fn read_sessions(
         &self,
         now_ms: u64,
-        agent_sessions: &std::collections::BTreeSet<SessionId>,
-    ) -> Result<WindowSnapshot, Error> {
+        tail_per_proc: usize,
+    ) -> Result<Vec<SessionProjection>, Error> {
         let catalog = self.open_volume(ScopedVolume::Catalog)?;
         let view = catalog
             .open_view(catalog.volume_id(Volume::Catalog))
             .await?;
         let Some(sessions) = view.get(CATALOG_SESSION_INDEX).await? else {
-            return Ok(WindowSnapshot::default());
+            return Ok(Vec::new());
         };
         let sessions = records::CATALOG_SESSION_INDEX.decode(&sessions)?;
-        let mut snapshot = WindowSnapshot::default();
+        let mut projections = Vec::new();
         for id in sessions {
-            let target = ScopedVolume::Session(id.0);
-            let store = match self.open_volume(target) {
+            let store = match self.open_volume(ScopedVolume::Session(id.0)) {
                 Ok(store) => store,
                 Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let projection = if agent_sessions.contains(&id) {
-                snapshot.agent_sessions.insert(id);
-                match read_session(&store, id, ENTRY_TAIL, now_ms).await {
-                    Ok(projection) => projection,
-                    // A failed entry read should still leave verified navigation and Inbox data.
-                    Err(_) => read_session(&store, id, 0, now_ms).await?,
-                }
-            } else {
-                read_session(&store, id, 0, now_ms).await?
-            };
-            snapshot.pending.insert(
-                id,
-                projection
-                    .approval_activity()
-                    .map(|approval| approval.state)
-                    .collect(),
-            );
-            snapshot
-                .session_cursors
-                .insert(id, volume_cursor(&projection.cursor));
-            snapshot.sessions.push(projection.session);
-            snapshot.processes.extend(projection.procs);
-            snapshot.proc_entries.extend(
-                projection
-                    .proc_entries
-                    .into_iter()
-                    .map(|tail| (tail.instance, Arc::new(tail))),
-            );
+            projections.push(read_session(&store, id, tail_per_proc, now_ms).await?);
         }
-        Ok(snapshot)
+        Ok(projections)
     }
 }

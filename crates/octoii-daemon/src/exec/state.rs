@@ -63,22 +63,41 @@ impl ExecContext {
             .clone())
     }
 
-    pub(super) fn viewer(
+    pub(super) fn allocate_attachment(&self) -> Result<TerminalAttachmentId> {
+        let id = self.next_attachment.get();
+        self.next_attachment.set(id.checked_add(1).ok_or_else(|| {
+            GateError::InvalidRequest("terminal attachment identity exhausted".into())
+        })?);
+        Ok(TerminalAttachmentId(id))
+    }
+
+    pub(super) fn terminal_attachment(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        id: TerminalAttachmentId,
         generation: u64,
-    ) -> Result<()> {
-        let matches = self
-            .viewers
-            .get(&(target, viewer.0))
-            .is_some_and(|grant| grant.generation == generation && grant.principal == *principal);
-        if matches {
-            Ok(())
-        } else {
-            Err(GateError::Unauthorized.into())
+    ) -> Result<TermHandle> {
+        if self.kernel.proc(target)?.session_id != session {
+            return Err(GateError::Unauthorized.into());
         }
+        let held = self
+            .executions
+            .terminal(target)
+            .ok_or(GateError::StaleInstance)?;
+        let valid = self
+            .terminal_attachments
+            .get(&(target, id.0))
+            .is_some_and(|grant| {
+                grant.generation == generation
+                    && grant.principal == *principal
+                    && grant.binding == held.binding
+            });
+        if !valid {
+            return Err(GateError::Unauthorized.into());
+        }
+        Ok(held.handle)
     }
 
     pub(super) fn resolve(
@@ -913,7 +932,7 @@ impl ExecContext {
         let record = self.kernel.proc(instance)?;
         if let Some(term) = self.executions.terminal(instance) {
             let background_at = (!self
-                .viewers
+                .terminal_attachments
                 .keys()
                 .into_iter()
                 .any(|(target, _)| target == instance))

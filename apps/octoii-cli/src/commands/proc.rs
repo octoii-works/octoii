@@ -9,10 +9,7 @@ use octoii_core::{
     Cascade, DriverKind, GateError, HostId, ProcInstance, ProcRef, ProcState, ProcTarget,
     SendReceipt, SessionId, WaitMode,
 };
-use octoii_protocol::{
-    syscall::{Syscall, SyscallReply},
-    window::{BlockPlacement, BlockTarget, WindowAction},
-};
+use octoii_protocol::syscall::{Syscall, SyscallReply};
 
 use super::{approval::decide, client, invalid_reply, print_json};
 use crate::Result;
@@ -163,17 +160,10 @@ impl ProcArgs {
     }
 
     async fn execute(self, client: &OctoiiClient) -> Result<()> {
-        let (call, json, show) = match self.command {
+        let (call, json) = match self.command {
             ProcCommand::Spawn(args) => {
-                let (json, show) = (args.json, args.show);
-                let call = args.into_syscall()?;
-                if show && matches!(call, Syscall::SpawnRemote(_)) {
-                    return Err(GateError::Unsupported(
-                        "remote pipe output has no window surface".into(),
-                    )
-                    .into());
-                }
-                (call, json, show)
+                let json = args.json;
+                (args.into_syscall()?, json)
             }
             ProcCommand::Watch(args) => return args.follow(client).await,
             ProcCommand::Send {
@@ -206,7 +196,7 @@ impl ProcArgs {
                         wait,
                     }
                 };
-                (call, json, false)
+                (call, json)
             }
             ProcCommand::Wait {
                 targets,
@@ -221,7 +211,6 @@ impl ProcArgs {
                     timeout_ms: timeout,
                 },
                 json,
-                false,
             ),
             ProcCommand::Read {
                 target,
@@ -265,7 +254,7 @@ impl ProcArgs {
                         history_lines: history,
                     }
                 };
-                (call, json, false)
+                (call, json)
             }
             ProcCommand::Stop {
                 target,
@@ -277,7 +266,6 @@ impl ProcArgs {
                     cascade: if cascade { Cascade::All } else { Cascade::No },
                 },
                 json,
-                false,
             ),
             ProcCommand::Attach {
                 target,
@@ -288,7 +276,7 @@ impl ProcArgs {
             }
             ProcCommand::Approve { ticket } => return decide(client, ticket, true).await,
             ProcCommand::Deny { ticket } => return decide(client, ticket, false).await,
-            ProcCommand::List { session, json } => (Syscall::List { session }, json, false),
+            ProcCommand::List { session, json } => (Syscall::List { session }, json),
         };
         match client.call_syscall(call).await? {
             SyscallReply::Spawned(record) => {
@@ -305,22 +293,6 @@ impl ProcArgs {
                     );
                 } else {
                     println!("{}", record.id);
-                }
-                if show {
-                    let reference = ProcRef::local(record.id.to_string());
-                    let target = if record.driver.has_entries() {
-                        BlockTarget::Agent(reference)
-                    } else {
-                        BlockTarget::Terminal(reference)
-                    };
-                    client
-                        .window_action(WindowAction::Open {
-                            session: record.session_id,
-                            target,
-                            place: BlockPlacement::Right,
-                            focus: Some(false),
-                        })
-                        .await?;
                 }
                 if record.state == ProcState::Unknown {
                     return Err(Box::new(crate::CommandExit(1)));

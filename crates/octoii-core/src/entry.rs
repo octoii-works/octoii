@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::id_type;
 
-use super::{BlockRef, DiffRef, HostId, ProcInstance};
+use super::{HostId, ProcInstance, SessionId};
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct RunId(pub String);
@@ -90,6 +90,13 @@ pub enum ProcAction {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DiffRef {
+    pub path: String,
+    pub base_revision: Option<String>,
+    pub head_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileEdit {
     pub path: String,
     pub previous_path: Option<String>,
@@ -166,9 +173,15 @@ pub enum InteractionKind {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactLink {
-    pub block: BlockRef,
+    pub session_id: SessionId,
     pub title: String,
     pub content: ArtifactPointer,
+}
+
+impl ArtifactLink {
+    pub fn is_valid_for(&self, session: SessionId) -> bool {
+        self.session_id == session && self.content.is_valid()
+    }
 }
 
 /// The synchronized address of an artifact whose bytes remain on its origin.
@@ -181,6 +194,16 @@ pub struct ArtifactPointer {
 
 impl ArtifactPointer {
     pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+
+    pub fn is_valid(self) -> bool {
+        self.size != 0 && self.size as usize <= Self::MAX_BYTES
+    }
+
+    pub fn matches_bytes(self, bytes: &[u8]) -> bool {
+        self.is_valid()
+            && self.size as usize == bytes.len()
+            && self.digest == *blake3::hash(bytes).as_bytes()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -518,6 +541,26 @@ fn text_mut(body: &mut EntryBody, kind: TextKind) -> Option<&mut String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn artifact_identity_binds_its_session_size_and_digest() {
+        let session = SessionId([1; 16]);
+        let bytes = b"fixture";
+        let link = ArtifactLink {
+            session_id: session,
+            title: "Tool output".into(),
+            content: ArtifactPointer {
+                origin: HostId([2; 32]),
+                digest: *blake3::hash(bytes).as_bytes(),
+                size: bytes.len().try_into().unwrap(),
+            },
+        };
+        assert!(link.is_valid_for(session));
+        assert!(!link.is_valid_for(SessionId([3; 16])));
+        assert!(link.content.matches_bytes(bytes));
+        assert!(!link.content.matches_bytes(b"changed"));
+        assert!(!link.content.matches_bytes(b""));
+    }
 
     #[test]
     fn committed_item_repairs_live_gap_and_late_chunks_cannot_duplicate_it() {

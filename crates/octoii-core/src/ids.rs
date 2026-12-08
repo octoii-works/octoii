@@ -84,7 +84,7 @@ impl HostId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{BlockId, DispatchId, HostId, ProcId, SessionId, WorkspaceId};
+    use crate::{DispatchId, HostId, ProcId, SessionId, WorkspaceId};
 
     #[test]
     fn ids_use_fixed_lowercase_hex_and_fixed_raw_binary() {
@@ -108,7 +108,6 @@ mod tests {
         assert_id!(SessionId, 16);
         assert_id!(ProcId, 16);
         assert_id!(WorkspaceId, 16);
-        assert_id!(BlockId, 16);
         assert_id!(DispatchId, 16);
     }
 }

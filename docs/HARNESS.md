@@ -8,7 +8,7 @@ The daemon starts the structured adapters through the `ProcDriver` contract. It 
 - ACP requests protocol version 2 and accepts a version 1 negotiation from a compatible agent. The driver reports capabilities from the protocol actually negotiated.
 - Proc-scoped MCP routes platform calls through the daemon’s controlled entry points. The provider’s own system prompt stays under the provider’s control. The daemon applies the intersection of Proc authority and the driver’s native mode.
 
-The native window reads the same `ProcEntry` schema regardless of driver. A committed record settles its provisional counterpart by identity. Use `octoii proc read <proc> --since <seq> --json` to page committed entries. `octoii proc watch <proc>` opens the main-screen companion in a terminal. Enter stages a draft and Ctrl+S confirms sending it. Redirected output and `--json` produce newline-delimited events. Approval, failure and unknown execution outcomes have distinct projection states. [Native window](UI_DESIGN.md)
+Authenticated entry feeds use the same `ProcEntry` schema regardless of driver. A committed record settles its provisional counterpart by identity. Use `octoii proc read <proc> --since <seq> --json` to page committed entries. `octoii proc watch <proc>` opens the main-screen companion in a terminal. Enter stages a draft and Ctrl+S confirms sending it. Redirected output and `--json` produce newline-delimited events. Approval, failure and unknown execution outcomes have distinct projection states.
 
 ## Durability
 
@@ -45,7 +45,7 @@ Builtin, Direct, and ACP receive bounded contextual Memory at turn startup. Pinn
 
 `octoii schedule list --json` shows Session tasks and recent runs. Pass a specification file to `octoii schedule create`, or use `-` to read it from stdin. `pause`, `resume`, `run`, `history`, and `rm` take the schedule ID and `--session`. The `--grant-schedule` launch flag authorizes the Agent to request schedules. A periodic Agent schedule requires root Proc depth, at least 60 seconds between runs, and a bounded run budget or expiry. `octoii schedule webhook` accepts a signed envelope bound to the exact task. The scheduler deduplicates authenticated events and keeps the payload digest out of the task’s executable input.
 
-The local resident executes schedules under the source workspace’s authority. Recurring human-owned Spawn tasks and Script tasks that launch a Proc reuse a dedicated Session. Agent-owned tasks retain their source Session and ancestry. A Notify run records its receipt in the source Session and can raise a silent reminder in the connected desktop. Remote placement requires an enrolled scheduler authority.
+The local resident executes schedules under the source workspace’s authority. Recurring human-owned Spawn tasks and Script tasks that launch a Proc reuse a dedicated Session. Agent-owned tasks retain their source Session and ancestry. A Notify run records its receipt in the source Session. Remote placement requires an enrolled scheduler authority.
 
 A scheduled TypeScript preflight can call `tools.proc.status` with an exact local Proc instance in the source Session. It can return quietly or call `tools.proc.spawn` once. Quiet runs record history without creating a Session or raising a notification.
 

@@ -4,56 +4,31 @@ use std::{io, path::PathBuf, sync::Arc, time::Duration};
 
 use octoii_client::client::OctoiiClient;
 use octoii_core::{
-    BlockKind, BlockRef, ProcId, ProcInstance, PtySize, SessionId, TerminalAttachment,
-    TerminalFrame, TerminalKey, ViewerId, secrets::Redacted,
+    ProcId, ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId, TerminalAttachment,
+    TerminalAttachmentId, TerminalKey, TerminalRole, secrets::Redacted,
 };
 use octoii_host::{
     HostRuntime, PlatformAdapter, Result,
     platform::{FilePickerRequest, HostNotification, SubscriptionGuard, SystemAppearance},
-    session_host::{CaptureFuture, CaptureSource, CapturedFrame, DisplayEffects, SessionHost},
+    session_host::SessionHost,
     settings_backend::{OperatorSlot, SettingsBackend},
     terminal::{TerminalControlSession, TerminalObserver, TerminalSnapshot},
 };
 use octoii_protocol::{
-    rpc::{RpcCall, RpcCredential, RpcFrame, RpcReply, RpcRequest, SOCKET_NAME},
+    rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest, SOCKET_NAME},
     settings::{OperatorReview, SettingsReply, SettingsRequest},
-    storage::{VolumeCursor, VolumeId},
     syscall::{Syscall, SyscallReply},
-    window::{
-        MountedBlock, PaneRef, TerminalControl, WindowCommand, WindowReply, WindowRequest,
-        WindowResult,
-    },
 };
 use octoii_runtime::profile::{CredentialKey, CredentialStore};
 use octoii_wire::framing::{read_frame, write_frame};
 use tokio::{
-    io::AsyncWriteExt,
+    io::AsyncReadExt,
     net::{UnixListener, UnixStream},
-    sync::oneshot,
     time::timeout,
 };
 
 const WAIT: Duration = Duration::from_secs(5);
 const HOST: [u8; 32] = [1; 32];
-const TICKET: [u8; 32] = [2; 32];
-const WINDOW: [u8; 32] = [3; 32];
-const CAPTURE_BYTES: &[u8] = b"fixture capture";
-
-struct FixtureCapture;
-
-impl CaptureSource for FixtureCapture {
-    fn capture(&self, panes: Vec<PaneRef>) -> CaptureFuture {
-        Box::pin(async move {
-            Ok(CapturedFrame {
-                panes,
-                width: 32,
-                height: 24,
-                png: CAPTURE_BYTES.to_vec(),
-            })
-        })
-    }
-}
-
 struct FixtureStore;
 
 impl CredentialStore for FixtureStore {
@@ -126,143 +101,139 @@ async fn request(socket: &UnixListener) -> (UnixStream, RpcRequest) {
     (stream, request)
 }
 
-async fn window(socket: &UnixListener) -> UnixStream {
-    let (mut stream, request_data) = request(socket).await;
-    assert!(matches!(&request_data.credential, RpcCredential::Host(bearer) if *bearer == HOST));
-    assert!(matches!(request_data.call, RpcCall::WindowIssueTicket));
-    write_frame(
-        &mut stream,
-        &RpcFrame::reply(Ok(RpcReply::WindowTicket(TICKET))),
-    )
-    .await
-    .unwrap();
-    let (mut stream, request_data) = request(socket).await;
-    assert!(matches!(&request_data.credential, RpcCredential::Window(ticket) if *ticket == TICKET));
-    assert!(matches!(request_data.call, RpcCall::WindowAttach { ticket } if ticket == TICKET));
-    write_frame(
-        &mut stream,
-        &RpcFrame::WindowAttached {
-            draft_token: WINDOW,
-        },
-    )
-    .await
-    .unwrap();
-    stream
-}
-
-fn terminal(block_session: SessionId) -> MountedBlock {
-    let owner = ProcInstance {
-        proc_id: ProcId([7; 16]),
-        instance_gen: 4,
-    };
-    let kind = BlockKind::Terminal(owner.proc_id);
-    MountedBlock {
-        title: "Terminal fixture".into(),
-        pane: PaneRef {
-            block: BlockRef::for_kind(block_session, &kind),
-            kind,
-            owner,
-            recorded: None,
-            source_cursor: VolumeCursor::new(VolumeId([5; 16]), 1, 0, 1, [8; 32]),
-        },
-        text: None,
-    }
-}
-
 #[test]
-fn window_preserves_partial_frames_and_binds_terminal_control_to_its_credential() {
+fn terminal_control_and_observation_bind_to_the_authenticated_proc() {
     fixture(async |handle, directory, socket| {
-        let block = terminal(SessionId([6; 16]));
-        let pane = block.pane.clone();
-        let (partial, got_partial) = oneshot::channel();
-        let service = handle.spawn({
-            let pane = pane.clone();
-            async move {
-                let mut display = window(&socket).await;
-                let next = RpcFrame::WindowRequest(Box::new(WindowRequest {
-                    id: 1, command: WindowCommand::FollowBlock(block),
-                }));
-                let mut wire = Vec::new();
-                write_frame(&mut wire, &next).await.unwrap();
-                display.write_all(&wire[..3]).await.unwrap();
-                partial.send(()).unwrap();
+        let target = ProcInstance {
+            proc_id: ProcId([2; 16]),
+            instance_gen: 3,
+        };
+        let session = SessionId([4; 16]);
+        let service = handle.spawn(async move {
+            let (mut observation, observing) = request(&socket).await;
+            assert!(matches!(
+                &observing.credential, RpcCredential::Host(bearer) if *bearer == HOST
+            ));
+            assert!(matches!(
+                observing.call,
+                RpcCall::ObserveTerminal { target: ProcTarget::Exact(proc), role: TerminalRole::Observer }
+                    if proc == target
+            ));
+            let terminal = TerminalAttachment {
+                target,
+                session,
+                attachment_id: TerminalAttachmentId(5),
+                attachment_gen: 6,
+                owner_epoch: None,
+                size: PtySize { cols: 80, rows: 24 },
+                stream_offset: 5,
+                ansi: b"ready".to_vec(),
+            };
+            write_frame(
+                &mut observation,
+                &RpcFrame::syscall(Ok(SyscallReply::Attached(terminal.clone()))),
+            )
+            .await
+            .unwrap();
 
-                let (mut follow, rpc) = request(&socket).await;
-                assert!(matches!(&rpc.credential, RpcCredential::Window(bearer) if *bearer == WINDOW));
-                assert!(matches!(rpc.call, RpcCall::WindowAction(octoii_protocol::window::WindowAction::FocusFollow { enabled: true })));
-                display.write_all(&wire[3..]).await.unwrap();
-                let RpcFrame::WindowResponse(reply) = read_frame(&mut display).await.unwrap() else {
-                    panic!("expected display response");
-                };
-                assert_eq!(reply.id, 1);
-                assert_eq!(reply.result, Ok(WindowReply::Ack));
-                write_frame(&mut display, &RpcFrame::WindowRequest(Box::new(WindowRequest {
-                    id: 2, command: WindowCommand::Capture { panes: vec![pane.clone()] },
-                }))).await.unwrap();
-                let RpcFrame::WindowResponse(reply) = read_frame(&mut display).await.unwrap() else {
-                    panic!("expected capture response");
-                };
-                assert_eq!(reply.id, 2);
-                assert_eq!(reply.result, Ok(WindowReply::Capture {
-                    panes: vec![pane.clone()], width: 32, height: 24, png: CAPTURE_BYTES.to_vec(),
-                }));
-                write_frame(&mut follow, &RpcFrame::window(Ok(WindowResult::Ack))).await.unwrap();
+            let (mut control, controlling) = request(&socket).await;
+            assert!(matches!(
+                &controlling.credential, RpcCredential::Host(bearer) if *bearer == HOST
+            ));
+            assert!(matches!(
+                controlling.call,
+                RpcCall::ObserveTerminal { target: ProcTarget::Exact(proc), role: TerminalRole::Controller }
+                    if proc == target
+            ));
+            write_frame(
+                &mut control,
+                &RpcFrame::syscall(Ok(SyscallReply::Attached(TerminalAttachment {
+                    attachment_id: TerminalAttachmentId(7),
+                    attachment_gen: 8,
+                    owner_epoch: Some(9),
+                    ..terminal
+                }))),
+            )
+            .await
+            .unwrap();
 
-                let (mut control, rpc) = request(&socket).await;
-                assert!(matches!(&rpc.credential, RpcCredential::Window(bearer) if *bearer == WINDOW));
-                assert!(matches!(rpc.call, RpcCall::WindowControlTerminal { pane: requested } if requested == pane));
-                let binding = TerminalControl {
-                    block: pane.block, target: pane.owner, viewer: ViewerId(7), attachment_gen: 8, owner_epoch: 9,
-                };
-                write_frame(&mut control, &RpcFrame::window(Ok(WindowResult::TerminalControl(binding)))).await.unwrap();
-                let rpc = read_frame::<RpcRequest>(&mut control).await.unwrap();
-                assert!(matches!(&rpc.credential, RpcCredential::Window(bearer) if *bearer == WINDOW));
-                assert!(matches!(rpc.call, RpcCall::WindowTerminalInput(input)
-                    if input.control == binding && input.keys == vec![TerminalKey::Enter]));
-                write_frame(&mut control, &RpcFrame::window(Ok(WindowResult::Ack))).await.unwrap();
+            let (mut input, keys) = request(&socket).await;
+            assert!(matches!(
+                &keys.credential, RpcCredential::Host(bearer) if *bearer == HOST
+            ));
+            let RpcCall::Syscall(call) = keys.call else {
+                panic!("expected a terminal input request");
+            };
+            assert!(matches!(
+                *call,
+                Syscall::Keys {
+                    target: proc,
+                    session: attached_session,
+                    attachment_id: TerminalAttachmentId(7),
+                    attachment_gen: 8,
+                    owner_epoch: 9,
+                    keys,
+                } if proc == target && attached_session == session && keys == vec![TerminalKey::Enter]
+            ));
+            write_frame(&mut input, &RpcFrame::syscall(Ok(SyscallReply::Sent(SendReceipt::Written))))
+                .await
+                .unwrap();
 
-                let (mut observer, rpc) = request(&socket).await;
-                assert!(matches!(&rpc.credential, RpcCredential::Window(bearer) if *bearer == WINDOW));
-                assert!(matches!(rpc.call, RpcCall::ObserveTerminal { target: octoii_protocol::window::TerminalTarget::Pane(ref current) } if *current == pane));
-                write_frame(&mut observer, &RpcFrame::syscall(Ok(SyscallReply::Attached(TerminalAttachment {
-                    target: pane.owner, viewer: ViewerId(10), attachment_gen: 11, owner_epoch: None,
-                    size: PtySize { cols: 80, rows: 24 }, stream_offset: 3, ansi: b"abc".to_vec(),
-                })))).await.unwrap();
-                write_frame(&mut observer, &RpcFrame::Terminal(TerminalFrame::Data { stream_offset: 4, bytes: b"gap".to_vec() })).await.unwrap();
-                let mut eof = [0u8];
-                assert_eq!(tokio::io::AsyncReadExt::read(&mut display, &mut eof).await.unwrap(), 0);
-            }
+            let (mut resize, request) = request(&socket).await;
+            assert!(matches!(
+                &request.credential, RpcCredential::Host(bearer) if *bearer == HOST
+            ));
+            let RpcCall::Syscall(call) = request.call else {
+                panic!("expected a terminal resize request");
+            };
+            assert!(matches!(
+                *call,
+                Syscall::Resize {
+                    target: proc,
+                    session: attached_session,
+                    attachment_id: TerminalAttachmentId(7),
+                    attachment_gen: 8,
+                    owner_epoch: 9,
+                    size: PtySize { cols: 90, rows: 25 },
+                } if proc == target && attached_session == session
+            ));
+            write_frame(&mut resize, &RpcFrame::syscall(Ok(SyscallReply::Ack))).await.unwrap();
+
+            let mut eof = [0_u8];
+            assert_eq!(control.read(&mut eof).await.unwrap(), 0);
+            assert_eq!(observation.read(&mut eof).await.unwrap(), 0);
         });
-        let session = SessionHost::connect(
-            handle.clone(),
-            directory.clone(),
-            operator(&directory),
-            DisplayEffects {
-                capture: Some(Arc::new(FixtureCapture)),
-            },
-        )
-        .await
-        .unwrap();
-        got_partial.await.unwrap();
-        session.set_follow(true).await.unwrap();
-        assert_eq!(session.latest().status().pane, Some(pane.clone()));
-        let access = session.access();
-        let control = TerminalControlSession::connect(&access, pane.clone())
+
+        let host = SessionHost::new(handle, operator(&directory));
+        let access = host.access();
+        let observer = TerminalObserver::connect(&access, target).await.unwrap();
+        assert_eq!(observer.attachment().session, session);
+        assert!(matches!(observer.latest(), TerminalSnapshot::Live { .. }));
+
+        let control = TerminalControlSession::connect(&access, target)
             .await
             .unwrap();
-        assert_eq!(control.control().owner_epoch, 9);
-        control.send_keys(vec![TerminalKey::Enter]).await.unwrap();
-        let observer = TerminalObserver::connect(&access, pane).await.unwrap();
-        let mut updates = observer.subscribe();
-        updates
-            .wait_for(|state| *state == TerminalSnapshot::NeedsRejoin)
+        assert_eq!(control.attachment().session, session);
+        assert_eq!(
+            control.send_keys(vec![TerminalKey::Enter]).await.unwrap(),
+            SendReceipt::Written
+        );
+        control
+            .resize(PtySize { cols: 90, rows: 25 })
             .await
             .unwrap();
-        drop(session);
-        access.closed().await;
-        assert!(!access.is_connected());
+        drop(host);
         control.closed().await;
+        assert!(matches!(
+            control.send_keys(vec![TerminalKey::Enter]).await,
+            Err(octoii_host::HostError::Disconnected)
+        ));
         service.await.unwrap();
+        observer
+            .subscribe()
+            .wait_for(|snapshot| *snapshot == TerminalSnapshot::NeedsRejoin)
+            .await
+            .unwrap();
     });
 }
 
@@ -273,7 +244,7 @@ fn settings_uses_only_the_injected_operator_slot_and_the_exact_review_digest() {
             let (mut stream, rpc) = request(&socket).await;
             assert!(matches!(&rpc.credential, RpcCredential::Host(bearer) if *bearer == HOST));
             assert!(matches!(rpc.call, RpcCall::Syscall(call)
-                if matches!(call, Syscall::Settings { request: SettingsRequest::DecidePeer { id, digest, approved: false } }
+                if matches!(*call, Syscall::Settings { request: SettingsRequest::DecidePeer { id, digest, approved: false } }
                     if id == [7; 32] && digest == [8; 32])));
             write_frame(&mut stream, &RpcFrame::syscall(Ok(SyscallReply::Settings(Box::new(SettingsReply::Ack))))).await.unwrap();
         });
@@ -308,33 +279,45 @@ fn live_entries_resubscribe_only_at_the_last_authenticated_cursor() {
             instance_gen: 5,
         };
         let service = handle.spawn(async move {
-            let mut display = window(&socket).await;
             for (after, seq) in [(11, 12), (12, 13)] {
                 let (mut stream, rpc) = request(&socket).await;
-                assert!(matches!(&rpc.credential, RpcCredential::Window(token) if *token == WINDOW));
-                assert!(matches!(rpc.call, RpcCall::WindowObserveEntries { target: proc, after: Some(cursor) }
-                    if proc == target && cursor == after));
-                write_frame(&mut stream, &RpcFrame::syscall(Ok(SyscallReply::Ack))).await.unwrap();
+                assert!(matches!(&rpc.credential, RpcCredential::Host(bearer) if *bearer == HOST));
+                assert!(
+                    matches!(rpc.call, RpcCall::ObserveEntries { target: proc, after: Some(cursor) }
+                    if proc == target && cursor == after)
+                );
+                write_frame(&mut stream, &RpcFrame::syscall(Ok(SyscallReply::Ack)))
+                    .await
+                    .unwrap();
                 let entry = ProcEntry {
-                    key: EntryKey { run_id: RunId("run".into()), entry_id: EntryId(seq.to_string()) },
-                    dispatch_id: None, revision: 1,
-                    body: EntryBody::Message { role: MessageRole::Assistant, markdown: seq.to_string() },
+                    key: EntryKey {
+                        run_id: RunId("run".into()),
+                        entry_id: EntryId(seq.to_string()),
+                    },
+                    dispatch_id: None,
+                    revision: 1,
+                    body: EntryBody::Message {
+                        role: MessageRole::Assistant,
+                        markdown: seq.to_string(),
+                    },
                 };
-                write_frame(&mut stream, &RpcFrame::Entry(EntryFrame::Committed { seq, item: entry })).await.unwrap();
-                let end = if seq == 12 { EntryFrame::ResyncRequired } else { EntryFrame::Ended };
-                write_frame(&mut stream, &RpcFrame::Entry(end)).await.unwrap();
+                write_frame(
+                    &mut stream,
+                    &RpcFrame::Entry(EntryFrame::Committed { seq, item: entry }),
+                )
+                .await
+                .unwrap();
+                let end = if seq == 12 {
+                    EntryFrame::ResyncRequired
+                } else {
+                    EntryFrame::Ended
+                };
+                write_frame(&mut stream, &RpcFrame::Entry(end))
+                    .await
+                    .unwrap();
             }
-            let mut eof = [0u8];
-            assert_eq!(tokio::io::AsyncReadExt::read(&mut display, &mut eof).await.unwrap(), 0);
         });
-        let host = SessionHost::connect(
-            handle,
-            directory.clone(),
-            operator(&directory),
-            DisplayEffects::default(),
-        )
-        .await
-        .unwrap();
+        let host = SessionHost::new(handle, operator(&directory));
         let entries = LiveEntries::connect(&host.access(), target, Some(11))
             .await
             .unwrap();

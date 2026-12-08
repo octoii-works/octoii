@@ -4,10 +4,10 @@ use std::{collections::BTreeSet, path::PathBuf};
 
 use bytes::Bytes;
 use octoii_core::{
-    ArtifactLink, ArtifactPointer, DispatchId, FileEdit, GateError, HostContact, HostId, Kernel,
-    NoticeKind, Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance, ProcRecord,
-    ProviderBinding, PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger, SessionId,
-    SessionRecord, WorkspaceRegistration,
+    ArtifactLink, ArtifactPointer, DispatchId, GateError, HostContact, HostId, Kernel, NoticeKind,
+    Preferences, ProcClaims, ProcEntry, ProcId, ProcInstance, ProcRecord, ProviderBinding,
+    PtySnapshotPage, PtySnapshotReceipt, PtySnapshotTrigger, SessionId, SessionRecord,
+    WorkspaceRegistration,
     memory::{MemoryDraft, MemoryReply, MemoryScope, MemorySummary, NoteAuthor, RepoFingerprint},
     schedule::{ScheduleId, ScheduleRunStatus},
 };
@@ -15,18 +15,17 @@ use octoii_protocol::{
     approval::{ApprovalChoice, ApprovalRequest, ApprovalTicket},
     peer::RosterRevocationReport,
     settings::{PreferenceChange, ProviderKey},
-    storage::VolumeCursor,
     syscall::EntryPage,
 };
 use octoii_runtime::HostClock;
-use octoii_storage::{Alarm, Cursor, LeaseGuard, OutboxMessage, ScanPage, WriteOp};
+use octoii_storage::{Alarm, LeaseGuard, OutboxMessage, ScanPage, WriteOp};
 
 use crate::{
     exec::peer_management::PreparedChange,
     peer_mesh::protocol::{ExecAuthority, ExecExit, ExecTarget, OriginFence},
     store::{
-        ArtifactRecord, ExecOrigin, HostScene, LocalBinding, PendingDispatch, RemoteExitProjection,
-        ScheduledInput, SessionProcs, StoredSchedule, artifacts::StoredArtifact,
+        ExecOrigin, LocalBinding, PendingDispatch, RemoteExitProjection, ScheduledInput,
+        SessionProcs, StoredSchedule, artifacts::StoredArtifact,
         operator_approvals::OperatorApproval,
     },
 };
@@ -447,55 +446,16 @@ impl StoreActor {
         .await
     }
 
-    pub(crate) async fn session_cursor(&self, session: SessionId) -> Result<Cursor> {
-        self.call(move |store| Box::pin(async move { store.session_cursor(session).await }))
-            .await
-    }
-
-    pub(crate) async fn artifact_record(
+    pub(crate) async fn artifact_text(
         &self,
         session_id: SessionId,
         artifact_id: &str,
-    ) -> Result<Option<ArtifactRecord>> {
+    ) -> Result<Option<String>> {
         let artifact_id = artifact_id.to_owned();
         self.call(move |store| {
-            Box::pin(async move { store.artifact_record(session_id, &artifact_id).await })
+            Box::pin(async move { store.artifact_text(session_id, &artifact_id).await })
         })
         .await
-    }
-
-    pub(crate) async fn recorded_message(
-        &self,
-        proc: &ProcRecord,
-        seq: u64,
-    ) -> Result<Option<String>> {
-        let proc = proc.clone();
-        self.call(move |store| Box::pin(async move { store.recorded_message(&proc, seq).await }))
-            .await
-    }
-
-    pub(crate) async fn recorded_file(
-        &self,
-        proc: &ProcRecord,
-        sequence: u64,
-        path: &str,
-    ) -> Result<Option<(Cursor, FileEdit)>> {
-        let proc = proc.clone();
-        let path = path.to_owned();
-        self.call(move |store| {
-            Box::pin(async move { store.recorded_file(&proc, sequence, &path).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn verifies_cursor(
-        &self,
-        session: SessionId,
-        from: &VolumeCursor,
-    ) -> Result<bool> {
-        let from = from.clone();
-        self.call(move |store| Box::pin(async move { store.verifies_cursor(session, &from).await }))
-            .await
     }
 
     pub(crate) async fn load_binding(&self, proc: ProcId) -> Result<Option<LocalBinding>> {
@@ -739,29 +699,6 @@ impl StoreActor {
             Box::pin(async move { store.write_session_procs(session, ops).await })
         })
         .await
-    }
-
-    pub(crate) async fn write_scene(
-        &self,
-        proc: &ProcRecord,
-        title: String,
-        packet: String,
-    ) -> Result<String> {
-        let proc = proc.clone();
-        self.call(move |store| {
-            Box::pin(async move { store.write_scene(&proc, title, packet).await })
-        })
-        .await
-    }
-
-    pub(crate) async fn scene_record(
-        &self,
-        session: SessionId,
-        id: &str,
-    ) -> Result<Option<(Cursor, HostScene)>> {
-        let id = id.to_owned();
-        self.call(move |store| Box::pin(async move { store.scene_record(session, &id).await }))
-            .await
     }
 
     pub(crate) fn binding_path(&self, proc: ProcId) -> PathBuf {

@@ -73,9 +73,6 @@ enum Command {
     /// Create and inspect Agent-OS sessions.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Session(commands::session::SessionArgs),
-    /// Control the running Display Server.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Ui(commands::window::UiArgs),
 }
 
 fn main() {
@@ -115,15 +112,6 @@ async fn run_cli() -> Result<()> {
 }
 
 async fn run(cli: Cli) -> Result<()> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if let Command::Ui(args) = cli.command {
-        let directory = if args.wants_skill() {
-            PathBuf::new()
-        } else {
-            data_dir(cli.data_dir)?
-        };
-        return args.run(&directory).await;
-    }
     let directory = data_dir(cli.data_dir)?;
     match cli.command {
         Command::Init {
@@ -167,8 +155,6 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Preferences(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Ui(_) => unreachable!("display commands are handled before profile startup"),
     }
 }
 

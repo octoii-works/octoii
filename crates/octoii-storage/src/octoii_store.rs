@@ -481,7 +481,6 @@ mod tests {
                 StoreKey::Artifact(b"one"),
                 Bytes::from_static(b"artifacts/one"),
             ),
-            (StoreKey::View(b"first"), Bytes::from_static(b"views/first")),
             (
                 StoreKey::Scratch(b"draft"),
                 Bytes::from_static(b"scratch/draft"),

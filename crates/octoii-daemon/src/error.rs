@@ -1,14 +1,12 @@
 //! Runtime failures retain the native store evidence until they cross RPC.
 
 use octoii_core::GateError;
-use octoii_protocol::{rpc::RpcError, window::WindowError};
+use octoii_protocol::rpc::RpcError;
 use octoii_storage::StoreError;
 use octoii_wire::wire_storage::storage_error;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonError {
-    #[error(transparent)]
-    Window(#[from] WindowError),
     #[error("Agent-OS authentication failed")]
     Unauthorized,
     #[error(transparent)]
@@ -22,7 +20,6 @@ pub(crate) enum DaemonError {
 impl From<DaemonError> for RpcError {
     fn from(error: DaemonError) -> Self {
         match error {
-            DaemonError::Window(error) => Self::Window(error),
             DaemonError::Unauthorized => Self::Unauthorized,
             DaemonError::Gate(error) => Self::Gate(error),
             DaemonError::Store(error) => Self::Store(storage_error(error)),

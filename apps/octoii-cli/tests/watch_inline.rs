@@ -107,11 +107,19 @@ impl Fixture {
                         let request: RpcRequest = read_frame(&mut stream).await.unwrap();
                         assert!(request.is_current());
                         let response = match request.call {
-                            RpcCall::Syscall(Syscall::Get { .. }) => SyscallReply::Process(proc.clone()),
-                            RpcCall::Syscall(Syscall::List { session }) if interactive => {
-                                assert_eq!(session, Some(proc.session_id));
-                                SyscallReply::Processes(vec![proc.clone()])
-                            }
+                            RpcCall::Syscall(call) => match *call {
+                                Syscall::Get { .. } => SyscallReply::Process(proc.clone()),
+                                Syscall::List { session } if interactive => {
+                                    assert_eq!(session, Some(proc.session_id));
+                                    SyscallReply::Processes(vec![proc.clone()])
+                                }
+                                Syscall::Send { target, text, .. } if interactive => {
+                                    assert_eq!(target, octoii_core::ProcTarget::Exact(proc.instance()));
+                                    input.send(text).await.unwrap();
+                                    SyscallReply::Sent(SendReceipt::Queued)
+                                }
+                                _ => panic!("unexpected companion syscall"),
+                            },
                             RpcCall::ObserveEntries { target, after } => {
                                 assert_eq!(target, proc.instance());
                                 assert_eq!(after, None);
@@ -132,11 +140,6 @@ impl Fixture {
                                 }
                                 feed = Some(stream);
                                 continue;
-                            }
-                            RpcCall::Syscall(Syscall::Send { target, text, .. }) if interactive => {
-                                assert_eq!(target, octoii_core::ProcTarget::Exact(proc.instance()));
-                                input.send(text).await.unwrap();
-                                SyscallReply::Sent(SendReceipt::Queued)
                             }
                             _ => panic!("unexpected companion request"),
                         };
@@ -310,7 +313,7 @@ async fn proc_send_uses_exit_two_for_exact_blocked_ticket() {
         assert!(request.is_current());
         assert!(matches!(
             request.call,
-            RpcCall::Syscall(Syscall::Send { wait: true, .. })
+            RpcCall::Syscall(call) if matches!(*call, Syscall::Send { wait: true, .. })
         ));
         write_frame(
             &mut stream,
@@ -358,7 +361,7 @@ async fn watch_reports_the_protocol_storage_fence() {
         assert!(request.is_current());
         assert!(matches!(
             request.call,
-            RpcCall::Syscall(Syscall::Get { .. })
+            RpcCall::Syscall(call) if matches!(*call, Syscall::Get { .. })
         ));
         write_frame(
             &mut stream,

@@ -6,6 +6,48 @@ use octoii_core::{DispatchId, ProcWait, PtyRead, TerminalLine, TurnCompletion};
 
 const MAX_WAIT_TARGETS: usize = 64;
 
+impl ProcManager {
+    pub(super) async fn terminal_history(
+        &self,
+        principal: &CallerPrincipal,
+        session: SessionId,
+        target: ProcInstance,
+        before_line: u64,
+        limit: u16,
+    ) -> Result<octoii_protocol::terminal::TerminalHistory> {
+        if !principal.is_human() {
+            return Err(DaemonError::Unauthorized);
+        }
+        let terminal = || -> Result<HeldTerminal> {
+            let state = self.state.clone();
+            state
+                .kernel
+                .authorize(principal, Operation::ReadProc(target), self.now())?;
+            if state.kernel.proc(target)?.session_id != session {
+                return Err(GateError::Unauthorized.into());
+            }
+            state.executions.terminal(target).ok_or_else(|| {
+                GateError::Driver("this Proc has no live terminal binding".into()).into()
+            })
+        };
+        let held = terminal()?;
+        let page = tokio::task::spawn_blocking(move || {
+            held.handle
+                .fetch_scrollback(before_line, usize::from(limit.clamp(1, 128)))
+        })
+        .await
+        .map_err(host_error)?;
+        if terminal()?.binding != held.binding {
+            return Err(GateError::StaleInstance.into());
+        }
+        Ok(octoii_protocol::terminal::TerminalHistory {
+            lines: page.lines.into_iter().map(|row| row.text).collect(),
+            next_before: page.next_before,
+            truncated: page.truncated,
+        })
+    }
+}
+
 impl ExecContext {
     pub(super) async fn read(
         &mut self,
@@ -76,31 +118,23 @@ impl ExecContext {
             if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
                 return Err(GateError::InvalidRequest("invalid artifact ID".into()).into());
             }
-            let artifact = self
+            let body = self
                 .store
-                .artifact_record(session, id)
+                .artifact_text(session, id)
                 .await?
                 .ok_or_else(|| {
                     GateError::InvalidRequest(
                         "artifact is unavailable in the target Session".into(),
                     )
                 })?;
-            let body = artifact.text.as_str();
             if input.len().saturating_add(body.len()) > drivers::MAX_PROMPT_BYTES {
                 return Err(GateError::InvalidRequest(
                     "input and artifacts exceed the input budget".into(),
                 )
                 .into());
             }
-            write!(
-                input,
-                "\n\nSession artifact {id:?} ({:?})\n{body}",
-                octoii_core::BlockRef::for_kind(
-                    session,
-                    &octoii_core::BlockKind::Artifact(id.clone()),
-                )
-            )
-            .expect("writing to a string is infallible");
+            write!(input, "\n\nSession artifact {id:?}\n{body}")
+                .expect("writing to a string is infallible");
         }
         Ok(input)
     }

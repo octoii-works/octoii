@@ -6,10 +6,16 @@ use octoii_core::{
     AccessMode, AgentProfile, Cascade, DispatchId, DriverKind, HostId, PipeRead, ProcEntry,
     ProcHost, ProcInstance, ProcIsolation, ProcRecord, ProcRef, ProcTarget, ProcWait, PtyRead,
     PtySize, PtySnapshotPage, PtySnapshotReceipt, SendReceipt, SessionId, SessionRecord,
-    SpawnRequest, TerminalAttachment, TerminalKey, ViewerId, WaitMode, WorkMode, WorkspaceId,
-    WorkspaceRegistration,
+    SpawnRequest, TerminalAttachment, TerminalAttachmentId, TerminalKey, WaitMode, WorkMode,
+    WorkspaceId, WorkspaceRegistration,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::{
+    attachments::ComposerAttachment,
+    settings::{ModelInfo, ModelSelection},
+    terminal::TerminalHistory,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentSummary {
@@ -87,6 +93,11 @@ pub enum Syscall {
         fresh: bool,
         wait: bool,
     },
+    SendAttachments {
+        target: ProcInstance,
+        text: String,
+        attachments: Vec<ComposerAttachment>,
+    },
     Interrupt {
         target: ProcRef,
     },
@@ -102,27 +113,41 @@ pub enum Syscall {
     },
     Detach {
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
     },
     SetOwner {
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
     },
     Keys {
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
         owner_epoch: u64,
         keys: Vec<TerminalKey>,
     },
     Resize {
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
         owner_epoch: u64,
         size: PtySize,
+    },
+    TerminalHistory {
+        session: SessionId,
+        target: ProcInstance,
+        before_line: u64,
+        limit: u16,
+    },
+    CancelTurn {
+        target: ProcInstance,
+        dispatch: DispatchId,
     },
     Stop {
         target: ProcRef,
@@ -204,6 +229,13 @@ pub enum Syscall {
         work_mode: WorkMode,
         access_mode: AccessMode,
     },
+    InspectModel {
+        target: ProcInstance,
+    },
+    SelectModel {
+        target: ProcInstance,
+        selection: ModelSelection,
+    },
     HostStatus,
     ReadArtifact {
         session: Option<SessionId>,
@@ -243,6 +275,8 @@ pub enum SyscallReply {
     Terminal(PtyRead),
     Pipe(PipeRead),
     Attached(TerminalAttachment),
+    TerminalHistory(TerminalHistory),
+    Model(Option<Box<ModelInfo>>),
     OwnerEpoch(u64),
     Stopped(Vec<ProcInstance>),
     Sessions(Vec<SessionRecord>),

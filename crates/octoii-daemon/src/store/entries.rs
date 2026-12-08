@@ -538,7 +538,11 @@ impl StateStore {
                     dispatch = entry.dispatch_id;
                 }
                 EntryBody::Artifact(artifact) if include_artifacts && references.len() < 8 => {
-                    references.push(artifact.block.to_string());
+                    references.push(format!(
+                        "{}/artifact:{}",
+                        artifact.content.origin,
+                        hex::encode(artifact.content.digest)
+                    ));
                 }
                 EntryBody::Action(octoii_core::ProcAction::FileEdit { files, .. })
                     if include_artifacts =>

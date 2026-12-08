@@ -199,54 +199,106 @@ impl ProcManager {
                     .map_err(host_error)?;
                 Ok(SyscallReply::Ack)
             }
+            Syscall::SendAttachments {
+                target,
+                text,
+                attachments,
+            } => {
+                self.send_attachments(principal, target, text, attachments)
+                    .await
+            }
+            Syscall::InspectModel { target } => self
+                .proc_model(principal, target, None)
+                .await
+                .map(|model| SyscallReply::Model(model.map(Box::new))),
+            Syscall::SelectModel { target, selection } => self
+                .proc_model(principal, target, Some(selection))
+                .await
+                .map(|model| SyscallReply::Model(model.map(Box::new))),
+            Syscall::CancelTurn { target, dispatch } => {
+                self.cancel_turn(principal, target, dispatch).await
+            }
+            Syscall::TerminalHistory {
+                session,
+                target,
+                before_line,
+                limit,
+            } => self
+                .terminal_history(principal, session, target, before_line, limit)
+                .await
+                .map(SyscallReply::TerminalHistory),
             Syscall::Detach {
                 target,
-                viewer,
+                session,
+                attachment_id,
                 attachment_gen,
             } => {
                 if !self
-                    .detach_remote_terminal(principal, target, viewer, attachment_gen)
+                    .detach_remote_terminal(
+                        principal,
+                        target,
+                        session,
+                        attachment_id,
+                        attachment_gen,
+                    )
                     .await?
                 {
-                    self.detach(principal, target, viewer, attachment_gen)
+                    self.detach(principal, target, session, attachment_id, attachment_gen)
                         .await?;
                 }
                 Ok(SyscallReply::Ack)
             }
             Syscall::SetOwner {
                 target,
-                viewer,
+                session,
+                attachment_id,
                 attachment_gen,
             } => {
-                let handle = self
-                    .viewer(principal, target, viewer, attachment_gen)
-                    .await?;
+                let handle = self.terminal_control(
+                    principal,
+                    target,
+                    session,
+                    attachment_id,
+                    attachment_gen,
+                )?;
                 let epoch = handle
-                    .set_owner(octoii_term::ViewerId(viewer.0), attachment_gen)
+                    .set_owner(terminal::viewer_id(attachment_id), attachment_gen)
                     .await
                     .map_err(host_error)?;
                 Ok(SyscallReply::OwnerEpoch(epoch))
             }
             Syscall::Keys {
                 target,
-                viewer,
+                session,
+                attachment_id,
                 attachment_gen,
                 owner_epoch,
                 keys,
             } => {
                 if let Some(terminal) = self
-                    .remote_terminal_control(principal, target, viewer, attachment_gen, owner_epoch)
+                    .remote_terminal_control(
+                        principal,
+                        target,
+                        session,
+                        attachment_id,
+                        attachment_gen,
+                        owner_epoch,
+                    )
                     .await?
                 {
                     return Ok(SyscallReply::Sent(terminal.keys(self, keys).await?));
                 }
-                let handle = self
-                    .viewer(principal, target, viewer, attachment_gen)
-                    .await?;
+                let handle = self.terminal_control(
+                    principal,
+                    target,
+                    session,
+                    attachment_id,
+                    attachment_gen,
+                )?;
                 let keys = keys.into_iter().map(term_key).collect::<Vec<_>>();
                 let receipt = handle
                     .send_keys(
-                        octoii_term::ViewerId(viewer.0),
+                        terminal::viewer_id(attachment_id),
                         attachment_gen,
                         owner_epoch,
                         &keys,
@@ -257,24 +309,36 @@ impl ProcManager {
             }
             Syscall::Resize {
                 target,
-                viewer,
+                session,
+                attachment_id,
                 attachment_gen,
                 owner_epoch,
                 size,
             } => {
                 if let Some(terminal) = self
-                    .remote_terminal_control(principal, target, viewer, attachment_gen, owner_epoch)
+                    .remote_terminal_control(
+                        principal,
+                        target,
+                        session,
+                        attachment_id,
+                        attachment_gen,
+                        owner_epoch,
+                    )
                     .await?
                 {
                     terminal.resize(self, size).await?;
                     return Ok(SyscallReply::Ack);
                 }
-                let handle = self
-                    .viewer(principal, target, viewer, attachment_gen)
-                    .await?;
+                let handle = self.terminal_control(
+                    principal,
+                    target,
+                    session,
+                    attachment_id,
+                    attachment_gen,
+                )?;
                 handle
                     .resize(
-                        octoii_term::ViewerId(viewer.0),
+                        terminal::viewer_id(attachment_id),
                         attachment_gen,
                         owner_epoch,
                         pty::term_size(size),

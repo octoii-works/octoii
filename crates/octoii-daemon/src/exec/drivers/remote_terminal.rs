@@ -1,4 +1,4 @@
-//! An exact local terminal viewer backed by one signed peer connection.
+//! An exact terminal attachment backed by one signed peer connection.
 
 use std::{cell::Cell, rc::Rc, time::Duration};
 
@@ -9,9 +9,9 @@ use octoii_term::vt::Vt;
 use tokio::sync::Mutex;
 use {
     octoii_core::{
-        CallerPrincipal, DriverKind, GateError, Operation, ProcInstance, ProcRef, PtyRead, PtySize,
-        SendReceipt, TerminalAttachment, TerminalFrame, TerminalKey, TerminalLine,
-        TerminalMetadata, ViewerId, ViewerRole,
+        CallerPrincipal, DriverKind, GateError, HostId, Operation, ProcInstance, PtyRead, PtySize,
+        SendReceipt, SessionId, TerminalAttachment, TerminalAttachmentId, TerminalFrame,
+        TerminalKey, TerminalLine, TerminalMetadata, TerminalRole,
     },
     octoii_protocol::syscall::SyscallReply,
 };
@@ -40,16 +40,18 @@ pub(crate) struct RemoteAttached {
 pub(crate) struct RemoteTerminal {
     principal: CallerPrincipal,
     operation: Operation,
-    identity: ViewerIdentity,
+    identity: AttachmentIdentity,
     resync: Cell<bool>,
     endpoint: ExecEndpoint,
     peer: Mutex<Option<Peer>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct ViewerIdentity {
+struct AttachmentIdentity {
     target: ProcInstance,
-    viewer: ViewerId,
+    session: SessionId,
+    executor: HostId,
+    attachment_id: TerminalAttachmentId,
     attachment_gen: u64,
     owner_epoch: Option<u64>,
 }
@@ -100,7 +102,7 @@ impl Peer {
 
     async fn replay(&mut self, endpoint: &ExecEndpoint) -> Result<Vec<u8>> {
         // A VT projection requires the complete raw prefix. The bounded spool
-        // cannot reconstruct any bytes evicted before the viewer connected.
+        // cannot reconstruct any bytes evicted before the attachment_id connected.
         let first = self.output(endpoint, 0, READ_CHUNK).await?;
         let end = first.total_bytes;
         if !contiguous(&first, 0) || end > REPLAY_LIMIT {
@@ -170,6 +172,27 @@ fn history_gap() -> crate::error::DaemonError {
 }
 
 impl RemoteTerminal {
+    fn authorize(&self, runtime: &ProcManager) -> Result<()> {
+        let state = runtime.state.clone();
+        let id = self.identity;
+        state
+            .kernel
+            .authorize(&self.principal, self.operation, runtime.now())?;
+        let record = state.kernel.proc(id.target)?;
+        if record.session_id != id.session
+            || record.host != id.executor
+            || record.driver != DriverKind::RemoteTerminal
+            || !state
+                .remote_terminals
+                .get(&(id.target, id.attachment_id.0))
+                .and_then(|link| link.upgrade())
+                .is_some_and(|link| std::ptr::eq(self, link.as_ref()))
+        {
+            return Err(GateError::StaleInstance.into());
+        }
+        Ok(())
+    }
+
     async fn with_peer<T>(
         &self,
         runtime: &ProcManager,
@@ -181,26 +204,21 @@ impl RemoteTerminal {
                 return Err(GateError::StaleInstance.into());
             }
             let peer = guard.as_mut().ok_or(GateError::StaleInstance)?;
+            self.authorize(runtime)?;
             let now = runtime.now();
-            {
+            if now.saturating_add(2_000) >= peer.fence.expires_ms {
                 let mut state = ExecContext::clone(&runtime.state);
-                state
-                    .kernel
-                    .authorize(&self.principal, self.operation, now)?;
-                if state.kernel.proc(self.identity.target)?.driver != DriverKind::RemoteTerminal {
+                let renewed = state.remote_fence(self.identity.target, now).await?;
+                if renewed.authority != peer.fence.authority || renewed.target != peer.fence.target
+                {
                     return Err(GateError::StaleInstance.into());
                 }
-                if now.saturating_add(2_000) >= peer.fence.expires_ms {
-                    let renewed = state.remote_fence(self.identity.target, now).await?;
-                    if renewed.authority != peer.fence.authority
-                        || renewed.target != peer.fence.target
-                    {
-                        return Err(GateError::StaleInstance.into());
-                    }
-                    peer.fence = renewed;
-                }
+                peer.fence = renewed;
+                self.authorize(runtime)?;
             }
-            request(peer).await
+            let reply = request(peer).await?;
+            self.authorize(runtime)?;
+            Ok(reply)
         }
         .await;
         if result.is_err() {
@@ -310,6 +328,7 @@ impl RemoteAttached {
             if self.link.resync.get() {
                 return Ok(Some(TerminalFrame::ResyncRequired));
             }
+            self.link.authorize(runtime)?;
             let metadata = terminal::parsed_metadata(self.vt.meta().clone());
             if metadata != self.metadata {
                 self.metadata = metadata.clone();
@@ -358,7 +377,7 @@ impl RemoteAttached {
             .state
             .clone()
             .remote_terminals
-            .remove(&(id.target, id.viewer.0));
+            .remove(&(id.target, id.attachment_id.0));
         self.link.close().await;
     }
 }
@@ -416,20 +435,16 @@ impl ProcManager {
     pub(crate) async fn attach_remote_terminal(
         &self,
         principal: &CallerPrincipal,
-        reference: &ProcRef,
-        role: ViewerRole,
+        target: ProcInstance,
+        role: TerminalRole,
     ) -> Result<Option<RemoteAttached>> {
         let (identity, operation, fence) = {
             let mut state = ExecContext::clone(&self.state);
-            // Defer local or unreadable targets to their usual authorization path.
-            let Ok(target) = state.resolve(principal, reference, Operation::ReadProc, self.now())
-            else {
-                return Ok(None);
-            };
-            if state.kernel.proc(target)?.driver != DriverKind::RemoteTerminal {
+            let record = state.kernel.proc(target)?;
+            if record.driver != DriverKind::RemoteTerminal {
                 return Ok(None);
             }
-            let control = role == ViewerRole::Controller;
+            let control = role == TerminalRole::Controller;
             let operation = if control {
                 Operation::ControlProc(target)
             } else {
@@ -437,16 +452,11 @@ impl ProcManager {
             };
             state.kernel.authorize(principal, operation, self.now())?;
             let fence = state.remote_fence(target, self.now()).await?;
-            let viewer = ViewerId(state.next_viewer.get());
-            state.next_viewer.set(
-                viewer
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| host_error("viewer identity exhausted"))?,
-            );
-            let identity = ViewerIdentity {
+            let identity = AttachmentIdentity {
                 target,
-                viewer,
+                session: record.session_id,
+                executor: record.host,
+                attachment_id: state.allocate_attachment()?,
                 attachment_gen: rand::random::<u64>() | 1,
                 owner_epoch: control.then(|| rand::random::<u64>() | 1),
             };
@@ -478,13 +488,22 @@ impl ProcManager {
         });
         let state = self.state.clone();
         state.kernel.authorize(principal, operation, self.now())?;
-        state
-            .remote_terminals
-            .insert((identity.target, identity.viewer.0), Rc::downgrade(&link));
+        let record = state.kernel.proc(target)?;
+        if record.session_id != identity.session
+            || record.host != identity.executor
+            || record.driver != DriverKind::RemoteTerminal
+        {
+            return Err(GateError::StaleInstance.into());
+        }
+        state.remote_terminals.insert(
+            (identity.target, identity.attachment_id.0),
+            Rc::downgrade(&link),
+        );
         Ok(Some(RemoteAttached {
             reply: TerminalAttachment {
                 target: identity.target,
-                viewer: identity.viewer,
+                session: identity.session,
+                attachment_id: identity.attachment_id,
                 attachment_gen: identity.attachment_gen,
                 owner_epoch: identity.owner_epoch,
                 size,
@@ -562,7 +581,8 @@ impl ProcManager {
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
         owner_epoch: u64,
     ) -> Result<Option<Rc<RemoteTerminal>>> {
@@ -579,10 +599,11 @@ impl ProcManager {
             .authorize(principal, Operation::ControlProc(target), self.now())?;
         let terminal = state
             .remote_terminals
-            .get(&(target, viewer.0))
+            .get(&(target, attachment_id.0))
             .and_then(|link| link.upgrade())
             .filter(|link| {
                 &link.principal == principal
+                    && link.identity.session == session
                     && link.identity.attachment_gen == attachment_gen
                     && link.identity.owner_epoch == Some(owner_epoch)
                     && !link.resync.get()
@@ -595,7 +616,8 @@ impl ProcManager {
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
         attachment_gen: u64,
     ) -> Result<bool> {
         let terminal = {
@@ -607,13 +629,15 @@ impl ProcManager {
             {
                 return Ok(false);
             }
-            let key = (target, viewer.0);
+            let key = (target, attachment_id.0);
             let link = state
                 .remote_terminals
                 .get(&key)
                 .and_then(|link| link.upgrade())
                 .filter(|link| {
-                    &link.principal == principal && link.identity.attachment_gen == attachment_gen
+                    &link.principal == principal
+                        && link.identity.session == session
+                        && link.identity.attachment_gen == attachment_gen
                 })
                 .ok_or(GateError::Unauthorized)?;
             state.remote_terminals.remove(&key);

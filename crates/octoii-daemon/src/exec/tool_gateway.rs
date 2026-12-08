@@ -35,13 +35,12 @@ const FUNCTIONS: &[&str] = &[
     "schedule.request",
     "session.list",
     "session.read",
-    "view.open",
 ];
 
 pub(crate) fn declaration() -> ToolDeclaration {
     ToolDeclaration {
         name: "execute".into(),
-        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request, tools.schedule.request and tools.view.open({title, content: {kind: 'scene', packet}}). Scene publication takes octara.scene/1 JSON text and requires the current Proc's artifact write grant.".into(),
+        description: "Run bounded JavaScript using tools.proc.spawn, tools.proc.send, tools.proc.wait, tools.proc.read, tools.proc.stop, tools.session.list, tools.session.read, tools.peer.list, tools.peer.status, tools.peer.request, tools.memory.request and tools.schedule.request.".into(),
         input_schema: json!({"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}),
         output_schema: json!({"type":"object","properties":{"value":{},"console":{"type":"array","items":{"type":"string"}}},"required":["value","console"]}),
         exposure: ToolExposure::Platform,
@@ -175,9 +174,6 @@ impl ToolGateway {
 
     async fn invoke(&self, function: &str, args: &str) -> Result<String> {
         self.router.check_owner().await?;
-        if function == "view.open" {
-            return self.router.view_open(args.into()).await;
-        }
         let syscall = match function {
             "peer.list" => Syscall::Peer {
                 request: PeerRequest::List,

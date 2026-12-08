@@ -4,7 +4,7 @@ use crate::peer_mesh::transport::grants::ExecPeerGrant;
 use {
     octoii_core::{
         AccessMode, CallerPrincipal, DriverKind, ProcHost, ProcRef, ProcState, PtySize,
-        SendReceipt, SessionId, TerminalAttachment, TerminalFrame, TerminalKey, ViewerRole,
+        SendReceipt, SessionId, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole,
         WorkspaceId,
     },
     octoii_protocol::syscall::{RemoteSpawnRequest, Syscall, SyscallReply},
@@ -41,8 +41,9 @@ pub(super) async fn exercise(
     assert_eq!(proc.driver, DriverKind::RemoteTerminal);
     assert_eq!(proc.state, ProcState::Running);
     let target: ProcRef = "vps/attach-pty".parse().unwrap();
+    let instance = proc.instance();
     let mut controller = runtime
-        .attach_remote_terminal(&principal, &target, ViewerRole::Controller)
+        .attach_remote_terminal(&principal, instance, TerminalRole::Controller)
         .await
         .unwrap()
         .expect("remote controller");
@@ -50,12 +51,12 @@ pub(super) async fn exercise(
 
     assert!(
         runtime
-            .attach_remote_terminal(&principal, &target, ViewerRole::Controller)
+            .attach_remote_terminal(&principal, instance, TerminalRole::Controller)
             .await
             .is_err()
     );
     let observer = runtime
-        .attach_remote_terminal(&principal, &target, ViewerRole::Observer)
+        .attach_remote_terminal(&principal, instance, TerminalRole::Observer)
         .await
         .unwrap()
         .expect("observer can attach while the controller is active");
@@ -86,7 +87,8 @@ pub(super) async fn exercise(
                 &principal,
                 Syscall::Resize {
                     target: stale.target,
-                    viewer: stale.viewer,
+                    session: stale.session,
+                    attachment_id: stale.attachment_id,
                     attachment_gen: stale.attachment_gen,
                     owner_epoch: stale.owner_epoch.unwrap(),
                     size,
@@ -111,7 +113,7 @@ pub(super) async fn exercise(
         "{hidden}"
     );
     let mut controller = runtime
-        .attach_remote_terminal(&principal, &target, ViewerRole::Controller)
+        .attach_remote_terminal(&principal, instance, TerminalRole::Controller)
         .await
         .unwrap()
         .expect("controller can reattach after resize");
@@ -154,7 +156,8 @@ pub(super) async fn exercise(
                 &principal,
                 Syscall::Detach {
                     target: attached.target,
-                    viewer: attached.viewer,
+                    session: attached.session,
+                    attachment_id: attached.attachment_id,
                     attachment_gen: attached.attachment_gen,
                 }
             )
@@ -171,7 +174,7 @@ pub(super) async fn exercise(
         SyscallReply::Sent(SendReceipt::Written)
     ));
     let controller = runtime
-        .attach_remote_terminal(&principal, &target, ViewerRole::Controller)
+        .attach_remote_terminal(&principal, instance, TerminalRole::Controller)
         .await
         .unwrap()
         .expect("detaching did not stop the child");
@@ -209,7 +212,7 @@ pub(super) async fn exercise(
     .unwrap();
 
     let mut controller = runtime
-        .attach_remote_terminal(&principal, &target, ViewerRole::Controller)
+        .attach_remote_terminal(&principal, instance, TerminalRole::Controller)
         .await
         .unwrap()
         .expect("restored grant permits a fresh controller");
@@ -279,7 +282,8 @@ fn send(target: &ProcRef, text: &str) -> Syscall {
 fn keys(attachment: &TerminalAttachment, owner_epoch: u64, bytes: &[u8]) -> Syscall {
     Syscall::Keys {
         target: attachment.target,
-        viewer: attachment.viewer,
+        session: attachment.session,
+        attachment_id: attachment.attachment_id,
         attachment_gen: attachment.attachment_gen,
         owner_epoch,
         keys: vec![TerminalKey::Bytes(bytes.to_vec())],

@@ -2,9 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use octoii_core::{BlockRef, ProcRef};
-
-use crate::scene::check_static_packet;
+use octoii_core::ProcRef;
 
 type DirectiveAttrs = Vec<(String, String)>;
 
@@ -23,7 +21,6 @@ pub enum Directive {
     Diff(Diff),
     Choice(Choice),
     Ref(Reference),
-    Scene(Scene),
     Code { name: String, body: String },
     Pending(&'static str),
 }
@@ -129,25 +126,12 @@ impl Choice {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ReferenceTarget {
     Proc(ProcRef),
-    Block(BlockRef),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Reference {
     pub target: ReferenceTarget,
     pub label: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Scene {
-    pub title: Option<String>,
-    packet: String,
-}
-
-impl Scene {
-    pub fn packet(&self) -> &str {
-        &self.packet
-    }
 }
 
 /// Formats an ordinary user reply. The caller owns validation and send authorization.
@@ -265,25 +249,11 @@ fn parse_body(name: &str, attrs: &DirectiveAttrs, body: &str, complete: bool) ->
                 complete,
             }))
         }
-        "ref" if empty && has_attrs(attrs, &["proc", "block"]) => {
-            let (target, label) = match (attribute(attrs, "proc"), attribute(attrs, "block")) {
-                (Some(proc), None) => (ReferenceTarget::Proc(proc.parse().ok()?), proc),
-                (None, Some(block)) => (ReferenceTarget::Block(block.parse().ok()?), block),
-                _ => return None,
-            };
+        "ref" if empty && has_attrs(attrs, &["proc"]) => {
+            let label = attribute(attrs, "proc")?;
             Some(Directive::Ref(Reference {
-                target,
+                target: ReferenceTarget::Proc(label.parse().ok()?),
                 label: label.into(),
-            }))
-        }
-        "scene" if has_attrs(attrs, &["title"]) => {
-            if !complete {
-                return Some(Directive::Pending("Waiting for scene…"));
-            }
-            check_static_packet(body).ok()?;
-            Some(Directive::Scene(Scene {
-                title: attribute(attrs, "title").map(str::to_owned),
-                packet: body.into(),
             }))
         }
         _ => None,
@@ -640,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_refs_and_scenes_are_typed_only_after_their_policy_checks() {
+    fn diff_and_proc_refs_are_typed_only_after_their_policy_checks() {
         let diff_attrs = attrs(&[("path", "src/example.rs")]);
         let partial = "@@ -1 +1 @@\n-old\n+dr";
         let Directive::Diff(diff) = parse("diff", &diff_attrs, partial, false, true) else {
@@ -666,26 +636,5 @@ mod tests {
             ),
             Directive::Code { .. }
         ));
-
-        let packet =
-            r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"text","value":"Safe"}}]}"#;
-        assert!(matches!(
-            parse("scene", &attrs(&[]), packet, false, true),
-            Directive::Pending(_)
-        ));
-        let Directive::Scene(scene) = parse("scene", &attrs(&[]), packet, true, true) else {
-            panic!("expected a validated scene")
-        };
-        assert_eq!(scene.packet(), packet);
-        for packet in [
-            r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"box"},"press":"approve"}]}"#,
-            r#"{"format":"octara.scene/1","nodes":[{"content":{"kind":"box"},"style":{"background":"missing"}}]}"#,
-            r#"{"format":"unknown","nodes":[{"content":{"kind":"box"}}]}"#,
-        ] {
-            assert!(matches!(
-                parse("scene", &attrs(&[]), packet, true, true),
-                Directive::Code { .. }
-            ));
-        }
     }
 }

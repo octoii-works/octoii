@@ -78,13 +78,6 @@ async fn fixture_server(
     let listener = crate::ipc::LocalListener::bind(runtime.socket.clone())
         .await
         .unwrap();
-    let window = Rc::new(
-        crate::rpc::window::WindowService::open(
-            runtime.socket.parent().unwrap().to_owned(),
-            runtime.clone(),
-        )
-        .unwrap(),
-    );
     let client =
         octoii_client::client::OctoiiClient::new(runtime.socket.clone(), RpcCredential::Host(host));
     let runtime = runtime.clone();
@@ -95,7 +88,7 @@ async fn fixture_server(
             tokio::select! {
                 connection = listener.accept() => {
                     clients.spawn_local(crate::rpc::dispatch::connection(
-                        connection.unwrap(), runtime.clone(), window.clone(), closing.clone(),
+                        connection.unwrap(), runtime.clone(), closing.clone(),
                     ));
                 }
                 Some(result) = clients.join_next() => {
@@ -279,7 +272,9 @@ fn assert_stopped_worktree_start(overlap: bool) {
                 .unwrap()
                 .unwrap();
             let (stopped, ()) = tokio::join!(stop, async {
-                tokio::time::timeout(Duration::from_secs(5), async {
+                // Bound fixture preparation while persistence is held. The
+                // terminal outcome still has five seconds after release.
+                tokio::time::timeout(Duration::from_secs(15), async {
                     while !runtime.kernel.publication_pending(session) {
                         tokio::task::yield_now().await;
                     }

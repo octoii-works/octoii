@@ -1,21 +1,18 @@
-use crate::error::DaemonError;
 use super::*;
-
+use crate::error::DaemonError;
 
 use std::{
     fs,
     sync::atomic::{AtomicBool, Ordering},
 };
 
+use crate::store::exec_authority::replica::ExecReplicaGrant;
 use ed25519_dalek::SigningKey;
-use {octoii_protocol::projection::{ApprovalSnapshot, PendingState}, octoii_client::projection::{read_device_approval_activity, read_session}, octoii_protocol::window::WindowSnapshot, octoii_client::scoped_reader::ScopedReader, octoii_storage::grant::{PROFILE_DIR, ScopedVolume}};
-use {octoii_protocol::approval::{ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket}, octoii_core::{DispatchId, MessageRole, StatusEntry}};
 use octoii_e2ee::XWingSecretKey;
 use octoii_e2ee::{
     DeviceId, DeviceRoster, KeyEnvelope, Permission, RosterDevice, ScopeId, ScopeKey, ScopeKeyMode,
 };
 use octoii_runtime::DeviceApprover;
-use crate::store::exec_authority::replica::ExecReplicaGrant;
 use octoii_storage::{
     FenceState, HostId as StoreHostId, InboxEntry, InboxHeadBatch, InboxStore, LeaseGuard,
     ReadView, StoreError, Volume, VolumeId, VolumeReader, VolumeWriter, WriteOp,
@@ -23,6 +20,16 @@ use octoii_storage::{
     native::{NativeVolumeStore, VolumeReadAccess, load_pack_library},
 };
 use tokio::time::sleep;
+use {
+    octoii_client::projection::{read_device_approval_activity, read_session},
+    octoii_client::scoped_reader::ScopedReader,
+    octoii_protocol::projection::{ApprovalSnapshot, PendingState},
+    octoii_storage::grant::{PROFILE_DIR, ScopedVolume},
+};
+use {
+    octoii_core::{DispatchId, MessageRole, StatusEntry},
+    octoii_protocol::approval::{ApprovalChoice, ApprovalReceipt, ApprovalStatus, ApprovalTicket},
+};
 
 use crate::exec::test_hub::{
     Loopback, open_device, profile_pair, profile_recipient_seed, serve_hub,
@@ -242,7 +249,9 @@ async fn approval_journey(order: ReconnectOrder) {
         panic!("expected the idle ACP Proc");
     };
     let desktop = ScopedReader::open_locked(profile.directory(), &executable).unwrap();
-    let desktop_store = desktop.open_volume(ScopedVolume::Session(session.0)).unwrap();
+    let desktop_store = desktop
+        .open_volume(ScopedVolume::Session(session.0))
+        .unwrap();
     let assertions = ApprovalAssertions { session };
 
     let stale_text = "offline input from an earlier lease";
@@ -295,9 +304,11 @@ async fn approval_journey(order: ReconnectOrder) {
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
-
     );
-    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
+        &[],
+    );
     drop((view, offline_view));
 
     // The service clock runs independently of Tokio time.
@@ -320,9 +331,11 @@ async fn approval_journey(order: ReconnectOrder) {
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
-
     );
-    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
+        &[],
+    );
     drop(cached);
     resident_probe.prepare_hub_gc(volume).await.unwrap();
     let cutoff = gc_cutoff(hub_pack.path(), volume).await;
@@ -338,9 +351,11 @@ async fn approval_journey(order: ReconnectOrder) {
             .await
             .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
-
     );
-    assertions.window(desktop.window_overview(runtime.now()).await.unwrap(), &[]);
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
+        &[],
+    );
 
     drop(cached);
     let reconnect_mobile = async || {
@@ -383,7 +398,9 @@ async fn approval_journey(order: ReconnectOrder) {
     assert_eq!(batch.entries, [stale_entry]);
     assert_old_lease_fenced(&resident_probe, &old_lease, &new_lease, batch).await;
 
-    runtime.state.clone()
+    runtime
+        .state
+        .clone()
         .store
         .session(session)
         .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
@@ -391,12 +408,13 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
-        read_device_approval_activity(&current, session, mobile_id, now).await.unwrap(),
+        read_device_approval_activity(&current, session, mobile_id, now)
+            .await
+            .unwrap(),
         &[(stale.id, PendingState::PendingHost, false)],
-
     );
-    assertions.window(
-        desktop.window_overview(runtime.now()).await.unwrap(),
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
         &[PendingState::PendingHost],
     );
 
@@ -420,10 +438,9 @@ async fn approval_journey(order: ReconnectOrder) {
             .await
             .unwrap(),
         &[(stale.id, PendingState::Expired, true)],
-
     );
-    assertions.window(
-        desktop.window_overview(runtime.now()).await.unwrap(),
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
         &[PendingState::Expired],
     );
     assert!(matches!(
@@ -500,7 +517,9 @@ async fn approval_journey(order: ReconnectOrder) {
         .unwrap();
     assert!(altered.verify_intent(&signed_forgery).is_err());
     reconnect_mobile().await;
-    runtime.state.clone()
+    runtime
+        .state
+        .clone()
         .store
         .session(session)
         .scan_delivery_queue(octoii_storage::keys::READY_DELIVERY_PREFIX, None)
@@ -516,11 +535,14 @@ async fn approval_journey(order: ReconnectOrder) {
             (valid.id, PendingState::PendingHost, false),
             (altered.id, PendingState::PendingHost, false),
         ],
-
     );
-    assertions.window(
-        desktop.window_overview(runtime.now()).await.unwrap(),
-        &[PendingState::PendingHost, PendingState::PendingHost, PendingState::Expired],
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
+        &[
+            PendingState::PendingHost,
+            PendingState::PendingHost,
+            PendingState::Expired,
+        ],
     );
 
     drop(current);
@@ -557,11 +579,14 @@ async fn approval_journey(order: ReconnectOrder) {
             (valid.id, PendingState::Accepted, true),
             (altered.id, PendingState::Rejected, true),
         ],
-
     );
-    assertions.window(
-        desktop.window_overview(runtime.now()).await.unwrap(),
-        &[PendingState::Expired, PendingState::Accepted, PendingState::Rejected],
+    assertions.scoped(
+        scoped_approval_states(&desktop, session, runtime.now()).await,
+        &[
+            PendingState::Expired,
+            PendingState::Accepted,
+            PendingState::Rejected,
+        ],
     );
     drop(current);
     let view = desktop_store.open_view(volume).await.unwrap();
@@ -639,8 +664,8 @@ async fn approval_journey(order: ReconnectOrder) {
             ..
         })
     )));
-    let overview = desktop.window_overview(runtime.now()).await.unwrap();
-    assert_eq!(overview.pending[&session], receipt_order);
+    let overview = scoped_approval_states(&desktop, session, runtime.now()).await;
+    assert_eq!(overview, receipt_order);
     let current = mobile.open_view(volume).await.unwrap();
     assertions.device(
         read_device_approval_activity(&current, session, mobile_id, runtime.now())
@@ -651,9 +676,15 @@ async fn approval_journey(order: ReconnectOrder) {
             (valid.id, PendingState::Executed, true),
             (altered.id, PendingState::Rejected, true),
         ],
-
     );
-    assertions.window(overview, &[PendingState::Expired, PendingState::Rejected, PendingState::Executed]);
+    assertions.scoped(
+        overview,
+        &[
+            PendingState::Expired,
+            PendingState::Rejected,
+            PendingState::Executed,
+        ],
+    );
 
     let paired_private = paired_profile.directory().join(PROFILE_DIR);
     crate::store::files::private_directory(&paired_private).unwrap();
@@ -699,9 +730,8 @@ async fn approval_journey(order: ReconnectOrder) {
     let view = resident_probe.open_view(volume).await.unwrap();
     let key = StoreKey::ApprovalRequest(&expired.id.0).encode();
     let wire = view.get(&key).await.unwrap().unwrap();
-    let mut request: octoii_protocol::approval::ApprovalRequest = octoii_runtime::APPROVAL_REQUEST
-        .decode(&wire)
-        .unwrap();
+    let mut request: octoii_protocol::approval::ApprovalRequest =
+        octoii_runtime::APPROVAL_REQUEST.decode(&wire).unwrap();
     request.ticket.expires_ms = runtime.now().saturating_sub(1);
     resident_probe
         .commit(
@@ -855,13 +885,16 @@ impl ApprovalAssertions {
         assert_eq!(snapshot.session.id, self.session);
         assert_eq!(snapshot.activity.len(), expected.len());
         for &(id, state, settled) in expected {
-            let row = snapshot.activity.iter().find(|row| row.key.id == id).unwrap();
+            let row = snapshot
+                .activity
+                .iter()
+                .find(|row| row.key.id == id)
+                .unwrap();
             assert_eq!((row.state, row.settled_by_host), (state, settled));
         }
     }
 
-    fn window(&self, snapshot: WindowSnapshot, expected: &[PendingState]) {
-        let states = snapshot.pending.get(&self.session).map(Vec::as_slice).unwrap_or_default();
+    fn scoped(&self, states: Vec<PendingState>, expected: &[PendingState]) {
         assert_eq!(states.len(), expected.len());
         for state in expected {
             assert_eq!(
@@ -872,9 +905,28 @@ impl ApprovalAssertions {
     }
 }
 
+async fn scoped_approval_states(
+    reader: &ScopedReader,
+    session: SessionId,
+    now: u64,
+) -> Vec<PendingState> {
+    let projections = reader.read_sessions(now, 0).await.unwrap();
+    let projection = projections
+        .iter()
+        .find(|projection| projection.session.id == session)
+        .unwrap();
+    projection
+        .approval_activity()
+        .map(|approval| approval.state)
+        .collect()
+}
+
 fn assert_review_text(request: octoii_protocol::approval::ApprovalRequest, expected: &str) {
     assert_eq!(request.text, expected);
-    assert_eq!(request.ticket.input_digest, octoii_protocol::approval::ApprovalRequest::digest(expected));
+    assert_eq!(
+        request.ticket.input_digest,
+        octoii_protocol::approval::ApprovalRequest::digest(expected)
+    );
 }
 
 async fn request_ticket(

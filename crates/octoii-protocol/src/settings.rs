@@ -211,7 +211,7 @@ pub fn review_digest(host: HostId, id: &[u8; 32], text: &str) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// The reasoning levels shared by settings and window operations.
+/// The reasoning levels shared by settings and Proc model selection.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {

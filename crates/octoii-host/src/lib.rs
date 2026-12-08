@@ -3,6 +3,7 @@
 pub mod live_entries;
 pub mod platform;
 pub mod runtime;
+#[cfg(unix)]
 pub mod session_host;
 #[cfg(unix)]
 pub mod settings_backend;
@@ -19,13 +20,13 @@ pub enum HostError {
     #[error(transparent)]
     Rpc(#[from] octoii_client::client::RpcClientError),
     #[error(transparent)]
-    Window(#[from] octoii_protocol::window::WindowError),
-    #[error(transparent)]
     Terminal(#[from] terminal::TerminalStartError),
     #[error("host task ended: {0}")]
     Task(#[from] tokio::task::JoinError),
     #[error("no active connection")]
     Disconnected,
+    #[error("the terminal already has a controller")]
+    TerminalBusy,
     #[error("the host operation timed out")]
     Timeout,
     #[error("invalid resident reply")]

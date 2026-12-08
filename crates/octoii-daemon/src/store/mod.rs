@@ -12,8 +12,8 @@ use octoii_storage::grant::{
     PACK_DIR, PROFILE_DIR, READER_DIR, RECIPIENT_FILE, ReadGrant, ScopedVolume,
 };
 use octoii_storage::{
-    AdvanceOutcome, Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder,
-    ScanPage, StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
+    Alarm, HostId as StoreHostId, OctoiiStore, OutboxMessage, ReadView, ScanOrder, ScanPage,
+    StoreError, Volume, VolumeId, VolumePrivacy, WriteOp,
     codec::{RecordSchema, VersionedRecord, decode_record, encode_record},
     keys::{ADMISSION_KEY, CATALOG_SESSION_INDEX, PENDING_DISPATCH_KEY, StoreKey},
     native::{
@@ -51,10 +51,8 @@ mod preferences;
 pub(crate) mod records;
 mod roster_revocation;
 mod sessions;
-pub(crate) use sessions::SessionProcs;
-mod window_scenes;
 pub(crate) use exec_receipts::RemoteExitProjection;
-pub(crate) use window_scenes::HostScene;
+pub(crate) use sessions::SessionProcs;
 pub(crate) mod exec_authority;
 pub(crate) use exec_authority::{ExecOrigin, ExecReplicas};
 mod pty_snapshots;
@@ -149,101 +147,30 @@ impl VersionedRecord for LocalBinding {
 }
 
 impl StateStore {
-    pub(crate) async fn session_cursor(
-        &self,
-        session: SessionId,
-    ) -> Result<octoii_storage::Cursor> {
-        let view = self.volumes.open_view(Volume::Session(session.0)).await?;
-        Ok(view.cursor().clone())
-    }
-
-    pub(crate) async fn artifact_record(
+    pub(crate) async fn artifact_text(
         &self,
         session_id: SessionId,
         artifact_id: &str,
-    ) -> Result<Option<ArtifactRecord>> {
+    ) -> Result<Option<String>> {
         let volume = Volume::Session(session_id.0);
         let view = self.volumes.open_view(volume).await?;
         let key = StoreKey::Artifact(artifact_id.as_bytes()).encode();
-        let (owner, title, text) = if let Some(data) = view.get(&key).await? {
+        if let Some(data) = view.get(&key).await? {
             let row: HostArtifact = decode(&data)?;
-            (row.owner, row.title, row.text)
-        } else {
-            let mut digest = [0; 32];
-            if hex::decode_to_slice(artifact_id, &mut digest).is_err() {
-                return Ok(None);
-            }
-            let Some(manifest) = self.artifact_manifest(session_id, digest, false).await? else {
-                return Ok(None);
-            };
-            let title = format!("Artifact · {} bytes", manifest.pointer.size);
-            let text = format!(
-                "octoii proc read {}/artifact:{}",
-                manifest.pointer.origin,
-                hex::encode(manifest.pointer.digest),
-            );
-            (manifest.owner, title, text)
-        };
-        Ok(Some(ArtifactRecord {
-            cursor: view.cursor().clone(),
-            owner,
-            title,
-            text,
-        }))
-    }
-
-    pub(crate) async fn recorded_message(
-        &self,
-        proc: &ProcRecord,
-        seq: u64,
-    ) -> Result<Option<String>> {
-        let view = self
-            .volumes
-            .open_view(Volume::Session(proc.session_id.0))
-            .await?;
-        let key = StoreKey::Log {
-            proc: proc.id.0,
-            seq,
+            return Ok(Some(row.text));
         }
-        .encode();
-        let Some(wire) = view.get(&key).await? else {
+        let mut digest = [0; 32];
+        if hex::decode_to_slice(artifact_id, &mut digest).is_err() {
             return Ok(None);
-        };
-        let item = records::PROC_ENTRY.decode(&wire)?;
-        Ok(match item.body {
-            EntryBody::Message { markdown, .. } => Some(markdown),
-            _ => None,
-        })
-    }
-
-    pub(crate) async fn recorded_file(
-        &self,
-        proc: &ProcRecord,
-        sequence: u64,
-        path: &str,
-    ) -> Result<Option<(octoii_storage::Cursor, octoii_core::FileEdit)>> {
-        use octoii_core::ProcAction;
-
-        let view = self
-            .volumes
-            .open_view(Volume::Session(proc.session_id.0))
-            .await?;
-        let key = StoreKey::Log {
-            proc: proc.id.0,
-            seq: sequence,
         }
-        .encode();
-        let Some(wire) = view.get(&key).await? else {
+        let Some(manifest) = self.artifact_manifest(session_id, digest, false).await? else {
             return Ok(None);
         };
-        let item = records::PROC_ENTRY.decode(&wire)?;
-        let EntryBody::Action(ProcAction::FileEdit { files, .. }) = item.body else {
-            return Ok(None);
-        };
-        Ok(files
-            .into_iter()
-            .find(|file| file.path == path)
-            .map(|file| (view.cursor().clone(), file)))
+        Ok(Some(format!(
+            "octoii proc read {}/artifact:{}",
+            manifest.pointer.origin,
+            hex::encode(manifest.pointer.digest),
+        )))
     }
 
     pub(crate) fn hub_sessions(&self) -> impl Iterator<Item = (SessionId, bool)> + '_ {
@@ -285,20 +212,6 @@ impl StateStore {
             self.volumes.substrate_mut().refresh_hub(id)
         };
         Ok(async move { Ok(refresh.await?) })
-    }
-
-    pub(crate) async fn verifies_cursor(
-        &self,
-        session: SessionId,
-        from: &octoii_protocol::storage::VolumeCursor,
-    ) -> Result<bool> {
-        let volume = Volume::Session(session.0);
-        let from = octoii_wire::wire_storage::storage_cursor(from, self.volumes.volume_id(volume))?;
-        let advanced = self.volumes.advance(volume, &from).await?;
-        Ok(matches!(
-            advanced,
-            AdvanceOutcome::UpToDate | AdvanceOutcome::Advanced(_)
-        ))
     }
 
     async fn commit(&self, volume: Volume, writes: Vec<WriteOp>) -> Result<()> {
@@ -374,13 +287,6 @@ fn pending_key(proc: ProcId) -> Bytes {
     .encode()
 }
 
-pub(crate) struct ArtifactRecord {
-    pub(crate) cursor: octoii_storage::Cursor,
-    pub(crate) owner: ProcInstance,
-    pub(crate) title: String,
-    pub(crate) text: String,
-}
-
 #[derive(Deserialize, Serialize)]
 struct HostArtifact {
     owner: ProcInstance,
@@ -445,7 +351,6 @@ pub(crate) fn service_error(error: DaemonError) -> io::Error {
 #[cfg(test)]
 mod tests {
     use octoii_core::DiffLineKind;
-    use octoii_protocol::window::RecordedFile;
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
@@ -454,12 +359,11 @@ mod tests {
     use octoii_storage::VolumeReader;
 
     #[tokio::test]
-    async fn file_and_diff_bind_to_the_exact_committed_recording() {
+    async fn committed_file_patch_is_projected_only_for_its_recorded_proc() {
         use octoii_core::{
             AccessMode, AccountSource, DiffLine, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
             ProcAction, ProcKind, ProcState, RunId, WorkMode,
         };
-        use octoii_protocol::window::{AnchoredDraft, CiteRange};
 
         let directory = tempfile::tempdir().unwrap();
         let profile = crate::test_profile::init(directory.path()).await.unwrap();
@@ -496,11 +400,6 @@ mod tests {
             created_ms: 1,
             exited_ms: None,
         };
-        let file = RecordedFile {
-            proc: proc.id,
-            seq: 1,
-            path: "src/widget.rs".into(),
-        };
         let item = ProcEntry {
             key: EntryKey {
                 run_id: RunId("run".into()),
@@ -510,7 +409,7 @@ mod tests {
             revision: 1,
             body: EntryBody::Action(ProcAction::FileEdit {
                 files: vec![FileEdit {
-                    path: file.path.clone(),
+                    path: "src/widget.rs".into(),
                     previous_path: None,
                     diff: None,
                     patch: Some(FilePatch {
@@ -529,7 +428,7 @@ mod tests {
         };
         let key = StoreKey::Log {
             proc: proc.id.0,
-            seq: file.seq,
+            seq: 1,
         }
         .encode();
         store
@@ -539,41 +438,19 @@ mod tests {
             )
             .await
             .unwrap();
-        let diff = store
-            .recorded_file(&proc, file.seq, &file.path)
-            .await
-            .unwrap()
-            .and_then(|(cursor, row)| {
-                crate::rpc::window::blocks::recorded_file(&proc, &file, false, cursor, row)
-            })
-            .unwrap();
-        let contents = store
-            .recorded_file(&proc, file.seq, &file.path)
-            .await
-            .unwrap()
-            .and_then(|(cursor, row)| {
-                crate::rpc::window::blocks::recorded_file(&proc, &file, true, cursor, row)
-            })
-            .unwrap();
-        assert_eq!(diff.text.as_deref(), Some("+after\n"));
-        assert_eq!(contents.text.as_deref(), Some("after\n"));
-        assert_ne!(contents.pane.block, diff.pane.block);
-        let draft = AnchoredDraft::cite(&diff, CiteRange { start: 1, end: 6 }).unwrap();
-        assert_eq!(draft.excerpt, "after");
-        assert_eq!(draft.pane.recorded.as_ref(), Some(&file));
-        let forged = RecordedFile {
-            path: "src/other.rs".into(),
-            ..file
+        let page = store.entries(&proc, None).await.unwrap();
+        assert_eq!(page.entries, vec![(1, item)]);
+        let other = ProcRecord {
+            id: ProcId([9; 16]),
+            ..proc
         };
         assert!(
             store
-                .recorded_file(&proc, forged.seq, &forged.path)
+                .entries(&other, None)
                 .await
                 .unwrap()
-                .and_then(|(cursor, row)| crate::rpc::window::blocks::recorded_file(
-                    &proc, &forged, false, cursor, row
-                ))
-                .is_none()
+                .entries
+                .is_empty()
         );
     }
 
@@ -623,12 +500,15 @@ mod tests {
 
         let reader =
             ScopedReader::open(directory.path(), configured_native_library().unwrap()).unwrap();
-        let snapshot = reader
-            .window_overview(profile.clock().now_ms())
+        let projections = reader
+            .read_sessions(profile.clock().now_ms(), 0)
             .await
             .unwrap();
-        assert_eq!(snapshot.sessions, std::slice::from_ref(&session));
-        assert!(snapshot.pending[&session.id].is_empty());
+        let [snapshot] = projections.as_slice() else {
+            panic!("expected one granted Session")
+        };
+        assert_eq!(snapshot.session, session);
+        assert!(snapshot.approval_activity().next().is_none());
         let authorized = reader
             .open_volume(ScopedVolume::Session(session.id.0))
             .unwrap();

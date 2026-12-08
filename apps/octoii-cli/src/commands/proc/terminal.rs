@@ -4,11 +4,10 @@ use std::{
 };
 
 use octoii_client::client::{OctoiiClient, TerminalFeed};
-use octoii_core::{ProcRef, TerminalAttachment, TerminalFrame, TerminalKey, ViewerRole};
-use octoii_protocol::{
-    syscall::{Syscall, SyscallReply},
-    window::TerminalTarget,
+use octoii_core::{
+    ProcRef, ProcTarget, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole,
 };
+use octoii_protocol::syscall::{Syscall, SyscallReply};
 use serde::Serialize;
 use tokio::{
     io::{AsyncWriteExt, Stdout, unix::AsyncFd},
@@ -33,7 +32,7 @@ struct AttachOptions {
     interactive: bool,
     terminal_output: bool,
     json: bool,
-    role: ViewerRole,
+    role: TerminalRole,
 }
 
 pub(super) async fn attach(
@@ -49,9 +48,9 @@ pub(super) async fn attach(
         terminal_output,
         json,
         role: if !observe && (interactive || json) {
-            ViewerRole::Controller
+            TerminalRole::Controller
         } else {
-            ViewerRole::Observer
+            TerminalRole::Observer
         },
     };
     let mut output = tokio::io::stdout();
@@ -80,15 +79,12 @@ async fn attach_stream(
     output: &mut Stdout,
     displayed: &mut bool,
 ) -> Result<()> {
+    let mut target = ProcTarget::Ref(target.clone());
     loop {
-        let mut frames = client
-            .observe_terminal(TerminalTarget::Proc {
-                target: target.clone(),
-                role: options.role,
-            })
-            .await?;
+        let mut frames = client.observe_terminal(target, options.role).await?;
         let attachment = frames.attachment.clone();
-        if options.role == ViewerRole::Controller && attachment.owner_epoch.is_none() {
+        target = ProcTarget::Exact(attachment.target);
+        if options.role == TerminalRole::Controller && attachment.owner_epoch.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "terminal input already has an owner",
@@ -128,7 +124,8 @@ async fn attach_stream(
                 let reply = client
                     .call_syscall(Syscall::Detach {
                         target: attachment.target,
-                        viewer: attachment.viewer,
+                        session: attachment.session,
+                        attachment_id: attachment.attachment_id,
                         attachment_gen: attachment.attachment_gen,
                     })
                     .await?;
@@ -223,7 +220,8 @@ async fn read_keys(
             let reply = client
                 .call_syscall(Syscall::Keys {
                     target: attachment.target,
-                    viewer: attachment.viewer,
+                    session: attachment.session,
+                    attachment_id: attachment.attachment_id,
                     attachment_gen: attachment.attachment_gen,
                     owner_epoch,
                     keys: vec![TerminalKey::Bytes(keys.to_vec())],
@@ -267,7 +265,8 @@ async fn resize_to_terminal(
     let reply = client
         .call_syscall(Syscall::Resize {
             target: attachment.target,
-            viewer: attachment.viewer,
+            session: attachment.session,
+            attachment_id: attachment.attachment_id,
             attachment_gen: attachment.attachment_gen,
             owner_epoch,
             size,

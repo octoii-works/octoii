@@ -375,13 +375,13 @@ mod tests {
                 let received: RpcRequest = read_frame(&mut stream).await.unwrap();
                 assert!(
                     received.call
-                        == RpcCall::Syscall(Syscall::Send {
+                        == RpcCall::Syscall(Box::new(Syscall::Send {
                             target: octoii_core::ProcTarget::Exact(instance),
                             text: request.into(),
                             artifacts: vec![],
                             fresh: false,
                             wait: false,
-                        })
+                        }))
                 );
                 write_frame(
                     &mut stream,
@@ -466,9 +466,9 @@ mod tests {
         let responses = async {
             for (expected, reply, frames) in [
                 (
-                    RpcCall::Syscall(Syscall::Get {
+                    RpcCall::Syscall(Box::new(Syscall::Get {
                         target: alias.clone(),
-                    }),
+                    })),
                     SyscallReply::Process(proc),
                     Vec::new(),
                 ),

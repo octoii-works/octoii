@@ -10,7 +10,6 @@ use std::{
 };
 
 use octoii_ai::models::Models;
-use octoii_protocol::window::WindowError;
 use octoii_runtime::{
     BuiltinModel, HostClock,
     profile::{CredentialKey, CredentialStore},
@@ -27,7 +26,7 @@ use {
         ExecutorEntrance, ForkDestination, GateError, Kernel, KernelSnapshot, Operation,
         ProcClaims, ProcDriver, ProcHost, ProcId, ProcInstance, ProcKind, ProcRecord, ProcRef,
         ProcState, ProcTarget, ProcToken, PtySize, SessionId, SessionRecord, SpawnRequest,
-        TerminalKey, TerminalSurface, ViewerId, ViewerRole, WaitMode, WorkspaceId,
+        TerminalAttachmentId, TerminalKey, TerminalRole, TerminalSurface, WaitMode, WorkspaceId,
         WorkspaceRegistration,
     },
     octoii_protocol::syscall::{EntryPage, Syscall, SyscallReply},
@@ -97,8 +96,6 @@ mod relocate_workspace;
 #[cfg(test)]
 mod remote_terminal_golden;
 pub(crate) mod tool_gateway;
-mod window_blocks;
-mod window_scenes;
 use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
 const BEARER_ACTIVATION_MS: u64 = 15_000;
@@ -110,13 +107,11 @@ pub(crate) struct ProcManager {
     store: StoreActor,
     state: ExecContext,
     active_local_procs: Arc<AtomicUsize>,
-    pub(crate) display: crate::display::DisplayPort,
     clock: HostClock,
     host_secret: HolderAuthToken,
     operator_signer: ed25519_dalek::SigningKey,
     peers: peer_management::PeerManager,
     socket: PathBuf,
-    active_terminal: watch::Sender<Option<ActiveTerminal>>,
     release_restart: watch::Sender<()>,
     release_install: Mutex<()>,
     exec_endpoint: Option<crate::peer_mesh::transport::ExecEndpoint>,
@@ -189,13 +184,6 @@ impl DispatchScope {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ActiveTerminal {
-    pub(crate) owner: ProcInstance,
-    viewer: ViewerId,
-    generation: u64,
-}
-
 #[derive(Clone)]
 struct ExecContext(Rc<ExecFields>);
 
@@ -242,10 +230,10 @@ struct ExecFields {
     idle_since: slots::Map<ProcInstance, u64>,
     entry_sources: EventHub,
     bearers: Bearers,
-    viewers: slots::Map<(ProcInstance, u64), ViewerGrant>,
+    terminal_attachments: slots::Map<(ProcInstance, u64), AttachmentGrant>,
     remote_terminals:
         slots::Map<(ProcInstance, u64), Weak<drivers::remote_terminal::RemoteTerminal>>,
-    next_viewer: Rc<std::cell::Cell<u64>>,
+    next_attachment: Rc<std::cell::Cell<u64>>,
     active_local_procs: Arc<AtomicUsize>,
     session_health: crate::kernel_auth::health::SessionHealthTable,
     workspace_pending: crate::kernel_auth::WorkspaceFence,
@@ -266,9 +254,10 @@ struct HeldTerminal {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ViewerGrant {
+struct AttachmentGrant {
     principal: CallerPrincipal,
     generation: u64,
+    binding: LocalProcState,
 }
 
 pub(crate) struct Attached {
@@ -339,9 +328,10 @@ impl ProcManager {
             idle_since: Default::default(),
             entry_sources: EventHub::default(),
             bearers: bearers.clone(),
-            viewers: Default::default(),
+            terminal_attachments: Default::default(),
             remote_terminals: Default::default(),
-            next_viewer: Rc::new(std::cell::Cell::new(1)),
+            // A recovered Proc can keep its generation across daemon restarts.
+            next_attachment: Rc::new(std::cell::Cell::new((rand::random::<u64>() >> 1) + 1)),
             active_local_procs: active_local_procs.clone(),
             session_health: crate::kernel_auth::health::SessionHealthTable::new(
                 profile.device_id().to_ed25519_bytes(),
@@ -363,13 +353,11 @@ impl ProcManager {
             store,
             state,
             active_local_procs,
-            display: crate::display::DisplayPort::new(clock.clone()),
             clock,
             host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,
             operator_signer: profile.device_signer(),
             peers: peer_management::PeerManager::new(profile),
             socket,
-            active_terminal: watch::channel(None).0,
             release_restart: watch::channel(()).0,
             release_install: Mutex::new(()),
             exec_endpoint: None,
@@ -417,7 +405,6 @@ impl ProcManager {
                     Err(DaemonError::Unauthorized)
                 }
             }
-            RpcCredential::Window(_) => Err(DaemonError::Unauthorized),
             RpcCredential::Proc(token) => {
                 let digest = digest(token);
                 let now = self.now();
@@ -450,22 +437,6 @@ impl ProcManager {
                 authenticated_claims(&claims, now)
             }
         }
-    }
-
-    pub(crate) fn active_terminal(&self) -> watch::Receiver<Option<ActiveTerminal>> {
-        self.active_terminal.subscribe()
-    }
-
-    pub(crate) async fn authorize_ui(
-        &self,
-        principal: &CallerPrincipal,
-        operation: Operation,
-    ) -> std::result::Result<(), WindowError> {
-        self.state
-            .clone()
-            .kernel
-            .authorize(principal, operation, self.now())
-            .map_err(WindowError::Gate)
     }
 
     pub(crate) async fn open_entries(
@@ -509,23 +480,22 @@ impl ProcManager {
         Ok((page, record.state.is_terminal()))
     }
 
-    pub(crate) async fn window_model(
+    async fn proc_model(
         &self,
+        principal: &CallerPrincipal,
         target: ProcInstance,
         selection: Option<ModelSelection>,
-        active_window: watch::Receiver<()>,
     ) -> Result<Option<ModelInfo>> {
-        let state = self.state.clone();
-        if active_window.has_changed().unwrap_or(true) {
+        if !principal.is_human() {
             return Err(DaemonError::Unauthorized);
         }
-        let principal = CallerPrincipal::human_root();
+        let state = self.state.clone();
         let operation = if selection.is_some() {
             Operation::ConfigureProc(target)
         } else {
             Operation::ReadProc(target)
         };
-        state.kernel.authorize(&principal, operation, self.now())?;
+        state.kernel.authorize(principal, operation, self.now())?;
         let record = state.kernel.proc(target)?;
         let builtin = record.host == state.kernel.host()
             && record.kind == ProcKind::Agent
@@ -542,6 +512,7 @@ impl ProcManager {
         }
         if selection.is_some() {
             state.ensure_writer()?;
+            state.ensure_session_writer(record.session_id)?;
             state.checkout_generation(record.session_id)?;
         }
         let model = state
@@ -585,24 +556,20 @@ impl ProcManager {
         }))
     }
 
-    pub(crate) async fn window_cancel_turn(
+    async fn cancel_turn(
         &self,
+        principal: &CallerPrincipal,
         target: ProcInstance,
         dispatch: DispatchId,
-        active_window: watch::Receiver<()>,
     ) -> Result<SyscallReply> {
-        let state = self.state.clone();
-        if active_window.has_changed().unwrap_or(true) {
+        if !principal.is_human() {
             return Err(DaemonError::Unauthorized);
         }
+        let state = self.state.clone();
         state.ensure_writer()?;
-        state.authorize_composer(
-            &CallerPrincipal::human_root(),
-            target,
-            Operation::KillProc,
-            self.now(),
-        )?;
+        state.authorize_composer(principal, target, Operation::KillProc, self.now())?;
         let record = state.kernel.proc(target)?;
+        state.ensure_session_writer(record.session_id)?;
         state.checkout_generation(record.session_id)?;
         if state.kernel.is_stopping(target) {
             return Err(GateError::InvalidTransition.into());
@@ -639,100 +606,104 @@ impl ProcManager {
         Ok((instance, state.handle(instance)?))
     }
 
-    async fn viewer(
+    pub(crate) fn resolve_terminal_target(
+        &self,
+        principal: &CallerPrincipal,
+        target: &ProcTarget,
+    ) -> Result<ProcInstance> {
+        let state = self.state.clone();
+        match target {
+            ProcTarget::Ref(reference) => {
+                state.resolve(principal, reference, Operation::ReadProc, self.now())
+            }
+            ProcTarget::Exact(target) => {
+                state
+                    .kernel
+                    .authorize(principal, Operation::ReadProc(*target), self.now())?;
+                state.kernel.proc(*target)?;
+                Ok(*target)
+            }
+        }
+    }
+
+    fn terminal_control(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        id: TerminalAttachmentId,
         generation: u64,
     ) -> Result<TermHandle> {
         let state = self.state.clone();
         state
             .kernel
             .authorize(principal, Operation::ControlProc(target), self.now())?;
-        state.ensure_session_writer(state.kernel.proc(target)?.session_id)?;
-        state.viewer(principal, target, viewer, generation)?;
-        state.handle(target)
+        let handle = state.terminal_attachment(principal, target, session, id, generation)?;
+        state.ensure_session_writer(session)?;
+        Ok(handle)
     }
 
     pub(crate) async fn attach(
         &self,
         principal: CallerPrincipal,
-        target: &ProcRef,
-        role: ViewerRole,
+        target: ProcInstance,
+        role: TerminalRole,
     ) -> Result<Attached> {
-        self.attach_resolved(principal.clone(), role, |state, authorize| {
-            state.resolve(&principal, target, authorize, self.now())
-        })
-        .await
-    }
-
-    async fn attach_resolved(
-        &self,
-        principal: CallerPrincipal,
-        role: ViewerRole,
-        resolve: impl FnOnce(&ExecContext, fn(ProcInstance) -> Operation) -> Result<ProcInstance>,
-    ) -> Result<Attached> {
-        let (instance, viewer, operation, handle) = {
-            let state = self.state.clone();
-            let authorize = match role {
-                ViewerRole::Observer => Operation::ReadProc,
-                ViewerRole::Controller => Operation::ControlProc,
-            };
-            let instance = resolve(&state, authorize)?;
-            let viewer = ViewerId(state.next_viewer.get());
-            state.next_viewer.set(
-                viewer
-                    .0
-                    .checked_add(1)
-                    .ok_or_else(|| GateError::InvalidRequest("viewer identity exhausted".into()))?,
-            );
-            (
-                instance,
-                viewer,
-                authorize(instance),
-                state.handle(instance)?,
-            )
+        let state = self.state.clone();
+        let operation = match role {
+            TerminalRole::Observer => Operation::ReadProc(target),
+            TerminalRole::Controller => Operation::ControlProc(target),
         };
+        state.kernel.authorize(&principal, operation, self.now())?;
+        let session = state.kernel.proc(target)?.session_id;
+        if role == TerminalRole::Controller {
+            state.ensure_session_writer(session)?;
+        }
+        let held = state
+            .executions
+            .terminal(target)
+            .ok_or_else(|| GateError::Driver("this Proc has no live terminal binding".into()))?;
+        let id = state.allocate_attachment()?;
         let terminal = tokio::time::timeout(
             ATTACH_TIMEOUT,
-            terminal::PtyTerminal(&handle).attach(viewer, role),
+            terminal::PtyTerminal(&held.handle).attach(id, role),
         )
         .await
         .map_err(host_error)?
         .map_err(host_error)?;
-        let ready = {
-            let state = self.state.clone();
-            state
-                .kernel
-                .authorize(&principal, operation, self.now())
-                .map_err(DaemonError::Gate)
-                .map(|()| {
-                    state.viewers.insert(
-                        (instance, viewer.0),
-                        ViewerGrant {
-                            principal: principal.clone(),
-                            generation: terminal.attachment_gen,
-                        },
-                    );
-                })
+        let authorize = || -> Result<()> {
+            state.kernel.authorize(&principal, operation, self.now())?;
+            if state.kernel.proc(target)?.session_id != session
+                || state
+                    .executions
+                    .terminal(target)
+                    .is_none_or(|current| current.binding != held.binding)
+            {
+                return Err(GateError::StaleInstance.into());
+            }
+            if role == TerminalRole::Controller {
+                state.ensure_session_writer(session)?;
+            }
+            Ok(())
         };
-        if let Err(error) = ready {
-            let _ = terminal::PtyTerminal(&handle)
-                .detach(viewer, terminal.attachment_gen)
+        if let Err(error) = authorize() {
+            let _ = terminal::PtyTerminal(&held.handle)
+                .detach(id, terminal.attachment_gen)
                 .await;
             return Err(error);
         }
-        if terminal.owner_epoch.is_some() {
-            self.active_terminal.send_replace(Some(ActiveTerminal {
-                owner: instance,
-                viewer,
+        state.terminal_attachments.insert(
+            (target, id.0),
+            AttachmentGrant {
+                principal: principal.clone(),
                 generation: terminal.attachment_gen,
-            }));
-        }
+                binding: held.binding,
+            },
+        );
         let reply = octoii_core::TerminalAttachment {
-            target: instance,
-            viewer,
+            target,
+            session,
+            attachment_id: id,
             attachment_gen: terminal.attachment_gen,
             owner_epoch: terminal.owner_epoch,
             size: PtySize {
@@ -745,51 +716,59 @@ impl ProcManager {
         Ok(Attached {
             reply,
             terminal,
-            handle,
+            handle: held.handle,
             principal,
             operation,
         })
     }
 
-    pub(crate) async fn can_stream(&self, attached: &Attached) -> bool {
+    pub(crate) fn can_stream(&self, attached: &Attached) -> bool {
         let state = self.state.clone();
+        let reply = &attached.reply;
         state
             .kernel
             .authorize(&attached.principal, attached.operation, self.now())
             .is_ok()
+            && state
+                .terminal_attachment(
+                    &attached.principal,
+                    reply.target,
+                    reply.session,
+                    reply.attachment_id,
+                    reply.attachment_gen,
+                )
+                .is_ok()
     }
 
-    pub(crate) async fn detach(
+    pub(crate) async fn release_attachment(&self, attached: &Attached) {
+        let state = self.state.clone();
+        let reply = &attached.reply;
+        let key = (reply.target, reply.attachment_id.0);
+        if state.terminal_attachments.get(&key).is_some_and(|grant| {
+            grant.generation == reply.attachment_gen && grant.principal == attached.principal
+        }) {
+            state.terminal_attachments.remove(&key);
+        }
+        let _ = terminal::PtyTerminal(&attached.handle)
+            .detach(reply.attachment_id, reply.attachment_gen)
+            .await;
+    }
+
+    async fn detach(
         &self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        viewer: ViewerId,
+        session: SessionId,
+        id: TerminalAttachmentId,
         generation: u64,
     ) -> Result<()> {
-        let handle = {
-            let state = self.state.clone();
-            state.viewer(principal, target, viewer, generation)?;
-            state.viewers.remove(&(target, viewer.0));
-            state.handle(target)?
-        };
-        let result = terminal::PtyTerminal(&handle)
-            .detach(viewer, generation)
+        let state = self.state.clone();
+        let handle = state.terminal_attachment(principal, target, session, id, generation)?;
+        state.terminal_attachments.remove(&(target, id.0));
+        terminal::PtyTerminal(&handle)
+            .detach(id, generation)
             .await
-            .map_err(host_error);
-        let current = ActiveTerminal {
-            owner: target,
-            viewer,
-            generation,
-        };
-        self.active_terminal.send_if_modified(|active| {
-            if *active == Some(current) {
-                *active = None;
-                true
-            } else {
-                false
-            }
-        });
-        result
+            .map_err(host_error)
     }
 }
 
@@ -802,18 +781,6 @@ async fn deliver(handle: &TermHandle, text: &str) -> Result<octoii_core::SendRec
         .await
         .map_err(host_error)?;
     Ok(terminal::send_receipt(receipt))
-}
-
-pub(crate) fn window_error(error: DaemonError) -> WindowError {
-    match error {
-        DaemonError::Unauthorized => WindowError::Unauthorized,
-        DaemonError::Window(error) => error,
-        DaemonError::Gate(error) => WindowError::Gate(error),
-        DaemonError::Store(error) => {
-            WindowError::Store(octoii_wire::wire_storage::storage_error(error))
-        }
-        DaemonError::Host { message } => WindowError::Host { message },
-    }
 }
 
 enum Start {

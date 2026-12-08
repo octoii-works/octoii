@@ -1,10 +1,8 @@
-//! Resident Agent-OS process and display server.
+//! Resident Agent-OS execution and control server.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod automation;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bootstrap;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod display;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod error;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
