@@ -37,30 +37,35 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 - **人类开发者与 IDE 生态**：自动生成 `.d.ts` 在所有主流编辑器零插件提供强类型补全，开发者心智成本最低。
 - **引擎复用与隔离**：复用并升级已验证的确定性步数/内存配额沙箱 `engine.c`；按 RFC-0011 Wave 2，`octoii-script` 已彻底隔离在 `octoii-daemon` 内部，不再拖累 CLI 与桌面端。
 
-#### 为什么静态配置选 JSONC 而不是 TOML？
+#### 为什么静态配置选极薄 JSONC 而不是 TOML 或“把一切塞进脚本”？
+- **「一刀切」边界原则**：绝不把行为、工作流或复杂定时逻辑硬塞进 JSON（避免“JSON 编程”与两头割裂），也不像传统 `init.lua` 把所有开关与外部依赖全埋进代码（导致 Settings UI 无法双向读写、陌生仓库必须跑代码才能审计）：
+  - **基础偏好与运行状态**（外观、默认模型、预算、生物识别、Host Mesh、对话随口建的日程）→ 归 **`StateStore`（Siphon 加密卷，跨设备 E2EE 同步）**；
+  - **极薄 `octoii.jsonc`（仅 4 项纯装配元数据）**→ 只放 **`plugins`（启停/参数）**、**`mcp`（服务声明）**、**`shortcuts`（按键覆写/键序列）**、**`policy`（权限上限）**；
+  - **一切动作、工作流、Picker、代码定时任务、事件 Hook、Sidecar 面板** → 全部用 **TS 代码写在 `plugins/*.ts`**。
 - **`$schema` 零插件全编辑器补全**：VS Code / Zed / Cursor / JetBrains 原生识别 `"$schema"`，提供枚举补全、悬停文档和错误红线（TOML 依赖第三方插件与非标准注释）；
-- **深层嵌套与协议 100% 同构**：`providers` / `mcp` / `shortcuts` / `pickers` / `plugins` / `schedules` 均为嵌套结构，JSONC 边界清晰无歧义，且与 `serde_json` / MCP / QuickJS / JSON Schema 完全同构，LLM 改写准确率接近 100%；
-- **用户侧极简三文件栈**：长提示词/人设走 **Markdown（`agents/*.md`）**，静态配置走 **JSONC（`octoii.jsonc`）**，动态逻辑走 **TypeScript（`plugins/*.ts`）**，不再引入第四种语法。
+- **深层嵌套与协议 100% 同构**：`plugins` / `mcp` / `shortcuts` / `policy` 与 `serde_json` / MCP / QuickJS / JSON Schema 完全同构，LLM 改写准确率接近 100%；
+- **用户侧极简三文件栈**：长提示词/人设走 **Markdown（`agents/*.md`）**，极薄装配清单走 **JSONC（`octoii.jsonc`）**，一切动态逻辑走 **TypeScript（`plugins/*.ts`）**，不再引入第四种语法。
 
-#### 借鉴 OpenCode 什么，拒绝 OpenCode 什么？
-- **吸收**：① 静态配置（`octoii.jsonc` + `$schema` + `"-id"` 禁用语法）与动态插件彻底分层；② `plugins/*.ts` 零构建自动发现；③ 清晰的 `export default (ctx) => Hooks` 生命周期钩子模型（覆盖 `tool.before/after`、`proc.beforeSpawn`、`session.beforeCompact`、`event` 与自定义工具）。
-- **拒绝**：① 绝不嵌入 Bun/Node 运行时；② 绝不自动 `npm install` 任意供应链代码；③ 绝不把无沙箱本机 shell（`$`）暴露给插件——所有插件代码运行在 QuickJS-ng 确定性沙箱内，任何越出纯计算的能力都必须经能力声明 + `Gate` + 人类精确 diff 审批。
+#### 融合 OpenCode 与 Rex 之所长，拒绝两者之短板
+- **吸收 OpenCode**：① 极薄声明式配置（`octoii.jsonc` + `$schema` + `"-id"` 禁用语法）与动态插件分层；② **`plugins/*.ts` 零构建自动发现**（一插件一文件，告别 Rex 社区脚本互相拼接 `init.lua` 的混乱，且天然契合 Agent 协作与单插件 Diff 审批）；③ 清晰的 `export default (ctx) => Hooks` 生命周期钩子模型。
+- **吸收 Rex（Superlogical）5 项工作台精华**：① **`actions` 一处注册、四处打通**（对标 `rex.action` + `rex do`：自动进 Command Palette、`shortcuts` 绑定目标、Picker 与 CLI `octoii do <action>`）；② **Key Chords 前缀键序列与参数化绑定**（对标 `rex.bind("ctrl+q>v", ..., { ... })`）；③ **动态交互式 Picker**（对标 `rex.ui.pick`）；④ **原生级 Sidecar 与状态徽标**（用 `octara.scene/1` + `status:badge` 原生超越 `rex-sidecar` / `rex-crab-pond`）；⑤ **无重型插件市场的克制哲学 + 全量 `--json` CLI / `--skill` 自举平面**。
+- **坚决拒绝**：① 绝不嵌入 Bun/Node 运行时；② 绝不自动 `npm install` 任意供应链代码；③ 绝不向插件暴露无沙箱宿主机 shell（如 OpenCode 的 `$` 或 Rex 的 `rex.exec("bash -c ...")`）——所有插件运行在 QuickJS-ng 确定性沙箱内，按 `PluginCapability` 最小授权并经人类精确 Diff 审批。
 
 ### 1.3 三层统一扩展架构总图
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ Layer 1 · 静态声明配置（零脚本执行 · JSON Schema 校验 · Settings UI 双向读写）│
-│   ├── ~/.octoii/octoii.jsonc        用户级全局配置（快捷键/Picker/插件开关/   │
-│   │                                 MCP 声明/静态日程/默认权限策略）          │
-│   ├── <repo>/.octoii/octoii.jsonc   仓库级受限覆写（只降不升权限，防提权）    │
+│ Layer 1 · 极薄声明装配与同步状态（零脚本执行 · Settings UI 双向读写 · 静态审计）│
+│   ├── ~/.octoii/octoii.jsonc        极薄装配表（仅 plugins/mcp/shortcuts/policy）│
+│   ├── <repo>/.octoii/octoii.jsonc   仓库级受限覆写（只降不升权限，防静默提权） │
 │   ├── ~/.octoii/agents/*.md         声明式 Agent 角色人设（Markdown+YAML）    │
-│   └── Siphon StateStore             跨设备 E2EE 同步偏好、密钥与动态 Schedule │
+│   └── Siphon StateStore             跨设备 E2EE 同步偏好、密钥与日常动态日程  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 2 · 确定性沙箱编程扩展 & Agent CodeMode（TS + QuickJS-ng + SWC Strip） │
 │   ├── Agent CodeMode (ToolGateway)  LLM 单轮异步编排 tools.* & tools.plugin.*│
-│   ├── ~/.octoii/plugins/*.ts        用户级沙箱插件（Hooks / 自定义轻工具 /    │
-│   │                                 0-Token 预检脚本，零 npm 零构建）         │
+│   ├── ~/.octoii/plugins/*.ts        用户级沙箱插件（actions / 动态 pickers / │
+│   │                                 schedules / Hooks / tools / Sidecar views│
+│   │                                 与 status badges，零 npm 零构建自动发现）│
 │   └── <repo>/.octoii/plugins/*.ts   仓库级插件（默认锁定禁用，须人类审查精确  │
 │                                     Diff + 能力清单并签名批准后方可激活）     │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -74,7 +79,7 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 
 ---
 
-## 2. Layer 1 · 静态声明配置（`octoii.jsonc`、JSON Schema 与保注释双向读写）
+## 2. Layer 1 · 极薄静态装配配置（`octoii.jsonc`、JSON Schema 与保注释双向读写）
 
 ### 2.1 文件位置、加载优先级与仓库安全边界
 
@@ -88,12 +93,13 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 
 | 配置项 | 用户全局 `octoii.jsonc` | 仓库级 `.octoii/octoii.jsonc` |
 | --- | --- | --- |
-| `shortcuts` / `pickers` | 完全允许 | 允许（仅作用于该 Workspace，Action ID 严格白名单校验） |
-| `plugins` 启停列表 | 允许启用/禁用（`"-id"`） | 允许禁用全局插件（`"-id"`）；**声明启用仓库插件时，仅做发现标记，绝不自动激活，必须经人类精确 Diff + 能力清单审批签名** |
+| `plugins` 启停与 `options` | 允许启用/禁用（`"-id"`）与传参 | 允许禁用全局插件（`"-id"`）；**声明启用仓库插件时，仅做发现标记，绝不自动激活，必须经人类精确 Diff + 能力清单审批签名** |
 | `mcp` 服务声明 | 允许（首次启用需人类确认） | **禁止静默自动拉起**；标记为 `PendingApproval`，用户显式批准具体命令与 `PathPolicy` 后方可启动 |
-| `schedules` | 允许 | 仅允许声明建议日程，**禁止未经用户批准自动触发执行** |
+| `shortcuts`（含 Key Chords 与 `args`） | 完全允许（含 `"action": null` 解绑默认键） | 允许绑定至已获批内置/插件 Action（仅作用于该 Workspace，严禁覆盖全局系统安全快捷键） |
 | `policy`（`access_mode` / `budget`） | 设定用户上限 | **严格单调收紧（`min`）**：只能降低预算或收紧权限，试图提权直接报错拒绝 |
 | 明文密钥 / Token / Keychain | **全层禁止** | **全层禁止**（强制仅允许 `"secret-ref:<key>"`，解析期扫描疑似明文密钥立即报错） |
+
+> **刻意不在 `octoii.jsonc` 中出现的内容**：`pickers`、`schedules`、`actions` 与事件逻辑**一律不写入 `octoii.jsonc`**，全部归入 Layer 2 `plugins/*.ts`（日常对话/UI 提醒归 `StateStore`），避免配置文件膨胀成半吊子 JSON 编程语言。
 
 ### 2.2 规范 Schema 与示例（唯一真源：`octoii-protocol::config`）
 
@@ -102,32 +108,22 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
   "$schema": "./schemas/octoii.schema.json",
   "version": 1,
 
-  // 键盘快捷键（仅限 octoii-protocol::window::ActionId 合法动作）
-  "shortcuts": [
-    { "chord": "mod+alt+s", "action": "chrome.sidebar" },
-    { "chord": "mod+alt+z", "action": "pane.zoom" }
-  ],
-
-  // 自定义 QuickPicker
-  "pickers": [
-    {
-      "id": "workspace-views",
-      "title": "Workspace Views",
-      "items": [
-        { "label": "Toggle Sidebar", "action": "chrome.sidebar" },
-        { "label": "Session Overview", "action": "session.overview" }
-      ]
-    }
-  ],
-
-  // 插件启停与配置（支持 "-id" 显式禁用，借鉴 OpenCode）
+  // 1. 插件启停与传参（自动发现 plugins/*.ts，支持 "-id" 显式禁用）
   "plugins": [
     "env-guard",
-    { "id": "nightly-health", "options": { "branch": "main" } },
+    { "id": "workspace-kit", "options": { "mainBranch": "main" } },
     "-builtin.verbose-audit"
   ],
 
-  // Layer 3：外部 MCP 服务声明（凭据仅允许 secret-ref）
+  // 2. 快捷键与 Rex 风格 Key Chords（支持单键组合、">" 前缀键序列、参数化 args 与 null 解绑）
+  "shortcuts": [
+    { "chord": "mod+alt+s", "action": "chrome.sidebar" },
+    { "chord": "ctrl+space>v", "action": "pane.split", "args": { "direction": "right" } },
+    { "chord": "ctrl+space>b", "action": "workspace-kit.switch-branch" },
+    { "chord": "mod+w", "action": null }
+  ],
+
+  // 3. Layer 3：外部 MCP 服务声明（凭据仅允许 secret-ref，本地进程强制走 octoii-sandbox）
   "mcp": {
     "github": {
       "transport": "stdio",
@@ -139,24 +135,19 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
     }
   },
 
-  // 声明式静态定时任务（0-Token 提醒 / 唤醒 / 触发插件内具名 handler）
-  "schedules": [
-    {
-      "id": "morning-brief",
-      "title": "Morning Repo Check",
-      "session": "default",
-      "trigger": { "calendar": { "cron": "0 9 * * 1-5", "timezone": "Asia/Shanghai" } },
-      "target": { "plugin_handler": { "plugin": "nightly-health", "handler": "check" } },
-      "policy": { "misfire": "coalesce_once", "overlap": "skip_if_running" }
-    }
-  ]
+  // 4. 权限与预算上限（仓库级配置仅允许单调收紧）
+  "policy": {
+    "max_access_mode": "auto",
+    "max_concurrent_children": 6
+  }
 }
 ```
 
 **核心不变量**：
 - 所有结构体启用 `#[serde(deny_unknown_fields)]`，防止拼写错误静默失效；
 - `octoii-protocol::config::json_schema()` 由 Rust 类型直接派生（或确定性生成）`octoii.schema.json`，确保 Schema 与解析器永不漂移；
-- 静态大小与数量硬上限继承并集中定义于 `octoii-protocol::config`：`MAX_CONFIG_BYTES = 256 KiB`、`MAX_SHORTCUTS = 64`、`MAX_PICKERS = 32`、`MAX_PLUGINS = 32`、`MAX_MCP_SERVERS = 32`、`MAX_SCHEDULES = 64`。
+- Key Chord 语法规范解析器置于 `octoii-protocol::config::ShortcutChord`（支持单键与最多 3 段 `>` 前缀序列，自动检测前缀冲突）；
+- 静态大小与数量硬上限集中定义于 `octoii-protocol::config`：`MAX_CONFIG_BYTES = 256 KiB`、`MAX_SHORTCUTS = 128`、`MAX_PLUGINS = 32`、`MAX_MCP_SERVERS = 32`。
 
 ### 2.3 无损保注释双向读写（`octoii-protocol::jsonc`）
 
@@ -171,14 +162,15 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 
 ---
 
-## 3. Layer 2 · TypeScript 沙箱插件与生命周期 Hooks（`plugins/*.ts`）
+## 3. Layer 2 · TypeScript 沙箱插件、工作台动作与生命周期 Hooks（`plugins/*.ts`）
 
 ### 3.1 文件发现、模块化约定与自动类型定义
 
-1. **目录约定**：
+1. **目录约定（自动发现，无需手写 `dofile` / `require` 拼接入口）**：
    - 用户级插件：`~/.octoii/plugins/<name>.ts` 或 `~/.octoii/plugins/<name>/index.ts`；
    - 仓库级插件：`<workspace>/.octoii/plugins/<name>.ts` 或 `<workspace>/.octoii/plugins/<name>/index.ts`；
-   - 自动生成类型声明：`~/.octoii/octoii-plugin.d.ts`（在 `octoii config check` 或 daemon 启动时刷新，开箱即用 IDE 补全）。
+   - 自动生成类型声明：`~/.octoii/octoii-plugin.d.ts`（在 `octoii config check` 或 daemon 启动时刷新，开箱即用 IDE 补全）；
+   - **刻意无重型插件市场**：与 Rex 一致，本地放文件或 `git clone` 进 `plugins/<name>/` 即可被自动发现并走精确 Diff 审批，删目录即彻底卸载。
 2. **模块加载硬边界（零 npm / 零逃逸）**：
    - 仅支持同一插件根目录内的相对路径 ES `import "./helper.ts"`（禁止 `..` 逃逸、禁止裸包名如 `import "lodash"`、禁止 `http:`/`file:` URL 导入）；
    - 全文件经由 `octoii-sandbox::fs::read_regular_bounded`（`O_NOFOLLOW | O_NONBLOCK`）安全读取，经 `swc_ts_fast_strip` 剥除类型后送入 QuickJS-ng；
@@ -186,7 +178,7 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 
 ### 3.2 插件契约（`octoii-plugin.d.ts` 核心接口）
 
-每个插件文件导出静态元信息 `meta` 与默认初始化函数 `default`：
+每个插件文件导出静态元信息 `meta` 与默认初始化函数 `default`，统一声明 **工作台 Actions（Rex 模式）、事件 Hooks（OpenCode 模式）、一体化 Schedules、Agent 轻工具与原生 Sidecar 视图**：
 
 ```ts
 export interface PluginMeta {
@@ -199,12 +191,14 @@ export interface PluginMeta {
 
 export type PluginCapability =
   | "notify"
+  | "ui:pick"       // 仅允许在人类触发的 action 上下文弹出动态 Picker
+  | "view:open"     // 发布声明式 octara.scene/1 原生 Sidecar / 卡片面板
+  | "status:badge"  // 写入限长状态胶囊（原生替代 rex-crab-pond 类状态条）
   | "memory:read"
   | "memory:write"
   | "proc:read"
   | "proc:spawn"
-  | "browser:read"
-  | "view:open";
+  | "browser:read";
 
 export interface PluginContext {
   readonly pluginId: string;
@@ -215,41 +209,73 @@ export interface PluginContext {
   readonly octoii: ScopedOctoiiApi;
 }
 
-export interface Hooks {
-  /** 拦截任意工具调用（含 CodeMode 与 MCP）；返回 allow / deny / require_approval */
+export interface PluginActionDef {
+  readonly title: string;
+  readonly category?: string;
+  readonly argsSchema?: Readonly<Record<string, unknown>>;
+  /** 仅由人类（快捷键/Command Palette/Picker/CLI `octoii do`）触发，可使用 ctx.octoii.ui.pick */
+  readonly run: (ctx: ActionRunContext) => void | Promise<void>;
+}
+
+export interface PluginScheduleDef {
+  readonly title: string;
+  readonly session?: string;
+  readonly trigger: ScheduleTrigger;
+  readonly policy?: SchedulePolicy;
+  /** 0-Token 预检与触发逻辑直接与 trigger 同文件声明，不再与 jsonc 两头割裂 */
+  readonly run: (event: ScheduleFireEvent) => void | Promise<void>;
+}
+
+export interface PluginExports {
+  /** 1. 面向人类与 CLI 的具名 Action（一处注册，自动打通 Palette / shortcuts / pickers / `octoii do`） */
+  actions?: Record<string, PluginActionDef>;
+  /** 2. 生命周期 Hooks（OpenCode 风格，受单调安全律约束） */
   "tool.before"?: (input: ToolBeforeInput) => ToolBeforeDecision | Promise<ToolBeforeDecision>;
-  /** 工具调用完成后的只读观测与脱敏提示（不可篡改已签名回执） */
   "tool.after"?: (input: ToolAfterInput) => void | Promise<void>;
-  /** Proc 启动前策略校验（可拒绝、收紧 budget 或注入白名单 env，绝不可提权） */
   "proc.beforeSpawn"?: (input: ProcBeforeSpawnInput) => ProcBeforeSpawnDecision | Promise<ProcBeforeSpawnDecision>;
-  /** Proc 完成 / 阻塞时的 0-Token 事件处理（可过滤汇总，仅异常时唤醒 Agent 或发通知） */
   "proc.onDone"?: (event: ProcDoneEvent) => void | Promise<void>;
   "proc.onBlocked"?: (event: ProcBlockedEvent) => void | Promise<void>;
-  /** Session 空闲与上下文压缩前钩子（对标 OpenCode session.compacting） */
   "session.onIdle"?: (event: SessionIdleEvent) => void | Promise<void>;
   "session.beforeCompact"?: (input: CompactInput) => CompactOutput | Promise<CompactOutput>;
-  /** 具名定时任务处理器（供 octoii.jsonc schedules.target.plugin_handler 引用） */
-  schedules?: Record<string, (event: ScheduleFireEvent) => void | Promise<void>>;
-  /** 注册沙箱轻工具，暴露到 ToolGateway 的 tools.plugin.<id>.<name> */
+  /** 3. 代码级定时与事件巡检（trigger + handler 一体化声明） */
+  schedules?: Record<string, PluginScheduleDef>;
+  /** 4. 面向 Agent CodeMode 的沙箱轻工具（暴露为 tools.plugin.<id>.<name>） */
   tools?: Record<string, PluginToolDef>;
 }
 
-export default function plugin(ctx: PluginContext): Hooks | Promise<Hooks>;
+export default function plugin(ctx: PluginContext): PluginExports | Promise<PluginExports>;
 ```
 
-**示例：保护敏感文件写入 + 0-Token 巡检（清晰、极简、完全沙箱化）**：
+**示例：一个插件同时写完策略拦截 + 动态 Picker 动作 + 0-Token 巡检 + 原生 Sidecar/状态徽标**：
 
 ```ts
 /// <reference path="../octoii-plugin.d.ts" />
 
 export const meta: PluginMeta = {
-  id: "env-guard",
-  description: "Block agents from reading or editing .env secrets and notify on failures",
-  capabilities: ["notify"],
+  id: "workspace-kit",
+  description: "Env guard, interactive session picker, nightly health check, and live status badge",
+  capabilities: ["notify", "ui:pick", "proc:read", "status:badge", "view:open"],
 };
 
-export default function envGuard(ctx: PluginContext): Hooks {
+export default function workspaceKit(ctx: PluginContext): PluginExports {
   return {
+    // 一处注册：自动进 ⇧⌘P、可绑 octoii.jsonc Key Chord、可跑 `octoii do workspace-kit.jump-proc`
+    actions: {
+      "jump-proc": {
+        title: "Jump to Active Proc",
+        category: "Workspace",
+        run: async (act) => {
+          const procs = await ctx.octoii.proc.list({ activeOnly: true });
+          const picked = await act.ui.pick({
+            title: "Active Procs",
+            items: procs.map((p) => ({ id: p.handle, title: p.handle, detail: p.state })),
+          });
+          if (picked) {
+            await act.window.openBlock({ target: picked.id });
+          }
+        },
+      },
+    },
     "tool.before": (input) => {
       const path = String(input.args?.path ?? "");
       if (path.endsWith(".env") || path.includes("/.env.")) {
@@ -258,27 +284,46 @@ export default function envGuard(ctx: PluginContext): Hooks {
       return { decision: "allow" };
     },
     "proc.onDone": async (ev) => {
+      await ctx.octoii.status.setBadge("last-proc", {
+        text: ev.exitCode === 0 ? `${ev.handle} ok` : `${ev.handle} failed`,
+        tone: ev.exitCode === 0 ? "neutral" : "warning",
+      });
       if (ev.exitCode !== 0 && ev.exitCode !== null) {
-        await ctx.octoii.notify({
-          title: `Proc failed (${ev.handle})`,
-          body: ev.summary.slice(0, 160),
-        });
+        await ctx.octoii.notify({ title: `Proc failed (${ev.handle})`, body: ev.summary.slice(0, 160) });
       }
+    },
+    schedules: {
+      "morning-check": {
+        title: "Morning Repo Health",
+        trigger: { calendar: { cron: "0 9 * * 1-5", timezone: "Asia/Shanghai" } },
+        policy: { misfire: "coalesce_once", overlap: "skip_if_running" },
+        run: async () => {
+          const procs = await ctx.octoii.proc.list({ activeOnly: false });
+          const failed = procs.filter((p) => p.state === "failed");
+          if (failed.length > 0) {
+            await ctx.octoii.view.open({
+              title: "Nightly Failures",
+              packet: { kind: "octara.scene/1", summary: `${failed.length} failed procs` },
+            });
+          }
+        },
+      },
     },
   };
 }
 ```
 
-### 3.3 生命周期 Hooks 执行语义与单调安全律
+### 3.3 动作、Hooks 与扩展原语执行语义及单调安全律
 
-| Hook | 触发时机 | 步数 / 内存上限 | 超时 / 异常行为 | 安全单调约束 |
+| 入口 | 触发时机 | 步数 / 内存上限 | 超时 / 异常行为 | 安全单调约束 |
 | --- | --- | --- | --- | --- |
+| `actions[name]` | 人类快捷键 / Command Palette / `octoii do <id.name>` | `50,000 steps` / `16 MiB` | 返回结构化错误提示，不影响主流程 | 唯一允许调用 `act.ui.pick` 弹出交互式 Picker 的上下文；禁止后台静默弹窗骚扰 |
 | `tool.before` | `Gate` 鉴权之后、工具执行之前 | `20,000 steps` / `8 MiB` | **Fail-Closed**：异常或超步数一律拒绝调用并上报诊断 | 仅允许 `allow` → `require_approval` → `deny` **单向收紧**，严禁绕过 `Gate` 或放宽被拒操作 |
 | `tool.after` | 工具完成后 | `20,000 steps` / `8 MiB` | Fail-Open（记录插件错误诊断，不破坏主流程） | 只读观测，不可修改已持久化 `ProcEntry` 或签名回执 |
 | `proc.beforeSpawn` | `Kernel::authorize` 之后、`ExecRouter` 启动前 | `20,000 steps` / `8 MiB` | **Fail-Closed**：异常则中止本次 spawn | 仅允许收紧 `budget`/`access_mode` 或追加白名单非敏感 `env`，严禁提权或修改目标 `workspace` |
-| `proc.onDone` / `proc.onBlocked` / `session.onIdle` | 异步事件广播后 | `100,000 steps` / `16 MiB` | Fail-Open（隔离记录错误，不阻断其他插件与主循环） | 异步在 QuickJS 隔离工作池运行，所有副作用经 `Gate` 校验 |
+| `proc.onDone` / `proc.onBlocked` / `session.onIdle` | 异步事件广播后 | `100,000 steps` / `16 MiB` | Fail-Open（隔离记录错误，不阻断其他插件与主循环） | 异步在 QuickJS 隔离工作池运行，所有副作用经 `Gate` 校验；允许更新限长 `status:badge`（≤ 48 字符，每插件 ≤ 2 枚） |
 | `session.beforeCompact` | 上下文压缩摘要前 | `50,000 steps` / `16 MiB` | Fail-Open（回退默认压缩逻辑） | 返回文本有界（≤ `8 KiB`）且做凭据扫描 |
-| `schedules[name]` | `AutomationService` 定时触发 | `100,000 steps` / `16 MiB` | 记录 `Error` 运行回执，按 `MisfirePolicy` / `OverlapPolicy` 处理 | 0-Token 预检默认静默，仅显式调用 `notify` / `proc.spawn` 时产生外部效果 |
+| `schedules[name]` | `AutomationService` 定时触发 | `100,000 steps` / `16 MiB` | 记录 `Error` 运行回执，按 `MisfirePolicy` / `OverlapPolicy` 处理 | 0-Token 预检默认静默，仅显式调用 `notify` / `view.open` / `proc.spawn` 时产生外部效果 |
 | `tools[name]` | Agent CodeMode 调用 `tools.plugin.<id>.<name>` | `50,000 steps` / `16 MiB` | 返回结构化工具错误给调用方 Agent | 输入/输出按 JSON Schema 强校验，结果 ≤ `20 KiB`，权限取 `min(caller_claims, plugin_caps)` 交集 |
 
 ### 3.4 Agent CodeMode（`ToolGateway`）与插件的协同
@@ -359,15 +404,16 @@ export default function envGuard(ctx: PluginContext): Hooks {
 | `octoii-script` | L0 | 升级 QuickJS-ng 引擎 + 启用引用计数饱和宏；纯 `ModuleLoader` 多文件相对导入与 Hook/Tool 执行原语 | 纯 VM 叶 crate：零 `octoii-core`、零 `rustix`、零文件系统直接访问 |
 | `octoii-daemon::automation` | L2 | `ConfigLoader`（合并全局/受限仓库 `octoii.jsonc` + 凭据扫描）、`PluginHost`（专用 QuickJS OS 线程工作池）、`HookDispatcher`、`ApprovedPluginRecord` 持久化、`octoii-plugin.d.ts` / `octoii.schema.json` 自动生成 | 绝不持锁跨 QuickJS 或磁盘 I/O；遵守 RFC-0011 `L1`–`L6` 锁序 |
 | `octoii-host` | L2 | 通过 `octoii-client` 消费 `GetConfig` / `PatchConfig` / `ListPlugins` / `ApprovePlugin` / `ObserveConfigEvents` 推送流，为上层 UI 提供响应式配置与插件状态 | 零 `octoii-script`、零 `octara*`、零 CLI 子进程轮询 |
-| `octoii-cli` | L3 | `octoii config check/get/set/schema/reload`、`octoii plugin list/check/approve/disable`（全部走 `octoii/v1` RPC 或纯 `octoii-protocol` 静态校验） | 零 `octoii-daemon`、零 `octoii-script` |
-| **未来 Octara 0.8+ Native-First UI** | L2/L3 | 直接消费 `octoii-protocol::config` 的 JSON Schema 与 `octoii-host` 的 `PatchConfig` 能力渲染原生 Settings 面板与插件 Diff 审批弹窗 | 双向修改 `octoii.jsonc` 自动保留用户手写注释 |
+| `octoii-cli` | L3 | `octoii config check/get/set/schema/reload`、`octoii plugin list/check/approve/disable`、**`octoii do <action> [--args ...]`**（全量 `--json` 输出 + `--skill` 外部 Agent 驾驶平面） | 零 `octoii-daemon`、零 `octoii-script` |
+| **未来 Octara 0.8+ Native-First UI** | L2/L3 | 直接消费 `octoii-protocol::config` 的 JSON Schema 与 `octoii-host` 的 `PatchConfig` 渲染原生 Settings 面板与插件 Diff 审批弹窗；渲染插件声明式 `octara.scene/1` Sidecar 面板、动态 `ui.pick` 浮层与 `status:badge` 胶囊 | 双向修改 `octoii.jsonc` 自动保留用户手写注释 |
 
 **新增/收口的 `octoii/v1` RPC 契约（`octoii-protocol::rpc::RpcCall`）**：
 - `GetConfig` → 返回合并后的有效 `OctoiiConfig`、来源追踪与 `ConfigDiagnostic` 列表；
 - `PatchConfig { scope, pointer, value }` → 经无损 JSONC patch 校验并原子落盘，触发 `ObserveConfigEvents` 广播；
 - `CheckConfig` / `ReloadConfig` → 执行全量 Schema + 插件干跑校验，Check-then-Swap；
 - `ListPlugins` / `ApprovePlugin { plugin_id, source_digest, capabilities }` / `TogglePlugin { plugin_id, enabled }`；
-- `ObserveConfigEvents` → 实时推送配置更新、插件状态变更与诊断消息（直接复用 RFC-0011 §6.2 取消 5s 轮询的推送流）。
+- `ListActions` / `RunAction { action_id, args, window_id? }` → 统一支撑 Command Palette、Key Chord 快捷键与 CLI `octoii do <action>`；
+- `ObserveConfigEvents` → 实时推送配置更新、插件状态/状态胶囊变更与诊断消息（直接复用 RFC-0011 §6.2 取消 5s 轮询的推送流）。
 
 ---
 
@@ -382,24 +428,24 @@ export default function envGuard(ctx: PluginContext): Hooks {
   - 扩展 `crates/octoii-script` 安全回归测试（覆盖 `Map/Set.clear` UAF、`FinalizationRegistry`、HashDoS 压力、对象属性/闭包上限、确定性 step 回放）。
 - **门禁**：`cargo test -p octoii-script --all-features` 全绿；`cargo clippy -p octoii-script --all-targets -- -D warnings` 零告警。
 
-### Phase E2：Layer 1 `octoii.jsonc` + JSON Schema + 无损 Patcher（彻底清退 `init.ts`）
+### Phase E2：Layer 1 极薄 `octoii.jsonc` + Key Chords + JSON Schema + 无损 Patcher（彻底清退 `init.ts`）
 - **交付**：
-  - 在 `octoii-protocol` 实现 `jsonc`（扫描/strip/保注释 `patch_jsonc`）与 `config`（`OctoiiConfig` + `octoii.schema.json` 导出 + 明文凭据扫描）；
+  - 在 `octoii-protocol` 实现 `jsonc`（扫描/strip/保注释 `patch_jsonc`）与极薄 `config`（仅 `plugins` / `mcp` / `shortcuts` 含 Key Chords & `args` & `null` 解绑 / `policy`、`octoii.schema.json` 导出 + 明文凭据扫描）；
   - 在 `octoii-daemon::automation` 落地全局 + 仓库受限合并、单调权限收紧与 `GetConfig` / `PatchConfig` / `CheckConfig` / `ReloadConfig` RPC；
   - **物理删除**旧 `scripts/init.ts` 加载代码、`config.d.ts` 与全部旧注册测试（严格零兼容）。
-- **门禁**：JSONC 保注释 patch 往返测试（覆盖行注释、块注释、尾逗号、嵌套插入、无效指针与原子回滚）全绿；恶意仓库提权/明文密钥拒绝黄金测试全绿；`tools/check_layers.py --slice3-exit` 全绿。
+- **门禁**：JSONC 保注释 patch 往返测试（覆盖行注释、块注释、尾逗号、嵌套插入、无效指针与原子回滚）全绿；Key Chord 冲突校验与恶意仓库提权/明文密钥拒绝黄金测试全绿；`tools/check_layers.py --slice3-exit` 全绿。
 
-### Phase E3：Layer 2 `plugins/*.ts`、生命周期 Hooks 与精确审批闭环
+### Phase E3：Layer 2 `plugins/*.ts`、Actions / 动态 Picker / Sidecar / Hooks 与精确审批闭环
 - **交付**：
   - 实现插件自动发现（单文件 + 目录相对导入）、`octoii-plugin.d.ts` 自动生成、`ApprovedPluginRecord`（`RecordEnvelope`）与精确 Diff/能力审批；
-  - 在 `octoii-daemon::automation` 专用 QuickJS 线程工作池内落地 `PluginHost` 与 7 类生命周期 Hooks（`tool.before/after`、`proc.beforeSpawn`、`proc.onDone/Blocked`、`session.onIdle/beforeCompact`、`schedules`、`tools`）；
-  - 打通 Agent CodeMode 调用 `tools.plugin.<id>.<name>` 的双主体权限交集校验，以及 `tools.config.patch` / `tools.plugin.edit` 审批流。
-- **门禁**：新增安全黄金用例：① 未审批仓库插件默认锁定 0 执行；② 插件改动 1 字节或扩权即失效重审；③ `tool.before` / `proc.beforeSpawn` 异常 fail-closed 且无法绕过 `Gate` 提权；④ 低权限 Agent 调用高权限插件工具被权限交集拦截；⑤ 100k-step 死循环插件被确定性中止且不阻塞并发 RPC（p99 < 50ms）。
+  - 在 `octoii-daemon::automation` 专用 QuickJS 线程工作池内落地 `PluginHost`：`actions`（一处注册四处打通 + `RunAction`）、人类上下文限定动态 `ui.pick`、一体化 `schedules`、生命周期 Hooks、`tools`（双主体权限交集）以及 `view:open`（`octara.scene/1` 原生 Sidecar）/`status:badge`；
+  - 打通 Agent CodeMode 调用 `tools.plugin.<id>.<name>` 与 `tools.config.patch` / `tools.plugin.edit` 审批流。
+- **门禁**：新增安全黄金用例：① 未审批仓库插件默认锁定 0 执行；② 插件改动 1 字节或扩权即失效重审；③ `tool.before` / `proc.beforeSpawn` 异常 fail-closed 且无法绕过 `Gate` 提权；④ 后台 Hook 调用 `ui.pick` 被拒绝；⑤ 低权限 Agent 调用高权限插件工具被权限交集拦截；⑥ 100k-step 死循环插件被确定性中止且不阻塞并发 RPC（p99 < 50ms）。
 
-### Phase E4：Layer 3 统一 MCP 声明、`secret-ref` 沙箱隔离与 CLI / 文档收尾
+### Phase E4：Layer 3 统一 MCP 声明、`secret-ref` 沙箱隔离与 `octoii do` / CLI / 文档收尾
 - **交付**：
   - 落地 `octoii.jsonc` `mcp` 节点解析、仓库级 `PendingApproval` 拦截、`secret-ref:<key>` 解析与本地 `stdio` MCP 强制经 `octoii-sandbox` 启动；
-  - 补齐 `octoii config` / `octoii plugin` CLI 子命令；
+  - 补齐 `octoii config` / `octoii plugin` / `octoii do <action>` CLI 子命令与 `--skill` 引导同步；
   - 同步更新 `docs/ARCHITECTURE.md`、`docs/TOOLS.md` 与 `docs/rfcs/0008-memory-mesh-mobile-and-extensibility.md`（标注 §4.1–§4.2 已由 RFC-0012 取代）。
 - **终态全量门禁**：
   - `cargo fmt --check`
