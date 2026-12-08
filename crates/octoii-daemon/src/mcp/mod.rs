@@ -1,15 +1,20 @@
 //! Exact, bounded MCP exchanges. Registry admission and tool authorization live upstream.
 
+mod control;
 mod http;
+mod managed;
 mod secrets;
 mod sessions;
 mod stdio;
 
 use std::{collections::BTreeSet, io, sync::Arc, time::Duration};
 
-use octoii_core::{WorkspaceId, WorkspaceRegistration, secrets::Redacted};
+use octoii_core::{
+    CallerPrincipal, ProcInstance, WorkspaceId, WorkspaceRegistration, secrets::Redacted,
+};
 use octoii_protocol::{
     config::{McpServer, SecretRef, WorkspaceAccess},
+    rpc::{SidecarOperation, SidecarTarget},
     tools::McpServerId,
 };
 use octoii_runtime::{HostClock, LocalProfile, https::HttpsClient};
@@ -22,6 +27,9 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use self::secrets::{CredentialVault, LoadedSecrets};
+
+pub(crate) use control::ControlEvents;
+pub(crate) use managed::{Scope as ManagedScope, declaration as managed_declaration};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
@@ -75,6 +83,8 @@ pub(crate) enum McpError {
     Rejected,
     #[error("invalid MCP tool name or arguments")]
     InvalidTool,
+    #[error("managed MCP control requires a human caller")]
+    UnauthorizedControl,
 }
 
 #[derive(Clone, Copy)]
@@ -83,6 +93,7 @@ pub(crate) struct McpTarget<'a> {
     pub spec: &'a McpServer,
     pub origin: Option<WorkspaceId>,
     pub workspace: Option<&'a WorkspaceRegistration>,
+    pub managed: Option<ManagedScope>,
 }
 
 /// Effective configuration and exact caller capability scope of a connection.
@@ -167,9 +178,42 @@ impl McpTransport {
             .invalidate(|key| workspace.is_none() || key.workspace() == workspace);
     }
 
+    pub(crate) async fn shutdown(&self) {
+        self.invalidate(None);
+        // Child owners keep admission until the process is reaped and scratch is removed.
+        let _drained = self.capacity.acquire_many(MAX_IN_FLIGHT as u32).await;
+    }
+
     pub(crate) fn invalidate_stale(&self, workspace: Option<WorkspaceId>, current: [u8; 32]) {
         self.sessions
             .invalidate(|key| key.workspace() == workspace && key.configuration() != current);
+    }
+
+    pub(crate) async fn control(
+        &self,
+        caller: &CallerPrincipal,
+        target: SidecarTarget,
+        configuration: [u8; 32],
+        operation: SidecarOperation,
+        params: &str,
+    ) -> Result<(String, Option<ControlEvents>)> {
+        if !caller.is_human() {
+            return Err(McpError::UnauthorizedControl);
+        }
+        let seat = self.sessions.managed(target, configuration)?;
+        let socket = seat.control_socket().ok_or(McpError::Transport)?;
+        control::human_request(&socket, seat.cancel.subscribe(), operation, params).await
+    }
+
+    pub(crate) async fn close_proc_tabs(&self, instance: ProcInstance) {
+        for (scope, seat) in self.sessions.take_managed(SidecarTarget::Proc(instance)) {
+            if let Some(socket) = seat.control_socket()
+                && let Err(error) = control::close_session_tabs(&socket, &scope.owner()).await
+            {
+                tracing::debug!(%error, "managed MCP tab cleanup fell back to process shutdown");
+            }
+            seat.cancel.send_replace(true);
+        }
     }
 
     pub(crate) async fn list(
@@ -220,6 +264,9 @@ impl McpTransport {
                 }
                 None => self.open(target, deadline).await?,
             };
+            if let Io::Stdio(stdio) = &session.io {
+                seat.set_control_socket(stdio.control_socket());
+            }
             // A dropped or timed-out exchange owns the session and terminates it.
             // Only a fully matched result is handed back to the waiting connection.
             let result = operation(&mut session).await;

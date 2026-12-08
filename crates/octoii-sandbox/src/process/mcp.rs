@@ -66,6 +66,25 @@ impl McpCommand {
     }
 
     pub fn spawn(self) -> Result<McpPipes> {
+        self.spawn_inner(false)
+    }
+
+    pub fn spawn_managed(self) -> Result<McpPipes> {
+        if self.workspace.is_some() || !self.network || !self.credentials.is_empty() {
+            return Err(SandboxError::Invalid(
+                "managed MCP requires a private networked scratch directory",
+            ));
+        }
+        let metadata = self.scratch_directory.metadata()?;
+        if metadata.mode() & 0o777 != 0o700 {
+            return Err(SandboxError::Invalid(
+                "managed MCP scratch directory must be private",
+            ));
+        }
+        self.spawn_inner(true)
+    }
+
+    fn spawn_inner(self, managed: bool) -> Result<McpPipes> {
         validate_directory(&self.scratch, &self.scratch_directory)?;
         if let Some(workspace) = &self.workspace {
             validate_directory(&workspace.root, &workspace.directory)?;
@@ -73,7 +92,7 @@ impl McpCommand {
         if !self.program.is_absolute() || !self.program.is_file() {
             return Err(SandboxError::Invalid("MCP requires an absolute executable"));
         }
-        let (mut command, isolation) = platform::prepare_mcp(&self)?;
+        let (mut command, isolation) = platform::prepare_mcp(&self, managed)?;
         command.args(&self.args).env_clear();
         command
             .stdin(Stdio::piped())

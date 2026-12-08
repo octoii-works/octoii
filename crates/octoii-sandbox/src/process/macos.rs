@@ -96,7 +96,7 @@ pub(super) fn prepare(
     }
 }
 
-pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolation)> {
+pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Command, Isolation)> {
     let mut directories = vec![SeatbeltDirectory::from_cwd(
         &spec.scratch,
         &spec.scratch_directory,
@@ -127,6 +127,21 @@ pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolatio
     } else {
         "(deny network*)"
     };
+    let managed_rules = if managed {
+        format!(
+            r#"
+(allow network-bind network-inbound (local unix-socket (path-literal "{scratch}/control.sock"))
+    (local ip "localhost:*"))
+(allow signal process-info* (target children))
+(allow file-read-metadata file-test-existence (literal "/Applications"))
+(allow file-read* file-map-executable process-exec
+    (subpath "/Applications/Google Chrome.app") (subpath "/Applications/Chromium.app")
+    (subpath "/Applications/Brave Browser.app") (subpath "/Applications/Microsoft Edge.app"))
+"#
+        )
+    } else {
+        String::new()
+    };
     let profile = format!(
         r#"(version 1)
 (deny default)
@@ -143,6 +158,7 @@ pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolatio
 (allow file-write* (literal "/dev/null") (subpath "{scratch}"))
 {network_rules}
 {workspace_rules}
+{managed_rules}
 "#
     );
     let (command, _) = prepare(

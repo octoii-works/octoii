@@ -83,6 +83,7 @@ fn target<'a>(id: &'a McpServerId, spec: &'a McpServer) -> McpTarget<'a> {
         spec,
         origin: None,
         workspace: None,
+        managed: None,
     }
 }
 

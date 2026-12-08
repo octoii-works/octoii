@@ -10,6 +10,7 @@ use super::*;
 pub(crate) enum ActionOrigin {
     Profile,
     Workspace,
+    Managed,
 }
 
 pub(crate) struct ActiveAction<T> {
@@ -37,7 +38,12 @@ impl ConfigLoader {
             let profile = self.read_profile().await.map_err(rejected)?;
             digest.update(&[0]);
             digest.update(&profile.digest);
-            return Ok(project(profile.config, None, *digest.finalize().as_bytes()));
+            return Ok(project(
+                profile.config,
+                None,
+                self.0.managed_mcp.as_ref(),
+                digest,
+            ));
         };
         current_workspace(kernel, scope)?;
         let (profile, repo) = tokio::join!(self.read_profile(), read_workspace(scope));
@@ -64,7 +70,8 @@ impl ConfigLoader {
         Ok(project(
             if allowed { candidate } else { base },
             allowed.then_some(&repo.config),
-            *digest.finalize().as_bytes(),
+            self.0.managed_mcp.as_ref(),
+            digest,
         ))
     }
 }
@@ -72,7 +79,8 @@ impl ConfigLoader {
 fn project(
     config: OctoiiConfig,
     approved: Option<&OctoiiConfig>,
-    digest: [u8; 32],
+    managed: Option<&McpServer>,
+    mut digest: blake3::Hasher,
 ) -> ActiveActions {
     let origin = |is_repo| {
         if is_repo {
@@ -81,22 +89,36 @@ fn project(
             ActionOrigin::Profile
         }
     };
+    let mut mcp: BTreeMap<_, _> = config
+        .mcp
+        .into_iter()
+        .map(|(id, declaration)| {
+            let origin = origin(approved.is_some_and(|repo| repo.mcp.contains_key(&id)));
+            (
+                id,
+                ActiveAction {
+                    origin,
+                    declaration,
+                },
+            )
+        })
+        .collect();
+    if let Some(declaration) = managed {
+        let id = "browser".parse().expect("valid managed MCP ID");
+        if let std::collections::btree_map::Entry::Vacant(entry) = mcp.entry(id) {
+            let McpServer::Stdio { command, .. } = declaration else {
+                unreachable!("managed MCP uses stdio");
+            };
+            digest.update(command.as_bytes());
+            entry.insert(ActiveAction {
+                origin: ActionOrigin::Managed,
+                declaration: declaration.clone(),
+            });
+        }
+    }
     ActiveActions {
-        digest,
-        mcp: config
-            .mcp
-            .into_iter()
-            .map(|(id, declaration)| {
-                let origin = origin(approved.is_some_and(|repo| repo.mcp.contains_key(&id)));
-                (
-                    id,
-                    ActiveAction {
-                        origin,
-                        declaration,
-                    },
-                )
-            })
-            .collect(),
+        digest: *digest.finalize().as_bytes(),
+        mcp,
         triggers: config
             .triggers
             .into_iter()

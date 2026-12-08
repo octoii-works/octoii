@@ -2,19 +2,21 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 
 use octoii_core::WorkspaceId;
 use octoii_protocol::config::MAX_MCP_SERVERS;
+use octoii_protocol::rpc::SidecarTarget;
 use octoii_runtime::HostClock;
 use tokio::{
     sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, watch},
     time::{Instant, sleep_until},
 };
 
-use super::{McpContext, McpError, McpTarget, Result, Session};
+use super::{ManagedScope, McpContext, McpError, McpTarget, Result, Session};
 
 pub(super) const MAX_SESSIONS: usize = MAX_MCP_SERVERS;
 const MAX_SESSION_CALLS: usize = 16;
@@ -31,12 +33,14 @@ pub(super) struct Key {
     pub(super) server: [u8; 32],
     workspace: Option<(WorkspaceId, u64, u64, u64)>,
     context: McpContext,
+    managed: Option<ManagedScope>,
 }
 
 pub(super) struct Seat {
     pub(super) session: AsyncMutex<Option<Session>>,
     slots: Arc<Semaphore>,
     pub(super) cancel: watch::Sender<bool>,
+    control_socket: Mutex<Option<Weak<PathBuf>>>,
     last: Mutex<Instant>,
 }
 
@@ -60,6 +64,7 @@ impl Key {
                 )
             }),
             context,
+            managed: target.managed,
         })
     }
 
@@ -107,6 +112,7 @@ impl Registry {
                 session: AsyncMutex::new(None),
                 slots: Arc::new(Semaphore::new(MAX_SESSION_CALLS)),
                 cancel: watch::channel(false).0,
+                control_socket: Mutex::new(None),
                 last: Mutex::new(self.clock.monotonic_now()),
             });
             table.insert(key, seat.clone());
@@ -146,6 +152,34 @@ impl Registry {
             seat.cancel.send_replace(true);
         }
     }
+
+    pub(super) fn managed(
+        &self,
+        target: SidecarTarget,
+        configuration: [u8; 32],
+    ) -> Result<Arc<Seat>> {
+        let table = self.table.lock().map_err(|_| McpError::Busy)?;
+        let mut matching = table.iter().filter(|(key, _)| {
+            key.context.configuration == configuration
+                && key.managed.is_some_and(|scope| scope.target == target)
+        });
+        let (_, seat) = matching.next().ok_or(McpError::Transport)?;
+        if matching.next().is_some() {
+            return Err(McpError::Busy);
+        }
+        Ok(seat.clone())
+    }
+
+    pub(super) fn take_managed(&self, target: SidecarTarget) -> Vec<(ManagedScope, Arc<Seat>)> {
+        self.table
+            .lock()
+            .expect("MCP registry is consistent")
+            .extract_if(.., |key, _| {
+                key.managed.is_some_and(|scope| scope.target == target)
+            })
+            .filter_map(|(key, seat)| Some((key.managed?, seat)))
+            .collect()
+    }
 }
 
 impl Drop for Reservation {
@@ -173,6 +207,17 @@ impl Drop for Reservation {
 }
 
 impl Seat {
+    pub(super) fn set_control_socket(&self, socket: Option<&Arc<PathBuf>>) {
+        *self
+            .control_socket
+            .lock()
+            .expect("MCP control endpoint is consistent") = socket.map(Arc::downgrade);
+    }
+
+    pub(super) fn control_socket(&self) -> Option<Arc<PathBuf>> {
+        self.control_socket.lock().ok()?.as_ref()?.upgrade()
+    }
+
     fn touch(&self, now: Instant) {
         *self.last.lock().expect("MCP session clock is consistent") = now;
     }

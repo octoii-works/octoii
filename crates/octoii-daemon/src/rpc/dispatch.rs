@@ -65,6 +65,52 @@ pub(crate) async fn connection(
         RpcCall::ObserveConfigEvents { workspace } => {
             config_events(&mut wire, &manager, &principal, workspace, closing).await
         }
+        RpcCall::SidecarControl {
+            target,
+            operation,
+            params,
+        } => {
+            let control = tokio::select! {
+                biased;
+                _ = closing.changed() => return Ok(()),
+                _ = wire.read_u8() => return Ok(()),
+                result = manager.sidecar_control(&principal, target, operation, &params.0) => result,
+            };
+            let (reply, mut events) = match control {
+                Ok(result) => result,
+                Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
+            };
+            drop(params);
+            stream::send(
+                &mut wire,
+                &RpcFrame::reply(Ok(RpcReply::SidecarControl(reply))),
+            )
+            .await?;
+            if let Some(events) = &mut events {
+                loop {
+                    let event = tokio::select! {
+                        biased;
+                        _ = closing.changed() => return Ok(()),
+                        _ = wire.read_u8() => return Ok(()),
+                        event = events.next() => event,
+                    };
+                    match event {
+                        Ok(Some(event)) => {
+                            stream::send(&mut wire, &RpcFrame::SidecarEvent(event)).await?
+                        }
+                        Ok(None) => break,
+                        Err(error) => {
+                            return stream::send_reply(
+                                &mut wire,
+                                Err(crate::store::host_error(error)),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
         RpcCall::RecoverSessionWriter { session } => {
             let result = manager
                 .recover_session_writer(&principal, session)

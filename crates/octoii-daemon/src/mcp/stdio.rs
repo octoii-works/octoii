@@ -1,6 +1,12 @@
 //! Bounded newline-delimited MCP over owned sandbox pipes.
 
-use std::{io, os::fd::OwnedFd};
+use std::{
+    io,
+    os::{fd::OwnedFd, unix::fs::PermissionsExt},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use octoii_protocol::config::{McpServer, WorkspaceAccess};
 use octoii_runtime::HostClock;
@@ -19,7 +25,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{
     Admission, MAX_FRAME_BYTES, MAX_RESPONSE_BYTES, McpError, McpTarget, Result,
-    secrets::LoadedSecrets,
+    control::SOCKET_NAME, secrets::LoadedSecrets,
 };
 
 pub(super) struct Stdio {
@@ -27,6 +33,7 @@ pub(super) struct Stdio {
     writer: AsyncFd<OwnedFd>,
     buffered: Zeroizing<Vec<u8>>,
     remaining: usize,
+    control_socket: Option<Arc<PathBuf>>,
     _owner: ChildOwner,
 }
 
@@ -37,6 +44,8 @@ struct ChildOwner {
 
 struct OwnedChild {
     child: LocalProcess,
+    managed: bool,
+    clock: HostClock,
     _scratch: TempDir,
     _admission: Admission,
 }
@@ -65,7 +74,8 @@ impl Stdio {
             _ => Some(workspace.ok_or(McpError::Workspace)?.clone()),
         };
         let command = command.clone();
-        let args = args.clone();
+        let mut args = args.clone();
+        let managed = target.managed;
         let credentials = secrets
             .fields()
             .map(|(key, value)| {
@@ -92,10 +102,16 @@ impl Stdio {
                     })
                 })
                 .transpose()?;
-            let directory = tempfile::Builder::new()
-                .prefix("octoii-mcp-")
-                .tempdir()
-                .map_err(|_| McpError::Sandbox)?;
+            let mut temp = tempfile::Builder::new();
+            temp.prefix("octoii-mcp-")
+                .permissions(std::fs::Permissions::from_mode(0o700));
+            // Unix socket path limits can be shorter than the system temp directory path.
+            let directory = if managed.is_some() {
+                temp.tempdir_in("/tmp")
+            } else {
+                temp.tempdir()
+            }
+            .map_err(|_| McpError::Sandbox)?;
             let scratch = directory
                 .path()
                 .canonicalize()
@@ -106,11 +122,13 @@ impl Stdio {
             if clock.monotonic_now() >= deadline {
                 return Err(McpError::Timeout);
             }
-            let McpPipes {
-                child,
-                stdout,
-                stdin,
-            } = McpCommand {
+            let control_socket = managed
+                .map(|scope| {
+                    scope.arguments(&mut args, &scratch)?;
+                    Ok(Arc::new(scratch.join(SOCKET_NAME)))
+                })
+                .transpose()?;
+            let command = McpCommand {
                 program,
                 args,
                 credentials,
@@ -118,17 +136,32 @@ impl Stdio {
                 scratch_directory,
                 workspace,
                 network: sandbox.network,
+            };
+            let McpPipes {
+                child,
+                stdout,
+                stdin,
+            } = if managed.is_some() {
+                command.spawn_managed()
+            } else {
+                command.spawn()
             }
-            .spawn()
             .map_err(|_| McpError::Sandbox)?;
             let child = OwnedChild {
                 child,
+                managed: managed.is_some(),
+                clock,
                 _scratch: directory,
                 _admission: admission,
             };
-            Ok((child, OwnedFd::from(stdout), OwnedFd::from(stdin)))
+            Ok((
+                child,
+                OwnedFd::from(stdout),
+                OwnedFd::from(stdin),
+                control_socket,
+            ))
         });
-        let (child, stdout, stdin) = timeout_at(deadline, task)
+        let (child, stdout, stdin, control_socket) = timeout_at(deadline, task)
             .await
             .map_err(|_| McpError::Timeout)?
             .map_err(|_| McpError::Sandbox)??;
@@ -141,8 +174,13 @@ impl Stdio {
             writer: nonblocking(stdin, Interest::WRITABLE)?,
             buffered: Zeroizing::new(Vec::new()),
             remaining: MAX_RESPONSE_BYTES,
+            control_socket,
             _owner: owner,
         })
+    }
+
+    pub(super) fn control_socket(&self) -> Option<&Arc<PathBuf>> {
+        self.control_socket.as_ref()
     }
 
     pub(super) fn reset_budget(&mut self) {
@@ -211,6 +249,18 @@ impl Drop for ChildOwner {
     fn drop(&mut self) {
         if let Some(mut owned) = self.owned.take() {
             self.runtime.spawn_blocking(move || {
+                // Stdio is already closed. Give the sidecar time to shut down its
+                // backend, which can own a separate process group.
+                if owned.managed {
+                    let deadline = owned.clock.monotonic_now() + Duration::from_secs(4);
+                    while owned.clock.monotonic_now() < deadline {
+                        match owned.child.try_wait() {
+                            Ok(Some(_)) => return,
+                            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                            Err(_) => break,
+                        }
+                    }
+                }
                 let _ = owned.child.terminate();
             });
         }

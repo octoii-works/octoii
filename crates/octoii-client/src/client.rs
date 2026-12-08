@@ -12,7 +12,8 @@ use octoii_protocol::{
     config_rpc::{ConfigEvent, ConfigRequest, ConfigSnapshot},
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest,
-        SessionHealthChanged, SessionHealthView,
+        SessionHealthChanged, SessionHealthView, SidecarOperation, SidecarParameters,
+        SidecarTarget,
     },
     settings::{ModelInfo, ModelSelection},
     syscall::{Syscall, SyscallReply},
@@ -107,6 +108,29 @@ impl OctoiiClient {
     ) -> Result<octoii_protocol::tools::ToolResponse, RpcClientError> {
         match self.call_syscall(Syscall::Tool(request)).await? {
             SyscallReply::Tool(response) => Ok(response),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn sidecar_control(
+        &self,
+        target: SidecarTarget,
+        operation: SidecarOperation,
+        params: SidecarParameters,
+    ) -> Result<(String, Option<SidecarEventFeed>), RpcClientError> {
+        let (frame, stream) = self
+            .exchange(RpcCall::SidecarControl {
+                target,
+                operation,
+                params,
+            })
+            .await?;
+        match reply(frame)? {
+            RpcReply::SidecarControl(result) => Ok((
+                result,
+                (operation == SidecarOperation::ScreencastStart)
+                    .then_some(SidecarEventFeed { stream }),
+            )),
             _ => Err(RpcClientError::InvalidReply),
         }
     }
@@ -466,6 +490,20 @@ impl SessionHealthFeed {
 
 pub struct EntryFeed {
     stream: UnixStream,
+}
+
+pub struct SidecarEventFeed {
+    stream: UnixStream,
+}
+
+impl SidecarEventFeed {
+    pub async fn next_frame(&mut self) -> Result<Option<String>, RpcClientError> {
+        read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::SidecarEvent(event) => Some(event),
+            _ => None,
+        })
+        .await
+    }
 }
 
 pub struct ConfigFeed {

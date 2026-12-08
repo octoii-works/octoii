@@ -81,6 +81,7 @@ impl RpcServer {
         );
         let closed = commands.close().await.map_err(service_error);
         exec.close().await;
+        runtime.mcp.shutdown().await;
         let shutdown = runtime.shutdown_store().await.map_err(service_error);
         result.map(|_| ()).and(closed).and(shutdown)
     }

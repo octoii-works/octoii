@@ -586,7 +586,11 @@ impl ExecContext {
                 .executions
                 .terminal(instance)
                 .map(|term| term.handle.clone());
+            let mcp = self.mcp.clone();
             jobs.push(async move {
+                if cascade == Cascade::All {
+                    mcp.close_proc_tabs(instance).await;
+                }
                 let had_driver = structured.is_some();
                 if builtin {
                     match structured {
@@ -737,6 +741,9 @@ impl ExecContext {
         match result {
             Ok(()) => {
                 self.local_outcomes.remove(&instance);
+                if status.is_terminal() {
+                    self.mcp.close_proc_tabs(instance).await;
+                }
                 Ok(matches!(status, ProcState::Exited { .. }))
             }
             Err(error) => {

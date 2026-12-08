@@ -14,7 +14,7 @@ use std::{
 
 use octoii_core::{GateError, HostId, WorkspaceId, WorkspaceIdentity, WorkspaceRegistration};
 use octoii_protocol::{
-    config::OctoiiConfig,
+    config::{McpServer, OctoiiConfig},
     config_rpc::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot, WorkspaceConfigReview},
 };
 use tokio::sync::broadcast;
@@ -37,6 +37,7 @@ pub(crate) struct ConfigLoader(Rc<Loader>);
 struct Loader {
     directory: PathBuf,
     identity: WorkspaceIdentity,
+    managed_mcp: Option<McpServer>,
     profile: RefCell<Slot>,
     workspaces: RefCell<BTreeMap<WorkspaceId, Slot>>,
     loading: RefCell<BTreeSet<Option<WorkspaceId>>>,
@@ -76,10 +77,15 @@ impl Drop for ReloadPermit<'_> {
 }
 
 impl ConfigLoader {
-    pub(crate) fn new(directory: PathBuf, identity: WorkspaceIdentity) -> Self {
+    pub(crate) fn new(
+        directory: PathBuf,
+        identity: WorkspaceIdentity,
+        managed_mcp: Option<McpServer>,
+    ) -> Self {
         Self(Rc::new(Loader {
             directory,
             identity,
+            managed_mcp,
             profile: Default::default(),
             workspaces: Default::default(),
             loading: Default::default(),

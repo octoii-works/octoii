@@ -10,6 +10,7 @@ use octoii_core::{
 };
 use octoii_protocol::{
     config::McpServer,
+    rpc::SidecarTarget,
     syscall::SyscallReply,
     tools::{
         CallerMask, McpServerId, ToolDescriptor, ToolId, ToolRequest, ToolResponse, ToolSource,
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use crate::{
     config::{ActionOrigin, ActiveActions},
     kernel_auth::config_policy::{ApprovedTool, ConfigPolicy, with_approved_tool},
-    mcp::{McpContext, McpTarget},
+    mcp::{ManagedScope, McpContext, McpTarget},
     store::codemode::{RecordedCall, call_arguments_fit},
 };
 
@@ -90,7 +91,7 @@ impl octoii_script::Search for Catalog {
     }
 }
 
-struct Scope {
+pub(super) struct Scope {
     session: Option<SessionId>,
     workspace: Option<WorkspaceRegistration>,
 }
@@ -117,7 +118,11 @@ impl ToolValue {
 }
 
 impl ProcManager {
-    fn tool_scope(&self, caller: &CallerPrincipal, session: Option<SessionId>) -> Result<Scope> {
+    pub(super) fn tool_scope(
+        &self,
+        caller: &CallerPrincipal,
+        session: Option<SessionId>,
+    ) -> Result<Scope> {
         let exact = caller.proc_claims().map(|claims| claims.session);
         if exact.is_some() && session.is_some() && session != exact {
             return Err(GateError::Unauthorized.into());
@@ -134,7 +139,7 @@ impl ProcManager {
         Ok(Scope { session, workspace })
     }
 
-    fn check_tool_scope(&self, caller: &CallerPrincipal, scope: &Scope) -> Result<()> {
+    pub(super) fn check_tool_scope(&self, caller: &CallerPrincipal, scope: &Scope) -> Result<()> {
         let current = self.tool_scope(caller, scope.session)?;
         if current.workspace != scope.workspace {
             return Err(GateError::StaleWorkspace.into());
@@ -142,7 +147,7 @@ impl ProcManager {
         Ok(())
     }
 
-    async fn active_tool_actions(&self, scope: &Scope) -> Result<ActiveActions> {
+    pub(super) async fn active_tool_actions(&self, scope: &Scope) -> Result<ActiveActions> {
         let workspace = scope.workspace.as_ref().map(|scope| scope.id);
         let result = self
             .state
@@ -185,7 +190,8 @@ impl ProcManager {
                     .map(|(id, action)| {
                         let scope = &scope;
                         async move {
-                            let target = mcp_target(id, &action.declaration, action.origin, scope);
+                            let target =
+                                mcp_target(id, &action.declaration, action.origin, scope, caller);
                             (id, self.mcp.list(target, context).await)
                         }
                     }),
@@ -268,6 +274,7 @@ impl ProcManager {
                         &server_action.declaration,
                         server_action.origin,
                         &scope,
+                        caller,
                     );
                     let result = self
                         .mcp
@@ -486,7 +493,8 @@ impl ProcManager {
                 };
                 let actions = self.active_tool_actions(&scope).await?;
                 let action = actions.mcp.get(&server).ok_or(GateError::Unauthorized)?;
-                let target = mcp_target(&server, &action.declaration, action.origin, &scope);
+                let target =
+                    mcp_target(&server, &action.declaration, action.origin, &scope, caller);
                 match value {
                     Some(secret) => {
                         if secret.0.is_empty() || secret.0.len() > 4096 {
@@ -542,6 +550,7 @@ fn mcp_target<'a>(
     spec: &'a McpServer,
     origin: ActionOrigin,
     scope: &'a Scope,
+    caller: &CallerPrincipal,
 ) -> McpTarget<'a> {
     McpTarget {
         id,
@@ -552,6 +561,14 @@ fn mcp_target<'a>(
             .filter(|_| origin == ActionOrigin::Workspace)
             .map(|workspace| workspace.id),
         workspace: scope.workspace.as_ref(),
+        managed: (origin == ActionOrigin::Managed).then(|| ManagedScope {
+            session: scope.session,
+            target: caller
+                .proc_claims()
+                .map_or(SidecarTarget::Operator(scope.session), |claims| {
+                    SidecarTarget::Proc(claims.instance)
+                }),
+        }),
     }
 }
 

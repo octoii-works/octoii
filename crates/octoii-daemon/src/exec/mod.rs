@@ -67,6 +67,7 @@ pub(crate) mod policy;
 mod pty_snapshots;
 mod recovery;
 mod run;
+mod sidecar;
 mod slots;
 mod spawn;
 mod state;
@@ -191,6 +192,7 @@ impl Deref for ExecContext {
 pub(crate) struct ExecFields {
     pub(crate) kernel: crate::kernel_auth::KernelAuth,
     pub(crate) config: crate::config::ConfigLoader,
+    mcp: crate::mcp::McpTransport,
     tool_commands: slots::Value<Option<command_dispatch::CommandSender>>,
     pub(crate) host_directory: slots::Value<crate::peer_mesh::transport::HostDirectory>,
     pub(crate) mesh_endpoint: slots::Value<Option<crate::peer_mesh::transport::ExecEndpoint>>,
@@ -270,6 +272,22 @@ impl ProcManager {
         models: Option<(Arc<Models>, String)>,
         store: StoreActor,
     ) -> Result<Self> {
+        let managed_mcp = crate::mcp::managed_declaration(
+            std::env::current_exe().ok().as_deref(),
+            std::env::var_os("OCTOII_BROWSER_BIN")
+                .as_deref()
+                .map(std::path::Path::new),
+        );
+        Self::open_with_sidecar(profile, socket, models, store, managed_mcp).await
+    }
+
+    pub(crate) async fn open_with_sidecar(
+        profile: &crate::LocalProfile,
+        socket: PathBuf,
+        models: Option<(Arc<Models>, String)>,
+        store: StoreActor,
+        managed_mcp: Option<octoii_protocol::config::McpServer>,
+    ) -> Result<Self> {
         let directory = profile.directory().canonicalize().map_err(host_error)?;
         let host = profile.host_id();
         let kernel = crate::kernel_auth::KernelAuth::new(store.load_kernel(host).await?);
@@ -288,12 +306,15 @@ impl ProcManager {
         let bearers = Bearers::default();
         let profile_identity =
             crate::platform::workspace::workspace_identity(&directory).map_err(host_error)?;
-        let config = crate::config::ConfigLoader::new(directory.clone(), profile_identity);
+        let config =
+            crate::config::ConfigLoader::new(directory.clone(), profile_identity, managed_mcp);
         // Keep control-plane review and repair available when startup configuration is invalid.
         let _ = config.reload_profile().await;
+        let mcp = crate::mcp::McpTransport::new(profile);
         let state = ExecContext(Rc::new(ExecFields {
             kernel: kernel.clone(),
             config,
+            mcp: mcp.clone(),
             tool_commands: Default::default(),
             profile_root: directory.clone(),
             automation,
@@ -348,7 +369,7 @@ impl ProcManager {
             host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,
             operator_signer: profile.device_signer(),
             peers: PeerManager::new(profile),
-            mcp: crate::mcp::McpTransport::new(profile),
+            mcp,
             code_mode: Default::default(),
             socket,
             release_restart: watch::channel(()).0,

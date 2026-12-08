@@ -20,7 +20,22 @@ use octoii_protocol::{
 use std::{rc::Rc, time::Duration};
 use tokio::sync::watch;
 
+#[cfg(target_os = "macos")]
+mod managed_sidecar;
+
 async fn runtime() -> (
+    tempfile::TempDir,
+    tempfile::TempDir,
+    Rc<ProcManager>,
+    WorkspaceId,
+    [u8; 32],
+) {
+    runtime_with_sidecar(None).await
+}
+
+async fn runtime_with_sidecar(
+    managed: Option<octoii_protocol::config::McpServer>,
+) -> (
     tempfile::TempDir,
     tempfile::TempDir,
     Rc<ProcManager>,
@@ -31,9 +46,15 @@ async fn runtime() -> (
     let workspace_dir = tempfile::tempdir().unwrap();
     let profile = crate::test_profile::init(profile_dir.path()).await.unwrap();
     let runtime = Rc::new(
-        ProcManager::open(&profile, profile_dir.path().join("fixture.sock"), None)
-            .await
-            .unwrap(),
+        ProcManager::open_with_sidecar(
+            &profile,
+            profile_dir.path().join("fixture.sock"),
+            None,
+            crate::store::StoreActor::open(&profile).await.unwrap(),
+            managed,
+        )
+        .await
+        .unwrap(),
     );
     let SyscallReply::Workspace(workspace) = call(
         &runtime,

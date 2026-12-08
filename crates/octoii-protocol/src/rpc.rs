@@ -127,6 +127,33 @@ pub struct SessionHealthChanged {
     pub health: SessionHealthView,
 }
 
+/// The exact managed sidecar of a local Proc or operator MCP connection.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum SidecarTarget {
+    Proc(ProcInstance),
+    Operator(Option<SessionId>),
+}
+
+/// Human-only operations on the managed sidecar control socket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SidecarOperation {
+    SecretFill,
+    ScreencastStart,
+    ScreencastInput,
+    ScreencastStop,
+    PasskeyList,
+    PasskeyRevoke,
+}
+
+#[derive(Eq, PartialEq, Serialize, Deserialize, ZeroizeOnDrop)]
+pub struct SidecarParameters(pub String);
+
+impl fmt::Debug for SidecarParameters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcCall {
     Syscall(Box<Syscall>),
@@ -148,12 +175,18 @@ pub enum RpcCall {
     ObserveConfigEvents {
         workspace: Option<WorkspaceId>,
     },
+    SidecarControl {
+        target: SidecarTarget,
+        operation: SidecarOperation,
+        params: SidecarParameters,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 pub enum RpcReply {
     Syscall(Box<SyscallReply>),
     SessionHealth(SessionHealthChanged),
+    SidecarControl(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -164,6 +197,7 @@ pub enum RpcFrame {
     TerminalActivity(Box<TerminalActivityFrame>),
     SessionHealthChanged(SessionHealthChanged),
     Config(Box<ConfigEvent>),
+    SidecarEvent(String),
 }
 
 impl RpcFrame {

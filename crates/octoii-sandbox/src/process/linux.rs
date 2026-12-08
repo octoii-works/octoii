@@ -149,7 +149,12 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
     Ok(Isolation::LandlockSeccomp { ruleset, filter })
 }
 
-pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolation)> {
+pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Command, Isolation)> {
+    if managed {
+        return Err(SandboxError::Unsupported(
+            "managed MCP control socket confinement on Linux",
+        ));
+    }
     let mut runtime = runtime_rules(spec.network)?;
     runtime.push(LandlockRule {
         path: spec.program.clone(),
