@@ -4,7 +4,8 @@
 - **日期**：2026-12-08
 - **基线提交**：`f35915a`（`main`，位于 UI Phase R1 / RFC-0010 落盘提交之后）
 - **覆盖范围**：除 `crates/octoii-ui` 外的全部 **11 个 Workspace Crate / App**（227 个 `.rs` 文件、100,794 LOC；含 `octoii-ui` 的极薄依赖切换口）
-- **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0004](0004-octara-display-server.md) · [RFC-0005](0005-architecture-simplification-and-unification.md) · [RFC-0006](0006-unified-shell-and-directives.md) · [RFC-0007](0007-browser-and-headless-operations.md) · [RFC-0008](0008-memory-mesh-mobile-and-extensibility.md) · [RFC-0010](0010-unified-minimal-ui-refactor.md)
+- **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0002](0002-siphon-slimming-and-state-store.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0004](0004-octara-display-server.md) · [RFC-0005](0005-architecture-simplification-and-unification.md) · [RFC-0006](0006-unified-shell-and-directives.md) · [RFC-0007](0007-browser-and-headless-operations.md) · [RFC-0008](0008-memory-mesh-mobile-and-extensibility.md) · [RFC-0010](0010-unified-minimal-ui-refactor.md) · [RFC-0012](0012-three-layer-extensibility-and-plugins.md)
+- **执行修订（2026-12-08）**：① 旧 `crates/octoii-ui` 与旧 Octara 0.7 `apps/octoii-desktop` 已归档至 `backup/ui-phase-r1`（`914b35d`）并自 Wave 2 起从重构工作区物理移除（后续将基于 Octara `0.8+` 从 0 到 1 重写原生优先 UI），Wave 6 抽离的 `crates/octoii-host` 彻底零 `octara*` 依赖；② 紧接本 RFC 之后落地 [RFC-0012](0012-three-layer-extensibility-and-plugins.md)，因此 Wave 5–6 对旧 `init.ts`（`init_config`）仅做最简迁移保门禁，不做额外功能扩展，同时确保 `automation::worker_pool`、`schedule` 与 `ObserveConfigEvents` 推送流保持通用以直接承接 RFC-0012。
 
 ---
 
@@ -151,23 +152,23 @@ Octoii 当前处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0
 │   └── octoii-client     薄 UDS RPC 客户端 + ScopedReader + 只读卷投影         │
 │                         (零服务端反向依赖，仅服务于上层宿主/CLI/iOS 客户端)    │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Layer 2 · 常驻内核、跨端宿主控制器与纯 UI 引擎                                 │
+│ Layer 2 · 常驻内核与跨端无头宿主控制器                                         │
 │   ├── octoii-daemon     独立可执行服务二进制（含 __term-holder 入口）          │
 │   │                     6 个显式子系统 + 细粒度锁域 + 零 #[path] + 零持锁 I/O │
-│   ├── octoii-host       跨端平台无关宿主控制器（~11.8kL 从 desktop 抽离）      │
-│   │                     单共享 Tokio Runtime + PlatformAdapter trait          │
-│   └── octoii-ui         纯渲染与交互模型（仅依赖 octoii-core + octoii-protocol│
-│                         彻底甩掉 octoii-client/storage/siphon-sdk/tokio）     │
+│   ├── octoii-host       跨端 UI 无关无头宿主控制器（从 backup/ui-phase-r1 抽离）│
+│   │                     单共享 Tokio Runtime + PlatformAdapter（零 octara*）  │
+│   └── (后续新建)        octoii-ui（基于 Octara 0.8+ Native-First 从 0 到 1，  │
+│                         仅依赖 octoii-core + octoii-protocol）                │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Layer 3 · 极薄端侧产品壳                                                      │
-│   ├── octoii-desktop    ~400 LOC 纯 macOS AppKit / Metal / SecuritySurface 壳 │
 │   ├── octoii-cli        锋利 CLI + Inline TUI + 服务管理（launchd/systemd）    │
 │   │                     (零 octoii-daemon / 零 octoii-ui / 零 octoii-script)  │
-│   └── (未来扩展)        octoii-ios / octoii-linux 直接组合 octoii-ui+host     │
+│   └── (后续新建)        octoii-desktop / octoii-ios / octoii-linux            │
+│                         基于 Octara 0.8+ 直接组合新 octoii-ui + octoii-host   │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-> **孤儿清除**：`crates/octoii-shell` 从 Workspace 彻底移除（详见 §3.6）。
+> **孤儿与归档清除**：`crates/octoii-shell` 从 Workspace 物理删除（详见 §3.6）；旧 `crates/octoii-ui` 与旧 Octara 0.7 `apps/octoii-desktop` 归档于 `backup/ui-phase-r1` 并从本重构工作区物理移除，彻底消除旧 UI 对零兼容重构的牵制。
 
 ### 2.2 Workspace 依赖矩阵（唯一合法边白名单）
 
@@ -182,11 +183,11 @@ Octoii 当前处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0
 | `octoii-exec-proto` | L1 | `octoii-sandbox` | `octoii-daemon`、`octoii-ui`、`octoii-client` |
 | `octoii-runtime` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage` | `octoii-client`、`octoii-daemon`、`octoii-ui`、`ureq`、raw `#[link(name = "IOKit")]` |
 | `octoii-client` | L1 | `octoii-core`, `octoii-protocol`, `octoii-storage` | `octoii-daemon`、`octoii-runtime`、`octoii-ui`、`octoii-script` |
-| `octoii-ui` | L2 | `octoii-core`, `octoii-protocol` | `octoii-client`、`octoii-storage`、`siphon-sdk`、`libloading`、`tokio`、`OS_INTERFACES`、`octara-host*` |
-| `octoii-host` | L2 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime`, `octoii-ui` | `octoii-daemon`、`octoii-script`、`objc2*`、`appkit`、`metal`、`octara-render-metal` |
-| `octoii-daemon` | L2 | `octoii-core`, `octoii-protocol`, `octoii-storage`, `octoii-runtime`, `octoii-sandbox`, `octoii-exec-proto`, `octoii-script` | `octoii-client`、`octoii-ui`（生产态）、`octoii-host` |
+| `octoii-host` | L2 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime` | `octoii-daemon`、`octoii-script`、`octoii-ui`、`octara*`、`objc2*`、`appkit`、`metal` |
+| `octoii-daemon` | L2 | `octoii-core`, `octoii-protocol`, `octoii-storage`, `octoii-runtime`, `octoii-sandbox`, `octoii-exec-proto`, `octoii-script` | `octoii-client`、`octoii-ui`、`octoii-host` |
 | `octoii-cli` | L3 | `octoii-core`, `octoii-protocol`, `octoii-client`, `octoii-runtime` | `octoii-daemon`、`octoii-ui`、`octoii-script`、`portable-pty`、`vt100` |
-| `octoii-desktop` | L3 | `octoii-core`, `octoii-protocol`, `octoii-host`, `octoii-ui` | `octoii-daemon`、`octoii-script`、`octoii-storage` |
+| *（后续新建）* `octoii-ui` | L2 | `octoii-core`, `octoii-protocol` | `octoii-client`、`octoii-storage`、`siphon-sdk`、`libloading`、`tokio`、`OS_INTERFACES` |
+| *（后续新建）* `octoii-desktop` | L3 | `octoii-core`, `octoii-protocol`, `octoii-host`, `octoii-ui` | `octoii-daemon`、`octoii-script`、`octoii-storage` |
 
 ---
 
@@ -581,31 +582,26 @@ L6: StoreActor 通道         (mpsc 有界队列串行化加密卷写提交，�
 
 ---
 
-## 6. Layer 2–3 · `octoii-host` 跨端宿主抽离、极薄 `octoii-desktop` 与瘦身 `octoii-cli`
+## 6. Layer 2–3 · 零 `octara*` 无头 `octoii-host` 抽离与瘦身 `octoii-cli`
 
-### 6.1 新建 `crates/octoii-host`：抽离 99%+ 平台无关宿主控制器（根治 `D-04`）
+### 6.1 新建 `crates/octoii-host`：抽离 100% UI 无关的跨端宿主控制器（根治 `D-04`）
 
-将 `apps/octoii-desktop/src/macos/**` 中 ~11,810 LOC 平台无关代码抽离为独立 Layer 2 crate **`crates/octoii-host`**，使未来 `octoii-ios` / `octoii-linux` / `octoii-windows` 直接零复制复用：
+鉴于旧 `crates/octoii-ui` 与旧 Octara `0.7.0` 桌面壳已归档于 `backup/ui-phase-r1`、后续 UI 将基于 **Octara `0.8+` 原生优先从 0 到 1 重写**，Wave 6 从 `backup/ui-phase-r1:apps/octoii-desktop/src/macos/**` 仅提取 **100% UI 框架无关（零 `octara*`、零 Metal/帧捕获/视觉 Demo）** 的无头宿主控制器，成立独立 Layer 2 crate **`crates/octoii-host`**，供未来 macOS / iOS / Linux / Windows 壳直接复用：
 
 ```text
 crates/octoii-host/src/
 ├── lib.rs
 ├── platform.rs           // 极小 PlatformAdapter trait（全平台唯一适配面）
 ├── runtime.rs            // 单共享多线程 Tokio Runtime 持有器（全宿主唯一）
-├── window/               // 从 macos/window.rs(2,979L) + window/* 迁入并拆分
-│   ├── mod.rs
-│   ├── controller.rs     // 窗口状态机与 Action 分发
-│   ├── browser_ui.rs     // Browser Pane 宿主交互
-│   ├── capture.rs        // PaintedCapture / 敏感表面围栏
-│   └── frame_benchmark.rs
-├── terminal.rs           // 从 macos/terminal.rs(1,987L) 迁入（平台无关 VT + PTY 绑定）
-├── browser/              // 从 macos/browser.rs(1,255L) + transport.rs + bridge.js 迁入
-├── settings_backend.rs   // 从 macos/settings_backend.rs(747L) 迁入（直连 RPC + Runtime）
-├── init_config.rs        // 从 macos/init_config.rs 迁入（UDS 推送订阅取代 5s 轮询）
-└── live_entries.rs       // 从 macos/live_entries.rs 迁入
+├── session_host.rs       // 无头窗口会话状态机、命令派发与事件流（替代旧 window.rs 业务内核，零 octara*）
+├── terminal.rs           // 平台无关 VT + PTY 控制器（依赖 octoii-term）
+├── browser/              // 平台无关 Browser Bridge 控制器与传输
+├── settings_backend.rs   // 直连 RPC + octoii-runtime（零 CLI 子进程代理）
+├── config_watcher.rs     // 基于通用 ObserveConfigEvents UDS 推送流（取代 5s 轮询，直接承接 RFC-0012）
+└── live_entries.rs       // 实时流式条目订阅聚合
 ```
 
-**极小 `PlatformAdapter` trait（收口全部真正平台相关代码，< 55 行 macOS 实现）**：
+**极小 `PlatformAdapter` trait（纯宿主机能力，零渲染框架耦合）**：
 
 ```rust
 pub trait PlatformAdapter: Send + Sync + 'static {
@@ -615,28 +611,26 @@ pub trait PlatformAdapter: Send + Sync + 'static {
     fn pick_files(&self, req: FilePickerRequest) -> Result<Vec<PathBuf>, HostError>;
     fn show_notification(&self, note: HostNotification);
     fn credential_store(&self) -> Arc<dyn octoii_runtime::CredentialStore>;
-    fn platform_surface_hooks(&self) -> Box<dyn NativeSurfaceHooks>; // Metal / SecuritySurface / traffic lights
 }
 ```
 
 ### 6.2 单共享 Tokio Runtime 与消灭全部 7 条 CLI 子进程代理通道（根治 `D-22`）
 
 1. **唯一共享异步运行时**：
-   - `octoii-host::HostRuntime` 在应用启动时创建**唯一一个多线程 Tokio Runtime**，通过 `Handle` 注入 `WindowController`、`SettingsBackend`、`InitConfigWatcher`、`TerminalController`、`BrowserController`；
-   - **彻底删除** `init_config.rs:59-75` 与 `settings.rs:874-882` 中每次轮询/每次点击在后台线程新建 `tokio::runtime::Builder::new_current_thread()` 的反模式。
+   - `octoii-host::HostRuntime` 在应用启动时创建**唯一一个多线程 Tokio Runtime**，通过 `Handle` 注入全部控制器；
+   - **彻底删除**旧 `init_config.rs:59-75` 与 `settings.rs:874-882` 中每次轮询/每次点击在后台线程新建 `tokio::runtime::Builder::new_current_thread()` 的反模式。
 2. **消灭全部 7 条 `Command::new("octoii")` 代理通道与 5s 轮询**：
 
 | 原 CLI 子进程黑魔法（`D-22` 证据） | 重构后规范路径（零子进程） |
 | --- | --- |
-| `macos/init_config.rs:45,64` 每 5s spawn `octoii config approved` | 新增 `RpcCall::GetApprovedConfig`（启动拉一次）+ `RpcCall::ObserveConfigEvents` UDS 推送流，配置审批变更毫秒级推送，空闲 CPU/进程创建归零 |
+| `macos/init_config.rs:45,64` 每 5s spawn `octoii config approved` | 通用 `ObserveConfigEvents` UDS 推送流 + 初始化单次拉取（直接承接 RFC-0012，配置/插件变更毫秒级推送，空闲进程创建归零） |
 | `macos/settings_backend.rs:526` `__settings-operator` | 直接使用注入的 `octoii-runtime`（`DeviceApprover` + `OsCredentialStore`）或经 `octoii/v1` 认证 RPC |
-| `macos/settings_backend.rs:557,576` `__settings-service` | 改为 `octoii-client` 查询/控制 daemon 状态 + `PlatformAdapter` 宿主机服务管理钩子 |
+| `macos/settings_backend.rs:557,576` `__settings-service` | 改为 `octoii-client` 查询/控制 daemon 状态 + 宿主机服务管理钩子 |
 | `macos/window.rs:2078-2081` `__window-ticket --existing` | 直接通过 `octoii-client::OctoiiClient::issue_window_ticket`（使用宿主机 Keychain 中受保护凭证，零 CLI 子进程） |
 | `macos.rs:427,443` 启动期两次 `Command::new(daemon)` | 使用 `octoii-client::ensure_daemon` 检测/拉起独立 `octoii-daemon` 二进制 |
 
-3. **极薄 `apps/octoii-desktop`（~400 LOC 纯 macOS 壳）**：
-   - 仅保留 `main.rs`、`macos_adapter.rs`（AppKit / `NSAppearance` / `octara-render-metal` / `SecuritySurface` / `NSWindow`）、`visual_demo/` 与 `native_smoke.rs`；
-   - 消除 `apps/octoii-desktop/src/bin/octoii-desktop-review.rs:6` 的 `#[path = "../visual_demo/mod.rs"]`（将 `visual_demo` 作为 `octoii-desktop` 库的显式 `pub mod visual_demo` 暴露给 review 二进制）。
+3. **移除旧 Octara `0.7.0` 桌面依赖**：
+   - 本重构工作区不再保留旧 `apps/octoii-desktop`、`visual_demo/` 与 `Cargo.toml` 中的旧 `octara* 0.7.0` 依赖（全部归档在 `backup/ui-phase-r1` 供参考），待后续新建 Octara `0.8+` Native-First UI 时按新版本干净引入。
 
 ### 6.3 `apps/octoii-cli`：彻底瘦身与按领域拆分 `commands.rs`（根治 `D-03`, `D-15`, `D-23`）
 
@@ -748,31 +742,30 @@ pub trait PlatformAdapter: Send + Sync + 'static {
 - **关键交付**：
   1. 产出独立 `octoii-daemon` 二进制（含 `serve` 与 `__term-holder`），`octoii-cli` 移除 `octoii-daemon` 依赖；
   2. 彻底消灭 `octoii-daemon` 全部 11 处 `#[path]`，按 §5.2 拆解为 6 个显式子系统 + `store/` + `hub/` + `rpc/`，消除 `Weak<ProcManager/WindowService>` 环引用、`store -> UI DTO` 倒置与 `host_browser -> rpc` 倒置；
-  3. 落地 6 细粒度锁域（`L1`–`L6` 严格锁序）、专用 QuickJS 线程工作池、独立 `WorktreeService` 队列、Peer Grants 内存缓存与 `PeerIngressRouter`；
-  4. `BrowserService` 大一统并清除 `Upload` 死分支；
-  5. `Kernel` 引入 `KernelTransaction` / `KernelDelta` + `StateVerifier::verify_mutation`，消灭热路径 3× 全量 `KernelSnapshot` clone。
+  3. 落地 6 细粒度锁域（`L1`–`L6` 严格锁序）、专用 QuickJS 线程工作池（`automation::worker_pool`，后续直接被 RFC-0012 `PluginHost` / `RuleBus` 复用）、独立 `WorktreeService` 队列、Peer Grants 内存缓存与 `PeerIngressRouter`；
+  4. **RFC-0012 减负衔接**：搬运旧 `init_config.rs` 至 `automation/` 时**仅做最简迁移保持既有门禁通过，不对旧 `init.ts` 注册逻辑做额外功能扩写**（RFC-0012 Phase E2 将直接物理替换为 `octoii.jsonc` + `CommandRegistry` + `RuleBus`）；
+  5. `BrowserService` 大一统并清除 `Upload` 死分支；
+  6. `Kernel` 引入 `KernelTransaction` / `KernelDelta` + `StateVerifier::verify_mutation`，消灭热路径 3× 全量 `KernelSnapshot` clone。
 - **Wave 5 验收门禁**：
   - `cargo test -p octoii-daemon --all-features`（含全部 11k+ LOC 安全黄金回归用例）100% 全绿；
   - `cargo test --workspace --locked` 全绿；
   - 基准验证：1,000 Proc 会话下热路径状态变更从 O(N) 降至 O(1)（微秒级），并发 `git worktree` / QuickJS 执行不阻塞 RPC 心跳；
   - 静态扫描确认 `crates/octoii-daemon` 0 处 `#[path = ...]`、单生产文件 ≤ 1,200 LOC。
 
-### Wave 6：`octoii-host` 跨端抽出、极薄 `octoii-desktop`、单共享 Runtime、`octoii-cli` 拆分与 CI 门禁终态锁定
-- **覆盖缺陷**：`D-03`（闭环）、`D-04`、`D-15`（cli/desktop 闭环）、`D-22`（闭环）、`D-23`
+### Wave 6：零 `octara*` 无头 `octoii-host` 抽出、单共享 Runtime、`octoii-cli` 拆分与 CI 门禁终态锁定
+- **覆盖缺陷**：`D-03`（闭环）、`D-04`、`D-15`（cli 闭环）、`D-22`（闭环）、`D-23`
 - **关键交付**：
-  1. 新建 `crates/octoii-host`，迁出原 `apps/octoii-desktop/src/macos/**` ~11,810 LOC 平台无关控制器，定义极小 `PlatformAdapter` trait；
-  2. 落地唯一共享多线程 `HostRuntime`，删除全部 per-poll/per-click `Builder::new_current_thread()`，用 `GetApprovedConfig` + `ObserveConfigEvents` 推送流与直接 `octoii-client`/`octoii-runtime` 调用消灭全部 7 条 `Command::new("octoii")` 代理通道与 5s 轮询；
-  3. `apps/octoii-desktop` 瘦身为 ~400 LOC 纯 macOS 原生壳，消除 `octoii-desktop-review.rs` 的 `#[path]`；
-  4. `apps/octoii-cli/src/commands.rs`（1,882L）按领域拆分为 `src/commands/*.rs`，消除 CLI 最后 3 处 `#[path]`；
-  5. 升级并锁定 [tools/check_layers.py](../../tools/check_layers.py) 全部 §7 门禁，同步更新全仓文档。
+  1. 新建零 `octara*`、零 `octoii-ui` 的无头 `crates/octoii-host`，从 `backup/ui-phase-r1:apps/octoii-desktop/src/macos/**` 提取平台无关宿主控制器（`session_host` / `terminal` / `browser` / `settings_backend` / `config_watcher` / `live_entries`），定义极小 `PlatformAdapter` trait；同步从根 `Cargo.toml` 清除旧 `octara* 0.7.0` 依赖（后续新建 Octara `0.8+` UI 时再引入）；
+  2. 落地唯一共享多线程 `HostRuntime`，删除全部 per-poll/per-click `Builder::new_current_thread()`，用通用的 `ObserveConfigEvents` 推送流（保持配置事件负载可扩展以直接承接 RFC-0012，不在旧 `init.ts` 字段上过度耦合）与直接 `octoii-client`/`octoii-runtime` 调用消灭全部 7 条 `Command::new("octoii")` 代理通道与 5s 轮询；
+  3. `apps/octoii-cli/src/commands.rs`（1,882L）按领域拆分为 `src/commands/*.rs`（预留 `config.rs` 供 RFC-0012 扩展 `do`/`plugin`），消除 CLI 最后 3 处 `#[path]`；
+  4. 升级并锁定 [tools/check_layers.py](../../tools/check_layers.py) 全部 §7 门禁（含 `octoii-host` 禁 `octara*` / `objc2*`），同步更新全仓文档。
 - **Wave 6 终态验收门禁**：
   - `python3 tools/check_layers.py --slice3-exit`（含 §7 全部新门禁）全绿；
   - `cargo test --workspace --locked` & `cargo test --workspace --all-features` 全绿；
-  - `apps/octoii-desktop` `native_smoke` 通过；
-  - `cargo check --target aarch64-apple-ios -p octoii-core -p octoii-protocol -p octoii-storage -p octoii-runtime -p octoii-client -p octoii-ui -p octoii-host` 全绿；
+  - `cargo check --target aarch64-apple-ios -p octoii-core -p octoii-protocol -p octoii-storage -p octoii-runtime -p octoii-client -p octoii-host` 全绿；
   - `cargo check --target aarch64-unknown-linux-gnu -p octoii-daemon -p octoii-cli -p octoii-host` 全绿；
   - `cargo fmt --check` & `cargo clippy --workspace --all-targets -- -D warnings` 零告警；
-  - 验证实测指标：`octoii-cli` Release 二进制体积与增量编译时间较基线 `f35915a` 下降 > 70%，全仓 0 处 `#[path]`，空载桌面进程 `octoii` 子进程 spawn 次数为 0。
+  - 验证实测指标：`octoii-cli` Release 二进制体积与增量编译时间较基线 `f35915a` 下降 > 70%，全仓 0 处 `#[path]`，空载 `octoii-host` 进程 `octoii` 子进程 spawn 次数为 0。
 
 ---
 
