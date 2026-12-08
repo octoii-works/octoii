@@ -1,10 +1,8 @@
 //! Builtin tool metadata and its conversion to the canonical Syscall.
 
-use octoii_core::{
-    Capability, Cascade, GateError, ProcHost, ProcRef, ProcTarget, SessionId, SpawnRequest,
-    WaitMode,
-};
+use octoii_core::{Capability, GateError, ProcHost, SessionId};
 use octoii_protocol::{
+    orchestration::{ProcReadRequest, ProcSendRequest, ProcSpawnRequest, ProcStopRequest},
     peer::PeerRequest,
     syscall::Syscall,
     tools::{CallerMask, ToolDescriptor, ToolSource},
@@ -16,40 +14,52 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
     use Capability::*;
     let text = || json!({"type":"string"});
     let id = || json!({"type":"string","description":"Session identifier"});
+    let (target, artifact) = orchestration_schema();
+    let artifacts =
+        json!({"type":"array","items":artifact,"maxItems":octoii_core::MAX_MAILBOX_ARTIFACTS});
     let entries = [
         (
             "proc.spawn",
-            "Start a process in the selected Session",
+            "Start an Agent Proc from a task brief in the selected Session",
             Some(Spawn),
-            json!({"spec":{"type":"object"}}),
-            &["spec"][..],
+            json!({
+                "brief":object(json!({"text":text(),"artifacts":artifacts}), &["text"]),
+                "profile":text(),"model":text(),"driver":driver_schema(),
+                "isolation":{"oneOf":[{"const":"Shared"},object(json!({
+                    "Worktree":object(json!({"base_ref":text()}), &[])
+                }), &["Worktree"])]},
+                "context":context_schema(),
+                "budget":object(json!({
+                    "max_concurrent_children":{"type":"integer","minimum":0},
+                    "max_depth":{"type":"integer","minimum":0,"maximum":3},
+                    "max_total_spawns":{"type":"integer","minimum":0},
+                    "max_turns":{"type":"integer","minimum":0},
+                    "max_cost_micros":{"type":"integer","minimum":0},
+                    "idle_ttl_secs":{"type":"integer","minimum":0}
+                }), &[]),
+                "access_mode":{"enum":["ReadOnly","Ask","Auto","Full"]},"name":text(),
+            }),
+            &["brief"][..],
         ),
         (
             "proc.send",
-            "Send input to an authorized process",
+            "Send an attributed message to a structured Proc Mailbox",
             Some(SendInput),
-            json!({"target":text(),"text":text(),"fresh":{"type":"boolean"},"wait":{"type":"boolean"},"artifacts":{"type":"array","items":text()}}),
-            &["target", "text"][..],
-        ),
-        (
-            "proc.wait",
-            "Wait for processes to become idle or finish",
-            Some(ReadProcess),
-            json!({"targets":{"type":"array","items":text()},"any":{"type":"boolean"},"timeout_ms":{"type":"integer"}}),
-            &["targets"][..],
+            json!({"target":target,"body":text(),"artifacts":artifacts,"steer":{"type":"boolean"}}),
+            &["target", "body"][..],
         ),
         (
             "proc.read",
-            "Read output or log entries from a process",
+            "Read Proc state, output, artifacts and optional Mailbox",
             Some(ReadProcess),
-            json!({"target":text(),"since":{"type":"integer"}}),
+            json!({"target":target,"include_mailbox":{"type":"boolean"},"tail_lines":{"type":"integer","minimum":0,"maximum":200}}),
             &["target"][..],
         ),
         (
             "proc.stop",
-            "Stop an authorized process",
+            "Stop an authorized Proc or cascade through its authorized subtree",
             Some(KillProcess),
-            json!({"target":text(),"cascade":{"type":"boolean"}}),
+            json!({"target":target,"cascade":{"type":"boolean"},"reason":text()}),
             &["target"][..],
         ),
         (
@@ -107,47 +117,59 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
     }).collect()
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Target {
-    target: String,
-    #[serde(default)]
-    cascade: bool,
+fn object(properties: Value, required: &[&str]) -> Value {
+    json!({"type":"object","properties":properties,"required":required,"additionalProperties":false})
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Read {
-    target: String,
-    since: Option<u64>,
+fn proc_ref_schema() -> Value {
+    object(
+        json!({
+            "host":{"oneOf":[{"type":"null"},object(json!({"Id":{"type":"string"}}), &["Id"]),object(json!({"Name":{"type":"string"}}), &["Name"])]},
+            "handle":{"type":"string"}
+        }),
+        &["handle"],
+    )
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Spawn {
-    spec: SpawnRequest,
+fn orchestration_schema() -> (Value, Value) {
+    let target = json!({"oneOf":[
+        object(json!({"Exact":object(json!({
+            "proc_id":{"type":"string"},"instance_gen":{"type":"integer","minimum":1}
+        }), &["proc_id","instance_gen"])}), &["Exact"]),
+        object(json!({"Ref":proc_ref_schema()}), &["Ref"])
+    ]});
+    let artifact = object(
+        json!({
+            "title":{"type":"string"},
+            "session_id":{"type":"string"},
+            "content":object(json!({
+                "origin":{"type":"string"},
+                "digest":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255},"minItems":32,"maxItems":32},
+                "size":{"type":"integer","minimum":1}
+            }), &["origin","digest","size"])
+        }),
+        &["title", "session_id", "content"],
+    );
+    (target, artifact)
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Send {
-    target: String,
-    text: String,
-    #[serde(default)]
-    artifacts: Vec<String>,
-    #[serde(default)]
-    fresh: bool,
-    #[serde(default)]
-    wait: bool,
+fn driver_schema() -> Value {
+    json!({"oneOf":[
+        {"const":"Builtin"},
+        object(json!({"Acp":object(json!({"extension_id":{"type":"string"}}), &["extension_id"])}), &["Acp"]),
+        object(json!({"Direct":object(json!({"provider":{"enum":["Codex","Claude"]}}), &["provider"])}), &["Direct"]),
+        object(json!({"Pty":object(json!({"agent":{"type":"string"}}), &[])}), &["Pty"])
+    ]})
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Wait {
-    targets: Vec<String>,
-    #[serde(default)]
-    any: bool,
-    timeout_ms: Option<u64>,
+fn context_schema() -> Value {
+    let from = proc_ref_schema();
+    json!({"oneOf":[
+        {"const":"Fresh"},
+        object(json!({"Resume":object(json!({"from":from}), &["from"])}), &["Resume"]),
+        object(json!({"Fork":object(json!({"from":from,"at_seq":{"type":"integer","minimum":0}}), &["from"])}), &["Fork"]),
+        object(json!({"Handoff":object(json!({"from":from,"include_artifacts":{"type":"boolean"}}), &["from","include_artifacts"])}), &["Handoff"])
+    ]})
 }
 
 pub(super) fn to_syscall(
@@ -158,56 +180,30 @@ pub(super) fn to_syscall(
     let invalid = |_| GateError::InvalidRequest("invalid tool arguments".into());
     match function {
         "proc.spawn" => {
-            let args: Spawn = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Spawn {
-                session: session.ok_or(GateError::Unauthorized)?,
-                spec: args.spec,
+            let request: ProcSpawnRequest = serde_json::from_str(args).map_err(invalid)?;
+            let session = session.ok_or(GateError::Unauthorized)?;
+            request
+                .validate_for_session(session)
+                .map_err(invalid_shape)?;
+            Ok(Syscall::OrchestrationSpawn {
+                session,
+                request: Box::new(request),
             })
         }
         "proc.send" => {
-            let args: Send = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Send {
-                target: ProcTarget::Ref(args.target.parse()?),
-                text: args.text,
-                artifacts: args.artifacts,
-                fresh: args.fresh,
-                wait: args.wait,
-            })
-        }
-        "proc.wait" => {
-            let args: Wait = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Wait {
-                targets: args
-                    .targets
-                    .iter()
-                    .map(|target| target.parse::<ProcRef>())
-                    .collect::<std::result::Result<_, _>>()?,
-                mode: if args.any {
-                    WaitMode::Any
-                } else {
-                    WaitMode::All
-                },
-                timeout_ms: args.timeout_ms,
-            })
+            let request: ProcSendRequest = serde_json::from_str(args).map_err(invalid)?;
+            request.validate().map_err(invalid_shape)?;
+            Ok(Syscall::MailboxSend(request))
         }
         "proc.read" => {
-            let args: Read = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Read {
-                target: args.target.parse()?,
-                since: args.since,
-                history_lines: 0,
-            })
+            let request: ProcReadRequest = serde_json::from_str(args).map_err(invalid)?;
+            request.validate().map_err(invalid_shape)?;
+            Ok(Syscall::MailboxRead(request))
         }
         "proc.stop" => {
-            let args: Target = serde_json::from_str(args).map_err(invalid)?;
-            Ok(Syscall::Stop {
-                target: args.target.parse()?,
-                cascade: if args.cascade {
-                    Cascade::All
-                } else {
-                    Cascade::No
-                },
-            })
+            let request: ProcStopRequest = serde_json::from_str(args).map_err(invalid)?;
+            request.validate().map_err(invalid_shape)?;
+            Ok(Syscall::OrchestrationStop(request))
         }
         "session.list" => match serde_json::from_str::<Value>(args).map_err(invalid)? {
             Value::Null => Ok(Syscall::SessionList),
@@ -257,4 +253,8 @@ pub(super) fn to_syscall(
         }),
         _ => Err(GateError::Unauthorized),
     }
+}
+
+fn invalid_shape(error: octoii_protocol::orchestration::OrchestrationError) -> GateError {
+    GateError::InvalidRequest(error.to_string())
 }

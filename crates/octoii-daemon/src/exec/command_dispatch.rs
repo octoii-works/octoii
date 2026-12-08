@@ -29,26 +29,18 @@ struct Message {
 enum Command {
     RunCode(String, Reply<Value>),
     Search(String, Reply<Value>),
-    #[cfg(test)]
-    Builtin(String, String, Reply<SyscallReply>),
 }
 
 impl Command {
     fn caller_closed(&self) -> bool {
         match self {
             Self::RunCode(_, reply) | Self::Search(_, reply) => reply.is_closed(),
-            #[cfg(test)]
-            Self::Builtin(_, _, reply) => reply.is_closed(),
         }
     }
 
     fn reject(self, error: DaemonError) {
         match self {
             Self::RunCode(_, reply) | Self::Search(_, reply) => {
-                let _ = reply.send(Err(error));
-            }
-            #[cfg(test)]
-            Self::Builtin(_, _, reply) => {
                 let _ = reply.send(Err(error));
             }
         }
@@ -76,11 +68,6 @@ impl ExecRouter {
 
     pub(super) async fn search(&self, query: String) -> Result<Value> {
         self.send(|reply| Command::Search(query, reply)).await
-    }
-
-    #[cfg(test)]
-    pub(super) async fn builtin(&self, name: String, args: String) -> Result<SyscallReply> {
-        self.send(|reply| Command::Builtin(name, args, reply)).await
     }
 
     async fn send<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
@@ -198,10 +185,6 @@ async fn dispatch(runtime: &ProcManager, caller: &CallerPrincipal, command: Comm
                 .await
                 .and_then(|reply| serde_json::from_str(&reply.json).map_err(host_error));
             let _ = reply.send(result);
-        }
-        #[cfg(test)]
-        Command::Builtin(name, args, reply) => {
-            let _ = reply.send(runtime.invoke_builtin(caller, None, &name, &args).await);
         }
     }
 }

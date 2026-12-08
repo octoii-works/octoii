@@ -5,7 +5,6 @@
 //! settlements, a script runs alike, as a host that replays it needs. A script stays on the thread it was started on.
 
 mod engine;
-mod typescript;
 
 use std::ffi::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -199,18 +198,6 @@ impl<'a> Script<'a> {
             unsafe { engine::engine_run(engine.as_ptr(), engine::Name::of(source), time_ms) };
         let step = script.progress_of(status);
         (script, step)
-    }
-
-    /// Erase TypeScript from a single script body, then start it at the host's clock.
-    #[must_use]
-    pub fn start_typescript(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
-        if host.limits.memory_max == 0 {
-            return Self::failed(out_of_memory());
-        }
-        match typescript::strip(source) {
-            Ok(source) => Self::start(&source, host, time_ms),
-            Err(error) => Self::failed(Progress::Threw(error)),
-        }
     }
 
     fn failed(progress: Progress) -> (Self, Progress) {
@@ -1109,22 +1096,6 @@ return values.size;
             &[],
         );
         assert_eq!(thrown(progress).name, "ReferenceError");
-    }
-
-    #[test]
-    fn typescript_erases_without_changing_source_positions() {
-        let run = |source| Script::start_typescript(source, &host(&[], Limits::default()), TIME).1;
-        assert_eq!(
-            run(
-                "type Count = number;\nconst next = (value: Count): Count => value + 1;\nreturn next(6 as Count);"
-            ),
-            Progress::Returned(Some("7".into()))
-        );
-        let syntax = thrown(run("\nenum Direction { Up }\nreturn Direction.Up;"));
-        assert_eq!(syntax.name, "SyntaxError");
-        assert!(syntax.stack.contains("script.js:2:"));
-        let error = thrown(run("const x: null = null; x.missing;"));
-        assert!(error.stack.contains("script.js:1:24"), "{error:?}");
     }
 
     #[test]

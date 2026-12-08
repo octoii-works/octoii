@@ -253,6 +253,11 @@ pub enum Syscall {
     Tool(crate::tools::ToolRequest),
     MailboxSend(crate::orchestration::ProcSendRequest),
     MailboxRead(crate::orchestration::ProcReadRequest),
+    OrchestrationSpawn {
+        session: SessionId,
+        request: Box<crate::orchestration::ProcSpawnRequest>,
+    },
+    OrchestrationStop(crate::orchestration::ProcStopRequest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -299,4 +304,6 @@ pub enum SyscallReply {
     Tool(crate::tools::ToolResponse),
     MailboxSent(crate::orchestration::ProcSendReply),
     MailboxRead(Box<crate::orchestration::ProcReadReply>),
+    OrchestrationSpawned(crate::orchestration::ProcSpawnReply),
+    OrchestrationStopped(crate::orchestration::ProcStopReply),
 }

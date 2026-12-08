@@ -64,15 +64,4 @@ impl ToolGateway {
     pub(crate) async fn search(&self, query: &str) -> Result<Value> {
         self.router.search(query.to_owned()).await
     }
-
-    #[cfg(test)]
-    pub(crate) async fn dispatch_proc_tool(
-        &self,
-        function: &str,
-        args: &str,
-    ) -> Result<octoii_protocol::syscall::SyscallReply> {
-        self.router
-            .builtin(function.to_owned(), args.to_owned())
-            .await
-    }
 }

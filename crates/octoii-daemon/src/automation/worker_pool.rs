@@ -30,6 +30,8 @@ struct Pool {
     next_worker: AtomicUsize,
     next_script: AtomicU64,
     scripts: Arc<Semaphore>,
+    #[cfg(test)]
+    start_delay: std::sync::Mutex<Option<(oneshot::Sender<()>, std::time::Duration)>>,
 }
 
 #[derive(Clone)]
@@ -75,11 +77,6 @@ pub(crate) struct ScriptUpdate {
     pub(crate) console: Vec<String>,
 }
 
-pub(crate) struct ScriptSettlement {
-    pub(crate) id: u32,
-    pub(crate) result: Result<String, String>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScriptOutcome {
     Fulfilled(String),
@@ -112,7 +109,24 @@ impl WorkerPool {
             next_worker: AtomicUsize::new(0),
             next_script: AtomicU64::new(0),
             scripts: Arc::new(Semaphore::new(MAX_SCRIPTS)),
+            #[cfg(test)]
+            start_delay: Default::default(),
         })))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delay_next_script_start(
+        &self,
+        started: oneshot::Sender<()>,
+        duration: std::time::Duration,
+    ) {
+        let previous = self
+            .0
+            .start_delay
+            .lock()
+            .expect("CodeMode worker test delay")
+            .replace((started, duration));
+        assert!(previous.is_none());
     }
 
     fn worker(&self) -> &Worker {
@@ -138,9 +152,21 @@ impl WorkerPool {
             .map_err(|_| io::Error::other("QuickJS session sequence exhausted"))?;
         let worker = self.worker().clone();
         let (send, reply) = oneshot::channel();
+        #[cfg(test)]
+        let delay = self
+            .0
+            .start_delay
+            .lock()
+            .expect("CodeMode worker test delay")
+            .take();
         worker.enqueue(move |scripts| {
             if send.is_closed() {
                 return;
+            }
+            #[cfg(test)]
+            if let Some((started, duration)) = delay {
+                let _ = started.send(());
+                std::thread::sleep(duration);
             }
             let (script, progress) = start();
             let update = finish_step(scripts, id, script, progress);
@@ -156,26 +182,6 @@ impl WorkerPool {
 }
 
 impl ScriptSession {
-    pub(crate) async fn settle(
-        self,
-        outcomes: Vec<ScriptSettlement>,
-        time_ms: i64,
-    ) -> io::Result<(Self, ScriptUpdate)> {
-        let outcomes = outcomes
-            .into_iter()
-            .map(|outcome| {
-                (
-                    outcome.id,
-                    match outcome.result {
-                        Ok(value) => ScriptOutcome::Fulfilled(value),
-                        Err(value) => ScriptOutcome::Rejected(value),
-                    },
-                )
-            })
-            .collect();
-        self.settle_outcomes(outcomes, time_ms).await
-    }
-
     pub(crate) async fn settle_outcomes(
         self,
         outcomes: Vec<(u32, ScriptOutcome)>,
@@ -256,10 +262,10 @@ mod tests {
 
     fn awaiting_tool() -> (Script<'static>, Progress) {
         Script::start(
-            "const value = await tools.proc.wait({}); console.log(value); return value;",
+            "const value = await tools.session.list({}); console.log(value); return value;",
             &Host {
                 namespace: "tools",
-                functions: &["proc.wait"],
+                functions: &["session.list"],
                 limits: Limits {
                     memory_max: 4 << 20,
                     steps_max: 100_000,
@@ -271,15 +277,12 @@ mod tests {
         )
     }
 
-    fn settlement(progress: Progress, value: i32) -> Vec<ScriptSettlement> {
+    fn settlement(progress: Progress, value: i32) -> Vec<(u32, ScriptOutcome)> {
         let Progress::Waiting(calls) = progress else {
             panic!("script did not suspend at its tool call");
         };
         assert_eq!(calls.len(), 1);
-        vec![ScriptSettlement {
-            id: calls[0].id,
-            result: Ok(value.to_string()),
-        }]
+        vec![(calls[0].id, ScriptOutcome::Fulfilled(value.to_string()))]
     }
 
     #[tokio::test]
@@ -309,13 +312,13 @@ mod tests {
             let (second, second_update) = second.unwrap();
             let (nested, nested_update) = pool.start_script(awaiting_tool).await.unwrap();
             let (_, nested_done) = nested
-                .settle(settlement(nested_update.progress, 3), 0)
+                .settle_outcomes(settlement(nested_update.progress, 3), 0)
                 .await
                 .unwrap();
             assert_eq!(nested_done.progress, Progress::Returned(Some("3".into())));
             let (first, second) = tokio::join!(
-                first.settle(settlement(first_update.progress, 1), 0),
-                second.settle(settlement(second_update.progress, 2), 0),
+                first.settle_outcomes(settlement(first_update.progress, 1), 0),
+                second.settle_outcomes(settlement(second_update.progress, 2), 0),
             );
             for ((_, update), value) in [(first.unwrap(), "1"), (second.unwrap(), "2")] {
                 assert_eq!(update.progress, Progress::Returned(Some(value.into())));
@@ -338,7 +341,7 @@ mod tests {
                 let _ = blocked.blocking_recv();
             })
             .unwrap();
-        let mut advance = Box::pin(script.settle(settlement(update.progress, 1), 0));
+        let mut advance = Box::pin(script.settle_outcomes(settlement(update.progress, 1), 0));
         tokio::select! {
             biased;
             _ = &mut advance => panic!("settlement completed while the worker was blocked"),

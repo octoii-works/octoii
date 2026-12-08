@@ -292,6 +292,83 @@ fn workspace_review_is_exact_durable_and_defaults_to_pending() {
 }
 
 #[test]
+fn removed_shortcuts_invalidate_workspace_actions_and_require_fresh_review() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(None).await;
+        let workspace = fixture.scope();
+        fs::write(&fixture.repo, ACTIONS).unwrap();
+        let checked = fixture
+            .config(ConfigRequest::Check { workspace })
+            .await
+            .unwrap();
+        let digest = checked.pending.as_ref().unwrap().digest;
+        let approved = fixture
+            .config(ConfigRequest::ApproveWorkspace {
+                workspace: fixture.workspace,
+                digest,
+            })
+            .await
+            .unwrap();
+        assert!(approved.pending.is_none());
+        assert!(approved.effective_json.contains("/bin/true"));
+
+        let edited = format!("// Updated workspace declaration\n{ACTIONS}");
+        let retired = edited.replacen('{', r#"{"shortcuts":[],"#, 1);
+        fs::write(&fixture.repo, &retired).unwrap();
+        assert!(matches!(
+            fixture.config(ConfigRequest::Check { workspace }).await,
+            Err(DaemonError::Gate(GateError::InvalidRequest(_)))
+        ));
+        assert!(matches!(
+            fixture
+                .config(ConfigRequest::ApproveWorkspace {
+                    workspace: fixture.workspace,
+                    digest
+                })
+                .await,
+            Err(DaemonError::Gate(GateError::InvalidRequest(_)))
+        ));
+        let projection = fixture
+            .config(ConfigRequest::Get { workspace })
+            .await
+            .unwrap();
+        assert!(!projection.effective_json.contains("/bin/true"));
+        assert!(projection.effective_json.contains("read_only"));
+        let state = &fixture.runtime.state;
+        let scope = state.kernel.workspace(fixture.workspace).unwrap();
+        assert!(
+            state
+                .config
+                .active_actions(&state.kernel, &state.store, Some(&scope))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&fixture.repo).unwrap(), retired);
+
+        fs::write(&fixture.repo, &edited).unwrap();
+        let fresh = fixture
+            .config(ConfigRequest::Reload { workspace })
+            .await
+            .unwrap();
+        let review = fresh.pending.as_ref().unwrap();
+        assert_ne!(review.digest, digest);
+        assert!(!fresh.effective_json.contains("/bin/true"));
+        assert!(review.candidate_json.contains("/bin/true"));
+        assert_eq!(
+            fixture
+                .runtime
+                .store
+                .workspace_config_approval(fixture.workspace)
+                .await
+                .unwrap()
+                .unwrap()
+                .digest,
+            digest
+        );
+    });
+}
+
+#[test]
 fn escaped_and_escalating_candidates_cannot_replace_last_known_good() {
     run_native_fixture(|| async {
         let fixture = Fixture::open(Some(
@@ -537,15 +614,9 @@ fn tighter_child_policy_limits_existing_parents_and_cannot_be_raced() {
             .await
             .unwrap();
         let commands = fixture.runtime.start_tool_commands().await.unwrap();
-        let spec = serde_json::to_string(&SpawnRequest {
-            driver: DriverKind::Builtin,
-            kind: ProcKind::Agent,
-            ..Default::default()
-        })
-        .unwrap();
+        let target = serde_json::json!({"Exact": instance});
         let code = format!(
-            "await tools.proc.spawn({{spec:{spec}}}); await tools.proc.read({{target:'{}'}}); return 'approved-resume';",
-            parent.id
+            "await tools.proc.spawn({{brief:{{text:'Review this workspace'}}}}); await tools.proc.read({{target:{target}}}); return 'approved-resume';"
         );
         let SyscallReply::ToolValue { json } = fixture
             .runtime
@@ -588,6 +659,30 @@ fn tighter_child_policy_limits_existing_parents_and_cannot_be_raced() {
         };
         assert!(review.text.contains("proc.read"));
         assert!(matches!(
+            fixture
+                .runtime
+                .call(
+                    &principal,
+                    Syscall::DecideApproval {
+                        ticket: ticket.into(),
+                        approved: true,
+                        review_digest: review.ticket.review_digest(),
+                    },
+                )
+                .await,
+            Err(DaemonError::Gate(GateError::Unauthorized))
+        ));
+        assert!(
+            fixture
+                .runtime
+                .store
+                .code_mode_journal(fixture.session, parent.id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        assert!(matches!(
             human(
                 &fixture.runtime,
                 Syscall::DecideApproval {
@@ -617,8 +712,7 @@ fn tighter_child_policy_limits_existing_parents_and_cannot_be_raced() {
                 if summary.contains("approved-resume"))));
 
         let code = format!(
-            "try {{ await tools.proc.read({{target:'{}'}}); }} catch (error) {{ return [error.name, error.status, error.effect_id]; }} return 'unexpected-redispatch';",
-            parent.id,
+            "try {{ await tools.proc.read({{target:{target}}}); }} catch (error) {{ return [error.name, error.status, error.effect_id]; }} return 'unexpected-redispatch';"
         );
         let SyscallReply::ToolValue { json } = fixture
             .runtime

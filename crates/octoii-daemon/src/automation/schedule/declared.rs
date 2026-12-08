@@ -253,7 +253,7 @@ impl ExecContext {
         if allowed {
             // The occurrence and exact Proc are durable before launch.
             let outcome = self.execute_scheduled_spawn(&row, *spec, now).await;
-            self.record_schedule_action(row, outcome, now).await?;
+            self.record_scheduled_spawn(row, outcome, now).await?;
         }
         Ok(())
     }

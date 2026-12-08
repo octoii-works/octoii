@@ -439,7 +439,7 @@ fn identity(id: WorktreeIdentity) -> WorkspaceIdentity {
     }
 }
 
-fn branch(instance: ProcInstance) -> String {
+pub(crate) fn branch(instance: ProcInstance) -> String {
     format!(
         "octoii/wt/{}-{}",
         &instance.proc_id.to_string()[..16],

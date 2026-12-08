@@ -45,9 +45,9 @@ Driver adapters use the Proc’s own context handoff and leave provider configur
 
 `octoii schedule list --json` shows Session tasks and recent runs. Pass a specification file to `octoii schedule create`, or use `-` to read it from stdin. `pause`, `resume`, `run`, `history`, and `rm` take the schedule ID and `--session`. The `--grant-schedule` launch flag authorizes the Agent to request schedules. A periodic Agent schedule requires root Proc depth, at least 60 seconds between runs, and a bounded run budget or expiry. `octoii schedule webhook` accepts a signed envelope bound to the exact task. The scheduler deduplicates authenticated events and keeps the payload digest out of the task’s executable input.
 
-The local resident executes schedules under the source workspace’s authority. Recurring human-owned Spawn tasks and Script tasks that launch a Proc reuse a dedicated Session. Agent-owned tasks retain their source Session and ancestry. A Notify run records its receipt in the source Session. Remote placement requires an enrolled scheduler authority.
+The local resident executes schedules under the source workspace’s authority. Recurring human-owned Spawn tasks reuse a dedicated Session. Agent-owned tasks retain their source Session and ancestry. A Notify run records its receipt in the source Session. Remote placement requires an enrolled scheduler authority.
 
-A scheduled TypeScript preflight can call `tools.proc.status` with an exact local Proc instance in the source Session. It can return quietly or call `tools.proc.spawn` once. Quiet runs record history without creating a Session or raising a notification.
+Wake tasks submit input to the target Proc Mailbox. Declared triggers dispatch standard Procs through the same scheduler.
 
 ToolGateway routes calls from all providers through the resident ExecRouter and the same authorization gates. Each CodeMode invocation uses a fresh, bounded VM.
 

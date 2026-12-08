@@ -1,9 +1,9 @@
 //! Structured mailbox routing and turn admission.
 
 use octoii_core::{
-    CallerPrincipal, DispatchId, EnvelopeKind, EnvelopeSender, Gate, GateError, MailboxEnvelope,
-    Operation, ProcHost, ProcInstance, ProcRecord, ProcState, ProcTarget, SendReceipt, SessionId,
-    SystemEvent, schedule::ScheduleId,
+    ArtifactLink, CallerPrincipal, DispatchId, EnvelopeKind, EnvelopeSender, Gate, GateError,
+    MailboxEnvelope, Operation, ProcHost, ProcInstance, ProcRecord, ProcState, ProcTarget,
+    SendReceipt, SessionId, SystemEvent, schedule::ScheduleId,
 };
 use octoii_protocol::{
     orchestration::{
@@ -69,6 +69,36 @@ impl ExecContext {
         Ok(found)
     }
 
+    pub(super) async fn authorize_mailbox_artifacts(
+        &self,
+        principal: &CallerPrincipal,
+        session: SessionId,
+        artifacts: &[ArtifactLink],
+    ) -> Result<()> {
+        if !artifacts.is_empty() {
+            self.kernel.authorize(
+                principal,
+                Operation::ReadArtifact(session),
+                self.clock.now_ms(),
+            )?;
+            for artifact in artifacts {
+                let manifest = self
+                    .store
+                    .artifact_manifest(session, artifact.content.digest, false)
+                    .await?;
+                if manifest.is_none_or(|manifest| manifest.pointer != artifact.content) {
+                    return Err(GateError::Unauthorized.into());
+                }
+            }
+            self.kernel.authorize(
+                principal,
+                Operation::ReadArtifact(session),
+                self.clock.now_ms(),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn post_mailbox(
         &self,
         principal: &CallerPrincipal,
@@ -92,30 +122,18 @@ impl ExecContext {
             .collect();
         self.workspace_policy(&workspace)?
             .check_tool("proc.send", &paths)?;
-        if let Some(claims) = principal.proc_claims() {
-            let source = self.policy_workspace(claims.session)?;
-            if source.id != workspace.id {
-                self.ensure_policy_workspace(&source).await?;
-                self.workspace_policy(&source)?
-                    .check_tool("proc.send", &paths)?;
-            }
+        let source = principal
+            .proc_claims()
+            .map(|claims| self.policy_workspace(claims.session))
+            .transpose()?
+            .filter(|source| source.id != workspace.id);
+        if let Some(source) = &source {
+            self.ensure_policy_workspace(source).await?;
+            self.workspace_policy(source)?
+                .check_tool("proc.send", &paths)?;
         }
-        if !request.artifacts.is_empty() {
-            self.kernel.authorize(
-                principal,
-                Operation::ReadArtifact(session),
-                self.clock.now_ms(),
-            )?;
-            for artifact in &request.artifacts {
-                let manifest = self
-                    .store
-                    .artifact_manifest(session, artifact.content.digest, false)
-                    .await?;
-                if manifest.is_none_or(|manifest| manifest.pointer != artifact.content) {
-                    return Err(GateError::Unauthorized.into());
-                }
-            }
-        }
+        self.authorize_mailbox_artifacts(principal, session, &request.artifacts)
+            .await?;
         if self.delivery_target(target)? != session {
             return Err(GateError::StaleInstance.into());
         }
@@ -124,6 +142,10 @@ impl ExecContext {
         })?;
         self.workspace_policy(&workspace)?
             .check_tool("proc.send", &paths)?;
+        if let Some(source) = &source {
+            self.workspace_policy(source)?
+                .check_tool("proc.send", &paths)?;
+        }
         self.ensure_session_writer(session)?;
         let spoken = principal.proc_claims().and_then(|claims| {
             let actor = self.kernel.proc(claims.instance).ok()?;
@@ -506,14 +528,23 @@ impl ProcManager {
             .map_err(|error| GateError::InvalidRequest(error.to_string()))?;
         let state = self.state.clone();
         let now = self.now();
-        let instance = match &request.target {
-            ProcTarget::Exact(instance) => *instance,
-            ProcTarget::Ref(reference) => {
-                state.resolve(principal, reference, Operation::ReadProc, now)?
-            }
-        };
-        self.kernel
-            .authorize(principal, Operation::ReadProc(instance), now)?;
+        let instance = state.resolve_orchestration_target(
+            principal,
+            &request.target,
+            Operation::ReadProc,
+            now,
+        )?;
+        if let ProcTarget::Ref(reference) = &request.target {
+            state
+                .check_proc_policy(
+                    principal,
+                    instance,
+                    Operation::ReadProc(instance),
+                    "proc.read",
+                    &[&reference.handle],
+                )
+                .await?;
+        }
         let proc = self.kernel.proc(instance)?;
         let history_lines = usize::from(request.tail_lines.unwrap_or(24));
         let target = octoii_core::ProcRef {

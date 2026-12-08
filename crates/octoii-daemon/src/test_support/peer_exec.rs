@@ -803,29 +803,45 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
             proc.instance(),
         ));
     }
-    let gateway = runtime.tool_gateway(CallerPrincipal::human_root()).await;
     for (target, instance) in &commands {
-        let address = format!("vps/{}", target.handle);
-        let args = serde_json::json!({"target": address}).to_string();
-        let read = gateway
-            .dispatch_proc_tool("proc.read", &args)
-            .await
-            .unwrap();
+        let read = call(
+            runtime,
+            Syscall::Read {
+                target: target.clone(),
+                since: None,
+                history_lines: 0,
+            },
+        )
+        .await;
         if *instance == commands[0].1 {
             assert!(matches!(read, SyscallReply::Pipe(_)));
         } else {
             assert!(matches!(read, SyscallReply::Terminal(_)));
-            let input = serde_json::json!({"target": address, "text": "test input"});
             assert!(matches!(
-                gateway
-                    .dispatch_proc_tool("proc.send", &input.to_string())
-                    .await
-                    .unwrap(),
+                call(
+                    runtime,
+                    Syscall::Send {
+                        target: octoii_core::ProcTarget::Ref(target.clone()),
+                        text: "test input".into(),
+                        artifacts: Vec::new(),
+                        fresh: false,
+                        wait: false,
+                    }
+                )
+                .await,
                 SyscallReply::Sent(octoii_core::SendReceipt::Written)
             ));
         }
-        let stop = || gateway.dispatch_proc_tool("proc.stop", &args);
-        let SyscallReply::Stopped(stopped) = stop().await.unwrap() else {
+        let stop = || {
+            call(
+                runtime,
+                Syscall::Stop {
+                    target: target.clone(),
+                    cascade: octoii_core::Cascade::No,
+                },
+            )
+        };
+        let SyscallReply::Stopped(stopped) = stop().await else {
             panic!("expected a stop receipt")
         };
         assert_eq!(stopped, [*instance]);
@@ -833,7 +849,7 @@ async fn verify_pipe_and_pty_stop(runtime: &ProcManager, session: SessionId, che
             get(runtime, target.clone()).await.state,
             ProcState::Exited { code: None }
         );
-        let SyscallReply::Stopped(again) = stop().await.unwrap() else {
+        let SyscallReply::Stopped(again) = stop().await else {
             panic!("expected terminal retry state")
         };
         assert!(again.is_empty());

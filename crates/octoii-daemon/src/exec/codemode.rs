@@ -17,8 +17,8 @@ use crate::{
     error::DaemonError,
     kernel_auth::config_policy::ApprovedTool,
     store::codemode::{
-        CodeModeJournal, CodeOutcome, IntentState, MAX_SETTLEMENT, MAX_SOURCE, RecordedCall,
-        SettlementBatch, ToolApproval,
+        CodeModeJournal, CodeOutcome, IntentState, MAX_MAILBOX_ARGUMENTS, MAX_SETTLEMENT,
+        MAX_SOURCE, RecordedCall, SettlementBatch, ToolApproval,
     },
 };
 
@@ -56,7 +56,26 @@ impl ProcManager {
         caller: &CallerPrincipal,
         source: String,
     ) -> Result<Value> {
-        if source.is_empty() || source.len() > MAX_SOURCE {
+        self.execute_bounded_code(caller, source, MAX_SOURCE).await
+    }
+
+    pub(super) async fn execute_tool_call_code(
+        &self,
+        caller: &CallerPrincipal,
+        source: String,
+    ) -> Result<Value> {
+        // The only caller builds a fixed invocation around checked JSON.
+        self.execute_bounded_code(caller, source, 2 * MAX_MAILBOX_ARGUMENTS + 1024)
+            .await
+    }
+
+    async fn execute_bounded_code(
+        &self,
+        caller: &CallerPrincipal,
+        source: String,
+        source_limit: usize,
+    ) -> Result<Value> {
+        if source.is_empty() || source.len() > source_limit {
             return Err(GateError::InvalidRequest(
                 "script is empty or exceeds its input budget".into(),
             )
@@ -404,13 +423,9 @@ impl ProcManager {
                             ));
                             None
                         }
-                        Ok(Some(ApprovalChoice::Approve)) => Some(Some((
-                            ApprovedTool {
-                                name: intent.call.function.clone(),
-                                policy_digest: *policy_digest,
-                            },
-                            *target_digest,
-                        ))),
+                        Ok(Some(ApprovalChoice::Approve)) => {
+                            Some(Some((*policy_digest, *target_digest)))
+                        }
                         Ok(Some(ApprovalChoice::Deny))
                         | Err(DaemonError::Gate(GateError::Expired)) => {
                             staged.waiting[index].state =
@@ -443,12 +458,7 @@ impl ProcManager {
                             Ok(target) => {
                                 let result = self
                                     .run_recorded_call(
-                                        journal,
-                                        caller,
-                                        catalog,
-                                        &call,
-                                        approval.clone(),
-                                        target,
+                                        journal, caller, catalog, &call, approval, target,
                                     )
                                     .await;
                                 let confirmed = self
@@ -468,8 +478,8 @@ impl ProcManager {
                 && tool == &call.function
                 && let Some(target) = target
             {
-                let policy = self
-                    .tool_policy_digest(caller, journal.claims.session, tool)
+                let (_, policy) = self
+                    .tool_policy_fence(caller, journal.claims.session, &call)
                     .await?;
                 *journal = self
                     .store
@@ -519,21 +529,24 @@ impl ProcManager {
         caller: &CallerPrincipal,
         catalog: &Catalog,
         call: &RecordedCall,
-        approval: Option<(ApprovedTool, [u8; 32])>,
+        approval: Option<([u8; 32], [u8; 32])>,
         target: [u8; 32],
     ) -> Result<String> {
         self.code_principal(journal)?;
-        let approval = if let Some((approved, expected)) = approval {
-            if expected != target
-                || self
-                    .tool_policy_digest(caller, journal.claims.session, &call.function)
-                    .await?
-                    != approved.policy_digest
-                || self.tool_target_digest(caller, journal.claims.session, call)? != expected
+        let approval = if let Some((expected_policy, expected_target)) = approval {
+            let (policies, policy) = self
+                .tool_policy_fence(caller, journal.claims.session, call)
+                .await?;
+            if expected_target != target
+                || expected_policy != policy
+                || self.tool_target_digest(caller, journal.claims.session, call)? != expected_target
             {
                 return Err(GateError::StaleWorkspace.into());
             }
-            Some(approved)
+            Some(ApprovedTool {
+                name: call.function.clone(),
+                policies,
+            })
         } else {
             None
         };

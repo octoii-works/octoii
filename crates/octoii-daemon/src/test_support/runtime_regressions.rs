@@ -1,10 +1,4 @@
 use crate::error::DaemonError;
-use octoii_core::{
-    AccessMode, ProcIsolation,
-    schedule::{
-        SchedulePolicy, ScheduleReply, ScheduleRequest, ScheduleSpec, ScheduleTarget, Trigger,
-    },
-};
 use octoii_storage::{FenceState, HlcTimestamp, StoreError};
 use tokio::sync::oneshot;
 
@@ -16,10 +10,12 @@ use crate::{
     },
     store::ProcCredentialRecord,
 };
+use octoii_client::client::OctoiiClient;
 use octoii_core::*;
 use octoii_protocol::{
     rpc::RpcCredential,
     syscall::{Syscall, SyscallReply},
+    tools::ToolRequest,
 };
 use std::{rc::Rc, time::Duration};
 use tokio::sync::watch;
@@ -115,8 +111,13 @@ async fn fixture_server(
 }
 
 async fn assert_list_latency(runtime: &Rc<ProcManager>, host: [u8; 32]) {
-    const SAMPLES: usize = 100;
     let (client, server) = fixture_server(runtime, host).await;
+    assert_client_list_latency(&client).await;
+    server.abort();
+}
+
+async fn assert_client_list_latency(client: &OctoiiClient) {
+    const SAMPLES: usize = 100;
     let mut samples = Vec::with_capacity(SAMPLES);
     for _ in 0..SAMPLES {
         let start = std::time::Instant::now();
@@ -130,7 +131,6 @@ async fn assert_list_latency(runtime: &Rc<ProcManager>, host: [u8; 32]) {
         samples.push(start.elapsed());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    server.abort();
     samples.sort_unstable();
     assert!(
         samples[98] < Duration::from_millis(50),
@@ -357,67 +357,64 @@ fn assert_stopped_worktree_start(overlap: bool) {
 }
 
 #[test]
-fn scheduled_quickjs_worker_does_not_block_rpc() {
+fn durable_codemode_worker_does_not_block_rpc() {
     crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
-        let session = new_session(&runtime, workspace, "QuickJS latency").await;
-        let SyscallReply::Schedule(ScheduleReply::Item(schedule)) = call(
-            &runtime,
-            Syscall::Schedule {
-                request: ScheduleRequest::Create {
-                    schedule: ScheduleSpec {
-                        session,
-                        title: "Slow VM fixture".into(),
-                        host: None,
-                        trigger: Trigger::Once {
-                            at_ms: runtime.now() + 60_000,
-                        },
-                        target: ScheduleTarget::Script {
-                            source: "return 42;".into(),
-                        },
-                        policy: SchedulePolicy::default(),
-                    },
-                },
-            },
-        )
-        .await
-        .unwrap() else {
-            panic!("expected Schedule")
-        };
+        let session = new_session(&runtime, workspace, "CodeMode latency").await;
+        let (instance, token, registration) =
+            pending_native_bearer(&runtime, session, 60_000).await;
+        let mut state = runtime.state.clone();
+        publish_native_start(&mut state, instance, runtime.now()).await;
+        state.activate_bearer(&registration).unwrap();
         let (started, slow) = oneshot::channel();
-        runtime
-            .state
-            .clone()
+        state
             .automation
-            .schedule_vm_delay
-            .replace(Some((started, Duration::from_secs(2))));
-        let caller = runtime.clone();
+            .workers
+            .delay_next_script_start(started, Duration::from_secs(2));
+        let (host_client, server) = fixture_server(&runtime, host).await;
+        let proc_client = OctoiiClient::new(runtime.socket.clone(), RpcCredential::Proc(token));
         let running = tokio::task::spawn_local(async move {
-            call(
-                &caller,
-                Syscall::Schedule {
-                    request: ScheduleRequest::Run {
-                        session,
-                        id: schedule.schedule.id,
-                    },
-                },
-            )
-            .await
+            proc_client
+                .tool(ToolRequest::Run {
+                    session: None,
+                    tool: "session.list".parse().unwrap(),
+                    arguments_json: "{}".into(),
+                })
+                .await
         });
         tokio::time::timeout(Duration::from_secs(1), slow)
             .await
             .unwrap()
             .unwrap();
-        assert_list_latency(&runtime, host).await;
-        assert!(!running.is_finished());
-        let SyscallReply::Schedule(ScheduleReply::Item(item)) = running.await.unwrap().unwrap()
-        else {
-            panic!("expected Schedule run");
-        };
-        assert_eq!(
-            item.recent[0].status,
-            octoii_core::schedule::ScheduleRunStatus::Done
+        assert!(
+            runtime
+                .store
+                .code_mode_journal(session, instance.proc_id)
+                .await
+                .unwrap()
+                .is_some()
         );
+        assert_client_list_latency(&host_client).await;
+        assert!(!running.is_finished());
+
+        let result = running.await.unwrap().unwrap();
+        let expected = serde_json::to_value(SyscallReply::Sessions(vec![
+            runtime.kernel.session(session).unwrap(),
+        ]))
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&result.json).unwrap(),
+            expected
+        );
+        assert!(
+            runtime
+                .store
+                .code_mode_journal(session, instance.proc_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
     });
 }
 
@@ -1212,7 +1209,7 @@ fn cancelling_native_spawn_revokes_pending_bearer_without_the_manager_lock() {
 #[test]
 fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice() {
     use octoii_core::{CallerPrincipal, Capability, EnvelopeSender};
-    use octoii_protocol::orchestration::{ProcReadRequest, ProcSendRequest};
+    use octoii_protocol::orchestration::{ProcReadReply, ProcSendReply};
 
     crate::test_support::hub::run_native_fixture(|| async {
         let directory = tempfile::tempdir().unwrap();
@@ -1316,21 +1313,19 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
                 )
                 .is_err()
         );
-        let SyscallReply::MailboxSent(accepted) = runtime
-            .call(
+        let target_arg = serde_json::json!({"Exact":target.instance()});
+        let accepted: ProcSendReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
                 &caller,
-                Syscall::MailboxSend(ProcSendRequest {
-                    target: ProcTarget::Exact(target.instance()),
-                    body: "cross-workspace review".into(),
-                    artifacts: Vec::new(),
-                    steer: true,
+                "proc.send",
+                serde_json::json!({
+                    "target":target_arg, "body":"cross-workspace review", "steer":true,
                 }),
             )
-            .await
-            .unwrap()
-        else {
-            panic!("expected mailbox acceptance");
-        };
+            .await,
+        )
+        .unwrap();
         let queued = runtime
             .store
             .pending_mailbox(destination, target.instance())
@@ -1340,6 +1335,95 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
         assert_eq!(queued[0].seq, accepted.seq);
         assert_eq!(queued[0].from, EnvelopeSender::Proc(parent.instance()));
         assert!(!accepted.steered);
+
+        let long_body = "é".repeat(octoii_protocol::orchestration::MAX_SEND_BODY_BYTES / 2);
+        let oversized: ProcSendReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
+                &caller,
+                "proc.send",
+                serde_json::json!({"target":target_arg,"body":long_body}),
+            )
+            .await,
+        )
+        .unwrap();
+        let queued = runtime
+            .store
+            .pending_mailbox(destination, target.instance())
+            .await
+            .unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[1].seq, oversized.seq);
+        assert!(long_body.starts_with(&queued[1].body));
+        let artifact = &queued[1].artifacts[0];
+        assert_eq!(artifact.session_id, destination);
+        assert!(artifact.content.matches_bytes(long_body.as_bytes()));
+
+        let repo_config = other_checkout.path().join(".octoii");
+        std::fs::create_dir(&repo_config).unwrap();
+        std::fs::write(
+            repo_config.join("octoii.jsonc"),
+            r#"{"version":1,"policy":{"require_approval":[{"tool":"proc.send"}]}}"#,
+        )
+        .unwrap();
+        call(
+            &runtime,
+            Syscall::Config(octoii_protocol::config_rpc::ConfigRequest::Reload {
+                workspace: Some(other.id),
+            }),
+        )
+        .await
+        .unwrap();
+        let suspended = run_orchestration_tool(
+            &runtime,
+            &caller,
+            "proc.send",
+            serde_json::json!({
+                "target":target_arg, "body":"approved cross-workspace follow-up",
+            }),
+        )
+        .await;
+        assert_eq!(suspended["status"], "suspended");
+        assert_eq!(
+            runtime
+                .store
+                .pending_mailbox(destination, target.instance())
+                .await
+                .unwrap(),
+            queued
+        );
+        let ticket = suspended["tickets"][0].as_str().unwrap().to_owned();
+        let SyscallReply::ApprovalReview(review) = call(
+            &runtime,
+            Syscall::ReviewApproval {
+                ticket: ticket.clone(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected mailbox approval")
+        };
+        assert!(matches!(
+            call(
+                &runtime,
+                Syscall::DecideApproval {
+                    ticket,
+                    approved: true,
+                    review_digest: review.ticket.review_digest(),
+                }
+            )
+            .await
+            .unwrap(),
+            SyscallReply::Ack
+        ));
+        let approved = runtime
+            .store
+            .pending_mailbox(destination, target.instance())
+            .await
+            .unwrap();
+        assert_eq!(approved.len(), 3);
+        assert_eq!(approved[2].body, "approved cross-workspace follow-up");
+        assert_eq!(approved[2].from, EnvelopeSender::Proc(parent.instance()));
 
         let SyscallReply::Spawned(child) = runtime
             .call(
@@ -1370,20 +1454,18 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
             )
             .await
             .unwrap();
-        let SyscallReply::MailboxRead(read) = runtime
-            .call(
+        let read: ProcReadReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
                 &caller,
-                Syscall::MailboxRead(ProcReadRequest {
-                    target: ProcTarget::Exact(child.instance()),
-                    include_mailbox: false,
-                    tail_lines: Some(10),
+                "proc.read",
+                serde_json::json!({
+                    "target":{"Exact":child.instance()}, "tail_lines":10,
                 }),
             )
-            .await
-            .unwrap()
-        else {
-            panic!("expected child result");
-        };
+            .await,
+        )
+        .unwrap();
         assert_eq!(read.process.state, ProcState::Exited { code: Some(0) });
         assert!(
             runtime
@@ -1402,21 +1484,28 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
                 .unwrap()
                 .is_empty()
         );
-        let SyscallReply::Spawned(reusable) = runtime
-            .call(
-                &caller,
-                Syscall::Spawn {
-                    session: home,
-                    spec: builtin(),
-                },
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("expected reusable child");
-        };
+        let mut parallel = Vec::new();
+        for _ in 0..2 {
+            let SyscallReply::Spawned(reusable) = runtime
+                .call(
+                    &caller,
+                    Syscall::Spawn {
+                        session: home,
+                        spec: builtin(),
+                    },
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected reusable child")
+            };
+            parallel.push(reusable.instance());
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
-            while runtime.kernel.proc(reusable.instance()).unwrap().state != ProcState::Idle {
+            while parallel
+                .iter()
+                .any(|&child| runtime.kernel.proc(child).unwrap().state != ProcState::Idle)
+            {
                 runtime.tick().await;
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1424,26 +1513,39 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
         .await
         .unwrap();
         let now = runtime.now();
+        let pending = parallel.iter().map(|child| child.proc_id).collect();
         let (_, parked) = state
             .kernel
-            .stage(|tx| tx.park_waiting(parent.instance(), [reusable.id].into(), now))
+            .stage(|tx| tx.park_waiting(parent.instance(), pending, now))
             .unwrap();
         state.publish(parked).await.unwrap();
-        let (_, settled) = state
-            .kernel
-            .stage(|tx| {
-                tx.transition(reusable.instance(), ProcState::Running, now)?;
-                tx.record_settled_turn(
-                    reusable.instance(),
-                    SettledTurn {
-                        dispatch: DispatchId([41; 16]),
-                        notified_parent: false,
-                    },
-                )?;
-                tx.transition(reusable.instance(), ProcState::Idle, now)
-            })
-            .unwrap();
-        state.publish(settled).await.unwrap();
+        for (index, &child) in parallel.iter().enumerate() {
+            let (_, settled) = state
+                .kernel
+                .stage(|tx| {
+                    tx.transition(child, ProcState::Running, now)?;
+                    tx.record_settled_turn(
+                        child,
+                        SettledTurn {
+                            dispatch: DispatchId([41 + index as u8; 16]),
+                            notified_parent: false,
+                        },
+                    )?;
+                    tx.transition(child, ProcState::Idle, now)
+                })
+                .unwrap();
+            state.publish(settled).await.unwrap();
+            if index == 0 {
+                for _ in 0..3 {
+                    runtime.tick().await;
+                }
+                assert!(matches!(
+                    runtime.kernel.proc(parent.instance()).unwrap().state,
+                    ProcState::Waiting { .. }
+                ));
+                assert!(transport.requests.lock().unwrap().is_empty());
+            }
+        }
         tokio::time::timeout(Duration::from_secs(5), async {
             while transport.requests.lock().unwrap().is_empty() {
                 runtime.tick().await;
@@ -1452,10 +1554,9 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
         })
         .await
         .unwrap();
-        assert_eq!(
-            runtime.kernel.proc(reusable.instance()).unwrap().state,
-            ProcState::Idle
-        );
+        for &child in &parallel {
+            assert_eq!(runtime.kernel.proc(child).unwrap().state, ProcState::Idle);
+        }
         assert!(
             runtime
                 .store
@@ -1467,8 +1568,215 @@ fn authenticated_mailbox_send_crosses_workspaces_and_read_consumes_child_notice(
         {
             let requests = transport.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
-            assert!(String::from_utf8_lossy(requests[0].body()).contains("child_settled"));
+            let prompt = String::from_utf8_lossy(requests[0].body());
+            assert_eq!(prompt.matches("child_settled").count(), 2);
+            for child in parallel {
+                assert!(prompt.contains(&child.proc_id.to_string()));
+            }
         }
+        runtime.shutdown_store().await.unwrap();
+    });
+}
+
+async fn run_orchestration_tool(
+    runtime: &ProcManager,
+    caller: &CallerPrincipal,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    use octoii_protocol::tools::ToolRequest;
+    let reply = runtime
+        .call(
+            caller,
+            Syscall::Tool(ToolRequest::Run {
+                session: None,
+                tool: tool.parse().unwrap(),
+                arguments_json: arguments.to_string(),
+            }),
+        )
+        .await
+        .unwrap();
+    let SyscallReply::Tool(reply) = reply else {
+        panic!("expected typed tool reply")
+    };
+    serde_json::from_str(&reply.json).unwrap()
+}
+
+#[test]
+fn typed_orchestration_charges_the_tree_and_cannot_stop_an_elevated_child() {
+    use octoii_core::{BlockReason, Capability, ProcBudget, WorkMode};
+    use octoii_protocol::orchestration::{ProcSpawnReply, ProcStopReply};
+    use serde_json::json;
+
+    crate::test_support::hub::run_native_fixture(|| async {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
+        let (models, model, transport) = mailbox_models();
+        let runtime = Rc::new(
+            ProcManager::open(
+                &profile,
+                directory.path().join("budget.sock"),
+                Some((models, model.clone())),
+            )
+            .await
+            .unwrap(),
+        );
+        let SyscallReply::Workspace(workspace) = call(
+            &runtime,
+            Syscall::WorkspaceRegister {
+                path: workspace.path().to_owned(),
+                id: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Workspace")
+        };
+        let session = new_session(&runtime, workspace.id, "tree budget").await;
+        let SyscallReply::Spawned(parent) = call(
+            &runtime,
+            Syscall::Spawn {
+                session,
+                spec: SpawnRequest {
+                    budget: Some(ProcBudget {
+                        max_turns: 1,
+                        ..ProcBudget::default()
+                    }),
+                    access_mode: AccessMode::Ask,
+                    granted_caps: [Capability::Spawn, Capability::KillProcess].into(),
+                    ..builtin()
+                },
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected parent")
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime.kernel.proc(parent.instance()).unwrap().state != ProcState::Idle {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let commands = runtime.start_tool_commands().await.unwrap();
+        let caller = CallerPrincipal::from_proc_claims(
+            runtime
+                .kernel
+                .proc_claims(parent.instance(), runtime.now() + 60_000)
+                .unwrap(),
+        );
+        let first: ProcSpawnReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
+                &caller,
+                "proc.spawn",
+                json!({"brief":{"text":"Review the first shard"},"model":model}),
+            )
+            .await,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while runtime
+                .kernel
+                .policy(parent.instance())
+                .unwrap()
+                .usage
+                .turns
+                != 1
+                || runtime.kernel.proc(first.instance).unwrap().state != ProcState::Idle
+            {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let second: ProcSpawnReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
+                &caller,
+                "proc.spawn",
+                json!({"brief":{"text":"Review the second shard"}}),
+            )
+            .await,
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                runtime.kernel.proc(second.instance).unwrap().state,
+                ProcState::Blocked {
+                    reason: BlockReason::Budget { .. },
+                    ..
+                }
+            ) {
+                runtime.tick().await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+        assert_eq!(
+            runtime
+                .kernel
+                .policy(parent.instance())
+                .unwrap()
+                .usage
+                .turns,
+            1
+        );
+        assert_eq!(
+            runtime.kernel.policy(second.instance).unwrap().usage.turns,
+            0
+        );
+
+        call(
+            &runtime,
+            Syscall::ConfigureExact {
+                target: first.instance,
+                work_mode: WorkMode::Execute,
+                access_mode: AccessMode::Full,
+            },
+        )
+        .await
+        .unwrap();
+        let target = json!({"Exact":first.instance});
+        let code = format!(
+            "try {{ await tools.proc.stop({{target:{target},cascade:true}}); }} catch (e) {{ return e.message; }}"
+        );
+        let SyscallReply::ToolValue { json } = runtime
+            .call(&caller, Syscall::ExecuteProc { code })
+            .await
+            .unwrap()
+        else {
+            panic!("expected CodeMode result")
+        };
+        let rejected: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(rejected["value"], GateError::Unauthorized.to_string());
+        assert!(!runtime.kernel.is_stopping(first.instance));
+        assert_eq!(
+            runtime.kernel.proc(first.instance).unwrap().state,
+            ProcState::Idle
+        );
+
+        let stopped: ProcStopReply = serde_json::from_value(
+            run_orchestration_tool(
+                &runtime,
+                &caller,
+                "proc.stop",
+                json!({"target":{"Exact":second.instance}}),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(stopped.total_stopped, 1);
+        assert_eq!(stopped.stopped, [second.instance]);
+        commands.close().await.unwrap();
         runtime.shutdown_store().await.unwrap();
     });
 }

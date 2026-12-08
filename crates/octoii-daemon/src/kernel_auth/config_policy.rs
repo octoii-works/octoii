@@ -13,7 +13,7 @@ pub(crate) struct ConfigPolicy {
 #[derive(Clone)]
 pub(crate) struct ApprovedTool {
     pub(crate) name: String,
-    pub(crate) policy_digest: [u8; 32],
+    pub(crate) policies: [[u8; 32]; 2],
 }
 
 tokio::task_local! {
@@ -88,7 +88,7 @@ impl ConfigPolicy {
         if approval {
             if let Some(capability) = approved_tool()
                 && capability.name == name
-                && capability.policy_digest == self.digest()?
+                && capability.policies.contains(&self.digest()?)
             {
                 return Ok(());
             }

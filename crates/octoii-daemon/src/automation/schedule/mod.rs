@@ -347,9 +347,6 @@ impl ExecContext {
                 return Err(GateError::Unauthorized.into());
             }
         }
-        if matches!(target, ScheduleTarget::Script { .. }) && !principal.is_human() {
-            return Err(GateError::Unauthorized.into());
-        }
         Ok(())
     }
 
@@ -696,17 +693,10 @@ impl ExecContext {
                 }
                 ScheduleTarget::Spawn { spec } => {
                     row = self
-                        .start_schedule_action(previous, row, run, manual)
+                        .reserve_scheduled_spawn(previous, row, run, manual)
                         .await?;
                     let outcome = self.execute_scheduled_spawn(&row, *spec, now).await;
-                    return self.record_schedule_action(row, outcome, now).await;
-                }
-                ScheduleTarget::Script { source } => {
-                    row = self
-                        .start_schedule_action(previous, row, run, manual)
-                        .await?;
-                    let outcome = self.execute_schedule_script(&row, &source, now).await;
-                    return self.record_schedule_action(row, outcome, now).await;
+                    return self.record_scheduled_spawn(row, outcome, now).await;
                 }
             }
         }
@@ -718,7 +708,7 @@ impl ExecContext {
 }
 
 impl ExecContext {
-    async fn start_schedule_action(
+    async fn reserve_scheduled_spawn(
         &mut self,
         previous: StoredSchedule,
         mut row: StoredSchedule,
@@ -738,22 +728,21 @@ impl ExecContext {
         Ok(row)
     }
 
-    async fn record_schedule_action(
+    async fn record_scheduled_spawn(
         &mut self,
         previous: StoredSchedule,
-        outcome: Result<Option<ProcInstance>>,
+        outcome: Result<ProcInstance>,
         now: u64,
     ) -> Result<StoredSchedule> {
         let mut row = previous.clone();
         let mut active = row.active.take().expect("scheduled action was reserved");
         active.run.observed_ms = now;
         let status = match outcome {
-            Ok(Some(proc)) => {
+            Ok(proc) => {
                 active.proc = Some(proc);
                 row.active = Some(active);
                 ScheduleRunStatus::Running
             }
-            Ok(None) => ScheduleRunStatus::Done,
             Err(error) => {
                 tracing::warn!(%error, "scheduled action did not complete");
                 match error {
@@ -1133,7 +1122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recurring_spawn_and_script_reuse_dedicated_sessions_across_restart() {
+    fn recurring_spawns_reuse_dedicated_sessions_across_restart() {
         crate::test_support::hub::run_native_fixture(|| async {
             let directory = tempfile::tempdir().unwrap();
             let profile_path = directory.path().join("profile");
@@ -1191,32 +1180,8 @@ mod tests {
             };
             let now = runtime.now();
             let mut state = ExecContext::clone(&runtime.state);
-            let script = format!(
-                "return await tools.proc.spawn({});",
-                serde_json::to_string(&spec).unwrap()
-            );
             let mut ids = Vec::new();
-            for (title, target) in [
-                (
-                    "Recurring Spawn",
-                    ScheduleTarget::Spawn {
-                        spec: Box::new(spec),
-                    },
-                ),
-                (
-                    "Recurring Script",
-                    ScheduleTarget::Script { source: script },
-                ),
-                (
-                    "Silent preflight",
-                    ScheduleTarget::Script {
-                        source: format!(
-                            "const state = await tools.proc.status({});\nif (state == null) throw new Error('missing Proc status');",
-                            serde_json::to_string(&anchor.instance()).unwrap(),
-                        ),
-                    },
-                ),
-            ] {
+            for title in ["Recurring review", "Recurring report"] {
                 let SyscallReply::Schedule(ScheduleReply::Item(item)) = state
                     .schedule_command(
                         &human,
@@ -1226,7 +1191,9 @@ mod tests {
                                 title: title.into(),
                                 host: None,
                                 trigger: Trigger::Interval { every_ms: 60_000 },
-                                target,
+                                target: ScheduleTarget::Spawn {
+                                    spec: Box::new(spec.clone()),
+                                },
                                 policy: SchedulePolicy {
                                     max_runs: Some(2),
                                     ..Default::default()
@@ -1296,23 +1263,19 @@ mod tests {
             };
             assert_eq!(item.schedule.session, source);
             let row = state.store.schedule(source, id).await.unwrap().unwrap();
-            if let Some(instance) = row.active.and_then(|run| run.proc) {
-                let proc = state.kernel.proc(instance).unwrap();
-                assert!(proc.spawned_by.is_none());
-                processes.push((proc.session_id, instance));
-                state
-                    .stop(
-                        &human,
-                        &ProcRef::local(instance.proc_id.to_string()),
-                        Cascade::No,
-                        now,
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                assert_eq!(item.schedule.title, "Silent preflight");
-                assert_eq!(item.recent[0].status, ScheduleRunStatus::Done);
-            }
+            let instance = row.active.and_then(|run| run.proc).expect("scheduled Proc");
+            let proc = state.kernel.proc(instance).unwrap();
+            assert!(proc.spawned_by.is_none());
+            processes.push((proc.session_id, instance));
+            state
+                .stop(
+                    &human,
+                    &ProcRef::local(instance.proc_id.to_string()),
+                    Cascade::No,
+                    now,
+                )
+                .await
+                .unwrap();
         }
         state.poll_schedules(source, now).await.unwrap();
         assert_eq!(processes.len(), 2);

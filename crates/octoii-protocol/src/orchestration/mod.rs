@@ -88,7 +88,8 @@ impl Brief {
         if !bounded_text(&self.text, MAX_BRIEF_BYTES) || self.text.trim().is_empty() {
             return Err(OrchestrationError::Brief);
         }
-        validate_artifacts(&self.artifacts, MAX_MAILBOX_ARTIFACTS)
+        let overflow = usize::from(self.text.len() > MAX_MAILBOX_BODY_BYTES);
+        validate_artifacts(&self.artifacts, MAX_MAILBOX_ARTIFACTS - overflow)
     }
 
     pub fn validate_for_session(&self, session: SessionId) -> Result<(), OrchestrationError> {

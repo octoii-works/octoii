@@ -8,19 +8,26 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/rpc/
 
 | Method | Purpose |
 | --- | --- |
-| `tools.proc.spawn` | Start a child within the caller's Session and remaining budget. |
-| `tools.proc.send` | Deliver text, optionally resetting an idle child or waiting for that turn. |
-| `tools.proc.wait` | Await any or all authorized targets, with an optional deadline. |
-| `tools.proc.read` | Page a Proc's committed entries or read a terminal snapshot. |
-| `tools.proc.stop` | Stop an owned descendant and optionally its subtree. |
+| `tools.proc.spawn` | Start a structured Agent in the selected Session with `{brief, profile?, model?, driver?, isolation?, context?, budget?, access_mode?, name?}`. Returns the exact instance and display reference once the start and the initial Mailbox brief are durable. A Worktree start also returns its planned branch name. |
+| `tools.proc.send` | Commit an attributed Mailbox message with `{target, body, artifacts?, steer?}`. Authorized Procs can message local structured targets across Sessions. |
+| `tools.proc.read` | Read state, summary, tail, artifacts, and optional Mailbox with `{target, include_mailbox?, tail_lines?}`. Reading a terminal child result consumes its matching exit notice. |
+| `tools.proc.stop` | Stop an authorized Proc with `{target, cascade?, reason?}`. Returns an exact total and a bounded sample of stopped instances. |
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
 | `tools.peer.list`, `tools.peer.status` | Read authorized Host profiles and authenticated connectivity. |
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
 
-## Browser automation
+Pass the exact `instance` from a spawn receipt to address the same Proc generation. A reference such as `{"Ref":{"handle":"reviewer"}}` resolves once at admission. `brief` contains `text` and optional Session-qualified `artifacts`. Fresh context is the default. An explicit model for the Builtin driver stays within the configured provider and any model fixed by the selected role.
 
-Browser automation is supplied by the separate `octoii-browser` MCP server. RFC-0012 defines how external MCP tools enter the Octoii tool registry. [octoii-browser](https://github.com/octoii-works/octoii-browser) · [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
+```js
+const child = await tools.proc.spawn({
+  brief: { text: "Review the error handling and report findings." },
+  name: "reviewer"
+});
+return await tools.proc.read({ target: { Exact: child.instance }, tail_lines: 12 });
+```
+
+The send receipt reports the committed sequence and whether the driver accepted a steer. A driver without in-flight steering receives the message on its next eligible turn. Attachments must be readable in the destination Session. The resident stores an oversized body as a Session Artifact and keeps a bounded preview in the envelope. The authenticated operator CLI retains native terminal control through `octoii proc send` and `octoii proc attach`. Operators can wait with `octoii proc wait`.
 
 ## Authority and receipts
 
@@ -42,7 +49,7 @@ When a managed invocation needs approval, it returns its exact ticket. Review an
 
 Use `octoii config schema` for the JSON schema and `octoii config check` to validate the files without publishing them. `octoii config reload` publishes the checked configuration, and `octoii config show` reads the active snapshot. These commands accept `--workspace <id>` for a registered workspace. Configuration files are edited as text.
 
-The profile document is `octoii.jsonc` and declares `"version": 1`. A registered workspace can add `.octoii/octoii.jsonc` with tighter policy rules. Repository MCP and trigger declarations appear as a pending review. Use `octoii config approve --workspace <id> --digest <digest>` after reviewing the exact candidate. Changes to the reviewed content, profile baseline, or workspace identity require a new approval. Credentials are referenced with `secret-ref:<key>`.
+The profile document is `octoii.jsonc` and declares `"version": 1`. Its configuration keys are `mcp`, `triggers`, and `policy`. A registered workspace can add `.octoii/octoii.jsonc` with tighter policy rules. Repository MCP and trigger declarations appear as a pending review. Use `octoii config approve --workspace <id> --digest <digest>` after reviewing the exact candidate. Changes to the reviewed content, profile baseline, or workspace identity require a new approval. Credentials are referenced with `secret-ref:<key>`.
 
 Authenticated hosts receive the current snapshot and subsequent updates through `ObserveConfigEvents`. When validation fails, the active snapshot stays available and the stream carries a diagnostic. [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
 
@@ -52,7 +59,9 @@ Authenticated hosts receive the current snapshot and subsequent updates through 
 
 Configure credential fields as `secret-ref:<name>`. Store a credential using `octoii mcp set-secret <server> secret-ref:<name>` with the value on standard input. Add `--workspace <id>` for a repository declaration. The credential is stored locally for the exact server declaration and injected at its transport.
 
-For browser tooling, install the independent `octoii-browser` binary with `cargo install octoii-browser-cli`. Configure its absolute executable path as a stdio MCP server. The tool name `browser.open` is exposed as `mcp.browser.browser.open`. [octoii-browser](https://github.com/octoii-works/octoii-browser)
+For browser tooling, use the independent `octoii-browser` v0.0.2 or later. Install it with `cargo install octoii-browser-cli` and configure its absolute path as a stdio MCP server. The full dotted tool name `browser.open` is exposed as `mcp.browser.browser.open`. [Package v0.0.2](https://crates.io/crates/octoii-browser-cli/0.0.2) · [octoii-browser](https://github.com/octoii-works/octoii-browser)
+
+Keep `--max-response-bytes 131072` to limit each JSON-RPC response to 128 KiB. Set `--artifact-dir` to a private writable directory inside the MCP server's approved workspace. With `--screenshot-policy file-only`, screenshot responses return an on-disk artifact reference. For deployments that use durable browser action receipts, put `--idempotency-store` in the same confined workspace.
 
 ```jsonc
 {
@@ -61,8 +70,13 @@ For browser tooling, install the independent `octoii-browser` binary with `cargo
     "browser": {
       "transport": "stdio",
       "command": "/absolute/path/to/octoii-browser",
-      "args": ["mcp", "--backend", "auto"],
-      "sandbox": { "workspace_access": "none", "network": true }
+      "args": [
+        "mcp", "--backend", "auto",
+        "--max-response-bytes", "131072",
+        "--artifact-dir", "/absolute/path/to/approved-workspace/browser-artifacts",
+        "--screenshot-policy", "file-only"
+      ],
+      "sandbox": { "workspace_access": "read_write", "network": true }
     }
   }
 }

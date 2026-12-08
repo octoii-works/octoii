@@ -62,6 +62,7 @@ mod idle;
 mod mailbox;
 mod maintenance;
 mod operations;
+mod orchestration;
 pub(crate) mod policy;
 mod pty_snapshots;
 mod recovery;
@@ -782,6 +783,14 @@ async fn deliver(handle: &TermHandle, text: &str) -> Result<octoii_core::SendRec
 
 pub(crate) enum Start {
     Existing(ExecutorEntrance),
+    Orchestration {
+        session: SessionId,
+        driver: Option<DriverKind>,
+        model: Option<String>,
+        source: Option<ProcInstance>,
+        brief: octoii_protocol::orchestration::Brief,
+        accepted: tokio::sync::oneshot::Sender<ProcRecord>,
+    },
     Fork(ForkDestination),
     SpawnWithPtySnapshots(SessionId),
     DeclaredSchedule {
@@ -796,7 +805,9 @@ impl Start {
         match self {
             Self::Existing(entrance) => *entrance,
             Self::Fork(destination) => ExecutorEntrance::Fork(destination.source),
-            Self::SpawnWithPtySnapshots(session) => ExecutorEntrance::Spawn(*session),
+            Self::SpawnWithPtySnapshots(session) | Self::Orchestration { session, .. } => {
+                ExecutorEntrance::Spawn(*session)
+            }
             Self::DeclaredSchedule { session, .. } => {
                 ExecutorEntrance::IndependentSchedule(*session)
             }

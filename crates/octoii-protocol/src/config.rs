@@ -10,7 +10,6 @@ use octoii_core::{
     schedule::{MIN_AGENT_INTERVAL_MS, MisfirePolicy, ScheduleEvent, Trigger},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::tools::{MAX_TOOL_ID_BYTES, McpServerId, ToolId, valid_identifier};
 
@@ -18,8 +17,6 @@ pub const CONFIG_VERSION: u8 = 1;
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 pub const MAX_MCP_SERVERS: usize = 32;
 pub const MAX_TRIGGERS: usize = 32;
-pub const MAX_SHORTCUTS: usize = 128;
-pub const MAX_CHORD_SEGMENTS: usize = 3;
 pub const JSON_SCHEMA: &str = include_str!("../octoii.schema.json");
 
 const MAX_ARGS: usize = 128;
@@ -29,7 +26,6 @@ const MAX_SECRET_KEY_BYTES: usize = 128;
 const MAX_POLICY_RULES: usize = 128;
 const MAX_GLOB_BYTES: usize = 256;
 const MAX_PATH_BYTES: usize = 4096;
-const MAX_CHORD_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ValidationError {
@@ -47,14 +43,6 @@ pub enum ValidationError {
     Trigger,
     #[error("duplicate trigger identifier")]
     DuplicateTrigger,
-    #[error("invalid key chord")]
-    Chord,
-    #[error("duplicate key chord")]
-    DuplicateChord,
-    #[error("one shortcut is a prefix of another")]
-    ChordPrefix,
-    #[error("an unbound shortcut cannot supply arguments")]
-    ShortcutArguments,
     #[error("invalid tool pattern")]
     ToolPattern,
     #[error("invalid path glob")]
@@ -72,8 +60,6 @@ pub struct OctoiiConfig {
     #[serde(default)]
     pub triggers: Vec<TriggerSpec>,
     #[serde(default)]
-    pub shortcuts: Vec<Shortcut>,
-    #[serde(default)]
     pub policy: PolicyRules,
 }
 
@@ -84,7 +70,6 @@ impl Default for OctoiiConfig {
             version: CONFIG_VERSION,
             mcp: BTreeMap::new(),
             triggers: Vec::new(),
-            shortcuts: Vec::new(),
             policy: PolicyRules::default(),
         }
     }
@@ -115,7 +100,6 @@ impl OctoiiConfig {
                 return Err(ValidationError::DuplicateTrigger);
             }
         }
-        validate_shortcuts(&self.shortcuts)?;
         self.policy.validate()
     }
 }
@@ -612,150 +596,6 @@ fn valid_args(args: &[String]) -> bool {
             .all(|arg| arg.len() <= MAX_ARG_BYTES && !arg.contains('\0'))
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Shortcut {
-    pub chord: KeyChord,
-    #[serde(deserialize_with = "required_tool")]
-    pub tool: Option<ToolId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub args: Option<Value>,
-}
-
-fn required_tool<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<ToolId>, D::Error> {
-    Option::deserialize(deserializer)
-}
-
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
-#[serde(try_from = "String", into = "String")]
-pub struct KeyChord(String);
-
-impl KeyChord {
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    pub fn is_prefix_of(&self, other: &Self) -> bool {
-        other
-            .0
-            .strip_prefix(&self.0)
-            .is_some_and(|suffix| suffix.starts_with('>'))
-    }
-}
-
-impl FromStr for KeyChord {
-    type Err = ValidationError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        if value.len() > MAX_CHORD_BYTES || !value.is_ascii() {
-            return Err(ValidationError::Chord);
-        }
-        let value = value.to_ascii_lowercase();
-        let mut canonical = String::with_capacity(value.len());
-        let modifier_order = ["ctrl", "alt", "shift", "meta"];
-        for (index, segment) in value.split('>').enumerate() {
-            if index == MAX_CHORD_SEGMENTS {
-                return Err(ValidationError::Chord);
-            }
-            let mut tokens = segment.rsplit('+');
-            let key = tokens.next().ok_or(ValidationError::Chord)?;
-            if !valid_key(key) {
-                return Err(ValidationError::Chord);
-            }
-            let mut modifiers = [false; 4];
-            for token in tokens {
-                let modifier = modifier_order
-                    .iter()
-                    .position(|&name| name == token)
-                    .ok_or(ValidationError::Chord)?;
-                if std::mem::replace(&mut modifiers[modifier], true) {
-                    return Err(ValidationError::Chord);
-                }
-            }
-            if index != 0 {
-                canonical.push('>');
-            }
-            for (name, present) in modifier_order.into_iter().zip(modifiers) {
-                if present {
-                    canonical.push_str(name);
-                    canonical.push('+');
-                }
-            }
-            canonical.push_str(key);
-        }
-        Ok(Self(canonical))
-    }
-}
-
-fn valid_key(key: &str) -> bool {
-    matches!(key.as_bytes(), [b'a'..=b'z' | b'0'..=b'9'])
-        || matches!(
-            key,
-            "space"
-                | "enter"
-                | "escape"
-                | "tab"
-                | "backspace"
-                | "delete"
-                | "insert"
-                | "home"
-                | "end"
-                | "pageup"
-                | "pagedown"
-                | "up"
-                | "down"
-                | "left"
-                | "right"
-        )
-        || key.strip_prefix('f').is_some_and(|suffix| {
-            !suffix.starts_with(['0', '+'])
-                && suffix.parse::<u8>().is_ok_and(|n| (1..=24).contains(&n))
-        })
-}
-
-impl TryFrom<String> for KeyChord {
-    type Error = ValidationError;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        value.parse()
-    }
-}
-
-impl From<KeyChord> for String {
-    fn from(value: KeyChord) -> Self {
-        value.0
-    }
-}
-
-pub fn validate_shortcuts(shortcuts: &[Shortcut]) -> Result<(), ValidationError> {
-    if shortcuts.len() > MAX_SHORTCUTS {
-        return Err(ValidationError::Limit);
-    }
-    let mut seen = BTreeSet::new();
-    for shortcut in shortcuts {
-        if !seen.insert(&shortcut.chord) {
-            return Err(ValidationError::DuplicateChord);
-        }
-        if shortcut.tool.is_none() && shortcut.args.is_some() {
-            return Err(ValidationError::ShortcutArguments);
-        }
-    }
-    let bound = || {
-        shortcuts
-            .iter()
-            .filter(|item| item.tool.is_some())
-            .map(|item| &item.chord)
-    };
-    for chord in bound() {
-        if bound().any(|other| chord.is_prefix_of(other)) {
-            return Err(ValidationError::ChordPrefix);
-        }
-    }
-    Ok(())
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PolicyRules {
@@ -1159,42 +999,6 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_chords_are_canonical_and_prefix_safe() {
-        let config = parse_jsonc(
-            r#"{"version":1,"shortcuts":[
-            {"chord":"Shift+CTRL+space","tool":null},
-            {"chord":"ctrl+shift+space>g>F24","tool":"proc.list","args":{"limit":5}}
-        ]}"#,
-        )
-        .unwrap();
-        assert_eq!(config.shortcuts[0].chord.as_str(), "ctrl+shift+space");
-        assert_eq!(config.shortcuts[1].chord.as_str(), "ctrl+shift+space>g>f24");
-        let mut shortcuts = config.shortcuts;
-        shortcuts[0].tool = Some("proc.list".parse().unwrap());
-        assert_eq!(
-            validate_shortcuts(&shortcuts),
-            Err(ValidationError::ChordPrefix)
-        );
-        shortcuts[0].chord = shortcuts[1].chord.clone();
-        assert_eq!(
-            validate_shortcuts(&shortcuts),
-            Err(ValidationError::DuplicateChord)
-        );
-        for invalid in [
-            "ctrl++a",
-            "ctrl+CTRL+a",
-            "ctrl+z>a>b>c",
-            "ctrl+f25",
-            "ctrl+f01",
-            "ctrl+F+1",
-            ">a",
-        ] {
-            assert_eq!(invalid.parse::<KeyChord>(), Err(ValidationError::Chord));
-        }
-        assert!(parse_jsonc(r#"{"version":1,"shortcuts":[{"chord":"a"}]}"#).is_err());
-    }
-
-    #[test]
     fn workspace_policy_is_monotone_and_deny_precedes_approval() {
         let policy = |raw| serde_json::from_str::<PolicyRules>(raw).unwrap();
         let base = policy(
@@ -1275,14 +1079,31 @@ mod tests {
 
     #[test]
     fn schema_metadata_and_limits_match_the_types() {
-        let schema: Value = serde_json::from_str(JSON_SCHEMA).unwrap();
+        let schema: serde_json::Value = serde_json::from_str(JSON_SCHEMA).unwrap();
         assert_eq!(schema["additionalProperties"], false);
         assert_eq!(schema["required"], serde_json::json!(["version"]));
         let properties = schema["properties"].as_object().unwrap();
-        assert_eq!(properties.len(), 6);
+        let expected = BTreeSet::from(["$schema", "mcp", "policy", "triggers", "version"]);
+        assert_eq!(
+            properties
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            expected
+        );
         assert_eq!(properties["version"]["const"], CONFIG_VERSION);
         assert_eq!(properties["mcp"]["maxProperties"], MAX_MCP_SERVERS);
         assert_eq!(properties["triggers"]["maxItems"], MAX_TRIGGERS);
-        assert_eq!(properties["shortcuts"]["maxItems"], MAX_SHORTCUTS);
+        let config = OctoiiConfig {
+            schema: Some("./schemas/octoii.schema.json".into()),
+            ..OctoiiConfig::default()
+        };
+        let serialized = serde_json::to_value(&config).unwrap();
+        let fields = serialized.as_object().unwrap();
+        assert_eq!(
+            fields.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            expected
+        );
+        assert_eq!(parse_jsonc(serialized.to_string()), Ok(config));
     }
 }

@@ -1,6 +1,4 @@
-//! Bounded QuickJS jobs for scheduled actions.
-
-use std::io;
+//! Durable mailbox effects and notices for scheduled occurrences.
 
 use octoii_core::{
     DispatchId, EnvelopeKind, EnvelopeSender, SystemEvent,
@@ -10,41 +8,6 @@ use octoii_core::{
 };
 
 use crate::store::{StoredSchedule, mailbox::MailboxInput};
-
-#[cfg(test)]
-use std::time::Duration;
-
-pub(crate) async fn start_schedule_vm(
-    pool: &crate::automation::worker_pool::WorkerPool,
-    source: String,
-    time_ms: i64,
-    #[cfg(test)] delay: Option<(tokio::sync::oneshot::Sender<()>, Duration)>,
-) -> io::Result<(
-    crate::automation::worker_pool::ScriptSession,
-    crate::automation::worker_pool::ScriptUpdate,
-)> {
-    use octoii_script::{Host, Limits, Script};
-
-    pool.start_script(move || {
-        #[cfg(test)]
-        if let Some((started, duration)) = delay {
-            let _ = started.send(());
-            std::thread::sleep(duration);
-        }
-        let host = Host {
-            namespace: "tools",
-            functions: &["proc.status", "proc.spawn"],
-            search: None,
-            seed: rand::random(),
-            limits: Limits {
-                memory_max: 16 << 20,
-                steps_max: 100_000,
-            },
-        };
-        Script::start_typescript(&source, &host, time_ms)
-    })
-    .await
-}
 
 pub(crate) fn remember(row: &mut StoredSchedule, run: ScheduleRun) {
     row.view.recent.retain(|prior| prior.id != run.id);

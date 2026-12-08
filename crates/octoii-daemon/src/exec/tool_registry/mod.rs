@@ -21,7 +21,7 @@ use crate::{
     config::{ActionOrigin, ActiveActions},
     kernel_auth::config_policy::{ApprovedTool, ConfigPolicy, with_approved_tool},
     mcp::{McpContext, McpTarget},
-    store::codemode::{MAX_CALL_ARGUMENTS, RecordedCall},
+    store::codemode::{RecordedCall, call_arguments_fit},
 };
 
 use super::{ProcManager, Result, command_dispatch, host_error};
@@ -103,7 +103,14 @@ pub(super) enum ToolValue {
 impl ToolValue {
     pub(super) fn into_json(self) -> Result<Value> {
         match self {
-            Self::Builtin(reply) => serde_json::to_value(reply).map_err(host_error),
+            Self::Builtin(reply) => match *reply {
+                SyscallReply::OrchestrationSpawned(value) => serde_json::to_value(value),
+                SyscallReply::MailboxSent(value) => serde_json::to_value(value),
+                SyscallReply::MailboxRead(value) => serde_json::to_value(value),
+                SyscallReply::OrchestrationStopped(value) => serde_json::to_value(value),
+                reply => serde_json::to_value(reply),
+            }
+            .map_err(host_error),
             Self::Mcp(value) => Ok(value),
         }
     }
@@ -221,16 +228,18 @@ impl ProcManager {
     ) -> Result<ToolValue> {
         let scope = self.tool_scope(caller, session)?;
         let descriptor = catalog.tools.get(tool).ok_or(GateError::Unauthorized)?;
-        if !visible(caller, descriptor) || arguments.len() > MAX_CALL_ARGUMENTS {
+        if !visible(caller, descriptor) || !call_arguments_fit(tool.as_str(), arguments.len()) {
             return Err(GateError::Unauthorized.into());
         }
         with_approved_tool(approval, async {
             match &descriptor.source {
-                ToolSource::Builtin => self
-                    .invoke_builtin(caller, scope.session, tool.as_str(), arguments)
-                    .await
-                    .map(Box::new)
-                    .map(ToolValue::Builtin),
+                ToolSource::Builtin => {
+                    let syscall = builtin::to_syscall(tool.as_str(), arguments, scope.session)?;
+                    Box::pin(command_dispatch::call(self, caller, syscall))
+                        .await
+                        .map(Box::new)
+                        .map(ToolValue::Builtin)
+                }
                 ToolSource::Mcp(server) => {
                     self.authorize_mcp(caller, &scope)?;
                     let actions = self.active_tool_actions(&scope).await?;
@@ -277,38 +286,80 @@ impl ProcManager {
         .await
     }
 
-    pub(super) async fn invoke_builtin(
-        &self,
-        caller: &CallerPrincipal,
-        session: Option<SessionId>,
-        name: &str,
-        arguments: &str,
-    ) -> Result<SyscallReply> {
-        let scope = self.tool_scope(caller, session)?;
-        if arguments.len() > MAX_CALL_ARGUMENTS
-            || !builtin::descriptors()
-                .iter()
-                .any(|descriptor| descriptor.id.as_str() == name && visible(caller, descriptor))
-        {
-            return Err(GateError::Unauthorized.into());
-        }
-        let syscall = builtin::to_syscall(name, arguments, scope.session)?;
-        Box::pin(command_dispatch::call(self, caller, syscall)).await
-    }
-
-    pub(super) async fn tool_policy_digest(
+    pub(super) async fn tool_policy_fence(
         &self,
         caller: &CallerPrincipal,
         session: SessionId,
-        tool: &str,
-    ) -> Result<[u8; 32]> {
+        call: &RecordedCall,
+    ) -> Result<([[u8; 32]; 2], [u8; 32])> {
+        use octoii_protocol::syscall::Syscall;
+
         let scope = self.tool_scope(caller, Some(session))?;
-        if tool.starts_with("mcp.") {
+        let policies = if call.function.starts_with("mcp.") {
             let actions = self.active_tool_actions(&scope).await?;
-            ConfigPolicy::new(actions.policy, None).digest()
+            [ConfigPolicy::new(actions.policy, None).digest()?; 2]
         } else {
-            self.tool_policy(&scope)?.digest()
-        }
+            let syscall = builtin::to_syscall(&call.function, &call.arguments, Some(session))?;
+            let destination = match &syscall {
+                Syscall::MailboxSend(_)
+                | Syscall::OrchestrationStop(_)
+                | Syscall::MailboxRead(_) => self.tool_endpoint(caller, syscall)?,
+                _ => None,
+            };
+            let destination = destination
+                .map(|target| self.kernel.proc(target))
+                .transpose()?;
+            let workspace = destination
+                .map(|record| self.state.policy_workspace(record.session_id))
+                .transpose()?;
+            if let Some(workspace) = &workspace {
+                self.state.ensure_policy_workspace(workspace).await?;
+            }
+            self.check_tool_scope(caller, &scope)?;
+            let source = self.tool_policy(&scope)?.digest()?;
+            let target = workspace
+                .as_ref()
+                .map(|workspace| self.state.workspace_policy(workspace)?.digest())
+                .transpose()?;
+            [source, target.unwrap_or(source)]
+        };
+        let bytes = postcard::to_stdvec(&policies).map_err(host_error)?;
+        let fence = blake3::derive_key("octoii/v1/tool-policy-fence", &bytes);
+        Ok((policies, fence))
+    }
+
+    fn tool_endpoint(
+        &self,
+        caller: &CallerPrincipal,
+        syscall: octoii_protocol::syscall::Syscall,
+    ) -> Result<Option<octoii_core::ProcInstance>> {
+        use octoii_protocol::syscall::Syscall;
+
+        let now = self.now();
+        Ok(match syscall {
+            Syscall::MailboxRead(request) => Some(self.state.resolve_orchestration_target(
+                caller,
+                &request.target,
+                Operation::ReadProc,
+                now,
+            )?),
+            Syscall::OrchestrationStop(request) => Some(self.state.resolve_orchestration_target(
+                caller,
+                &request.target,
+                Operation::KillProc,
+                now,
+            )?),
+            Syscall::MailboxSend(request) => Some(self.state.resolve_mailbox_target(
+                caller,
+                &request.target,
+                now,
+            )?),
+            Syscall::OrchestrationSpawn { request, .. } => {
+                self.state
+                    .orchestration_source(caller, &request.context, now)?
+            }
+            _ => None,
+        })
     }
 
     pub(super) fn tool_target_digest(
@@ -317,41 +368,27 @@ impl ProcManager {
         session: SessionId,
         call: &RecordedCall,
     ) -> Result<[u8; 32]> {
-        use octoii_core::{ContextMode, ProcTarget};
-        use octoii_protocol::syscall::Syscall;
-
         let scope = self.tool_scope(caller, Some(session))?;
-        let mut targets = Vec::new();
-        let mut resolve = |target: &octoii_core::ProcRef, operation| -> Result<()> {
-            targets.push(self.state.resolve(caller, target, operation, self.now())?);
-            Ok(())
+        let target = if call.function.starts_with("mcp.") {
+            None
+        } else {
+            self.tool_endpoint(
+                caller,
+                builtin::to_syscall(&call.function, &call.arguments, Some(session))?,
+            )?
         };
-        if !call.function.starts_with("mcp.") {
-            match builtin::to_syscall(&call.function, &call.arguments, Some(session))? {
-                Syscall::Read { target, .. } => resolve(&target, Operation::ReadProc)?,
-                Syscall::Stop { target, .. } => resolve(&target, Operation::KillProc)?,
-                Syscall::Send {
-                    target: ProcTarget::Ref(target),
-                    ..
-                } => resolve(&target, Operation::SendProc)?,
-                Syscall::Wait { targets, .. } => {
-                    for target in targets {
-                        resolve(&target, Operation::ReadProc)?;
-                    }
-                }
-                Syscall::Spawn { spec, .. } => {
-                    if let ContextMode::Fork { from, .. } = &spec.context {
-                        resolve(from, Operation::ReadProc)?;
-                    }
-                }
-                _ => {}
-            }
-        }
+        let endpoint = target
+            .map(|target| {
+                let record = self.kernel.proc(target)?;
+                let workspace = self.state.policy_workspace(record.session_id)?;
+                Ok::<_, crate::error::DaemonError>((target, record.session_id, workspace))
+            })
+            .transpose()?;
         let bytes = postcard::to_stdvec(&(
             self.kernel.host(),
             scope.session,
             &scope.workspace,
-            targets,
+            endpoint,
             call,
         ))
         .map_err(host_error)?;
@@ -395,7 +432,7 @@ impl ProcManager {
             } => {
                 if let Some(claims) = caller.proc_claims() {
                     if session.is_some_and(|requested| requested != claims.session)
-                        || arguments_json.len() > MAX_CALL_ARGUMENTS
+                        || !call_arguments_fit(tool.as_str(), arguments_json.len())
                     {
                         return Err(GateError::Unauthorized.into());
                     }
@@ -407,7 +444,7 @@ impl ProcManager {
                         .collect::<String>();
                     let json_arguments = json!(arguments.to_string());
                     let code = format!("return await tools{method}(JSON.parse({json_arguments}));");
-                    let result = Box::pin(self.execute_code(caller, code)).await?;
+                    let result = Box::pin(self.execute_tool_call_code(caller, code)).await?;
                     let json = result.get("value").unwrap_or(&result).to_string();
                     return Ok(ToolResponse { json });
                 }

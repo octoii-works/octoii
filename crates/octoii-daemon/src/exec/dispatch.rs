@@ -45,6 +45,14 @@ impl ProcManager {
                 .await
                 .map(Box::new)
                 .map(SyscallReply::MailboxRead),
+            Syscall::OrchestrationSpawn { session, request } => self
+                .spawn_orchestration(principal, session, *request)
+                .await
+                .map(SyscallReply::OrchestrationSpawned),
+            Syscall::OrchestrationStop(request) => self
+                .stop_orchestration(principal, request)
+                .await
+                .map(SyscallReply::OrchestrationStopped),
             Syscall::List { session } => self
                 .kernel
                 .list(principal, session, self.now())

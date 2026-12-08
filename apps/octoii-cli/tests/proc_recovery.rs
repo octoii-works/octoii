@@ -233,6 +233,56 @@ async fn preferences_and_schedules_use_the_resident_store() {
         1,
         "a reminder must use its existing Session"
     );
+
+    let command = ScheduleSpec {
+        title: "Scheduled command".into(),
+        trigger: Trigger::Once {
+            at_ms: octoii_runtime::HostClock::new().now_ms() + 60_000,
+        },
+        target: ScheduleTarget::Spawn {
+            spec: Box::new(SpawnRequest {
+                program: "/usr/bin/touch".into(),
+                args: vec!["scheduled-command-finished".into()],
+                kind: octoii_core::ProcKind::Command,
+                ..Default::default()
+            }),
+        },
+        ..spec
+    };
+    fs::write(&path, serde_json::to_vec(&command).unwrap()).unwrap();
+    let reply = profile
+        .run(&["schedule", "create", path.to_str().unwrap(), "--json"])
+        .await;
+    let ScheduleReply::Item(item) = serde_json::from_str(&reply).unwrap() else {
+        panic!("expected created Command schedule")
+    };
+    let id = item.schedule.id.to_string();
+    profile
+        .run(&["schedule", "run", &id, "--session", &session])
+        .await;
+    timeout(WAIT, async {
+        loop {
+            let history = profile
+                .run(&["schedule", "history", &id, "--session", &session, "--json"])
+                .await;
+            let runs: Vec<ScheduleRun> = serde_json::from_str(&history).unwrap();
+            if runs
+                .first()
+                .is_some_and(|run| run.status == ScheduleRunStatus::Done)
+            {
+                break;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("scheduled Command did not settle");
+    assert!(
+        profile
+            .workspace
+            .join("scheduled-command-finished")
+            .is_file()
+    );
     daemon.kill().await.unwrap();
 }
 
@@ -1636,7 +1686,7 @@ async fn proc_pipeline_waits_for_any_and_all_and_reads_terminal_metadata() {
 }
 
 #[tokio::test]
-async fn codemode_uses_the_same_scoped_proc_verbs() {
+async fn codemode_uses_typed_proc_tools_without_native_input_authority() {
     let profile = Profile::initialize().await;
     let mut daemon = profile.daemon().await;
     let session = profile.create_session("codemode").await.to_string();
@@ -1644,7 +1694,7 @@ async fn codemode_uses_the_same_scoped_proc_verbs() {
         "proc", "spawn", "--session", &session, "--kind", "agent", "--name", "orchestrator",
         "--grant-spawn", "--grant-send", "--grant-stop",
         "--", "/bin/sh", "-c",
-        "umask 077; printf %s \"$OCTOII_TOKEN\" > gateway.tmp; /bin/mv gateway.tmp gateway; while :; do /bin/sleep 1; done",
+        "echo native-orchestrator; umask 077; printf %s \"$OCTOII_TOKEN\" > gateway.tmp; /bin/mv gateway.tmp gateway; while :; do /bin/sleep 1; done",
     ]).await;
     let token_file = profile.workspace.join("gateway");
     let token = timeout(WAIT, async {
@@ -1659,21 +1709,35 @@ async fn codemode_uses_the_same_scoped_proc_verbs() {
     .unwrap();
     fs::remove_file(token_file).unwrap();
 
+    profile
+        .run(&[
+            "proc",
+            "spawn",
+            "--session",
+            &session,
+            "--name",
+            "worker",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo native-terminal; /bin/sleep 30",
+        ])
+        .await;
     let script = r#"
-        await tools.proc.spawn({spec: {
-            name: "worker", program: "/bin/sh",
-            args: ["-c", "IFS= read -r line; printf 'worker=%s\n' \"$line\""]
-        }});
-        const [outcome] = await Promise.all([
-            tools.proc.wait({targets: ["worker"], timeout_ms: 5000}),
-            tools.proc.send({target: "worker", text: "exact script input"})
-        ]);
-        const output = await tools.proc.read({target: "worker", since: 0});
-        await tools.proc.spawn({spec: {
-            name: "idle-worker", program: "/bin/sleep", args: ["30"]
-        }});
-        const stopped = await tools.proc.stop({target: "idle-worker"});
-        return {outcome, output, stopped};
+        const target = {Ref:{handle:"worker"}};
+        const result = await tools.proc.read({target:{Ref:{handle:"orchestrator"}}, tail_lines: 10});
+        const rejected = [];
+        const attempts = [
+            () => tools.proc.send({target, body:"must not reach the PTY"}),
+            () => tools.proc.send({target:"worker", text:"must not reach the PTY"}),
+            () => tools.proc.spawn({spec:{program:"/bin/sh"}}),
+            () => tools.proc.stop({target}),
+        ];
+        for (const attempt of attempts) {
+            try { await attempt(); rejected.push(false); }
+            catch (error) { rejected.push(error.message); }
+        }
+        return {result, rejected};
     "#;
     let output = timeout(
         WAIT,
@@ -1693,23 +1757,24 @@ async fn codemode_uses_the_same_scoped_proc_verbs() {
         String::from_utf8_lossy(&output.stderr)
     );
     let packet: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(packet["value"]["result"]["process"]["name"], "orchestrator");
+    let errors = packet["value"]["rejected"].as_array().unwrap();
     assert!(
-        packet["value"]["outcome"]["Waited"]["processes"].is_array(),
-        "{packet}"
-    );
-    assert!(
-        packet["value"]["output"]["Terminal"]["screen"]["visible_text"]
+        errors[0]
             .as_str()
             .unwrap()
-            .contains("worker=exact script input")
+            .contains("durable input requires a local structured Proc"),
+        "{packet}"
     );
     assert_eq!(
-        packet["value"]["stopped"]["Stopped"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
+        errors[1],
+        octoii_core::GateError::InvalidRequest("invalid tool arguments".into()).to_string()
     );
+    assert_eq!(errors[2], errors[1]);
+    assert_eq!(errors[3], octoii_core::GateError::Unauthorized.to_string());
+    let native = profile.run(&["proc", "read", "worker"]).await;
+    assert!(native.contains("native-terminal"));
+    profile.run(&["proc", "stop", "worker"]).await;
     let oversized = profile
         .cli()
         .env("OCTOII_SOCK", profile.directory.join(SOCKET_NAME))

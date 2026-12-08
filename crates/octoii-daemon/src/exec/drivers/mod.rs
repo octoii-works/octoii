@@ -54,6 +54,7 @@ pub(crate) enum Launch {
     Builtin {
         models: Option<(Arc<Models>, String)>,
         default_model: Option<String>,
+        role_model: Option<String>,
         stored_key: Option<octoii_protocol::settings::ProviderKey>,
     },
     #[cfg(feature = "harnesses")]
@@ -183,6 +184,7 @@ pub(crate) fn prepare(
             Ok(Launch::Builtin {
                 models: models.cloned(),
                 default_model,
+                role_model: role_model.map(str::to_owned),
                 stored_key,
             })
         }
@@ -494,7 +496,6 @@ impl ProcDriver for Launch {
             return Err(GateError::StaleWorkspace.into());
         }
         let role = request.resolved_role.as_deref();
-        let role_model = role.and_then(|role| role.model.as_deref());
         let role_prompt = role
             .filter(|role| !role.prompt.is_empty())
             .map(|role| role.prompt.clone());
@@ -502,11 +503,12 @@ impl ProcDriver for Launch {
             Launch::Builtin {
                 models,
                 default_model,
+                role_model,
                 stored_key,
             } => {
                 let session = tokio::time::timeout(
                     SESSION_TIMEOUT,
-                    BuiltinSession::open(models, default_model, role_model, stored_key),
+                    BuiltinSession::open(models, default_model, role_model.as_deref(), stored_key),
                 )
                 .await
                 .map_err(host_error)??;

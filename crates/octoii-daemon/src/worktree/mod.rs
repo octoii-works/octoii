@@ -20,6 +20,7 @@ mod patch;
 pub(crate) use patch::RemoteWorktree;
 mod owned;
 pub(crate) use owned::CollectedWorktree;
+pub(crate) use owned::branch as owned_branch;
 mod resident;
 pub(crate) use resident::retained_lease;
 mod service;

@@ -11,7 +11,6 @@ pub const RECENT_RUNS: usize = 10;
 const DEFAULT_COALESCE_MS: u64 = 24 * 60 * 60 * 1_000;
 const DELIVERY_GRACE_MS: u64 = 5_000;
 pub const MAX_NOTIFICATION_BYTES: usize = 2 * 1024;
-pub const MAX_SCRIPT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -133,9 +132,6 @@ pub enum ScheduleTarget {
     Spawn {
         spec: Box<SpawnRequest>,
     },
-    Script {
-        source: String,
-    },
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -194,7 +190,6 @@ pub enum ScheduleKind {
     Notify,
     Wake,
     Spawn,
-    Script,
 }
 
 impl ScheduleTarget {
@@ -203,7 +198,6 @@ impl ScheduleTarget {
             Self::Notify { .. } => ScheduleKind::Notify,
             Self::Wake { .. } => ScheduleKind::Wake,
             Self::Spawn { .. } => ScheduleKind::Spawn,
-            Self::Script { .. } => ScheduleKind::Script,
         }
     }
 }
@@ -284,11 +278,6 @@ impl ScheduleSpec {
                 ..
             } if message.trim().is_empty() || message.len() > 16 * 1024 => {
                 return Err(invalid("scheduled input exceeds its budget"));
-            }
-            ScheduleTarget::Script { source }
-                if source.trim().is_empty() || source.len() > MAX_SCRIPT_BYTES =>
-            {
-                return Err(invalid("scheduled script exceeds its budget"));
             }
             _ => {}
         }
@@ -371,6 +360,38 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     use super::*;
+
+    #[test]
+    fn schedule_targets_and_notices_keep_compact_wire_tags() {
+        let targets = [
+            ScheduleTarget::Notify {
+                title: "Update".into(),
+                body: "Done".into(),
+            },
+            ScheduleTarget::Wake {
+                target: ProcInstance {
+                    proc_id: crate::ProcId([1; 16]),
+                    instance_gen: 1,
+                },
+                message: None,
+                fresh: false,
+            },
+            ScheduleTarget::Spawn {
+                spec: Box::default(),
+            },
+        ];
+        for (tag, target) in (0u8..).zip(targets) {
+            let encoded = postcard::to_stdvec(&target).unwrap();
+            assert_eq!(encoded[0], tag);
+            assert_eq!(
+                postcard::from_bytes::<ScheduleTarget>(&encoded).unwrap(),
+                target
+            );
+            assert_eq!(postcard::to_stdvec(&target.kind()).unwrap(), [tag]);
+        }
+        assert!(postcard::from_bytes::<ScheduleTarget>(&[3]).is_err());
+        assert!(postcard::from_bytes::<ScheduleKind>(&[3]).is_err());
+    }
 
     #[test]
     fn interval_skips_backlog_and_keeps_original_cadence() {

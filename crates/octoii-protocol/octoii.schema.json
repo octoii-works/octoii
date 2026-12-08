@@ -19,11 +19,6 @@
       "maxItems": 32,
       "items": { "$ref": "#/$defs/trigger" }
     },
-    "shortcuts": {
-      "type": "array",
-      "maxItems": 128,
-      "items": { "$ref": "#/$defs/shortcut" }
-    },
     "policy": { "$ref": "#/$defs/policy" }
   },
   "$defs": {
@@ -173,23 +168,6 @@
           }
         }
       ]
-    },
-    "shortcut": {
-      "type": "object",
-      "required": ["chord", "tool"],
-      "additionalProperties": false,
-      "properties": {
-        "chord": {
-          "type": "string",
-          "maxLength": 128,
-          "pattern": "^[A-Za-z0-9+]+(>[A-Za-z0-9+]+){0,2}$",
-          "description": "Use one to three >-separated segments. Each segment takes an ASCII letter, digit, F1–F24, or named key, optionally preceded by distinct ctrl, alt, shift, and meta modifiers joined with +. Matching ignores case and modifier order. Active chords cannot be prefixes of one another."
-        },
-        "tool": { "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/toolId" }] },
-        "args": true
-      },
-      "if": { "properties": { "tool": { "type": "null" } } },
-      "then": { "properties": { "args": { "type": "null" } } }
     },
     "policy": {
       "type": "object",

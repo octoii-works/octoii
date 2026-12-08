@@ -75,6 +75,40 @@ impl ExecContext {
         if sync_snapshots && !matches!(spec.driver, DriverKind::Pty { .. }) {
             return Err(GateError::Unauthorized.into());
         }
+        let (model, source) = match &entry {
+            Start::Orchestration {
+                driver,
+                model,
+                source,
+                brief,
+                ..
+            } => {
+                if !drivers::supports(&spec.driver) {
+                    return Err(GateError::Unsupported(
+                        "task briefs require a structured Agent driver".into(),
+                    )
+                    .into());
+                }
+                let ExecutorEntrance::Spawn(session) = entrance else {
+                    return Err(GateError::InvalidTransition.into());
+                };
+                self.authorize_mailbox_artifacts(principal, session, &brief.artifacts)
+                    .await?;
+                if driver.as_ref().is_some_and(|driver| *driver != spec.driver) {
+                    return Err(GateError::InvalidRequest(
+                        "the selected profile uses a different driver".into(),
+                    )
+                    .into());
+                }
+                if model.is_some() && spec.driver != DriverKind::Builtin {
+                    return Err(
+                        GateError::Unsupported("model selection for this driver".into()).into(),
+                    );
+                }
+                (model.clone(), *source)
+            }
+            _ => (None, None),
+        };
         self.ensure_policy_workspace(&workspace).await?;
         self.workspace_policy(&workspace)?.cap_budget(&mut spec);
         self.check_spawn_policy(&workspace, principal, &spec, None)?;
@@ -100,7 +134,7 @@ impl ExecContext {
             } else {
                 None
             };
-            Some(drivers::prepare(
+            let mut launch = drivers::prepare(
                 self.models.as_ref(),
                 #[cfg(feature = "harnesses")]
                 &self.profile_root,
@@ -108,7 +142,18 @@ impl ExecContext {
                 &spec,
                 preferences.default_model,
                 stored_key,
-            )?)
+            )?;
+            if let (Some(model), drivers::Launch::Builtin { role_model, .. }) = (model, &mut launch)
+            {
+                if role_model.as_ref().is_some_and(|fixed| *fixed != model) {
+                    return Err(GateError::InvalidRequest(
+                        "the selected profile uses a different model".into(),
+                    )
+                    .into());
+                }
+                *role_model = Some(model);
+            }
+            Some(launch)
         } else {
             None
         };
@@ -145,22 +190,24 @@ impl ExecContext {
                     _ => None,
                 })
         });
-        let ((staged, registered), mut delta) = self.kernel.stage(|tx| {
+        let ((staged, registered, briefing), mut delta) = self.kernel.stage(|tx| {
             policy.check_children(tx, principal, None)?;
-            let staged = match entry {
-                Start::Existing(_) | Start::DeclaredSchedule { .. } => {
-                    tx.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
-                }
-                Start::SpawnWithPtySnapshots(session) => tx.begin_execution(
-                    principal,
-                    ExecutorEntrance::Spawn(session),
-                    spec,
-                    admission,
-                    proc_id,
-                    now_ms,
-                )?,
-                Start::Fork(destination) => {
-                    tx.begin_fork(principal, destination, spec, admission, proc_id, now_ms)?
+            let (staged, briefing) = match entry {
+                Start::Fork(destination) => (
+                    tx.begin_fork(principal, destination, spec, admission, proc_id, now_ms)?,
+                    None,
+                ),
+                entry => {
+                    let briefing = match entry {
+                        Start::Orchestration {
+                            brief, accepted, ..
+                        } => Some((brief, accepted)),
+                        _ => None,
+                    };
+                    (
+                        tx.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?,
+                        briefing,
+                    )
                 }
             };
             if let Some((parent, turn)) = spawn_turn {
@@ -172,7 +219,7 @@ impl ExecContext {
             if registered.generation != staged.checkout_generation {
                 return Err(GateError::StaleWorkspace);
             }
-            Ok((staged, registered.clone()))
+            Ok((staged, registered.clone(), briefing))
         })?;
         if registered != workspace
             || self.kernel.workspace(registered.id).as_ref() != Some(&registered)
@@ -185,7 +232,7 @@ impl ExecContext {
         self.ensure_session_writer(session)?;
         let continuation = if launch.is_some() {
             let (continuation, spend) = self
-                .provider_continuation(principal, &request, &registered, now_ms)
+                .provider_continuation(principal, &request, &registered, source, now_ms)
                 .await?;
             if let Some((source, binding)) = spend {
                 delta = self
@@ -233,6 +280,11 @@ impl ExecContext {
         let mut orphan = None;
         let mut failure_state = None;
         let result = async {
+            if let Some((brief, accepted)) = briefing {
+                self.commit_start_brief(principal, session, instance, brief)
+                    .await?;
+                let _ = accepted.send(self.kernel.proc(instance)?);
+            }
             let checkout = if matches!(request.isolation, ProcIsolation::Worktree { .. }) {
                 let parent = principal.proc_claims().map(|claims| claims.instance);
                 let (checkout, lease, creation) = self
@@ -582,6 +634,7 @@ impl ExecContext {
         principal: &CallerPrincipal,
         request: &SpawnRequest,
         destination: &WorkspaceRegistration,
+        expected_source: Option<ProcInstance>,
         now_ms: u64,
     ) -> Result<(
         drivers::Continuation,
@@ -597,6 +650,9 @@ impl ExecContext {
             } => (from, None, *include_artifacts),
         };
         let source = self.resolve(principal, from, Operation::ReadProc, now_ms)?;
+        if expected_source.is_some_and(|expected| expected != source) {
+            return Err(GateError::StaleInstance.into());
+        }
         let store = self.store.clone();
         let record = self.kernel.proc(source)?;
         if !record.driver.has_entries() {

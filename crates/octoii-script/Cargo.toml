@@ -7,8 +7,6 @@ license.workspace = true
 description = "Bounded deterministic QuickJS-NG execution and replay."
 
 [dependencies]
-swc_common = { version = "28", features = ["sourcemap"] }
-swc_ts_fast_strip = "61"
 thiserror.workspace = true
 
 [build-dependencies]

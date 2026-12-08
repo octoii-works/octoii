@@ -1,9 +1,7 @@
-//! Dispatch reserved schedule actions to the execution and QuickJS workers.
+//! Dispatch reserved schedules through the ordinary Proc launch path.
 
-use crate::{automation::worker_pool::ScriptSettlement, exec::Start};
+use crate::exec::Start;
 use octoii_core::{SessionRecord, SpawnRequest};
-
-use super::effects::start_schedule_vm;
 
 use super::*;
 
@@ -13,7 +11,7 @@ impl ExecContext {
         row: &StoredSchedule,
         spec: SpawnRequest,
         now: u64,
-    ) -> Result<Option<ProcInstance>> {
+    ) -> Result<ProcInstance> {
         let active = row.active.ok_or(GateError::InvalidTransition)?;
         if !self.can_dispatch_schedule(row, active, now).await? {
             return Err(GateError::Expired.into());
@@ -42,7 +40,7 @@ impl ExecContext {
         let SyscallReply::Spawned(proc) = response else {
             return Err(host_error("scheduled spawn did not return a Proc"));
         };
-        Ok(Some(proc.instance()))
+        Ok(proc.instance())
     }
 }
 
@@ -90,98 +88,5 @@ impl ExecContext {
                 .await?;
         }
         Ok(id)
-    }
-}
-
-impl ExecContext {
-    pub(super) async fn execute_schedule_script(
-        &mut self,
-        row: &StoredSchedule,
-        source: &str,
-        now: u64,
-    ) -> Result<Option<ProcInstance>> {
-        use octoii_script::Progress;
-
-        let pool = self.automation.workers.clone();
-        #[cfg(test)]
-        let delay = self.automation.schedule_vm_delay.take();
-        let time_ms = i64::try_from(now).unwrap_or(i64::MAX);
-        let (mut script, mut update) = start_schedule_vm(
-            &pool,
-            source.to_owned(),
-            time_ms,
-            #[cfg(test)]
-            delay,
-        )
-        .await
-        .map_err(host_error)?;
-        let mut proc = None;
-        let mut remaining_calls = 16;
-        loop {
-            match update.progress {
-                Progress::Returned(_) => return Ok(proc),
-                Progress::Waiting(calls)
-                    if proc.is_none() && calls.len() == 1 && remaining_calls > 0 =>
-                {
-                    remaining_calls -= 1;
-                    let now = self.clock.now_ms();
-                    let active = row.active.ok_or(GateError::InvalidTransition)?;
-                    if !self.can_dispatch_schedule(row, active, now).await? {
-                        return Err(GateError::Expired.into());
-                    }
-                    let call = &calls[0];
-                    let value = match call.function.as_str() {
-                        "proc.status" => {
-                            let target: ProcInstance =
-                                serde_json::from_str(&call.arguments).map_err(host_error)?;
-                            let target = self.kernel.proc(target)?;
-                            if target.session_id != row.view.schedule.session
-                                || target.host != self.kernel.host()
-                            {
-                                return Err(GateError::Unauthorized.into());
-                            }
-                            serde_json::to_string(&target.state).map_err(host_error)?
-                        }
-                        "proc.spawn" => {
-                            let spec: SpawnRequest =
-                                serde_json::from_str(&call.arguments).map_err(host_error)?;
-                            self.authorize_schedule(
-                                &CallerPrincipal::human_root(),
-                                row.view.schedule.session,
-                                &row.view.schedule.trigger,
-                                &ScheduleTarget::Spawn {
-                                    spec: Box::new(spec.clone()),
-                                },
-                                now,
-                            )?;
-                            proc = self.execute_scheduled_spawn(row, spec, now).await?;
-                            serde_json::to_string(&proc).map_err(host_error)?
-                        }
-                        _ => return Err(GateError::Unauthorized.into()),
-                    };
-                    let outcomes = vec![ScriptSettlement {
-                        id: call.id,
-                        result: Ok(value),
-                    }];
-                    match script.settle(outcomes, time_ms).await {
-                        Ok(next) => (script, update) = next,
-                        Err(error) => {
-                            return proc
-                                .map_or_else(|| Err(host_error(error)), |proc| Ok(Some(proc)));
-                        }
-                    }
-                }
-                Progress::Threw(error) if proc.is_none() => {
-                    return Err(GateError::InvalidRequest(error.message).into());
-                }
-                _ if proc.is_some() => return Ok(proc),
-                _ => {
-                    return Err(GateError::InvalidRequest(
-                        "scheduled script exhausted its execution or spawn budget".into(),
-                    )
-                    .into());
-                }
-            }
-        }
     }
 }

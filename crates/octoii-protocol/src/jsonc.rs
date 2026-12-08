@@ -456,8 +456,8 @@ mod tests {
     #[test]
     fn invalid_jsonc_stays_invalid_and_coordinates_match_source() {
         for source in [
-            r#"{"version":1,,"shortcuts":[]}"#,
-            r#"{"version":1,"shortcuts":[,]}"#,
+            r#"{"version":1,,"triggers":[]}"#,
+            r#"{"version":1,"triggers":[,]}"#,
             r#"{"version":1,"policy":{,}}"#,
             r#"{"version":1} {"version":1}"#,
             r#"{'version':1}"#,
@@ -496,7 +496,7 @@ mod tests {
     fn duplicate_and_unknown_keys_are_rejected_without_echoing_input() {
         let source = r#"{
             "version":1,
-            "shortcuts":[{"chord":"a","tool":"proc.list","args":{"secretish":1,"\u0073ecretish":2}}]
+            "mcp":{"tool":{"transport":"stdio","command":"tool","env":{"secretish":"secret-ref:a","\u0073ecretish":"secret-ref:b"}}}
         }"#;
         let error = parse_jsonc(source).unwrap_err();
         assert_eq!(error.kind, ConfigErrorKind::DuplicateKey);
@@ -526,9 +526,9 @@ mod tests {
             r#"{"version":1,"mcp":{"x":{"transport":"streamable_http","url":"https://alice:sentinel-value@example.test/mcp"}}}"#.to_owned(),
             r#"{"version":1,"mcp":{"x":{"transport":"stdio","command":"tool","args":["--api-key=sentinel-value"]}}}"#.to_owned(),
             r#"{"version":1,"mcp":{"x":{"transport":"stdio","command":"tool","args":["--api-key","sentinel-value"]}}}"#.to_owned(),
-            r#"{"version":1,"shortcuts":[{"chord":"a","tool":"http.call","args":{"apiKey":"sentinel-value"}}]}"#.to_owned(),
-            r#"{"version":1,"shortcuts":[{"chord":"a","tool":"http.call","args":{"ref":"secret-ref:ghp_0000000000000000000000"}}]}"#.to_owned(),
-            format!(r#"{{"version":1,"shortcuts":[{{"chord":"a","tool":"http.call","args":{{"token_hint":{disguised}}}}}]}}"#),
+            r#"{"version":1,"mcp":{"x":{"transport":"stdio","command":"tool","apiKey":"sentinel-value"}}}"#.to_owned(),
+            r#"{"version":1,"mcp":{"x":{"transport":"stdio","command":"tool","env":{"CUSTOM":"secret-ref:ghp_0000000000000000000000"}}}}"#.to_owned(),
+            format!(r#"{{"version":1,"triggers":[{{"id":"fixture","on":"proc.done","proc":{{"kind":"agent","profile":"review","prompt":{disguised}}}}}]}}"#),
         ];
         for source in cases {
             let error = parse_jsonc(source).unwrap_err();
@@ -537,6 +537,20 @@ mod tests {
             for fragment in ["sentinel-value", "ghp_", "example.test", "access_token"] {
                 assert!(!diagnostic.contains(fragment));
             }
+        }
+    }
+
+    #[test]
+    fn removed_shortcuts_are_rejected_as_unknown_config() {
+        for source in [
+            r#"{"version":1,"shortcuts":[]}"#,
+            r#"{"version":1,"shortcuts":null}"#,
+            r#"{"version":1,"\u0073hortcuts":[{"chord":"ctrl+a","tool":"proc.list"}]}"#,
+        ] {
+            assert_eq!(
+                parse_jsonc(source).unwrap_err().kind,
+                ConfigErrorKind::InvalidConfig
+            );
         }
     }
 }

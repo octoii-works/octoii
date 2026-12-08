@@ -561,15 +561,6 @@ fn workspace_config(
         .policy
         .restrict(&repo.policy)
         .map_err(|error| diagnostic(&error.to_string()))?;
-    let mut shortcuts: BTreeMap<_, _> = config
-        .shortcuts
-        .into_iter()
-        .map(|shortcut| (shortcut.chord.clone(), shortcut))
-        .collect();
-    for shortcut in &repo.shortcuts {
-        shortcuts.insert(shortcut.chord.clone(), shortcut.clone());
-    }
-    config.shortcuts = shortcuts.into_values().collect();
 
     let mut activated = config.clone();
     activated.mcp.extend(repo.mcp.clone());

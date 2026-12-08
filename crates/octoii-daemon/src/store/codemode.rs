@@ -20,7 +20,20 @@ use super::{LEASE_MS, Result, StateStore, StoreActor, decode, invalid_store, put
 
 pub(crate) const MAX_SOURCE: usize = 64 * 1024;
 pub(crate) const MAX_CALLS: usize = 32;
-pub(crate) const MAX_CALL_ARGUMENTS: usize = 32 * 1024;
+const MAX_CALL_ARGUMENTS: usize = 32 * 1024;
+// JSON can use six ASCII bytes to encode one control byte. Reserve room
+// for the target and bounded artifact references as well.
+pub(crate) const MAX_MAILBOX_ARGUMENTS: usize =
+    6 * octoii_protocol::orchestration::MAX_SEND_BODY_BYTES + MAX_CALL_ARGUMENTS;
+
+pub(crate) fn call_arguments_fit(function: &str, bytes: usize) -> bool {
+    bytes
+        <= if function == "proc.send" {
+            MAX_MAILBOX_ARGUMENTS
+        } else {
+            MAX_CALL_ARGUMENTS
+        }
+}
 pub(crate) const MAX_SETTLEMENT: usize = 20_000;
 const MAX_JOURNAL: usize = 2 * 1024 * 1024;
 
@@ -99,12 +112,20 @@ impl CodeModeJournal {
             .iter()
             .map(|batch| batch.calls.len())
             .sum::<usize>();
+        let argument_bytes = self
+            .batches
+            .iter()
+            .flat_map(|batch| &batch.calls)
+            .chain(&calls)
+            .map(|call| call.arguments.len())
+            .sum::<usize>();
         if !self.waiting.is_empty()
             || calls.is_empty()
             || completed + calls.len() > MAX_CALLS
+            || argument_bytes > MAX_CALLS * MAX_CALL_ARGUMENTS
             || calls
                 .iter()
-                .any(|call| call.arguments.len() > MAX_CALL_ARGUMENTS)
+                .any(|call| !call_arguments_fit(&call.function, call.arguments.len()))
         {
             return Err(
                 GateError::InvalidRequest("script exceeded its tool call budget".into()).into(),
