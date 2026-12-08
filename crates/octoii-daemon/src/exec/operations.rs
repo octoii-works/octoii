@@ -31,6 +31,18 @@ impl ProcManager {
             })
         };
         let held = terminal()?;
+        self.state
+            .check_proc_policy(
+                principal,
+                target,
+                Operation::ReadProc(target),
+                "proc.read",
+                &[],
+            )
+            .await?;
+        if terminal()?.binding != held.binding {
+            return Err(GateError::StaleInstance.into());
+        }
         let page = tokio::task::spawn_blocking(move || {
             held.handle
                 .fetch_scrollback(before_line, usize::from(limit.clamp(1, 128)))
@@ -138,27 +150,12 @@ impl ExecContext {
         }
         Ok(input)
     }
-
-    fn send_target(
-        &self,
-        principal: &CallerPrincipal,
-        target: ProcTarget,
-        now: u64,
-    ) -> Result<ProcInstance> {
-        match target {
-            ProcTarget::Ref(target) => self.resolve(principal, &target, Operation::SendProc, now),
-            ProcTarget::Exact(target) => {
-                self.authorize_composer(principal, target, Operation::SendProc, now)?;
-                Ok(target)
-            }
-        }
-    }
 }
 
 pub(super) async fn send(
     state: &ExecContext,
     principal: &CallerPrincipal,
-    target: ProcTarget,
+    instance: ProcInstance,
     text: &str,
     artifacts: &[String],
     (fresh, wait): (bool, bool),
@@ -170,7 +167,9 @@ pub(super) async fn send(
     let (handle, completion) = {
         let mut state = ExecContext::clone(state);
         let now = clock.now_ms();
-        let instance = state.send_target(principal, target, now)?;
+        state
+            .kernel
+            .authorize(principal, Operation::SendProc(instance), now)?;
         state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
         if wait {
             state
@@ -258,7 +257,9 @@ pub(super) async fn wait(
         let state = state.clone();
         let mut targets = Vec::with_capacity(refs.len());
         for target in refs {
-            let instance = state.resolve(principal, target, Operation::ReadProc, clock.now_ms())?;
+            let instance = state
+                .check_ref_tool(principal, target, Operation::ReadProc, "proc.wait")
+                .await?;
             if !targets.contains(&instance) {
                 targets.push(instance);
             }

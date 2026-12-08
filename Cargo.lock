@@ -3676,6 +3676,7 @@ version = "0.0.1"
 dependencies = [
  "blake3",
  "ed25519-dalek 2.2.0",
+ "jiff 0.2.42",
  "octoii-core",
  "octoii-e2ee",
  "postcard",
@@ -3683,6 +3684,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "url",
  "zeroize",
 ]
 

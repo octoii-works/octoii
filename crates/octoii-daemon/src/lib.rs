@@ -4,6 +4,8 @@ mod automation;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod bootstrap;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod config;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod error;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod exec;

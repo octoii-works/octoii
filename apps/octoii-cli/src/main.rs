@@ -64,6 +64,9 @@ enum Command {
     /// Read or replace encrypted profile preferences.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Preferences(commands::preferences::PreferencesArgs),
+    /// Inspect and reload the read-only declaration in octoii.jsonc.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Config(commands::config::ConfigArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(commands::proc::ProcArgs),
@@ -148,6 +151,8 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Proc(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Preferences(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Config(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
     }

@@ -28,6 +28,16 @@ impl ProcManager {
         state
             .kernel
             .authorize(principal, Operation::WriteArtifact(session), now)?;
+        let paths: Vec<_> = attachments.iter().map(ComposerAttachment::name).collect();
+        state
+            .check_proc_policy(
+                principal,
+                target,
+                Operation::SendProc(target),
+                "proc.send",
+                &paths,
+            )
+            .await?;
         state.refresh(target, now).await?;
         let record = state.kernel.proc(target)?;
         if record.state != ProcState::Idle || state.kernel.is_stopping(target) {

@@ -1,0 +1,527 @@
+use std::{fs, path::PathBuf, rc::Rc};
+
+use octoii_core::{
+    AccessMode, CallerPrincipal, Capability, DriverAdmission, DriverKind, GateError, ProcBudget,
+    ProcKind, SessionId, SpawnRequest, WorkspaceId,
+};
+use octoii_protocol::{
+    config_rpc::{ConfigRequest, ConfigSnapshot},
+    syscall::{Syscall, SyscallReply},
+};
+
+use crate::{
+    LocalProfile,
+    error::DaemonError,
+    exec::{ExecContext, ProcManager, Result},
+    test_support::hub::run_native_fixture,
+};
+
+const ACTIONS: &str = r#"{
+    "version": 1,
+    "mcp": {
+        "fixture": {
+            "transport": "stdio",
+            "command": "/bin/true",
+            "env": {"FIXTURE_TOKEN": "secret-ref:fixture"}
+        }
+    },
+    "triggers": [{
+        "id": "fixture",
+        "on": "interval:60s",
+        "proc": {"kind":"command","program":"/bin/true"}
+    }],
+    "policy": {"max_access_mode":"read_only","max_concurrent_children":1}
+}"#;
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    _checkout: tempfile::TempDir,
+    profile: LocalProfile,
+    runtime: Rc<ProcManager>,
+    workspace: WorkspaceId,
+    session: SessionId,
+    repo: PathBuf,
+}
+
+impl Fixture {
+    async fn open(profile_source: Option<&str>) -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let checkout = tempfile::tempdir().unwrap();
+        let profile = crate::test_profile::init(directory.path()).await.unwrap();
+        if let Some(config) = profile_source {
+            fs::write(directory.path().join("octoii.jsonc"), config).unwrap();
+        }
+        let runtime = Rc::new(
+            ProcManager::open(&profile, directory.path().join("config.sock"), None)
+                .await
+                .unwrap(),
+        );
+        let SyscallReply::Workspace(workspace) = human(
+            &runtime,
+            Syscall::WorkspaceRegister {
+                path: checkout.path().into(),
+                id: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected registered workspace")
+        };
+        let SyscallReply::Session(session) = human(
+            &runtime,
+            Syscall::SessionCreate {
+                workspace: workspace.id,
+                title: "Policy fixture".into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Session")
+        };
+        let dot = checkout.path().join(".octoii");
+        fs::create_dir(&dot).unwrap();
+        Self {
+            _directory: directory,
+            _checkout: checkout,
+            profile,
+            runtime,
+            workspace: workspace.id,
+            session: session.id,
+            repo: dot.join("octoii.jsonc"),
+        }
+    }
+
+    async fn config(&self, request: ConfigRequest) -> Result<ConfigSnapshot> {
+        let SyscallReply::Config(snapshot) = human(&self.runtime, Syscall::Config(request)).await?
+        else {
+            panic!("expected configuration result")
+        };
+        Ok(*snapshot)
+    }
+
+    fn scope(&self) -> Option<WorkspaceId> {
+        Some(self.workspace)
+    }
+
+    fn spawn(&self, spec: SpawnRequest) -> Syscall {
+        Syscall::Spawn {
+            session: self.session,
+            spec,
+        }
+    }
+}
+
+async fn human(runtime: &ProcManager, call: Syscall) -> Result<SyscallReply> {
+    runtime.call(&CallerPrincipal::human_root(), call).await
+}
+
+fn command(path: &str, access_mode: AccessMode) -> SpawnRequest {
+    SpawnRequest {
+        program: path.into(),
+        kind: ProcKind::Command,
+        access_mode,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn workspace_review_is_exact_durable_and_defaults_to_pending() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(None).await;
+        fs::write(&fixture.repo, ACTIONS).unwrap();
+        let checked = fixture
+            .config(ConfigRequest::Check {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        let review = checked.pending.as_ref().unwrap();
+        assert!(review.candidate_json.contains("/bin/true"));
+        assert!(review.candidate_json.contains("secret-ref:fixture"));
+        assert!(!checked.effective_json.contains("/bin/true"));
+        assert!(checked.effective_json.contains("\"read_only\""));
+        assert!(
+            fixture
+                .runtime
+                .state
+                .config
+                .last_diagnostic(fixture.scope())
+                .is_none()
+        );
+        let mut observed = fixture.runtime.state.config.subscribe();
+        assert!(observed.try_recv().is_err());
+        let pending = fixture
+            .config(ConfigRequest::Reload {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(checked, pending);
+        assert!(observed.try_recv().unwrap().is_for(fixture.scope()));
+
+        fs::write(
+            &fixture.repo,
+            format!("// content changed after review\n{ACTIONS}"),
+        )
+        .unwrap();
+        let stale = fixture
+            .config(ConfigRequest::ApproveWorkspace {
+                workspace: fixture.workspace,
+                digest: review.digest,
+            })
+            .await;
+        assert!(matches!(
+            stale,
+            Err(DaemonError::Gate(GateError::InvalidRequest(_)))
+        ));
+        assert!(
+            fixture
+                .runtime
+                .store
+                .workspace_config_approval(fixture.workspace)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let checked = fixture
+            .config(ConfigRequest::Check {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        let latest = checked.pending.unwrap().digest;
+        assert_ne!(latest, review.digest);
+        let approved = fixture
+            .config(ConfigRequest::ApproveWorkspace {
+                workspace: fixture.workspace,
+                digest: latest,
+            })
+            .await
+            .unwrap();
+        assert!(approved.pending.is_none());
+        assert!(approved.effective_json.contains("/bin/true"));
+        fixture.runtime.shutdown_store().await.unwrap();
+        let reopened = ProcManager::open(
+            &fixture.profile,
+            fixture.profile.directory().join("reopened.sock"),
+            None,
+        )
+        .await
+        .unwrap();
+        let SyscallReply::Config(reloaded) = human(
+            &reopened,
+            Syscall::Config(ConfigRequest::Get {
+                workspace: fixture.scope(),
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected read configuration")
+        };
+        assert_eq!(*reloaded, approved);
+
+        fs::write(&fixture.repo, "{ unreadable candidate").unwrap();
+        let SyscallReply::Config(safe) = human(
+            &reopened,
+            Syscall::Config(ConfigRequest::Get {
+                workspace: fixture.scope(),
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected last checked non-activated projection")
+        };
+        assert!(!safe.effective_json.contains("/bin/true"));
+        assert!(safe.effective_json.contains("read_only"));
+
+        let destination = tempfile::tempdir().unwrap();
+        let dot = destination.path().join(".octoii");
+        fs::create_dir(&dot).unwrap();
+        fs::write(
+            dot.join("octoii.jsonc"),
+            format!("// content changed after review\n{ACTIONS}"),
+        )
+        .unwrap();
+        let SyscallReply::Workspace(moved) = human(
+            &reopened,
+            Syscall::WorkspaceRelocate {
+                workspace: fixture.workspace,
+                destination: destination.path().to_owned(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected relocated Workspace")
+        };
+        let SyscallReply::Config(pending) = human(
+            &reopened,
+            Syscall::Config(ConfigRequest::Reload {
+                workspace: fixture.scope(),
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected relocated configuration review")
+        };
+        assert_eq!(moved.id, fixture.workspace);
+        assert_ne!(pending.pending.unwrap().digest, latest);
+        assert!(!pending.effective_json.contains("/bin/true"));
+
+        reopened.shutdown_store().await.unwrap();
+    });
+}
+
+#[test]
+fn escaped_and_escalating_candidates_cannot_replace_last_known_good() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(Some(
+            r#"{"version":1,"policy":{
+            "max_access_mode":"auto","max_concurrent_children":2
+        }}"#,
+        ))
+        .await;
+        fs::write(&fixture.repo, ACTIONS).unwrap();
+        let last = fixture
+            .config(ConfigRequest::Reload {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+
+        for rejected in [
+            r#"{"version":1,"policy":{"max_access_mode":"full"}}"#,
+            r#"{"version":1,"policy":{"max_concurrent_children":3}}"#,
+            r#"{"version":1,"mcp":{"fixture":{"transport":"stdio","command":"/bin/true","env":{"FIXTURE_TOKEN":"supplied-secret-phrase"}}}}"#,
+        ] {
+            fs::write(&fixture.repo, rejected).unwrap();
+            assert!(
+                fixture
+                    .config(ConfigRequest::Reload {
+                        workspace: fixture.scope()
+                    })
+                    .await
+                    .is_err()
+            );
+            let event = fixture
+                .runtime
+                .state
+                .config
+                .last_diagnostic(fixture.scope())
+                .unwrap();
+            assert!(!format!("{event:?}").contains("supplied-secret-phrase"));
+            assert_eq!(
+                fixture
+                    .config(ConfigRequest::Get {
+                        workspace: fixture.scope()
+                    })
+                    .await
+                    .unwrap(),
+                last
+            );
+        }
+        let outside = fixture.profile.directory().join("outside.jsonc");
+        fs::write(&outside, r#"{"version":1}"#).unwrap();
+        fs::remove_file(&fixture.repo).unwrap();
+        std::os::unix::fs::symlink(outside, &fixture.repo).unwrap();
+        assert!(
+            fixture
+                .config(ConfigRequest::Reload {
+                    workspace: fixture.scope()
+                })
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            fixture
+                .config(ConfigRequest::Get {
+                    workspace: fixture.scope()
+                })
+                .await
+                .unwrap(),
+            last
+        );
+
+        fs::write(
+            fixture.profile.directory().join("octoii.jsonc"),
+            r#"{
+            "version":1,"policy":{"max_access_mode":"read_only"}
+        }"#,
+        )
+        .unwrap();
+        fixture
+            .config(ConfigRequest::Reload { workspace: None })
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .config(ConfigRequest::Get {
+                    workspace: fixture.scope()
+                })
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            human(
+                &fixture.runtime,
+                fixture.spawn(command("/bin/true", AccessMode::Full))
+            )
+            .await,
+            Err(DaemonError::Gate(GateError::AccessEscalation))
+        ));
+    });
+}
+
+#[test]
+fn invalid_startup_policy_fails_closed_and_direct_spawn_checks_paths_and_approval() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(Some("{ broken")).await;
+        assert!(
+            human(
+                &fixture.runtime,
+                fixture.spawn(command("/bin/true", AccessMode::Ask))
+            )
+            .await
+            .is_err()
+        );
+        fs::write(
+            fixture.profile.directory().join("octoii.jsonc"),
+            r#"{
+            "version":1,
+            "policy":{
+                "deny_tools":[{"tool":"proc.spawn","path_glob":"**/.env"}],
+                "require_approval":[{"tool":"proc.spawn"}]
+            }
+        }"#,
+        )
+        .unwrap();
+        fixture
+            .config(ConfigRequest::Reload { workspace: None })
+            .await
+            .unwrap();
+        let mut denied = command("/bin/true", AccessMode::Ask);
+        denied.args = vec!["--input=folder/../.env".into()];
+        assert!(matches!(
+            human(&fixture.runtime, fixture.spawn(denied)).await,
+            Err(DaemonError::Gate(GateError::Unauthorized))
+        ));
+        assert!(
+            matches!(human(&fixture.runtime, fixture.spawn(command("/bin/true", AccessMode::Ask))).await,
+            Err(DaemonError::Gate(GateError::PolicyApprovalRequired { tool })) if tool == "proc.spawn")
+        );
+        assert!(fixture.runtime.kernel.processes().next().is_none());
+    });
+}
+
+#[test]
+fn tighter_child_policy_limits_existing_parents_and_cannot_be_raced() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(None).await;
+        let SyscallReply::Spawned(parent) = human(
+            &fixture.runtime,
+            fixture.spawn(SpawnRequest {
+                driver: DriverKind::Builtin,
+                kind: ProcKind::Agent,
+                access_mode: AccessMode::Auto,
+                budget: Some(ProcBudget {
+                    max_concurrent_children: 5,
+                    ..Default::default()
+                }),
+                granted_caps: [Capability::Spawn].into(),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap() else {
+            panic!("expected parent Proc")
+        };
+        let instance = parent.instance();
+        let now = fixture.runtime.now();
+        let mut state = ExecContext::clone(&fixture.runtime.state);
+        let (_, staged) = state
+            .kernel
+            .stage(|tx| {
+                tx.complete_start(instance, DriverAdmission::native_pty(), now)?;
+                Ok(())
+            })
+            .unwrap();
+        state.publish(staged).await.unwrap();
+        let claims = state.kernel.proc_claims(instance, now + 60_000).unwrap();
+        let principal = CallerPrincipal::from_proc_claims(claims);
+        assert!(matches!(
+            fixture
+                .runtime
+                .call(
+                    &principal,
+                    Syscall::Config(ConfigRequest::Get {
+                        workspace: fixture.scope()
+                    })
+                )
+                .await,
+            Err(DaemonError::Unauthorized)
+        ));
+        fs::write(
+            &fixture.repo,
+            r#"{"version":1,"policy":{"max_concurrent_children":1}}"#,
+        )
+        .unwrap();
+        fixture
+            .config(ConfigRequest::Reload {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        let child = || {
+            fixture.spawn(SpawnRequest {
+                driver: DriverKind::Builtin,
+                kind: ProcKind::Agent,
+                ..Default::default()
+            })
+        };
+        let (left, right) = tokio::join!(
+            fixture.runtime.call(&principal, child()),
+            fixture.runtime.call(&principal, child())
+        );
+        assert_eq!(
+            [left.is_ok(), right.is_ok()]
+                .into_iter()
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+        assert!(matches!(
+            fixture.runtime.call(&principal, child()).await,
+            Err(DaemonError::Gate(GateError::ChildQuotaExceeded {
+                active: 1,
+                limit: 1,
+                ..
+            }))
+        ));
+        assert_eq!(
+            fixture
+                .runtime
+                .kernel
+                .processes()
+                .filter(|proc| proc.spawned_by == Some(parent.id))
+                .count(),
+            1
+        );
+        fs::write(
+            &fixture.repo,
+            r#"{"version":1,"policy":{"require_approval":[{"tool":"proc.read"}]}}"#,
+        )
+        .unwrap();
+        fixture
+            .config(ConfigRequest::Reload {
+                workspace: fixture.scope(),
+            })
+            .await
+            .unwrap();
+        let commands = fixture.runtime.start_tool_commands().await.unwrap();
+        let code = format!("return await tools.proc.read({{target:'{}'}})", parent.id);
+        assert!(matches!(
+            fixture.runtime.call(&principal, Syscall::ExecuteProc { code }).await,
+            Err(DaemonError::Gate(GateError::PolicyApprovalRequired { tool })) if tool == "proc.read"
+        ));
+        commands.close().await.unwrap();
+    });
+}

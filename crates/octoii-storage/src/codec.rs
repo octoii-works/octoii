@@ -68,6 +68,7 @@ pub mod families {
     pub const QUARANTINED_INBOX: RecordFamily = RecordFamily::new(0x001e, 1);
     pub const PENDING_EXIT: RecordFamily = RecordFamily::new(0x001f, 1);
     pub const DISPATCH_RECEIPT: RecordFamily = RecordFamily::new(0x0020, 1);
+    pub const WORKSPACE_CONFIG_APPROVAL: RecordFamily = RecordFamily::new(0x0021, 1);
 }
 
 /// Implement for a record in the crate that defines its persisted type.

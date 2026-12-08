@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::Result;
 
 mod approval;
+pub(crate) mod config;
 pub(crate) mod daemon_ctl;
 pub(crate) mod peer;
 pub(crate) mod preferences;
@@ -36,7 +37,7 @@ Use proc watch to open the Inline companion for a structured Proc.
 Use proc attach to follow a terminal. Ctrl+] detaches.
 Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
 Authorized agents can use peer list and peer status. Peer changes require explicit human approval.
-Use memory list or memory search QUERY to find scoped notes, then memory get ID for the body.
+Use config show, check, or reload to inspect and apply octoii.jsonc.
 Use proc spawn --profile NAME to load a declared Agent role within the current access and budget.
 Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
 Use octoii exec --help for CodeMode.

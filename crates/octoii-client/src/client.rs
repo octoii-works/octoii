@@ -5,9 +5,11 @@ use std::{io, path::PathBuf, time::Duration};
 use octoii_core::{
     AccessMode, DispatchId, ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId,
     TerminalActivityFrame, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole, WorkMode,
+    WorkspaceId,
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
+    config_rpc::{ConfigEvent, ConfigRequest, ConfigSnapshot},
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest,
         SessionHealthChanged, SessionHealthView,
@@ -89,6 +91,27 @@ impl OctoiiClient {
         })
         .await
         .map_err(|_| RpcClientError::Timeout)?
+    }
+
+    pub async fn config(&self, request: ConfigRequest) -> Result<ConfigSnapshot, RpcClientError> {
+        let workspace = request.workspace();
+        match self.bounded_syscall(Syscall::Config(request)).await? {
+            SyscallReply::Config(snapshot) if snapshot.is_for(workspace) => Ok(*snapshot),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn observe_config_events(
+        &self,
+        workspace: Option<WorkspaceId>,
+    ) -> Result<ConfigFeed, RpcClientError> {
+        let (frame, stream) = self
+            .exchange(RpcCall::ObserveConfigEvents { workspace })
+            .await?;
+        match syscall_result(frame)? {
+            SyscallReply::Ack => Ok(ConfigFeed { stream, workspace }),
+            _ => Err(RpcClientError::InvalidReply),
+        }
     }
 
     pub async fn send(
@@ -433,6 +456,22 @@ impl SessionHealthFeed {
 
 pub struct EntryFeed {
     stream: UnixStream,
+}
+
+pub struct ConfigFeed {
+    stream: UnixStream,
+    workspace: Option<WorkspaceId>,
+}
+
+impl ConfigFeed {
+    pub async fn next_frame(&mut self) -> Result<Option<ConfigEvent>, RpcClientError> {
+        let workspace = self.workspace;
+        read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::Config(event) if event.is_for(workspace) => Some(*event),
+            _ => None,
+        })
+        .await
+    }
 }
 
 impl EntryFeed {

@@ -7,6 +7,9 @@ impl ProcManager {
         principal: &CallerPrincipal,
         syscall: Syscall,
     ) -> Result<SyscallReply> {
+        self.state
+            .check_dispatch_policy(principal, &syscall)
+            .await?;
         Box::pin(self.dispatch_syscall(principal, syscall)).await
     }
 
@@ -16,6 +19,11 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::Config(request) => self
+                .config_request(principal, request)
+                .await
+                .map(Box::new)
+                .map(SyscallReply::Config),
             Syscall::List { session } => self
                 .kernel
                 .list(principal, session, self.now())
@@ -113,7 +121,13 @@ impl ProcManager {
                 )
                 .await
             }
-            Syscall::Stop { target, cascade } => self.stop_proc(principal, &target, cascade).await,
+            Syscall::Stop { target, cascade } => {
+                let instance = self
+                    .state
+                    .check_ref_tool(principal, &target, Operation::KillProc, "proc.stop")
+                    .await?;
+                self.stop_proc(principal, instance, cascade).await
+            }
             Syscall::ReadArtifact {
                 session,
                 host,
@@ -125,8 +139,9 @@ impl ProcManager {
                 history_lines,
             } => {
                 let mut state = self.state.clone();
-                let instance =
-                    state.resolve(principal, &target, Operation::ReadProc, self.now())?;
+                let instance = state
+                    .check_ref_tool(principal, &target, Operation::ReadProc, "proc.read")
+                    .await?;
                 let proc = state.kernel.proc(instance)?;
                 if proc.driver == DriverKind::RemoteTerminal {
                     drop(state);
@@ -148,21 +163,49 @@ impl ProcManager {
                 fresh,
                 wait,
             } => {
-                let remote = if let ProcTarget::Ref(reference) = &target {
-                    let state = self.state.clone();
-                    state
-                        .resolve(principal, reference, Operation::ReadProc, self.now())
-                        .ok()
-                        .filter(|&instance| {
-                            state
-                                .kernel
-                                .proc(instance)
-                                .is_ok_and(|proc| proc.host != state.kernel.host())
-                        })
-                } else {
-                    None
+                let state = self.state.clone();
+                let mut paths: Vec<_> = artifacts.iter().map(String::as_str).collect();
+                let instance = match &target {
+                    ProcTarget::Ref(reference) => {
+                        paths.push(&reference.handle);
+                        let now = self.now();
+                        match state
+                            .resolve(principal, reference, Operation::ReadProc, now)
+                            .ok()
+                            .filter(|&instance| {
+                                state
+                                    .kernel
+                                    .proc(instance)
+                                    .is_ok_and(|record| record.host != state.kernel.host())
+                            }) {
+                            Some(remote) => remote,
+                            None => {
+                                state.resolve(principal, reference, Operation::SendProc, now)?
+                            }
+                        }
+                    }
+                    ProcTarget::Exact(target) => {
+                        state.authorize_composer(
+                            principal,
+                            *target,
+                            Operation::SendProc,
+                            self.now(),
+                        )?;
+                        *target
+                    }
                 };
-                if let Some(instance) = remote {
+                state
+                    .check_proc_policy(
+                        principal,
+                        instance,
+                        Operation::SendProc(instance),
+                        "proc.send",
+                        &paths,
+                    )
+                    .await?;
+                if matches!(target, ProcTarget::Ref(_))
+                    && state.kernel.proc(instance)?.host != state.kernel.host()
+                {
                     if fresh || !artifacts.is_empty() {
                         return Err(GateError::Unsupported(
                             "remote terminal input does not support fresh context or artifacts"
@@ -175,7 +218,7 @@ impl ProcManager {
                 operations::send(
                     &self.state,
                     principal,
-                    target,
+                    instance,
                     &text,
                     &artifacts,
                     (fresh, wait),
@@ -184,9 +227,12 @@ impl ProcManager {
                 .await
             }
             Syscall::Interrupt { target } => {
-                let (_, handle) = self
-                    .target(principal, &target, Operation::ControlProc)
+                let state = self.state.clone();
+                let instance = state
+                    .check_ref_tool(principal, &target, Operation::ControlProc, "proc.interrupt")
                     .await?;
+                state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
+                let handle = state.handle(instance)?;
                 handle
                     .interrupt(ControlPrincipal::authorized_by_host())
                     .await

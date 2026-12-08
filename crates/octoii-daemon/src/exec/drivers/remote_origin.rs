@@ -22,12 +22,27 @@ use crate::{
 };
 
 use crate::{
-    exec::{ExecContext, ProcManager, Result, host_error},
+    exec::{ExecContext, ProcManager, Result, host_error, policy::check_spawn_tool},
     worktree::RemoteWorktree,
 };
 
 const REQUEST_LIMIT: Duration = Duration::from_secs(8);
 const FENCE_AGE_MS: u64 = 15_000;
+
+fn check_remote_launch_policy(
+    state: &ExecContext,
+    workspace: &octoii_core::WorkspaceRegistration,
+    launch: &ManagedLaunch,
+) -> Result<()> {
+    let policy = state.workspace_policy(workspace)?;
+    policy.check_access(AccessMode::Full)?;
+    check_spawn_tool(
+        &policy,
+        workspace,
+        &launch.command.program.to_string_lossy(),
+        &launch.command.args,
+    )
+}
 
 impl ProcManager {
     pub(crate) async fn spawn_remote_command(
@@ -89,6 +104,16 @@ impl ProcManager {
             ),
             None => (ManagedLaunch::pipes(command), DriverKind::RemoteCommand),
         };
+        let state = self.state.clone();
+        state.kernel.authorize(
+            principal,
+            Operation::CreateExecutor(ExecutorEntrance::Spawn(session)),
+            self.now(),
+        )?;
+        let policy_workspace = state.policy_workspace(session)?;
+        state.ensure_policy_workspace(&policy_workspace).await?;
+        check_remote_launch_policy(&state, &policy_workspace, &launch)?;
+
         let mut connection = endpoint.dial(executor).await.map_err(host_error)?;
         let prepared_workspace = if let ProcIsolation::Worktree { base_ref } = &isolation {
             let source = {
@@ -125,28 +150,38 @@ impl ProcManager {
                 return Err(GateError::StaleWorkspace.into());
             }
             let now = self.now();
+            check_remote_launch_policy(&state, &policy_workspace, &launch)?;
+            let mut request = SpawnRequest {
+                program: program
+                    .into_os_string()
+                    .into_string()
+                    .map_err(|_| GateError::InvalidRequest("invalid remote program path".into()))?,
+                args,
+                name,
+                access_mode: AccessMode::Full,
+                driver,
+                isolation,
+                initial_pty_size,
+                ..Default::default()
+            };
+            state
+                .workspace_policy(&policy_workspace)?
+                .cap_budget(&mut request);
             let (spec, delta) = state.kernel.stage(|tx| {
-                let spec = tx.begin_remote_command(
+                tx.begin_remote_command(
                     principal,
                     session,
                     executor,
-                    SpawnRequest {
-                        program: program.into_os_string().into_string().map_err(|_| {
-                            GateError::InvalidRequest("invalid remote program path".into())
-                        })?,
-                        args,
-                        name,
-                        access_mode: AccessMode::Full,
-                        driver,
-                        isolation,
-                        initial_pty_size,
-                        ..Default::default()
-                    },
+                    request,
                     ProcId(rand::random()),
                     now,
-                )?;
-                Ok(spec)
+                )
             })?;
+            if spec.workspace_id != policy_workspace.id
+                || spec.checkout_generation != policy_workspace.generation
+            {
+                return Err(GateError::StaleWorkspace.into());
+            }
             state.publish(delta).await?;
             let (authority, lease) = state.store.publish_exec_authority(session).await?;
             let target = ExecTarget {
@@ -177,6 +212,7 @@ impl ProcManager {
         };
         let key = fence.target.effect_key(fence.authority.lease_epoch);
         let request = (|| {
+            check_remote_launch_policy(&state, &policy_workspace, &launch)?;
             let signer = endpoint.signer();
             let mut approval = SignedApproval {
                 version: SignedApproval::VERSION,

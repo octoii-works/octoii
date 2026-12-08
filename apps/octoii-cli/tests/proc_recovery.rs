@@ -79,6 +79,92 @@ async fn initialized_profile_keeps_its_identity_and_refuses_a_different_bearer()
 }
 
 #[tokio::test]
+async fn config_cli_reads_schema_reloads_and_keeps_the_last_good_snapshot() {
+    let profile = Profile::initialize().await;
+    let schema: serde_json::Value =
+        serde_json::from_str(&profile.run(&["config", "schema"]).await).unwrap();
+    assert!(schema["properties"]["policy"].is_object());
+    assert!(!profile.directory.join(SOCKET_NAME).exists());
+    let mut daemon = profile.daemon().await;
+    let file = profile.directory.join("octoii.jsonc");
+    fs::write(
+        &file,
+        "{\n  \"version\": 1,\n  // Bound child execution.\n  \"policy\": { \"max_concurrent_children\": 2, },\n}\n",
+    )
+    .unwrap();
+    let checked: serde_json::Value =
+        serde_json::from_str(&profile.run(&["config", "check", "--json"]).await).unwrap();
+    assert_eq!(checked["effective"]["policy"]["max_concurrent_children"], 2);
+    let reloaded: serde_json::Value =
+        serde_json::from_str(&profile.run(&["config", "reload", "--json"]).await).unwrap();
+    assert_eq!(reloaded, checked);
+
+    fs::write(&file, r#"{"version":2}"#).unwrap();
+    let rejected = timeout(WAIT, profile.cli().args(["config", "reload"]).output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!rejected.status.success());
+    let active: serde_json::Value =
+        serde_json::from_str(&profile.run(&["config", "show", "--json"]).await).unwrap();
+    assert_eq!(active, reloaded);
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
+async fn config_feed_publishes_checked_reload_over_the_resident_socket() {
+    use octoii_protocol::config_rpc::{ConfigEvent, ConfigRequest};
+
+    let (profile, client) = Profile::initialize_host().await;
+    let file = profile.directory.join("octoii.jsonc");
+    let candidate = profile.directory.join("config-candidate.jsonc");
+    let replace_config = |content: &str| {
+        fs::write(&candidate, content).unwrap();
+        fs::rename(&candidate, &file).unwrap();
+    };
+    replace_config(r#"{"version":1}"#);
+    let mut daemon = profile.daemon().await;
+    let mut feed = client.observe_config_events(None).await.unwrap();
+    let Some(ConfigEvent::Snapshot(initial)) =
+        timeout(WAIT, feed.next_frame()).await.unwrap().unwrap()
+    else {
+        panic!("expected initial checked configuration");
+    };
+    replace_config("{\n  broken");
+    let Some(ConfigEvent::Diagnostic {
+        workspace: None,
+        diagnostic,
+    }) = timeout(WAIT, feed.next_frame()).await.unwrap().unwrap()
+    else {
+        panic!("expected reload diagnostic");
+    };
+    assert_eq!(diagnostic.line, Some(2));
+    assert_eq!(
+        client
+            .config(ConfigRequest::Get { workspace: None })
+            .await
+            .unwrap(),
+        initial
+    );
+
+    replace_config(r#"{"version":1,"policy":{"max_concurrent_children":2}}"#);
+    let Some(ConfigEvent::Snapshot(published)) =
+        timeout(WAIT, feed.next_frame()).await.unwrap().unwrap()
+    else {
+        panic!("expected new checked configuration");
+    };
+    assert_ne!(published.digest, initial.digest);
+    assert_eq!(
+        client
+            .config(ConfigRequest::Get { workspace: None })
+            .await
+            .unwrap(),
+        published
+    );
+    daemon.kill().await.unwrap();
+}
+
+#[tokio::test]
 async fn preferences_and_schedules_use_the_resident_store() {
     let profile = Profile::initialize().await;
     let mut daemon = profile.daemon().await;

@@ -231,6 +231,12 @@ impl ProcManager {
             .map_err(|_| RemoteError::Unauthorized)?;
         let origin = observe_origin(&replicas, fence).await?;
         verify_effect(&fence, &workspace, &origin, &request, self.now())?;
+        let policy_state = self.state.clone();
+        policy_state
+            .ensure_policy_workspace(&workspace)
+            .await
+            .map_err(remote_policy_error)?;
+        check_remote_policy(&policy_state, &workspace, &request)?;
         let journal_root = profile.join("exec-dispatches");
         if !allows_exec_workspace(&workspace.root, &profile) {
             return Err(RemoteError::Unauthorized);
@@ -278,6 +284,7 @@ impl ProcManager {
                 response: RemoteResponse::WorktreeDiff(bytes.into()),
             });
         }
+        check_remote_policy(&policy_state, &workspace, &request)?;
         let epoch = fence.authority.lease_epoch;
         let mut managed_directory = None;
         if let RemoteRequest::StartManaged {
@@ -341,6 +348,7 @@ impl ProcManager {
         let authorize = connection
             .workspace_authorizer(workspace.id, workspace.generation, AccessMode::Full)
             .map_err(|_| RemoteError::Unauthorized)?;
+        check_remote_policy(&policy_state, &workspace, &request)?;
         let clock = self.clock.clone();
         let (connection_state, reply) = tokio::task::spawn_blocking(move || {
             // Keep relocation fenced even when the submitting connection closes.
@@ -459,6 +467,49 @@ fn allows_exec_workspace(root: &Path, profile: &Path) -> bool {
                 | "credentials"
         )
     })
+}
+
+fn remote_policy_error(error: crate::error::DaemonError) -> RemoteError {
+    match error {
+        crate::error::DaemonError::Gate(octoii_core::GateError::PolicyApprovalRequired {
+            ..
+        }) => RemoteError::Unsupported("declarative policy requires human approval".into()),
+        _ => RemoteError::Unauthorized,
+    }
+}
+
+fn check_remote_policy(
+    state: &crate::exec::ExecContext,
+    workspace: &octoii_core::WorkspaceRegistration,
+    request: &RemoteRequest,
+) -> Result<(), RemoteError> {
+    let policy = state
+        .workspace_policy(workspace)
+        .map_err(remote_policy_error)?;
+    match request {
+        RemoteRequest::StartManaged { launch, .. } => {
+            policy
+                .check_access(AccessMode::Full)
+                .map_err(remote_policy_error)?;
+            crate::exec::policy::check_spawn_tool(
+                &policy,
+                workspace,
+                &launch.command.program.to_string_lossy(),
+                &launch.command.args,
+            )
+            .map_err(remote_policy_error)
+        }
+        RemoteRequest::ReadOutput { .. } | RemoteRequest::ReadWorktreeDiff { .. } => policy
+            .check_tool("proc.read", &[])
+            .map_err(remote_policy_error),
+        RemoteRequest::WriteStdin { .. } | RemoteRequest::InjectTerminalLine { .. } => policy
+            .check_tool("proc.send", &[])
+            .map_err(remote_policy_error),
+        RemoteRequest::Stop { .. } => policy
+            .check_tool("proc.stop", &[])
+            .map_err(remote_policy_error),
+        _ => Ok(()),
+    }
 }
 
 fn verify_effect(

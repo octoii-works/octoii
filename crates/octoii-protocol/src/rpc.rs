@@ -4,12 +4,13 @@ use std::fmt;
 
 use octoii_core::{
     DispatchId, EntryDelta, GateError, ProcEntry, ProcInstance, ProcTarget, ProcToken, SessionId,
-    TerminalActivityFrame, TerminalFrame, TerminalRole,
+    TerminalActivityFrame, TerminalFrame, TerminalRole, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
 use crate::{
+    config_rpc::ConfigEvent,
     storage::StorageError,
     syscall::{Syscall, SyscallReply},
 };
@@ -144,6 +145,9 @@ pub enum RpcCall {
     RecoverSessionWriter {
         session: SessionId,
     },
+    ObserveConfigEvents {
+        workspace: Option<WorkspaceId>,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -159,6 +163,7 @@ pub enum RpcFrame {
     Entry(EntryFrame),
     TerminalActivity(Box<TerminalActivityFrame>),
     SessionHealthChanged(SessionHealthChanged),
+    Config(Box<ConfigEvent>),
 }
 
 impl RpcFrame {

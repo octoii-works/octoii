@@ -54,7 +54,7 @@ impl ExecContext {
         let human = principal.is_human();
         let mut spec = spec;
         spec.budget.get_or_insert(preferences.default_proc_budget);
-        let spec = tokio::task::spawn_blocking(move || {
+        let mut spec = tokio::task::spawn_blocking(move || {
             if crate::platform::workspace::workspace_identity(&checkout.root).map_err(host_error)?
                 != checkout.identity
             {
@@ -71,6 +71,9 @@ impl ExecContext {
         if sync_snapshots && !matches!(spec.driver, DriverKind::Pty { .. }) {
             return Err(GateError::Unauthorized.into());
         }
+        self.ensure_policy_workspace(&workspace).await?;
+        self.workspace_policy(&workspace)?.cap_budget(&mut spec);
+        self.check_spawn_policy(&workspace, principal, &spec, None)?;
         let launch = if drivers::supports(&spec.driver) {
             let stored_key = if spec.driver == DriverKind::Builtin && self.models.is_none() {
                 let model =
@@ -117,7 +120,9 @@ impl ExecContext {
             self.ensure_session_writer(destination.source)?;
         }
         let proc_id = ProcId(rand::random());
+        let policy = self.workspace_policy(&workspace)?;
         let ((staged, registered), mut delta) = self.kernel.stage(|tx| {
+            policy.check_children(tx, principal, None)?;
             let staged = match entry {
                 Start::Existing(entrance) => {
                     tx.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
@@ -170,6 +175,12 @@ impl ExecContext {
             }
             drivers::Continuation::default()
         };
+        self.kernel.authorize(
+            principal,
+            Operation::CreateExecutor(entrance),
+            self.clock.now_ms(),
+        )?;
+        self.check_spawn_policy(&registered, principal, &request, None)?;
         // Publish the exact starting instance before doing anything that can
         // create checkout state or an OS process.
         if let Err(error) = self.publish(delta).await {
@@ -199,7 +210,7 @@ impl ExecContext {
                     .create(instance, source, base_ref.clone())
                     .await
                     .map_err(host_error)?;
-                self.check_start(principal, entrance, instance, &registered)
+                self.check_start(principal, entrance, instance, &registered, &request)
                     .await?;
                 let (_, delta) = self.kernel.stage(|tx| {
                     tx.set_cwd_hint(instance, checkout.root.to_string_lossy().into_owned())?;
@@ -210,7 +221,7 @@ impl ExecContext {
             } else {
                 registered.clone()
             };
-            self.check_start(principal, entrance, instance, &registered)
+            self.check_start(principal, entrance, instance, &registered, &request)
                 .await?;
             let now_ms = self.clock.now_ms();
             if let Some(launch) = launch {
@@ -342,7 +353,7 @@ impl ExecContext {
             let mut binding = terminal.binding_record();
             let handle = terminal.handle.clone();
             let path = self.store.binding_path(instance.proc_id);
-            self.check_start(principal, entrance, instance, &registered)
+            self.check_start(principal, entrance, instance, &registered, &request)
                 .await?;
             tokio::task::spawn_blocking(move || {
                 binding.parser = handle.checkpoint();
@@ -350,7 +361,7 @@ impl ExecContext {
             })
             .await
             .map_err(host_error)??;
-            self.check_start(principal, entrance, instance, &registered)
+            self.check_start(principal, entrance, instance, &registered, &request)
                 .await?;
             let now = self.clock.now_ms();
             let (_, delta) = self.kernel.stage(|tx| {
@@ -446,6 +457,7 @@ impl ExecContext {
         entrance: ExecutorEntrance,
         instance: ProcInstance,
         workspace: &WorkspaceRegistration,
+        request: &SpawnRequest,
     ) -> Result<()> {
         let root = workspace.root.clone();
         let identity = tokio::task::spawn_blocking(move || {
@@ -468,7 +480,7 @@ impl ExecContext {
         {
             return Err(GateError::StaleWorkspace.into());
         }
-        Ok(())
+        self.check_spawn_policy(workspace, principal, request, Some(instance.proc_id))
     }
 }
 

@@ -64,6 +64,11 @@ impl ProcManager {
         };
         let (session, pointer, scope) =
             self.find_artifact(principal, session, host, digest).await?;
+        if let Some(workspace) = &scope.checkout {
+            self.state.ensure_policy_workspace(workspace).await?;
+        }
+        self.check_artifact_scope(principal, session, &scope)?;
+        self.check_artifact_policy(&scope)?;
 
         if let Some(bytes) = self.store.artifact_bytes(pointer).await? {
             self.recheck_artifact(principal, session, pointer, &scope)
@@ -159,6 +164,12 @@ impl ProcManager {
         };
         authorize_peer()?;
         verify_workspace_identity(workspace).await?;
+        self.state.ensure_policy_workspace(workspace).await?;
+        authorize_peer()?;
+        if self.artifact_scope(request.session) != scope {
+            return Err(GateError::StaleWorkspace.into());
+        }
+        self.check_artifact_policy(&scope)?;
         let manifest = self
             .store
             .artifact_manifest(request.session, request.digest, false)
@@ -191,6 +202,7 @@ impl ProcManager {
         {
             return Err(GateError::Unauthorized.into());
         }
+        self.check_artifact_policy(&scope)?;
         Ok(bytes)
     }
 
@@ -221,6 +233,14 @@ impl ProcManager {
         Ok(())
     }
 
+    fn check_artifact_policy(&self, scope: &ArtifactScope) -> Result<()> {
+        let policy = match &scope.checkout {
+            Some(workspace) => self.state.workspace_policy(workspace)?,
+            None => self.state.config.policies(None)?,
+        };
+        policy.check_tool("proc.read", &[])
+    }
+
     async fn recheck_artifact(
         &self,
         principal: &CallerPrincipal,
@@ -233,6 +253,7 @@ impl ProcManager {
             .artifact_manifest(session, pointer.digest, scope.session_workspace.is_none())
             .await?;
         self.check_artifact_scope(principal, session, scope)?;
+        self.check_artifact_policy(scope)?;
         if manifest.is_none_or(|row| row.pointer != pointer) {
             return Err(unavailable());
         }

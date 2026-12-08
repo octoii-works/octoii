@@ -2,7 +2,7 @@ use crate::error::DaemonError;
 use std::{io, rc::Rc};
 
 use crate::rpc::transport::read_frame;
-use octoii_core::{CallerPrincipal, SessionId, TerminalActivityFrame, TerminalFrame};
+use octoii_core::{CallerPrincipal, SessionId, TerminalActivityFrame, TerminalFrame, WorkspaceId};
 use octoii_protocol::{
     rpc::{RpcCall, RpcFrame, RpcReply, RpcRequest, SessionHealthChanged, SessionHealthView},
     syscall::{Syscall, SyscallReply},
@@ -62,6 +62,9 @@ pub(crate) async fn connection(
             };
             session_health(&mut wire, &manager, &principal, session, updates, closing).await
         }
+        RpcCall::ObserveConfigEvents { workspace } => {
+            config_events(&mut wire, &manager, &principal, workspace, closing).await
+        }
         RpcCall::RecoverSessionWriter { session } => {
             let result = manager
                 .recover_session_writer(&principal, session)
@@ -90,6 +93,19 @@ pub(crate) async fn connection(
                 Ok(target) => target,
                 Err(error) => return stream::send_reply(&mut wire, Err(error)).await,
             };
+            let operation = match role {
+                octoii_core::TerminalRole::Observer => octoii_core::Operation::ReadProc(target),
+                octoii_core::TerminalRole::Controller => {
+                    octoii_core::Operation::ControlProc(target)
+                }
+            };
+            if let Err(error) = manager
+                .state
+                .check_proc_policy(&principal, target, operation, "proc.read", &[])
+                .await
+            {
+                return stream::send_reply(&mut wire, Err(error)).await;
+            }
             match manager
                 .attach_remote_terminal(&principal, target, role)
                 .await
@@ -111,6 +127,79 @@ pub(crate) async fn connection(
                     result
                 }
                 Err(error) => stream::send_reply(&mut wire, Err(error)).await,
+            }
+        }
+    }
+}
+
+async fn config_events(
+    wire: &mut UnixStream,
+    manager: &ProcManager,
+    principal: &CallerPrincipal,
+    workspace: Option<WorkspaceId>,
+    mut closing: watch::Receiver<()>,
+) -> io::Result<()> {
+    let scope = match manager.config_scope(principal, workspace) {
+        Ok(scope) => scope,
+        Err(error) => return stream::send_reply(wire, Err(error)).await,
+    };
+    let state = manager.state.clone();
+    let config = &state.config;
+    let mut updates = config.subscribe();
+    let mut snapshot = match manager
+        .config_request(
+            principal,
+            octoii_protocol::config_rpc::ConfigRequest::Get { workspace },
+        )
+        .await
+    {
+        Ok(snapshot) => Some(snapshot),
+        Err(error) => return stream::send_reply(wire, Err(error)).await,
+    };
+    stream::send_reply(wire, Ok(SyscallReply::Ack)).await?;
+    let mut event = config.last_diagnostic(workspace);
+    loop {
+        if scope
+            .as_ref()
+            .is_some_and(|scope| manager.kernel.workspace(scope.id).as_ref() != Some(scope))
+        {
+            return stream::send_reply(wire, Err(octoii_core::GateError::StaleWorkspace.into()))
+                .await;
+        }
+        if let Some(current) = snapshot.take() {
+            stream::send(
+                wire,
+                &RpcFrame::Config(Box::new(
+                    octoii_protocol::config_rpc::ConfigEvent::Snapshot(current),
+                )),
+            )
+            .await?;
+        }
+        if let Some(current) = event.take() {
+            stream::send(wire, &RpcFrame::Config(Box::new(current))).await?;
+        }
+        match tokio::select! {
+            biased;
+            _ = closing.changed() => return Ok(()),
+            _ = wire.read_u8() => return Ok(()),
+            next = updates.recv() => next,
+        } {
+            Ok(next) if next.is_for(workspace) => event = Some(next),
+            Ok(octoii_protocol::config_rpc::ConfigEvent::Snapshot(active))
+                if workspace.is_some() && active.workspace.is_none() =>
+            {
+                if let Err(error) = config.snapshot(scope.as_ref()) {
+                    return stream::send_reply(wire, Err(error)).await;
+                }
+            }
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Closed) => return Ok(()),
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                snapshot = match config.snapshot(scope.as_ref()) {
+                    Ok(current) => Some(current),
+                    Err(error) => return stream::send_reply(wire, Err(error)).await,
+                };
+                event = config.last_diagnostic(workspace);
             }
         }
     }

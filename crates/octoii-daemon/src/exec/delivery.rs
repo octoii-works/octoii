@@ -65,7 +65,9 @@ impl ExecContext {
         self.kernel
             .session(source)
             .ok_or(GateError::UnknownSession)?;
-        let target = self.resolve(principal, target, Operation::SendProc, now_ms)?;
+        let target = self
+            .check_ref_tool(principal, target, Operation::SendProc, "proc.send")
+            .await?;
         let destination = self.delivery_target(target)?;
         self.ensure_session_writer(source)?;
         self.ensure_session_writer(destination)?;

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     attachments::ComposerAttachment,
+    config_rpc::{ConfigRequest, ConfigSnapshot},
     settings::{ModelInfo, ModelSelection},
     terminal::TerminalHistory,
 };
@@ -248,6 +249,7 @@ pub enum Syscall {
     Settings {
         request: super::settings::SettingsRequest,
     },
+    Config(ConfigRequest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -290,4 +292,5 @@ pub enum SyscallReply {
     Waited(ProcWait),
     Peer(super::peer::PeerReply),
     Settings(Box<super::settings::SettingsReply>),
+    Config(Box<ConfigSnapshot>),
 }

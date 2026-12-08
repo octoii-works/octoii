@@ -38,6 +38,8 @@ pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
 
 mod approvals;
+mod config;
+pub(crate) use config::WorkspaceConfigApproval;
 mod schedules;
 pub(crate) use schedules::{ActiveScheduleRun, StoredSchedule};
 mod artifacts;

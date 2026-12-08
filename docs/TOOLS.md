@@ -35,3 +35,11 @@ Peer discovery is read-only for authorized Procs. A peer mutation submitted by a
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 
 CodeMode evaluates one script per invocation. A script can await authorized tool calls in that invocation, and the VM releases its state when the invocation ends.
+
+## Declarative configuration
+
+Use `octoii config schema` for the JSON schema and `octoii config check` to validate the files without publishing them. `octoii config reload` publishes the checked configuration, and `octoii config show` reads the active snapshot. These commands accept `--workspace <id>` for a registered workspace. Configuration files are edited as text.
+
+The profile document is `octoii.jsonc` and declares `"version": 1`. A registered workspace can add `.octoii/octoii.jsonc` with tighter policy rules. Repository MCP and trigger declarations appear as a pending review. Use `octoii config approve --workspace <id> --digest <digest>` after reviewing the exact candidate. Changes to the reviewed content, profile baseline, or workspace identity require a new approval. Credentials are referenced with `secret-ref:<key>`.
+
+Authenticated hosts receive the current snapshot and subsequent updates through `ObserveConfigEvents`. When validation fails, the active snapshot stays available and the stream carries a diagnostic. [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)

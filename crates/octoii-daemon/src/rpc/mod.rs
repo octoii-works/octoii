@@ -76,12 +76,31 @@ impl RpcServer {
         let result = tokio::try_join!(
             Self::serve_local(listener, runtime.clone(), stopping.clone()),
             Self::serve_exec(&exec, runtime.clone(), stopping.clone()),
+            Self::serve_config(runtime.clone(), stopping.clone()),
             Self::serve_automation(runtime.clone(), stopping),
         );
         let closed = commands.close().await.map_err(service_error);
         exec.close().await;
         let shutdown = runtime.shutdown_store().await.map_err(service_error);
         result.map(|_| ()).and(closed).and(shutdown)
+    }
+
+    async fn serve_config(
+        runtime: Rc<ProcManager>,
+        mut stopping: watch::Receiver<()>,
+    ) -> crate::Result<()> {
+        let mut tick = time::interval(RECONCILE_INTERVAL);
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = stopping.changed() => return Ok(()),
+                _ = tick.tick() => {
+                    let state = runtime.state.clone();
+                    state.config.poll(&runtime.kernel, &runtime.store).await;
+                }
+            }
+        }
     }
 
     async fn serve_automation(

@@ -484,6 +484,18 @@ fn sibling_spawns_share_durable_ancestor_quota() {
         ..request(ProcKind::Agent, AccessMode::Ask)
     };
     let first = spawn_spec(&mut kernel, &parent_caller, HOME, child_request.clone(), 11).unwrap();
+    assert!(matches!(
+        kernel.check_concurrent_children(parent, 1, None),
+        Err(GateError::ChildQuotaExceeded {
+            active: 1,
+            limit: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        kernel.check_concurrent_children(parent, 1, Some(first.proc_id)),
+        Ok(())
+    );
     let second = spawn_spec(&mut kernel, &parent_caller, HOME, child_request.clone(), 12).unwrap();
     assert_eq!(
         kernel.proc(first).unwrap().budget,
@@ -507,6 +519,14 @@ fn sibling_spawns_share_durable_ancestor_quota() {
     );
     let first_caller = durable_principal(&kernel, first);
     let leaf = spawn_spec(&mut kernel, &first_caller, HOME, child_request.clone(), 13).unwrap();
+    assert!(matches!(
+        kernel.check_concurrent_children(parent, 2, Some(leaf.proc_id)),
+        Err(GateError::ChildQuotaExceeded {
+            active: 2,
+            limit: 2,
+            ..
+        })
+    ));
     assert_eq!(kernel.proc(leaf).unwrap().depth(), 2);
     assert_eq!(kernel.proc(leaf).unwrap().budget.max_depth, 0);
     let leaf_caller = durable_principal(&kernel, leaf);

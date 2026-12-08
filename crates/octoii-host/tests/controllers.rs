@@ -10,12 +10,14 @@ use octoii_core::{
 };
 use octoii_host::{
     HostRuntime, PlatformAdapter, Result,
+    config_watcher::ConfigWatcher,
     platform::{FilePickerRequest, HostNotification, SubscriptionGuard, SystemAppearance},
     session_host::SessionHost,
     settings_backend::{OperatorSlot, SettingsBackend},
     terminal::{TerminalControlSession, TerminalObserver, TerminalSnapshot},
 };
 use octoii_protocol::{
+    config_rpc::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot},
     rpc::{RpcCall, RpcCredential, RpcFrame, RpcRequest, SOCKET_NAME},
     settings::{OperatorReview, SettingsReply, SettingsRequest},
     syscall::{Syscall, SyscallReply},
@@ -99,6 +101,61 @@ async fn request(socket: &UnixListener) -> (UnixStream, RpcRequest) {
     let request = read_frame::<RpcRequest>(&mut stream).await.unwrap();
     assert!(request.is_current());
     (stream, request)
+}
+
+#[test]
+fn config_feed_keeps_the_last_snapshot_and_rejects_a_foreign_scope() {
+    use octoii_core::WorkspaceId;
+
+    fixture(async |handle, directory, socket| {
+        let workspace = Some(WorkspaceId([4; 16]));
+        let snapshot = ConfigSnapshot {
+            workspace,
+            digest: [5; 32],
+            effective_json: "{}".into(),
+            pending: None,
+        };
+        let diagnostic = ConfigDiagnostic {
+            message: "Invalid configuration".into(),
+            line: Some(2),
+            column: Some(3),
+        };
+        let server = handle.spawn({
+            let snapshot = snapshot.clone();
+            let diagnostic = diagnostic.clone();
+            async move {
+                let (mut stream, call) = request(&socket).await;
+                assert!(matches!(&call.credential, RpcCredential::Host(bearer) if *bearer == HOST));
+                assert!(matches!(call.call, RpcCall::ObserveConfigEvents { workspace: scope } if scope == workspace));
+                write_frame(&mut stream, &RpcFrame::syscall(Ok(SyscallReply::Ack))).await.unwrap();
+                for event in [
+                    ConfigEvent::Snapshot(snapshot.clone()),
+                    ConfigEvent::Diagnostic { workspace, diagnostic },
+                    ConfigEvent::Snapshot(ConfigSnapshot {
+                        workspace: Some(WorkspaceId([6; 16])),
+                        digest: [7; 32],
+                        ..snapshot
+                    }),
+                ] {
+                    write_frame(&mut stream, &RpcFrame::Config(Box::new(event))).await.unwrap();
+                }
+            }
+        });
+
+        let host = SessionHost::new(handle, operator(&directory));
+        let watcher = ConfigWatcher::connect(&host.access(), workspace)
+            .await
+            .unwrap();
+        let mut state = watcher.subscribe();
+        let disconnected = state
+            .wait_for(|state| !state.connected)
+            .await
+            .unwrap()
+            .clone();
+        assert_eq!(disconnected.snapshot, snapshot);
+        assert_eq!(disconnected.diagnostic, Some(diagnostic));
+        server.await.unwrap();
+    });
 }
 
 #[test]

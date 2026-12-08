@@ -61,6 +61,7 @@ mod health;
 mod idle;
 mod maintenance;
 mod operations;
+pub(crate) mod policy;
 mod pty_snapshots;
 mod recovery;
 mod run;
@@ -183,6 +184,7 @@ impl Deref for ExecContext {
 
 pub(crate) struct ExecFields {
     pub(crate) kernel: crate::kernel_auth::KernelAuth,
+    pub(crate) config: crate::config::ConfigLoader,
     tool_commands: slots::Value<Option<command_dispatch::CommandSender>>,
     pub(crate) host_directory: slots::Value<crate::peer_mesh::transport::HostDirectory>,
     pub(crate) mesh_endpoint: slots::Value<Option<crate::peer_mesh::transport::ExecEndpoint>>,
@@ -276,8 +278,14 @@ impl ProcManager {
         let clock = profile.clock();
         let active_local_procs = Arc::new(AtomicUsize::new(0));
         let bearers = Bearers::default();
+        let profile_identity =
+            crate::platform::workspace::workspace_identity(&directory).map_err(host_error)?;
+        let config = crate::config::ConfigLoader::new(directory.clone(), profile_identity);
+        // Keep control-plane review and repair available when startup configuration is invalid.
+        let _ = config.reload_profile().await;
         let state = ExecContext(Rc::new(ExecFields {
             kernel: kernel.clone(),
+            config,
             tool_commands: Default::default(),
             profile_root: directory.clone(),
             automation,
@@ -418,6 +426,15 @@ impl ProcManager {
         target: ProcInstance,
         after: Option<u64>,
     ) -> Result<EntryTail> {
+        self.state
+            .check_proc_policy(
+                principal,
+                target,
+                Operation::ReadProc(target),
+                "proc.read",
+                &[],
+            )
+            .await?;
         let hub = {
             let state = self.state.clone();
             let record = state.agent_proc(principal, target, self.now())?;
@@ -541,6 +558,17 @@ impl ProcManager {
         let state = self.state.clone();
         state.ensure_writer()?;
         state.authorize_composer(principal, target, Operation::KillProc, self.now())?;
+        state
+            .check_proc_policy(
+                principal,
+                target,
+                Operation::KillProc(target),
+                "proc.cancel",
+                &[],
+            )
+            .await?;
+        state.ensure_writer()?;
+        state.authorize_composer(principal, target, Operation::KillProc, self.now())?;
         let record = state.kernel.proc(target)?;
         state.ensure_session_writer(record.session_id)?;
         state.checkout_generation(record.session_id)?;
@@ -563,20 +591,6 @@ impl ProcManager {
             .send(true)
             .map_err(|_| GateError::InvalidTransition)?;
         Ok(SyscallReply::Ack)
-    }
-
-    async fn target(
-        &self,
-        principal: &CallerPrincipal,
-        target: &ProcRef,
-        operation: fn(ProcInstance) -> Operation,
-    ) -> Result<(ProcInstance, TermHandle)> {
-        let state = self.state.clone();
-        let instance = state.resolve(principal, target, operation, self.now())?;
-        if matches!(operation(instance), Operation::ControlProc(_)) {
-            state.ensure_session_writer(state.kernel.proc(instance)?.session_id)?;
-        }
-        Ok((instance, state.handle(instance)?))
     }
 
     pub(crate) fn resolve_terminal_target(

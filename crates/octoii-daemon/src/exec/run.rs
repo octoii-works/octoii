@@ -96,6 +96,14 @@ impl ExecContext {
             );
         }
         let record = self.kernel.proc(instance)?;
+        let workspace = self.policy_workspace(record.session_id)?;
+        self.ensure_policy_workspace(&workspace).await?;
+        self.workspace_policy(&workspace)?
+            .check_tool("proc.send", &[])?;
+        if self.kernel.proc(instance)? != record {
+            return Err(GateError::StaleInstance.into());
+        }
+
         if fresh
             && (record.spawned_by.is_none()
                 || record.state != ProcState::Idle

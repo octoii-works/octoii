@@ -93,7 +93,7 @@ impl ExecContext {
         }
         self.session_health.check(session)
     }
-    pub(super) fn ensure_workspace_writer(&self, workspace: WorkspaceId) -> Result<()> {
+    pub(crate) fn ensure_workspace_writer(&self, workspace: WorkspaceId) -> Result<()> {
         if self.workspace_pending.is_editing(workspace) {
             return Err(GateError::Stopping.into());
         }

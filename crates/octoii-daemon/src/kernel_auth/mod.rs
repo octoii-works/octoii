@@ -1,5 +1,6 @@
 //! Synchronous ownership of the canonical kernel and Gate decisions.
 
+pub(crate) mod config_policy;
 pub(crate) mod health;
 mod host_catalog;
 mod settings;

@@ -211,20 +211,8 @@ impl ExecContext {
                 work_mode,
                 access_mode,
             } => {
-                self.ensure_writer()?;
-                let (_, delta) = self.kernel.stage(|tx| {
-                    tx.configure_builtin(principal, target, work_mode, access_mode, now_ms)?;
-                    Ok(())
-                })?;
-                if !self.executions.driver(target, |driver| matches!(driver, Some(StructuredProc::Idle(session)) if !session.is_closed()))
-                {
-                    return Err(GateError::InvalidTransition.into());
-                }
-                let record = self.kernel.proc(target)?;
-                self.ensure_session_writer(record.session_id)?;
-                self.checkout_generation(record.session_id)?;
-                self.publish(delta).await?;
-                Ok(SyscallReply::Ack)
+                self.configure_with_policy(principal, target, work_mode, access_mode, now_ms)
+                    .await
             }
             Syscall::RequestApproval {
                 target,
@@ -241,7 +229,9 @@ impl ExecContext {
                     )
                     .into());
                 }
-                let instance = self.resolve(principal, &target, Operation::SendProc, now_ms)?;
+                let instance = self
+                    .check_ref_tool(principal, &target, Operation::SendProc, "proc.send")
+                    .await?;
                 let session = self.delivery_target(instance)?;
                 self.ensure_session_writer(session)?;
                 let record = self.kernel.proc(instance)?;
@@ -560,6 +550,14 @@ impl ExecContext {
         cascade: Cascade,
         now_ms: u64,
     ) -> Result<SyscallReply> {
+        self.check_proc_policy(
+            principal,
+            instance,
+            Operation::KillProc(instance),
+            "proc.stop",
+            &[],
+        )
+        .await?;
         self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
         if let Some(claims) = principal.proc_claims() {
             self.ensure_session_writer(claims.session)?;

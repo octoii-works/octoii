@@ -456,19 +456,45 @@ impl Kernel {
         })
     }
 
+    /// Apply an additional ceiling to the indexed direct-child count.
+    /// A reservation already counted by the kernel may be excluded during its own recheck.
+    pub fn check_concurrent_children(
+        &self,
+        parent: ProcInstance,
+        limit: u16,
+        reserved: Option<ProcId>,
+    ) -> Result<(), GateError> {
+        let parent = self.proc(parent)?;
+        let reserved = reserved
+            .and_then(|child| self.procs.records.get(&child))
+            .is_some_and(|child| child.spawned_by == Some(parent.id) && !child.state.is_terminal());
+        let active = self
+            .active_child_count(parent.id)
+            .saturating_sub(u32::from(reserved));
+        let limit = u32::from(limit);
+        if active >= limit {
+            return Err(self.child_quota(parent, active, limit, true));
+        }
+        Ok(())
+    }
+
+    fn active_child_count(&self, parent: ProcId) -> u32 {
+        u32::try_from(
+            self.indices
+                .active_children
+                .get(&parent)
+                .copied()
+                .unwrap_or_default(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
     fn delegated_budget(
         &self,
         parent: &ProcRecord,
         requested: &ProcBudget,
     ) -> Result<ProcBudget, GateError> {
-        let active = u32::try_from(
-            self.indices
-                .active_children
-                .get(&parent.id)
-                .copied()
-                .unwrap_or_default(),
-        )
-        .unwrap_or(u32::MAX);
+        let active = self.active_child_count(parent.id);
         let concurrent_limit = u32::from(parent.budget.max_concurrent_children);
         if active >= concurrent_limit {
             return Err(self.child_quota(parent, active, concurrent_limit, true));

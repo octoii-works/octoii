@@ -111,28 +111,35 @@ impl ToolGateway {
                         )
                         .into());
                     }
-                    let results = futures_util::future::join_all(calls.iter().map(|call| async {
-                        match Box::pin(self.invoke(&call.function, &call.arguments)).await {
+                    let results = futures_util::future::join_all(
+                        calls
+                            .iter()
+                            .map(|call| Box::pin(self.invoke(&call.function, &call.arguments))),
+                    )
+                    .await;
+                    let mut settlements = Vec::with_capacity(calls.len());
+                    for (call, result) in calls.into_iter().zip(results) {
+                        let result = match result {
                             Ok(json) => self
                                 .bound_result(json)
                                 .await
                                 .map_err(|error| error.to_string()),
+                            Err(
+                                error @ crate::error::DaemonError::Gate(
+                                    GateError::PolicyApprovalRequired { .. },
+                                ),
+                            ) => return Err(error),
                             Err(crate::error::DaemonError::Gate(error)) => {
                                 Err(serde_json::to_string(&error)
                                     .unwrap_or_else(|_| error.to_string()))
                             }
                             Err(error) => Err(error.to_string()),
-                        }
-                    }))
-                    .await;
-                    let settlements = calls
-                        .into_iter()
-                        .zip(results)
-                        .map(|(call, result)| ScriptSettlement {
+                        };
+                        settlements.push(ScriptSettlement {
                             id: call.id,
                             result,
-                        })
-                        .collect();
+                        });
+                    }
                     (script, update) = script
                         .settle(settlements, now())
                         .await

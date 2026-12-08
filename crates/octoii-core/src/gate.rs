@@ -300,6 +300,8 @@ pub enum GateError {
     Persistence(String),
     #[error("the process table failed state verification: {0}")]
     InvalidSnapshot(String),
+    #[error("policy requires operator approval for {tool}")]
+    PolicyApprovalRequired { tool: String },
 }
 
 pub struct Gate;

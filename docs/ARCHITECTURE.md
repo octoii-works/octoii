@@ -29,6 +29,8 @@ The daemon owns canonical Session writes. Its kernel applies validated deltas af
 
 The daemon groups authorization, Settings, and the Host catalog under `kernel_auth`. `exec` owns Proc execution and terminal bindings, `peer_mesh` owns peer transport and grants, `automation` owns schedules, and `store` owns encrypted persistence. `hub` distributes owned event snapshots, `worktree` manages isolated checkouts, and `rpc` exposes the authenticated socket. Large native fixtures live in the daemon's test-only support module. Workspace knowledge belongs in user-managed files.
 
+The configuration loader reads `octoii.jsonc`, validates a complete candidate, and publishes a snapshot through the authenticated control plane. Workspace policy can only narrow access and budgets. Approved workspace declarations bind to the reviewed content and workspace generation. [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
+
 Browser automation lives in the independent MCP server. Its output can be stored through the ordinary Artifact contract. [octoii-browser](https://github.com/octoii-works/octoii-browser)
 
 The host renders terminal output through a portable VT parser. Control requests bind the exact Proc, Session, attachment generation, and owner epoch for an authenticated terminal feed. The daemon owns PTY processes and native holders. Layout and rendering belong to client applications.

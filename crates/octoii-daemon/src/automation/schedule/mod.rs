@@ -92,9 +92,13 @@ impl ExecContext {
                     })
                     .collect(),
             };
+            if sessions.is_empty() {
+                self.check_schedule_policy(None).await?;
+            }
             let mut visible = Vec::new();
             let store = self.store.clone();
             for session in sessions {
+                self.check_schedule_policy(Some(session)).await?;
                 let rows = store.schedules(session).await?;
                 let now = now_ms.max(self.clock.now_ms());
                 if self
@@ -115,6 +119,8 @@ impl ExecContext {
         let result = match request {
             ScheduleRequest::Create { schedule } => {
                 let mut row = self.new_schedule(principal, schedule, now_ms)?;
+                self.check_schedule_policy(Some(row.view.schedule.session))
+                    .await?;
                 let coordinate = &row.view.schedule;
                 let existing = self
                     .read_schedule(coordinate.session, coordinate.id)
@@ -378,6 +384,12 @@ impl ExecContext {
         {
             return Err(GateError::Stopping.into());
         }
+        self.check_schedule_policy(Some(session)).await?;
+        self.kernel.authorize(
+            principal,
+            Operation::ScheduleSession(session),
+            now.max(self.clock.now_ms()),
+        )?;
         Ok(row)
     }
 }
@@ -406,6 +418,12 @@ impl ExecContext {
             return Err(GateError::Unauthorized.into());
         }
         webhook.verify(signer, now)?;
+        self.check_schedule_policy(Some(webhook.session)).await?;
+        self.kernel.authorize(
+            principal,
+            Operation::ReadSession(webhook.session),
+            self.clock.now_ms(),
+        )?;
         let mut next = previous.clone();
         next.webhook_nonces
             .retain(|(_, issued)| now.saturating_sub(*issued) < Webhook::MAX_AGE_MS);

@@ -1,6 +1,6 @@
 use octoii_exec_proto::frame::{ManagedState, RemoteRequest, RemoteResponse};
 use {
-    octoii_core::{CallerPrincipal, Cascade, GateError, Operation, ProcRef, ProcState},
+    octoii_core::{CallerPrincipal, Cascade, GateError, Operation, ProcInstance, ProcState},
     octoii_protocol::syscall::SyscallReply,
 };
 
@@ -12,12 +12,14 @@ impl ProcManager {
     pub(crate) async fn stop_proc(
         &self,
         principal: &CallerPrincipal,
-        target: &ProcRef,
+        instance: ProcInstance,
         cascade: Cascade,
     ) -> Result<SyscallReply> {
         let mut state = ExecContext::clone(&self.state);
         let now_ms = self.now();
-        let instance = state.resolve(principal, target, Operation::KillProc, now_ms)?;
+        state
+            .kernel
+            .authorize(principal, Operation::KillProc(instance), now_ms)?;
         let executor = state.kernel.proc(instance)?.host;
         if executor == state.kernel.host() {
             drop(state);

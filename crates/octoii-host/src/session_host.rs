@@ -9,6 +9,7 @@ use octoii_core::{
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
+    config_rpc::{ConfigRequest, ConfigSnapshot},
     settings::{ModelInfo, ModelSelection},
     syscall::{Syscall, SyscallReply},
 };
@@ -48,6 +49,11 @@ pub struct SessionAccess {
 }
 
 impl SessionAccess {
+    pub async fn config(&self, request: ConfigRequest) -> Result<ConfigSnapshot> {
+        self.call(move |client| async move { Ok(client.config(request).await?) })
+            .await
+    }
+
     pub async fn sessions(&self) -> Result<Vec<SessionRecord>> {
         self.call(|client| async move {
             match client.call_syscall(Syscall::SessionList).await? {
