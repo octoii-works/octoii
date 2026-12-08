@@ -17,7 +17,7 @@ use octoii_protocol::{
     config::{MAX_CONFIG_BYTES, McpServer, OctoiiConfig},
     config_rpc::{ConfigDiagnostic, ConfigEvent, ConfigSnapshot, WorkspaceConfigReview},
 };
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex, broadcast};
 
 type CheckedResult<T> = std::result::Result<T, ConfigDiagnostic>;
 
@@ -40,7 +40,8 @@ struct Loader {
     managed_mcp: Option<McpServer>,
     profile: RefCell<Slot>,
     workspaces: RefCell<BTreeMap<WorkspaceId, Slot>>,
-    loading: RefCell<BTreeSet<Option<WorkspaceId>>>,
+    profile_reload: Mutex<()>,
+    loading: RefCell<BTreeSet<WorkspaceId>>,
     events: broadcast::Sender<ConfigEvent>,
     cursor: Cell<Option<WorkspaceId>>,
 }
@@ -66,8 +67,8 @@ struct Checked {
 }
 
 struct ReloadPermit<'a> {
-    loading: &'a RefCell<BTreeSet<Option<WorkspaceId>>>,
-    scope: Option<WorkspaceId>,
+    loading: &'a RefCell<BTreeSet<WorkspaceId>>,
+    scope: WorkspaceId,
 }
 
 impl Drop for ReloadPermit<'_> {
@@ -88,6 +89,7 @@ impl ConfigLoader {
             managed_mcp,
             profile: Default::default(),
             workspaces: Default::default(),
+            profile_reload: Default::default(),
             loading: Default::default(),
             events: broadcast::channel(64).0,
             cursor: Default::default(),
@@ -192,7 +194,7 @@ impl ConfigLoader {
     }
 
     pub(crate) async fn reload_profile(&self) -> Result<ConfigSnapshot> {
-        let _permit = self.begin_reload(None)?;
+        let _permit = self.0.profile_reload.lock().await;
         let checked = self.read_profile().await.and_then(profile_snapshot);
         let mut slot = self.0.profile.borrow_mut();
         self.publish(&mut slot, None, checked)
@@ -206,7 +208,7 @@ impl ConfigLoader {
         approve: Option<[u8; 32]>,
     ) -> Result<ConfigSnapshot> {
         current_workspace(kernel, scope)?;
-        let _permit = self.begin_reload(Some(scope.id))?;
+        let _permit = self.begin_reload(scope.id)?;
         let profile = self.published(None).ok_or_else(unavailable)?;
         let result = read_workspace(scope).await;
         self.check_current(kernel, scope, profile.source)?;
@@ -271,7 +273,7 @@ impl ConfigLoader {
         }
     }
 
-    fn begin_reload(&self, scope: Option<WorkspaceId>) -> Result<ReloadPermit<'_>> {
+    fn begin_reload(&self, scope: WorkspaceId) -> Result<ReloadPermit<'_>> {
         if !self.0.loading.borrow_mut().insert(scope) {
             return Err(superseded());
         }

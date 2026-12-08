@@ -55,7 +55,7 @@ impl EventHub {
         }
     }
 
-    pub(crate) fn publish_checkpoint(&self, target: ProcInstance) {
+    pub(crate) fn publish_committed(&self, target: ProcInstance) {
         let source = self
             .0
             .lock()

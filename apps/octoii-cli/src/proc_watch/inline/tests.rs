@@ -41,8 +41,13 @@ fn entry(id: &str, role: MessageRole, markdown: String) -> ProcEntry {
         },
         revision: 1,
         dispatch_id: None,
+        timestamp_ms: None,
         body: EntryBody::Message { role, markdown },
     }
+}
+
+fn committed_update(entry: ProcEntry) -> Update {
+    Update::Committed(Box::new(entry))
 }
 
 struct Harness {
@@ -96,7 +101,7 @@ fn host_drains_ordered_native_history_before_exit() {
         .collect();
     assert!(
         present(
-            Update::Committed(entry("long", MessageRole::User, long)),
+            committed_update(entry("long", MessageRole::User, long)),
             &mut model,
             &mut screen,
             start
@@ -107,7 +112,7 @@ fn host_drains_ordered_native_history_before_exit() {
         let part = format!("FinalHistory{row:03}");
         assert!(
             present(
-                Update::Committed(entry(&part, MessageRole::User, part.clone())),
+                committed_update(entry(&part, MessageRole::User, part.clone())),
                 &mut model,
                 &mut screen,
                 start
@@ -160,7 +165,7 @@ fn commit_retires_its_live_tail_and_references_follow_proc_status() {
         MessageRole::Assistant,
         "DurableRef\n\n:::ref proc=p1\n:::\n".into(),
     );
-    let history = host.update(Update::Committed(committed)).unwrap();
+    let history = host.update(committed_update(committed)).unwrap();
     let before = host.footer();
     assert!(!before.contains("PreviewTail"));
     assert!(before.contains("p1 · Idle"), "{before}");
@@ -178,7 +183,7 @@ fn choices_prefer_recent_entries_and_invalidate_revised_offers() {
     let directive =
         |label: &str| format!(":::choice id=reply mode=multi\n- [a] {label}\n- [b] Second\n:::\n");
     for (key, label) in [("old", "Old"), ("new", "Recent")] {
-        host.update(Update::Committed(entry(
+        host.update(committed_update(entry(
             key,
             MessageRole::Assistant,
             directive(label),
@@ -186,7 +191,7 @@ fn choices_prefer_recent_entries_and_invalidate_revised_offers() {
     }
     host.input(b"\t \x1b[B \r");
     assert!(host.sent().is_none());
-    host.update(Update::Committed(entry(
+    host.update(committed_update(entry(
         "new",
         MessageRole::Assistant,
         directive("Revised"),

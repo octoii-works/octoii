@@ -34,6 +34,7 @@ mod tests {
             },
             dispatch_id: None,
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Artifact(ArtifactLink {
                 session_id: SessionId([1; 16]),
                 title: "Result".into(),
@@ -47,6 +48,10 @@ mod tests {
         let bytes = PROC_ENTRY.encode(&entry).unwrap();
         assert_eq!(&bytes[..6], b"O1\x00\x03\x00\x01");
         assert_eq!(PROC_ENTRY.decode(&bytes).unwrap(), entry);
+        assert!(matches!(
+            PROC_ENTRY.decode(&bytes[..bytes.len() - 1]),
+            Err(StoreError::Corrupt { .. })
+        ));
 
         for found in [0_u16, 2] {
             let mut wrong_version = bytes.clone();

@@ -132,6 +132,7 @@ impl Fixture {
                                     key: EntryKey { run_id: RunId("r1".into()), entry_id: EntryId("m1".into()) },
                                     dispatch_id: None,
                                     revision: 1,
+                                    timestamp_ms: None,
                                     body: EntryBody::Message {
                                         role: MessageRole::Assistant,
                                         markdown: format!("{HISTORY}\n\n:::metrics\nCount | 42 | success\n:::\n\n\u{1b}]52;c;fake\u{7}\u{9b}2J"),

@@ -64,7 +64,7 @@ async fn two_nodes_resolve_conflicts_and_tombstones_through_catalog() {
         );
     }
     let (_, rows) = store.synced_home_snapshot().await.unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 2 + STARTER_FILES.len());
     assert_eq!(rows["note.md"].rev, 3);
     assert_eq!(rows["note.md"].updated_by, b_id);
     assert_eq!(&rows["note.md"].encode().unwrap()[..6], b"O1\0#\0\x01");
@@ -75,7 +75,7 @@ async fn two_nodes_resolve_conflicts_and_tombstones_through_catalog() {
     reconcile(b.path(), b_id, 54, &store).await.unwrap();
     assert!(!b_note.exists());
     let (_, rows) = store.synced_home_snapshot().await.unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 2 + STARTER_FILES.len());
     assert!(rows["note.md"].deleted);
     assert_eq!(rows["note.md"].rev, 4);
 
@@ -141,6 +141,7 @@ async fn scan_excludes_unsafe_files_and_refuses_totals_over_quota() {
             .unwrap()
             .1
             .into_keys()
+            .filter(|path| !STARTER_FILES.iter().any(|(default, _)| path == default))
             .collect::<Vec<_>>(),
         ["at-limit.md", "valid.md"]
     );
@@ -149,7 +150,10 @@ async fn scan_excludes_unsafe_files_and_refuses_totals_over_quota() {
     }
     let error = reconcile(root.path(), host, 110, &store).await.unwrap_err();
     assert!(error.to_string().contains("32 MiB quota"));
-    assert_eq!(store.synced_home_snapshot().await.unwrap().1.len(), 2);
+    assert_eq!(
+        store.synced_home_snapshot().await.unwrap().1.len(),
+        2 + STARTER_FILES.len()
+    );
     store.shutdown().await.unwrap();
     for path in [
         "/absolute",
@@ -228,11 +232,14 @@ async fn agent_context_keeps_original_bytes_after_edit_and_daemon_restart() {
     fs::create_dir(&skills).unwrap();
     fs::write(skills.join("z-last.md"), "last").unwrap();
     fs::write(skills.join("a-first.md"), "first").unwrap();
+    fs::create_dir(directory.path().join("home/memory")).unwrap();
+    let index = directory.path().join("home/memory/MEMORY.md");
+    fs::write(&index, "original index").unwrap();
     let original = AgentContext {
         instructions: skill_prompt(directory.path(), &workspace).unwrap(),
-        startup_context: String::new(),
+        startup_context: load_startup_context(directory.path()).unwrap(),
     };
-    assert_eq!(original.prompt(), "first\n\nlast");
+    assert_eq!(original.prompt(), "first\n\nlast\n\noriginal index");
     store
         .freeze_agent_context(session, instance, original.clone())
         .await
@@ -240,10 +247,11 @@ async fn agent_context_keeps_original_bytes_after_edit_and_daemon_restart() {
     store.shutdown().await.unwrap();
 
     fs::write(skills.join("a-first.md"), "changed while daemon was down").unwrap();
+    fs::write(&index, "updated index").unwrap();
     let reopened = StoreActor::open(&profile).await.unwrap();
     let edited = AgentContext {
         instructions: skill_prompt(directory.path(), &workspace).unwrap(),
-        startup_context: String::new(),
+        startup_context: load_startup_context(directory.path()).unwrap(),
     };
     assert_ne!(edited.prompt(), original.prompt());
     assert_eq!(
@@ -272,5 +280,90 @@ async fn agent_context_keeps_original_bytes_after_edit_and_daemon_restart() {
             .unwrap(),
         edited
     );
+    assert_eq!(
+        reopened
+            .refresh_agent_context(session, instance, edited.clone())
+            .await
+            .unwrap(),
+        edited
+    );
+    assert_eq!(
+        reopened.agent_context(session, instance).await.unwrap(),
+        edited
+    );
     reopened.shutdown().await.unwrap();
+}
+
+#[test]
+fn startup_index_respects_line_byte_and_file_boundaries() {
+    let profile = node();
+    let folder = profile.path().join("home/memory");
+    fs::create_dir(&folder).unwrap();
+    let index = folder.join("MEMORY.md");
+    let first_lines = "- 指针\n".repeat(150);
+    fs::write(&index, format!("{first_lines}extra line\n")).unwrap();
+    assert_eq!(load_startup_context(profile.path()).unwrap(), first_lines);
+    let first_bytes = "x".repeat(8191);
+    fs::write(&index, format!("{first_bytes}界after")).unwrap();
+    assert_eq!(load_startup_context(profile.path()).unwrap(), first_bytes);
+    fs::write(&index, b"plain\0binary").unwrap();
+    assert_eq!(load_startup_context(profile.path()).unwrap(), "");
+    fs::remove_file(&index).unwrap();
+    let outside = profile.path().join("outside.md");
+    fs::write(&outside, "outside").unwrap();
+    symlink(&outside, &index).unwrap();
+    assert_eq!(load_startup_context(profile.path()).unwrap(), "");
+}
+
+#[tokio::test]
+async fn starter_files_preserve_user_edits_and_tombstones() {
+    let root = node();
+    let peer = node();
+    let profile = crate::test_profile::init(root.path()).await.unwrap();
+    let store = StoreActor::open(&profile).await.unwrap();
+    let home = root.path().join(HOME);
+    let host = HostId([5; 32]);
+    let skill = home.join("skills/memory.md");
+    fs::create_dir(home.join("skills")).unwrap();
+    fs::write(&skill, "custom skill").unwrap();
+    fs::write(home.join("octoii.jsonc"), "{\"version\": 1}").unwrap();
+    reconcile(root.path(), host, 100, &store).await.unwrap();
+    assert_eq!(fs::read_to_string(&skill).unwrap(), "custom skill");
+    assert_eq!(
+        fs::read_to_string(home.join("octoii.jsonc")).unwrap(),
+        "{\"version\": 1}"
+    );
+    let template = home.join("templates/auto-dream.jsonc");
+    let parsed = octoii_protocol::jsonc::parse_jsonc(fs::read(&template).unwrap()).unwrap();
+    assert_eq!(parsed.triggers[0].id, "auto-dream");
+    assert_eq!(
+        parsed.triggers[0].overlap,
+        octoii_protocol::config::TriggerOverlap::SkipIfRunning
+    );
+    let role = fs::read_to_string(home.join("agents/auto-dream.md")).unwrap();
+    assert_eq!(
+        octoii_core::AgentProfile::parse("auto-dream", &role)
+            .unwrap()
+            .driver,
+        octoii_core::DriverKind::Builtin
+    );
+    fs::remove_file(skill).unwrap();
+    fs::remove_file(&template).unwrap();
+    reconcile(root.path(), host, 101, &store).await.unwrap();
+    reconcile(root.path(), host, 102, &store).await.unwrap();
+    reconcile(peer.path(), HostId([6; 32]), 103, &store)
+        .await
+        .unwrap();
+    let (_, rows) = store.synced_home_snapshot().await.unwrap();
+    assert!(!peer.path().join(HOME).join("skills/memory.md").exists());
+    assert!(rows["skills/memory.md"].deleted);
+    assert!(
+        !peer
+            .path()
+            .join(HOME)
+            .join("templates/auto-dream.jsonc")
+            .exists()
+    );
+    assert!(rows["templates/auto-dream.jsonc"].deleted);
+    store.shutdown().await.unwrap();
 }

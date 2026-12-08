@@ -179,6 +179,17 @@ fn synced_home_config_is_overlaid_before_workspace_review() {
     });
 }
 
+#[test]
+fn concurrent_profile_reloads_publish_the_same_checked_snapshot() {
+    run_native_fixture(|| async {
+        let fixture = Fixture::open(None).await;
+        let config = &fixture.runtime.state.config;
+        let (poll, explicit) = tokio::join!(config.reload_profile(), config.reload_profile());
+        assert_eq!(poll.unwrap(), explicit.unwrap());
+        fixture.runtime.shutdown_store().await.unwrap();
+    });
+}
+
 fn command(path: &str, access_mode: AccessMode) -> SpawnRequest {
     SpawnRequest {
         program: path.into(),

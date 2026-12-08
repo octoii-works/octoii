@@ -63,7 +63,7 @@ impl ProcManager {
                         .processes()
                         .filter(|proc| proc.session_id == session)
                     {
-                        state.entry_sources.publish_checkpoint(proc.instance());
+                        state.entry_sources.publish_committed(proc.instance());
                     }
                 }
                 Err(error) => {

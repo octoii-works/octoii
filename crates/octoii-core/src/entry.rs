@@ -28,6 +28,7 @@ pub struct ProcEntry {
     pub dispatch_id: Option<DispatchId>,
     pub revision: u64,
     pub body: EntryBody,
+    pub timestamp_ms: Option<u64>,
 }
 
 pub struct FinishedRun {
@@ -369,6 +370,7 @@ impl EntryProjection {
                     key: delta.key,
                     dispatch_id: delta.dispatch_id,
                     revision: delta.revision,
+                    timestamp_ms: None,
                     body,
                 },
                 None,

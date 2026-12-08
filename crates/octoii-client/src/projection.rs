@@ -420,6 +420,7 @@ mod tests {
                     key: key.clone(),
                     dispatch_id: None,
                     revision,
+                    timestamp_ms: None,
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: format!("answer {number}/{revision}"),

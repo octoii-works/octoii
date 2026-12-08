@@ -109,6 +109,7 @@ impl ToolValue {
                 SyscallReply::MailboxSent(value) => serde_json::to_value(value),
                 SyscallReply::MailboxRead(value) => serde_json::to_value(value),
                 SyscallReply::OrchestrationStopped(value) => serde_json::to_value(value),
+                SyscallReply::SessionSearch(value) => serde_json::to_value(value),
                 reply => serde_json::to_value(reply),
             }
             .map_err(host_error),

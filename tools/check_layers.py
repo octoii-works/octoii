@@ -386,8 +386,11 @@ def check_headless_boundaries(errors):
         r"ViewerId|ViewerRole|HostBrowser\w*|HostChrome\w*|Chrome\w*|Chromium\w*|"
         r"Browser(?:Service|Port|Request|Reply|Command|Handle|Evidence|Owner|Read|Open|Act)|PortLeasePool|"
         r"Memory(?:Scope|Request|Reply|Draft|Summary|Note|Maintenance)|RepoFingerprint|"
-        r"ReadMemory|WriteMemory|ArchiveExpiredMemory)\b"
+        r"(?:Read|Write|Create|Get|List|Search|Update|Delete|ArchiveExpired)Memory|"
+        r"Memory(?:Create|Read|List|Search|Update|Delete|Archive))\b"
         r"|\b(?:Scoped)?Volume\s*::\s*Memory\b"
+        r"|\b(?:Capability|Operation|Syscall(?:Request|Reply)?|Settings(?:Request|Query|Reply))\s*::\s*Memory\b"
+        r"|\b(?:mod|struct|enum|type)\s+Memory\b"
     )
     terminal_adapter = ROOT / "crates/octoii-daemon/src/exec/drivers/terminal.rs"
     native_terminal_types = re.compile(r"\boctoii_term\s*::\s*Viewer(?:Id|Role)\b")

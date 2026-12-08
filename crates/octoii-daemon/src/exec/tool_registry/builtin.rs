@@ -4,11 +4,13 @@ use octoii_core::{Capability, GateError, ProcHost, SessionId};
 use octoii_protocol::{
     orchestration::{ProcReadRequest, ProcSendRequest, ProcSpawnRequest, ProcStopRequest},
     peer::PeerRequest,
-    syscall::Syscall,
+    syscall::{SessionSearch, Syscall},
     tools::{CallerMask, ToolDescriptor, ToolSource},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::exec::session_search::SEARCH_TOOL;
 
 pub(super) fn descriptors() -> Vec<ToolDescriptor> {
     use Capability::*;
@@ -104,6 +106,13 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
             json!({"session":id()}),
             &["session"][..],
         ),
+        (
+            SEARCH_TOOL,
+            "Search committed user and assistant messages in authorized Sessions",
+            Some(ReadSession),
+            json!({"query":text(),"session_id":id(),"workspace_id":text(),"limit":{"type":"integer","minimum":1,"maximum":30,"default":10}}),
+            &["query"][..],
+        ),
     ];
     entries.into_iter().map(|(name, description, capability, properties, required)| ToolDescriptor {
         id: name.parse().expect("builtin ID"),
@@ -113,7 +122,12 @@ pub(super) fn descriptors() -> Vec<ToolDescriptor> {
         callers: CallerMask::HUMAN | CallerMask::AGENT,
         required_caps: capability.into_iter().collect(),
         input_schema: json!({"type":"object","properties":properties,"required":required,"additionalProperties": matches!(name, "peer.request" | "schedule.request")}),
-        output_schema: json!({}),
+        output_schema: if name == SEARCH_TOOL {
+            object(json!({"matches":{"type":"array","items":object(json!({
+                "session_id":id(), "proc_id":text(), "seq":{"type":"integer"},
+                "role":{"enum":["user","assistant"]}, "timestamp_ms":{"type":["integer","null"]}, "snippet":text(),
+            }), &["session_id","proc_id","seq","role","timestamp_ms","snippet"])}}), &["matches"])
+        } else { json!({}) },
     }).collect()
 }
 
@@ -224,6 +238,11 @@ pub(super) fn to_syscall(
                 .parse()
                 .map_err(|_| GateError::UnknownSession)?;
             Ok(Syscall::SessionRead { session })
+        }
+        SEARCH_TOOL => {
+            let mut request: SessionSearch = serde_json::from_str(args).map_err(invalid)?;
+            request.session_id = request.session_id.or(session);
+            Ok(Syscall::SessionSearch(request))
         }
 
         "peer.list" => Ok(Syscall::Peer {

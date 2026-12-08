@@ -24,7 +24,7 @@ mod inline;
 const RETRY: Duration = Duration::from_millis(250);
 
 pub(super) enum Update {
-    Committed(ProcEntry),
+    Committed(Box<ProcEntry>),
     Live(Vec<ProcEntry>),
     Procs(Arc<[ProcRecord]>),
     Status(String),
@@ -168,7 +168,7 @@ async fn interactive(client: &OctoiiClient, target: ProcRef, after: Option<u64>)
     let stream = async {
         let result = follow(client, instance, after, async |event, projection| {
             let update = match event {
-                Event::Committed { item, .. } => Update::Committed(item),
+                Event::Committed { item, .. } => Update::Committed(Box::new(item)),
                 Event::Live(_) => {
                     // Only the newest items belong in a small live zone. The
                     // full entries still go to native history after commit.
@@ -328,6 +328,7 @@ mod tests {
             },
             dispatch_id: None,
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: "é\n\x1b[?1049h\u{009d}52;clipboard".into(),
@@ -451,6 +452,7 @@ mod tests {
             },
             dispatch_id: None,
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: id.into(),

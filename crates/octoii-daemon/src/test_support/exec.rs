@@ -368,7 +368,7 @@ fn mailbox_message_and_schedule_dispatch_once_to_the_existing_instance() {
                 },
             },
         };
-        for (expected, count) in [(&outbox, 2), (&wake, 4)] {
+        for (expected, count) in [(&outbox, 3), (&wake, 6)] {
             assert!(matches!(
                 call(&runtime, expected.clone()).await,
                 SyscallReply::Ack | SyscallReply::Schedule(ScheduleReply::Item(_))
@@ -407,10 +407,11 @@ fn mailbox_message_and_schedule_dispatch_once_to_the_existing_instance() {
             .into_iter()
             .filter(|(_, entry)| entry.dispatch_id.is_some())
             .collect();
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 6);
         assert_eq!(entries[0].1.dispatch_id, Some(id));
         assert_eq!(entries[1].1.dispatch_id, Some(id));
-        assert_ne!(entries[2].1.dispatch_id, Some(id));
+        assert_eq!(entries[2].1.dispatch_id, Some(id));
+        assert_ne!(entries[3].1.dispatch_id, Some(id));
         let SyscallReply::Process(after) = call(&runtime, Syscall::Get { target }).await else {
             panic!("expected a Proc");
         };
@@ -485,11 +486,17 @@ async fn expect_live_message(
     runtime: &ProcManager,
     tail: &mut EntryTail,
     markdown: &str,
-) -> EntryProjection {
+) -> (EntryProjection, Vec<(u64, ProcEntry)>) {
     let mut projection = EntryProjection::default();
+    let mut committed = Vec::new();
     loop {
-        let EntryFrame::Live(delta) = next_entry(runtime, tail).await else {
-            panic!("expected a live delta ahead of the committed log");
+        let delta = match next_entry(runtime, tail).await {
+            EntryFrame::Live(delta) => delta,
+            EntryFrame::Committed { seq, item } if is_user_message(&item) => {
+                committed.push((seq, item));
+                continue;
+            }
+            frame => panic!("expected a live delta before its committed response, got {frame:?}"),
         };
         assert_eq!(
             projection.apply_live(delta),
@@ -498,9 +505,19 @@ async fn expect_live_message(
         if projection.entries().any(|item| {
                 matches!(&item.body, EntryBody::Message { markdown: text, .. } if text == markdown)
             }) {
-                return projection;
+                return (projection, committed);
             }
     }
+}
+
+fn is_user_message(item: &ProcEntry) -> bool {
+    matches!(
+        item.body,
+        EntryBody::Message {
+            role: MessageRole::User,
+            ..
+        }
+    )
 }
 
 async fn committed_items(
@@ -543,12 +560,13 @@ async fn acp_stdio_round_trip() {
             .open_entries(&host, proc.instance(), None)
             .await
             .unwrap();
+        let mut committed = Vec::new();
         for run in 0..2 {
             let reply = call(
                 &runtime,
                 Syscall::Send {
                     target: ProcTarget::Ref(target.clone()),
-                    text: "unindexed user input".into(),
+                    text: "searchable user input".into(),
                     artifacts: vec![],
                     fresh: false,
                     wait: false,
@@ -557,7 +575,11 @@ async fn acp_stdio_round_trip() {
             .await;
             assert_eq!(reply, SyscallReply::Sent(SendReceipt::Queued));
             if run == 0 {
-                expect_live_message(&runtime, &mut live, "durable answer").await;
+                committed.extend(
+                    expect_live_message(&runtime, &mut live, "durable answer")
+                        .await
+                        .1,
+                );
                 let mut joined = runtime
                     .open_entries(&host, proc.instance(), None)
                     .await
@@ -568,23 +590,26 @@ async fn acp_stdio_round_trip() {
         }
         let page = read_entries(&runtime, &target, None).await;
         assert!(!page.cold_gap);
-        assert_eq!(committed_items(&runtime, &mut live, 4).await, page.entries);
+        committed.extend(committed_items(&runtime, &mut live, 6 - committed.len()).await);
+        assert_eq!(committed, page.entries);
         assert_eq!(
             page.entries.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
-            [1, 2, 3, 4]
+            [1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
-            read_entries(&runtime, &target, Some(2)).await.entries,
-            page.entries[2..]
+            read_entries(&runtime, &target, Some(3)).await.entries,
+            page.entries[3..]
         );
-        for run in page.entries.as_chunks::<2>().0 {
+        for run in page.entries.as_chunks::<3>().0 {
+            assert!(is_user_message(&run[0].1));
             assert!(
-                matches!(&run[0].1.body, EntryBody::Message { markdown, .. } if markdown == "durable answer")
+                matches!(&run[1].1.body, EntryBody::Message { role: MessageRole::Assistant, markdown } if markdown == "durable answer")
             );
             assert_eq!(run[0].1.dispatch_id, run[1].1.dispatch_id);
+            assert_eq!(run[0].1.dispatch_id, run[2].1.dispatch_id);
             assert!(run[0].1.dispatch_id.is_some());
         }
-        assert_ne!(page.entries[0].1.dispatch_id, page.entries[2].1.dispatch_id);
+        assert_ne!(page.entries[0].1.dispatch_id, page.entries[3].1.dispatch_id);
         records.push((target, page));
     }
     let continuation_source = records[0].0.clone();
@@ -607,16 +632,17 @@ async fn acp_stdio_round_trip() {
     };
     assert_eq!(matches.len(), 4);
     assert_ne!(matches[0].session, matches[3].session);
-    assert_eq!(
-        call(
-            &reopened,
-            Syscall::SearchEntries {
-                query: "unindexed".into()
-            }
-        )
-        .await,
-        SyscallReply::EntryMatches(Vec::new())
-    );
+    let SyscallReply::EntryMatches(matches) = call(
+        &reopened,
+        Syscall::SearchEntries {
+            query: "searchable user input".into(),
+        },
+    )
+    .await
+    else {
+        panic!("expected user entry matches")
+    };
+    assert_eq!(matches.len(), 4);
     let session = proc_record(&reopened, &continuation_source)
         .await
         .session_id;
@@ -713,15 +739,15 @@ async fn entry_lag_round_trip() {
         wait_idle(&runtime, &target).await;
     }
     let page = read_entries(&runtime, &target, None).await;
-    assert_eq!(page.entries.len(), 4);
-    assert_eq!(committed_items(&runtime, &mut slow, 4).await, page.entries);
+    assert_eq!(page.entries.len(), 6);
+    assert_eq!(committed_items(&runtime, &mut slow, 6).await, page.entries);
     assert_eq!(
         next_entry(&runtime, &mut slow).await,
         EntryFrame::ResyncRequired
     );
     assert!(slow.next(&runtime).await.unwrap().is_none());
     assert!(
-        matches!(&page.entries[2].1.body, EntryBody::Message { markdown, .. } if markdown == &"x".repeat(96))
+        matches!(&page.entries[4].1.body, EntryBody::Message { markdown, .. } if markdown == &"x".repeat(96))
     );
 
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
@@ -734,8 +760,8 @@ async fn entry_lag_round_trip() {
             .unwrap();
     };
     let replay = async {
-        let mut resumed = client.observe_entries(instance, Some(2)).await.unwrap();
-        for (seq, item) in page.entries.into_iter().skip(2) {
+        let mut resumed = client.observe_entries(instance, Some(3)).await.unwrap();
+        for (seq, item) in page.entries.into_iter().skip(3) {
             assert_eq!(
                 resumed.next_frame().await.unwrap(),
                 Some(EntryFrame::Committed { seq, item })
@@ -819,11 +845,12 @@ async fn acp_recovery() {
         panic!("expected a Proc");
     };
     assert_eq!(proc.state, ProcState::Unknown);
+    let page = read_entries(&reopened, &target, None).await;
+    let [(_, input)] = page.entries.as_slice() else {
+        panic!("expected only the accepted input")
+    };
     assert!(
-        read_entries(&reopened, &target, None)
-            .await
-            .entries
-            .is_empty()
+        matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown } if markdown == "hold")
     );
     assert!(!marker.exists());
 }
@@ -949,17 +976,18 @@ async fn direct_round_trip() {
             },
         )
         .await;
-        expect_live_message(&runtime, &mut live, "native output").await;
+        let (_, mut committed) = expect_live_message(&runtime, &mut live, "native output").await;
         wait_idle(&runtime, &target).await;
         let page = read_entries(&runtime, &target, None).await;
-        assert_eq!(committed_items(&runtime, &mut live, 2).await, page.entries);
+        committed.extend(committed_items(&runtime, &mut live, 3 - committed.len()).await);
+        assert_eq!(committed, page.entries);
         assert!(
-            matches!(&page.entries[0].1.body, EntryBody::Message { markdown, .. } if markdown == "native output")
+            matches!(&page.entries[1].1.body, EntryBody::Message { markdown, .. } if markdown == "native output")
         );
-        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.entries.len(), 3);
         let record = proc_record(&runtime, &target).await;
         let binding = record.provider_binding.unwrap();
-        assert_eq!(binding.last_clean_seq, 2);
+        assert_eq!(binding.last_clean_seq, 3);
         assert!(!binding.tainted);
         let handle = binding.native_session_id.unwrap();
         drop(live);
@@ -1053,7 +1081,17 @@ async fn direct_round_trip() {
         let interrupted = proc_record(&runtime, &handed_off).await;
         assert_eq!(interrupted.state, ProcState::Unknown);
         assert!(interrupted.provider_binding.unwrap().tainted);
-        assert_eq!(read_entries(&runtime, &handed_off, None).await, before);
+        let interrupted_log = read_entries(&runtime, &handed_off, None).await;
+        assert_eq!(
+            &interrupted_log.entries[..before.entries.len()],
+            &before.entries
+        );
+        let [(_, input)] = &interrupted_log.entries[before.entries.len()..] else {
+            panic!("expected the admitted input")
+        };
+        assert!(
+            matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown } if markdown == "wake interruption fixture")
+        );
 
         let before = proc_record(&runtime, &resumed).await;
         let instance = before.instance();
@@ -1631,7 +1669,8 @@ async fn builtin_round_trip() {
             .await,
         Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
-    let mut projection = expect_live_message(&runtime, &mut live, "first answer").await;
+    let (mut projection, mut committed) =
+        expect_live_message(&runtime, &mut live, "first answer").await;
     wait_idle(&runtime, &first).await;
     let info = host_client
         .model(first_instance, None)
@@ -1662,10 +1701,9 @@ async fn builtin_round_trip() {
         (first_instance, WorkMode::Execute, AccessMode::Full)
     );
     let page = read_entries(&runtime, &first, None).await;
-    assert_eq!(
-        committed_items(&runtime, &mut live, page.entries.len()).await,
-        page.entries
-    );
+    committed
+        .extend(committed_items(&runtime, &mut live, page.entries.len() - committed.len()).await);
+    assert_eq!(committed, page.entries);
     for (source_seq, item) in page.entries.iter().cloned() {
         projection.apply_committed(
             EntryPosition {
@@ -1830,13 +1868,23 @@ async fn builtin_round_trip() {
             host_client.send(first_instance, HOLD.into()).await.unwrap(),
             SendReceipt::Queued,
         );
-        let EntryFrame::ActiveTurn(Some(dispatch)) = next_frame(&mut feed).await else {
-            panic!("expected exact live dispatch");
+        let dispatch = loop {
+            match next_frame(&mut feed).await {
+                EntryFrame::ActiveTurn(Some(dispatch)) => break dispatch,
+                EntryFrame::Committed { item, .. } if is_user_message(&item) => {}
+                frame => panic!("expected exact live dispatch, got {frame:?}"),
+            }
         };
-        assert!(matches!(next_frame(&mut feed).await,
-            EntryFrame::Live(delta)
-                if matches!(delta.update, octoii_core::EntryPatch::Append { ref text, .. } if text == PARTIAL)
-        ));
+        loop {
+            match next_frame(&mut feed).await {
+                EntryFrame::Committed { item, .. } if is_user_message(&item) => {}
+                EntryFrame::Live(delta) if matches!(delta.update, octoii_core::EntryPatch::Append { ref text, .. } if text == PARTIAL) =>
+                {
+                    break;
+                }
+                frame => panic!("expected provisional output, got {frame:?}"),
+            }
+        }
         assert!(matches!(
             managed.cancel_turn(first_instance, dispatch).await,
             Err(RpcClientError::Remote(error)) if matches!(*error, octoii_protocol::rpc::RpcError::Unauthorized)
@@ -1869,12 +1917,13 @@ async fn builtin_round_trip() {
         assert!(
             page.entries
                 .iter()
-                .all(|(_, item)| matches!(item.body, EntryBody::Status(_)))
+                .all(|(_, item)| is_user_message(item) || matches!(item.body, EntryBody::Status(_)))
         );
         loop {
             match next_frame(&mut feed).await {
                 EntryFrame::ActiveTurn(None) | EntryFrame::ResyncRequired => break,
                 EntryFrame::Live(_) => {}
+                EntryFrame::Committed { item, .. } if is_user_message(&item) => {}
                 frame => panic!("expected the active dispatch to clear, got {frame:?}"),
             }
         }

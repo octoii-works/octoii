@@ -277,6 +277,7 @@ impl StateStore {
             },
             dispatch_id: Some(journal.run),
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Action(ProcAction::ToolCall {
                 name: "execute".into(),
                 state: if succeeded {

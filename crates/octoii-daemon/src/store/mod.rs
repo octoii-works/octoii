@@ -394,6 +394,7 @@ mod tests {
             },
             dispatch_id: None,
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Action(ProcAction::FileEdit {
                 files: vec![FileEdit {
                     path: "src/widget.rs".into(),

@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, fs::File, io, os::fd::AsFd, path::Path};
 
 use octoii_core::{WorkspaceIdentity, WorkspaceRegistration};
 use octoii_sandbox::fs::read_regular_bounded_checked;
+use octoii_storage::{MAX_SYNCED_FILE_BYTES, SyncedFileRecord};
 use rustix::fs::Dir;
 use zeroize::Zeroizing;
 
@@ -149,4 +150,38 @@ pub(crate) fn skill_prompt(
         }
     }
     Ok(prompt)
+}
+
+pub(crate) fn load_startup_context(profile: &Path) -> io::Result<String> {
+    let load = || -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let (home, _) = Layer::profile(profile, None)?;
+        let Some(directory) = home
+            .map(|layer| layer.child("memory"))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        directory.read("MEMORY.md", MAX_SYNCED_FILE_BYTES)
+    };
+    let bytes = match load() {
+        Ok(Some(bytes)) if SyncedFileRecord::is_text(&bytes) => bytes,
+        Ok(_) => return Ok(String::new()),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(String::new());
+        }
+        Err(error) => return Err(error),
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+    let lines = text
+        .split_inclusive('\n')
+        .take(150)
+        .map(str::len)
+        .sum::<usize>();
+    Ok(text[..text.floor_char_boundary(lines.min(8 * 1024))].to_owned())
 }

@@ -32,6 +32,32 @@ impl StoreActor {
         instance: ProcInstance,
         context: AgentContext,
     ) -> Result<AgentContext> {
+        self.write_agent_context(session, instance, context, false)
+            .await
+    }
+
+    /// Explicit cache-epoch rollover for a caller that has already reset the model context.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "reserved for explicit context rollover")
+    )]
+    pub(crate) async fn refresh_agent_context(
+        &self,
+        session: SessionId,
+        instance: ProcInstance,
+        context: AgentContext,
+    ) -> Result<AgentContext> {
+        self.write_agent_context(session, instance, context, true)
+            .await
+    }
+
+    async fn write_agent_context(
+        &self,
+        session: SessionId,
+        instance: ProcInstance,
+        context: AgentContext,
+        refresh: bool,
+    ) -> Result<AgentContext> {
         if context.instructions.len() + context.startup_context.len() + 32 > MAX_CONTEXT_BYTES {
             return Err(invalid_store("oversized frozen Agent context"));
         }
@@ -41,13 +67,13 @@ impl StoreActor {
                 let lease = store.volumes.acquire_lease(volume, LEASE_MS).await?;
                 let view = store.volumes.open_view(volume).await?;
                 let key = key(instance);
-                if let Some(frozen) = read(&view, &key).await? {
-                    return Ok(frozen);
-                }
-                let writes = vec![
-                    WriteOp::ExpectAbsent { key: key.clone() },
-                    put(key, &context)?,
-                ];
+                let mut writes = match read(&view, &key).await? {
+                    Some(frozen) if !refresh => return Ok(frozen),
+                    Some(_) => Vec::new(),
+                    None if refresh => return Err(invalid_store("missing frozen Agent context")),
+                    None => vec![WriteOp::ExpectAbsent { key: key.clone() }],
+                };
+                writes.push(put(key, &context)?);
                 store
                     .volumes
                     .commit(volume, &lease, Some(view.cursor()), writes)

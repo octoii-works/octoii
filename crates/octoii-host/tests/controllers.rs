@@ -353,6 +353,7 @@ fn live_entries_resubscribe_only_at_the_last_authenticated_cursor() {
                     },
                     dispatch_id: None,
                     revision: 1,
+                    timestamp_ms: None,
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: seq.to_string(),

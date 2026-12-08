@@ -95,6 +95,10 @@ impl ProcManager {
                         .clone(),
                 ))
             }),
+            Syscall::SessionSearch(request) => self
+                .session_search(principal, request)
+                .await
+                .map(SyscallReply::SessionSearch),
             Syscall::Settings { request } => self.settings(principal, request).await,
             Syscall::HostStatus => {
                 let (working, local) = {

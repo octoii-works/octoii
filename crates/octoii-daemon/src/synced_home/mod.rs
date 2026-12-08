@@ -22,12 +22,29 @@ use crate::{
 
 use disk::{Disk, LocalFiles};
 
-pub(crate) use layers::{Layer, markdown_files, markdown_layers, skill_prompt};
+pub(crate) use layers::{
+    Layer, load_startup_context, markdown_files, markdown_layers, skill_prompt,
+};
 
 pub(crate) const HOME: &str = "home";
 const MAX_HOME_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) type Rows = BTreeMap<String, SyncedFileRecord>;
 type Hash = [u8; 32];
+
+const STARTER_FILES: &[(&str, &str)] = &[
+    (
+        "skills/memory.md",
+        include_str!("../../assets/synced_home/skills/memory.md"),
+    ),
+    (
+        "agents/auto-dream.md",
+        include_str!("../../assets/synced_home/agents/auto-dream.md"),
+    ),
+    (
+        "templates/auto-dream.jsonc",
+        include_str!("../../assets/synced_home/templates/auto-dream.jsonc"),
+    ),
+];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 struct Stamp {
@@ -144,12 +161,14 @@ async fn reconcile(profile: &Path, host: HostId, now_ms: u64, store: &StoreActor
     let (disk, checkpoint, local, next, writes) = tokio::task::spawn_blocking(move || {
         let missing = remote
             .keys()
+            .map(String::as_str)
+            .chain(STARTER_FILES.iter().map(|(path, _)| *path))
             .filter(|path| {
                 !local.rows.contains_key(*path)
                     && !local.blocked.contains(*path)
                     && disk.missing(path)
             })
-            .cloned()
+            .map(str::to_owned)
             .collect();
         let (next, writes) = reconcile_rows(&checkpoint, &local, &missing, remote, host, now_ms)?;
         Ok::<_, io::Error>((disk, checkpoint, local, next, writes))
@@ -254,6 +273,29 @@ fn reconcile_rows(
     let mut charges = (0, 0);
     for (path, row) in &next {
         quota(&mut charges, path, row.content.len())?;
+    }
+    for &(path, text) in STARTER_FILES {
+        if !missing.contains(path) || next.contains_key(path) || checkpoint.files.contains_key(path)
+        {
+            continue;
+        }
+        let mut with_starter = charges;
+        if quota(&mut with_starter, path, text.len()).is_err() {
+            continue;
+        }
+        charges = with_starter;
+        next.insert(
+            path.into(),
+            SyncedFileRecord {
+                content: text.as_bytes().to_vec(),
+                blake3: *blake3::hash(text.as_bytes()).as_bytes(),
+                rev: 1,
+                updated_at_ms: now_ms,
+                updated_by: host,
+                deleted: false,
+            },
+        );
+        changed.insert(path.into());
     }
     let writes = changed
         .into_iter()

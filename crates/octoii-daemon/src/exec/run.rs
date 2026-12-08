@@ -21,7 +21,7 @@ impl ExecContext {
             }
             self.kernel
                 .mutate(|tx| tx.set_provider_binding(instance, binding))?;
-            self.entry_sources.publish_checkpoint(instance);
+            self.entry_sources.publish_committed(instance);
         }
         let (_, delta) = self.kernel.stage(|tx| {
             if let Some(mut binding) = tx.proc(instance)?.provider_binding.clone() {
@@ -167,7 +167,7 @@ impl ExecContext {
             }
             self.kernel
                 .mutate(|tx| tx.set_provider_binding(instance, binding))?;
-            self.entry_sources.publish_checkpoint(instance);
+            self.entry_sources.publish_committed(instance);
         }
         let record = self.kernel.proc(instance)?;
         let previous = if !fresh && record.driver == DriverKind::Builtin {
@@ -201,6 +201,7 @@ impl ExecContext {
                 return Err(error);
             }
         };
+        self.entry_sources.publish_committed(instance);
         if let TurnInputMode::Declared { schedule } = mode
             && let Err(error) = self
                 .recheck_declared_prompt(session_id, instance, dispatch.id, schedule)

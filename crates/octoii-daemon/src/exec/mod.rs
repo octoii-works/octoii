@@ -67,6 +67,7 @@ pub(crate) mod policy;
 mod pty_snapshots;
 mod recovery;
 mod run;
+mod session_search;
 mod sidecar;
 mod slots;
 mod spawn;
@@ -861,27 +862,34 @@ impl ExecContext {
         if request.kind != ProcKind::Agent {
             return Ok(octoii_storage::AgentContext::default());
         }
-        let role = request
+        let mut role = request
             .resolved_role
             .as_ref()
             .map_or("", |role| role.prompt.as_str());
-        let mut instructions = if request.skill_prompt == octoii_core::SkillPrompt::Default {
-            let profile = self.profile_root.clone();
-            let workspace = workspace.clone();
-            tokio::task::spawn_blocking(move || {
-                crate::synced_home::skill_prompt(&profile, &workspace)
-            })
-            .await
-            .map_err(host_error)?
-            .map_err(host_error)?
-        } else {
-            String::new()
-        };
+        let load_skills = request.skill_prompt == octoii_core::SkillPrompt::Default;
+        let profile = self.profile_root.clone();
+        let workspace = workspace.clone();
+        let (mut instructions, startup_context) = tokio::task::spawn_blocking(move || {
+            let instructions = if load_skills {
+                crate::synced_home::skill_prompt(&profile, &workspace)?
+            } else {
+                String::new()
+            };
+            let startup_context = crate::synced_home::load_startup_context(&profile)?;
+            Ok::<_, io::Error>((instructions, startup_context))
+        })
+        .await
+        .map_err(host_error)?
+        .map_err(host_error)?;
         // Preserve the role when a PTY would exceed the single-variable size limit.
-        if matches!(request.driver, DriverKind::Pty { .. })
-            && instructions.len() + role.len() + 1024 > 128 * 1024
-        {
-            instructions.clear();
+        if matches!(request.driver, DriverKind::Pty { .. }) {
+            let room = 127 * 1024 - startup_context.len();
+            if instructions.len() + role.len() > room {
+                instructions.clear();
+            }
+            if !startup_context.is_empty() {
+                role = &role[..role.floor_char_boundary(role.len().min(room))];
+            }
         }
         if !role.is_empty() {
             if !instructions.is_empty() {
@@ -891,7 +899,7 @@ impl ExecContext {
         }
         Ok(octoii_storage::AgentContext {
             instructions,
-            startup_context: String::new(),
+            startup_context,
         })
     }
 }

@@ -3,11 +3,11 @@
 use std::path::PathBuf;
 
 use octoii_core::{
-    AccessMode, AgentProfile, Cascade, DispatchId, DriverKind, HostId, PipeRead, ProcEntry,
-    ProcHost, ProcInstance, ProcIsolation, ProcRecord, ProcRef, ProcTarget, ProcWait, PtyRead,
-    PtySize, PtySnapshotPage, PtySnapshotReceipt, SendReceipt, SessionId, SessionRecord,
-    SpawnRequest, TerminalAttachment, TerminalAttachmentId, TerminalKey, WaitMode, WorkMode,
-    WorkspaceId, WorkspaceRegistration,
+    AccessMode, AgentProfile, Cascade, DispatchId, DriverKind, HostId, MessageRole, PipeRead,
+    ProcEntry, ProcHost, ProcId, ProcInstance, ProcIsolation, ProcRecord, ProcRef, ProcTarget,
+    ProcWait, PtyRead, PtySize, PtySnapshotPage, PtySnapshotReceipt, SendReceipt, SessionId,
+    SessionRecord, SpawnRequest, TerminalAttachment, TerminalAttachmentId, TerminalKey, WaitMode,
+    WorkMode, WorkspaceId, WorkspaceRegistration,
 };
 use serde::{Deserialize, Serialize};
 
@@ -65,6 +65,30 @@ pub struct EntryMatch {
     pub session: SessionId,
     pub proc: ProcInstance,
     pub seq: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionSearch {
+    pub query: String,
+    pub session_id: Option<SessionId>,
+    pub workspace_id: Option<WorkspaceId>,
+    pub limit: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchReply {
+    pub matches: Vec<SessionSearchMatch>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionSearchMatch {
+    pub session_id: SessionId,
+    pub proc_id: ProcId,
+    pub seq: u64,
+    pub role: MessageRole,
+    pub timestamp_ms: Option<u64>,
+    pub snippet: String,
 }
 
 /// Local callers share these authenticated operation envelopes.
@@ -258,6 +282,7 @@ pub enum Syscall {
         request: Box<crate::orchestration::ProcSpawnRequest>,
     },
     OrchestrationStop(crate::orchestration::ProcStopRequest),
+    SessionSearch(SessionSearch),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -306,4 +331,5 @@ pub enum SyscallReply {
     MailboxRead(Box<crate::orchestration::ProcReadReply>),
     OrchestrationSpawned(crate::orchestration::ProcSpawnReply),
     OrchestrationStopped(crate::orchestration::ProcStopReply),
+    SessionSearch(SessionSearchReply),
 }

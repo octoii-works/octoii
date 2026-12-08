@@ -13,6 +13,7 @@ Agents invoke bounded CodeMode through the daemon’s authenticated `octoii/rpc/
 | `tools.proc.read` | Read state, summary, tail, artifacts, and optional Mailbox with `{target, include_mailbox?, tail_lines?}`. Reading a terminal child result consumes its matching exit notice. |
 | `tools.proc.stop` | Stop an authorized Proc with `{target, cascade?, reason?}`. Returns an exact total and a bounded sample of stopped instances. |
 | `tools.session.list`, `tools.session.read` | Read authorized Session metadata. |
+| `tools.session.search` | Search committed transcript text with `{query, session_id?, workspace_id?, limit?}`. Returns `{matches: [{session_id, proc_id, seq, role, timestamp_ms, snippet}]}` for entries the caller can read. The default limit is 10 and the maximum is 30. |
 | `tools.peer.list`, `tools.peer.status` | Read authorized Host profiles and authenticated connectivity. |
 | `tools.peer.request` | Request a typed peer change and return a human approval ticket. |
 | `tools.schedule.request` | Inspect or manage authorized Session schedules. |
@@ -42,6 +43,8 @@ Peer discovery is read-only for authorized Procs. A peer mutation submitted by a
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 
 Use `search_tools` to discover authorized tools with their input schema. Run a single CodeMode script with `octoii exec` as a managed Proc, or call one tool with `octoii do <tool> [json]`. A human can pass `--session <id>` to select the Session. A managed Proc is bound to its authenticated Session.
+
+`session.search` matches text case-insensitively in committed User and Assistant messages projected by the current host. A match has `timestamp_ms: null` when its commit time is unavailable. Use `proc.read` to inspect the surrounding transcript.
 
 When a managed invocation needs approval, it returns its exact ticket. Review and decide the ticket with `octoii proc approve` or `octoii proc deny`. The resident replays previously settled calls from the journal and appends the terminal result to the Proc's entries. A call whose effects cannot be proved after a restart returns a `ToolError` with `status: "unknown"` and its `effect_id`.
 
@@ -85,3 +88,9 @@ Authenticated local operator clients can use `OctoiiClient::sidecar_control` for
 On Linux, the daemon logs a diagnostic if it detects the sidecar and skips automatic registration. Explicit MCP declarations use the existing sandbox and transport behavior.
 
 Declared triggers launch standard Procs through the durable Session scheduler. Specify a `session` or exact target if more than one Session is eligible. Repository triggers must be approved for the current workspace and configuration. An occurrence that was already admitted keeps its durable identity and cannot launch another Proc after a retry.
+
+## Synced Home and personal notes
+
+Use `~/.octoii/home/memory/MEMORY.md` for a short index into the Markdown files under `memory/topics/` and `memory/daily/`. The first 150 lines and up to 8 KiB are frozen into each new Agent's starting context. An Agent can read current notes through its authorized file tools. Synced Home initializes `skills/memory.md` and preserves user edits and deletions.
+
+To enable Auto-Dream, copy the trigger from `~/.octoii/home/templates/auto-dream.jsonc` into your active `octoii.jsonc` and select the maintenance Session. The template uses a daily schedule at 03:00 UTC and the `auto-dream` Agent profile. Provide file tools scoped to the notes you want the Agent to maintain. Edit or remove the trigger to change or disable it. [RFC-0014](rfcs/0014-synced-home-and-userland-memory.md)

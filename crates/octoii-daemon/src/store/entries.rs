@@ -107,6 +107,23 @@ impl StateStore {
             put(dispatch, &record)?,
             put_typed(pending, records::PENDING_DISPATCH, &id)?,
         ];
+        if !prompt.is_empty() && !mailbox.is_some_and(MailboxDispatch::is_approval) {
+            let input = ProcEntry {
+                key: EntryKey {
+                    run_id: RunId(hex::encode(id.0)),
+                    entry_id: EntryId("input".into()),
+                },
+                dispatch_id: Some(id),
+                revision: 1,
+                timestamp_ms: Some(self.clock.now_ms()),
+                body: EntryBody::Message {
+                    role: MessageRole::User,
+                    markdown: prompt.to_owned(),
+                },
+            };
+            self.append_entries(proc, Some(id), &[input], &view, &mut writes)
+                .await?;
+        }
         if let Some(binding) = &proc.provider_binding {
             let mut next = proc.clone();
             next.provider_binding = Some(ProviderBinding {
@@ -295,6 +312,7 @@ impl StateStore {
         writes: &mut Vec<WriteOp>,
     ) -> Result<u64> {
         let mut seq = Self::log_tail(proc, view).await?;
+        let committed_ms = self.clock.now_ms();
         for item in entries {
             if item.dispatch_id != id {
                 return Err(invalid_store("entry belongs to another dispatch"));
@@ -307,7 +325,11 @@ impl StateStore {
                 seq,
             }
             .encode();
-            let encoded = records::PROC_ENTRY.encode(item)?;
+            let mut item = item.clone();
+            if matches!(item.body, EntryBody::Message { .. }) {
+                item.timestamp_ms.get_or_insert(committed_ms);
+            }
+            let encoded = records::PROC_ENTRY.encode(&item)?;
             if encoded.len() <= super::artifacts::INLINE_ENTRY_BYTES {
                 writes.push(WriteOp::Put {
                     key,
@@ -315,10 +337,10 @@ impl StateStore {
                     blobs: Vec::new(),
                 });
             } else {
-                let content = serde_json::to_string(item).map_err(host_error)?;
+                let content = serde_json::to_string(&item).map_err(host_error)?;
                 let title = super::artifacts::artifact_title("Proc entry", &content);
                 let artifact = self.stage_artifact(proc, content.as_bytes(), title, writes)?;
-                let mut summary = item.clone();
+                let mut summary = item;
                 summary.revision = summary
                     .revision
                     .checked_add(1)
@@ -358,6 +380,7 @@ impl StateStore {
             },
             dispatch_id: dispatch,
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Checkpoint {
                 summary,
                 covers_up_to_seq,

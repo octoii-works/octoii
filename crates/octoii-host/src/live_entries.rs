@@ -243,6 +243,7 @@ mod tests {
             },
             dispatch_id: Some(DispatchId([6; 16])),
             revision: 1,
+            timestamp_ms: None,
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: markdown.into(),

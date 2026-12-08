@@ -508,6 +508,7 @@ impl ExecContext {
                     },
                     dispatch_id: None,
                     revision: 1,
+                    timestamp_ms: None,
                     body: EntryBody::Status(StatusEntry::Schedule(update)),
                 },
             )

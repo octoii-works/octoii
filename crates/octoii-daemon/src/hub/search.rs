@@ -7,12 +7,12 @@ use std::{
 
 use {
     octoii_core::{EntryBody, MessageRole, ProcInstance, SessionId},
-    octoii_protocol::syscall::{EntryMatch, EntryPage},
+    octoii_protocol::syscall::{EntryMatch, EntryPage, SessionSearchMatch},
 };
 
 const MAX_QUERY_BYTES: usize = 1024;
 
-/// A local, disposable projection of committed assistant messages.
+/// A local, disposable projection of committed transcript messages.
 #[derive(Clone, Default)]
 pub(crate) struct EntryIndex(Rc<RwLock<IndexState>>);
 
@@ -31,8 +31,40 @@ struct RegisteredStream {
 #[derive(Clone, Default)]
 struct StreamIndex {
     after: Option<u64>,
-    messages: BTreeMap<u64, String>,
+    messages: BTreeMap<u64, IndexedMessage>,
     trigrams: BTreeMap<[u8; 3], Vec<u64>>,
+}
+
+#[derive(Clone)]
+struct IndexedMessage {
+    markdown: String,
+    folded: String,
+    role: MessageRole,
+    timestamp_ms: Option<u64>,
+}
+
+impl IndexedMessage {
+    fn snippet(&self, match_start: usize) -> String {
+        // Unicode lowercasing can change the number of bytes before a match.
+        let mut folded = 0;
+        let original = self
+            .markdown
+            .char_indices()
+            .find_map(|(offset, ch)| {
+                folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+                (folded > match_start).then_some(offset)
+            })
+            .unwrap_or(0);
+        let start = self
+            .markdown
+            .ceil_char_boundary(original.saturating_sub(64));
+        let end = self
+            .markdown
+            .floor_char_boundary((start + 240).min(self.markdown.len()));
+        let before = if start > 0 { "…" } else { "" };
+        let after = if end < self.markdown.len() { "…" } else { "" };
+        format!("{before}{}{after}", &self.markdown[start..end])
+    }
 }
 
 pub(crate) struct IndexScan {
@@ -92,22 +124,27 @@ impl EntryIndex {
             .entries
             .into_iter()
             .filter_map(|(seq, item)| {
-                let EntryBody::Message {
-                    role: MessageRole::Assistant,
-                    markdown,
-                } = item.body
-                else {
+                let EntryBody::Message { role, markdown } = item.body else {
                     return None;
                 };
-                let text = markdown.to_lowercase();
-                let mut trigrams: Vec<[u8; 3]> = text
+                let folded = markdown.to_lowercase();
+                let mut trigrams: Vec<[u8; 3]> = folded
                     .as_bytes()
                     .windows(3)
                     .map(|gram| [gram[0], gram[1], gram[2]])
                     .collect();
                 trigrams.sort_unstable();
                 trigrams.dedup();
-                Some((seq, text, trigrams))
+                Some((
+                    seq,
+                    IndexedMessage {
+                        markdown,
+                        folded,
+                        role,
+                        timestamp_ms: item.timestamp_ms,
+                    },
+                    trigrams,
+                ))
             })
             .collect::<Vec<_>>();
         let mut state = self.0.write().expect("entry index write");
@@ -139,9 +176,8 @@ impl EntryIndex {
         query: &str,
     ) -> BTreeSet<SessionId> {
         let mut sessions = BTreeSet::new();
-        for (proc, session, stream) in self.snapshot(records) {
-            if !sessions.contains(&session) && stream.matches(proc, session, query).next().is_some()
-            {
+        for (_, session, stream) in self.snapshot(records) {
+            if !sessions.contains(&session) && stream.matches(query).next().is_some() {
                 sessions.insert(session);
             }
         }
@@ -156,7 +192,37 @@ impl EntryIndex {
     ) -> Vec<EntryMatch> {
         self.snapshot(records)
             .iter()
-            .flat_map(|(proc, session, stream)| stream.matches(*proc, *session, query))
+            .flat_map(|(proc, session, stream)| {
+                stream.matches(query).map(|(seq, _, _)| EntryMatch {
+                    proc: *proc,
+                    session: *session,
+                    seq,
+                })
+            })
+            .take(limit)
+            .collect()
+    }
+
+    pub(crate) fn transcript_matches(
+        &self,
+        records: impl IntoIterator<Item = (ProcInstance, SessionId)>,
+        query: &str,
+        limit: usize,
+    ) -> Vec<SessionSearchMatch> {
+        self.snapshot(records)
+            .iter()
+            .flat_map(|(proc, session, stream)| {
+                stream
+                    .matches(query)
+                    .map(|(seq, message, at)| SessionSearchMatch {
+                        session_id: *session,
+                        proc_id: proc.proc_id,
+                        seq,
+                        role: message.role,
+                        timestamp_ms: message.timestamp_ms,
+                        snippet: message.snippet(at),
+                    })
+            })
             .take(limit)
             .collect()
     }
@@ -180,19 +246,16 @@ impl EntryIndex {
 impl StreamIndex {
     fn matches<'a>(
         &'a self,
-        proc: ProcInstance,
-        session: SessionId,
         query: &'a str,
-    ) -> Box<dyn Iterator<Item = EntryMatch> + 'a> {
+    ) -> impl Iterator<Item = (u64, &'a IndexedMessage, usize)> + 'a {
         let candidates: Box<dyn Iterator<Item = &u64>> = match query.as_bytes() {
             [a, b, c, ..] => Box::new(self.trigrams.get(&[*a, *b, *c]).into_iter().flatten().rev()),
             _ => Box::new(self.messages.keys().rev()),
         };
-        Box::new(candidates.filter_map(move |&seq| {
-            self.messages[&seq]
-                .contains(query)
-                .then_some(EntryMatch { session, proc, seq })
-        }))
+        candidates.filter_map(move |&seq| {
+            let message = &self.messages[&seq];
+            message.folded.find(query).map(|at| (seq, message, at))
+        })
     }
 }
 
@@ -219,6 +282,7 @@ mod tests {
                     },
                     dispatch_id: None,
                     revision: 1,
+                    timestamp_ms: None,
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: markdown.into(),
