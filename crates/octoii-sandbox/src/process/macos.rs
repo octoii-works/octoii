@@ -96,7 +96,10 @@ pub(super) fn prepare(
     }
 }
 
-pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Command, Isolation)> {
+pub(super) fn prepare_mcp(
+    spec: &super::McpCommand,
+    managed: Option<&super::mcp::Managed<'_>>,
+) -> Result<(Command, Isolation)> {
     let mut directories = vec![SeatbeltDirectory::from_cwd(
         &spec.scratch,
         &spec.scratch_directory,
@@ -127,21 +130,10 @@ pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Co
     } else {
         "(deny network*)"
     };
-    let managed_rules = if managed {
-        format!(
-            r#"
-(allow network-bind network-inbound (local unix-socket (path-literal "{scratch}/control.sock"))
-    (local ip "localhost:*"))
-(allow signal process-info* (target children))
-(allow file-read-metadata file-test-existence (literal "/Applications"))
-(allow file-read* file-map-executable process-exec
-    (subpath "/Applications/Google Chrome.app") (subpath "/Applications/Chromium.app")
-    (subpath "/Applications/Brave Browser.app") (subpath "/Applications/Microsoft Edge.app"))
-"#
-        )
-    } else {
-        String::new()
-    };
+    let managed_rules = managed
+        .map(managed_mcp_rules)
+        .transpose()?
+        .unwrap_or_default();
     let profile = format!(
         r#"(version 1)
 (deny default)
@@ -169,6 +161,98 @@ pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Co
         None,
     )?;
     Ok((command, Isolation::Seatbelt { directories }))
+}
+
+fn managed_mcp_rules(managed: &super::mcp::Managed<'_>) -> Result<String> {
+    let mut rules = r#"
+(allow network-bind network-inbound (local ip "localhost:*"))
+(allow signal process-info* (target same-sandbox))
+(allow ipc-posix-shm*)
+(allow mach-register mach-lookup (global-name-prefix "org.chromium." "com.google.Chrome."))
+"#
+    .to_owned();
+    if let Some(runtime) = managed.browser_runtime() {
+        let scope = if runtime.is_dir() {
+            "subpath"
+        } else {
+            "literal"
+        };
+        let runtime = profile_path(runtime)?;
+        rules.push_str(&format!(
+            r#"
+(allow file-read-metadata file-test-existence (path-ancestors "{runtime}"))
+(allow file-read* file-map-executable process-exec ({scope} "{runtime}"))
+"#
+        ));
+    }
+    if managed
+        .browser_runtime()
+        .is_some_and(|path| path.file_name() == Some(OsStr::new("Google Chrome.app")))
+    {
+        let temp = chrome_temp_pattern()?;
+        rules.push_str(&format!(
+            r##"
+(allow file-read* file-write* (regex #"{temp}"))
+(allow network-bind network-inbound (local unix-socket (regex #"{temp}")))
+"##
+        ));
+    }
+    Ok(rules)
+}
+
+fn chrome_temp_pattern() -> Result<String> {
+    let mut path = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: confstr writes at most the supplied buffer length.
+    let length = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            path.as_mut_ptr().cast(),
+            path.len(),
+        )
+    };
+    if length == 0 || length > path.len() {
+        return Err(SandboxError::Invalid(
+            "cannot resolve the Chrome temporary directory",
+        ));
+    }
+    let path = CStr::from_bytes_until_nul(&path)
+        .map_err(|_| SandboxError::Invalid("invalid Chrome temporary directory"))?;
+    let path = Path::new(OsStr::from_bytes(path.to_bytes())).canonicalize()?;
+    let path = path
+        .to_str()
+        .filter(|path| {
+            path.starts_with("/private/var/folders/")
+                && path.ends_with("/T")
+                && !path.chars().any(char::is_control)
+        })
+        .ok_or(SandboxError::Invalid(
+            "unexpected Chrome temporary directory",
+        ))?;
+    let mut pattern = String::from("^");
+    for ch in path.chars() {
+        if matches!(
+            ch,
+            '.' | '+'
+                | '*'
+                | '?'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '^'
+                | '$'
+                | '|'
+                | '\\'
+                | '"'
+        ) {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push_str(r"/com\.google\.Chrome\.[^/]+(/.*)?$");
+    Ok(pattern)
 }
 
 pub(super) struct SeatbeltDirectory {

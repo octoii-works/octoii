@@ -1,0 +1,33 @@
+<!doctype html>
+<title>Managed browser probe</title>
+<button id="register">Register probe</button>
+<button id="assert">Assert probe</button>
+<form><label>Password <input type="password" name="password" autocomplete="current-password" value="initial-password-canary"></label></form>
+<p id="status">Ready</p>
+<script>
+const status = document.querySelector('#status');
+const challenge = () => crypto.getRandomValues(new Uint8Array(32));
+let credential;
+document.querySelector('#register').onclick = async () => {
+  try {
+    credential = await navigator.credentials.create({publicKey: {
+      challenge: challenge(), rp: {id: location.hostname, name: 'Local probe'},
+      user: {id: new Uint8Array([1, 2]), name: 'probe@example.test', displayName: 'Probe'},
+      pubKeyCredParams: [{type: 'public-key', alg: -7}],
+      authenticatorSelection: {residentKey: 'required', userVerification: 'required'},
+      timeout: 3000
+    }});
+    status.textContent = 'Registered';
+  } catch (_) { status.textContent = 'Registration failed'; }
+};
+document.querySelector('#assert').onclick = async () => {
+  try {
+    await navigator.credentials.get({publicKey: {
+      challenge: challenge(), rpId: location.hostname,
+      allowCredentials: [{id: credential.rawId, type: 'public-key'}],
+      userVerification: 'required', timeout: 3000
+    }});
+    status.textContent = 'Assertion succeeded';
+  } catch (_) { status.textContent = 'Assertion failed'; }
+};
+</script>

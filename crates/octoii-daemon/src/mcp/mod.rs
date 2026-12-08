@@ -14,7 +14,7 @@ use octoii_core::{
 };
 use octoii_protocol::{
     config::{McpServer, SecretRef, WorkspaceAccess},
-    rpc::{SidecarOperation, SidecarTarget},
+    rpc::{SidecarOperation, SidecarPayload, SidecarTarget},
     tools::McpServerId,
 };
 use octoii_runtime::{HostClock, LocalProfile, https::HttpsClient};
@@ -196,19 +196,21 @@ impl McpTransport {
         configuration: [u8; 32],
         operation: SidecarOperation,
         params: &str,
-    ) -> Result<(String, Option<ControlEvents>)> {
+    ) -> Result<(SidecarPayload, Option<ControlEvents>)> {
         if !caller.is_human() {
             return Err(McpError::UnauthorizedControl);
         }
         let seat = self.sessions.managed(target, configuration)?;
-        let socket = seat.control_socket().ok_or(McpError::Transport)?;
-        control::human_request(&socket, seat.cancel.subscribe(), operation, params).await
+        let control = seat.control().ok_or(McpError::Transport)?;
+        control
+            .human_request(seat.cancel.subscribe(), operation, params)
+            .await
     }
 
     pub(crate) async fn close_proc_tabs(&self, instance: ProcInstance) {
         for (scope, seat) in self.sessions.take_managed(SidecarTarget::Proc(instance)) {
-            if let Some(socket) = seat.control_socket()
-                && let Err(error) = control::close_session_tabs(&socket, &scope.owner()).await
+            if let Some(control) = seat.control()
+                && let Err(error) = control.close_session_tabs(&scope.owner()).await
             {
                 tracing::debug!(%error, "managed MCP tab cleanup fell back to process shutdown");
             }
@@ -265,7 +267,7 @@ impl McpTransport {
                 None => self.open(target, deadline).await?,
             };
             if let Io::Stdio(stdio) = &session.io {
-                seat.set_control_socket(stdio.control_socket());
+                seat.set_control(stdio.control());
             }
             // A dropped or timed-out exchange owns the session and terminates it.
             // Only a fully matched result is handed back to the waiting connection.

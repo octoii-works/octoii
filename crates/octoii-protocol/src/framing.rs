@@ -62,6 +62,17 @@ impl Write for FrameWriter {
         if bytes.len() > HEADER_LEN + MAX_FRAME_LEN - self.0.len() {
             return Err(invalid_length());
         }
+        let needed = self.0.len() + bytes.len();
+        if needed > self.0.capacity() {
+            // The old allocation can already hold a credential. Zeroize it
+            // before freeing it, including when the encoder grows the buffer.
+            let size = needed
+                .max(self.0.capacity() * 2)
+                .min(HEADER_LEN + MAX_FRAME_LEN);
+            let mut next = Zeroizing::new(Vec::with_capacity(size));
+            next.extend_from_slice(&self.0);
+            self.0 = next;
+        }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }

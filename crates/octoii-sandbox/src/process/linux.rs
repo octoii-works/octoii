@@ -51,13 +51,13 @@ pub(super) fn spawn_owned(mut command: Command) -> io::Result<(Child, mpsc::Send
     Ok((child, owner))
 }
 
-pub(super) fn bind_to_parent(parent: libc::pid_t) -> io::Result<()> {
+pub(super) fn bind_to_parent(parent: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
     // SAFETY: the child supplies only integer arguments and checks its parent
     // immediately after registration to close the fork-to-prctl race.
     unsafe {
         check(libc::prctl(
             libc::PR_SET_PDEATHSIG,
-            libc::SIGKILL as libc::c_ulong,
+            signal as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
             0 as libc::c_ulong,
@@ -67,6 +67,28 @@ pub(super) fn bind_to_parent(parent: libc::pid_t) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+pub(super) fn drop_capabilities() -> io::Result<()> {
+    // Linux capability v3 header (current thread) and two empty data words.
+    let header = [0x2008_0522u32, 0];
+    let data = [0u32; 6];
+    // SAFETY: prctl uses integer arguments and capset copies the initialized fields.
+    unsafe {
+        if libc::geteuid() == 0 {
+            const LOCKED_NOROOT: libc::c_ulong = 3;
+            let bits = libc::prctl(libc::PR_GET_SECUREBITS, 0, 0, 0, 0);
+            check(bits)?;
+            check(libc::prctl(
+                libc::PR_SET_SECUREBITS,
+                bits as libc::c_ulong | LOCKED_NOROOT,
+                0,
+                0,
+                0,
+            ))?;
+        }
+        check(libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) as libc::c_int)
+    }
 }
 
 pub(super) enum Isolation {
@@ -128,7 +150,7 @@ pub(super) fn prepare(
         PlatformSandbox::None => Isolation::None,
         PlatformSandbox::Linux { landlock, seccomp } => Isolation::LandlockSeccomp {
             filter: seccomp_filter(seccomp)?,
-            ruleset: landlock_ruleset(landlock)?,
+            ruleset: landlock_ruleset(landlock, false)?,
         },
         PlatformSandbox::Workspace { .. } => workspace_isolation(cwd)?,
         PlatformSandbox::Seatbelt { .. } => {
@@ -142,30 +164,93 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
     let cwd = cwd.ok_or(SandboxError::Invalid(
         "workspace confinement requires a pinned cwd",
     ))?;
-    let ruleset = landlock_ruleset(&runtime_rules(false)?)?;
-    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false)?;
+    let ruleset = landlock_ruleset(&runtime_rules(false)?, false)?;
+    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false, true)?;
     allow_null_device(&ruleset)?;
     let filter = seccomp_filter(&SeccompPolicy::default())?;
     Ok(Isolation::LandlockSeccomp { ruleset, filter })
 }
 
-pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Command, Isolation)> {
-    if managed {
-        return Err(SandboxError::Unsupported(
-            "managed MCP control socket confinement on Linux",
-        ));
-    }
+pub(super) fn prepare_mcp(
+    spec: &super::McpCommand,
+    managed: Option<&super::mcp::Managed<'_>>,
+) -> Result<(Command, Isolation)> {
     let mut runtime = runtime_rules(spec.network)?;
     runtime.push(LandlockRule {
         path: spec.program.clone(),
         access: LandlockAccess::ReadExecute,
     });
-    let ruleset = landlock_ruleset(&runtime)?;
+    if let Some(browser) = managed.and_then(super::mcp::Managed::browser_runtime) {
+        runtime.push(LandlockRule {
+            path: browser.to_owned(),
+            access: LandlockAccess::ReadExecute,
+        });
+        runtime.extend(
+            [
+                "/etc/fonts",
+                "/usr/share/fonts",
+                "/usr/local/share/fonts",
+                "/var/cache/fontconfig",
+            ]
+            .into_iter()
+            .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.is_dir()))
+            .map(|path| LandlockRule {
+                path: path.into(),
+                access: LandlockAccess::Read,
+            }),
+        );
+        if let Ok(devices) = fs::read_dir("/sys/bus/pci/devices") {
+            for device in devices {
+                let device = device?.path();
+                for name in [
+                    "vendor",
+                    "device",
+                    "class",
+                    "subsystem_vendor",
+                    "subsystem_device",
+                    "revision",
+                ] {
+                    if let Ok(path) = device.join(name).canonicalize()
+                        && path.starts_with("/sys/devices")
+                        && path.is_file()
+                    {
+                        runtime.push(LandlockRule {
+                            path,
+                            access: LandlockAccess::Read,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let ruleset = landlock_ruleset(&runtime, managed.is_some())?;
+    if managed.is_some() {
+        allow_character_device(&ruleset, "/dev/urandom", LandlockAccess::Read)?;
+        // Chromium opens /proc and self/fd as directories even in external mode.
+        // READ_DIR permits directory enumeration without opening Proc files.
+        let proc = File::open("/proc")?;
+        if !proc.metadata()?.is_dir() {
+            return Err(SandboxError::Invalid("expected procfs directory"));
+        }
+        add_landlock_access(&ruleset, &proc, READ_DIR)?;
+        // Even the software renderer enumerates PCI devices. Do not grant file access.
+        match File::open("/sys/bus/pci/devices") {
+            Ok(pci) if pci.metadata()?.is_dir() => add_landlock_access(&ruleset, &pci, READ_DIR)?,
+            Ok(_) => return Err(SandboxError::Invalid("expected a PCI device directory")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     add_landlock_fd(
         &ruleset,
         &spec.scratch_directory,
-        LandlockAccess::ReadWriteExecute,
+        if managed.is_some() {
+            LandlockAccess::ReadWrite
+        } else {
+            LandlockAccess::ReadWriteExecute
+        },
         false,
+        managed.is_none(),
     )?;
     if let Some(workspace) = &spec.workspace {
         let access = if workspace.writable {
@@ -173,10 +258,11 @@ pub(super) fn prepare_mcp(spec: &super::McpCommand, managed: bool) -> Result<(Co
         } else {
             LandlockAccess::ReadExecute
         };
-        add_landlock_fd(&ruleset, &workspace.directory, access, false)?;
+        add_landlock_fd(&ruleset, &workspace.directory, access, false, true)?;
     }
     allow_null_device(&ruleset)?;
-    let filter = seccomp_filter_for_mcp(&SeccompPolicy::default(), spec.network)?;
+    let filter =
+        seccomp_filter_for_mcp(&SeccompPolicy::default(), spec.network, managed.is_some())?;
     Ok((
         Command::new(&spec.program),
         Isolation::LandlockSeccomp { ruleset, filter },
@@ -235,11 +321,15 @@ fn runtime_rules(network: bool) -> Result<Vec<LandlockRule>> {
 }
 
 fn allow_null_device(ruleset: &File) -> Result<()> {
-    let null = File::open("/dev/null")?;
-    if !null.metadata()?.file_type().is_char_device() {
-        return Err(SandboxError::Invalid("expected the system null device"));
+    allow_character_device(ruleset, "/dev/null", LandlockAccess::ReadWrite)
+}
+
+fn allow_character_device(ruleset: &File, path: &str, access: LandlockAccess) -> Result<()> {
+    let device = File::open(path)?;
+    if !device.metadata()?.file_type().is_char_device() {
+        return Err(SandboxError::Invalid("expected a system character device"));
     }
-    add_landlock_fd(ruleset, &null, LandlockAccess::ReadWrite, true)
+    add_landlock_fd(ruleset, &device, access, true, false)
 }
 
 pub(super) fn open_pty_slave(master: RawFd) -> io::Result<File> {
@@ -336,6 +426,8 @@ fn orphan_error(error: io::Error) -> SandboxError {
 #[repr(C)]
 struct RulesetAttr {
     handled_access_fs: u64,
+    handled_access_net: u64,
+    scoped: u64,
 }
 
 #[repr(C, packed)]
@@ -359,7 +451,7 @@ const REFER: u64 = 1 << 13;
 const TRUNCATE: u64 = 1 << 14;
 const IOCTL_DEV: u64 = 1 << 15;
 
-fn landlock_ruleset(rules: &[LandlockRule]) -> Result<File> {
+fn landlock_ruleset(rules: &[LandlockRule], managed: bool) -> Result<File> {
     const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
     // SAFETY: a null attribute pointer and the version flag request the ABI
     // version without creating a ruleset or affecting this process.
@@ -383,25 +475,59 @@ fn landlock_ruleset(rules: &[LandlockRule]) -> Result<File> {
     if abi < 3 {
         return Err(SandboxError::Unsupported("Linux Landlock ABI 3 or later"));
     }
+    if managed && abi < 6 {
+        return Err(SandboxError::Unsupported(
+            "managed MCP requires Landlock ABI 6 for scoped signals and TCP bind",
+        ));
+    }
+    const BIND_TCP: u64 = 1;
+    const SCOPE_ABSTRACT_UNIX: u64 = 1;
+    const SCOPE_SIGNAL: u64 = 2;
     let handled_access_fs = (TRUNCATE | (TRUNCATE - 1)) | if abi >= 5 { IOCTL_DEV } else { 0 };
-    let attr = RulesetAttr { handled_access_fs };
+    let attr = RulesetAttr {
+        handled_access_fs,
+        handled_access_net: if managed { BIND_TCP } else { 0 },
+        scoped: if managed {
+            SCOPE_ABSTRACT_UNIX | SCOPE_SIGNAL
+        } else {
+            0
+        },
+    };
     // SAFETY: the kernel copies the fixed-size attribute and returns a new
     // close-on-exec file descriptor.
     let ruleset = owned_file(unsafe {
         libc::syscall(
             libc::SYS_landlock_create_ruleset,
             &attr as *const RulesetAttr,
-            size_of::<RulesetAttr>(),
+            if managed {
+                size_of::<RulesetAttr>()
+            } else {
+                size_of::<u64>()
+            },
             0u32,
         ) as libc::c_int
     })?;
+    if managed {
+        const LANDLOCK_RULE_NET_PORT: u32 = 2;
+        // SAFETY: the kernel copies this pair of u64 fields, access and port.
+        let rule = [BIND_TCP, 0];
+        check(unsafe {
+            libc::syscall(
+                libc::SYS_landlock_add_rule,
+                ruleset.as_raw_fd(),
+                LANDLOCK_RULE_NET_PORT,
+                rule.as_ptr(),
+                0u32,
+            ) as libc::c_int
+        })?;
+    }
     for rule in rules {
-        add_landlock_rule(&ruleset, rule)?;
+        add_landlock_rule(&ruleset, rule, !managed)?;
     }
     Ok(ruleset)
 }
 
-fn add_landlock_rule(ruleset: &File, rule: &LandlockRule) -> Result<()> {
+fn add_landlock_rule(ruleset: &File, rule: &LandlockRule, pathname_socket: bool) -> Result<()> {
     if !rule.path.is_absolute() {
         return Err(SandboxError::Invalid("Landlock paths must be absolute"));
     }
@@ -410,7 +536,7 @@ fn add_landlock_rule(ruleset: &File, rule: &LandlockRule) -> Result<()> {
     // SAFETY: path is a valid C string and O_PATH opens an inode reference
     // without opening a device or blocking on a FIFO.
     let parent = owned_file(unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) })?;
-    add_landlock_fd(ruleset, &parent, rule.access, false)
+    add_landlock_fd(ruleset, &parent, rule.access, false, pathname_socket)
 }
 
 fn add_landlock_fd(
@@ -418,8 +544,8 @@ fn add_landlock_fd(
     parent: &File,
     access: LandlockAccess,
     null_device: bool,
+    pathname_socket: bool,
 ) -> Result<()> {
-    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     let metadata = parent.metadata()?;
     if !metadata.is_file()
         && !metadata.is_dir()
@@ -437,7 +563,7 @@ fn add_landlock_fd(
                 | REMOVE_FILE
                 | MAKE_DIR
                 | MAKE_REG
-                | MAKE_SOCK
+                | if pathname_socket { MAKE_SOCK } else { 0 }
                 | MAKE_FIFO
                 | MAKE_SYM
                 | REFER
@@ -450,6 +576,11 @@ fn add_landlock_fd(
         LandlockAccess::ReadWrite => read | write,
         LandlockAccess::ReadWriteExecute => read | write | EXECUTE,
     };
+    add_landlock_access(ruleset, parent, allowed_access)
+}
+
+fn add_landlock_access(ruleset: &File, parent: &File, allowed_access: u64) -> Result<()> {
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
     let attr = PathBeneathAttr {
         allowed_access,
         parent_fd: parent.as_raw_fd(),
@@ -614,10 +745,14 @@ pub(super) fn default_syscalls() -> Vec<libc::c_long> {
 }
 
 fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
-    seccomp_filter_for_mcp(policy, false)
+    seccomp_filter_for_mcp(policy, false, false)
 }
 
-fn seccomp_filter_for_mcp(policy: &SeccompPolicy, network: bool) -> Result<Vec<libc::sock_filter>> {
+fn seccomp_filter_for_mcp(
+    policy: &SeccompPolicy,
+    network: bool,
+    managed: bool,
+) -> Result<Vec<libc::sock_filter>> {
     // AUDIT_ARCH_* identifies the architecture, word size and byte order.
     let arch = match (
         std::env::consts::ARCH,
@@ -732,6 +867,50 @@ fn seccomp_filter_for_mcp(policy: &SeccompPolicy, network: bool) -> Result<Vec<l
         ));
         filter.extend(clone);
     }
+    if managed {
+        for syscall in [
+            libc::SYS_accept4,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_flock,
+            libc::SYS_setsid,
+            libc::SYS_kill,
+            libc::SYS_tgkill,
+            libc::SYS_memfd_create,
+            libc::SYS_capget,
+            libc::SYS_capset,
+        ] {
+            filter.push(instruction(jump, 0, 1, syscall as u32));
+            filter.push(allow);
+        }
+        let args = offset_of!(libc::seccomp_data, args) as u32;
+        let pair = [
+            instruction(load, 0, 0, args),
+            instruction(jump, 0, 1, libc::AF_UNIX as u32),
+            allow,
+            deny,
+        ];
+        filter.push(instruction(
+            jump,
+            0,
+            pair.len() as u8,
+            libc::SYS_socketpair as u32,
+        ));
+        filter.extend(pair);
+        let no_new_privs = [
+            instruction(load, 0, 0, args),
+            instruction(jump, 0, 1, libc::PR_SET_NO_NEW_PRIVS as u32),
+            allow,
+            deny,
+        ];
+        filter.push(instruction(
+            jump,
+            0,
+            no_new_privs.len() as u8,
+            libc::SYS_prctl as u32,
+        ));
+        filter.extend(no_new_privs);
+    }
     if network {
         for syscall in [
             libc::SYS_connect,
@@ -766,7 +945,11 @@ fn seccomp_filter_for_mcp(policy: &SeccompPolicy, network: bool) -> Result<Vec<l
                 !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32,
             ),
             instruction(jump, 1, 0, libc::SOCK_STREAM as u32),
-            instruction(jump, 0, 1, libc::SOCK_DGRAM as u32),
+            if managed {
+                deny
+            } else {
+                instruction(jump, 0, 1, libc::SOCK_DGRAM as u32)
+            },
             allow,
             deny,
         ];

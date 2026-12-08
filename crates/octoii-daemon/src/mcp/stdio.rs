@@ -3,7 +3,6 @@
 use std::{
     io,
     os::{fd::OwnedFd, unix::fs::PermissionsExt},
-    path::PathBuf,
     sync::Arc,
     time::Duration,
 };
@@ -24,8 +23,8 @@ use tokio::{
 use zeroize::{Zeroize, Zeroizing};
 
 use super::{
-    Admission, MAX_FRAME_BYTES, MAX_RESPONSE_BYTES, McpError, McpTarget, Result,
-    control::SOCKET_NAME, secrets::LoadedSecrets,
+    Admission, MAX_FRAME_BYTES, MAX_RESPONSE_BYTES, McpError, McpTarget, Result, control::Control,
+    secrets::LoadedSecrets,
 };
 
 pub(super) struct Stdio {
@@ -33,7 +32,7 @@ pub(super) struct Stdio {
     writer: AsyncFd<OwnedFd>,
     buffered: Zeroizing<Vec<u8>>,
     remaining: usize,
-    control_socket: Option<Arc<PathBuf>>,
+    control: Option<Arc<Control>>,
     _owner: ChildOwner,
 }
 
@@ -105,7 +104,7 @@ impl Stdio {
             let mut temp = tempfile::Builder::new();
             temp.prefix("octoii-mcp-")
                 .permissions(std::fs::Permissions::from_mode(0o700));
-            // Unix socket path limits can be shorter than the system temp directory path.
+            // Chromium's own profile paths stay short even on systems with long temp paths.
             let directory = if managed.is_some() {
                 temp.tempdir_in("/tmp")
             } else {
@@ -122,12 +121,10 @@ impl Stdio {
             if clock.monotonic_now() >= deadline {
                 return Err(McpError::Timeout);
             }
-            let control_socket = managed
-                .map(|scope| {
-                    scope.arguments(&mut args, &scratch)?;
-                    Ok(Arc::new(scratch.join(SOCKET_NAME)))
-                })
-                .transpose()?;
+            let browser = managed
+                .map(|scope| scope.arguments(&mut args, &scratch))
+                .transpose()?
+                .flatten();
             let command = McpCommand {
                 program,
                 args,
@@ -137,16 +134,21 @@ impl Stdio {
                 workspace,
                 network: sandbox.network,
             };
+            let (pipes, control) = if managed.is_some() {
+                let (pipes, control) =
+                    command.spawn_managed(browser.as_deref()).map_err(|error| {
+                        tracing::debug!(%error, "managed MCP sandbox launch rejected");
+                        McpError::Sandbox
+                    })?;
+                (pipes, Some(control))
+            } else {
+                (command.spawn().map_err(|_| McpError::Sandbox)?, None)
+            };
             let McpPipes {
                 child,
                 stdout,
                 stdin,
-            } = if managed.is_some() {
-                command.spawn_managed()
-            } else {
-                command.spawn()
-            }
-            .map_err(|_| McpError::Sandbox)?;
+            } = pipes;
             let child = OwnedChild {
                 child,
                 managed: managed.is_some(),
@@ -154,14 +156,9 @@ impl Stdio {
                 _scratch: directory,
                 _admission: admission,
             };
-            Ok((
-                child,
-                OwnedFd::from(stdout),
-                OwnedFd::from(stdin),
-                control_socket,
-            ))
+            Ok((child, OwnedFd::from(stdout), OwnedFd::from(stdin), control))
         });
-        let (child, stdout, stdin, control_socket) = timeout_at(deadline, task)
+        let (child, stdout, stdin, control) = timeout_at(deadline, task)
             .await
             .map_err(|_| McpError::Timeout)?
             .map_err(|_| McpError::Sandbox)??;
@@ -174,13 +171,13 @@ impl Stdio {
             writer: nonblocking(stdin, Interest::WRITABLE)?,
             buffered: Zeroizing::new(Vec::new()),
             remaining: MAX_RESPONSE_BYTES,
-            control_socket,
+            control: control.map(Control::new).transpose()?,
             _owner: owner,
         })
     }
 
-    pub(super) fn control_socket(&self) -> Option<&Arc<PathBuf>> {
-        self.control_socket.as_ref()
+    pub(super) fn control(&self) -> Option<&Arc<Control>> {
+        self.control.as_ref()
     }
 
     pub(super) fn reset_budget(&mut self) {
@@ -241,6 +238,14 @@ impl Stdio {
             }
             self.remaining -= read;
             self.buffered.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+impl Drop for Stdio {
+    fn drop(&mut self) {
+        if let Some(control) = &self.control {
+            control.close();
         }
     }
 }

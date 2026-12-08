@@ -134,21 +134,30 @@ pub enum SidecarTarget {
     Operator(Option<SessionId>),
 }
 
-/// Human-only operations on the managed sidecar control socket.
+/// Human-only operations on the inherited managed sidecar connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SidecarOperation {
     SecretFill,
+    InspectForms,
     ScreencastStart,
     ScreencastInput,
     ScreencastStop,
-    PasskeyList,
-    PasskeyRevoke,
+    SubscribeAudit,
+    PasskeyRegister,
+    PasskeyAssert,
 }
 
-#[derive(Eq, PartialEq, Serialize, Deserialize, ZeroizeOnDrop)]
-pub struct SidecarParameters(pub String);
+impl SidecarOperation {
+    pub fn streams(self) -> bool {
+        matches!(self, Self::ScreencastStart | Self::SubscribeAudit)
+    }
+}
 
-impl fmt::Debug for SidecarParameters {
+/// JSON that can contain transient credentials or private key material.
+#[derive(Eq, PartialEq, Serialize, Deserialize, ZeroizeOnDrop)]
+pub struct SidecarPayload(pub String);
+
+impl fmt::Debug for SidecarPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[redacted]")
     }
@@ -178,7 +187,7 @@ pub enum RpcCall {
     SidecarControl {
         target: SidecarTarget,
         operation: SidecarOperation,
-        params: SidecarParameters,
+        params: SidecarPayload,
     },
 }
 
@@ -186,7 +195,7 @@ pub enum RpcCall {
 pub enum RpcReply {
     Syscall(Box<SyscallReply>),
     SessionHealth(SessionHealthChanged),
-    SidecarControl(String),
+    SidecarControl(SidecarPayload),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -218,6 +227,7 @@ mod tests {
     fn rpc_credentials_guarantee_zeroizing_drop() {
         fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
         assert_zeroize_on_drop::<RpcCredential>();
+        assert_zeroize_on_drop::<SidecarPayload>();
     }
 
     #[test]

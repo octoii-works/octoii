@@ -2,6 +2,7 @@ use std::fs::File;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
@@ -332,7 +333,7 @@ fn prepare_command(
     let (mut command, isolation) =
         platform::prepare(spec.program, &spec.env, sandbox, cwd.as_ref(), tty)?;
     command.args(spec.args).env_clear().envs(spec.env);
-    prepare_child(&mut command, isolation, cwd, tty.is_some())?;
+    prepare_child(&mut command, isolation, cwd, tty.is_some(), None)?;
     Ok(command)
 }
 
@@ -397,6 +398,7 @@ fn prepare_child(
     isolation: platform::Isolation,
     cwd: Option<File>,
     controlling_terminal: bool,
+    control: Option<UnixStream>,
 ) -> Result<()> {
     let cwd = cwd.map(above_stdio).transpose()?;
     #[cfg(target_os = "linux")]
@@ -406,7 +408,18 @@ fn prepare_child(
     unsafe {
         command.pre_exec(move || {
             #[cfg(target_os = "linux")]
-            platform::bind_to_parent(parent)?;
+            platform::bind_to_parent(
+                parent,
+                if control.is_some() {
+                    libc::SIGTERM
+                } else {
+                    libc::SIGKILL
+                },
+            )?;
+            #[cfg(target_os = "linux")]
+            if control.is_some() {
+                platform::drop_capabilities()?;
+            }
             if let Some(dir) = &cwd {
                 check(libc::fchdir(dir.as_raw_fd()))?;
             }
@@ -416,7 +429,11 @@ fn prepare_child(
             } else {
                 check(libc::setpgid(0, 0))?;
             }
-            isolation.apply()
+            isolation.apply()?;
+            if let Some(control) = &control {
+                check(libc::fcntl(control.as_raw_fd(), libc::F_SETFD, 0))?;
+            }
+            Ok(())
         });
     }
     Ok(())

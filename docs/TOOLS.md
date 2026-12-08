@@ -64,7 +64,7 @@ Configure credential fields as `secret-ref:<name>`. Store a credential using `oc
 
 ### Managed browser sidecar
 
-On macOS, install the standalone `octoii-browser` binary alongside `octoii-daemon`. Version 0.0.2 implements the sidecar protocol. Install 0.0.3 or later on macOS for the fix that disables application-bundle cloning by default. The daemon checks for its sibling at startup. Set `OCTOII_BROWSER_BIN` to an absolute executable path in the daemon's environment to override discovery. If the binary is missing, the daemon skips registration. [octoii-browser v0.0.3](https://crates.io/crates/octoii-browser-cli/0.0.3)
+Install the standalone `octoii-browser` v0.0.4 binary alongside `octoii-daemon` on macOS or Linux. Set `OCTOII_BROWSER_BIN` to an absolute executable path in the daemon environment to override discovery. A missing sidecar leaves the default declaration absent. Install Chrome Headless Shell for the managed Host runtime. The daemon resolves `OCTOII_BROWSER_CHROME_BIN`, the `current` file under `OCTOII_BROWSER_DIR` or the default managed installation, then known system paths. MCP startup uses local executables and files. [octoii-browser v0.0.4](https://github.com/octoii-works/octoii-browser/releases/tag/v0.0.4)
 
 `octoii mcp list` shows the default `browser` declaration with origin `Managed`. An agent with `invoke_mcp` can use `search_tools` to find `mcp.browser.browser.open` and related tools. `PolicyRules` govern calls as with other MCP servers. Any explicit profile declaration or approved workspace declaration for `mcp.browser` takes precedence. To turn off the default in your profile, use a disabled stdio declaration.
 
@@ -81,11 +81,11 @@ On macOS, install the standalone `octoii-browser` binary alongside `octoii-daemo
 }
 ```
 
-Each managed connection uses a private temporary directory for file-only screenshots, idempotency receipts, and the control socket. Screenshots are available for the lifetime of that connection. MCP replies are capped at 128 KiB. The default sidecar retains the upstream empty origin allowlist. Configure an explicit MCP endpoint with its own origin policy when navigation is required.
+Each managed connection uses a private temporary directory for the browser profile, downloads, file-only screenshots and idempotency receipts. Screenshots and downloads are available for the lifetime of that connection. MCP replies are capped at 128 KiB. The default Host sidecar retains the upstream empty origin allowlist. Configure an explicit MCP endpoint with its own origin policy when navigation is required.
 
-Authenticated local operator clients can use `OctoiiClient::sidecar_control` for secret fill, screencast, and passkey operations on an active managed connection. The operations are outside the agent tool catalog. Backend support still depends on the sidecar and its sandbox. The macOS smoke test on Chrome 158 verified catalog discovery and control framing. Headless navigation with an explicitly allowed loopback origin failed during Chromium startup, and the Keychain-backed passkey listing reported an unavailable backend.
+Authenticated local operator clients can use `OctoiiClient::sidecar_control` for form inspection, secret fill, screencast, audit subscription and external passkey registration or assertion. The daemon sends these requests over a private inherited connection. Each seat supports one active screencast. The client stores, lists and deletes external passkeys. It receives the private key on registration and supplies the credential on assertion through a redacted, zeroizing payload. The agent tool catalog exposes the ordinary MCP endpoint.
 
-On Linux, the daemon logs a diagnostic if it detects the sidecar and skips automatic registration. Explicit MCP declarations use the existing sandbox and transport behavior.
+Linux managed launch requires Landlock ABI 6 or later for TCP bind and signal scoping. Managed DNS uses TCP. On macOS, Chrome Headless Shell 158 passed the strict Seatbelt end-to-end probe. The consumer Google Chrome 158 app still aborts when its LaunchServices lookup is denied. Explicit MCP declarations use the ordinary sandbox and transport behavior.
 
 Declared triggers launch standard Procs through the durable Session scheduler. Specify a `session` or exact target if more than one Session is eligible. Repository triggers must be approved for the current workspace and configuration. An occurrence that was already admitted keeps its durable identity and cannot launch another Proc after a retry.
 

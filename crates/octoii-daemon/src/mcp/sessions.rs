@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
     sync::{Arc, Mutex, Weak},
     time::Duration,
 };
@@ -16,6 +15,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+use super::control::Control;
 use super::{ManagedScope, McpContext, McpError, McpTarget, Result, Session};
 
 pub(super) const MAX_SESSIONS: usize = MAX_MCP_SERVERS;
@@ -40,7 +40,7 @@ pub(super) struct Seat {
     pub(super) session: AsyncMutex<Option<Session>>,
     slots: Arc<Semaphore>,
     pub(super) cancel: watch::Sender<bool>,
-    control_socket: Mutex<Option<Weak<PathBuf>>>,
+    control: Mutex<Option<Weak<Control>>>,
     last: Mutex<Instant>,
 }
 
@@ -112,7 +112,7 @@ impl Registry {
                 session: AsyncMutex::new(None),
                 slots: Arc::new(Semaphore::new(MAX_SESSION_CALLS)),
                 cancel: watch::channel(false).0,
-                control_socket: Mutex::new(None),
+                control: Mutex::new(None),
                 last: Mutex::new(self.clock.monotonic_now()),
             });
             table.insert(key, seat.clone());
@@ -207,15 +207,15 @@ impl Drop for Reservation {
 }
 
 impl Seat {
-    pub(super) fn set_control_socket(&self, socket: Option<&Arc<PathBuf>>) {
+    pub(super) fn set_control(&self, control: Option<&Arc<Control>>) {
         *self
-            .control_socket
+            .control
             .lock()
-            .expect("MCP control endpoint is consistent") = socket.map(Arc::downgrade);
+            .expect("MCP control endpoint is consistent") = control.map(Arc::downgrade);
     }
 
-    pub(super) fn control_socket(&self) -> Option<Arc<PathBuf>> {
-        self.control_socket.lock().ok()?.as_ref()?.upgrade()
+    pub(super) fn control(&self) -> Option<Arc<Control>> {
+        self.control.lock().ok()?.as_ref()?.upgrade()
     }
 
     fn touch(&self, now: Instant) {

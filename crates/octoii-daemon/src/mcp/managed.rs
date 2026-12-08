@@ -1,5 +1,8 @@
 use std::{
-    os::unix::fs::MetadataExt,
+    env,
+    fs::OpenOptions,
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
@@ -9,7 +12,7 @@ use octoii_protocol::{
     rpc::SidecarTarget,
 };
 
-use super::{McpError, Result, control::SOCKET_NAME};
+use super::{McpError, Result};
 
 const EXECUTABLE: &str = "octoii-browser";
 
@@ -21,18 +24,16 @@ pub(crate) fn declaration(
         Some(path) => executable(path),
         None => executable(&daemon?.parent()?.join(EXECUTABLE)),
     }?;
-    if !cfg!(target_os = "macos") {
-        tracing::warn!(
-            "managed MCP sidecar unavailable: Linux sandbox does not confine its control socket operations"
-        );
-        return None;
-    }
     let spec = McpServer::Stdio {
         command: program.to_str()?.to_owned(),
         args: vec![
             "mcp".into(),
             "--backend".into(),
-            "auto".into(),
+            "host".into(),
+            "--chromium-sandbox".into(),
+            "external".into(),
+            "--passkey-vault".into(),
+            "external".into(),
             "--max-response-bytes".into(),
             "131072".into(),
         ],
@@ -75,7 +76,11 @@ impl Scope {
             .map_or_else(|| "operator".to_owned(), |id| id.to_string())
     }
 
-    pub(super) fn arguments(self, args: &mut Vec<String>, scratch: &Path) -> Result<()> {
+    pub(super) fn arguments(
+        self,
+        args: &mut Vec<String>,
+        scratch: &Path,
+    ) -> Result<Option<PathBuf>> {
         args.extend([
             "--owner-session".to_owned(),
             self.owner(),
@@ -84,13 +89,118 @@ impl Scope {
         ]);
         for (flag, name) in [
             ("--artifact-dir", "artifacts"),
+            ("--download-dir", "downloads"),
             ("--idempotency-store", "idempotency.json"),
-            ("--control-socket", SOCKET_NAME),
         ] {
             let path = scratch.join(name);
             args.push(flag.into());
             args.push(path.to_str().ok_or(McpError::Sandbox)?.to_owned());
         }
-        Ok(())
+        let browser = discover_browser()?;
+        if let Some(path) = &browser {
+            args.extend([
+                "--browser-bin".into(),
+                path.to_str().ok_or(McpError::Sandbox)?.into(),
+            ]);
+        }
+        if browser.as_ref().is_none_or(|path| {
+            path.ancestors().any(|ancestor| {
+                ancestor.file_name() == Some(std::ffi::OsStr::new("Google Chrome.app"))
+            })
+        }) {
+            tracing::debug!(
+                "install Chrome Headless Shell or set OCTOII_BROWSER_CHROME_BIN for the managed MCP sandbox"
+            );
+        }
+        Ok(browser)
     }
+}
+
+fn discover_browser() -> Result<Option<PathBuf>> {
+    if let Some(path) = env::var_os("OCTOII_BROWSER_CHROME_BIN") {
+        return executable(Path::new(&path))
+            .map(Some)
+            .ok_or(McpError::Sandbox);
+    }
+    let directory = env::var_os("OCTOII_BROWSER_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            if cfg!(target_os = "macos") {
+                env::home_dir()
+                    .map(|home| home.join("Library/Application Support/octoii-browser/browsers"))
+            } else {
+                env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .or_else(|| env::home_dir().map(|home| home.join(".local/share")))
+                    .map(|dir| dir.join("octoii-browser/browsers"))
+            }
+        });
+    Ok(directory
+        .as_deref()
+        .and_then(installed_browser)
+        .or_else(system_browser))
+}
+
+fn installed_browser(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let root = root.canonicalize().ok()?;
+    let pointer = OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(root.join("current"))
+        .ok()?;
+    let metadata = pointer.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > 4096 || metadata.mode() & 0o022 != 0 {
+        return None;
+    }
+    let mut contents = String::new();
+    pointer.take(4097).read_to_string(&mut contents).ok()?;
+    let relative = contents.strip_suffix('\n')?;
+    if relative.len() >= 4096 || relative.chars().any(|ch| ch.is_control() || ch == '\\') {
+        return None;
+    }
+    let mut parts = relative.split('/');
+    if !matches!(parts.next(), Some("chrome" | "headless-shell"))
+        || parts.clone().count() < 2
+        || parts.any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    executable(&root.join(relative)).filter(|path| path.starts_with(root))
+}
+
+fn system_browser() -> Option<PathBuf> {
+    let shell = [
+        "/usr/bin/chrome-headless-shell",
+        "/usr/local/bin/chrome-headless-shell",
+        "/opt/homebrew/bin/chrome-headless-shell",
+        "/usr/lib/chromium/chromium-headless-shell",
+    ];
+    let apps = [
+        "Google Chrome",
+        "Chromium",
+        "Brave Browser",
+        "Microsoft Edge",
+    ];
+    shell
+        .into_iter()
+        .map(PathBuf::from)
+        .chain(
+            apps.map(|name| {
+                PathBuf::from(format!("/Applications/{name}.app/Contents/MacOS/{name}"))
+            }),
+        )
+        .chain(
+            [
+                "/usr/lib/chromium/chromium",
+                "/opt/google/chrome/chrome",
+                "/usr/bin/chromium",
+                "/usr/local/bin/chromium",
+            ]
+            .map(PathBuf::from),
+        )
+        .find_map(|path| executable(&path))
 }

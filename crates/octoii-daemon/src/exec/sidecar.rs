@@ -1,5 +1,5 @@
 use octoii_core::{CallerPrincipal, GateError, Operation};
-use octoii_protocol::rpc::{SidecarOperation, SidecarTarget};
+use octoii_protocol::rpc::{SidecarOperation, SidecarPayload, SidecarTarget};
 
 use crate::mcp::ControlEvents;
 
@@ -12,7 +12,7 @@ impl ProcManager {
         target: SidecarTarget,
         operation: SidecarOperation,
         params: &str,
-    ) -> Result<(String, Option<ControlEvents>)> {
+    ) -> Result<(SidecarPayload, Option<ControlEvents>)> {
         if !caller.is_human() {
             return Err(GateError::Unauthorized.into());
         }

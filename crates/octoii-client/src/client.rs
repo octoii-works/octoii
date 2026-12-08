@@ -12,8 +12,7 @@ use octoii_protocol::{
     config_rpc::{ConfigEvent, ConfigRequest, ConfigSnapshot},
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest,
-        SessionHealthChanged, SessionHealthView, SidecarOperation, SidecarParameters,
-        SidecarTarget,
+        SessionHealthChanged, SessionHealthView, SidecarOperation, SidecarPayload, SidecarTarget,
     },
     settings::{ModelInfo, ModelSelection},
     syscall::{Syscall, SyscallReply},
@@ -116,8 +115,8 @@ impl OctoiiClient {
         &self,
         target: SidecarTarget,
         operation: SidecarOperation,
-        params: SidecarParameters,
-    ) -> Result<(String, Option<SidecarEventFeed>), RpcClientError> {
+        params: SidecarPayload,
+    ) -> Result<(SidecarPayload, Option<SidecarEventFeed>), RpcClientError> {
         let (frame, stream) = self
             .exchange(RpcCall::SidecarControl {
                 target,
@@ -128,8 +127,7 @@ impl OctoiiClient {
         match reply(frame)? {
             RpcReply::SidecarControl(result) => Ok((
                 result,
-                (operation == SidecarOperation::ScreencastStart)
-                    .then_some(SidecarEventFeed { stream }),
+                operation.streams().then_some(SidecarEventFeed { stream }),
             )),
             _ => Err(RpcClientError::InvalidReply),
         }
