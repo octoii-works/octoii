@@ -184,12 +184,11 @@ impl PtyTerminal {
     }
 }
 
-#[cfg(feature = "remote")]
 pub(super) fn inject_line(master: &File, line: &[u8]) -> Result<()> {
     use crate::SandboxError;
 
-    crate::remote::validate_terminal_line(line)?;
-    let mut data = [0; crate::remote::MAX_TERMINAL_LINE_BYTES + 1];
+    crate::validate_terminal_line(line)?;
+    let mut data = [0; crate::MAX_TERMINAL_LINE_BYTES + 1];
     data[..line.len()].copy_from_slice(line);
     data[line.len()] = b'\n';
     let data = &data[..=line.len()];
@@ -466,91 +465,6 @@ mod tests {
             assert_eq!(control.wait()?.code, Some(7));
             Ok(())
         })
-    }
-
-    #[cfg(feature = "remote")]
-    fn wait_for_terminal_output(output: &crate::remote::ProcessOutput, bytes: u64) {
-        let start = Instant::now();
-        while output.watermarks().terminal_bytes < bytes {
-            assert!(
-                start.elapsed() < STEP,
-                "managed terminal output did not arrive"
-            );
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn managed_pty_exchanges_input_and_drains_merged_tail() -> Result<()> {
-        use crate::remote::{LaunchMode, ManagedLaunch, OutputStream, ProcessOutput};
-        use std::num::NonZeroUsize;
-
-        bounded("managed_pty_exchanges_input_and_drains_merged_tail", || {
-            let root = tempfile::tempdir()?;
-            let paths = PathPolicy::new([root.path().canonicalize()?])?;
-            let executor = DynExecutor::new(LocalExecutor::new(paths, PlatformSandbox::None));
-            let output =
-                ProcessOutput::open(NonZeroUsize::new(512).unwrap(), LaunchMode::Pty(SIZE));
-            let mut process = block_on(executor.spawn_managed(
-                ManagedLaunch::pty(shell(
-                    "set -e; /bin/stty -echo; printf 'ready\n'; IFS= read -r input; /bin/stty size; printf '%s\n' \"$input\" >&2; exit 7",
-                ), SIZE),
-                output.clone(),
-            ))?;
-
-            wait_for_terminal_output(&output, b"ready\r\n".len() as u64);
-            process.resize_pty(PtySize { rows: 31, cols: 97 })?;
-            assert_eq!(process.write_stdin(b"terminal input\n")?, 15);
-            assert_eq!(process.wait()?.code, Some(7));
-            assert!(matches!(
-                process.write_stdin(b"late"),
-                Err(SandboxError::ProcessChanged)
-            ));
-            assert!(matches!(
-                process.resize_pty(SIZE),
-                Err(SandboxError::ProcessChanged)
-            ));
-
-            let chunk = output.read(OutputStream::Terminal, 0, 512).unwrap();
-            assert_eq!(chunk.data.as_ref(), b"ready\r\n31 97\r\nterminal input\r\n");
-            assert!(chunk.eof);
-            for stream in [OutputStream::Stdout, OutputStream::Stderr] {
-                let inactive = output.read(stream, 0, 64).unwrap();
-                assert!(inactive.eof && inactive.data.is_empty());
-            }
-            Ok(())
-        })
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn managed_pty_termination_preserves_bounded_captured_tail() -> Result<()> {
-        use crate::remote::{LaunchMode, ManagedLaunch, OutputStream, ProcessOutput};
-        use std::num::NonZeroUsize;
-
-        bounded(
-            "managed_pty_termination_preserves_bounded_captured_tail",
-            || {
-                const CAPACITY: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-                let output = ProcessOutput::open(CAPACITY, LaunchMode::Pty(SIZE));
-                let mut process = super::super::spawn_managed(
-                    ManagedLaunch::pty(shell("exec /usr/bin/yes captured"), SIZE),
-                    None,
-                    &PlatformSandbox::None,
-                    output.clone(),
-                )?;
-
-                wait_for_terminal_output(&output, 2048);
-                process.terminate()?;
-                assert_eq!(process.wait()?.signal, Some(libc::SIGKILL));
-                let chunk = output.read(OutputStream::Terminal, 0, 128).unwrap();
-                assert_eq!(chunk.data.len(), CAPACITY.get());
-                assert!(chunk.base_offset > 0 && chunk.eof);
-                assert_eq!(chunk.next_offset, output.watermarks().terminal_bytes);
-                Ok(())
-            },
-        )
     }
 
     #[test]

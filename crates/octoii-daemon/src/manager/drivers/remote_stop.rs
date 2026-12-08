@@ -1,4 +1,4 @@
-use octoii_sandbox::remote::{ManagedState, RemoteRequest, RemoteResponse};
+use octoii_exec_proto::frame::{ManagedState, RemoteRequest, RemoteResponse};
 use {
     octoii_core::{CallerPrincipal, Cascade, GateError, Operation, ProcRef, ProcState},
     octoii_protocol::syscall::SyscallReply,

@@ -2,13 +2,11 @@ use std::{path::PathBuf, time::Duration};
 
 use bytes::Bytes;
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
-use octoii_sandbox::{
-    CommandSpec,
-    remote::{
-        ManagedLaunch, ManagedState, OutputStream, RemoteFrame, RemoteRequest, RemoteResponse,
-        managed_action_digest,
-    },
+use octoii_exec_proto::frame::{
+    ManagedLaunch, ManagedState, OutputStream, RemoteFrame, RemoteRequest, RemoteResponse,
+    managed_action_digest,
 };
+use octoii_sandbox::CommandSpec;
 use {
     octoii_core::{
         AccessMode, CallerPrincipal, DriverAdmission, DriverKind, ExecutorEntrance, GateError,

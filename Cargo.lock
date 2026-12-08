@@ -3667,6 +3667,7 @@ dependencies = [
  "octoii-client",
  "octoii-core",
  "octoii-e2ee",
+ "octoii-exec-proto",
  "octoii-harness-claude",
  "octoii-harness-codex",
  "octoii-harness-core",
@@ -3714,6 +3715,20 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "zeroize",
+]
+
+[[package]]
+name = "octoii-exec-proto"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "futures-executor",
+ "octoii-e2ee",
+ "octoii-sandbox",
+ "tempfile",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3852,17 +3867,10 @@ dependencies = [
 name = "octoii-sandbox"
 version = "0.0.1"
 dependencies = [
- "blake3",
- "bytes",
- "ed25519-dalek 2.2.0",
  "futures-executor",
  "globset",
- "hex",
  "libc",
  "memchr",
- "octoii-e2ee",
- "postcard",
- "serde",
  "tempfile",
  "thiserror 2.0.21",
 ]

@@ -1,9 +1,3 @@
-#![cfg(all(
-    feature = "signed-approval",
-    feature = "local",
-    any(target_os = "linux", target_os = "macos")
-))]
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,15 +11,22 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use futures_executor::block_on;
 use octoii_e2ee::{DeviceId, ScopeId, SignedApproval};
-use octoii_sandbox::approval::ApprovalGate;
-use octoii_sandbox::remote::{
-    AuthenticatedExecSession, MAX_REMOTE_FRAME_LEN, ManagedExecConfig, ManagedExecError,
-    ManagedExecServer, ManagedExecutor, ManagedLaunch, ManagedOutput, ManagedState, OutputStream,
-    OutputWatermarks, RemoteEffectKey, RemoteError, RemoteExecClient, RemoteExecConnection,
-    RemoteExecTransport, RemoteOutputEvent, VolatileExecJournal, managed_action_digest,
-};
-use octoii_sandbox::{
-    self as sandbox, CommandSpec, LocalExecutor, PathPolicy, PlatformSandbox, ProcessExit,
+use octoii_sandbox::{self as sandbox, CommandSpec, PathPolicy, PlatformSandbox, ProcessExit};
+
+use crate::{
+    approval::ApprovalGate,
+    client::{
+        ManagedExecError, ManagedExecutor, ManagedOutput, RemoteExecClient, RemoteExecTransport,
+    },
+    frame::{
+        MAX_REMOTE_FRAME_LEN, ManagedLaunch, ManagedState, OutputStream, OutputWatermarks,
+        RemoteEffectKey, RemoteError, RemoteOutputEvent, managed_action_digest,
+    },
+    local::LocalManagedExecutor,
+    managed::{
+        AuthenticatedExecSession, ManagedExecConfig, ManagedExecServer, RemoteExecConnection,
+        VolatileExecJournal,
+    },
 };
 
 const KEY: RemoteEffectKey = RemoteEffectKey {
@@ -38,7 +39,7 @@ const NOW_MS: u64 = 20;
 const CAPACITY: usize = 48;
 const MAX_WAIT: Duration = Duration::from_secs(8);
 
-type Server = ManagedExecServer<LocalExecutor, ApprovalGate, VolatileExecJournal>;
+type Server = ManagedExecServer<LocalManagedExecutor, ApprovalGate, VolatileExecJournal>;
 
 struct Loopback<'a> {
     server: &'a mut Server,
@@ -205,7 +206,7 @@ fn signed_managed_output_survives_disconnect_and_fences_the_old_epoch() {
             signature: [0; 64],
         };
         approval.sign(&human).unwrap();
-        let executor = LocalExecutor::new(
+        let executor = LocalManagedExecutor::new(
             PathPolicy::new([cwd.clone()]).unwrap(),
             PlatformSandbox::None,
         );

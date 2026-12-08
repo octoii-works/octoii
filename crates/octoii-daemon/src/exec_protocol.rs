@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use octoii_core::{AccessMode, HostId, ProcInstance, SessionId, WorkspaceId};
-use octoii_sandbox::remote::{MAX_REMOTE_FRAME_LEN, RemoteEffectKey, RemoteFrame};
+use octoii_exec_proto::frame::{MAX_REMOTE_FRAME_LEN, RemoteEffectKey, RemoteFrame};
 use serde::{Deserialize, Serialize};
 
 const VERSION: u8 = 1;
@@ -234,7 +234,7 @@ impl ExecExit {
 mod tests {
     use super::*;
     use octoii_core::ProcId;
-    use octoii_sandbox::remote::RemoteRequest;
+    use octoii_exec_proto::frame::RemoteRequest;
 
     #[test]
     fn rejects_replayed_and_tampered_origin_fences() {

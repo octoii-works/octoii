@@ -6,13 +6,68 @@ use std::mem::{offset_of, size_of};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::{ffi::OsStrExt, fs::FileTypeExt};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::ptr;
+use std::sync::mpsc;
 
 use crate::{ProcessIdentity, Result, SandboxError};
 
-use super::super::{LandlockAccess, LandlockRule, PlatformSandbox, SeccompPolicy};
-use super::{ProcessSnapshot, check, owned_file, verify_identity};
+use super::{
+    LandlockAccess, LandlockRule, PlatformSandbox, ProcessSnapshot, SeccompPolicy, check,
+    observe_exit, owned_file, signal_group, verify_identity,
+};
+
+pub(super) fn parent_pid() -> libc::pid_t {
+    // SAFETY: getpid has no memory or ownership requirements.
+    unsafe { libc::getpid() }
+}
+
+/// Keep the fork parent alive with the owned child. The Linux death signal
+/// follows the creating thread, whose lifetime may otherwise be shorter than
+/// a process handle returned by a task or worker pool.
+pub(super) fn spawn_owned(mut command: Command) -> io::Result<(Child, mpsc::Sender<()>)> {
+    let (owner, release) = mpsc::channel();
+    let (ready, started) = mpsc::sync_channel(0);
+    std::thread::Builder::new()
+        .name("octoii-child-owner".into())
+        .spawn(move || {
+            let child = command.spawn();
+            // Do not retain copies of the child's standard streams while waiting.
+            drop(command);
+            match ready.send(child) {
+                Ok(()) => {
+                    let _ = release.recv();
+                }
+                Err(mpsc::SendError(Ok(mut child))) => {
+                    let pid = child.id() as libc::pid_t;
+                    if observe_exit(pid, libc::WNOHANG).is_ok() && signal_group(pid).is_ok() {
+                        let _ = child.wait();
+                    }
+                }
+                Err(mpsc::SendError(Err(_))) => {}
+            }
+        })?;
+    let child = started.recv().map_err(io::Error::other)??;
+    Ok((child, owner))
+}
+
+pub(super) fn bind_to_parent(parent: libc::pid_t) -> io::Result<()> {
+    // SAFETY: the child supplies only integer arguments and checks its parent
+    // immediately after registration to close the fork-to-prctl race.
+    unsafe {
+        check(libc::prctl(
+            libc::PR_SET_PDEATHSIG,
+            libc::SIGKILL as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+            0 as libc::c_ulong,
+        ))?;
+        if libc::getppid() != parent {
+            return Err(io::Error::from_raw_os_error(libc::ESRCH));
+        }
+    }
+    Ok(())
+}
 
 pub(super) enum Isolation {
     None,
@@ -128,80 +183,7 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
         return Err(SandboxError::Invalid("expected the system null device"));
     }
     add_landlock_fd(&ruleset, &null, LandlockAccess::ReadWrite, true)?;
-    // These Linux syscall numbers are shared by the seccomp architectures
-    // below. libc does not expose all of them on each of those targets.
-    const FCHMODAT2: libc::c_long = 452;
-    const SETXATTRAT: libc::c_long = 463;
-    const REMOVEXATTRAT: libc::c_long = 466;
-    let filter = seccomp_filter(&SeccompPolicy {
-        denied_syscalls: vec![
-            libc::SYS_socket,
-            libc::SYS_socketpair,
-            libc::SYS_ptrace,
-            libc::SYS_process_vm_readv,
-            libc::SYS_process_vm_writev,
-            libc::SYS_pidfd_getfd,
-            libc::SYS_pidfd_send_signal,
-            libc::SYS_open_by_handle_at,
-            libc::SYS_io_uring_setup,
-            libc::SYS_bpf,
-            libc::SYS_perf_event_open,
-            libc::SYS_kill,
-            libc::SYS_tkill,
-            libc::SYS_tgkill,
-            libc::SYS_rt_sigqueueinfo,
-            libc::SYS_rt_tgsigqueueinfo,
-            libc::SYS_shmget,
-            libc::SYS_shmat,
-            libc::SYS_shmctl,
-            libc::SYS_msgget,
-            libc::SYS_msgsnd,
-            libc::SYS_msgrcv,
-            libc::SYS_msgctl,
-            libc::SYS_semget,
-            libc::SYS_semop,
-            libc::SYS_semtimedop,
-            libc::SYS_semctl,
-            libc::SYS_mount,
-            libc::SYS_umount2,
-            libc::SYS_open_tree,
-            libc::SYS_move_mount,
-            libc::SYS_fsopen,
-            libc::SYS_fsconfig,
-            libc::SYS_fsmount,
-            libc::SYS_mount_setattr,
-            libc::SYS_pivot_root,
-            libc::SYS_setns,
-            libc::SYS_unshare,
-            // Landlock file-content rules do not restrict these metadata operations.
-            libc::SYS_fchmod,
-            libc::SYS_fchmodat,
-            FCHMODAT2,
-            libc::SYS_fchown,
-            libc::SYS_fchownat,
-            libc::SYS_utimensat,
-            libc::SYS_setxattr,
-            libc::SYS_lsetxattr,
-            libc::SYS_fsetxattr,
-            libc::SYS_removexattr,
-            libc::SYS_lremovexattr,
-            libc::SYS_fremovexattr,
-            SETXATTRAT,
-            REMOVEXATTRAT,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_chmod,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_chown,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_lchown,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_utime,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_utimes,
-            #[cfg(target_arch = "x86_64")]
-            libc::SYS_futimesat,
-        ],
-    })?;
+    let filter = seccomp_filter(&SeccompPolicy::default())?;
     Ok(Isolation::LandlockSeccomp { ruleset, filter })
 }
 
@@ -285,8 +267,11 @@ pub(super) fn signal_orphan(pid: libc::pid_t, identity: ProcessIdentity) -> Resu
 fn orphan_error(error: io::Error) -> SandboxError {
     match error.raw_os_error() {
         Some(libc::ESRCH) => SandboxError::ProcessChanged,
+        // A Linux <6.9 host can still supervise live owned children. When
+        // recovering after restart, this operation requires kernel group
+        // signaling through the verified descriptor.
         Some(libc::ENOSYS | libc::EINVAL) => {
-            SandboxError::Unsupported("Linux process-group pidfd signaling")
+            SandboxError::Unsupported("restart orphan group signaling requires Linux 6.9 or newer")
         }
         _ => error.into(),
     }
@@ -428,9 +413,153 @@ fn add_landlock_fd(
     Ok(())
 }
 
+// Filesystem entries remain subject to the negotiated Landlock rules. The
+// syscall table permits ordinary process/loader, terminal, file and event
+// operations. It excludes namespace and group changes, IPC and networking,
+// cross-process inspection, privileged operations and inode metadata updates.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+const COMMON_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_brk,
+    libc::SYS_chdir,
+    libc::SYS_clock_getres,
+    libc::SYS_clock_gettime,
+    libc::SYS_clock_nanosleep,
+    libc::SYS_clone,
+    libc::SYS_close,
+    libc::SYS_close_range,
+    libc::SYS_copy_file_range,
+    libc::SYS_dup,
+    libc::SYS_dup3,
+    libc::SYS_epoll_create1,
+    libc::SYS_epoll_ctl,
+    libc::SYS_epoll_pwait,
+    libc::SYS_epoll_pwait2,
+    libc::SYS_eventfd2,
+    libc::SYS_execve,
+    libc::SYS_execveat,
+    libc::SYS_exit,
+    libc::SYS_exit_group,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_fchdir,
+    libc::SYS_fcntl,
+    libc::SYS_fdatasync,
+    libc::SYS_fstat,
+    libc::SYS_fstatfs,
+    libc::SYS_fsync,
+    libc::SYS_ftruncate,
+    libc::SYS_futex,
+    libc::SYS_getcwd,
+    libc::SYS_getdents64,
+    libc::SYS_getegid,
+    libc::SYS_geteuid,
+    libc::SYS_getgid,
+    libc::SYS_getgroups,
+    libc::SYS_getpgid,
+    libc::SYS_getpid,
+    libc::SYS_getppid,
+    libc::SYS_getrandom,
+    libc::SYS_getresgid,
+    libc::SYS_getresuid,
+    libc::SYS_getrusage,
+    libc::SYS_getsid,
+    libc::SYS_gettid,
+    libc::SYS_gettimeofday,
+    libc::SYS_getuid,
+    libc::SYS_ioctl,
+    libc::SYS_linkat,
+    libc::SYS_lseek,
+    libc::SYS_madvise,
+    libc::SYS_mkdirat,
+    libc::SYS_mmap,
+    libc::SYS_mprotect,
+    libc::SYS_mremap,
+    libc::SYS_munmap,
+    libc::SYS_nanosleep,
+    libc::SYS_newfstatat,
+    libc::SYS_openat,
+    libc::SYS_openat2,
+    libc::SYS_pipe2,
+    libc::SYS_ppoll,
+    libc::SYS_pread64,
+    libc::SYS_preadv,
+    libc::SYS_prlimit64,
+    libc::SYS_pselect6,
+    libc::SYS_pwrite64,
+    libc::SYS_pwritev,
+    libc::SYS_read,
+    libc::SYS_readlinkat,
+    libc::SYS_readv,
+    libc::SYS_renameat,
+    libc::SYS_renameat2,
+    libc::SYS_rseq,
+    libc::SYS_rt_sigaction,
+    libc::SYS_rt_sigpending,
+    libc::SYS_rt_sigprocmask,
+    libc::SYS_rt_sigreturn,
+    libc::SYS_rt_sigsuspend,
+    libc::SYS_sched_getaffinity,
+    libc::SYS_sched_yield,
+    libc::SYS_sendfile,
+    libc::SYS_set_robust_list,
+    libc::SYS_set_tid_address,
+    libc::SYS_sigaltstack,
+    libc::SYS_statfs,
+    libc::SYS_statx,
+    libc::SYS_symlinkat,
+    libc::SYS_sysinfo,
+    libc::SYS_umask,
+    libc::SYS_uname,
+    libc::SYS_unlinkat,
+    libc::SYS_wait4,
+    libc::SYS_waitid,
+    libc::SYS_write,
+    libc::SYS_writev,
+];
+
+#[cfg(target_arch = "x86_64")]
+const NATIVE_SYSCALLS: &[libc::c_long] = &[
+    libc::SYS_access,
+    libc::SYS_arch_prctl,
+    libc::SYS_dup2,
+    libc::SYS_epoll_wait,
+    libc::SYS_fork,
+    libc::SYS_getpgrp,
+    libc::SYS_getrlimit,
+    libc::SYS_lstat,
+    libc::SYS_mkdir,
+    libc::SYS_open,
+    libc::SYS_pipe,
+    libc::SYS_poll,
+    libc::SYS_readlink,
+    libc::SYS_rename,
+    libc::SYS_rmdir,
+    libc::SYS_select,
+    libc::SYS_stat,
+    libc::SYS_unlink,
+    libc::SYS_vfork,
+];
+
+#[cfg(target_arch = "aarch64")]
+const NATIVE_SYSCALLS: &[libc::c_long] = &[];
+
+pub(super) fn default_syscalls() -> Vec<libc::c_long> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    {
+        COMMON_SYSCALLS
+            .iter()
+            .chain(NATIVE_SYSCALLS)
+            .copied()
+            .collect()
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        Vec::new()
+    }
+}
+
 fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
-    // AUDIT_ARCH_* in Linux uapi/linux/audit.h. Each identifies one
-    // architecture, word size, and byte order.
+    // AUDIT_ARCH_* identifies the architecture, word size and byte order.
     let arch = match (
         std::env::consts::ARCH,
         cfg!(target_endian = "little"),
@@ -438,17 +567,41 @@ fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
     ) {
         ("x86_64", true, 8) => 0xc000_003e,
         ("aarch64", true, 8) => 0xc000_00b7,
-        ("riscv64", true, 8) => 0xc000_00f3,
         _ => return Err(SandboxError::Unsupported("Linux seccomp architecture")),
     };
-    // A classic BPF program may have at most 4096 instructions.
-    if policy.denied_syscalls.len() > (4096 - 7) / 2 {
+    if policy.allowed_syscalls.len() > (4096 - 16) / 2 {
         return Err(SandboxError::Overflow);
     }
+    let supported = default_syscalls();
+    if policy
+        .allowed_syscalls
+        .iter()
+        .any(|syscall| !supported.contains(syscall))
+    {
+        return Err(SandboxError::Invalid(
+            "syscall outside the sandbox allowlist",
+        ));
+    }
+    if [
+        libc::SYS_execve,
+        libc::SYS_write,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+    ]
+    .iter()
+    .any(|syscall| !policy.allowed_syscalls.contains(syscall))
+    {
+        return Err(SandboxError::Invalid(
+            "seccomp omits a syscall required during launch",
+        ));
+    }
+
     let jump = libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K;
     let ret = libc::BPF_RET | libc::BPF_K;
     let load = libc::BPF_LD | libc::BPF_W | libc::BPF_ABS;
     let kill = instruction(ret, 0, 0, libc::SECCOMP_RET_KILL_PROCESS);
+    let deny = instruction(ret, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32);
+    let allow = instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW);
     let mut filter = vec![
         instruction(load, 0, 0, offset_of!(libc::seccomp_data, arch) as u32),
         instruction(jump, 1, 0, arch),
@@ -456,8 +609,7 @@ fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
         instruction(load, 0, 0, offset_of!(libc::seccomp_data, nr) as u32),
     ];
     if cfg!(target_arch = "x86_64") {
-        // x32 shares the x86_64 audit ID and distinguishes its syscalls
-        // with bit 30. Reject that ABI before comparing syscall numbers.
+        // x32 shares the x86_64 audit ID but sets bit 30 in its syscall number.
         const X32_SYSCALL_BIT: u32 = 1 << 30;
         filter.push(instruction(
             libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
@@ -467,32 +619,61 @@ fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
         ));
         filter.push(kill);
     }
-    for &syscall in &policy.denied_syscalls {
-        if [
-            libc::SYS_execve,
-            libc::SYS_write,
-            libc::SYS_exit,
-            libc::SYS_exit_group,
-        ]
-        .contains(&syscall)
-        {
-            return Err(SandboxError::Invalid(
-                "seccomp denies a syscall required during launch",
-            ));
+
+    // clone3's arguments are behind a userspace pointer. Keep it unavailable
+    // and let libc retry with clone, whose flags we can inspect.
+    filter.push(instruction(jump, 0, 1, libc::SYS_clone3 as u32));
+    filter.push(instruction(
+        ret,
+        0,
+        0,
+        libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32,
+    ));
+    for &syscall in &policy.allowed_syscalls {
+        if syscall != libc::SYS_clone {
+            filter.push(instruction(jump, 0, 1, syscall as u32));
+            filter.push(allow);
         }
-        let syscall = i32::try_from(syscall)
-            .ok()
-            .filter(|number| *number >= 0)
-            .ok_or(SandboxError::Invalid("invalid seccomp syscall number"))?;
-        filter.push(instruction(jump, 0, 1, syscall as u32));
-        filter.push(instruction(
-            ret,
-            0,
-            0,
-            libc::SECCOMP_RET_ERRNO | libc::EPERM as u32,
-        ));
     }
-    filter.push(instruction(ret, 0, 0, libc::SECCOMP_RET_ALLOW));
+    if policy.allowed_syscalls.contains(&libc::SYS_clone) {
+        // Permit ordinary libc threads and subprocesses. Do not inherit a
+        // different parent, change namespaces, or acquire unrecognized flags.
+        const CLONE_FLAGS: u32 = (libc::CSIGNAL
+            | libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_VFORK
+            | libc::CLONE_THREAD
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SETTLS
+            | libc::CLONE_PARENT_SETTID
+            | libc::CLONE_CHILD_CLEARTID
+            | libc::CLONE_CHILD_SETTID) as u32;
+        let flags = offset_of!(libc::seccomp_data, args) as u32;
+        let clone = [
+            instruction(load, 0, 0, flags + 4),
+            instruction(jump, 1, 0, 0),
+            deny,
+            instruction(load, 0, 0, flags),
+            instruction(
+                libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+                0,
+                1,
+                !CLONE_FLAGS,
+            ),
+            deny,
+            allow,
+        ];
+        filter.push(instruction(
+            jump,
+            0,
+            clone.len() as u8,
+            libc::SYS_clone as u32,
+        ));
+        filter.extend(clone);
+    }
+    filter.push(deny);
     Ok(filter)
 }
 

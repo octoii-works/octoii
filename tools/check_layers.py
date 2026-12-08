@@ -182,6 +182,12 @@ def check_workspace(errors, require_public_storage):
             dep["name"] for dep in direct if in_family(dep["name"], OS_INTERFACES)
         })
 
+    removed_sandbox_features = workspace["octoii-sandbox"]["features"].keys() & {
+        "remote", "signed-approval",
+    }
+    if removed_sandbox_features:
+        errors.append(f"Sandbox still advertises removed features: {sorted(removed_sandbox_features)}")
+
     daemon = workspace["octoii-daemon"]
     optional = {
         dep["name"] for dep in daemon["dependencies"]
@@ -261,6 +267,16 @@ def check_versioned_persistence(errors):
             )
 
 
+def check_no_path_attrs(errors, packages):
+    path_attribute = re.compile(r"#\s*\[\s*path\s*=")
+    for package in packages:
+        for path in sorted((ROOT / "crates" / package).rglob("*.rs")):
+            source = path.read_text(encoding="utf-8")
+            for attr in path_attribute.finditer(rust_code(source)):
+                line = source.count("\n", 0, attr.start()) + 1
+                errors.append(f"{path.relative_to(ROOT)}:{line} must use standard Rust modules.")
+
+
 def check_graphs(errors):
     sdk = tree("all", ("siphon-sdk",))
     reject(errors, "siphon-sdk production graph", {
@@ -309,6 +325,19 @@ def check_graphs(errors):
     })
     script = tree("all", ("octoii-script",))
     reject(errors, "script VM dependencies", script & {"octoii-core", "octoii-protocol", "rustix", "tokio"})
+    sandbox = tree("all", ("octoii-sandbox",), features=("--all-features",))
+    reject(errors, "sandbox production graph", {
+        name for name in sandbox
+        if name in {"postcard", "blake3", "bytes", "hex", "serde", "tokio"}
+        or (name.startswith("octoii-") and name != "octoii-sandbox")
+    })
+    exec_proto = tree("all", ("octoii-exec-proto",), features=("--all-features",))
+    reject(errors, "execution protocol production graph", {
+        name for name in exec_proto
+        if in_family(name, UI_FRAMEWORKS | {"octara", "siphon-sdk", "tokio"})
+        or (name.startswith("octoii-")
+            and name not in {"octoii-exec-proto", "octoii-sandbox", "octoii-e2ee"})
+    })
     cli_runtime = tree(MACOS, ("octoii-cli",), features=("--all-features",))
     reject(errors, "CLI archived UI dependencies", cli_runtime & ARCHIVED_PACKAGES)
 
@@ -358,6 +387,7 @@ def main():
         check_workspace(errors, require_public_storage=args.slice3_exit or not private_packages)
         check_ambient_clock(errors)
         check_versioned_persistence(errors)
+        check_no_path_attrs(errors, ("octoii-sandbox", "siphon-sdk"))
         check_harness_syscalls(errors)
         check_graphs(errors)
         check_feature_off_symbols(errors, args.feature_off_artifact)

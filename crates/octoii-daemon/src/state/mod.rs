@@ -43,6 +43,7 @@ pub(crate) use schedules::{ActiveScheduleRun, SESSION_SCHEDULE_LIMIT, StoredSche
 mod artifacts;
 mod browser_evidence;
 pub(crate) use browser_evidence::CaptureProvenance;
+pub(crate) mod dispatch_log;
 mod entries;
 mod exec_receipts;
 mod host_catalog;

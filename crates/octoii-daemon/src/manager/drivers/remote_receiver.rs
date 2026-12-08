@@ -13,25 +13,29 @@ use octoii_core::{
     WorkspaceRegistration,
 };
 use octoii_e2ee::{DeviceId, ScopeId};
-use octoii_sandbox::{
-    LocalExecutor, PathPolicy, PlatformSandbox,
+use octoii_exec_proto::{
     approval::ApprovalGate,
-    remote::{
-        AuthenticatedExecSession, DispatchLog, LaunchMode, ManagedExecConfig, ManagedExecServer,
-        ManagedState, OutputStream, RemoteError, RemoteExecConnection, RemoteFrame, RemoteRequest,
-        RemoteResponse, StartAuthorization, managed_action_digest,
+    frame::{
+        LaunchMode, ManagedState, OutputStream, RemoteError, RemoteFrame, RemoteRequest,
+        RemoteResponse, managed_action_digest,
+    },
+    local::LocalManagedExecutor,
+    managed::{
+        AuthenticatedExecSession, ManagedExecConfig, ManagedExecServer, RemoteExecConnection,
+        StartAuthorization,
     },
 };
+use octoii_sandbox::{PathPolicy, PlatformSandbox};
 
 use crate::{
     exec_peer::ExecConnection,
     exec_protocol::{ExecProtocolError, ExecRequest, ExecTarget, OriginFence},
-    state::{ExecOrigin, ExecReplicas, files},
+    state::{ExecOrigin, ExecReplicas, dispatch_log::DispatchLog, files},
 };
 
 use crate::manager::{ProcManager, worktrees::RemoteWorktree};
 
-type Server = ManagedExecServer<LocalExecutor, ApprovalGate, DispatchLog>;
+type Server = ManagedExecServer<LocalManagedExecutor, ApprovalGate, DispatchLog>;
 pub(crate) const MAX_SCOPES: usize = 32;
 pub(crate) const MAX_RECORDS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const OUTPUT_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
@@ -676,7 +680,7 @@ impl ScopeServer {
                     MAX_RECORDS,
                 )?;
                 let records: Vec<_> = log.records().collect();
-                let executor = LocalExecutor::new(
+                let executor = LocalManagedExecutor::new(
                     paths,
                     PlatformSandbox::Workspace {
                         root: workspace.root.clone(),

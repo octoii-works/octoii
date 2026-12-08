@@ -1,16 +1,27 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    fs, io,
+    path::Path,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
-use octoii_e2ee::{ApprovalContext, E2eeError, SignedApproval};
+use ed25519_dalek::SigningKey;
+use octoii_e2ee::{
+    ApprovalContext, DeviceId, DeviceRoster, E2eeError, KeyEnvelope, Permission, RosterDevice,
+    ScopeId, ScopeKey, ScopeKeyMode, SignedApproval, XWingSecretKey,
+};
 use sha2::{Digest, Sha256};
-
-use super::*;
-use crate::{
-    FenceState, StoreError,
-    volume::{HostId, InboxEntry},
+use siphon_sdk::{
+    AuthenticatedHubTransport, Error, FenceState, NativeSiphon, StoreError, VolumeReadAccess,
+    native::LocalFuture,
+    volume::{HostId, InboxEntry, VolumeId, WriteOp},
 };
+
+use super::{Loopback, serve};
 
 struct MobileTransport {
     loopback: Loopback,
@@ -56,14 +67,17 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
     let authority_id = authority.verifying_key().to_bytes();
     let owner_seed = [2; 32];
     let mobile_seed = [3; 32];
-    let owner_id = DeviceId::from_ed25519_key(&SigningKey::from_bytes(&owner_seed)
-            .verifying_key());
+    let owner_id = DeviceId::from_ed25519_key(&SigningKey::from_bytes(&owner_seed).verifying_key());
     let mobile_key = SigningKey::from_bytes(&mobile_seed);
     let mobile_id = DeviceId::from_ed25519_key(&mobile_key.verifying_key());
     let owner_secret = [4; 32];
     let mobile_secret = [5; 32];
-    let owner_public = XWingSecretKey::from_seed(&owner_secret).unwrap().public_key();
-    let mobile_public = XWingSecretKey::from_seed(&mobile_secret).unwrap().public_key();
+    let owner_public = XWingSecretKey::from_seed(&owner_secret)
+        .unwrap()
+        .public_key();
+    let mobile_public = XWingSecretKey::from_seed(&mobile_secret)
+        .unwrap()
+        .public_key();
     let mut roster = DeviceRoster::new(scope, 0, 0, ScopeKeyMode::Enveloped);
     roster.devices.insert(
         owner_id,

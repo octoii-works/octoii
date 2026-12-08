@@ -3,18 +3,19 @@
 use std::{
     ffi::OsStr,
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Write},
+    os::fd::AsFd,
     os::unix::fs::MetadataExt,
     path::Component,
 };
 
 use nix::{
-    errno::Errno,
     fcntl::{OFlag, open, openat, renameat},
     sys::stat::Mode,
     unistd::{UnlinkatFlags, geteuid, unlinkat},
 };
 use octoii_protocol::config::CheckedConfig;
+use octoii_sandbox::fs::read_regular_bounded_checked;
 use serde::{Deserialize, Serialize};
 
 use super::{check_graph, preview_overlay, write_declarations};
@@ -268,30 +269,29 @@ struct ScriptFile<'a> {
 
 impl ScriptFile<'_> {
     fn read(&self) -> Result<Option<String>> {
-        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-        let file = match openat(&self.directory, self.name, flags, Mode::empty()) {
-            Ok(file) => File::from(file),
-            Err(Errno::ENOENT) => return Ok(None),
-            Err(error) => return Err(host_error(error)),
-        };
-        let metadata = file.metadata().map_err(host_error)?;
-        if !metadata.is_file()
-            || metadata.uid() != geteuid().as_raw()
-            || metadata.mode() & 0o022 != 0
-        {
-            return Err(GateError::Unauthorized.into());
+        let bytes = read_regular_bounded_checked(
+            self.directory.as_fd(),
+            Path::new(self.name),
+            EDIT_LIMIT,
+            |metadata| {
+                if metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            },
+        );
+        match bytes {
+            Ok(bytes) => Ok(Some(String::from_utf8(bytes).map_err(host_error)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                Err(GateError::Unauthorized.into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => Err(
+                GateError::InvalidRequest("script exceeds the approved editing bound".into())
+                    .into(),
+            ),
+            Err(error) => Err(host_error(error)),
         }
-        let mut contents = String::new();
-        file.take((EDIT_LIMIT + 1) as u64)
-            .read_to_string(&mut contents)
-            .map_err(host_error)?;
-        if contents.len() > EDIT_LIMIT {
-            return Err(GateError::InvalidRequest(
-                "script exceeds the approved editing bound".into(),
-            )
-            .into());
-        }
-        Ok(Some(contents))
     }
 
     fn replace(&self, contents: Option<&str>) -> io::Result<()> {

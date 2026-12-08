@@ -52,28 +52,20 @@ macro_rules! native_symbol {
     };
 }
 
-#[path = "native_admin.rs"]
 mod admin;
-#[path = "native_sync.rs"]
-mod sync;
-pub use sync::SyncTransport;
-#[path = "native_inbox.rs"]
 mod inbox;
-#[path = "native_ops.rs"]
 mod ops;
-#[path = "native_replica.rs"]
 mod replica;
-pub use replica::AuthenticatedHubTransport;
-#[path = "native_store.rs"]
-mod store;
-pub use store::{NativeReadSnapshot, NativeVolumeStore};
-#[path = "native_scan.rs"]
 mod scan;
-#[path = "native_watch.rs"]
-mod volume_watch;
-pub use volume_watch::NativeVolumeWatch;
-#[path = "native_writer.rs"]
+mod store;
+mod sync;
+mod watch;
 mod writer;
+
+pub use replica::AuthenticatedHubTransport;
+pub use store::{NativeReadSnapshot, NativeVolumeStore};
+pub use sync::SyncTransport;
+pub use watch::NativeVolumeWatch;
 pub use writer::NativeVolumeWriter;
 
 const ABI_VERSION: u32 = 1;
@@ -369,7 +361,7 @@ struct Abi {
     volume_read: Option<VolumeReadApi>,
     volume_write: Option<writer::WriteApi>,
     volume_scan: Option<scan::ScanApi>,
-    volume_watch: Option<volume_watch::WatchApi>,
+    volume_watch: Option<watch::WatchApi>,
     inbox: Option<inbox::InboxApi>,
     admin: Option<admin::AdminApi>,
     sync: Option<sync::SyncApi>,
@@ -561,7 +553,7 @@ impl NativeSiphon {
             };
             let volume_write = writer::WriteApi::load(&library, capabilities)?;
             let volume_scan = scan::ScanApi::load(&library, capabilities)?;
-            let volume_watch = volume_watch::WatchApi::load(&library, capabilities)?;
+            let volume_watch = watch::WatchApi::load(&library, capabilities)?;
             let inbox = inbox::InboxApi::load(&library, capabilities)?;
             let admin = admin::AdminApi::load(&library, capabilities)?;
             let sync = sync::SyncApi::load(&library, capabilities)?;
@@ -772,6 +764,15 @@ impl Engine {
         };
         self.callbacks.finish_submission(0, status)?;
         Ok(Box::pin(async move { receive(receiver).await.map(drop) }))
+    }
+
+    /// Number of SDK completion slots still waiting for native callbacks.
+    pub fn pending_request_count(&self) -> Result<usize, Error> {
+        self.callbacks
+            .requests
+            .lock()
+            .map(|requests| requests.len())
+            .map_err(|_| Error::Disconnected)
     }
 
     fn next_id(&self) -> Result<u64, Error> {
@@ -1275,59 +1276,5 @@ mod tests {
         let engine = native.open(directory.path()).unwrap();
         assert!(engine.head([46; 16]).unwrap().await.unwrap().is_none());
         engine.close().unwrap().await.unwrap();
-    }
-
-    #[tokio::test]
-    #[ignore = "requires a built siphon-ffi shared library"]
-    async fn verified_library_drains_dropped_requests_and_terminates_the_watch() {
-        let file = std::path::PathBuf::from(std::env::var_os("SIPHON_FFI_TEST_LIBRARY").unwrap());
-        let digest = Sha256::digest(std::fs::read(&file).unwrap());
-        let artifacts = tempfile::tempdir().unwrap();
-        let lock = artifacts.path().join("siphon-sdk.lock");
-        let library = artifacts.path().join(format!(
-            "{}siphon{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        ));
-        std::fs::copy(&file, &library).unwrap();
-        std::fs::write(&lock, format!("siphon_abi_v1\nsha256 {digest:x}\n")).unwrap();
-        let native = NativeSiphon::load_locked(&lock).unwrap();
-        std::fs::write(library, b"substituted after verification").unwrap();
-        assert!(matches!(
-            NativeSiphon::load_locked(&lock),
-            Err(Error::DigestMismatch)
-        ));
-        let directory = tempfile::tempdir().unwrap();
-        let engine = native.open(directory.path()).unwrap();
-        let reader = native.open_read_only(directory.path()).unwrap();
-        drop(native);
-        let scope = [46; 16];
-        let mut read_watch = reader.watch(scope).unwrap();
-        let read_view = reader.head_view(scope).unwrap();
-        assert!(reader.head(scope).unwrap().await.unwrap().is_none());
-        reader.close().unwrap().await.unwrap();
-        assert!(read_watch.next().await.is_none());
-        drop(read_watch);
-        drop(reader);
-        assert!(matches!(
-            read_view.head(),
-            Err(Error::Status(ENGINE_CLOSED))
-        ));
-        let mut watch = engine.watch(scope).unwrap();
-        let view = engine.head_view(scope).unwrap();
-        drop(engine.head(scope).unwrap());
-        assert!(engine.head(scope).unwrap().await.unwrap().is_none());
-        let quiesced = engine.close().unwrap();
-        assert!(matches!(engine.close(), Err(Error::Status(ENGINE_CLOSED))));
-        quiesced.await.unwrap();
-        assert!(watch.next().await.is_none());
-        assert!(matches!(
-            engine.head(scope),
-            Err(Error::Status(ENGINE_CLOSED))
-        ));
-        assert!(engine.callbacks.requests.lock().unwrap().is_empty());
-        drop(watch);
-        drop(engine);
-        assert!(matches!(view.head(), Err(Error::Status(ENGINE_CLOSED))));
     }
 }

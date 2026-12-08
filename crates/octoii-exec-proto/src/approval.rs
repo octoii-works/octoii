@@ -2,7 +2,10 @@
 
 use octoii_e2ee::{ApprovalContext, DeviceId, ScopeId, SignedApproval};
 
-use crate::remote::{RemoteEffectKey, RemoteError, StartAuthorization};
+use crate::{
+    frame::{RemoteEffectKey, RemoteError},
+    managed::StartAuthorization,
+};
 
 /// Requires a signature from a human device trusted by the execution host.
 ///
@@ -57,8 +60,8 @@ mod tests {
     use ed25519_dalek::SigningKey;
 
     use super::*;
-    use crate::remote::{ManagedLaunch, managed_action_digest};
-    use crate::{CommandSpec, PtySize};
+    use crate::frame::{ManagedLaunch, managed_action_digest};
+    use octoii_sandbox::{CommandSpec, PtySize};
 
     const SCOPE: ScopeId = ScopeId([1; 16]);
     const KEY: RemoteEffectKey = RemoteEffectKey {

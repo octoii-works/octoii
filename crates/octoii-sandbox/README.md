@@ -1,20 +1,13 @@
-# Siphon Sandbox managed remote execution
+# Octoii Sandbox
 
-The `remote` feature provides the v1 managed wire codec, client, server and
-journal contract. A trusted host supplies each session's authenticated scope
-and fencing epoch and owns lease advancement. The server records a launch
-reservation before starting a process. A retry looks up the record by scope,
-effect ID and idempotency key. Attach and Poll reconcile an existing record.
-Reap verifies the complete process identity captured by the executor.
+The `local` feature exposes descriptor-relative filesystem access and local
+process and PTY isolation. A caller supplies an authorized workspace or directory
+descriptor and owns its returned process handle. Termination signals the
+verified group before reaping its leader.
 
-The `signed-approval` feature provides `ApprovalGate`. Install the trusted
-human verification key and a policy-enforcing local executor. The gate verifies
-the signed scope, epoch, effect ID, command digest and expiry before managed
-startup. The digest covers the actual command and all fields of its effect key.
+The bounded file reader rejects symlinks and special files. Callers with extra
+ownership or link-count requirements can check the opened descriptor's metadata
+before reading by using `fs::read_regular_bounded_checked`.
 
-Restore the journal before hosting requests after a restart. The Linux reaper
-uses the recorded process identity. On platforms that cannot safely verify a
-recovered process group, the host leaves the newer epoch fenced. An interrupted
-launch without a recorded identity also fences newer starts until the host
-independently confirms that the process has stopped. Legacy process opcodes
-remain part of the codec. The managed dispatcher accepts the managed protocol.
+The remote execution wire format, signed approval policy, and output retention
+live in the sibling `octoii-exec-proto` crate.

@@ -1,16 +1,17 @@
 //! Authorize native display operations against the current Session and Proc generation.
 
 use crate::error::DaemonError;
-use std::{fs::File, io::Read, os::unix::fs::MetadataExt, path::Component};
-
-use nix::{
-    fcntl::{OFlag, openat},
-    sys::stat::Mode,
+use std::{
+    io,
+    os::{fd::AsFd, unix::fs::MetadataExt},
+    path::Component,
 };
+
 use octoii_core::{
     BlockKind,
     browser::{BrowserError, BrowserLocation, BrowserOwner, BrowserReply, BrowserRequest},
 };
+use octoii_sandbox::fs::read_regular_bounded_checked;
 use {
     octoii_protocol::browser::{BrowserPane, BrowserUpload, MAX_BROWSER_UPLOAD_BYTES},
     octoii_protocol::window::MountedBlock,
@@ -187,52 +188,39 @@ pub(super) fn confined_uploads(
     paths
         .iter()
         .map(|path| {
-            let mut directory = root.try_clone().map_err(host_error)?;
-            let mut components = Path::new(path).components().peekable();
-            while let Some(Component::Normal(name)) = components.next() {
-                let Some(label) = name.to_str().filter(|name| upload_component(name)) else {
-                    return Err(GateError::Unauthorized.into());
-                };
-                let flags =
-                    OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
-                if components.peek().is_some() {
-                    directory = File::from(
-                        openat(&directory, name, flags | OFlag::O_DIRECTORY, Mode::empty())
-                            .map_err(|_| GateError::Unauthorized)?,
-                    );
-                    continue;
-                }
-                let file = File::from(
-                    openat(&directory, name, flags, Mode::empty())
-                        .map_err(|_| GateError::Unauthorized)?,
-                );
-                let metadata = file.metadata().map_err(host_error)?;
-                if !metadata.is_file() || metadata.nlink() != 1 {
-                    return Err(GateError::Unauthorized.into());
-                }
-                let mut bytes = Vec::new();
-                file.take((remaining + 1) as u64)
-                    .read_to_end(&mut bytes)
-                    .map_err(host_error)?;
-                if bytes.len() > remaining {
-                    return Err(GateError::Browser(BrowserError::InvalidRequest(
-                        "browser upload exceeds 128 KiB".into(),
-                    ))
-                    .into());
-                }
-                if bytes
-                    .windows(b" PRIVATE KEY-----".len())
-                    .any(|bytes| bytes == b" PRIVATE KEY-----")
-                {
-                    return Err(GateError::Unauthorized.into());
-                }
-                remaining -= bytes.len();
-                return Ok(BrowserUpload {
-                    name: label.into(),
-                    bytes,
-                });
+            let path = Path::new(path);
+            if path.components().any(|component| {
+                !matches!(component, Component::Normal(name) if name.to_str().is_some_and(upload_component))
+            }) {
+                return Err(GateError::Unauthorized.into());
             }
-            Err(GateError::Unauthorized.into())
+            let label = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(GateError::Unauthorized)?;
+            let bytes = read_regular_bounded_checked(root.as_fd(), path, remaining, |metadata| {
+                if metadata.nlink() != 1 {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                Ok(())
+            })
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData => GateError::Browser(BrowserError::InvalidRequest(
+                    "browser upload exceeds 128 KiB".into(),
+                )),
+                _ => GateError::Unauthorized,
+            })?;
+            if bytes
+                .windows(b" PRIVATE KEY-----".len())
+                .any(|bytes| bytes == b" PRIVATE KEY-----")
+            {
+                return Err(GateError::Unauthorized.into());
+            }
+            remaining -= bytes.len();
+            Ok(BrowserUpload {
+                name: label.into(),
+                bytes,
+            })
         })
         .collect()
 }

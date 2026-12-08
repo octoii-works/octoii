@@ -6,7 +6,7 @@ pub(in crate::manager) use approval::ScriptChange;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Write},
+    io::{self, Write},
     os::fd::AsFd,
     os::unix::fs::MetadataExt,
     path::{Component, Path},
@@ -19,6 +19,7 @@ use octoii_protocol::config::{
     CheckedConfig, ConfigError, MAX_REGISTRATIONS, MAX_SOURCE_BYTES, REGISTRATION_FUNCTIONS,
     SourceLocation, declarations, valid_module_component,
 };
+use octoii_sandbox::fs::read_regular_bounded_checked;
 use octoii_script::{
     EntryPoint, Host, Limits, ModuleLoader, ModuleSource, Progress, RunOptions, Script, Settlement,
     SettlementOutcome, SourceFormat, Thrown,
@@ -141,10 +142,6 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
-const FILE_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC)
-    .union(OFlags::NONBLOCK);
 
 fn snapshot(root: &Path) -> Result<Sources, ConfigError> {
     let mut sources = Sources::new();
@@ -203,24 +200,30 @@ fn walk(
                         "scripts/ exceeds its module or filename limit",
                     ));
                 }
-                let file = File::from(
-                    openat(&directory, file, FILE_FLAGS, Mode::empty())
-                        .map_err(|error| path_error(&path, error))?,
-                );
-                let metadata = file.metadata().map_err(|error| path_error(&path, error))?;
-                if !metadata.is_file() || metadata.nlink() != 1 {
-                    return Err(ConfigError::new(
-                        "A script module must be a regular file without hard links",
-                    ));
-                }
-                let mut source = String::new();
-                file.take((MAX_SOURCE_BYTES + 1) as u64)
-                    .read_to_string(&mut source)
-                    .map_err(|error| path_error(&path, error))?;
+                let limit = MAX_SOURCE_BYTES.min(MAX_TOTAL_SOURCE - *size);
+                let bytes = read_regular_bounded_checked(
+                    directory.as_fd(),
+                    Path::new(name),
+                    limit,
+                    |metadata| {
+                        if metadata.nlink() != 1 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "a script module must be a regular file without hard links",
+                            ));
+                        }
+                        Ok(())
+                    },
+                )
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::InvalidData {
+                        ConfigError::new("scripts/ exceeds its source budget")
+                    } else {
+                        path_error(&path, error)
+                    }
+                })?;
+                let source = String::from_utf8(bytes).map_err(|error| path_error(&path, error))?;
                 *size += source.len();
-                if source.len() > MAX_SOURCE_BYTES || *size > MAX_TOTAL_SOURCE {
-                    return Err(ConfigError::new("scripts/ exceeds its source budget"));
-                }
                 sources.insert(path, source);
             }
             FileType::Symlink => return Err(path_error(&path, "symbolic links are forbidden")),

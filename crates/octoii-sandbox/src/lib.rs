@@ -7,23 +7,19 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
-use bytes::Bytes;
-
-#[cfg(feature = "signed-approval")]
-pub mod approval;
+#[cfg(all(feature = "local", unix))]
+pub mod fs;
 #[cfg(all(feature = "local", unix))]
 mod path;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 mod process;
-#[cfg(feature = "remote")]
-pub mod remote;
 
 #[cfg(all(feature = "local", unix))]
 pub use path::PathPolicy;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 pub use process::{
-    LandlockAccess, LandlockRule, LocalProcess, LocalPtyControl, LocalPtyReader, PlatformSandbox,
-    SeccompPolicy, reap_orphan,
+    LandlockAccess, LandlockRule, LocalProcess, LocalPtyControl, LocalPtyReader, OutputChannel,
+    OutputSink, PlatformSandbox, SeccompPolicy, reap_orphan,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -74,7 +70,25 @@ pub struct ProcessExit {
 pub struct GrepMatch {
     pub path: PathBuf,
     pub line: u64,
-    pub bytes: Bytes,
+    pub bytes: Vec<u8>,
+}
+
+/// Maximum bytes in a bare UTF-8 line, below the portable canonical PTY limit
+/// even with the terminating newline supplied by the executor.
+pub const MAX_TERMINAL_LINE_BYTES: usize = 240;
+
+pub fn validate_terminal_line(line: &[u8]) -> Result<()> {
+    if line.len() > MAX_TERMINAL_LINE_BYTES {
+        return Err(SandboxError::Overflow);
+    }
+    let text = std::str::from_utf8(line)
+        .map_err(|_| SandboxError::Invalid("terminal line must be UTF-8"))?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return Err(SandboxError::Invalid(
+            "expected one nonempty, control-free terminal line",
+        ));
+    }
+    Ok(())
 }
 
 pub trait ChildProcess {
@@ -82,28 +96,6 @@ pub trait ChildProcess {
     fn try_wait(&mut self) -> Result<Option<ProcessExit>>;
     fn wait(&mut self) -> Result<ProcessExit>;
     fn terminate(&mut self) -> Result<()>;
-
-    /// Write to a managed terminal. A write can be partial or would block.
-    #[cfg(feature = "remote")]
-    fn write_stdin(&mut self, _data: &[u8]) -> Result<usize> {
-        Err(SandboxError::Unsupported(
-            "process has no managed terminal input",
-        ))
-    }
-
-    /// Submit one visible canonical line, sampling the owned PTY immediately
-    /// before the nonblocking write. Backends without such a sample fail closed.
-    #[cfg(feature = "remote")]
-    fn inject_terminal_line(&mut self, _line: &[u8]) -> Result<()> {
-        Err(SandboxError::Unsupported(
-            "process has no visible canonical terminal input",
-        ))
-    }
-
-    #[cfg(feature = "remote")]
-    fn resize_pty(&mut self, _size: PtySize) -> Result<()> {
-        Err(SandboxError::Unsupported("process has no managed terminal"))
-    }
 }
 
 /// The merged output of a pseudoterminal, independently movable to a reader thread.
@@ -154,19 +146,12 @@ pub trait Executor {
     type PtyControl: PtyControl + 'static;
 
     async fn spawn_cmd(&self, command: CommandSpec) -> Result<Self::Process>;
-    /// Launch a process with bounded pipe or terminal output.
-    #[cfg(feature = "remote")]
-    async fn spawn_managed(
-        &self,
-        launch: remote::ManagedLaunch,
-        output: remote::ProcessOutput,
-    ) -> Result<Self::Process>;
     async fn open_pty(
         &self,
         command: CommandSpec,
         size: PtySize,
     ) -> Result<PtyProcess<Self::PtyReader, Self::PtyControl>>;
-    async fn read_file(&self, path: &Path) -> Result<Bytes>;
+    async fn read_file(&self, path: &Path) -> Result<Vec<u8>>;
     async fn write_file(&self, path: &Path, bytes: &[u8]) -> Result<()>;
     async fn glob(&self, root: &Path, pattern: &str) -> Result<Vec<PathBuf>>;
     async fn grep(&self, root: &Path, needle: &[u8]) -> Result<Vec<GrepMatch>>;
@@ -188,21 +173,6 @@ impl<T: ChildProcess + ?Sized> ChildProcess for Box<T> {
     fn terminate(&mut self) -> Result<()> {
         (**self).terminate()
     }
-
-    #[cfg(feature = "remote")]
-    fn write_stdin(&mut self, data: &[u8]) -> Result<usize> {
-        (**self).write_stdin(data)
-    }
-
-    #[cfg(feature = "remote")]
-    fn inject_terminal_line(&mut self, line: &[u8]) -> Result<()> {
-        (**self).inject_terminal_line(line)
-    }
-
-    #[cfg(feature = "remote")]
-    fn resize_pty(&mut self, size: PtySize) -> Result<()> {
-        (**self).resize_pty(size)
-    }
 }
 
 impl<T: PtyReader + ?Sized> PtyReader for Box<T> {
@@ -222,14 +192,8 @@ type ErasedPty = PtyProcess<Box<dyn PtyReader>, Box<dyn PtyControl>>;
 
 trait ErasedExecutor {
     fn spawn(&self, command: CommandSpec) -> ExecFuture<'_, Box<dyn ChildProcess>>;
-    #[cfg(feature = "remote")]
-    fn launch(
-        &self,
-        launch: remote::ManagedLaunch,
-        output: remote::ProcessOutput,
-    ) -> ExecFuture<'_, Box<dyn ChildProcess>>;
     fn pty(&self, command: CommandSpec, size: PtySize) -> ExecFuture<'_, ErasedPty>;
-    fn read<'a>(&'a self, path: &'a Path) -> ExecFuture<'a, Bytes>;
+    fn read<'a>(&'a self, path: &'a Path) -> ExecFuture<'a, Vec<u8>>;
     fn write<'a>(&'a self, path: &'a Path, bytes: &'a [u8]) -> ExecFuture<'a, ()>;
     fn glob_at<'a>(&'a self, root: &'a Path, pattern: &'a str) -> ExecFuture<'a, Vec<PathBuf>>;
     fn grep_at<'a>(&'a self, root: &'a Path, needle: &'a [u8]) -> ExecFuture<'a, Vec<GrepMatch>>;
@@ -242,17 +206,6 @@ impl<E: Executor> ErasedExecutor for E {
         )
     }
 
-    #[cfg(feature = "remote")]
-    fn launch(
-        &self,
-        launch: remote::ManagedLaunch,
-        output: remote::ProcessOutput,
-    ) -> ExecFuture<'_, Box<dyn ChildProcess>> {
-        Box::pin(async move {
-            Ok(Box::new(self.spawn_managed(launch, output).await?) as Box<dyn ChildProcess>)
-        })
-    }
-
     fn pty(&self, command: CommandSpec, size: PtySize) -> ExecFuture<'_, ErasedPty> {
         Box::pin(async move {
             let (reader, control) = self.open_pty(command, size).await?.into_parts();
@@ -262,7 +215,7 @@ impl<E: Executor> ErasedExecutor for E {
         })
     }
 
-    fn read<'a>(&'a self, path: &'a Path) -> ExecFuture<'a, Bytes> {
+    fn read<'a>(&'a self, path: &'a Path) -> ExecFuture<'a, Vec<u8>> {
         Box::pin(self.read_file(path))
     }
 
@@ -296,20 +249,11 @@ impl Executor for DynExecutor {
         self.0.spawn(command).await
     }
 
-    #[cfg(feature = "remote")]
-    async fn spawn_managed(
-        &self,
-        launch: remote::ManagedLaunch,
-        output: remote::ProcessOutput,
-    ) -> Result<Self::Process> {
-        self.0.launch(launch, output).await
-    }
-
     async fn open_pty(&self, command: CommandSpec, size: PtySize) -> Result<ErasedPty> {
         self.0.pty(command, size).await
     }
 
-    async fn read_file(&self, path: &Path) -> Result<Bytes> {
+    async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.0.read(path).await
     }
 
@@ -331,32 +275,19 @@ impl Executor for DynExecutor {
 pub struct LocalExecutor {
     paths: PathPolicy,
     sandbox: PlatformSandbox,
-    #[cfg(feature = "remote")]
-    managed_directory: Option<([u8; 32], PathBuf, std::fs::File)>,
 }
 
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 impl LocalExecutor {
     pub fn new(paths: PathPolicy, sandbox: PlatformSandbox) -> Self {
-        Self {
-            paths,
-            sandbox,
-            #[cfg(feature = "remote")]
-            managed_directory: None,
-        }
-    }
-
-    /// Pin the host-prepared cwd to the exact signed launch context.
-    #[cfg(feature = "remote")]
-    pub fn set_managed_directory(&mut self, directory: Option<([u8; 32], PathBuf, std::fs::File)>) {
-        self.managed_directory = directory;
+        Self { paths, sandbox }
     }
 
     fn open_cwd(&self, command: &CommandSpec) -> Result<Option<std::fs::File>> {
         command
             .cwd
             .as_deref()
-            .map(|dir| self.paths.open_dir(dir))
+            .map(|dir| self.paths.open_dir_anchored(dir))
             .transpose()
     }
 }
@@ -372,34 +303,6 @@ impl Executor for LocalExecutor {
         process::spawn_cmd(command, cwd, &self.sandbox)
     }
 
-    #[cfg(feature = "remote")]
-    async fn spawn_managed(
-        &self,
-        launch: remote::ManagedLaunch,
-        output: remote::ProcessOutput,
-    ) -> Result<Self::Process> {
-        let workspace_policy;
-        let (cwd, sandbox) = if launch.context.is_empty() {
-            (self.open_cwd(&launch.command)?, &self.sandbox)
-        } else {
-            let (_, root, directory) = self
-                .managed_directory
-                .as_ref()
-                .filter(|(digest, _, _)| *digest == *blake3::hash(&launch.context).as_bytes())
-                .ok_or(SandboxError::Invalid(
-                    "managed checkout is not authorized for this launch",
-                ))?;
-            let sandbox = if matches!(self.sandbox, PlatformSandbox::Workspace { .. }) {
-                workspace_policy = PlatformSandbox::Workspace { root: root.clone() };
-                &workspace_policy
-            } else {
-                &self.sandbox
-            };
-            (Some(directory.try_clone()?), sandbox)
-        };
-        process::spawn_managed(launch, cwd, sandbox, output)
-    }
-
     async fn open_pty(
         &self,
         command: CommandSpec,
@@ -409,7 +312,7 @@ impl Executor for LocalExecutor {
         process::open_pty(command, cwd, size, &self.sandbox)
     }
 
-    async fn read_file(&self, path: &Path) -> Result<Bytes> {
+    async fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         self.paths.read_file(path)
     }
 
@@ -538,125 +441,6 @@ mod tests {
                 listener.accept().unwrap_err().kind(),
                 io::ErrorKind::WouldBlock
             );
-        });
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn workspace_sandbox_allows_configuration_of_the_managed_pty() {
-        use crate::remote::{ManagedLaunch, OutputStream, ProcessOutput};
-        use std::num::NonZeroUsize;
-
-        block_on(async {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path().canonicalize().unwrap();
-            let executor = LocalExecutor::new(
-                PathPolicy::new([root.clone()]).unwrap(),
-                PlatformSandbox::Workspace { root: root.clone() },
-            );
-            let stty = ["/bin/stty", "/usr/bin/stty"]
-                .into_iter()
-                .find(|path| Path::new(path).is_file())
-                .unwrap();
-            let launch = ManagedLaunch::pty(
-                CommandSpec {
-                    program: "/bin/sh".into(),
-                    args: vec![
-                        "-c".into(),
-                        "\"$1\" -echo && \"$1\" echo && printf configured > marker".into(),
-                        "pty-test".into(),
-                        stty.into(),
-                    ],
-                    env: BTreeMap::new(),
-                    cwd: Some(root.clone()),
-                },
-                PtySize { rows: 24, cols: 80 },
-            );
-            let output = ProcessOutput::open(NonZeroUsize::new(1024).unwrap(), launch.mode);
-            let mut child = executor
-                .spawn_managed(launch, output.clone())
-                .await
-                .unwrap();
-            assert_eq!(
-                child.wait().unwrap().code,
-                Some(0),
-                "{}",
-                String::from_utf8_lossy(
-                    &output.read(OutputStream::Terminal, 0, 1024).unwrap().data
-                )
-            );
-            assert_eq!(std::fs::read(root.join("marker")).unwrap(), b"configured");
-        });
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn managed_context_binds_the_host_pinned_working_directory() {
-        use crate::remote::{
-            LaunchMode, ManagedLaunch, ProcessOutput, RemoteEffectKey, managed_action_digest,
-        };
-        use std::num::NonZeroUsize;
-
-        block_on(async {
-            let root = tempfile::tempdir().unwrap();
-            let parent = root.path().canonicalize().unwrap();
-            let root = parent.join("shared");
-            let checkout = parent.join("checkout");
-            std::fs::create_dir(&root).unwrap();
-            std::fs::create_dir(&checkout).unwrap();
-            let shared_file = root.join("shared-file");
-            std::fs::write(&shared_file, b"shared").unwrap();
-            let mut executor = LocalExecutor::new(
-                PathPolicy::new([root.clone()]).unwrap(),
-                PlatformSandbox::Workspace { root: root.clone() },
-            );
-            let mut launch = ManagedLaunch::pipes(CommandSpec {
-                program: "/bin/sh".into(),
-                args: vec![
-                    "-c".into(),
-                    "if /bin/cat \"$1\"; then exit 21; fi; printf ready > marker".into(),
-                    "workspace-test".into(),
-                    shared_file.to_string_lossy().into_owned(),
-                ],
-                env: BTreeMap::new(),
-                cwd: Some(root.clone()),
-            });
-            let key = RemoteEffectKey {
-                scope_id: [1; 16],
-                effect_id: [2; 16],
-                idempotency_key: [3; 16],
-                fencing_epoch: 1,
-            };
-            let plain = managed_action_digest(&key, &launch).unwrap();
-            launch.context = Bytes::from_static(b"expected worktree");
-            assert_ne!(managed_action_digest(&key, &launch).unwrap(), plain);
-            let output = || ProcessOutput::open(NonZeroUsize::new(512).unwrap(), LaunchMode::Pipes);
-            assert!(
-                executor
-                    .spawn_managed(launch.clone(), output())
-                    .await
-                    .is_err()
-            );
-            executor.set_managed_directory(Some((
-                *blake3::hash(b"different worktree").as_bytes(),
-                checkout.clone(),
-                std::fs::File::open(&checkout).unwrap(),
-            )));
-            assert!(
-                executor
-                    .spawn_managed(launch.clone(), output())
-                    .await
-                    .is_err()
-            );
-            executor.set_managed_directory(Some((
-                *blake3::hash(&launch.context).as_bytes(),
-                checkout.clone(),
-                std::fs::File::open(&checkout).unwrap(),
-            )));
-            let mut child = executor.spawn_managed(launch, output()).await.unwrap();
-            assert_eq!(child.wait().unwrap().code, Some(0));
-            assert_eq!(std::fs::read(checkout.join("marker")).unwrap(), b"ready");
-            assert!(!root.join("marker").exists());
         });
     }
 

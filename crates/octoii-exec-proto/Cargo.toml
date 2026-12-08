@@ -1,0 +1,25 @@
+[package]
+name = "octoii-exec-proto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Authenticated remote execution frames, fencing, and bounded output."
+
+[features]
+local = ["octoii-sandbox/local"]
+
+[dependencies]
+blake3.workspace = true
+bytes.workspace = true
+octoii-e2ee.workspace = true
+octoii-sandbox.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+futures-executor = "0.3"
+tempfile = "3"
+
+[lints]
+workspace = true

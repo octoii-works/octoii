@@ -4,22 +4,13 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Companion: Stateless OS sandbox, FD-safe PathPolicy, subprocess/PTY isolation, and RemoteExec codec."
+description = "Descriptor-relative file access and local process and PTY isolation."
 
 [features]
-default = ["local", "remote"]
+default = ["local"]
 local = ["dep:globset", "dep:libc", "dep:memchr"]
-remote = ["dep:blake3", "dep:hex", "dep:postcard", "dep:serde", "dep:tempfile"]
-signed-approval = ["remote", "dep:octoii-e2ee"]
 
 [dependencies]
-blake3 = { workspace = true, optional = true }
-bytes.workspace = true
-hex = { version = "0.4", optional = true }
-postcard = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
-tempfile = { version = "3", optional = true }
-octoii-e2ee = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
@@ -28,7 +19,6 @@ libc = { version = "0.2", optional = true }
 memchr = { version = "2", optional = true }
 
 [dev-dependencies]
-ed25519-dalek.workspace = true
 futures-executor = "0.3"
 tempfile = "3"
 

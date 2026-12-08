@@ -8,11 +8,11 @@ use std::task::{Context, Poll, Waker};
 
 use bytes::Bytes;
 
-use super::{
+use crate::frame::{
     LaunchMode, MAX_OUTPUT_CHUNK_BYTES, MAX_OUTPUT_CREDIT, OutputChunk, OutputStream,
     OutputWatermarks, RemoteError,
 };
-use crate::{Result, SandboxError};
+use octoii_sandbox::{Result, SandboxError};
 
 const MAX_STREAM_SUBSCRIPTIONS: usize = 64;
 
@@ -433,7 +433,7 @@ mod tests {
     fn stale_terminal_subscription_reports_current_epoch() {
         let capture = ProcessOutput::open(
             NonZeroUsize::new(4).unwrap(),
-            LaunchMode::Pty(crate::PtySize { rows: 24, cols: 80 }),
+            LaunchMode::Pty(octoii_sandbox::PtySize { rows: 24, cols: 80 }),
         );
         let epoch = Arc::new(AtomicU64::new(7));
         let mut subscription = capture

@@ -3,28 +3,81 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 
 use crate::{ChildProcess, CommandSpec, ProcessExit, ProcessIdentity};
 use crate::{Result, SandboxError};
 
-use super::PlatformSandbox;
-
-#[cfg(feature = "remote")]
-#[path = "capture.rs"]
 mod capture;
 #[cfg(target_os = "linux")]
-#[path = "linux.rs"]
-mod platform;
+mod linux;
 #[cfg(target_os = "macos")]
-#[path = "macos.rs"]
-mod platform;
-#[path = "pty.rs"]
+mod macos;
 mod pty;
 
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+pub use capture::{OutputChannel, OutputSink};
 use pty::PtyTerminal;
 pub(crate) use pty::open_pty;
 pub use pty::{LocalPtyControl, LocalPtyReader};
+
+/// An explicit policy for the subprocess. Paths and Seatbelt profiles are supplied
+/// by the executor's caller and should come from trusted configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlatformSandbox {
+    /// Run with process-group isolation and the caller's OS privileges.
+    None,
+    /// Limit a managed command to its exact working directory and system runtime files.
+    Workspace { root: PathBuf },
+    /// Run through the system Seatbelt launcher on macOS.
+    Seatbelt { profile: String },
+    /// Apply both policies on Linux. Landlock requires ABI 3 or later.
+    Linux {
+        landlock: Vec<LandlockRule>,
+        seccomp: SeccompPolicy,
+    },
+}
+
+/// Grant access to an inode and, for a directory, the hierarchy under it.
+/// The absolute path is resolved when preparing the child, including symlinks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LandlockRule {
+    pub path: PathBuf,
+    pub access: LandlockAccess,
+}
+
+/// Grants apply to the supported Landlock filesystem operations.
+/// Write access never grants creation of block or character devices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LandlockAccess {
+    Read,
+    ReadExecute,
+    ReadWrite,
+    ReadWriteExecute,
+}
+
+/// Native Linux syscall allowlist, restricted to the architecture's sandbox table.
+/// Omitted calls fail closed. The command and its loader must be able to run
+/// with the selected calls. Default selects the complete sandbox table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "macos", derive(Default))]
+pub struct SeccompPolicy {
+    pub allowed_syscalls: Vec<libc::c_long>,
+}
+
+#[cfg(target_os = "linux")]
+impl Default for SeccompPolicy {
+    fn default() -> Self {
+        Self {
+            allowed_syscalls: platform::default_syscalls(),
+        }
+    }
+}
 
 /// Owns the wait status of the process-group leader. The caller must leave
 /// reaping this child to the handle and keep SIGCHLD waitable.
@@ -37,16 +90,22 @@ pub struct LocalProcess {
     identity: ProcessIdentity,
     exit: Option<ProcessExit>,
     terminal: Option<PtyTerminal>,
-    #[cfg(feature = "remote")]
     output: Option<capture::Drain>,
+    #[cfg(target_os = "linux")]
+    owner: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl LocalProcess {
-    fn spawn(mut command: Command, terminal: Option<PtyTerminal>) -> Result<Self> {
+    fn spawn(command: Command, terminal: Option<PtyTerminal>) -> Result<Self> {
         require_waitable_children()?;
+        #[cfg(target_os = "linux")]
+        let (mut child, owner) = platform::spawn_owned(command)?;
+        #[cfg(target_os = "macos")]
+        let mut command = command;
+        #[cfg(target_os = "macos")]
         let mut child = command.spawn()?;
-        // Command still owns the parent's copies of the slave stdio. Release
-        // them before any exit handling, including the setup error path.
+        // Release the parent's copies of slave stdio before handling exit.
+        #[cfg(target_os = "macos")]
         drop(command);
         let pid = child.id() as libc::pid_t;
         let identity = observe_exit(pid, libc::WNOHANG)
@@ -58,8 +117,9 @@ impl LocalProcess {
                 identity,
                 exit: None,
                 terminal,
-                #[cfg(feature = "remote")]
                 output: None,
+                #[cfg(target_os = "linux")]
+                owner: Some(owner),
             }),
             Err(error) => {
                 // A successful spawn established the group before exec. Wait
@@ -89,19 +149,18 @@ impl LocalProcess {
     fn record_exit(&mut self, status: ExitStatus) -> Result<ProcessExit> {
         let exit = process_exit(status);
         self.exit = Some(exit);
-        #[cfg(feature = "remote")]
+        #[cfg(target_os = "linux")]
+        drop(self.owner.take());
         if let Some(drain) = self.output.take() {
             drain.finish()?;
         }
         Ok(exit)
     }
 
-    #[cfg(feature = "remote")]
-    fn managed_terminal(&self) -> Result<&PtyTerminal> {
-        let terminal = self
-            .terminal
-            .as_ref()
-            .ok_or(SandboxError::Unsupported("process has no managed terminal"))?;
+    fn live_terminal(&self) -> Result<&PtyTerminal> {
+        let terminal = self.terminal.as_ref().ok_or(SandboxError::Unsupported(
+            "process has no controlling terminal",
+        ))?;
         let pid = self.identity.pid as libc::pid_t;
         if self.exit.is_some() || observe_exit(pid, libc::WNOHANG)? {
             return Err(SandboxError::ProcessChanged);
@@ -110,7 +169,7 @@ impl LocalProcess {
         Ok(terminal)
     }
 
-    #[cfg(all(feature = "remote", target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     fn wait_for_terminal_drain(&self) -> Result<()> {
         let Some(drain) = self.output.as_ref().filter(|_| self.terminal.is_some()) else {
             return Ok(());
@@ -159,33 +218,70 @@ impl ChildProcess for LocalProcess {
         if self.exit.is_none() {
             observe_exit(self.identity.pid as libc::pid_t, libc::WNOHANG)?;
             self.signal()?;
-            #[cfg(all(feature = "remote", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             self.wait_for_terminal_drain()?;
             let status = reap_terminated(&mut self.child, self.terminal.as_ref())?;
             self.record_exit(status)?;
         }
         Ok(cancel?)
     }
+}
 
-    #[cfg(feature = "remote")]
-    fn write_stdin(&mut self, data: &[u8]) -> Result<usize> {
+impl LocalProcess {
+    /// Write to the live pseudoterminal. Input can be partial or would block.
+    pub fn write_terminal(&mut self, data: &[u8]) -> Result<usize> {
         use std::io::Write;
-        crate::remote::stdin_write_limit(data.len())?;
-        let terminal = self.managed_terminal()?;
+        let terminal = self.live_terminal()?;
         Ok((&*terminal.master).write(data)?)
     }
 
-    #[cfg(feature = "remote")]
-    fn inject_terminal_line(&mut self, line: &[u8]) -> Result<()> {
-        let terminal = self.managed_terminal()?;
+    /// Write one visible canonical line if the live terminal mode permits it.
+    pub fn submit_terminal_line(&mut self, line: &[u8]) -> Result<()> {
+        let terminal = self.live_terminal()?;
         pty::inject_line(&terminal.master, line)
     }
 
-    #[cfg(feature = "remote")]
-    fn resize_pty(&mut self, size: crate::PtySize) -> Result<()> {
-        crate::remote::validate_pty_size(size)?;
-        let terminal = self.managed_terminal()?;
+    pub fn resize_terminal(&mut self, size: crate::PtySize) -> Result<()> {
+        let terminal = self.live_terminal()?;
         Ok(pty::resize_pty(&terminal.master, size)?)
+    }
+
+    /// Launch with nonblocking capture from the process's separate pipe readers.
+    pub fn spawn_captured_pipes(
+        spec: CommandSpec,
+        cwd: Option<File>,
+        sandbox: &PlatformSandbox,
+        output: impl OutputSink,
+    ) -> Result<Self> {
+        use std::process::Stdio;
+        let mut command = prepare_command(spec, cwd, sandbox, None)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut process = Self::spawn(command, None)?;
+        let stdout = process.child.stdout.take().expect("piped stdout");
+        let stderr = process.child.stderr.take().expect("piped stderr");
+        process.output = Some(capture::Drain::spawn_pipes(
+            stdout.into(),
+            stderr.into(),
+            output,
+        )?);
+        Ok(process)
+    }
+
+    /// Launch with merged, nonblocking capture of the controlling pseudoterminal.
+    pub fn spawn_captured_pty(
+        spec: CommandSpec,
+        cwd: Option<File>,
+        size: crate::PtySize,
+        sandbox: &PlatformSandbox,
+        output: impl OutputSink,
+    ) -> Result<Self> {
+        let mut process = pty::launch_terminal(spec, cwd, size, sandbox, None)?;
+        let master = std::sync::Arc::clone(&process.terminal.as_ref().expect("PTY launch").master);
+        process.output = Some(capture::Drain::spawn_terminal(master, output)?);
+        Ok(process)
     }
 }
 
@@ -210,53 +306,6 @@ pub(crate) fn spawn_cmd(
 ) -> Result<LocalProcess> {
     let command = prepare_command(spec, cwd, sandbox, None)?;
     LocalProcess::spawn(command, None)
-}
-
-#[cfg(feature = "remote")]
-pub(crate) fn spawn_managed(
-    launch: crate::remote::ManagedLaunch,
-    cwd: Option<File>,
-    sandbox: &PlatformSandbox,
-    output: crate::remote::ProcessOutput,
-) -> Result<LocalProcess> {
-    use crate::remote::{LaunchMode, validate_pty_size};
-
-    let spec = launch.command;
-    match launch.mode {
-        LaunchMode::Pipes => spawn_pipes(spec, cwd, sandbox, output),
-        LaunchMode::Pty(size) => {
-            validate_pty_size(size)?;
-            let mut process = pty::launch_terminal(spec, cwd, size, sandbox, None)?;
-            let master =
-                std::sync::Arc::clone(&process.terminal.as_ref().expect("PTY launch").master);
-            process.output = Some(capture::Drain::spawn_terminal(master, output)?);
-            Ok(process)
-        }
-    }
-}
-
-#[cfg(feature = "remote")]
-fn spawn_pipes(
-    spec: CommandSpec,
-    cwd: Option<File>,
-    sandbox: &PlatformSandbox,
-    output: crate::remote::ProcessOutput,
-) -> Result<LocalProcess> {
-    use std::process::Stdio;
-    let mut command = prepare_command(spec, cwd, sandbox, None)?;
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut process = LocalProcess::spawn(command, None)?;
-    let stdout = process.child.stdout.take().expect("piped stdout");
-    let stderr = process.child.stderr.take().expect("piped stderr");
-    process.output = Some(capture::Drain::spawn_pipes(
-        stdout.into(),
-        stderr.into(),
-        output,
-    )?);
-    Ok(process)
 }
 
 fn reap_terminated(child: &mut Child, terminal: Option<&PtyTerminal>) -> Result<ExitStatus> {
@@ -295,10 +344,14 @@ fn prepare_command(
     let controlling_terminal = tty.is_some();
     command.args(spec.args).env_clear().envs(spec.env);
     let cwd = cwd.map(above_stdio).transpose()?;
+    #[cfg(target_os = "linux")]
+    let parent = platform::parent_pid();
     // SAFETY: the closure owns every descriptor and policy it uses. In the
     // child it only issues syscalls with preallocated arguments.
     unsafe {
         command.pre_exec(move || {
+            #[cfg(target_os = "linux")]
+            platform::bind_to_parent(parent)?;
             if let Some(dir) = &cwd {
                 check(libc::fchdir(dir.as_raw_fd()))?;
             }
@@ -572,10 +625,176 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_rejects_replacement_between_preparation_and_exec() -> Result<()> {
+        use crate::PathPolicy;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir()?;
+        let parent = temp.path().canonicalize()?;
+        let root = parent.join("workspace");
+        let moved = parent.join("moved");
+        fs::create_dir(&root)?;
+        let directory = PathPolicy::new([root.clone()])?.open_dir_anchored(&root)?;
+        let sandbox = PlatformSandbox::Workspace { root: root.clone() };
+        let prepared = prepare_command(
+            shell("printf unexpected > marker"),
+            Some(directory),
+            &sandbox,
+            None,
+        )?;
+        fs::rename(&root, &moved)?;
+        symlink(&moved, &root)?;
+
+        assert!(matches!(
+            LocalProcess::spawn(prepared, None),
+            Err(SandboxError::Io(error)) if error.raw_os_error() == Some(libc::ESTALE)
+        ));
+        assert!(!moved.join("marker").exists());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_child_registers_parent_death_signal() -> Result<()> {
+        let spec = CommandSpec {
+            program: "/bin/true".into(),
+            args: Vec::new(),
+            env: Default::default(),
+            cwd: None,
+        };
+        let mut command = prepare_command(spec, None, &PlatformSandbox::None, None)?;
+        // The death signal is per task. Observe it on the prepared child
+        // before exec rather than from a new thread in its test harness.
+        // SAFETY: this hook only calls prctl with a live stack out parameter.
+        unsafe {
+            command.pre_exec(|| {
+                let mut signal: libc::c_int = 0;
+                check(libc::prctl(libc::PR_GET_PDEATHSIG, &raw mut signal))?;
+                if signal != libc::SIGKILL {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            });
+        }
+        let mut process = LocalProcess::spawn(command, None)?;
+        assert_eq!(process.wait()?.code, Some(0));
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owned_process_survives_return_from_the_spawning_thread() -> Result<()> {
+        use std::{
+            fs, thread,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let gate = root.join("go");
+        let result = root.join("started");
+        let mut spec = shell("while [ ! -f go ]; do /bin/sleep 0.02; done; printf owned > started");
+        spec.cwd = Some(root.clone());
+        let cwd = File::open(&root)?;
+        let mut process = thread::spawn(move || spawn_cmd(spec, Some(cwd), &PlatformSandbox::None))
+            .join()
+            .expect("launch thread completed")?;
+        fs::write(gate, [])?;
+        // Without the dedicated owning thread, Linux sends SIGKILL when the
+        // thread that returned the child handle exits.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(exit) = process.try_wait()? {
+                assert_eq!(exit.code, Some(0), "{exit:?}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "owned subprocess did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(result)?, b"owned");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn restart_orphan_group_signaling_uses_the_verified_pidfd() -> Result<()> {
+        use std::fs;
+        const FIXTURE: &str = "OCTOII_TEST_ORPHAN_IDENTITY";
+        if let Some(path) = std::env::var_os(FIXTURE) {
+            // This benign fixture deliberately has no live owning controller.
+            // The command also exits on its own if the test is interrupted.
+            let child = Command::new("/bin/sleep")
+                .arg("10")
+                .process_group(0)
+                .spawn()?;
+            let identity = platform::snapshot(child.id() as libc::pid_t)?.identity;
+            fs::write(path, format!("{} {}", identity.pid, identity.start_time))?;
+            drop(child);
+            return Ok(());
+        }
+
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("identity");
+        assert!(
+            Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "process::tests::restart_orphan_group_signaling_uses_the_verified_pidfd"
+                ])
+                .env(FIXTURE, &path)
+                .status()?
+                .success()
+        );
+        let stored = fs::read_to_string(path)?;
+        let (pid, started) = stored.split_once(' ').expect("fixture identity");
+        let identity = ProcessIdentity {
+            pid: pid.parse().unwrap(),
+            start_time: started.parse().unwrap(),
+        };
+        let snapshot = platform::snapshot(identity.pid as libc::pid_t)?;
+        assert_eq!(snapshot.identity, identity);
+        assert_ne!(snapshot.parent, platform::parent_pid());
+        let stale = ProcessIdentity {
+            start_time: identity.start_time + 1,
+            ..identity
+        };
+        assert!(matches!(
+            reap_orphan(stale),
+            Err(SandboxError::ProcessChanged)
+        ));
+
+        // SAFETY: the parent just read this identity from the isolated fixture.
+        let descriptor = owned_file(unsafe {
+            libc::syscall(libc::SYS_pidfd_open, identity.pid as libc::pid_t, 0u32) as RawFd
+        })?;
+        match reap_orphan(identity) {
+            Ok(()) => {}
+            Err(SandboxError::Unsupported(message)) => {
+                assert!(message.contains("Linux 6.9"));
+                assert_eq!(
+                    platform::snapshot(identity.pid as libc::pid_t)?.identity,
+                    identity
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        }
+        let mut event = libc::pollfd {
+            fd: descriptor.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: event points to one initialized poll descriptor.
+        assert_eq!(unsafe { libc::poll(&raw mut event, 1, 3_000) }, 1);
+        assert_ne!(event.revents & (libc::POLLIN | libc::POLLHUP), 0);
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn landlock_and_seccomp_restrict_the_child() -> Result<()> {
-        use super::super::{LandlockAccess, LandlockRule, SeccompPolicy};
         use std::fs;
         use std::path::PathBuf;
 
@@ -591,6 +810,11 @@ mod tests {
                 libc::syscall(libc::SYS_socket, libc::AF_UNIX, libc::SOCK_STREAM, 0) as RawFd
             });
             assert_eq!(socket.unwrap_err().raw_os_error(), Some(libc::EPERM));
+            // SAFETY: a syscall number outside either native table returns
+            // a refusal without taking or operating on any memory arguments.
+            let unknown = unsafe { libc::syscall(0x1fff as libc::c_long) };
+            assert_eq!(unknown, -1);
+            assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EPERM));
             return Ok(());
         }
 
@@ -602,7 +826,7 @@ mod tests {
             program: std::env::current_exe()?,
             args: vec![
                 "--exact".into(),
-                "process::unix::tests::landlock_and_seccomp_restrict_the_child".into(),
+                "process::tests::landlock_and_seccomp_restrict_the_child".into(),
             ],
             env: [(ROOT_ENV.into(), root.path().to_str().unwrap().into())].into(),
             cwd: None,
@@ -618,9 +842,7 @@ mod tests {
                     access: LandlockAccess::ReadWrite,
                 },
             ],
-            seccomp: SeccompPolicy {
-                denied_syscalls: vec![libc::SYS_socket],
-            },
+            seccomp: SeccompPolicy::default(),
         };
         let mut process = match spawn_cmd(command, None, &sandbox) {
             Ok(process) => process,

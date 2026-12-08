@@ -4,6 +4,7 @@ members = [
     "crates/siphon-sdk",
     "crates/octoii-script",
     "crates/octoii-sandbox",
+    "crates/octoii-exec-proto",
     "crates/octoii-core",
     "crates/octoii-protocol",
     "crates/octoii-storage",
@@ -40,7 +41,8 @@ octara-tui-kit = "=0.7.0"
 
 # Workspace crates
 octoii-script = { path = "crates/octoii-script" }
-octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false, features = ["remote"] }
+octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false }
+octoii-exec-proto = { path = "crates/octoii-exec-proto" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-protocol = { path = "crates/octoii-protocol" }
 octoii-storage = { path = "crates/octoii-storage" }

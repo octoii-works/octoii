@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::io;
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
@@ -11,17 +13,21 @@ use std::time::Duration;
 
 use crate::{ProcessIdentity, Result, SandboxError};
 
-use super::super::PlatformSandbox;
-use super::{ProcessSnapshot, check, observe_exit, owned_file};
+use super::{PlatformSandbox, ProcessSnapshot, check, observe_exit, owned_file};
 
 pub(super) enum Isolation {
     None,
-    Seatbelt,
+    Seatbelt {
+        directory: Option<SeatbeltDirectory>,
+    },
 }
 
 impl Isolation {
     pub(super) fn apply(&self) -> io::Result<()> {
-        if let Self::Seatbelt = self {
+        if let Self::Seatbelt { directory } = self {
+            if let Some(directory) = directory {
+                directory.verify_path()?;
+            }
             mark_close_on_exec()?;
         }
         Ok(())
@@ -32,14 +38,22 @@ pub(super) fn prepare(
     program: PathBuf,
     env: &BTreeMap<String, String>,
     sandbox: &PlatformSandbox,
-    _cwd: Option<&File>,
+    cwd: Option<&File>,
     tty: Option<&File>,
 ) -> Result<(Command, Isolation)> {
     let workspace;
+    let mut directory = None;
     let sandbox = if let PlatformSandbox::Workspace { root } = sandbox {
+        let pin = SeatbeltDirectory::from_cwd(
+            root,
+            cwd.ok_or(SandboxError::Invalid(
+                "workspace confinement requires a pinned cwd",
+            ))?,
+        )?;
         workspace = PlatformSandbox::Seatbelt {
-            profile: workspace_profile(root, tty)?,
+            profile: workspace_profile(pin.path(), tty)?,
         };
+        directory = Some(pin);
         &workspace
     } else {
         sandbox
@@ -72,10 +86,60 @@ pub(super) fn prepare(
             // the command. A profile failure exits without running it.
             let mut command = Command::new(LAUNCHER);
             command.args(["-p", profile, "--"]).arg(program);
-            Ok((command, Isolation::Seatbelt))
+            Ok((command, Isolation::Seatbelt { directory }))
         }
         PlatformSandbox::Linux { .. } => Err(SandboxError::Unsupported("Linux sandbox on macOS")),
         PlatformSandbox::Workspace { .. } => unreachable!("workspace policy was materialized"),
+    }
+}
+
+pub(super) struct SeatbeltDirectory {
+    path: CString,
+    device: u64,
+    inode: u64,
+}
+
+impl SeatbeltDirectory {
+    fn from_cwd(root: &Path, cwd: &File) -> Result<Self> {
+        let metadata = cwd.metadata()?;
+        let mut path = [0; libc::PATH_MAX as usize];
+        // SAFETY: F_GETPATH writes the kernel's name for this directory
+        // descriptor into the writable PATH_MAX-sized buffer.
+        check(unsafe { libc::fcntl(cwd.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) })?;
+        let path = CStr::from_bytes_until_nul(&path)
+            .map_err(|_| SandboxError::Invalid("F_GETPATH returned a nonterminated path"))?
+            .to_owned();
+        let resolved = Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        };
+        if !metadata.is_dir() || resolved.path() != root {
+            return Err(SandboxError::Invalid(
+                "workspace confinement root does not match the cwd",
+            ));
+        }
+        resolved.verify_path()?;
+        Ok(resolved)
+    }
+
+    fn path(&self) -> &Path {
+        Path::new(OsStr::from_bytes(self.path.as_bytes()))
+    }
+
+    fn verify_path(&self) -> io::Result<()> {
+        let mut stat = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: lstat verifies the name without following a replacement
+        // symlink. Only syscall arguments and stack memory are used in pre_exec.
+        check(unsafe { libc::lstat(self.path.as_ptr(), stat.as_mut_ptr()) })?;
+        // SAFETY: lstat initialized the full stat on success.
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR
+            || (stat.st_dev as u64, stat.st_ino) != (self.device, self.inode)
+        {
+            return Err(io::Error::from_raw_os_error(libc::ESTALE));
+        }
+        Ok(())
     }
 }
 

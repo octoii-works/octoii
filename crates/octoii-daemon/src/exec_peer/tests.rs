@@ -1,8 +1,8 @@
 use super::*;
 use crate::exec_protocol::{ExecAuthority, ExecRequest, ExecTarget, OriginFence};
 use octoii_core::{ProcId, ProcInstance, SessionId};
+use octoii_exec_proto::frame::{RemoteFrame, RemoteRequest, RemoteResponse};
 use octoii_runtime::ExecPeerGrant;
-use octoii_sandbox::remote::{RemoteFrame, RemoteRequest, RemoteResponse};
 use octoii_tunnel::Via;
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 

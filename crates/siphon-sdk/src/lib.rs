@@ -4,8 +4,11 @@ pub mod error;
 pub mod volume;
 
 #[cfg(unix)]
-mod native;
+pub mod native;
 
-pub use error::*;
+pub use error::{FenceState, IntegrityKind, PreconditionKind, StoreError, UnsupportedOperation};
 #[cfg(unix)]
-pub use native::*;
+pub use native::{
+    AuthenticatedHubTransport, Engine, Error, NativeReadSnapshot, NativeSiphon, NativeVolumeStore,
+    VolumeReadAccess,
+};

@@ -9,12 +9,16 @@ use std::task::{Context, Poll};
 
 use bytes::Bytes;
 
-use crate::{ChildProcess, Executor, ProcessIdentity, PtySize, Result, SandboxError};
+use octoii_sandbox::{ChildProcess, ProcessIdentity, PtySize, Result, SandboxError};
 
-use super::{
-    LaunchMode, ManagedLaunch, ManagedState, ManagedStatus, OutputChunk, OutputStream,
-    OutputWatermarks, ProcessOutput, RemoteEffectKey, RemoteError, RemoteFrame, RemoteOutputEvent,
-    RemoteRequest, RemoteResponse, output::Subscription, start_action_digest,
+use crate::{
+    client::ManagedOutput,
+    frame::{
+        LaunchMode, ManagedLaunch, ManagedState, ManagedStatus, OutputChunk, OutputWatermarks,
+        RemoteEffectKey, RemoteError, RemoteFrame, RemoteOutputEvent, RemoteRequest,
+        RemoteResponse, start_action_digest, validate_pty_size,
+    },
+    output::{ProcessOutput, Subscription},
 };
 
 type RemoteResult<T> = std::result::Result<T, RemoteError>;
@@ -69,7 +73,7 @@ impl RemoteExecConnection {
         })
     }
 
-    fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ManagedOutput> {
+    pub(crate) fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ManagedOutput> {
         let after = self.last_output;
         let first = poll_ready(
             self.subscriptions.range_mut((Excluded(after), Unbounded)),
@@ -145,13 +149,44 @@ pub trait ManagedExecJournal {
     fn persist(&mut self, record: &ManagedExecRecord) -> Result<()>;
 }
 
-/// Reconciles transport reconnections during the server's lifetime. Use a
-/// durable journal for reconciliation across executor restarts.
-pub struct VolatileExecJournal;
+#[cfg(test)]
+pub(crate) struct VolatileExecJournal;
 
+#[cfg(test)]
 impl ManagedExecJournal for VolatileExecJournal {
     fn persist(&mut self, _record: &ManagedExecRecord) -> Result<()> {
         Ok(())
+    }
+}
+
+/// Execute one managed launch with the supplied, bounded output sink.
+#[allow(async_fn_in_trait)]
+pub trait ManagedProcessExecutor {
+    type Process: ManagedProcess + 'static;
+
+    async fn spawn_managed(
+        &self,
+        launch: ManagedLaunch,
+        output: ProcessOutput,
+    ) -> Result<Self::Process>;
+}
+
+/// The optional live terminal operations of a managed process.
+pub trait ManagedProcess: ChildProcess {
+    fn write_stdin(&mut self, _data: &[u8]) -> Result<usize> {
+        Err(SandboxError::Unsupported(
+            "process has no managed terminal input",
+        ))
+    }
+
+    fn inject_terminal_line(&mut self, _line: &[u8]) -> Result<()> {
+        Err(SandboxError::Unsupported(
+            "process has no visible canonical terminal input",
+        ))
+    }
+
+    fn resize_pty(&mut self, _size: PtySize) -> Result<()> {
+        Err(SandboxError::Unsupported("process has no managed terminal"))
     }
 }
 
@@ -165,7 +200,7 @@ type OrphanReaper = fn(ProcessIdentity) -> Result<()>;
 /// and restore its journal before accepting connections. A crash before a
 /// running identity can be recorded leaves an interrupted reservation and
 /// fences newer epochs until the host confirms the launch is stopped.
-pub struct ManagedExecServer<E: Executor, A, J> {
+pub struct ManagedExecServer<E: ManagedProcessExecutor, A, J> {
     config: ManagedExecConfig,
     executor: E,
     authorization: A,
@@ -178,7 +213,7 @@ pub struct ManagedExecServer<E: Executor, A, J> {
 
 impl<E, A, J> ManagedExecServer<E, A, J>
 where
-    E: Executor,
+    E: ManagedProcessExecutor,
     A: StartAuthorization,
     J: ManagedExecJournal,
 {
@@ -216,7 +251,7 @@ where
                     ));
                 }
                 LaunchMode::Pty(size) => {
-                    super::validate_pty_size(size).map_err(remote_error)?;
+                    validate_pty_size(size).map_err(remote_error)?;
                     if watermarks.stdout_bytes != 0 || watermarks.stderr_bytes != 0 {
                         return Err(RemoteError::Invalid(
                             "terminal record has split output".into(),
@@ -391,7 +426,7 @@ where
         })
     }
 
-    async fn dispatch(
+    pub(crate) async fn dispatch(
         &mut self,
         connection: &mut RemoteExecConnection,
         request: RemoteRequest,
@@ -720,7 +755,7 @@ where
     }
 }
 
-impl<E: Executor, A, J> Drop for ManagedExecServer<E, A, J> {
+impl<E: ManagedProcessExecutor, A, J> Drop for ManagedExecServer<E, A, J> {
     fn drop(&mut self) {
         for entry in self.effects.values() {
             entry.output.fence(self.config.fencing_epoch);
@@ -769,7 +804,7 @@ impl TerminalSlot {
     }
 }
 
-impl<P: ChildProcess> Entry<P> {
+impl<P: ManagedProcess> Entry<P> {
     fn stop_owned(&mut self) -> RemoteResult<()> {
         self.refresh()?;
         let Execution::Owned { process, child } = &mut self.state else {
@@ -852,7 +887,7 @@ fn valid_process(process: ProcessIdentity) -> bool {
 
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 fn platform_reaper(process: ProcessIdentity) -> Result<()> {
-    crate::reap_orphan(process)
+    octoii_sandbox::reap_orphan(process)
 }
 
 #[cfg(not(all(feature = "local", any(target_os = "linux", target_os = "macos"))))]
@@ -862,350 +897,26 @@ fn platform_reaper(_process: ProcessIdentity) -> Result<()> {
     ))
 }
 
-fn remote_error(error: SandboxError) -> RemoteError {
+pub(crate) fn remote_error(error: SandboxError) -> RemoteError {
     RemoteError::from(&error)
-}
-
-/// An output notification from a subscribed managed connection.
-#[derive(Debug, PartialEq, Eq)]
-pub struct ManagedOutput {
-    pub subscription: u64,
-    pub event: RemoteOutputEvent,
-}
-
-pub type ManagedResult<T> = std::result::Result<T, ManagedExecError>;
-
-#[derive(Debug, thiserror::Error)]
-pub enum ManagedExecError {
-    #[error(transparent)]
-    CodecOrTransport(#[from] SandboxError),
-    #[error("managed executor rejected the request: {0:?}")]
-    Remote(RemoteError),
-    #[error("unexpected managed execution response")]
-    UnexpectedResponse,
-}
-
-/// An authenticated managed session with bounded output and fenced process I/O.
-///
-/// Preserve the effect key to attach after reconnect. A transport failure on
-/// terminal input leaves its outcome uncertain. Reuse the key to reconcile
-/// lifecycle state before writing further input.
-#[allow(async_fn_in_trait)]
-pub trait ManagedExecutor {
-    async fn start(
-        &mut self,
-        key: RemoteEffectKey,
-        launch: ManagedLaunch,
-        approval: Bytes,
-    ) -> ManagedResult<ManagedStatus>;
-
-    async fn attach(&mut self, key: RemoteEffectKey) -> ManagedResult<ManagedStatus>;
-    async fn poll(&mut self, key: RemoteEffectKey) -> ManagedResult<ManagedStatus>;
-    async fn reap(
-        &mut self,
-        key: RemoteEffectKey,
-        process: ProcessIdentity,
-    ) -> ManagedResult<ManagedStatus>;
-
-    async fn read_output(
-        &mut self,
-        key: RemoteEffectKey,
-        stream: OutputStream,
-        offset: u64,
-        max_bytes: u32,
-    ) -> ManagedResult<OutputChunk>;
-
-    async fn subscribe_output(
-        &mut self,
-        key: RemoteEffectKey,
-        stream: OutputStream,
-        offset: u64,
-        subscription: u64,
-        credit: u32,
-    ) -> ManagedResult<()>;
-
-    async fn grant_output(&mut self, subscription: u64, credit: u64) -> ManagedResult<()>;
-    async fn unsubscribe_output(&mut self, subscription: u64) -> ManagedResult<()>;
-    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>>;
-
-    /// Read terminal geometry and optionally claim exclusive input on this connection.
-    async fn attach_terminal(
-        &mut self,
-        key: RemoteEffectKey,
-        control: bool,
-    ) -> ManagedResult<PtySize>;
-    async fn release_terminal(&mut self, key: RemoteEffectKey) -> ManagedResult<()>;
-
-    /// Write to a live PTY. Returns the prefix accepted by the terminal.
-    async fn write_stdin(&mut self, key: RemoteEffectKey, data: Bytes) -> ManagedResult<u32>;
-    async fn resize(&mut self, key: RemoteEffectKey, size: PtySize) -> ManagedResult<()>;
-}
-
-trait ManagedEndpoint {
-    async fn exchange(&mut self, request: RemoteRequest) -> ManagedResult<RemoteResponse>;
-    fn poll_push(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>>;
-
-    async fn managed(&mut self, request: RemoteRequest) -> ManagedResult<ManagedStatus> {
-        match self.exchange(request).await? {
-            RemoteResponse::Managed(status) => Ok(status),
-            _ => Err(ManagedExecError::UnexpectedResponse),
-        }
-    }
-
-    async fn ack(&mut self, request: RemoteRequest) -> ManagedResult<()> {
-        match self.exchange(request).await? {
-            RemoteResponse::Ack => Ok(()),
-            _ => Err(ManagedExecError::UnexpectedResponse),
-        }
-    }
-}
-
-impl<T: ManagedEndpoint> ManagedExecutor for T {
-    async fn start(
-        &mut self,
-        key: RemoteEffectKey,
-        launch: ManagedLaunch,
-        approval: Bytes,
-    ) -> ManagedResult<ManagedStatus> {
-        self.managed(RemoteRequest::StartManaged {
-            key,
-            launch,
-            approval,
-        })
-        .await
-    }
-
-    async fn attach(&mut self, key: RemoteEffectKey) -> ManagedResult<ManagedStatus> {
-        self.managed(RemoteRequest::Attach { key }).await
-    }
-
-    async fn poll(&mut self, key: RemoteEffectKey) -> ManagedResult<ManagedStatus> {
-        self.managed(RemoteRequest::Poll { key }).await
-    }
-
-    async fn reap(
-        &mut self,
-        key: RemoteEffectKey,
-        process: ProcessIdentity,
-    ) -> ManagedResult<ManagedStatus> {
-        self.managed(RemoteRequest::Reap { key, process }).await
-    }
-
-    async fn read_output(
-        &mut self,
-        key: RemoteEffectKey,
-        stream: OutputStream,
-        offset: u64,
-        max_bytes: u32,
-    ) -> ManagedResult<OutputChunk> {
-        match self
-            .exchange(RemoteRequest::ReadOutput {
-                key,
-                stream,
-                offset,
-                max_bytes,
-            })
-            .await?
-        {
-            RemoteResponse::Output(chunk)
-                if chunk.stream == stream
-                    && chunk.offset == offset.max(chunk.base_offset)
-                    && chunk.data.len() <= max_bytes as usize =>
-            {
-                Ok(chunk)
-            }
-            _ => Err(ManagedExecError::UnexpectedResponse),
-        }
-    }
-
-    async fn subscribe_output(
-        &mut self,
-        key: RemoteEffectKey,
-        stream: OutputStream,
-        offset: u64,
-        subscription: u64,
-        credit: u32,
-    ) -> ManagedResult<()> {
-        self.ack(RemoteRequest::SubscribeOutput {
-            key,
-            stream,
-            offset,
-            subscription,
-            credit,
-        })
-        .await
-    }
-
-    async fn grant_output(&mut self, subscription: u64, credit: u64) -> ManagedResult<()> {
-        self.ack(RemoteRequest::GrantOutput {
-            subscription,
-            credit,
-        })
-        .await
-    }
-
-    async fn unsubscribe_output(&mut self, subscription: u64) -> ManagedResult<()> {
-        self.ack(RemoteRequest::UnsubscribeOutput { subscription })
-            .await
-    }
-
-    async fn attach_terminal(
-        &mut self,
-        key: RemoteEffectKey,
-        control: bool,
-    ) -> ManagedResult<PtySize> {
-        match self
-            .exchange(RemoteRequest::AttachTerminal { key, control })
-            .await?
-        {
-            RemoteResponse::TerminalAttached(size) => Ok(size),
-            _ => Err(SandboxError::Invalid("expected remote terminal geometry").into()),
-        }
-    }
-
-    async fn release_terminal(&mut self, key: RemoteEffectKey) -> ManagedResult<()> {
-        self.ack(RemoteRequest::ReleaseTerminal { key }).await
-    }
-
-    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>> {
-        self.poll_push(cx)
-    }
-
-    async fn write_stdin(&mut self, key: RemoteEffectKey, data: Bytes) -> ManagedResult<u32> {
-        let len = data.len();
-        match self
-            .exchange(RemoteRequest::WriteStdin { key, data })
-            .await?
-        {
-            RemoteResponse::InputWritten(written) if written as usize <= len => Ok(written),
-            _ => Err(ManagedExecError::UnexpectedResponse),
-        }
-    }
-
-    async fn resize(&mut self, key: RemoteEffectKey, size: PtySize) -> ManagedResult<()> {
-        self.ack(RemoteRequest::Resize { key, size }).await
-    }
-}
-
-/// A local session bound by the host to a trusted clock and lease.
-pub struct LocalManagedExecutor<'a, E: Executor, A, J, C> {
-    server: &'a mut ManagedExecServer<E, A, J>,
-    connection: RemoteExecConnection,
-    clock: C,
-}
-
-impl<'a, E: Executor, A, J, C> LocalManagedExecutor<'a, E, A, J, C> {
-    pub fn new(
-        server: &'a mut ManagedExecServer<E, A, J>,
-        session: AuthenticatedExecSession,
-        clock: C,
-    ) -> Self {
-        Self {
-            server,
-            connection: RemoteExecConnection::new(session),
-            clock,
-        }
-    }
-}
-
-impl<E, A, J, C> ManagedEndpoint for LocalManagedExecutor<'_, E, A, J, C>
-where
-    E: Executor,
-    A: StartAuthorization,
-    J: ManagedExecJournal,
-    C: Fn() -> u64,
-{
-    async fn exchange(&mut self, request: RemoteRequest) -> ManagedResult<RemoteResponse> {
-        self.server
-            .dispatch(&mut self.connection, request, (self.clock)())
-            .await
-            .map_err(ManagedExecError::Remote)
-    }
-
-    fn poll_push(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>> {
-        self.connection.poll_event(cx).map(Ok)
-    }
-}
-
-/// An authenticated request/reply and push transport. Exchange receives the
-/// matching response and demultiplexes intervening pushes. Polling consumes a
-/// single push frame when the caller is ready to buffer it.
-#[allow(async_fn_in_trait)]
-pub trait RemoteExecTransport {
-    async fn exchange(&mut self, request: Bytes) -> Result<Bytes>;
-    fn poll_output(&mut self, cx: &mut Context<'_>) -> Poll<Result<Bytes>>;
-}
-
-/// Remote managed session. A replacement connection attaches with the
-/// original effect key even after losing the response to StartManaged.
-pub struct RemoteExecClient<T> {
-    transport: T,
-    last_request: u64,
-}
-
-impl<T> RemoteExecClient<T> {
-    pub fn new(transport: T) -> Self {
-        Self {
-            transport,
-            last_request: 0,
-        }
-    }
-
-    pub fn into_transport(self) -> T {
-        self.transport
-    }
-}
-
-impl<T: RemoteExecTransport> ManagedEndpoint for RemoteExecClient<T> {
-    async fn exchange(&mut self, request: RemoteRequest) -> ManagedResult<RemoteResponse> {
-        let id = self
-            .last_request
-            .checked_add(1)
-            .ok_or(SandboxError::Overflow)?;
-        self.last_request = id;
-        let frame = RemoteFrame::Request { id, request }
-            .encode()
-            .map_err(|error| ManagedExecError::Remote(remote_error(error)))?;
-        let reply = self.transport.exchange(frame).await?;
-        match RemoteFrame::decode(reply)? {
-            RemoteFrame::Response {
-                id: received,
-                response,
-            } if received == id => match response {
-                RemoteResponse::Error(error) => Err(ManagedExecError::Remote(error)),
-                response => Ok(response),
-            },
-            _ => Err(ManagedExecError::UnexpectedResponse),
-        }
-    }
-
-    fn poll_push(&mut self, cx: &mut Context<'_>) -> Poll<ManagedResult<ManagedOutput>> {
-        self.transport
-            .poll_output(cx)
-            .map(|bytes| match RemoteFrame::decode(bytes?)? {
-                RemoteFrame::Push {
-                    subscription,
-                    event,
-                } => Ok(ManagedOutput {
-                    subscription,
-                    event,
-                }),
-                _ => Err(ManagedExecError::UnexpectedResponse),
-            })
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
     use futures_executor::block_on;
 
-    use crate::remote::managed_action_digest;
-    use crate::{CommandSpec, GrepMatch, ProcessExit, PtyControl, PtyProcess, PtyReader};
+    use crate::{
+        client::{
+            LocalExecClient, ManagedExecError, ManagedExecutor, ManagedResult, RemoteExecClient,
+            RemoteExecTransport,
+        },
+        frame::{OutputStream, managed_action_digest},
+    };
+    use octoii_sandbox::{CommandSpec, ProcessExit};
 
     use super::*;
 
@@ -1304,46 +1015,18 @@ mod tests {
         }
     }
 
-    impl Executor for FakeExecutor {
-        type Process = FakeProcess;
-        type PtyReader = Box<dyn PtyReader>;
-        type PtyControl = Box<dyn PtyControl>;
+    impl ManagedProcess for FakeProcess {}
 
-        async fn spawn_cmd(&self, _command: CommandSpec) -> Result<FakeProcess> {
-            self.0.spawn.set(self.0.spawn.get() + 1);
-            Ok(FakeProcess(Rc::clone(&self.0)))
-        }
+    impl ManagedProcessExecutor for FakeExecutor {
+        type Process = FakeProcess;
 
         async fn spawn_managed(
             &self,
-            launch: ManagedLaunch,
+            _launch: ManagedLaunch,
             _output: ProcessOutput,
         ) -> Result<FakeProcess> {
-            self.spawn_cmd(launch.command).await
-        }
-
-        async fn open_pty(
-            &self,
-            _command: CommandSpec,
-            _size: PtySize,
-        ) -> Result<PtyProcess<Self::PtyReader, Self::PtyControl>> {
-            unreachable!("managed commands start through spawn_cmd")
-        }
-
-        async fn read_file(&self, _path: &Path) -> Result<Bytes> {
-            unreachable!("managed command dispatch has no filesystem RPC")
-        }
-
-        async fn write_file(&self, _path: &Path, _bytes: &[u8]) -> Result<()> {
-            unreachable!("managed command dispatch has no filesystem RPC")
-        }
-
-        async fn glob(&self, _root: &Path, _pattern: &str) -> Result<Vec<PathBuf>> {
-            unreachable!("managed command dispatch has no filesystem RPC")
-        }
-
-        async fn grep(&self, _root: &Path, _needle: &[u8]) -> Result<Vec<GrepMatch>> {
-            unreachable!("managed command dispatch has no filesystem RPC")
+            self.0.spawn.set(self.0.spawn.get() + 1);
+            Ok(FakeProcess(Rc::clone(&self.0)))
         }
     }
 
@@ -1352,7 +1035,7 @@ mod tests {
         Lose,
     }
 
-    struct Loopback<'a, E: Executor, A, J> {
+    struct Loopback<'a, E: ManagedProcessExecutor, A, J> {
         server: &'a mut ManagedExecServer<E, A, J>,
         connection: RemoteExecConnection,
         next_reply: NextReply,
@@ -1360,7 +1043,7 @@ mod tests {
 
     impl<E, A, J> RemoteExecTransport for Loopback<'_, E, A, J>
     where
-        E: Executor,
+        E: ManagedProcessExecutor,
         A: StartAuthorization,
         J: ManagedExecJournal,
     {
@@ -1388,7 +1071,7 @@ mod tests {
         epoch: u64,
     ) -> RemoteExecClient<Loopback<'_, E, A, J>>
     where
-        E: Executor,
+        E: ManagedProcessExecutor,
         A: StartAuthorization,
         J: ManagedExecJournal,
     {
@@ -1540,11 +1223,11 @@ mod tests {
                 ExplicitAuthorization,
                 VolatileExecJournal,
             );
-            let data = Bytes::from(vec![0; super::super::MAX_STDIN_CHUNK_BYTES as usize + 1]);
+            let data = Bytes::from(vec![0; crate::frame::MAX_STDIN_CHUNK_BYTES as usize + 1]);
             let size = PtySize { rows: 0, cols: 80 };
             {
                 let mut local =
-                    LocalManagedExecutor::new(&mut server, session(KEY.fencing_epoch), || 20);
+                    LocalExecClient::new(&mut server, session(KEY.fencing_epoch), || 20);
                 assert_remote(
                     local.write_stdin(KEY, data.clone()).await,
                     RemoteError::Overflow,
@@ -1596,100 +1279,6 @@ mod tests {
             );
             assert_eq!(calls.spawn.get(), 1);
             assert_eq!(calls.terminate.get(), 0);
-        });
-    }
-
-    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
-    #[test]
-    fn current_epoch_stop_preserves_the_exact_exit_and_leaves_other_processes_running() {
-        use crate::remote::DispatchLog;
-        use crate::{LocalExecutor, PathPolicy, PlatformSandbox};
-
-        block_on(async {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path().canonicalize().unwrap();
-            let workspace = [1; 16];
-            let executor = LocalExecutor::new(
-                PathPolicy::new([root.clone()]).unwrap(),
-                PlatformSandbox::None,
-            );
-            let log = DispatchLog::open(&root, SCOPE, workspace, 1, config().max_records).unwrap();
-            let mut server = ManagedExecServer::new(config(), executor, ExplicitAuthorization, log);
-            let terminal_key = RemoteEffectKey {
-                effect_id: [19; 16],
-                idempotency_key: [20; 16],
-                ..KEY
-            };
-            let terminal = ManagedLaunch::pty(command(), PtySize { rows: 24, cols: 80 });
-            let pipe_digest = managed_action_digest(&KEY, &launch()).unwrap();
-            let terminal_digest = managed_action_digest(&terminal_key, &terminal).unwrap();
-            let mut before = client(&mut server, KEY.fencing_epoch);
-            let approval = Bytes::from_static(b"test-only approval");
-            let pipe_before = before.start(KEY, launch(), approval.clone()).await.unwrap();
-            let terminal_before = before
-                .start(terminal_key, terminal, approval)
-                .await
-                .unwrap();
-            assert!(matches!(pipe_before.state, ManagedState::Running(_)));
-            assert!(matches!(terminal_before.state, ManagedState::Running(_)));
-
-            let next_epoch = KEY.fencing_epoch + 1;
-            server.fence_epoch(next_epoch).unwrap();
-            let mut stale = client(&mut server, KEY.fencing_epoch);
-            assert_remote(
-                stale
-                    .exchange(RemoteRequest::Stop {
-                        key: KEY,
-                        action_digest: pipe_digest,
-                    })
-                    .await,
-                RemoteError::Fenced {
-                    current_epoch: next_epoch,
-                },
-            );
-            let mut current = client(&mut server, next_epoch);
-            let pipe_stop = RemoteRequest::Stop {
-                key: KEY,
-                action_digest: pipe_digest,
-            };
-            assert_remote(
-                current
-                    .exchange(RemoteRequest::Stop {
-                        key: KEY,
-                        action_digest: terminal_digest,
-                    })
-                    .await,
-                RemoteError::IdentityConflict,
-            );
-            let first = current.exchange(pipe_stop.clone()).await.unwrap();
-            let RemoteResponse::Managed(pipe_exit) = first else {
-                panic!("expected exact exit receipt")
-            };
-            assert!(
-                matches!(pipe_exit.state, ManagedState::Exited { process, exit } if Some(process) == pipe_before.state.process() && exit.signal.is_some())
-            );
-            assert_eq!(current.exchange(pipe_stop).await.unwrap(), first);
-            assert_eq!(current.poll(terminal_key).await.unwrap(), terminal_before);
-            let RemoteResponse::Managed(terminal_exit) = current
-                .exchange(RemoteRequest::Stop {
-                    key: terminal_key,
-                    action_digest: terminal_digest,
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("expected terminal exit receipt")
-            };
-            assert!(
-                matches!(terminal_exit.state, ManagedState::Exited { process, exit } if Some(process) == terminal_before.state.process() && exit.signal.is_some())
-            );
-            for (key, status) in [(KEY, pipe_exit), (terminal_key, terminal_exit)] {
-                let receipt = DispatchLog::read_receipt(&root, SCOPE, workspace, 1, key.effect_id)
-                    .unwrap()
-                    .unwrap();
-                assert_eq!(receipt.key, key);
-                assert_eq!(receipt.status, status);
-            }
         });
     }
 
@@ -1884,11 +1473,7 @@ mod tests {
         });
     }
 
-    #[cfg(all(
-        feature = "local",
-        feature = "signed-approval",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn signed_wire_start_reconnects_and_fences_a_real_local_process() {
         use ed25519_dalek::SigningKey;
@@ -1897,8 +1482,11 @@ mod tests {
         block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
-            let paths = crate::PathPolicy::new([root.clone()]).unwrap();
-            let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
+            let paths = octoii_sandbox::PathPolicy::new([root.clone()]).unwrap();
+            let executor = crate::local::LocalManagedExecutor::new(
+                paths,
+                octoii_sandbox::PlatformSandbox::None,
+            );
             let human = SigningKey::from_bytes(&[0x27; 32]);
             let writer = DeviceId::from_ed25519_key(&human.verifying_key());
             let mut launch = launch();
@@ -1957,11 +1545,7 @@ mod tests {
         });
     }
 
-    #[cfg(all(
-        feature = "local",
-        feature = "signed-approval",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn local_and_remote_sessions_share_managed_terminal_lifecycle() {
         use std::task::{Wake, Waker};
@@ -1998,8 +1582,11 @@ mod tests {
         block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let cwd = dir.path().canonicalize().unwrap();
-            let paths = crate::PathPolicy::new([cwd.clone()]).unwrap();
-            let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
+            let paths = octoii_sandbox::PathPolicy::new([cwd.clone()]).unwrap();
+            let executor = crate::local::LocalManagedExecutor::new(
+                paths,
+                octoii_sandbox::PlatformSandbox::None,
+            );
             let approver = SigningKey::from_bytes(&[0x31; 32]);
             let writer = DeviceId::from_ed25519_key(&approver.verifying_key());
             let launch = ManagedLaunch::pty(CommandSpec {
@@ -2032,7 +1619,7 @@ mod tests {
 
             let process = {
                 let mut local =
-                    LocalManagedExecutor::new(&mut server, session(KEY.fencing_epoch), || 20);
+                    LocalExecClient::new(&mut server, session(KEY.fencing_epoch), || 20);
                 let mut different_size = launch.clone();
                 different_size.mode = LaunchMode::Pty(PtySize { rows: 20, cols: 61 });
                 assert_remote(
@@ -2189,11 +1776,7 @@ mod tests {
         });
     }
 
-    #[cfg(all(
-        feature = "local",
-        feature = "signed-approval",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
     #[test]
     fn signed_live_pipes_push_on_readiness_and_resume_a_bounded_final_tail() {
         use std::sync::Arc;
@@ -2242,8 +1825,11 @@ mod tests {
         block_on(async {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().canonicalize().unwrap();
-            let paths = crate::PathPolicy::new([root.clone()]).unwrap();
-            let executor = crate::LocalExecutor::new(paths, crate::PlatformSandbox::None);
+            let paths = octoii_sandbox::PathPolicy::new([root.clone()]).unwrap();
+            let executor = crate::local::LocalManagedExecutor::new(
+                paths,
+                octoii_sandbox::PlatformSandbox::None,
+            );
             let human = SigningKey::from_bytes(&[0x45; 32]);
             let writer = DeviceId::from_ed25519_key(&human.verifying_key());
             let launch = ManagedLaunch::pipes(CommandSpec {
@@ -2291,18 +1877,26 @@ mod tests {
                 .subscribe_output(KEY, OutputStream::Stdout, 0, ID, 3)
                 .await
                 .unwrap();
-            assert_push(next_push(&mut current.transport.connection), ID, b"hel");
+            assert_push(
+                next_push(&mut current.transport_mut().connection),
+                ID,
+                b"hel",
+            );
             let mut noop = Context::from_waker(Waker::noop());
             assert!(
                 current
-                    .transport
+                    .transport_mut()
                     .connection
                     .poll_output(&mut noop)
                     .is_pending()
             );
             current.grant_output(ID, 5).await.unwrap();
             current.grant_output(ID, 5).await.unwrap();
-            assert_push(next_push(&mut current.transport.connection), ID, b"lo");
+            assert_push(
+                next_push(&mut current.transport_mut().connection),
+                ID,
+                b"lo",
+            );
             std::fs::write(root.join("go"), b"").unwrap();
 
             let deadline = Instant::now() + Duration::from_secs(8);

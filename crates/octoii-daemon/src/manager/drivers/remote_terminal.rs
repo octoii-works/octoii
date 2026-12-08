@@ -3,9 +3,8 @@
 use std::{cell::Cell, rc::Rc, time::Duration};
 
 use bytes::Bytes;
-use octoii_sandbox::remote::{
-    OutputChunk, OutputStream, RemoteRequest, RemoteResponse, validate_terminal_line,
-};
+use octoii_exec_proto::frame::{OutputChunk, OutputStream, RemoteRequest, RemoteResponse};
+use octoii_sandbox::validate_terminal_line;
 use octoii_term::vt::Vt;
 use tokio::sync::Mutex;
 use {

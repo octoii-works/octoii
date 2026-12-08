@@ -1,20 +1,22 @@
 use std::cmp::Reverse;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::mem::MaybeUninit;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::io::{self, Write};
+use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-#[cfg(target_os = "linux")]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::NonNull;
 
-use bytes::Bytes;
 use globset::{GlobBuilder, GlobMatcher};
 use memchr::memmem::Finder;
 
-use crate::{GrepMatch, Result, SandboxError};
+use crate::{
+    GrepMatch, Result, SandboxError,
+    fs::{
+        FileAccess, component_name, entry_stat, open_directory_at, open_regular_at,
+        walk_directories,
+    },
+};
 
 const MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_RESULT_BYTES: usize = 64 * 1024 * 1024;
@@ -57,14 +59,14 @@ impl PathPolicy {
 
     /// Returns metadata from the same directory capability used to open a cwd.
     pub fn directory_metadata(&self, path: &Path) -> Result<std::fs::Metadata> {
-        Ok(self.open_dir(path)?.metadata()?)
+        Ok(self.open_dir_anchored(path)?.metadata()?)
     }
 
     /// Reads up to 64 MiB from a regular file at an absolute allowed path.
-    pub fn read_file(&self, path: &Path) -> Result<Bytes> {
+    pub fn read_file(&self, path: &Path) -> Result<Vec<u8>> {
         let (parent, name) = self.open_parent(path)?;
-        let file = open_regular(parent.as_raw_fd(), &name, path, FileAccess::Read)?;
-        read_bounded(file)
+        let (file, metadata) = open_regular(parent.as_raw_fd(), &name, path, FileAccess::Read)?;
+        read_bounded(file, &metadata)
     }
 
     /// Writes up to 64 MiB to a regular file at an absolute allowed path.
@@ -75,7 +77,7 @@ impl PathPolicy {
         if bytes.len() > MAX_FILE_BYTES {
             return Err(SandboxError::Overflow);
         }
-        let mut file = open_regular(parent.as_raw_fd(), &name, path, FileAccess::Write)?;
+        let (mut file, _) = open_regular(parent.as_raw_fd(), &name, path, FileAccess::Write)?;
         file.write_all(bytes)?;
         file.set_len(bytes.len() as u64)?;
         Ok(())
@@ -87,7 +89,7 @@ impl PathPolicy {
     /// matches zero or more components. Wildcards skip leading dots, and a
     /// trailing slash selects directories. Traversal and result size are bounded.
     pub fn glob(&self, root: &Path, pattern: &str) -> Result<Vec<PathBuf>> {
-        let directory = self.open_dir(root)?;
+        let directory = self.open_dir_anchored(root)?;
         let pattern = GlobPattern::new(pattern)?;
         let mut matches = Vec::new();
         let mut result_bytes = 0;
@@ -115,7 +117,7 @@ impl PathPolicy {
     /// delimiter, and an empty needle matches every line. File size, traversal
     /// depth, and result size are bounded.
     pub fn grep(&self, root: &Path, needle: &[u8]) -> Result<Vec<GrepMatch>> {
-        let directory = self.open_dir(root)?;
+        let directory = self.open_dir_anchored(root)?;
         let finder = Finder::new(needle);
         let mut matches = Vec::new();
         let mut result_bytes = 0;
@@ -127,7 +129,7 @@ impl PathPolicy {
                 if entry.kind == EntryKind::Directory {
                     return Ok(Some(()));
                 }
-                let file =
+                let (file, metadata) =
                     match open_regular(entry.parent, entry.name, entry.path, FileAccess::Read) {
                         Ok(file) => file,
                         Err(SandboxError::Denied(_)) => return Ok(None),
@@ -136,7 +138,7 @@ impl PathPolicy {
                         }
                         Err(error) => return Err(error),
                     };
-                let contents = read_bounded(file)?;
+                let contents = read_bounded(file, &metadata)?;
                 for (index, line) in contents.split_inclusive(|&byte| byte == b'\n').enumerate() {
                     let line = line.strip_suffix(b"\n").unwrap_or(line);
                     if finder.find(line).is_some() {
@@ -148,7 +150,7 @@ impl PathPolicy {
                         matches.push(GrepMatch {
                             path: entry.path.to_owned(),
                             line: index as u64 + 1,
-                            bytes: Bytes::copy_from_slice(line),
+                            bytes: line.to_vec(),
                         });
                     }
                 }
@@ -160,7 +162,8 @@ impl PathPolicy {
         Ok(matches)
     }
 
-    pub(crate) fn open_dir(&self, path: &Path) -> Result<File> {
+    /// Open an allowed directory without following symlinks in any component.
+    pub fn open_dir_anchored(&self, path: &Path) -> Result<File> {
         let (root, relative) = self.resolve(path)?;
         walk_directories(root, relative).map_err(|error| path_error(error, path))
     }
@@ -211,145 +214,32 @@ fn denied(path: &Path) -> SandboxError {
 fn path_error(error: io::Error, path: &Path) -> SandboxError {
     match error.raw_os_error() {
         Some(libc::ELOOP | libc::ENOTDIR | libc::EISDIR) => denied(path),
+        None if error.kind() == io::ErrorKind::PermissionDenied => denied(path),
         _ => error.into(),
     }
 }
 
-fn component_name(name: &OsStr) -> CString {
-    CString::new(name.as_bytes()).expect("validated path has no NUL")
-}
-
-fn walk_directories(start: RawFd, relative: &Path) -> io::Result<File> {
-    let mut parts = relative.iter();
-    let mut directory = match parts.next() {
-        Some(part) => open_directory_at(start, &component_name(part))?,
-        // A fresh directory descriptor has its own enumeration offset.
-        None => open_directory_at(start, c".")?,
-    };
-    for part in parts {
-        directory = open_directory_at(directory.as_raw_fd(), &component_name(part))?;
-    }
-    Ok(directory)
-}
-
-fn open_directory_at(parent: RawFd, name: &CStr) -> io::Result<File> {
-    open_at(parent, name, libc::O_RDONLY | libc::O_DIRECTORY)
-}
-
-#[derive(Clone, Copy)]
-enum FileAccess {
-    Read,
-    Write,
-}
-
-fn open_regular(parent: RawFd, name: &CStr, path: &Path, access: FileAccess) -> Result<File> {
-    let file = open_leaf(parent, name, path, access)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(denied(path));
-    }
-    if matches!(access, FileAccess::Read) && metadata.len() > MAX_FILE_BYTES as u64 {
-        return Err(SandboxError::Overflow);
-    }
-    Ok(file)
-}
-
-#[cfg(target_os = "linux")]
-fn open_leaf(parent: RawFd, name: &CStr, path: &Path, access: FileAccess) -> Result<File> {
-    let descriptor = match open_at(parent, name, libc::O_PATH) {
-        Ok(descriptor) => descriptor,
-        Err(error)
-            if error.kind() == io::ErrorKind::NotFound && matches!(access, FileAccess::Write) =>
-        {
-            return open_at(parent, name, libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL)
-                .map_err(|error| path_error(error, path));
-        }
-        Err(error) => return Err(path_error(error, path)),
-    };
-    let metadata = descriptor.metadata()?;
-    if !metadata.is_file() {
-        return Err(denied(path));
-    }
-    // O_PATH pins the inode without invoking its open handler. The procfs link
-    // names the verified inode for as long as we hold the descriptor.
-    let mut options = std::fs::OpenOptions::new();
-    match access {
-        FileAccess::Read => options.read(true),
-        FileAccess::Write => options.write(true),
-    };
-    let file = options
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(format!("/proc/self/fd/{}", descriptor.as_raw_fd()))?;
-    let opened = file.metadata()?;
-    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
-        return Err(denied(path));
-    }
-    Ok(file)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn open_leaf(parent: RawFd, name: &CStr, path: &Path, access: FileAccess) -> Result<File> {
-    // Reject special files before opening them. The later descriptor check is
-    // authoritative because an entry can change between these syscalls.
-    let create = match entry_mode(parent, name)? {
-        Some(libc::S_IFREG) => 0,
-        None if matches!(access, FileAccess::Write) => libc::O_CREAT | libc::O_EXCL,
-        None => return Err(io::Error::from(io::ErrorKind::NotFound).into()),
-        Some(_) => return Err(denied(path)),
-    };
-    let flags = match access {
-        FileAccess::Read => libc::O_RDONLY,
-        FileAccess::Write => libc::O_WRONLY | create,
-    };
-    open_at(parent, name, flags | libc::O_NOCTTY).map_err(|error| path_error(error, path))
-}
-
-fn open_at(parent: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<File> {
-    let flags = flags | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    loop {
-        // SAFETY: `name` is NUL-terminated, and the supplied mode is used for O_CREAT.
-        let fd = unsafe { libc::openat(parent, name.as_ptr(), flags, 0o600 as libc::c_int) };
-        if fd >= 0 {
-            // SAFETY: openat returned a fresh owned descriptor.
-            return Ok(unsafe { File::from_raw_fd(fd) });
-        }
-        let error = io::Error::last_os_error();
-        if error.kind() != io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    }
+fn open_regular(
+    parent: RawFd,
+    name: &CStr,
+    path: &Path,
+    access: FileAccess,
+) -> Result<(File, std::fs::Metadata)> {
+    open_regular_at(parent, name, access).map_err(|error| path_error(error, path))
 }
 
 fn entry_mode(parent: RawFd, name: &CStr) -> io::Result<Option<libc::mode_t>> {
-    let mut stat = MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `name` is NUL-terminated and `stat` is writable for the syscall.
-    if unsafe {
-        libc::fstatat(
-            parent,
-            name.as_ptr(),
-            stat.as_mut_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    } == 0
-    {
-        // SAFETY: fstatat initialized the output on success.
-        return Ok(Some(unsafe { stat.assume_init() }.st_mode & libc::S_IFMT));
-    }
-    let error = io::Error::last_os_error();
-    match error.kind() {
-        io::ErrorKind::NotFound => Ok(None),
-        _ => Err(error),
-    }
+    Ok(entry_stat(parent, name)?.map(|stat| stat.st_mode & libc::S_IFMT))
 }
 
-fn read_bounded(file: File) -> Result<Bytes> {
-    let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err(SandboxError::Overflow);
-    }
-    Ok(Bytes::from(bytes))
+fn read_bounded(file: File, metadata: &std::fs::Metadata) -> Result<Vec<u8>> {
+    crate::fs::read_bounded(file, metadata, MAX_FILE_BYTES).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            SandboxError::Overflow
+        } else {
+            error.into()
+        }
+    })
 }
 
 fn charge_result(total: &mut usize, path: &Path, bytes: usize) -> Result<()> {
@@ -759,7 +649,7 @@ mod tests {
             GrepMatch {
                 path: first.clone(),
                 line: 2,
-                bytes: Bytes::from_static(b"first\0\xff\r")
+                bytes: b"first\0\xff\r".to_vec()
             }
         );
         assert_eq!(
@@ -767,7 +657,7 @@ mod tests {
             GrepMatch {
                 path: first,
                 line: 4,
-                bytes: Bytes::from_static(b"second\0\xff")
+                bytes: b"second\0\xff".to_vec()
             }
         );
         assert_eq!(
@@ -775,7 +665,7 @@ mod tests {
             GrepMatch {
                 path: last,
                 line: 1,
-                bytes: Bytes::from_static(b"last\0\xff")
+                bytes: b"last\0\xff".to_vec()
             }
         );
         assert_eq!(policy.grep(&root, b"").unwrap().len(), 5);

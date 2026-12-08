@@ -43,7 +43,8 @@ hyper = { version = "1", features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
 octoii-e2ee.workspace = true
-octoii-sandbox = { workspace = true, features = ["local", "signed-approval"] }
+octoii-exec-proto = { workspace = true, features = ["local"] }
+octoii-sandbox = { workspace = true, features = ["local"] }
 octoii-script.workspace = true
 rustix = { version = "1.1", features = ["fs"] }
 octoii-storage.workspace = true

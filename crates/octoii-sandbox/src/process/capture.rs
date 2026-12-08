@@ -8,11 +8,24 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use crate::remote::{OutputStream, ProcessOutput};
-
 use super::check;
 
 const READ_BYTES: usize = 8 * 1024;
+
+/// Identifies the descriptor that supplied an output block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputChannel {
+    Stdout,
+    Stderr,
+    Terminal,
+}
+
+/// Receives blocks from one child on its output-draining thread.
+/// The receiver controls retention and must return promptly.
+pub trait OutputSink: Send + 'static {
+    fn append(&mut self, channel: OutputChannel, bytes: &[u8]) -> io::Result<()>;
+    fn finish(&mut self, channel: OutputChannel);
+}
 
 #[derive(Debug)]
 pub(super) struct Drain {
@@ -24,7 +37,7 @@ impl Drain {
     pub(super) fn spawn_pipes(
         stdout: OwnedFd,
         stderr: OwnedFd,
-        output: ProcessOutput,
+        output: impl OutputSink,
     ) -> io::Result<Self> {
         let pipes = [File::from(stdout), File::from(stderr)];
         for pipe in &pipes {
@@ -40,30 +53,35 @@ impl Drain {
         let [stdout, stderr] = pipes;
         Self::spawn(
             [
-                Some(Input::new(OutputStream::Stdout, Source::Pipe(stdout))),
-                Some(Input::new(OutputStream::Stderr, Source::Pipe(stderr))),
+                Some(Input::new(OutputChannel::Stdout, Source::Pipe(stdout))),
+                Some(Input::new(OutputChannel::Stderr, Source::Pipe(stderr))),
             ],
             output,
         )
     }
 
-    pub(super) fn spawn_terminal(master: Arc<File>, output: ProcessOutput) -> io::Result<Self> {
+    pub(super) fn spawn_terminal(master: Arc<File>, output: impl OutputSink) -> io::Result<Self> {
         Self::spawn(
             [
-                Some(Input::new(OutputStream::Terminal, Source::Terminal(master))),
+                Some(Input::new(
+                    OutputChannel::Terminal,
+                    Source::Terminal(master),
+                )),
                 None,
             ],
             output,
         )
     }
 
-    fn spawn(inputs: [Option<Input>; 2], output: ProcessOutput) -> io::Result<Self> {
+    fn spawn(mut inputs: [Option<Input>; 2], mut output: impl OutputSink) -> io::Result<Self> {
         let (cancel, wake) = UnixStream::pair()?;
         let worker = thread::Builder::new()
             .name("siphon-exec-output".into())
             .spawn(move || {
-                let result = pump(inputs, &wake, &output);
-                output.finish_all();
+                let result = pump(&mut inputs, &wake, &mut output);
+                for input in inputs.into_iter().flatten() {
+                    output.finish(input.channel);
+                }
                 result
             })?;
         Ok(Self {
@@ -112,13 +130,13 @@ enum Source {
 }
 
 struct Input {
-    stream: OutputStream,
+    channel: OutputChannel,
     source: Source,
 }
 
 impl Input {
-    fn new(stream: OutputStream, source: Source) -> Self {
-        Self { stream, source }
+    fn new(channel: OutputChannel, source: Source) -> Self {
+        Self { channel, source }
     }
 
     fn file(&self) -> &File {
@@ -139,9 +157,9 @@ impl Input {
 }
 
 fn pump(
-    mut inputs: [Option<Input>; 2],
+    inputs: &mut [Option<Input>; 2],
     wake: &UnixStream,
-    output: &ProcessOutput,
+    output: &mut impl OutputSink,
 ) -> io::Result<()> {
     let mut buffer = [0; READ_BYTES];
     while inputs.iter().any(Option::is_some) {
@@ -178,7 +196,7 @@ fn pump(
                 && let Some(input) = slot
                 && matches!(read(input, output, &mut buffer)?, Some(0))
             {
-                output.finish(input.stream);
+                output.finish(input.channel);
                 *slot = None;
             }
         }
@@ -194,7 +212,11 @@ fn event(fd: libc::c_int) -> libc::pollfd {
     }
 }
 
-fn flush_buffered(input: &Input, output: &ProcessOutput, buffer: &mut [u8]) -> io::Result<()> {
+fn flush_buffered(
+    input: &Input,
+    output: &mut impl OutputSink,
+    buffer: &mut [u8],
+) -> io::Result<()> {
     let mut pending: libc::c_int = 0;
     // SAFETY: FIONREAD writes a c_int and file remains open.
     if let Err(error) = check(unsafe { libc::ioctl(input.fd(), libc::FIONREAD as _, &mut pending) })
@@ -217,13 +239,17 @@ fn flush_buffered(input: &Input, output: &ProcessOutput, buffer: &mut [u8]) -> i
 }
 
 /// None means a nonblocking read found no bytes ready.
-fn read(input: &Input, output: &ProcessOutput, buffer: &mut [u8]) -> io::Result<Option<usize>> {
+fn read(
+    input: &Input,
+    output: &mut impl OutputSink,
+    buffer: &mut [u8],
+) -> io::Result<Option<usize>> {
     loop {
         match input.file().read(buffer) {
             Ok(read) => {
-                output
-                    .append(input.stream, &buffer[..read])
-                    .map_err(io::Error::other)?;
+                if read != 0 {
+                    output.append(input.channel, &buffer[..read])?;
+                }
                 return Ok(Some(read));
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}

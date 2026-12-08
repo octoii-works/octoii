@@ -8,7 +8,9 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use octoii_core::WorkspaceId;
-use octoii_sandbox::remote::{DispatchLog, ManagedState};
+use octoii_exec_proto::frame::ManagedState;
+
+use crate::state::dispatch_log::DispatchLog;
 use serde::{Deserialize, Serialize};
 
 use crate::{

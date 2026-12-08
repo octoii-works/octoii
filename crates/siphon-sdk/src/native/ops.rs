@@ -7,7 +7,7 @@ use crate::volume::{AdvanceOutcome, ArchivePolicy, Cursor, HlcTimestamp, LeaseGu
 use super::{
     Callback, CallbackRegistry, Completion, ENGINE_CLOSED, Engine, Error, LocalFuture,
     NativeVolumeView, NativeVolumeWriter, OK, VolumeCursorWire, VolumeReadAccess, complete,
-    volume_watch::SliceWire,
+    watch::SliceWire,
     writer::{LeaseWire, NativePin, decode_cursor, decode_error, take},
 };
 

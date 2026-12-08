@@ -83,19 +83,10 @@ use std::path::{Path, PathBuf};
 
 use bytes::{Buf, Bytes};
 
-use crate::{CommandSpec, ProcessExit, ProcessIdentity, PtySize, Result, SandboxError};
-
-mod dispatch_log;
-pub use dispatch_log::DispatchLog;
-mod managed;
-mod output;
-pub use managed::{
-    AuthenticatedExecSession, LocalManagedExecutor, ManagedExecConfig, ManagedExecError,
-    ManagedExecJournal, ManagedExecRecord, ManagedExecServer, ManagedExecutor, ManagedOutput,
-    ManagedResult, RemoteExecClient, RemoteExecConnection, RemoteExecTransport, StartAuthorization,
-    VolatileExecJournal,
+use octoii_sandbox::{
+    CommandSpec, ProcessExit, ProcessIdentity, PtySize, Result, SandboxError,
+    validate_terminal_line,
 };
-pub use output::ProcessOutput;
 
 const MAGIC: [u8; 2] = *b"RE";
 const VERSION: u8 = 3;
@@ -186,7 +177,8 @@ pub enum ManagedState {
 }
 
 impl ManagedState {
-    fn process(self) -> Option<ProcessIdentity> {
+    /// The process identity, if this state has established one.
+    pub fn process(self) -> Option<ProcessIdentity> {
         match self {
             Self::Running(process)
             | Self::Exited { process, .. }
@@ -856,24 +848,6 @@ pub(crate) fn stdin_write_limit(len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Maximum bytes in a bare UTF-8 line, below the portable canonical PTY limit
-/// even with the terminating newline supplied by the executor.
-pub const MAX_TERMINAL_LINE_BYTES: usize = 240;
-
-pub fn validate_terminal_line(line: &[u8]) -> Result<()> {
-    if line.len() > MAX_TERMINAL_LINE_BYTES {
-        return Err(SandboxError::Overflow);
-    }
-    let text = std::str::from_utf8(line)
-        .map_err(|_| SandboxError::Invalid("terminal line must be UTF-8"))?;
-    if text.is_empty() || text.chars().any(char::is_control) {
-        return Err(SandboxError::Invalid(
-            "expected one nonempty, control-free terminal line",
-        ));
-    }
-    Ok(())
-}
-
 pub(crate) fn validate_pty_size(size: PtySize) -> Result<()> {
     if size.rows == 0 || size.cols == 0 {
         return Err(SandboxError::Invalid("empty PTY dimensions"));
@@ -1238,6 +1212,7 @@ impl Decoder {
 #[cfg(test)]
 mod tests {
     use bytes::BufMut;
+    use octoii_sandbox::MAX_TERMINAL_LINE_BYTES;
 
     use super::*;
 
