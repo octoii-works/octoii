@@ -86,6 +86,9 @@ pub(super) struct SpawnArgs {
     /// Allow this Agent to create schedules within its existing budget.
     #[arg(long)]
     grant_schedule: bool,
+    /// Allow this Agent to call configured external MCP tools.
+    #[arg(long)]
+    grant_mcp: bool,
     /// Authorize this managed terminal profile to write Session artifacts.
     #[arg(long, conflicts_with_all = ["acp", "builtin", "direct"])]
     grant_artifact_write: bool,
@@ -169,6 +172,7 @@ impl SpawnArgs {
             grant_stop,
             grant_peer_changes,
             grant_schedule,
+            grant_mcp,
             grant_artifact_write,
             sync_snapshot,
             initial_input,
@@ -327,6 +331,7 @@ impl SpawnArgs {
                 .chain(grant_stop.then_some(Capability::KillProcess))
                 .chain(grant_peer_changes.then_some(Capability::RequestPeerChange))
                 .chain(grant_schedule.then_some(Capability::Schedule))
+                .chain(grant_mcp.then_some(Capability::InvokeMcp))
                 .chain(grant_artifact_write.then_some(Capability::WriteArtifact))
                 .collect(),
             ..SpawnRequest::default()

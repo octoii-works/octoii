@@ -13,6 +13,11 @@ impl ExecContext {
     ) -> Result<SyscallReply> {
         let now_ms = now_ms.max(self.clock.now_ms());
         let sync_snapshots = matches!(entry, Start::SpawnWithPtySnapshots(_));
+        let declaration = match &entry {
+            Start::DeclaredSchedule { binding, .. } => Some(binding.clone()),
+            _ => None,
+        };
+        let sandbox_command = declaration.is_some() && spec.kind == ProcKind::Command;
         if sync_snapshots
             && (!principal.is_human() || !matches!(spec.driver, DriverKind::Pty { .. }))
         {
@@ -113,18 +118,23 @@ impl ExecContext {
             )
         } else {
             let mut admission = DriverAdmission::native_pty();
+            admission.filesystem_isolated = sandbox_command;
+            admission.network_isolated = sandbox_command;
             admission.account_authorized = matches!(spec.account_source, AccountSource::Default);
             (spec, admission)
         };
         if let Start::Fork(destination) = &entry {
             self.ensure_session_writer(destination.source)?;
         }
-        let proc_id = ProcId(rand::random());
+        let proc_id = match entry {
+            Start::DeclaredSchedule { proc_id, .. } => proc_id,
+            _ => ProcId(rand::random()),
+        };
         let policy = self.workspace_policy(&workspace)?;
         let ((staged, registered), mut delta) = self.kernel.stage(|tx| {
             policy.check_children(tx, principal, None)?;
             let staged = match entry {
-                Start::Existing(entrance) => {
+                Start::Existing(_) | Start::DeclaredSchedule { .. } => {
                     tx.begin_execution(principal, entrance, spec, admission, proc_id, now_ms)?
                 }
                 Start::SpawnWithPtySnapshots(session) => tx.begin_execution(
@@ -181,6 +191,10 @@ impl ExecContext {
             self.clock.now_ms(),
         )?;
         self.check_spawn_policy(&registered, principal, &request, None)?;
+        if let Some(declaration) = &declaration {
+            self.check_declared_start(session, declaration, &registered, &request)
+                .await?;
+        }
         // Publish the exact starting instance before doing anything that can
         // create checkout state or an OS process.
         if let Err(error) = self.publish(delta).await {
@@ -210,8 +224,15 @@ impl ExecContext {
                     .create(instance, source, base_ref.clone())
                     .await
                     .map_err(host_error)?;
-                self.check_start(principal, entrance, instance, &registered, &request)
-                    .await?;
+                self.check_start(
+                    principal,
+                    entrance,
+                    instance,
+                    &registered,
+                    &request,
+                    declaration.as_ref(),
+                )
+                .await?;
                 let (_, delta) = self.kernel.stage(|tx| {
                     tx.set_cwd_hint(instance, checkout.root.to_string_lossy().into_owned())?;
                     Ok(())
@@ -221,10 +242,23 @@ impl ExecContext {
             } else {
                 registered.clone()
             };
-            self.check_start(principal, entrance, instance, &registered, &request)
-                .await?;
+            self.check_start(
+                principal,
+                entrance,
+                instance,
+                &registered,
+                &request,
+                declaration.as_ref(),
+            )
+            .await?;
             let now_ms = self.clock.now_ms();
             if let Some(launch) = launch {
+                let mut request = request;
+                if declaration.is_some() {
+                    // The schedule submits and tracks its initial turn through
+                    // the exact occurrence's durable ReadyDelivery.
+                    request.initial_input = None;
+                }
                 #[cfg(feature = "harnesses")]
                 let mcp = if matches!(
                     request.driver,
@@ -282,6 +316,9 @@ impl ExecContext {
             )
             .map_err(host_error)?;
             let record = self.kernel.proc(instance)?.clone();
+            if sandbox_command {
+                pty::confine_declared_command(&mut launch);
+            }
             if sync_snapshots {
                 pty_snapshots::authorize(&request, request.resolved_role.as_deref(), &launch)?;
             }
@@ -353,16 +390,30 @@ impl ExecContext {
             let mut binding = terminal.binding_record();
             let handle = terminal.handle.clone();
             let path = self.store.binding_path(instance.proc_id);
-            self.check_start(principal, entrance, instance, &registered, &request)
-                .await?;
+            self.check_start(
+                principal,
+                entrance,
+                instance,
+                &registered,
+                &request,
+                declaration.as_ref(),
+            )
+            .await?;
             tokio::task::spawn_blocking(move || {
                 binding.parser = handle.checkpoint();
                 StateStore::write_binding_at(&path, &binding)
             })
             .await
             .map_err(host_error)??;
-            self.check_start(principal, entrance, instance, &registered, &request)
-                .await?;
+            self.check_start(
+                principal,
+                entrance,
+                instance,
+                &registered,
+                &request,
+                declaration.as_ref(),
+            )
+            .await?;
             let now = self.clock.now_ms();
             let (_, delta) = self.kernel.stage(|tx| {
                 tx.complete_start(instance, admission, now)?;
@@ -397,6 +448,10 @@ impl ExecContext {
                 .map_err(host_error)??;
             }
             if let Some(input) = &request.initial_input {
+                if let Some(declaration) = &declaration {
+                    self.check_declared_start(session, declaration, &registered, &request)
+                        .await?;
+                }
                 let receipt = deliver(&handle, input).await;
                 if !receipt.is_ok_and(|receipt| receipt == SendReceipt::Written) {
                     return Err(GateError::Driver(format!(
@@ -458,6 +513,7 @@ impl ExecContext {
         instance: ProcInstance,
         workspace: &WorkspaceRegistration,
         request: &SpawnRequest,
+        declaration: Option<&crate::store::DeclaredSchedule>,
     ) -> Result<()> {
         let root = workspace.root.clone();
         let identity = tokio::task::spawn_blocking(move || {
@@ -466,6 +522,15 @@ impl ExecContext {
         .await
         .map_err(host_error)?
         .map_err(host_error)?;
+        if let Some(declaration) = declaration {
+            self.check_declared_start(
+                self.kernel.proc(instance)?.session_id,
+                declaration,
+                workspace,
+                request,
+            )
+            .await?;
+        }
         let now = self.clock.now_ms();
         self.kernel
             .authorize(principal, Operation::CreateExecutor(entrance), now)?;
@@ -481,6 +546,19 @@ impl ExecContext {
             return Err(GateError::StaleWorkspace.into());
         }
         self.check_spawn_policy(workspace, principal, request, Some(instance.proc_id))
+    }
+
+    async fn check_declared_start(
+        &self,
+        session: SessionId,
+        declaration: &crate::store::DeclaredSchedule,
+        workspace: &WorkspaceRegistration,
+        request: &SpawnRequest,
+    ) -> Result<()> {
+        let rules = self.declared_policy(session, declaration).await?;
+        let policy = crate::kernel_auth::config_policy::ConfigPolicy::new(rules, None);
+        policy.check_access(request.access_mode)?;
+        super::policy::check_spawn_tool(&policy, workspace, &request.program, &request.args)
     }
 }
 

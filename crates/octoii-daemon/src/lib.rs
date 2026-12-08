@@ -20,6 +20,8 @@ mod ipc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod kernel_auth;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod mcp;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod peer_mesh;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod platform;

@@ -20,6 +20,7 @@ use octoii_term::{
 
 const DEVICE_MARKER: &str = "__OCTOII_WORKSPACE_DEVICE";
 const INODE_MARKER: &str = "__OCTOII_WORKSPACE_INODE";
+const COMMAND_SANDBOX_MARKER: &str = "__OCTOII_DECLARED_COMMAND";
 pub(crate) const HOLDER_ENTRY: &str = "__term-holder";
 
 pub fn run_term_holder_entry(args: impl IntoIterator<Item = OsString>) -> crate::Result<()> {
@@ -47,13 +48,40 @@ fn spawn_in_workspace(spec: &TermSpawnSpec) -> process::Result<PtyProcess> {
     if identity(&directory)? != (WorkspaceIdentity { device, inode }) {
         return Err(ProcessError::Invalid("workspace identity changed"));
     }
-    // SAFETY: this hook performs no operations in the fork child.
-    let isolation = unsafe { PreExecHook::new(|| Ok(())) };
+    let sandboxed = spec.env.remove(OsStr::new(COMMAND_SANDBOX_MARKER));
+    let isolation = if let Some(sandboxed) = sandboxed {
+        if sandboxed != "1" {
+            return Err(ProcessError::Invalid("unknown declared Command sandbox"));
+        }
+        let prepared = octoii_sandbox::prepare_workspace_exec(
+            spec.program.clone(),
+            root.to_owned(),
+            &directory,
+        )
+        .map_err(io::Error::other)?;
+        spec.program.clone_from(&prepared.program);
+        spec.args.splice(0..0, prepared.args.iter().cloned());
+        // SAFETY: the holder pins the cwd, clears inherited FDs, and runs
+        // this allocation-free child isolation hook immediately before exec.
+        unsafe { PreExecHook::new(move || prepared.apply()) }
+    } else {
+        // SAFETY: this hook performs no operations in the fork child.
+        unsafe { PreExecHook::new(|| Ok(())) }
+    };
     PtyProcess::spawn_with_pre_exec(
         &spec,
         Some(VerifiedDirectory::from_file(directory)?),
         isolation,
     )
+}
+
+pub(crate) fn confine_declared_command(spec: &mut TermSpawnSpec) {
+    spec.interactive_shell = false;
+    spec.env
+        .retain(|name, _| matches!(name.to_str(), Some(DEVICE_MARKER | INODE_MARKER)));
+    spec.env.insert(COMMAND_SANDBOX_MARKER.into(), "1".into());
+    spec.env.insert("PATH".into(), "/usr/bin:/bin".into());
+    spec.env.insert("TERM".into(), "dumb".into());
 }
 
 pub(crate) fn spawn_spec(
@@ -352,6 +380,55 @@ mod tests {
             spawn_in_workspace(&request),
             Err(ProcessError::Invalid("workspace identity changed"))
         ));
+    }
+
+    #[test]
+    fn declared_command_uses_native_workspace_confinement_without_credentials() {
+        use std::{
+            fs,
+            time::{Duration, Instant},
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("private");
+        fs::write(&outside, b"private").unwrap();
+        let root = directory.path().canonicalize().unwrap().join("checkout");
+        fs::create_dir(&root).unwrap();
+        let registration = WorkspaceRegistration {
+            id: WorkspaceId([1; 16]),
+            identity: crate::platform::workspace::workspace_identity(&root).unwrap(),
+            root: root.clone(),
+            generation: 1,
+        };
+        let args = vec![
+            "-c".into(),
+            r#"
+                test -z "${OCTOII_TOKEN+set}" && test -z "${HOME+set}" || exit 11
+                if /bin/cat "$1" > /dev/null 2>&1; then exit 12; fi
+                if (printf changed > "$1") 2>/dev/null; then exit 13; fi
+                printf confined > result
+            "#
+            .into(),
+            "fixture".into(),
+            outside.to_string_lossy().into_owned(),
+        ];
+        let mut spec = spawn_spec("/bin/sh", &args, &registration, None, &BTreeMap::new()).unwrap();
+        spec.env
+            .insert("OCTOII_TOKEN".into(), "fixture-token".into());
+        confine_declared_command(&mut spec);
+        let mut process = spawn_in_workspace(&spec).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exit = loop {
+            if let Some(exit) = process.try_wait().unwrap() {
+                break exit;
+            }
+            let _ = process.read_output(&mut [0; 256]);
+            assert!(Instant::now() < deadline, "confined child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(exit.code, Some(0));
+        assert_eq!(fs::read(root.join("result")).unwrap(), b"confined");
+        assert_eq!(fs::read(outside).unwrap(), b"private");
     }
 
     #[test]

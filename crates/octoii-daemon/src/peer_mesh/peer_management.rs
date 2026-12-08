@@ -88,6 +88,7 @@ pub(crate) enum PreparedChange {
         revision: Option<[u8; 16]>,
     },
     Bootstrap(BootstrapPlan),
+    ToolCall(crate::store::codemode::ToolApproval),
 }
 
 impl PreparedChange {
@@ -163,6 +164,10 @@ impl PreparedChange {
                 format!("Revoke all execution grants for {host} and disconnect it")
             }
             Self::Bootstrap(plan) => plan.review_summary(),
+            Self::ToolCall(tool) => format!(
+                "Run tool {}\nArguments {}",
+                tool.call.function, tool.call.arguments,
+            ),
         };
         Ok(format!(
             "{summary}\nOperation fingerprint {}",
@@ -482,6 +487,7 @@ impl ProcManager {
         let mut pairing = self.peers.pairing.clone().lock_owned().await;
         let mut expires_at_ms = None;
         let reply = match change {
+            PreparedChange::ToolCall(_) => return Err(GateError::Unauthorized.into()),
             PreparedChange::Bootstrap(plan) => {
                 drop(pairing);
                 let releases = {
@@ -673,6 +679,10 @@ impl ProcManager {
                 .operator_approval(state.kernel.host(), session, id, self.now())
                 .await?
         {
+            if let PreparedChange::ToolCall(tool) = &pending.action {
+                self.check_code_mode_ticket(&pending.review.ticket, tool)
+                    .await?;
+            }
             return Ok(SyscallReply::ApprovalReview(pending.review));
         }
         state.review_approval(principal, locator).await
@@ -686,7 +696,7 @@ impl ProcManager {
         review_digest: [u8; 32],
     ) -> Result<SyscallReply> {
         let (session, id) = ticket_locator(principal, locator)?;
-        let action = {
+        let (action, code_mode_target) = {
             let state = ExecContext::clone(&self.state);
             let host = state.kernel.host();
             let store = state.store.clone();
@@ -705,6 +715,11 @@ impl ProcManager {
             state.ensure_session_writer(session)?;
             let now = self.now();
             let ticket = &pending.review.ticket;
+            let code_mode_target =
+                matches!(pending.action, PreparedChange::ToolCall(_)).then_some(ticket.target);
+            if let PreparedChange::ToolCall(tool) = &pending.action {
+                self.check_code_mode_ticket(ticket, tool).await?;
+            }
             if ticket.review_digest() != review_digest {
                 return Err(GateError::Unauthorized.into());
             }
@@ -718,9 +733,12 @@ impl ProcManager {
                 let requester = CallerPrincipal::from_proc_claims(
                     state.kernel.proc_claims(ticket.target, ticket.expires_ms)?,
                 );
-                state
-                    .kernel
-                    .authorize(&requester, Operation::RequestPeerChange, now)?;
+                let operation = if code_mode_target.is_some() {
+                    Operation::ReadProc(ticket.target)
+                } else {
+                    Operation::RequestPeerChange
+                };
+                state.kernel.authorize(&requester, operation, now)?;
             }
             let choice = if approved {
                 ApprovalChoice::Approve
@@ -730,10 +748,15 @@ impl ProcManager {
             let signed = ticket
                 .sign(&self.operator_signer, choice, now)
                 .map_err(host_error)?;
-            store
+            let action = store
                 .decide_operator_effect(host, ticket, signed, review_digest, now)
-                .await?
+                .await?;
+            (action, code_mode_target)
         };
+        if let Some(target) = code_mode_target {
+            Box::pin(self.code_mode_decided(session, target)).await?;
+            return Ok(SyscallReply::Ack);
+        }
         match action {
             Some(action) => self.apply_peer_change(action).await,
             None => Ok(SyscallReply::Ack),

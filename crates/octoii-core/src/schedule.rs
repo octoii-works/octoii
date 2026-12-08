@@ -114,6 +114,9 @@ pub enum ScheduleEvent {
     ProcDone { target: ProcInstance },
     ProcBlocked { target: ProcInstance },
     Webhook { signer: HostId },
+    SessionIdle,
+    AnyProcDone,
+    AnyProcBlocked,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

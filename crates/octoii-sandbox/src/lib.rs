@@ -18,8 +18,9 @@ mod process;
 pub use path::PathPolicy;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 pub use process::{
-    LandlockAccess, LandlockRule, LocalProcess, LocalPtyControl, LocalPtyReader, OutputChannel,
-    OutputSink, PlatformSandbox, SeccompPolicy, reap_orphan,
+    LandlockAccess, LandlockRule, LocalProcess, LocalPtyControl, LocalPtyReader, McpCommand,
+    McpPipes, McpWorkspace, OutputChannel, OutputSink, PlatformSandbox, SeccompPolicy,
+    WorkspaceExec, prepare_workspace_exec, reap_orphan,
 };
 
 #[derive(Debug, thiserror::Error)]

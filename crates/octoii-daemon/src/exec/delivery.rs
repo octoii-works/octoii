@@ -308,6 +308,12 @@ impl ExecContext {
             }
             Queue::Ready => {
                 let message: OutboxMessage = decode(value)?;
+                if self
+                    .dispatch_declared_delivery(session, id, &message, value, now_ms)
+                    .await?
+                {
+                    return Ok(());
+                }
                 let input: QueuedInput = decode(&message.payload)?;
                 if message.target != session.0
                     || message.dispatch_id != id
@@ -329,14 +335,14 @@ impl ExecContext {
                     .is_ok_and(|target| target == session)
                     && self.kernel.proc(input.target)?.state == ProcState::Idle
                 {
-                    let Some(fresh) = self
-                        .scheduled_input_fresh(session, DispatchId(id), &input, now_ms)
+                    let Some(mode) = self
+                        .scheduled_input_mode(session, DispatchId(id), &input, now_ms)
                         .await?
                     else {
                         return Ok(());
                     };
                     let text = input.text.as_deref().unwrap_or(WAKE_INPUT);
-                    self.start_queued_run(input.target, text, now_ms, Some(&message), fresh)
+                    self.start_queued_run(input.target, text, now_ms, Some(&message), mode)
                         .await?;
                 }
             }

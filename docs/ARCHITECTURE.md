@@ -31,6 +31,10 @@ The daemon groups authorization, Settings, and the Host catalog under `kernel_au
 
 The configuration loader reads `octoii.jsonc`, validates a complete candidate, and publishes a snapshot through the authenticated control plane. Workspace policy can only narrow access and budgets. Approved workspace declarations bind to the reviewed content and workspace generation. [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
 
+The resident tool registry serves CodeMode, authenticated clients, and the CLI. Builtin tools use the canonical Proc syscalls. MCP connections bind to the caller and the current checked configuration, and transport credentials stay in local custody. Declared triggers reuse the durable scheduler and existing Proc launch path.
+
+CodeMode journals a run in its Session before evaluating, records call intent before effects, and stages each settlement batch before resuming QuickJS. The terminal entry and journal deletion commit together. Restart recovery resumes verified effects under the original Proc's authority. If the owner is unavailable, a builtin-only run can still replay its recorded settlements and report unknown in-flight effects. New effects require a currently authorized Proc.
+
 Browser automation lives in the independent MCP server. Its output can be stored through the ordinary Artifact contract. [octoii-browser](https://github.com/octoii-works/octoii-browser)
 
 The host renders terminal output through a portable VT parser. Control requests bind the exact Proc, Session, attachment generation, and owner epoch for an authenticated terminal feed. The daemon owns PTY processes and native holders. Layout and rendering belong to client applications.

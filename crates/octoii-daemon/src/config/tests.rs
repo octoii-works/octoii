@@ -140,6 +140,15 @@ fn workspace_review_is_exact_durable_and_defaults_to_pending() {
         assert!(review.candidate_json.contains("secret-ref:fixture"));
         assert!(!checked.effective_json.contains("/bin/true"));
         assert!(checked.effective_json.contains("\"read_only\""));
+        let state = &fixture.runtime.state;
+        let scope = state.kernel.workspace(fixture.workspace).unwrap();
+        let pending_actions = state
+            .config
+            .active_actions(&state.kernel, &state.store, Some(&scope))
+            .await
+            .unwrap();
+        assert!(pending_actions.mcp.is_empty());
+        assert!(pending_actions.triggers.is_empty());
         assert!(
             fixture
                 .runtime
@@ -200,6 +209,17 @@ fn workspace_review_is_exact_durable_and_defaults_to_pending() {
             .unwrap();
         assert!(approved.pending.is_none());
         assert!(approved.effective_json.contains("/bin/true"));
+        let active = state
+            .config
+            .active_actions(&state.kernel, &state.store, Some(&scope))
+            .await
+            .unwrap();
+        assert_ne!(pending_actions.digest, active.digest);
+        assert_eq!(
+            active.mcp.values().next().unwrap().origin,
+            super::ActionOrigin::Workspace
+        );
+        assert_eq!(active.triggers[0].origin, super::ActionOrigin::Workspace);
         fixture.runtime.shutdown_store().await.unwrap();
         let reopened = ProcManager::open(
             &fixture.profile,
@@ -517,11 +537,143 @@ fn tighter_child_policy_limits_existing_parents_and_cannot_be_raced() {
             .await
             .unwrap();
         let commands = fixture.runtime.start_tool_commands().await.unwrap();
-        let code = format!("return await tools.proc.read({{target:'{}'}})", parent.id);
+        let spec = serde_json::to_string(&SpawnRequest {
+            driver: DriverKind::Builtin,
+            kind: ProcKind::Agent,
+            ..Default::default()
+        })
+        .unwrap();
+        let code = format!(
+            "await tools.proc.spawn({{spec:{spec}}}); await tools.proc.read({{target:'{}'}}); return 'approved-resume';",
+            parent.id
+        );
+        let SyscallReply::ToolValue { json } = fixture
+            .runtime
+            .call(&principal, Syscall::ExecuteProc { code })
+            .await
+            .unwrap()
+        else {
+            panic!("expected CodeMode outcome");
+        };
+        let suspended: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(suspended["status"], "suspended");
+        let ticket = suspended["tickets"][0].as_str().unwrap();
+        let journal = fixture
+            .runtime
+            .store
+            .code_mode_journal(fixture.session, parent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.batches.len(), 1);
+        assert_eq!(journal.batches[0].calls[0].function, "proc.spawn");
+        let children = || {
+            fixture
+                .runtime
+                .kernel
+                .processes()
+                .filter(|proc| proc.spawned_by == Some(parent.id))
+                .count()
+        };
+        assert_eq!(children(), 2);
+        let SyscallReply::ApprovalReview(review) = human(
+            &fixture.runtime,
+            Syscall::ReviewApproval {
+                ticket: ticket.into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected an exact approval ticket");
+        };
+        assert!(review.text.contains("proc.read"));
         assert!(matches!(
-            fixture.runtime.call(&principal, Syscall::ExecuteProc { code }).await,
-            Err(DaemonError::Gate(GateError::PolicyApprovalRequired { tool })) if tool == "proc.read"
+            human(
+                &fixture.runtime,
+                Syscall::DecideApproval {
+                    ticket: ticket.into(),
+                    approved: true,
+                    review_digest: review.ticket.review_digest(),
+                }
+            )
+            .await
+            .unwrap(),
+            SyscallReply::Ack
         ));
+        assert_eq!(children(), 2);
+        assert!(
+            fixture
+                .runtime
+                .store
+                .code_mode_journal(fixture.session, parent.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let record = fixture.runtime.kernel.proc(instance).unwrap();
+        let entries = fixture.runtime.store.entries(&record, None).await.unwrap();
+        assert!(entries.entries.iter().any(|(_, entry)| matches!(&entry.body,
+            octoii_core::EntryBody::Action(octoii_core::ProcAction::ToolCall { summary: Some(summary), .. })
+                if summary.contains("approved-resume"))));
+
+        let code = format!(
+            "try {{ await tools.proc.read({{target:'{}'}}); }} catch (error) {{ return [error.name, error.status, error.effect_id]; }} return 'unexpected-redispatch';",
+            parent.id,
+        );
+        let SyscallReply::ToolValue { json } = fixture
+            .runtime
+            .call(&principal, Syscall::ExecuteProc { code })
+            .await
+            .unwrap()
+        else {
+            panic!("expected CodeMode outcome");
+        };
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()["status"],
+            "suspended"
+        );
+        let journal = fixture
+            .runtime
+            .store
+            .code_mode_journal(fixture.session, parent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let effect = hex::encode(journal.effect_id(journal.waiting[0].call.id).0);
+        let mut interrupted = journal.clone();
+        interrupted.waiting[0].state = crate::store::codemode::IntentState::InFlight;
+        fixture
+            .runtime
+            .store
+            .put_code_mode(Some(journal), interrupted)
+            .await
+            .unwrap();
         commands.close().await.unwrap();
+        fixture.runtime.shutdown_store().await.unwrap();
+        let restarted = ProcManager::open(
+            &fixture.profile,
+            fixture.profile.directory().join("restart.sock"),
+            None,
+        )
+        .await
+        .unwrap();
+        restarted
+            .code_mode_decided(fixture.session, instance)
+            .await
+            .unwrap();
+        assert!(
+            restarted
+                .store
+                .code_mode_journal(fixture.session, parent.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let record = restarted.kernel.proc(instance).unwrap();
+        let entries = restarted.store.entries(&record, None).await.unwrap();
+        assert!(entries.entries.iter().any(|(_, entry)| matches!(&entry.body,
+            octoii_core::EntryBody::Action(octoii_core::ProcAction::ToolCall { summary: Some(summary), .. })
+                if summary.contains("ToolError") && summary.contains("unknown") && summary.contains(&effect))));
+        restarted.shutdown_store().await.unwrap();
     });
 }

@@ -10,7 +10,32 @@ pub(crate) struct ConfigPolicy {
     workspace: Option<PolicyRules>,
 }
 
+#[derive(Clone)]
+pub(crate) struct ApprovedTool {
+    pub(crate) name: String,
+    pub(crate) policy_digest: [u8; 32],
+}
+
+tokio::task_local! {
+    static APPROVED_TOOL: Option<ApprovedTool>;
+}
+
+pub(crate) fn approved_tool() -> Option<ApprovedTool> {
+    APPROVED_TOOL.try_with(Clone::clone).ok().flatten()
+}
+
+pub(crate) async fn with_approved_tool<T>(
+    approval: Option<ApprovedTool>,
+    operation: impl Future<Output = T>,
+) -> T {
+    APPROVED_TOOL.scope(approval, operation).await
+}
+
 impl ConfigPolicy {
+    pub(crate) fn digest(&self) -> Result<[u8; 32]> {
+        let policy = serde_json::to_vec(&(&self.profile, &self.workspace)).map_err(host_error)?;
+        Ok(blake3::derive_key("octoii/v1/tool-policy", &policy))
+    }
     pub(crate) fn new(profile: PolicyRules, workspace: Option<PolicyRules>) -> Self {
         Self { profile, workspace }
     }
@@ -61,6 +86,12 @@ impl ConfigPolicy {
             }
         }
         if approval {
+            if let Some(capability) = approved_tool()
+                && capability.name == name
+                && capability.policy_digest == self.digest()?
+            {
+                return Ok(());
+            }
             return Err(GateError::PolicyApprovalRequired { tool: name.into() }.into());
         }
         Ok(())

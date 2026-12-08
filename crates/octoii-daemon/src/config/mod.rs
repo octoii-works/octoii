@@ -1,6 +1,9 @@
 //! Read-only configuration publication. Files are checked before exchanging a snapshot.
 
+mod actions;
 mod files;
+
+pub(crate) use actions::{ActionOrigin, ActiveActions};
 
 use std::{
     cell::{Cell, RefCell},
@@ -549,6 +552,59 @@ fn parse_checked(raw: &[u8]) -> CheckedResult<OctoiiConfig> {
     })
 }
 
+fn workspace_config(
+    profile: &OctoiiConfig,
+    repo: &OctoiiConfig,
+) -> CheckedResult<(OctoiiConfig, OctoiiConfig)> {
+    let mut config = profile.clone();
+    config.policy = config
+        .policy
+        .restrict(&repo.policy)
+        .map_err(|error| diagnostic(&error.to_string()))?;
+    let mut shortcuts: BTreeMap<_, _> = config
+        .shortcuts
+        .into_iter()
+        .map(|shortcut| (shortcut.chord.clone(), shortcut))
+        .collect();
+    for shortcut in &repo.shortcuts {
+        shortcuts.insert(shortcut.chord.clone(), shortcut.clone());
+    }
+    config.shortcuts = shortcuts.into_values().collect();
+
+    let mut activated = config.clone();
+    activated.mcp.extend(repo.mcp.clone());
+    let mut triggers: BTreeMap<_, _> = activated
+        .triggers
+        .into_iter()
+        .map(|trigger| (trigger.id.clone(), trigger))
+        .collect();
+    for trigger in &repo.triggers {
+        triggers.insert(trigger.id.clone(), trigger.clone());
+    }
+    activated.triggers = triggers.into_values().collect();
+    activated
+        .validate()
+        .map_err(|error| diagnostic(&error.to_string()))?;
+
+    Ok((config, activated))
+}
+
+fn has_actions(config: &OctoiiConfig) -> bool {
+    !config.mcp.is_empty() || !config.triggers.is_empty()
+}
+
+fn approved_workspace(
+    approval: Option<WorkspaceConfigApproval>,
+    scope: &WorkspaceRegistration,
+    digest: [u8; 32],
+) -> bool {
+    approval.is_some_and(|approval| {
+        approval.workspace == scope.id
+            && approval.generation == scope.generation
+            && approval.digest == digest
+    })
+}
+
 fn workspace_snapshot(
     host: HostId,
     profile: &Checked,
@@ -558,47 +614,15 @@ fn workspace_snapshot(
     approve: Option<[u8; 32]>,
 ) -> CheckedResult<Published> {
     let digest = scope_digest(host, profile.digest, repo.digest, scope);
-    let mut config = profile.config.clone();
-    config.policy = config
-        .policy
-        .restrict(&repo.config.policy)
-        .map_err(|error| diagnostic(&error.to_string()))?;
-    let mut shortcuts: BTreeMap<_, _> = config
-        .shortcuts
-        .into_iter()
-        .map(|shortcut| (shortcut.chord.clone(), shortcut))
-        .collect();
-    for shortcut in &repo.config.shortcuts {
-        shortcuts.insert(shortcut.chord.clone(), shortcut.clone());
-    }
-    config.shortcuts = shortcuts.into_values().collect();
-
-    let has_actions = !repo.config.mcp.is_empty() || !repo.config.triggers.is_empty();
+    let (mut config, activated) = workspace_config(&profile.config, &repo.config)?;
+    let has_actions = has_actions(&repo.config);
     if approve.is_some_and(|expected| !has_actions || expected != digest) {
         return Err(diagnostic(
             "workspace configuration review digest changed or has no pending actions",
         ));
     }
-    let allowed = has_actions
-        && (approval.is_some_and(|approval| {
-            approval.workspace == scope.id
-                && approval.generation == scope.generation
-                && approval.digest == digest
-        }) || approve == Some(digest));
-    let mut activated = config.clone();
-    activated.mcp.extend(repo.config.mcp.clone());
-    let mut triggers: BTreeMap<_, _> = activated
-        .triggers
-        .into_iter()
-        .map(|trigger| (trigger.id.clone(), trigger))
-        .collect();
-    for trigger in &repo.config.triggers {
-        triggers.insert(trigger.id.clone(), trigger.clone());
-    }
-    activated.triggers = triggers.into_values().collect();
-    activated
-        .validate()
-        .map_err(|error| diagnostic(&error.to_string()))?;
+    let allowed =
+        has_actions && (approved_workspace(approval, scope, digest) || approve == Some(digest));
 
     let pending = if has_actions && !allowed {
         Some(WorkspaceConfigReview {

@@ -2,11 +2,12 @@
 
 use std::rc::Rc;
 
-use octoii_core::{ArtifactLink, CallerPrincipal, GateError, Operation, ProcHost};
+use octoii_core::{CallerPrincipal, GateError, Operation, ProcHost};
 use octoii_protocol::{
     peer::PeerRequest,
     syscall::{Syscall, SyscallReply},
 };
+use serde_json::Value;
 use tokio::{
     sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
@@ -26,29 +27,28 @@ struct Message {
 }
 
 enum Command {
-    CheckOwner(Reply<()>),
-    Syscall(Box<Syscall>, Reply<SyscallReply>),
-    SaveOutput(String, Reply<ArtifactLink>),
+    RunCode(String, Reply<Value>),
+    Search(String, Reply<Value>),
+    #[cfg(test)]
+    Builtin(String, String, Reply<SyscallReply>),
 }
 
 impl Command {
     fn caller_closed(&self) -> bool {
         match self {
-            Self::CheckOwner(reply) => reply.is_closed(),
-            Self::Syscall(_, reply) => reply.is_closed(),
-            Self::SaveOutput(_, reply) => reply.is_closed(),
+            Self::RunCode(_, reply) | Self::Search(_, reply) => reply.is_closed(),
+            #[cfg(test)]
+            Self::Builtin(_, _, reply) => reply.is_closed(),
         }
     }
 
     fn reject(self, error: DaemonError) {
         match self {
-            Self::CheckOwner(reply) => {
+            Self::RunCode(_, reply) | Self::Search(_, reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::Syscall(_, reply) => {
-                let _ = reply.send(Err(error));
-            }
-            Self::SaveOutput(_, reply) => {
+            #[cfg(test)]
+            Self::Builtin(_, _, reply) => {
                 let _ = reply.send(Err(error));
             }
         }
@@ -70,21 +70,17 @@ impl ExecRouter {
         Self { sender, caller }
     }
 
-    pub(super) fn caller(&self) -> &CallerPrincipal {
-        &self.caller
+    pub(super) async fn execute(&self, code: String) -> Result<Value> {
+        self.send(|reply| Command::RunCode(code, reply)).await
     }
 
-    pub(super) async fn check_owner(&self) -> Result<()> {
-        self.send(Command::CheckOwner).await
+    pub(super) async fn search(&self, query: String) -> Result<Value> {
+        self.send(|reply| Command::Search(query, reply)).await
     }
 
-    pub(super) async fn call(&self, syscall: Syscall) -> Result<SyscallReply> {
-        self.send(|reply| Command::Syscall(Box::new(syscall), reply))
-            .await
-    }
-
-    pub(super) async fn save_output(&self, output: String) -> Result<ArtifactLink> {
-        self.send(|reply| Command::SaveOutput(output, reply)).await
+    #[cfg(test)]
+    pub(super) async fn builtin(&self, name: String, args: String) -> Result<SyscallReply> {
+        self.send(|reply| Command::Builtin(name, args, reply)).await
     }
 
     async fn send<T>(&self, command: impl FnOnce(Reply<T>) -> Command) -> Result<T> {
@@ -149,6 +145,9 @@ async fn serve(
     mut stopping: oneshot::Receiver<()>,
 ) {
     let mut active = JoinSet::new();
+    let mut recovery = JoinSet::new();
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -157,6 +156,11 @@ async fn serve(
                 if let Some(Err(error)) = completed {
                     tracing::warn!(%error, "tool dispatch task stopped");
                 }
+            }
+            _ = recovery.join_next(), if !recovery.is_empty() => {}
+            _ = tick.tick(), if recovery.is_empty() => {
+                let runtime = runtime.clone();
+                recovery.spawn_local(async move { runtime.recover_one_code_mode_session().await });
             }
             request = receiver.recv() => {
                 let Some(Message { caller, command }) = request else { break };
@@ -174,35 +178,35 @@ async fn serve(
     }
     drop(receiver);
     active.shutdown().await;
+    recovery.shutdown().await;
 }
 
 async fn dispatch(runtime: &ProcManager, caller: &CallerPrincipal, command: Command) {
     match command {
-        Command::CheckOwner(reply) => {
-            let _ = reply.send(check_owner(runtime, caller));
+        Command::RunCode(code, reply) => {
+            let _ = reply.send(Box::pin(runtime.execute_code(caller, code)).await);
         }
-        Command::Syscall(request, reply) => {
-            let _ = reply.send(call(runtime, caller, *request).await);
-        }
-        Command::SaveOutput(output, reply) => {
-            let result = async {
-                let state = runtime.state.clone();
-                check_owner(runtime, caller)?;
-                let owner = caller
-                    .proc_claims()
-                    .ok_or(GateError::Unauthorized)?
-                    .instance;
-                let record = state.kernel.proc(owner)?;
-                state.ensure_session_writer(record.session_id)?;
-                state.store.save_tool_artifact(&record, &output).await
-            }
-            .await;
+        Command::Search(query, reply) => {
+            let result = runtime
+                .tool_request(
+                    caller,
+                    octoii_protocol::tools::ToolRequest::Search {
+                        session: None,
+                        query,
+                    },
+                )
+                .await
+                .and_then(|reply| serde_json::from_str(&reply.json).map_err(host_error));
             let _ = reply.send(result);
+        }
+        #[cfg(test)]
+        Command::Builtin(name, args, reply) => {
+            let _ = reply.send(runtime.invoke_builtin(caller, None, &name, &args).await);
         }
     }
 }
 
-fn check_owner(runtime: &ProcManager, caller: &CallerPrincipal) -> Result<()> {
+pub(super) fn check_owner(runtime: &ProcManager, caller: &CallerPrincipal) -> Result<()> {
     let owner = caller
         .proc_claims()
         .ok_or(GateError::Unauthorized)?
@@ -213,7 +217,7 @@ fn check_owner(runtime: &ProcManager, caller: &CallerPrincipal) -> Result<()> {
     Ok(())
 }
 
-async fn call(
+pub(super) async fn call(
     runtime: &ProcManager,
     caller: &CallerPrincipal,
     mut syscall: Syscall,
@@ -256,7 +260,7 @@ mod tests {
     async fn stopped_dispatch_releases_pending_callers() {
         let (sender, mut receiver) = mpsc::channel(1);
         let router = ExecRouter::new(Some(CommandSender(sender)), CallerPrincipal::human_root());
-        let mut pending = Box::pin(router.call(Syscall::SessionList));
+        let mut pending = Box::pin(router.search(String::new()));
         let outstanding = tokio::select! {
             message = receiver.recv() => message.unwrap(),
             _ = &mut pending => panic!("command completed before dispatch"),
@@ -268,7 +272,7 @@ mod tests {
             Err(DaemonError::Gate(GateError::Stopping))
         ));
         assert!(matches!(
-            router.call(Syscall::SessionList).await,
+            router.search(String::new()).await,
             Err(DaemonError::Gate(GateError::Stopping))
         ));
     }

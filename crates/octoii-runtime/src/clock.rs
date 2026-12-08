@@ -57,6 +57,11 @@ impl Default for HostClock {
 }
 
 impl HostClock {
+    /// The runtime timer used for bounded local I/O and idle durations.
+    pub fn monotonic_now(&self) -> Instant {
+        Instant::now()
+    }
+
     pub fn now_ms(&self) -> u64 {
         self.unix_elapsed()
             .as_millis()

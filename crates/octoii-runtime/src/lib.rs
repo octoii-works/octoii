@@ -4,7 +4,8 @@ mod approval;
 mod builtin_model;
 mod clock;
 #[cfg(unix)]
-mod https;
+#[doc(hidden)]
+pub mod https;
 #[cfg(all(unix, feature = "native-storage"))]
 mod hub_transport;
 pub mod lifecycle;

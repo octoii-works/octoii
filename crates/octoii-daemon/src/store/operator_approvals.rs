@@ -62,39 +62,18 @@ impl StateStore {
     ) -> Result<ApprovalTicket> {
         let volume = Volume::Session(claims.session.0);
         let lease = self.volumes.acquire_lease(volume, LEASE_MS).await?;
-        if lease.holder.0 != host.0 {
-            return Err(GateError::Unauthorized.into());
-        }
-        let expires_ms = now_ms
-            .checked_add(REVIEW_TTL_MS)
-            .ok_or(GateError::Expired)?
-            .min(claims.expires_ms);
-        if expires_ms <= now_ms {
-            return Err(GateError::Expired.into());
-        }
-        let text = action.review_text()?;
-        let ticket = ApprovalTicket {
-            id: DispatchId(rand::random()),
-            session: claims.session,
-            volume: self.volumes.volume_id(volume).0,
-            target: claims.instance,
-            approver: host,
-            writer: host,
-            lease_epoch: lease.epoch,
+        let record = self.new_operator_approval(
+            host,
+            claims,
             checkout_generation,
-            expires_ms,
-            input_digest: ApprovalRequest::digest(&text),
-        };
+            action,
+            DispatchId(rand::random()),
+            now_ms,
+            &lease,
+        )?;
+        let ticket = record.review.ticket.clone();
         let key = StoreKey::OperatorApproval(ticket.id.0).encode();
         let view = self.volumes.open_view(volume).await?;
-        let record = OperatorApproval {
-            review: ApprovalRequest {
-                ticket: ticket.clone(),
-                text,
-            },
-            action,
-            receipt: None,
-        };
         self.volumes
             .commit(
                 volume,
@@ -107,6 +86,78 @@ impl StateStore {
             )
             .await?;
         Ok(ticket)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_operator_approval(
+        &self,
+        host: HostId,
+        claims: &ProcClaims,
+        checkout_generation: u64,
+        action: PreparedChange,
+        id: DispatchId,
+        now_ms: u64,
+        lease: &LeaseGuard,
+    ) -> Result<OperatorApproval> {
+        if lease.holder.0 != host.0 {
+            return Err(GateError::Unauthorized.into());
+        }
+        let expires_ms = now_ms
+            .checked_add(REVIEW_TTL_MS)
+            .ok_or(GateError::Expired)?
+            .min(claims.expires_ms);
+        if expires_ms <= now_ms {
+            return Err(GateError::Expired.into());
+        }
+        let text = action.review_text()?;
+        Ok(OperatorApproval {
+            review: ApprovalRequest {
+                ticket: ApprovalTicket {
+                    id,
+                    session: claims.session,
+                    volume: self.volumes.volume_id(Volume::Session(claims.session.0)).0,
+                    target: claims.instance,
+                    approver: host,
+                    writer: host,
+                    lease_epoch: lease.epoch,
+                    checkout_generation,
+                    expires_ms,
+                    input_digest: ApprovalRequest::digest(&text),
+                },
+                text,
+            },
+            action,
+            receipt: None,
+        })
+    }
+
+    pub(super) async fn operator_approval_choice(
+        &self,
+        host: HostId,
+        ticket: &ApprovalTicket,
+        action: &PreparedChange,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalChoice>> {
+        self.operator_effect_lease(host, ticket).await?;
+        let volume = Volume::Session(ticket.session.0);
+        let view = self.volumes.open_view(volume).await?;
+        let key = StoreKey::OperatorApproval(ticket.id.0).encode();
+        let bytes = view.get(&key).await?.ok_or(GateError::Unauthorized)?;
+        let row: OperatorApproval = decode(&bytes)?;
+        if &row.review.ticket != ticket
+            || row.review.text != action.review_text()?
+            || row.review.text != row.action.review_text()?
+            || !row.review.matches_ticket()
+        {
+            return Err(GateError::Unauthorized.into());
+        }
+        if now_ms >= ticket.expires_ms {
+            return Err(GateError::Expired.into());
+        }
+        row.receipt
+            .as_ref()
+            .map(|receipt| ticket.verify(&receipt.signed, now_ms).map_err(host_error))
+            .transpose()
     }
 
     pub(crate) async fn operator_approval(

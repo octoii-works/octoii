@@ -1,3 +1,4 @@
+pub(crate) mod tools;
 use std::{
     env,
     ffi::OsString,
@@ -38,9 +39,11 @@ Use proc attach to follow a terminal. Ctrl+] detaches.
 Use proc approve or proc deny SESSION/TICKET to review and sign a paired-device decision.
 Authorized agents can use peer list and peer status. Peer changes require explicit human approval.
 Use config show, check, or reload to inspect and apply octoii.jsonc.
+Use octoii do TOOL '{{JSON}}' to call a registered tool. For a Session-bound tool, pass --session SESSION.
+Use mcp list and mcp approve to inspect and approve workspace MCP declarations.
 Use proc spawn --profile NAME to load a declared Agent role within the current access and budget.
 Use schedule list and schedule create to manage authorized Session tasks. Periodic Agent tasks need a bounded lifetime and a cadence of at least 60 seconds.
-Use octoii exec --help for CodeMode.
+Use search_tools to discover your authorized catalog, then octoii exec to run bounded CodeMode.
 
 Managed calls use the supplied Proc credential and are checked by the local daemon.",
         env!("CARGO_PKG_VERSION")

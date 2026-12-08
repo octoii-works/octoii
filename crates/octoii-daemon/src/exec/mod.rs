@@ -78,11 +78,13 @@ use {
 };
 
 pub(crate) type Result<T> = std::result::Result<T, DaemonError>;
+mod codemode;
 mod delivery;
 mod dispatch;
 mod exec_exits;
 mod relocate_workspace;
 pub(crate) mod tool_gateway;
+mod tool_registry;
 use tool_gateway::ToolGateway;
 const TOKEN_TTL_MS: u64 = 60 * 60 * 1000;
 pub(crate) const BEARER_ACTIVATION_MS: u64 = 15_000;
@@ -98,6 +100,8 @@ pub(crate) struct ProcManager {
     host_secret: HolderAuthToken,
     pub(crate) operator_signer: ed25519_dalek::SigningKey,
     pub(crate) peers: PeerManager,
+    pub(crate) mcp: crate::mcp::McpTransport,
+    code_mode: codemode::CodeModeRuns,
     pub(crate) socket: PathBuf,
     pub(crate) release_restart: watch::Sender<()>,
     pub(crate) release_install: Mutex<()>,
@@ -338,6 +342,8 @@ impl ProcManager {
             host_secret: host_secret(CredentialKey::host(&directory), credentials.as_ref())?,
             operator_signer: profile.device_signer(),
             peers: PeerManager::new(profile),
+            mcp: crate::mcp::McpTransport::new(profile),
+            code_mode: Default::default(),
             socket,
             release_restart: watch::channel(()).0,
             release_install: Mutex::new(()),
@@ -351,11 +357,7 @@ impl ProcManager {
     }
 
     pub(crate) async fn tool_gateway(&self, principal: CallerPrincipal) -> ToolGateway {
-        let (commands, workers) = {
-            let state = self.state.clone();
-            (state.tool_commands.get(), state.automation.workers.clone())
-        };
-        ToolGateway::new(commands, principal, self.clock.clone(), workers)
+        ToolGateway::new(self.state.tool_commands.get(), principal)
     }
 
     pub(crate) async fn shutdown_store(&self) -> Result<()> {
@@ -774,6 +776,11 @@ pub(crate) enum Start {
     Existing(ExecutorEntrance),
     Fork(ForkDestination),
     SpawnWithPtySnapshots(SessionId),
+    DeclaredSchedule {
+        session: SessionId,
+        binding: crate::store::DeclaredSchedule,
+        proc_id: ProcId,
+    },
 }
 
 impl Start {
@@ -782,6 +789,9 @@ impl Start {
             Self::Existing(entrance) => *entrance,
             Self::Fork(destination) => ExecutorEntrance::Fork(destination.source),
             Self::SpawnWithPtySnapshots(session) => ExecutorEntrance::Spawn(*session),
+            Self::DeclaredSchedule { session, .. } => {
+                ExecutorEntrance::IndependentSchedule(*session)
+            }
         }
     }
 }

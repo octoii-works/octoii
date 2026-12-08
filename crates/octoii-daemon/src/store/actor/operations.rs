@@ -528,9 +528,10 @@ impl StoreActor {
         &self,
         session: SessionId,
         id: DispatchId,
+        owner: Option<ProcInstance>,
     ) -> Result<Option<ScheduleRunStatus>> {
         self.call(move |store| {
-            Box::pin(async move { store.scheduled_dispatch_status(session, id).await })
+            Box::pin(async move { store.scheduled_dispatch_status(session, id, owner).await })
         })
         .await
     }

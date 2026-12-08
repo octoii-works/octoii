@@ -35,12 +35,8 @@ struct Execute {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Secret {
-    label: String,
-    purpose: String,
-    consumer: String,
-    #[serde(default)]
-    mode: String,
+struct Search {
+    query: String,
 }
 
 pub(super) async fn serve(client: OctoiiClient) -> crate::Result<()> {
@@ -121,24 +117,21 @@ async fn call(client: &OctoiiClient, id: Value, params: Value) -> Value {
                 Ok(_) => return failure(id, -32603, "Invalid Proc tool response"),
             }
         }
-        "octoii_request_secret" => {
-            let Ok(Secret {
-                label,
-                purpose,
-                consumer,
-                mode,
-            }) = serde_json::from_value::<Secret>(call.arguments)
-            else {
-                return failure(id, -32602, "Invalid secret request");
+        "octoii_search_tools" => {
+            let Ok(args) = serde_json::from_value::<Search>(call.arguments) else {
+                return failure(id, -32602, "Invalid tool arguments");
             };
-            if label.is_empty()
-                || purpose.is_empty()
-                || consumer.is_empty()
-                || !matches!(mode.as_str(), "" | "authorize_existing" | "collect_new")
+            match client
+                .tool(octoii_protocol::tools::ToolRequest::Search {
+                    session: None,
+                    query: args.query,
+                })
+                .await
             {
-                return failure(id, -32602, "Invalid secret request");
+                Ok(result) => serde_json::from_str(&result.json)
+                    .map_err(|_| "Invalid Proc tool response".into()),
+                Err(error) => Err(error.to_string()),
             }
-            Err("This Proc has no registered vault consumer".into())
         }
         _ => return failure(id, -32602, "Unknown tool"),
     };
@@ -153,7 +146,7 @@ async fn call(client: &OctoiiClient, id: Value, params: Value) -> Value {
 fn schemas() -> Value {
     json!({"tools":[
         {"name":"octoii_execute","description":"Execute bounded CodeMode in the current Proc.","inputSchema":{"type":"object","properties":{"code":{"type":"string"}},"required":["code"],"additionalProperties":false}},
-        {"name":"octoii_request_secret","description":"Request a one-use reference to a vault credential, or ask the user to enter a new credential securely. Use the exact consumer string from an eligible HTTPS tool description.","inputSchema":{"type":"object","properties":{"label":{"type":"string","description":"Vault key"},"purpose":{"type":"string","description":"Purpose approved for this use"},"consumer":{"type":"string","description":"Exact registered tool and HTTPS endpoint from its description"},"mode":{"type":"string","enum":["authorize_existing","collect_new"],"default":"authorize_existing"}},"required":["label","purpose","consumer"],"additionalProperties":false}}
+        {"name":"octoii_search_tools","description":"Find authorized tools and their input schemas for CodeMode.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}}
     ]})
 }
 

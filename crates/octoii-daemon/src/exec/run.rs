@@ -1,5 +1,6 @@
 //! Structured driver admission, context and dispatch reservations.
 use super::{attachments::RunAttachments, *};
+use crate::automation::schedule::ScheduledInputMode;
 use octoii_core::ProviderBinding;
 
 impl ExecContext {
@@ -48,8 +49,14 @@ impl ExecContext {
         now_ms: u64,
         fresh: bool,
     ) -> Result<()> {
-        self.start_queued_run(instance, text, now_ms, None, fresh)
-            .await
+        self.start_queued_run(
+            instance,
+            text,
+            now_ms,
+            None,
+            ScheduledInputMode::Plain { fresh },
+        )
+        .await
     }
 
     pub(super) async fn start_queued_run(
@@ -58,9 +65,9 @@ impl ExecContext {
         text: &str,
         now_ms: u64,
         delivery: Option<&octoii_storage::OutboxMessage>,
-        fresh: bool,
+        mode: ScheduledInputMode,
     ) -> Result<()> {
-        self.start_run(instance, text, now_ms, delivery, fresh, None)
+        self.start_run(instance, text, now_ms, delivery, mode, None)
             .await
     }
 
@@ -71,8 +78,15 @@ impl ExecContext {
         now_ms: u64,
         attachments: Arc<RunAttachments>,
     ) -> Result<()> {
-        self.start_run(instance, text, now_ms, None, false, Some(attachments))
-            .await
+        self.start_run(
+            instance,
+            text,
+            now_ms,
+            None,
+            ScheduledInputMode::Plain { fresh: false },
+            Some(attachments),
+        )
+        .await
     }
 
     async fn start_run(
@@ -81,9 +95,10 @@ impl ExecContext {
         text: &str,
         now_ms: u64,
         delivery: Option<&octoii_storage::OutboxMessage>,
-        fresh: bool,
+        mode: ScheduledInputMode,
         attachments: Option<Arc<RunAttachments>>,
     ) -> Result<()> {
+        let fresh = matches!(mode, ScheduledInputMode::Plain { fresh: true });
         self.ensure_session_writer(self.kernel.proc(instance)?.session_id)?;
         if text.len() > drivers::MAX_PROMPT_BYTES {
             return Err(GateError::InvalidRequest("prompt exceeds the input budget".into()).into());
@@ -176,6 +191,27 @@ impl ExecContext {
                 return Err(error);
             }
         };
+        if matches!(mode, ScheduledInputMode::Declared)
+            && let Err(error) = self
+                .recheck_declared_prompt(session_id, instance, dispatch.id)
+                .await
+        {
+            if let Err(cleanup) = store
+                .finish_dispatch(&record, &dispatch, NoticeKind::Expired, &[])
+                .await
+            {
+                self.session_health.failed(session_id, &cleanup, now_ms);
+                self.local_outcomes.insert(
+                    instance,
+                    health::LocalOutcome {
+                        session: session_id,
+                        status: ProcState::Idle,
+                        reconcile: true,
+                    },
+                );
+            }
+            return Err(error);
+        }
         if self.kernel.proc(instance)? != record || self.kernel.is_stopping(instance) {
             return Err(GateError::StaleInstance.into());
         }
@@ -196,8 +232,6 @@ impl ExecContext {
                 self.kernel
                     .proc_claims(instance, now_ms.saturating_add(5 * 60 * 1000))?,
             ),
-            self.clock.clone(),
-            self.automation.workers.clone(),
         );
         drop(reservation);
         if let Err(error) = self.transition(instance, ProcState::Running, now_ms).await {

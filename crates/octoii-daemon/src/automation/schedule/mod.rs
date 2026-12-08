@@ -23,10 +23,16 @@ use octoii_storage::{WriteOp, keys::StoreKey};
 
 use crate::store::{ActiveScheduleRun, QueuedInput, ScheduledInput, StoredSchedule};
 
+mod declared;
 mod effects;
 mod runner;
 
 const WEBHOOK_WINDOW_LIMIT: usize = 256;
+
+pub(crate) enum ScheduledInputMode {
+    Plain { fresh: bool },
+    Declared,
+}
 
 impl ProcManager {
     pub(crate) async fn tick_automation(&self) {
@@ -106,11 +112,21 @@ impl ExecContext {
                     .authorize(principal, Operation::ReadSession(session), now)
                     .is_ok()
                 {
-                    visible.extend(
-                        rows.into_iter()
-                            .filter(|row| self.owns_schedule(principal, row))
-                            .map(|row| row.view),
-                    );
+                    for row in rows {
+                        if self.owns_schedule(principal, &row)
+                            && self.check_declaration(&row).await.is_ok()
+                            && self
+                                .kernel
+                                .authorize(
+                                    principal,
+                                    Operation::ReadSession(session),
+                                    self.clock.now_ms().max(now),
+                                )
+                                .is_ok()
+                        {
+                            visible.push(row.view);
+                        }
+                    }
                 }
             }
             return Ok(SyscallReply::Schedule(ScheduleReply::List(visible)));
@@ -118,6 +134,16 @@ impl ExecContext {
         self.ensure_writer()?;
         let result = match request {
             ScheduleRequest::Create { schedule } => {
+                if matches!(
+                    schedule.trigger,
+                    Trigger::Event(
+                        ScheduleEvent::SessionIdle
+                            | ScheduleEvent::AnyProcDone
+                            | ScheduleEvent::AnyProcBlocked
+                    )
+                ) {
+                    return Err(GateError::Unauthorized.into());
+                }
                 let mut row = self.new_schedule(principal, schedule, now_ms)?;
                 self.check_schedule_policy(Some(row.view.schedule.session))
                     .await?;
@@ -136,6 +162,9 @@ impl ExecContext {
                     return Err(GateError::StaleWorkspace.into());
                 }
                 if let Some(existing) = existing {
+                    if existing.declaration.is_some() {
+                        return Err(GateError::Unauthorized.into());
+                    }
                     row = existing;
                 } else {
                     self.commit_schedule(None, Some(&row), Vec::new(), Some(notice(&row, None)))
@@ -273,6 +302,9 @@ impl ExecContext {
             queued: None,
             event_watermark: None,
             webhook_nonces: Vec::new(),
+            declaration: None,
+            scoped_event: None,
+            last_spawned: None,
         })
     }
 
@@ -337,7 +369,7 @@ impl ExecContext {
 
 impl ExecContext {
     async fn read_schedule(
-        &mut self,
+        &self,
         session: SessionId,
         id: ScheduleId,
     ) -> Result<Option<StoredSchedule>> {
@@ -346,12 +378,13 @@ impl ExecContext {
     }
 
     async fn dispatch_status(
-        &mut self,
+        &self,
         session: SessionId,
         id: DispatchId,
+        owner: Option<ProcInstance>,
     ) -> Result<Option<ScheduleRunStatus>> {
         let store = self.store.clone();
-        store.scheduled_dispatch_status(session, id).await
+        store.scheduled_dispatch_status(session, id, owner).await
     }
 
     async fn manage_schedule(
@@ -376,6 +409,9 @@ impl ExecContext {
             return Err(GateError::Unauthorized.into());
         }
         self.ensure_session_writer(session)?;
+        if row.declaration.is_some() {
+            return Err(GateError::Unauthorized.into());
+        }
         if self
             .automation
             .active_schedules
@@ -419,6 +455,7 @@ impl ExecContext {
         }
         webhook.verify(signer, now)?;
         self.check_schedule_policy(Some(webhook.session)).await?;
+        self.check_declaration(&previous).await?;
         self.kernel.authorize(
             principal,
             Operation::ReadSession(webhook.session),
@@ -529,6 +566,7 @@ impl ExecContext {
         manual: bool,
     ) -> Result<StoredSchedule> {
         let coordinate = (row.view.schedule.session, row.view.schedule.id);
+        self.check_declaration(&row).await?;
         self.ensure_session_writer(coordinate.0)?;
         let schedule = &row.view.schedule;
         let policy = schedule.policy;
@@ -641,12 +679,13 @@ impl ExecContext {
                         run,
                         proc: Some(target),
                         manual,
+                        prompt_queued: false,
                     });
                     remember(&mut row, run);
                     let alarm = wake_alarm(&row, target, message, now, run.id)?;
                     let key = StoreKey::Alarm(run.id.0).encode();
                     let reference = StoreKey::ScheduleDelivery(run.id.0).encode();
-                    let scheduled = ScheduledInput {
+                    let scheduled = ScheduledInput::Wake {
                         id: row.view.schedule.id,
                         fresh,
                     };
@@ -673,6 +712,9 @@ impl ExecContext {
                     )
                     .await?;
                     return Ok(row);
+                }
+                ScheduleTarget::Spawn { .. } if row.declaration.is_some() => {
+                    return self.queue_declared_spawn(previous, row, run, now).await;
                 }
                 ScheduleTarget::Spawn { spec } => {
                     row = self
@@ -715,6 +757,7 @@ impl ExecContext {
             run,
             proc: None,
             manual,
+            prompt_queued: false,
         });
         remember(&mut row, run);
         self.commit_schedule(Some(&previous), Some(&row), Vec::new(), None)
@@ -775,8 +818,11 @@ impl ExecContext {
     async fn poll_schedules(&mut self, session: SessionId, now: u64) -> Result<()> {
         self.ensure_session_writer(session)?;
         let store = self.store.session(session);
-        let rows = store.schedules().await?;
+        let mut rows = store.schedules().await?;
         self.ensure_session_writer(session)?;
+        if let Err(error) = self.reconcile_declarations(session, now, &mut rows).await {
+            tracing::debug!(%error, "Session trigger declarations could not be reconciled");
+        }
         for row in rows {
             if !self
                 .automation
@@ -798,10 +844,27 @@ impl ExecContext {
             (prior.view.schedule.session, prior.view.schedule.id),
         )?;
         if let Some(active) = prior.active {
+            let mut writes = Vec::new();
             let status = match &prior.view.schedule.target {
+                ScheduleTarget::Spawn { .. }
+                    if prior.declaration.is_some()
+                        && active.run.status == ScheduleRunStatus::Queued =>
+                {
+                    ScheduleRunStatus::Queued
+                }
+                ScheduleTarget::Spawn { spec } if prior.declaration.is_some() => {
+                    if let Some((status, prompt_writes)) =
+                        self.reconcile_declared_run(&prior, active, spec).await?
+                    {
+                        writes = prompt_writes;
+                        status
+                    } else {
+                        return Ok(());
+                    }
+                }
                 ScheduleTarget::Wake { .. } => {
                     let status = self
-                        .dispatch_status(prior.view.schedule.session, active.run.id)
+                        .dispatch_status(prior.view.schedule.session, active.run.id, active.proc)
                         .await?;
                     if status.is_none() && !self.can_dispatch_schedule(&prior, active, now).await? {
                         let mut next = prior.clone();
@@ -848,12 +911,15 @@ impl ExecContext {
                 self.commit_schedule(
                     Some(&prior),
                     Some(&next),
-                    Vec::new(),
+                    writes,
                     visible.then(|| notice(&next, Some(run))),
                 )
                 .await?;
                 prior = next;
             }
+        }
+        if self.check_declaration(&prior).await.is_err() {
+            return Ok(());
         }
         let mut next = prior.clone();
         let policy = next.view.schedule.policy;
@@ -898,17 +964,39 @@ impl ExecContext {
             }
             return Ok(());
         }
+        if let Some((cursor, at)) = self.observe_scoped_event(&prior, now)? {
+            if prior.scoped_event.as_ref() != Some(&cursor) {
+                next.scoped_event = Some(cursor);
+                self.advance_schedule_event(prior, next, at, now).await?;
+            }
+            return Ok(());
+        }
         let event = self.schedule_event_time(&prior, now)?;
         let watermark = event.map(|(digest, _)| digest);
         if watermark != prior.event_watermark {
             next.event_watermark = watermark;
-            if let Some((_, at)) = event {
-                self.fire_reserved_schedule(prior, next, at, now, false)
-                    .await?;
-            } else {
-                self.commit_schedule(Some(&prior), Some(&next), Vec::new(), None)
-                    .await?;
-            }
+            self.advance_schedule_event(prior, next, event.map(|(_, at)| at), now)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn advance_schedule_event(
+        &mut self,
+        prior: StoredSchedule,
+        next: StoredSchedule,
+        at: Option<u64>,
+        now: u64,
+    ) -> Result<()> {
+        let schedule = &next.view.schedule;
+        if let Some(at) = at.filter(|at| {
+            next.declaration.is_none() || schedule.trigger.should_fire(*at, now, schedule.policy)
+        }) {
+            self.fire_reserved_schedule(prior, next, at, now, false)
+                .await?;
+        } else {
+            self.commit_schedule(Some(&prior), Some(&next), Vec::new(), None)
+                .await?;
         }
         Ok(())
     }
@@ -949,6 +1037,11 @@ impl ExecContext {
         now: u64,
     ) -> Result<bool> {
         let schedule = &row.view.schedule;
+        match self.check_declaration(row).await {
+            Ok(()) => {}
+            Err(DaemonError::Gate(_)) => return Ok(false),
+            Err(error) => return Err(error),
+        }
         let current = self.read_schedule(schedule.session, schedule.id).await?;
         let now = now.max(self.clock.now_ms());
         Ok(current.as_ref() == Some(row)
@@ -961,18 +1054,23 @@ impl ExecContext {
             && self.schedule_principal(row, now).is_ok())
     }
 
-    pub(crate) async fn scheduled_input_fresh(
+    pub(crate) async fn scheduled_input_mode(
         &mut self,
         session: SessionId,
         id: DispatchId,
         input: &QueuedInput,
         now: u64,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<ScheduledInputMode>> {
         let store = self.store.clone();
         let Some(scheduled) = store.schedule_delivery(session, id).await? else {
-            return Ok(Some(false));
+            return Ok(Some(ScheduledInputMode::Plain { fresh: false }));
         };
-        let Some(row) = self.read_schedule(session, scheduled.id).await? else {
+        let (schedule, fresh, digest) = match scheduled {
+            ScheduledInput::Wake { id, fresh } => (id, fresh, None),
+            ScheduledInput::TriggerPrompt { id, digest } => (id, false, Some(digest)),
+            ScheduledInput::Spawn { .. } => return Ok(None),
+        };
+        let Some(row) = self.read_schedule(session, schedule).await? else {
             return Ok(None);
         };
         let Some(active) = row
@@ -981,10 +1079,24 @@ impl ExecContext {
         else {
             return Ok(None);
         };
+        if let Some(digest) = digest
+            && (!active.prompt_queued
+                || row
+                    .declaration
+                    .as_ref()
+                    .is_none_or(|binding| binding.digest != digest)
+                || !matches!(&row.view.schedule.target, ScheduleTarget::Spawn { spec } if spec.initial_input == input.text))
+        {
+            return Ok(None);
+        }
         Ok(self
             .can_dispatch_schedule(&row, active, now)
             .await?
-            .then_some(scheduled.fresh))
+            .then_some(if digest.is_some() {
+                ScheduledInputMode::Declared
+            } else {
+                ScheduledInputMode::Plain { fresh }
+            }))
     }
 
     async fn cancel_unstarted_schedule(
@@ -996,7 +1108,7 @@ impl ExecContext {
             .active
             .filter(|active| active.run.status == ScheduleRunStatus::Queued)
             && let Some(status) = self
-                .dispatch_status(row.view.schedule.session, active.run.id)
+                .dispatch_status(row.view.schedule.session, active.run.id, active.proc)
                 .await?
         {
             active.run.status = status;

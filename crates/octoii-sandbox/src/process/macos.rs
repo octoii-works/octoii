@@ -17,15 +17,13 @@ use super::{PlatformSandbox, ProcessSnapshot, check, observe_exit, owned_file};
 
 pub(super) enum Isolation {
     None,
-    Seatbelt {
-        directory: Option<SeatbeltDirectory>,
-    },
+    Seatbelt { directories: Vec<SeatbeltDirectory> },
 }
 
 impl Isolation {
     pub(super) fn apply(&self) -> io::Result<()> {
-        if let Self::Seatbelt { directory } = self {
-            if let Some(directory) = directory {
+        if let Self::Seatbelt { directories } = self {
+            for directory in directories {
                 directory.verify_path()?;
             }
             mark_close_on_exec()?;
@@ -86,11 +84,75 @@ pub(super) fn prepare(
             // the command. A profile failure exits without running it.
             let mut command = Command::new(LAUNCHER);
             command.args(["-p", profile, "--"]).arg(program);
-            Ok((command, Isolation::Seatbelt { directory }))
+            Ok((
+                command,
+                Isolation::Seatbelt {
+                    directories: directory.into_iter().collect(),
+                },
+            ))
         }
         PlatformSandbox::Linux { .. } => Err(SandboxError::Unsupported("Linux sandbox on macOS")),
         PlatformSandbox::Workspace { .. } => unreachable!("workspace policy was materialized"),
     }
+}
+
+pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolation)> {
+    let mut directories = vec![SeatbeltDirectory::from_cwd(
+        &spec.scratch,
+        &spec.scratch_directory,
+    )?];
+    let scratch = profile_path(&spec.scratch)?;
+    let program = profile_path(&spec.program)?;
+    let mut workspace_rules = String::new();
+    if let Some(workspace) = &spec.workspace {
+        directories.push(SeatbeltDirectory::from_cwd(
+            &workspace.root,
+            &workspace.directory,
+        )?);
+        let workspace_path = profile_path(&workspace.root)?;
+        workspace_rules = format!(
+            r#"
+(allow file-read-metadata file-test-existence (path-ancestors "{workspace_path}"))
+(allow file-read* file-map-executable process-exec (subpath "{workspace_path}"))
+"#
+        );
+        if workspace.writable {
+            let rule = format!(r#"(allow file-write* (subpath "{workspace_path}"))"#);
+            workspace_rules.push_str(&rule);
+        }
+    }
+    let network_rules = if spec.network {
+        r#"(allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
+(allow mach-lookup (global-name "com.apple.mDNSResponder"))"#
+    } else {
+        "(deny network*)"
+    };
+    let profile = format!(
+        r#"(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow sysctl-read)
+(allow process-info* (target self))
+(allow process-fork)
+(allow process-exec file-map-executable (subpath "/bin") (subpath "/usr/bin")
+    (subpath "/usr/lib") (subpath "/System/Library") (subpath "{scratch}") (literal "{program}"))
+(allow file-read* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
+    (subpath "/System/Library") (literal "/private/var/select/sh")
+    (literal "/dev/null") (literal "/dev/urandom") (subpath "{scratch}") (literal "{program}"))
+(allow file-read-metadata file-test-existence (path-ancestors "{scratch}") (path-ancestors "{program}"))
+(allow file-write* (literal "/dev/null") (subpath "{scratch}"))
+{network_rules}
+{workspace_rules}
+"#
+    );
+    let (command, _) = prepare(
+        spec.program.clone(),
+        &BTreeMap::new(),
+        &PlatformSandbox::Seatbelt { profile },
+        None,
+        None,
+    )?;
+    Ok((command, Isolation::Seatbelt { directories }))
 }
 
 pub(super) struct SeatbeltDirectory {
@@ -143,14 +205,18 @@ impl SeatbeltDirectory {
     }
 }
 
-fn workspace_profile(root: &Path, tty: Option<&File>) -> Result<String> {
-    let root = root
+fn profile_path(path: &Path) -> Result<String> {
+    let path = path
         .to_str()
         .filter(|path| !path.chars().any(char::is_control))
         .ok_or(SandboxError::Invalid(
             "unsupported workspace path for Seatbelt",
         ))?;
-    let root = root.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(path.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn workspace_profile(root: &Path, tty: Option<&File>) -> Result<String> {
+    let root = profile_path(root)?;
     let terminal_rule = tty
         .map(terminal_ioctl_rule)
         .transpose()?

@@ -67,6 +67,12 @@ enum Command {
     /// Inspect and reload the read-only declaration in octoii.jsonc.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Config(commands::config::ConfigArgs),
+    /// Run an authorized tool from the resident catalog.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Do(commands::tools::DoArgs),
+    /// Inspect and approve external MCP configuration and set transport credentials.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Mcp(commands::tools::McpArgs),
     /// Run and inspect Agent-OS processes.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     Proc(commands::proc::ProcArgs),
@@ -153,6 +159,10 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Preferences(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Config(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Do(args) => args.run(&directory).await,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        Command::Mcp(args) => args.run(&directory).await,
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         Command::Session(args) => args.run(&directory).await,
     }

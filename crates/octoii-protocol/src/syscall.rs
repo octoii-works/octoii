@@ -250,6 +250,7 @@ pub enum Syscall {
         request: super::settings::SettingsRequest,
     },
     Config(ConfigRequest),
+    Tool(crate::tools::ToolRequest),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -293,4 +294,5 @@ pub enum SyscallReply {
     Peer(super::peer::PeerReply),
     Settings(Box<super::settings::SettingsReply>),
     Config(Box<ConfigSnapshot>),
+    Tool(crate::tools::ToolResponse),
 }

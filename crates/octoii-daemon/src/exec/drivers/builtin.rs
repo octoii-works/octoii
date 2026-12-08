@@ -126,7 +126,7 @@ impl BuiltinSession {
                 response = self.model.complete_with_files(
                     "You are Octoii, a local-first personal assistant.".into(),
                     messages.clone(),
-                    vec![tool_gateway::declaration()],
+                    tool_gateway::declarations(),
                     files.clone(),
                     |kind, text| {
                         let id = match kind {
@@ -180,24 +180,49 @@ impl BuiltinSession {
                 if *cancel.borrow() {
                     return NoticeKind::Cancelled;
                 }
-                let result = if call.name == "execute"
-                    && call
-                        .arguments
-                        .as_object()
-                        .is_some_and(|args| args.len() == 1)
-                    && let Some(code) = call
-                        .arguments
-                        .get("code")
-                        .and_then(serde_json::Value::as_str)
-                {
-                    gateway
-                        .execute(code)
-                        .await
-                        .map(|value| value.to_string())
-                        .map_err(|error| error.to_string())
-                } else {
-                    Err("Tool unavailable or arguments invalid".into())
+                let result = match call.name.as_str() {
+                    "execute"
+                        if call
+                            .arguments
+                            .as_object()
+                            .is_some_and(|args| args.len() == 1) =>
+                    {
+                        match call
+                            .arguments
+                            .get("code")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some(code) => gateway
+                                .execute(code)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Err("Tool arguments invalid".into()),
+                        }
+                    }
+                    "search_tools"
+                        if call
+                            .arguments
+                            .as_object()
+                            .is_some_and(|args| args.len() == 1) =>
+                    {
+                        match call
+                            .arguments
+                            .get("query")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            Some(query) => gateway
+                                .search(query)
+                                .await
+                                .map_err(|error| error.to_string()),
+                            None => Err("Tool arguments invalid".into()),
+                        }
+                    }
+                    _ => Err("Tool unavailable or arguments invalid".into()),
                 };
+                let suspended = result
+                    .as_ref()
+                    .is_ok_and(|value| value["status"] == "suspended");
+                let result = result.map(|value| value.to_string());
                 let is_error = result.is_err();
                 let state = if is_error {
                     ExecState::Failed
@@ -207,7 +232,7 @@ impl BuiltinSession {
                 live.emit(run.replace(
                     EntryId(format!("tool/{round}/{index}")),
                     EntryBody::Action(ProcAction::ToolCall {
-                        name: "execute".into(),
+                        name: call.name.clone(),
                         state,
                         summary: None,
                     }),
@@ -217,6 +242,9 @@ impl BuiltinSession {
                     output: vec![InputContent::text(result.unwrap_or_else(|error| error))],
                     is_error,
                 });
+                if suspended {
+                    return NoticeKind::NeedsHandoff;
+                }
             }
         }
         NoticeKind::NeedsHandoff

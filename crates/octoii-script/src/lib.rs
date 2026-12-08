@@ -112,8 +112,31 @@ pub struct Script<'a> {
 
 /// A stable allocation gives C a thin pointer to the Rust trait object.
 #[derive(Debug)]
-struct SearchBinding<'a> {
-    search: &'a dyn Search,
+enum SearchBinding<'a> {
+    Borrowed(&'a dyn Search),
+    Owned(Box<dyn Search>),
+}
+
+impl SearchBinding<'_> {
+    fn search(&self) -> &dyn Search {
+        match self {
+            Self::Borrowed(search) => *search,
+            Self::Owned(search) => search.as_ref(),
+        }
+    }
+}
+
+impl Script<'static> {
+    /// Start a script with a search snapshot owned by the VM.
+    #[must_use]
+    pub fn start_with_search(
+        source: &str,
+        host: &Host<'_>,
+        search: Box<dyn Search>,
+        time_ms: i64,
+    ) -> (Self, Progress) {
+        Self::start_bound(source, host, Some(SearchBinding::Owned(search)), time_ms)
+    }
 }
 
 impl<'a> Script<'a> {
@@ -123,6 +146,20 @@ impl<'a> Script<'a> {
     /// Initialization that exceeds the memory budget returns a thrown memory error.
     #[must_use]
     pub fn start(source: &str, host: &Host<'a>, time_ms: i64) -> (Self, Progress) {
+        Self::start_bound(
+            source,
+            host,
+            host.search.map(SearchBinding::Borrowed),
+            time_ms,
+        )
+    }
+
+    fn start_bound(
+        source: &str,
+        host: &Host<'_>,
+        search: Option<SearchBinding<'a>>,
+        time_ms: i64,
+    ) -> (Self, Progress) {
         if host.limits.memory_max == 0 {
             return Self::failed(out_of_memory());
         }
@@ -131,7 +168,7 @@ impl<'a> Script<'a> {
             .iter()
             .map(|function| engine::Name::of(function))
             .collect();
-        let search = host.search.map(|search| Box::new(SearchBinding { search }));
+        let search = search.map(Box::new);
         let binding = search
             .as_deref()
             .map_or(ptr::null(), |binding| ptr::from_ref(binding).cast());
@@ -398,7 +435,7 @@ unsafe extern "C" fn search_host(
     to: *mut c_void,
 ) -> engine::SearchStatus {
     // SAFETY: the script holds the binding until the engine is freed, and the engine holds the query for this call.
-    let search = unsafe { &*binding.cast::<SearchBinding<'_>>() }.search;
+    let search = unsafe { &*binding.cast::<SearchBinding<'_>>() }.search();
     // SAFETY: QuickJS gave the engine a non-null string of this length, which it has yet to free.
     let bytes = unsafe { std::slice::from_raw_parts(query.cast::<u8>(), query_len) };
     let Ok(query) = std::str::from_utf8(bytes) else {

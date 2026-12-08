@@ -1,0 +1,272 @@
+//! Native MCP child setup. Only the exact child image receives credentials.
+
+use std::{
+    collections::BTreeMap,
+    ffi::{CString, c_char},
+    fs::File,
+    io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    ptr,
+};
+
+use zeroize::Zeroizing;
+
+use super::{LocalProcess, check, platform, prepare_child};
+use crate::{Result, SandboxError};
+
+const MAX_ARGS: usize = 136;
+const MAX_ENV: usize = 68;
+
+const PATH: &str = "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin";
+
+pub struct McpWorkspace {
+    pub root: PathBuf,
+    pub directory: File,
+    pub writable: bool,
+}
+
+pub struct McpCommand {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub credentials: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    pub scratch: PathBuf,
+    pub scratch_directory: File,
+    pub workspace: Option<McpWorkspace>,
+    pub network: bool,
+}
+
+pub struct McpPipes {
+    pub child: LocalProcess,
+    pub stdout: std::process::ChildStdout,
+    pub stdin: std::process::ChildStdin,
+}
+
+impl McpCommand {
+    pub fn resolve_program(program: &str) -> Result<PathBuf> {
+        let candidate = Path::new(program);
+        let executable = |path: &Path| {
+            path.canonicalize().ok().filter(|path| {
+                path.metadata()
+                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
+            })
+        };
+        let resolved = if candidate.is_absolute() {
+            executable(candidate)
+        } else if !program.contains('/') && !matches!(program, "" | "." | "..") {
+            PATH.split(':')
+                .find_map(|dir| executable(&Path::new(dir).join(candidate)))
+        } else {
+            None
+        };
+        resolved.ok_or(SandboxError::Invalid(
+            "MCP executable not found in the fixed path",
+        ))
+    }
+
+    pub fn spawn(self) -> Result<McpPipes> {
+        validate_directory(&self.scratch, &self.scratch_directory)?;
+        if let Some(workspace) = &self.workspace {
+            validate_directory(&workspace.root, &workspace.directory)?;
+        }
+        if !self.program.is_absolute() || !self.program.is_file() {
+            return Err(SandboxError::Invalid("MCP requires an absolute executable"));
+        }
+        let (mut command, isolation) = platform::prepare_mcp(&self)?;
+        command.args(&self.args).env_clear();
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let image = ExecImage::new(&command, &self.scratch, self.credentials)?;
+        let cwd = match self.workspace {
+            Some(workspace) => workspace.directory,
+            None => self.scratch_directory,
+        };
+        // SAFETY: this hook issues a single syscall. Run it before isolation
+        // so the existing sandbox syscall profile needs no additional grants.
+        unsafe { command.pre_exec(disable_core_dumps) };
+        prepare_child(&mut command, isolation, Some(cwd), false)?;
+        // SAFETY: the closure uses bounded stack arrays and issues only system calls
+        // with already allocated arguments. Successful execve never returns.
+        unsafe {
+            command.pre_exec(move || image.exec());
+        }
+        let mut child = LocalProcess::spawn(command, None)?;
+        let stdout = child.child.stdout.take().expect("piped MCP stdout");
+        let stdin = child.child.stdin.take().expect("piped MCP stdin");
+        Ok(McpPipes {
+            child,
+            stdout,
+            stdin,
+        })
+    }
+}
+
+fn validate_directory(path: &Path, directory: &File) -> Result<()> {
+    let current = path.symlink_metadata()?;
+    let opened = directory.metadata()?;
+    if !path.is_absolute()
+        || !current.is_dir()
+        || !opened.is_dir()
+        || (current.dev(), current.ino()) != (opened.dev(), opened.ino())
+        || path.canonicalize()? != path
+    {
+        return Err(SandboxError::Invalid("MCP directory identity changed"));
+    }
+    Ok(())
+}
+
+struct ExecImage {
+    program: CString,
+    argv: Vec<CString>,
+    env: Vec<Zeroizing<Vec<u8>>>,
+}
+
+impl ExecImage {
+    fn new(
+        command: &Command,
+        scratch: &Path,
+        credentials: BTreeMap<String, Zeroizing<Vec<u8>>>,
+    ) -> Result<Self> {
+        let invalid = |_| SandboxError::Invalid("invalid MCP process argument");
+        let program = CString::new(command.get_program().as_bytes()).map_err(invalid)?;
+        let argv = std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|argument| CString::new(argument.as_bytes()).map_err(invalid))
+            .collect::<Result<Vec<_>>>()?;
+        if argv.len() > MAX_ARGS || credentials.len() + 3 > MAX_ENV {
+            return Err(SandboxError::Overflow);
+        }
+        let mut env = Vec::with_capacity(credentials.len() + 3);
+        env.push(variable("PATH", PATH.as_bytes())?);
+        env.push(variable("HOME", scratch.as_os_str().as_bytes())?);
+        env.push(variable("TMPDIR", scratch.as_os_str().as_bytes())?);
+        for (key, secret) in credentials {
+            if reserved(&key) {
+                return Err(SandboxError::Invalid("reserved MCP environment name"));
+            }
+            env.push(variable(&key, &secret)?);
+        }
+        Ok(Self { program, argv, env })
+    }
+
+    fn exec(&self) -> io::Result<()> {
+        let mut argv = [ptr::null::<c_char>(); MAX_ARGS + 1];
+        let mut envp = [ptr::null::<c_char>(); MAX_ENV + 1];
+        for (pointer, value) in argv.iter_mut().zip(&self.argv) {
+            *pointer = value.as_ptr();
+        }
+        for (pointer, value) in envp.iter_mut().zip(&self.env) {
+            *pointer = value.as_ptr().cast();
+        }
+        // SAFETY: the image owns all NUL-terminated strings and the pointer arrays are terminated.
+        unsafe {
+            check(libc::execve(
+                self.program.as_ptr(),
+                argv.as_ptr(),
+                envp.as_ptr(),
+            ))
+        }
+    }
+}
+
+fn disable_core_dumps() -> io::Result<()> {
+    let limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit reads the initialized limit from the stack.
+    unsafe { check(libc::setrlimit(libc::RLIMIT_CORE, &limit)) }
+}
+
+fn variable(key: &str, value: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        || value.contains(&0)
+    {
+        return Err(SandboxError::Invalid("invalid MCP environment value"));
+    }
+    let mut entry = Zeroizing::new(Vec::with_capacity(key.len() + value.len() + 2));
+    entry.extend_from_slice(key.as_bytes());
+    entry.push(b'=');
+    entry.extend_from_slice(value);
+    entry.push(0);
+    Ok(entry)
+}
+
+fn reserved(key: &str) -> bool {
+    matches!(
+        key,
+        "HOME" | "PATH" | "PWD" | "TMP" | "TEMP" | "TMPDIR" | "GCONV_PATH" | "GLIBC_TUNABLES"
+    ) || ["LD_", "DYLD_", "__XPC_DYLD_", "MALLOC_"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::Read as _,
+        net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream},
+        time::Duration,
+    };
+
+    use super::*;
+    use crate::ChildProcess;
+
+    #[test]
+    fn network_probe() {
+        let Ok(port) = std::env::var("OCTOII_FIXTURE_PORT") else {
+            return;
+        };
+        let allowed = std::env::var("OCTOII_FIXTURE_NETWORK").unwrap() == "yes";
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port.parse().unwrap());
+        let result = TcpStream::connect_timeout(&address.into(), Duration::from_secs(1));
+        assert_eq!(result.is_ok(), allowed);
+    }
+
+    #[test]
+    fn native_mcp_network_requires_the_explicit_grant() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        for network in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let scratch = directory.path().canonicalize().unwrap();
+            let credential = |value: &str| Zeroizing::new(value.as_bytes().to_vec());
+            let McpPipes {
+                mut child,
+                mut stdout,
+                stdin,
+            } = McpCommand {
+                program: std::env::current_exe().unwrap().canonicalize().unwrap(),
+                args: vec![
+                    "--exact".into(),
+                    "process::mcp::tests::network_probe".into(),
+                    "--nocapture".into(),
+                ],
+                credentials: BTreeMap::from([
+                    ("OCTOII_FIXTURE_PORT".into(), credential(&port)),
+                    (
+                        "OCTOII_FIXTURE_NETWORK".into(),
+                        credential(if network { "yes" } else { "no" }),
+                    ),
+                ]),
+                scratch_directory: File::open(&scratch).unwrap(),
+                scratch,
+                workspace: None,
+                network,
+            }
+            .spawn()
+            .unwrap();
+            drop(stdin);
+            let mut output = String::new();
+            stdout.read_to_string(&mut output).unwrap();
+            assert_eq!(child.wait().unwrap().code, Some(0), "{output}");
+            assert!(output.contains("1 passed"), "{output}");
+        }
+    }
+}

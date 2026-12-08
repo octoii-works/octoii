@@ -38,10 +38,13 @@ pub(crate) mod files;
 use hub_endpoints::HubEndpoints;
 
 mod approvals;
+pub(crate) mod codemode;
 mod config;
 pub(crate) use config::WorkspaceConfigApproval;
 mod schedules;
-pub(crate) use schedules::{ActiveScheduleRun, StoredSchedule};
+pub(crate) use schedules::{
+    ActiveScheduleRun, DeclaredSchedule, ScopedEventCursor, StoredSchedule,
+};
 mod artifacts;
 pub(crate) mod dispatch_log;
 mod entries;
@@ -76,9 +79,19 @@ pub(crate) struct QueuedInput {
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct ScheduledInput {
-    pub(crate) id: octoii_core::schedule::ScheduleId,
-    pub(crate) fresh: bool,
+pub(crate) enum ScheduledInput {
+    Wake {
+        id: octoii_core::schedule::ScheduleId,
+        fresh: bool,
+    },
+    Spawn {
+        id: octoii_core::schedule::ScheduleId,
+        digest: [u8; 32],
+    },
+    TriggerPrompt {
+        id: octoii_core::schedule::ScheduleId,
+        digest: [u8; 32],
+    },
 }
 
 impl VersionedRecord for QueuedInput {

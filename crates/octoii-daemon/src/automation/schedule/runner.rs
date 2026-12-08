@@ -29,14 +29,16 @@ impl ExecContext {
             self.schedule_principal(row, now)?
         };
         let socket = self.tool_socket.clone();
-        let response = Box::pin(self.spawn(
-            &principal,
-            Start::Existing(ExecutorEntrance::IndependentSchedule(session)),
-            spec,
-            &socket,
-            now,
-        ))
-        .await?;
+        let entry = if let Some(declaration) = &row.declaration {
+            Start::DeclaredSchedule {
+                session,
+                binding: declaration.clone(),
+                proc_id: active.proc.ok_or(GateError::InvalidTransition)?.proc_id,
+            }
+        } else {
+            Start::Existing(ExecutorEntrance::IndependentSchedule(session))
+        };
+        let response = Box::pin(self.spawn(&principal, entry, spec, &socket, now)).await?;
         let SyscallReply::Spawned(proc) = response else {
             return Err(host_error("scheduled spawn did not return a Proc"));
         };
@@ -52,7 +54,10 @@ impl ExecContext {
     ) -> Result<SessionId> {
         let schedule = &row.view.schedule;
         // Managed spawns are bound to the caller's Session by the executor Gate.
-        if row.owner.is_some() || matches!(schedule.trigger, Trigger::Once { .. }) {
+        if row.declaration.is_some()
+            || row.owner.is_some()
+            || matches!(schedule.trigger, Trigger::Once { .. })
+        {
             return Ok(schedule.session);
         }
 

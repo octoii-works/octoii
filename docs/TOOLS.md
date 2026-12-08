@@ -34,7 +34,9 @@ Peer discovery is read-only for authorized Procs. A peer mutation submitted by a
 
 Use `octoii proc spawn --profile <name>` to load a role from the profile’s `agents/` or the registered repository’s `.octoii/agents/`. Repository roles can reduce the granted access and delegation budget. The profile’s default model, Proc budget, and biometric preference live in the encrypted Catalog. `octoii preferences get` shows the current values and a human can set them with `octoii preferences set --stdin`.
 
-CodeMode evaluates one script per invocation. A script can await authorized tool calls in that invocation, and the VM releases its state when the invocation ends.
+Use `search_tools` to discover authorized tools with their input schema. Run a single CodeMode script with `octoii exec` as a managed Proc, or call one tool with `octoii do <tool> [json]`. A human can pass `--session <id>` to select the Session. A managed Proc is bound to its authenticated Session.
+
+When a managed invocation needs approval, it returns its exact ticket. Review and decide the ticket with `octoii proc approve` or `octoii proc deny`. The resident replays previously settled calls from the journal and appends the terminal result to the Proc's entries. A call whose effects cannot be proved after a restart returns a `ToolError` with `status: "unknown"` and its `effect_id`.
 
 ## Declarative configuration
 
@@ -43,3 +45,27 @@ Use `octoii config schema` for the JSON schema and `octoii config check` to vali
 The profile document is `octoii.jsonc` and declares `"version": 1`. A registered workspace can add `.octoii/octoii.jsonc` with tighter policy rules. Repository MCP and trigger declarations appear as a pending review. Use `octoii config approve --workspace <id> --digest <digest>` after reviewing the exact candidate. Changes to the reviewed content, profile baseline, or workspace identity require a new approval. Credentials are referenced with `secret-ref:<key>`.
 
 Authenticated hosts receive the current snapshot and subsequent updates through `ObserveConfigEvents`. When validation fails, the active snapshot stays available and the stream carries a diagnostic. [RFC-0012](rfcs/0012-three-layer-extensibility-and-plugins.md)
+
+## External MCP
+
+`octoii mcp list --workspace <id>` shows the active server declarations and any pending review digest. Inspect the candidate with `octoii config check`, then use `octoii mcp approve --workspace <id> --digest <digest>`. A profile can grant `invoke_mcp` to a Proc, or the operator can pass `octoii proc spawn --grant-mcp`. Stdio uses the native sandbox. Workspace and network access are disabled by default.
+
+Configure credential fields as `secret-ref:<name>`. Store a credential using `octoii mcp set-secret <server> secret-ref:<name>` with the value on standard input. Add `--workspace <id>` for a repository declaration. The credential is stored locally for the exact server declaration and injected at its transport.
+
+For browser tooling, install the independent `octoii-browser` binary with `cargo install octoii-browser-cli`. Configure its absolute executable path as a stdio MCP server. The tool name `browser.open` is exposed as `mcp.browser.browser.open`. [octoii-browser](https://github.com/octoii-works/octoii-browser)
+
+```jsonc
+{
+  "version": 1,
+  "mcp": {
+    "browser": {
+      "transport": "stdio",
+      "command": "/absolute/path/to/octoii-browser",
+      "args": ["mcp", "--backend", "auto"],
+      "sandbox": { "workspace_access": "none", "network": true }
+    }
+  }
+}
+```
+
+Declared triggers launch standard Procs through the durable Session scheduler. Specify a `session` or exact target if more than one Session is eligible. Repository triggers must be approved for the current workspace and configuration. An occurrence that was already admitted keeps its durable identity and cannot launch another Proc after a retry.

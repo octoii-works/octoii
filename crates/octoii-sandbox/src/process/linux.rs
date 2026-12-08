@@ -142,6 +142,43 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
     let cwd = cwd.ok_or(SandboxError::Invalid(
         "workspace confinement requires a pinned cwd",
     ))?;
+    let ruleset = landlock_ruleset(&runtime_rules(false)?)?;
+    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false)?;
+    allow_null_device(&ruleset)?;
+    let filter = seccomp_filter(&SeccompPolicy::default())?;
+    Ok(Isolation::LandlockSeccomp { ruleset, filter })
+}
+
+pub(super) fn prepare_mcp(spec: &super::McpCommand) -> Result<(Command, Isolation)> {
+    let mut runtime = runtime_rules(spec.network)?;
+    runtime.push(LandlockRule {
+        path: spec.program.clone(),
+        access: LandlockAccess::ReadExecute,
+    });
+    let ruleset = landlock_ruleset(&runtime)?;
+    add_landlock_fd(
+        &ruleset,
+        &spec.scratch_directory,
+        LandlockAccess::ReadWriteExecute,
+        false,
+    )?;
+    if let Some(workspace) = &spec.workspace {
+        let access = if workspace.writable {
+            LandlockAccess::ReadWriteExecute
+        } else {
+            LandlockAccess::ReadExecute
+        };
+        add_landlock_fd(&ruleset, &workspace.directory, access, false)?;
+    }
+    allow_null_device(&ruleset)?;
+    let filter = seccomp_filter_for_mcp(&SeccompPolicy::default(), spec.network)?;
+    Ok((
+        Command::new(&spec.program),
+        Isolation::LandlockSeccomp { ruleset, filter },
+    ))
+}
+
+fn runtime_rules(network: bool) -> Result<Vec<LandlockRule>> {
     let mut runtime = Vec::new();
     for (paths, access) in [
         (
@@ -154,6 +191,19 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
                 "/usr/lib64",
             ][..],
             LandlockAccess::ReadExecute,
+        ),
+        (
+            if network {
+                &[
+                    "/etc/resolv.conf",
+                    "/etc/hosts",
+                    "/etc/nsswitch.conf",
+                    "/etc/ssl/certs",
+                ][..]
+            } else {
+                &[]
+            },
+            LandlockAccess::Read,
         ),
         (
             &[
@@ -176,15 +226,15 @@ fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
             }
         }
     }
-    let ruleset = landlock_ruleset(&runtime)?;
-    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false)?;
+    Ok(runtime)
+}
+
+fn allow_null_device(ruleset: &File) -> Result<()> {
     let null = File::open("/dev/null")?;
     if !null.metadata()?.file_type().is_char_device() {
         return Err(SandboxError::Invalid("expected the system null device"));
     }
-    add_landlock_fd(&ruleset, &null, LandlockAccess::ReadWrite, true)?;
-    let filter = seccomp_filter(&SeccompPolicy::default())?;
-    Ok(Isolation::LandlockSeccomp { ruleset, filter })
+    add_landlock_fd(ruleset, &null, LandlockAccess::ReadWrite, true)
 }
 
 pub(super) fn open_pty_slave(master: RawFd) -> io::Result<File> {
@@ -559,6 +609,10 @@ pub(super) fn default_syscalls() -> Vec<libc::c_long> {
 }
 
 fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
+    seccomp_filter_for_mcp(policy, false)
+}
+
+fn seccomp_filter_for_mcp(policy: &SeccompPolicy, network: bool) -> Result<Vec<libc::sock_filter>> {
     // AUDIT_ARCH_* identifies the architecture, word size and byte order.
     let arch = match (
         std::env::consts::ARCH,
@@ -672,6 +726,52 @@ fn seccomp_filter(policy: &SeccompPolicy) -> Result<Vec<libc::sock_filter>> {
             libc::SYS_clone as u32,
         ));
         filter.extend(clone);
+    }
+    if network {
+        for syscall in [
+            libc::SYS_connect,
+            libc::SYS_getsockname,
+            libc::SYS_getpeername,
+            libc::SYS_getsockopt,
+            libc::SYS_setsockopt,
+            libc::SYS_shutdown,
+            libc::SYS_sendto,
+            libc::SYS_recvfrom,
+            libc::SYS_sendmsg,
+            libc::SYS_recvmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_recvmmsg,
+        ] {
+            filter.push(instruction(jump, 0, 1, syscall as u32));
+            filter.push(allow);
+        }
+        // Permit outbound TCP and UDP sockets. Local-domain, raw and packet
+        // sockets cannot be used to bypass the profile or inherit descriptors.
+        let args = offset_of!(libc::seccomp_data, args) as u32;
+        let socket = [
+            instruction(load, 0, 0, args),
+            instruction(jump, 2, 0, libc::AF_INET as u32),
+            instruction(jump, 1, 0, libc::AF_INET6 as u32),
+            deny,
+            instruction(load, 0, 0, args + 8),
+            instruction(
+                libc::BPF_ALU | libc::BPF_AND | libc::BPF_K,
+                0,
+                0,
+                !(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) as u32,
+            ),
+            instruction(jump, 1, 0, libc::SOCK_STREAM as u32),
+            instruction(jump, 0, 1, libc::SOCK_DGRAM as u32),
+            allow,
+            deny,
+        ];
+        filter.push(instruction(
+            jump,
+            0,
+            socket.len() as u8,
+            libc::SYS_socket as u32,
+        ));
+        filter.extend(socket);
     }
     filter.push(deny);
     Ok(filter)

@@ -20,21 +20,21 @@ use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs, pki_types::ServerNa
 use tokio::{net::TcpStream, time};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use url::{Host, Position, Url};
-#[cfg(feature = "native-storage")]
+#[cfg(any(test, feature = "native-storage"))]
 use {http_body_util::BodyExt, hyper::header::CONTENT_LENGTH};
 
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
-pub(super) struct HttpsClient {
+pub struct HttpsClient {
     config: Arc<ClientConfig>,
     dns_timeout: Duration,
     connect_timeout: Duration,
 }
 
 impl HttpsClient {
-    pub(super) fn mozilla() -> io::Result<Self> {
+    pub fn mozilla() -> io::Result<Self> {
         static CONFIG: OnceLock<io::Result<Arc<ClientConfig>>> = OnceLock::new();
         let config = CONFIG
             .get_or_init(|| {
@@ -68,7 +68,12 @@ impl HttpsClient {
         Ok(Arc::new(config))
     }
 
-    pub(super) async fn request<T, Receive>(
+    #[cfg(feature = "test-support")]
+    pub fn with_roots(roots: RootCertStore) -> io::Result<Self> {
+        Self::client_config(roots).map(Self::new)
+    }
+
+    pub async fn request<T, Receive>(
         &self,
         endpoint: &Url,
         mut request: Request<Full<Bytes>>,
@@ -162,7 +167,7 @@ impl HttpsClient {
     }
 }
 
-#[cfg(feature = "native-storage")]
+#[cfg(any(test, feature = "native-storage"))]
 pub(super) async fn bounded_body(
     response: Response<Incoming>,
     limit: usize,
@@ -193,7 +198,7 @@ pub(super) async fn bounded_body(
     Ok(bytes)
 }
 
-#[cfg(feature = "native-storage")]
+#[cfg(any(test, feature = "native-storage"))]
 fn body_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,

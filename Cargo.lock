@@ -3496,6 +3496,9 @@ dependencies = [
  "futures-util",
  "hex",
  "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "mdns-sd",
  "nix",
  "noq",
@@ -3517,6 +3520,7 @@ dependencies = [
  "octoii-tunnel",
  "postcard",
  "rand 0.8.8",
+ "rcgen",
  "rustix",
  "rustls",
  "serde",
@@ -3526,9 +3530,11 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "zeroize",
 ]
 
@@ -3733,6 +3739,7 @@ dependencies = [
  "memchr",
  "tempfile",
  "thiserror 2.0.21",
+ "zeroize",
 ]
 
 [[package]]

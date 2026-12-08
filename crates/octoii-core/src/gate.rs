@@ -92,6 +92,7 @@ capabilities! {
     ReadProfiles = 10 => "read_profiles",
     CaptureTerminal = 11 => "capture_terminal",
     RequestPeerChange = 12 => "request_peer_change",
+    InvokeMcp = 13 => "invoke_mcp",
 }
 
 #[cfg(test)]
@@ -112,7 +113,11 @@ mod capability_encoding {
             postcard::to_stdvec(&Capability::RequestPeerChange).unwrap(),
             [12]
         );
-        assert!(postcard::from_bytes::<Capability>(&[13]).is_err());
+        assert_eq!(
+            postcard::from_bytes::<Capability>(&[13]).unwrap(),
+            Capability::InvokeMcp
+        );
+        assert!(postcard::from_bytes::<Capability>(&[14]).is_err());
         assert_eq!(
             serde_json::to_string(&Capability::RequestPeerChange).unwrap(),
             r#""request_peer_change""#,
@@ -132,6 +137,7 @@ impl Capability {
                 | Self::Configure
                 | Self::Schedule
                 | Self::RequestPeerChange
+                | Self::InvokeMcp
         )
     }
 }
@@ -240,6 +246,7 @@ pub enum Operation {
     ReadArtifact(SessionId),
     WriteArtifact(SessionId),
     CaptureTerminal(SessionId, ProcInstance),
+    InvokeMcp(SessionId),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, thiserror::Error)]
@@ -439,6 +446,7 @@ impl Gate {
             Operation::ConfigureProc(target) => (Capability::Configure, Some(target), None),
             Operation::ReadArtifact(session) => (Capability::ReadArtifact, None, Some(session)),
             Operation::WriteArtifact(session) => (Capability::WriteArtifact, None, Some(session)),
+            Operation::InvokeMcp(session) => (Capability::InvokeMcp, None, Some(session)),
             Operation::CaptureTerminal(session, target) => {
                 (Capability::CaptureTerminal, Some(target), Some(session))
             }

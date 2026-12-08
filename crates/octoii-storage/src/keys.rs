@@ -19,6 +19,7 @@ pub const APPROVAL_RECENT_PREFIX: &[u8] = b"approvals/recent/";
 pub const OPERATOR_APPROVAL_PREFIX: &[u8] = b"approvals/peer/";
 pub const INBOX_QUARANTINE_PREFIX: &[u8] = b"inbox-quarantine/";
 pub const DISPATCH_PREFIX: &[u8] = b"dispatches/";
+pub const CODE_MODE_PREFIX: &[u8] = b"code-mode/";
 pub const OUTBOX_PREFIX: &[u8] = b"outbox/";
 pub const OUTBOX_ACK_PREFIX: &[u8] = b"outbox-acks/";
 pub const DELIVERY_PREFIX: &[u8] = b"deliveries/";
@@ -70,6 +71,7 @@ pub enum StoreKey<'a> {
         id: [u8; 16],
     },
     Dispatch([u8; 16]),
+    CodeMode([u8; 16]),
     Outbox([u8; 16]),
     OutboxAck([u8; 16]),
     Delivery([u8; 16]),
@@ -113,6 +115,7 @@ impl<'a> StoreKey<'a> {
                 coordinate_key(INBOX_QUARANTINE_PREFIX, &sender, &id)
             }
             Self::Dispatch(id) => prefixed(DISPATCH_PREFIX, &id),
+            Self::CodeMode(proc) => prefixed(CODE_MODE_PREFIX, &proc),
             Self::Outbox(id) => prefixed(OUTBOX_PREFIX, &id),
             Self::OutboxAck(id) => prefixed(OUTBOX_ACK_PREFIX, &id),
             Self::Delivery(id) => prefixed(DELIVERY_PREFIX, &id),
@@ -172,6 +175,7 @@ impl<'a> StoreKey<'a> {
                 Some(Self::InboxQuarantine { sender, id })
             }
             DISPATCH_PREFIX => Some(Self::Dispatch(suffix.try_into().ok()?)),
+            CODE_MODE_PREFIX => Some(Self::CodeMode(suffix.try_into().ok()?)),
             OUTBOX_PREFIX => Some(Self::Outbox(suffix.try_into().ok()?)),
             OUTBOX_ACK_PREFIX => Some(Self::OutboxAck(suffix.try_into().ok()?)),
             DELIVERY_PREFIX => Some(Self::Delivery(suffix.try_into().ok()?)),

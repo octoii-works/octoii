@@ -49,6 +49,13 @@ pub struct SessionAccess {
 }
 
 impl SessionAccess {
+    pub async fn tool(
+        &self,
+        request: octoii_protocol::tools::ToolRequest,
+    ) -> Result<octoii_protocol::tools::ToolResponse> {
+        self.call(move |client| async move { Ok(client.tool(request).await?) })
+            .await
+    }
     pub async fn config(&self, request: ConfigRequest) -> Result<ConfigSnapshot> {
         self.call(move |client| async move { Ok(client.config(request).await?) })
             .await

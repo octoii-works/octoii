@@ -24,6 +24,10 @@ impl ProcManager {
                 .await
                 .map(Box::new)
                 .map(SyscallReply::Config),
+            Syscall::Tool(request) => self
+                .tool_request(principal, request)
+                .await
+                .map(SyscallReply::Tool),
             Syscall::List { session } => self
                 .kernel
                 .list(principal, session, self.now())
@@ -402,11 +406,12 @@ impl ProcManager {
                 ) {
                     // A disconnected request cannot leave a committed start or
                     // schedule reservation without an owner to reconcile it.
-                    tokio::task::spawn_local(async move {
+                    use crate::kernel_auth::config_policy::{approved_tool, with_approved_tool};
+                    tokio::task::spawn_local(with_approved_tool(approved_tool(), async move {
                         ExecContext::clone(&state)
                             .call(&principal, syscall, &socket, now)
                             .await
-                    })
+                    }))
                     .await
                     .map_err(host_error)?
                 } else {

@@ -91,13 +91,23 @@ impl RpcServer {
     ) -> crate::Result<()> {
         let mut tick = time::interval(RECONCILE_INTERVAL);
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let config = &runtime.state.config;
+        let mut updates = config.subscribe();
         loop {
             tokio::select! {
                 biased;
                 _ = stopping.changed() => return Ok(()),
+                update = updates.recv() => {
+                    use octoii_protocol::config_rpc::ConfigEvent;
+                    match update {
+                        Ok(ConfigEvent::Snapshot(snapshot)) => runtime.mcp.invalidate(snapshot.workspace),
+                        Ok(ConfigEvent::Diagnostic { workspace, .. }) => runtime.mcp.invalidate(workspace),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => runtime.mcp.invalidate(None),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+                    }
+                }
                 _ = tick.tick() => {
-                    let state = runtime.state.clone();
-                    state.config.poll(&runtime.kernel, &runtime.store).await;
+                    config.poll(&runtime.kernel, &runtime.store).await;
                 }
             }
         }

@@ -14,6 +14,7 @@ mod capture;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+mod mcp;
 mod pty;
 
 #[cfg(target_os = "linux")]
@@ -22,6 +23,7 @@ use linux as platform;
 use macos as platform;
 
 pub use capture::{OutputChannel, OutputSink};
+pub use mcp::{McpCommand, McpPipes, McpWorkspace};
 use pty::PtyTerminal;
 pub(crate) use pty::open_pty;
 pub use pty::{LocalPtyControl, LocalPtyReader};
@@ -325,24 +327,77 @@ fn prepare_command(
         let directory = cwd.as_ref().ok_or(SandboxError::Invalid(
             "workspace confinement requires a pinned cwd",
         ))?;
-        let target = directory.metadata()?;
-        let root_meta = root.symlink_metadata()?;
-        if !root.is_absolute()
-            || !root_meta.is_dir()
-            || !target.is_dir()
-            || root_meta.dev() != target.dev()
-            || root_meta.ino() != target.ino()
-            || root.canonicalize()? != *root
-        {
-            return Err(SandboxError::Invalid(
-                "workspace confinement root does not match the cwd",
-            ));
-        }
+        validate_workspace_directory(root, directory)?;
     }
     let (mut command, isolation) =
         platform::prepare(spec.program, &spec.env, sandbox, cwd.as_ref(), tty)?;
-    let controlling_terminal = tty.is_some();
     command.args(spec.args).env_clear().envs(spec.env);
+    prepare_child(&mut command, isolation, cwd, tty.is_some())?;
+    Ok(command)
+}
+
+fn validate_workspace_directory(root: &std::path::Path, directory: &File) -> Result<()> {
+    let target = directory.metadata()?;
+    let root_meta = root.symlink_metadata()?;
+    if !root.is_absolute()
+        || !root_meta.is_dir()
+        || !target.is_dir()
+        || root_meta.dev() != target.dev()
+        || root_meta.ino() != target.ino()
+        || root.canonicalize()? != root
+    {
+        return Err(SandboxError::Invalid(
+            "workspace confinement root does not match the cwd",
+        ));
+    }
+    Ok(())
+}
+
+/// Workspace confinement for a caller-owned native terminal. The caller has
+/// already opened and verified the directory used for the child cwd.
+pub struct WorkspaceExec {
+    pub program: PathBuf,
+    pub args: Vec<std::ffi::OsString>,
+    isolation: platform::Isolation,
+}
+
+impl WorkspaceExec {
+    /// # Safety
+    ///
+    /// The caller runs this in the forked child after descriptor-based chdir,
+    /// immediately before exec with the prepared program and arguments. Clear
+    /// environment variables except fixed non-secret process metadata.
+    pub unsafe fn apply(&self) -> io::Result<()> {
+        self.isolation.apply()
+    }
+}
+
+pub fn prepare_workspace_exec(
+    program: PathBuf,
+    root: PathBuf,
+    cwd: &File,
+) -> Result<WorkspaceExec> {
+    validate_workspace_directory(&root, cwd)?;
+    let (command, isolation) = platform::prepare(
+        program,
+        &Default::default(),
+        &PlatformSandbox::Workspace { root },
+        Some(cwd),
+        None,
+    )?;
+    Ok(WorkspaceExec {
+        program: command.get_program().into(),
+        args: command.get_args().map(Into::into).collect(),
+        isolation,
+    })
+}
+
+fn prepare_child(
+    command: &mut Command,
+    isolation: platform::Isolation,
+    cwd: Option<File>,
+    controlling_terminal: bool,
+) -> Result<()> {
     let cwd = cwd.map(above_stdio).transpose()?;
     #[cfg(target_os = "linux")]
     let parent = platform::parent_pid();
@@ -364,7 +419,7 @@ fn prepare_command(
             isolation.apply()
         });
     }
-    Ok(command)
+    Ok(())
 }
 
 fn above_stdio<F: AsRawFd + From<OwnedFd>>(file: F) -> io::Result<F> {

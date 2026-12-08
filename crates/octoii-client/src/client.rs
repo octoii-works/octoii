@@ -101,6 +101,16 @@ impl OctoiiClient {
         }
     }
 
+    pub async fn tool(
+        &self,
+        request: octoii_protocol::tools::ToolRequest,
+    ) -> Result<octoii_protocol::tools::ToolResponse, RpcClientError> {
+        match self.call_syscall(Syscall::Tool(request)).await? {
+            SyscallReply::Tool(response) => Ok(response),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
     pub async fn observe_config_events(
         &self,
         workspace: Option<WorkspaceId>,

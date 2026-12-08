@@ -80,6 +80,13 @@ pub(crate) struct ScriptSettlement {
     pub(crate) result: Result<String, String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum ScriptOutcome {
+    Fulfilled(String),
+    Rejected(String),
+    RejectedDetails(String),
+}
+
 impl WorkerPool {
     pub(crate) fn start() -> io::Result<Self> {
         let mut workers = Vec::with_capacity(WORKERS);
@@ -154,6 +161,26 @@ impl ScriptSession {
         outcomes: Vec<ScriptSettlement>,
         time_ms: i64,
     ) -> io::Result<(Self, ScriptUpdate)> {
+        let outcomes = outcomes
+            .into_iter()
+            .map(|outcome| {
+                (
+                    outcome.id,
+                    match outcome.result {
+                        Ok(value) => ScriptOutcome::Fulfilled(value),
+                        Err(value) => ScriptOutcome::Rejected(value),
+                    },
+                )
+            })
+            .collect();
+        self.settle_outcomes(outcomes, time_ms).await
+    }
+
+    pub(crate) async fn settle_outcomes(
+        self,
+        outcomes: Vec<(u32, ScriptOutcome)>,
+        time_ms: i64,
+    ) -> io::Result<(Self, ScriptUpdate)> {
         let id = self.id;
         let (send, reply) = oneshot::channel();
         self.worker.enqueue(move |scripts| {
@@ -164,11 +191,14 @@ impl ScriptSession {
                 let mut script = scripts.remove(&id).ok_or_else(stopped)?;
                 let settlements: Vec<_> = outcomes
                     .iter()
-                    .map(|outcome| Settlement {
-                        id: outcome.id,
-                        outcome: match &outcome.result {
-                            Ok(value) => SettlementOutcome::Fulfilled(value),
-                            Err(value) => SettlementOutcome::Rejected(value),
+                    .map(|(id, outcome)| Settlement {
+                        id: *id,
+                        outcome: match outcome {
+                            ScriptOutcome::Fulfilled(value) => SettlementOutcome::Fulfilled(value),
+                            ScriptOutcome::Rejected(value) => SettlementOutcome::Rejected(value),
+                            ScriptOutcome::RejectedDetails(value) => {
+                                SettlementOutcome::RejectedDetails(value)
+                            }
                         },
                     })
                     .collect();

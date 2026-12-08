@@ -145,6 +145,45 @@ pub struct ToolDescriptor {
     pub output_schema: JsonSchema,
 }
 
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ToolRequest {
+    Search {
+        session: Option<octoii_core::SessionId>,
+        query: String,
+    },
+    Run {
+        session: Option<octoii_core::SessionId>,
+        tool: ToolId,
+        arguments_json: String,
+    },
+    McpList {
+        workspace: Option<octoii_core::WorkspaceId>,
+    },
+    McpSecret {
+        workspace: Option<octoii_core::WorkspaceId>,
+        server: McpServerId,
+        reference: crate::config::SecretRef,
+        value: Option<crate::settings::ProviderKey>,
+    },
+}
+
+impl fmt::Debug for ToolRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Search { .. } => "Search",
+            Self::Run { .. } => "Run([redacted arguments])",
+            Self::McpList { .. } => "McpList",
+            Self::McpSecret { .. } => "McpSecret([redacted])",
+        })
+    }
+}
+
+/// JSON stays a string on the Postcard wire so tool schemas retain arbitrary JSON types.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ToolResponse {
+    pub json: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

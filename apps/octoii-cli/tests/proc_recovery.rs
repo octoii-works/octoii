@@ -98,6 +98,9 @@ async fn config_cli_reads_schema_reloads_and_keeps_the_last_good_snapshot() {
     let reloaded: serde_json::Value =
         serde_json::from_str(&profile.run(&["config", "reload", "--json"]).await).unwrap();
     assert_eq!(reloaded, checked);
+    let listed: serde_json::Value =
+        serde_json::from_str(&profile.run(&["do", "session.list", "--json"]).await).unwrap();
+    assert!(listed.is_object());
 
     fs::write(&file, r#"{"version":2}"#).unwrap();
     let rejected = timeout(WAIT, profile.cli().args(["config", "reload"]).output())

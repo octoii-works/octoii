@@ -1,6 +1,10 @@
-use octoii_core::schedule::{ScheduleId, ScheduleRun, ScheduleRunStatus, ScheduleView};
+use octoii_core::{
+    WorkspaceId,
+    schedule::{ScheduleId, ScheduleRun, ScheduleRunStatus, ScheduleView},
+};
 
 use super::*;
+use crate::config::ActionOrigin;
 use octoii_storage::{
     codec::{RecordFamily, families},
     keys::SCHEDULE_PREFIX,
@@ -19,10 +23,30 @@ pub(crate) struct StoredSchedule {
     pub(crate) queued: Option<(u64, bool)>,
     pub(crate) event_watermark: Option<[u8; 32]>,
     pub(crate) webhook_nonces: Vec<([u8; 16], u64)>,
+    // Declaration authority is exact to the checked profile/workspace digest.
+    // Keeping its event checkpoint when that digest changes prevents replay.
+    pub(crate) declaration: Option<DeclaredSchedule>,
+    pub(crate) scoped_event: Option<ScopedEventCursor>,
+    pub(crate) last_spawned: Option<ProcInstance>,
 }
 
 impl VersionedRecord for StoredSchedule {
     const FAMILY: RecordFamily = families::SCHEDULE;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DeclaredSchedule {
+    pub(crate) workspace: WorkspaceId,
+    pub(crate) origin: ActionOrigin,
+    pub(crate) name: String,
+    pub(crate) digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) enum ScopedEventCursor {
+    Idle(bool),
+    Done(Option<(u64, ProcInstance)>),
+    Blocked(Vec<[u8; 32]>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -30,6 +54,7 @@ pub(crate) struct ActiveScheduleRun {
     pub(crate) run: ScheduleRun,
     pub(crate) proc: Option<ProcInstance>,
     pub(crate) manual: bool,
+    pub(crate) prompt_queued: bool,
 }
 
 impl StateStore {
@@ -116,12 +141,18 @@ impl StateStore {
         &self,
         session: SessionId,
         id: DispatchId,
+        owner: Option<ProcInstance>,
     ) -> Result<Option<ScheduleRunStatus>> {
         let view = self.volumes.open_view(Volume::Session(session.0)).await?;
         let Some(encoded) = view.get(&StoreKey::Dispatch(id.0).encode()).await? else {
             return Ok(None);
         };
         let dispatch: DispatchRecord = decode(&encoded)?;
+        if owner.is_some_and(|owner| dispatch.owner != owner) {
+            return Err(invalid_store(
+                "scheduled dispatch belongs to a different Proc instance",
+            ));
+        }
         Ok(Some(match dispatch.status {
             None => ScheduleRunStatus::Running,
             Some(NoticeKind::Completed) => ScheduleRunStatus::Done,
