@@ -1,6 +1,6 @@
 # RFC-0013：极简多 Agent 编排内核与 `Mailbox` 协同规格（4 正交原语 + 5 统一操作）
 
-- **状态**：Draft（架构基线已落盘，待边界推演定稿后按 Phase O1–O4 落地，严格执行「零兼容、零遗留、零垫片」铁律）
+- **状态**：Approved（架构与边界规则已定稿，紧接 RFC-0011/RFC-0012 按 Phase O1–O4 落地，严格执行「零兼容、零遗留、零垫片」铁律）
 - **日期**：2026-12-08
 - **前置基线**：[RFC-0011](0011-non-ui-architecture-overhaul.md)（四层零倒挂 DAG、细粒度锁域与 `RecordEnvelope`）· [RFC-0012](0012-three-layer-extensibility-and-plugins.md)（`CommandRegistry` · `RuleBus` · `SceneRouter` + QuickJS-ng CodeMode）
 - **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0005](0005-architecture-simplification-and-unification.md) · [RFC-0011](0011-non-ui-architecture-overhaul.md) · [RFC-0012](0012-three-layer-extensibility-and-plugins.md)
@@ -66,13 +66,23 @@ Octoii 处于 `0.0.1` 架构定型期。本 RFC 严格继承 [RFC-0005 §0](0005
 - `spawned_by == Some(parent_id)`：受托管子 `Proc`（默认折叠在父 `Proc` 进程树下，受父 `ProcBudget` 约束，`depth = parent.depth + 1`）；
 - 同一 `SessionId` 下的全部 `Proc` 构成一棵以顶层 `Proc` 为根的进程树。
 
-### 2.2 补齐 `ProcState::Waiting` 收敛态
+### 2.2 补齐 `ProcState::Waiting` 收敛态与 `Attached / Detached` 生命周期
 
-在现有 `ProcState`（`Starting | Running | Blocked | NeedsHandoff | Idle | Exited | Failed | Lost | Unknown`）中增加清晰的非终态休眠状态：
+在现有 `ProcState`（`Starting | Running | Blocked | NeedsHandoff | Idle | Exited | Failed | Lost | Unknown`）中增加清晰的非终态休眠状态，并在 `SpawnRequest` 上增加极简生命周期模式：
 
 ```rust
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ProcLifecycle {
+    /// 默认：计入父 Proc 的 WaitingChildren 收敛集合，并随父 Cascade::All 级联终止。
+    #[default]
+    Attached,
+    /// 后台独立：不阻塞父 Turn 收敛（父结束 Turn 即可回到 Idle 交还控制权给用户），
+    /// 完成后仍可向父 Mailbox 投递通知，且仍受根 Session 预算与权限单调约束。
+    Detached,
+}
+
 pub enum WaitReason {
-    /// 自身 Turn 已结束，正等待一个或多个活跃受托管子 Proc 回传结果。
+    /// 自身 Turn 已结束，正等待本轮派生的 Attached 子 Proc 收敛回传。
     Children { pending: BTreeSet<ProcId>, mode: WaitMode },
     /// 显式等待外部事件（定时 Alarm / 兄弟 Proc 消息）。
     Mailbox,
@@ -83,9 +93,10 @@ ProcState::Waiting { reason: WaitReason }
 ```
 
 **核心收敛不变量**：
-1. **不提前宣告结束**：当一个 `Proc` 自身 Turn 执行完毕时，若它名下仍有未进入终态（`!state.is_terminal()`）且未读完结果的托管子 `Proc`，其状态进入 `ProcState::Waiting { reason: WaitReason::Children { .. } }`，而非 `Idle`；UI 与上层调用者清晰感知「主 Agent 正在等子任务，而非已完成」。
-2. **零 Token 休眠**：处于 `Waiting` 的 `Proc` 不占模型连接、不轮询，仅当 `Mailbox` 收到满足条件的 `Envelope` 时由调度器唤醒转回 `Running`。
-3. **级联终止（`Cascade::All`）**：调用 `proc.stop(target, Cascade::All)` 时，先在事务锁内校验整棵待停子树满足权限单调不增（详见 §5.1），通过后自顶向下递归终止全部非终态后代并回收其 `Worktree` 租约与挂起提问。
+1. **同轮派生默认等齐 `All`（零防抖延迟、零重复唤醒）**：父 `Proc` 在同一轮 Turn 内连续 `spawn` 出的全部 `Attached` 子 `Proc` 自动归入同一等待集合 `pending`，默认采用 `WaitMode::All`（等齐该批全部子完成才一次性合并唤醒父）；父可在 `proc.spawn` 时显式声明 `wake: WaitMode::Any` 覆盖为首到即醒。
+2. **异常与阻塞立即打断提前唤醒（Interrupt-on-Urgent）**：即使处于 `WaitMode::All`，只要 `pending` 中任一子 `Proc` 触发 **`Question` / `Failed` / `Lost` / `ChildInterrupted` / `Blocked(Approval | Secret | NeedsHandoff)`**，调度器**立即打断等待**并携带当前所有未消费信封提前唤醒父，绝不因某个子异常卡住而全批傻等。
+3. **后台独立子任务不阻塞交还用户**：`lifecycle: ProcLifecycle::Detached` 的子 `Proc` 不进入 `pending` 集合；父 Turn 结束时若仅剩 `Detached` 子任务，父直接进入 `Idle` 把控制权还给用户，该子任务未来结束时仍正常投递 `TaskResult` 到父 `Mailbox`。
+4. **零 Token 休眠与级联终止**：处于 `Waiting` 的 `Proc` 不占模型连接、不轮询；调用 `proc.stop(target, Cascade::All)` 时，先在事务锁内校验整棵待停子树满足权限单调不增（详见 §5.1），通过后自顶向下递归终止全部非终态 `Attached` 后代（显式指定目标时可终止 `Detached` 进程）并回收其 `Worktree` 租约与挂起提问。
 
 ---
 
@@ -123,10 +134,11 @@ pub enum EnvelopeKind {
     /// 子 Proc 到达终态（Exited / Failed / Lost）后由内核自动投递。
     TaskResult { child: ProcInstance, outcome: TaskOutcome, delivery: Option<WorktreeDelivery> },
     /// 任意合法主体向目标 Proc 发送的普通协作/纠偏消息。
-    Message,
-    /// 子 Proc 进入 Blocked(Question) 时由内核自动向父投递。
+    /// `wake = false` 用于只读回执/状态同步，写入 Mailbox 但不唤醒休眠目标（防客套死循环）。
+    Message { wake: bool },
+    /// 子 Proc 进入 Blocked(Question) 时由内核自动向父投递（强制紧急唤醒）。
     Question { child: ProcInstance, request_id: String },
-    /// 子 Proc 因宿主机重启中断，由内核恢复流程自动投递。
+    /// 子 Proc 因宿主机重启中断，由内核恢复流程自动投递（强制紧急唤醒）。
     ChildInterrupted { child: ProcInstance },
     /// 定时或规则引擎唤醒事件。
     Wakeup,
@@ -138,11 +150,13 @@ pub enum EnvelopeKind {
 1. **永远异步 + 零轮询**：
    - `proc.spawn` 只完成准入与异步启动并立即返回 `ProcInstance`，绝不在工具调用内长时间占线轮询；
    - 父 `Proc` 可连续 `spawn` 多个子任务后结束当前 Turn，自动转入 `Waiting`，等 `Mailbox` 投递结果后自动唤醒。
-2. **天然批量合并（Coalescing）**：
-   - 当目标 `Proc` 处于 `Waiting` / `Idle` 且收到可唤醒 `Envelope` 时，调度器将目标 `Mailbox` 中**当前全部未消费（`consumed_ms == None`）的 `Envelope` 打包为一次结构化批次输入**投喂给下一轮 Turn，并在 Turn 接受输入后原子标记这批 `Envelope` 的 `consumed_ms`；
-   - 彻底消除 3 个子任务几乎同时结束时引发的 3 次重复唤醒（惊群效应），且无需维护多代际 cohort 状态机。
+2. **天然批量合并与紧急打断（Coalescing + Interrupt-on-Urgent）**：
+   - 当目标 `Proc` 处于 `Waiting(Children { pending, mode })` 时：
+     - `WaitMode::All`（默认）：每个 `TaskResult` 先写入 `Mailbox` 并从 `pending` 移除，待 `pending` 清空瞬间一次性打包本批所有未消费 `Envelope` 唤醒父；
+     - `WaitMode::Any` 或收到任意紧急信封（`Question` / `Failed` / `Lost` / `ChildInterrupted` / 子进入 `Blocked(Approval | Secret | NeedsHandoff)`）：**立即打断等待**，打包当前全部未消费 `Envelope` 唤醒父；
+   - 当目标 `Proc` 处于 `Idle` 或 `Waiting(Mailbox)` 且收到 `wake != false` 的信封时，立即合并当前全部未消费 `Envelope` 为单次结构化输入唤醒，并在 Turn 接受输入后原子标记这批 `Envelope` 的 `consumed_ms`。
    - **运行中投递策略**：若目标 `Proc` 当前为 `Running`：
-     - 驱动支持 `can_steer` 且消息类型为显式 `Message` → 走在线插话（失败或拒绝则保留未消费状态，等当前 Turn 结束自动合并唤醒）；
+     - 驱动支持 `can_steer` 且消息为 `EnvelopeKind::Message { wake: true }` → 走在线插话（失败或拒绝则保留未消费状态，等当前 Turn 结束自动合并唤醒）；
      - 否则留在 `Mailbox`，待当前 Turn 结束瞬间无缝进入下一轮，零丢包。
 3. **读即已消费（Cursor Ack）**：
    - 若父 `Proc` 在被唤醒前通过 `proc.inspect(child)` 读取了该子 `Proc` 的终态摘要，内核同步将 `correlation == child` 的未消费 `TaskResult` 标记 `consumed_ms = Some(now_ms)`，防止已手动读取的结果再触发一次多余唤醒。
@@ -184,9 +198,14 @@ Deliver（子结束时内核自动采集 WorktreeDelivery 附入父 Mailbox）
    │   • branch / base_commit / head_commit / dirty_files / diff_stat
    │   • 完整 patch 落盘为 ArtifactRef
    ▼
-Settle（合入权永远归父或人类：merge / cherry-pick / discard → 自动回收目录与租约）
+Settle（合入权永远归父或人类：workspace.merge / workspace.discard → 自动回收目录与租约）
 ```
 
+- **并行合入与冲突裁决规则**：
+  - 提供唯一结算命令对 `workspace.merge { child, dry_run?: bool, strategy?: FastForward | ThreeWay | Squash }` 与 `workspace.discard { child }`（仅父 `Proc` 或人类可调用，过 `Gate` 校验）；
+  - `dry_run: true` 在临时索引预检是否可无冲突合入并返回冲突文件列表，零污染父工作区；
+  - 无冲突时原子合入父分支并自动执行 `git worktree remove --force` 与临时分支清理；
+  - **遇冲突绝不破坏父工作区、绝不让子在隔离目录盲改**：直接返回结构化 `{ conflicted_files, base_commit, child_commit, diff_artifact }`，由父 Agent（或父专门派出的 `resolver` 子 `Proc`）在父分支干净裁决冲突后，再调 `workspace.discard(child)` 释放租约。
 - **自动清理防泄漏**：
   - 子 `Proc` 失败、被 `stop` 取消、或产出零改动且超过 `idle_ttl_secs` 时，内核自动执行 `git worktree remove --force` 与临时分支清理；
   - 有未合入改动的 worktree 保留到父或人类显式 `Settle`（或整棵 Session 归档/清理）后回收。
@@ -209,6 +228,12 @@ Settle（合入权永远归父或人类：merge / cherry-pick / discard → 自�
 5. **防低权父杀高权子（`assert_stoppable`）**：
    - 人类可在 UI/CLI 中手动提升某个子 `Proc` 的 `AccessMode` 或 `WorkMode`；
    - 当父 `Proc` 调用 `proc.stop(child, cascade)` 时，内核在锁内递归检查子树：**只要目标或任一后代的 `access_mode > caller.access_mode`（或 `work_mode == Execute && caller.work_mode == Plan`），立即拒绝并返回 `GateError::Unauthorized`**，彻底消除 TOCTOU 越权终止。
+6. **Swarm 兄弟互发权限边界与防死循环熔断**：
+   - **默认最小拓扑**：仅允许父 ↔ 子互相 `proc.send`；未经授权的兄弟间发送直接返回 `GateError::Unauthorized`；
+   - **显式开启**：仅当 Session / 父 `SpawnRequest` 显式开启 `peer_messaging: true`（受父策略单调约束，子不可自行放开）时，同 Session 内兄弟 `Proc` 方可互相 `proc.send`；
+   - **防客套死循环双护栏**：
+     1. **配对消息预算**：在 `ProcBudget` 中新增 `max_peer_messages_per_pair: u16`（默认 `8`，只可向下收紧），任一对兄弟之间累计 `proc.send` 达上限后返回 `GateError::BudgetExceeded`；
+     2. **非唤醒回执**：`proc.send` 支持 `wake: false`（写入对方 `Mailbox` 但不触发唤醒），约定纯确认/客套消息不得以 `wake: true` 互相往复唤醒。
 
 ### 5.2 分层冒泡：Ask 冒泡父 vs Gate 穿透直达人
 
@@ -246,11 +271,13 @@ pub struct OrchestrationDriverCaps {
 
 | `CommandId` | 核心入参 | 返回 |
 |---|---|---|
-| `proc.spawn` | `{ brief, profile?, model?, driver?, isolation?, context?, budget?, access_mode?, name? }` | `{ instance, display_ref, worktree_branch? }` |
-| `proc.send` | `{ target, body, artifacts?, steer?: bool }` | `{ envelope_seq, delivery: Steered \| Queued }` |
+| `proc.spawn` | `{ brief, profile?, model?, driver?, isolation?, context?, lifecycle?: Attached \| Detached, wake?: All \| Any, peer_messaging?: bool, budget?, access_mode?, name? }` | `{ instance, display_ref, worktree_branch? }` |
+| `proc.send` | `{ target, body, artifacts?, steer?: bool, wake?: bool }` | `{ envelope_seq, delivery: Steered \| Queued \| Recorded }` |
 | `proc.await` | `{ targets, mode: Any \| All, timeout_ms? }` | `{ snapshots, completed, blocked, timed_out }` |
 | `proc.inspect` | `{ target, include_mailbox?: bool, tail_lines?: usize }` | `{ record, latest_summary, artifacts, worktree_delivery? }` |
 | `proc.stop` | `{ target, cascade?: bool, reason? }` | `{ stopped: Vec<ProcInstance> }` |
+
+> 注：Worktree 结算复用同一 `CommandRegistry` 暴露极简命令对 `workspace.merge`（含 `dry_run` 冲突预检）与 `workspace.discard`，不引入独立工作区子引擎。
 
 ### 7.2 零内核扩展组合 5 种高频编排范式
 
@@ -305,11 +332,10 @@ python3 tools/check_layers.py
 
 ---
 
-## 10. 下一步重点推演议题（定稿前深度打磨）
+## 10. 面向 Octara 0.8+ 原生 UI 的极简投影契约（只读视图，零编排逻辑）
 
-本草案确立了最小内核骨架，接下来建议重点推演以下 4 个关键边界条件，确认后再将状态从 `Draft` 升为 `Approved`：
+UI 层绝不持有编排状态机，只消费 `octoii-protocol` 推送的进程树与 `Mailbox` 只读投影，保持极简低噪体验：
 
-1. **唤醒节奏与防惊群窗口**：当父 `Proc` 一次 `spawn` 了 3 个子任务且它们相隔 1–2 秒先后完成时，是「首个完成立刻唤醒父（`Any` 默认）」还是支持父在 `Waiting` 上声明聚合语义（例如等齐本批次或极短防抖窗口）？
-2. **Swarm 兄弟互发权限与防死循环**：同 Session 兄弟 `Proc` 互相 `proc.send` 时，如何设置默认白名单（默认仅父子可通信，显式开启 `peer_messaging` 才允许兄弟互发）以及消息跳数/频率熔断防止两个 Agent 互相客套死循环烧 token？
-3. **Worktree 并行冲突与合入体验**：当 2 个并行子 Worktree 修改了相邻代码产生冲突时，默认交由父 Agent 在干净工作区做冲突裁决，还是提供 `workspace.merge --dry-run` 预检？
-4. **极简 UI 呈现（面向未来 Octara 0.8+ 原生 UI）**：如何在不破坏极简美学的前提下，把一棵活跃的多 Agent 进程树、子 Agent 的 `Blocked(Approval)` 穿透卡片与 `WorktreeDelivery` diff 自然呈现在当前会话流中？
+1. **主会话流默认折叠进程树**：`Attached` / `Detached` 子 `Proc` 默认以紧凑单行状态条挂在父 Turn 下方（展示角色名、运行态/耗时与 `Worktree` 标识），点击后在侧栏或详情抽屉展开完整日志与 `Artifact`，不把子 Agent 几万字工具调用刷进主聊天流。
+2. **高危阻塞穿透浮卡**：任意深度的子 `Proc` 进入 `Blocked(Approval | Secret | NeedsHandoff)` 时，在当前会话流顶部与底部输入区上方穿透弹出带路径面包的审批/接管卡片（例如 `root → coder-1 · Approval`），用户一键处理后子 `Proc` 立即恢复。
+3. **Worktree 交付自然收口**：子 `Proc` 完成后以紧凑 diff 统计卡（`+142 / -28 · 4 files`）附着在父汇总消息下，支持一键查看 patch、合入（`workspace.merge`）或丢弃（`workspace.discard`）。
