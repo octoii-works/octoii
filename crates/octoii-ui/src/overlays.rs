@@ -98,7 +98,7 @@ pub(crate) fn quick_switcher_overlay(
     vstack()
         .test_id("quick-switcher-overlay")
         .fill()
-        .background(Color::from_rgba8(0, 0, 0, 118))
+        .background(Color::from_rgba8(0, 0, 0, 72))
         .align(Align::Center)
         .distribute(Distribute::Start)
         .padding(Edges::from([
@@ -113,10 +113,8 @@ pub(crate) fn quick_switcher_overlay(
                 .width(460.0)
                 .max_width(460.0)
                 .corner_radius(14.0)
-                .clipped()
-                .background(ColorToken::Elevated)
-                .border(1.0)
-                .border_color(tokens::PANE_BORDER_FOCUSED)
+                .material(Material::GlassThick)
+                .shadow(Elevation::Modal)
                 .padding(Edges::all(10.0))
                 .spacing(8.0)
                 .on_tap(|_| {})
@@ -232,16 +230,13 @@ pub(crate) fn quick_switcher_overlay(
                 .child(
                     hstack()
                         .fill_width()
-                        .height(1.0)
                         .shrink(0.0)
-                        .background(ColorToken::Separator)
-                        .decorative(),
-                )
-                .child(
-                    hstack()
-                        .fill_width()
-                        .shrink(0.0)
-                        .padding(Edges::horizontal(6.0))
+                        .padding(Edges::from([
+                            Some(Length::Px(4.0)),
+                            Some(Length::Px(6.0)),
+                            Some(Length::Px(2.0)),
+                            Some(Length::Px(6.0)),
+                        ]))
                         .distribute(Distribute::Between)
                         .align(Align::Center)
                         .child(
@@ -316,8 +311,7 @@ pub(crate) fn settings_sheet(
                                         .padding(Edges::all(14.0))
                                         .corner_radius(12.0)
                                         .background(tokens::CARD)
-                                        .border(0.5)
-                                        .border_color(tokens::PANE_BORDER)
+                                        .shadow(Elevation::Subtle)
                                         .align(Align::Center)
                                         .spacing(12.0)
                                         .child(

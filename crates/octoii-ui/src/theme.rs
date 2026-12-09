@@ -152,14 +152,14 @@ fn apply_ice_merino(theme: &mut Theme) {
     theme.set_color(ColorToken::Warning, rgb(0xB45D09));
     theme.set_color(ColorToken::Danger, rgb(0xCF222E));
 
-    // Custom Quiet Instrument tokens
+    // Custom Quiet Instrument tokens — whisper-soft rims, depth via shadow instead of lines
     theme.set_color(tokens::GROUPED_CANVAS, rgb(0xE8EBEF));
     theme.set_color(tokens::CARD, rgb(0xFAFBFC));
-    theme.set_color(tokens::PANE_BORDER, rgba8(0x22252A, 24));
-    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0x22252A, 48));
-    theme.set_color(tokens::GLASS, rgba8(0xF1F3F7, 224));
+    theme.set_color(tokens::PANE_BORDER, rgba8(0x22252A, 12));
+    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0x22252A, 28));
+    theme.set_color(tokens::GLASS, rgba8(0xF4F6F9, 224));
     theme.set_color(tokens::GLASS_CHIP, rgb(0xFAFBFC));
-    theme.set_color(tokens::GLASS_RIM, rgba8(0x22252A, 22));
+    theme.set_color(tokens::GLASS_RIM, rgba8(0x22252A, 14));
     theme.set_color(tokens::CTA_BG, rgb(0x22252A));
     theme.set_color(tokens::CTA_FG, rgb(0xFAFBFC));
     theme.set_color(tokens::ATTENTION_DOT, rgb(0x086BEC));
@@ -167,6 +167,40 @@ fn apply_ice_merino(theme: &mut Theme) {
     theme.set_color(tokens::BLOCKED_FG, rgb(0x49494A));
     theme.set_color(tokens::DIFF_ADD_BG, rgba8(0x1A7F37, 26));
     theme.set_color(tokens::DIFF_DEL_BG, rgba8(0xCF222E, 26));
+
+    // Rex-style multi-layer soft ambient elevation shadows + subtle top inner highlight
+    theme.elevations.set(
+        Elevation::Subtle,
+        [
+            BoxShadow::new(0.0, 1.0, rgba8(0x22252A, 16)).blur_radius(3.0),
+            BoxShadow::new(0.0, 4.0, rgba8(0x22252A, 14)).blur_radius(14.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Subtle, Some(rgba8(0xFFFFFF, 215).into()));
+
+    theme.elevations.set(
+        Elevation::Floating,
+        [
+            BoxShadow::new(0.0, 2.0, rgba8(0x22252A, 18)).blur_radius(6.0),
+            BoxShadow::new(0.0, 8.0, rgba8(0x22252A, 22)).blur_radius(22.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Floating, Some(rgba8(0xFFFFFF, 225).into()));
+
+    theme.elevations.set(
+        Elevation::Modal,
+        [
+            BoxShadow::new(0.0, 4.0, rgba8(0x22252A, 24)).blur_radius(12.0),
+            BoxShadow::new(0.0, 18.0, rgba8(0x22252A, 42)).blur_radius(44.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Modal, Some(rgba8(0xFFFFFF, 230).into()));
 }
 
 fn apply_abyssal_ink(theme: &mut Theme) {
@@ -210,14 +244,14 @@ fn apply_abyssal_ink(theme: &mut Theme) {
     theme.set_color(ColorToken::Warning, rgb(0xFFAB01));
     theme.set_color(ColorToken::Danger, rgb(0xF85149));
 
-    // Custom Quiet Instrument tokens
-    theme.set_color(tokens::GROUPED_CANVAS, rgb(0x181B20));
+    // Custom Quiet Instrument tokens — whisper-soft rims, depth via shadow instead of lines
+    theme.set_color(tokens::GROUPED_CANVAS, rgb(0x1A1D22));
     theme.set_color(tokens::CARD, rgb(0x13171D));
-    theme.set_color(tokens::PANE_BORDER, rgba8(0xFFFFFF, 20));
-    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0xFFFFFF, 42));
-    theme.set_color(tokens::GLASS, rgba8(0x2C3139, 209));
-    theme.set_color(tokens::GLASS_CHIP, rgb(0x44494F));
-    theme.set_color(tokens::GLASS_RIM, rgba8(0xCDD3DA, 31));
+    theme.set_color(tokens::PANE_BORDER, rgba8(0xFFFFFF, 10));
+    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0xFFFFFF, 24));
+    theme.set_color(tokens::GLASS, rgba8(0x262B33, 214));
+    theme.set_color(tokens::GLASS_CHIP, rgb(0x3D434C));
+    theme.set_color(tokens::GLASS_RIM, rgba8(0xFFFFFF, 16));
     theme.set_color(tokens::CTA_BG, rgb(0xCDD3DA));
     theme.set_color(tokens::CTA_FG, rgb(0x0B1117));
     theme.set_color(tokens::ATTENTION_DOT, rgb(0x2F81F7));
@@ -225,6 +259,40 @@ fn apply_abyssal_ink(theme: &mut Theme) {
     theme.set_color(tokens::BLOCKED_FG, rgb(0xCDD3DA));
     theme.set_color(tokens::DIFF_ADD_BG, rgb(0x193020));
     theme.set_color(tokens::DIFF_DEL_BG, rgb(0x3E2326));
+
+    // Rex-style multi-layer dark ambient elevation shadows + whisper top specular rim
+    theme.elevations.set(
+        Elevation::Subtle,
+        [
+            BoxShadow::new(0.0, 1.0, rgba8(0x000000, 105)).blur_radius(4.0),
+            BoxShadow::new(0.0, 6.0, rgba8(0x000000, 95)).blur_radius(18.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Subtle, Some(rgba8(0xFFFFFF, 16).into()));
+
+    theme.elevations.set(
+        Elevation::Floating,
+        [
+            BoxShadow::new(0.0, 2.0, rgba8(0x000000, 115)).blur_radius(8.0),
+            BoxShadow::new(0.0, 10.0, rgba8(0x000000, 130)).blur_radius(26.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Floating, Some(rgba8(0xFFFFFF, 22).into()));
+
+    theme.elevations.set(
+        Elevation::Modal,
+        [
+            BoxShadow::new(0.0, 6.0, rgba8(0x000000, 140)).blur_radius(14.0),
+            BoxShadow::new(0.0, 22.0, rgba8(0x000000, 190)).blur_radius(52.0),
+        ],
+    );
+    theme
+        .elevations
+        .set_rim_highlight(Elevation::Modal, Some(rgba8(0xFFFFFF, 28).into()));
 }
 
 #[cfg(test)]

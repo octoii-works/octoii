@@ -468,15 +468,13 @@ fn compact_session_detail(
     let more_menu_open = build.signal(false);
     let glass_group = GlassEffectContainer::new(2);
     let apply_glass = move |read: &mut ReadCx<'_>, style: StylePatch| {
+        let style = style.shadow(Elevation::Floating);
         if read.get(vibrant) {
             style
                 .background(Color::TRANSPARENT)
                 .surface_material(glass_group.material(GlassStyle::Regular, None, true))
         } else {
-            style
-                .background(tokens::GLASS)
-                .border(0.5)
-                .border_color(tokens::GLASS_RIM)
+            style.material(Material::GlassRegular)
         }
     };
 
@@ -1035,16 +1033,16 @@ fn desktop_workspace_stage(
                 .min_width(0.0)
                 .min_height(0.0)
                 .style_with(move |read, style| {
-                    let top = if read.get(show_top_bar) { 2.0 } else { 6.0 };
+                    let top = if read.get(show_top_bar) { 2.0 } else { 8.0 };
                     let left = if read.get(shell.sidebar_open) {
                         0.0
                     } else {
-                        6.0
+                        8.0
                     };
                     style.padding(Edges::from([
                         Some(Length::Px(top)),
-                        Some(Length::Px(6.0)),
-                        Some(Length::Px(6.0)),
+                        Some(Length::Px(8.0)),
+                        Some(Length::Px(8.0)),
                         Some(Length::Px(left)),
                     ]))
                 })

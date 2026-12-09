@@ -71,7 +71,7 @@ pub(crate) fn render_split_node(
                     .child(first_el)
                     .child(
                         hstack()
-                            .width(6.0)
+                            .width(8.0)
                             .fill_height()
                             .cursor(CursorStyle::ResizeColumn)
                             .decorative(),
@@ -84,7 +84,7 @@ pub(crate) fn render_split_node(
                     .child(first_el)
                     .child(
                         hstack()
-                            .height(6.0)
+                            .height(8.0)
                             .fill_width()
                             .cursor(CursorStyle::ResizeRow)
                             .decorative(),
@@ -274,34 +274,34 @@ pub(crate) fn render_leaf_pane(
         },
     );
 
-    // Floating rounded Rex pane card (`corner_radius(10.0)` + subtle hairline border)
+    // Rex floating rounded pane card: depth via ambient shadow + inner rim highlight,
+    // zero header divider line, whisper-thin focus hint only in multi-pane splits.
     vstack()
         .test_id(format!("pane/{pane_id}"))
         .fill()
         .min_width(0.0)
         .min_height(0.0)
         .corner_radius(10.0)
-        .clipped()
         .background(ColorToken::Canvas)
-        .border(1.0)
+        .shadow(Elevation::Subtle)
         .style_with(move |read, style| {
             if read.get(is_focused) && read.get(multi_pane) {
-                style.border_color(tokens::PANE_BORDER_FOCUSED)
+                style.border(0.5).border_color(tokens::PANE_BORDER_FOCUSED)
             } else {
-                style.border_color(tokens::PANE_BORDER)
+                style.border(0.0)
             }
         })
         .on_tap(move |w| w.update(shell.layout, |l| l.focus_pane(pane_id)))
-        .child(pane_header)
         .child(
-            hstack()
-                .fill_width()
-                .height(1.0)
-                .shrink(0.0)
-                .background(ColorToken::Separator)
-                .decorative(),
+            vstack()
+                .fill()
+                .min_width(0.0)
+                .min_height(0.0)
+                .corner_radius(10.0)
+                .clipped()
+                .child(pane_header)
+                .child(body),
         )
-        .child(body)
 }
 
 fn pane_micro_icon(

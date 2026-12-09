@@ -434,15 +434,13 @@ pub(crate) fn compact_bottom_dock(
     let glass_group = GlassEffectContainer::new(1);
 
     let apply_glass = move |read: &mut ReadCx<'_>, style: StylePatch| {
+        let style = style.shadow(Elevation::Floating);
         if read.get(vibrant) {
             style
                 .background(Color::TRANSPARENT)
                 .surface_material(glass_group.material(GlassStyle::Regular, None, true))
         } else {
-            style
-                .background(tokens::GLASS)
-                .border(0.5)
-                .border_color(tokens::GLASS_RIM)
+            style.material(Material::GlassRegular)
         }
     };
 
