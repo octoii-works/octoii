@@ -8,8 +8,9 @@
   - [RFC-0012](0012-three-layer-extensibility-and-plugins.md)（`ToolRegistry` / CodeMode 审批 / 声明式 `Trigger`）
   - [RFC-0013](0013-multi-agent-orchestration-and-mailbox.md)（多 Agent `Proc` 树 / `Mailbox` / `WorktreeDelivery`）
   - [RFC-0014](0014-synced-home-and-userland-memory.md)（`Synced Home` / `session.search` / 用户态记忆）
+  - [RFC-0017](0017-headless-ui-host-model-and-protocol-deltas.md)（全端无头 `octoii-host::app` 模型、底层瘦身与最小协议增量）
   - `octara 0.8.0`（四原语核心 `Surface` / `Scene` / `NativeView` / `HostEffect`、`octara-native`、`octara-markdown`、`octara-modules`、`octara-bridge-build`）
-- **取代范围**：彻底取代 [RFC-0008 §3](0008-memory-mesh-mobile-and-extensibility.md) 与 [RFC-0009 §6](0009-apple-native-glass-ui-and-settings.md) 中基于 `octara 0.7.0` 纯自绘与“拍平桌面 `SplitTree` 横滑”的旧移动端设计方案。
+- **取代范围**：彻底取代已归档至 [`archive/`](archive/README.md) 的 `RFC-0008 §3` 与 `RFC-0009 §6` 中基于 `octara 0.7.0` 纯自绘与“拍平桌面 `SplitTree` 横滑”的旧移动端设计方案。
 
 ---
 
@@ -24,7 +25,7 @@
 3. **一期聚焦优先级（明确取舍）**：
    - **P0**：文字 + 语音双一等输入（同等流畅的原生输入法打字、连续听写进草稿、长按对讲机直发）+ 会话流内联防误触审批 + 多 Agent `Proc` 树切换；
    - **P1**：灵动岛 & 锁屏 Live Activity 长任务/待审批异步监工；
-   - **P2**：面向 `WorktreeDelivery` 与 Agent 改动的移动端代码 Diff 阅读、语音/文字引用批注与交付决策；
+   - **P2**：面向 `WorktreeDelivery` 与 Agent 改动的轻量只读代码 Diff 浏览（`PatchView`）与手选 `Cite` 语音/文字批注；
    - **二期预留**：`octoii-browser v0.0.4+` 移动端 Browser Handoff（实时 Screencast 接管、Face ID `SecretFill` / `PasskeyAssert(External)`）保留清晰扩展位，不阻塞一期交付。
 4. **安全与协议铁律（不可降级）**：
    - 移动端永远是轻量 `Client` + Siphon 加密同步节点，不在手机本地运行重开发进程；
@@ -65,8 +66,8 @@
 ## 1. 信息架构与导航拓扑
 
 ### 1.1 自适应断点（一套 `octoii-ui` 覆盖全端）
-- **`Compact`（iPhone / Android 竖屏）**：单首页 `Host → Workspace` 分组 Session 列表 → 原生导航栈推入 Session 详情（支持原生边缘右滑返回 `BackNavigation`）→ 次级能力统一以原生档位 Sheet（`FitContent` / `Medium` / `Large`）承接。
-- **`Regular`（iPad / 折叠屏展开 / macOS）**：复用 `octara_ui::split_pane`（`align_to_fold(true)`、`follow_fold_orientation(true)`），左侧栏即为同款 `Host → Workspace` 分组列表，右侧展开多窗格与外接键盘快捷键。
+- **`Compact`（iPhone / Android 竖屏）**：单首页分组 Session 列表（底层扁平 `hosts/workspaces/sessions/procs`，支持切换 `By Host` / `By Workspace`）→ 原生导航栈推入 Session 详情（支持原生边缘右滑返回 `BackNavigation`）→ 次级能力统一以原生档位 Sheet（`FitContent` / `Medium` / `Large`）承接。
+- **`Regular`（iPad / 折叠屏展开 / macOS）**：左侧栏即为同款 `OverviewStore` 分组列表（支持 `By Host` / `By Workspace` + `[👁]` + 0ms 本地过滤），右侧遵循 **Ghostty / Rex 桌面端无限制自由布局**（任意横纵分屏 + Pane Zoom + 标签页 + 可选多窗口，每个叶子窗格可放 `Thread` / `Terminal` / `Diff` / `ProcTree`），全部作为纯客户端 `octoii-ui` 状态，共享 `octoii-host::app` 引用计数句柄池（详见 [RFC-0017](0017-headless-ui-host-model-and-protocol-deltas.md)）。
 
 ### 1.2 首页：分组 Session 列表 + 底部三件悬浮毛玻璃
 
@@ -110,8 +111,8 @@
      - `Voice & Live Activity`（默认语音模式、语言、灵动岛开关）
      - `Security & Approvals`（Face ID 审批策略、通知零明文设置）
   2. **右中双联胶囊 `[ 🔍 | ≡ ]`**：
-     - **`🔍`**：唤起全局检索（原生搜索栏），同时匹配 Session 标题与 **`session.search`**（RFC-0014 已提交 `User + Assistant` 跨会话全文搜索，点结果直达对应 `session_id` / `proc_id` / `seq`）；
-     - **`≡`**：弹出原生 `UIMenu` 精细筛选（按状态 `待审批 / 运行中 / 有代码改动` 或按指定 `Host` 过滤）。
+     - **`🔍`**：**0ms 纯内存本地列表快速过滤**（按 Host 名 / Workspace 名 / Session 标题原地筛选当前分组树，离线可用、零网络扇出；首页不做跨机全文检索，`session.search` 留在 Agent 工具与 CLI 本位）；
+     - **`≡`**：弹出原生 `UIMenu` 精细筛选（支持切换 **`By Host` / `By Workspace`** 分组视角，以及按状态 `Blocked / Running / Has Changes` 或指定 `Host` 过滤）。
   3. **最右圆钮 `[ 👁 ]`（关注快筛开关）**：
      - **单击**：在 `全部` ↔ `关注` 间一键切换（开启态为实心系统蓝底 + 白色图标）；
      - **语义**：仅保留满足任一条件的 Session——① 存在待审批阻塞（`Blocked`）；② 有运行中 `Proc`；③ 有未审阅的 `Worktree` 代码改动；④ 未读完成进展或已置顶；
@@ -179,14 +180,14 @@
   - **灵动岛展开态（长按）**：Host + Session 名 + 状态短语 + 直达按钮（待批态一键跳该 Session 审批卡）；
   - **锁屏横幅**：2 行玻璃卡片，与系统通知同级克制，点击经 `build.on_open_url` 路由至目标 Session。
 
-### 2.3 [P2] 移动端代码 Diff 审查 Sheet
-- **定位**：窄屏代码阅读、精准批注与 `WorktreeDelivery` 决策器（不做手机代码编辑器）。
-- **入口**：首页行内 `+142 -38` 胶囊、Session 顶栏 `[ ⋯ ]` 更多菜单首项 `Review Changes (+N −M)`、或展开时间线中的 `Edited <file>` `Open Diff` / 对话内 `:::diff` 卡片。
-- **交互细节**（`octara_native::sheet`，`Medium` / `Large` 双档）：
+### 2.3 [P2] 移动端轻代码 Diff 浏览 Sheet（只读 `PatchView`）
+- **定位**：窄屏代码改动快速浏览与精准批注器（**不做手机代码编辑器、不做全文件上下文拉取、不做内置 Git Merge 弹窗**，详见 [RFC-0017 §0 & §3.5](0017-headless-ui-host-model-and-protocol-deltas.md)）。
+- **入口**：Session 顶栏 `[ ⋯ ]` 更多菜单首项 `View Changes (+N −M)`、展开时间线中的 `Edited <file>` 行、或首页行内已产出的变更胶囊。
+- **交互细节**（`octara_native::sheet`，`Medium` / `Large` 双档，按需一次性拉取现有 `ReadWorktreeDiff` / `WorktreeDelivery.patch_artifact`）：
   - **顶栏**：左文件切换 `octara_native::menu_button`（`agent_context.rs (+40 -12)` 等）+ 中间文件统计 + 右 `octara_native::segmented` 一键切 **`Scroll | Wrap`**（代码默认单 hunk 横滑保缩进对齐，Markdown/长注释切软换行）；
-  - **Diff 画布**：GPU 虚拟化单列 Unified Diff，大段未改上下文默认折叠为 `[··· 28 unchanged lines]`（点击原地展开），省略冗余 `@@` 噪声，以低饱和红/绿底色区分增删行；
+  - **Diff 画布**：GPU 单列 Unified Patch，直接消费纯函数 `parse_unified_patch` 输出，以低饱和红/绿底色区分增删行，零后台 Git 轮询、零全文件上下文展开请求；
   - **语音/文字精准批注闭环**：在任意代码片段上手动拖选或行选弹出悬浮 **`Cite | Copy`**，自动在 Session Composer 顶托盘写入精确 `file:line` 摘录胶囊，用户直接语音或打字交代修改意见；
-  - **底部决策条**（仅 `WorktreeDelivery` 场景显示）：左 `Keep Editing`、右 **`Deliver Worktree`**（经原生 `alert` / Face ID 二次确认）。
+  - **Worktree 元信息条**（仅存在 `WorktreeDelivery` 时显示）：极轻只读展示 `branch` 名与一键复制（合并或提 PR 直接吩咐 Agent 或切本地 Git，零额外内核交付 RPC）。
 
 ### 2.4 [二期预留] Browser Handoff（`octoii-browser v0.0.4+`）
 - 二期接入时不新增首页 Tab 或独立页面：
@@ -234,9 +235,11 @@
 
 ## 4. 分阶段实施路线图与验收门禁
 
-- **Phase U1（`octoii-host` 移动端投影 + `octoii-ui` 首页骨架与 Settings）**：
-  - 在 `octoii-host` 补齐 `Host → Workspace` 分组视图模型、`Focused` 关注过滤谓词、`Offline Outbox` 状态机与 `LiveActivitySnapshot`；
-  - 基于 `octara 0.8.0` 建立 `crates/octoii-ui` 与 `apps/octoii-ios`，跑通首页 `NativeList(InsetGrouped)`、底部三件悬浮玻璃（`[⚙]`、`[🔍|≡]`、`[👁]`）、`session.search` 全局搜索、QR 扫码配对与 `Synced Home` 只读/速记。
+> 底层瘦身、最小协议增量与 `octoii-host::app` 无头模型的精细分步（Stage H1–H5）以 [RFC-0017 §5](0017-headless-ui-host-model-and-protocol-deltas.md) 为准；下述 U1–U4 对应 UI 侧里程碑：
+
+- **Phase U1（接驳 RFC-0017 Stage H1–H3 + 首页与 Settings）**：
+  - 接驳 `octoii-host::app` 扁平 `OverviewStore`（`By Host / By Workspace` + `Focused` + 0ms 本地过滤）、Detached Inbox 离线状态与 `LiveActivityProjector`；
+  - 基于 `octara 0.8.0` 落地 `crates/octoii-ui`、`apps/octoii-ios` 与 `apps/octoii-desktop`，跑通首页 `NativeList(InsetGrouped)`、底部三件悬浮玻璃（`[⚙]`、`[🔍|≡]`、`[👁]`）、QR 扫码配对与 `Synced Home` 浏览/速记。
 - **Phase U2（Session 详情 Timeline Typography、统一 Action Dock、P0 双一等文字/语音 Composer 与 `Proc` 树 Sheet）**：
   - 落地 0-to-1 Timeline Typography 消息流（`Right Bubble` Prompt、`1-Line RunFold` + `32pt` 过程展开 + `StepInlineDiff` + `Ran` tail-40 行输出、`WorkingShimmerLine` + `octara-markdown` 流式正文、手动选区 `Cite | Copy`、`Checkpoint` 分割与 `Jump to latest` 智能跟滚）；
   - 落地底部统一 Dock 栈（粘性 `Plan` 条、子 `Proc` 审批透传、`.sensitive()` Face ID `Action Dock`、只读 `SubProcBar`）、`UpThrough` 半屏 `Proc` 树 Sheet + 2×2 卡片总览、原生 `TextArea` + 双模语音（短按听写 / 长按对讲机直发）与按需 PTY 附加键条。

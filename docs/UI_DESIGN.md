@@ -5,7 +5,8 @@ Octoii delivers a unified, calm, native experience across **iOS, iPadOS, and mac
 - [Architecture](ARCHITECTURE.md) owns rendering and host boundaries (`crates/octoii-host` headless controller vs. `crates/octoii-ui` UI layer).
 - [RFC-0013](rfcs/0013-multi-agent-orchestration-and-mailbox.md) owns multi-agent `Proc` trees, `Mailbox`, and `WorktreeDelivery`.
 - [RFC-0014](rfcs/0014-synced-home-and-userland-memory.md) owns `Synced Home`, `session.search`, and userland memory.
-- [RFC-0016](rfcs/0016-mobile-ui-and-octara-08-architecture.md) is the authoritative mobile architecture and `octara 0.8.0` rollout specification (superseding legacy `octara 0.7.0` mobile patterns in RFC-0008 and RFC-0009).
+- [RFC-0016](rfcs/0016-mobile-ui-and-octara-08-architecture.md) is the authoritative `octara 0.8.0` & Quiet Instrument v1 UI specification (superseding archived `octara 0.7.0` RFCs in [`rfcs/archive/`](rfcs/archive/README.md)).
+- [RFC-0017](rfcs/0017-headless-ui-host-model-and-protocol-deltas.md) is the authoritative headless `octoii-host::app` application model, minimal protocol delta, and cross-platform handle contract.
 
 ---
 
@@ -63,8 +64,8 @@ One shared UI crate (`crates/octoii-ui`) over headless `crates/octoii-host` serv
 - **Native Chrome (`octara-native`)**: `UINavigationBar` + `BackNavigation`, `NativeList(InsetGrouped)` (swipe actions, expandable trees, pull-to-refresh), detented `UISheetPresentationController` (`FitContent` / `Medium` / `Large` + `BackgroundInteraction::UpThrough`), `TextArea`, `SearchField`, `MenuButton`, `ContextMenu`, `Alert`, `Segmented`, `Switch`, `PickerView`, and `on_open_url` deep linking.
 - **GPU Content Canvas**: `octara-markdown` (`StreamingDocumentStore`, `StreamingPacer`, `DocumentCache`, `ContextMenuHandler`), virtualized Unified Diff, live voice waveform, and on-demand `octara-tui` PTY viewports.
 - **Breakpoints**:
-  - **`Compact` (iPhone / Android portrait)**: Single-home grouped list → native push into Thread Detail → detented sheets (`Proc` tree, Diff Review, Settings).
-  - **`Regular` (iPad / foldables / macOS)**: `octara_ui::split_pane` with the exact same `Host → Workspace` grouped list in the sidebar, peer-equal multi-pane splits, and hardware keyboard shortcuts.
+  - **`Compact` (iPhone / Android portrait)**: Single-home grouped list (flat `hosts/workspaces/sessions/procs` projected `By Host` or `By Workspace`) → native push into Thread Detail → detented sheets (`Proc` tree, light `PatchView` Diff, Settings).
+  - **`Regular` (iPad / foldables / macOS)**: Sidebar sharing the exact same `OverviewStore` + **unrestricted Ghostty/Rex-style client-side splits, pane zoom, tabs, and optional multi-window** (`PaneContent::{Thread, Terminal, Diff, ProcTree}`), backed by ref-counted handles in `octoii-host::app`.
 
 ---
 
@@ -75,7 +76,7 @@ One shared UI crate (`crates/octoii-ui`) over headless `crates/octoii-host` serv
 - **Safe row interactions**: Max 3 visual elements per row (icon with optional stack outline + Cobalt unread dot, 2-line title/summary, trailing status + chevron). Swipe actions support `Pin / Stop / Archive` only—**never swipe-to-approve**.
 - **Bottom thumb zone (3 floating Liquid Glass pieces above the `34 pt` safe area)**:
   1. Left circular **`[ ⚙ ]`**: Native `Large` Settings Sheet (with thumb-reachable bottom `Search Settings`) housing `General`, `Remote Hosts` (QR pairing + 6-digit SAS + 3-tier default routing), `Synced Home` (RFC-0014 `MEMORY.md` / `topics/` / `daily/` / `skills/` / `agents/` / `triggers`), `Interface & Themes`, `Voice & Live Activity`, and `Security & Approvals`.
-  2. Right-center dual pill **`[ 🔍 | ≡ ]`**: Global `session.search` + Session title search, and native `UIMenu` fine filtering (status / host).
+  2. Right-center dual pill **`[ 🔍 | ≡ ]`**: Instant 0 ms in-memory local filtering across Host / Workspace / Session titles (offline-capable, zero network fan-out; `session.search` stays an Agent tool & CLI command), plus native `UIMenu` grouping (`By Host` / `By Workspace`) and status/host filters.
   3. Far-right circular **`[ 👁 ]`**: 1-tap `All ↔ Focused` toggle (active solid Focus Blue `#015EF1` / `#2F81F7`), filtering strictly to `Blocked`, running, pending diff, unread, or pinned sessions while **preserving `Host → Workspace` grouping**.
 
 ### 3.2 Thread Detail — Timeline Typography, Action Dock & Plan A Micro Rail
@@ -97,17 +98,17 @@ One shared UI crate (`crates/octoii-ui`) over headless `crates/octoii-host` serv
 
 ### 3.3 P1 Live Activity, P2 Diff Review Sheet & Phase 2 Browser Handoff
 - **P1 Dynamic Island & Lock Screen Live Activity**: Activates for runs `> 10 s` or `[Blocked]` approvals (auto-dismisses `5 min` after completion). Zero-plaintext `LiveActivitySnapshot` routes taps via `on_open_url` directly into the target Session/Approval.
-- **P2 Diff Review Sheet (`Medium` / `Large`)**: Entry from Home `+N −M`, Thread `···` `Review Changes`, or expanded `Edited` rows. File switcher `MenuButton` + `Scroll | Wrap` `Segmented` control, GPU virtualized Unified Diff with collapsed unchanged context (`[··· N unchanged lines]`), manual text/line selection **`Cite | Copy`** back to Composer, and `WorktreeDelivery` bottom confirmation bar (`Keep Editing` / `Deliver Worktree` + Face ID / `Alert`).
+- **P2 Light Diff Sheet (`Medium` / `Large`, Read-Only `PatchView`)**: On-demand one-shot fetch via existing `ReadWorktreeDiff` / `WorktreeDelivery.patch_artifact` + pure `parse_unified_patch` (no persistent Diff subscription, no full-file context fetch, no built-in merge RPC). Entry from Thread `···` `View Changes`, expanded `Edited` rows, or Home delta badges. Includes file switcher `MenuButton`, `Scroll | Wrap` `Segmented` control, tinted Unified Patch rows, manual selection **`Cite | Copy`** back to Composer, and a lightweight read-only `branch` copy strip when backed by a `WorktreeDelivery`.
 - **Phase 2 Browser Handoff (`octoii-browser v0.0.4+`)**: Surfaces as `[Blocked]` in existing Home/Live Activity flows; opens a `Large` Sheet for `HandoffScreencast` or Face ID `InspectForms` → `SecretFill` / `PasskeyAssert(External)` with zero new Home tabs.
 
 ---
 
 ## 4. Desktop & iPad (`Regular`) Shell
 
-`Regular` viewports inherit the exact same **Quiet Instrument v1** tokens, typography, and `Host → Workspace` grouping while restoring multi-pane ergonomics:
-- **Four-Edge Toolbar Layouts (`Left` Default · `Above` · `Right` · `Below`) + `Focus`**: Frosted `S0` sidebar (`228 pt`, resizable `160–280 pt`), peer-equal `S0` content panes separated by `6 px` invisible `HoverGapHandle` resize gaps, quiet pane headers whose trailing micro-icons appear only on hover/focus.
-- **Centered Reading Column**: `min(720 px, pane_width - 32 px)` aligns transcript prose, Composer, and metadata to one clean axis.
-- **Floating Overlays & Native Settings Window**: `⌘K` Command Palette (with Focus Blue active row) and dedicated borderless Settings window mirroring the mobile Settings taxonomy (`General`, `Remote Hosts` + iOS QR pairing, `Synced Home`, `Providers & Models`, `Interface`, `Themes`, `Voice & Live Activity`, `Terminal`, `Shortcuts & Scripts`, `Security & Approvals`).
+`Regular` viewports inherit the exact same **Quiet Instrument v1** tokens, typography, and `OverviewStore` (`By Host` / `By Workspace` + `[ 👁 ]` Focus + 0 ms local filter) without artificially boxing in power users:
+- **Unrestricted Client-Side Multi-Pane Workspace (Ghostty / Rex Ergonomics)**: Arbitrary horizontal/vertical binary splits (`⌘D` / `⌘⇧D`), directional focus, single-pane zoom (`⌘⇧⏎`), tabs (`⌘T`), and optional multi-window (`⌘N`)—purely in `octoii-ui`, with zero window/pane concepts leaking into `octoii-daemon`. Each leaf pane holds a lightweight `PaneContent::{Thread, Terminal, Diff, ProcTree}` backed by deduplicated ref-counted handles in `octoii-host::app`.
+- **Frosted Collapsible Sidebar (`⌘\`) & Centered Reading Column**: Sidebar (`~260 pt`) aligns cleanly with peer-equal `S0` content panes; Thread panes center prose and Composer on a calm `min(780–820 pt, pane_width - 32 pt)` reading column, with quiet `Model · Effort · AccessMode` controls integrated into the desktop Composer (no mobile bottom thumb rail).
+- **Keyboard-First Overlays & Native Settings Window**: `⌘K` instant in-memory switcher & command palette (Focus Blue active row) and dedicated borderless macOS Settings window (`⌘,`) mirroring the mobile Settings taxonomy (`General`, `Remote Hosts` + iOS QR pairing, `Synced Home` with `MEMORY.md` 150-line / 8 KiB budget bar, `Providers & Models`, `Interface & Themes`, `Voice & Live Activity`, `Security & Approvals`).
 - **Native Desktop Cursor Grammar**: `.select_none()` on chrome; `Arrow` on controls/canvas, `IBeam` on prose/code/inputs, `PointingHand` on links/interactive rows, `ResizeColumn`/`ResizeRow` on split gaps.
 
 ---
@@ -115,10 +116,10 @@ One shared UI crate (`crates/octoii-ui`) over headless `crates/octoii-host` serv
 ## 5. Security & Native Host Invariants (Non-Negotiable)
 
 - Mobile devices act strictly as lightweight authenticated `Client` + E2EE Siphon nodes; heavy execution stays on paired hosts.
-- Authorized Blocks open via `octoii/v1` and keep identity across splits; Agent opens stay passive (`focus = false`).
-- Terminal input requires focus and an active controller lease; closing a pane detaches without killing the PTY.
-- Citations carry exact Session, Proc instance, committed source, and byte/text range, revalidated by the daemon before send.
-- The native host exclusively owns `SecuritySurface` (`.sensitive()` in the semantic tree), explicit button / `⌘↩` confirmation (never bare `Space`/`Enter` or swipe gestures; optional Face ID / Touch ID via `octara-modules::biometrics`), and `PaintedCapture` per-block authorization.
+- Kernel and protocol stay 100% de-windowed (RFC-0011.1): panes, splits, tabs, and window state live strictly in `octoii-ui`.
+- Terminal input requires focus and an active controller lease (`TerminalControlSession`); closing a pane detaches without killing the PTY.
+- Citations carry exact Session, Proc instance, committed source, and text span, revalidated by the daemon before send.
+- The native host exclusively owns `SecuritySurface` (`.sensitive()` in the semantic tree) and explicit button / `⌘⇧↩` confirmation (never bare `Space`/`Enter` or swipe gestures; optional Face ID / Touch ID via `octara-modules::biometrics`).
 - APNs and Live Activity payloads strictly carry zero plaintext code, prompts, paths, or secrets; large `Artifact` blobs fetch lazily by BLAKE3 under a local LRU cap.
 
 ---
