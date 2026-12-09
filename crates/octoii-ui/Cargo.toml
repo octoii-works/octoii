@@ -14,6 +14,7 @@ octoii-core.workspace = true
 octoii-protocol.workspace = true
 octoii-host.workspace = true
 octara.workspace = true
+octara-native.workspace = true
 octara-ui.workspace = true
 
 [dev-dependencies]

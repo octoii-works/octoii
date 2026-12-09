@@ -49,6 +49,17 @@ impl AppShell {
         let mut options = SurfaceOptions::default();
         options.presentation.title = "Octoii".into();
         options.viewport.size = self.viewport_size;
+        match self.initial_theme {
+            ThemeMode::Light => options.presentation.theme = Theme::system(ColorScheme::Light),
+            ThemeMode::Dark => options.presentation.theme = Theme::system(ColorScheme::Dark),
+            ThemeMode::Auto => {}
+        }
+        #[cfg(target_os = "macos")]
+        if self.viewport_size.width >= 600.0 {
+            options.titlebar = TitlebarStyle::HiddenInset {
+                traffic_light_offset: Some(Point::new(14.0, 14.0)),
+            };
+        }
         let host = self.host;
         let initial_theme = self.initial_theme;
         AppDefinition::new().surface(SurfaceDefinition::new(options, move |build| {

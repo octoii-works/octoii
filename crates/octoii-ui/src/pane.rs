@@ -1,9 +1,8 @@
-//! Recursive unrestricted split-pane rendering and session content panes.
+//! Rex-style floating rounded pane cards with 6px split gutters and whisper-quiet 30px micro headers.
 
 use std::{fmt, sync::Arc};
 
 use octara::prelude::*;
-use octara_ui::icon_button;
 use octoii_core::{ProcInstance, SessionId};
 use octoii_host::app::{AppHost, overview::OverviewState, session::SessionSnapshot};
 use octoii_protocol::rpc::SessionHealthView;
@@ -12,7 +11,8 @@ use crate::{
     bridge::watch_signal,
     shell::ShellState,
     symbols,
-    workspace::{PaneContent, PaneId, SplitAxis, SplitNode, WorkspaceLayout},
+    theme::tokens,
+    workspace::{PaneContent, PaneId, SplitAxis, SplitNode},
 };
 
 pub(crate) fn structure_key(node: &SplitNode) -> String {
@@ -71,9 +71,8 @@ pub(crate) fn render_split_node(
                     .child(first_el)
                     .child(
                         hstack()
-                            .width(1.0)
+                            .width(6.0)
                             .fill_height()
-                            .background(ColorToken::Separator)
                             .cursor(CursorStyle::ResizeColumn)
                             .decorative(),
                     )
@@ -85,9 +84,8 @@ pub(crate) fn render_split_node(
                     .child(first_el)
                     .child(
                         hstack()
-                            .height(1.0)
+                            .height(6.0)
                             .fill_width()
-                            .background(ColorToken::Separator)
                             .cursor(CursorStyle::ResizeRow)
                             .decorative(),
                     )
@@ -116,37 +114,27 @@ pub(crate) fn render_leaf_pane(
     let multi_pane =
         build.memo(move |read| read.with(shell.layout, |l| l.active().pane_count() > 1));
 
+    // Rex-style 34px ultra-minimal pane header with hairline divider:
+    // Left: quiet icon + single-line title
+    // Right: subtle monochrome split / zoom / close micro-icons (shown on focused pane)
     let pane_header = hstack()
         .test_id(format!("pane-header/{pane_id}"))
         .fill_width()
-        .padding(Edges::from([
-            Some(Length::Px(6.0)),
-            Some(Length::Px(12.0)),
-            Some(Length::Px(6.0)),
-            Some(Length::Px(12.0)),
-        ]))
+        .height(34.0)
+        .shrink(0.0)
+        .padding(Edges::horizontal(14.0))
         .spacing(8.0)
         .align(Align::Center)
-        .style_with(move |read, style| {
-            if read.get(is_focused) && read.get(multi_pane) {
-                style.background(ColorToken::Recessed)
-            } else {
-                style.background(Color::TRANSPARENT)
-            }
-        })
         .child(
-            hstack()
-                .width(6.0)
-                .height(6.0)
-                .corner_radius(3.0)
+            icon(symbols::agent())
+                .size(13.0)
                 .style_with(move |read, style| {
                     if read.get(is_focused) {
-                        style.background(ColorToken::Accent)
+                        style.foreground(ColorToken::LabelSecondary)
                     } else {
-                        style.background(ColorToken::LabelQuaternary)
+                        style.foreground(ColorToken::LabelTertiary)
                     }
                 })
-                .visible_when(multi_pane)
                 .decorative(),
         )
         .child(
@@ -158,98 +146,80 @@ pub(crate) fn render_leaf_pane(
                             .get(&id)
                             .map_or_else(|| "Session".into(), |row| row.title.clone())
                     }),
-                    None => "Select a session".into(),
+                    None => "Workspace".into(),
                 }
             })
-            .test_id(format!("pane-title/{pane_id}"))
+            .test_id("session-title")
             .font(Font::Caption)
-            .font_weight(600)
-            .foreground(ColorToken::Label)
+            .font_size(12.5)
+            .font_weight(500)
+            .style_with(move |read, style| {
+                if read.get(is_focused) {
+                    style.foreground(ColorToken::Label)
+                } else {
+                    style.foreground(ColorToken::LabelSecondary)
+                }
+            })
             .line_limit(1)
             .text_overflow(TextOverflow::Ellipsis)
             .grow(1.0)
             .min_width(0.0),
         )
-        .child(pane_mode_chip(
-            "Thread",
-            symbols::agent(),
-            content,
-            |c| matches!(c, PaneContent::Thread { .. }),
-            move |write| {
-                if let Some(session) = write.get(content).session() {
-                    write.update(shell.layout, |l| {
-                        l.set_pane_content(
-                            pane_id,
-                            PaneContent::Thread {
-                                session,
-                                focus_proc: None,
-                            },
-                        );
-                    });
-                }
-            },
-        ))
-        .child(pane_mode_chip(
-            "Changes",
-            symbols::diff(),
-            content,
-            |c| matches!(c, PaneContent::Diff { .. }),
-            move |write| {
-                if let Some(session) = write.get(content).session() {
-                    write.update(shell.layout, |l| {
-                        l.set_pane_content(
-                            pane_id,
-                            PaneContent::Diff {
-                                session,
-                                target: None,
-                            },
-                        );
-                    });
-                }
-            },
-        ))
-        .child(pane_mode_chip(
-            "Procs",
-            symbols::proc_tree(),
-            content,
-            |c| matches!(c, PaneContent::ProcTree { .. }),
-            move |write| {
-                if let Some(session) = write.get(content).session() {
-                    write.update(shell.layout, |l| {
-                        l.set_pane_content(pane_id, PaneContent::ProcTree { session });
-                    });
-                }
-            },
-        ))
+        // Subtle right-aligned Rex micro-actions (only bright on focused pane)
         .child(
             hstack()
-                .padding(Edges::from([
-                    Some(Length::Px(2.0)),
-                    Some(Length::Px(6.0)),
-                    Some(Length::Px(2.0)),
-                    Some(Length::Px(6.0)),
-                ]))
-                .corner_radius(5.0)
-                .background(ColorToken::AccentSubtle)
-                .visible_when(zoomed)
-                .cursor(CursorStyle::PointingHand)
-                .on_tap(move |w| w.update(shell.layout, WorkspaceLayout::toggle_zoom))
+                .spacing(2.0)
+                .align(Align::Center)
+                .visible_when(move |r: &mut ReadCx<'_>| r.get(is_focused) || !r.get(multi_pane))
+                .child(pane_micro_icon(
+                    symbols::split_horizontal(),
+                    "Split right",
+                    format!("pane-split-h/{pane_id}"),
+                    move |w| {
+                        w.update(shell.layout, |l| {
+                            l.focus_pane(pane_id);
+                            l.split_focused(SplitAxis::Horizontal, None);
+                        });
+                    },
+                ))
+                .child(pane_micro_icon(
+                    symbols::split_vertical(),
+                    "Split down",
+                    format!("pane-split-v/{pane_id}"),
+                    move |w| {
+                        w.update(shell.layout, |l| {
+                            l.focus_pane(pane_id);
+                            l.split_focused(SplitAxis::Vertical, None);
+                        });
+                    },
+                ))
                 .child(
-                    text("Zoomed")
-                        .font(Font::Caption)
-                        .font_size(11.0)
-                        .font_weight(500)
-                        .foreground(ColorToken::Accent),
+                    pane_micro_icon(
+                        if zoomed {
+                            symbols::unzoom_pane()
+                        } else {
+                            symbols::zoom_pane()
+                        },
+                        if zoomed { "Exit zoom" } else { "Zoom pane" },
+                        format!("pane-zoom/{pane_id}"),
+                        move |w| {
+                            w.update(shell.layout, |l| {
+                                l.focus_pane(pane_id);
+                                l.toggle_zoom();
+                            });
+                        },
+                    )
+                    .visible_when(move |r: &mut ReadCx<'_>| r.get(multi_pane) || zoomed),
+                )
+                .child(
+                    pane_micro_icon(
+                        symbols::close(),
+                        "Close pane",
+                        format!("pane-close/{pane_id}"),
+                        move |w| w.update(shell.layout, |l| l.close_pane(pane_id)),
+                    )
+                    .visible_when(multi_pane),
                 ),
-        )
-        .child(
-            icon_button(symbols::close())
-                .label("Close pane")
-                .tooltip("Close pane (⌘W)")
-                .test_id(format!("pane-close/{pane_id}"))
-                .on_tap(move |w| w.update(shell.layout, |l| l.close_pane(pane_id)))
-                .build()
-                .visible_when(multi_pane),
         );
 
     let body = keyed(
@@ -304,15 +274,62 @@ pub(crate) fn render_leaf_pane(
         },
     );
 
+    // Floating rounded Rex pane card (`corner_radius(10.0)` + subtle hairline border)
     vstack()
         .test_id(format!("pane/{pane_id}"))
         .fill()
         .min_width(0.0)
         .min_height(0.0)
+        .corner_radius(10.0)
+        .clipped()
         .background(ColorToken::Canvas)
+        .border(1.0)
+        .style_with(move |read, style| {
+            if read.get(is_focused) && read.get(multi_pane) {
+                style.border_color(tokens::PANE_BORDER_FOCUSED)
+            } else {
+                style.border_color(tokens::PANE_BORDER)
+            }
+        })
         .on_tap(move |w| w.update(shell.layout, |l| l.focus_pane(pane_id)))
         .child(pane_header)
+        .child(
+            hstack()
+                .fill_width()
+                .height(1.0)
+                .shrink(0.0)
+                .background(ColorToken::Separator)
+                .decorative(),
+        )
         .child(body)
+}
+
+fn pane_micro_icon(
+    glyph: Icon,
+    label: &'static str,
+    test_id: String,
+    on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    hstack()
+        .test_id(test_id)
+        .semantic_role(SemanticRole::Button)
+        .label(label)
+        .width(22.0)
+        .height(22.0)
+        .corner_radius(5.0)
+        .align(Align::Center)
+        .distribute(Distribute::Center)
+        .cursor(CursorStyle::PointingHand)
+        .for_state(octara::State::HOVER, |p| {
+            p.background(ColorToken::FillHover)
+        })
+        .on_tap(on_tap)
+        .child(
+            icon(glyph)
+                .size(12.0)
+                .foreground(ColorToken::LabelTertiary)
+                .decorative(),
+        )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -335,51 +352,6 @@ impl fmt::Display for PaneBodyKey {
     }
 }
 
-fn pane_mode_chip(
-    label: &'static str,
-    glyph: Icon,
-    content: ReadSignal<PaneContent>,
-    matches: fn(PaneContent) -> bool,
-    on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
-) -> El {
-    let visible = move |r: &mut ReadCx<'_>| r.get(content).session().is_some();
-    let active = move |r: &mut ReadCx<'_>| matches(r.get(content));
-    hstack()
-        .semantic_role(SemanticRole::Button)
-        .label(label)
-        .selected(active)
-        .visible_when(visible)
-        .padding(Edges::from([
-            Some(Length::Px(2.0)),
-            Some(Length::Px(7.0)),
-            Some(Length::Px(2.0)),
-            Some(Length::Px(7.0)),
-        ]))
-        .spacing(4.0)
-        .align(Align::Center)
-        .corner_radius(6.0)
-        .cursor(CursorStyle::PointingHand)
-        .style_with(move |r, style| {
-            if active(r) {
-                style
-                    .background(ColorToken::FillSelected)
-                    .foreground(ColorToken::Accent)
-            } else {
-                style
-                    .background(Color::TRANSPARENT)
-                    .foreground(ColorToken::LabelSecondary)
-            }
-        })
-        .on_tap(on_tap)
-        .child(icon(glyph).size(11.0).decorative())
-        .child(
-            text(label)
-                .font(Font::Caption)
-                .font_size(11.0)
-                .font_weight(500),
-        )
-}
-
 fn empty_pane() -> El {
     vstack()
         .fill()
@@ -389,7 +361,7 @@ fn empty_pane() -> El {
         .padding(Edges::all(24.0))
         .child(
             icon(symbols::agent())
-                .size(22.0)
+                .size(20.0)
                 .foreground(ColorToken::LabelTertiary)
                 .decorative(),
         )
@@ -399,7 +371,7 @@ fn empty_pane() -> El {
                 .foreground(ColorToken::LabelSecondary),
         )
         .child(
-            text("Split panes anytime with ⌘D / ⌘⇧D · Zoom with ⌘⇧⏎")
+            text("⌘D split right · ⌘⇧D split down · ⌘⇧⏎ zoom")
                 .font(Font::Caption)
                 .foreground(ColorToken::LabelTertiary),
         )
@@ -428,7 +400,7 @@ fn pane_placeholder(title: &str, detail: &str) -> El {
 fn proc_tree_preview(session_state: ReadSignal<SessionSnapshot>) -> El {
     vstack()
         .fill()
-        .padding(Edges::all(20.0))
+        .padding(Edges::all(18.0))
         .spacing(8.0)
         .child(
             text("Process Tree")
@@ -441,7 +413,7 @@ fn proc_tree_preview(session_state: ReadSignal<SessionSnapshot>) -> El {
                 let snap = read.get(session_state);
                 let tree = snap.proc_tree();
                 format!(
-                    "{} total processes · {} roots",
+                    "{} processes · {} roots",
                     tree.nodes.len(),
                     tree.roots.len()
                 )
@@ -451,7 +423,7 @@ fn proc_tree_preview(session_state: ReadSignal<SessionSnapshot>) -> El {
         )
 }
 
-/// Shared Session + Timeline pane body (wired to real `SessionHandle` + `ProcTimelineHandle`;
+/// Shared Session + Timeline body (wired to real `SessionHandle` + `ProcTimelineHandle`;
 /// full Timeline Typography + Action Dock + Composer will be sculpted in Stage H4-2).
 #[ui]
 pub(crate) fn session_pane_body(
@@ -483,52 +455,39 @@ pub(crate) fn session_pane_body(
         .child(
             vstack()
                 .fill_width()
-                .align(Align::Center)
                 .padding(Edges::from([
                     Some(Length::Px(16.0)),
-                    Some(Length::Px(20.0)),
+                    Some(Length::Px(22.0)),
                     Some(Length::Px(24.0)),
-                    Some(Length::Px(20.0)),
+                    Some(Length::Px(22.0)),
                 ]))
                 .child(
                     vstack()
                         .fill_width()
-                        .max_width(800.0)
+                        .max_width(760.0)
                         .spacing(12.0)
                         .child(
-                            text(move |read: &mut ReadCx<'_>| {
-                                read.get(session_state)
-                                    .session
-                                    .map_or_else(|| "Waiting for session".into(), |s| s.title)
-                            })
-                            .test_id("session-title")
-                            .semantic_role(SemanticRole::Heading)
-                            .font(Font::Title3)
-                            .font_weight(600)
-                            .foreground(ColorToken::Label),
-                        )
-                        .child(
                             hstack()
-                                .spacing(12.0)
+                                .spacing(10.0)
+                                .align(Align::Center)
                                 .child(
                                     text(move |read: &mut ReadCx<'_>| {
-                                        format!(
-                                            "Processes: {}",
-                                            read.get(session_state).procs.len()
-                                        )
+                                        format!("{} Procs", read.get(session_state).procs.len())
                                     })
                                     .font(Font::Caption)
-                                    .foreground(ColorToken::LabelSecondary),
+                                    .monospaced_digits(true)
+                                    .foreground(ColorToken::LabelTertiary),
+                                )
+                                .child(
+                                    text("·")
+                                        .font(Font::Caption)
+                                        .foreground(ColorToken::LabelQuaternary),
                                 )
                                 .child(
                                     text(move |read: &mut ReadCx<'_>| {
                                         match read.with(session_state, |s| s.health) {
-                                            Some(SessionHealthView::Healthy { .. }) => {
-                                                "Session healthy"
-                                            }
-                                            Some(SessionHealthView::Degraded { .. }) => {
-                                                "Session degraded"
-                                            }
+                                            Some(SessionHealthView::Healthy { .. }) => "Healthy",
+                                            Some(SessionHealthView::Degraded { .. }) => "Degraded",
                                             Some(SessionHealthView::FenceLost { .. }) => {
                                                 "Writer lease lost"
                                             }
@@ -573,7 +532,7 @@ fn timeline_summary(build: &mut BuildCx<'_>, host: &AppHost, target: ProcInstanc
     vstack()
         .spacing(8.0)
         .padding(Edges::all(14.0))
-        .corner_radius(14.0)
+        .corner_radius(10.0)
         .background(ColorToken::Recessed)
         .child(
             text(move |read: &mut ReadCx<'_>| {
@@ -581,9 +540,10 @@ fn timeline_summary(build: &mut BuildCx<'_>, host: &AppHost, target: ProcInstanc
                 format!("Turns: {}", view.turns.len())
             })
             .test_id("timeline-status")
-            .font(Font::Subheadline)
+            .font(Font::Caption)
             .font_weight(500)
-            .foreground(ColorToken::Label),
+            .monospaced_digits(true)
+            .foreground(ColorToken::LabelSecondary),
         )
         .child(
             text(move |read: &mut ReadCx<'_>| {
@@ -600,7 +560,7 @@ fn timeline_summary(build: &mut BuildCx<'_>, host: &AppHost, target: ProcInstanc
                     .unwrap_or_else(|| "Ready for input".into())
             })
             .font(Font::Body)
-            .foreground(ColorToken::LabelSecondary)
+            .foreground(ColorToken::Label)
             .line_limit(4),
         )
 }

@@ -4069,6 +4069,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "octara-native"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d76454b62b9a2f3e10c0b76d759fa7a0fc1bdbcf356d5155a29189468a8b0b5"
+dependencies = [
+ "octara",
+ "octara-headless",
+]
+
+[[package]]
 name = "octara-pipeline"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4293,10 +4303,14 @@ dependencies = [
 name = "octoii-desktop"
 version = "0.0.1"
 dependencies = [
+ "octara",
  "octara-host-native",
+ "octara-inspect",
  "octara-modules",
+ "octara-render-metal",
  "octoii-host",
  "octoii-ui",
+ "png",
 ]
 
 [[package]]
@@ -4602,6 +4616,7 @@ version = "0.0.1"
 dependencies = [
  "octara",
  "octara-inspect",
+ "octara-native",
  "octara-ui",
  "octoii-core",
  "octoii-host",

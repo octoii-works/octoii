@@ -11,7 +11,7 @@ use octoii_host::{
     app::{AppHost, FixtureBackend, backend::watch, fixture_backend::DemoIds},
 };
 use octoii_protocol::overview::OverviewEvent;
-use octoii_ui::{AppShell, bridge::watch_signal, theme::ThemeMode};
+use octoii_ui::{AppShell, bridge::watch_signal, overview::OVERVIEW_LIST_ID, theme::ThemeMode};
 
 fn settle(driver: &mut HeadlessDriver) {
     let now = driver.app().runtime().now();
@@ -47,8 +47,12 @@ fn press(driver: &mut HeadlessDriver, surface: SurfaceId, id: &str) {
     assert!(receipt.handled, "{id} should accept semantic activation");
 }
 
+fn row_id(session: octoii_core::SessionId) -> String {
+    format!("{OVERVIEW_LIST_ID}-row-{session}")
+}
+
 #[test]
-fn compact_home_updates_switches_grouping_and_pushes_session_detail() {
+fn compact_native_list_updates_switches_grouping_and_pushes_session_detail() {
     let fixture = Arc::new(FixtureBackend::demo());
     let host = Arc::new(AppHost::new(
         Arc::new(HostRuntime::new().unwrap()),
@@ -67,31 +71,38 @@ fn compact_home_updates_switches_grouping_and_pushes_session_detail() {
         panic!("expected one Octoii surface");
     };
 
-    let host_group = format!("host/{}", DemoIds::STUDIO);
-    let ws_group = format!("workspace/{}", DemoIds::APP);
-    let working_row = format!("session/{}", DemoIds::WORKING);
-    let idle_row = format!("session/{}", DemoIds::IDLE);
+    let host_ws_section = format!(
+        "{OVERVIEW_LIST_ID}-section-host/{}/workspace/{}",
+        DemoIds::STUDIO,
+        DemoIds::APP
+    );
+    let ws_section = format!("{OVERVIEW_LIST_ID}-section-workspace/{}", DemoIds::APP);
+    let working_row = row_id(DemoIds::WORKING);
+    let idle_row = row_id(DemoIds::IDLE);
 
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
-        !tree.test_ids(&host_group).is_empty() && !tree.test_ids(&working_row).is_empty()
+        !tree.test_ids(&host_ws_section).is_empty() && !tree.test_ids(&working_row).is_empty()
     });
 
-    // Live title update propagates through OverviewStore -> bridge -> UI.
+    // Live title update propagates through OverviewStore -> bridge -> NativeList.
     let mut record = fixture.snapshot().sessions[&DemoIds::WORKING].clone();
     record.title = "Updated fixture session".into();
     fixture.publish_overview(OverviewEvent::SessionUpdated(record.clone()));
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
-        tree.semantics(tree.test_ids(&working_row)[0])
-            .is_some_and(|s| s.label.as_deref() == Some(record.title.as_str()))
+        tree.test_ids(&working_row)
+            .first()
+            .and_then(|&node| tree.semantics(node))
+            .and_then(|s| s.label.as_deref())
+            .is_some_and(|label| label.contains(record.title.as_str()))
     });
 
     // Toggle By Host -> By Workspace on Compact bottom dock.
     press(&mut driver, surface, "compact-group-toggle");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
-        tree.test_ids(&host_group).is_empty() && !tree.test_ids(&ws_group).is_empty()
+        tree.test_ids(&host_ws_section).is_empty() && !tree.test_ids(&ws_section).is_empty()
     });
 
     // Toggle Focused filter: hides idle session while keeping working session.
@@ -124,7 +135,7 @@ fn compact_home_updates_switches_grouping_and_pushes_session_detail() {
 }
 
 #[test]
-fn desktop_regular_shell_supports_unrestricted_splits_zoom_and_tabs() {
+fn desktop_rex_shell_supports_native_sidebar_unrestricted_splits_zoom_and_palette() {
     let fixture = Arc::new(FixtureBackend::demo());
     let host = Arc::new(AppHost::new(
         Arc::new(HostRuntime::new().unwrap()),
@@ -143,8 +154,8 @@ fn desktop_regular_shell_supports_unrestricted_splits_zoom_and_tabs() {
         panic!("expected one Octoii surface");
     };
 
-    let working_row = format!("session/{}", DemoIds::WORKING);
-    let approval_row = format!("session/{}", DemoIds::APPROVAL);
+    let working_row = row_id(DemoIds::WORKING);
+    let approval_row = row_id(DemoIds::APPROVAL);
 
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
@@ -153,20 +164,21 @@ fn desktop_regular_shell_supports_unrestricted_splits_zoom_and_tabs() {
             && !tree.test_ids("session-title").is_empty()
     });
 
-    // Split horizontally (1 -> 2 panes) and vertically (2 -> 3 panes).
-    press(&mut driver, surface, "workspace-split-horizontal");
+    // Split horizontally (1 -> 2 panes) and vertically (2 -> 3 panes) via Rex pane micro-buttons.
+    press(&mut driver, surface, "pane-split-h/pane-1");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
         tree.test_ids("session-title").len() == 2
     });
 
-    press(&mut driver, surface, "workspace-split-vertical");
+    // Newly split focused pane is pane-4 (pane-1, tab-2, split-3, pane-4).
+    press(&mut driver, surface, "pane-split-v/pane-4");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
         tree.test_ids("session-title").len() == 3
     });
 
-    // Open another session in the newly focused 3rd pane.
+    // Select another session from native Sidebar list into the focused 3rd pane.
     press(&mut driver, surface, &approval_row);
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
@@ -176,26 +188,31 @@ fn desktop_regular_shell_supports_unrestricted_splits_zoom_and_tabs() {
             .any(|text| text.text.as_ref() == "Deploy to staging")
     });
 
-    // Zoom focused pane -> only 1 pane rendered; toggle again -> all 3 restored.
-    press(&mut driver, surface, "workspace-toggle-zoom");
+    // Zoom focused pane (pane-6) -> 1 pane; unzoom -> 3 panes.
+    press(&mut driver, surface, "pane-zoom/pane-6");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
         tree.test_ids("session-title").len() == 1
     });
-    press(&mut driver, surface, "workspace-toggle-zoom");
+    press(&mut driver, surface, "pane-zoom/pane-6");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
         tree.test_ids("session-title").len() == 3
     });
 
-    // Create a fresh tab (1 pane), verify tab switch works cleanly.
-    press(&mut driver, surface, "workspace-new-tab");
+    // Open & close ⌘K command palette.
+    press(&mut driver, surface, "workspace-quick-switch");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
-        tree.test_ids("session-title").len() == 1
+        !tree.test_ids("quick-switcher-overlay").is_empty()
+    });
+    press(&mut driver, surface, "workspace-quick-switch");
+    wait_for(&mut driver, |driver| {
+        let tree = driver.app().runtime().surface(surface).unwrap().tree();
+        tree.test_ids("quick-switcher-overlay").is_empty()
     });
 
-    // Open & close Settings overlay.
+    // Open & close native Settings sheet.
     press(&mut driver, surface, "desktop-settings-button");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();

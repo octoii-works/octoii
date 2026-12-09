@@ -1,20 +1,26 @@
-//! Adaptive Quiet Instrument v1 shell:
-//! - `Compact` (iPhone): single Home grouped list + bottom 3-piece Liquid Glass dock -> Session push.
-//! - `Regular` (macOS / iPad): collapsible frosted sidebar + unrestricted Ghostty/Rex splits + Zoom + Tabs + `⌘K`.
+//! Rex-calibrated adaptive native shell:
+//! - `Regular` (macOS / iPad): Rex frame-in-frame rounded pane cards on dark/light chrome,
+//!   zero redundant top bar when sidebar is open, native `NativeListStyle::Sidebar` + native
+//!   `popup_menu` filter/group menu + native `sheet` Settings + `⌘K` palette.
+//! - `Compact` (iPhone): native `NativeListStyle::InsetGrouped` Home + bottom 3-piece
+//!   floating Liquid Glass dock -> Session push.
 
 use std::{fmt, sync::Arc};
 
 use octara::prelude::*;
-use octara_ui::{button, icon_button};
+use octara_native::popup_menu;
+use octara_ui::icon_button;
 use octoii_core::SessionId;
 use octoii_host::app::{
-    AppHost, ConnectivityState,
-    overview::{OverviewGroup, OverviewQuery, OverviewState, project_overview},
+    AppHost,
+    overview::{
+        GroupBy, OverviewGroup, OverviewQuery, OverviewState, SessionFilterKind, project_overview,
+    },
 };
 
 use crate::{
     bridge::watch_signal,
-    overlays::{quick_switcher_overlay, settings_overlay},
+    overlays::{quick_switcher_overlay, settings_sheet},
     overview::{self, OverviewControls},
     pane::{render_leaf_pane, render_split_node, session_pane_body, structure_key},
     symbols,
@@ -23,7 +29,6 @@ use crate::{
 };
 
 const SESSION_DEEP_LINK: &str = "octoii://session/";
-const SIDEBAR_FILTER_ID: &str = "octoii-sidebar-filter";
 const COMPACT_FILTER_ID: &str = "octoii-compact-filter";
 pub(crate) const QUICK_SWITCH_ID: &str = "octoii-quick-switch";
 
@@ -52,6 +57,7 @@ pub(crate) struct ShellState {
     pub quick_switch_open: Signal<bool>,
     pub quick_switch_query: Signal<String>,
     pub settings_open: Signal<bool>,
+    pub filter_menu_open: Signal<bool>,
 }
 
 impl ShellState {
@@ -65,6 +71,7 @@ impl ShellState {
             quick_switch_open: build.signal(false),
             quick_switch_query: build.signal(String::new()),
             settings_open: build.signal(false),
+            filter_menu_open: build.signal(false),
         }
     }
 
@@ -82,15 +89,18 @@ impl ShellState {
 #[ui]
 pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: ThemeMode) -> El {
     let shell = ShellState::new(build, initial_theme);
-
     let env = build.env();
     let overview_state = watch_signal(build, host.overview().subscribe());
     let is_compact = build.memo(move |read| read.get(env.size_class) == SizeClass::Compact);
+    let resolved_scheme = build.memo(move |read| {
+        let system = read.get(env.color_scheme);
+        read.get(shell.theme_mode).resolve(system)
+    });
     let vibrant = build.memo(move |read| {
         read.get(env.host_capabilities).surface_materials && !read.get(env.reduce_transparency)
     });
 
-    register_shortcuts(build);
+    register_shortcuts_and_menus(build);
     let link_compact = is_compact;
     build.on_open_url(move |write, url| {
         let Some(raw) = url.as_str().strip_prefix(SESSION_DEEP_LINK) else {
@@ -138,8 +148,8 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
 
     let viewport = build.viewport();
     let root_host = host.clone();
-    let overlay_host = host.clone();
     let quick_host = host.clone();
+    let settings_host = host.clone();
 
     zstack()
         .test_id("octoii-root")
@@ -151,12 +161,10 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
             apply_quiet_instrument(theme, scheme);
         })
         .background(move |read: &mut ReadCx<'_>| -> ColorValue {
-            if read.get(is_compact) {
-                tokens::GROUPED_CANVAS.into()
-            } else if read.get(vibrant) {
+            if read.get(vibrant) && !read.get(is_compact) {
                 Color::TRANSPARENT.into()
             } else {
-                ColorToken::Canvas.into()
+                tokens::GROUPED_CANVAS.into()
             }
         })
         .foreground(ColorToken::Label)
@@ -212,6 +220,33 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
             let open = !w.get(shell.settings_open);
             w.set(shell.settings_open, open);
         })
+        .on_command("overview.group.host", move |w| {
+            w.set(shell.controls.group_by, GroupBy::Host);
+        })
+        .on_command("overview.group.workspace", move |w| {
+            w.set(shell.controls.group_by, GroupBy::Workspace);
+        })
+        .on_command("overview.status.all", move |w| {
+            w.set(shell.controls.status_filter, None);
+        })
+        .on_command("overview.status.blocked", move |w| {
+            w.set(
+                shell.controls.status_filter,
+                Some(SessionFilterKind::Blocked),
+            );
+        })
+        .on_command("overview.status.running", move |w| {
+            w.set(
+                shell.controls.status_filter,
+                Some(SessionFilterKind::Running),
+            );
+        })
+        .on_command("overview.status.changes", move |w| {
+            w.set(
+                shell.controls.status_filter,
+                Some(SessionFilterKind::HasChanges),
+            );
+        })
         .on_command("navigation.back", move |w| {
             if w.get(shell.quick_switch_open) {
                 w.set(shell.quick_switch_open, false);
@@ -242,9 +277,23 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
             move |read| read.get(is_compact),
             move |build, &compact| {
                 if compact {
-                    compact_shell(build, root_host.clone(), overview_state, shell)
+                    compact_shell(
+                        build,
+                        root_host.clone(),
+                        overview_state,
+                        shell,
+                        resolved_scheme,
+                        vibrant,
+                    )
                 } else {
-                    regular_shell(build, root_host.clone(), overview_state, shell, vibrant)
+                    regular_shell(
+                        build,
+                        root_host.clone(),
+                        overview_state,
+                        shell,
+                        resolved_scheme,
+                        vibrant,
+                    )
                 }
             },
         ))
@@ -254,10 +303,7 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
                 quick_switcher_overlay(build, quick_host.clone(), overview_state, shell, is_compact)
             },
         ))
-        .child(show(
-            move |read| read.get(shell.settings_open),
-            move |build| settings_overlay(build, overlay_host.clone(), shell),
-        ))
+        .child(settings_sheet(build, settings_host, shell))
 }
 
 fn first_session_in_group(group: OverviewGroup) -> Option<SessionId> {
@@ -267,23 +313,56 @@ fn first_session_in_group(group: OverviewGroup) -> Option<SessionId> {
     group.children.into_iter().find_map(first_session_in_group)
 }
 
-fn register_shortcuts(build: &mut BuildCx<'_>) {
-    const CHORDS: &[(&str, &str)] = &[
-        ("mod+\\", "octoii.toggle-sidebar"),
-        ("mod+d", "octoii.split-horizontal"),
-        ("mod+shift+d", "octoii.split-vertical"),
-        ("mod+shift+enter", "octoii.toggle-zoom"),
-        ("mod+t", "octoii.new-tab"),
-        ("mod+w", "octoii.close-pane"),
-        ("mod+k", "octoii.quick-switch"),
-        ("mod+,", "octoii.settings"),
+fn register_shortcuts_and_menus(build: &mut BuildCx<'_>) {
+    const WORKSPACE_ACTIONS: &[(&str, &str, &str)] = &[
+        ("Quick Switcher…", "octoii.quick-switch", "mod+k"),
+        ("New Tab", "octoii.new-tab", "mod+t"),
+        ("Toggle Sidebar", "octoii.toggle-sidebar", "mod+\\"),
+        ("Settings…", "octoii.settings", "mod+,"),
     ];
-    for &(chord, command) in CHORDS {
+    const PANE_ACTIONS: &[(&str, &str, &str)] = &[
+        ("Split Right", "octoii.split-horizontal", "mod+d"),
+        ("Split Down", "octoii.split-vertical", "mod+shift+d"),
+        ("Toggle Pane Zoom", "octoii.toggle-zoom", "mod+shift+enter"),
+        ("Close Pane", "octoii.close-pane", "mod+w"),
+    ];
+    let to_items = |actions: &[(&str, &str, &str)]| {
+        actions
+            .iter()
+            .map(|&(label, id, shortcut)| MenuItem::Action {
+                id: id.into(),
+                label: label.into(),
+                enabled: true,
+                checked: None,
+                shortcut: Some(shortcut.into()),
+                icon: None,
+                role: Default::default(),
+                subtitle: None,
+            })
+            .collect::<Vec<_>>()
+    };
+    build.menus(move |_| {
+        vec![
+            Menu {
+                name: "Workspace".into(),
+                items: to_items(WORKSPACE_ACTIONS),
+            },
+            Menu {
+                name: "Pane".into(),
+                items: to_items(PANE_ACTIONS),
+            },
+        ]
+    });
+    for &(_, command, chord) in WORKSPACE_ACTIONS.iter().chain(PANE_ACTIONS.iter()) {
         if let Ok(parsed) = chord.parse() {
             build.on_chord(parsed, move |w| w.request_command(command));
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Compact (iPhone) shell
+// ---------------------------------------------------------------------------
 
 #[ui]
 fn compact_shell(
@@ -291,6 +370,8 @@ fn compact_shell(
     host: Arc<AppHost>,
     overview_state: ReadSignal<OverviewState>,
     shell: ShellState,
+    resolved_scheme: ReadSignal<ColorScheme>,
+    vibrant: ReadSignal<bool>,
 ) -> El {
     let selected = build.memo(move |read| match read.get(shell.compact_route) {
         CompactRoute::Home => None,
@@ -300,10 +381,18 @@ fn compact_shell(
     vstack().fill().min_width(0.0).min_height(0.0).child(keyed(
         move |read| read.get(shell.compact_route),
         move |build, route| match *route {
-            CompactRoute::Home => {
-                compact_home(build, host.clone(), overview_state, shell, selected)
+            CompactRoute::Home => compact_home(
+                build,
+                host.clone(),
+                overview_state,
+                shell,
+                selected,
+                resolved_scheme,
+                vibrant,
+            ),
+            CompactRoute::Session(id) => {
+                compact_session_detail(build, host.clone(), shell, id, vibrant)
             }
-            CompactRoute::Session(id) => compact_session_detail(build, host.clone(), shell, id),
         },
     ))
 }
@@ -315,15 +404,19 @@ fn compact_home(
     overview_state: ReadSignal<OverviewState>,
     shell: ShellState,
     selected: ReadSignal<Option<SessionId>>,
+    resolved_scheme: ReadSignal<ColorScheme>,
+    vibrant: ReadSignal<bool>,
 ) -> El {
-    let list = overview::list_body(
+    let list_view = overview::native_overview_list(
         build,
         host,
         overview_state,
         shell.controls,
         selected,
+        resolved_scheme,
         true,
         move |write, id| write.set(shell.compact_route, CompactRoute::Session(id)),
+        move |write, id, _| write.set(shell.compact_route, CompactRoute::Session(id)),
     );
 
     vstack()
@@ -334,7 +427,7 @@ fn compact_home(
         .background(tokens::GROUPED_CANVAS)
         .child(show(
             move |read| read.get(shell.controls.show_filter_bar),
-            move |build| overview::filter_strip(build, shell.controls, COMPACT_FILTER_ID),
+            move |build| overview::native_filter_bar(build, shell.controls, COMPACT_FILTER_ID),
         ))
         .child(
             zstack()
@@ -342,11 +435,21 @@ fn compact_home(
                 .basis(0.0)
                 .min_width(0.0)
                 .min_height(0.0)
-                .child(list)
+                .child(list_view)
                 .child(vstack().fill().distribute(Distribute::End).child(
-                    overview::compact_bottom_dock(build, shell.controls, move |write| {
-                        write.set(shell.settings_open, true)
-                    }),
+                    overview::compact_bottom_dock(
+                        build,
+                        shell.controls,
+                        vibrant,
+                        move |write| write.set(shell.settings_open, true),
+                        move |write| {
+                            let next = match write.get(shell.controls.group_by) {
+                                GroupBy::Host => GroupBy::Workspace,
+                                GroupBy::Workspace => GroupBy::Host,
+                            };
+                            write.set(shell.controls.group_by, next);
+                        },
+                    ),
                 )),
         )
 }
@@ -357,18 +460,34 @@ fn compact_session_detail(
     host: Arc<AppHost>,
     shell: ShellState,
     id: SessionId,
+    vibrant: ReadSignal<bool>,
 ) -> El {
     let handle = host.session(id);
     let session_state = watch_signal(build, handle.subscribe());
     build.on_cleanup(move |_| drop(handle));
+    let more_menu_open = build.signal(false);
+    let glass_group = GlassEffectContainer::new(2);
+    let apply_glass = move |read: &mut ReadCx<'_>, style: StylePatch| {
+        if read.get(vibrant) {
+            style
+                .background(Color::TRANSPARENT)
+                .surface_material(glass_group.material(GlassStyle::Regular, None, true))
+        } else {
+            style
+                .background(tokens::GLASS)
+                .border(0.5)
+                .border_color(tokens::GLASS_RIM)
+        }
+    };
 
+    // Centered 3-piece floating Liquid Glass header: [ ‹ ]   Title / N Procs   [ ··· ]
     let header = hstack()
         .test_id("compact-session-header")
         .fill_width()
         .padding(Edges::from([
-            Some(Length::Px(8.0)),
+            Some(Length::Px(10.0)),
             Some(Length::Px(16.0)),
-            Some(Length::Px(8.0)),
+            Some(Length::Px(10.0)),
             Some(Length::Px(16.0)),
         ]))
         .spacing(12.0)
@@ -378,12 +497,10 @@ fn compact_session_detail(
                 .test_id("back-to-sessions")
                 .semantic_role(SemanticRole::Button)
                 .label("Back to sessions")
-                .width(36.0)
-                .height(36.0)
-                .corner_radius(18.0)
-                .background(tokens::GLASS)
-                .border(0.5)
-                .border_color(tokens::GLASS_RIM)
+                .width(38.0)
+                .height(38.0)
+                .corner_radius(19.0)
+                .style_with(apply_glass)
                 .align(Align::Center)
                 .distribute(Distribute::Center)
                 .cursor(CursorStyle::PointingHand)
@@ -420,12 +537,55 @@ fn compact_session_detail(
                         format!("{} Procs", read.get(session_state).procs.len())
                     })
                     .font(Font::Caption)
-                    .font_size(11.0)
+                    .font_size(11.5)
                     .foreground(ColorToken::LabelSecondary)
                     .line_limit(1),
                 ),
         )
-        .child(hstack().width(36.0).height(36.0).decorative());
+        .child(
+            hstack()
+                .test_id("compact-session-more")
+                .semantic_role(SemanticRole::Button)
+                .label("Session actions")
+                .width(38.0)
+                .height(38.0)
+                .corner_radius(19.0)
+                .style_with(apply_glass)
+                .align(Align::Center)
+                .distribute(Distribute::Center)
+                .cursor(CursorStyle::PointingHand)
+                .on_tap(move |write| {
+                    let open = !write.get(more_menu_open);
+                    write.set(more_menu_open, open);
+                })
+                .child(
+                    icon(symbols::ellipsis())
+                        .size(16.0)
+                        .foreground(ColorToken::Label)
+                        .decorative(),
+                ),
+        )
+        .child(
+            popup_menu(
+                more_menu_open,
+                |_| Menu {
+                    name: "Session".into(),
+                    items: vec![MenuItem::Action {
+                        id: "octoii.settings".into(),
+                        label: "Settings…".into(),
+                        enabled: true,
+                        checked: None,
+                        shortcut: None,
+                        icon: Some(symbols::gear()),
+                        role: Default::default(),
+                        subtitle: None,
+                    }],
+                },
+                Point::new(340.0, 56.0),
+            )
+            .test_id("compact-session-menu")
+            .build(build),
+        );
 
     vstack()
         .test_id("compact-session-detail")
@@ -437,12 +597,17 @@ fn compact_session_detail(
         .child(session_pane_body(build, host, id, session_state, None))
 }
 
+// ---------------------------------------------------------------------------
+// Regular (macOS Desktop / iPadOS) shell — Rex frame-in-frame architecture
+// ---------------------------------------------------------------------------
+
 #[ui]
 fn regular_shell(
     build: &mut BuildCx<'_>,
     host: Arc<AppHost>,
     overview_state: ReadSignal<OverviewState>,
     shell: ShellState,
+    resolved_scheme: ReadSignal<ColorScheme>,
     vibrant: ReadSignal<bool>,
 ) -> El {
     let selected =
@@ -453,6 +618,7 @@ fn regular_shell(
         overview_state,
         shell,
         selected,
+        resolved_scheme,
         vibrant,
     );
     let stage = desktop_workspace_stage(build, host, overview_state, shell);
@@ -462,15 +628,8 @@ fn regular_shell(
         .fill()
         .min_width(0.0)
         .min_height(0.0)
+        .background(tokens::GROUPED_CANVAS)
         .child(sidebar.visible_when(shell.sidebar_open))
-        .child(
-            hstack()
-                .width(hairline())
-                .fill_height()
-                .background(ColorToken::Separator)
-                .visible_when(shell.sidebar_open)
-                .decorative(),
-        )
         .child(stage)
 }
 
@@ -481,16 +640,32 @@ fn desktop_sidebar(
     overview_state: ReadSignal<OverviewState>,
     shell: ShellState,
     selected: ReadSignal<Option<SessionId>>,
+    resolved_scheme: ReadSignal<ColorScheme>,
     vibrant: ReadSignal<bool>,
 ) -> El {
     let chrome = build.window_chrome();
     let focused_active = move |read: &mut ReadCx<'_>| read.get(shell.controls.focused_only);
+    let filter_active = move |read: &mut ReadCx<'_>| shell.controls.has_active_filter(read);
 
-    let header = hstack()
+    // Quick-create session in default workspace on `+`
+    let created = build.signal(None::<SessionId>);
+    build.watch(
+        move |read| read.get(created),
+        move |write, id, _| {
+            if let Some(session_id) = *id {
+                write.set(created, None);
+                shell.open_session(write, false, session_id);
+            }
+        },
+    );
+    let create_host = host.clone();
+
+    // Rex-style 40px sidebar titlebar: [traffic lights] [sidebar]   [👁] [🔍] [+]
+    let top_row = hstack()
         .test_id("desktop-sidebar-header")
         .window_drag_region(true)
         .fill_width()
-        .min_height(46.0)
+        .height(40.0)
         .shrink(0.0)
         .align(Align::Center)
         .spacing(4.0)
@@ -498,143 +673,155 @@ fn desktop_sidebar(
         .style_with(move |read, style| {
             let chrome = read.get(chrome);
             if chrome.traffic_light_rect.is_some() {
-                style.padding_start(78.0_f32.max(chrome.leading_inset + 12.0))
+                style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
             } else {
                 style
             }
         })
-        .child(
-            text("Octoii")
-                .font(Font::Subheadline)
-                .font_weight(600)
-                .foreground(ColorToken::Label)
-                .semantic_role(SemanticRole::Heading)
-                .level(1)
-                .grow(1.0)
-                .min_width(0.0),
-        )
-        .child(
-            icon_button(symbols::eye())
-                .label("Focused sessions")
-                .tooltip("Toggle Focused filter")
-                .test_id("desktop-focus-toggle")
-                .on_tap(move |w| {
-                    let next = !w.get(shell.controls.focused_only);
-                    w.set(shell.controls.focused_only, next);
-                })
-                .build()
-                .selected(focused_active)
-                .for_state(octara::State::SELECTED, |p| {
-                    p.background(ColorToken::Accent)
-                        .foreground(ColorToken::OnAccent)
-                }),
-        )
-        .child(
-            icon_button(symbols::theme_contrast())
-                .label("Switch theme")
-                .tooltip("Cycle Auto / Light / Dark")
-                .test_id("desktop-theme-toggle")
-                .on_tap(move |w| {
-                    let next = w.get(shell.theme_mode).cycle();
-                    w.set(shell.theme_mode, next);
-                }),
-        )
-        .child(
-            icon_button(symbols::gear())
-                .label("Settings")
-                .tooltip("Settings (⌘,)")
-                .test_id("desktop-settings-button")
-                .on_tap(move |w| w.set(shell.settings_open, true)),
-        );
+        .child(chrome_icon_button(
+            symbols::sidebar(),
+            "Toggle sidebar",
+            "desktop-toggle-sidebar",
+            |_| false,
+            move |w| {
+                let open = w.get(shell.sidebar_open);
+                w.set(shell.sidebar_open, !open);
+            },
+        ))
+        .child(hstack().grow(1.0).decorative())
+        .child(chrome_icon_button(
+            symbols::eye(),
+            "Focused sessions",
+            "desktop-focus-toggle",
+            focused_active,
+            move |w| {
+                let next = !w.get(shell.controls.focused_only);
+                w.set(shell.controls.focused_only, next);
+            },
+        ))
+        .child(chrome_icon_button(
+            symbols::search(),
+            "Quick switcher (⌘K)",
+            "workspace-quick-switch",
+            |_| false,
+            move |w| w.request_command("octoii.quick-switch"),
+        ))
+        .child(chrome_icon_button(
+            symbols::plus(),
+            "New session",
+            "sidebar-new-session",
+            |_| false,
+            move |w| {
+                let Some(workspace) =
+                    w.read(|r| r.with(overview_state, overview::default_workspace))
+                else {
+                    return;
+                };
+                let host = create_host.clone();
+                w.spawn("create session", move |task| async move {
+                    if let Ok(record) = host.create_session(workspace, "New session".into()).await {
+                        let _ = task.write(|w| w.set(created, Some(record.id)));
+                    }
+                });
+            },
+        ));
 
-    let connectivity_footer = hstack()
+    // Rex-style quiet bottom utility strip: [≡ View/Filter Menu]   [◐] [⚙]
+    let bottom_row = hstack()
+        .fill_width()
+        .height(38.0)
+        .shrink(0.0)
         .padding(Edges::from([
+            Some(Length::Px(2.0)),
+            Some(Length::Px(10.0)),
             Some(Length::Px(6.0)),
-            Some(Length::Px(12.0)),
-            Some(Length::Px(8.0)),
-            Some(Length::Px(12.0)),
+            Some(Length::Px(10.0)),
         ]))
-        .spacing(6.0)
+        .spacing(4.0)
         .align(Align::Center)
+        .child(chrome_icon_button(
+            symbols::filter_lines(),
+            "Grouping and filters",
+            "overview-group-toggle",
+            filter_active,
+            move |w| {
+                let open = !w.get(shell.filter_menu_open);
+                w.set(shell.filter_menu_open, open);
+            },
+        ))
         .child(
-            hstack()
-                .width(6.0)
-                .height(6.0)
-                .corner_radius(3.0)
-                .style_with(move |read, style| {
-                    match read.with(overview_state, |s| s.connectivity) {
-                        ConnectivityState::Live => style.background(ColorToken::Success),
-                        ConnectivityState::SyncedOffline => style.background(ColorToken::Warning),
-                        ConnectivityState::Degraded { .. } => {
-                            style.background(ColorToken::LabelTertiary)
-                        }
-                    }
-                })
-                .decorative(),
+            popup_menu(
+                shell.filter_menu_open,
+                move |read| overview::filter_menu(read, shell.controls),
+                Point::new(12.0, 620.0),
+            )
+            .test_id("overview-filter-menu")
+            .build(build),
         )
-        .child(
-            text(move |read: &mut ReadCx<'_>| {
-                let state = read.get(overview_state);
-                let host_count = state.hosts.len();
-                match state.connectivity {
-                    ConnectivityState::Live => {
-                        format!(
-                            "Live · {host_count} {}",
-                            if host_count == 1 { "host" } else { "hosts" }
-                        )
-                    }
-                    ConnectivityState::SyncedOffline => "Offline · Synced snapshot".into(),
-                    ConnectivityState::Degraded { .. } => "Reconnecting…".into(),
-                }
-            })
-            .font(Font::Caption)
-            .font_size(11.0)
-            .foreground(ColorToken::LabelSecondary)
-            .grow(1.0)
-            .min_width(0.0),
-        )
-        .child(
-            text(move |read: &mut ReadCx<'_>| read.get(shell.theme_mode).label())
-                .font(Font::Caption)
-                .font_size(11.0)
-                .foreground(ColorToken::LabelTertiary),
-        );
+        .child(hstack().grow(1.0).decorative())
+        .child(chrome_icon_button(
+            symbols::theme_contrast(),
+            "Switch theme",
+            "desktop-theme-toggle",
+            |_| false,
+            move |w| {
+                let next = w.get(shell.theme_mode).cycle();
+                w.set(shell.theme_mode, next);
+            },
+        ))
+        .child(chrome_icon_button(
+            symbols::gear(),
+            "Settings",
+            "desktop-settings-button",
+            |_| false,
+            move |w| w.set(shell.settings_open, true),
+        ));
 
     vstack()
         .test_id("desktop-sidebar")
         .semantic_role(SemanticRole::Region)
         .label("Sessions sidebar")
-        .width(272.0)
+        .width(252.0)
         .shrink(0.0)
         .fill_height()
         .min_height(0.0)
         .style_with(move |read, style| {
             if read.get(vibrant) {
-                style.surface_material(SurfaceMaterial::Sidebar)
+                style
+                    .background(Color::TRANSPARENT)
+                    .surface_material(SurfaceMaterial::Sidebar)
             } else {
                 style.background(tokens::GROUPED_CANVAS)
             }
         })
-        .child(header)
-        .child(overview::filter_strip(
+        .child(top_row)
+        .child(overview::native_overview_list(
             build,
+            host,
+            overview_state,
             shell.controls,
-            SIDEBAR_FILTER_ID,
+            selected,
+            resolved_scheme,
+            false,
+            move |write, id| shell.open_session(write, false, id),
+            move |write, id, horizontal| {
+                let axis = if horizontal {
+                    SplitAxis::Horizontal
+                } else {
+                    SplitAxis::Vertical
+                };
+                write.update(shell.layout, |l| {
+                    l.split_focused(
+                        axis,
+                        Some(PaneContent::Thread {
+                            session: id,
+                            focus_proc: None,
+                        }),
+                    );
+                });
+            },
         ))
-        .child(
-            overview::list_body(
-                build,
-                host,
-                overview_state,
-                shell.controls,
-                selected,
-                false,
-                move |write, id| shell.open_session(write, false, id),
-            )
-            .grow(1.0)
-            .basis(0.0),
-        )
-        .child(connectivity_footer)
+        .child(bottom_row)
 }
 
 #[derive(Clone, PartialEq)]
@@ -653,9 +840,10 @@ fn desktop_workspace_stage(
     shell: ShellState,
 ) -> El {
     let chrome = build.window_chrome();
-    let is_zoomed =
-        build.memo(move |read| read.with(shell.layout, |l| l.active().zoomed.is_some()));
-    let pane_count = build.memo(move |read| read.with(shell.layout, |l| l.active().pane_count()));
+    let focused_active = move |read: &mut ReadCx<'_>| read.get(shell.controls.focused_only);
+    let show_top_bar = build.memo(move |read| {
+        !read.get(shell.sidebar_open) || read.with(shell.layout, |l| l.tabs.len() > 1)
+    });
 
     let tabs = build.derive_list(move |read| {
         let ov = read.get(overview_state);
@@ -686,32 +874,34 @@ fn desktop_workspace_stage(
         })
     });
 
+    // Rex-style 40px chrome strip — ONLY shown when sidebar is collapsed OR multiple tabs exist!
     let top_bar = hstack()
         .test_id("desktop-workspace-toolbar")
         .window_drag_region(true)
         .fill_width()
-        .min_height(46.0)
+        .height(40.0)
         .shrink(0.0)
-        .padding(Edges::horizontal(12.0))
+        .padding(Edges::horizontal(10.0))
         .spacing(6.0)
         .align(Align::Center)
+        .visible_when(show_top_bar)
         .style_with(move |read, style| {
             let chrome = read.get(chrome);
             if chrome.traffic_light_rect.is_some() && !read.get(shell.sidebar_open) {
-                style.padding_start(78.0_f32.max(chrome.leading_inset + 12.0))
+                style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
             } else {
                 style
             }
         })
         .child(
-            icon_button(symbols::sidebar())
-                .label("Toggle sidebar")
-                .tooltip("Toggle sidebar (⌘\\)")
-                .test_id("desktop-toggle-sidebar")
-                .on_tap(move |w| {
-                    let open = w.get(shell.sidebar_open);
-                    w.set(shell.sidebar_open, !open);
-                }),
+            chrome_icon_button(
+                symbols::sidebar(),
+                "Show sidebar",
+                "desktop-show-sidebar",
+                |_| false,
+                move |w| w.set(shell.sidebar_open, true),
+            )
+            .visible_when(move |r: &mut ReadCx<'_>| !r.get(shell.sidebar_open)),
         )
         .child(
             hstack()
@@ -737,19 +927,18 @@ fn desktop_workspace_stage(
                         .semantic_role(SemanticRole::Tab)
                         .label(title)
                         .selected(active)
-                        .padding(Edges::from([
-                            Some(Length::Px(4.0)),
-                            Some(Length::Px(10.0)),
-                            Some(Length::Px(4.0)),
-                            Some(Length::Px(10.0)),
-                        ]))
-                        .corner_radius(8.0)
+                        .height(26.0)
+                        .padding(Edges::horizontal(10.0))
+                        .corner_radius(13.0)
                         .spacing(6.0)
                         .align(Align::Center)
                         .cursor(CursorStyle::PointingHand)
                         .style_with(move |r, style| {
                             if active(r) {
-                                style.background(ColorToken::Recessed)
+                                style
+                                    .background(ColorToken::FillSelected)
+                                    .border(0.5)
+                                    .border_color(tokens::PANE_BORDER_FOCUSED)
                             } else {
                                 style.background(Color::TRANSPARENT)
                             }
@@ -768,71 +957,44 @@ fn desktop_workspace_stage(
                         )
                         .child(
                             icon(symbols::close())
-                                .size(11.0)
+                                .size(10.0)
                                 .foreground(ColorToken::LabelTertiary)
                                 .cursor(CursorStyle::PointingHand)
                                 .on_tap(move |w| {
                                     w.update(shell.layout, |l| l.close_tab(tab_id));
                                 }),
                         )
-                }))
-                .child(
-                    icon_button(symbols::plus())
-                        .label("New tab")
-                        .tooltip("New tab (⌘T)")
-                        .test_id("workspace-new-tab")
-                        .on_tap(move |w| {
-                            w.update(shell.layout, |l| {
-                                let seed = l.active().focused_content();
-                                l.new_tab(seed);
-                            });
-                        }),
-                ),
+                })),
         )
-        .child(
-            button("⌘K")
-                .ghost()
-                .haptic(None)
-                .test_id("workspace-quick-switch")
-                .on_tap(move |w| w.request_command("octoii.quick-switch"))
-                .build(),
-        )
-        .child(
-            icon_button(symbols::split_horizontal())
-                .label("Split right")
-                .tooltip("Split right (⌘D)")
-                .test_id("workspace-split-horizontal")
-                .on_tap(move |w| {
-                    w.update(shell.layout, |l| {
-                        l.split_focused(SplitAxis::Horizontal, None);
-                    });
-                }),
-        )
-        .child(
-            icon_button(symbols::split_vertical())
-                .label("Split down")
-                .tooltip("Split down (⌘⇧D)")
-                .test_id("workspace-split-vertical")
-                .on_tap(move |w| {
-                    w.update(shell.layout, |l| {
-                        l.split_focused(SplitAxis::Vertical, None);
-                    });
-                }),
-        )
-        .child(
-            icon_button(symbols::zoom_pane())
-                .label("Toggle pane zoom")
-                .tooltip("Zoom focused pane (⌘⇧⏎)")
-                .test_id("workspace-toggle-zoom")
-                .on_tap(move |w| w.update(shell.layout, WorkspaceLayout::toggle_zoom))
-                .build()
-                .visible_when(move |r: &mut ReadCx<'_>| r.get(pane_count) > 1)
-                .selected(is_zoomed)
-                .for_state(octara::State::SELECTED, |p| {
-                    p.background(ColorToken::Accent)
-                        .foreground(ColorToken::OnAccent)
-                }),
-        );
+        .child(chrome_icon_button(
+            symbols::eye(),
+            "Focused sessions",
+            "toolbar-focus-toggle",
+            focused_active,
+            move |w| {
+                let next = !w.get(shell.controls.focused_only);
+                w.set(shell.controls.focused_only, next);
+            },
+        ))
+        .child(chrome_icon_button(
+            symbols::search(),
+            "Command palette (⌘K)",
+            "toolbar-quick-switch",
+            |_| false,
+            move |w| w.request_command("octoii.quick-switch"),
+        ))
+        .child(chrome_icon_button(
+            symbols::plus(),
+            "New tab",
+            "workspace-new-tab",
+            |_| false,
+            move |w| {
+                w.update(shell.layout, |l| {
+                    let seed = l.active().focused_content();
+                    l.new_tab(seed);
+                });
+            },
+        ));
 
     let tree_key = build.memo(move |read| {
         read.with(shell.layout, |l| {
@@ -858,13 +1020,54 @@ fn desktop_workspace_stage(
         },
     );
 
+    // 6px Rex frame-in-frame inset around the floating rounded pane cards!
     vstack()
         .test_id("desktop-workspace-stage")
         .grow(1.0)
         .basis(0.0)
         .min_width(0.0)
         .min_height(0.0)
-        .background(ColorToken::Canvas)
         .child(top_bar)
-        .child(split_stage)
+        .child(
+            vstack()
+                .grow(1.0)
+                .basis(0.0)
+                .min_width(0.0)
+                .min_height(0.0)
+                .style_with(move |read, style| {
+                    let top = if read.get(show_top_bar) { 2.0 } else { 6.0 };
+                    let left = if read.get(shell.sidebar_open) {
+                        0.0
+                    } else {
+                        6.0
+                    };
+                    style.padding(Edges::from([
+                        Some(Length::Px(top)),
+                        Some(Length::Px(6.0)),
+                        Some(Length::Px(6.0)),
+                        Some(Length::Px(left)),
+                    ]))
+                })
+                .child(split_stage),
+        )
+}
+
+fn chrome_icon_button(
+    glyph: Icon,
+    label: &'static str,
+    test_id: &'static str,
+    selected: impl Fn(&mut ReadCx<'_>) -> bool + Copy + 'static,
+    on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    icon_button(glyph)
+        .tooltip(label)
+        .label(label)
+        .test_id(test_id)
+        .on_tap(on_tap)
+        .build()
+        .selected(selected)
+        .for_state(octara::State::SELECTED, |p| {
+            p.background(ColorToken::AccentSubtle)
+                .foreground(ColorToken::Accent)
+        })
 }

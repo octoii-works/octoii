@@ -1,7 +1,10 @@
-//! Zero-emoji 1.75px monochrome symbols with Apple SF Symbols + geometric fallbacks.
+//! Native Apple SF Symbols (`SymbolIcon::new().apple(...)`) with crisp geometric fallbacks.
+//!
+//! On macOS and iOS (`octara-host-native`), every symbol resolves directly through
+//! `NSImage(systemSymbolName:)` / `UIImage(systemName:)` with native optical weight and
+//! palette rendering. Geometric `VectorIcon` paths serve solely as headless/non-Apple fallbacks.
 
 use octara::prelude::*;
-use octara_ui::UiGlyph;
 
 fn line(points: &[(f32, f32)]) -> Path {
     Path::new().add_polygon(
@@ -10,46 +13,65 @@ fn line(points: &[(f32, f32)]) -> Path {
     )
 }
 
-fn outlined(apple: &str, path: Path) -> Icon {
+fn sf(apple: &str, path: Path) -> Icon {
     let style = PathStyle::Stroke(Stroke::new(1.75).cap(LineCap::Round).join(LineJoin::Round));
     let fallback = VectorIcon::new(
         apple,
         Rect::new(0.0, 0.0, 24.0, 24.0),
         [IconShape { path, style }],
     );
-    SymbolIcon::new().apple(apple).fallback(fallback).into()
+    SymbolIcon::new()
+        .apple(apple)
+        .weight(SymbolWeight::Medium)
+        .fallback(fallback)
+        .into()
 }
 
-pub(crate) fn chevron_left() -> Icon {
-    UiGlyph::ChevronLeft.into()
+pub fn chevron_left() -> Icon {
+    sf(
+        "chevron.left",
+        line(&[(15.0, 5.5), (8.5, 12.0), (15.0, 18.5)]),
+    )
 }
 
-pub(crate) fn chevron_right() -> Icon {
-    UiGlyph::ChevronRight.into()
+pub fn chevron_right() -> Icon {
+    sf(
+        "chevron.right",
+        line(&[(9.0, 5.5), (15.5, 12.0), (9.0, 18.5)]),
+    )
 }
 
-pub(crate) fn chevron_down() -> Icon {
-    UiGlyph::ChevronDown.into()
+pub fn chevron_down() -> Icon {
+    sf(
+        "chevron.down",
+        line(&[(5.5, 9.0), (12.0, 15.5), (18.5, 9.0)]),
+    )
 }
 
-pub(crate) fn close() -> Icon {
-    UiGlyph::Close.into()
+pub fn close() -> Icon {
+    sf(
+        "xmark",
+        line(&[(6.5, 6.5), (17.5, 17.5)]).append(&line(&[(17.5, 6.5), (6.5, 17.5)])),
+    )
 }
 
-pub(crate) fn search() -> Icon {
-    UiGlyph::Search.into()
+pub fn search() -> Icon {
+    sf(
+        "magnifyingglass",
+        Path::circle((10.5, 10.5), 6.2).append(&line(&[(15.2, 15.2), (19.5, 19.5)])),
+    )
 }
 
-pub(crate) fn sidebar() -> Icon {
-    outlined(
+pub fn sidebar() -> Icon {
+    sf(
         "sidebar.left",
         Path::rounded_rect(Rect::new(3.0, 4.0, 18.0, 16.0), 2.5)
             .append(&line(&[(9.0, 4.0), (9.0, 20.0)])),
     )
 }
 
-pub(crate) fn host_desktop() -> Icon {
-    outlined(
+pub fn host_desktop() -> Icon {
+    sf(
         "desktopcomputer",
         Path::rounded_rect(Rect::new(3.0, 4.0, 18.0, 12.0), 2.0)
             .append(&line(&[(9.0, 20.0), (15.0, 20.0)]))
@@ -57,8 +79,8 @@ pub(crate) fn host_desktop() -> Icon {
     )
 }
 
-pub(crate) fn host_server() -> Icon {
-    outlined(
+pub fn host_server() -> Icon {
+    sf(
         "server.rack",
         Path::rounded_rect(Rect::new(4.0, 4.0, 16.0, 6.0), 1.8)
             .append(&Path::rounded_rect(Rect::new(4.0, 14.0, 16.0, 6.0), 1.8))
@@ -67,8 +89,8 @@ pub(crate) fn host_server() -> Icon {
     )
 }
 
-pub(crate) fn folder() -> Icon {
-    outlined(
+pub fn folder() -> Icon {
+    sf(
         "folder",
         line(&[
             (3.0, 6.0),
@@ -82,8 +104,8 @@ pub(crate) fn folder() -> Icon {
     )
 }
 
-pub(crate) fn plus_circle() -> Icon {
-    outlined(
+pub fn plus_circle() -> Icon {
+    sf(
         "plus.circle",
         Path::circle((12.0, 12.0), 9.0)
             .append(&line(&[(8.0, 12.0), (16.0, 12.0)]))
@@ -91,25 +113,25 @@ pub(crate) fn plus_circle() -> Icon {
     )
 }
 
-pub(crate) fn plus() -> Icon {
-    outlined(
+pub fn plus() -> Icon {
+    sf(
         "plus",
-        line(&[(5.0, 12.0), (19.0, 12.0)]).append(&line(&[(12.0, 5.0), (12.0, 19.0)])),
+        line(&[(5.5, 12.0), (18.5, 12.0)]).append(&line(&[(12.0, 5.5), (12.0, 18.5)])),
     )
 }
 
-pub(crate) fn gear() -> Icon {
-    let mut path = Path::circle((12.0, 12.0), 6.5).append(&Path::circle((12.0, 12.0), 2.5));
+pub fn gear() -> Icon {
+    let mut path = Path::circle((12.0, 12.0), 6.2).append(&Path::circle((12.0, 12.0), 2.4));
     for step in 0..8 {
         let angle = step as f32 * std::f32::consts::FRAC_PI_4;
         let at = |distance| (12.0 + angle.cos() * distance, 12.0 + angle.sin() * distance);
-        path = path.append(&line(&[at(6.5), at(9.0)]));
+        path = path.append(&line(&[at(6.2), at(8.8)]));
     }
-    outlined("gearshape", path)
+    sf("gearshape", path)
 }
 
-pub(crate) fn eye() -> Icon {
-    outlined(
+pub fn eye() -> Icon {
+    sf(
         "eye",
         Path::new()
             .move_to((2.5, 12.0))
@@ -120,8 +142,20 @@ pub(crate) fn eye() -> Icon {
     )
 }
 
-pub(crate) fn filter_lines() -> Icon {
-    outlined(
+pub fn eye_fill() -> Icon {
+    sf(
+        "eye.fill",
+        Path::new()
+            .move_to((2.5, 12.0))
+            .curve_to((21.5, 12.0), (12.0, 5.0))
+            .curve_to((2.5, 12.0), (12.0, 19.0))
+            .close()
+            .append(&Path::circle((12.0, 12.0), 3.2)),
+    )
+}
+
+pub fn filter_lines() -> Icon {
+    sf(
         "line.3.horizontal.decrease",
         line(&[(4.0, 6.0), (20.0, 6.0)])
             .append(&line(&[(7.0, 12.0), (17.0, 12.0)]))
@@ -129,8 +163,8 @@ pub(crate) fn filter_lines() -> Icon {
     )
 }
 
-pub(crate) fn pin() -> Icon {
-    outlined(
+pub fn pin() -> Icon {
+    sf(
         "pin",
         line(&[
             (9.0, 4.0),
@@ -145,24 +179,24 @@ pub(crate) fn pin() -> Icon {
     )
 }
 
-pub(crate) fn split_horizontal() -> Icon {
-    outlined(
+pub fn split_horizontal() -> Icon {
+    sf(
         "rectangle.split.2x1",
         Path::rounded_rect(Rect::new(3.0, 4.0, 18.0, 16.0), 2.5)
             .append(&line(&[(12.0, 4.0), (12.0, 20.0)])),
     )
 }
 
-pub(crate) fn split_vertical() -> Icon {
-    outlined(
+pub fn split_vertical() -> Icon {
+    sf(
         "rectangle.split.1x2",
         Path::rounded_rect(Rect::new(3.0, 4.0, 18.0, 16.0), 2.5)
             .append(&line(&[(3.0, 12.0), (21.0, 12.0)])),
     )
 }
 
-pub(crate) fn zoom_pane() -> Icon {
-    outlined(
+pub fn zoom_pane() -> Icon {
+    sf(
         "arrow.up.left.and.arrow.down.right",
         line(&[(14.0, 4.0), (20.0, 4.0), (20.0, 10.0)])
             .append(&line(&[(20.0, 4.0), (13.0, 11.0)]))
@@ -171,8 +205,18 @@ pub(crate) fn zoom_pane() -> Icon {
     )
 }
 
-pub(crate) fn terminal() -> Icon {
-    outlined(
+pub fn unzoom_pane() -> Icon {
+    sf(
+        "arrow.down.right.and.arrow.up.left",
+        line(&[(13.0, 11.0), (13.0, 5.0)])
+            .append(&line(&[(13.0, 11.0), (19.0, 11.0)]))
+            .append(&line(&[(11.0, 13.0), (11.0, 19.0)]))
+            .append(&line(&[(11.0, 13.0), (5.0, 13.0)])),
+    )
+}
+
+pub fn terminal() -> Icon {
+    sf(
         "terminal",
         Path::rounded_rect(Rect::new(3.0, 4.0, 18.0, 16.0), 2.5)
             .append(&line(&[(7.0, 9.0), (10.5, 12.0), (7.0, 15.0)]))
@@ -180,8 +224,19 @@ pub(crate) fn terminal() -> Icon {
     )
 }
 
-pub(crate) fn diff() -> Icon {
-    outlined(
+pub fn command() -> Icon {
+    sf(
+        "command",
+        Path::rounded_rect(Rect::new(8.5, 8.5, 7.0, 7.0), 0.5)
+            .append(&Path::circle((6.5, 6.5), 2.2))
+            .append(&Path::circle((17.5, 6.5), 2.2))
+            .append(&Path::circle((6.5, 17.5), 2.2))
+            .append(&Path::circle((17.5, 17.5), 2.2)),
+    )
+}
+
+pub fn diff() -> Icon {
+    sf(
         "plus.forwardslash.minus",
         line(&[(6.0, 8.0), (10.0, 8.0)])
             .append(&line(&[(8.0, 6.0), (8.0, 10.0)]))
@@ -190,8 +245,8 @@ pub(crate) fn diff() -> Icon {
     )
 }
 
-pub(crate) fn agent() -> Icon {
-    outlined(
+pub fn agent() -> Icon {
+    sf(
         "sparkles",
         Path::new()
             .move_to((12.0, 3.5))
@@ -206,8 +261,63 @@ pub(crate) fn agent() -> Icon {
     )
 }
 
-pub(crate) fn proc_tree() -> Icon {
-    outlined(
+/// Calm monochrome session glyph using explicit palette tint so AppKit `NSOutlineView`
+/// does not recolor normal sidebar rows with the system accent blue.
+pub fn session_calm(ink: Color) -> Icon {
+    let style = PathStyle::Stroke(Stroke::new(1.75).cap(LineCap::Round).join(LineJoin::Round));
+    let fallback = VectorIcon::new(
+        "sparkles",
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        [IconShape {
+            path: Path::new()
+                .move_to((12.0, 3.5))
+                .line_to((14.2, 9.8))
+                .line_to((20.5, 12.0))
+                .line_to((14.2, 14.2))
+                .line_to((12.0, 20.5))
+                .line_to((9.8, 14.2))
+                .line_to((3.5, 12.0))
+                .line_to((9.8, 9.8))
+                .close(),
+            style,
+        }],
+    );
+    SymbolIcon::new()
+        .apple("sparkles")
+        .weight(SymbolWeight::Medium)
+        .rendering(SymbolRendering::Palette(vec![ink]))
+        .fallback(fallback)
+        .into()
+}
+
+/// Native Apple SF Symbol `app.badge` rendered with Quiet Instrument Cobalt badge tint on macOS/iOS.
+pub fn session_attention(cobalt: Color, ink: Color) -> Icon {
+    let stroke = PathStyle::Stroke(Stroke::new(1.75).cap(LineCap::Round).join(LineJoin::Round));
+    let fill = PathStyle::Fill(FillRule::NonZero);
+    let fallback = VectorIcon::new(
+        "app.badge",
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        [
+            IconShape {
+                path: Path::rounded_rect(Rect::new(4.0, 5.0, 15.0, 15.0), 3.5),
+                style: stroke,
+            },
+            IconShape {
+                path: Path::circle((18.5, 6.0), 3.0),
+                style: fill,
+            },
+        ],
+    );
+    SymbolIcon::new()
+        .apple("app.badge")
+        .weight(SymbolWeight::Medium)
+        .rendering(SymbolRendering::Palette(vec![cobalt, ink]))
+        .fallback(fallback)
+        .into()
+}
+
+pub fn proc_tree() -> Icon {
+    sf(
         "point.3.connected.trianglepath.dotted",
         Path::circle((12.0, 5.5), 2.2)
             .append(&Path::circle((6.5, 18.0), 2.2))
@@ -217,9 +327,25 @@ pub(crate) fn proc_tree() -> Icon {
     )
 }
 
-pub(crate) fn theme_contrast() -> Icon {
-    outlined(
+pub fn theme_contrast() -> Icon {
+    sf(
         "circle.lefthalf.filled",
         Path::circle((12.0, 12.0), 8.5).append(&line(&[(12.0, 3.5), (12.0, 20.5)])),
     )
+}
+
+pub fn ellipsis() -> Icon {
+    let fallback = VectorIcon::new(
+        "ellipsis",
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        [6.0, 12.0, 18.0].map(|x| IconShape {
+            path: Path::circle((x, 12.0), 1.6),
+            style: PathStyle::Fill(FillRule::NonZero),
+        }),
+    );
+    SymbolIcon::new()
+        .apple("ellipsis")
+        .weight(SymbolWeight::Medium)
+        .fallback(fallback)
+        .into()
 }

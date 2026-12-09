@@ -41,10 +41,14 @@ impl ThemeMode {
 pub mod tokens {
     use octara::prelude::ColorToken;
 
-    /// S0 grouped backdrop (`#ECEEF2` Light / `#080E15` Dark).
+    /// S0 grouped / Rex window-frame chrome backdrop (`#E8EBEF` Light / `#181B20` Dark).
     pub const GROUPED_CANVAS: ColorToken = ColorToken::custom("grouped_canvas");
     /// S1 card surface inside grouped lists (`#FAFBFC` Light / `#12171D` Dark).
     pub const CARD: ColorToken = ColorToken::custom("card");
+    /// Crisp hairline border framing floating rounded panes (`rgba(34,37,42,0.09)` Light / `rgba(255,255,255,0.08)` Dark).
+    pub const PANE_BORDER: ColorToken = ColorToken::custom("pane_border");
+    /// Focused pane hairline border (`rgba(34,37,42,0.18)` Light / `rgba(255,255,255,0.16)` Dark).
+    pub const PANE_BORDER_FOCUSED: ColorToken = ColorToken::custom("pane_border_focused");
     /// S2 floating Liquid Glass base (`#F1F3F7` @ 88% Light / `#2C3139` @ 82% Dark).
     pub const GLASS: ColorToken = ColorToken::custom("glass");
     /// S2 floating Liquid Glass active inner chip (`#FAFBFC` Light / `#44494F` Dark).
@@ -83,6 +87,30 @@ pub fn apply_quiet_instrument(theme: &mut Theme, scheme: ColorScheme) {
     }
 }
 
+/// Sole Home list attention Cobalt tint for native palette SF Symbols.
+pub fn attention_dot_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => rgb(0x086BEC),
+        ColorScheme::Dark => rgb(0x2F81F7),
+    }
+}
+
+/// Secondary ink tint paired with Cobalt attention symbols.
+pub fn secondary_ink_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => rgb(0x6C7074),
+        ColorScheme::Dark => rgb(0x757B82),
+    }
+}
+
+/// Card surface color used inside Compact InsetGrouped lists.
+pub fn card_color(scheme: ColorScheme) -> Color {
+    match scheme {
+        ColorScheme::Light => rgb(0xFAFBFC),
+        ColorScheme::Dark => rgb(0x13171D),
+    }
+}
+
 fn apply_ice_merino(theme: &mut Theme) {
     theme.name = "Quiet Instrument · Ice Merino";
     // Three-tier surface ladder (S0 / S1 / S2)
@@ -93,11 +121,11 @@ fn apply_ice_merino(theme: &mut Theme) {
     theme.set_color(ColorToken::ControlSurface, rgb(0xFAFBFC));
     theme.set_color(ColorToken::ControlBorder, rgba8(0x22252A, 22));
 
-    // Interactive fills
+    // Interactive fills (95% achromatic — quiet slate selection, zero heavy blue wash)
     theme.set_color(ColorToken::Fill, rgba8(0x22252A, 12));
-    theme.set_color(ColorToken::FillHover, rgba8(0x22252A, 20));
-    theme.set_color(ColorToken::FillPressed, rgba8(0x22252A, 32));
-    theme.set_color(ColorToken::FillSelected, rgba8(0x015EF1, 24));
+    theme.set_color(ColorToken::FillHover, rgba8(0x22252A, 18));
+    theme.set_color(ColorToken::FillPressed, rgba8(0x22252A, 28));
+    theme.set_color(ColorToken::FillSelected, rgba8(0x22252A, 22));
 
     // Ink ramp (95% achromatic)
     theme.set_color(ColorToken::Label, rgb(0x22252A));
@@ -125,8 +153,10 @@ fn apply_ice_merino(theme: &mut Theme) {
     theme.set_color(ColorToken::Danger, rgb(0xCF222E));
 
     // Custom Quiet Instrument tokens
-    theme.set_color(tokens::GROUPED_CANVAS, rgb(0xECEEF2));
+    theme.set_color(tokens::GROUPED_CANVAS, rgb(0xE8EBEF));
     theme.set_color(tokens::CARD, rgb(0xFAFBFC));
+    theme.set_color(tokens::PANE_BORDER, rgba8(0x22252A, 24));
+    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0x22252A, 48));
     theme.set_color(tokens::GLASS, rgba8(0xF1F3F7, 224));
     theme.set_color(tokens::GLASS_CHIP, rgb(0xFAFBFC));
     theme.set_color(tokens::GLASS_RIM, rgba8(0x22252A, 22));
@@ -141,19 +171,19 @@ fn apply_ice_merino(theme: &mut Theme) {
 
 fn apply_abyssal_ink(theme: &mut Theme) {
     theme.name = "Quiet Instrument · Abyssal Ink";
-    // Three-tier surface ladder (S0 / S1 / S2)
-    theme.set_color(ColorToken::Canvas, rgb(0x0B1117));
-    theme.set_color(ColorToken::Surface, rgb(0x080E15));
-    theme.set_color(ColorToken::Recessed, rgb(0x12171D));
-    theme.set_color(ColorToken::Elevated, rgba8(0x2C3139, 209));
-    theme.set_color(ColorToken::ControlSurface, rgb(0x12171D));
+    // Three-tier surface ladder (S0 / S1 / S2) — calibrated to Rex frame-in-frame contrast
+    theme.set_color(ColorToken::Canvas, rgb(0x0E1217));
+    theme.set_color(ColorToken::Surface, rgb(0x181B20));
+    theme.set_color(ColorToken::Recessed, rgb(0x14181F));
+    theme.set_color(ColorToken::Elevated, rgba8(0x252A32, 232));
+    theme.set_color(ColorToken::ControlSurface, rgb(0x1C2027));
     theme.set_color(ColorToken::ControlBorder, rgba8(0xCDD3DA, 30));
 
-    // Interactive fills
+    // Interactive fills (95% achromatic — quiet slate selection, zero heavy blue wash)
     theme.set_color(ColorToken::Fill, rgba8(0xCDD3DA, 16));
-    theme.set_color(ColorToken::FillHover, rgba8(0xCDD3DA, 26));
-    theme.set_color(ColorToken::FillPressed, rgba8(0xCDD3DA, 38));
-    theme.set_color(ColorToken::FillSelected, rgba8(0x2F81F7, 36));
+    theme.set_color(ColorToken::FillHover, rgba8(0xCDD3DA, 22));
+    theme.set_color(ColorToken::FillPressed, rgba8(0xCDD3DA, 34));
+    theme.set_color(ColorToken::FillSelected, rgba8(0xCDD3DA, 28));
 
     // Ink ramp (95% achromatic)
     theme.set_color(ColorToken::Label, rgb(0xCDD3DA));
@@ -181,8 +211,10 @@ fn apply_abyssal_ink(theme: &mut Theme) {
     theme.set_color(ColorToken::Danger, rgb(0xF85149));
 
     // Custom Quiet Instrument tokens
-    theme.set_color(tokens::GROUPED_CANVAS, rgb(0x080E15));
-    theme.set_color(tokens::CARD, rgb(0x12171D));
+    theme.set_color(tokens::GROUPED_CANVAS, rgb(0x181B20));
+    theme.set_color(tokens::CARD, rgb(0x13171D));
+    theme.set_color(tokens::PANE_BORDER, rgba8(0xFFFFFF, 20));
+    theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0xFFFFFF, 42));
     theme.set_color(tokens::GLASS, rgba8(0x2C3139, 209));
     theme.set_color(tokens::GLASS_CHIP, rgb(0x44494F));
     theme.set_color(tokens::GLASS_RIM, rgba8(0xCDD3DA, 31));
@@ -207,6 +239,8 @@ mod tests {
             for token in [
                 tokens::GROUPED_CANVAS,
                 tokens::CARD,
+                tokens::PANE_BORDER,
+                tokens::PANE_BORDER_FOCUSED,
                 tokens::GLASS,
                 tokens::GLASS_CHIP,
                 tokens::GLASS_RIM,
