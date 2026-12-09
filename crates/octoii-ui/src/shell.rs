@@ -419,12 +419,37 @@ fn compact_home(
         move |write, id, _| write.set(shell.compact_route, CompactRoute::Session(id)),
     );
 
+    let chrome = build.window_chrome();
+    // On macOS narrow compact windows, reserve a clean drag band for the inline traffic lights;
+    // on iOS (`traffic_light_rect == None`), zero top chrome so content starts cleanly under safe area.
+    let mac_drag_band = hstack()
+        .window_drag_region(true)
+        .fill_width()
+        .shrink(0.0)
+        .style_with(move |read, style| {
+            if read.get(chrome).traffic_light_rect.is_some() {
+                style.height(38.0)
+            } else {
+                style.height(0.0)
+            }
+        })
+        .decorative();
+
     vstack()
         .test_id("compact-home")
         .fill()
         .min_width(0.0)
         .min_height(0.0)
-        .background(tokens::GROUPED_CANVAS)
+        .style_with(move |read, style| {
+            if read.get(vibrant) && read.get(chrome).traffic_light_rect.is_some() {
+                style
+                    .background(Color::TRANSPARENT)
+                    .surface_material(SurfaceMaterial::Sidebar)
+            } else {
+                style.background(tokens::GROUPED_CANVAS)
+            }
+        })
+        .child(mac_drag_band)
         .child(show(
             move |read| read.get(shell.controls.show_filter_bar),
             move |build| overview::native_filter_bar(build, shell.controls, COMPACT_FILTER_ID),

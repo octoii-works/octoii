@@ -55,7 +55,7 @@ impl AppShell {
             ThemeMode::Auto => {}
         }
         #[cfg(target_os = "macos")]
-        if self.viewport_size.width >= 600.0 {
+        {
             options.titlebar = TitlebarStyle::HiddenInset {
                 traffic_light_offset: Some(Point::new(14.0, 14.0)),
             };

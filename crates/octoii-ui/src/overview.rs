@@ -281,11 +281,17 @@ pub(crate) fn native_overview_list(
         read.get(env.host_capabilities)
             .supports_view(NativeListProps::KIND)
     });
-    let native_refresh = compact
-        && build.read(|read| {
-            let caps = read.get(env.host_capabilities);
-            caps.surface == HostSurfaceKind::Ios && caps.supports_view(NativeListProps::KIND)
-        });
+    let host_surface = build.read(|read| read.get(env.host_capabilities).surface);
+    let native_refresh =
+        compact && host_surface == HostSurfaceKind::Ios && build.read(|read| read.get(uses_native));
+    // On iOS, `InsetGrouped` renders native per-section rounded cards on a full-bleed grouped canvas.
+    // On macOS, AppKit's `NSTableViewStyle::Inset` paints an opaque box, whereas `Sidebar`
+    // (`NSTableViewStyle::SourceList`) is transparent and blends seamlessly into our unified backdrop.
+    let list_style = if compact && host_surface != HostSurfaceKind::MacOs {
+        NativeListStyle::InsetGrouped
+    } else {
+        NativeListStyle::Sidebar
+    };
 
     let sections = build.memo(move |read| {
         let query = controls.query(read);
@@ -308,11 +314,7 @@ pub(crate) fn native_overview_list(
         .sections(sections)
         .test_id(OVERVIEW_LIST_ID)
         .label("Sessions")
-        .style(if compact {
-            NativeListStyle::InsetGrouped
-        } else {
-            NativeListStyle::Sidebar
-        })
+        .style(list_style)
         .selection(selection)
         .refreshable(native_refresh)
         .on_event(move |write, event| match event {
@@ -362,16 +364,18 @@ pub(crate) fn native_overview_list(
         },
     );
 
+    // Full-bleed edge-to-edge list ("Zero-Line Glass Bleed"): never chop off the list
+    // above the floating bottom dock or wrap native tables inside an extra padded box.
     let container = vstack()
         .fill()
         .min_width(0.0)
         .min_height(0.0)
         .theme_with(move |read, theme| {
             let scheme = read.get(resolved_scheme);
-            if compact {
+            if list_style == NativeListStyle::InsetGrouped {
                 theme.set_color(ColorToken::ControlSurface, card_color(scheme));
             } else {
-                // Sidebar rows sit directly on the Rex chrome / vibrant material with zero boxes.
+                // Transparent rows sit directly on the unified canvas / vibrant material.
                 theme.set_color(ColorToken::ControlSurface, Color::TRANSPARENT);
             }
         })
@@ -379,12 +383,16 @@ pub(crate) fn native_overview_list(
         .child(list_el);
 
     if compact {
-        container.padding(Edges::from([
-            Some(Length::Px(8.0)),
-            Some(Length::Px(10.0)),
-            Some(Length::Px(72.0)),
-            Some(Length::Px(10.0)),
-        ]))
+        if host_surface == HostSurfaceKind::Headless {
+            container.padding(Edges::from([
+                Some(Length::Px(8.0)),
+                Some(Length::Px(12.0)),
+                Some(Length::Px(0.0)),
+                Some(Length::Px(12.0)),
+            ]))
+        } else {
+            container
+        }
     } else {
         container.padding(Edges::horizontal(6.0))
     }
