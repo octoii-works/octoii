@@ -365,16 +365,20 @@ pub fn arrow_up() -> Icon {
 }
 
 pub fn stop_fill() -> Icon {
-    // Keep the visible square the same size in native hosts and captures.
-    VectorIcon::new(
+    // Match the system glyph's optical size when a symbol provider is absent.
+    let fallback = VectorIcon::new(
         "stop.fill",
         Rect::new(0.0, 0.0, 24.0, 24.0),
         [IconShape {
             path: Path::rounded_rect(Rect::new(3.0, 3.0, 18.0, 18.0), 2.5),
             style: PathStyle::Fill(FillRule::NonZero),
         }],
-    )
-    .into()
+    );
+    SymbolIcon::new()
+        .apple("stop.fill")
+        .weight(SymbolWeight::Medium)
+        .fallback(fallback)
+        .into()
 }
 
 pub fn mic() -> Icon {
