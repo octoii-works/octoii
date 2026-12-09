@@ -3423,10 +3423,14 @@ dependencies = [
 name = "octoii-host"
 version = "0.0.1"
 dependencies = [
+ "blake3",
+ "futures-util",
  "octoii-client",
  "octoii-core",
  "octoii-protocol",
  "octoii-runtime",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

@@ -91,6 +91,14 @@ impl EntryTimeline {
         EntryConnection::Live
     }
 
+    pub(crate) fn reconnect(&mut self) {
+        self.state.connection = EntryConnection::Resyncing;
+    }
+
+    pub(crate) fn disconnect(&mut self) {
+        self.finish(EntryConnection::Disconnected);
+    }
+
     fn finish(&mut self, connection: EntryConnection) -> EntryConnection {
         self.state.connection = connection;
         self.state.active_turn = None;

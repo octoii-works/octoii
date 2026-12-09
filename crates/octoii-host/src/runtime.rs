@@ -3,7 +3,6 @@
 #[cfg(unix)]
 use std::future::Future;
 use tokio::runtime::{Builder, Handle, Runtime};
-#[cfg(unix)]
 use tokio::task::AbortHandle;
 
 use crate::Result;
@@ -40,10 +39,8 @@ impl Drop for HostRuntime {
     }
 }
 
-#[cfg(unix)]
 pub(crate) struct AbortOnDrop(pub AbortHandle);
 
-#[cfg(unix)]
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();

@@ -1,5 +1,6 @@
 //! Headless application controllers for the authenticated Octoii resident.
 
+pub mod app;
 #[cfg(unix)]
 pub mod config_watcher;
 pub mod live_entries;
@@ -29,6 +30,8 @@ pub enum HostError {
     TerminalBusy,
     #[error("the host operation timed out")]
     Timeout,
+    #[error("invalid unified patch")]
+    InvalidPatch,
     #[error("invalid resident reply")]
     InvalidReply,
     #[error("the platform does not provide this service")]
