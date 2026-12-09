@@ -10,7 +10,7 @@ publish = false
 entry = "octoii_ios::startup"
 
 [lib]
-crate-type = ["staticlib", "rlib"]
+crate-type = ["staticlib", "lib"]
 
 [dependencies]
 octara.workspace = true
