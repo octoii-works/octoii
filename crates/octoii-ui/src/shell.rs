@@ -729,194 +729,133 @@ fn desktop_sidebar(
     let host_surface = build.read(|read| read.get(caps_signal).surface);
     let is_ios = host_surface == HostSurfaceKind::Ios;
 
-    // On iOS Regular (iPhone Duo Unfolded Landscape / iPad Landscape), match the Compact iPhone
-    // aesthetic: top bar aligns horizontally with the 44pt right-pane header (12pt top inset),
-    // 16pt side insets match InsetGrouped cards, and bottom uses the exact same Liquid Glass dock.
-    let sidebar_top = if is_ios {
-        hstack()
-            .test_id("desktop-sidebar-header")
-            .fill_width()
-            .height(56.0)
-            .shrink(0.0)
-            .align(Align::Center)
-            .spacing(6.0)
-            .padding(Edges::from([
+    // Unified Rex-style sidebar top chrome: `[sidebar]   [👁] [🔍] [+]`.
+    // On macOS reserves space for inline traffic lights; on iOS Regular aligns horizontally with
+    // the right-hand rounded pane card header (`10pt` top inset + `38pt` header).
+    let sidebar_top = hstack()
+        .test_id("desktop-sidebar-header")
+        .window_drag_region(!is_ios)
+        .fill_width()
+        .height(if is_ios { 48.0 } else { 40.0 })
+        .shrink(0.0)
+        .align(Align::Center)
+        .spacing(4.0)
+        .padding(if is_ios {
+            Edges::from([
+                Some(Length::Px(10.0)),
                 Some(Length::Px(12.0)),
-                Some(Length::Px(16.0)),
                 Some(Length::Px(0.0)),
-                Some(Length::Px(16.0)),
-            ]))
-            .child(chrome_icon_button(
-                symbols::sidebar(),
-                "Toggle sidebar",
-                "desktop-toggle-sidebar",
-                |_| false,
-                move |w| {
-                    let open = w.get(shell.sidebar_open);
-                    w.set(shell.sidebar_open, !open);
-                },
-            ))
-            .child(hstack().grow(1.0).decorative())
-            .child(chrome_icon_button(
-                symbols::plus(),
-                "New session",
-                "sidebar-new-session",
-                |_| false,
-                move |w| {
-                    let Some(workspace) =
-                        w.read(|r| r.with(overview_state, overview::default_workspace))
-                    else {
-                        return;
-                    };
-                    let host = create_host.clone();
-                    w.spawn("create session", move |task| async move {
-                        if let Ok(record) =
-                            host.create_session(workspace, "New session".into()).await
-                        {
-                            let _ = task.write(|w| w.set(created, Some(record.id)));
-                        }
-                    });
-                },
-            ))
-    } else {
-        // Rex-style 40px macOS sidebar titlebar: [traffic lights] [sidebar]   [👁] [🔍] [+]
-        hstack()
-            .test_id("desktop-sidebar-header")
-            .window_drag_region(true)
-            .fill_width()
-            .height(40.0)
-            .shrink(0.0)
-            .align(Align::Center)
-            .spacing(4.0)
-            .padding(Edges::horizontal(10.0))
-            .style_with(move |read, style| {
-                let chrome = read.get(chrome);
-                if chrome.traffic_light_rect.is_some() {
-                    style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
-                } else {
-                    style
-                }
-            })
-            .child(chrome_icon_button(
-                symbols::sidebar(),
-                "Toggle sidebar",
-                "desktop-toggle-sidebar",
-                |_| false,
-                move |w| {
-                    let open = w.get(shell.sidebar_open);
-                    w.set(shell.sidebar_open, !open);
-                },
-            ))
-            .child(hstack().grow(1.0).decorative())
-            .child(chrome_icon_button(
-                symbols::eye(),
-                "Focused sessions",
-                "desktop-focus-toggle",
-                focused_active,
-                move |w| {
-                    let next = !w.get(shell.controls.focused_only);
-                    w.set(shell.controls.focused_only, next);
-                },
-            ))
-            .child(chrome_icon_button(
-                symbols::search(),
-                "Quick switcher (⌘K)",
-                "workspace-quick-switch",
-                |_| false,
-                move |w| w.request_command("octoii.quick-switch"),
-            ))
-            .child(chrome_icon_button(
-                symbols::plus(),
-                "New session",
-                "sidebar-new-session",
-                |_| false,
-                move |w| {
-                    let Some(workspace) =
-                        w.read(|r| r.with(overview_state, overview::default_workspace))
-                    else {
-                        return;
-                    };
-                    let host = create_host.clone();
-                    w.spawn("create session", move |task| async move {
-                        if let Ok(record) =
-                            host.create_session(workspace, "New session".into()).await
-                        {
-                            let _ = task.write(|w| w.set(created, Some(record.id)));
-                        }
-                    });
-                },
-            ))
-    };
-
-    // Bottom utility area: on iOS Regular reuse the exact same Liquid Glass 3-piece
-    // dock as Compact iPhone (`[⚙]` `[🔍|≡]` `[👁]`); on macOS keep Rex's quiet utility strip.
-    let sidebar_bottom = if is_ios {
-        overview::compact_bottom_dock(
-            build,
-            shell.controls,
-            vibrant,
-            16.0,
-            12.0,
-            move |write| write.set(shell.settings_open, true),
-            move |write| {
-                let next = match write.get(shell.controls.group_by) {
-                    GroupBy::Host => GroupBy::Workspace,
-                    GroupBy::Workspace => GroupBy::Host,
-                };
-                write.set(shell.controls.group_by, next);
+                Some(Length::Px(12.0)),
+            ])
+        } else {
+            Edges::horizontal(10.0)
+        })
+        .style_with(move |read, style| {
+            let chrome = read.get(chrome);
+            if chrome.traffic_light_rect.is_some() {
+                style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
+            } else {
+                style
+            }
+        })
+        .child(chrome_icon_button(
+            symbols::sidebar(),
+            "Toggle sidebar",
+            "desktop-toggle-sidebar",
+            |_| false,
+            move |w| {
+                let open = w.get(shell.sidebar_open);
+                w.set(shell.sidebar_open, !open);
             },
-        )
-    } else {
-        hstack()
-            .fill_width()
-            .height(38.0)
-            .shrink(0.0)
-            .padding(Edges::from([
-                Some(Length::Px(2.0)),
-                Some(Length::Px(10.0)),
-                Some(Length::Px(6.0)),
-                Some(Length::Px(10.0)),
-            ]))
-            .spacing(4.0)
-            .align(Align::Center)
-            .child(chrome_icon_button(
-                symbols::filter_lines(),
-                "Grouping and filters",
-                "overview-group-toggle",
-                filter_active,
-                move |w| {
-                    let open = !w.get(shell.filter_menu_open);
-                    w.set(shell.filter_menu_open, open);
-                },
-            ))
-            .child(
-                popup_menu(
-                    shell.filter_menu_open,
-                    move |read| overview::filter_menu(read, shell.controls),
-                    Point::new(12.0, 620.0),
-                )
-                .test_id("overview-filter-menu")
-                .build(build),
+        ))
+        .child(hstack().grow(1.0).decorative())
+        .child(chrome_icon_button(
+            symbols::eye(),
+            "Focused sessions",
+            "desktop-focus-toggle",
+            focused_active,
+            move |w| {
+                let next = !w.get(shell.controls.focused_only);
+                w.set(shell.controls.focused_only, next);
+            },
+        ))
+        .child(chrome_icon_button(
+            symbols::search(),
+            "Quick switcher (⌘K)",
+            "workspace-quick-switch",
+            |_| false,
+            move |w| w.request_command("octoii.quick-switch"),
+        ))
+        .child(chrome_icon_button(
+            symbols::plus(),
+            "New session",
+            "sidebar-new-session",
+            |_| false,
+            move |w| {
+                let Some(workspace) =
+                    w.read(|r| r.with(overview_state, overview::default_workspace))
+                else {
+                    return;
+                };
+                let host = create_host.clone();
+                w.spawn("create session", move |task| async move {
+                    if let Ok(record) = host.create_session(workspace, "New session".into()).await {
+                        let _ = task.write(|w| w.set(created, Some(record.id)));
+                    }
+                });
+            },
+        ));
+
+    // Unified Rex-style quiet bottom utility strip: `[≡]   [◐] [⚙]` (identical on macOS & iOS Regular).
+    let sidebar_bottom = hstack()
+        .fill_width()
+        .height(if is_ios { 42.0 } else { 38.0 })
+        .shrink(0.0)
+        .padding(Edges::from([
+            Some(Length::Px(2.0)),
+            Some(Length::Px(if is_ios { 12.0 } else { 10.0 })),
+            Some(Length::Px(if is_ios { 10.0 } else { 6.0 })),
+            Some(Length::Px(if is_ios { 12.0 } else { 10.0 })),
+        ]))
+        .spacing(4.0)
+        .align(Align::Center)
+        .child(chrome_icon_button(
+            symbols::filter_lines(),
+            "Grouping and filters",
+            "overview-group-toggle",
+            filter_active,
+            move |w| {
+                let open = !w.get(shell.filter_menu_open);
+                w.set(shell.filter_menu_open, open);
+            },
+        ))
+        .child(
+            popup_menu(
+                shell.filter_menu_open,
+                move |read| overview::filter_menu(read, shell.controls),
+                Point::new(12.0, 560.0),
             )
-            .child(hstack().grow(1.0).decorative())
-            .child(chrome_icon_button(
-                symbols::theme_contrast(),
-                "Switch theme",
-                "desktop-theme-toggle",
-                |_| false,
-                move |w| {
-                    let next = w.get(shell.theme_mode).cycle();
-                    w.set(shell.theme_mode, next);
-                },
-            ))
-            .child(chrome_icon_button(
-                symbols::gear(),
-                "Settings",
-                "desktop-settings-button",
-                |_| false,
-                move |w| w.set(shell.settings_open, true),
-            ))
-    };
+            .test_id("overview-filter-menu")
+            .build(build),
+        )
+        .child(hstack().grow(1.0).decorative())
+        .child(chrome_icon_button(
+            symbols::theme_contrast(),
+            "Switch theme",
+            "desktop-theme-toggle",
+            |_| false,
+            move |w| {
+                let next = w.get(shell.theme_mode).cycle();
+                w.set(shell.theme_mode, next);
+            },
+        ))
+        .child(chrome_icon_button(
+            symbols::gear(),
+            "Settings",
+            "desktop-settings-button",
+            |_| false,
+            move |w| w.set(shell.settings_open, true),
+        ));
 
     let list_view = overview::native_overview_list(
         build,
@@ -957,7 +896,7 @@ fn desktop_sidebar(
         .test_id("desktop-sidebar")
         .semantic_role(SemanticRole::Region)
         .label("Sessions sidebar")
-        .width(if is_ios { 336.0 } else { 252.0 })
+        .width(if is_ios { 256.0 } else { 252.0 })
         .shrink(0.0)
         .fill_height()
         .min_height(0.0)
@@ -971,10 +910,6 @@ fn desktop_sidebar(
             }
         })
         .child(sidebar_top)
-        .child(show(
-            move |read| is_ios && read.get(shell.controls.show_filter_bar),
-            move |build| overview::native_filter_bar(build, shell.controls, COMPACT_FILTER_ID),
-        ))
         .child(sidebar_body)
 }
 
@@ -1192,7 +1127,7 @@ fn desktop_workspace_stage(
                 .min_width(0.0)
                 .min_height(0.0)
                 .style_with(move |read, style| {
-                    let edge = if is_ios { 12.0 } else { 8.0 };
+                    let edge = if is_ios { 10.0 } else { 8.0 };
                     let top = if read.get(show_top_bar) { 2.0 } else { edge };
                     let left = if read.get(shell.sidebar_open) {
                         0.0

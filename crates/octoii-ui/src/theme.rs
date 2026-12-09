@@ -114,10 +114,11 @@ pub fn apply_quiet_instrument_for_surface(
             }
             ColorScheme::Dark => {
                 // Match UIColor.systemGroupedBackground (#000000) & secondarySystemGroupedBackground (#1C1C1E)
-                // with zero harsh white outline on floating Landscape panes.
+                // with zero harsh white outline on floating Landscape panes and quiet macOS-like selection pill.
                 theme.set_color(tokens::GROUPED_CANVAS, rgb(0x000000));
                 theme.set_color(ColorToken::Canvas, rgb(0x1C1C1E));
                 theme.set_color(ColorToken::Recessed, rgb(0x2C2C2E));
+                theme.set_color(ColorToken::FillSelected, rgb(0x1C1C1E));
                 theme.elevations.set_rim_highlight(Elevation::Subtle, None);
             }
         }

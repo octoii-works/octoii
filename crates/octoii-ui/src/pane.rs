@@ -116,9 +116,9 @@ pub(crate) fn render_leaf_pane(
 
     let caps_signal = build.env().host_capabilities;
     let is_ios = build.read(|read| read.get(caps_signal).surface) == HostSurfaceKind::Ios;
-    let pane_radius = if is_ios { 16.0 } else { 10.0 };
-    let header_height = if is_ios { 44.0 } else { 34.0 };
-    let header_pad = if is_ios { 16.0 } else { 14.0 };
+    let pane_radius = if is_ios { 14.0 } else { 10.0 };
+    let header_height = if is_ios { 38.0 } else { 34.0 };
+    let header_pad = 14.0;
 
     // Rex-style ultra-minimal pane header (scaled cleanly for touch on iOS Landscape):
     // Left: quiet icon + single-line title
@@ -156,13 +156,9 @@ pub(crate) fn render_leaf_pane(
                 }
             })
             .test_id("session-title")
-            .font(if is_ios {
-                Font::Subheadline
-            } else {
-                Font::Caption
-            })
-            .font_size(if is_ios { 14.5 } else { 12.5 })
-            .font_weight(if is_ios { 600 } else { 500 })
+            .font(Font::Caption)
+            .font_size(if is_ios { 13.5 } else { 12.5 })
+            .font_weight(500)
             .style_with(move |read, style| {
                 if read.get(is_focused) {
                     style.foreground(ColorToken::Label)
@@ -325,8 +321,8 @@ fn pane_micro_icon(
     touch: bool,
     on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
-    let box_size = if touch { 30.0 } else { 22.0 };
-    let icon_size = if touch { 14.5 } else { 12.0 };
+    let box_size = if touch { 26.0 } else { 22.0 };
+    let icon_size = if touch { 13.0 } else { 12.0 };
     hstack()
         .test_id(test_id)
         .semantic_role(SemanticRole::Button)

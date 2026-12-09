@@ -245,6 +245,13 @@ pub fn diff() -> Icon {
     )
 }
 
+pub fn app_outline() -> Icon {
+    sf(
+        "app",
+        Path::rounded_rect(Rect::new(4.0, 4.0, 16.0, 16.0), 3.5),
+    )
+}
+
 pub fn agent() -> Icon {
     sf(
         "sparkles",
