@@ -60,16 +60,22 @@ mod macos {
             .next()
             .ok_or("usage: capture OUTPUT_DIR | --live light|dark")?;
         if first == "--live" {
-            let mode = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
-                Some("light") => ThemeMode::Light,
-                Some("dark") => ThemeMode::Dark,
-                _ => return Err("usage: capture --live light|dark".into()),
+            let (mode, size) = match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+                Some("light") => (ThemeMode::Light, Size::new(1360.0, 880.0)),
+                Some("dark") => (ThemeMode::Dark, Size::new(1360.0, 880.0)),
+                Some("compact-light") => (ThemeMode::Light, Size::new(390.0, 844.0)),
+                Some("compact-dark") => (ThemeMode::Dark, Size::new(390.0, 844.0)),
+                _ => {
+                    return Err(
+                        "usage: capture --live light|dark|compact-light|compact-dark".into(),
+                    );
+                }
             };
             let fixture = Arc::new(FixtureBackend::demo());
             let host = Arc::new(AppHost::new(Arc::new(HostRuntime::new()?), fixture));
             let app = AppShell::new(host)
                 .with_theme(mode)
-                .with_viewport(Size::new(1360.0, 880.0))
+                .with_viewport(size)
                 .definition();
             octara_host_native::run_app(app)?;
             return Ok(());

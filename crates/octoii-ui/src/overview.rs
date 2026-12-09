@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use octara::{
+    model::surface::host::capabilities::HostSurfaceKind,
     native_controls::{ControlProps, NativeListProps},
     prelude::*,
 };
@@ -280,7 +281,11 @@ pub(crate) fn native_overview_list(
         read.get(env.host_capabilities)
             .supports_view(NativeListProps::KIND)
     });
-    let native_refresh = compact && build.read(|read| read.get(uses_native));
+    let native_refresh = compact
+        && build.read(|read| {
+            let caps = read.get(env.host_capabilities);
+            caps.surface == HostSurfaceKind::Ios && caps.supports_view(NativeListProps::KIND)
+        });
 
     let sections = build.memo(move |read| {
         let query = controls.query(read);
