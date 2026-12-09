@@ -7,4 +7,4 @@ mod exec;
 pub(crate) mod hub;
 mod peer_exec;
 mod remote_terminal;
-mod runtime_regressions;
+pub(crate) mod runtime_regressions;

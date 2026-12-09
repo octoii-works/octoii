@@ -40,7 +40,7 @@ impl StateStore {
         prompt: &str,
         mailbox: Option<&MailboxDispatch>,
         checkout_generation: u64,
-        artifacts: &[Bytes],
+        artifacts: &[(String, Bytes)],
     ) -> Result<PendingDispatch> {
         if let Some(mailbox) = mailbox {
             mailbox.validate(proc.session_id, proc.instance())?;
@@ -107,7 +107,35 @@ impl StateStore {
             put(dispatch, &record)?,
             put_typed(pending, records::PENDING_DISPATCH, &id)?,
         ];
-        if !prompt.is_empty() && !mailbox.is_some_and(MailboxDispatch::is_approval) {
+        let mut staged = std::collections::BTreeMap::new();
+        let mut attachments = Vec::with_capacity(artifacts.len());
+        for (name, bytes) in artifacts {
+            let digest = *blake3::hash(bytes).as_bytes();
+            let pointer = if let Some(&pointer) = staged.get(&digest) {
+                pointer
+            } else {
+                let pointer = if let Some(manifest) = self
+                    .artifact_manifest(proc.session_id, digest, false)
+                    .await?
+                {
+                    self.cache_artifact(manifest.pointer, bytes)?;
+                    manifest.pointer
+                } else {
+                    self.stage_artifact(proc, bytes, name.clone(), &mut writes)?
+                        .content
+                };
+                staged.insert(digest, pointer);
+                pointer
+            };
+            attachments.push(octoii_core::ArtifactLink {
+                session_id: proc.session_id,
+                title: name.clone(),
+                content: pointer,
+            });
+        }
+        if (!prompt.is_empty() || !attachments.is_empty())
+            && !mailbox.is_some_and(MailboxDispatch::is_approval)
+        {
             let input = ProcEntry {
                 key: EntryKey {
                     run_id: RunId(hex::encode(id.0)),
@@ -119,6 +147,7 @@ impl StateStore {
                 body: EntryBody::Message {
                     role: MessageRole::User,
                     markdown: prompt.to_owned(),
+                    attachments,
                 },
             };
             self.append_entries(proc, Some(id), &[input], &view, &mut writes)
@@ -135,21 +164,6 @@ impl StateStore {
                 records::PROC,
                 &next,
             )?);
-        }
-        let mut staged = std::collections::BTreeSet::new();
-        for bytes in artifacts {
-            let digest = *blake3::hash(bytes).as_bytes();
-            if !staged.insert(digest) {
-                continue;
-            }
-            if let Some(manifest) = self
-                .artifact_manifest(proc.session_id, digest, false)
-                .await?
-            {
-                self.cache_artifact(manifest.pointer, bytes)?;
-            } else {
-                self.stage_artifact(proc, bytes, "Composer attachment".into(), &mut writes)?;
-            }
         }
         if let Some(batch) = orchestration {
             self.volumes
@@ -246,6 +260,7 @@ impl StateStore {
                         EntryBody::Message {
                             role: MessageRole::Assistant,
                             markdown,
+                            ..
                         } => Some(markdown.as_str()),
                         _ => None,
                     })
@@ -329,8 +344,19 @@ impl StateStore {
             if matches!(item.body, EntryBody::Message { .. }) {
                 item.timestamp_ms.get_or_insert(committed_ms);
             }
+            if let EntryBody::Action(octoii_core::ProcAction::Command {
+                output_tail: Some(output),
+                ..
+            }) = &mut item.body
+            {
+                let start = output.len() - octoii_core::command_output_tail(output).len();
+                output.drain(..start);
+            }
             let encoded = records::PROC_ENTRY.encode(&item)?;
-            if encoded.len() <= super::artifacts::INLINE_ENTRY_BYTES {
+            // Composer inputs are already bounded. Keep their links explicit even
+            // when the caption would otherwise trigger transcript artifact spill.
+            let attached = matches!(&item.body, EntryBody::Message { attachments, .. } if !attachments.is_empty());
+            if attached || encoded.len() <= super::artifacts::INLINE_ENTRY_BYTES {
                 writes.push(WriteOp::Put {
                     key,
                     value: encoded.into(),
@@ -539,6 +565,7 @@ impl StateStore {
                 EntryBody::Message {
                     role: MessageRole::Assistant,
                     markdown,
+                    ..
                 } if conclusion.is_none() => {
                     conclusion = Some(context_excerpt(&markdown, CONTEXT_BYTES / 2));
                     dispatch = entry.dispatch_id;
@@ -549,21 +576,6 @@ impl StateStore {
                         artifact.content.origin,
                         hex::encode(artifact.content.digest)
                     ));
-                }
-                EntryBody::Action(octoii_core::ProcAction::FileEdit { files, .. })
-                    if include_artifacts =>
-                {
-                    for file in files
-                        .into_iter()
-                        .take(8_usize.saturating_sub(references.len()))
-                    {
-                        if file.diff.is_some() {
-                            references.push(format!(
-                                "{} · recorded entry {seq}",
-                                context_excerpt(&file.path, 256)
-                            ));
-                        }
-                    }
                 }
                 _ => {}
             }

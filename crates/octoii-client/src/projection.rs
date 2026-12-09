@@ -424,6 +424,7 @@ mod tests {
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: format!("answer {number}/{revision}"),
+                        attachments: Vec::new(),
                     },
                 };
                 writes.push(put(

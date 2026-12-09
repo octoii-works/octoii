@@ -15,7 +15,7 @@ use octoii_core::{
     Operation, ProcClaims, ProcInstance, ProcPolicy, ProcRecord, SessionId, SessionRecord,
     WorkspaceId, WorkspaceRegistration,
 };
-use tokio::sync::watch;
+use tokio::sync::{broadcast, watch};
 
 #[derive(Clone)]
 pub(crate) struct KernelAuth(Arc<Authority>);
@@ -23,6 +23,7 @@ pub(crate) struct KernelAuth(Arc<Authority>);
 struct Authority {
     kernel: RwLock<Kernel>,
     publications: Mutex<PublicationState>,
+    overview: broadcast::Sender<()>,
 }
 
 #[derive(Default)]
@@ -63,6 +64,7 @@ impl KernelAuth {
         Self(Arc::new(Authority {
             kernel: RwLock::new(kernel),
             publications: Mutex::new(PublicationState::default()),
+            overview: broadcast::channel(64).0,
         }))
     }
 
@@ -152,11 +154,10 @@ impl KernelAuth {
         &self,
         edit: impl FnOnce(&mut KernelTransaction<'_>) -> Result<T, GateError>,
     ) -> Result<T, GateError> {
-        self.0
-            .kernel
-            .write()
-            .expect("kernel write lock")
-            .mutate(edit)
+        let mut core = self.0.kernel.write().expect("kernel write lock");
+        let result = core.mutate(edit)?;
+        self.overview_changed();
+        Ok(result)
     }
 
     pub(crate) fn amend_delta(
@@ -172,15 +173,27 @@ impl KernelAuth {
     }
 
     pub(crate) fn apply_delta(&self, delta: KernelDelta) -> Result<(), GateError> {
-        self.0
-            .kernel
-            .write()
-            .expect("kernel write lock")
-            .apply_delta(delta)
+        let changed = !delta.is_empty();
+        let mut core = self.0.kernel.write().expect("kernel write lock");
+        core.apply_delta(delta)?;
+        if changed {
+            self.overview_changed();
+        }
+        Ok(())
     }
 
     pub(crate) fn replace_verified(&self, kernel: Kernel) {
-        *self.0.kernel.write().expect("kernel write lock") = kernel;
+        let mut core = self.0.kernel.write().expect("kernel write lock");
+        *core = kernel;
+        self.overview_changed();
+    }
+
+    pub(crate) fn overview_changed(&self) {
+        let _ = self.0.overview.send(());
+    }
+
+    pub(crate) fn subscribe_overview(&self) -> broadcast::Receiver<()> {
+        self.0.overview.subscribe()
     }
 
     pub(crate) fn snapshot(&self) -> KernelSnapshot {

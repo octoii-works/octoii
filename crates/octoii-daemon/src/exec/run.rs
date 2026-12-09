@@ -175,14 +175,14 @@ impl ExecContext {
         } else {
             None
         };
-        let artifact_bytes = attachments
+        let artifacts = attachments
             .as_deref()
-            .map_or_else(Vec::new, RunAttachments::artifact_bytes);
+            .map_or_else(Vec::new, RunAttachments::artifacts);
         if self.kernel.proc(instance)? != record || self.kernel.is_stopping(instance) {
             return Err(GateError::StaleInstance.into());
         }
         let dispatch = match store
-            .reserve_dispatch(&record, text, delivery, generation, &artifact_bytes)
+            .reserve_dispatch(&record, text, delivery, generation, &artifacts)
             .await
         {
             Ok(dispatch) => dispatch,
@@ -300,6 +300,8 @@ impl ExecContext {
                 fresh,
                 attachments,
                 cancel: signal,
+                #[cfg(feature = "harnesses")]
+                interactions: super::interactions::TurnInteractions::new(self, instance),
             },
             tool_gateway,
             approval,

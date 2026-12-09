@@ -42,7 +42,11 @@ fn entry(id: &str, role: MessageRole, markdown: String) -> ProcEntry {
         revision: 1,
         dispatch_id: None,
         timestamp_ms: None,
-        body: EntryBody::Message { role, markdown },
+        body: EntryBody::Message {
+            role,
+            markdown,
+            attachments: Vec::new(),
+        },
     }
 }
 

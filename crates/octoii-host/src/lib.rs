@@ -3,7 +3,6 @@
 #[cfg(unix)]
 pub mod config_watcher;
 pub mod live_entries;
-pub mod platform;
 pub mod runtime;
 #[cfg(unix)]
 pub mod session_host;
@@ -11,7 +10,6 @@ pub mod session_host;
 pub mod settings_backend;
 pub mod terminal;
 
-pub use platform::PlatformAdapter;
 pub use runtime::HostRuntime;
 
 #[derive(Debug, thiserror::Error)]

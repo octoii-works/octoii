@@ -189,6 +189,7 @@ pub enum RpcCall {
         operation: SidecarOperation,
         params: SidecarPayload,
     },
+    ObserveOverview,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,11 +203,12 @@ pub enum RpcReply {
 pub enum RpcFrame {
     Reply(Box<Result<RpcReply, RpcError>>),
     Terminal(TerminalFrame),
-    Entry(EntryFrame),
+    Entry(Box<EntryFrame>),
     TerminalActivity(Box<TerminalActivityFrame>),
     SessionHealthChanged(SessionHealthChanged),
     Config(Box<ConfigEvent>),
     SidecarEvent(String),
+    Overview(Box<crate::overview::OverviewEvent>),
 }
 
 impl RpcFrame {

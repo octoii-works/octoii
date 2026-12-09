@@ -284,9 +284,6 @@ impl ExecContext {
             Syscall::Stop { target, cascade } => {
                 self.stop(principal, &target, cascade, now_ms).await
             }
-            Syscall::SearchEntries { query } => {
-                self.search_entries(principal, &query, now_ms).await
-            }
             Syscall::RewindBuiltin { target, checkpoint } => {
                 self.ensure_writer()?;
                 let instance =
@@ -1083,48 +1080,5 @@ impl ExecContext {
             self.index.apply(&scan, page);
         }
         Ok(())
-    }
-}
-
-impl ExecContext {
-    pub(super) async fn search_entries(
-        &mut self,
-        principal: &CallerPrincipal,
-        query: &str,
-        now_ms: u64,
-    ) -> Result<SyscallReply> {
-        let query = EntryIndex::query(query)
-            .ok_or_else(|| GateError::InvalidRequest("invalid entry search text".into()))?;
-        let records = self.kernel.list(principal, None, now_ms)?;
-        let matching_sessions = self.index.matching_sessions(
-            records.iter().map(|row| (row.instance(), row.session_id)),
-            &query,
-        );
-        let store = self.store.clone();
-        let readable = async move {
-            let mut readable = std::collections::BTreeSet::new();
-            for session in matching_sessions {
-                if store.can_read_session(session).await {
-                    readable.insert(session);
-                }
-            }
-            readable
-        }
-        .await;
-        let now = self.clock.now_ms();
-        self.kernel
-            .authorize(principal, Operation::ListProcesses, now)?;
-        let records = records.iter().filter(|record| {
-            readable.contains(&record.session_id)
-                && self
-                    .kernel
-                    .authorize(principal, Operation::ReadProc(record.instance()), now)
-                    .is_ok()
-        });
-        Ok(SyscallReply::EntryMatches(self.index.matches(
-            records.map(|row| (row.instance(), row.session_id)),
-            &query,
-            50,
-        )))
     }
 }

@@ -332,6 +332,7 @@ mod tests {
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: "é\n\x1b[?1049h\u{009d}52;clipboard".into(),
+                attachments: Vec::new(),
             },
         };
         let mut output = Vec::new();
@@ -456,6 +457,7 @@ mod tests {
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: id.into(),
+                attachments: Vec::new(),
             },
         };
         let late = EntryDelta {
@@ -516,7 +518,7 @@ mod tests {
                     .await
                     .unwrap();
                 for frame in frames {
-                    write_frame(&mut stream, &RpcFrame::Entry(frame))
+                    write_frame(&mut stream, &RpcFrame::Entry(Box::new(frame)))
                         .await
                         .unwrap();
                 }

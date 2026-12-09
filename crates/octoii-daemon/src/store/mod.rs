@@ -337,7 +337,6 @@ pub(crate) fn service_error(error: DaemonError) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use octoii_core::DiffLineKind;
     use std::net::{Ipv4Addr, TcpListener};
 
     use super::*;
@@ -348,7 +347,7 @@ mod tests {
     #[tokio::test]
     async fn committed_file_patch_is_projected_only_for_its_recorded_proc() {
         use octoii_core::{
-            AccessMode, AccountSource, DiffLine, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
+            AccessMode, AccountSource, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
             ProcAction, ProcKind, ProcState, RunId, WorkMode,
         };
 
@@ -399,16 +398,10 @@ mod tests {
                 files: vec![FileEdit {
                     path: "src/widget.rs".into(),
                     previous_path: None,
-                    diff: None,
                     patch: Some(FilePatch {
                         before: Some("before".into()),
                         after: "after\n".into(),
                     }),
-                    lines: vec![DiffLine {
-                        kind: DiffLineKind::Added,
-                        line: 1,
-                        text: "after".into(),
-                    }],
                 }],
                 state: ExecState::Completed,
                 unified_patch: None,

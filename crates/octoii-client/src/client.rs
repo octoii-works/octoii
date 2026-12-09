@@ -5,16 +5,19 @@ use std::{io, path::PathBuf, time::Duration};
 use octoii_core::{
     AccessMode, DispatchId, ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId,
     TerminalActivityFrame, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole, WorkMode,
-    WorkspaceId,
+    WorkspaceId, WorkspaceRegistration,
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
     config_rpc::{ConfigEvent, ConfigRequest, ConfigSnapshot},
+    interaction::InteractionReply,
+    overview::OverviewEvent,
     rpc::{
         EntryFrame, RpcCall, RpcCredential, RpcError, RpcFrame, RpcReply, RpcRequest,
         SessionHealthChanged, SessionHealthView, SidecarOperation, SidecarPayload, SidecarTarget,
     },
     settings::{ModelInfo, ModelSelection},
+    synced_home::{SyncedHomeReply, SyncedHomeRequest},
     syscall::{Syscall, SyscallReply},
     terminal::TerminalHistory,
 };
@@ -91,6 +94,46 @@ impl OctoiiClient {
         })
         .await
         .map_err(|_| RpcClientError::Timeout)?
+    }
+
+    pub async fn list_workspaces(&self) -> Result<Vec<WorkspaceRegistration>, RpcClientError> {
+        match self.bounded_syscall(Syscall::WorkspaceList).await? {
+            SyscallReply::Workspaces(workspaces) => Ok(workspaces),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn observe_overview(&self) -> Result<OverviewFeed, RpcClientError> {
+        let (frame, stream) = self.exchange(RpcCall::ObserveOverview).await?;
+        if !matches!(syscall_result(frame)?, SyscallReply::Ack) {
+            return Err(RpcClientError::InvalidReply);
+        }
+        Ok(OverviewFeed {
+            stream,
+            initialized: false,
+        })
+    }
+
+    pub async fn synced_home(
+        &self,
+        request: SyncedHomeRequest,
+    ) -> Result<SyncedHomeReply, RpcClientError> {
+        match self.bounded_syscall(Syscall::SyncedHome(request)).await? {
+            SyscallReply::SyncedHome(reply) => Ok(reply),
+            _ => Err(RpcClientError::InvalidReply),
+        }
+    }
+
+    pub async fn respond_interaction(
+        &self,
+        request_id: String,
+        response: InteractionReply,
+    ) -> Result<(), RpcClientError> {
+        self.acknowledge(Syscall::RespondInteraction {
+            request_id,
+            response,
+        })
+        .await
     }
 
     pub async fn config(&self, request: ConfigRequest) -> Result<ConfigSnapshot, RpcClientError> {
@@ -486,6 +529,29 @@ impl SessionHealthFeed {
     }
 }
 
+/// Starts with a snapshot. Reopen the feed on `ResyncRequired`.
+pub struct OverviewFeed {
+    stream: UnixStream,
+    initialized: bool,
+}
+
+impl OverviewFeed {
+    pub async fn next_frame(&mut self) -> Result<Option<OverviewEvent>, RpcClientError> {
+        let next = read_feed(&mut self.stream, |frame| match frame {
+            RpcFrame::Overview(event) => Some(*event),
+            _ => None,
+        })
+        .await?;
+        match &next {
+            Some(OverviewEvent::Snapshot(_)) if !self.initialized => self.initialized = true,
+            Some(OverviewEvent::Snapshot(_)) => return Err(RpcClientError::InvalidReply),
+            _ if !self.initialized => return Err(RpcClientError::InvalidReply),
+            _ => {}
+        }
+        Ok(next)
+    }
+}
+
 pub struct EntryFeed {
     stream: UnixStream,
 }
@@ -523,7 +589,7 @@ impl ConfigFeed {
 impl EntryFeed {
     pub async fn next_frame(&mut self) -> Result<Option<EntryFrame>, RpcClientError> {
         read_feed(&mut self.stream, |frame| match frame {
-            RpcFrame::Entry(frame) => Some(frame),
+            RpcFrame::Entry(frame) => Some(*frame),
             _ => None,
         })
         .await
@@ -549,6 +615,25 @@ async fn read_feed<T>(
 mod tests {
     use super::*;
     use octoii_core::{ProcId, TerminalAttachmentId};
+
+    #[tokio::test]
+    async fn overview_rejects_an_incremental_frame_before_the_snapshot() {
+        let (stream, mut resident) = UnixStream::pair().unwrap();
+        let mut feed = OverviewFeed {
+            stream,
+            initialized: false,
+        };
+        write_frame(
+            &mut resident,
+            &RpcFrame::Overview(Box::new(OverviewEvent::ResyncRequired)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            feed.next_frame().await,
+            Err(RpcClientError::InvalidReply)
+        ));
+    }
 
     #[tokio::test]
     async fn terminal_attachment_lifetime_closes_with_the_authenticated_stream() {

@@ -365,6 +365,7 @@ mod tests {
             update: EntryPatch::Replace(EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: markdown.into(),
+                attachments: Vec::new(),
             }),
         };
 

@@ -658,7 +658,7 @@ async fn approval_journey(order: ReconnectOrder) {
     );
     assert!(stream.entries.iter().any(|(_, item)| matches!(
         &item.body,
-        EntryBody::Message { role: MessageRole::Assistant, markdown } if markdown == &expected_answer
+        EntryBody::Message { role: MessageRole::Assistant, markdown, .. } if markdown == &expected_answer
     )));
     assert!(stream.entries.iter().any(|(_, item)| matches!(
         &item.body,

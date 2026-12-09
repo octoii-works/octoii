@@ -111,7 +111,7 @@ impl HostDirectory {
             .contains_key(&id)
     }
 
-    fn contacts(&self) -> Vec<HostContact> {
+    pub(crate) fn contacts(&self) -> Vec<HostContact> {
         self.0
             .read()
             .unwrap_or_else(|error| error.into_inner())

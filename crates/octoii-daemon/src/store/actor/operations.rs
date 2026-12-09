@@ -140,7 +140,7 @@ impl StoreActor {
         prompt: &str,
         mailbox: Option<&MailboxDispatch>,
         checkout_generation: u64,
-        artifacts: &[Bytes],
+        artifacts: &[(String, Bytes)],
     ) -> Result<PendingDispatch> {
         let proc = proc.clone();
         let prompt = prompt.to_owned();

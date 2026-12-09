@@ -22,8 +22,9 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "macos")]
 mod managed_sidecar;
+mod overview;
 
-async fn runtime() -> (
+pub(crate) async fn runtime() -> (
     tempfile::TempDir,
     tempfile::TempDir,
     Rc<ProcManager>,
@@ -75,7 +76,11 @@ async fn call(runtime: &ProcManager, syscall: Syscall) -> Result<SyscallReply> {
     runtime.call(&CallerPrincipal::human_root(), syscall).await
 }
 
-async fn new_session(runtime: &ProcManager, workspace: WorkspaceId, title: &str) -> SessionId {
+pub(crate) async fn new_session(
+    runtime: &ProcManager,
+    workspace: WorkspaceId,
+    title: &str,
+) -> SessionId {
     let SyscallReply::Session(session) = call(
         runtime,
         Syscall::SessionCreate {
@@ -99,7 +104,7 @@ fn builtin() -> SpawnRequest {
     }
 }
 
-async fn fixture_server(
+pub(crate) async fn fixture_server(
     runtime: &Rc<ProcManager>,
     host: [u8; 32],
 ) -> (
@@ -848,54 +853,60 @@ fn waiting_proc_resumes_durable_mail_after_native_reopen() {
     });
 }
 
+/// Admit a Builtin Proc without opening a provider connection in server fixtures.
+pub(crate) async fn admit_builtin(runtime: &ProcManager, session: SessionId) -> ProcInstance {
+    let SyscallReply::Spawned(proc) = call(
+        runtime,
+        Syscall::Spawn {
+            session,
+            spec: builtin(),
+        },
+    )
+    .await
+    .unwrap() else {
+        panic!("expected local Proc");
+    };
+    let instance = proc.instance();
+    let mut state = ExecContext::clone(&runtime.state);
+    let launch = drivers::prepare(
+        None,
+        #[cfg(feature = "harnesses")]
+        &state.profile_root,
+        &CallerPrincipal::human_root(),
+        &builtin(),
+        None,
+        None,
+    )
+    .unwrap();
+    let now = runtime.now();
+    let (_, delta) = state
+        .kernel
+        .stage(|tx| {
+            tx.complete_start(
+                instance,
+                DriverAdmission {
+                    account_authorized: true,
+                    caps: launch.initial_caps(),
+                    ..Default::default()
+                },
+                now,
+            )
+        })
+        .unwrap();
+    state.publish(delta).await.unwrap();
+    instance
+}
+
 #[test]
 fn wake_activity_follows_committed_local_transitions_during_lock_contention() {
     crate::test_support::hub::run_native_fixture(|| async {
         let (_profile, _work, runtime, workspace, host) = runtime().await;
         let session = new_session(&runtime, workspace, "Wake count").await;
         let unrelated = new_session(&runtime, workspace, "Unrelated Session").await;
-        let SyscallReply::Spawned(proc) = call(
-            &runtime,
-            Syscall::Spawn {
-                session,
-                spec: builtin(),
-            },
-        )
-        .await
-        .unwrap() else {
-            panic!("expected local Proc");
-        };
-        let instance = proc.instance();
-        let now = runtime.now();
-        let mut state = ExecContext::clone(&runtime.state);
         assert!(!runtime.local_working());
-        let launch = drivers::prepare(
-            None,
-            #[cfg(feature = "harnesses")]
-            &state.profile_root,
-            &CallerPrincipal::human_root(),
-            &builtin(),
-            None,
-            None,
-        )
-        .unwrap();
-        let (_, delta) = state
-            .kernel
-            .stage(|next| {
-                next.complete_start(
-                    instance,
-                    DriverAdmission {
-                        account_authorized: true,
-                        caps: launch.initial_caps(),
-                        ..Default::default()
-                    },
-                    now,
-                )
-                .unwrap();
-                Ok(())
-            })
-            .unwrap();
-        state.publish(delta).await.unwrap();
+        let instance = admit_builtin(&runtime, session).await;
+        let now = runtime.now();
+        let state = ExecContext::clone(&runtime.state);
         runtime
             .state
             .executions

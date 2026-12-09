@@ -247,6 +247,7 @@ mod tests {
             body: EntryBody::Message {
                 role: MessageRole::Assistant,
                 markdown: markdown.into(),
+                attachments: Vec::new(),
             },
         }
     }

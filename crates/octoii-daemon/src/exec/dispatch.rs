@@ -19,6 +19,18 @@ impl ProcManager {
         syscall: Syscall,
     ) -> Result<SyscallReply> {
         match syscall {
+            Syscall::SyncedHome(request) => self
+                .synced_home(principal, request)
+                .await
+                .map(SyscallReply::SyncedHome),
+            Syscall::RespondInteraction {
+                request_id,
+                response,
+            } => {
+                self.respond_interaction(principal, &request_id, response)
+                    .await
+            }
+            Syscall::WorkspaceList => self.workspace_list(principal).map(SyscallReply::Workspaces),
             Syscall::Config(request) => self
                 .config_request(principal, request)
                 .await
@@ -74,19 +86,7 @@ impl ProcManager {
                 self.store.set_preferences(&preferences).await?;
                 Ok(SyscallReply::Preferences(preferences))
             }
-            Syscall::SessionList => self.kernel.inspect(|core| {
-                let now = self.now();
-                core.authorize(principal, Operation::ListSessions, now)?;
-                Ok(SyscallReply::Sessions(
-                    core.sessions()
-                        .filter(|row| {
-                            core.authorize(principal, Operation::ReadSession(row.id), now)
-                                .is_ok()
-                        })
-                        .cloned()
-                        .collect(),
-                ))
-            }),
+            Syscall::SessionList => self.session_list(principal).map(SyscallReply::Sessions),
             Syscall::SessionRead { session } => self.kernel.inspect(|core| {
                 core.authorize(principal, Operation::ReadSession(session), self.now())?;
                 Ok(SyscallReply::Session(

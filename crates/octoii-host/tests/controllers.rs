@@ -9,9 +9,8 @@ use octoii_core::{
     TerminalAttachmentId, TerminalKey, TerminalRole, secrets::Redacted,
 };
 use octoii_host::{
-    HostRuntime, PlatformAdapter, Result,
+    HostRuntime,
     config_watcher::ConfigWatcher,
-    platform::{FilePickerRequest, HostNotification, SubscriptionGuard, SystemAppearance},
     session_host::SessionHost,
     settings_backend::{OperatorSlot, SettingsBackend},
     terminal::{TerminalControlSession, TerminalObserver, TerminalSnapshot},
@@ -48,37 +47,8 @@ impl CredentialStore for FixtureStore {
     }
 }
 
-struct FixturePlatform;
-
-impl PlatformAdapter for FixturePlatform {
-    fn system_appearance(&self) -> SystemAppearance {
-        SystemAppearance::Dark
-    }
-
-    fn subscribe_appearance(
-        &self,
-        _: Box<dyn Fn(SystemAppearance) + Send + Sync>,
-    ) -> SubscriptionGuard {
-        SubscriptionGuard::new(|| {})
-    }
-
-    fn open_external_url(&self, _: &url::Url) -> Result<()> {
-        Ok(())
-    }
-
-    fn pick_files(&self, _: FilePickerRequest) -> Result<Vec<PathBuf>> {
-        Ok(Vec::new())
-    }
-
-    fn show_notification(&self, _: HostNotification) {}
-
-    fn credential_store(&self) -> Arc<dyn CredentialStore> {
-        Arc::new(FixtureStore)
-    }
-}
-
 fn fixture(test: impl AsyncFnOnce(tokio::runtime::Handle, PathBuf, UnixListener)) {
-    let runtime = HostRuntime::new(Arc::new(FixturePlatform)).unwrap();
+    let runtime = HostRuntime::new().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let handle = runtime.handle();
     handle.block_on(async {
@@ -357,11 +327,12 @@ fn live_entries_resubscribe_only_at_the_last_authenticated_cursor() {
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: seq.to_string(),
+                        attachments: Vec::new(),
                     },
                 };
                 write_frame(
                     &mut stream,
-                    &RpcFrame::Entry(EntryFrame::Committed { seq, item: entry }),
+                    &RpcFrame::Entry(Box::new(EntryFrame::Committed { seq, item: entry })),
                 )
                 .await
                 .unwrap();
@@ -370,7 +341,7 @@ fn live_entries_resubscribe_only_at_the_last_authenticated_cursor() {
                 } else {
                     EntryFrame::Ended
                 };
-                write_frame(&mut stream, &RpcFrame::Entry(end))
+                write_frame(&mut stream, &RpcFrame::Entry(Box::new(end)))
                     .await
                     .unwrap();
             }

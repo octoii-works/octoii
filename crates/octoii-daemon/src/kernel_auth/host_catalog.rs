@@ -59,7 +59,11 @@ impl ProcManager {
         } else {
             contacts
         };
-        endpoint.replace_contacts(updated).map_err(host_error)
+        endpoint.replace_contacts(updated).map_err(host_error)?;
+        if changed {
+            state.kernel.overview_changed();
+        }
+        Ok(())
     }
 
     pub(crate) async fn accept_host_contact(
@@ -76,7 +80,9 @@ impl ProcManager {
         state.store.put_host_contact(&contact).await?;
         endpoint
             .replace_contacts(state.store.host_contacts().await?)
-            .map_err(host_error)
+            .map_err(host_error)?;
+        state.kernel.overview_changed();
+        Ok(())
     }
 
     pub(crate) async fn set_local_host_label(&self, label: String) -> Result<()> {
@@ -113,7 +119,9 @@ impl ProcManager {
         state.store.put_host_contact(&updated).await?;
         contacts.retain(|contact| contact.host_id != updated.host_id);
         contacts.push(updated);
-        endpoint.replace_contacts(contacts).map_err(host_error)
+        endpoint.replace_contacts(contacts).map_err(host_error)?;
+        state.kernel.overview_changed();
+        Ok(())
     }
 
     pub(crate) async fn remove_host_contact(&self, host: HostId) -> Result<()> {
@@ -129,7 +137,9 @@ impl ProcManager {
         state.store.remove_host_contact(host).await?;
         endpoint
             .replace_contacts(state.store.host_contacts().await?)
-            .map_err(host_error)
+            .map_err(host_error)?;
+        state.kernel.overview_changed();
+        Ok(())
     }
 
     pub(crate) async fn host_profiles(&self) -> Result<Vec<HostProfile>> {

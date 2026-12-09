@@ -156,7 +156,7 @@ impl ExecContext {
         }
     }
 
-    async fn check_session_tool(
+    pub(super) async fn check_session_tool(
         &self,
         principal: &CallerPrincipal,
         session: Option<SessionId>,
@@ -227,10 +227,6 @@ impl ExecContext {
                 )
                 .await?
             }
-            Syscall::SearchEntries { .. } => {
-                self.check_session_tool(principal, None, "proc.search", &[])
-                    .await?
-            }
             Syscall::Keys { target, .. } => {
                 self.check_proc_policy(
                     principal,
@@ -255,7 +251,7 @@ impl ExecContext {
                 self.check_session_tool(principal, None, "proc.execute", &[])
                     .await?
             }
-            Syscall::SessionList => {
+            Syscall::SessionList | Syscall::WorkspaceList => {
                 self.check_session_tool(principal, None, "session.list", &[])
                     .await?
             }

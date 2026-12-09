@@ -239,6 +239,7 @@ mod tests {
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: format!("Assistant Décision {label}"),
+                        attachments: Vec::new(),
                     },
                 }],
             )

@@ -42,6 +42,8 @@ pub enum EntryBody {
     Message {
         role: MessageRole,
         markdown: String,
+        #[serde(default)]
+        attachments: Vec<ArtifactLink>,
     },
     Reasoning {
         summary: Option<String>,
@@ -77,6 +79,10 @@ pub enum ProcAction {
         command: Option<String>,
         state: ExecState,
         exit_code: Option<i32>,
+        #[serde(default)]
+        output_tail: Option<String>,
+        #[serde(default)]
+        output_artifact: Option<ArtifactLink>,
     },
     FileEdit {
         files: Vec<FileEdit>,
@@ -90,41 +96,28 @@ pub enum ProcAction {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DiffRef {
-    pub path: String,
-    pub base_revision: Option<String>,
-    pub head_revision: Option<String>,
+/// Keep the latest 40 lines and at most 4 KiB of UTF-8, including the final newline.
+pub fn command_output_tail(output: &str) -> &str {
+    let start = output.ceil_char_boundary(output.len().saturating_sub(4096));
+    let suffix = &output[start..];
+    let lines = suffix.strip_suffix('\n').unwrap_or(suffix);
+    lines
+        .rmatch_indices('\n')
+        .nth(39)
+        .map_or(suffix, |(i, _)| &suffix[i + 1..])
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FileEdit {
     pub path: String,
     pub previous_path: Option<String>,
-    pub diff: Option<DiffRef>,
     pub patch: Option<FilePatch>,
-    pub lines: Vec<DiffLine>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct FilePatch {
     pub before: Option<String>,
     pub after: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DiffLine {
-    pub kind: DiffLineKind,
-    pub line: u32,
-    pub text: String,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiffLineKind {
-    Context,
-    Added,
-    Removed,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -509,6 +502,7 @@ impl TextKind {
             Self::Message(role) => EntryBody::Message {
                 role,
                 markdown: text,
+                attachments: Vec::new(),
             },
             Self::Reasoning => EntryBody::Reasoning {
                 summary: None,
@@ -520,7 +514,7 @@ impl TextKind {
 
 fn text_ref(body: &EntryBody, kind: TextKind) -> Option<&str> {
     match (body, kind) {
-        (EntryBody::Message { role, markdown }, TextKind::Message(requested))
+        (EntryBody::Message { role, markdown, .. }, TextKind::Message(requested))
             if *role == requested =>
         {
             Some(markdown)
@@ -532,7 +526,7 @@ fn text_ref(body: &EntryBody, kind: TextKind) -> Option<&str> {
 
 fn text_mut(body: &mut EntryBody, kind: TextKind) -> Option<&mut String> {
     match (body, kind) {
-        (EntryBody::Message { role, markdown }, TextKind::Message(requested))
+        (EntryBody::Message { role, markdown, .. }, TextKind::Message(requested))
             if *role == requested =>
         {
             Some(markdown)
@@ -544,6 +538,52 @@ fn text_mut(body: &mut EntryBody, kind: TextKind) -> Option<&mut String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_output_keeps_the_latest_forty_lines() {
+        let output = (0..=40)
+            .map(|line| format!("line {line}\r\n"))
+            .collect::<String>();
+        let tail = command_output_tail(&output);
+        assert_eq!(tail.lines().count(), 40);
+        assert!(tail.starts_with("line 1\r\n"));
+        assert!(tail.ends_with("line 40\r\n"));
+        assert_eq!(command_output_tail("last line"), "last line");
+        assert_eq!(command_output_tail(""), "");
+    }
+
+    #[test]
+    fn command_output_byte_limit_preserves_utf8_boundaries() {
+        let ascii = "a".repeat(4097);
+        assert_eq!(command_output_tail(&ascii).len(), 4096);
+        let utf8 = "🙂".repeat(1024) + "x";
+        let tail = command_output_tail(&utf8);
+        assert_eq!(tail.len(), 4093);
+        assert_eq!(tail, &utf8[4..]);
+    }
+
+    #[test]
+    fn message_and_command_accept_omitted_json_fields() {
+        assert_eq!(
+            serde_json::from_str::<EntryBody>(r#"{"message":{"role":"user","markdown":"hello"}}"#)
+                .unwrap(),
+            EntryBody::Message {
+                role: MessageRole::User,
+                markdown: "hello".into(),
+                attachments: vec![]
+            },
+        );
+        assert!(matches!(
+            serde_json::from_str::<ProcAction>(
+                r#"{"command":{"label":"Run","command":null,"state":"completed","exit_code":0}}"#
+            )
+            .unwrap(),
+            ProcAction::Command {
+                output_tail: None,
+                output_artifact: None,
+                ..
+            }
+        ));
+    }
     use super::*;
 
     #[test]

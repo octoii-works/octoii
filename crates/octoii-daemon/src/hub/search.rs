@@ -7,7 +7,7 @@ use std::{
 
 use {
     octoii_core::{EntryBody, MessageRole, ProcInstance, SessionId},
-    octoii_protocol::syscall::{EntryMatch, EntryPage, SessionSearchMatch},
+    octoii_protocol::syscall::{EntryPage, SessionSearchMatch},
 };
 
 const MAX_QUERY_BYTES: usize = 1024;
@@ -124,7 +124,7 @@ impl EntryIndex {
             .entries
             .into_iter()
             .filter_map(|(seq, item)| {
-                let EntryBody::Message { role, markdown } = item.body else {
+                let EntryBody::Message { role, markdown, .. } = item.body else {
                     return None;
                 };
                 let folded = markdown.to_lowercase();
@@ -182,25 +182,6 @@ impl EntryIndex {
             }
         }
         sessions
-    }
-
-    pub(crate) fn matches(
-        &self,
-        records: impl IntoIterator<Item = (ProcInstance, SessionId)>,
-        query: &str,
-        limit: usize,
-    ) -> Vec<EntryMatch> {
-        self.snapshot(records)
-            .iter()
-            .flat_map(|(proc, session, stream)| {
-                stream.matches(query).map(|(seq, _, _)| EntryMatch {
-                    proc: *proc,
-                    session: *session,
-                    seq,
-                })
-            })
-            .take(limit)
-            .collect()
     }
 
     pub(crate) fn transcript_matches(
@@ -286,6 +267,7 @@ mod tests {
                     body: EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: markdown.into(),
+                        attachments: Vec::new(),
                     },
                 },
             )],
@@ -305,17 +287,24 @@ mod tests {
         index.discard(&current);
 
         assert_eq!(index.next_stream().unwrap().after, Some(2));
-        assert!(index.matches([(target, session)], "stale", 50).is_empty());
+        assert!(
+            index
+                .transcript_matches([(target, session)], "stale", 50)
+                .is_empty()
+        );
         assert_eq!(
             index.matching_sessions([(target, session)], "current"),
             BTreeSet::from([session])
         );
         assert_eq!(
-            index.matches([(target, session)], "entry", 1),
-            vec![EntryMatch {
-                proc: target,
-                session,
-                seq: 2
+            index.transcript_matches([(target, session)], "entry", 1),
+            vec![SessionSearchMatch {
+                proc_id: target.proc_id,
+                session_id: session,
+                seq: 2,
+                role: MessageRole::Assistant,
+                timestamp_ms: None,
+                snippet: "Current entry".into(),
             }]
         );
     }

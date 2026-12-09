@@ -47,6 +47,35 @@ type Result<T> = std::result::Result<T, DaemonError>;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_RUN_BYTES: usize = 512 * 1024;
+#[cfg(feature = "harnesses")]
+fn reported_command_output(output: &serde_json::Value) -> Option<String> {
+    let text = output
+        .as_str()
+        .or_else(|| output["aggregatedOutput"].as_str())
+        .or_else(|| output["output"].as_str())
+        .or_else(|| output["stdout"].as_str());
+    if let Some(text) = text {
+        return Some(octoii_core::command_output_tail(text).to_owned());
+    }
+    // Some harnesses return a list of text blocks. Keep only the rolling tail.
+    let mut tail = None;
+    for text in output
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str())
+    {
+        let text = octoii_core::command_output_tail(text);
+        let mut joined: String = tail.take().unwrap_or_default();
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined.push_str(text);
+        tail = Some(octoii_core::command_output_tail(&joined).to_owned());
+    }
+    tail
+}
+
 pub(crate) const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
 #[derive(Clone)]
@@ -220,6 +249,8 @@ pub(crate) struct Turn {
     tools: ToolGateway,
     live: Publisher,
     cancel: Option<watch::Receiver<bool>>,
+    #[cfg(feature = "harnesses")]
+    interactions: super::interactions::TurnInteractions,
 }
 
 pub(crate) struct Session {
@@ -343,6 +374,8 @@ pub(super) struct RunInput {
     pub(super) fresh: bool,
     pub(super) attachments: Option<Arc<RunAttachments>>,
     pub(super) cancel: Option<watch::Receiver<bool>>,
+    #[cfg(feature = "harnesses")]
+    pub(super) interactions: super::interactions::TurnInteractions,
 }
 
 pub(super) fn start_run(
@@ -411,6 +444,8 @@ pub(super) fn start_run(
                 tools,
                 live,
                 cancel: input.cancel,
+                #[cfg(feature = "harnesses")]
+                interactions: input.interactions,
             }),
         )
         .await

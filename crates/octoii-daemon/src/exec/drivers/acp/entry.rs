@@ -133,6 +133,10 @@ impl RunProjection {
                         .collect(),
                     files: v1_files(call.content),
                     unified_patch: None,
+                    output_tail: call
+                        .raw_output
+                        .as_ref()
+                        .and_then(super::super::reported_command_output),
                 };
                 let content = tool.content();
                 self.tools.insert(id.clone(), tool);
@@ -156,6 +160,9 @@ impl RunProjection {
                 }
                 if let Some(locations) = fields.locations {
                     tool.locations = locations.iter().map(|entry| path(&entry.path)).collect();
+                }
+                if let Some(output) = fields.raw_output.as_ref() {
+                    tool.output_tail = super::super::reported_command_output(output);
                 }
                 if let Some(content) = fields.content {
                     tool.files = v1_files(content);
@@ -220,6 +227,13 @@ impl RunProjection {
                             .collect();
                     }
                     MaybeUndefined::Null => tool.locations.clear(),
+                    MaybeUndefined::Undefined => {}
+                }
+                match update.raw_output {
+                    MaybeUndefined::Value(output) => {
+                        tool.output_tail = super::super::reported_command_output(&output)
+                    }
+                    MaybeUndefined::Null => tool.output_tail = None,
                     MaybeUndefined::Undefined => {}
                 }
                 match update.content {
@@ -308,6 +322,7 @@ impl RunProjection {
                 TextKind::Message(role) => EntryBody::Message {
                     role,
                     markdown: text,
+                    attachments: Vec::new(),
                 },
                 TextKind::Reasoning => EntryBody::Reasoning {
                     summary: None,
@@ -400,6 +415,7 @@ struct Tool {
     locations: Vec<String>,
     files: Vec<FileEdit>,
     unified_patch: Option<String>,
+    output_tail: Option<String>,
 }
 
 impl Default for Tool {
@@ -412,6 +428,7 @@ impl Default for Tool {
             locations: Vec::new(),
             files: Vec::new(),
             unified_patch: None,
+            output_tail: None,
         }
     }
 }
@@ -449,6 +466,8 @@ impl Tool {
                 command: None,
                 state: self.state,
                 exit_code: None,
+                output_tail: self.output_tail.clone(),
+                output_artifact: None,
             },
             ToolKind::Edit => ProcAction::FileEdit {
                 files: if self.files.is_empty() {
@@ -479,9 +498,7 @@ fn file_edit(path: String) -> FileEdit {
     FileEdit {
         path,
         previous_path: None,
-        diff: None,
         patch: None,
-        lines: Vec::new(),
     }
 }
 

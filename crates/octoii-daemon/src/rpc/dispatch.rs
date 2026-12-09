@@ -55,6 +55,9 @@ pub(crate) async fn connection(
             };
             stream::send_reply(&mut wire, result).await
         }
+        RpcCall::ObserveOverview => {
+            stream::overview(&mut wire, &manager, &principal, closing).await
+        }
         RpcCall::ObserveSessionHealth { session } => {
             let updates = match manager.observe_session_health(&principal, session).await {
                 Ok(updates) => updates,

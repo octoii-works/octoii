@@ -59,10 +59,12 @@ pub(crate) mod drivers;
 mod handles;
 mod health;
 mod idle;
+mod interactions;
 mod mailbox;
 mod maintenance;
 mod operations;
 mod orchestration;
+mod overview;
 pub(crate) mod policy;
 mod pty_snapshots;
 mod recovery;
@@ -229,6 +231,7 @@ pub(crate) struct ExecFields {
     local_stops: slots::Set<ProcInstance>,
     pub(crate) local_outcomes: slots::Map<ProcInstance, health::LocalOutcome>,
     interrupted: slots::Set<ProcInstance>,
+    interactions: interactions::Interactions,
     changes: broadcast::Sender<ProcRecord>,
 }
 
@@ -353,6 +356,7 @@ impl ProcManager {
             local_stops: Default::default(),
             local_outcomes: Default::default(),
             interrupted: Default::default(),
+            interactions: Default::default(),
             changes: broadcast::channel(256).0,
         }));
         {

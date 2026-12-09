@@ -107,6 +107,15 @@ def notification(method, **params):
 for line in sys.stdin:
     frame = json.loads(line)
     if not is_claude:
+        if "method" not in frame:
+            assert frame["id"] == 700
+            assert frame["result"] == dict(answers=dict(choice=dict(answers=["Continue"])))
+            notification("item/started", threadId=handle, turnId="turn", item=dict(id="cmd", type="commandExecution", command="fixture", status="inProgress"))
+            notification("item/commandExecution/outputDelta", threadId=handle, turnId="turn", itemId="cmd", delta="".join(f"row {i}\n" for i in range(45)))
+            notification("item/completed", threadId=handle, turnId="turn", item=dict(id="cmd", type="commandExecution", status="completed", exitCode=3))
+            notification("item/agentMessage/delta", threadId=handle, turnId="turn", delta="response received")
+            notification("turn/completed", threadId=handle, turn=dict(id="turn", status="completed"))
+            continue
         method = frame["method"]
         params = frame.get("params", {})
         if method == "initialized":
@@ -136,6 +145,12 @@ for line in sys.stdin:
         elif method == "turn/start":
             handle = params["threadId"]
             send(id=frame["id"], result=dict(turn=dict(id="turn", status="inProgress")))
+            with open(os.path.join(os.environ["CODEX_HOME"], "fixture-cwd")) as state:
+                if os.path.exists(os.path.join(state.read(), ".fixture-question")):
+                    send(id=700, method="item/tool/requestUserInput", params=dict(threadId=handle, turnId="turn", questions=[
+                        dict(id="choice", question="Continue the fixture?", options=[dict(label="Continue")])
+                    ]))
+                    continue
             notification("item/agentMessage/delta", threadId=handle, turnId="turn", delta="native output")
             with open(os.path.join(os.environ["CODEX_HOME"], "fixture-cwd")) as state:
                 if os.path.exists(os.path.join(state.read(), ".fixture-hold")):
@@ -603,7 +618,7 @@ async fn acp_stdio_round_trip() {
         for run in page.entries.as_chunks::<3>().0 {
             assert!(is_user_message(&run[0].1));
             assert!(
-                matches!(&run[1].1.body, EntryBody::Message { role: MessageRole::Assistant, markdown } if markdown == "durable answer")
+                matches!(&run[1].1.body, EntryBody::Message { role: MessageRole::Assistant, markdown, .. } if markdown == "durable answer")
             );
             assert_eq!(run[0].1.dispatch_id, run[1].1.dispatch_id);
             assert_eq!(run[0].1.dispatch_id, run[2].1.dispatch_id);
@@ -620,29 +635,35 @@ async fn acp_stdio_round_trip() {
         assert_eq!(read_entries(&reopened, &target, None).await, page);
         reopened.tick().await;
     }
-    let SyscallReply::EntryMatches(matches) = call(
+    let SyscallReply::SessionSearch(reply) = call(
         &reopened,
-        Syscall::SearchEntries {
+        Syscall::SessionSearch(octoii_protocol::syscall::SessionSearch {
             query: "DURABLE".into(),
-        },
+            session_id: None,
+            workspace_id: None,
+            limit: None,
+        }),
     )
     .await
     else {
         panic!("expected entry matches");
     };
-    assert_eq!(matches.len(), 4);
-    assert_ne!(matches[0].session, matches[3].session);
-    let SyscallReply::EntryMatches(matches) = call(
+    assert_eq!(reply.matches.len(), 4);
+    assert_ne!(reply.matches[0].session_id, reply.matches[3].session_id);
+    let SyscallReply::SessionSearch(reply) = call(
         &reopened,
-        Syscall::SearchEntries {
+        Syscall::SessionSearch(octoii_protocol::syscall::SessionSearch {
             query: "searchable user input".into(),
-        },
+            session_id: None,
+            workspace_id: None,
+            limit: None,
+        }),
     )
     .await
     else {
         panic!("expected user entry matches")
     };
-    assert_eq!(matches.len(), 4);
+    assert_eq!(reply.matches.len(), 4);
     let session = proc_record(&reopened, &continuation_source)
         .await
         .session_id;
@@ -671,7 +692,7 @@ async fn acp_stdio_round_trip() {
     .await;
     wait_idle(&reopened, &continuation).await;
     assert!(read_entries(&reopened, &continuation, None).await.entries.iter().any(|(_, entry)| matches!(
-        &entry.body, EntryBody::Message { role: octoii_core::MessageRole::Assistant, markdown }
+        &entry.body, EntryBody::Message { role: octoii_core::MessageRole::Assistant, markdown, .. }
             if markdown.contains("Previous task handoff") && markdown.contains("durable answer") && markdown.contains("Follow-up task")
     )));
 }
@@ -850,7 +871,7 @@ async fn acp_recovery() {
         panic!("expected only the accepted input")
     };
     assert!(
-        matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown } if markdown == "hold")
+        matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown, .. } if markdown == "hold")
     );
     assert!(!marker.exists());
 }
@@ -1090,7 +1111,7 @@ async fn direct_round_trip() {
             panic!("expected the admitted input")
         };
         assert!(
-            matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown } if markdown == "wake interruption fixture")
+            matches!(&input.body, EntryBody::Message { role: MessageRole::User, markdown, .. } if markdown == "wake interruption fixture")
         );
 
         let before = proc_record(&runtime, &resumed).await;
@@ -1159,6 +1180,73 @@ async fn direct_round_trip() {
         std::fs::remove_file(held).unwrap();
         send_builtin(&runtime, &resumed).await;
         assert_eq!(proc_record(&runtime, &resumed).await.instance(), instance);
+        if provider == DirectProvider::Codex {
+            let marker = workspace.path().join(".fixture-question");
+            std::fs::write(&marker, []).unwrap();
+            let after = read_entries(&runtime, &resumed, None)
+                .await
+                .entries
+                .last()
+                .map(|(seq, _)| *seq);
+            call(
+                &runtime,
+                Syscall::Send {
+                    target: ProcTarget::Exact(instance),
+                    text: "Question fixture".into(),
+                    artifacts: vec![],
+                    fresh: false,
+                    wait: false,
+                },
+            )
+            .await;
+            let request_id = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let ProcState::Blocked {
+                        reason: BlockReason::Question { request_id },
+                        ..
+                    } = runtime.kernel.proc(instance).unwrap().state
+                    {
+                        break request_id;
+                    }
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("provider never blocked for the question");
+            assert_eq!(
+                call(
+                    &runtime,
+                    Syscall::RespondInteraction {
+                        request_id,
+                        response: octoii_protocol::interaction::InteractionReply::Option(
+                            "Continue".into()
+                        ),
+                    }
+                )
+                .await,
+                SyscallReply::Ack
+            );
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while matches!(
+                    runtime.kernel.proc(instance).unwrap().state,
+                    ProcState::Blocked { .. }
+                ) {
+                    sleep(POLL).await;
+                }
+            })
+            .await
+            .expect("provider question was not resolved");
+            wait_idle(&runtime, &resumed).await;
+            let page = read_entries(&runtime, &resumed, after).await;
+            assert!(page.entries.iter().any(|(_, item)| matches!(&item.body,
+                EntryBody::Action(ProcAction::Command { exit_code: Some(3), output_tail: Some(tail), .. })
+                if tail.lines().count() == 40 && tail.starts_with("row 5\n") && tail.ends_with("row 44\n")
+            )));
+            assert!(page.entries.iter().any(|(_, item)| matches!(&item.body,
+                EntryBody::Message { markdown, .. } if markdown == "response received"
+            )));
+            std::fs::remove_file(marker).unwrap();
+        }
     }
 }
 
@@ -1307,7 +1395,24 @@ fn composer_attachments_require_host_authority_and_dispatch_exact_session_artifa
         wait_idle(&runtime, &target).await;
         let entries = read_entries(&runtime, &target, None).await;
         let transcript = format!("{entries:?}");
-        assert!(!transcript.contains("selected."));
+        let EntryBody::Message {
+            role: MessageRole::User,
+            markdown,
+            attachments,
+        } = &entries.entries[0].1.body
+        else {
+            panic!("expected the committed attachment-only User message");
+        };
+        assert!(markdown.is_empty());
+        assert_eq!(attachments.len(), 2);
+        for (link, (name, content)) in attachments.iter().zip([
+            ("selected.png", image.as_slice()),
+            ("selected.txt", text.as_slice()),
+        ]) {
+            assert!(link.is_valid_for(session));
+            assert_eq!(link.title, name);
+            assert!(link.content.matches_bytes(content));
+        }
         assert!(!transcript.contains("nonpublic fixture text"));
         {
             let requests = transport.requests.lock().unwrap();

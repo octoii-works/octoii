@@ -33,10 +33,12 @@ fn committed_text(entry: &ProcEntry, session: SessionId, records: &[ProcRecord])
         EntryBody::Message {
             role: MessageRole::Assistant,
             markdown,
+            ..
         } => directives::message(markdown, session, records),
         EntryBody::Message {
             role: MessageRole::User,
             markdown,
+            ..
         } => format!("> {}", clean(markdown)),
         EntryBody::Reasoning { summary, .. } => {
             summary.as_deref().map(single_line).unwrap_or_default()
@@ -126,6 +128,7 @@ impl Live {
                 EntryBody::Message {
                     role: MessageRole::Assistant,
                     markdown,
+                    ..
                 } => {
                     live.tail = single_line(
                         markdown
@@ -322,6 +325,7 @@ impl Model {
                 if let EntryBody::Message {
                     role: MessageRole::Assistant,
                     markdown,
+                    ..
                 } = &entry.body
                 {
                     let invalidated = self.choices.update(&entry.key, committed_choices(markdown));

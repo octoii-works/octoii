@@ -2,6 +2,7 @@
 
 mod disk;
 mod layers;
+mod rpc;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

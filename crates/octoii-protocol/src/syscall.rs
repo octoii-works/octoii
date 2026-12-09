@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use crate::{
     attachments::ComposerAttachment,
     config_rpc::{ConfigRequest, ConfigSnapshot},
+    interaction::InteractionReply,
     settings::{ModelInfo, ModelSelection},
+    synced_home::{SyncedHomeReply, SyncedHomeRequest},
     terminal::TerminalHistory,
 };
 
@@ -58,13 +60,6 @@ pub struct EntryPage {
     pub entries: Vec<(u64, ProcEntry)>,
     pub next_after: Option<u64>,
     pub cold_gap: bool,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct EntryMatch {
-    pub session: SessionId,
-    pub proc: ProcInstance,
-    pub seq: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -199,9 +194,6 @@ pub enum Syscall {
     Schedule {
         request: octoii_core::schedule::ScheduleRequest,
     },
-    SearchEntries {
-        query: String,
-    },
     RewindBuiltin {
         target: ProcRef,
         checkpoint: u64,
@@ -283,6 +275,12 @@ pub enum Syscall {
     },
     OrchestrationStop(crate::orchestration::ProcStopRequest),
     SessionSearch(SessionSearch),
+    WorkspaceList,
+    SyncedHome(SyncedHomeRequest),
+    RespondInteraction {
+        request_id: String,
+        response: InteractionReply,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -316,7 +314,6 @@ pub enum SyscallReply {
     Profiles(Vec<AgentSummary>),
     Ack,
     Entries(EntryPage),
-    EntryMatches(Vec<EntryMatch>),
     ToolValue { json: String },
     Approval(super::approval::ApprovalTicket),
     ApprovalReview(super::approval::ApprovalRequest),
@@ -332,4 +329,6 @@ pub enum SyscallReply {
     OrchestrationSpawned(crate::orchestration::ProcSpawnReply),
     OrchestrationStopped(crate::orchestration::ProcStopReply),
     SessionSearch(SessionSearchReply),
+    Workspaces(Vec<WorkspaceRegistration>),
+    SyncedHome(SyncedHomeReply),
 }

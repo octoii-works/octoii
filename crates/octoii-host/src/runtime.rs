@@ -1,29 +1,25 @@
 //! One application-owned runtime. Controllers take handles to this executor.
 
-use std::sync::Arc;
-
 #[cfg(unix)]
 use std::future::Future;
 use tokio::runtime::{Builder, Handle, Runtime};
 #[cfg(unix)]
 use tokio::task::AbortHandle;
 
-use crate::{PlatformAdapter, Result};
+use crate::Result;
 
 pub struct HostRuntime {
     runtime: Option<Runtime>,
-    platform: Arc<dyn PlatformAdapter>,
 }
 
 impl HostRuntime {
-    pub fn new(platform: Arc<dyn PlatformAdapter>) -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let runtime = Builder::new_multi_thread()
             .enable_all()
             .thread_name("octoii-host")
             .build()?;
         Ok(Self {
             runtime: Some(runtime),
-            platform,
         })
     }
 
@@ -33,10 +29,6 @@ impl HostRuntime {
             .expect("host runtime is owned")
             .handle()
             .clone()
-    }
-
-    pub fn platform(&self) -> &Arc<dyn PlatformAdapter> {
-        &self.platform
     }
 }
 

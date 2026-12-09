@@ -68,6 +68,7 @@ impl BuiltinSession {
             tools,
             live,
             cancel,
+            ..
         } = turn;
         let mut cancel = cancel.expect("Builtin turn has a cancellation receiver");
         let (message, files) = if let Some(attachments) = attachments {
@@ -153,6 +154,7 @@ impl BuiltinSession {
                     EntryBody::Message {
                         role: MessageRole::Assistant,
                         markdown: response.text.clone(),
+                        attachments: Vec::new(),
                     },
                     !response.text.is_empty(),
                 ),

@@ -136,11 +136,12 @@ impl Fixture {
                                     body: EntryBody::Message {
                                         role: MessageRole::Assistant,
                                         markdown: format!("{HISTORY}\n\n:::metrics\nCount | 42 | success\n:::\n\n\u{1b}]52;c;fake\u{7}\u{9b}2J"),
+                                        attachments: Vec::new(),
                                     },
                                 };
-                                write_frame(&mut stream, &RpcFrame::Entry(EntryFrame::Committed { seq: 1, item })).await.unwrap();
+                                write_frame(&mut stream, &RpcFrame::Entry(Box::new(EntryFrame::Committed { seq: 1, item }))).await.unwrap();
                                 if !interactive {
-                                    write_frame(&mut stream, &RpcFrame::Entry(EntryFrame::Ended)).await.unwrap();
+                                    write_frame(&mut stream, &RpcFrame::Entry(Box::new(EntryFrame::Ended))).await.unwrap();
                                     return;
                                 }
                                 feed = Some(stream);
@@ -152,7 +153,7 @@ impl Fixture {
                     }
                     _ = &mut finished => {
                         let mut feed = feed.take().expect("observing the structured Proc");
-                        write_frame(&mut feed, &RpcFrame::Entry(EntryFrame::Ended)).await.unwrap();
+                        write_frame(&mut feed, &RpcFrame::Entry(Box::new(EntryFrame::Ended))).await.unwrap();
                         return;
                     }
                 }

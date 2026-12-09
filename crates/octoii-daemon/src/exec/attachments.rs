@@ -130,8 +130,16 @@ impl RunAttachments {
         content
     }
 
-    pub(super) fn artifact_bytes(&self) -> Vec<Bytes> {
-        self.files.iter().map(|(_, bytes)| bytes.clone()).collect()
+    pub(super) fn artifacts(&self) -> Vec<(String, Bytes)> {
+        self.files
+            .iter()
+            .map(|(file, bytes)| {
+                (
+                    file.filename.clone().expect("composer file name"),
+                    bytes.clone(),
+                )
+            })
+            .collect()
     }
 }
 
