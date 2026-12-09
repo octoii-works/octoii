@@ -1,137 +1,133 @@
 # Octoii UI Design
 
-Octoii delivers a unified, calm, native Apple-ecosystem experience across macOS, iPadOS, and iOS on `octara 0.7.0` (`octara-kit`, Phosphor Icons, Continuous Squircle geometry, OKLCH themes, Liquid Glass, and native vibrancy). [Architecture](ARCHITECTURE.md) owns rendering and host boundaries; [Display Server RFC](rfcs/0004-octara-display-server.md) owns authenticated Blocks; [Unified Shell RFC](rfcs/0006-unified-shell-and-directives.md) owns actions and directives; [RFC-0007](rfcs/0007-browser-and-headless-operations.md) and [RFC-0008](rfcs/0008-memory-mesh-mobile-and-extensibility.md) own browser, memory, mesh, mobile, and schedules; [RFC-0009](rfcs/0009-apple-native-glass-ui-and-settings.md) specifies the Phase 5C Apple-native Glass UI, dedicated Settings window, and macOS/iOS parity plan.
+Octoii delivers a unified, calm, native experience across **iOS, iPadOS, and macOS** (with an Android path) on **`octara 0.8.0`** (`Surface`, `Scene`, `NativeView`, `HostEffect`, `octara-native`, `octara-markdown`, `octara-tui`, `octara-modules`, and `octara-bridge-build`).
+
+- [Architecture](ARCHITECTURE.md) owns rendering and host boundaries (`crates/octoii-host` headless controller vs. `crates/octoii-ui` UI layer).
+- [RFC-0013](rfcs/0013-multi-agent-orchestration-and-mailbox.md) owns multi-agent `Proc` trees, `Mailbox`, and `WorktreeDelivery`.
+- [RFC-0014](rfcs/0014-synced-home-and-userland-memory.md) owns `Synced Home`, `session.search`, and userland memory.
+- [RFC-0016](rfcs/0016-mobile-ui-and-octara-08-architecture.md) is the authoritative mobile architecture and `octara 0.8.0` rollout specification (superseding legacy `octara 0.7.0` mobile patterns in RFC-0008 and RFC-0009).
 
 ---
 
-## 1. Visual Language: Zero-Line Glass Calm
+## 1. Visual Language: Quiet Instrument v1
 
-1. **Zero structural divider lines and zero decorative borders.** Never draw heavy `1 px` vertical or horizontal divider bars between the sidebar, panes, headers, or Settings navigation columns. Never box inline prose, code blocks, or disclosure expansions in heavy outlines. Establish hierarchy through calibrated tonal steps, continuous-curvature rounded panes (`14 px`), `6 px` breathing gaps, and ultra-subtle glass edge highlights.
-2. **Pure `octara 0.7.0` semantic tokens & OKLCH themes.** Define palettes centrally in the design system theme layer using Octara's semantic color, radius, spacing, and typography tokens—never scatter raw `rgb()` literals across feature views.
+Octoii is neither a noisy chat messenger nor a retro terminal skin—it is a **quiet precision instrument**: editorial clarity for reading, tactile restraint for action, and zero decorative chrome.
 
-| Layer / Role | Dark Mode (`Glass` / `Classic`) | Light Mode (`Glass` / `Classic`) | Usage |
+### 1.1 Zero-Line Glass Bleed & True Hardware Air
+- **Zero structural `1 px` divider bars** on top headers or bottom docks. Scrollable content bleeds seamlessly beneath soft edge-fade masks and native Liquid Glass overlays.
+- **True hardware safe areas**: Mobile layouts strictly honor `59 pt` top Dynamic Island and `34 pt` bottom Home Indicator clearances on every screen.
+- **Even-pixel spatial grid & concentric radii**: Structural gaps, radii, and slots follow even steps (`2, 4, 6, 8, 12, 14, 16, 20, 24, 28, 32, 36, 40`). Outer radius equals inner radius plus padding (`R_outer = R_inner + pad`).
+- **Delicate visual scale, generous hit-slop**: Compact floating micro-controls stay `24 pt` visually while exposing `≥ 36–40 pt` invisible touch targets.
+
+### 1.2 Strict Three-Tier Surface Ladder & Cool-Slate Palette (`~215°` Hue Axis)
+Both Light (**Ice Merino**) and Dark (**Abyssal Ink**) share one subtle ocean-graphite undertone—eliminating harsh `#FFFFFF` glare and pitch `#000000` OLED halation. Never invent a fourth surface tier.
+
+| Surface / Token | Light (`Ice Merino`) | Dark (`Abyssal Ink`) | Usage |
 | :--- | :--- | :--- | :--- |
-| **L0 Window Backdrop & Sidebar** | `#242426` @ vibrancy / `100%` | `#F0F1F3` @ vibrancy / `100%` | Outer window canvas, frosted sidebar, inter-pane `6 px` gaps, Settings nav column (Dark intentionally keeps L0 slightly lighter than L1 so content panes sit calmly recessed) |
-| **L1 Content Pane & Grouped Card** | `#18181A` @ `98%` (`88%` glass panes) | `#FFFFFF` @ `98%` (`88%` glass panes) | Pure rounded content panes (`Agent`, `Terminal`, `Browser`, `Peek`), Settings grouped cards, iOS Inset Grouped cards, Light floating pills |
-| **L2 Soft Elevation** | `#1E1E21` (`+6` tight sRGB step) | `#F5F5F7` inside L1 (`#FFFFFF` + soft shadow on L0) | Floating multi-line Composer, user message bubble, seamless code blocks, inline diffs, directive cards |
-| **Interactive Ramp** | Hover `#27272B` · Selected `#313135` · Pressed `#3C3C40` | Hover `#E8E9EC` · Selected `#E0E2E6` · Pressed `#D6D8DD` | Row hover, active sidebar capsule, pill tracks, off-state switches |
-| **Typography Ramp** | Text `#F2F2F4` · Muted `#98989D` · Subtle `#68686E` | Text `#161618` · Muted `#6C6C72` · Subtle `#96969C` | Primary prose & titles, metadata & group headers, timestamps & placeholders |
-| **Accent & Semantic Status** | Accent `#007AFF` · Success `#30D158` · Warning `#FF9F0A` · Danger `#FF453A` | Accent `#0061F6` · Success `#1F8238` · Warning `#B86B00` · Danger `#D70015` | System blue primary CTAs, active Command Palette highlight, toggles, visual picker selection rings, and status dots |
+| **S0 · Grouped Canvas** | `#ECEEF2` | `#080E15` (2×2 Overview `#000000`) | Home grouped backdrop, Settings backdrop, desktop L0 sidebar |
+| **S0 · Reading Canvas** | `#FAFBFC` | `#0B1117` | Full-bleed Thread prose canvas, desktop L1 content pane |
+| **S1 · Recessed Well / Card** | `#F2F4F8` (Card `#FAFBFC`) | `#12171D` (Code `#0F141A`) | User prompt bubble, code blocks, inline diffs, grouped cards, search wells (**zero drop shadow, zero heavy border**) |
+| **S2 · Floating Liquid Glass** | `#F1F3F7` @ `88%` (Active chip `#FAFBFC`) | `#2C3139` @ `82%` (Active chip `#44494F`) | Nav circles, Composer, bottom micro rail, Home 3-piece dock, `[ Cite \| Copy ]`, `Action Dock` (`0.5 px` rim + soft ambient shadow) |
+| **Ink Ramp (Primary / Secondary / Muted / Subtle)** | `#22252A` / `#6C7074` / `#898C8F` / `#A2A3A4` | `#CDD3DA` / `#757B82` / `#636B74` / `#525962` | Titles & prose, section heads, subtitles, timestamps |
+| **Monochrome Ink CTA** | BG `#22252A` · FG `#FAFBFC` | BG `#CDD3DA` · FG `#0B1117` | Idle Composer voice/primary button (calm monochrome until active) |
+| **Hairline Divider** | `rgba(34, 37, 42, 0.085)` | `rgba(205, 211, 218, 0.085)` | Intra-card row dividers, `RunFold` baseline, `Checkpoint` rules only |
 
-3. **Three-tier depth law**:
-   - **Z0 · Window & L1 Panes**: macOS `Glass` style enables native `WindowMaterial::Vibrancy` on L0; L1 panes sit inside `6 px` outer/inter-pane gaps with continuous-curvature `rounded_xl` (`14 px`) corners and a whisper-subtle edge sheen.
-   - **Z1 · Inline Reading Content**: Everything inside the Agent stream (`UserBubble`, `CodeBlock`, `InlineDiff`, directives, `Composer`) stays visually flush with zero drop shadows and tight tonal contrast—reading like crisp ink on paper.
-   - **Z2 · Floating Overlays**: `CommandPalette`, `Activity` popover, `ChoiceMenu`, `ActionMenu`, `[ Cite  Copy ]`, and `Jump to latest` float with Liquid Glass translucency and crisp elevation shadows.
+### 1.3 95% Achromatic Ink + 5% Earned Semantic Signal & Single-Dot List Law
+Color never decorates; it speaks **only** when state or human decision demands attention.
 
----
+- **Home Session List — Single Corner Dot Law (Zero Rainbow)**:
+  - **Unread / Needs-Attention Corner Dot (sole list dot color)**: Cobalt **`#086BEC`** (Dark **`#2F81F7`**) with a card-colored cutout ring, used for `Blocked` and unread `Done` rows.
+  - **Running state**: Zero colored icon dot—communicated quietly via muted `···` (`#898C8F` / `#757B82`) above the timestamp.
+  - **`Blocked` pill**: Calm neutral slate (`BG #DCDDDE · FG #49494A` Light; `BG #232A33 · FG #CDD3DA` Dark)—never shouts in orange on the Home list.
+- **In-Thread, Diff & Live Activity Semantic Signals**:
+  - **Focus Blue** (`#015EF1` Light / `#2F81F7` Dark): Active Home `[👁]` Focus filter, active voice dictation, `Working` pulse, Face ID Approve CTA, and text selection highlight.
+  - **Healthy / Tool Done Green** (`#1A7F37` Light / `#00C020` Dark): In-thread tool completion dot, settled `Proc` indicator, test pass.
+  - **Attention Amber** (`#B45D09` Light / `#FFAB01` Dark): Strictly reserved for active in-thread `Action Dock` approvals, child-proc approval strips, and Live Activity blocked state.
+  - **Diff Washes**: Dark Add `#193020` (text `#00C020` / `#3FB950`), Dark Del `#3E2326` (text `#F85149`); Light low-saturation green/red washes (`#1A7F37` / `#CF222E`).
 
-## 2. Iconography, Even-Pixel Grid & Native Cursor Grammar
-
-1. **Full Phosphor Icon system (`octara_kit::icons`)**: Replace every text-only toolbar/chrome button with crisp Phosphor vector icons (`Regular` for chrome/idle, `Fill` for active/selected states). Keep every shortcut keycap in the system sans-serif font with tabular digits so zero missing-glyph boxes (`▯`) ever appear.
-2. **Even-pixel spatial grid**: All layout paddings, gaps, radii, control heights, and icon slots use even pixel values (`2, 4, 6, 8, 12, 14, 16, 20, 24, 28, 36, 42, 44`). Only typographic font sizes and line heights follow optical text scales.
-3. **Native macOS cursor grammar**: Apply `.select_none()` to all non-prose chrome. Use `Arrow` on blank canvas, drag regions, icon buttons, sidebar rows, segmented controls, and disabled controls (communicated via opacity); `IBeam` on selectable prose, code, terminal, and text inputs; `PointingHand` on inline links, statusline triggers, and clickable transcript rows; `ResizeColumn` / `ResizeRow` on inter-pane drag gaps.
-
----
-
-## 3. Window Shell: Four-Edge Toolbar Layouts (`Left` Default · `Above` · `Right` · `Below`) + `Focus`
-
-One open Session owns one tab entry and remembers its own peer-equal `SplitTree` (`Agent`, `Terminal`, `Browser`, `Peek`). Users switch between `Above`, `Left`, `Right`, and `Below` in **Settings → Interface → Toolbar layout** (or via Command Palette / shortcut):
-
-### 3.1 `Left` / `Right` Sidebar Modes (`Left` Default on macOS & iPadOS)
-- **Zero top bar above content**: Every L1 content pane starts directly at `y = 6 px` and runs full height to `bottom = 6 px`—giving ~98% of the workspace pixels to actual work. `Right` mirrors the exact same frosted sidebar to the trailing edge while keeping macOS traffic lights cleanly seated at the top-left.
-- **Frosted L0 Sidebar (228 pt by default, resizable from 160 to 280 pt)**:
-  - **Top row (42 pt)**. The macOS traffic lights and sidebar toggle share a center 21 pt from the top. The drag region expands between the leading controls and the trailing actions.
-  - At 226 pt and wider, Activity, Command Palette, and New Session are visible. At 196–225 pt, the first two actions move to the More menu. At 160–195 pt, More also contains New Session. The bottom tools and Session title alignment remain available at every width.
-  - **Grouped Session list**: Quiet workspace/host headings (`16 px` single plumb line shared with rows—no horizontal shift on selection). Active rows use full-capsule `PillRow` (`rounded_full` / `rounded_xl`) with a subtle glass rim. Leading `20 × 20` `CardDeckIcon` visualizes the tab's split panes and carries any status indicator (`Blocked` amber, `Working` blue, `Error` red) as a `6 px` top-right corner dot—never pushing titles out of alignment.
-  - **Bottom utility strip (`36 px`)**: Subtle, low-contrast icons only—left `[Filter]`, right `[Settings / Local Daemon]` `[Remote Hosts]`.
-  - **Conditional Schedules anchor**: Appears quietly above the bottom strip only when at least one schedule exists.
-
-### 3.2 `Above` / `Below` Horizontal Strip Modes
-- Single `42 px` L0 floating bar across the top (`Above`) or bottom (`Below`): left `[● ● ●] [All Sessions card-stack icon] [Active Session capsule]` — drag space — right `[Activity / Radar] [Command Palette] [New Session +]`.
-- All L1 panes align cleanly on one unbroken horizontal baseline, so scrolled content never collides with chrome.
-
-### 3.3 Pure L1 Panes & Quiet Pane Headers
-- All panes are equal peers (no pane is hard-wired left or right). Inter-pane `6 px` gaps act as invisible resize handles (`HoverGapHandle`).
-- Pane headers remain ultra-quiet: leading `[icon + title]`, trailing 5 subtle micro-icons (`Split Right`, `Split Down`, `Pop Out / Handoff`, `Zoom`, `Close`) **visible only on the focused or hovered pane**. Inactive panes dim their header gently and hide trailing chrome; tool panes (`Terminal`, `Browser`, `Changes`) support `Show on hover`.
+### 1.4 Typography, Iconography & Tactile Rhythm
+- **Four Typographic Scales**:
+  1. **Title** (`15–17 pt Semibold`, `-0.018 em`): Navigation titles, host headers, modal headings.
+  2. **Editorial Prose** (`15 pt Regular`, `1.55` line height): Full-bleed Assistant markdown.
+  3. **Operational Micro** (`11.5 pt Medium`, `tabular-nums`): `RunFold`, timeline steps, subtitles, micro pills.
+  4. **Code / Diff Mono** (`11–12 pt Mono`, `tabular-nums`): File pills, line numbers, command output, `+N −M` deltas.
+- **Zero-Emoji Iconography**: Uniform `1.75 px` stroke SF Symbols / monochrome vector icons everywhere; active states fill or illuminate semantically.
+- **Motion & Haptics**: Critically-damped short springs (`~220 ms`, no cartoon bounce); haptics bind strictly to physical state changes (`Proc` switch selection tick, hold-to-talk start, Face ID approval confirmation).
 
 ---
 
-## 4. Agent Reading Stream & Multi-Line Floating Composer
+## 2. Adaptive Architecture (`octara 0.8.0` Hybrid Native + GPU)
 
-1. **Centered dual-axis reading column**: `min(720 px, pane_width - 32 px)` aligns transcript prose, Composer, and status metadata to the exact same left and right edges, with `12 px` top/bottom scrollport breathing room.
-2. **Multi-line floating Composer (`octara_kit::text_area`)**:
-   - L2 soft-elevated continuous-curvature rounded capsule (zero harsh outline).
-   - Auto-growing multi-line text input (`Enter` submits, `Shift+Enter` inserts newline, `/` opens slash completion).
-   - Top inline tray renders `Cite` anchored drafts and attached files/images as removable pills.
-   - The bottom row groups `Model`, `Run Mode`, and `Profile / Isolation` on the left, with attachment and `Send` controls on the right.
-   - During a cancellable local Builtin or Direct turn in the focused pane, `Stop turn` replaces `Send`. The Composer retains its draft and the agent keeps its session. A Builtin tool call already in progress can finish before the turn settles.
-3. **Calm structured entries**: All seven `ProcEntry` kinds, thinking disclosures, tool calls, inline diffs (no heavy outer box, noisy `@@` headers omitted), and the six streaming directives (`:::metrics`, `:::chart`, `:::diff`, `:::choice`, `:::ref`, `:::scene`) share one flat, scannable typographic rhythm.
+One shared UI crate (`crates/octoii-ui`) over headless `crates/octoii-host` serves every form factor:
 
----
-
-## 5. Floating Overlays: Command Palette & Activity Popover
-
-- **Command Palette (`⌘K` / `⇧⌘P`)**: Centered Liquid Glass rounded card with embedded search field, **solid system-blue active row highlight**, right-aligned sans-serif shortcuts, and a quiet footer action hint bar (`Return` execute · `Esc` dismiss).
-- **Activity / Radar Popover**: Anchored beneath the top/sidebar Activity icon; surfaces `Blocked`, `Error`, `Working`, and recent `Done` processes across all hosts with an embedded capsule `Filter` field at the bottom.
+- **Native Chrome (`octara-native`)**: `UINavigationBar` + `BackNavigation`, `NativeList(InsetGrouped)` (swipe actions, expandable trees, pull-to-refresh), detented `UISheetPresentationController` (`FitContent` / `Medium` / `Large` + `BackgroundInteraction::UpThrough`), `TextArea`, `SearchField`, `MenuButton`, `ContextMenu`, `Alert`, `Segmented`, `Switch`, `PickerView`, and `on_open_url` deep linking.
+- **GPU Content Canvas**: `octara-markdown` (`StreamingDocumentStore`, `StreamingPacer`, `DocumentCache`, `ContextMenuHandler`), virtualized Unified Diff, live voice waveform, and on-demand `octara-tui` PTY viewports.
+- **Breakpoints**:
+  - **`Compact` (iPhone / Android portrait)**: Single-home grouped list → native push into Thread Detail → detented sheets (`Proc` tree, Diff Review, Settings).
+  - **`Regular` (iPad / foldables / macOS)**: `octara_ui::split_pane` with the exact same `Host → Workspace` grouped list in the sidebar, peer-equal multi-pane splits, and hardware keyboard shortcuts.
 
 ---
 
-## 6. Dedicated Native Settings Window (Grouped Cards)
+## 3. Mobile (`Compact`) Experience Specification
 
-Settings opens as a clean, borderless macOS native window (not cramped inside a pane):
+### 3.1 Home — Grouped Session List & Bottom Three-Piece Glass Dock
+- **Zero top banner & zero Tab Bar**: Content starts cleanly below the top safe area as a `Host → Workspace` two-level `NativeList(InsetGrouped)`. Each Workspace header includes `⊕` (zero-form quick create) and `⌄` (collapse).
+- **Safe row interactions**: Max 3 visual elements per row (icon with optional stack outline + Cobalt unread dot, 2-line title/summary, trailing status + chevron). Swipe actions support `Pin / Stop / Archive` only—**never swipe-to-approve**.
+- **Bottom thumb zone (3 floating Liquid Glass pieces above the `34 pt` safe area)**:
+  1. Left circular **`[ ⚙ ]`**: Native `Large` Settings Sheet (with thumb-reachable bottom `Search Settings`) housing `General`, `Remote Hosts` (QR pairing + 6-digit SAS + 3-tier default routing), `Synced Home` (RFC-0014 `MEMORY.md` / `topics/` / `daily/` / `skills/` / `agents/` / `triggers`), `Interface & Themes`, `Voice & Live Activity`, and `Security & Approvals`.
+  2. Right-center dual pill **`[ 🔍 | ≡ ]`**: Global `session.search` + Session title search, and native `UIMenu` fine filtering (status / host).
+  3. Far-right circular **`[ 👁 ]`**: 1-tap `All ↔ Focused` toggle (active solid Focus Blue `#015EF1` / `#2F81F7`), filtering strictly to `Blocked`, running, pending diff, unread, or pinned sessions while **preserving `Host → Workspace` grouping**.
 
-- **Left navigation column (`~210 px`, L0 backdrop)**:
-  - Traffic lights + full-capsule `Search Settings` input.
-  - **Top featured status card**: **`Octoii Daemon`** showing live running/locked status and uptime at a glance.
-  - Colored rounded-square icon navigation items with quiet active capsule fill:
-    1. `General` (app version/updates, client label, startup & default workspace behavior)
-    2. `Remote Hosts` (live `HostProfile` list with `24x7 / gpu / chromium` tags, LAN/Tailscale/Relay status, `Add Remote Host…` SSH Bootstrap / Invite code, plus a two-column **"Use Octoii on Other Devices"** card: left **Use on iOS & iPadOS** QR pairing, right **Set up a new host** guide, and one-click upgrade/revoke)
-    3. `Providers & Models` (Direct Codex/Claude accounts, ACP agents, Builtin API keys, default model & `ProcBudget`)
-    4. `Interface` (**visual thumbnail cards** for `Color scheme: Auto | Light | Dark` and `Interface style: Classic | Glass` with system-blue active selection ring, `Glass panes` toggle, icon-backed four-edge segmented `Toolbar layout: Above | Left | Right | Below`, `Pane style: Comfortable | Compact`, and font size steppers)
-    5. `Themes` (visual `Light Mode` and `Dark Mode` preview cards showing `Aa`, `~/`, and 8-color palette dots backed by `octara 0.7.0` OKLCH themes)
-    6. `Terminal` (font family/size, line height, cursor style, scrollback limits)
-    7. `Shortcuts & Scripts` (shortcut bindings, reviewed `init.ts` check/reload diagnostics, and `agents/*.md` profiles)
-    8. `Memory & Schedules` (scoped `Volume::Memory` browser/cleanup and `Schedule` overview)
-    9. `Security & Approvals` (default `Confirm` vs optional `Touch ID / Biometrics`, per-host ceilings, and approval policy)
-- **Right content column**: `< | >` history navigation capsule + bold section heading, followed by **L1 Grouped Cards** (`rounded_xl`) with hairline intra-card row dividers and strictly right-aligned controls (`ToggleSwitch`, `SegmentedPill`, `InlineStepper`, `ChoiceMenu`).
+### 3.2 Thread Detail — Timeline Typography, Action Dock & Plan A Micro Rail
+- **Centered 3-piece floating header** (zero bottom border, edge-fade bleed):
+  - Left floating glass `[ ‹ ]` (plus native edge-swipe back);
+  - Center strictly horizontally aligned `Title` + single-line `Host · Workspace · N Procs` subtitle (tapping opens `Proc` Tree Sheet);
+  - Right floating glass `[ ··· ]` `UIMenu` — **`Review Changes (+N −M)` sits as the first menu item** (never cluttering the top title bar), alongside `Procs & Mailbox`, `Search in Thread`, `Refresh Context`, `Open PTY`, and `Worktree Delivery`.
+- **Timeline Typography (full English UI copy)**:
+  - **User Prompt (`Right Bubble`)**: Right-aligned `S1` recessed bubble (`pl: 56 pt / pr: 16 pt`, `18–20 pt` radius, zero border, fade-collapse > 6 lines); images/videos stand above the bubble; file-only sends render directly as compact file rows; quiet `time · Copy` meta beneath.
+  - **Settled Turn (`1-Line RunFold`)**: Intermediate work (`Reasoning`, `Explore`, `Command`, `FileEdit`, `ToolCall`, `SubProc`) folds into one `40 pt` touch-target row (`Worked 18s · 6 steps · +48 −12 ›`, `0.5 px` bottom hairline). Tapping expands flat chronological `32 pt` rows (`Thought`, `Explored`, `Edited <file> +N −M` → borderless `StepInlineDiff` + `Open Diff`, `Ran <cmd>` → strict tail-40-line monospace output + red non-zero exit badge, `Subagent` transparent row); deferred historical steps show a 3-bar skeleton.
+  - **Live Turn**: `● Working · Ns` timer + `WorkingShimmerLine` (1–2 active lines) + full-bleed `octara-markdown` streaming prose (`StreamingPacer`, optional `320 ms` throttled stream tick).
+  - **Manual Selection Cite**: Drag-selecting any exact span in prose, code, or inline diff pops the native floating **`Cite | Copy`** callout bar (`ContextMenuHandler` + iOS `text_actions.rs`), adding a neutral excerpt pill into the Composer tray. Assistant footer stays strictly **`Copy · Fork · time`** (no whole-paragraph Quote sheet).
+  - **Checkpoint & Smart Autoscroll**: Context compaction / epoch rollover renders as centered `── Context compacted · New cache epoch ──`; scrolling up `≥ 16 pt` detaches autoscroll and floats `Jump to latest`.
+  - **On-Demand PTY**: Switching to a PTY `Proc` mounts `octara-tui` with a thin keyboard accessory bar (`Esc / Tab / Ctrl / ↑↓←→ / ^C`, hidden when a hardware keyboard is attached).
+- **Bottom Unified Dock Stack (Rule of Two Layers)**:
+  - **Floating `Plan` pill** (under top title when active) + **Child `Proc` approval strip** + **`.sensitive()` `Action Dock`** (CodeMode tool approvals, `octoii.jsonc` review, `peer.request`, `Question`, `SecretRequest` — expandable `Details` with Review Digest, multi-item pager, `Deny` / `Approve with Face ID`); autonomous read-only child `Proc` views swap Composer for a compact **`SubProcBar`** (`status · [Stop] [Open parent]`).
+  - **P0 Text + Voice Composer (`S2` Glass)**: Left `[ + ]` (camera / picker / target), center native `TextArea` (frame-locked `8 pt` above soft keyboard via `viewport.unobscured_size()`), right **Monochrome Ink mic button** (tap to dictate in-place with live waveform & Focus Blue highlight; hold for walkie-talkie instant send with haptics & `1.5 s` undo toast; swaps to `[ ■ Stop ]` while streaming).
+  - **Plan A Centered Procs-Only Micro Thumb Rail**: Floating `24 pt` `S2` glass cluster directly below Composer (`[ ● Main  •  ›_ ]  [ ⊞ ]` — active proc shows short label, sibling procs collapse to micro dots/symbols; `[ ⊞ ]` opens `UpThrough` `Proc` Tree Sheet / `2×2` live card grid). **Auto-collapses smoothly** whenever the soft keyboard opens or `Action Dock` is active.
+
+### 3.3 P1 Live Activity, P2 Diff Review Sheet & Phase 2 Browser Handoff
+- **P1 Dynamic Island & Lock Screen Live Activity**: Activates for runs `> 10 s` or `[Blocked]` approvals (auto-dismisses `5 min` after completion). Zero-plaintext `LiveActivitySnapshot` routes taps via `on_open_url` directly into the target Session/Approval.
+- **P2 Diff Review Sheet (`Medium` / `Large`)**: Entry from Home `+N −M`, Thread `···` `Review Changes`, or expanded `Edited` rows. File switcher `MenuButton` + `Scroll | Wrap` `Segmented` control, GPU virtualized Unified Diff with collapsed unchanged context (`[··· N unchanged lines]`), manual text/line selection **`Cite | Copy`** back to Composer, and `WorktreeDelivery` bottom confirmation bar (`Keep Editing` / `Deliver Worktree` + Face ID / `Alert`).
+- **Phase 2 Browser Handoff (`octoii-browser v0.0.4+`)**: Surfaces as `[Blocked]` in existing Home/Live Activity flows; opens a `Large` Sheet for `HandoffScreencast` or Face ID `InspectForms` → `SecretFill` / `PasskeyAssert(External)` with zero new Home tabs.
 
 ---
 
-## 7. iOS & iPadOS Responsive Parity
+## 4. Desktop & iPad (`Regular`) Shell
 
-Built from the exact same `octoii-ui` component catalog and palette:
-- **iPhone (`Compact`)**: Workspace/Session lists inside **iOS Inset Grouped cards** (`Surface`, `rounded_xl`, `>= 48 pt` rows with disclosure chevrons), anchored above a `44 pt` borderless icon-only bottom capsule bar (`Radar / Sessions / Hosts`) and a `rounded_full` floating quick-ask Composer. Detail views project the Session's `SplitTree` into full-screen horizontal swipeable panes with a thumb-zone mini pane switcher, on-demand thin PTY accessory bar, native `WKWebView` tunneled preview, photo/camera `Artifact` upload, QR pairing against Mac Settings, and zero-plaintext APNs.
-- **iPad (`Regular`)**: Automatically restores the frosted `Left` sidebar, multi-pane splits, and full hardware keyboard shortcuts.
+`Regular` viewports inherit the exact same **Quiet Instrument v1** tokens, typography, and `Host → Workspace` grouping while restoring multi-pane ergonomics:
+- **Four-Edge Toolbar Layouts (`Left` Default · `Above` · `Right` · `Below`) + `Focus`**: Frosted `S0` sidebar (`228 pt`, resizable `160–280 pt`), peer-equal `S0` content panes separated by `6 px` invisible `HoverGapHandle` resize gaps, quiet pane headers whose trailing micro-icons appear only on hover/focus.
+- **Centered Reading Column**: `min(720 px, pane_width - 32 px)` aligns transcript prose, Composer, and metadata to one clean axis.
+- **Floating Overlays & Native Settings Window**: `⌘K` Command Palette (with Focus Blue active row) and dedicated borderless Settings window mirroring the mobile Settings taxonomy (`General`, `Remote Hosts` + iOS QR pairing, `Synced Home`, `Providers & Models`, `Interface`, `Themes`, `Voice & Live Activity`, `Terminal`, `Shortcuts & Scripts`, `Security & Approvals`).
+- **Native Desktop Cursor Grammar**: `.select_none()` on chrome; `Arrow` on controls/canvas, `IBeam` on prose/code/inputs, `PointingHand` on links/interactive rows, `ResizeColumn`/`ResizeRow` on split gaps.
 
 ---
 
-## 8. Security & Native Host Invariants (Non-Negotiable)
+## 5. Security & Native Host Invariants (Non-Negotiable)
 
-- Authorized Blocks open through `octoii/v1` and preserve identity across splits and moves; Agent opens stay passive (`focus = false`).
+- Mobile devices act strictly as lightweight authenticated `Client` + E2EE Siphon nodes; heavy execution stays on paired hosts.
+- Authorized Blocks open via `octoii/v1` and keep identity across splits; Agent opens stay passive (`focus = false`).
 - Terminal input requires focus and an active controller lease; closing a pane detaches without killing the PTY.
-- Citations carry exact Session, Proc instance, committed source, and range, revalidated by the daemon before send.
-- The native host exclusively owns `SecuritySurface` (`.sensitive()` in the semantic tree), explicit click / `⌘↩` confirmation (bare `Space`/`Enter` never approves; optional Touch ID via `--require-biometrics` or Settings), and `PaintedCapture` per-block authorization. Native WebView pixels and sensitive subtrees remain excluded from unauthorized capture.
-- Shortcut bindings and scripts carry zero approval authority; agent edits to `scripts/*.ts` and `peer` mutations always require explicit human approval.
+- Citations carry exact Session, Proc instance, committed source, and byte/text range, revalidated by the daemon before send.
+- The native host exclusively owns `SecuritySurface` (`.sensitive()` in the semantic tree), explicit button / `⌘↩` confirmation (never bare `Space`/`Enter` or swipe gestures; optional Face ID / Touch ID via `octara-modules::biometrics`), and `PaintedCapture` per-block authorization.
+- APNs and Live Activity payloads strictly carry zero plaintext code, prompts, paths, or secrets; large `Artifact` blobs fetch lazily by BLAKE3 under a local LRU cap.
 
 ---
 
-## 9. Verification & Component Gallery Discipline
+## 6. Verification & Visual Review Discipline
 
-All visual primitives live once under `crates/octoii-ui/src/design/` and are verified visually in both **Dark** and **Light** modes via a native Metal **Component Gallery** capture before shell assembly (5C-0), followed by full-window macOS visual inspection (5C-1) and iOS Simulator inspection (5C-2).
-
-## macOS visual review
-
-Run the standalone review entry from a Retina desktop session. It mounts the
-production window shell or Settings view with deterministic display data.
-The review process has no profile, Keychain, provider, or daemon integration.
-The Pairing scene contains a scannable plain-text sample and cannot enroll a device.
-
-```sh
-cargo run --locked -p octoii-desktop --bin octoii-desktop-review -- \
-  --scene narrow --theme dark --output /tmp/octoii-5c1-screens/narrow-dark.png
-```
-
-Scenes include `left`, `narrow`, `above`, `right`, `below`, `agent`, `palette`,
-`activity`, `interface`, `themes`, `remote-hosts`, `daemon`, and `pairing`.
-The exporter waits for the window's Metal scanout. Keep the review window
-focused so capture includes its native traffic lights at the display's 2× scale.
+- **Layer & Target Gates**:
+  - `python3 tools/check_layers.py --slice3-exit` (enforces zero OS/PTY/private-key deps in `octoii-ui`, zero `octoii-browser-*` Cargo deps, zero kernel `memory` CRUD);
+  - `cargo check -p octoii-ui -p octoii-host --target aarch64-apple-ios`.
+- **Visual & Accessibility Audits**:
+  - `octara audit --json` (zero missing accessibility labels, zero focus traps, zero clipped bounds);
+  - Dual-mode (**Ice Merino Light** & **Abyssal Ink Dark**) verification across Component Gallery, macOS Retina capture, and iOS Simulator / device captures.
