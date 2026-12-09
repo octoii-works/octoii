@@ -1,6 +1,6 @@
 //! Quiet Instrument v1 visual tokens for Ice Merino (Light) and Abyssal Ink (Dark).
 
-use octara::prelude::*;
+use octara::{model::surface::host::capabilities::HostSurfaceKind, prelude::*};
 
 /// Explicit theme override; `Auto` tracks the host system color scheme.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -77,6 +77,19 @@ const fn rgba8(hex: u32, alpha: u8) -> Color {
 
 /// Apply the Quiet Instrument v1 palette and metrics onto `theme` for `scheme`.
 pub fn apply_quiet_instrument(theme: &mut Theme, scheme: ColorScheme) {
+    apply_quiet_instrument_for_surface(theme, scheme, HostSurfaceKind::Headless);
+}
+
+/// Apply Quiet Instrument v1 calibrated for the active host surface.
+///
+/// On iOS, `GROUPED_CANVAS` matches `UIColor.systemGroupedBackground` (`#F2F2F7` Light /
+/// `#000000` Dark) so the Dynamic Island, Home Indicator, and native `UITableView(InsetGrouped)`
+/// blend seamlessly into one continuous canvas with zero box seams.
+pub fn apply_quiet_instrument_for_surface(
+    theme: &mut Theme,
+    scheme: ColorScheme,
+    surface: HostSurfaceKind,
+) {
     theme.set_color_scheme(scheme);
     theme.metrics.spacing = 4.0;
     theme.metrics.line_height = 1.5;
@@ -84,6 +97,30 @@ pub fn apply_quiet_instrument(theme: &mut Theme, scheme: ColorScheme) {
     match scheme {
         ColorScheme::Light => apply_ice_merino(theme),
         ColorScheme::Dark => apply_abyssal_ink(theme),
+    }
+
+    if surface == HostSurfaceKind::Ios {
+        match scheme {
+            ColorScheme::Light => {
+                // Match UIColor.systemGroupedBackground & secondarySystemGroupedBackground so
+                // Dynamic Island, Home Indicator, InsetGrouped cards, and Landscape detail panes
+                // share one seamless iOS 27 canvas with zero box seams.
+                theme.set_color(tokens::GROUPED_CANVAS, rgb(0xF2F2F7));
+                theme.set_color(ColorToken::Canvas, rgb(0xFFFFFF));
+                theme.set_color(ColorToken::Recessed, rgb(0xF2F2F7));
+                theme.set_color(tokens::GLASS, rgba8(0xFFFFFF, 206));
+                theme.set_color(tokens::GLASS_RIM, rgba8(0x22252A, 22));
+                theme.elevations.set_rim_highlight(Elevation::Subtle, None);
+            }
+            ColorScheme::Dark => {
+                // Match UIColor.systemGroupedBackground (#000000) & secondarySystemGroupedBackground (#1C1C1E)
+                // with zero harsh white outline on floating Landscape panes.
+                theme.set_color(tokens::GROUPED_CANVAS, rgb(0x000000));
+                theme.set_color(ColorToken::Canvas, rgb(0x1C1C1E));
+                theme.set_color(ColorToken::Recessed, rgb(0x2C2C2E));
+                theme.elevations.set_rim_highlight(Elevation::Subtle, None);
+            }
+        }
     }
 }
 

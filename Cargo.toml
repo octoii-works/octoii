@@ -53,15 +53,15 @@ octoii-host = { path = "crates/octoii-host" }
 octoii-ui = { path = "crates/octoii-ui" }
 
 # Native UI engine. Portable modules are enabled explicitly by the launchers.
-octara = "=0.8.0"
-octara-ui = "=0.8.0"
-octara-headless = "=0.8.0"
-octara-native = "=0.8.0"
-octara-markdown = "=0.8.0"
-octara-tui = "=0.8.0"
-octara-modules = { version = "=0.8.0", default-features = false }
-octara-inspect = "=0.8.0"
-octara-host-native = "=0.8.0"
+octara = "=0.8.1"
+octara-ui = "=0.8.1"
+octara-headless = "=0.8.1"
+octara-native = "=0.8.1"
+octara-markdown = "=0.8.1"
+octara-tui = "=0.8.1"
+octara-modules = { version = "=0.8.1", default-features = false }
+octara-inspect = "=0.8.1"
+octara-host-native = "=0.8.1"
 
 # Pure-Rust ecosystem crates
 blake3 = { version = "1.8", features = ["pure"] }

@@ -284,10 +284,12 @@ pub(crate) fn native_overview_list(
     let host_surface = build.read(|read| read.get(env.host_capabilities).surface);
     let native_refresh =
         compact && host_surface == HostSurfaceKind::Ios && build.read(|read| read.get(uses_native));
-    // On iOS, `InsetGrouped` renders native per-section rounded cards on a full-bleed grouped canvas.
-    // On macOS, AppKit's `NSTableViewStyle::Inset` paints an opaque box, whereas `Sidebar`
+    // On iOS (both iPhone Compact and iPad/Duo Regular sidebar), `InsetGrouped` renders native
+    // per-section rounded cards on a full-bleed grouped canvas. On macOS, `Sidebar`
     // (`NSTableViewStyle::SourceList`) is transparent and blends seamlessly into our unified backdrop.
-    let list_style = if compact && host_surface != HostSurfaceKind::MacOs {
+    let list_style = if host_surface == HostSurfaceKind::Ios
+        || (compact && host_surface != HostSurfaceKind::MacOs)
+    {
         NativeListStyle::InsetGrouped
     } else {
         NativeListStyle::Sidebar
@@ -393,6 +395,8 @@ pub(crate) fn native_overview_list(
         } else {
             container
         }
+    } else if host_surface == HostSurfaceKind::Ios {
+        container
     } else {
         container.padding(Edges::horizontal(6.0))
     }
@@ -432,13 +436,15 @@ pub(crate) fn default_workspace(state: &OverviewState) -> Option<WorkspaceId> {
     state.workspaces.keys().next().copied()
 }
 
-/// Compact Home bottom thumb zone: three floating Liquid Glass controls (`[⚙]` `[🔍|≡]` `[👁]`).
-/// Uses native Apple `SurfaceMaterial::Glass` (`GlassEffectContainer`) when supported by the host.
+/// Compact Home / iOS Landscape sidebar bottom thumb zone: three floating Liquid Glass controls
+/// (`[⚙]` `[🔍|≡]` `[👁]`). Uses native Apple `SurfaceMaterial::Glass` (`GlassEffectContainer`).
 #[ui]
 pub(crate) fn compact_bottom_dock(
     _build: &mut BuildCx<'_>,
     controls: OverviewControls,
     vibrant: ReadSignal<bool>,
+    horizontal_pad: f32,
+    bottom_pad: f32,
     on_open_settings: impl Fn(&mut WriteCx<'_>) + 'static,
     on_toggle_filter_menu: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
@@ -447,24 +453,30 @@ pub(crate) fn compact_bottom_dock(
     let glass_group = GlassEffectContainer::new(1);
 
     let apply_glass = move |read: &mut ReadCx<'_>, style: StylePatch| {
-        let style = style.shadow(Elevation::Floating);
         if read.get(vibrant) {
+            // Native Apple UIGlassEffect / NSGlassEffectView with subtle translucent tint + hairline
+            // rim so floating capsules stay tactile even over empty grouped canvas.
             style
-                .background(Color::TRANSPARENT)
+                .background(tokens::GLASS)
+                .border(0.5)
+                .border_color(tokens::GLASS_RIM)
                 .surface_material(glass_group.material(GlassStyle::Regular, None, true))
         } else {
-            style.material(Material::GlassRegular)
+            style
+                .material(Material::GlassRegular)
+                .shadow(Elevation::Floating)
         }
     };
 
     hstack()
         .test_id("compact-home-dock")
         .fill_width()
+        .shrink(0.0)
         .padding(Edges::from([
             Some(Length::Px(8.0)),
-            Some(Length::Px(20.0)),
-            Some(Length::Px(18.0)),
-            Some(Length::Px(20.0)),
+            Some(Length::Px(horizontal_pad)),
+            Some(Length::Px(bottom_pad)),
+            Some(Length::Px(horizontal_pad)),
         ]))
         .align(Align::Center)
         .distribute(Distribute::Between)

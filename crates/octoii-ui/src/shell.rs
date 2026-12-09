@@ -7,7 +7,13 @@
 
 use std::{fmt, sync::Arc};
 
-use octara::prelude::*;
+use octara::{
+    model::{
+        scene::geometry::{FoldState, SurfaceViewport},
+        surface::host::capabilities::HostSurfaceKind,
+    },
+    prelude::*,
+};
 use octara_native::popup_menu;
 use octara_ui::icon_button;
 use octoii_core::SessionId;
@@ -24,7 +30,7 @@ use crate::{
     overview::{self, OverviewControls},
     pane::{render_leaf_pane, render_split_node, session_pane_body, structure_key},
     symbols,
-    theme::{ThemeMode, apply_quiet_instrument, tokens},
+    theme::{ThemeMode, apply_quiet_instrument_for_surface, tokens},
     workspace::{PaneContent, SplitAxis, TabId, WorkspaceLayout},
 };
 
@@ -78,12 +84,37 @@ impl ShellState {
     pub(crate) fn open_session(self, write: &mut WriteCx<'_>, compact: bool, id: SessionId) {
         if compact {
             write.set(self.compact_route, CompactRoute::Session(id));
-        } else {
-            write.update(self.layout, |layout| layout.open_session_in_focused(id));
         }
+        write.update(self.layout, |layout| layout.open_session_in_focused(id));
         write.set(self.quick_switch_open, false);
         write.set(self.quick_switch_query, String::new());
     }
+}
+
+/// Decides whether the shell uses the single-column Compact iPhone layout or the two-column
+/// Regular split layout (iPadOS / macOS).
+///
+/// Follows Apple HIG (iOS 27 / iPadOS) available-space + SizeClass rules rather than device names:
+/// - Compact: iPhone 18 (all orientations), iPhone Duo Folded (`466×678`), iPhone Duo Unfolded
+///   Portrait (`669×951`), and iPad mini Portrait (`744×1133`) — all share the single-column shell.
+/// - Regular (2-column split): iPhone Duo Unfolded Landscape (`951×669`), iPad mini Landscape,
+///   and 11"/13" iPad (`width >= 760pt`, `Regular × Regular`).
+pub(crate) fn uses_compact_shell(
+    surface: HostSurfaceKind,
+    viewport: &SurfaceViewport,
+    horizontal: SizeClass,
+    vertical: SizeClass,
+) -> bool {
+    if surface == HostSurfaceKind::Ios {
+        let folded_closed = viewport
+            .fold
+            .is_some_and(|fold| fold.state == FoldState::Closed);
+        return folded_closed
+            || horizontal != SizeClass::Regular
+            || vertical != SizeClass::Regular
+            || viewport.size.width < 760.0;
+    }
+    horizontal == SizeClass::Compact
 }
 
 #[ui]
@@ -91,7 +122,14 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
     let shell = ShellState::new(build, initial_theme);
     let env = build.env();
     let overview_state = watch_signal(build, host.overview().subscribe());
-    let is_compact = build.memo(move |read| read.get(env.size_class) == SizeClass::Compact);
+    let viewport = build.viewport();
+    let is_compact = build.memo(move |read| {
+        let surface = read.get(env.host_capabilities).surface;
+        let vp = read.get(viewport);
+        let horizontal = read.get(env.size_class);
+        let vertical = read.get(env.vertical_size_class);
+        uses_compact_shell(surface, &vp, horizontal, vertical)
+    });
     let resolved_scheme = build.memo(move |read| {
         let system = read.get(env.color_scheme);
         read.get(shell.theme_mode).resolve(system)
@@ -146,7 +184,6 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
         },
     );
 
-    let viewport = build.viewport();
     let root_host = host.clone();
     let quick_host = host.clone();
     let settings_host = host.clone();
@@ -158,10 +195,12 @@ pub(super) fn root(build: &mut BuildCx<'_>, host: Arc<AppHost>, initial_theme: T
         .theme_with(move |read, theme| {
             let system = read.get(env.color_scheme);
             let scheme = read.get(shell.theme_mode).resolve(system);
-            apply_quiet_instrument(theme, scheme);
+            let surface = read.get(env.host_capabilities).surface;
+            apply_quiet_instrument_for_surface(theme, scheme, surface);
         })
         .background(move |read: &mut ReadCx<'_>| -> ColorValue {
-            if read.get(vibrant) && !read.get(is_compact) {
+            let is_macos = read.get(env.host_capabilities).surface == HostSurfaceKind::MacOs;
+            if is_macos && read.get(vibrant) && !read.get(is_compact) {
                 Color::TRANSPARENT.into()
             } else {
                 tokens::GROUPED_CANVAS.into()
@@ -455,28 +494,28 @@ fn compact_home(
             move |build| overview::native_filter_bar(build, shell.controls, COMPACT_FILTER_ID),
         ))
         .child(
-            zstack()
+            vstack()
                 .grow(1.0)
                 .basis(0.0)
                 .min_width(0.0)
                 .min_height(0.0)
-                .child(list_view)
-                .child(vstack().fill().distribute(Distribute::End).child(
-                    overview::compact_bottom_dock(
-                        build,
-                        shell.controls,
-                        vibrant,
-                        move |write| write.set(shell.settings_open, true),
-                        move |write| {
-                            let next = match write.get(shell.controls.group_by) {
-                                GroupBy::Host => GroupBy::Workspace,
-                                GroupBy::Workspace => GroupBy::Host,
-                            };
-                            write.set(shell.controls.group_by, next);
-                        },
-                    ),
-                )),
+                .child(list_view),
         )
+        .child(overview::compact_bottom_dock(
+            build,
+            shell.controls,
+            vibrant,
+            20.0,
+            14.0,
+            move |write| write.set(shell.settings_open, true),
+            move |write| {
+                let next = match write.get(shell.controls.group_by) {
+                    GroupBy::Host => GroupBy::Workspace,
+                    GroupBy::Workspace => GroupBy::Host,
+                };
+                write.set(shell.controls.group_by, next);
+            },
+        ))
 }
 
 #[ui]
@@ -493,13 +532,16 @@ fn compact_session_detail(
     let more_menu_open = build.signal(false);
     let glass_group = GlassEffectContainer::new(2);
     let apply_glass = move |read: &mut ReadCx<'_>, style: StylePatch| {
-        let style = style.shadow(Elevation::Floating);
         if read.get(vibrant) {
             style
-                .background(Color::TRANSPARENT)
+                .background(tokens::GLASS)
+                .border(0.5)
+                .border_color(tokens::GLASS_RIM)
                 .surface_material(glass_group.material(GlassStyle::Regular, None, true))
         } else {
-            style.material(Material::GlassRegular)
+            style
+                .material(Material::GlassRegular)
+                .shadow(Elevation::Floating)
         }
     };
 
@@ -683,133 +725,244 @@ fn desktop_sidebar(
     );
     let create_host = host.clone();
 
-    // Rex-style 40px sidebar titlebar: [traffic lights] [sidebar]   [👁] [🔍] [+]
-    let top_row = hstack()
-        .test_id("desktop-sidebar-header")
-        .window_drag_region(true)
-        .fill_width()
-        .height(40.0)
-        .shrink(0.0)
-        .align(Align::Center)
-        .spacing(4.0)
-        .padding(Edges::horizontal(10.0))
-        .style_with(move |read, style| {
-            let chrome = read.get(chrome);
-            if chrome.traffic_light_rect.is_some() {
-                style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
-            } else {
-                style
-            }
-        })
-        .child(chrome_icon_button(
-            symbols::sidebar(),
-            "Toggle sidebar",
-            "desktop-toggle-sidebar",
-            |_| false,
-            move |w| {
-                let open = w.get(shell.sidebar_open);
-                w.set(shell.sidebar_open, !open);
-            },
-        ))
-        .child(hstack().grow(1.0).decorative())
-        .child(chrome_icon_button(
-            symbols::eye(),
-            "Focused sessions",
-            "desktop-focus-toggle",
-            focused_active,
-            move |w| {
-                let next = !w.get(shell.controls.focused_only);
-                w.set(shell.controls.focused_only, next);
-            },
-        ))
-        .child(chrome_icon_button(
-            symbols::search(),
-            "Quick switcher (⌘K)",
-            "workspace-quick-switch",
-            |_| false,
-            move |w| w.request_command("octoii.quick-switch"),
-        ))
-        .child(chrome_icon_button(
-            symbols::plus(),
-            "New session",
-            "sidebar-new-session",
-            |_| false,
-            move |w| {
-                let Some(workspace) =
-                    w.read(|r| r.with(overview_state, overview::default_workspace))
-                else {
-                    return;
-                };
-                let host = create_host.clone();
-                w.spawn("create session", move |task| async move {
-                    if let Ok(record) = host.create_session(workspace, "New session".into()).await {
-                        let _ = task.write(|w| w.set(created, Some(record.id)));
-                    }
-                });
-            },
-        ));
+    let caps_signal = build.env().host_capabilities;
+    let host_surface = build.read(|read| read.get(caps_signal).surface);
+    let is_ios = host_surface == HostSurfaceKind::Ios;
 
-    // Rex-style quiet bottom utility strip: [≡ View/Filter Menu]   [◐] [⚙]
-    let bottom_row = hstack()
-        .fill_width()
-        .height(38.0)
-        .shrink(0.0)
-        .padding(Edges::from([
-            Some(Length::Px(2.0)),
-            Some(Length::Px(10.0)),
-            Some(Length::Px(6.0)),
-            Some(Length::Px(10.0)),
-        ]))
-        .spacing(4.0)
-        .align(Align::Center)
-        .child(chrome_icon_button(
-            symbols::filter_lines(),
-            "Grouping and filters",
-            "overview-group-toggle",
-            filter_active,
-            move |w| {
-                let open = !w.get(shell.filter_menu_open);
-                w.set(shell.filter_menu_open, open);
+    // On iOS Regular (iPhone Duo Unfolded Landscape / iPad Landscape), match the Compact iPhone
+    // aesthetic: top bar aligns horizontally with the 44pt right-pane header (12pt top inset),
+    // 16pt side insets match InsetGrouped cards, and bottom uses the exact same Liquid Glass dock.
+    let sidebar_top = if is_ios {
+        hstack()
+            .test_id("desktop-sidebar-header")
+            .fill_width()
+            .height(56.0)
+            .shrink(0.0)
+            .align(Align::Center)
+            .spacing(6.0)
+            .padding(Edges::from([
+                Some(Length::Px(12.0)),
+                Some(Length::Px(16.0)),
+                Some(Length::Px(0.0)),
+                Some(Length::Px(16.0)),
+            ]))
+            .child(chrome_icon_button(
+                symbols::sidebar(),
+                "Toggle sidebar",
+                "desktop-toggle-sidebar",
+                |_| false,
+                move |w| {
+                    let open = w.get(shell.sidebar_open);
+                    w.set(shell.sidebar_open, !open);
+                },
+            ))
+            .child(hstack().grow(1.0).decorative())
+            .child(chrome_icon_button(
+                symbols::plus(),
+                "New session",
+                "sidebar-new-session",
+                |_| false,
+                move |w| {
+                    let Some(workspace) =
+                        w.read(|r| r.with(overview_state, overview::default_workspace))
+                    else {
+                        return;
+                    };
+                    let host = create_host.clone();
+                    w.spawn("create session", move |task| async move {
+                        if let Ok(record) =
+                            host.create_session(workspace, "New session".into()).await
+                        {
+                            let _ = task.write(|w| w.set(created, Some(record.id)));
+                        }
+                    });
+                },
+            ))
+    } else {
+        // Rex-style 40px macOS sidebar titlebar: [traffic lights] [sidebar]   [👁] [🔍] [+]
+        hstack()
+            .test_id("desktop-sidebar-header")
+            .window_drag_region(true)
+            .fill_width()
+            .height(40.0)
+            .shrink(0.0)
+            .align(Align::Center)
+            .spacing(4.0)
+            .padding(Edges::horizontal(10.0))
+            .style_with(move |read, style| {
+                let chrome = read.get(chrome);
+                if chrome.traffic_light_rect.is_some() {
+                    style.padding_start(78.0_f32.max(chrome.leading_inset + 10.0))
+                } else {
+                    style
+                }
+            })
+            .child(chrome_icon_button(
+                symbols::sidebar(),
+                "Toggle sidebar",
+                "desktop-toggle-sidebar",
+                |_| false,
+                move |w| {
+                    let open = w.get(shell.sidebar_open);
+                    w.set(shell.sidebar_open, !open);
+                },
+            ))
+            .child(hstack().grow(1.0).decorative())
+            .child(chrome_icon_button(
+                symbols::eye(),
+                "Focused sessions",
+                "desktop-focus-toggle",
+                focused_active,
+                move |w| {
+                    let next = !w.get(shell.controls.focused_only);
+                    w.set(shell.controls.focused_only, next);
+                },
+            ))
+            .child(chrome_icon_button(
+                symbols::search(),
+                "Quick switcher (⌘K)",
+                "workspace-quick-switch",
+                |_| false,
+                move |w| w.request_command("octoii.quick-switch"),
+            ))
+            .child(chrome_icon_button(
+                symbols::plus(),
+                "New session",
+                "sidebar-new-session",
+                |_| false,
+                move |w| {
+                    let Some(workspace) =
+                        w.read(|r| r.with(overview_state, overview::default_workspace))
+                    else {
+                        return;
+                    };
+                    let host = create_host.clone();
+                    w.spawn("create session", move |task| async move {
+                        if let Ok(record) =
+                            host.create_session(workspace, "New session".into()).await
+                        {
+                            let _ = task.write(|w| w.set(created, Some(record.id)));
+                        }
+                    });
+                },
+            ))
+    };
+
+    // Bottom utility area: on iOS Regular reuse the exact same Liquid Glass 3-piece
+    // dock as Compact iPhone (`[⚙]` `[🔍|≡]` `[👁]`); on macOS keep Rex's quiet utility strip.
+    let sidebar_bottom = if is_ios {
+        overview::compact_bottom_dock(
+            build,
+            shell.controls,
+            vibrant,
+            16.0,
+            12.0,
+            move |write| write.set(shell.settings_open, true),
+            move |write| {
+                let next = match write.get(shell.controls.group_by) {
+                    GroupBy::Host => GroupBy::Workspace,
+                    GroupBy::Workspace => GroupBy::Host,
+                };
+                write.set(shell.controls.group_by, next);
             },
-        ))
-        .child(
-            popup_menu(
-                shell.filter_menu_open,
-                move |read| overview::filter_menu(read, shell.controls),
-                Point::new(12.0, 620.0),
-            )
-            .test_id("overview-filter-menu")
-            .build(build),
         )
-        .child(hstack().grow(1.0).decorative())
-        .child(chrome_icon_button(
-            symbols::theme_contrast(),
-            "Switch theme",
-            "desktop-theme-toggle",
-            |_| false,
-            move |w| {
-                let next = w.get(shell.theme_mode).cycle();
-                w.set(shell.theme_mode, next);
-            },
-        ))
-        .child(chrome_icon_button(
-            symbols::gear(),
-            "Settings",
-            "desktop-settings-button",
-            |_| false,
-            move |w| w.set(shell.settings_open, true),
-        ));
+    } else {
+        hstack()
+            .fill_width()
+            .height(38.0)
+            .shrink(0.0)
+            .padding(Edges::from([
+                Some(Length::Px(2.0)),
+                Some(Length::Px(10.0)),
+                Some(Length::Px(6.0)),
+                Some(Length::Px(10.0)),
+            ]))
+            .spacing(4.0)
+            .align(Align::Center)
+            .child(chrome_icon_button(
+                symbols::filter_lines(),
+                "Grouping and filters",
+                "overview-group-toggle",
+                filter_active,
+                move |w| {
+                    let open = !w.get(shell.filter_menu_open);
+                    w.set(shell.filter_menu_open, open);
+                },
+            ))
+            .child(
+                popup_menu(
+                    shell.filter_menu_open,
+                    move |read| overview::filter_menu(read, shell.controls),
+                    Point::new(12.0, 620.0),
+                )
+                .test_id("overview-filter-menu")
+                .build(build),
+            )
+            .child(hstack().grow(1.0).decorative())
+            .child(chrome_icon_button(
+                symbols::theme_contrast(),
+                "Switch theme",
+                "desktop-theme-toggle",
+                |_| false,
+                move |w| {
+                    let next = w.get(shell.theme_mode).cycle();
+                    w.set(shell.theme_mode, next);
+                },
+            ))
+            .child(chrome_icon_button(
+                symbols::gear(),
+                "Settings",
+                "desktop-settings-button",
+                |_| false,
+                move |w| w.set(shell.settings_open, true),
+            ))
+    };
+
+    let list_view = overview::native_overview_list(
+        build,
+        host,
+        overview_state,
+        shell.controls,
+        selected,
+        resolved_scheme,
+        false,
+        move |write, id| shell.open_session(write, false, id),
+        move |write, id, horizontal| {
+            let axis = if horizontal {
+                SplitAxis::Horizontal
+            } else {
+                SplitAxis::Vertical
+            };
+            write.update(shell.layout, |l| {
+                l.split_focused(
+                    axis,
+                    Some(PaneContent::Thread {
+                        session: id,
+                        focus_proc: None,
+                    }),
+                );
+            });
+        },
+    );
+
+    let sidebar_body = vstack()
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .min_height(0.0)
+        .child(list_view)
+        .child(sidebar_bottom);
 
     vstack()
         .test_id("desktop-sidebar")
         .semantic_role(SemanticRole::Region)
         .label("Sessions sidebar")
-        .width(252.0)
+        .width(if is_ios { 336.0 } else { 252.0 })
         .shrink(0.0)
         .fill_height()
         .min_height(0.0)
         .style_with(move |read, style| {
-            if read.get(vibrant) {
+            if !is_ios && read.get(vibrant) {
                 style
                     .background(Color::TRANSPARENT)
                     .surface_material(SurfaceMaterial::Sidebar)
@@ -817,34 +970,12 @@ fn desktop_sidebar(
                 style.background(tokens::GROUPED_CANVAS)
             }
         })
-        .child(top_row)
-        .child(overview::native_overview_list(
-            build,
-            host,
-            overview_state,
-            shell.controls,
-            selected,
-            resolved_scheme,
-            false,
-            move |write, id| shell.open_session(write, false, id),
-            move |write, id, horizontal| {
-                let axis = if horizontal {
-                    SplitAxis::Horizontal
-                } else {
-                    SplitAxis::Vertical
-                };
-                write.update(shell.layout, |l| {
-                    l.split_focused(
-                        axis,
-                        Some(PaneContent::Thread {
-                            session: id,
-                            focus_proc: None,
-                        }),
-                    );
-                });
-            },
+        .child(sidebar_top)
+        .child(show(
+            move |read| is_ios && read.get(shell.controls.show_filter_bar),
+            move |build| overview::native_filter_bar(build, shell.controls, COMPACT_FILTER_ID),
         ))
-        .child(bottom_row)
+        .child(sidebar_body)
 }
 
 #[derive(Clone, PartialEq)]
@@ -1043,7 +1174,10 @@ fn desktop_workspace_stage(
         },
     );
 
-    // 6px Rex frame-in-frame inset around the floating rounded pane cards!
+    let caps_signal = build.env().host_capabilities;
+    let is_ios = build.read(|read| read.get(caps_signal).surface) == HostSurfaceKind::Ios;
+
+    // 8px Rex frame-in-frame inset on desktop; 12px outer breathing room on iOS Landscape.
     vstack()
         .test_id("desktop-workspace-stage")
         .grow(1.0)
@@ -1058,16 +1192,17 @@ fn desktop_workspace_stage(
                 .min_width(0.0)
                 .min_height(0.0)
                 .style_with(move |read, style| {
-                    let top = if read.get(show_top_bar) { 2.0 } else { 8.0 };
+                    let edge = if is_ios { 12.0 } else { 8.0 };
+                    let top = if read.get(show_top_bar) { 2.0 } else { edge };
                     let left = if read.get(shell.sidebar_open) {
                         0.0
                     } else {
-                        8.0
+                        edge
                     };
                     style.padding(Edges::from([
                         Some(Length::Px(top)),
-                        Some(Length::Px(8.0)),
-                        Some(Length::Px(8.0)),
+                        Some(Length::Px(edge)),
+                        Some(Length::Px(edge)),
                         Some(Length::Px(left)),
                     ]))
                 })
@@ -1093,4 +1228,99 @@ fn chrome_icon_button(
             p.background(ColorToken::AccentSubtle)
                 .foreground(ColorToken::Accent)
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use octara::model::scene::geometry::{DisplayFold, InsetRect};
+
+    use super::*;
+
+    fn viewport(width: f32, height: f32, fold: Option<FoldState>) -> SurfaceViewport {
+        let mut vp = SurfaceViewport::new(Size::new(width, height), 3.0);
+        if let Some(state) = fold {
+            vp.fold = Some(DisplayFold {
+                bounds: Rect::default(),
+                margins: InsetRect::default(),
+                orientation: octara::model::interaction::state::Orientation::Vertical,
+                state,
+            });
+        }
+        vp
+    }
+
+    #[test]
+    fn iphone_duo_uses_compact_when_folded_or_unfolded_portrait_and_regular_only_in_landscape() {
+        // iPhone 18 Pro Max portrait & landscape -> Compact
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(440.0, 956.0, None),
+            SizeClass::Compact,
+            SizeClass::Regular,
+        ));
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(956.0, 440.0, None),
+            SizeClass::Regular,
+            SizeClass::Compact,
+        ));
+
+        // iPhone Duo Folded (cover screen) -> Compact (identical to iPhone 18)
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(466.0, 678.0, Some(FoldState::Closed)),
+            SizeClass::Compact,
+            SizeClass::Regular,
+        ));
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(678.0, 466.0, Some(FoldState::Closed)),
+            SizeClass::Regular,
+            SizeClass::Compact,
+        ));
+
+        // iPhone Duo Unfolded Portrait (669×951, even when UIKit reports Regular) -> Compact!
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(669.0, 951.0, Some(FoldState::Flat)),
+            SizeClass::Regular,
+            SizeClass::Regular,
+        ));
+
+        // iPhone Duo Unfolded Landscape (951×669) -> Regular (two-column split shell!)
+        assert!(!uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(951.0, 669.0, Some(FoldState::Flat)),
+            SizeClass::Regular,
+            SizeClass::Regular,
+        ));
+
+        // Full-size iPad Portrait (834×1194) -> Regular; iPad mini Portrait (744×1133) -> Compact
+        assert!(!uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(834.0, 1194.0, None),
+            SizeClass::Regular,
+            SizeClass::Regular,
+        ));
+        assert!(uses_compact_shell(
+            HostSurfaceKind::Ios,
+            &viewport(744.0, 1133.0, None),
+            SizeClass::Regular,
+            SizeClass::Regular,
+        ));
+
+        // macOS / Headless follow horizontal SizeClass directly
+        assert!(!uses_compact_shell(
+            HostSurfaceKind::MacOs,
+            &viewport(1360.0, 880.0, None),
+            SizeClass::Regular,
+            SizeClass::Regular,
+        ));
+        assert!(uses_compact_shell(
+            HostSurfaceKind::MacOs,
+            &viewport(480.0, 800.0, None),
+            SizeClass::Compact,
+            SizeClass::Regular,
+        ));
+    }
 }

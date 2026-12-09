@@ -18,7 +18,7 @@ octoii-host = { workspace = true, features = ["os-keychain"] }
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 octara.workspace = true
 octara-inspect.workspace = true
-octara-render-metal = { version = "=0.8.0", default-features = false }
+octara-render-metal = { version = "=0.8.1", default-features = false }
 png = "0.18.1"
 
 [lints]

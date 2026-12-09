@@ -164,9 +164,9 @@ def check_engine_pins(errors, packages, *, check_private):
             )
     for entry in packages:
         if entry["name"].startswith("octara") and (
-            entry.get("source") != CRATES_IO or entry.get("version") != "0.8.0"
+            entry.get("source") != CRATES_IO or entry.get("version") != "0.8.1"
         ):
-            errors.append(f"Cargo.lock must resolve {entry['name']} 0.8.0 from crates.io")
+            errors.append(f"Cargo.lock must resolve {entry['name']} 0.8.1 from crates.io")
     reject(errors, "embedded browser dependencies", {
         entry["name"] for entry in packages
         if in_family(entry["name"].replace("_", "-"), BROWSER_ENGINES)

@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use octara::prelude::*;
+use octara::{model::surface::host::capabilities::HostSurfaceKind, prelude::*};
 use octoii_core::{ProcInstance, SessionId};
 use octoii_host::app::{AppHost, overview::OverviewState, session::SessionSnapshot};
 use octoii_protocol::rpc::SessionHealthView;
@@ -114,20 +114,26 @@ pub(crate) fn render_leaf_pane(
     let multi_pane =
         build.memo(move |read| read.with(shell.layout, |l| l.active().pane_count() > 1));
 
-    // Rex-style 34px ultra-minimal pane header with hairline divider:
+    let caps_signal = build.env().host_capabilities;
+    let is_ios = build.read(|read| read.get(caps_signal).surface) == HostSurfaceKind::Ios;
+    let pane_radius = if is_ios { 16.0 } else { 10.0 };
+    let header_height = if is_ios { 44.0 } else { 34.0 };
+    let header_pad = if is_ios { 16.0 } else { 14.0 };
+
+    // Rex-style ultra-minimal pane header (scaled cleanly for touch on iOS Landscape):
     // Left: quiet icon + single-line title
     // Right: subtle monochrome split / zoom / close micro-icons (shown on focused pane)
     let pane_header = hstack()
         .test_id(format!("pane-header/{pane_id}"))
         .fill_width()
-        .height(34.0)
+        .height(header_height)
         .shrink(0.0)
-        .padding(Edges::horizontal(14.0))
+        .padding(Edges::horizontal(header_pad))
         .spacing(8.0)
         .align(Align::Center)
         .child(
             icon(symbols::agent())
-                .size(13.0)
+                .size(if is_ios { 15.0 } else { 13.0 })
                 .style_with(move |read, style| {
                     if read.get(is_focused) {
                         style.foreground(ColorToken::LabelSecondary)
@@ -150,9 +156,13 @@ pub(crate) fn render_leaf_pane(
                 }
             })
             .test_id("session-title")
-            .font(Font::Caption)
-            .font_size(12.5)
-            .font_weight(500)
+            .font(if is_ios {
+                Font::Subheadline
+            } else {
+                Font::Caption
+            })
+            .font_size(if is_ios { 14.5 } else { 12.5 })
+            .font_weight(if is_ios { 600 } else { 500 })
             .style_with(move |read, style| {
                 if read.get(is_focused) {
                     style.foreground(ColorToken::Label)
@@ -168,13 +178,14 @@ pub(crate) fn render_leaf_pane(
         // Subtle right-aligned Rex micro-actions (only bright on focused pane)
         .child(
             hstack()
-                .spacing(2.0)
+                .spacing(if is_ios { 4.0 } else { 2.0 })
                 .align(Align::Center)
                 .visible_when(move |r: &mut ReadCx<'_>| r.get(is_focused) || !r.get(multi_pane))
                 .child(pane_micro_icon(
                     symbols::split_horizontal(),
                     "Split right",
                     format!("pane-split-h/{pane_id}"),
+                    is_ios,
                     move |w| {
                         w.update(shell.layout, |l| {
                             l.focus_pane(pane_id);
@@ -186,6 +197,7 @@ pub(crate) fn render_leaf_pane(
                     symbols::split_vertical(),
                     "Split down",
                     format!("pane-split-v/{pane_id}"),
+                    is_ios,
                     move |w| {
                         w.update(shell.layout, |l| {
                             l.focus_pane(pane_id);
@@ -202,6 +214,7 @@ pub(crate) fn render_leaf_pane(
                         },
                         if zoomed { "Exit zoom" } else { "Zoom pane" },
                         format!("pane-zoom/{pane_id}"),
+                        is_ios,
                         move |w| {
                             w.update(shell.layout, |l| {
                                 l.focus_pane(pane_id);
@@ -216,6 +229,7 @@ pub(crate) fn render_leaf_pane(
                         symbols::close(),
                         "Close pane",
                         format!("pane-close/{pane_id}"),
+                        is_ios,
                         move |w| w.update(shell.layout, |l| l.close_pane(pane_id)),
                     )
                     .visible_when(multi_pane),
@@ -281,7 +295,7 @@ pub(crate) fn render_leaf_pane(
         .fill()
         .min_width(0.0)
         .min_height(0.0)
-        .corner_radius(10.0)
+        .corner_radius(pane_radius)
         .background(ColorToken::Canvas)
         .shadow(Elevation::Subtle)
         .style_with(move |read, style| {
@@ -297,7 +311,7 @@ pub(crate) fn render_leaf_pane(
                 .fill()
                 .min_width(0.0)
                 .min_height(0.0)
-                .corner_radius(10.0)
+                .corner_radius(pane_radius)
                 .clipped()
                 .child(pane_header)
                 .child(body),
@@ -308,15 +322,18 @@ fn pane_micro_icon(
     glyph: Icon,
     label: &'static str,
     test_id: String,
+    touch: bool,
     on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
+    let box_size = if touch { 30.0 } else { 22.0 };
+    let icon_size = if touch { 14.5 } else { 12.0 };
     hstack()
         .test_id(test_id)
         .semantic_role(SemanticRole::Button)
         .label(label)
-        .width(22.0)
-        .height(22.0)
-        .corner_radius(5.0)
+        .width(box_size)
+        .height(box_size)
+        .corner_radius(if touch { 8.0 } else { 5.0 })
         .align(Align::Center)
         .distribute(Distribute::Center)
         .cursor(CursorStyle::PointingHand)
@@ -326,7 +343,7 @@ fn pane_micro_icon(
         .on_tap(on_tap)
         .child(
             icon(glyph)
-                .size(12.0)
+                .size(icon_size)
                 .foreground(ColorToken::LabelTertiary)
                 .decorative(),
         )
