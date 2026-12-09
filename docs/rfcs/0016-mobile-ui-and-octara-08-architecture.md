@@ -31,6 +31,35 @@
    - 严禁滑动手势直接批准高危审批（必须显式操作 + 可选 Face ID `octara-modules::biometrics`，遵守 `SecuritySurface` `.sensitive()` 语义脱敏）；
    - APNs 推送与 Live Activity 载荷严格零明文敏感数据；大体积 `Artifact` 按 BLAKE3 按需拉取受本地 LRU 限制。
 
+### 0.1 设计语言：`Quiet Instrument v1`（全端统一视觉与交互宪法）
+确立 **「静谧精密仪器」** 为 Octoii 在 `octara 0.8.0`（iOS / iPadOS / macOS）的唯一设计语言，已拍板审美基调为 **冷靛灰双色温体系（统一 `~215°` 极低饱和度靛墨轴）+ 极致克制单色墨水 CTA + 底部纯 Proc 微胶囊簇**：
+
+1. **无框通透（Zero-Line Glass Bleed）**：顶栏与底部 Dock **禁止绘制 `1px` 硬横线**，统一采用柔和边缘渐隐遮罩 + 原生 Liquid Glass 浮层，让正文与卡片在玻璃下方自然贯通；严格遵守真机硬件安全区（顶 `59pt` / 底 `34pt`）。
+2. **严格材质三层律（无第 4 层）与校准色板（OKLCH 统一靛灰轴）**：
+   - **`S0 · Canvas`（拒绝刺眼纯白/死黑）**：
+     - **Light · Ice Merino**：正文画布 `#FAFBFC` / 分组底板 `#ECEEF2`；
+     - **Dark · Abyssal Ink**：正文画布 `#0B1117` / 分组底板 `#080E15`（2×2 总览背板 `#000000`）。
+   - **`S1 · Recessed Well`（零阴影、零粗描边）**：
+     - 仅承接静态内容（用户 Prompt 气泡、代码块、行内 Diff、分组卡片、搜索框）：Light `#F2F4F8` / `#ECEEF2`（卡片 `#FAFBFC`），Dark `#12171D`（代码 `#0F141A`）。
+   - **`S2 · Floating Glass`（悬浮液态玻璃）**：
+     - 仅用于随时可交互的悬浮件（顶栏圆钮、Composer、底部拇指微胶囊、首页底部三件套、`[ Cite | Copy ]`、`Action Dock`）：Light `#F1F3F7`（`rgba(241, 243, 247, 0.88)`，激活内片 `#FAFBFC`，`0.5px` 描边 `rgba(34, 37, 42, 0.085)`）；Dark `#2C3137` / `#2C3139`（`rgba(44, 49, 57, 0.82)`，激活内片 `#44494F`，`0.5px` 顶部高光 `rgba(205, 211, 218, 0.12)`）+ 同心圆角（外圆角 = 内圆角 + 内边距）。
+3. **95% 消色差墨水 + 5% 赚来的信号色与状态点律（零彩虹灯）**：
+   - **墨水阶梯**：Light 主墨 `#22252A` / 次墨 `#6C7074` / 副标题 `#898C8F` / 时间戳 `#A2A3A4`；Dark 柔银主墨 `#CDD3DA` / 次墨 `#757B82` / 微墨 `#525962`。常态 UI（含空闲态 Composer 麦克风、引用胶囊、首页 `Blocked` 胶囊 `BG #DCDDDE · FG #49494A` / Dark `BG #232A33 · FG #CDD3DA`）一律保持冷静中性色；
+   - **首页状态点单一色律（严禁在列表上铺红黄绿蓝彩虹点）**：
+     - **未读 / 需关注角标圆点（唯一列表角标色）**：钴蓝 **`#086BEC`**（Dark `#2F81F7`），带与卡片同色微描边环，用于 `Blocked` 与未读 `Done` 行；
+     - **运行中（Running）**：图标上**不加彩点**，仅在行右时间上方展示静默 **`···`**（`#898C8F` / `#757B82`）。
+   - **会话内 / 灵动岛状态与 Diff 信号色**：
+     - **Focus 蓝**（Light `#015EF1` / Dark `#2F81F7`）：关注快筛激活态、正在听写录音、Face ID 批准主操作、运行中脉冲与文本选区；
+     - **Healthy / Tool Done 绿**（Light `#1A7F37` / Dark `#00C020`）：仅用于会话内工具完成点、已结算 `Proc` 健康点与测试通过；
+     - **Attention 暖琥珀**（Light `#B45D09` / Dark `#FFAB01`）：仅用于会话内 `Action Dock` 审批卡、子 `Proc` 审批条与灵动岛待批态；
+     - **Delta Diff 增删底色**：Dark 增删底色采用深苔绿 `#193020`（字 `#00C020` / `#3FB950`）与深酒褐 `#3E2326`（字 `#F85149`），Light 采用低饱和透色（字 `#1A7F37` / `#CF222E`）。
+4. **排版即架构（4 档字阶 + 等宽数字）**：`Title (15–17pt Semibold)` / `Editorial Prose (15pt Regular, 1.55 行高)` / `Operational Micro (11.5pt Medium)` / `Code Mono (11–12pt)`；全部计时、行号、Diff 统计与步骤进度强制 `tabular-nums`。
+5. **视觉精巧、热区慷慨 & 底部双层铁律**：
+   - 全量使用统一线宽（`1.75px`）单色矢量 / SF Symbols，**零 Emoji 进 UI**；
+   - 悬浮微胶囊视觉高度压至 `24pt`，通过透明 hit-slop 保障 `>= 36–40pt` 点击容错；
+   - 底部拇指区**永不叠三层**（软键盘弹出或 `Action Dock` 显现时，底部悬浮拇指微胶囊平滑自动收起）。
+6. **克制触觉与阻尼动效**：短促临界阻尼弹簧（`~220ms`，无卡通回弹）；触觉仅绑定物理状态跃迁（切 Proc 轻选、长按对讲机轻震、Face ID 审批成功确认）。
+
 ---
 
 ## 1. 信息架构与导航拓扑
@@ -70,7 +99,7 @@
 - **零顶部大标题栏**：正文直接从安全区下方开始，把 90%+ 纵向面积留给会话内容。
 - **Host → Workspace 两级分组（`octara_native::list` `InsetGrouped`）**：
   - 每个 Workspace 右侧自带 **`⊕`**（零表单直接在该工作区新建 Session）与 **`⌄`**（折叠/展开）；
-  - 行内最多呈现 3 个元素：左图标（多子 Proc 时带微堆叠轮廓，未读/需关注时右上角 `6pt` 圆点）、中两行文案（标题 + 1 行实时摘要）、右状态信号（`⋯ 1m` / `[Blocked]` / `+142 -38`）+ `>`；
+  - 行内最多呈现 3 个元素：左图标（多子 Proc 时带微堆叠轮廓；未读/阻塞时右上角**统一单一钴蓝 `#086BEC` 圆点**，运行中不加彩点）、中两行文案（标题 + 1 行实时摘要）、右状态信号（运行中 `··· 1m` / 冷静中性灰 `[Blocked]` / `+142 -38`）+ `>`；
   - 支持下拉刷新与安全左滑动作（`置顶` / `停止` / `归档`），**严禁左滑直接批准审批**。
 - **底部拇指热区（三件悬浮毛玻璃，无不透明 Tab Bar）**：
   1. **左圆钮 `[ ⚙ ]`**：拉起原生 Settings Sheet（`Large` 档位，底部内嵌 `Search Settings` 拇指搜索框），收纳：
@@ -92,31 +121,43 @@
 
 ## 2. 核心页面与交互规格
 
-### 2.1 Session 详情页（结构化流 + 多 Agent `Proc` 树 + P0 文字/语音 Composer）
-- **顶栏悬浮 3 件套（`octara_native::navigation_bar` + `BackNavigation`）**：
-  - 左：`[ < ]` 返回首页（支持原生边缘右滑返回）；
-  - 中：图标 + Session 标题 + 副标题（如 `Studio · octoii · 1+2 Procs`，点按拉起 `Proc` 树 Sheet）；
-  - 右：有代码改动时静默显示 **`[+142/-38]`** 胶囊（直开 P2 Diff Sheet）+ 原生 **`[ ⋯ ]` `menu_button`**（`Proc 树与 Mailbox`、`搜索本会话`、`刷新上下文 Epoch`、`切 PTY 视图`、`Worktree 交付`）。
-- **结构化阅读流（`octara-markdown`）**：
-  - 渲染所有 `ProcEntry` 类型（`User` / `Assistant` Markdown、折叠式思考与工具调用/CodeMode 摘要、内联指令卡片 `:::diff` / `:::metrics` / `:::choice`）；
-  - 支持长按/选区触发原生 `context_menu` **`引用到输入框（Cite）`**；
-  - 当切换到 PTY 类型 `Proc` 时，切换为 `octara-tui` 等宽终端视口，并在键盘上方按需挂载极薄附加键条（`Esc / Tab / Ctrl / ↑↓←→ / ^C`，外接蓝牙键盘时自动隐藏）。
-- **流内防误触审批卡片（SecuritySurface）**：
-  - 当当前 Session 存在待审批 Ticket（CodeMode 工具审批、Workspace `octoii.jsonc` 审阅、`peer.request`）时，以柔和琥珀高光缘卡片固定呈现在消息流末尾；
-  - 展示精确操作摘要与 Review Digest，标 `.sensitive()` 禁止未授权截屏捕获；
-  - 操作区左 `[拒绝]`、右 **`[Face ID / 确认批准]`**（配置开启生物识别时调 `octara-modules::biometrics`，否则要求显式按钮确认，永不响应误触或裸回车）。
+### 2.1 Session 详情页（Timeline Typography 消息流 + 统一 Action Dock + 多 Agent `Proc` 树 + P0 Composer）
+- **极简顶栏悬浮 3 件套（`octara_native::navigation_bar` + `BackNavigation`）**：
+  - 左：`[ ‹ ]` 返回首页（支持原生边缘右滑返回）；
+  - 中（严格水平居中，与标准 iOS `UINavigationBar` 内联标题对齐）：Session 标题 + 单行副标题（如 `Studio · octoii · 1+2 Procs ▾`，点按拉起 `Proc` 树 Sheet）；
+  - 右：单一原生 **`[ ⋯ ]` `menu_button`**。**顶栏标题区绝不塞入 `+N −M` Diff 胶囊**；当存在代码改动时，在 `⋯` 更多菜单首项展示 **`Review Changes (+N −M)`**（直开 P2 Diff Sheet），同菜单收纳 `Proc Tree & Mailbox`、`Search in Session`、`Refresh Context Epoch`、`Switch to PTY`、`Worktree Delivery`。
+- **消息流排版与回合模型（0-to-1 Timeline Typography，全英文 UI 文案）**：
+  - 消息流以轻量时间线（`Timeline`）串联语义回合（`Turn`），零桌面级多层方框嵌套，最大限度释放窄屏阅读密度：
+  - **用户 Prompt（已锁：`Right Bubble`）**：右对齐柔和圆角气泡（`pl: 56pt / pr: 16pt`，圆角 `20pt`，零边框，`> 6` 行自动底部渐隐折叠、点击原地展开）；图片/视频附件独立立于气泡上方；纯文件发送直接呈紧凑文件行，不渲染空气泡；下方挂极轻 `time · Copy` 元信息行。
+  - **已结算回合（已锁：`1-Line RunFold`）**：回合完成后，全部中间过程（`Reasoning`、`Explore`、`Command`、`FileEdit`、`ToolCall`、`SubProc`）自动折叠为 **单行 `RunFold`**（如 `Worked 18s · 6 steps · +48 −12 ›`，`40pt` 触控高度，`1px` 极细底线）；点按展开为扁平时间序 `32pt` 过程行（`Thought`、`Explored`、`Edited <file> +N −M` 点开原地展示轻量线性 `StepInlineDiff` 并附 `Open Diff` 直入 P2 Diff Sheet、`Ran <cmd>` 严格截断展示 **tail 40 行** 等宽输出与红色非零退出码、`Subagent` 透明归属行）；历史延迟拉取过程以三段式骨架屏过渡。
+  - **进行中回合（Live Turn）**：展示 `● Working · Ns` 实时计时 + `WorkingShimmerLine`（仅 1–2 行当前活跃动作与弱化思考摘录）+ 无气泡全宽（`full-bleed`）`octara-markdown` 流式正文（复用 `StreamingDocumentStore` / `StreamingPacer` / `DocumentCache`，可选 `320ms` 节流流式微触觉反馈）。
+  - **手选片段引用（Manual Selection Cite，无整段 Quote 弹窗）**：在 Assistant 正文、代码块或行内 Diff 上手动拖选任意精确文本片段，即刻弹出原生悬浮 **`Cite | Copy`** 动作条（经 `octara-markdown` `ContextMenuHandler` + iOS `text_actions.rs` 桥接），将精确摘录胶囊写入 Composer 顶托盘；Assistant 段落底部仅保留极简 **`Copy · Fork · time`**，不设整段 `Quote` 按钮或整段引用弹窗。
+  - **Checkpoint 与智能跟滚（Smart Autoscroll）**：上下文压缩或 Epoch 刷新渲染为居中轻量时间线分割 **`── Context compacted · New cache epoch ──`**；流式输出期间用户上滑 `>= 16pt` 立即解除自动跟滚，并在底部浮现 `Jump to latest` 悬浮胶囊。
+  - **PTY 按需切换**：切换到 PTY 类型 `Proc` 时，视口切为 `octara-tui` 等宽终端，并在键盘上方按需挂载极薄附加键条（`Esc / Tab / Ctrl / ↑↓←→ / ^C`，外接蓝牙键盘时自动隐藏）。
+- **底部统一 Dock 栈（`Composer.accessory` / `Action Dock`，永不滚走）**：
+  - 固定贴靠在 P0 Composer 正上方，承接持续状态与阻塞交互，确保不会在长消息流中被滚走：
+    1. **粘性 1 行 `Plan` 进度条**：存在活跃计划时展示当前步骤与完成进度，点击展开完整步骤清单；
+    2. **子 `Proc` 审批透传条**：后台并行子 Agent 触发审批阻塞时直接在父会话显现，一键跳至目标 `Proc` 或展开审批详情；
+    3. **防误触 `Action Dock`（`SecuritySurface`）**：统一承接 `Approval`（CodeMode 工具审批、Workspace `octoii.jsonc` 审阅、`peer.request`）、`Question` 与 `SecretRequest`，以柔和琥珀高光缘呈现精确操作摘要与可展开 `Details`（含 Review Digest），标 `.sensitive()` 禁止未授权截屏捕获；支持多条待批分页切换，操作区左 `Deny`、右 **`Approve with Face ID`**（开启生物识别时调 `octara-modules::biometrics`，否则显式确认，永不响应误触或裸回车）；
+    4. **只读子 `Proc` 底部条（`SubProcBar`）**：当查看正在自主运行的子 `Proc` 时，底部 Composer 自动切换为紧凑只读条（实时状态 + `[Stop]` `[Open parent]`）。
 - **多 Agent `Proc` 树切换（`UpThrough` 半屏 Sheet + 2×2 卡片总览）**：
   - 点顶栏副标题打开 `octara_native::sheet`，配置 **`detents: [Medium, Large]` + `BackgroundInteraction::UpThrough(Medium)`**——半屏浏览父子 `Proc` 树（`NativeList` `expanded` 树形展开）、查看 `Mailbox` 投递状态、执行 `proc.stop(cascade)` 的同时，上半屏对话流仍可正常滚动阅读；
   - Sheet 顶栏提供切换按钮，可一键进入 **2×2 实时进程卡片网格总览**，直观在多个并行子 Agent / Worktree / PTY 间跳转。
 - **P0 文字 + 语音双一等 Composer**：
   - 紧贴底部安全区（系统软键盘弹出时通过 `viewport.unobscured_size()` 逐帧平滑贴合键盘上沿 `8pt`）；
   - **结构**：
-    - 顶托盘（按需显现）：已附着的 `Cite` 引用胶囊、图片 `Artifact` 缩略图；新建会话时显示 1 枚目标胶囊 **`[ Studio · octoii · Worktree ▾ ]`**（默认沿 3 级路由：主力 Mac → `24×7` VPS → 本地加密 Outbox `Queued`，原子提交 `CreateSession + SpawnProc + FirstMessage`）；
+    - 顶托盘（按需显现）：手选生成的 `Cite` 摘录胶囊、图片 `Artifact` 缩略图；新建会话时显示 1 枚目标胶囊 **`[ Studio · octoii · Worktree ▾ ]`**（默认沿 3 级路由：主力 Mac → `24×7` VPS → 本地加密 Outbox `Queued`，原子提交 `CreateSession + SpawnProc + FirstMessage`）；
     - 左 **`[ + ]`**（`menu_button`）：相机拍照（`camera`）、相册/文件（`picker`）、切换目标/模式；
     - 中 **真原生 `octara_native::text_area`**：多行自适应，吃满系统输入法、预测词、光标放大镜与外接键盘快捷键；
-    - 右 **双模语音按钮 `[ 🎙 ]`** 与 **`[ ↑ 发送 ]`**（运行中切换为 `[ ■ 停止本轮 ]`）：
-      - **短按 `🎙`（听写进草稿）**：启动流式语音转写，输入框上方浮现低矮 GPU 声纹波形条，文字实时流式填入 `TextArea`，说完可任意改字后再点发送；
-      - **长按 `🎙`（对讲机直发）**：触发 `haptics` 轻震，按住说话、上滑取消、松手自动转写并伴随 `1.5s` `toast_viewport` 撤销条直接发出（单手通勤最高频模式）。
+    - 右 **单色墨水双模语音圆钮（SF 风格麦克风图标；空闲态为纯墨色，点击开始听写/录音时才点亮 Focus 蓝）** 与 **`[ ↑ 发送 ]`**（运行中切换为 `[ ■ Stop ]`）：
+      - **短按麦克风（听写进草稿）**：麦克风点亮 Focus 蓝，输入框内原地平滑切换为实时声纹波形 + 流式转写预览，说完可任意改字后再点发送；
+      - **长按麦克风（对讲机直发）**：触发 `haptics` 轻震，按住说话、上滑取消、松手自动转写并伴随 `1.5s` `toast_viewport` 撤销条直接发出（单手通勤最高频模式）。
+- **底部居中精巧悬浮拇指条（方案 A · 3A 纯 Proc 微胶囊簇，位于 Composer 正下方、贴真机 `34pt` 安全区上沿）**：
+  - **常态阅读 / 监工（软键盘收起且无 `Action Dock` 阻塞）**：在 Composer 下方居中悬浮一组 `24pt` 级 `S2 Floating Glass` 微胶囊（外扩 `>= 36pt` 透明触控热区），与首页底部悬浮玻璃保持全端一致的极简手感：
+    - **Proc 秒切微胶囊**：仅当前活跃 `Proc` 展开短名（如 `● Main`），同 Session 其余并行子 `Proc` / `PTY` 收敛为微缩状态点/符号（如 `●`、`›_`），单手轻点原地秒切并展开名称；
+    - **微缩圆钮 `[ ⊞ ]`**：单手直开 `UpThrough` 半屏 `Proc` 树 / 2×2 实时卡片总览；
+    - Diff 入口不占底部微胶囊位置，保持收口在顶栏 `···` 菜单首项 `Review Changes (+N −M)`、展开时间线 `Edited` 行内与首页行内胶囊。
+  - **状态驱动自动收起（底部双层铁律）**：系统软键盘弹出或底部出现 `Action Dock` 审批卡时，该悬浮拇指微胶囊**平滑自动收起**，确保底部永远最多只占两层，不侵占阅读视口。
 
 ### 2.2 [P1] 灵动岛 & 锁屏 Live Activity
 - **触发条件**：仅当存在运行超过 `10s` 的活跃 Agent 任务，或出现 `[Blocked]` 待审批阻塞时自动启动；全部任务结项后保持完成态最多 `5 分钟` 自动退场。
@@ -140,12 +181,12 @@
 
 ### 2.3 [P2] 移动端代码 Diff 审查 Sheet
 - **定位**：窄屏代码阅读、精准批注与 `WorktreeDelivery` 决策器（不做手机代码编辑器）。
-- **入口**：首页行内 `+142 -38` 胶囊、Session 顶栏 `+142/-38` 按钮、或对话内 `:::diff` 卡片。
+- **入口**：首页行内 `+142 -38` 胶囊、Session 顶栏 `[ ⋯ ]` 更多菜单首项 `Review Changes (+N −M)`、或展开时间线中的 `Edited <file>` `Open Diff` / 对话内 `:::diff` 卡片。
 - **交互细节**（`octara_native::sheet`，`Medium` / `Large` 双档）：
-  - **顶栏**：左文件切换 `octara_native::menu_button`（`agent_context.rs (+40 -12)` 等）+ 中间文件统计 + 右 `octara_native::segmented` 一键切 **`横滑 | 换行`**（代码默认单 hunk 横滑保缩进对齐，Markdown/长注释切软换行）；
-  - **Diff 画布**：GPU 虚拟化单列 Unified Diff，大段未改上下文默认折叠为 `[··· 28 行未变更]`（点击原地展开），省略冗余 `@@` 噪声，以低饱和红/绿底色区分增删行；
-  - **语音/文字精准批注闭环**：点击或长按任意行/hunk 弹原生 `context_menu` **`引用到输入框`**，自动在 Session Composer 写入精确文件+行号引用胶囊，用户直接语音或打字交代修改意见；
-  - **底部决策条**（仅 `WorktreeDelivery` 场景显示）：左 `[继续修改]`、右 **`[合入交付]`**（经原生 `alert` / Face ID 二次确认）。
+  - **顶栏**：左文件切换 `octara_native::menu_button`（`agent_context.rs (+40 -12)` 等）+ 中间文件统计 + 右 `octara_native::segmented` 一键切 **`Scroll | Wrap`**（代码默认单 hunk 横滑保缩进对齐，Markdown/长注释切软换行）；
+  - **Diff 画布**：GPU 虚拟化单列 Unified Diff，大段未改上下文默认折叠为 `[··· 28 unchanged lines]`（点击原地展开），省略冗余 `@@` 噪声，以低饱和红/绿底色区分增删行；
+  - **语音/文字精准批注闭环**：在任意代码片段上手动拖选或行选弹出悬浮 **`Cite | Copy`**，自动在 Session Composer 顶托盘写入精确 `file:line` 摘录胶囊，用户直接语音或打字交代修改意见；
+  - **底部决策条**（仅 `WorktreeDelivery` 场景显示）：左 `Keep Editing`、右 **`Deliver Worktree`**（经原生 `alert` / Face ID 二次确认）。
 
 ### 2.4 [二期预留] Browser Handoff（`octoii-browser v0.0.4+`）
 - 二期接入时不新增首页 Tab 或独立页面：
@@ -196,8 +237,9 @@
 - **Phase U1（`octoii-host` 移动端投影 + `octoii-ui` 首页骨架与 Settings）**：
   - 在 `octoii-host` 补齐 `Host → Workspace` 分组视图模型、`Focused` 关注过滤谓词、`Offline Outbox` 状态机与 `LiveActivitySnapshot`；
   - 基于 `octara 0.8.0` 建立 `crates/octoii-ui` 与 `apps/octoii-ios`，跑通首页 `NativeList(InsetGrouped)`、底部三件悬浮玻璃（`[⚙]`、`[🔍|≡]`、`[👁]`）、`session.search` 全局搜索、QR 扫码配对与 `Synced Home` 只读/速记。
-- **Phase U2（Session 详情、P0 双一等文字/语音 Composer 与 `Proc` 树 Sheet）**：
-  - 落地 `octara-markdown` 结构化流、内联 Face ID 审批卡片、`UpThrough` 半屏 `Proc` 树 Sheet + 2×2 卡片总览、原生 `TextArea` + 双模语音（短按听写 / 长按对讲机直发）与按需 PTY 附加键条。
+- **Phase U2（Session 详情 Timeline Typography、统一 Action Dock、P0 双一等文字/语音 Composer 与 `Proc` 树 Sheet）**：
+  - 落地 0-to-1 Timeline Typography 消息流（`Right Bubble` Prompt、`1-Line RunFold` + `32pt` 过程展开 + `StepInlineDiff` + `Ran` tail-40 行输出、`WorkingShimmerLine` + `octara-markdown` 流式正文、手动选区 `Cite | Copy`、`Checkpoint` 分割与 `Jump to latest` 智能跟滚）；
+  - 落地底部统一 Dock 栈（粘性 `Plan` 条、子 `Proc` 审批透传、`.sensitive()` Face ID `Action Dock`、只读 `SubProcBar`）、`UpThrough` 半屏 `Proc` 树 Sheet + 2×2 卡片总览、原生 `TextArea` + 双模语音（短按听写 / 长按对讲机直发）与按需 PTY 附加键条。
 - **Phase U3（P1 灵动岛 Live Activity + P2 代码 Diff 审查 Sheet + 真机验收）**：
   - 落地 `OctoiiLiveActivityExtension` + `OctoiiNotificationServiceExtension` + `on_open_url` 深链闭环；
   - 落地 `Medium`/`Large` Diff 审查 Sheet（`横滑/换行`、折叠未改行、`Cite` 语音批注、Worktree 交付确认）；
