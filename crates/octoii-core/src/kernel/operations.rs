@@ -234,12 +234,11 @@ impl KernelTransaction<'_> {
         self.verify_driver(instance, admission)
     }
 
-    /// Stages a mode change without replacing the authenticated driver or its admission.
+    /// Stages an access mode change without replacing the authenticated driver or its admission.
     pub fn configure_builtin(
         &mut self,
         principal: &CallerPrincipal,
         instance: ProcInstance,
-        work_mode: WorkMode,
         access_mode: AccessMode,
         now_ms: u64,
     ) -> Result<(), GateError> {
@@ -259,11 +258,9 @@ impl KernelTransaction<'_> {
         if record.state != ProcState::Idle {
             return Err(GateError::InvalidTransition);
         }
-        work_mode.validate_builtin_access(access_mode)?;
         let mut row = self
             .proc_row(instance.proc_id)
             .ok_or(GateError::UnknownProc)?;
-        row.record.work_mode = work_mode;
         row.record.access_mode = access_mode;
         row.policy.operator_configured = true;
         self.put_proc(instance.proc_id, Some(row))

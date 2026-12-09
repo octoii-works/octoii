@@ -750,7 +750,7 @@ mod tests {
 
     use octoii_core::{
         AccountSource, DriverKind, HostId, ProcId, ProcInstance, ProcKind, ProcPolicy, ProcRecord,
-        ProcState, SessionId, SessionRecord, WorkMode, WorkspaceId, WorkspaceIdentity,
+        ProcState, SessionId, SessionRecord, WorkspaceId, WorkspaceIdentity,
     };
 
     use crate::peer_mesh::protocol::ExecAuthority;
@@ -831,7 +831,6 @@ mod tests {
                 provider_binding: None,
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::Full,
-                work_mode: WorkMode::Execute,
                 state: ProcState::Running,
                 cwd_hint: String::new(),
                 created_ms: 2,

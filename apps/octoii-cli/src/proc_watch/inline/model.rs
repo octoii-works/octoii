@@ -44,11 +44,6 @@ fn committed_text(entry: &ProcEntry, session: SessionId, records: &[ProcRecord])
             summary.as_deref().map(single_line).unwrap_or_default()
         }
         EntryBody::Action(action) => action_line(action),
-        EntryBody::Plan(steps) => steps
-            .iter()
-            .map(|step| format!("- {:?} · {}", step.state, single_line(&step.label)))
-            .collect::<Vec<_>>()
-            .join("\n"),
         EntryBody::Interaction(prompt) => {
             format!("{:?} · {}", prompt.kind, single_line(&prompt.summary))
         }

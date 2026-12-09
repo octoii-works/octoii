@@ -348,7 +348,7 @@ mod tests {
     async fn committed_file_patch_is_projected_only_for_its_recorded_proc() {
         use octoii_core::{
             AccessMode, AccountSource, EntryId, EntryKey, ExecState, FileEdit, FilePatch,
-            ProcAction, ProcKind, ProcState, RunId, WorkMode,
+            ProcAction, ProcKind, ProcState, RunId,
         };
 
         let directory = tempfile::tempdir().unwrap();
@@ -380,7 +380,6 @@ mod tests {
             provider_binding: None,
             account_source: AccountSource::Default,
             access_mode: AccessMode::Ask,
-            work_mode: WorkMode::Execute,
             state: ProcState::Idle,
             cwd_hint: String::new(),
             created_ms: 1,

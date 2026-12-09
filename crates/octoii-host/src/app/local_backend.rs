@@ -255,14 +255,9 @@ impl AppBackend for LocalDaemonBackend {
         })
     }
 
-    fn configure_proc(
-        &self,
-        target: ProcInstance,
-        work: WorkMode,
-        access: AccessMode,
-    ) -> HostFuture<()> {
+    fn configure_proc(&self, target: ProcInstance, access: AccessMode) -> HostFuture<()> {
         let session = self.session.access();
-        Box::pin(async move { session.configure(target, work, access).await })
+        Box::pin(async move { session.configure(target, access).await })
     }
 
     fn proc_model(

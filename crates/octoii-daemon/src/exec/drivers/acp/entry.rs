@@ -4,8 +4,7 @@ use std::path::Path;
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as v1, v2::schema as v2};
 use octoii_core::{
     DispatchId, EntryBody, EntryDelta, EntryId, ExecState, FileEdit, FilePatch, FinishedRun,
-    InspectOp, MessageRole, NoticeKind, PlanStep, ProcAction, RunBuffer, RunId, StatusEntry,
-    TextKind,
+    InspectOp, MessageRole, NoticeKind, ProcAction, RunBuffer, RunId, StatusEntry, TextKind,
 };
 
 use super::{AcpPromptOutcome, AcpSession, AcpSessionProtocol, AcpUpdate};
@@ -170,19 +169,8 @@ impl RunProjection {
                 self.run
                     .replace(EntryId(format!("tool/{id}")), tool.content())
             }
-            U::Plan(plan) => self.v1_plan("default", plan.entries),
-            U::PlanUpdate(plan) => match plan.plan {
-                v1::PlanUpdateContent::Items(plan) => {
-                    self.v1_plan(&plan.plan_id.to_string(), plan.entries)
-                }
-                v1::PlanUpdateContent::Markdown(plan) => {
-                    self.markdown_plan(&plan.plan_id.to_string(), plan.content)
-                }
-                _ => None,
-            },
-            U::PlanRemoved(plan) => self.plan(&plan.plan_id.to_string(), Vec::new()),
             U::Notice(notice) => self.notice(NoticeKind::Information, notice.title),
-            // Raw inputs, opaque attachments and session configuration never enter the feed.
+            // Raw inputs, plan updates, opaque attachments and session configuration never enter the feed.
             _ => None,
         }
     }
@@ -249,32 +237,8 @@ impl RunProjection {
                 self.run
                     .replace(EntryId(format!("tool/{id}")), tool.content())
             }
-            U::PlanUpdate(plan) => match plan.plan {
-                v2::PlanUpdateContent::Items(plan) => {
-                    let steps = plan
-                        .entries
-                        .into_iter()
-                        .map(|entry| PlanStep {
-                            label: entry.content,
-                            state: match entry.status {
-                                v2::PlanEntryStatus::Pending => ExecState::Pending,
-                                v2::PlanEntryStatus::InProgress => ExecState::Running,
-                                v2::PlanEntryStatus::Completed => ExecState::Completed,
-                                v2::PlanEntryStatus::Cancelled => ExecState::Cancelled,
-                                _ => ExecState::Unknown,
-                            },
-                        })
-                        .collect();
-                    self.plan(&plan.plan_id.to_string(), steps)
-                }
-                v2::PlanUpdateContent::Markdown(plan) => {
-                    self.markdown_plan(&plan.plan_id.to_string(), plan.content)
-                }
-                _ => None,
-            },
-            U::PlanRemoved(plan) => self.plan(&plan.plan_id.to_string(), Vec::new()),
             U::Notice(notice) => self.notice(NoticeKind::Information, notice.title),
-            // An ACP child session isn't an authorized Octoii Proc.
+            // An ACP child session or plan update isn't an authorized Octoii Proc entry.
             _ => None,
         }
     }
@@ -330,39 +294,6 @@ impl RunProjection {
                 },
             },
         )
-    }
-
-    fn v1_plan(&mut self, id: &str, entries: Vec<v1::PlanEntry>) -> Option<EntryDelta> {
-        self.plan(
-            id,
-            entries
-                .into_iter()
-                .map(|entry| PlanStep {
-                    label: entry.content,
-                    state: match entry.status {
-                        v1::PlanEntryStatus::Pending => ExecState::Pending,
-                        v1::PlanEntryStatus::InProgress => ExecState::Running,
-                        v1::PlanEntryStatus::Completed => ExecState::Completed,
-                        _ => ExecState::Unknown,
-                    },
-                })
-                .collect(),
-        )
-    }
-
-    fn markdown_plan(&mut self, id: &str, label: String) -> Option<EntryDelta> {
-        self.plan(
-            id,
-            vec![PlanStep {
-                label,
-                state: ExecState::Unknown,
-            }],
-        )
-    }
-
-    fn plan(&mut self, id: &str, steps: Vec<PlanStep>) -> Option<EntryDelta> {
-        self.run
-            .replace(EntryId(format!("plan/{id}")), EntryBody::Plan(steps))
     }
 
     fn notice(&mut self, kind: NoticeKind, summary: String) -> Option<EntryDelta> {
@@ -683,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn v1_and_v2_emit_the_same_plan_semantics() {
+    fn v1_and_v2_ignore_plan_updates() {
         let mut first = RunProjection::new(RunId("v1".into()), None);
         let mut second = RunProjection::new(RunId("v2".into()), None);
         let v1_plan = v1::Plan::new(vec![v1::PlanEntry::new(
@@ -697,8 +628,7 @@ mod tests {
             }]}
         }))
         .unwrap();
-        let one = first.v1(v1::SessionUpdate::Plan(v1_plan)).unwrap();
-        let two = second.v2(v2::SessionUpdate::PlanUpdate(v2_plan)).unwrap();
-        assert_eq!(one.update, two.update);
+        assert!(first.v1(v1::SessionUpdate::Plan(v1_plan)).is_none());
+        assert!(second.v2(v2::SessionUpdate::PlanUpdate(v2_plan)).is_none());
     }
 }

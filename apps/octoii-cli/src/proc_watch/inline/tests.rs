@@ -2,7 +2,7 @@ use std::{sync::Arc, time::Duration};
 
 use octoii_core::{
     AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry, ProcId,
-    ProcKind, ProcState, RunId, SessionId, WorkMode,
+    ProcKind, ProcState, RunId, SessionId,
 };
 use tokio::sync::mpsc;
 
@@ -25,7 +25,6 @@ fn fixture_proc() -> ProcRecord {
         provider_binding: None,
         account_source: Default::default(),
         access_mode: AccessMode::Full,
-        work_mode: WorkMode::Execute,
         state: ProcState::Idle,
         cwd_hint: String::new(),
         created_ms: 1,

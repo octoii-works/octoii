@@ -5,7 +5,7 @@ use std::future::Future;
 use octoii_client::client::OctoiiClient;
 use octoii_core::{
     AccessMode, ArtifactPointer, DispatchId, ProcHost, ProcInstance, ProcRecord, SendReceipt,
-    SessionId, SessionRecord, WorkMode,
+    SessionId, SessionRecord,
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
@@ -109,13 +109,8 @@ impl SessionAccess {
             .await
     }
 
-    pub async fn configure(
-        &self,
-        target: ProcInstance,
-        work: WorkMode,
-        access: AccessMode,
-    ) -> Result<()> {
-        self.call(move |client| async move { Ok(client.configure(target, work, access).await?) })
+    pub async fn configure(&self, target: ProcInstance, access: AccessMode) -> Result<()> {
+        self.call(move |client| async move { Ok(client.configure(target, access).await?) })
             .await
     }
 

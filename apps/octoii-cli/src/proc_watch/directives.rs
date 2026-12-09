@@ -228,7 +228,6 @@ mod tests {
             provider_binding: None,
             account_source: Default::default(),
             access_mode: Default::default(),
-            work_mode: Default::default(),
             state,
             cwd_hint: String::new(),
             created_ms: 0,

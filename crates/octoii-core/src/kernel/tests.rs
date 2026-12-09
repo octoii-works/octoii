@@ -863,7 +863,7 @@ fn staged_parent_access_change_revalidates_untouched_children() {
     let before = kernel.snapshot();
     let mut transaction = kernel.transaction();
     transaction
-        .configure_builtin(&human, parent, WorkMode::Plan, AccessMode::ReadOnly, NOW)
+        .configure_builtin(&human, parent, AccessMode::ReadOnly, NOW)
         .unwrap();
     assert!(matches!(
         transaction.into_delta(),

@@ -365,7 +365,6 @@ impl Data {
             provider_binding: None,
             account_source: spec.account_source,
             access_mode: spec.access_mode,
-            work_mode: spec.work_mode,
             state: ProcState::Idle,
             cwd_hint: cwd,
             created_ms: self.milliseconds,
@@ -682,16 +681,10 @@ impl AppBackend for FixtureBackend {
         })
     }
 
-    fn configure_proc(
-        &self,
-        target: ProcInstance,
-        work_mode: WorkMode,
-        access_mode: AccessMode,
-    ) -> HostFuture<()> {
+    fn configure_proc(&self, target: ProcInstance, access_mode: AccessMode) -> HostFuture<()> {
         self.live(move |fixture, state| {
             let mut record = state.proc(target)?.clone();
             record.access_mode = access_mode;
-            record.work_mode = work_mode;
             fixture.publish(state, OverviewEvent::ProcUpdated(Box::new(record)));
             Ok(())
         })

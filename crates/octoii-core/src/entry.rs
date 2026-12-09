@@ -50,7 +50,6 @@ pub enum EntryBody {
         detail: String,
     },
     Action(ProcAction),
-    Plan(Vec<PlanStep>),
     Interaction(InteractionPrompt),
     Artifact(ArtifactLink),
     Status(StatusEntry),
@@ -141,12 +140,6 @@ pub enum ExecState {
     Failed,
     Cancelled,
     Unknown,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct PlanStep {
-    pub label: String,
-    pub state: ExecState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

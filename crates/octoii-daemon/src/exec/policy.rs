@@ -7,7 +7,7 @@ use octoii_core::{
     WorkspaceRegistration,
 };
 
-use octoii_core::{AccessMode, WorkMode};
+use octoii_core::AccessMode;
 use octoii_protocol::syscall::{Syscall, SyscallReply};
 
 use crate::kernel_auth::config_policy::ConfigPolicy;
@@ -19,7 +19,6 @@ impl ExecContext {
         &mut self,
         principal: &CallerPrincipal,
         target: ProcInstance,
-        work_mode: WorkMode,
         access_mode: AccessMode,
         now_ms: u64,
     ) -> Result<SyscallReply> {
@@ -33,7 +32,7 @@ impl ExecContext {
         policy.check_access(access_mode)?;
 
         let (_, delta) = self.kernel.stage(|tx| {
-            tx.configure_builtin(principal, target, work_mode, access_mode, now_ms)?;
+            tx.configure_builtin(principal, target, access_mode, now_ms)?;
             Ok(())
         })?;
         if !self.executions.driver(

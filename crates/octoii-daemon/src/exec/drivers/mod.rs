@@ -19,7 +19,7 @@ use std::{sync::Arc, time::Duration};
 use octoii_core::{
     AccessMode, AccountSource, CallerPrincipal, DispatchId, DriverAdmission, DriverCaps,
     DriverKind, FinishedRun, GateError, NoticeKind, ProcEntry, ProcKind, RunId, SkillPrompt,
-    SpawnRequest, WorkMode, WorkspaceRegistration,
+    SpawnRequest, WorkspaceRegistration,
 };
 use tokio::{sync::watch, task::JoinHandle};
 
@@ -168,8 +168,7 @@ pub(crate) fn prepare(
         return Err(GateError::Unauthorized.into());
     }
     if request.kind != ProcKind::Agent
-        || (request.driver != DriverKind::Builtin
-            && (request.access_mode != AccessMode::Full || request.work_mode != WorkMode::Execute))
+        || (request.driver != DriverKind::Builtin && request.access_mode != AccessMode::Full)
         || request.initial_pty_size.is_some()
         || !request.env_overrides.is_empty()
         || (request.driver != DriverKind::Builtin
@@ -207,9 +206,6 @@ pub(crate) fn prepare(
         (DriverKind::Builtin, AccountSource::Default)
             if request.program.is_empty() && request.args.is_empty() =>
         {
-            request
-                .work_mode
-                .validate_builtin_access(request.access_mode)?;
             Ok(Launch::Builtin {
                 models: models.cloned(),
                 default_model,

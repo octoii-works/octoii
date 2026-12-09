@@ -334,7 +334,7 @@ mod tests {
     use bytes::Bytes;
     use octoii_core::{
         AccessMode, AccountSource, DispatchId, DriverKind, EntryBody, EntryId, EntryKey,
-        HostId as ProcHost, MessageRole, ProcId, ProcKind, ProcState, RunId, WorkMode, WorkspaceId,
+        HostId as ProcHost, MessageRole, ProcId, ProcKind, ProcState, RunId, WorkspaceId,
     };
     use octoii_protocol::approval::ApprovalStatus;
     use octoii_storage::{HlcTimestamp, HostId, MemVolumeStore, WriteOp};
@@ -405,7 +405,6 @@ mod tests {
                 provider_binding: None,
                 account_source: AccountSource::Default,
                 access_mode: AccessMode::ReadOnly,
-                work_mode: WorkMode::Execute,
                 state: ProcState::Idle,
                 cwd_hint: String::new(),
                 created_ms: 10,

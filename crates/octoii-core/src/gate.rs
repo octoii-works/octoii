@@ -6,8 +6,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 use crate::secrets::Redacted;
 
 use super::{
-    AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, ProcRef, SessionId, WorkMode,
-    WorkspaceId,
+    AccessMode, Kernel, ProcInstance, ProcKind, ProcRecord, ProcRef, SessionId, WorkspaceId,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Zeroize)]
@@ -174,9 +173,7 @@ impl ProcClaims {
         self.capabilities.retain(|cap| {
             (record.kind == ProcKind::Agent)
                 && (record.budget.max_depth > 0 || *cap != Capability::Spawn)
-                && ((record.access_mode != AccessMode::ReadOnly
-                    && record.work_mode != WorkMode::Plan)
-                    || !cap.is_mutating())
+                && (record.access_mode != AccessMode::ReadOnly || !cap.is_mutating())
         });
     }
 }
@@ -529,7 +526,6 @@ impl Gate {
                 let authority = kernel.policy(actor.instance())?;
                 let protected = kernel.policy(target.instance())?;
                 if target.access_mode > actor.access_mode
-                    || actor.work_mode == WorkMode::Plan && target.work_mode != WorkMode::Plan
                     || !protected.granted_caps.is_subset(&authority.granted_caps)
                 {
                     return Err(GateError::Unauthorized);
@@ -577,8 +573,7 @@ impl Gate {
         capability: Capability,
     ) -> Result<(), GateError> {
         if !claims.capabilities.contains(&capability)
-            || capability.is_mutating()
-                && (actor.access_mode == AccessMode::ReadOnly || actor.work_mode == WorkMode::Plan)
+            || capability.is_mutating() && actor.access_mode == AccessMode::ReadOnly
         {
             return Err(GateError::Unauthorized);
         }

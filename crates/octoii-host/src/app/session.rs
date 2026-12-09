@@ -85,7 +85,6 @@ impl SessionSnapshot {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ActionDockSnapshot {
-    pub sticky_plan: Option<PlanSummary>,
     pub child_approvals: Vec<ChildApprovalItem>,
     pub prompts: Vec<DockPrompt>,
     pub read_only_subproc: Option<SubProcBarInfo>,
@@ -95,13 +94,6 @@ impl ActionDockSnapshot {
     pub fn page(&self, index: usize) -> Option<&DockPrompt> {
         self.prompts.get(index)
     }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PlanSummary {
-    pub current: Option<String>,
-    pub completed: usize,
-    pub total: usize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -140,30 +132,13 @@ pub fn project_action_dock(
     timeline: Option<&TimelineSnapshot>,
     requires_biometrics: bool,
 ) -> ActionDockSnapshot {
-    use octoii_core::ExecState;
     let focused = session
         .procs
         .iter()
         .find(|row| Some(row.instance()) == focus);
     let timeline =
         timeline.filter(|timeline| focused.is_some_and(|row| row.instance() == timeline.target));
-    let mut dock = ActionDockSnapshot {
-        sticky_plan: timeline
-            .and_then(|timeline| timeline.latest_plan.as_ref())
-            .map(|steps| PlanSummary {
-                current: steps
-                    .iter()
-                    .find(|step| step.state == ExecState::Running)
-                    .or_else(|| steps.iter().find(|step| step.state == ExecState::Pending))
-                    .map(|step| step.label.clone()),
-                completed: steps
-                    .iter()
-                    .filter(|step| step.state == ExecState::Completed)
-                    .count(),
-                total: steps.len(),
-            }),
-        ..ActionDockSnapshot::default()
-    };
+    let mut dock = ActionDockSnapshot::default();
     for record in &session.procs {
         let ProcState::Blocked { reason, summary } = &record.state else {
             continue;

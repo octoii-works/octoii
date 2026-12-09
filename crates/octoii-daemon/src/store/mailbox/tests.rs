@@ -1,5 +1,5 @@
 use super::*;
-use octoii_core::{AccessMode, AccountSource, ProcKind, ProcState, WorkMode, WorkspaceId};
+use octoii_core::{AccessMode, AccountSource, ProcKind, ProcState, WorkspaceId};
 use octoii_storage::{WorktreeIdentity, WorktreeLeaseState};
 
 const SESSION: SessionId = SessionId([10; 16]);
@@ -90,7 +90,6 @@ async fn exact_reservation_consumes_mail_and_restart_reconciles_without_requeue(
         provider_binding: None,
         account_source: AccountSource::Default,
         access_mode: AccessMode::Ask,
-        work_mode: WorkMode::Execute,
         state: ProcState::Idle,
         cwd_hint: String::new(),
         created_ms: 1,

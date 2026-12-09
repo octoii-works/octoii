@@ -28,7 +28,7 @@ use {
     },
     octoii_core::{
         AccessMode, Capability, ContextMode, DirectProvider, DriverRequirements, EntryBody,
-        EntryPosition, EntryProjection, NoticeKind, ProcEntry, WorkMode,
+        EntryPosition, EntryProjection, NoticeKind, ProcEntry,
     },
     octoii_protocol::syscall::EntryPage,
 };
@@ -1310,8 +1310,7 @@ fn composer_attachments_require_host_authority_and_dispatch_exact_session_artifa
         );
         let session = workspace_session(&runtime, workspace.path()).await;
         let other_session = workspace_session(&runtime, workspace.path()).await;
-        let target =
-            spawn_builtin(&runtime, session, WorkMode::Execute, AccessMode::Ask, &[]).await;
+        let target = spawn_builtin(&runtime, session, AccessMode::Ask, &[]).await;
         let instance = proc_record(&runtime, &target).await.instance();
         let image = b"\x89PNG\r\n\x1a\n";
         let text = b"nonpublic fixture text";
@@ -1577,12 +1576,11 @@ async fn builtin_round_trip() {
     let first = spawn_builtin(
         &runtime,
         session,
-        WorkMode::Execute,
         AccessMode::Ask,
         &[Capability::Spawn, Capability::SendInput],
     )
     .await;
-    let sibling = spawn_builtin(&runtime, session, WorkMode::Plan, AccessMode::ReadOnly, &[]).await;
+    let sibling = spawn_builtin(&runtime, session, AccessMode::ReadOnly, &[]).await;
     let first_record = proc_record(&runtime, &first).await;
     let first_instance = first_record.instance();
     let listener = tokio::net::UnixListener::bind(&runtime.socket).unwrap();
@@ -1651,10 +1649,7 @@ async fn builtin_round_trip() {
         Err(DaemonError::Gate(GateError::InvalidRequest(_)))
     ));
     let sibling_record = proc_record(&runtime, &sibling).await;
-    assert_eq!(
-        (sibling_record.work_mode, sibling_record.access_mode),
-        (WorkMode::Plan, AccessMode::ReadOnly)
-    );
+    assert_eq!(sibling_record.access_mode, AccessMode::ReadOnly);
     let stale = ProcInstance {
         instance_gen: first_instance.instance_gen + 1,
         ..first_instance
@@ -1699,31 +1694,26 @@ async fn builtin_round_trip() {
                 &human,
                 Syscall::ConfigureExact {
                     target: stale,
-                    work_mode: first_record.work_mode,
                     access_mode: AccessMode::Full,
                 }
             )
             .await,
         Err(DaemonError::Gate(GateError::StaleInstance))
     ));
-    let configure = |work_mode, access_mode| Syscall::ConfigureExact {
+    let configure = |access_mode| Syscall::ConfigureExact {
         target: first_instance,
-        work_mode,
         access_mode,
     };
     assert_eq!(
-        call(&runtime, configure(WorkMode::Plan, AccessMode::ReadOnly)).await,
+        call(&runtime, configure(AccessMode::ReadOnly)).await,
         SyscallReply::Ack
     );
     {
         let now = runtime.now();
         let state = runtime.state.clone();
         let stored = state.store.load_kernel(state.kernel.host()).await.unwrap();
-        let plan = stored.proc(first_instance).unwrap();
-        assert_eq!(
-            (plan.work_mode, plan.access_mode),
-            (WorkMode::Plan, AccessMode::ReadOnly)
-        );
+        let read_only = stored.proc(first_instance).unwrap();
+        assert_eq!(read_only.access_mode, AccessMode::ReadOnly);
         assert_eq!(
             stored.policy(first_instance).unwrap().clone(),
             state.kernel.policy(first_instance).unwrap()
@@ -1769,9 +1759,7 @@ async fn builtin_round_trip() {
         Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
     assert!(matches!(
-        runtime
-            .call(&human, configure(WorkMode::Execute, AccessMode::Full))
-            .await,
+        runtime.call(&human, configure(AccessMode::Full)).await,
         Err(DaemonError::Gate(GateError::InvalidTransition))
     ));
     let (mut projection, mut committed) =
@@ -1793,17 +1781,13 @@ async fn builtin_round_trip() {
         Some((PROMPT_TOKENS * 100 / context_length).min(100) as u8)
     );
     assert_eq!(
-        call(&runtime, configure(WorkMode::Execute, AccessMode::Full)).await,
+        call(&runtime, configure(AccessMode::Full)).await,
         SyscallReply::Ack
     );
     let first_record = proc_record(&runtime, &first).await;
     assert_eq!(
-        (
-            first_record.instance(),
-            first_record.work_mode,
-            first_record.access_mode
-        ),
-        (first_instance, WorkMode::Execute, AccessMode::Full)
+        (first_record.instance(), first_record.access_mode),
+        (first_instance, AccessMode::Full)
     );
     let page = read_entries(&runtime, &first, None).await;
     committed
@@ -2088,7 +2072,6 @@ fn proc_client(runtime: &ProcManager, target: ProcInstance) -> OctoiiClient {
 async fn spawn_builtin(
     runtime: &ProcManager,
     session: SessionId,
-    work_mode: WorkMode,
     access_mode: AccessMode,
     grants: &[Capability],
 ) -> ProcRef {
@@ -2099,7 +2082,6 @@ async fn spawn_builtin(
             spec: SpawnRequest {
                 kind: ProcKind::Agent,
                 driver: DriverKind::Builtin,
-                work_mode,
                 access_mode,
                 granted_caps: grants.iter().copied().collect(),
                 requirements: DriverRequirements {

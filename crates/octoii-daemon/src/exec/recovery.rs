@@ -252,7 +252,6 @@ impl ExecContext {
             kind: ProcKind::Agent,
             driver: DriverKind::Builtin,
             access_mode: record.access_mode,
-            work_mode: record.work_mode,
             requirements: self.kernel.policy(instance)?.requirements,
             ..SpawnRequest::default()
         };

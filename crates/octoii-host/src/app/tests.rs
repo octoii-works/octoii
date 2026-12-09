@@ -158,7 +158,7 @@ async fn pooled_parallel_handles_keep_one_subscription_until_the_last_reference(
         && Arc::ptr_eq(t, timeline)
         && Arc::ptr_eq(p, terminal)));
     changed(session.subscribe(), |state| state.health.is_some()).await;
-    changed(timeline.subscribe(), |state| state.latest_plan.is_some()).await;
+    changed(timeline.subscribe(), |state| !state.turns.is_empty()).await;
     changed(terminal.subscribe(), |state| {
         *state != crate::terminal::TerminalSnapshot::NeedsRejoin
     })
@@ -221,12 +221,8 @@ async fn session_dock_binds_actions_and_reads_delivery_on_demand() {
     let main = app.session(Id::WORKING);
     let timeline = app.timeline(Id::MAIN_PROC);
     changed(main.subscribe(), |state| state.procs.len() == 2).await;
-    changed(timeline.subscribe(), |state| state.latest_plan.is_some()).await;
+    changed(timeline.subscribe(), |state| !state.turns.is_empty()).await;
     let dock = main.action_dock(Some(Id::MAIN_PROC), Some(&timeline.latest()));
-    assert_eq!(
-        dock.sticky_plan.unwrap().current.as_deref(),
-        Some("Run focused tests")
-    );
     assert_eq!(dock.child_approvals[0].target, Id::CHILD_PROC);
     let state = main.subscribe();
     let tree = state.borrow().proc_tree();

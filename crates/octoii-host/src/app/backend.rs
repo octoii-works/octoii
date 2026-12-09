@@ -5,7 +5,7 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use futures_util::Stream;
 use octoii_core::{
     AccessMode, ArtifactPointer, Cascade, DispatchId, Preferences, ProcInstance, ProcRecord,
-    ProcRef, PtySize, SendReceipt, SessionId, SessionRecord, SpawnRequest, TerminalKey, WorkMode,
+    ProcRef, PtySize, SendReceipt, SessionId, SessionRecord, SpawnRequest, TerminalKey,
     WorkspaceId,
 };
 use octoii_protocol::{
@@ -96,12 +96,7 @@ pub trait AppBackend: Send + Sync + 'static {
         title: String,
         spec: SpawnRequest,
     ) -> HostFuture<SessionRecord>;
-    fn configure_proc(
-        &self,
-        target: ProcInstance,
-        work: WorkMode,
-        access: AccessMode,
-    ) -> HostFuture<()>;
+    fn configure_proc(&self, target: ProcInstance, access: AccessMode) -> HostFuture<()>;
     fn proc_model(
         &self,
         target: ProcInstance,

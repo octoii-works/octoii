@@ -531,7 +531,6 @@ mod tests {
             provider_binding: None,
             account_source: Default::default(),
             access_mode: Default::default(),
-            work_mode: Default::default(),
             state: ProcState::Starting,
             cwd_hint: source.root.to_string_lossy().into_owned(),
             created_ms: 1,

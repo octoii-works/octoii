@@ -8,8 +8,8 @@ use std::{
 use futures_util::StreamExt;
 use octoii_core::{
     AccessMode, ArtifactLink, DispatchId, EntryBody, EntryKey, ExecState, InspectOp,
-    InteractionPrompt, MessageRole, NoticeKind, PlanStep, ProcAction, ProcEntry, ProcInstance,
-    RunId, StatusEntry, WorkMode, command_output_tail,
+    InteractionPrompt, MessageRole, NoticeKind, ProcAction, ProcEntry, ProcInstance, RunId,
+    StatusEntry, command_output_tail,
 };
 use octoii_protocol::{
     attachments::ComposerAttachment,
@@ -37,7 +37,6 @@ pub struct TimelineSnapshot {
     pub has_older_entries: bool,
     pub turns: Vec<TimelineTurn>,
     pub queued_offline: Vec<QueuedOfflineItem>,
-    pub latest_plan: Option<Vec<PlanStep>>,
     pub interactions: Vec<InteractionPrompt>,
     pub last_committed_seq: Option<u64>,
 }
@@ -158,7 +157,7 @@ impl State {
 
     fn snapshot(&self) -> TimelineSnapshot {
         let view = self.live.latest();
-        let (turns, latest_plan, interactions) = fold(
+        let (turns, interactions) = fold(
             self.older
                 .values()
                 .chain(view.committed.iter().map(|(_, item)| item)),
@@ -172,7 +171,6 @@ impl State {
             has_older_entries: !self.no_older && self.first_seq().is_some_and(|seq| seq > 1),
             turns,
             queued_offline: self.queued.clone(),
-            latest_plan,
             interactions,
             last_committed_seq: view.after,
         }
@@ -335,8 +333,8 @@ impl ProcTimelineHandle {
         self.backend.cancel_turn(self.target, dispatch).await
     }
 
-    pub async fn configure(&self, work: WorkMode, access: AccessMode) -> Result<()> {
-        self.backend.configure_proc(self.target, work, access).await
+    pub async fn configure(&self, access: AccessMode) -> Result<()> {
+        self.backend.configure_proc(self.target, access).await
     }
 
     pub async fn model(&self, selection: Option<ModelSelection>) -> Result<Option<ModelInfo>> {
@@ -512,11 +510,7 @@ fn append_message(text: &mut String, next: &str) {
     text.push_str(next);
 }
 
-type FoldView = (
-    Vec<TimelineTurn>,
-    Option<Vec<PlanStep>>,
-    Vec<InteractionPrompt>,
-);
+type FoldView = (Vec<TimelineTurn>, Vec<InteractionPrompt>);
 
 fn fold<'a>(
     committed: impl IntoIterator<Item = &'a ProcEntry>,
@@ -539,7 +533,6 @@ fn fold<'a>(
         .collect();
     let mut indices = BTreeMap::new();
     let mut turns = Vec::new();
-    let mut plan = None;
     let mut interactions = Vec::new();
     let mut seen = BTreeSet::new();
     for item in committed.into_iter().chain(
@@ -553,9 +546,6 @@ fn fold<'a>(
             turns.len() - 1
         });
         turns[index].apply(item);
-        if let EntryBody::Plan(steps) = &item.body {
-            plan = (!steps.is_empty()).then(|| steps.clone());
-        }
         if let EntryBody::Interaction(prompt) = &item.body
             && active.as_ref().is_none_or(|active| active == &key)
             && seen.insert(&prompt.request_id)
@@ -572,7 +562,7 @@ fn fold<'a>(
         .into_iter()
         .map(|turn| turn.finish(active.clone()))
         .collect();
-    (turns, plan, interactions)
+    (turns, interactions)
 }
 
 fn step(body: &EntryBody) -> Option<TimelineStep> {

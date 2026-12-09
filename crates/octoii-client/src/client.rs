@@ -4,7 +4,7 @@ use std::{io, path::PathBuf, time::Duration};
 
 use octoii_core::{
     AccessMode, DispatchId, ProcInstance, ProcTarget, PtySize, SendReceipt, SessionId,
-    TerminalActivityFrame, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole, WorkMode,
+    TerminalActivityFrame, TerminalAttachment, TerminalFrame, TerminalKey, TerminalRole,
     WorkspaceId, WorkspaceRegistration,
 };
 use octoii_protocol::{
@@ -243,12 +243,10 @@ impl OctoiiClient {
     pub async fn configure(
         &self,
         target: ProcInstance,
-        work_mode: WorkMode,
         access_mode: AccessMode,
     ) -> Result<(), RpcClientError> {
         self.acknowledge(Syscall::ConfigureExact {
             target,
-            work_mode,
             access_mode,
         })
         .await

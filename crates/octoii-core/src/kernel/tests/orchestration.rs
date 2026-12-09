@@ -174,9 +174,7 @@ fn cascade_rejects_an_operator_elevated_grandchild_before_staging_any_stop() {
         .mutate(|tx| tx.transition(elevated, ProcState::Idle, NOW))
         .unwrap();
     kernel
-        .mutate(|tx| {
-            tx.configure_builtin(&human, elevated, WorkMode::Execute, AccessMode::Full, NOW)
-        })
+        .mutate(|tx| tx.configure_builtin(&human, elevated, AccessMode::Full, NOW))
         .unwrap();
     let mut kernel = Kernel::rehydrate(kernel.snapshot()).unwrap();
     let before = kernel.snapshot();

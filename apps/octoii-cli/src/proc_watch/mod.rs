@@ -411,7 +411,7 @@ mod tests {
     async fn follows_live_updates_and_replays_committed_items_after_lag() {
         use octoii_core::{
             AccessMode, AccountSource, EntryPatch, HostId, ProcId, ProcKind, ProcRecord, ProcState,
-            SessionId, WorkMode,
+            SessionId,
         };
         use {
             octoii_client::transport::{read_frame, write_frame},
@@ -438,7 +438,6 @@ mod tests {
             provider_binding: None,
             account_source: AccountSource::Default,
             access_mode: AccessMode::Ask,
-            work_mode: WorkMode::Execute,
             state: ProcState::Idle,
             cwd_hint: String::new(),
             created_ms: 1,

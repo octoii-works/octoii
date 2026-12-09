@@ -1636,7 +1636,7 @@ async fn run_orchestration_tool(
 
 #[test]
 fn typed_orchestration_charges_the_tree_and_cannot_stop_an_elevated_child() {
-    use octoii_core::{BlockReason, Capability, ProcBudget, WorkMode};
+    use octoii_core::{BlockReason, Capability, ProcBudget};
     use octoii_protocol::orchestration::{ProcSpawnReply, ProcStopReply};
     use serde_json::json;
 
@@ -1771,7 +1771,6 @@ fn typed_orchestration_charges_the_tree_and_cannot_stop_an_elevated_child() {
             &runtime,
             Syscall::ConfigureExact {
                 target: first.instance,
-                work_mode: WorkMode::Execute,
                 access_mode: AccessMode::Full,
             },
         )

@@ -195,10 +195,9 @@ impl ExecContext {
             }
             Syscall::ConfigureExact {
                 target,
-                work_mode,
                 access_mode,
             } => {
-                self.configure_with_policy(principal, target, work_mode, access_mode, now_ms)
+                self.configure_with_policy(principal, target, access_mode, now_ms)
                     .await
             }
             Syscall::RequestApproval {

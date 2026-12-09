@@ -429,7 +429,7 @@ mod tests {
 
     use super::*;
     use crate::{Cli, Command};
-    use octoii_core::{AccessMode, Capability, ProcIsolation, ProcKind, SkillPrompt, WorkMode};
+    use octoii_core::{Capability, ProcIsolation, ProcKind, SkillPrompt};
 
     #[test]
     fn spawn_preserves_program_arguments_and_explicit_agent_grants() {
@@ -469,52 +469,6 @@ mod tests {
         assert!(spec.granted_caps.contains(&Capability::Spawn));
         assert!(spec.granted_caps.contains(&Capability::WriteArtifact));
         assert_eq!(spec.skill_prompt, SkillPrompt::Disabled);
-    }
-
-    #[test]
-    fn plan_launch_requests_read_only_builtin() {
-        let session = SessionId([9; 16]).to_string();
-        let cli = Cli::try_parse_from([
-            "octoii",
-            "proc",
-            "spawn",
-            "--session",
-            &session,
-            "--kind",
-            "agent",
-            "--builtin",
-            "--plan",
-        ])
-        .unwrap();
-        let Command::Proc(ProcArgs {
-            command: ProcCommand::Spawn(args),
-        }) = cli.command
-        else {
-            panic!("expected proc spawn");
-        };
-        let Syscall::Spawn { spec, .. } = args.into_syscall().unwrap() else {
-            panic!("expected spawn syscall");
-        };
-        assert_eq!(spec.driver, DriverKind::Builtin);
-        assert_eq!(
-            (spec.work_mode, spec.access_mode),
-            (WorkMode::Plan, AccessMode::ReadOnly)
-        );
-        assert!(
-            Cli::try_parse_from([
-                "octoii",
-                "proc",
-                "spawn",
-                "--session",
-                &session,
-                "--kind",
-                "agent",
-                "--plan",
-                "--",
-                "/bin/sh",
-            ])
-            .is_err()
-        );
     }
 
     #[test]

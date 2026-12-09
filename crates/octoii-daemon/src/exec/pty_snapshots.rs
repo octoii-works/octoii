@@ -2,7 +2,7 @@ use octoii_core::{
     secrets::Redacted,
     {
         AccessMode, AgentProfile, DriverKind, GateError, ProcKind, PtySnapshot, SkillPrompt,
-        SpawnRequest, WorkMode,
+        SpawnRequest,
     },
 };
 use octoii_term::{ScreenBoundary, TermSpawnSpec, vt::ProgramState};
@@ -19,7 +19,6 @@ pub(super) fn authorize(
     if request.kind != ProcKind::Agent
         || !matches!(request.driver, DriverKind::Pty { .. })
         || request.access_mode == AccessMode::ReadOnly
-        || request.work_mode == WorkMode::Plan
         || !request.granted_caps.is_empty()
         || profile.is_some_and(|profile| !profile.allows_snapshot_sync(true))
     {

@@ -7,7 +7,7 @@ use octoii_core::{
     ProcEntry, ProcHost, ProcId, ProcInstance, ProcIsolation, ProcRecord, ProcRef, ProcTarget,
     ProcWait, PtyRead, PtySize, PtySnapshotPage, PtySnapshotReceipt, SendReceipt, SessionId,
     SessionRecord, SpawnRequest, TerminalAttachment, TerminalAttachmentId, TerminalKey, WaitMode,
-    WorkMode, WorkspaceId, WorkspaceRegistration,
+    WorkspaceId, WorkspaceRegistration,
 };
 use serde::{Deserialize, Serialize};
 
@@ -243,7 +243,6 @@ pub enum Syscall {
     /// Request a mode from the live driver of one exact Proc instance.
     ConfigureExact {
         target: ProcInstance,
-        work_mode: WorkMode,
         access_mode: AccessMode,
     },
     InspectModel {

@@ -16,8 +16,8 @@ use super::{
     AccessMode, CallerPrincipal, Capability, Cascade, DriverAdmission, DriverCaps, DriverKind,
     DriverRequirements, ExecutorEntrance, Gate, GateError, HostId, Operation, ProcBudget,
     ProcClaims, ProcHost, ProcId, ProcInstance, ProcIsolation, ProcKind, ProcRecord, ProcRef,
-    ProcSpawnSpec, ProcState, SessionAddr, SessionId, SessionRecord, SpawnRequest, WorkMode,
-    WorkspaceId, WorkspaceRegistration,
+    ProcSpawnSpec, ProcState, SessionAddr, SessionId, SessionRecord, SpawnRequest, WorkspaceId,
+    WorkspaceRegistration,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -373,9 +373,6 @@ impl Kernel {
             if request.access_mode > parent.access_mode {
                 return Err(GateError::AccessEscalation);
             }
-            if parent.work_mode == WorkMode::Plan && request.work_mode != WorkMode::Plan {
-                return Err(GateError::AccessEscalation);
-            }
             self.delegated_budget(parent, &requested)?
         } else {
             requested
@@ -459,7 +456,6 @@ impl Kernel {
                 }),
             account_source: request.account_source.clone(),
             access_mode: request.access_mode,
-            work_mode: request.work_mode,
             state: ProcState::Starting,
             cwd_hint: workspace.root.to_string_lossy().into_owned(),
             created_ms: now_ms,
@@ -758,7 +754,6 @@ impl Kernel {
             // evidence, or cwd does not invalidate any descendant's grant.
             if change.before.as_ref().is_some_and(|before| {
                 before.record.access_mode != row.access_mode
-                    || before.record.work_mode != row.work_mode
                     || before.record.budget != row.budget
                     || before.policy.granted_caps != after.policy.granted_caps
             }) {
@@ -840,11 +835,7 @@ impl Kernel {
             || policy.operator_configured
                 && (record.host != self.host
                     || record.kind != ProcKind::Agent
-                    || record.driver != DriverKind::Builtin
-                    || record
-                        .work_mode
-                        .validate_builtin_access(record.access_mode)
-                        .is_err())
+                    || record.driver != DriverKind::Builtin)
             || policy.verified_caps.is_some_and(|caps| {
                 !caps.blocks_native_subagents
                     && (policy.requirements.blocks_native_subagents
@@ -898,9 +889,7 @@ impl Kernel {
                 || self
                     .session(parent.session_id)
                     .is_none_or(|session| session.workspace != registered.id)
-                || !policy.operator_configured
-                    && (parent.access_mode < record.access_mode
-                        || parent.work_mode == WorkMode::Plan && record.work_mode != WorkMode::Plan)
+                || !policy.operator_configured && parent.access_mode < record.access_mode
             {
                 return Err(invalid_snapshot("invalid process delegation"));
             }
@@ -934,11 +923,6 @@ struct PendingSpawn {
 }
 
 fn validate_spawn(request: &SpawnRequest) -> Result<(), GateError> {
-    if request.driver == DriverKind::Builtin {
-        request
-            .work_mode
-            .validate_builtin_access(request.access_mode)?;
-    }
     if request
         .name
         .as_deref()

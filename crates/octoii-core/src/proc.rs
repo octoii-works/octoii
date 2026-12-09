@@ -109,24 +109,6 @@ pub enum AccessMode {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum WorkMode {
-    #[default]
-    Execute,
-    Plan,
-}
-
-impl WorkMode {
-    pub fn validate_builtin_access(self, access: AccessMode) -> Result<(), GateError> {
-        if self == Self::Plan && access != AccessMode::ReadOnly {
-            return Err(GateError::InvalidRequest(
-                "Builtin Plan requires read-only access".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum AccountSource {
     #[default]
@@ -286,7 +268,6 @@ pub struct ProcRecord {
     pub provider_binding: Option<ProviderBinding>,
     pub account_source: AccountSource,
     pub access_mode: AccessMode,
-    pub work_mode: WorkMode,
     pub state: ProcState,
     pub cwd_hint: String,
     pub created_ms: u64,
@@ -351,7 +332,6 @@ pub struct SpawnRequest {
     pub context: ContextMode,
     pub account_source: AccountSource,
     pub access_mode: AccessMode,
-    pub work_mode: WorkMode,
     pub requirements: DriverRequirements,
     pub initial_input: Option<String>,
     pub initial_pty_size: Option<PtySize>,

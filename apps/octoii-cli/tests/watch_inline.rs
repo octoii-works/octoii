@@ -16,7 +16,7 @@ use {
 use {
     octoii_core::{
         AccessMode, DriverKind, EntryBody, EntryId, EntryKey, HostId, MessageRole, ProcEntry,
-        ProcId, ProcKind, ProcRecord, ProcState, ProcWait, RunId, SendReceipt, SessionId, WorkMode,
+        ProcId, ProcKind, ProcRecord, ProcState, ProcWait, RunId, SendReceipt, SessionId,
     },
     octoii_protocol::syscall::{Syscall, SyscallReply},
 };
@@ -43,7 +43,6 @@ fn fixture_proc(state: ProcState) -> ProcRecord {
         provider_binding: None,
         account_source: Default::default(),
         access_mode: AccessMode::Full,
-        work_mode: WorkMode::Execute,
         state,
         cwd_hint: String::new(),
         created_ms: 1,

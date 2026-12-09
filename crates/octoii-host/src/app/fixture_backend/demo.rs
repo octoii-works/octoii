@@ -41,6 +41,55 @@ const fn instance(id: u8) -> ProcInstance {
 
 const PATCH: &str = "diff --git a/app.rs b/app.rs\n--- a/app.rs\n+++ b/app.rs\n@@ -1,2 +1,3 @@\n fn main() {\n-    start();\n+    check();\n+    start();\n";
 
+const RICH_WORKING_MARKDOWN: &str = "\
+## Launch Sequence Audit
+
+The launch path is now isolated behind a pure `BootConfig` boundary so cold-start checks run deterministically without spawning a live socket or touching the system keychain.
+
+### Key Improvements
+
+1. **Separated config validation** from daemon transport startup in `crates/octoii-host/src/boot.rs`.
+2. **Removed ambient clock reads** — boot timestamps now flow through the injected `Clock` trait.
+
+```rust
+pub async fn prepare_launch(cfg: &BootConfig, clock: &dyn Clock) -> Result<LaunchLease, BootError> {
+    cfg.validate()?;
+    let started_at = clock.now_ms();
+    let lease = cfg.backend.acquire_writer_lease(started_at).await?;
+    Ok(LaunchLease { lease, started_at })
+}
+```
+
+| Stage | Before | After | Status |
+| :--- | ---: | ---: | :--- |
+| Config decode | 18.4 ms | 2.1 ms | Verified |
+| Lease handshake | 64.0 ms | 19.3 ms | Verified |
+| First timeline frame | 112.5 ms | 38.0 ms | Checking |
+
+> **Note:** Keychain prompts remain strictly opt-in on macOS and are skipped automatically when `--fixture` or an isolated `--data-dir` profile is active.
+
+### Remaining Checks
+
+- Confirm `Verifier` approves the staging manifest diff before merging.
+- Re-run `cargo test -p octoii-host --locked` under `--all-features`.";
+
+const RICH_DELIVERY_MARKDOWN: &str = "\
+## Startup Pre-Flight Check Added
+
+Added a fast `check()` guard right before `start()` in `app.rs` so invalid profiles fail closed before allocating background workers.
+
+### Summary of Changes
+
+- Guarded `main()` entry with `check()` prior to `start()`.
+- Preserved zero-allocation happy path when workspace policy is already verified.
+- Verified with unit & integration tests (`+2 −1` in `app.rs`).
+
+```sh
+cargo test -p octoii-host -p octoii-ui --locked
+```
+
+> Ready to review and apply whenever you want to merge the worktree patch.";
+
 pub(super) fn populate(fixture: &FixtureBackend) {
     let mut state = fixture.0.state.lock().expect("fixture state");
     state.view.local_host = Some(DemoIds::STUDIO);
@@ -177,7 +226,6 @@ pub(super) fn populate(fixture: &FixtureBackend) {
             provider_binding: None,
             account_source: AccountSource::Default,
             access_mode: AccessMode::Ask,
-            work_mode: WorkMode::Execute,
             state: ProcState::Running,
             cwd_hint,
             created_ms: 1_000,
@@ -281,23 +329,6 @@ pub(super) fn populate(fixture: &FixtureBackend) {
     tape.active(Some(DemoIds::TURN));
     for (key, body) in [
         (
-            "plan",
-            EntryBody::Plan(vec![
-                PlanStep {
-                    label: "Inspect startup".into(),
-                    state: ExecState::Completed,
-                },
-                PlanStep {
-                    label: "Run focused tests".into(),
-                    state: ExecState::Running,
-                },
-                PlanStep {
-                    label: "Write summary".into(),
-                    state: ExecState::Pending,
-                },
-            ]),
-        ),
-        (
             "delegate",
             EntryBody::Status(StatusEntry::SubProc {
                 instance: DemoIds::CHILD_PROC,
@@ -308,7 +339,7 @@ pub(super) fn populate(fixture: &FixtureBackend) {
             "answer",
             EntryBody::Message {
                 role: MessageRole::Assistant,
-                markdown: "The launch path is isolated. I’m checking ".into(),
+                markdown: RICH_WORKING_MARKDOWN.into(),
                 attachments: vec![],
             },
         ),
@@ -379,7 +410,7 @@ pub(super) fn populate(fixture: &FixtureBackend) {
         19_000,
         EntryBody::Message {
             role: MessageRole::Assistant,
-            markdown: "The change is ready to review.".into(),
+            markdown: RICH_DELIVERY_MARKDOWN.into(),
             attachments: vec![],
         },
     ));

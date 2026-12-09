@@ -6,7 +6,7 @@ use std::{
 
 use octoii_core::{
     DirectProvider, EntryBody, EntryId, ExecState, FileEdit, FilePatch, FinishedRun, InspectOp,
-    InteractionKind, InteractionPrompt, MessageRole, NoticeKind, PlanStep, ProcAction, RunBuffer,
+    InteractionKind, InteractionPrompt, MessageRole, NoticeKind, ProcAction, RunBuffer,
     StatusEntry, TextKind,
 };
 use octoii_harness_claude::ClaudeAdapter;
@@ -335,13 +335,7 @@ fn project(
                 EntryBody::Action(step.clone()),
             )
         }
-        TurnEventKind::StepList {
-            request_id,
-            payload,
-        } => (
-            format!("plan/{request_id}"),
-            EntryBody::Plan(plan(&payload)),
-        ),
+        TurnEventKind::StepList { .. } => return Ok(None),
         TurnEventKind::Exploration { .. } => {
             // No kernel Proc identity accompanies provider-native delegation.
             return Ok(Some(NoticeKind::NeedsHandoff));
@@ -536,24 +530,6 @@ fn edits(input: &Value) -> Vec<FileEdit> {
             file(path, patch)
         })
         .into_iter()
-        .collect()
-}
-
-fn plan(payload: &Value) -> Vec<PlanStep> {
-    payload["plan"]
-        .as_array()
-        .or_else(|| payload["todos"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            Some(PlanStep {
-                label: entry["step"]
-                    .as_str()
-                    .or_else(|| entry["content"].as_str())?
-                    .into(),
-                state: state(entry["status"].as_str()?),
-            })
-        })
         .collect()
 }
 

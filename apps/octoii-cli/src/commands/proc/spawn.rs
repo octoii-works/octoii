@@ -4,7 +4,7 @@ use clap::{Args, ValueEnum};
 use octoii_core::{
     AccessMode, AccountSource, Capability, ContextMode, DirectProvider, DriverKind,
     DriverRequirements, GateError, ProcBudget, ProcHost, ProcIsolation, ProcKind, ProcRef, PtySize,
-    SessionId, SkillPrompt, SpawnRequest, WorkMode,
+    SessionId, SkillPrompt, SpawnRequest,
 };
 use octoii_protocol::syscall::Syscall;
 
@@ -62,9 +62,6 @@ pub(super) struct SpawnArgs {
     pub(super) json: bool,
     #[arg(long, value_enum)]
     access: Option<SpawnAccess>,
-    /// Start Builtin in read-only Plan mode.
-    #[arg(long, requires = "builtin", conflicts_with_all = ["access", "command"])]
-    plan: bool,
     /// Require the driver to enforce the native-subagent boundary.
     #[arg(long)]
     block_native_subagents: bool,
@@ -164,7 +161,6 @@ impl SpawnArgs {
             pty,
             json: _,
             access,
-            plan,
             block_native_subagents,
             precise_subagent_budget,
             grant_spawn,
@@ -250,13 +246,6 @@ impl SpawnArgs {
             (SpawnKind::Command, false) => ProcKind::Command,
             _ => ProcKind::Agent,
         };
-        if plan && (!builtin || !command.is_empty()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Plan mode requires --builtin without a program",
-            )
-            .into());
-        }
         if kind == ProcKind::Command
             && (profile.is_some()
                 || acp
@@ -276,12 +265,11 @@ impl SpawnArgs {
             )
             .into());
         }
-        let (work_mode, access_mode) = match (plan, access.unwrap_or(SpawnAccess::Ask)) {
-            (true, _) => (WorkMode::Plan, AccessMode::ReadOnly),
-            (false, SpawnAccess::ReadOnly) => (WorkMode::Execute, AccessMode::ReadOnly),
-            (false, SpawnAccess::Ask) => (WorkMode::Execute, AccessMode::Ask),
-            (false, SpawnAccess::Auto) => (WorkMode::Execute, AccessMode::Auto),
-            (false, SpawnAccess::Full) => (WorkMode::Execute, AccessMode::Full),
+        let access_mode = match access.unwrap_or(SpawnAccess::Ask) {
+            SpawnAccess::ReadOnly => AccessMode::ReadOnly,
+            SpawnAccess::Ask => AccessMode::Ask,
+            SpawnAccess::Auto => AccessMode::Auto,
+            SpawnAccess::Full => AccessMode::Full,
         };
         let mut command = command.into_iter();
         let program = command.next().unwrap_or_default();
@@ -311,7 +299,6 @@ impl SpawnArgs {
             budget,
             isolation,
             context,
-            work_mode,
             access_mode,
             driver,
             profile,

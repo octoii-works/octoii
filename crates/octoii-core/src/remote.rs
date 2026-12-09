@@ -1,4 +1,4 @@
-use super::{AccessMode, Gate, GateError, ProcKind, ProcRecord, ProcState, WorkMode};
+use super::{AccessMode, Gate, GateError, ProcKind, ProcRecord, ProcState};
 
 impl Gate {
     /// Enforce the Proc ceiling after the daemon has authenticated the origin
@@ -8,10 +8,7 @@ impl Gate {
         caller_ceiling: AccessMode,
         starting: bool,
     ) -> Result<(), GateError> {
-        if proc.kind != ProcKind::Command
-            || !proc.driver.is_remote()
-            || proc.work_mode != WorkMode::Execute
-        {
+        if proc.kind != ProcKind::Command || !proc.driver.is_remote() {
             return Err(GateError::Unauthorized);
         }
         // Full authorizes a native command within the executor's workspace policy.
