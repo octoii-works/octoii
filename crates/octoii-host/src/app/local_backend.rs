@@ -532,3 +532,54 @@ impl TerminalControl for LocalTerminalControl {
         Box::pin(async move { control.resize(size).await })
     }
 }
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "os-keychain")))]
+impl LocalDaemonBackend {
+    /// Connect to a running resident with the profile's provisioned operator bearer.
+    pub fn connect_profile(
+        runtime: Arc<HostRuntime>,
+        directory: std::path::PathBuf,
+    ) -> Result<Self> {
+        let client = runtime.handle().block_on(async {
+            // Keychain access may show a system authorization prompt.
+            let profile = timeout(
+                Duration::from_secs(30),
+                tokio::task::spawn_blocking(move || profile_client(&directory)),
+            )
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out reading the profile operator credential",
+                )
+            })?;
+            let client = profile??;
+            client.list_workspaces().await?;
+            Ok::<_, HostError>(client)
+        })?;
+        Ok(Self::new(runtime, client))
+    }
+}
+
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "os-keychain")))]
+fn profile_client(directory: &std::path::Path) -> Result<OctoiiClient> {
+    use octoii_protocol::rpc::{RpcCredential, SOCKET_NAME};
+
+    let directory = directory.canonicalize()?;
+    #[cfg(target_os = "macos")]
+    let bearer = {
+        use octoii_runtime::profile::keychain::{ClientKind, OsCredentialStore};
+        ClientKind::Cli
+            .slot(&directory)
+            .load_32(&OsCredentialStore::selected())?
+    };
+    #[cfg(target_os = "linux")]
+    let bearer = {
+        use octoii_runtime::profile::{CredentialKey, linux::OsCredentialStore};
+        CredentialKey::host(&directory).load_32(&OsCredentialStore::rpc_only())?
+    };
+    Ok(OctoiiClient::new(
+        directory.join(SOCKET_NAME),
+        RpcCredential::Host(bearer),
+    ))
+}

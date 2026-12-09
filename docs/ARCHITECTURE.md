@@ -4,7 +4,7 @@ Octoii runs agents and commands as Procs in Sessions attached to registered Work
 
 The Proc, volume, and terminal contracts build on [RFC-0001](rfcs/0001-agent-os-proc-kernel.md), [RFC-0002](rfcs/0002-siphon-slimming-and-state-store.md), and [RFC-0003](rfcs/0003-octoii-term-spec.md). The current headless service boundaries are defined in [RFC-0011](rfcs/0011-non-ui-architecture-overhaul.md) and [RFC-0011.1](rfcs/0011.1-kernel-slimming-and-dewindowing.md).
 
-The headless Rust workspace has 12 crates, uses edition 2024, and requires Rust 1.100. The old desktop and shared UI are preserved on `backup/ui-phase-r1`. Future native shells can reuse `octoii-host`. Workspace builds have no Octara dependencies. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
+The Rust workspace uses edition 2024 and requires Rust 1.100. Its native presentation layer uses Octara 0.8.0. The daemon loads the frozen Siphon C ABI through a SHA-256-pinned SDK artifact.
 
 Volume enrollment uses the v2 / suite 1 X-Wing roster and envelope format from `octoii-e2ee 0.0.2`. Native Exec peers use `octoii-tunnel 0.0.3` and require TLS 1.3 `X25519MLKEM768` before the Exec challenge. Ed25519 remains the peer and signing identity. Siphon still reports C ABI major 1 and takes a 32-byte X-Wing `recipient_seed`.
 
@@ -24,6 +24,8 @@ Octoii's initial RPC, Exec, identity, and record formats use version 1. The `oct
 | 2 | `octoii-daemon` | Independent resident with kernel authorization, execution, worktree, peer mesh, and automation services. |
 | 2 | `octoii-host` | UI-independent session, terminal, Settings, and event controllers on one shared Tokio runtime. |
 | 3 | `octoii-cli` | Operator commands and terminal transcript presentation through the client. |
+| 3 | `octoii-ui` | Portable Octara surfaces over `octoii-host::app`. |
+| 4 | `octoii-desktop`, `octoii-ios` | Native launchers that supply an application backend and start Octara's platform host. |
 
 The daemon owns canonical Session writes. Its kernel applies validated deltas after durable acknowledgment. Siphon handles stay on the Store owner thread. Separate owners coordinate execution handles and peer grants. The daemon implements the dispatch journal with the storage record codec. The CLI and the headless host make direct authenticated requests. A host that directly opens a granted volume explicitly enables the native reader. iOS uses linked Siphon symbols from the pinned static archive. Secrets stay outside scoped reads and Blind Hub content reads.
 
@@ -53,10 +55,16 @@ Synced Home projects bounded UTF-8 files between `~/.octoii/home/` and the encry
 
 The host renders terminal output through a portable VT parser. Control requests bind the exact Proc, Session, attachment generation, and owner epoch for an authenticated terminal feed. The daemon owns PTY processes and native holders. Layout and rendering belong to client applications.
 
+The shared UI mounts an `AppShell` with an injected `AppHost`. Octara owns the scope tasks that wait for Tokio watch updates. Closing a surface retires its subscriptions and releases its Session and Proc handles.
+
+Run `cargo run -p octoii-desktop --locked -- --fixture` for the deterministic fixture. The desktop launcher uses the provisioned operator bearer for local mode and connects to the running resident. Select the profile with `--data-dir PATH` or `OCTOII_HOME`. The default profile directory is `~/.octoii`. macOS may ask for access to the operator Keychain item on the first desktop launch.
+
+The iOS crate exports a fixture-backed `startup` entry for the Octara 0.8.0 bundler and accepts an injected `AppHost` through `definition`. Run `octara run ios -p octoii-ios --simulator` with the 0.8.0 CLI to launch the fixture on a configured simulator. [RFC-0017](rfcs/0017-headless-ui-host-model-and-protocol-deltas.md)
+
 The installed binaries are sibling `octoii` and `octoii-daemon`. The resident provides `serve` and the independently running terminal holder. On macOS, the CLI owns its bearer and the resident owns the Host secrets. A one-time provisioning pipe gives the resident enough information to persist a verifier. Linux uses the injected service credential store.
 
 The supported Linux baseline is **6.12 LTS or newer**, including 7.0+. Older kernels retain limited support based on their available isolation facilities. Whole-group restart recovery requires verified pidfd group signaling, which is available from 6.9. On older kernels the operation returns `Unsupported`. Live children and authenticated terminal holders can still clean up their owned groups.
 
 Local and remote execution authority is checked at dispatch. Remote execution additionally needs an authenticated peer route, a host grant and a signed origin fence bound to the receiver and current Session lease. The cross-host recovery and workspace migration gates are specified in [RFC-0001](rfcs/0001-agent-os-proc-kernel.md).
 
-See [tools](TOOLS.md) and [provider adapters](HARNESS.md) for authenticated operations. [UI design](UI_DESIGN.md) records the archived native work. `tools/check_layers.py --slice3-exit` checks dependency direction, portable targets, clock and record codecs, module conventions, and source size. It also rejects the retired browser, window, and dedicated memory subsystems.
+See [tools](TOOLS.md) and [provider adapters](HARNESS.md) for authenticated operations. [UI design](UI_DESIGN.md) describes the native presentation direction. `tools/check_layers.py --slice3-exit` checks dependency direction, portable targets, clock and record codecs, module conventions, and source size. It also rejects the retired browser, window, and dedicated memory subsystems.

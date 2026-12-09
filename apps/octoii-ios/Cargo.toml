@@ -1,0 +1,24 @@
+[package]
+name = "octoii-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.octara]
+entry = "octoii_ios::startup"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+octara.workspace = true
+octoii-host.workspace = true
+octoii-ui.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+octara-host-native.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "octoii-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[package.metadata.octara]
+entry = "octoii_ui::startup"
+
+[dependencies]
+octoii-core.workspace = true
+octoii-protocol.workspace = true
+octoii-host.workspace = true
+octara.workspace = true
+octara-ui.workspace = true
+
+[dev-dependencies]
+octara-inspect.workspace = true
+
+[lints]
+workspace = true

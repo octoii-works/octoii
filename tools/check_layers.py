@@ -12,11 +12,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 IOS_LIBRARIES = (
     "octoii-core", "octoii-protocol", "octoii-storage", "octoii-client",
-    "octoii-runtime", "octoii-host",
+    "octoii-runtime", "octoii-host", "octoii-ui", "octoii-ios",
 )
 CORE_PACKAGES = {"octoii-core"}
 HOST_PACKAGES = {"octoii-cli", "octoii-daemon", "octoii-host"}
-ARCHIVED_PACKAGES = {"octoii-ui", "octoii-desktop", "octoii-shell", "octoii-wire"}
+ARCHIVED_PACKAGES = {"octoii-shell", "octoii-wire"}
 WORKSPACE_EDGES = {
     "siphon-sdk": set(),
     "octoii-core": set(),
@@ -33,7 +33,18 @@ WORKSPACE_EDGES = {
         "octoii-sandbox", "octoii-exec-proto", "octoii-script",
     },
     "octoii-cli": {"octoii-core", "octoii-protocol", "octoii-client", "octoii-runtime"},
+    "octoii-ui": {"octoii-core", "octoii-protocol", "octoii-host"},
+    "octoii-desktop": {"octoii-host", "octoii-ui"},
+    "octoii-ios": {"octoii-host", "octoii-ui"},
 }
+NATIVE_LAUNCHERS = ("octoii-desktop", "octoii-ios")
+UI_PACKAGES = ("octoii-ui", *NATIVE_LAUNCHERS)
+HEADLESS_PACKAGES = tuple(name for name in WORKSPACE_EDGES if name not in UI_PACKAGES)
+PORTABLE_UI_DEPS = WORKSPACE_EDGES["octoii-ui"] | {
+    "octara", "octara-ui", "octara-headless", "octara-native", "octara-markdown",
+    "octara-tui", "octara-modules",
+}
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 MACOS = "aarch64-apple-darwin"
 IOS = "aarch64-apple-ios"
 LINUX = "aarch64-unknown-linux-gnu"
@@ -151,16 +162,18 @@ def check_engine_pins(errors, packages, *, check_private):
                 f"Cargo.lock must resolve all {engine} packages from {expected}\n"
                 f"  Found {', '.join(sorted(mismatches))}"
             )
-    reject(errors, "headless workspace lockfile", {
-        entry["name"] for entry in packages if in_family(entry["name"], {"octara"})
-    })
+    for entry in packages:
+        if entry["name"].startswith("octara") and (
+            entry.get("source") != CRATES_IO or entry.get("version") != "0.8.0"
+        ):
+            errors.append(f"Cargo.lock must resolve {entry['name']} 0.8.0 from crates.io")
     reject(errors, "embedded browser dependencies", {
         entry["name"] for entry in packages
         if in_family(entry["name"].replace("_", "-"), BROWSER_ENGINES)
     })
     for adapter in sorted(HARNESS_CRATES):
         matches = [package for package in packages if package["name"] == adapter]
-        if len(matches) != 1 or matches[0].get("version") != "0.0.2" or matches[0].get("source") != "registry+https://github.com/rust-lang/crates.io-index":
+        if len(matches) != 1 or matches[0].get("version") != "0.0.2" or matches[0].get("source") != CRATES_IO:
             errors.append(f"Cargo.lock must resolve {adapter} 0.0.2 from crates.io")
 
 
@@ -197,11 +210,22 @@ def check_workspace(errors, require_public_storage):
     reject(errors, "archived workspace packages", workspace.keys() & ARCHIVED_PACKAGES)
     reject(errors, "headless workspace manifests", {
         f"{name} -> {dep['name']}"
-        for name, package in workspace.items()
-        for dep in package["dependencies"]
-        if in_family(dep["name"], {"octara"})
+        for name in HEADLESS_PACKAGES
+        for dep in workspace[name]["dependencies"]
+        if dep["name"].startswith("octara") or in_family(dep["name"], UI_FRAMEWORKS)
     })
-    for directory in ("crates/octoii-ui", "apps/octoii-desktop", "crates/octoii-shell", "crates/octoii-wire"):
+    ui = workspace["octoii-ui"]["dependencies"]
+    reject(errors, "portable UI manifest", {
+        dep["name"] for dep in ui
+        if (dep["name"], dep["kind"]) != ("octara-inspect", "dev")
+        and (dep["kind"] is not None or dep["name"] not in PORTABLE_UI_DEPS)
+    })
+    for dep in ui:
+        if dep["name"] == "octara-modules" and (
+            dep["uses_default_features"] or "platform" in dep["features"]
+        ):
+            errors.append("octoii-ui must use portable octara-modules")
+    for directory in ("crates/octoii-shell", "crates/octoii-wire"):
         if (ROOT / directory).exists():
             errors.append(f"{directory} is outside the active workspace")
     for name in ("octoii-core", "octoii-protocol", "octoii-runtime"):
@@ -426,6 +450,9 @@ def check_daemon_ownership(errors):
 
 
 def check_versioned_persistence(errors):
+    protocol = ROOT / "crates/octoii-protocol/src/rpc.rs"
+    if not re.search(r"^const FRAME_REVISION: u8 = 1;$", rust_code(protocol.read_text(encoding="utf-8")), re.MULTILINE):
+        errors.append("Octoii RPC must preserve FRAME_REVISION = 1")
     paths = [
         ROOT / "crates/octoii-client/src/projection.rs",
         *(ROOT / "crates/octoii-runtime/src").rglob("*.rs"),
@@ -463,6 +490,32 @@ def check_no_raw_link_ffi(errors, packages):
 
 
 def check_graphs(errors):
+    headless = tree("all", HEADLESS_PACKAGES, edges="normal,build,dev", features=("--all-features",))
+    reject(errors, "headless dependency graphs", {
+        name for name in headless if name.startswith("octara") or in_family(name, UI_FRAMEWORKS)
+    })
+    ui = tree("all", ("octoii-ui",), features=("--all-features",))
+    reject(errors, "portable UI production graph", {
+        name for name in ui
+        if in_family(name, {"octara-host-native", "octara-render", "wgpu", "winit"})
+        or name.startswith("octara-host-") or name in {"octoii-daemon", "octoii-cli"}
+    })
+    ui_tests = tree("all", ("octoii-ui",), edges="normal,build,dev", features=("--all-features",))
+    reject(errors, "portable UI test graph", {
+        name for name in ui_tests
+        if name.startswith(("octara-host-", "octara-render-")) or in_family(name, {"wgpu", "winit"})
+    })
+    native = tree("all", UI_PACKAGES, edges="normal,build,dev", features=("--all-features",))
+    reject(errors, "native UI dependency graphs", {
+        name for name in native if in_family(name, {"wgpu", "winit", "octoii-daemon", "octoii-cli"})
+    })
+    # Inspect can use the renderer facade in tests. Shader compilers are only
+    # permitted on build paths, and the headless graph forbids them entirely.
+    running = tree("all", UI_PACKAGES, edges="normal,dev", features=("--all-features",))
+    reject(errors, "native UI runtime and test dependency paths", {
+        name for name in running if in_family(name, {"naga"})
+    })
+
     sdk = tree("all", ("siphon-sdk",))
     reject(errors, "portable SDK graph", sdk & {"libloading"})
     ios_sdk = tree(IOS, ("siphon-sdk",), features=("--all-features",))
@@ -512,10 +565,11 @@ def check_graphs(errors):
             name for name in runtime_target if in_family(name, {"core-foundation", "security-framework"})
         })
 
-    for target, packages in ((MACOS, ()), (IOS, IOS_LIBRARIES)):
+    for target, packages in ((MACOS, HEADLESS_PACKAGES), (IOS, IOS_LIBRARIES)):
         default = tree(target, packages, edges="normal,build,dev")
+        gpu = GPU_FALLBACKS - {"naga"} if target == IOS else GPU_FALLBACKS
         reject(errors, f"{target} default graph", {
-            package for package in default if in_family(package, GPU_FALLBACKS)
+            package for package in default if in_family(package, gpu)
         })
         reject(errors, f"{target} default graph", {
             package for package in default if in_family(package, HARNESS_PACKAGES)
@@ -605,7 +659,7 @@ def main():
         check_versioned_persistence(errors)
         check_no_path_attrs(errors)
         check_no_raw_link_ffi(errors, (
-            "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime", "octoii-host",
+            "octoii-core", "octoii-protocol", "octoii-storage", "octoii-runtime", "octoii-host", "octoii-ui",
         ))
         check_harness_syscalls(errors)
         check_graphs(errors)

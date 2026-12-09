@@ -21,7 +21,8 @@ use octoii_protocol::{
     syscall::{EntryPage, WorktreeDiff},
     terminal::TerminalHistory,
 };
-use tokio::sync::watch;
+// Share the observation type used by the application backend contract.
+pub use tokio::sync::watch;
 
 use crate::{Result, terminal::TerminalSnapshot};
 

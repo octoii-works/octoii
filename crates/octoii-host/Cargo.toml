@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Headless host controllers for the Octoii Agent-OS."
 
+[features]
+os-keychain = ["octoii-runtime/os-keychain"]
+
 [dependencies]
 blake3.workspace = true
 futures-util.workspace = true

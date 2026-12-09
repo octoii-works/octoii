@@ -1,0 +1,6 @@
+[application]
+id = "com.octoii.ios"
+name = "Octoii"
+
+[ios]
+info_plist = "Info.plist"
