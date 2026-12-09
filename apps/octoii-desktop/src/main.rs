@@ -40,7 +40,7 @@ fn local(directory: Option<PathBuf>) -> Result<AppShell, Box<dyn std::error::Err
         .ok_or("specify --data-dir or OCTOII_HOME")?;
     let runtime = Arc::new(HostRuntime::new()?);
     let backend = LocalDaemonBackend::connect_profile(runtime.clone(), directory)?;
-    Ok(AppShell::new(Arc::new(AppHost::new(
+    Ok(AppShell::desktop(Arc::new(AppHost::new(
         runtime,
         Arc::new(backend),
     ))))
@@ -57,7 +57,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("Usage: octoii-desktop [--fixture | --data-dir PATH]");
             return Ok(());
         }
-        Mode::Fixture => AppShell::fixture()?,
+        Mode::Fixture => AppShell::fixture()?.with_platform(octoii_ui::ShellPlatform::Desktop),
         Mode::Local(directory) => local(directory).map_err(|error| {
             format!("cannot connect to the configured Octoii resident: {error}. Use an initialized profile with a running daemon, or run with --fixture.")
         })?,

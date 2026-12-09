@@ -9,7 +9,7 @@ use octoii_host::app::AppHost;
 
 use crate::{
     design::theme::{ThemeMode, tokens},
-    shell::ShellState,
+    desktop::ShellState,
 };
 
 #[ui]

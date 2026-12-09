@@ -421,3 +421,81 @@ fn thread_stage_h4_2_supports_runfold_inline_diff_and_sensitive_action_dock() {
         !tree.test_ids("secret-input").is_empty()
     });
 }
+
+#[test]
+fn wide_mobile_keeps_one_detail_and_ignores_desktop_split_commands() {
+    use octara::model::scene::geometry::SurfaceViewport;
+    use octoii_ui::ShellPlatform;
+
+    let mut driver = HeadlessDriver::default();
+    let [surface] = driver
+        .launch(
+            AppShell::fixture()
+                .unwrap()
+                .with_platform(ShellPlatform::Mobile)
+                .with_viewport(Size::new(951.0, 669.0))
+                .definition(),
+        )
+        .unwrap()[..]
+    else {
+        panic!("expected one surface")
+    };
+    let mut viewport = SurfaceViewport::new(Size::new(951.0, 669.0), 3.0);
+    viewport.horizontal_size_class = Some(SizeClass::Regular);
+    viewport.vertical_size_class = Some(SizeClass::Regular);
+    viewport.safe_area = Some(Rect::new(0.0, 0.0, 899.0, 635.0));
+    driver
+        .dispatch(surface, Input::Host(HostReply::ViewportChanged(viewport)))
+        .unwrap();
+    wait_for(&mut driver, |driver| {
+        let tree = driver.app().runtime().surface(surface).unwrap().tree();
+        tree.test_ids("wide-mobile-detail").len() == 1
+            && !tree.test_ids(&row_id(DemoIds::WORKING)).is_empty()
+    });
+
+    let bounds = |driver: &mut HeadlessDriver, id: &str| {
+        let node = driver
+            .app()
+            .runtime()
+            .surface(surface)
+            .unwrap()
+            .tree()
+            .test_ids(id)[0];
+        driver
+            .with_sampled_frame(surface, |frame| frame.visual_bounds(node))
+            .unwrap()
+            .unwrap()
+    };
+    let stage = bounds(&mut driver, "wide-mobile-stage");
+    let sidebar = bounds(&mut driver, "wide-sidebar-header");
+    let detail = bounds(&mut driver, "wide-detail-header");
+    assert_eq!(stage.y, 14.0);
+    assert_eq!(669.0 - stage.bottom(), stage.y);
+    assert_eq!((sidebar.y, sidebar.h), (detail.y, detail.h));
+    assert_eq!(sidebar.h, 42.0);
+
+    driver
+        .app_mut()
+        .update_surface(surface, |write| {
+            write.request_command("octoii.split-horizontal");
+            write.request_command("octoii.new-tab");
+        })
+        .unwrap();
+    settle(&mut driver);
+    let tree = driver.app().runtime().surface(surface).unwrap().tree();
+    assert!(tree.test_ids("desktop-shell").is_empty());
+    assert!(tree.test_ids("desktop-workspace-toolbar").is_empty());
+    assert!(tree.test_ids("pane-split-h/pane-1").is_empty());
+    assert_eq!(tree.test_ids("session-title").len(), 1);
+
+    let mut portrait = SurfaceViewport::new(Size::new(440.0, 956.0), 3.0);
+    portrait.horizontal_size_class = Some(SizeClass::Compact);
+    portrait.vertical_size_class = Some(SizeClass::Regular);
+    driver
+        .dispatch(surface, Input::Host(HostReply::ViewportChanged(portrait)))
+        .unwrap();
+    wait_for(&mut driver, |driver| {
+        let tree = driver.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("compact-home").is_empty() && tree.test_ids("session-title").is_empty()
+    });
+}

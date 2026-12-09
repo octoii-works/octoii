@@ -4,7 +4,7 @@ use octara::prelude::*;
 use octara_ui::icon_button;
 
 use super::{
-    metrics::{Radius, SurfaceMetrics},
+    metrics::{DesktopMetrics, Radius},
     theme::tokens,
 };
 
@@ -15,6 +15,8 @@ pub(crate) fn island() -> El {
         .fill_width()
         .corner_radius(Radius::STAGE)
         .background(tokens::CARD)
+        .border(0.5)
+        .border_color(tokens::PANE_BORDER)
         .shadow(Elevation::Floating)
 }
 
@@ -40,7 +42,7 @@ pub(crate) fn whisper_row(test_id: impl Into<String>, label: impl Into<String>) 
             Some(Length::Px(5.0)),
             Some(Length::Px(8.0)),
             Some(Length::Px(5.0)),
-            Some(Length::Px(8.0)),
+            Some(Length::Px(0.0)),
         ]))
         .spacing(8.0)
         .align(Align::Center)
@@ -67,7 +69,7 @@ pub(crate) fn signal_dot(color: ColorToken) -> El {
 pub(crate) enum ActionTone {
     Primary,
     Secondary,
-    Destructive,
+    Ghost,
 }
 
 pub(crate) fn instrument_button(
@@ -78,10 +80,18 @@ pub(crate) fn instrument_button(
     on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
     let title_str = title.into();
-    let (bg, hover_bg, fg) = match tone {
-        ActionTone::Primary => (tokens::CTA_BG, tokens::CTA_BG, tokens::CTA_FG),
-        ActionTone::Secondary => (ColorToken::Fill, ColorToken::FillHover, ColorToken::Label),
-        ActionTone::Destructive => (ColorToken::Fill, ColorToken::FillHover, ColorToken::Danger),
+    let (bg, hover_bg, fg): (ColorValue, _, _) = match tone {
+        ActionTone::Ghost => (
+            Color::TRANSPARENT.into(),
+            ColorToken::FillHover,
+            ColorToken::LabelSecondary,
+        ),
+        ActionTone::Primary => (tokens::CTA_BG.into(), tokens::CTA_BG, tokens::CTA_FG),
+        ActionTone::Secondary => (
+            ColorToken::Fill.into(),
+            ColorToken::FillHover,
+            ColorToken::Label,
+        ),
     };
     hstack()
         .test_id(test_id)
@@ -197,12 +207,12 @@ pub(crate) fn chrome_icon_button(
         })
 }
 
-/// Subtle monochrome micro-action button inside pane headers (sized from `SurfaceMetrics`).
+/// Subtle monochrome micro-action button inside pane headers (sized from `DesktopMetrics`).
 pub(crate) fn pane_micro_button(
     glyph: Icon,
     label: &'static str,
     test_id: String,
-    metrics: SurfaceMetrics,
+    metrics: DesktopMetrics,
     on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
     hstack()

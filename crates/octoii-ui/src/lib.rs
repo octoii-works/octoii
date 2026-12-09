@@ -5,10 +5,10 @@
 pub mod bridge;
 mod commands;
 pub mod design;
-mod features;
+mod desktop;
+mod mobile;
 pub mod overview;
-mod shell;
-pub mod workspace;
+pub use desktop::workspace;
 
 pub use design::{symbols, theme};
 
@@ -21,10 +21,18 @@ use octoii_host::{
 };
 use theme::ThemeMode;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShellPlatform {
+    Auto,
+    Desktop,
+    Mobile,
+}
+
 pub struct AppShell {
     host: Arc<AppHost>,
     initial_theme: ThemeMode,
     viewport_size: Size,
+    platform: ShellPlatform,
 }
 
 impl AppShell {
@@ -33,7 +41,21 @@ impl AppShell {
             host,
             initial_theme: ThemeMode::Auto,
             viewport_size: Size::new(1360.0, 880.0),
+            platform: ShellPlatform::Auto,
         }
+    }
+
+    pub fn desktop(host: Arc<AppHost>) -> Self {
+        Self::new(host).with_platform(ShellPlatform::Desktop)
+    }
+
+    pub fn mobile(host: Arc<AppHost>) -> Self {
+        Self::new(host).with_platform(ShellPlatform::Mobile)
+    }
+
+    pub fn with_platform(mut self, platform: ShellPlatform) -> Self {
+        self.platform = platform;
+        self
     }
 
     pub fn with_theme(mut self, mode: ThemeMode) -> Self {
@@ -64,7 +86,29 @@ impl AppShell {
         let host = self.host;
         let initial_theme = self.initial_theme;
         AppDefinition::new().surface(SurfaceDefinition::new(options, move |build| {
-            shell::root(build, host, initial_theme)
+            match self.platform {
+                ShellPlatform::Desktop => desktop::root(build, host, initial_theme).into_view(),
+                ShellPlatform::Mobile => mobile::root(build, host, initial_theme).into_view(),
+                ShellPlatform::Auto => {
+                    let env = build.env();
+                    keyed(
+                        move |read| {
+                            auto_track(
+                                read.get(env.host_capabilities).surface,
+                                read.get(env.size_class),
+                            )
+                        },
+                        move |build, &mobile_track| {
+                            if mobile_track {
+                                mobile::root(build, host.clone(), initial_theme)
+                            } else {
+                                desktop::root(build, host.clone(), initial_theme)
+                            }
+                        },
+                    )
+                }
+            }
+            .into_view()
         }))
     }
 
@@ -82,4 +126,26 @@ pub fn startup() -> AppDefinition {
     AppShell::fixture()
         .expect("start Octoii fixture runtime")
         .definition()
+}
+
+fn auto_track(
+    surface: octara::model::surface::host::capabilities::HostSurfaceKind,
+    horizontal: SizeClass,
+) -> bool {
+    surface == octara::model::surface::host::capabilities::HostSurfaceKind::Ios
+        || horizontal == SizeClass::Compact
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octara::model::surface::host::capabilities::HostSurfaceKind;
+
+    #[test]
+    fn auto_uses_mobile_on_every_ios_size_class() {
+        assert!(auto_track(HostSurfaceKind::Ios, SizeClass::Regular));
+        assert!(auto_track(HostSurfaceKind::Ios, SizeClass::Compact));
+        assert!(auto_track(HostSurfaceKind::Headless, SizeClass::Compact));
+        assert!(!auto_track(HostSurfaceKind::MacOs, SizeClass::Regular));
+    }
 }

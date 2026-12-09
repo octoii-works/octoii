@@ -7,9 +7,9 @@ use octoii_host::app::{AppHost, overview::OverviewState, session::SessionSnapsho
 
 use crate::{
     bridge::watch_signal,
-    design::{metrics::SurfaceMetrics, primitives::pane_micro_button, symbols, theme::tokens},
-    features::thread::{ThreadViewOptions, session_pane_body},
-    shell::ShellState,
+    design::{metrics::DesktopMetrics, primitives::pane_micro_button, symbols, theme::tokens},
+    desktop::ShellState,
+    desktop::thread::{ThreadViewOptions, session_pane_body},
 };
 
 use super::{PaneContent, PaneId, SplitAxis, SplitNode};
@@ -112,7 +112,7 @@ pub(crate) fn render_leaf_pane(
         build.memo(move |read| read.with(shell.layout, |l| l.active().focused == pane_id));
     let multi_pane =
         build.memo(move |read| read.with(shell.layout, |l| l.active().pane_count() > 1));
-    let metrics = SurfaceMetrics::from_build(build);
+    let metrics = DesktopMetrics::DEFAULT;
 
     let pane_header = hstack()
         .test_id(format!("pane-header/{pane_id}"))
@@ -122,18 +122,6 @@ pub(crate) fn render_leaf_pane(
         .padding(Edges::horizontal(14.0))
         .spacing(8.0)
         .align(Align::Center)
-        .child(
-            icon(symbols::agent())
-                .size(metrics.pane_icon_size)
-                .style_with(move |read, style| {
-                    if read.get(is_focused) {
-                        style.foreground(ColorToken::LabelSecondary)
-                    } else {
-                        style.foreground(ColorToken::LabelTertiary)
-                    }
-                })
-                .decorative(),
-        )
         .child(
             text(move |read: &mut ReadCx<'_>| {
                 let kind = read.get(content);
@@ -234,11 +222,6 @@ pub(crate) fn render_leaf_pane(
                 let session_state = watch_signal(build, handle.subscribe());
                 let keep_handle = handle.clone();
                 build.on_cleanup(move |_| drop(keep_handle));
-                let env = build.env();
-                let vibrant = build.memo(move |read| {
-                    read.get(env.host_capabilities).surface_materials
-                        && !read.get(env.reduce_transparency)
-                });
                 session_pane_body(
                     build,
                     host.clone(),
@@ -247,8 +230,6 @@ pub(crate) fn render_leaf_pane(
                     ThreadViewOptions {
                         session_id: session,
                         preferred_proc: focus_proc,
-                        compact: false,
-                        vibrant,
                     },
                 )
             }

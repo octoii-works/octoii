@@ -11,9 +11,8 @@ use octoii_host::app::{
 };
 
 use crate::{
-    commands,
     design::symbols,
-    shell::{QUICK_SWITCH_ID, ShellState},
+    desktop::{QUICK_SWITCH_ID, ShellState},
 };
 
 #[derive(Clone, PartialEq)]
@@ -36,7 +35,6 @@ pub(crate) fn quick_switcher_overlay(
     _host: Arc<AppHost>,
     overview_state: ReadSignal<OverviewState>,
     shell: ShellState,
-    is_compact: ReadSignal<bool>,
 ) -> El {
     let query_binding = build.binding(
         move |read| read.get(shell.quick_switch_query),
@@ -69,7 +67,7 @@ pub(crate) fn quick_switcher_overlay(
                 }
             }
         });
-        for &(title, shortcut, cmd) in commands::PALETTE_COMMANDS {
+        for &(title, shortcut, cmd) in PALETTE_COMMANDS {
             if needle.is_empty() || title.to_lowercase().contains(&needle) {
                 out.push((
                     format!("cmd/{cmd}"),
@@ -121,7 +119,7 @@ pub(crate) fn quick_switcher_overlay(
                         vstack()
                             .spacing(2.0)
                             .child(each(items, move |build, key, row| {
-                                palette_row(build, key.as_str(), row, shell, is_compact)
+                                palette_row(build, key.as_str(), row, shell)
                             })),
                     ),
                 )
@@ -158,7 +156,6 @@ fn palette_row(
     key: &str,
     row: RowSignal<PaletteRow>,
     shell: ShellState,
-    is_compact: ReadSignal<bool>,
 ) -> El {
     let initial = build.read(|r| r.try_get(row));
     let action = initial
@@ -183,7 +180,7 @@ fn palette_row(
         .cursor(CursorStyle::PointingHand)
         .style_with(move |r, style| {
             if highlighted(r) {
-                style.background(ColorToken::Accent)
+                style.background(ColorToken::FillSelected)
             } else {
                 style.background(Color::TRANSPARENT)
             }
@@ -193,8 +190,7 @@ fn palette_row(
         })
         .on_tap(move |w| match &action {
             PaletteAction::OpenSession(id) => {
-                let compact = w.get(is_compact);
-                shell.open_session(w, compact, *id);
+                shell.open_session(w, *id);
             }
             PaletteAction::Command(cmd) => {
                 w.set(shell.quick_switch_open, false);
@@ -212,7 +208,7 @@ fn palette_row(
             .size(13.0)
             .style_with(move |r, s| {
                 if highlighted(r) {
-                    s.foreground(ColorToken::OnAccent)
+                    s.foreground(ColorToken::Label)
                 } else {
                     s.foreground(ColorToken::LabelSecondary)
                 }
@@ -224,13 +220,7 @@ fn palette_row(
                 .font(Font::Caption)
                 .font_size(13.0)
                 .font_weight(500)
-                .style_with(move |r, s| {
-                    if highlighted(r) {
-                        s.foreground(ColorToken::OnAccent)
-                    } else {
-                        s.foreground(ColorToken::Label)
-                    }
-                })
+                .foreground(ColorToken::Label)
                 .line_limit(1)
                 .text_overflow(TextOverflow::Ellipsis)
                 .grow(1.0)
@@ -242,10 +232,20 @@ fn palette_row(
                 .font_size(11.0)
                 .style_with(move |r, s| {
                     if highlighted(r) {
-                        s.foreground(ColorToken::OnAccent)
+                        s.foreground(ColorToken::Label)
                     } else {
                         s.foreground(ColorToken::LabelTertiary)
                     }
                 }),
         )
 }
+
+/// Palette command entries (`label`, `shortcut_hint`, `command_id`).
+pub const PALETTE_COMMANDS: &[(&str, &str, &str)] = &[
+    ("Split Pane Right", "⌘D", crate::commands::SPLIT_HORIZONTAL),
+    ("Split Pane Down", "⌘⇧D", crate::commands::SPLIT_VERTICAL),
+    ("Toggle Pane Zoom", "⌘⇧⏎", crate::commands::TOGGLE_ZOOM),
+    ("New Tab", "⌘T", crate::commands::NEW_TAB),
+    ("Toggle Sidebar", "⌘\\", crate::commands::TOGGLE_SIDEBAR),
+    ("Settings…", "⌘,", crate::commands::SETTINGS),
+];

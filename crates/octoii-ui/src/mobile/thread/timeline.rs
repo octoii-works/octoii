@@ -5,54 +5,21 @@
 use std::sync::Arc;
 
 use octara::prelude::*;
-use octara_markdown::{MarkdownConfig, MarkdownTheme, markdown_with};
+use octara_markdown::markdown_with;
 use octoii_core::ProcInstance;
 use octoii_host::app::timeline::{
     ProcTimelineHandle, TimelineSnapshot, TimelineTurn, TurnWorkView, UserPromptView,
 };
 
-use crate::design::{metrics::Radius, symbols, theme::tokens, voice};
+use crate::design::{metrics::Radius, symbols, voice};
 
 use super::run_fold::{run_fold_view, working_strip};
-
-fn quiet_markdown_config() -> MarkdownConfig {
-    let mut theme = MarkdownTheme::chat();
-    theme.text_size = 15.0.into();
-    theme.line_height = Some(LineHeight::Relative(1.6));
-    theme.block_gap = Length::Px(14.0);
-    theme.tight_list_gap = Length::Px(6.0);
-    theme.loose_list_gap = Length::Px(10.0);
-
-    theme.code_block.background = ColorToken::Recessed.into();
-    theme.code_block.header_background = ColorToken::Recessed.into();
-    theme.code_block.border_color = Color::TRANSPARENT.into();
-    theme.code_block.radius = Radius::SURFACE.into();
-    theme.code_block.padding = Length::Px(14.0);
-    theme.code_block.font_size = 12.5.into();
-
-    theme.inline_code.background = Some(ColorToken::Recessed.into());
-    theme.inline_code.radius = 5.0;
-    theme.inline_code.padding_x = 5.0;
-    theme.inline_code.padding_y = 1.5;
-    theme.inline_code.font_size = Some(13.5);
-
-    theme.quote.bar_width = Length::Px(0.0);
-    theme.quote.bar_color = Color::TRANSPARENT.into();
-
-    theme.table.header_background = ColorToken::Recessed.into();
-    theme.table.row_background = Color::TRANSPARENT.into();
-    theme.table.border_color = tokens::PANE_BORDER.into();
-    theme.table.radius = Radius::SURFACE.into();
-
-    MarkdownConfig::chat().theme(theme)
-}
 
 #[ui]
 pub(super) fn timeline_scroll_view(
     build: &mut BuildCx<'_>,
     handle: Arc<ProcTimelineHandle>,
     timeline_state: ReadSignal<Arc<TimelineSnapshot>>,
-    compact: bool,
     has_active_prompts: ReadSignal<bool>,
     on_select_proc: impl Fn(&mut WriteCx<'_>, ProcInstance) + Clone + 'static,
 ) -> El {
@@ -151,8 +118,9 @@ pub(super) fn timeline_scroll_view(
         },
     );
 
-    let h_pad = if compact { 16.0 } else { 28.0 };
-    scroll_view(Axis::Vertical)
+    let h_pad = 16.0;
+    let timeline = scroll_view(Axis::Vertical)
+        .scroll_edge_effect(Edge::Bottom, ScrollEdge::Soft)
         .test_id("thread-timeline")
         .grow(1.0)
         .basis(0.0)
@@ -165,7 +133,7 @@ pub(super) fn timeline_scroll_view(
                 .padding(Edges::from([
                     Some(Length::Px(16.0)),
                     Some(Length::Px(h_pad)),
-                    Some(Length::Px(28.0)),
+                    Some(Length::Px(36.0)),
                     Some(Length::Px(h_pad)),
                 ]))
                 .child(
@@ -186,7 +154,29 @@ pub(super) fn timeline_scroll_view(
                         }))
                         .child(queued_banner),
                 ),
-        )
+        );
+    let waiting = show(
+        move |read| {
+            read.get(has_active_prompts) && read.with(timeline_state, |snap| snap.turns.is_empty())
+        },
+        |_| {
+            vstack()
+                .fill()
+                .align(Align::Center)
+                .distribute(Distribute::Center)
+                .child(
+                    voice::whisper("Waiting for your decision")
+                        .foreground(ColorToken::LabelSecondary),
+                )
+        },
+    );
+    zstack()
+        .grow(1.0)
+        .basis(0.0)
+        .min_width(0.0)
+        .min_height(0.0)
+        .child(timeline.fill())
+        .child(waiting)
 }
 
 #[ui]
@@ -271,7 +261,7 @@ fn turn_view(
                 .test_id(format!("turn-markdown-{index}"))
                 .fill_width()
                 .spacing(6.0)
-                .child(markdown_with(build, md, quiet_markdown_config()));
+                .child(markdown_with(build, md, crate::design::markdown::mobile()));
 
             if !is_live {
                 block =
@@ -287,9 +277,9 @@ fn turn_view(
                                     .label("Copy response")
                                     .padding(Edges::from([
                                         Some(Length::Px(4.0)),
-                                        Some(Length::Px(7.0)),
+                                        Some(Length::Px(0.0)),
                                         Some(Length::Px(4.0)),
-                                        Some(Length::Px(7.0)),
+                                        Some(Length::Px(0.0)),
                                     ]))
                                     .spacing(4.0)
                                     .align(Align::Center)

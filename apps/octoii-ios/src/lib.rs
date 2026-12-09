@@ -7,12 +7,15 @@ use octoii_host::app::AppHost;
 
 /// Fixture-backed entry used by the Octara bundler.
 pub fn startup() -> AppDefinition {
-    octoii_ui::startup()
+    octoii_ui::AppShell::fixture()
+        .expect("start Octoii fixture")
+        .with_platform(octoii_ui::ShellPlatform::Mobile)
+        .definition()
 }
 
 /// Assemble the same native surface with a caller-supplied backend.
 pub fn definition(host: Arc<AppHost>) -> AppDefinition {
-    octoii_ui::AppShell::new(host).definition()
+    octoii_ui::AppShell::mobile(host).definition()
 }
 
 /// Entry for a Rust launcher on the UIKit main thread.

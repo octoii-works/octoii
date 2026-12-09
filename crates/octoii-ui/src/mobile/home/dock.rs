@@ -9,7 +9,7 @@ use crate::design::{
     theme::tokens,
 };
 
-use super::OverviewControls;
+use crate::overview::OverviewControls;
 
 /// Optional native `SearchField` bar (0ms local filter; hidden by default to keep chrome quiet).
 #[ui]
@@ -47,7 +47,7 @@ pub(crate) fn compact_bottom_dock(
     controls: OverviewControls,
     vibrant: ReadSignal<bool>,
     horizontal_pad: f32,
-    bottom_pad: f32,
+    insets: ReadSignal<crate::design::metrics::SafeInsets>,
     on_open_settings: impl Fn(&mut WriteCx<'_>) + 'static,
     on_toggle_filter_menu: impl Fn(&mut WriteCx<'_>) + 'static,
 ) -> El {
@@ -59,12 +59,15 @@ pub(crate) fn compact_bottom_dock(
         .test_id("compact-home-dock")
         .fill_width()
         .shrink(0.0)
-        .padding(Edges::from([
-            Some(Length::Px(8.0)),
-            Some(Length::Px(horizontal_pad)),
-            Some(Length::Px(bottom_pad)),
-            Some(Length::Px(horizontal_pad)),
-        ]))
+        .style_with(move |read, style| {
+            let safe = read.get(insets);
+            style.padding(Edges::from([
+                Some(Length::Px(8.0)),
+                Some(Length::Px(horizontal_pad + safe.right)),
+                Some(Length::Px(safe.bottom_clearance().max(14.0))),
+                Some(Length::Px(horizontal_pad + safe.left)),
+            ]))
+        })
         .align(Align::Center)
         .distribute(Distribute::Between)
         .child(glass_circle_button(

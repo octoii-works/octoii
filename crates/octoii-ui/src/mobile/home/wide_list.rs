@@ -8,7 +8,7 @@ use octoii_host::app::overview::{OverviewState, SessionRow, project_overview};
 
 use crate::design::{symbols, theme::tokens};
 
-use super::{OVERVIEW_LIST_ID, OverviewControls, row_subtitle};
+use crate::overview::{OVERVIEW_LIST_ID, OverviewControls, row_subtitle};
 
 #[derive(Clone, PartialEq)]
 enum SidebarItem {
@@ -211,7 +211,7 @@ fn session_row(
                     .align(Align::Center)
                     .distribute(Distribute::Center)
                     .child(
-                        icon(symbols::agent())
+                        icon(symbols::app_outline())
                             .size(14.5)
                             .foreground(ColorToken::LabelSecondary)
                             .decorative(),

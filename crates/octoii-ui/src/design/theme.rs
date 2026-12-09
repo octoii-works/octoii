@@ -120,7 +120,7 @@ pub fn apply_quiet_instrument_for_surface(
                 theme.set_color(ColorToken::Canvas, rgb(0x141416));
                 theme.set_color(tokens::CARD, rgb(0x1C1C1E));
                 theme.set_color(ColorToken::Recessed, rgb(0x232326));
-                theme.set_color(ColorToken::FillSelected, rgb(0x1C1C1E));
+                theme.set_color(ColorToken::FillSelected, rgba8(0xFFFFFF, 16));
                 theme.elevations.set_rim_highlight(Elevation::Subtle, None);
             }
         }
@@ -257,7 +257,7 @@ fn apply_abyssal_ink(theme: &mut Theme) {
     theme.set_color(ColorToken::Fill, rgba8(0xFFFFFF, 14));
     theme.set_color(ColorToken::FillHover, rgba8(0xFFFFFF, 20));
     theme.set_color(ColorToken::FillPressed, rgba8(0xFFFFFF, 30));
-    theme.set_color(ColorToken::FillSelected, rgba8(0xFFFFFF, 24));
+    theme.set_color(ColorToken::FillSelected, rgba8(0xFFFFFF, 16));
 
     // Ink ramp (pure luminous white-silver hierarchy)
     theme.set_color(ColorToken::Label, rgb(0xF2F2F5));
@@ -287,7 +287,7 @@ fn apply_abyssal_ink(theme: &mut Theme) {
     // Custom Paper & Instrument tokens
     theme.set_color(tokens::GROUPED_CANVAS, rgb(0x101012));
     theme.set_color(tokens::CARD, rgb(0x1E1E22));
-    theme.set_color(tokens::PANE_BORDER, rgba8(0xFFFFFF, 6));
+    theme.set_color(tokens::PANE_BORDER, rgba8(0xFFFFFF, 11));
     theme.set_color(tokens::PANE_BORDER_FOCUSED, rgba8(0xFFFFFF, 14));
     theme.set_color(tokens::GLASS, rgba8(0x242428, 218));
     theme.set_color(tokens::GLASS_CHIP, rgb(0x36363C));

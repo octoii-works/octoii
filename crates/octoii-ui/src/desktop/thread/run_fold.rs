@@ -33,7 +33,7 @@ pub(super) fn working_strip(
             Some(Length::Px(2.0)),
             Some(Length::Px(0.0)),
             Some(Length::Px(2.0)),
-            Some(Length::Px(2.0)),
+            Some(Length::Px(0.0)),
         ]))
         .child(signal_dot(ColorToken::Accent))
         .child(
@@ -125,7 +125,7 @@ pub(super) fn run_fold_view(
                     Some(Length::Px(6.0)),
                     Some(Length::Px(4.0)),
                     Some(Length::Px(4.0)),
-                    Some(Length::Px(8.0)),
+                    Some(Length::Px(0.0)),
                 ]));
             for step in &steps {
                 list = list.child(step_row(step, on_select_proc.clone()));

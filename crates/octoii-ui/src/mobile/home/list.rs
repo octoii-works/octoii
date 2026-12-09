@@ -22,12 +22,11 @@ use crate::design::{
     theme::{attention_dot_color, card_color, secondary_ink_color},
 };
 
-use super::{OVERVIEW_LIST_ID, OverviewControls, row_subtitle};
+use crate::overview::{OVERVIEW_LIST_ID, OverviewControls, row_subtitle};
 
 fn build_sections(
     groups: Vec<OverviewGroup>,
     group_by: GroupBy,
-    compact: bool,
     native_actions: bool,
     scheme: ColorScheme,
 ) -> Vec<NativeListSection> {
@@ -39,7 +38,7 @@ fn build_sections(
                 let rows = child
                     .sessions
                     .into_iter()
-                    .map(|row| to_native_row(row, group_by, compact, native_actions, scheme))
+                    .map(|row| to_native_row(row, group_by, native_actions, scheme))
                     .collect::<Vec<_>>();
                 if !rows.is_empty() {
                     sections
@@ -50,7 +49,7 @@ fn build_sections(
             let rows = group
                 .sessions
                 .into_iter()
-                .map(|row| to_native_row(row, group_by, compact, native_actions, scheme))
+                .map(|row| to_native_row(row, group_by, native_actions, scheme))
                 .collect::<Vec<_>>();
             sections.push(NativeListSection::new(group.key.storage_key(), rows).title(group.label));
         }
@@ -61,7 +60,6 @@ fn build_sections(
 fn to_native_row(
     row: SessionRow,
     group_by: GroupBy,
-    compact: bool,
     native_actions: bool,
     scheme: ColorScheme,
 ) -> NativeListRow {
@@ -77,9 +75,7 @@ fn to_native_row(
         .subtitle(subtitle)
         .icon(row_icon);
 
-    if compact {
-        native.accessory = NativeRowAccessory::Disclosure;
-    }
+    native.accessory = NativeRowAccessory::Disclosure;
 
     // Attach swipe & context menus only when hosted by real AppKit / UIKit NativeList;
     // painted fallback renders an inline trailing glyph button that clashes with Rex silence.
@@ -96,42 +92,20 @@ fn to_native_row(
         }];
         native.context_menu = Some(Menu {
             name: "Session".into(),
-            items: vec![
-                MenuItem::Action {
-                    id: "pin".into(),
-                    label: if row.pinned {
-                        "Unpin Session".into()
-                    } else {
-                        "Pin Session".into()
-                    },
-                    enabled: true,
-                    checked: None,
-                    shortcut: None,
-                    icon: Some(symbols::pin()),
-                    role: Default::default(),
-                    subtitle: None,
+            items: vec![MenuItem::Action {
+                id: "pin".into(),
+                label: if row.pinned {
+                    "Unpin Session".into()
+                } else {
+                    "Pin Session".into()
                 },
-                MenuItem::Action {
-                    id: "split-h".into(),
-                    label: "Open in Split Right".into(),
-                    enabled: true,
-                    checked: None,
-                    shortcut: Some("mod+d".into()),
-                    icon: Some(symbols::split_horizontal()),
-                    role: Default::default(),
-                    subtitle: None,
-                },
-                MenuItem::Action {
-                    id: "split-v".into(),
-                    label: "Open in Split Down".into(),
-                    enabled: true,
-                    checked: None,
-                    shortcut: Some("mod+shift+d".into()),
-                    icon: Some(symbols::split_vertical()),
-                    role: Default::default(),
-                    subtitle: None,
-                },
-            ],
+                enabled: true,
+                checked: None,
+                shortcut: None,
+                icon: Some(symbols::pin()),
+                role: Default::default(),
+                subtitle: None,
+            }],
         });
     }
     native
@@ -144,11 +118,8 @@ pub(super) fn native_overview_list(
     host: Arc<AppHost>,
     overview_state: ReadSignal<OverviewState>,
     controls: OverviewControls,
-    selected_session: ReadSignal<Option<SessionId>>,
     resolved_scheme: ReadSignal<ColorScheme>,
-    compact: bool,
     on_select: impl Fn(&mut WriteCx<'_>, SessionId) + Clone + 'static,
-    on_split: impl Fn(&mut WriteCx<'_>, SessionId, bool) + Clone + 'static,
 ) -> El {
     let env = build.env();
     let uses_native = build.memo(move |read| {
@@ -157,8 +128,8 @@ pub(super) fn native_overview_list(
     });
     let host_surface = build.read(|read| read.get(env.host_capabilities).surface);
     let native_refresh =
-        compact && host_surface == HostSurfaceKind::Ios && build.read(|read| read.get(uses_native));
-    let list_style = if compact && host_surface != HostSurfaceKind::MacOs {
+        host_surface == HostSurfaceKind::Ios && build.read(|read| read.get(uses_native));
+    let list_style = if host_surface != HostSurfaceKind::MacOs {
         NativeListStyle::InsetGrouped
     } else {
         NativeListStyle::Sidebar
@@ -171,14 +142,9 @@ pub(super) fn native_overview_list(
         let scheme = read.get(resolved_scheme);
         read.with(overview_state, |state| {
             let groups = project_overview(state, &query);
-            build_sections(groups, group_by, compact, native_actions, scheme)
+            build_sections(groups, group_by, native_actions, scheme)
         })
     });
-
-    let selection = build.binding(
-        move |read| read.get(selected_session).map(|id| id.to_string()),
-        |_, _| {},
-    );
 
     let pin_host = host.clone();
     let list_el = list(Vec::new())
@@ -186,7 +152,6 @@ pub(super) fn native_overview_list(
         .test_id(OVERVIEW_LIST_ID)
         .label("Sessions")
         .style(list_style)
-        .selection(selection)
         .refreshable(native_refresh)
         .on_event(move |write, event| match event {
             NativeListEvent::Select { id, .. } => {
@@ -194,23 +159,16 @@ pub(super) fn native_overview_list(
                     on_select(write, session_id);
                 }
             }
-            NativeListEvent::Action { id, action, .. } => {
+            NativeListEvent::Action { id, action, .. } if action.as_str() == "pin" => {
                 if let Ok(session_id) = id.parse::<SessionId>() {
-                    match action.as_str() {
-                        "pin" => {
-                            let pinned = pin_host
-                                .overview()
-                                .subscribe()
-                                .borrow()
-                                .local
-                                .pinned_sessions
-                                .contains(&session_id);
-                            let _ = pin_host.overview().set_pinned(session_id, !pinned);
-                        }
-                        "split-h" => on_split(write, session_id, true),
-                        "split-v" => on_split(write, session_id, false),
-                        _ => {}
-                    }
+                    let pinned = pin_host
+                        .overview()
+                        .subscribe()
+                        .borrow()
+                        .local
+                        .pinned_sessions
+                        .contains(&session_id);
+                    let _ = pin_host.overview().set_pinned(session_id, !pinned);
                 }
             }
             _ => {}
@@ -250,18 +208,9 @@ pub(super) fn native_overview_list(
         .child(empty)
         .child(list_el);
 
-    if compact {
-        if host_surface == HostSurfaceKind::Headless {
-            container.padding(Edges::from([
-                Some(Length::Px(8.0)),
-                Some(Length::Px(12.0)),
-                Some(Length::Px(0.0)),
-                Some(Length::Px(12.0)),
-            ]))
-        } else {
-            container
-        }
+    if host_surface == HostSurfaceKind::Headless {
+        container.padding(Edges::horizontal(12.0))
     } else {
-        container.padding(Edges::horizontal(6.0))
+        container
     }
 }

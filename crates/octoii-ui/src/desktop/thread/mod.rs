@@ -26,7 +26,7 @@ use crate::{
     },
 };
 
-use composer::{compact_proc_rail, composer_section};
+use composer::composer_section;
 use dock::{child_approvals_section, sensitive_action_section, subproc_readonly_section};
 use timeline::timeline_scroll_view;
 
@@ -35,8 +35,6 @@ use timeline::timeline_scroll_view;
 pub(crate) struct ThreadViewOptions {
     pub session_id: SessionId,
     pub preferred_proc: Option<ProcInstance>,
-    pub compact: bool,
-    pub vibrant: ReadSignal<bool>,
 }
 
 #[ui]
@@ -50,8 +48,6 @@ pub(crate) fn session_pane_body(
     let ThreadViewOptions {
         session_id: id,
         preferred_proc,
-        compact,
-        vibrant,
     } = options;
     let selected_proc = build.signal(preferred_proc);
     let target = build.memo(move |read| {
@@ -75,8 +71,7 @@ pub(crate) fn session_pane_body(
         w.set(selected_proc, Some(instance));
     };
 
-    let health_banner =
-        health_recovery_banner(build, session_handle.clone(), session_state, compact);
+    let health_banner = health_recovery_banner(build, session_handle.clone(), session_state);
 
     vstack()
         .test_id(format!("session-thread-{id}"))
@@ -94,8 +89,6 @@ pub(crate) fn session_pane_body(
                     session_handle.clone(),
                     session_state,
                     instance,
-                    compact,
-                    vibrant,
                     on_select_proc,
                 ),
                 None => empty_session_surface(),
@@ -123,8 +116,6 @@ fn proc_thread_surface(
     session_handle: Arc<SessionHandle>,
     session_state: ReadSignal<SessionSnapshot>,
     target: ProcInstance,
-    compact: bool,
-    vibrant: ReadSignal<bool>,
     on_select_proc: impl Fn(&mut WriteCx<'_>, ProcInstance) + Clone + 'static,
 ) -> El {
     let timeline_handle = host.timeline(target);
@@ -140,14 +131,13 @@ fn proc_thread_surface(
     });
     let has_active_prompts = build.memo(move |r| !r.get(dock_state).prompts.is_empty());
 
-    let h_pad = if compact { 16.0 } else { 28.0 };
+    let h_pad = 28.0;
 
     // Center scrolling pure-paper Timeline Typography + octara-markdown + RunFold.
     let scroll_body = timeline_scroll_view(
         build,
         timeline_handle.clone(),
         timeline_state,
-        compact,
         has_active_prompts,
         on_select_proc.clone(),
     );
@@ -243,26 +233,15 @@ fn proc_thread_surface(
                     timeline_state,
                     active_proc,
                     snap.procs.clone(),
-                    compact,
                     on_select_proc.clone(),
                 ));
             }
 
-            let mut inner = vstack()
+            let inner = vstack()
                 .fill_width()
                 .max_width(720.0)
                 .spacing(8.0)
                 .child(unified);
-
-            if compact && !has_prompts && snap.procs.len() > 1 {
-                inner = inner.child(compact_proc_rail(
-                    build,
-                    snap.procs,
-                    target,
-                    vibrant,
-                    on_select_proc.clone(),
-                ));
-            }
 
             hstack()
                 .fill_width()
@@ -271,7 +250,7 @@ fn proc_thread_surface(
                 .padding(Edges::from([
                     Some(Length::Px(4.0)),
                     Some(Length::Px(h_pad)),
-                    Some(Length::Px(if compact { 12.0 } else { 18.0 })),
+                    Some(Length::Px(18.0)),
                     Some(Length::Px(h_pad)),
                 ]))
                 .child(inner)
@@ -291,9 +270,8 @@ fn health_recovery_banner(
     _build: &mut BuildCx<'_>,
     handle: Arc<SessionHandle>,
     session_state: ReadSignal<SessionSnapshot>,
-    compact: bool,
 ) -> View {
-    let h_pad = if compact { 16.0 } else { 28.0 };
+    let h_pad = 28.0;
     show(
         move |r| {
             matches!(

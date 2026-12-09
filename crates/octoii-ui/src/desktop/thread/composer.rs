@@ -7,13 +7,7 @@ use octara::prelude::*;
 use octoii_core::{AccessMode, DispatchId, ProcInstance, ProcRecord, ProcState};
 use octoii_host::app::timeline::{ProcTimelineHandle, TimelineSnapshot};
 
-use crate::design::{
-    metrics::Radius,
-    primitives::{GlassSurface, signal_dot},
-    symbols,
-    theme::tokens,
-    voice,
-};
+use crate::design::{metrics::Radius, primitives::signal_dot, symbols, theme::tokens, voice};
 
 /// Borderless Composer section seated inside the unified Bottom Island (`primitives::island()`).
 ///
@@ -27,7 +21,6 @@ pub(super) fn composer_section(
     timeline_state: ReadSignal<Arc<TimelineSnapshot>>,
     active_proc: Option<ProcRecord>,
     all_procs: Vec<ProcRecord>,
-    compact: bool,
     on_select_proc: impl Fn(&mut WriteCx<'_>, ProcInstance) + Clone + 'static,
 ) -> El {
     let draft = build.signal(String::new());
@@ -54,7 +47,7 @@ pub(super) fn composer_section(
 
     let stop_handle = timeline_handle.clone();
     let cta_send = send_action.clone();
-    let cta_size = if compact { 32.0 } else { 30.0 };
+    let cta_size = 30.0;
     let cta_button = hstack()
         .test_id("composer-primary-action")
         .semantic_role(SemanticRole::Button)
@@ -132,26 +125,9 @@ pub(super) fn composer_section(
             Some(Length::Px(4.0)),
             Some(Length::Px(2.0)),
         ]))
-        .min_height(if compact { 32.0 } else { 28.0 })
+        .min_height(24.0)
         .grow(1.0)
         .min_width(0.0);
-
-    // Compact: single clean sculpted capsule row (`[ Message agent…        (●) ]`).
-    if compact {
-        return hstack()
-            .test_id("thread-composer")
-            .fill_width()
-            .padding(Edges::from([
-                Some(Length::Px(7.0)),
-                Some(Length::Px(8.0)),
-                Some(Length::Px(7.0)),
-                Some(Length::Px(14.0)),
-            ]))
-            .spacing(8.0)
-            .align(Align::Center)
-            .child(editor)
-            .child(cta_button);
-    }
 
     // Desktop (`Regular`): Claude/Codex sculpted two-line Instrument —
     // generous borderless input above, quiet inline control footer below.
@@ -186,7 +162,7 @@ pub(super) fn composer_section(
                         .cursor(CursorStyle::PointingHand)
                         .style_with(move |_, style| {
                             if is_active {
-                                style.background(ColorToken::FillSelected)
+                                style.background(ColorToken::Fill)
                             } else {
                                 style.background(Color::TRANSPARENT)
                             }
@@ -230,92 +206,14 @@ pub(super) fn composer_section(
         .test_id("thread-composer")
         .fill_width()
         .padding(Edges::from([
+            Some(Length::Px(8.0)),
             Some(Length::Px(10.0)),
-            Some(Length::Px(12.0)),
-            Some(Length::Px(10.0)),
+            Some(Length::Px(8.0)),
             Some(Length::Px(14.0)),
         ]))
-        .spacing(6.0)
+        .spacing(4.0)
         .child(editor)
         .child(footer)
-}
-
-/// Plan A Centered Procs-Only Micro Thumb Rail for Compact viewports (`[ ● Main  • ]`).
-/// Auto-hides whenever an Action Dock is active or only one proc exists.
-#[ui]
-pub(super) fn compact_proc_rail(
-    _build: &mut BuildCx<'_>,
-    procs: Vec<ProcRecord>,
-    active: ProcInstance,
-    vibrant: ReadSignal<bool>,
-    on_select_proc: impl Fn(&mut WriteCx<'_>, ProcInstance) + Clone + 'static,
-) -> El {
-    let glass = GlassSurface::new(vibrant, 3);
-    let mut pill = hstack()
-        .test_id("compact-proc-rail")
-        .height(28.0)
-        .corner_radius(14.0)
-        .padding(Edges::horizontal(8.0))
-        .spacing(6.0)
-        .align(Align::Center)
-        .style_with(move |read, style| glass.apply(read, style));
-
-    for proc_item in procs {
-        let instance = proc_item.instance();
-        let is_active = instance == active;
-        let blocked = matches!(proc_item.state, ProcState::Blocked { .. });
-        let label = proc_short_name(&proc_item);
-        let select = on_select_proc.clone();
-
-        if is_active {
-            pill = pill.child(
-                hstack()
-                    .test_id(format!("proc-rail-{}", instance.proc_id))
-                    .semantic_role(SemanticRole::Button)
-                    .label(format!("Active process {label}"))
-                    .spacing(5.0)
-                    .align(Align::Center)
-                    .padding(Edges::horizontal(4.0))
-                    .child(signal_dot(if blocked {
-                        ColorToken::Warning
-                    } else {
-                        ColorToken::Accent
-                    }))
-                    .child(
-                        text(label)
-                            .font(Font::Caption)
-                            .font_size(11.5)
-                            .font_weight(600)
-                            .foreground(ColorToken::Label),
-                    ),
-            );
-        } else {
-            pill = pill.child(
-                hstack()
-                    .test_id(format!("proc-rail-{}", instance.proc_id))
-                    .semantic_role(SemanticRole::Button)
-                    .label(format!("Switch to {label}"))
-                    .width(20.0)
-                    .height(20.0)
-                    .corner_radius(10.0)
-                    .align(Align::Center)
-                    .distribute(Distribute::Center)
-                    .cursor(CursorStyle::PointingHand)
-                    .on_tap(move |w| select(w, instance))
-                    .child(signal_dot(if blocked {
-                        ColorToken::Warning
-                    } else {
-                        ColorToken::LabelTertiary
-                    })),
-            );
-        }
-    }
-
-    hstack()
-        .fill_width()
-        .distribute(Distribute::Center)
-        .padding(Edges::top(2.0))
-        .child(pill)
 }
 
 fn cancel_active_turn(

@@ -1,27 +1,12 @@
-//! Shared Overview projection controls, menus, and platform-calibrated session lists.
-//!
-//! - Compact (`iPhone`, `iPhone Duo` Folded & Unfolded Portrait): native `UITableView(InsetGrouped)`
-//!   + bottom floating 3-piece Liquid Glass thumb dock (`[⚙]` `[🔍|≡]` `[👁]`).
-//! - Regular macOS: native `NSOutlineView(Sidebar)` transparent source list.
-//! - Regular iOS (`iPhone Duo` Unfolded Landscape / `iPad`): slim frameless source-list sidebar
-//!   matching macOS density with native SF Symbols and quiet rounded selection pills.
+//! Shared overview projection state and command descriptors.
 
-mod bottom_dock;
-mod native_list;
-mod sidebar_list;
-
-use std::sync::Arc;
-
-use octara::{model::surface::host::capabilities::HostSurfaceKind, prelude::*};
+use octara::prelude::*;
 use octoii_core::{SessionId, WorkspaceId};
-use octoii_host::app::{
-    AppHost,
-    overview::{GroupBy, OverviewQuery, OverviewState, SessionFilterKind, SessionRow},
+use octoii_host::app::overview::{
+    GroupBy, OverviewGroup, OverviewQuery, OverviewState, SessionFilterKind, SessionRow,
 };
 
 use crate::commands;
-
-pub(crate) use bottom_dock::{compact_bottom_dock, native_filter_bar};
 
 pub const OVERVIEW_LIST_ID: &str = "overview-list";
 
@@ -121,7 +106,14 @@ pub(crate) fn default_workspace(state: &OverviewState) -> Option<WorkspaceId> {
 }
 
 /// Shared concise subtitle formatting for both native list rows and iOS Regular sidebar rows.
-pub(super) fn row_subtitle(row: &SessionRow, group_by: GroupBy) -> String {
+pub(crate) fn row_subtitle(row: &SessionRow, group_by: GroupBy) -> String {
+    if let Some(summary) = row
+        .summary
+        .as_deref()
+        .filter(|summary| !summary.trim().is_empty())
+    {
+        return summary.to_owned();
+    }
     let status_prefix = if row.blocked {
         "Blocked"
     } else if row.running {
@@ -134,9 +126,7 @@ pub(super) fn row_subtitle(row: &SessionRow, group_by: GroupBy) -> String {
         ""
     };
 
-    let detail = if let Some(summary) = row.summary.as_deref() {
-        summary.to_owned()
-    } else if group_by == GroupBy::Workspace {
+    let detail = if group_by == GroupBy::Workspace {
         row.primary_host_label.clone()
     } else if row.child_procs > 0 {
         format!("1+{} Procs", row.child_procs)
@@ -153,40 +143,9 @@ pub(super) fn row_subtitle(row: &SessionRow, group_by: GroupBy) -> String {
     }
 }
 
-/// Dispatches to the calibrated session list for the active surface and layout mode.
-#[allow(clippy::too_many_arguments)]
-#[ui]
-pub(crate) fn session_list(
-    build: &mut BuildCx<'_>,
-    host: Arc<AppHost>,
-    overview_state: ReadSignal<OverviewState>,
-    controls: OverviewControls,
-    selected_session: ReadSignal<Option<SessionId>>,
-    resolved_scheme: ReadSignal<ColorScheme>,
-    compact: bool,
-    on_select: impl Fn(&mut WriteCx<'_>, SessionId) + Clone + 'static,
-    on_split: impl Fn(&mut WriteCx<'_>, SessionId, bool) + Clone + 'static,
-) -> El {
-    let env = build.env();
-    let host_surface = build.read(|read| read.get(env.host_capabilities).surface);
-    if !compact && host_surface == HostSurfaceKind::Ios {
-        return sidebar_list::ios_regular_sidebar_list(
-            build,
-            overview_state,
-            controls,
-            selected_session,
-            on_select,
-        );
+pub(crate) fn first_session_in_group(group: OverviewGroup) -> Option<SessionId> {
+    if let Some(row) = group.sessions.into_iter().next() {
+        return Some(row.session.id);
     }
-    native_list::native_overview_list(
-        build,
-        host,
-        overview_state,
-        controls,
-        selected_session,
-        resolved_scheme,
-        compact,
-        on_select,
-        on_split,
-    )
+    group.children.into_iter().find_map(first_session_in_group)
 }

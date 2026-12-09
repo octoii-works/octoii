@@ -21,7 +21,9 @@ use octoii_protocol::{
 use crate::design::{
     metrics::Radius,
     primitives::{ActionTone, instrument_button, signal_dot},
-    symbols, voice,
+    symbols,
+    theme::tokens,
+    voice,
 };
 
 /// Integrated top section inside the unified Bottom Island surfacing blocked child `Proc`s
@@ -317,7 +319,9 @@ fn approval_prompt(
                     Some(Length::Px(12.0)),
                 ]))
                 .corner_radius(Radius::CONTROL)
-                .background(ColorToken::Recessed)
+                .background(ColorToken::Surface)
+                .border(0.5)
+                .border_color(tokens::PANE_BORDER)
                 .child(
                     voice::mono(move |r: &mut ReadCx<'_>| match r.get(reviewed) {
                         Some(req) => format!(
@@ -386,7 +390,7 @@ fn approval_prompt(
         .child(instrument_button(
             "Deny",
             "approval-deny",
-            ActionTone::Destructive,
+            ActionTone::Ghost,
             busy.into(),
             decide.clone()(false),
         ))
