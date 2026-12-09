@@ -8,7 +8,7 @@ use octoii_host::app::{AppHost, overview::OverviewState, session::SessionSnapsho
 use crate::{
     bridge::watch_signal,
     design::{metrics::SurfaceMetrics, primitives::pane_micro_button, symbols, theme::tokens},
-    features::thread::session_pane_body,
+    features::thread::{ThreadViewOptions, session_pane_body},
     shell::ShellState,
 };
 
@@ -232,8 +232,25 @@ pub(crate) fn render_leaf_pane(
             } => {
                 let handle = host.session(session);
                 let session_state = watch_signal(build, handle.subscribe());
-                build.on_cleanup(move |_| drop(handle));
-                session_pane_body(build, host.clone(), session, session_state, focus_proc)
+                let keep_handle = handle.clone();
+                build.on_cleanup(move |_| drop(keep_handle));
+                let env = build.env();
+                let vibrant = build.memo(move |read| {
+                    read.get(env.host_capabilities).surface_materials
+                        && !read.get(env.reduce_transparency)
+                });
+                session_pane_body(
+                    build,
+                    host.clone(),
+                    handle,
+                    session_state,
+                    ThreadViewOptions {
+                        session_id: session,
+                        preferred_proc: focus_proc,
+                        compact: false,
+                        vibrant,
+                    },
+                )
             }
             PaneContent::Diff { session, .. } => pane_placeholder(
                 "Review Changes",

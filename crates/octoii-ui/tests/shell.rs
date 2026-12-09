@@ -4,7 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use octara::{HostReply, Input, prelude::*};
+use octara::{
+    HostReply, Input,
+    model::interaction::input::{
+        Button as PointerButton, InteractionEvent, Modifiers, PointerId, PointerKind,
+    },
+    prelude::*,
+};
 use octara_inspect::HeadlessDriver;
 use octoii_host::{
     HostRuntime,
@@ -45,6 +51,49 @@ fn press(driver: &mut HeadlessDriver, surface: SurfaceId, id: &str) {
         )
         .unwrap();
     assert!(receipt.handled, "{id} should accept semantic activation");
+}
+
+fn click_node(driver: &mut HeadlessDriver, surface: SurfaceId, id: &str) {
+    settle(driver);
+    let (center, target) = {
+        let surf = driver.app().runtime().surface(surface).unwrap();
+        let tree = surf.tree();
+        let nodes = tree.test_ids(id);
+        assert!(!nodes.is_empty(), "missing test_id {id}");
+        let rect = surf
+            .devtools_node_bounds(nodes[0])
+            .unwrap_or_else(|| panic!("missing layout bounds for {id}"));
+        let center = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+        let target = surf
+            .hit_test(center)
+            .unwrap_or_else(|| panic!("hit_test missed {id} at {center:?}"));
+        (center, target)
+    };
+    driver
+        .dispatch(
+            surface,
+            Input::Interaction(InteractionEvent::PointerDown {
+                id: PointerId(1),
+                kind: PointerKind::Mouse,
+                target,
+                pos: center,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+            }),
+        )
+        .unwrap();
+    driver
+        .dispatch(
+            surface,
+            Input::Interaction(InteractionEvent::PointerUp {
+                id: PointerId(1),
+                target: Some(target),
+                pos: center,
+                mods: Modifiers::default(),
+            }),
+        )
+        .unwrap();
+    settle(driver);
 }
 
 fn row_id(session: octoii_core::SessionId) -> String {
@@ -120,17 +169,14 @@ fn compact_native_list_updates_switches_grouping_and_pushes_session_detail() {
             .first()
             .and_then(|&node| tree.text(node))
             .is_some_and(|text| text.text.as_ref() == record.title)
-            && tree
-                .test_ids("timeline-status")
-                .first()
-                .and_then(|&node| tree.text(node))
-                .is_some_and(|text| text.text.as_ref() == "Turns: 1")
+            && !tree.test_ids("timeline-turn-0").is_empty()
+            && !tree.test_ids("thread-timeline").is_empty()
     });
 
     press(&mut driver, surface, "back-to-sessions");
     wait_for(&mut driver, |driver| {
         let tree = driver.app().runtime().surface(surface).unwrap().tree();
-        tree.test_ids("timeline-status").is_empty() && !tree.test_ids(&working_row).is_empty()
+        tree.test_ids("thread-timeline").is_empty() && !tree.test_ids(&working_row).is_empty()
     });
 }
 
@@ -262,4 +308,116 @@ fn watch_publication_wakes_octara_and_retirement_drops_the_receiver() {
 
     driver.app_mut().close_surface(surface).unwrap();
     assert_eq!(source.receiver_count(), 0);
+}
+
+#[test]
+fn thread_stage_h4_2_supports_runfold_inline_diff_and_sensitive_action_dock() {
+    let fixture = Arc::new(FixtureBackend::demo());
+    let host = Arc::new(AppHost::new(
+        Arc::new(HostRuntime::new().unwrap()),
+        fixture.clone(),
+    ));
+    let mut driver = HeadlessDriver::default();
+    let [surface] = driver
+        .launch(
+            AppShell::new(host)
+                .with_viewport(Size::new(1360.0, 880.0))
+                .with_theme(ThemeMode::Dark)
+                .definition(),
+        )
+        .unwrap()[..]
+    else {
+        panic!("expected one Octoii surface");
+    };
+
+    // 1. Default selected session (WORKING): Live Working strip, Child Approval strip, Composer.
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("thread-working-strip").is_empty()
+            && !tree.test_ids("child-approvals-strip").is_empty()
+            && !tree.test_ids("thread-composer").is_empty()
+    });
+
+    // Click blocked child approval strip -> switches focus to Verifier and mounts `.sensitive()` Action Dock!
+    let child_btn = format!("child-approval-{}", DemoIds::CHILD_PROC.proc_id);
+    press(&mut driver, surface, &child_btn);
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("action-dock").is_empty() && !tree.test_ids("approval-approve").is_empty()
+    });
+
+    // 2. Switch to DELIVERY session -> Settled 1-Line RunFold expands to show borderless StepInlineDiff!
+    let delivery_row = row_id(DemoIds::DELIVERY);
+    press(&mut driver, surface, &delivery_row);
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("run-fold-toggle-0").is_empty()
+    });
+    press(&mut driver, surface, "run-fold-toggle-0");
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("inline-diff-app.rs").is_empty()
+    });
+
+    // 3. Switch to APPROVAL session -> 2-item `.sensitive()` Action Dock pager (Approval + WorkspaceConfigReview).
+    let approval_row = row_id(DemoIds::APPROVAL);
+    press(&mut driver, surface, &approval_row);
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("action-dock").is_empty()
+            && !tree.test_ids("action-dock-pager").is_empty()
+            && !tree.test_ids("approval-details-toggle").is_empty()
+    });
+    // Verify SecuritySurface invariant: `.sensitive()` blocks semantic automation on approval actions!
+    {
+        let tree = driver.app().runtime().surface(surface).unwrap().tree();
+        let approve_node = tree.test_ids("approval-approve")[0];
+        assert!(
+            tree.is_semantically_sensitive(approve_node),
+            "approval CTA must live inside a .sensitive() SecuritySurface"
+        );
+        let target = tree.guard(approve_node);
+        let receipt = driver
+            .dispatch(
+                surface,
+                Input::Host(HostReply::SemanticAction {
+                    target,
+                    action: SemanticAction::Activate,
+                }),
+            )
+            .unwrap();
+        assert!(
+            !receipt.handled,
+            "semantic automation must not activate approval buttons inside .sensitive()"
+        );
+    }
+
+    // Explicit pointer clicks expand Review Digest details and approve the ticket.
+    click_node(&mut driver, surface, "approval-details-toggle");
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("approval-details").is_empty()
+    });
+    click_node(&mut driver, surface, "approval-approve");
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        // After approving the ticket, only WorkspaceConfigReview remains (pager disappears).
+        tree.test_ids("action-dock-pager").is_empty()
+            && !tree.test_ids("workspace-config-approve").is_empty()
+    });
+
+    // 4. Switch to QUESTION & SECRET sessions -> verify dedicated interactive & masked inputs.
+    let question_row = row_id(DemoIds::QUESTION);
+    press(&mut driver, surface, &question_row);
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("question-input").is_empty()
+    });
+
+    let secret_row = row_id(DemoIds::SECRET);
+    press(&mut driver, surface, &secret_row);
+    wait_for(&mut driver, |d| {
+        let tree = d.app().runtime().surface(surface).unwrap().tree();
+        !tree.test_ids("secret-input").is_empty()
+    });
 }

@@ -26,7 +26,13 @@ mod macos {
         time::{Duration, Instant},
     };
 
-    use octara::{CaptureSource, HostReply, Input, Picture, prelude::*};
+    use octara::{
+        CaptureSource, HostReply, Input, Picture,
+        model::interaction::input::{
+            Button as PointerButton, InteractionEvent, Modifiers, PointerId, PointerKind,
+        },
+        prelude::*,
+    };
     use octara_inspect::{HeadlessDriver, driver::PaintedCapture};
     use octara_render_metal::{MetalFrameSession, RenderDevice};
     use octoii_host::{
@@ -40,6 +46,8 @@ mod macos {
     #[derive(Clone, Copy)]
     enum Scene {
         Desktop,
+        DesktopRunFold,
+        DesktopApproval,
         DesktopSplits,
         DesktopPalette,
         DesktopSettings,
@@ -85,49 +93,61 @@ mod macos {
 
         let cases = [
             Case {
-                name: "h4_1_desktop_light",
+                name: "h4_2_desktop_working_light",
                 scheme: ColorScheme::Light,
                 size: Size::new(1360.0, 880.0),
                 scene: Scene::Desktop,
             },
             Case {
-                name: "h4_1_desktop_dark",
+                name: "h4_2_desktop_working_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(1360.0, 880.0),
                 scene: Scene::Desktop,
             },
             Case {
-                name: "h4_1_desktop_splits_dark",
+                name: "h4_2_desktop_runfold_dark",
+                scheme: ColorScheme::Dark,
+                size: Size::new(1360.0, 880.0),
+                scene: Scene::DesktopRunFold,
+            },
+            Case {
+                name: "h4_2_desktop_approval_dark",
+                scheme: ColorScheme::Dark,
+                size: Size::new(1360.0, 880.0),
+                scene: Scene::DesktopApproval,
+            },
+            Case {
+                name: "h4_2_desktop_splits_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(1360.0, 880.0),
                 scene: Scene::DesktopSplits,
             },
             Case {
-                name: "h4_1_desktop_palette_dark",
+                name: "h4_2_desktop_palette_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(1360.0, 880.0),
                 scene: Scene::DesktopPalette,
             },
             Case {
-                name: "h4_1_desktop_settings_dark",
+                name: "h4_2_desktop_settings_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(1360.0, 880.0),
                 scene: Scene::DesktopSettings,
             },
             Case {
-                name: "h4_1_compact_light",
-                scheme: ColorScheme::Light,
-                size: Size::new(390.0, 844.0),
-                scene: Scene::CompactHome,
-            },
-            Case {
-                name: "h4_1_compact_dark",
+                name: "h4_2_compact_home_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(390.0, 844.0),
                 scene: Scene::CompactHome,
             },
             Case {
-                name: "h4_1_compact_session_dark",
+                name: "h4_2_compact_thread_light",
+                scheme: ColorScheme::Light,
+                size: Size::new(390.0, 844.0),
+                scene: Scene::CompactSession,
+            },
+            Case {
+                name: "h4_2_compact_thread_dark",
                 scheme: ColorScheme::Dark,
                 size: Size::new(390.0, 844.0),
                 scene: Scene::CompactSession,
@@ -212,6 +232,56 @@ mod macos {
         Ok(())
     }
 
+    fn click_node(
+        driver: &mut HeadlessDriver,
+        surface: SurfaceId,
+        id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        settle(driver)?;
+        let (center, target) = {
+            let surf = driver
+                .app()
+                .runtime()
+                .surface(surface)
+                .ok_or("missing surface")?;
+            let node = *surf
+                .tree()
+                .test_ids(id)
+                .first()
+                .ok_or(format!("missing test_id {id}"))?;
+            let rect = surf
+                .devtools_node_bounds(node)
+                .ok_or(format!("missing layout bounds for {id}"))?;
+            let center = Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+            let target = surf
+                .hit_test(center)
+                .ok_or(format!("hit_test missed {id}"))?;
+            (center, target)
+        };
+        driver.dispatch(
+            surface,
+            Input::Interaction(InteractionEvent::PointerDown {
+                id: PointerId(1),
+                kind: PointerKind::Mouse,
+                target,
+                pos: center,
+                button: PointerButton::Primary,
+                mods: Modifiers::default(),
+            }),
+        )?;
+        driver.dispatch(
+            surface,
+            Input::Interaction(InteractionEvent::PointerUp {
+                id: PointerId(1),
+                target: Some(target),
+                pos: center,
+                mods: Modifiers::default(),
+            }),
+        )?;
+        settle(driver)?;
+        Ok(())
+    }
+
     fn paint(capture: &mut PaintedCapture, case: &Case) -> Result<Picture, Box<dyn Error>> {
         let fixture = Arc::new(FixtureBackend::demo());
         let host = Arc::new(AppHost::new(Arc::new(HostRuntime::new()?), fixture));
@@ -250,7 +320,52 @@ mod macos {
             Scene::Desktop => {
                 wait_for(&mut driver, |d| {
                     let tree = d.app().runtime().surface(window).unwrap().tree();
-                    !tree.test_ids("timeline-status").is_empty()
+                    !tree.test_ids("thread-working-strip").is_empty()
+                        && !tree.test_ids("timeline-turn-0").is_empty()
+                })?;
+            }
+            Scene::DesktopRunFold => {
+                activate(&mut driver, window, &delivery_row)?;
+                wait_for(&mut driver, |d| {
+                    !d.app()
+                        .runtime()
+                        .surface(window)
+                        .unwrap()
+                        .tree()
+                        .test_ids("run-fold-toggle-0")
+                        .is_empty()
+                })?;
+                activate(&mut driver, window, "run-fold-toggle-0")?;
+                wait_for(&mut driver, |d| {
+                    !d.app()
+                        .runtime()
+                        .surface(window)
+                        .unwrap()
+                        .tree()
+                        .test_ids("inline-diff-app.rs")
+                        .is_empty()
+                })?;
+            }
+            Scene::DesktopApproval => {
+                activate(&mut driver, window, &approval_row)?;
+                wait_for(&mut driver, |d| {
+                    !d.app()
+                        .runtime()
+                        .surface(window)
+                        .unwrap()
+                        .tree()
+                        .test_ids("approval-details-toggle")
+                        .is_empty()
+                })?;
+                click_node(&mut driver, window, "approval-details-toggle")?;
+                wait_for(&mut driver, |d| {
+                    !d.app()
+                        .runtime()
+                        .surface(window)
+                        .unwrap()
+                        .tree()
+                        .test_ids("approval-details")
+                        .is_empty()
                 })?;
             }
             Scene::DesktopSplits => {
@@ -332,7 +447,7 @@ mod macos {
                 wait_for(&mut driver, |d| {
                     let tree = d.app().runtime().surface(window).unwrap().tree();
                     !tree.test_ids("compact-session-detail").is_empty()
-                        && !tree.test_ids("timeline-status").is_empty()
+                        && !tree.test_ids("timeline-turn-0").is_empty()
                 })?;
             }
         }

@@ -356,3 +356,157 @@ pub fn ellipsis() -> Icon {
         .fallback(fallback)
         .into()
 }
+
+pub fn arrow_up() -> Icon {
+    sf(
+        "arrow.up",
+        line(&[(12.0, 18.5), (12.0, 5.5)]).append(&line(&[(6.5, 11.0), (12.0, 5.5), (17.5, 11.0)])),
+    )
+}
+
+pub fn stop_fill() -> Icon {
+    let fallback = VectorIcon::new(
+        "stop.fill",
+        Rect::new(0.0, 0.0, 24.0, 24.0),
+        [IconShape {
+            path: Path::rounded_rect(Rect::new(6.0, 6.0, 12.0, 12.0), 2.5),
+            style: PathStyle::Fill(FillRule::NonZero),
+        }],
+    );
+    SymbolIcon::new()
+        .apple("stop.fill")
+        .weight(SymbolWeight::Medium)
+        .fallback(fallback)
+        .into()
+}
+
+pub fn mic() -> Icon {
+    sf(
+        "mic",
+        Path::rounded_rect(Rect::new(9.0, 4.0, 6.0, 10.0), 3.0)
+            .append(&line(&[
+                (6.5, 11.5),
+                (6.5, 13.5),
+                (12.0, 17.0),
+                (17.5, 13.5),
+                (17.5, 11.5),
+            ]))
+            .append(&line(&[(12.0, 17.0), (12.0, 20.5)])),
+    )
+}
+
+pub fn shield_check() -> Icon {
+    sf(
+        "checkmark.shield",
+        line(&[
+            (12.0, 3.5),
+            (19.0, 6.5),
+            (19.0, 12.5),
+            (12.0, 20.5),
+            (5.0, 12.5),
+            (5.0, 6.5),
+        ])
+        .close()
+        .append(&line(&[(8.8, 12.0), (11.2, 14.4), (15.6, 9.6)])),
+    )
+}
+
+pub fn question_circle() -> Icon {
+    sf(
+        "questionmark.circle",
+        Path::circle((12.0, 12.0), 8.5).append(&line(&[
+            (12.0, 13.5),
+            (12.0, 11.8),
+            (14.0, 10.0),
+            (12.0, 8.0),
+            (10.0, 9.5),
+        ])),
+    )
+}
+
+pub fn key_lock() -> Icon {
+    sf(
+        "key.horizontal",
+        Path::circle((8.0, 12.0), 3.5)
+            .append(&line(&[(11.5, 12.0), (20.0, 12.0)]))
+            .append(&line(&[(17.0, 12.0), (17.0, 15.0)]))
+            .append(&line(&[(20.0, 12.0), (20.0, 14.5)])),
+    )
+}
+
+pub fn copy_doc() -> Icon {
+    sf(
+        "doc.on.doc",
+        Path::rounded_rect(Rect::new(8.5, 7.0, 10.5, 13.0), 2.0).append(&line(&[
+            (5.5, 15.5),
+            (5.5, 4.5),
+            (14.5, 4.5),
+        ])),
+    )
+}
+
+pub fn checkmark_circle() -> Icon {
+    sf(
+        "checkmark.circle",
+        Path::circle((12.0, 12.0), 8.5).append(&line(&[(8.5, 12.2), (11.0, 14.7), (15.8, 9.6)])),
+    )
+}
+
+pub fn warning_triangle() -> Icon {
+    sf(
+        "exclamationmark.triangle",
+        line(&[(12.0, 4.0), (20.0, 19.0), (4.0, 19.0)])
+            .close()
+            .append(&line(&[(12.0, 9.5), (12.0, 14.0)])),
+    )
+}
+
+pub fn wrench() -> Icon {
+    sf(
+        "wrench.and.screwdriver",
+        line(&[(6.0, 18.0), (16.5, 7.5)]).append(&Path::circle((17.0, 7.0), 2.5)),
+    )
+}
+
+pub fn doc_search() -> Icon {
+    sf(
+        "doc.text.magnifyingglass",
+        Path::rounded_rect(Rect::new(5.0, 3.5, 12.5, 16.5), 2.0)
+            .append(&Path::circle((15.5, 15.5), 3.0))
+            .append(&line(&[(17.8, 17.8), (20.2, 20.2)])),
+    )
+}
+
+pub fn pencil_edit() -> Icon {
+    sf(
+        "pencil.line",
+        line(&[
+            (5.5, 18.5),
+            (16.5, 7.5),
+            (14.0, 5.0),
+            (4.5, 14.5),
+            (4.5, 18.5),
+        ])
+        .append(&line(&[(12.5, 18.5), (19.5, 18.5)])),
+    )
+}
+
+pub fn bubble_thought() -> Icon {
+    sf(
+        "ellipsis.bubble",
+        Path::rounded_rect(Rect::new(3.5, 4.5, 17.0, 13.0), 4.0)
+            .append(&line(&[(8.0, 11.0), (8.2, 11.0)]))
+            .append(&line(&[(12.0, 11.0), (12.2, 11.0)]))
+            .append(&line(&[(16.0, 11.0), (16.2, 11.0)])),
+    )
+}
+
+pub fn grid_procs() -> Icon {
+    sf(
+        "square.grid.2x2",
+        Path::rounded_rect(Rect::new(4.0, 4.0, 6.5, 6.5), 1.5)
+            .append(&Path::rounded_rect(Rect::new(13.5, 4.0, 6.5, 6.5), 1.5))
+            .append(&Path::rounded_rect(Rect::new(4.0, 13.5, 6.5, 6.5), 1.5))
+            .append(&Path::rounded_rect(Rect::new(13.5, 13.5, 6.5, 6.5), 1.5)),
+    )
+}

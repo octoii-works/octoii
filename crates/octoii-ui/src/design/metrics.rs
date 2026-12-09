@@ -1,6 +1,20 @@
-//! Platform-calibrated spatial metrics so views stay free of scattered `if is_ios` magic numbers.
+//! Platform-calibrated spatial metrics and 4-tier concentric geometry constants.
 
 use octara::{model::surface::host::capabilities::HostSurfaceKind, prelude::*};
+
+/// Concentric 4-tier corner radius scale enforced across Paper & Instrument surfaces.
+pub(crate) struct Radius;
+
+impl Radius {
+    /// Floating bottom islands, modals, and sheets.
+    pub const STAGE: f32 = 16.0;
+    /// Split workspace panes.
+    pub const PANE: f32 = 12.0;
+    /// Embedded paper surfaces (user bubbles, code/diff blocks, nested detail drawers).
+    pub const SURFACE: f32 = 12.0;
+    /// Buttons, whisper hover targets, and selected pills.
+    pub const CONTROL: f32 = 8.0;
+}
 
 /// Spatial & touch-target metrics for the active host surface (`macOS`, `iOS`, `Headless`, etc.).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,7 +68,7 @@ impl SurfaceMetrics {
                 sidebar_bottom_inset: 6.0,
                 sidebar_horizontal_pad: 10.0,
                 stage_edge_inset: 8.0,
-                pane_radius: 10.0,
+                pane_radius: Radius::PANE,
                 pane_header_height: 34.0,
                 pane_title_size: 12.5,
                 pane_icon_size: 13.0,

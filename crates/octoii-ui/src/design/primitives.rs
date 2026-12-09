@@ -3,7 +3,108 @@
 use octara::prelude::*;
 use octara_ui::icon_button;
 
-use super::{metrics::SurfaceMetrics, theme::tokens};
+use super::{
+    metrics::{Radius, SurfaceMetrics},
+    theme::tokens,
+};
+
+/// Floating Instrument container: zero hard borders, concentric `STAGE` radius,
+/// elevated surface tone, and silky multi-layer ambient shadow.
+pub(crate) fn island() -> El {
+    vstack()
+        .fill_width()
+        .corner_radius(Radius::STAGE)
+        .background(tokens::CARD)
+        .shadow(Elevation::Floating)
+}
+
+/// Hairline horizontal divider separating integrated sections inside a single `island()`.
+pub(crate) fn island_divider() -> El {
+    hstack()
+        .fill_width()
+        .height(0.5)
+        .background(ColorToken::Separator)
+        .decorative()
+}
+
+/// Pure-paper borderless disclosure / navigation row (`RunFold`, `Plan`, `Subagent` rows).
+/// Completely transparent at rest; reveals a gentle hover wash with zero box clutter.
+pub(crate) fn whisper_row(test_id: impl Into<String>, label: impl Into<String>) -> El {
+    hstack()
+        .test_id(test_id.into())
+        .semantic_role(SemanticRole::Button)
+        .label(label.into())
+        .fill_width()
+        .min_height(32.0)
+        .padding(Edges::from([
+            Some(Length::Px(5.0)),
+            Some(Length::Px(8.0)),
+            Some(Length::Px(5.0)),
+            Some(Length::Px(8.0)),
+        ]))
+        .spacing(8.0)
+        .align(Align::Center)
+        .corner_radius(Radius::CONTROL)
+        .cursor(CursorStyle::PointingHand)
+        .for_state(octara::State::HOVER, |p| {
+            p.background(ColorToken::FillHover)
+        })
+}
+
+/// Sole restrained status indicator dot (`6pt` circle) replacing noisy colored borders.
+pub(crate) fn signal_dot(color: ColorToken) -> El {
+    hstack()
+        .width(6.0)
+        .height(6.0)
+        .corner_radius(3.0)
+        .shrink(0.0)
+        .background(color)
+        .decorative()
+}
+
+/// Quiet high-contrast monochrome Instrument button for primary / secondary actions
+/// (e.g. Approve / Deny / Reply / Submit) with zero garish blue block fills.
+pub(crate) enum ActionTone {
+    Primary,
+    Secondary,
+    Destructive,
+}
+
+pub(crate) fn instrument_button(
+    title: impl Into<String>,
+    test_id: &'static str,
+    tone: ActionTone,
+    disabled: ReadSignal<bool>,
+    on_tap: impl Fn(&mut WriteCx<'_>) + 'static,
+) -> El {
+    let title_str = title.into();
+    let (bg, hover_bg, fg) = match tone {
+        ActionTone::Primary => (tokens::CTA_BG, tokens::CTA_BG, tokens::CTA_FG),
+        ActionTone::Secondary => (ColorToken::Fill, ColorToken::FillHover, ColorToken::Label),
+        ActionTone::Destructive => (ColorToken::Fill, ColorToken::FillHover, ColorToken::Danger),
+    };
+    hstack()
+        .test_id(test_id)
+        .semantic_role(SemanticRole::Button)
+        .label(title_str.clone())
+        .disabled(disabled)
+        .height(30.0)
+        .padding(Edges::horizontal(14.0))
+        .corner_radius(Radius::CONTROL)
+        .align(Align::Center)
+        .distribute(Distribute::Center)
+        .background(bg)
+        .cursor(CursorStyle::PointingHand)
+        .for_state(octara::State::HOVER, move |p| p.background(hover_bg))
+        .on_tap(on_tap)
+        .child(
+            text(title_str)
+                .font(Font::Caption)
+                .font_size(12.5)
+                .font_weight(600)
+                .foreground(fg),
+        )
+}
 
 /// Shared Liquid Glass surface context passed to floating glass controls.
 #[derive(Clone, Copy)]

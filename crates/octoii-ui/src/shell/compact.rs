@@ -19,7 +19,7 @@ use crate::{
         symbols,
         theme::tokens,
     },
-    features::thread::session_pane_body,
+    features::thread::{ThreadViewOptions, session_pane_body},
     overview,
 };
 
@@ -152,7 +152,8 @@ fn compact_session_detail(
 ) -> El {
     let handle = host.session(id);
     let session_state = watch_signal(build, handle.subscribe());
-    build.on_cleanup(move |_| drop(handle));
+    let keep_handle = handle.clone();
+    build.on_cleanup(move |_| drop(keep_handle));
     let more_menu_open = build.signal(false);
     let glass = GlassSurface::new(vibrant, 2);
 
@@ -247,5 +248,16 @@ fn compact_session_detail(
         .min_height(0.0)
         .background(ColorToken::Canvas)
         .child(header)
-        .child(session_pane_body(build, host, id, session_state, None))
+        .child(session_pane_body(
+            build,
+            host,
+            handle,
+            session_state,
+            ThreadViewOptions {
+                session_id: id,
+                preferred_proc: None,
+                compact: true,
+                vibrant,
+            },
+        ))
 }
