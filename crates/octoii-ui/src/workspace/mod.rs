@@ -3,6 +3,8 @@
 //! Zero layout concepts leak into `octoii-daemon` or `octoii-host`: every leaf
 //! pane independently borrows ref-counted handles from `AppHost`.
 
+pub(crate) mod pane;
+
 use std::fmt;
 
 use octoii_core::{ProcInstance, SessionId};

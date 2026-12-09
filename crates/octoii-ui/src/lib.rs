@@ -3,13 +3,14 @@
 #![forbid(unsafe_code)]
 
 pub mod bridge;
-mod overlays;
+mod commands;
+pub mod design;
+mod features;
 pub mod overview;
-mod pane;
 mod shell;
-pub mod symbols;
-pub mod theme;
 pub mod workspace;
+
+pub use design::{symbols, theme};
 
 use std::sync::Arc;
 
