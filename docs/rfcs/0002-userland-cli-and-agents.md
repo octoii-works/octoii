@@ -30,12 +30,14 @@
 | `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token）、服务端滚动区检索（`--grep <pattern>`），以及基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`--last-cmd` 精确返回上条命令输出与退出码、`--last-block`） |
 | `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流、`writable`/`read_only` 输入与 Per-Proc `Size Owner` 排队协议 |
 | `octoii send-keys <target> ...` | `proc.attach` | 向目标 PTY 发送原始按键或控制序列 |
+| `octoii pause / resume <target>` | `proc.pause / resume` | 一键冻结或恢复目标 `Proc` 整棵进程树（`cgroup.freeze` / `SIGSTOP`），瞬间降载且 100% 保留工作现场 |
 | `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc`、级联停止子树（`--cascade`）、整 Session（`--session`）或整节点紧急刹车（`--all`），支持 `--clean-wt` 联动清理用户态 worktree |
 | `octoii session <open\|ls\|archive\|delete>` | `session.*` | 管理持久 `Session` 完整生命周期（`archive` 优雅暂停并保留 `OSC 7577` 恢复锚点） |
 | `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 的**可见 `Tab` 与 `SplitTree`**（如 `octoii split --right\|--below [--no-focus] [--rm]`）；与后台 `spawn` 职责解耦，已退出窗格默认保留 `[exited code]` 方便审阅输出，除非显式传 `--rm` |
 | `octoii diff <target>` / `octoii wt clean <target>` | 纯用户态 VCS 封装 | 补齐 `--worktree` 生命周期闭环：一键查看隔离 worktree 相对基准分支的 diff，或在合并后安全清理 worktree 目录（纯 `git`/`jj` 封装，不自造合并引擎） |
 | `octoii export <target>` | `proc.read` | 导出开放标准 **`asciicast v2`（`.cast`）** 终端回放录像，供复盘、分享与评测 |
-| `octoii ls` / `octoii inbox` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态；`octoii inbox`（等价 `ls --attention`）按统一优先级雷达聚合待介入项（`ask.opened` > `Blocked(Permission\|Auth)` > `Blocked(Question)` > `Error` > `Done`） |
+| `octoii ls` / `octoii inbox` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态；`octoii inbox`（等价 `ls --attention`）按统一优先级雷达聚合待介入项（`ask.opened` > `Blocked(Permission\|Auth\|ResourcePaused)` > `Blocked(Question)` > `Error` > `Done`） |
+| `octoii top` / `octoii stats` | `node.metrics` / `session` 日志 | `top` 实时展示整机压力、外部宿主机 Top 进程，以及按 `Proc` 子树融合的 **OS 资源（CPU/RAM/PID）× OSC 语义（当前 `OSC 133` 命令、`OSC 7501` 进度、`OSC 7580` 模型与成本）**；`stats` 按 Session/日聚合历史耗时、峰值内存与 token/成本复盘 |
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii status <state> [msg]` | 标准 TTY 输出 | 极薄辅助命令：向当前 TTY 输出一行标准 `OSC 7501`（支持 `--progress` / `--kind` / `--id`），让任意 Shell 脚本与 CI 一行接入状态雷达 |
 | `octoii sync` | `node.sync` | 触发或查看跨节点加密同步状态 |
