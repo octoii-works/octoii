@@ -138,8 +138,9 @@ skills: [code-review, security]
 - **Normal Scrollback 流式 TUI**：底部紧凑输入行 + 上方自然滚动输出（不吞掉滚动缓冲），原生兼容服务端持久 scrollback、移动端触控滑动与 `octoii read`。
 - **密钥绝对隔离**：所有模型 API 请求经 Ring 0 **`vault.proxy`** 转发并由内核代注凭证，`octoii agent` 进程内存与环境中永不存在真实 API Key。
 - **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
-- **全套开放协议满配**：
-  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`）、**`OSC 7577`**（崩溃恢复）、**`OSC 8`**（可点击代码位置链接）与 **`OSC 2`**（动态任务标题）；
+- **全套开放协议与生态标准满配**：
+  - 原生按目录树发现并加载开放标准 **`AGENTS.md`**，原生支持 **Agent Skills 开放标准（`<skill>/SKILL.md` 渐进式披露 Progressive Disclosure）**——启动时仅载入 `name + description` 摘要，命中任务按需展开全文；
+  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`）、**`OSC 7577`**（带安全约束的崩溃恢复）、**`OSC 8`**（可点击代码位置链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2031 / 2004`**；
   - 支持原生斜杠命令 `/model`、`/effort`、`/mode`、`/compact`、`/clear`；
   - 权限交互一致性：显式设为 `Ask` 时，交互态在 TUI 内询问并同步发 `OSC 7501 state=blocked:kind=permission`；仅在 `--oneshot` 无头后台模式下发 Ring 0 `ask.request`；
   - 对话历史存入所属 `Session` 加密存储（支持 `--resume`、`octoii sync` 与全文检索），**存储归加密日志，呈现归 PTY 字节流，彻底零双轨 UI**。

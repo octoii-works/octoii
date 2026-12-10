@@ -74,10 +74,11 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   - 运行中 4 状态：`Idle | Working { progress } | Blocked { kind: Permission | Question | Auth, summary } | Done | Error`；
   - **开放终端协议全量支持**：
     - **`OSC 7501`（Program Status Protocol）**：主状态通道（含 `state`、`kind`、`progress`、`message`）；
-    - **`OSC 7577`（Program Resume Protocol）**：程序自报崩溃/重启安全恢复契约（参数、会话路径、校验哈希），内核持久化供重启恢复；
+    - **`OSC 7577`（Signed Program Resume Protocol）**：程序自报崩溃/重启恢复契约，冷重启恢复时严格重新施加原 `FsScope`、`Capability Token` 与签名校验（防止借重启提权）；
     - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 提示符与命令起止/退出码边界；
     - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**；
-    - **`OSC 8`（原生超链接）**、**增强键盘协议（`CSI u`）** 与 **终端内联图形协议（`APC`）** 原样透传至客户端；
+    - **`DEC Mode 2026`（Synchronized Output 原子帧同步）**、**`DEC Mode 2031`（系统深浅色切换通知）**、**`DEC Mode 2004`（Bracketed Paste 安全多行粘贴/注入）**；
+    - **`OSC 8`（原生超链接）**、**`OSC 66`（文本缩放与精确宽度）**、**增强键盘协议（`CSI u`）** 与 **终端内联图形协议（`APC`）** 原样透传至客户端；
     - **`OSC 52`（跨机剪贴板安全过滤）**：仅允许当前活跃 `Controller` 视图受限写入（带长度上限），**默认严禁远端进程读取本机剪贴板**；
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
