@@ -20,7 +20,8 @@
 服务端固定向 PTY 注入标准现代终端能力环境（`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=octoii`），按统一 `TerminalEngine` 能力画像在服务端本地代答以下查询，确保无客户端附着时进程零超时、不降级，多端并发时不产生重复回包：
 - **`DA1 / DA2`、`DSR`、`CSI ? u`**（设备属性、光标位置与增强键盘能力查询）；
 - **`XTVERSION`（`CSI > 0 q`）**：本地回复 `DCS > | octoii <version> ST`，穿透多层 SSH 仍可准确识别能力；
-- **`OSC 10 / 11 / 12 ; ?` 与 `DEC Mode 2031`**：前/背景/光标色查询及深浅色切换通知，服务端缓存最近活跃输入端（`active_client`）上报的主题色（无端时默认暗色）。
+- **`OSC 10 / 11 / 12 ; ?`、`OSC 4 ; <idx> ; ?`（16/256 色调色板查询）与 `DEC Mode 2031`**：前/背景/光标/调色板颜色查询与深浅色切换通知，服务端缓存最近活跃输入端（`active_client`）上报的主题与调色板（无端时默认暗色），同步追踪 `OSC 104 / 110–112` 重置，彻底消除 `neovim` / `lazygit` / `delta` 无头启动的查色超时；
+- **`DEC Mode 1004`（窗格焦点事件 `CSI I` / `CSI O`）与 `DEC Mode 2048`（带内窗口行列+像素尺寸通知 `CSI 48`）**：服务端按多端聚合规则分发焦点事件（仅在在线聚焦端数 `0 → ≥1` 发 `CSI I`、`≥1 → 0` 发 `CSI O`，防多端抖动）；`Mode 2048` 严格受唯一 `size_owner` 门禁控制。
 
 ### B. 状态投影类（解析校验 + 持久检查点 + 发射事件）
 - **`OSC 7501`（Program Status Protocol）**：完整支持 `state`（`idle|working|blocked|done|error|clear`）、`kind`（`permission|question|auth`）、`progress`（`0..=100`）、`app`、Base64 `msg`/`title` 及最多 8 层/128 字节的层级子任务 `id`；
@@ -30,7 +31,7 @@
 - **`OSC 7` / `OSC 9;9`**（实时 CWD）、**`OSC 0 / 2`**（动态标题）、**`OSC 9;4`**（结构化进度条）、**`OSC 9 / 777 / 99`**（统一通知事件），以及未聚焦限频 **`BEL (\x07)`** 弱提醒兜底。
 
 ### C. 安全过滤类（防攻击 / 防 OOM）
-- **`OSC 52`（剪贴板）**：**严禁远端读取（`?` 一律丢弃）**，仅允许向当前活跃输入端（`active_client`）受限写入（带长度上限）；
+- **`OSC 52`（文本剪贴板）与 `OSC 5522`（富剪贴板 / MIME 协议）**：**严禁程序静默窃读系统剪贴板（`OSC 52 ; ?` 与未授权读请求一律丢弃）**；`OSC 52` 仅允许向当前活跃输入端（`active_client`）受限写入；当人类主动粘贴图片/富文本时，若目标支持 `OSC 5522` 则受控投递 `image/png` 等 MIME 粘贴事件（穿透 SSH 亦可贴图），老 CLI 自动回落至 `artifact.put` → `$OCTOII_ATTACHMENTS/` → `Mode 2004` 路径注入；
 - **未验签受限序列丢弃**：所有未通过 `mac` 校验的 `OSC 7577`（及 [RFC-0001](0001-terminal-semantics-and-message-protocol.md) 中的非法 `OSC 7901`）一律静默丢弃；
 - **ECMA-48 跨块缓冲与单帧硬上限**：所有 OSC 解析器支持跨 `read()` 块缓冲，遇 `CAN (0x18)` / `SUB (0x1A)` 或超单帧字节上限（16 KiB）立即安全中止丢弃，防止畸形未闭合序列撑爆内存。
 
@@ -39,7 +40,8 @@
 - **`DEC Mode 2027`**（Grapheme Cluster Mode，确保服务端无头 VT 与端侧渲染引擎对中文/Emoji/ZWJ 列宽计算 100% 一致，根绝光标错位）；
 - **`DEC Mode 2004`**（Bracketed Paste，服务端追踪实时开关位——仅当目标开启时才包裹粘贴序列且强制剥离正文中的 `\x1b[201~` 防粘贴逃逸）；
 - **`DECSET 1049 / 47 / 1047`**（Alternate Screen，追踪 `in_alt_screen` 以在 `vim`/`less`/`htop` 等全屏程序运行期间自动暂停后台队列注入）；
-- **`OSC 8`**（原生超链接）、**`OSC 66`**（文本缩放与精确宽度）、**`CSI u`**（增强键盘协议）与 **`APC`**（终端内联图形协议）。
+- **`OSC 8`**（原生超链接）、**`OSC 22`**（W3C CSS 标准鼠标指针形态 `pointer`/`text`/`ew-resize`/`wait`）、**`OSC 66`**（文本缩放与精确宽度）、**`CSI u`**（增强键盘协议）与 **`APC`**（终端内联图形协议，可选兼容 `OSC 1337;File=` 经典内联图）。
+- **明确不采纳边界**：不采纳 `OSC 72` / `OSC 5113`（大文件传输统一走 `octoii/v1` `Bulk(-1)` 独立流的 `artifact.put/get`，不经 PTY Base64 阻塞终端）；对 `OSC 633` 仅在 `OSC 133` 解析器中轻量兼容 `A/B/C/D` 别名，不引入编辑器私有字段。
 
 ---
 
