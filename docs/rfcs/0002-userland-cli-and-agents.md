@@ -39,7 +39,7 @@
 | `octoii ls` / `octoii inbox` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态；`octoii inbox`（等价 `ls --attention`）按统一优先级雷达聚合待介入项（`ask.opened` > `Blocked(Permission\|Auth\|ResourcePaused)` > `Blocked(Question)` > `Error` > `Done`） |
 | `octoii top` / `octoii stats` | `node.metrics` / `session` 日志 | `top` 实时展示整机压力、外部宿主机 Top 进程，以及按 `Proc` 子树融合的 **OS 资源（CPU/RAM/PID）× OSC 语义（当前 `OSC 133` 命令、`OSC 7501` 进度、`OSC 7580` 模型与成本）**；`stats` 按 Session/日聚合历史耗时、峰值内存与 token/成本复盘 |
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
-| `octoii status <state> [msg]` | 标准 TTY 输出 | 极薄辅助命令：向当前 TTY 输出一行标准 `OSC 7501`（支持 `--progress` / `--kind` / `--id`），让任意 Shell 脚本与 CI 一行接入状态雷达 |
+| `octoii status <state> [msg]` / `octoii reply [text]` | 标准 TTY 输出 | 极薄辅助命令：`status` 输出一行标准 `OSC 7501`（支持 `--progress`/`--kind`/`--id`）；`reply` 输出一行 `OSC 7580 ; type=reply`（支持 `--to <msg_id>`、`--artifact <blake3>`），让任意 Shell 与外部 CLI 一行接入状态雷达或 iMessage 式多气泡回复 |
 | `octoii sync` | `node.sync` | 触发或查看跨节点加密同步状态 |
 | `octoii node <pair\|ls\|revoke>` / `octoii identity export` | `node.pair / grant` | 管理 E2EE 远端节点（及 `ssh://` 主机别名）、吊销丢失设备与导出加密离线恢复短语 |
 | `octoii ask <ls\|reply>` | `ask.reply` | 查看并回复无界面后台任务发出的 `AskRequest`（`Confirm / Text / Secret`） |
@@ -107,13 +107,14 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - 纯 Markdown 文档不含可执行 `cmd`，仓库级引入天然零 RCE 风险，且在内置 `octoii agent` 与所有主流外部 CLI 之间 100% 互通复用。
 
 ### 3.4 可选 Ring 3 结构化 CLI 包装器与 Agent 扩展 OSC 协议（第三档增强）
-在「零配置直跑」与「极薄 `Preset`」之上，允许任意可选的 **Ring 3 独立包装进程**将支持结构化流模式的外部 CLI（如 `stream-json`、`app-server`）包装为标准 PTY 进程，与内置 `octoii agent` 共享同一套 Normal-Scrollback 流式 TUI 输出模块，并通过统一命名空间（如 `OSC 7580 ; type=...`）发射 **3 个极轻语义扩展 OSC**（补齐开放标准缺口，在普通终端静默降级）：
+在「零配置直跑」与「极薄 `Preset`」之上，允许任意可选的 **Ring 3 独立包装进程**将支持结构化流模式的外部 CLI（如 `stream-json`、`app-server`）包装为标准 PTY 进程，与内置 `octoii agent` 共享同一套 Normal-Scrollback 流式 TUI 输出模块，并通过统一命名空间（如 `OSC 7580 ; type=...`）发射 **4 个极轻语义扩展 OSC**（补齐开放标准缺口，在普通终端静默降级）：
 
 | 扩展语义 | 携带内容（纯展示提示，零副作用） | 解锁体验 |
 |---|---|---|
 | **`meta`** | `model`、`effort`、`context_pct`、`tokens_in/out`、`cost` | 窗格微顶栏与移动端顶部胶囊显示模型与上下文水位，不挤占终端正文 |
 | **`block`** | 标记 `turn` / `tool` / `diff` 语义区块起止，可选附带 `artifact=<id>` 指针 | 支持一键复制整段回答、按区块跳转、按需侧滑查看完整 Diff/文件，终端渲染保持纯粹 |
 | **`actions`** | 伴随 `OSC 7501 state=blocked` 提供建议快捷按键（如 `Allow -> "1\r"`） | 移动端单手点击胶囊发 `send-keys`，无需拉起全键盘，零额外权限面 |
+| **`reply`** | `id`（幂等/原地更新）、`reply_to`（引用入站 `msg_id`）、短 `text`（Base64）或长文/媒体 `artifact=<blake3>` | 单轮可发多条独立对话气泡，同时驱动 Channel Bridge（iMessage/微信/Telegram 式聊天）与移动端家人气泡视图，内部调试与 Spinner 绝不泄露 |
 
 **三条防膨胀红线**：
 1. 绝不用扩展 OSC 造私有 GUI / 组件布局协议（画面呈现只用标准 ANSI + `OSC 8/66` + `APC`）；
@@ -154,6 +155,6 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`；在 `AccessMode::ReadOnly` 下自动隐藏 `edit`/`write` 工具以消除无效 `EPERM` 试错轮次）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
 - **全套开放协议与生态标准满配**：
   - 原生按目录树加载 **`AGENTS.md`** 与渐进式披露的 **`SKILL.md`**（启动仅载入 `name + description`，命中按需展开全文）；
-  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 7580`**（`meta` / `block` / `actions`）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2027 / 2031 / 2004`**；
+  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 7580`**（`meta` / `block` / `actions` / `reply`）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2027 / 2031 / 2004`**；
   - 权限交互一致性：显式设为 `Ask` 时，交互态在 TUI 内询问并同步发 `OSC 7501 state=blocked:kind=permission`；仅在 `--oneshot` 无头后台模式下发 Ring 0 `ask.request`；
   - 对话历史存入所属 `Session` 加密存储（支持 `--resume`、`octoii sync` 与全文检索），**存储归加密日志，呈现归 PTY 字节流，彻底零双轨 UI**。
