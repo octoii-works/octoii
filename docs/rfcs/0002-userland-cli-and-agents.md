@@ -41,10 +41,10 @@
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii status <state> [msg]` / `octoii reply [text]` | 标准 TTY 输出 | 极薄辅助命令：`status` 输出一行标准 `OSC 7501`（支持 `--progress`/`--kind`/`--id`）；`reply` 输出一行 `OSC 7580 ; type=reply`（支持 `--to <msg_id>`、`--artifact <blake3>`），让任意 Shell 与外部 CLI 一行接入状态雷达或 iMessage 式多气泡回复 |
 | `octoii sync` | `node.sync` | 触发或查看跨节点加密同步状态 |
-| `octoii node <pair\|ls\|revoke>` / `octoii identity export` | `node.pair / grant` | 管理 E2EE 远端节点（及 `ssh://` 主机别名）、吊销丢失设备与导出加密离线恢复短语 |
+| `octoii node <pair\|ls\|revoke>` / `octoii identity export` | `node.pair / grant` | 管理 E2EE 远端节点（展示 `octoii-tunnel` 实时 `Direct\|ICE\|Relay` 路径、RTT 与 `X25519MLKEM768` 握手机制，及 `ssh://` 主机别名）、吊销丢失设备（`Tunnel::disconnect` 即时断连）与导出加密离线恢复短语 |
 | `octoii ask <ls\|reply>` | `ask.reply` | 查看并回复无界面后台任务发出的 `AskRequest`（`Confirm / Text / Secret`） |
 | `octoii skill <setup\|status>` | 纯用户态配置 | 为外部 Agent 显式安装/体检标准 `SKILL.md` 与非阻塞位置提示（详见 §4） |
-| `octoii doctor` | 只读综合体检 | 一键诊断 daemon、`terminal-holder` ABI、沙箱能力（Seatbelt/Landlock/cgroups v2）、Vault、Shell 集成、`skill status` 与节点连通延迟 |
+| `octoii doctor` | 只读综合体检 | 一键诊断 daemon、`terminal-holder` ABI、沙箱能力（Seatbelt/Landlock/cgroups v2）、Vault、Shell 集成、`skill status` 与 `octoii-tunnel` 节点连通路径/延迟 |
 | `octoii agent` | `proc.spawn` / `vault.proxy` | 启动内置一等 PTY TUI Agent（详见 §6） |
 
 ### 1.2 Unix 管道与标准退出码契约

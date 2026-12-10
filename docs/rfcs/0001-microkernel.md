@@ -36,8 +36,11 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 - **多传输接入与流控（同一套上层协议）**：
   - **连接握手能力协商**：任意传输建连时必须交换 `protocol_version` 与 `features[]` 能力位图，保证跨版本客户端与 daemon 平滑兼容；
   - **本地直连**：默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
-  - **纯用户态三层自适应跨网传输（与任意 VPN 和平共存）**：绝不抢占 OS VPN/TUN 槽位（兼容 iOS 单 VPN 槽位与 Surge/Clash/Shadowrocket/企业 VPN）——**mDNS 物理局域网直连（<1ms，绕过 Fake-IP `198.18.0.0/15` 与代理）→ 直连 P2P（QUIC NAT 穿透，自动识别已有 Tailscale/WireGuard 等 Overlay 虚拟网卡 IP 作零跳直连）→ 盲化 E2EE 中继（QUIC + HTTPS/WSS TCP 443 自动回落并遵循系统代理，封死 UDP 仍稳连）**；监听 OS 路由与 `utun` 网卡变动，结合 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 与开关 VPN 零断连；
-  - **QUIC 优先级分流与背压帧合并**：高优先级控制流（`keys` / `Ctrl-C` / `stop` / `ask` / `events`）与低优先级 PTY 字节流物理隔离，高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
+  - **基于 `octoii-tunnel` 的纯用户态多路径跨网传输（与任意 VPN 和平共存）**：绝不抢占 OS VPN/TUN 槽位（兼容 iOS 单 VPN 槽位与 Surge/Clash/Shadowrocket/企业 VPN），原生 TLS 1.3 优先协商后量子混合密钥交换 **`X25519MLKEM768`**，32 字节 Ed25519 `NodeId` 与 `octoii-tunnel::PeerId` 按位等价：
+    - **三层自适应路径调度（`PathScheduler` + `watch_path()` 实时 `Via/RTT` 遥测）**：**`Direct`**（mDNS 物理局域网直连 <1ms 绕过 Fake-IP `198.18.0.0/15`，并自动识别已有 Tailscale/WireGuard 等 Overlay 虚拟网卡 IP 作零跳直连）→ **`ICE`**（内置 `octoii-tunnel/ice/v1` QUIC 原生信令 NAT 穿透）→ **`Relay`**（`octoii-relay` 纯盲化中继，支持 WebSocket/HTTPS TCP 443 回落并遵循系统代理，封死 UDP 仍稳连，支持自托管或边缘部署）；监听 OS 路由与 `utun` 网卡变动，结合 QUIC 路径迁移实现 Wi-Fi ↔ 5G 与开关 VPN 零断连；
+    - **单端点多 ALPN 复用（`Router`）**：单一 `Tunnel` 复用 `octoii/rpc/v1`（Ring 0 控制原语）、`octoii/pty/v1`（PTY 字节流）、`octoii/sync/v1`（`node.sync`）、`octoii-tunnel/tcp/v1`（命名白名单转发）、可选 `h3`（预览）及内置 `octoii-tunnel/ice/v1`；
+    - **连接级准入与微秒吊销**：`AdmissionPolicy`（对接 `Capability Grant` / `E2eeAuthorizer`）在 QUIC 握手完成即刻拦截未授权 Peer（绝不分配业务流或 ICE 状态）；吊销设备时直接调 `Tunnel::disconnect(peer)` 瞬间撕毁全部活跃会话与 ICE 通道；
+  - **QUIC 原生流优先级与背压帧合并**：直接映射 `octoii-tunnel` 三档流优先级——**`Urgent(1)`**（`keys` / `Ctrl-C` / `stop` / `ask` / `events` / ICE 信令）> **`Interactive(0)`**（PTY 字节流）> **`Bulk(-1)`**（`Artifact` 传输 / `node.sync`），高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
   - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥；远端已安装但未启动时自动按需唤醒 `systemd --user` 或 `octoii daemon ensure`，未安装仅给出提示，绝不静默下载执行）。
 - **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理：强制 Secret 与目标域名绑定、**严禁跨站 `3xx` 重定向带走认证头**、**严格区分 `upstream_proxy` 出口代理与目标 Origin**——支持系统代理或显式 `http://` `CONNECT` / `socks5h://` 端到端 TLS 出网且复用 OS 原生 CA 信任库兼容企业代理，同时对目标 Origin 做 DNS 落地 IP 防内网/元数据 SSRF 校验仅显式 `allow_private` 放行本地模型、并对 SSE/分块流采用**零缓冲滑动窗口防密钥回显**）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
 - **同步（`node.sync`）**：按 **`Session` 与纯文本命名空间划界**执行跨节点端到端加密同步（私有会话仅同步至本人设备，授权共享会话同步至对应成员设备），冲突可检测、绝不静默覆盖。
@@ -146,7 +149,7 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 |---|---|---|
 | **`node`** | `node.pair / grant` | 配对、列举或吊销远端 E2EE `Node` 身份，以及签发/吊销 `Actor` 级或单 `Session` 级 `Capability Grant`（含 TTL） |
 | **`node`** | `node.sync` | 按 `Session` 与命名空间划界的跨节点端到端加密同步，CLI 映射为 `octoii sync` |
-| **`node`** | `node.metrics` | 读取宿主机实时资源（CPU/RAM/Swap/Disk）、压力等级（`Normal \| Elevated \| Critical`）、短窗口趋势、Top `Proc` 子树（OS × OSC 融合指标）与 Top 外部宿主机进程摘要 |
+| **`node`** | `node.metrics` | 读取宿主机实时资源（CPU/RAM/Swap/Disk）、压力等级（`Normal \| Elevated \| Critical`）、`octoii-tunnel` 实时路径与延迟（`Direct \| ICE \| Relay` + RTT）、短窗口趋势、Top `Proc` 子树（OS × OSC 融合指标）与 Top 外部宿主机进程摘要 |
 | **`node`** | `vault.proxy` | 内核持有的本地凭证代注网络代理：校验 `Capability` 与目标白名单域名后注入 Secret 并转发 HTTPS，防响应回显（统一服务模型 API 与远端受控 HTTP 服务） |
 | **`session`** | `session.open / list / update / archive / delete` | 管理绑定 `FsScope` 的持久 `Session` 完整生命周期（`Active \| Archived \| Deleted`）、列举调用方获授权的 `Session`、或由具备权限的 `Actor` 更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
 | **`session`** | `fs.read` / `artifact.put / get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录）；流式内容寻址上传与按 `blake3:<hash>` 延迟拉取二进制 `Artifact`（受单对象与 Session 配额约束，支持安全物化至目标 `Proc` 只读 `$OCTOII_ATTACHMENTS/`） |

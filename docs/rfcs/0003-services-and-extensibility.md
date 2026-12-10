@@ -18,45 +18,49 @@
 
 ### 1.1 托管 MCP 传输、池化与安全隔离
 Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
-- **Stdio MCP（按作用域池化复用 + 闲置回收）**：通过 Ring 0 `proc.spawn(io: Pipe, FsScope, secret_refs)` 启动，密钥由内核 Vault 直接注入隔离进程并对输出做防回显过滤；同 `(Session, CapabilityScope)` 下多 Agent 复用同一健康池化实例，配合 `idle_ttl` 自动回收，避免 4 个 Agent 拉起 4 份重型 MCP 进程；
+- **Stdio MCP（按作用域池化复用 + 崩溃熔断）**：通过 Ring 0 `proc.spawn(io: Pipe, FsScope, secret_refs)` 启动，密钥由内核 Vault 直接注入隔离进程并对输出做防回显过滤；同 `(Session, CapabilityScope)` 下多 Agent 复用同一健康池化实例并按 `idle_ttl` 自动回收；强制单次调用超时（默认 30s）与连续崩溃指数退避/熔断降级（绝不拖垮 `octoii-daemon`）；
 - **Streamable HTTP MCP（POST + SSE + 标准 OAuth 2.1）**：经 Ring 0 `vault.proxy` 代注凭证并校验目标域名白名单转发，真实 API Key / Token 永不离开 Ring 0 Vault；内置标准 MCP **OAuth 2.1 授权与无感刷新流**（通过本地回调或 `ask.request` 完成授权，`refresh_token` 托管在 Ring 0 Vault 自动续期）；
-- **声明式工具策略（`policy`）**：支持极简三态（`allow | ask | deny`）；遵循高自治默认原则，默认 `allow`，仅对用户或仓库显式标记的高危外部写工具触发 `ask.request(Confirm, digest)` 或硬拒绝；
-- **仓库级安全线**：工作区 `.octoii/octoii.jsonc` 新声明或变更的 MCP 必须经用户一次性 `ask.request(Confirm, digest)` 显式批准后方可执行。
+- **防 Rug-Pull 投毒与声明式策略**：
+  - 缓存每个已批准 MCP 的 `tools/list` schema **`blake3` 指纹**——若外部/远端 MCP 静默篡改工具描述或参数定义，自动标记 `schema_changed` 并在执行前触发 `ask.request(Confirm, digest)` 重新确认；
+  - 工具策略支持极简三态（`allow | ask | deny`），默认 `allow`（高自治），仅高危外部写工具触发 `ask.request` 或硬拒绝；工作区 `.octoii/octoii.jsonc` 新声明或变更的 MCP 须经用户首次 `ask.request(Confirm, digest)` 批准。
 
 ### 1.2 `CodeMode`（专治外部/MCP 工具数量爆炸）
 - **职责边界**：保留 `octoii-script`（QuickJS-ng 确定性步数/内存沙箱），专门解决接入数十至数百个外部 MCP 工具时全量 schema 撑爆上下文的问题；
 - **对外两层入口**（同时服务内置 `octoii agent` 与所有外部 CLI）：
   - 轻量直调：`octoii tool search <query>` / `octoii tool call <tool-id> <json>`；
   - 工具爆炸治理：`search_tools(query)`（按需检索授权工具 schema）+ `execute(js)`（在有界确定性沙箱内并发调用、过滤、聚合结果），经 `octoii exec "<js>"` 与 **`octoii exec --proc-mcp`**（将上百个外部工具压缩成极简 2-tool Stdio MCP 暴露给任意外部 CLI，立省 95% 上下文）对外提供；
-- **Durable 断点续跑与超大输出防爆**：脚本内任意受控工具命中 `policy = ask` 时，由 `CodeModeJournal` 原子持久化挂起并发出 `ask.request(Confirm, digest)`；人类在任一在线端裁决后按**确定性调用序号重放缓存**恢复——已结算的前序工具调用直接返回落盘结果，绝不重复触发副作用；单次工具返回超大响应（如数 MB JSON/DOM）自动截断落盘为 **`Session` `Artifact`** 并向沙箱返回摘要与指针，防止撑爆 QuickJS 内存与 LLM 上下文。
+- **真确定性 Durable 断点续跑与超大输出防爆**：脚本内任意受控工具命中 `policy = ask` 时，由 `CodeModeJournal` 原子持久化挂起并发出 `ask.request(Confirm, digest)`；QuickJS-ng 沙箱内用 Journal 种子冻结确定性 `Date.now()` / `Math.random()`，人类裁决后重放时严格校验 **`(call_index, tool_id, args_digest)`**——已结算前序调用直接返回缓存结果绝不重跑，若发生分支漂移立返 `EREV_CONFLICT` 安全中止；单次工具返回超大响应自动截断落盘为 **`Session` `Artifact`** 并向沙箱返回摘要与指针，防止撑爆沙箱内存与 LLM 上下文。
 
 ---
 
-## 2. 受控浏览器外设（`octoii-browser`）
+## 2. 受控浏览器外设（直接集成 `octoii-browser`）
 
-不作为 Ring 0 内核特例，而是作为**自带租约与人类接管席位的标准托管 Stdio MCP Server**，对上层暴露统一工具面（`mcp.browser.*` 与薄命令 `octoii browser ...`），底层支持两种互补运行模式：
+直接以第一方独立基础设施 **`octoii-browser`** 作为标准托管 Stdio MCP Server（零内核特例），经统一的 **6 个 MCP 工具**（`browser.open` / `browser.observe` / `browser.act` / `browser.handoff` / `browser.close` / `browser.list`）与薄命令 `octoii browser ...` 服务所有 Agent，支持 `--backend auto | user | host` 双后端无缝切换：
 
-- **模式 A：`attach`（附着用户已登录浏览器——本机桌面高频首选，零重复登录）**：
-  - 经浏览器官方受控调试通道（如原生远程调试授权 / 轻量扩展桥）直接附着用户日常浏览器，免去 SSO、2FA、Passkey 与扫码的重复登录；
-  - **四道安全护栏（顺手但不裸奔）**：① 显式开启与首次授权（**绝不静默拷贝或偷读浏览器磁盘 Profile 目录与系统钥匙串**）；② **Tab 租约隔离（Tab-Scoped Lease）**——默认仅操作由 Octoii 打开或用户显式授权的标签页，绝不乱翻用户已有私密标签页；③ 支持域名级 `blocked_origins`（如网银/支付/密码管理器）与敏感写动作 `policy: ask`；④ Session 结束仅关闭租约标签页，绝不强杀用户日常浏览器。
-- **模式 B：`managed`（托管沙箱浏览器——远端 Linux / 无人值守 `Schedule` / 家庭隔离默认）**：
-  - 经 `proc.spawn(io: Pipe)` 启动在最严外层沙箱（无 Workspace、无 `$HOME`、无 Keychain，允许经宿主机显式 `upstream_proxy` 受控出网），支持 **Named Persistent Profiles**（如 `default` / `work` / `family`）持久保留独立登录态并按 `Session` 显式授权绑定；
-  - 远端无头节点遇到验证码/扫码时，提供低帧率交互画面推流与点击/输入回传供人类接管（仅对具备该 `Session` `APPROVE` 能力的 `Principal::Actor` 开放，零暴露浏览器调试端口，内存缓冲用后即清）。
-- **统一下载与回收契约**：两种模式下由浏览器触发的下载文件一律收口为 **`Session` `Artifact`**（绝不静默污染宿主机 `~/Downloads`）；级联 `proc.stop` 或 Session 清理自动释放租约标签页并回收托管子进程。
+- **后端 A：`UserBrowser`（`--backend user`，本机桌面高频首选，复用用户已登录浏览器）**：
+  - 通过 Chromium 扩展 + 同 UID `0600` Unix Socket Native Messaging 守护进程，按单标签页租借用户日常浏览器（Chrome / Arc / Brave / Edge）的已有登录态，彻底免去 SSO、2FA、Passkey 与重复扫码；
+  - **强隔离安全契约**：① 用户显式点击 **Lend this tab** 或配置精确 **Allowed sites / `OriginGrants`**（绝不静默读取浏览器磁盘 Profile 或系统钥匙串）；② Agent 自建标签页归入折叠的 **Octoii Agents** 分组并闲置自动关闭，关闭租借标签页仅归还用户绝不强杀浏览器；③ 扩展与本地引擎双端强制 CDP 白名单、剥离原始 HTTP 头与响应体，**未授权跨源导航自动撤销租约**，严禁任意页内 `Eval`；④ 触发 `handoff` 时自动分离 Chrome 调试器交还人类操作，完成后点击 **Continue** 重新挂接。
+- **后端 B：`Host`（`--backend host`，远端 Linux / 无人值守 `Schedule` / 家庭隔离默认）**：
+  - 经 Ring 0 `proc.spawn(io: Pipe)` 在最严外层沙箱中启动独立无头浏览器（支持 `octoii-browser install-browser --if-missing` 校验安装），默认每会话隔离上下文，亦支持独占文件锁保护的 **Named Persistent Profiles（`--profile work`）**；
+  - 内置**鉴权回环出口代理**（逐请求校验解析后的落地 IP，默认拒绝内网/回环除非显式 `--allow-loopback-port` / `--allow-private-network`，并兼容宿主机 `upstream_proxy`）；支持显式 `--allow-upload-dir`（防符号链接越界）、`--owner-session` + `--max-tabs-per-session`（默认 8）、`--approve-eval-digest`（任意 Eval 须经操作者预批准摘要）、以及落盘 `idempotency_key` 回执。
+- **双通道特权控制面（`--control-fd <fd>` 与 Ring 0 无缝咬合）**：
+  - `octoii-daemon` 拉起 `octoii-browser` 时创建 `AF_UNIX` `SOCK_STREAM` socketpair，一端经 `--control-fd` 传入隔离进程（校验同 UID、`O_CLOEXEC`、EOF 自动回收），另一端仅由受信任的 daemon/控制面持有，**对 Agent 的 MCP stdio 通道 100% 不可见**；
+  - 经该特权控制面统一支撑：① **远端人类接管推流**（有界 4 帧队列 + 人类输入回传，仅对具备 `APPROVE` 能力的 `Actor` 开放）；② **零明文凭证注入（`InspectForms` + 擦除缓冲 `secret-fill` + 操作端 1Password/Bitwarden 适配器）**，注入敏感输入后自动屏蔽 Agent 截图与原生自动填充值；③ **虚拟 Passkey 认证器**（`--passkey-vault external` 直连 Ring 0 Vault 托管私钥，单次断言消费即撤除）；④ **实时 `SubscribeAudit` 与轮转 JSONL 审计日志**。
+- **紧凑观测、并发隔离与统一产物**：`browser.observe` 默认输出带稳定可点击 `ref` 的紧凑 **`viewport` 无障碍树**（亦支持 `markdown` / `full_page` / 标注截图），大幅省 Token；多 Agent 并发按 **Per-`Proc` 独立 Tab 租约** 隔离互不踩踏；支持 `allowed_origins` / `blocked_origins` 策略；截图（`--artifact-dir`）与下载（`--download-dir`，带 BLAKE3 摘要）统一收口为 **`Session` `Artifact`**，绝不污染宿主机 `~/Downloads`。
 
 ---
 
 ## 3. `Schedule`（定时与事件触发器）
 
-收敛为纯粹的 Unix `cron` + `events.watch` 消费者：
+收敛为纯粹的 Unix `cron` + `events.watch` 消费者（配套 CLI `octoii schedule ls | run <name> | pause | history <name>`）：
 - **两类触发源**：
-  - **时间触发**：标准 `cron` 表达式或固定 `interval`；
+  - **时间触发**：标准 `cron` 表达式或固定 `interval`，显式支持 **IANA 时区 `tz`**（如 `Asia/Shanghai`，避免 UTC 服务器 8 小时漂移）；
   - **事件触发**：订阅 Ring 0 `events.watch`（如 `proc.exited`、`node.synced`），内置最大链深与冷却期防止递归死循环；
 - **极简动作收敛**：触发后只执行两个 Ring 0 原语——`proc.spawn`（如起 `octoii agent --oneshot` 或沙箱脚本）或 `proc.send`（向指定 `Session` 持久化队列投递任务）；
 - **无人值守防失控护栏**：
   - **防重入堆积**：支持 `overlap: skip | queue`（默认 `skip`，上次未结束不堆叠新任务）；
-  - **硬预算上限**：强制配置单次 `timeout` 与 `Budget`（防半夜失控循环烧干额度）；
-  - **Unix 风格静默降噪通知**：支持 `notify: on-change | on-error | always`（默认 `on-change` / `on-error`）——`on-change` 基于本次输出摘要的 **`blake3` 哈希比对**，或尊重任务显式退出码 / `OSC 7501` 静默标记，无异常不打扰手机；
+  - **硬预算与连续失败熔断**：强制配置单次 `timeout` 与 `Budget`；同一触发器连续失败 N 次（如 5 次）自动暂停并仅发 **1 条** 熔断告警，绝不整夜重复重试烧空额度；
+  - **Unix 风格静默降噪与夜间免打扰**：支持 `notify: on-change | on-error | always`（`on-change` 基于输出摘要 **`blake3` 哈希比对**或任务退出码/`OSC 7501` 静默标记）及可选 **`quiet_hours`**（非严重通知延至次日汇总）；
 - **Durable 与背压保护**：调度游标、下次触发时间与幂等去重键原子落盘 `octoii-storage`；休眠错过触发按配置决定补跑或跳过，重启绝不重复双发；同时监听 Ring 0 **`node.pressure`**，宿主机处于 `Elevated / Critical` 压力时自动退避延后低优定时任务；工作区声明的 Trigger 同样须经首次 `ask.request` 批准。
 
 ---
@@ -78,6 +82,9 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
             └── SKILL.md          # 开放标准 Agent Skills（渐进式披露，可附参考文档/脚本）
 ```
 
+- **防跨仓库记忆投毒与明文密钥自检**：
+  - `~/.octoii/home/` **绝不自动以 `rw` 挂载进普通项目 `FsScope`**；`octoii.jsonc` 与 `skills/` 严禁被 Agent 自动改写；Agent 更新 `memory/<topic>.md` 仅走受信任会话的受控记忆通道（带单文件上限与审计），杜绝恶意仓库 Prompt Injection 污染全局跨机记忆；
+  - `node.sync` 与热重载前执行轻量明文密钥扫描，拦截误写入纯文本配置/记忆的 API Key 并提示改存 Ring 0 Vault `secret_ref`。
 - **本机覆写与跨机同步解耦**：`~/.octoii/local.jsonc` 永不参与 `node.sync`，按确定性规则叠加在同步的 `home/octoii.jsonc` 之上，解决 macOS 与 Linux 服务器代理端口、本地路径与硬件配额不同的痛点；
 - **只读解析与热重载**：内核/服务仅解析、校验与热重载纯文本文件，绝不手写保注释编辑器破坏用户 dotfiles；
 - **冲突安全**：跨设备并发编辑基于修订号检测，产出显式冲突副本，删除留 Tombstone，绝不静默覆盖；
@@ -89,9 +96,11 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
 
 ---
 
-## 5. 隧道端口/Socket 转发与可选可观测性
+## 5. 隧道端口/Socket 转发（基于 `octoii-tunnel-tcp` / `h3`）与可选可观测性
 
-- **`octoii forward`（TCP & Unix Socket 双向隧道转发）**：复用 Ring 0 `Node` 已有加密通道（E2EE QUIC / WSS / `ssh://`）提供断网自动重连的 `-L` / `-R` 转发，支持 TCP 端口（预览远端 Web 服务）与 Unix Socket（跨机安全桥接本机受管外设），全程零裸露监听端口。
+- **`octoii forward`（TCP & Unix Socket 安全转发）**：直接复用 `octoii-tunnel` 的 **`octoii-tunnel-tcp`**（`ALPN: octoii-tunnel/tcp/v1`，基于显式命名服务/目标白名单的 `TcpForwardHandler` + `LocalTcpBridge`，绝非开放任意目标 SSRF 代理）及 `ssh://` 通道，提供断网自动重连的 `-L` / `-R` 转发与可选 `octoii-tunnel-h3` 本地 Web 预览：
+  - 严格门禁：仅对具备 `REMOTE`（及端口/UDS 白名单或 `ADMIN`）的 `Actor` 开放，绝不向 `octoii share --read-only` 访客或不可信子进程放行；
+  - `-L` 默认仅绑定 **`127.0.0.1`** 回环地址（除非显式 `--bind`），全程零公网裸露监听端口。
 - **可选 OpenTelemetry（OTLP）导出**：默认关闭；开启后作为纯只读消费者订阅 `events.watch` 与 `node.metrics`，将宿主机压力、整棵 `Proc` 子树 OS 资源、4 状态变迁、`OSC 133` 命令耗时、`OSC 7580 meta` 与 `ProcSummary` 导出至标准 OTLP 后端，直接复用开源监控与成本分析生态。
 
 ---
@@ -106,9 +115,12 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
 
 ### 6.2 Channel Bridge（家庭 / 团队 Bot 外设）
 - 与托管 MCP、浏览器外设 100% 同构：运行在 Ring 0 **`proc.spawn(io: Pipe, secret_refs)`** 中的独立无头桥接进程（连接微信、飞书、Telegram、WhatsApp、iMessage 或语音网关，Bot Token 托管在 Ring 0 Vault）；
-- **严格发信人白名单与路由**：每个群聊/私聊在配置中显式绑定目标 `Session` 与外部账号 → `ActorId` 白名单映射；**未在白名单内的陌生发信人由 Bridge 在入口静默丢弃（绝不进入 `proc.send`）**，并内置速率限制与群聊连发碎消息自动 `coalesce` 合并；
+- **严格发信人白名单、群聊触发策略与入站富媒体**：
+  - 每个群聊/私聊在配置中显式绑定目标 `Session` 与外部账号 → `ActorId` 白名单映射；**未在白名单内的陌生发信人由 Bridge 在入口静默丢弃（绝不进入 `proc.send`）**；
+  - 私聊默认 `always` 触发；**群聊默认 `mention_or_reply`**（仅 `@Bot` 或引用回复 Bot 消息时触发，平时安静零消耗），同时在 Bridge 内存保留最近 N 条群聊被动语境环供触发时附带背景，并内置速率限制与连发碎消息自动 `coalesce` 合并；
+  - 群友/家人发送的图片、文件与语音条由 Bridge 经 Ring 0 **`artifact.put`** 落盘并物化至 `$OCTOII_ATTACHMENTS/` 随 `proc.send` 送入（语音条可配置经 `vault.proxy` 调 STT 转写，或直接以音频 `Artifact` 交给多模态模型）；
 - **iMessage 式多气泡回复与安全闭环**：
   - 获白名单映射的消息携带受限 `Grant`（仅限该 `Session` 的 `READ|SEND`，绝无 `SPAWN`/`VAULT`/`ADMIN`）调用 **`proc.send`**（自动署名 `[from: <actor> msg:<msg_id>]`）；
   - Bridge 订阅 **`events.watch`**，优先消费 **`OSC 7580 ; type=reply`**（由内置 `octoii agent` 原生发射，或由任意外部 CLI / Shell 经 `octoii reply` 一行发射）：单轮任务可按进度发出 **0、1 或多条独立对话气泡**，支持 `reply_to` 在群聊中精准引用对应成员消息、`id` 幂等去重或原地编辑更新，以及 `artifact=<blake3>` 附带长文/图片/文件，**内部思考、Spinner 与调试日志 100% 留在 PTY 绝不刷进群聊**；
   - 对未发射 `type=reply` 的传统 CLI，自动降级为本轮进入 `Idle/Done` 时提取最后一段 `block(type=turn)` 作为单条回复；Bridge 内置单轮气泡条数与速率上限（超限自动合并防刷屏封号）；
-  - 若触发高危动作发出 `ask.request`，Ring 0 仅推送给持有 `APPROVE` 权限的管理员手机裁决，主人随时可在原生 Octoii App 中打开该 `Session` 的完整 PTY 实时监看或接管。
+  - 若触发高危动作发出 `ask.request`，Ring 0 仅推送给持有 `APPROVE` 权限的管理员手机裁决（即使在 IM 内呈现互动审批卡片，回调亦强制核验点击者映射的 `ActorId` 持有 `APPROVE`，越权立即 `EPERM`）；主人随时可在原生 Octoii App 中打开该 `Session` 的完整 PTY 实时监看或接管。
