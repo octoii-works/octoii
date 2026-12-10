@@ -101,7 +101,7 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
 - **`octoii forward`（TCP & Unix Socket 安全转发）**：直接复用 `octoii-tunnel` 的 **`octoii-tunnel-tcp`**（`ALPN: octoii-tunnel/tcp/v1`，基于显式命名服务/目标白名单的 `TcpForwardHandler` + `LocalTcpBridge`，绝非开放任意目标 SSRF 代理）及 `ssh://` 通道，提供断网自动重连的 `-L` / `-R` 转发与可选 `octoii-tunnel-h3` 本地 Web 预览：
   - 严格门禁：仅对具备 `REMOTE`（及端口/UDS 白名单或 `ADMIN`）的 `Actor` 开放，绝不向 `octoii share --read-only` 访客或不可信子进程放行；
   - `-L` 默认仅绑定 **`127.0.0.1`** 回环地址（除非显式 `--bind`），全程零公网裸露监听端口。
-- **可选 OpenTelemetry（OTLP）导出**：默认关闭；开启后作为纯只读消费者订阅 `events.watch` 与 `node.metrics`，将宿主机压力、整棵 `Proc` 子树 OS 资源、4 状态变迁、`OSC 133` 命令耗时、`OSC 7900 meta` 与 `ProcSummary` 导出至标准 OTLP 后端，直接复用开源监控与成本分析生态。
+- **可选 OpenTelemetry（OTLP）导出**：默认关闭；开启后作为纯只读消费者订阅 `events.watch` 与 `node.metrics`，将宿主机压力、整棵 `Proc` 子树 OS 资源、4 状态变迁、`OSC 133` 命令耗时、`OSC 7900 badge` 与 `ProcSummary` 导出至标准 OTLP 后端，直接复用开源监控与成本分析生态。
 
 ---
 
@@ -121,6 +121,6 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
   - 群友/家人发送的图片、文件与语音条由 Bridge 经 Ring 0 **`artifact.put`** 落盘并物化至 `$OCTOII_ATTACHMENTS/` 随 `proc.send` 送入（语音条可配置经 `vault.proxy` 调 STT 转写，或直接以音频 `Artifact` 交给多模态模型）；
 - **iMessage 式多气泡回复与安全闭环**：
   - 获白名单映射的消息携带受限 `Grant`（仅限该 `Session` 的 `READ|SEND`，绝无 `SPAWN`/`VAULT`/`ADMIN`）调用 **`proc.send`**（自动署名 `[from: <actor> msg:<msg_id>]`）；
-  - Bridge 订阅 **`events.watch`**，优先消费**经 Ring 0 HMAC 验签通过的 `OSC 7900 ; octoii ; v=1 ; type=reply`**（由内置 `octoii agent` 原生发射，或由任意外部 CLI / Shell 经 `octoii reply` 签名发射；未验签序列在内核层静默丢弃，防网页/`cat` 伪造消息注入外部群聊）：单轮任务可按进度发出 **0、1 或多条独立对话气泡**，支持 `reply_to` 在群聊中精准引用对应成员消息、`id` 幂等去重或原地编辑更新，以及 `artifact=<blake3>` 附带长文/图片/文件，**内部思考、Spinner 与调试日志 100% 留在 PTY 绝不刷进群聊**；
-  - 对未发射 `type=reply` 的传统 CLI，自动降级为本轮进入 `Idle/Done` 时提取最后一段 `block(type=turn)` 作为单条回复；Bridge 内置单轮气泡条数与速率上限（超限自动合并防刷屏封号）；
+  - Bridge 订阅 **`events.watch`**，优先消费**经 Ring 0 `OSC7901_TOKEN` HMAC 验签通过的 `OSC 7901`（详见 [RFC-0005](0005-terminal-semantics-and-message-protocol.md)）**（由内置 `octoii agent` 原生发射，或由任意外部 CLI / Shell 经 `octoii reply` 签名发射；未验签序列绝不外发，防网页/`cat` 伪造消息注入外部群聊）：单轮任务可按进度发出 **0、1 或多条独立对话气泡**，支持 `to` 精准引用对应成员消息、`id` + `op=upsert|delete` 幂等去重/原地编辑/撤回，以及 `refs` 多附件标准 URI（图片/文件/长文），**内部思考、Spinner 与调试日志 100% 留在 PTY 绝不刷进群聊**；
+  - 对未发射 `OSC 7901` 的传统 CLI，自动降级为本轮进入 `Idle/Done` 时提取最后一段 `OSC 7900 region(kind=turn)` 作为单条回复；Bridge 内置单轮气泡条数与速率上限（超限自动合并防刷屏封号）；
   - 若触发高危动作发出 `ask.request`，Ring 0 仅推送给持有 `APPROVE` 权限的管理员手机裁决（即使在 IM 内呈现互动审批卡片，回调亦强制核验点击者映射的 `ActorId` 持有 `APPROVE`，越权立即 `EPERM`）；主人随时可在原生 Octoii App 中打开该 `Session` 的完整 PTY 实时监看或接管。

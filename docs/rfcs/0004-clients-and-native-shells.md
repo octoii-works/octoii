@@ -59,7 +59,7 @@ Rust 与 Swift 之间通过极薄 FFI 边界仅暴露 **4 个正交对象句柄*
 - **完整逻辑布局与多窗口**：原生渲染 `Session → Tab → SplitTree` 多窗格自由分屏、拖拽重排、单窗格 Zoom 及多独立窗口查看不同 `Session`（共享单个 `TerminalEngine` GPU 实例），所有布局变更经 `expected_rev` CAS 写回服务端实时跨端同步；
 - **克制的 Chrome 外框（零侵占终端正文）**：
   - 侧边栏：多节点 `Session` 树 + 顶部注意力雷达（按 `ask` > `Blocked(Permission/Auth/ResourcePaused)` > `Blocked(Question)` > `Error` > `Done` 排序）；
-  - 窗格微顶栏：展示 `OSC 7` 实时 CWD、`OSC 7501` 4 状态与进度条、`OSC 7900 meta`（模型/上下文水位）及已退出状态（`[exited code]`）；
+  - 窗格微顶栏：展示 `OSC 7` 实时 CWD、`OSC 7501` 4 状态与进度条、`OSC 7900 badge`（模型/上下文水位/环境徽章）及已退出状态（`[exited code]`）；
   - 节点健康胶囊：映射 `node.pressure`（绿/黄/红）与 `octoii-tunnel` 路径/RTT，展开直达 OS × OSC 资源视图，支持对吃满资源的 `Proc` 一键 **Pause / Resume / Kill**。
 - **原生系统体验**：
   - `⌘K` 命令面板（合并内置操作与 `octoii.jsonc` 声明式 `actions`）；
@@ -74,11 +74,11 @@ Rust 与 Swift 之间通过极薄 FFI 边界仅暴露 **4 个正交对象句柄*
 - **iPhone / iPad 自适应投影**：iPhone 保留 `Session` 与 `Tab` 导航并将同 `Tab` 分屏叶子拍平为单屏顺滑切换视图；**iPadOS 同源编译，大屏/台前调度下自动开启与 macOS 同构的完整 `SplitTree` 分屏、外接硬件键盘 `CSI u` 与 `⌘K` 命令面板**；
 - **双投影一键切换（极客终端 ↔ 家人气泡）**：
   - 默认渲染完整原生 `TerminalView`（随时可看全量 PTY 细节与操作）；
-  - 对家庭共享或 Bot 驱动的 `Session`，支持一键切换至清爽的 **iMessage 式对话气泡视图**——完全基于同一条 Ring 0 事件流中的 `proc.send`（入站）、验签 **`OSC 7900 ; octoii ; v=1 ; type=reply`**（出站多气泡）、`Artifact`（图/文件）与 `ask.request`（审批卡片）实时投影，**彻底零双轨后端**；
+  - 对家庭共享或 Bot 驱动的 `Session`，支持一键切换至清爽的 **iMessage 式对话气泡视图**——完全基于同一条 Ring 0 事件流中的 `proc.send`（入站）、验签 **`OSC 7901`**（出站多气泡与多附件 `refs`）、`Artifact` 与 `ask.request`（审批卡片）实时投影，**彻底零双轨后端**；
 - **移动端终端五条铁律**：
   1. **Keyboard Safe-Zone**：软键盘弹起/收起仅做本地视口上推，**严禁触发远端 PTY `SIGWINCH` 重排**；
   2. **`Size Owner` 零破坏默认**：打开窗格默认发 `Request`（桌面闲置/锁屏自动 reflow 适配手机宽度；桌面正聚焦时不破坏宽屏，仅顶部轻提示一键「适配本屏（`Take`）」）；
-  3. **单手高频操控**：顶部 `OSC 7900 actions` 快捷审批胶囊（如 `Allow` / `Deny` 单手点击直发 `send-keys`，免拉全键盘）+ 底部紧凑终端辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；
+  3. **单手高频操控**：顶部 `OSC 7900 prompt` 声明式交互条（按 `input=none|text|number|secret` 精准决定是否弹键盘与占位提示 `ph`，`items` 透明展示按键角标如 `Allow [1↵]` 支持直发或 `prefill`，点击或任意击键即销毁）+ 底部紧凑终端辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；
   4. **`termios.ECHO` 智能键盘**：远端 `ECHO == false`（密码输入）时自动切换系统安全输入模式并禁用本地回显预测；
   5. **服务端日志秒搜**：移动端搜索日志直接调用 `TerminalHandle` 服务端 `grep`，绝不经 5G 拉取 10 MiB 全量滚动区。
 
