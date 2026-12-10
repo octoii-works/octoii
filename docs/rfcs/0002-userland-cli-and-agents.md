@@ -20,21 +20,22 @@
 
 ### 1.1 命令矩阵
 
-所有子命令统一支持全局 **`-N / --node <node-or-ssh-uri>`**（透明指向本机、E2EE 远端节点或 `ssh://user@host`），以及**层级 `<target>` 寻址**（同 Session 内直接用 `--name <label>` 短名如 `reviewer`，跨 Session 用 `@session` 或 `session/proc`，不再靠复制长 ID）：
+所有子命令统一支持全局 **`-N / --node <node-or-ssh-uri>`**（透明指向本机、E2EE 远端节点或 `ssh://user@host`），以及**层级与相对 `<target>` 寻址**（保留相对名 **`self`** / **`parent`** 对应 Unix `.` 与 `..`；同 Session 内用 `--name <label>` 短名如 `reviewer`；跨 Session 用 `@session` 或 `session/proc`，不再靠复制长 ID）：
 
 | 命令 | 映射 Ring 0 原语 | 语义与管道约定 |
 |---|---|---|
 | `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--dry-run` |
-| `octoii send <target> [text]` | `proc.send` | 向目标 `Proc` 或其他 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
-| `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|blocked\|done\|exit`），零轮询 |
-| `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token） |
+| `octoii send <target> [text]` | `proc.send` | 向目标 `Proc`（如 `parent`、`reviewer`）或 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
+| `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|cmd-done\|blocked\|done\|exit`，其中 `cmd-done` 精准匹配 `OSC 133;D`），零轮询 |
+| `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token），以及基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`--last-cmd` 精确返回上条命令输出与退出码、`--last-block`） |
 | `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流、`writable`/`read_only` 输入与 Per-Proc `Size Owner` 排队协议 |
 | `octoii send-keys <target> ...` | `proc.attach` | 向目标 PTY 发送原始按键或控制序列 |
 | `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc` 或级联停止子树（`--cascade`），支持 `--clean-wt` 联动清理用户态 worktree |
+| `octoii session <open\|ls\|archive\|delete>` | `session.*` | 管理持久 `Session` 完整生命周期（`archive` 优雅暂停并保留 `OSC 7577` 恢复锚点） |
 | `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 的**可见 `Tab` 与 `SplitTree`**（如 `octoii split --right\|--below [--no-focus] [--rm]`）；与后台 `spawn` 职责解耦，已退出窗格默认保留 `[exited code]` 方便审阅输出，除非显式传 `--rm` |
 | `octoii diff <target>` / `octoii wt clean <target>` | 纯用户态 VCS 封装 | 补齐 `--worktree` 生命周期闭环：一键查看隔离 worktree 相对基准分支的 diff，或在合并后安全清理 worktree 目录（纯 `git`/`jj` 封装，不自造合并引擎） |
 | `octoii export <target>` | `proc.read` | 导出开放标准 **`asciicast v2`（`.cast`）** 终端回放录像，供复盘、分享与评测 |
-| `octoii ls` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态（支持 `--session`、`--state blocked` 过滤） |
+| `octoii ls` / `octoii inbox` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态；`octoii inbox`（等价 `ls --attention`）按统一优先级雷达聚合待介入项（`ask.opened` > `Blocked(Permission\|Auth)` > `Blocked(Question)` > `Error` > `Done`） |
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii status <state> [msg]` | 标准 TTY 输出 | 极薄辅助命令：向当前 TTY 输出一行标准 `OSC 7501`（支持 `--progress` / `--kind` / `--id`），让任意 Shell 脚本与 CI 一行接入状态雷达 |
 | `octoii sync` | `node.sync` | 触发或查看跨节点加密同步状态 |
@@ -44,8 +45,8 @@
 | `octoii agent` | `proc.spawn` / `vault.proxy` | 启动内置一等 PTY TUI Agent（详见 §6） |
 
 ### 1.2 Unix 管道与标准退出码契约
-- 所有查询与编排命令支持 `--json` 机器可读输出；
-- 一等支持管道组合（例：`git diff main | octoii send reviewer --wait`、`octoii read worker | octoii send lead`）；
+- 所有查询与编排命令支持 `--json` 机器可读输出；当 `!isatty(stdout)` 或存在 `NO_COLOR` 时自动输出无 ANSI 转义纯文本；
+- 一等支持管道组合（例：`git diff main | octoii send reviewer --wait`、`octoii read worker --last-cmd | octoii send parent`）；
 - 统一退出码：`0` 成功、`1` 运行错误、`2` 越权（`EPERM`）/ 拒绝 / 超时、`130` 信号中断。
 
 ---
@@ -118,10 +119,11 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 
 ---
 
-## 4. 外部 CLI 无侵入生态接入（`octoii skill setup / status`）
+## 4. 零侵入 Shell 集成与外部 CLI 生态接入
 
-- 每个 PTY（包括普通 `zsh`）自动携带寻址与能力环境变量：`$OCTOII_PROC`、`$OCTOII_SESSION`、`$OCTOII_NODE`、`$OCTOII_SOCK`、`$OCTOII_TOKEN`；
-- 提供显式、用户自愿执行的 **`octoii skill setup`** 与无副作用诊断命令 **`octoii skill status`**：
+- **零污染自动 Shell 集成（绝不改写 `~/.zshrc` / `~/.bashrc`）**：拉起交互式 `zsh` / `bash` / `fish` 时，通过标准引导机制（临时 `ZDOTDIR` shim 转调用户原配置 / `--rcfile` / `XDG_DATA_DIRS` vendor 路径，可配置一键关闭）透明注入 Shell Integration，让每个默认 Shell 开箱即发 **`OSC 133;A/B/C/D`**、**`OSC 7`**（实时 CWD）与 **`OSC 3008`**（命令上下文栈），直接点亮实时 CWD、退出码角标与 `--last-cmd` 语义读取；
+- **标准寻址与能力环境**：每个 PTY（包括普通 `zsh`）自动携带 `$OCTOII_PROC`、`$OCTOII_SESSION`、`$OCTOII_NODE`、`$OCTOII_SOCK`、`$OCTOII_TOKEN`；
+- **显式自愿的 `octoii skill setup` 与无副作用诊断 `octoii skill status`**：
   - 向标准开放路径安装 Octoii 的 `SKILL.md`（教外部 Agent 使用 `octoii` CLI 编排与跨 Session 协作）及可选**非阻塞** SessionStart 位置提示（仅在 `$OCTOII_PROC` 非空时生效，外部环境零影响）；
   - `octoii skill status` 精确报告 6 种状态：`current` / `outdated` / `missing` / **`foreign`**（用户自建同名文件，**非显式 `--force` 绝不覆盖**）/ `unreadable` / `unsupported`；
 - 配合开放终端协议 **`OSC 7501`（状态）** 与 **`OSC 7577`（带签名恢复）**，无论用户是在普通 Shell 里手敲外部 CLI，还是通过 `Preset` 派生，体验 100% 一致。
