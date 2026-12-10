@@ -24,7 +24,7 @@
 
 | 命令 | 映射 Ring 0 原语 | 语义与管道约定 |
 |---|---|---|
-| `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--detach`（Agent 子进程默认 `CascadeStop`）、`--dry-run` |
+| `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--net full\|proxy-only\|none`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--detach`（Agent 子进程默认 `CascadeStop`）、`--dry-run` |
 | `octoii send <target> [text]` / `octoii queue <ls\|rm\|clear>` | `proc.send` / `queue.*` | 向目标 `Proc`（如 `parent`、`reviewer`）或 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`、`--wait`（遇死锁环立返 `EDEADLK`）、`--coalesce` 及排队消息查看与撤回 |
 | `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|cmd-done\|blocked\|done\|exit`，其中 `cmd-done` 精准匹配 `OSC 133;D`，遇死锁环立返 `EDEADLK`），零轮询 |
 | `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token）、服务端滚动区检索（`--grep <pattern>`），以及基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`--last-cmd` 精确返回上条命令输出与退出码、`--last-block`） |
@@ -96,9 +96,9 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
   }
 }
 ```
-- 可选字段极度克制：`cmd`、`access`、`mounts`、`steer`（`inline | interrupt | queue`）、`stop`（`interrupt | terminate`）以及仅面向老 CLI 的可选 `screen_manifest`；
+- 可选字段极度克制：`cmd`、`access`、`net`（`full | proxy-only | none`）、`mounts`、`steer`（`inline | interrupt | queue`）、`stop`（`interrupt | terminate`）以及仅面向老 CLI 的可选 `screen_manifest`；
 - **参数透传与初始任务解耦**：支持在 `Preset` 后用 `-- <extra-args...>` 直接追加任意原生命令行参数；初始任务统一经 `--task "<text>"`（或 `stdin` 管道）走 Ring 0 `proc.send` 持久化队列在进程就绪后注入，彻底不与外部 CLI 的 prompt flag 耦合；
-- 唯一合并法则：命令行显式参数覆盖 `Preset` 默认值，但**安全边界（`access` / `FsScope` / `Budget` / `Caps`）永远单调取交集（只紧不松）**。
+- 唯一合并法则：命令行显式参数覆盖 `Preset` 默认值，但**安全边界（`access` / `net` / `FsScope` / `Budget` / `Caps`）永远单调取交集（只紧不松）**。
 
 ### 3.3 开放知识与角色标准：`AGENTS.md` + `SKILL.md`
 - **不再另造 `agents/*.md` 重复概念**：
@@ -154,6 +154,6 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`；在 `AccessMode::ReadOnly` 下自动隐藏 `edit`/`write` 工具以消除无效 `EPERM` 试错轮次）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
 - **全套开放协议与生态标准满配**：
   - 原生按目录树加载 **`AGENTS.md`** 与渐进式披露的 **`SKILL.md`**（启动仅载入 `name + description`，命中按需展开全文）；
-  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2031 / 2004`**；
+  - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 7580`**（`meta` / `block` / `actions`）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2027 / 2031 / 2004`**；
   - 权限交互一致性：显式设为 `Ask` 时，交互态在 TUI 内询问并同步发 `OSC 7501 state=blocked:kind=permission`；仅在 `--oneshot` 无头后台模式下发 Ring 0 `ask.request`；
   - 对话历史存入所属 `Session` 加密存储（支持 `--resume`、`octoii sync` 与全文检索），**存储归加密日志，呈现归 PTY 字节流，彻底零双轨 UI**。

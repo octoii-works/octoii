@@ -106,10 +106,10 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 - **调用主体（`Principal`）**：
   - **`Actor(ActorId, Grant)`**：去中心化 Ed25519 公钥身份——本机自动生成的 `Owner`、本人的其他设备、同事、家庭成员、以及 Ring 3 外部消息桥接器（Channel Bridge）全部统一抽象为 `Actor`；
   - **`NodePeer(NodeId, ActorId)`**：代表指定 `Actor` 接入的远端设备节点；
-  - **`Proc(ProcClaims)`**：由 `Actor` 或父 `Proc` 派生的活体进程（启动时获得短期不可伪造的 `OCTOII_SOCK` 与 `OCTOII_TOKEN`，遵循 `Pending → Active → Revoked` 两阶段激活）。
+  - **`Proc(ProcClaims)`**：由 `Actor` 或父 `Proc` 派生的活体进程（启动时获得短期不可伪造的 `OCTOII_SOCK` 与 `OCTOII_TOKEN`，遵循 `Pending → Active → Revoked` 两阶段激活；`OCTOII_TOKEN` 自动纳入 PTY 输出脱敏防回显，且在本地 UDS 服务端强制校验 `SO_PEERCRED` UID 与归属 cgroup，防止环境泄露后被跨进程或跨机盗用）。
 - **统一能力凭证（`Grant / Token`）**：支持基于 Ed25519 的单调链式委派、粒度精确至 `Node` 或单个 `Session`、支持 TTL 与即时吊销，表达 3 个正交维度：
   1. **能力位图 `Caps`（8 bit）**：`READ`、`SEND`、`SPAWN`、`CROSS_SESSION`、`REMOTE`、`VAULT`（受控消费代理/注入）、`APPROVE`（回复 `ask.request`）、`ADMIN`（仅 `Owner`：Vault 管理 / 节点配对 / 签发与吊销 Grant）；
-  2. **物理范围 `Scope`**：允许访问的 `SessionId` 集合、`FsScope`、`AccessMode` 单调阶梯（`ReadOnly < Ask < Auto < Full`）、`allowed_secrets` 白名单、`allowed_nodes` 白名单；
+  2. **物理范围 `Scope`**：允许访问的 `SessionId` 集合、`FsScope`、**`NetScope`**（单调阶梯 `None < ProxyOnly < Full`；默认 `Full` 保持高自治，设为 `ProxyOnly` 时经 Seatbelt / 网络命名空间或 Landlock 禁止直连公网、仅放行 `OCTOII_SOCK` 与 `vault.proxy` 防源码外泄）、`AccessMode` 单调阶梯（`ReadOnly < Ask < Auto < Full`）、`allowed_secrets` 白名单、`allowed_nodes` 白名单；
   3. **资源预算 `Budget`**：`max_depth`、`max_concurrent_children`、`max_total_spawns`、`idle_ttl_secs`。
 - **判定语义与即时吊销**：O(1) 同步确定性校验（daemon 内存维护实时撤销表，吊销 Grant 或停机微秒级生效，不等 TTL 自然过期）——越权立即返回 **`EPERM`**，绝不弹窗阻塞（杜绝失控进程靠审批疲劳骚扰人类骗权）。
 
@@ -140,7 +140,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 
 ## 3. 微内核核心操作表（Pure Ring 0 Primitives）
 
-Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI）仅暴露以下正交原语，彻底零 Ring 3 业务协议泄露。所有写操作原语（`proc.spawn`、`proc.send`、`ask.reply`）统一支持客户端生成 **`idempotency_key`（ULID / UUID v7）**，供弱网重试与离线 Outbox 严格幂等去重：
+Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI）仅暴露以下正交原语，彻底零 Ring 3 业务协议泄露。所有写操作原语（`proc.spawn`、`proc.send`、`ask.reply`、`artifact.put`）统一支持客户端生成 **`idempotency_key`（ULID / UUID v7）**，所有失败响应统一归约至 **9 个规范错误码**（`EPERM | ENOENT | EEXIST | EBUSY | EDEADLK | ENOSPC | ETIMEDOUT | EREV_CONFLICT | EINTERNAL`）：
 
 | 归属 | 原语 | 语义与关键约束 |
 |---|---|---|
@@ -149,7 +149,7 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 | **`node`** | `node.metrics` | 读取宿主机实时资源（CPU/RAM/Swap/Disk）、压力等级（`Normal \| Elevated \| Critical`）、短窗口趋势、Top `Proc` 子树（OS × OSC 融合指标）与 Top 外部宿主机进程摘要 |
 | **`node`** | `vault.proxy` | 内核持有的本地凭证代注网络代理：校验 `Capability` 与目标白名单域名后注入 Secret 并转发 HTTPS，防响应回显（统一服务模型 API 与远端受控 HTTP 服务） |
 | **`session`** | `session.open / list / update / archive / delete` | 管理绑定 `FsScope` 的持久 `Session` 完整生命周期（`Active \| Archived \| Deleted`）、列举调用方获授权的 `Session`、或由具备权限的 `Actor` 更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
-| **`session`** | `fs.read` / `artifact.get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录），以及按 `blake3:<hash>` 延迟拉取二进制 `Artifact` |
+| **`session`** | `fs.read` / `artifact.put / get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录）；流式内容寻址上传与按 `blake3:<hash>` 延迟拉取二进制 `Artifact`（受单对象与 Session 配额约束，支持安全物化至目标 `Proc` 只读 `$OCTOII_ATTACHMENTS/`） |
 | **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；支持 `idempotency_key`，返回精确 `ProcInstance` |
 | **`proc`** | `proc.send` / `queue.*` | 向目标 `Proc` 或 `Session` 的持久化队列投递带不可伪造署名（`[from: <actor_or_proc>]`）消息（支持 `idempotency_key`），并支持 `queue.list / cancel / clear` 与同发信人 `coalesce` 合并模式；默认**异步入队**（等待首次就绪并在目标 `Idle` 且非未声明 Alt-Screen 时按序注入）；支持可选 `steer`（插队纠偏）与 `wait`（**内置 O(depth) 等待环路死锁检测，成环立返 `EDEADLK`**） |
 | **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与 `termios.ECHO` 状态，支持历史分页与背压 `Resync`；**「输入权」与「尺寸权」按单 `Proc` 粒度彻底解耦**：① 具备 `SEND` 能力的 `writable` 端可零摩擦直接发 `keys`（仅 `READ` 成员强制 `read_only`，既不可输入也不可抢尺寸；`active_client` 仅仲裁 `OSC 52` 与主题色回包）；② 尺寸由唯一 `size_owner`（单调 `size_epoch`）控制，支持 `claim_size(Request \| Take)`（`Request` 无主即占、有主则排队不抢屏；`Take` 显式接管且原主退让防 `SIGWINCH` 乒乓风暴）与 `release_size`（切窗/退后台/断连自动释放并顺延队首） |
