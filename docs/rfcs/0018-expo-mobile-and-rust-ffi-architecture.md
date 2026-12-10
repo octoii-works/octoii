@@ -76,8 +76,8 @@
 ```mermaid
 flowchart TD
     DESK["apps/octoii-desktop (Pure Desktop Octara + octara-tui, Rex-minimal splits)"]
-    MOB["apps/octoii-mobile (Expo New Arch + Skia GPU TUI + expo-glass-effect, 3 screens)"]
-    MOD["modules/octoii-host-native (Expo Modules API Swift/Kotlin + ActivityKit)"]
+    MOB["apps/octoii-mobile (Expo New Arch + libghostty Metal TUI + expo-glass-effect, 3 screens)"]
+    MOD["modules/octoii-host-native (Expo Modules API Swift/Kotlin + libghostty Metal + ActivityKit)"]
     FFI["crates/octoii-ffi (Layer 3 Headless UniFFI -> OctoiiHostFFI.xcframework)"]
     HOST["crates/octoii-host::app (Layer 2 Headless AppHost, Overview/Session/Terminal/Settings)"]
     DAEMON["crates/octoii-daemon (Agent OS: Proc Kernel, Gate, Sandbox, Worktree, octoii-term, ActivityHub OSC 7501)"]
@@ -108,7 +108,7 @@ flowchart TD
 | **`FfiHost`** | `AppHost` | `new_fixture()`、`connect_remote(config)`、`overview()`、`session(session_id)`、`terminal(proc)`、`settings()`、`create_session(workspace_id, title)`、`project_live_activity(now_ms, hide_titles)` |
 | **`FfiOverviewHandle`** | `OverviewStore` | `snapshot()`、`project_groups(query)`（去噪副标题 + 单钴蓝状态点）、`subscribe(listener)`、`set_pinned(session_id, pinned)` |
 | **`FfiSessionHandle`** | `SessionHandle` | `snapshot()`（含 `procs` 与活跃 `ActionDockSnapshot`：`Approval` / `WorkspaceConfigReview` / `Question` / `SecretRequest`）、`subscribe(listener)`、`review_approval(ticket)`、`decide_approval(ticket, approved, digest_hex)`、`approve_workspace_config(digest_hex)`、`respond_text(request_id, text)`、`respond_secret(request_id, secret)`、`recover_writer()` |
-| **`FfiTerminalHandle`** | `TerminalHandle` | `snapshot()`（`cols`, `rows`, `cursor`, 结构化行/单元格文本与前背景色/样式）、`subscribe(listener)`（Rust 侧 ~16–33ms 帧合并防抖）、`write_input(bytes)`、`resize(cols, rows)` |
+| **`FfiTerminalHandle`** | `TerminalHandle` / `TerminalFrame` | `attach(listener)`（直接向原生侧推送原始 PTY checkpoint + 增量字节流，在 Swift 侧零拷贝直喂 `libghostty` Metal，**不经过 JS 线程**）、`write_input(bytes)`、`resize(cols, rows)` |
 | **`FfiSettingsHandle`** | `SettingsStore` | `snapshot()`、`subscribe(listener)`、`update_preferences(patch)`、`pair_remote_host(uri, sas_confirmed)` |
 | **`FfiSubscription`** | `AbortOnDrop` | `cancel()`（Drop 时自动中止监听并释放 `AppHost` 弱引用池订阅） |
 
@@ -126,13 +126,13 @@ flowchart TD
 
 ---
 
-## 5. 移动端 Expo（`apps/octoii-mobile` — 极简 3 页 + Skia GPU TUI）
+## 5. 移动端 Expo（`apps/octoii-mobile` — 极简 3 页 + `libghostty` Metal GPU TUI）
 
 彻底替代 `apps/octoii-ios/`，基于 **Expo New Architecture（Prebuild / CNG + `pnpm`）**，**零 WebView、零 Markdown 渲染、零多窗格分屏**：
 
 ### 5.1 极简依赖栈
-- **本地 Expo Module** `modules/octoii-host-native/`：官方 Expo Modules API（Swift / Kotlin，走 JSI）包装 `OctoiiHostFFI.xcframework`（由 `scripts/build-mobile-ffi.sh` 一键编译生成）与 `ActivityKit` 灵动岛。
-- **核心 UI 库**：`expo-router` + `react-native-screens`（原生右滑返回 + `formSheet`）、`react-native-safe-area-context`、`react-native-keyboard-controller`、`@shopify/react-native-skia`（GPU 终端渲染）、`expo-glass-effect`、`expo-symbols`、`expo-haptics`、`expo-local-authentication`（Face ID）、`expo-secure-store`（Keychain）、`expo-camera`（扫码配对）。
+- **本地 Expo Module** `modules/octoii-host-native/`：官方 Expo Modules API（Swift / Kotlin，走 JSI）包装 `OctoiiHostFFI.xcframework`（由 `scripts/build-mobile-ffi.sh` 一键编译生成）、**`libghostty` 原生 Metal 终端视图（`CAMetalLayer`，优先评估 `expo-libghostty` 或直接封装 `GhosttyKit.xcframework` 暴露 `<OctoiiTerminalView />`，Android 侧对应 `libghostty-vt` + Canvas 降级）** 与 `ActivityKit` 灵动岛。
+- **核心 UI 库**：`expo-router` + `react-native-screens`（原生右滑返回 + `formSheet`）、`react-native-safe-area-context`、`react-native-keyboard-controller`、`expo-glass-effect`、`expo-symbols`、`expo-haptics`、`expo-local-authentication`（Face ID）、`expo-secure-store`（Keychain）、`expo-camera`（扫码配对）。
 
 ### 5.2 仅 3 个页面 + 盒模型铁律
 1. **首页（Home）**：
@@ -142,7 +142,7 @@ flowchart TD
 2. **终端详情页（Terminal & Gate）**：
    - 全出血 `Canvas`（Light `#FFFFFF` / Dark `#141416`）直达 Status Bar 与 Home Indicator（**零色差断层**）；
    - 顶栏：圆形 Liquid Glass 返回钮 + 会话标题与状态 + Proc 切换/更多菜单；
-   - 主体：**`@shopify/react-native-skia` GPU 终端画布**直接绘制 `FfiTerminalHandle` 的等宽单元格、ANSI 色彩与光标，支持触摸滚动、双指调字号/列宽、长按复制；
+   - 主体：**`libghostty` 原生 Metal 终端视图**，PTY 原始字节流走 `octoii-daemon → octoii-ffi (Rust) → Swift → libghostty (Metal)` **全原生零 JS 线程拷贝**，120fps 原生支持 CJK 宽字符、Emoji、连字、平滑回滚、双指缩放与原生拖选复制；
    - 底部跟手键盘区（`KeyboardStickyView`）：
      - 有 `octoii` MCP 触发的 `Gate` 审批时，浮出极简 **`Approve / Deny`（含 Face ID）** / Secret 掩码输入卡；
      - 常态提供 **快捷终端按键条（`Esc` `Tab` `Ctrl` `↑` `↓` `y` `n` `⏎`）** + 简洁文本/语音输入行（发送直接写入 PTY），在手机上回应原版 TUI 确认框一指搞定。
@@ -168,6 +168,6 @@ flowchart TD
 ### Stage T3：Expo 移动端落地 & 彻底替换 `apps/octoii-ios`
 - **交付**：
   1. 新建 `crates/octoii-ffi`（UniFFI）+ `scripts/build-mobile-ffi.sh`（编 `OctoiiHostFFI.xcframework`）；
-  2. 新建 `apps/octoii-mobile/`（Expo + `modules/octoii-host-native` + 3 页 + Skia GPU 终端 + 快捷按键条 + `Gate` 审批 + Face ID + 扫码远程连接）；
+  2. 新建 `apps/octoii-mobile/`（Expo + `modules/octoii-host-native` + 3 页 + `libghostty` Metal 终端 + 快捷按键条 + `Gate` 审批 + Face ID + 扫码远程连接）；
   3. 验收通过后删除 `apps/octoii-ios/`，更新 `Cargo.toml`、`tools/check_layers.py`（验证 iOS 编译图零 `octara`）与 [docs/ARCHITECTURE.md](/Users/devxiyang/code/devxiyang/octoii/docs/ARCHITECTURE.md)；
-  4. `iPhone 18 Pro Max` 与 `iPhone Duo` 真 iOS 27.2 模拟器实拍验收（Home + Skia TUI 详情 + 审批 + 横屏对称 Master-Detail）。
+  4. `iPhone 18 Pro Max` 与 `iPhone Duo` 真 iOS 27.2 模拟器实拍验收（Home + `libghostty` Metal TUI 详情 + 审批 + 横屏对称 Master-Detail）。
