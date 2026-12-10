@@ -94,7 +94,9 @@ flowchart TB
 | `octoii wait <target> --until idle\|blocked\|done` | 事件驱动阻塞等待目标状态迁移（零轮询、零 token 浪费） |
 | `octoii read <target> [--lines N \| --diff]` | 读取 `libghostty-vt` 屏幕/历史文本或该 Proc 对应 Worktree 的变更 Diff |
 | `octoii send-keys <target> ...` | 向目标发送原始按键/控制序列（例如人工接管确认或纠偏） |
-| `octoii stop <target> [--cascade]` | 按 Profile 的 `StopMode` 优雅停止或级联终止子树 |
+| `octoii events [--filter ...]` | 输出统一 NDJSON 状态事件流（`proc.activity` / `proc.exited` / `gate.requested` / `queue.enqueued`）；`octoii wait` 即其消费者，外部脚本/Webhook 无需插件 Hook 即可订阅 |
+| `octoii attach <target>` | 在任意本地/SSH 终端附着 PTY，与 `OctoiiMac`/`OctoiiIOS` 走同一套 `TerminalByteStream` + `Observer`/`Controller` 协议 |
+| `octoii stop <target> [--cascade]` | 按 Profile 的 `StopMode`（标准信号语义）优雅停止或级联终止子树 |
 
 **队列投递规则（极简三态，零接收端心智负担）**：
 1. **默认异步入队**：消息持久化进目标队列（`octoii-storage`，跨重启/跨 `PeerMesh` 不丢）；目标 `idle` 时立刻按 `SubmitMode` 打入 PTY（长文本/附件自动落盘并附带路径）；目标 `working` 时安静排队，等 `ActivityHub` 感知转入 `idle` 后自动按序出队注入；目标休眠/无活跃 PTY 时留在队列，下次唤醒或打开自动消费。
@@ -154,6 +156,15 @@ flowchart TB
 2. **CLI / Socket 即插件 API（借鉴 Herdr）**：外部工具或脚本可用任意语言编写，统一通过 `octoii` CLI / `ToolRegistry`（MCP / CLI）接入，强制过 `octoii-sandbox`、`Gate` 与 `Secret Vault`。
 3. **声明式快捷键与 `⌘K` 自定义 Action（借鉴 Rex，仅限端侧配置）**：允许在配置中声明轻量快捷键和 `⌘K` 命令条目，动作仅绑定端侧布局指令或调用 `octoii spawn / send / exec`，零脚本引擎包袱。
 4. **未来扩展包形态（零新概念）**：任何可分享的扩展包（`octoii ext install`）本质只是一个目录，打包标准的 `skills/*.md` + `agents/*.md` + `mcp`/CLI 声明 + `triggers` + 可选 `⌘K` Action，完全复用 RFC-0012 既有安全与加载模型。
+
+### 2.8 全局 Unix 路线约束
+
+1. **统一 NDJSON 事件流（`octoii events --json`）**：所有状态变更（进程活动、退出、审批请求、队列入队）统一输出为可管道订阅的 NDJSON 流，不另造私有插件 Event Hook 框架。
+2. **管道友好与标准退出码**：核心 CLI 命令支持 `stdin` 管道喂入（如 `git diff | octoii send reviewer --wait`、`octoii read worker --diff | octoii send lead`）、`--json` 结构化输出与标准退出码（`0` 成功、`1` 失败、`2` 拒绝/超时、`130` 中断）。
+3. **人类意图 vs 运行时状态严格分离**：人读/改的声明（`octoii.jsonc`、`agents/*.md`、`skills/*.md`、`MEMORY.md`）全部是 `Synced Home` 纯文本文件；密钥、身份私钥、Durable `CodeModeJournal`、持久化投递队列与审计日志全部留在 `Keychain` + `octoii-storage`。
+4. **用户态能力进程化**：内核 RPC 只保留极少数正交微内核原语（`Proc/PTY`、`Session/Queue`、`Gate`、`Host/Mesh`、`Storage/SyncedHome`）；Git 合并/PR、代码搜索、Lint、浏览器自动化与第三方 SaaS 留在用户态进程/MCP/CLI，绝不把业务客户端写进内核。
+5. **挂载即隔离**：带 `--worktree` 派生的 PTY 进程，其 `$PWD` 与 `octoii-sandbox` 可写根目录物理锁定为独立 Worktree（主工作树不可写），不依赖提示词自觉。
+6. **客户端平等化**：纯终端 `octoii attach` 与原生 `OctoiiMac` / `OctoiiIOS` 走同一套 `TerminalByteStream` 与 `Observer`/`Controller` 仲裁协议。
 
 ---
 
