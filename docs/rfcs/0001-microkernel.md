@@ -77,7 +77,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   - **终端输入态投影（`termios.ECHO` 1-bit）**：服务端随 PTY 附着流同步 `termios.ECHO` 状态变更（`false` 时移动端自动切换密码安全键盘并禁用本地回显预测；`true` 时客户端可启用低延迟本地回显预测）；
   - **首消息就绪门控**：新拉起 `Pty` 进程的持久化输入队列默认等待首次就绪信号（`Activity::Idle` / `OSC 133;A` / 声明式就绪规则，带安全超时兜底）后再经 `DEC Mode 2004` 注入，避免在冷启动半截吞字；
   - **开放终端协议四分桶处理矩阵（服务端无头多路复用铁律）**：
-    - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`DEC Mode 2031`（深浅色切换通知）。服务端缓存最近活跃 `Controller` 上报的主题色（无端时使用默认暗色），确保无头后台进程零超时启动、多端并发绝不产生重复回包错乱。
+    - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`DEC Mode 2031`（深浅色切换通知）。服务端缓存最近活跃输入端（`active_client`）上报的主题色（无端时使用默认暗色），确保无头后台进程零超时启动、多端并发绝不产生重复回包错乱。
     - **B. 状态投影类（解析校验 + 持久检查点 + 发射事件）**：
       - **`OSC 7501`（Program Status Protocol）**：完整支持 `state`（`idle|working|blocked|done|error|clear`）、`kind`（`permission|question|auth`）、`progress`（`0..=100`）、`app`、Base64 `msg`/`title` 及最多 8 层/128 字节的层级子任务 **`id`**；
       - **`OSC 7577`（Signed Program Resume Protocol）**：服务端初始化 PTY 时注入每进程随机密钥 **`OSC7577_TOKEN`**，严格校验序列末尾 **`mac`**（防日志投毒 RCE），冷重启恢复时必须重新施加原 `FsScope` 与 `Capability Token`；
@@ -85,7 +85,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
       - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 边界及 `133;C` 的 `cmdline` / `cmdline_url`；
       - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**；
       - **通用不可信扩展 OSC 投影口**：预留统一扩展槽位（如 `OSC 7580`），内核仅执行单帧字节上限与基础 KV/Base64 格式校验，作为不可信展示提示写入检查点与事件流（内核不绑定具体业务字段，绝不触发副作用）。
-    - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许当前活跃 `Controller` 视图受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
+    - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许投递给当前活跃输入端（`active_client`）受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
     - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 仅追踪重连检查点必需的模式位。
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
@@ -141,7 +141,7 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 | **`session`** | `fs.read` / `artifact.get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录），以及按 `blake3:<hash>` 延迟拉取二进制 `Artifact` |
 | **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；支持 `idempotency_key`，返回精确 `ProcInstance` |
 | **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带署名（`[from: <sender>]`）消息（支持 `idempotency_key`）；默认**异步入队**（等待首次就绪并在目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
-| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流、控制席位与 `termios.ECHO` 状态；默认只读 `Observer`（不改变远端尺寸），显式升级为 `Controller` 后允许输入与尺寸控制；支持分页读取历史 `history` 与背压 `Resync` |
+| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与 `termios.ECHO` 状态，支持历史分页与背压 `Resync`；**「输入权」与「尺寸权」按单 `Proc` 粒度彻底解耦**：① `writable` 端可零摩擦直接发 `keys`（`read_only` 为只读旁观；`active_client` 仅仲裁 `OSC 52` 与主题色回包）；② 尺寸由唯一 `size_owner`（单调 `size_epoch`）控制，支持 `claim_size(Request \| Take)`（`Request` 无主即占、有主则排队不抢屏；`Take` 显式接管且原主退让防 `SIGWINCH` 乒乓风暴）与 `release_size`（切窗/退后台/断连自动释放并顺延队首） |
 | **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态、恢复记录（`OSC 7577`）或无头 VT 文本快照/历史（支持 `plain \| vt` 格式） |
 | **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc` 或整棵子树） |
 | **横切** | `events.watch` | 按过滤条件订阅单调 `seq` 有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
