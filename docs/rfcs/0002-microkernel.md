@@ -1,6 +1,7 @@
-# RFC-0001：Octoii Agent OS 微内核规范（Microkernel Specification）
+# RFC-0002：Octoii Agent OS 微内核规范（Microkernel Specification）
 
 - **状态**：Approved（Ring 0 微内核定稿规范）
+- **前置规范**：[RFC-0000：基础公开协议栈规范](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md)
 - **定位**：定义 Octoii Agent OS 最小不可再分的 **Ring 0 微内核**——对象模型、安全与隔离边界、核心操作原语与 Durable 恢复契约。
 - **边界声明**：本规范**不包含**任何具体终端渲染库、GUI 壳、大模型/外部 CLI 品牌、Git/VCS 逻辑、MCP/Tool 协议、工具聚合引擎或业务外设；上述全部属于 Ring 3，在后续 RFC 中独立定义。
 
@@ -85,17 +86,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   - **OS × OSC 融合遥测（零时序库负担）**：内核按整棵进程树记账（Linux O(1) 读 cgroup `memory.current / cpu.stat / pids.current`，macOS 按需低频聚合进程树 RSS/CPU），与该 `Proc` 的 **`OSC 133`**（当前命令、耗时与退出码）、**`OSC 3008`**、**`OSC 7501`**、**`OSC 7900 badge`**（模型/上下文/token/成本）及 **`vault.proxy`** 调用统计自然融合；仅在内存中保留固定短窗口环形采样（如 5 分钟、宿主机休眠/空闲停采，零磁盘写放大），进程退出或 Session 归档时仅向加密日志落盘一份轻量 **`ProcSummary`** 汇总；
   - **终端输入态投影（`termios.ECHO` 1-bit）**：服务端随 PTY 附着流同步 `termios.ECHO` 状态变更（`false` 时移动端自动切换密码安全键盘并禁用本地回显预测；`true` 时客户端可启用低延迟本地回显预测）；
   - **首消息就绪门控、Alt-Screen 保护与安全文本注入**：新拉起 `Pty` 进程的持久化输入队列默认等待首次就绪信号（`Activity::Idle` / `OSC 133;A` / 声明式就绪规则，带安全超时兜底）后再注入；**当 PTY 处于 Alternate Screen（`DECSET 1049/47/1047`，如 `vim`/`less`/`htop`）且程序未显式发射 `OSC 7501 state=idle` 时，队列自动暂停投递**，防后台消息误当编辑按键破坏文件；**严格剥离不可信文本中的原始 ESC / CSI / OSC 控制序列**（原始控制键仅能经 `proc.attach` 的 `keys` 发送，防子进程或访客借消息伪造 `OSC` 注入）；服务端依据无头 VT 实时状态，**仅当目标已开启 `DEC Mode 2004` 时**才包裹 `\x1b[200~...\x1b[201~`（且剥离正文中的 `\x1b[201~` 防粘贴逃逸），未开启则按安全纯文本写入；
-  - **开放终端协议四分桶处理矩阵（服务端无头多路复用铁律）**：
-    - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`CSI ? u`、**`XTVERSION`（`CSI > 0 q` → 回复 `DCS > | octoii <version> ST`，穿透多层 SSH 仍可探测能力）**、`DEC Mode 2031`（深浅色切换通知）。服务端固定注入标准能力环境（`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=octoii`），按统一 `TerminalEngine` 的真实能力画像代答查询，并缓存最近活跃输入端（`active_client`）上报的主题色（无端时默认暗色），确保无头启动的程序永不降级、零超时、多端并发绝不产生重复回包错乱。
-    - **B. 状态投影类（解析校验 + 持久检查点 + 发射事件）**：
-      - **`OSC 7501`（Program Status Protocol）**：完整支持 `state`（`idle|working|blocked|done|error|clear`）、`kind`（`permission|question|auth`）、`progress`（`0..=100`）、`app`、Base64 `msg`/`title` 及最多 8 层/128 字节的层级子任务 **`id`**；
-      - **`OSC 7577`（Signed Program Resume Protocol）**：服务端初始化 PTY 时注入每进程随机密钥 **`OSC7577_TOKEN`**，严格校验序列末尾 **`mac`**（防日志投毒 RCE），冷重启恢复时必须重新施加原 `FsScope` 与 `Capability Token`；
-      - **`OSC 3008`（层次上下文协议）**：解析 `type=shell|command|container|elevate|remote` 嵌套栈、`user` 与 `cmdline`；
-      - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 边界、`133;C` 的 `cmdline` / `cmdline_url` 及 `133;D` 退出码（同步建立 scrollback 语义命令切片索引；**观测到 `OSC 133;D`、`OSC 133;A` 或 `proc.exited` 时，内核自动清空残留的前台 `OSC 7501` 与 `OSC 7900`（`scope=cmd` badge / `prompt` / 未闭合 `region`），根绝崩溃导致的僵尸徽章**）；
-      - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**与未聚焦限频 **`BEL (\x07)`** 弱提醒兜底；
-      - **`OSC 7900`（Program Semantics）与 `OSC 7901`（Signed Program Message，详见 [RFC-0005](0005-terminal-semantics-and-message-protocol.md)）**：零厂商绑定的开放兄弟协议，共享 `:` > `,` > `;` + Base64url 词法与单帧 ≤ 16 KiB 上限，按**三级信任阶梯**校验——**Tier 0（HMAC 验签）**：`OSC 7577` 与 `OSC 7901`（经每 PTY 随机密钥 **`OSC7901_TOKEN`** 常量时间验签，防网页/`cat` 伪造消息注入外部群聊）；**Tier 1（无验签纯展示提示，零副作用）**：`OSC 7501/3008/133/7/0/2` 及 `OSC 7900`（`t=badge | region | prompt`）；**Tier 2（严控/丢弃）**：`OSC 52 ; ?` 及一切超限/非法签名序列。
-    - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许投递给当前活跃输入端（`active_client`）受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
-    - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、**`DEC Mode 2027`（Grapheme Cluster 字宽一致性，服务端无头 VT 与端侧渲染引擎对齐中文/Emoji/ZWJ 列宽，根绝光标错位）**、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 追踪重连检查点与 Alt-Screen 必需的模式位。
+  - **开放终端协议四分桶处理与三级信任模型**：完整执行 [RFC-0000](0000-open-terminal-protocols.md)（`OSC 7501/7577/3008/133/7/0/2/8/66/9/52/777/99`、`DEC Mode 2026/2027/2031/2004`、`CSI u`、`XTVERSION`、`APC`、`BEL`）与 [RFC-0001](0001-terminal-semantics-and-message-protocol.md)（`OSC 7900` `badge/region/prompt` 与 `OSC 7901` `OSC7901_TOKEN` 验签消息流）；内核在解析完 `OSC 7577` 与 `OSC 7901` 后从原始 scrollback 剥离防回放重放，在 `OSC 133;A/D` 或退出时自动清理残留前景状态，并对 `prompt` 动作回传校验 `expected_prompt_id` 防弱网竞态；
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
 ---
@@ -187,11 +178,11 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 
 ---
 
-## 5. Ring 3 分层规划（后续 RFC）
+## 5. 完整 RFC 序列导航
 
-以下能力**明确位于 Ring 3**，只消费本规范定义的内核原语：
-
-- **RFC-0002（用户态 CLI、托管与内置 Agent）**：管道友好 `octoii` CLI、零配置直跑 + 极薄 `Preset` + 开放标准 `AGENTS.md`/`SKILL.md`、`octoii skill setup/status`、用户态 Worktree 辅助、服务端逻辑布局协议与内置 `octoii agent`（Normal Scrollback 流式 PTY TUI）。
-- **RFC-0003（Ring 3 系统服务与零 SDK 扩展）**：`CodeMode`（解决外部/MCP 工具数量爆炸）、托管 MCP 与受控浏览器外设（经 `proc.spawn(io: Pipe, secret_refs)` 与 `vault.proxy` 运行）、`Schedule` 定时/事件触发器、纯文本同步目录、端口转发、会话级零信任协作（`octoii share`）、外部消息桥接器（Channel Bridge / 家庭与团队 Bot）与零 SDK 扩展包。
-- **RFC-0004（客户端抽象与原生端壳）**：无头 `octoii-host`（原始字节流直通）、`octoii-ffi` 4 对象契约与全原生双端（`OctoiiMac` / `OctoiiIOS` 及抽象 `TerminalView` / `TerminalEngine` 适配层）。
-- **RFC-0005（开放终端语义与签名消息协议）**：彻底去品牌化、可直接对外开源的 **`OSC 7900`（`badge / region / prompt`）** 与 **`OSC 7901`（`OSC7901_TOKEN` 验签多气泡消息流）** 线格式、安全模型与测试向量。
+- **[RFC-0000](0000-open-terminal-protocols.md)**：基础公开协议栈（开放终端协议四分桶、三级信任模型与生态标准）。
+- **[RFC-0001](0001-terminal-semantics-and-message-protocol.md)**：自定义开放终端语义与签名消息协议（`OSC 7900` & `OSC 7901`）。
+- **[RFC-0002](0002-microkernel.md)**（本规范）：Ring 0 微内核。
+- **[RFC-0003](0003-userland-cli-and-agents.md)**（Ring 3A）：管道友好 `octoii` CLI、服务端逻辑布局、极简托管、零污染 Shell 集成与内置 `octoii agent`。
+- **[RFC-0004](0004-services-and-extensibility.md)**（Ring 3B）：托管 MCP + `CodeMode`、`octoii-browser`、`Schedule`、`Synced Home` + 零 SDK 扩展、`octoii forward`、`octoii share` 与 Telegram/Discord/Slack Channel Bridge。
+- **[RFC-0005](0005-clients-and-native-shells.md)**（Ring 3C）：无头 `octoii-host`、`octoii-ffi` 4 对象契约、`TerminalEngine/Surface/View` 抽象、全原生 `OctoiiMac` / `OctoiiIOS` 端壳与盲化 E2EE 推送。

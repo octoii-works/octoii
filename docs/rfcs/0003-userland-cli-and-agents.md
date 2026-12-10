@@ -1,14 +1,14 @@
-# RFC-0002：用户态 CLI、逻辑布局、极简 Preset 与内置 `octoii agent`
+# RFC-0003：用户态 CLI、逻辑布局、极简 Preset 与内置 `octoii agent`
 
 - **状态**：Approved（Ring 3A 用户态运行环境定稿规范）
-- **前置规范**：[RFC-0001：Octoii Agent OS 微内核规范](0001-microkernel.md)
+- **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：Octoii Agent OS 微内核规范](0002-microkernel.md)
 - **定位**：定义构建在 Ring 0 微内核之上的用户态命令行界面（`octoii` CLI）、服务端逻辑布局协议（`Session → Tab → SplitTree`）、零配置与极薄 `Preset` 的 Agent 托管模型，以及内置一等 PTY Agent（`octoii agent`）。
 
 ---
 
 ## 0. 分层铁律
 
-1. **纯 Ring 3 消费者**：本规范定义的所有命令、托管逻辑、布局协议与内置 Agent 只能通过 [RFC-0001](0001-microkernel.md) 的 Ring 0 原语与内核交互，不得向 Ring 0 反向渗透品牌、VCS、LLM 或 UI 几何概念。
+1. **纯 Ring 3 消费者**：本规范定义的所有命令、托管逻辑、布局协议与内置 Agent 只能通过 [RFC-0002](0002-microkernel.md) 的 Ring 0 原语与内核交互，不得向 Ring 0 反向渗透品牌、VCS、LLM 或 UI 几何概念。
 2. **人与 Agent 共用同一套工具面**：人类脚本、内置 Agent 与外部 CLI 全部经由同一套 `octoii` CLI 编排进程、收发队列、操控布局与订阅事件，不维护第二套私有编排协议。
 3. **零参数翻译 DSL、零静默污染、零阻塞 Hook**：不为外部 CLI 维护脆弱的参数映射表；绝不未经授权修改用户全局配置，绝不安装阻塞式 Hook。
 
@@ -107,7 +107,7 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - 纯 Markdown 文档不含可执行 `cmd`，仓库级引入天然零 RCE 风险，且在内置 `octoii agent` 与所有主流外部 CLI 之间 100% 互通复用。
 
 ### 3.4 可选 Ring 3 结构化 CLI 包装器与开放终端语义协议（`OSC 7900` & `OSC 7901`）
-在「零配置直跑」与「极薄 `Preset`」之上，允许任意可选的 **Ring 3 独立包装进程**将支持结构化流模式的外部 CLI（如 `stream-json`、`app-server`）包装为标准 PTY 进程，与内置 `octoii agent` 共享同一套 Normal-Scrollback 流式 TUI 输出模块，并通过零品牌开放兄弟协议 **[RFC-0005](0005-terminal-semantics-and-message-protocol.md)**（**`OSC 7900` 无验签展示语义** + **`OSC 7901` 验签消息流**）发射 4 个通用原语（老终端 100% 静默降级）：
+在「零配置直跑」与「极薄 `Preset`」之上，允许任意可选的 **Ring 3 独立包装进程**将支持结构化流模式的外部 CLI（如 `stream-json`、`app-server`）包装为标准 PTY 进程，与内置 `octoii agent` 共享同一套 Normal-Scrollback 流式 TUI 输出模块，并通过零品牌开放兄弟协议 **[RFC-0001](0001-terminal-semantics-and-message-protocol.md)**（**`OSC 7900` 无验签展示语义** + **`OSC 7901` 验签消息流**）发射 4 个通用原语（老终端 100% 静默降级）：
 
 | 协议与原语 | 携带内容与信任级 | 解锁体验 |
 |---|---|---|
@@ -152,7 +152,7 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - **Normal Scrollback 流式 TUI**：底部紧凑输入行 + 上方自然滚动输出（不吞掉滚动缓冲），与 §3.4 可选 Ring 3 结构化 CLI 包装器共享同一套输出与 `OSC 7900 / 7901` 发射模块，原生兼容服务端持久 scrollback、移动端触控滑动与 `octoii read`。
 - **一等模型与推理控制**：原生支持 `--model`、`--effort low|medium|high|max`、`--oneshot "<prompt>"`、`--resume` 以及运行中斜杠命令 `/model`、`/effort`、`/mode`、`/compact`、`/clear`。
 - **密钥绝对隔离**：所有模型 API 请求经 Ring 0 **`vault.proxy`** 转发并由内核代注凭证，`octoii agent` 进程内存与环境中永不存在真实 API Key。
-- **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`；在 `AccessMode::ReadOnly` 下自动隐藏 `edit`/`write` 工具以消除无效 `EPERM` 试错轮次）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
+- **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`；在 `AccessMode::ReadOnly` 下自动隐藏 `edit`/`write` 工具以消除无效 `EPERM` 试错轮次；派生不可信工具子进程前自动剥离 `OSC7901_TOKEN` 与 `OSC7577_TOKEN` 防伪造）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（[RFC-0004](0004-services-and-extensibility.md)）发现调用；多 Agent 编排直接复用 `octoii` CLI。
 - **全套开放协议与生态标准满配**：
   - 原生按目录树加载 **`AGENTS.md`** 与渐进式披露的 **`SKILL.md`**（启动仅载入 `name + description`，命中按需展开全文）；
   - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 7900`**（`badge` / `region` / `prompt`）、**`OSC 7901`**（`OSC7901_TOKEN` 验签多气泡消息）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2027 / 2031 / 2004`**；

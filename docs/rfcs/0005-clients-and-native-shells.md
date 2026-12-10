@@ -1,7 +1,7 @@
-# RFC-0004：客户端引擎、FFI 契约与全原生双端壳规范
+# RFC-0005：客户端引擎、FFI 契约与全原生双端壳规范
 
 - **状态**：Approved（Ring 3C 客户端抽象与原生端壳定稿规范）
-- **前置规范**：[RFC-0001：微内核规范](0001-microkernel.md) · [RFC-0002：用户态 CLI、逻辑布局与 Agent 托管](0002-userland-cli-and-agents.md) · [RFC-0003：Ring 3B 系统服务与零 SDK 扩展](0003-services-and-extensibility.md)
+- **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：微内核规范](0002-microkernel.md) · [RFC-0003：用户态 CLI、逻辑布局与 Agent 托管](0003-userland-cli-and-agents.md) · [RFC-0004：Ring 3B 系统服务与零 SDK 扩展](0004-services-and-extensibility.md)
 - **定位**：定义运行在 macOS 与 iOS 上的客户端架构——无头 Rust 客户端引擎 **`octoii-host`**、4 对象 **`octoii-ffi`** 跨语言契约、可替换终端渲染抽象层（**`TerminalEngine` / `TerminalSurface` / `TerminalView`**）、全原生 **`OctoiiMac`** / **`OctoiiIOS`** 端壳与盲化端到端加密推送。
 
 ---
@@ -42,7 +42,7 @@ Rust 与 Swift 之间通过极薄 FFI 边界仅暴露 **4 个正交对象句柄*
 | **`OctoiiClient`** | 管理本地 `Owner` 身份、节点连接与配对/加入（`octoii://pair` / `octoii://join`）、全局事件流订阅、注意力雷达（`inbox`）与离线 Outbox 状态 |
 | **`NodeHandle`** | 读取节点 `octoii-tunnel` 实时路径/RTT 与 `node.metrics`（OS × OSC 融合资源与压力等级）、触发 `node.sync`、管理 `octoii forward` 隧道与 `Owner` 设备吊销 |
 | **`SessionHandle`** | 读写 `FsScope` 与逻辑布局拓扑（`Tab/SplitTree` + `expected_rev` CAS）、管理输入队列（`send / queue.*`）、`fs.read`、`artifact.put / get`、`ask.reply`、`octoii share`，以及透传 **`octoii-browser` 远端 Handoff 推流与人类接管输入** |
-| **`TerminalHandle`** | 绑定单个 `ProcInstance`：原始 PTY 二进制字节流直通回调、`keys` 输入、`claim_size(Request \| Take)` / `release_size`、`pause / resume / stop`、滚动区历史分页与服务端 `grep` 检索 |
+| **`TerminalHandle`** | 绑定单个 `ProcInstance`：原始 PTY 二进制字节流直通回调、`keys` 输入（`OSC 7900 prompt` 点击携带 `expected_prompt_id` 抗弱网竞态）、`claim_size(Request \| Take)` / `release_size`、`pause / resume / stop`、滚动区历史分页与服务端 `grep` 检索 |
 
 ---
 
@@ -78,7 +78,7 @@ Rust 与 Swift 之间通过极薄 FFI 边界仅暴露 **4 个正交对象句柄*
 - **移动端终端五条铁律**：
   1. **Keyboard Safe-Zone**：软键盘弹起/收起仅做本地视口上推，**严禁触发远端 PTY `SIGWINCH` 重排**；
   2. **`Size Owner` 零破坏默认**：打开窗格默认发 `Request`（桌面闲置/锁屏自动 reflow 适配手机宽度；桌面正聚焦时不破坏宽屏，仅顶部轻提示一键「适配本屏（`Take`）」）；
-  3. **单手高频操控**：顶部 `OSC 7900 prompt` 声明式交互条（按 `input=none|text|number|secret` 精准决定是否弹键盘与占位提示 `ph`，`items` 透明展示按键角标如 `Allow [1↵]` 支持直发或 `prefill`，点击或任意击键即销毁）+ 底部紧凑终端辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；
+  3. **单手高频操控**：顶部 `OSC 7900 prompt` 声明式交互条（按 `input=none|text|number|secret` 精准决定是否弹键盘与占位提示 `ph`，`items` 透明展示按键角标如 `Allow [1↵]` 支持携带 `expected_prompt_id` 直发或 `prefill`，点击或任意击键即销毁）+ 底部紧凑终端辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；
   4. **`termios.ECHO` 智能键盘**：远端 `ECHO == false`（密码输入）时自动切换系统安全输入模式并禁用本地回显预测；
   5. **服务端日志秒搜**：移动端搜索日志直接调用 `TerminalHandle` 服务端 `grep`，绝不经 5G 拉取 10 MiB 全量滚动区。
 

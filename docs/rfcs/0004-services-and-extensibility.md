@@ -1,14 +1,14 @@
-# RFC-0003：Ring 3B 系统服务与零 SDK 扩展规范
+# RFC-0004：Ring 3B 系统服务与零 SDK 扩展规范
 
 - **状态**：Approved（Ring 3B 系统服务定稿规范）
-- **前置规范**：[RFC-0001：微内核规范](0001-microkernel.md) · [RFC-0002：用户态 CLI、逻辑布局与 Agent 托管](0002-userland-cli-and-agents.md)
-- **定位**：定义运行在 Ring 0 原语之上的 6 个正交系统服务——**托管 MCP 与 `CodeMode`（工具爆炸治理）**、**受控浏览器外设**、**`Schedule` 定时与事件触发器**、**纯文本同步目录与零 SDK 扩展**、**隧道转发与可选可观测性导出**，以及**会话级零信任协作（`octoii share`）与外部消息桥接器（Channel Bridge / 团队与家庭 Bot）**。
+- **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：微内核规范](0002-microkernel.md) · [RFC-0003：用户态 CLI、逻辑布局与 Agent 托管](0003-userland-cli-and-agents.md)
+- **定位**：定义运行在 Ring 0 原语之上的 6 个正交系统服务——**托管 MCP 与 `CodeMode`（工具爆炸治理）**、**受控浏览器外设**、**`Schedule` 定时与事件触发器**、**纯文本同步目录与零 SDK 扩展**、**隧道转发与可选可观测性导出**，以及**会话级零信任协作（`octoii share`）与外部消息桥接器（Channel Bridge：Telegram / Discord / Slack）**。
 
 ---
 
 ## 0. 设计原则
 
-1. **纯 Ring 3 消费者**：本规范定义的全部服务只消费 [RFC-0001](0001-microkernel.md) 暴露的 Ring 0 原语（`proc.spawn(io: Pipe | Pty, secret_refs)`、`vault.proxy`、`proc.send`、`events.watch`、`ask.request`、`node.sync`），不绕后门修改内核状态。
+1. **纯 Ring 3 消费者**：本规范定义的全部服务只消费 [RFC-0002](0002-microkernel.md) 暴露的 Ring 0 原语（`proc.spawn(io: Pipe | Pty, secret_refs)`、`vault.proxy`、`proc.send`、`events.watch`、`ask.request`、`node.sync`），不绕后门修改内核状态。
 2. **单二进制内置，逻辑严格隔离**：托管 MCP 代理、`CodeMode`、`Schedule` 与文本同步编译进 `octoii-daemon` 单二进制运行；外部 MCP Server 与浏览器外设作为物理隔离的独立 `Pipe` 子进程运行。
 3. **零私有插件 SDK**：绝不引入 Lua、Node、Bun 或私有 TS 插件框架；扩展全部建立在纯文本声明、开放标准 `SKILL.md` 与标准 MCP/CLI 之上。
 
@@ -113,14 +113,19 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
 - **团队结对**：`octoii share <session> --read-only|--writable [--ttl 2h]` 签发仅绑定单个 `Session` 的 E2EE 邀请链接（`octoii://join?...`）；协作者接入后只可见该 `Session`，共享 `proc.attach` 输入与 `Size Owner` 排队机制，随时 `octoii share revoke` 断权；
 - **家庭共享中枢**：在常驻家庭主机（Mac mini / NAS）上创建绑定独立目录与家庭 MCP/Skill 的「家庭 `Session`」，向家人设备 `ActorId` 授予长期差异化 `Grant`（如配偶 `READ|SEND|APPROVE`，孩子/长辈 `READ|SEND`），与主人的私人代码 `Session` 及本机 Vault 物理隔离。
 
-### 6.2 Channel Bridge（家庭 / 团队 Bot 外设）
-- 与托管 MCP、浏览器外设 100% 同构：运行在 Ring 0 **`proc.spawn(io: Pipe, secret_refs)`** 中的独立无头桥接进程（连接微信、飞书、Telegram、WhatsApp、iMessage 或语音网关，Bot Token 托管在 Ring 0 Vault）；
+### 6.2 Channel Bridge（一等官方聚焦 Telegram / Discord / Slack，保持开放可扩展）
+- **一等官方三渠道（100% 官方 API、纯出站长连、零公网 IP 与零封号风险）**：
+  - **Telegram**（Bot API Long Polling，家庭/个人首选）、**Discord**（Gateway WebSocket，多频道天然对应多 Session）、**Slack**（Socket Mode WebSocket，研发团队首选）——三者均可直接运行在家庭 NAT 后的 Mac mini / NAS / 笔记本上，无需公网域名与反向代理；
+  - 与托管 MCP、浏览器外设 100% 同构：运行在 Ring 0 **`proc.spawn(io: Pipe, secret_refs)`** 中的独立无头桥接进程（Bot Token 托管在 Ring 0 Vault）；社区亦可基于同一 `Pipe + proc.send + events.watch` 契约零改动扩展其他渠道；
 - **严格发信人白名单、群聊触发策略与入站富媒体**：
-  - 每个群聊/私聊在配置中显式绑定目标 `Session` 与外部账号 → `ActorId` 白名单映射；**未在白名单内的陌生发信人由 Bridge 在入口静默丢弃（绝不进入 `proc.send`）**；
-  - 私聊默认 `always` 触发；**群聊默认 `mention_or_reply`**（仅 `@Bot` 或引用回复 Bot 消息时触发，平时安静零消耗），同时在 Bridge 内存保留最近 N 条群聊被动语境环供触发时附带背景，并内置速率限制与连发碎消息自动 `coalesce` 合并；
-  - 群友/家人发送的图片、文件与语音条由 Bridge 经 Ring 0 **`artifact.put`** 落盘并物化至 `$OCTOII_ATTACHMENTS/` 随 `proc.send` 送入（语音条可配置经 `vault.proxy` 调 STT 转写，或直接以音频 `Artifact` 交给多模态模型）；
-- **iMessage 式多气泡回复与安全闭环**：
+  - 每个群聊/频道/私聊在配置中显式绑定目标 `Session` 与外部 `user_id` → `ActorId` 白名单映射；**未在白名单内的陌生发信人由 Bridge 在入口静默丢弃（绝不进入 `proc.send`）**；
+  - 私聊默认 `always` 触发；**群聊/频道默认 `mention_or_reply`**（仅 `@Bot` 或引用回复 Bot 消息时触发，平时安静零消耗），同时在 Bridge 内存保留最近 N 条群聊被动语境环供触发时附带背景，并内置速率限制与连发碎消息自动 `coalesce` 合并；
+  - 入站图片、文件与语音条由 Bridge 经 Ring 0 **`artifact.put`** 落盘并物化至 `$OCTOII_ATTACHMENTS/` 随 `proc.send` 送入（语音条可配置经 `vault.proxy` 调 STT 转写，或直接以音频 `Artifact` 交给多模态模型）；
+- **iMessage 式多气泡回复、平台适配与安全闭环**：
   - 获白名单映射的消息携带受限 `Grant`（仅限该 `Session` 的 `READ|SEND`，绝无 `SPAWN`/`VAULT`/`ADMIN`）调用 **`proc.send`**（自动署名 `[from: <actor> msg:<msg_id>]`）；
-  - Bridge 订阅 **`events.watch`**，优先消费**经 Ring 0 `OSC7901_TOKEN` HMAC 验签通过的 `OSC 7901`（详见 [RFC-0005](0005-terminal-semantics-and-message-protocol.md)）**（由内置 `octoii agent` 原生发射，或由任意外部 CLI / Shell 经 `octoii reply` 签名发射；未验签序列绝不外发，防网页/`cat` 伪造消息注入外部群聊）：单轮任务可按进度发出 **0、1 或多条独立对话气泡**，支持 `to` 精准引用对应成员消息、`id` + `op=upsert|delete` 幂等去重/原地编辑/撤回，以及 `refs` 多附件标准 URI（图片/文件/长文），**内部思考、Spinner 与调试日志 100% 留在 PTY 绝不刷进群聊**；
-  - 对未发射 `OSC 7901` 的传统 CLI，自动降级为本轮进入 `Idle/Done` 时提取最后一段 `OSC 7900 region(kind=turn)` 作为单条回复；Bridge 内置单轮气泡条数与速率上限（超限自动合并防刷屏封号）；
-  - 若触发高危动作发出 `ask.request`，Ring 0 仅推送给持有 `APPROVE` 权限的管理员手机裁决（即使在 IM 内呈现互动审批卡片，回调亦强制核验点击者映射的 `ActorId` 持有 `APPROVE`，越权立即 `EPERM`）；主人随时可在原生 Octoii App 中打开该 `Session` 的完整 PTY 实时监看或接管。
+  - Bridge 订阅 **`events.watch`**，将 `OSC 7501 state=working` 自动映射为原生“正在输入中”状态，并优先消费**经 Ring 0 `OSC7901_TOKEN` HMAC 验签通过的 `OSC 7901`（详见 [RFC-0001](0001-terminal-semantics-and-message-protocol.md)）**（按 `(proc_instance, id, content_hash)` 幂等去重，未验签序列绝不外发）：
+    - 单轮任务可按进度发出 **0、1 或多条独立对话气泡**，按 `to` 精准映射原生线程引用（Telegram `reply_to_message_id` / Discord `message_reference` / Slack `thread_ts`）；
+    - 按 `id` + `op=upsert|delete` 原地编辑（内置 **≥ 1s 编辑节流防抖** 避免触发平台限流）或撤回气泡；按 `refs` 直接发图/文件；
+    - 遵循各平台字数上限（Discord 2000 字 / Telegram 4096 字 / Slack ~3000 字），超长 CommonMark 正文按段落与代码块边界智能切分（绝不腰斩 ```` ``` ```` 代码块）或转文件附件；
+  - 对未发射 `OSC 7901` 的传统 CLI，自动降级为本轮进入 `Idle/Done` 时提取最后一段 `OSC 7900 region(kind=turn)` 作为单条回复；Bridge 内置单轮气泡条数与速率上限；
+  - 若触发高危动作发出 `ask.request`，Ring 0 推送给持有 `APPROVE` 权限的管理员手机，并可在 Telegram（InlineKeyboard）/ Discord（Buttons）/ Slack（Block Kit）呈现互动审批卡片（回调强制核验点击者 `user_id` 映射的 `ActorId` 持有 `APPROVE`，越权立返 `EPERM`）；主人随时可在原生 Octoii App 中打开该 `Session` 的完整 PTY 实时监看或接管。
