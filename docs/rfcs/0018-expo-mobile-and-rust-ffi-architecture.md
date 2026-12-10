@@ -1,6 +1,6 @@
 # RFC-0018：TUI-First 双端架构（桌面 `octara-tui` + 移动 Expo / Rust `octoii-ffi`）与低侵入 Agent 托管
 
-- **状态**：Approved（按 Stage T1–T3 落地，彻底替换旧移动端并收敛桌面端）
+- **状态**：Superseded by [RFC-0019](0019-ghostty-native-durable-agent-os.md)（已演进为全原生 Apple `GhosttyKit` + 极简 Durable Agent OS 总纲）
 - **日期**：2026-12-10
 - **前置基线**：
   - [RFC-0001](0001-agent-os-proc-kernel.md) / [RFC-0003](0003-octoii-term-spec.md)（`Proc` 内核、`Gate` 授权与 `octoii-term` 独立终端宿主）
