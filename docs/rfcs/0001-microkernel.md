@@ -36,10 +36,10 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 - **多传输接入与流控（同一套上层协议）**：
   - **连接握手能力协商**：任意传输建连时必须交换 `protocol_version` 与 `features[]` 能力位图，保证跨版本客户端与 daemon 平滑兼容；
   - **本地直连**：默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
-  - **三层自适应跨网传输**：**mDNS 局域网直连（<1ms）→ QUIC NAT 穿透 P2P → 盲化 E2EE 中继（Blind Relay）**，并原生利用 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 切换零断连；
+  - **纯用户态三层自适应跨网传输（与任意 VPN 和平共存）**：绝不抢占 OS VPN/TUN 槽位（兼容 iOS 单 VPN 槽位与 Surge/Clash/Shadowrocket/企业 VPN）——**mDNS 物理局域网直连（<1ms，绕过 Fake-IP `198.18.0.0/15` 与代理）→ 直连 P2P（QUIC NAT 穿透，自动识别已有 Tailscale/WireGuard 等 Overlay 虚拟网卡 IP 作零跳直连）→ 盲化 E2EE 中继（QUIC + HTTPS/WSS TCP 443 自动回落并遵循系统代理，封死 UDP 仍稳连）**；监听 OS 路由与 `utun` 网卡变动，结合 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 与开关 VPN 零断连；
   - **QUIC 优先级分流与背压帧合并**：高优先级控制流（`keys` / `Ctrl-C` / `stop` / `ask` / `events`）与低优先级 PTY 字节流物理隔离，高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
   - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥；远端已安装但未启动时自动按需唤醒 `systemd --user` 或 `octoii daemon ensure`，未安装仅给出提示，绝不静默下载执行）。
-- **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理：强制 Secret 与目标域名绑定、**严禁跨站 `3xx` 重定向带走认证头**、DNS 解析后**校验落地 IP 防内网/元数据 SSRF** 仅显式 `allow_private` 放行本地模型、并对 SSE/分块流采用**零缓冲滑动窗口防密钥回显**）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
+- **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理：强制 Secret 与目标域名绑定、**严禁跨站 `3xx` 重定向带走认证头**、**严格区分 `upstream_proxy` 出口代理与目标 Origin**——支持系统代理或显式 `http://` `CONNECT` / `socks5h://` 端到端 TLS 出网且复用 OS 原生 CA 信任库兼容企业代理，同时对目标 Origin 做 DNS 落地 IP 防内网/元数据 SSRF 校验仅显式 `allow_private` 放行本地模型、并对 SSE/分块流采用**零缓冲滑动窗口防密钥回显**）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
 - **同步（`node.sync`）**：按 **`Session` 与纯文本命名空间划界**执行跨节点端到端加密同步（私有会话仅同步至本人设备，授权共享会话同步至对应成员设备），冲突可检测、绝不静默覆盖。
 - **控制面保命与三级 Host 压力守卫**：
   - **控制面硬隔离**：Linux 拆分 `octoii-system.slice`（`octoii-daemon` + `terminal-holder`，设 `memory.min/low` 保护底线、高 `cpu/io.weight` 与 `oom_score_adj = -500`）与 `octoii-workloads.slice`（所有 `Proc` 共享整机安全天花板 `memory.high ≈ 85%`、`memory.max ≈ 92%`、`pids.max`，硬预留 8–15% OS/SSH/控制面余量）；macOS 保持控制面交互级 QoS、后台 `Proc` 降级 `nice`/QoS 并设 `RLIMIT_CORE = 0`；
@@ -171,7 +171,7 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 ### 4.2 Unix / Linux / macOS 平台硬保障（不增加上层概念负担）
 - **跨平台进程卫生与休眠感知（Linux & macOS 共同遵守）**：
   - 所有内核内部 FD 严格设置 **`O_CLOEXEC`**，严禁向沙箱子进程泄露 daemon 句柄；
-  - 严格执行**宿主环境变量白名单**（默认仅透传 `PATH`/`HOME`/`LANG`/`TERM` 等基础项，绝不将宿主壳中残留的 `OPENAI_API_KEY`、`AWS_SECRET_ACCESS_KEY` 等敏感变量带入子进程）；
+  - 严格执行**宿主环境变量白名单**（默认仅透传 `PATH`/`HOME`/`LANG`/`TERM` 等基础项，绝不将宿主壳中残留的 `OPENAI_API_KEY`、`AWS_SECRET_ACCESS_KEY` 等敏感变量带入子进程；在 `NetScope::Full` 下允许透传 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 并强制追加 `localhost,127.0.0.1,::1` 到 `NO_PROXY` 防止 `vault.proxy` 环回死循环；在 `NetScope::ProxyOnly / None` 下剥离全部 `*_PROXY` 并在沙箱封死本地代理端口，杜绝借 `127.0.0.1` 代理逃逸）；
   - **宿主休眠/唤醒感知（Sleep-Aware Timers）**：笔记本合盖或系统休眠期间暂停 `idle_ttl` 与连接心跳倒计时，绝不因墙钟跳变误杀活体进程或批量作废活跃 Token；唤醒后主动触发 QUIC 重探与 `node.sync`。
 - **Linux（基线 6.12 LTS+）**：
   - **`pidfd` + `cgroups v2`（`PR_SET_CHILD_SUBREAPER` 兜底）**：每个 `Proc` 绑定独立 cgroup 子组，`ProcBudget` 直接落盘为 `memory.max` / `cpu.max` / `pids.max` 硬配额，终止时写 `cgroup.kill = 1` 原子清杀全部逃逸子孙进程；在无 `cgroups v2` 权限的受限容器中自动启用 `PR_SET_CHILD_SUBREAPER` 防止孤儿进程逃逸；
