@@ -132,9 +132,12 @@ def private_siphon(source):
 
 
 def check_engine_pins(errors, packages, *, check_private):
-    architecture = (ROOT / "docs/ARCHITECTURE.md").read_text(encoding="utf-8")
+    architecture_path = ROOT / "docs/ARCHITECTURE.md"
+    architecture = architecture_path.read_text(encoding="utf-8") if architecture_path.exists() else ""
     for engine in ("siphon",):
         if not check_private:
+            continue
+        if not architecture:
             continue
         url = f"ssh://git@github.com/devxiyang/{engine}.git"
         coordinate = re.search(
@@ -295,12 +298,16 @@ def rust_code(source):
 
 
 def check_harness_syscalls(errors):
-    tools = (ROOT / "docs/TOOLS.md").read_text(encoding="utf-8")
+    tools_path = ROOT / "docs/TOOLS.md"
+    harness_path = ROOT / "docs/HARNESS.md"
+    if not (tools_path.exists() and harness_path.exists()):
+        return
+    tools = tools_path.read_text(encoding="utf-8")
     families = {
         family: set(re.findall(r"`([a-z_]+)`", verbs))
         for family, verbs in re.findall(r"^\| `([a-z]+)` \| ([^|]+) \|", tools, re.MULTILINE)
     }
-    harness = (ROOT / "docs/HARNESS.md").read_text(encoding="utf-8")
+    harness = harness_path.read_text(encoding="utf-8")
     for family, verb in re.findall(r"`([a-z]+)\.([a-z_]+)", harness):
         if family in families and verb not in families[family]:
             errors.append(f"HARNESS.md references an unknown syscall: {family}.{verb}")

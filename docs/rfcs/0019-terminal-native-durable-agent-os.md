@@ -1,8 +1,7 @@
 # RFC-0019：终端原生双端与微内核 Durable Agent OS 架构总纲
 
-- **状态**：Approved（唯一生效架构总纲，历史 RFC 已清理归零）
+- **状态**：Approved（过渡总纲，正在拆分为 RFC-0001+ 分层规范）
 - **基线提交**：`27ad8e24`
-- **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md)
 
 ---
 
