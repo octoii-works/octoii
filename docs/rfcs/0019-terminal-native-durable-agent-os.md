@@ -1,4 +1,4 @@
-# RFC-0019：Ghostty 原生双端与极简 Durable Agent OS 架构总纲
+# RFC-0019：终端原生双端与微内核 Durable Agent OS 架构总纲
 
 - **状态**：Approved（取代 [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md) 的 Expo/RN 与 Octara 混合路线，定稿微内核总纲）
 - **基线提交**：`27ad8e24`
@@ -8,11 +8,11 @@
 
 ## 0. 核心决策摘要
 
-Octoii 的本质是 **Durable Agent OS**，而不是重型 Markdown 聊天应用或自研 GUI 框架试验场。本 RFC 将整套系统收敛到**唯一执行与呈现面（Ghostty PTY）+ 正交 OS 能力底座 + 全原生客户端**：
+Octoii 的本质是 **Durable Agent OS**，而不是重型 Markdown 聊天应用或自研 GUI 框架试验场。本 RFC 将整套系统收敛到**唯一执行与呈现面（原生 PTY 终端字节流）+ 极简微内核底座 + 全原生客户端**：
 
-1. **全栈押注 Ghostty（单终端引擎，零重复解析）**
-   - **服务端（`octoii-daemon`）**：继续使用 `octoii-term`（内置 `libghostty-vt 1.0`）作为权威无头终端状态机（独立 holder 进程保活、断线重连检查点、scrollback、`OSC 7501 / 133 / 9;4` 解析与屏幕快照）。
-   - **客户端（macOS & iOS）**：全部使用原生 **`GhosttyKit.xcframework`（`libghostty` Metal GPU，External/Host-Managed IO 模式）** 直接消费原始 PTY 字节流；彻底删除 `octoii-host` 中的 `vt100`/`vte` 二次解析与 Markdown 聊天投影。
+1. **全栈终端原生（单一 PTY 字节流协议，终端引擎可替换；当前实现选型 `libghostty`）**
+   - **服务端（`octoii-daemon`）**：通过 `octoii-term`（当前后端 `libghostty-vt 1.0`）维护权威无头终端状态机（独立 holder 进程保活、断线重连检查点、scrollback、`OSC 7501 / 133 / 9;4` 解析与屏幕快照）。
+   - **客户端（macOS & iOS）**：端侧终端视图消费统一的原始 PTY 字节流（当前渲染库选型 **`GhosttyKit.xcframework` / `libghostty` Metal GPU，External/Host-Managed IO 模式**，封装在 `OctoiiKit` 内部可独立升级或替换）；彻底删除 `octoii-host` 中的 `vt100`/`vte` 二次解析与 Markdown 聊天投影。
 2. **全原生端侧（彻底退场 `octara` 与 Expo/RN）**
    - 以统一 Apple 工程 `apps/apple/`（`GhosttyKit` + 共享 `OctoiiKit` + `OctoiiMac` + `OctoiiIOS`）替代 `crates/octoii-ui`、`apps/octoii-desktop`（Rust）、`apps/octoii-ios`（Rust）与全部 9 个 `octara*` 依赖，不再引入 Expo / React Native / Node / Metro。
    - 底层通过极薄的 `crates/octoii-ffi`（UniFFI）导出 4 个平台无关对象，未来扩展 Linux GTK4 / Android Compose / Windows 原生壳时零内核改动。
