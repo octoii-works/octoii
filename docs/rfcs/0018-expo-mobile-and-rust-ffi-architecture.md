@@ -1,254 +1,173 @@
-# RFC-0018：Octoii 移动端 Expo（React Native）+ Rust `octoii-ffi` 架构
+# RFC-0018：TUI-First 双端架构（桌面 `octara-tui` + 移动 Expo / Rust `octoii-ffi`）与低侵入 Agent 托管
 
-- **状态**：Proposed（待拍板后按 Stage E1–E3 落地并彻底替换旧移动端）
+- **状态**：Approved（按 Stage T1–T3 落地，彻底替换旧移动端并收敛桌面端）
 - **日期**：2026-12-10
 - **前置基线**：
+  - [RFC-0001](0001-agent-os-proc-kernel.md) / [RFC-0003](0003-octoii-term-spec.md)（`Proc` 内核、`Gate` 授权与 `octoii-term` 独立终端宿主）
   - [RFC-0011](0011-non-ui-architecture-overhaul.md) / [RFC-0011.1](0011.1-kernel-slimming-and-dewindowing.md)（无头服务分层与全协议 `v1`）
-  - [RFC-0013](0013-multi-agent-orchestration-and-mailbox.md)（多 Agent `Proc` 树 / `Mailbox` / `WorktreeDelivery`）
-  - [RFC-0014](0014-synced-home-and-userland-memory.md)（`Synced Home` / `session.search` / 用户态记忆）
-  - [RFC-0017](0017-headless-ui-host-model-and-protocol-deltas.md)（与 UI 框架无关的 `crates/octoii-host::app` 无头应用模型）
-  - [UI Design](../UI_DESIGN.md)（`Quiet Instrument v1` / `Paper & Instrument` 视觉语言与交互规范）
+  - [RFC-0013](0013-multi-agent-orchestration-and-mailbox.md) / [RFC-0014](0014-synced-home-and-userland-memory.md)（多 Agent `Mailbox`、`WorktreeDelivery` 与 `Synced Home`）
+  - [RFC-0017](0017-headless-ui-host-model-and-protocol-deltas.md)（无头 `crates/octoii-host::app` 应用模型）
 - **取代与替换范围**：
-  - **彻底取代** [RFC-0016](0016-mobile-ui-and-octara-08-architecture.md) 中“基于 `octara 0.8` 承载移动端 UI”的渲染方案；
-  - **完全替换并移除** 现有 `apps/octoii-ios/` 与 `crates/octoii-ui/src/mobile/`（同步将 `crates/octoii-ui` 收敛为纯桌面端 UI crate）；
-  - **保留不变**：`apps/octoii-desktop/` 与桌面端 `octara` 多窗格工作台保持现状不变；`RFC-0016` / `UI_DESIGN.md` 中的视觉语言、信息架构、安全铁律与 `RFC-0017` 的无头 `octoii-host::app` 契约 100% 沿用。
+  - **彻底取代** [RFC-0016](0016-mobile-ui-and-octara-08-architecture.md) 中“基于 `octara 0.8` 的移动端 UI 与双端 Markdown 富文本聊天渲染方案”；
+  - **完全替换并移除** `apps/octoii-ios/`、`crates/octoii-ui/src/mobile/` 以及桌面端 `octara-markdown` / 气泡聊天流 / `RunFold` / `StepInlineDiff` 等重型富文本视图；
+  - **核心不变**：Octoii 的护城河是底层的 **结构化 Agent OS 内核**（`octoii-core` / `octoii-daemon` / `octoii-sandbox` / `octoii-tunnel` / `octoii-host`），客户端回归像 Rex 一样极致安静、极薄的 **TUI-First 控制台**。
 
 ---
 
-## 0. 动机与不可降级铁律
+## 0. 核心定位与不可降级铁律
 
-### 0.1 为什么切换移动端渲染层至 Expo（React Native New Architecture）
-1. **移动端系统集成面极广**：真机日用依赖原生导航手势（边缘右滑返回）、交互式软键盘跟随与下拉收起、原生档位 Sheet、Apple Liquid Glass、SF Symbols、Face ID、Keychain、推送通知（APNs/FCM）、灵动岛 Live Activity、语音听写、扫码配对以及 TestFlight / Play Store 打包分发。继续在年轻的自研引擎上同步补齐这些平台件，会产生高昂的框架成熟度税。
-2. **`octoii-host::app` 已完全无头解耦**：RFC-0017 已将网络传输（`octoii-tunnel` E2EE QUIC）、Siphon 加密同步、Overview 聚合、Session 审批摘要校验、Timeline 轮次折叠、Unified Diff 解析、VT100 终端状态机、Settings 与 Live Activity 隐私投影全部收敛进纯 Rust 的 `crates/octoii-host`，更换移动端 UI 层的沉没成本极低、Rust 核心资产复用率接近 100%。
-3. **2026 年 RN 新架构开源阅读器已成熟**：借助 Software Mansion 的 `react-native-enriched-markdown`（Fabric 纯原生文本 + `md4c` + Tree-sitter + 内置 AI 流式模式）与 `@legendapp/list`（原生 AI 流式锚定列表），React Native 过去在流式 Markdown 阅读与聊天列表上的最大短板已被补齐，**全程零 WebView**。
+### 0.1 一句话定位
+> **底层是 100% 结构化的 Octoii Agent OS；桌面与手机双端不做 Markdown 富文本渲染，统一拥抱 TUI 作为交互画布，外部 CLI Agent 以零阻塞 Hook 的最低侵入方式接入。**
 
-### 0.2 六条不可降级铁律
-1. **零 WebView 渲染核心内容**：Thread Markdown、代码高亮、表格、Diff `PatchView` 与按需 PTY 终端均使用原生视图或原生 GPU 渲染，严禁套壳 WebView。
-2. **手机端零多窗格分屏**：移动端永远不引入桌面 `WorkspaceLayout`、横纵分屏按钮、Pane Zoom 或 Tab 栏；仅提供 **Phone Stack**（单栏）与 **Wide Mobile Master-Detail**（宽折叠屏横屏 / iPad 双栏）两种版式。
-3. **显式全出血 Region 盒模型**：严禁在全局根节点套统一安全区 padding 或写死单一背景色；每个页面与区域独立拥有全出血背景与安全区消费权，杜绝 Status Bar / Home Indicator 色差断层与横屏上下边距不对称。
-4. **Rust 是唯一业务与状态真源**：JS/TS 层只做声明式渲染与本地瞬时交互态（输入草稿、展开态、Sheet 开关），禁止在 JS 中重写协议解析、Diff 解析、审批摘要计算、Siphon 同步或加密传输。
-5. **安全与隐私铁律零妥协**：
-   - 移动端永远是轻量远程客户端 + Siphon 同步节点，不在手机端启动本地重开发进程；
-   - **严禁滑动手势直接批准高危操作**；审批必须显式点击确认并支持 Face ID（`expo-local-authentication`）；
-   - Secret 输入强制系统安全掩码输入（`secureTextEntry`），严禁写入日志或 JS 持久化状态；
-   - APNs 推送与灵动岛 Live Activity 严格零明文敏感标题/代码，复用 `octoii_host::app::live_activity::project_live_activity` 显式白名单标签投影。
-6. **零兼容包袱，彻底替换**：E1 验收达标后，直接删除 `apps/octoii-ios/` 与 `crates/octoii-ui/src/mobile/`，不在仓库内长期维护两套并行的移动端 UI。
+### 0.2 六条铁律
+1. **核心精力锁死在 Agent OS**：`Session` / `Proc` / `Gate` / `Sandbox` / `Worktree` / `Mailbox` / `Synced Home` / `Triggers` / E2EE `octoii-tunnel` / `Siphon` 同步是唯一核心资产；客户端只做极薄的观察、终端透传与安全审批壳。
+2. **双端拥抱 TUI，零 Markdown 富文本渲染引擎**：
+   - 外部 CLI Agent（Claude Code、Codex、OpenCode 等）在 `octoii-term` PTY 里直接跑它们原版最强的 TUI，零 UI 翻译税；
+   - 自研 Builtin Agent 由结构化 `ProcEntry` 直接渲染为内置结构化 TUI，走同一套终端帧与状态协议；
+   - 桌面与手机端均零 WebView、零重型 Markdown / 代码高亮 / Diff 编辑器。
+3. **零阻塞 Hook、零全局配置污染**：
+   - **绝不安装 `PreToolUse` / `PermissionRequest` 等阻塞拦截型 Hook**，绝不修改用户全局 `~/.claude/settings.json` 或 `~/.codex/hooks.json`；
+   - 状态感知默认完全零 Hook（`OSC 7501` 优先 + 声明式 Screen Manifest 兜底），仅在必要时提供可选的纯观察级、异步非阻塞状态上报（超时/失败静默忽略）；
+   - OS 能力统一通过启动期临时进程参数注入 **追加 System Prompt + `octoii` MCP Server + 最小环境变量**，进程退出无痕清理。
+4. **清晰的安全分工（比拦截 Hook 更牢靠）**：
+   - **本地执行爆炸半径** → 由 OS 外层 `octoii-sandbox`（Seatbelt / Landlock）+ `Worktree` 物理兜底；
+   - **Agent 原版 TUI 内部确认框** → `OSC 7501` / Screen Manifest 亮灯标为 `Blocked` 并提醒，用户在桌面或手机 TUI 里直接按 `y / n / ⏎` 确认；
+   - **跨边界高危操作与 OS 编排**（合并 Worktree、远程派生、秘钥注入、外部动作）→ 全走注入的 **`octoii` MCP Server**，在 `octoii-daemon` 内核天然过 **`Gate` 签名审批**（移动端支持 Face ID）。
+5. **手机端零多窗格分屏 + 显式全出血盒模型**：
+   - 手机端只做极简 3 页（首页分组列表 / 终端与审批详情 / 设置与远程配对），仅保留 Phone Stack 与宽屏 Master-Detail 两种无分屏版式；
+   - Home 与 Detail 各自全出血铺满物理四边（Status Bar 与 Home Indicator 零色差断层），iPhone Duo 横屏保持 1:1 上下对称边距（`14pt / 14pt`）与 `42pt` 跨栏顶栏基线对齐。
+6. **彻底替换，不留双套包袱**：Stage T2/T3 验收通过后直接删除旧 `apps/octoii-ios/`、`crates/octoii-ui/src/mobile/` 与 `octara-markdown` 依赖，iOS 编译图实现**零 `octara` 依赖**。
 
 ---
 
-## 1. 总体分层架构与仓库拓扑
+## 1. 低侵入 Agent 托管协议（对标 Rex & Herdr 最佳实践）
 
-### 1.1 四层调用链（零跨层倒挂）
+由 `octoii-daemon` 作为 `Proc` 的 Spawner 亲自拉起进程（[crates/octoii-daemon/src/exec/drivers/pty.rs](/Users/devxiyang/code/devxiyang/octoii/crates/octoii-daemon/src/exec/drivers/pty.rs)），通过以下 **4 个极轻通道** 实现低侵入托管：
+
+### 1.1 启动期临时参数注入（进程级、退出即删、零全局污染）
+| 注入项 | Claude Code | Codex CLI | 用途 |
+| :--- | :--- | :--- | :--- |
+| **追加 System Prompt** | `--append-system-prompt <text>` | `-c developer_instructions=...` | 注入 Octoii OS 协作规则 + 冻结的 `Synced Home` `MEMORY.md`（首 150 行 / 8 KiB） |
+| **注入 `octoii` MCP** | `--mcp-config <ephemeral.json>` | `-c mcp_servers.octoii=...` | 暴露 `Mailbox`、`proc.spawn`、`Worktree`、`session.search` 及需过 `Gate` 审批的高危工具 |
+| **最小环境变量** | `$OCTOII_PROC` / `$OCTOII_SESSION` | `$OCTOII_PROC` / `$OCTOII_SESSION` | 标识当前 `ProcInstance` 与所属 `SessionId` |
+| **会话恢复 ID** | `--session-id <uuid>`（重启后 `--resume <uuid>`） | 上游会话映射 | 零全局 Hook 实现跨重启恢复 |
+| **外层 OS 隔离** | `octoii-sandbox` + `Worktree` | `octoii-sandbox` + `Worktree` | 物理锁定目录、凭据与网络边界 |
+
+### 1.2 零阻塞状态感知（接入 `ActivityHub`）
+直接扩展 [crates/octoii-daemon/src/exec/terminal_activity.rs](/Users/devxiyang/code/devxiyang/octoii/crates/octoii-daemon/src/exec/terminal_activity.rs) 中已有的 `ActivityHub`（无 viewer 附着时仍持续只读追踪本地 PTY），按优先级融合三级信号，统一投影出 `working | blocked | idle | done` + 简短 `summary`：
+
+1. **P0 · `OSC 7501`（Program Status Protocol，开放标准）**：
+   - 解析 `\x1b]7501;state=<state>[:msg=<base64>]\x1b\\`（兼容 `BEL` 终止符）；
+   - 同时保留既有 `OSC 9 / 99 / 777` 通知与 `ShellBoundary` 信号；
+   - 任何支持 `OSC 7501` 的新版 CLI（含 Claude Code 与我们的 Builtin TUI）天然零配置精准上报。
+2. **P1 · 声明式 Screen Manifest（兜底未知/未发 `OSC 7501` 的 CLI）**：
+   - 轻量规则检查 `octoii-term` 实时虚拟屏幕底部若干行（spinner 动效、等待确认菜单、空输入提示符），零 Hook 即可准确点亮 `working` / `blocked` / `idle`。
+3. **P2 · 可选纯观察级 Hook（非默认、永不阻塞）**：
+   - 仅当用户在外部普通 shell 手动启动 CLI 想反向接入 Octoii，或需补齐旧 CLI 事件时，提供类似 `octoii hook notify` 的单向异步命令——上报完即刻退出，超时/失败静默丢弃，**永不阻塞 Agent 执行**。
+
+### 1.3 自研 Builtin Agent 的统一 TUI 化
+- Builtin Agent（用于后台触发器、定时任务、Auto-Dream 记忆整理、无外部 CLI 时的默认助手）继续由 `octoii-core` 结构化 `ProcEntry` 驱动；
+- 内置一个轻量结构化 TUI 渲染器将其流式渲染到标准终端格网并主动发射 `OSC 7501`，使其在桌面与手机端走与外部 CLI **完全同一条渲染路径**。
+
+---
+
+## 2. 总体分层与仓库拓扑
 
 ```mermaid
 flowchart TD
-    UI["apps/octoii-mobile (Expo Router + RN New Arch / Fabric)"]
-    READER["Native Reader Stack: enriched-markdown · LegendList · keyboard-controller · glass-effect · Skia"]
-    MOD["modules/octoii-host-native (Expo Modules API: Swift / Kotlin, JSI)"]
-    XCFW["OctoiiHostFFI.xcframework / liboctoii_ffi.so (UniFFI Generated Bindings)"]
-    FFI["crates/octoii-ffi (Layer 3 Headless UniFFI Facade)"]
-    HOST["crates/octoii-host::app (Layer 2 Headless AppHost, Tokio, Watch Pools)"]
-    CORE["Layer 0-1: octoii-core · octoii-protocol · octoii-client · octoii-runtime · octoii-storage"]
+    DESK["apps/octoii-desktop (Pure Desktop Octara + octara-tui, Rex-minimal splits)"]
+    MOB["apps/octoii-mobile (Expo New Arch + Skia GPU TUI + expo-glass-effect, 3 screens)"]
+    MOD["modules/octoii-host-native (Expo Modules API Swift/Kotlin + ActivityKit)"]
+    FFI["crates/octoii-ffi (Layer 3 Headless UniFFI -> OctoiiHostFFI.xcframework)"]
+    HOST["crates/octoii-host::app (Layer 2 Headless AppHost, Overview/Session/Terminal/Settings)"]
+    DAEMON["crates/octoii-daemon (Agent OS: Proc Kernel, Gate, Sandbox, Worktree, octoii-term, ActivityHub OSC 7501)"]
 
-    UI --> READER
-    UI --> MOD
-    MOD --> XCFW
-    XCFW --> FFI
-    FFI --> HOST
-    HOST --> CORE
+    DESK --> HOST
+    MOB --> MOD --> FFI --> HOST
+    HOST --> DAEMON
 ```
 
-### 1.2 仓库目录规划
-
-```text
-octoii/
-├── crates/
-│   ├── octoii-host/                 # 既有无头应用模型（零 UI 依赖，零改动或极小增量）
-│   ├── octoii-ffi/                  # [新增] Layer 3 便携 UniFFI 绑定层（staticlib + cdylib + uniffi-bindgen）
-│   │   ├── Cargo.toml
-│   │   └── src/
-│   │       ├── lib.rs               # UniFFI scaffolding & OctoiiHost 根入口
-│   │       ├── types.rs             # 扁平、Sendable、零内部耦合的 FFI Record / Enum DTO
-│   │       ├── overview.rs          # OverviewHandle + 订阅回调
-│   │       ├── session.rs           # SessionHandle + ActionDock / ProcTree / Diff 桥接
-│   │       ├── timeline.rs          # TimelineHandle + 流式防抖合并推送
-│   │       ├── terminal.rs          # TerminalHandle + 结构化行格网快照
-│   │       └── settings.rs          # SettingsHandle + Synced Home / Peer 配对
-│   └── octoii-ui/                   # [瘦身] 清理 mobile/ 后回归纯桌面端 Octara UI
-├── apps/
-│   ├── octoii-desktop/              # 保持现状不动
-│   └── octoii-mobile/               # [新增，完全取代 apps/octoii-ios]
-│       ├── package.json             # pnpm 管理，Expo New Architecture (CNG)
-│       ├── app.config.ts            # Expo 配置 + iOS/Android 权限 + WidgetKit Config Plugin
-│       ├── modules/
-│       │   └── octoii-host-native/  # 本地 Expo Module（Swift / Kotlin 包装 UniFFI + ActivityKit）
-│       │       ├── expo-module.config.json
-│       │       ├── ios/             # OctoiiHostNativeModule.swift + OctoiiHostFFI.xcframework
-│       │       ├── android/         # 预留 Kotlin + JNI 路径
-│       │       └── src/             # 强类型 TS 接口与 EventEmitter 封装
-│       ├── plugins/
-│       │   └── with-live-activity.ts# Expo Config Plugin：自动注入 WidgetKit 灵动岛扩展目标
-│       ├── app/                     # Expo Router 原生路由（Home / Session Detail / formSheet 弹窗）
-│       └── src/
-│           ├── design/              # Quiet Instrument v1 / Paper & Instrument token（Light & Dark）
-│           ├── store/               # 基于 useSyncExternalStore 的细粒度订阅 store
-│           ├── home/                # Phone InsetGrouped Home + Glass Dock + Wide Master-Detail Sidebar
-│           ├── thread/              # Thread 详情、EnrichedMarkdown、RunFold、ActionDock、Bottom Island
-│           ├── sheets/              # 只读 PatchView Diff、ProcTree、Terminal(Skia)、Settings
-│           └── security/            # Face ID 确认门禁、Keychain 桥接、QR/SAS 配对
-├── scripts/
-│   └── build-mobile-ffi.sh          # 一键编译 Rust iOS (device + sim) → UniFFI Swift → XCFramework
-└── tools/
-    └── check_layers.py              # 架构门禁升级（纳入 octoii-ffi，移除 octoii-ios）
-```
-
-### 1.3 `tools/check_layers.py` 分层门禁更新规范
-替换完成后，[tools/check_layers.py](/Users/devxiyang/code/devxiyang/octoii/tools/check_layers.py) 同步做如下精确调整：
+### 2.1 `tools/check_layers.py` 分层门禁演进（T2/T3 收口同步更新）
 1. `WORKSPACE_EDGES`：
    - **新增** `"octoii-ffi": {"octoii-core", "octoii-protocol", "octoii-host"}`；
    - **移除** `"octoii-ios"`。
 2. `IOS_LIBRARIES`：
-   - 调整为 `("octoii-core", "octoii-protocol", "octoii-storage", "octoii-client", "octoii-runtime", "octoii-host", "octoii-ffi")`；
-   - **硬收益**：`aarch64-apple-ios` 编译图中彻底实现 **零 `octara` / 零 `naga` / 零桌面渲染器依赖**！
-3. `HEADLESS_PACKAGES` 与 `UI_PACKAGES`：
-   - `octoii-ffi` 归入无 UI 框架依赖的便携层，明确禁止拉入任何 `UI_FRAMEWORKS`（含 `octara`、`uikit`、`appkit`、`wgpu`）、`octoii-daemon`、`octoii-cli` 或 `octoii-script`。
-4. `NATIVE_LAUNCHERS`：收敛为 `("octoii-desktop",)`。
+   - 收敛为 `("octoii-core", "octoii-protocol", "octoii-storage", "octoii-client", "octoii-runtime", "octoii-host", "octoii-ffi")`；
+   - `aarch64-apple-ios` 依赖图彻底实现 **零 `octara` / 零 `naga` / 零渲染器依赖**。
+3. `NATIVE_LAUNCHERS`：收敛为 `("octoii-desktop",)`；`octoii-ui` 移除 `octara-markdown` 并新增 `octara-tui`。
+4. `octoii-ffi` 纳入严格无头依赖校验（禁止拉入任何 `UI_FRAMEWORKS`、`octoii-daemon`、`octoii-cli`、`octoii-script`）。
 
 ---
 
-## 2. `crates/octoii-ffi`（UniFFI）契约设计
+## 3. 极简 `crates/octoii-ffi`（UniFFI）契约
 
-### 2.1 设计原则（避免 FFI 成为性能或维护黑洞）
-1. **使用 `uniffi` proc-macro（`#[derive(uniffi::Object / Record / Enum / Error)]`、`#[uniffi::export]`）**：零手写 `.udl`，Rust 类型即单一真源，直接生成 Swift 6 `Sendable` + `async/await` 绑定（以及未来 Kotlin 协程绑定）。
-2. **粗粒度对象句柄 + 推模式订阅**：
-   - 每个订阅返回 `Arc<FfiSubscription>`，内部持有 Tokio `AbortHandle`；当 React 组件卸载或调用 `cancel()` 时立即中止后台监听任务并丢弃 `watch::Receiver`，从而精确复用 `AppHost` 的弱引用池自动退订语义。
-3. **流式防抖合并留在 Rust 侧**：
-   - `TimelineHandle` 在监听 `watch::Receiver<Arc<TimelineSnapshot>>` 时，使用最小 `33ms`（约 30Hz）合并窗口推给回调；高速 token 流绝不会逐字跨桥，主线程和 JS 线程保持丝滑 60/120fps。
-4. **类型规范**：
-   - 所有强类型 ID（`HostId`、`WorkspaceId`、`SessionId`、`ProcId`、`DispatchId`）在 FFI 边界统一为规范字符串（UUID / `Display` 格式），内部在 Rust 侧严格反序列化校验；
-   - `ProcInstance` 映射为 `{ proc_id: String, instance_gen: u64 }`；
-   - 哈希摘要 `[u8; 32]` 统一为小写 64 字符 hex `String`（或 `Vec<u8>`，审批提交时校验长度 32 字节）；
-   - 时间戳统一 `u64` 毫秒（仍严守内核/核心层禁止 ambient clock 铁律）。
+砍掉所有 Markdown / Timeline / RunFold / Diff DTO 后，FFI 边界收敛为 **5 个极简句柄 + 1 个退订器**（全部采用 `uniffi` proc-macro，零手写 `.udl`）：
 
-### 2.2 导出对象与核心接口清单
-
-| UniFFI 对象 | 对应 `octoii-host::app` | 暴露给移动端的精简操作 |
+| UniFFI 对象 | 对应 `octoii-host::app` | 核心操作 |
 | :--- | :--- | :--- |
-| **`FfiHost`** | `AppHost` | `new_fixture()`（确定性演示/测试夹具）、`connect_remote(config)`（E3 远程隧道）、`overview()`、`session(session_id)`、`timeline(proc)`、`terminal(proc)`、`settings()`、`create_session(workspace_id, title)`、`project_live_activity(now_ms, hide_titles)` |
-| **`FfiOverviewHandle`** | `OverviewStore` | `snapshot()`、`project_groups(query)`（0ms 本地过滤/分组，含去噪副标题）、`subscribe(listener)`、`set_pinned(session_id, pinned)` |
-| **`FfiSessionHandle`** | `SessionHandle` | `snapshot()`、`subscribe(listener)`、`action_dock(focus_proc, timeline_target)`、`proc_tree()`、`review_approval(ticket)`、`decide_approval(ticket, approved, review_digest_hex)`、`approve_workspace_config(digest_hex)`、`respond_text(request_id, text)`、`respond_secret(request_id, secret)`、`recover_writer()`、`load_worktree_patch(artifact_or_delivery)` |
-| **`FfiTimelineHandle`** | `ProcTimelineHandle` | `snapshot()`、`subscribe(listener)`、`load_older(limit)`、`send_prompt(text, attachments)`、`cancel_turn(dispatch_id)` |
-| **`FfiTerminalHandle`** | `TerminalHandle` | `snapshot()`（结构化行列单元格 + 样式）、`subscribe(listener)`、`write_input(bytes)`、`resize(cols, rows)` |
-| **`FfiSettingsHandle`** | `SettingsStore` | `snapshot()`、`subscribe(listener)`、`update_preferences(patch)`、`list_synced_home()`、`read_synced_home(path)`、`write_synced_home(path, content, expected_rev)`、`pair_remote_host(uri, sas_confirmed)` |
-| **`FfiSubscription`** | `AbortOnDrop` | `cancel()`（幂等；Drop 时自动取消后台订阅任务） |
-
-### 2.3 关键数据模型（与现有 `octoii-host` 1:1 对齐，零 Plan / WorkMode 残留）
-- `FfiOverviewGroup` / `FfiSessionRow`：保留 `needs_attention_dot`（单钴蓝点规则）、去噪后的 `subtitle`（有 `summary` 时不重复 `"Blocked · "` 前缀）、`blocked`、`running`、`has_changes`、`unread_done`、`pinned`。
-- `FfiTimelineSnapshot` / `FfiTimelineTurn`：
-  - `user: Option<FfiUserPrompt>`（正文、附件、时间戳）
-  - `work: Option<FfiTurnWork>`（`Working { started_ms, active_steps }` 或 `Settled(FfiRunFold)`）
-  - `assistant_markdown: String`（直接交给 `react-native-enriched-markdown`）
-  - `is_streaming: bool`（驱动 `EnrichedMarkdownText` 的 `streaming` 尾部柔显模式）
-  - `checkpoint: Option<String>`
-- `FfiActionDockSnapshot`：`child_approvals`、`prompts`（`Approval` / `WorkspaceConfigReview` / `Question` / `SecretRequest`，均带 `requires_biometrics` 与 `review_digest_hex`）、`read_only_subproc`。
-- `FfiPatchDocument` / `FfiPatchFile` / `FfiPatchHunk` / `FfiPatchLine`：直接透传 `octoii_host::app::diff` 解析结果，JS 侧零 diff 解析。
+| **`FfiHost`** | `AppHost` | `new_fixture()`、`connect_remote(config)`、`overview()`、`session(session_id)`、`terminal(proc)`、`settings()`、`create_session(workspace_id, title)`、`project_live_activity(now_ms, hide_titles)` |
+| **`FfiOverviewHandle`** | `OverviewStore` | `snapshot()`、`project_groups(query)`（去噪副标题 + 单钴蓝状态点）、`subscribe(listener)`、`set_pinned(session_id, pinned)` |
+| **`FfiSessionHandle`** | `SessionHandle` | `snapshot()`（含 `procs` 与活跃 `ActionDockSnapshot`：`Approval` / `WorkspaceConfigReview` / `Question` / `SecretRequest`）、`subscribe(listener)`、`review_approval(ticket)`、`decide_approval(ticket, approved, digest_hex)`、`approve_workspace_config(digest_hex)`、`respond_text(request_id, text)`、`respond_secret(request_id, secret)`、`recover_writer()` |
+| **`FfiTerminalHandle`** | `TerminalHandle` | `snapshot()`（`cols`, `rows`, `cursor`, 结构化行/单元格文本与前背景色/样式）、`subscribe(listener)`（Rust 侧 ~16–33ms 帧合并防抖）、`write_input(bytes)`、`resize(cols, rows)` |
+| **`FfiSettingsHandle`** | `SettingsStore` | `snapshot()`、`subscribe(listener)`、`update_preferences(patch)`、`pair_remote_host(uri, sas_confirmed)` |
+| **`FfiSubscription`** | `AbortOnDrop` | `cancel()`（Drop 时自动中止监听并释放 `AppHost` 弱引用池订阅） |
 
 ---
 
-## 3. 本地 Expo Module（`modules/octoii-host-native`）设计
+## 4. 桌面端 TUI 化（`apps/octoii-desktop` — Rex 风格极简多窗格宿主）
 
-采用官方 **Expo Modules API**（基于 React Native New Architecture JSI，不使用旧版 RCTBridge）：
-
-1. **宿主生命周期与句柄表（Swift / Kotlin）**：
-   - Native Module 内部维护轻量 `handles` 字典（`handleId -> FfiSessionHandle / FfiTimelineHandle / FfiTerminalHandle / FfiSubscription`），避免把裸指针暴露给 JS；
-   - `openSession(sessionId) -> sessionHandleId`、`closeHandle(handleId)` 配合 React `useEffect` cleanup 精准释放 Rust 侧订阅；
-   - Rust 回调在后台线程触发，Native Module 将序列化后的强类型字典/payload 通过 Expo `sendEvent("onOverview" | "onSession" | "onTimeline" | "onTerminal", ...)` 发往 JS，JS 侧用 `useSyncExternalStore` 按 `handleId` 局部更新订阅组件。
-2. **一等原生扩展能力同模块收敛**：
-   - `OctoiiLiveActivityModule`：封装 iOS `ActivityKit`（启动、更新、结束灵动岛与锁屏活动），直接消费 `FfiHost.project_live_activity(...)` 输出的零明文 `LiveActivitySnapshot`；
-   - 预留原生选区菜单扩展点（针对 `Cite | Copy`）。
-3. **构建体验（Prebuild / CNG）**：
-   - 因包含 Rust `XCFramework` 与 WidgetKit 扩展，项目采用 **Expo Prebuild + Custom Dev Client**（不走 Expo Go）；
-   - `scripts/build-mobile-ffi.sh` 负责 `cargo build --release --target aarch64-apple-ios-sim`（开发）或双架构（真机发布）+ `uniffi-bindgen generate --language swift` + `xcodebuild -create-xcframework`，产物输出至 `apps/octoii-mobile/modules/octoii-host-native/ios/Frameworks/OctoiiHostFFI.xcframework`（纳入 `.gitignore`，CI/本地脚本可复现构建）。
+基于现有的 `crates/octoii-ui/src/desktop/` 做减法，彻底对齐 Rex 的克制简洁：
+1. **删除内容**：移除 `crates/octoii-ui/src/mobile/`、`crates/octoii-ui/src/design/markdown.rs`、`crates/octoii-ui/src/desktop/thread/{timeline,run_fold,composer}.rs` 及 `octara-markdown` 依赖。
+2. **保留并精炼的 4 块**：
+   - **左侧栏**：结构化 Hosts / Workspaces / Sessions 列表（由 `ActivityHub` `OSC 7501` + Screen Manifest 驱动的精准状态点与一句话摘要、中性选中胶囊）+ `⌘K` 快切 + `👁` 聚焦过滤 + 主题切换 + Settings 入口；
+   - **右侧 Rex 自由分屏舞台**：任意横纵分屏 / Zoom / Tab，每个叶子窗格直接渲染 **`octara-tui` GPU 终端**（挂接 `AppHost::terminal(target)`，全键盘直通、自动 resize）；
+   - **结构化 `Gate` 审批条**：仅当该 Session 存在 `octoii` MCP 触发的活跃 `ActionDock`（Approval / Secret / Question）时，在窗格底部静默浮出 `.sensitive()` 审批岛（带 `Digest` 展开、中性 `Ghost` 风格 `Deny` 与单色 `Approve`）；
+   - **独立 Settings**：Daemon 状态、Remote Hosts（含手机扫码配对）、外观与主题。
 
 ---
 
-## 4. Expo 移动端 UI 技术栈与阅读器选型
+## 5. 移动端 Expo（`apps/octoii-mobile` — 极简 3 页 + Skia GPU TUI）
 
-| 能力域 | 选定组件 | 选型理由 |
-| :--- | :--- | :--- |
-| **应用框架** | Expo SDK（最新稳定版，`newArchEnabled: true`，`pnpm`） | CNG / Prebuild、原生模块生态完整、EAS 构建与未来 Android 路径平滑 |
-| **原生导航 & Sheet** | `expo-router` + `react-native-screens` | 真 `UINavigationController` 边缘右滑返回、原生 `formSheet` 档位弹窗（`sheetAllowedDetents`），零 JS 手势冲突 |
-| **Thread Markdown 阅读器** | **`react-native-enriched-markdown`**（Software Mansion） | Fabric 纯原生文本（零 WebView）、C++ `md4c`、Tree-sitter 代码高亮 + Copy/折行顶栏、GFM 表格、内置 `streaming` 尾部柔显、真原生拖选 |
-| **Thread 虚拟列表** | **`@legendapp/list`**（LegendList） | 专为 AI 流式对话设计：`initialScrollAtEnd`、`maintainScrollAtEnd`、非倒置双向历史分页（直连 `load_older`）、悬浮 Composer 适配极佳 |
-| **键盘跟随与安全区** | **`react-native-keyboard-controller`** + `react-native-safe-area-context` | 原生级交互下拉收起软键盘 + Bottom Island 零抖动跟手抬升 |
-| **iOS 27 原生质感** | **`expo-glass-effect`** + **`expo-symbols`** + `expo-haptics` | 真 `UIGlassEffect` 液态玻璃、真 SF Symbols（含 `stop.fill` 统一字形）与物理状态跃迁轻触觉 |
-| **安全与系统能力** | `expo-local-authentication`、`expo-secure-store`、`expo-camera`、`expo-speech-recognition`、`expo-notifications` | Face ID 审批、Keychain 凭据托管、扫码配对、原生语音听写、APNs 推送 |
-| **按需 PTY 终端（E2）** | **`@shopify/react-native-skia`** | 直接 GPU 绘制 Rust `TerminalSnapshot` 等宽格网与 ANSI 配色，60/120fps 且零 WebView |
+彻底替代 `apps/octoii-ios/`，基于 **Expo New Architecture（Prebuild / CNG + `pnpm`）**，**零 WebView、零 Markdown 渲染、零多窗格分屏**：
 
----
+### 5.1 极简依赖栈
+- **本地 Expo Module** `modules/octoii-host-native/`：官方 Expo Modules API（Swift / Kotlin，走 JSI）包装 `OctoiiHostFFI.xcframework`（由 `scripts/build-mobile-ffi.sh` 一键编译生成）与 `ActivityKit` 灵动岛。
+- **核心 UI 库**：`expo-router` + `react-native-screens`（原生右滑返回 + `formSheet`）、`react-native-safe-area-context`、`react-native-keyboard-controller`、`@shopify/react-native-skia`（GPU 终端渲染）、`expo-glass-effect`、`expo-symbols`、`expo-haptics`、`expo-local-authentication`（Face ID）、`expo-secure-store`（Keychain）、`expo-camera`（扫码配对）。
 
-## 5. 移动端版式、盒模型与设计精修铁律
-
-完整继承并固化前期实拍验收确立的视觉与盒模型标准（[docs/UI_DESIGN.md](/Users/devxiyang/code/devxiyang/octoii/docs/UI_DESIGN.md)）：
-
-### 5.1 两种版式（手机端永远零多窗格分屏）
-1. **Phone Stack**（iPhone 全方向、iPhone Duo 折叠态、iPhone Duo 展开竖屏）：
-   - **Home 屏**：根容器全出血 `GROUPED_CANVAS`（Light `#F2F2F7` / Dark `#000000`）直达 Status Bar 与 Home Indicator；分组卡片列表（`Host · Workspace`）采用无框圆角分组卡片 + 单钴蓝注意点 + 去噪副标题（有 `summary` 时去掉重复 `"Blocked · "`）+ 原生下拉刷新 + 安全滑动操作（仅 `Pin`，严禁滑动审批）；底部悬浮 **3 件套 Liquid Glass 拇指区**（`[⚙]`、`[🔍|≡]`、`[👁]`）精准消费 `insets.bottom`。
-   - **Thread 详情屏**：根容器全出血 **`Canvas`**（Light `#FFFFFF` / Dark `#141416`）直达 Status Bar 与 Home Indicator（**零顶部色差断层**）；顶部安全区 Header（原生圆形 Liquid Glass 返回/菜单钮 + 标题与 `N Procs` 副标题）；中间 `@legendapp/list` 时间线 + 底部柔光渐隐遮罩；底部统一悬浮 **Bottom Island**（整合子 `Proc` 审批提示条 + `.sensitive()` 审批/问答/Secret 动作区 + 单行圆润输入胶囊 + 居中 Procs-only Liquid Glass 微胶囊），通过 `KeyboardStickyView` 丝滑跟手软键盘。
-2. **Wide Mobile Master-Detail**（iPhone Duo 展开横屏 `951×669` 及全尺寸 iPad，横屏且可用宽度 `>= 760pt`）：
-   - 外层全出血 `GROUPED_CANVAS` 延伸至横屏状态栏/电池环与底部 Home Indicator 后方；
-   - 左侧无框 `Sessions` 列表（宽 `252pt`，中性圆角选中胶囊，精巧 `32×32pt` / `15pt` 顶栏按钮）；
-   - 右侧单一圆角详情浮卡（**零分屏按钮、零 Tab、零 `✦` 装饰**）：
-     - **严格上下 1:1 对称盒模型**：浮卡距物理顶边与物理底边均为 **`stageV = max(insets.top, 14)`**（实测对称 `14pt / 14pt`），右侧 `max(insets.right, stageV)` 避让 iPhone Duo 横屏右侧时钟/信号环；
-     - **浮卡内部 Bottom Island** 使用 `max(bottomClearance - stageV, 14)` 保障交互控件稳稳避开 Home Indicator 与软件盘；
-     - **跨栏顶栏水平基线对齐**：左侧栏顶栏与右侧详情卡顶栏同起点 `y = stageV`、同高度 `42pt`。
-
-### 5.2 8 项设计师精修标准（全部纳入 E1/E2 验收）
-1. **光学左主轴线（`x = 0`）**：`Working` 条、`Subagent` 行、`RunFold` 折叠行、展开步骤、正文、标题、代码块、表格统一锁死在同一条垂直左轴线。
-2. **消除底部断头台截断**：时间线底部柔和渐隐遮罩 + 充足底边距，代码块默认支持优雅折行/切换。
-3. **跨栏水平基线对齐**：Wide Mobile 双栏顶栏像素级同高同线。
-4. **显式 Markdown 标题字阶与 3:1 上宽下紧间距**：Body `15pt`（行高 `1.58`）、H1 `20pt` / H2 `17.5pt` / H3 `15.5pt`，段前留白约为段后 3 倍。
-5. **轻量行内代码与紧凑代码块**：行内代码 `12.5pt` 轻胶囊；代码块顶栏紧凑、带语言名 + 一键 Copy。
-6. **侧栏降噪与中性选中态**：有具体 `summary` 时去掉重复 `"Blocked · "` 前缀；中性灰圆角选中胶囊，零刺眼大蓝条。
-7. **Bottom Island 对比度与次按钮克制**：浮岛极细描边 + 柔和阴影；审批 `Digest` 抽屉用更深一阶凹陷底色清晰分层；`Deny` 采用干净中性 `Ghost` 样式搭配高对比单色 `Approve` 主按钮。
-8. **去 `✦` 装饰与空态审批居中平衡**：标题栏去 `✦`；无消息但存在待审批时在上方居中呈现克制提示（`"Waiting for your decision"`）。
+### 5.2 仅 3 个页面 + 盒模型铁律
+1. **首页（Home）**：
+   - 全出血 `GROUPED_CANVAS`（Light `#F2F2F7` / Dark `#000000`）直达 Status Bar 与 Home Indicator；
+   - 原生分组卡片列表（单钴蓝状态点 + 去噪一句话摘要 + 原生下拉刷新 + 仅 `Pin` 安全滑动）；
+   - 底部悬浮 3 件套 Liquid Glass 拇指区（`[⚙]`、`[🔍|≡]`、`[👁]`）。
+2. **终端详情页（Terminal & Gate）**：
+   - 全出血 `Canvas`（Light `#FFFFFF` / Dark `#141416`）直达 Status Bar 与 Home Indicator（**零色差断层**）；
+   - 顶栏：圆形 Liquid Glass 返回钮 + 会话标题与状态 + Proc 切换/更多菜单；
+   - 主体：**`@shopify/react-native-skia` GPU 终端画布**直接绘制 `FfiTerminalHandle` 的等宽单元格、ANSI 色彩与光标，支持触摸滚动、双指调字号/列宽、长按复制；
+   - 底部跟手键盘区（`KeyboardStickyView`）：
+     - 有 `octoii` MCP 触发的 `Gate` 审批时，浮出极简 **`Approve / Deny`（含 Face ID）** / Secret 掩码输入卡；
+     - 常态提供 **快捷终端按键条（`Esc` `Tab` `Ctrl` `↑` `↓` `y` `n` `⏎`）** + 简洁文本/语音输入行（发送直接写入 PTY），在手机上回应原版 TUI 确认框一指搞定。
+3. **设置页（Settings）**：Remote Hosts（扫码配对 + 6 位 SAS 核验）、Daemon 状态、外观主题与安全开关。
+- **宽屏移动端（iPhone Duo 横屏 / iPad）**：Master-Detail 双栏（**零多窗格分屏**），保持 `14pt / 14pt` 严格上下 1:1 对称外边距与 `42pt` 跨栏顶栏基线对齐。
 
 ---
 
-## 6. 旧移动端替换与仓库清理策略
+## 6. 三阶段实施路线与验收门禁
 
-为彻底消除“两套移动端并存”的维护负担，替换动作纳入 **Stage E1 收口门禁**：
-1. 在 E1 期间新建 `crates/octoii-ffi` 与 `apps/octoii-mobile`，在 `iPhone 18 Pro Max` 与 `Octara 0.6.1 iPhone Duo` 真实 iOS 27.2 模拟器上跑通并完成视觉与交互验收；
-2. E1 验收通过后，**立即清理**：
-   - 删除 `apps/octoii-ios/` 整个目录并从根 `Cargo.toml` workspace members 移除；
-   - 删除 `crates/octoii-ui/src/mobile/` 以及 `ShellPlatform::Mobile` / `uses_mobile_track` 路由分支，使 `crates/octoii-ui` 回归纯粹的桌面端 UI crate；
-   - 同步更新 `tools/check_layers.py`、`docs/ARCHITECTURE.md` 与 `docs/UI_DESIGN.md`，将 `RFC-0016` 标记为 `Superseded (Mobile rendering superseded by RFC-0018)`。
+### Stage T1：Agent OS 低侵入接入（`octoii-daemon`）
+- **交付**：
+  1. [terminal_activity.rs](/Users/devxiyang/code/devxiyang/octoii/crates/octoii-daemon/src/exec/terminal_activity.rs) 支持 **`OSC 7501`** 解析与声明式 **Screen Manifest** 兜底，向 `OverviewStore` 实时投影 `working / blocked / idle / done` 与简短摘要；
+  2. `octoii-daemon` 托管拉起外部 CLI（Claude Code / Codex）时，支持进程级临时注入 **追加 System Prompt（含冻结 `MEMORY.md`）+ `octoii` MCP Server + `$OCTOII_PROC`/`$OCTOII_SESSION`**（退出自动清理，零全局写入）；
+  3. 补充 `octoii-daemon` 单元测试（OSC 7501 解析、Screen Manifest 判定、临时参数清理与零全局污染断言）并在本机实测拉起真实 CLI 进程。
 
----
+### Stage T2：桌面端 TUI 化 & 清理旧移动 UI（`octoii-ui` / `octoii-desktop`）
+- **交付**：
+  1. 清理 `crates/octoii-ui/src/mobile/` 与 `octara-markdown` 对话视图，叶子窗格接通 **`octara-tui`** 绑定 `AppHost::terminal(target)`；
+  2. 保留 Rex 侧栏、多窗格自由分屏/Zoom/Tab、`⌘K`、Settings 与底部 `.sensitive()` `Gate` 审批条；
+  3. 全门禁通过 + 桌面 2× Metal 实拍复核（真实分屏 TUI + 审批条）。
 
-## 7. 分阶段实施路线与验收门禁
-
-### Stage E1：Rust FFI 通路 + Expo 骨架 + Fixture 全流程实拍 + 替换旧移动端
-- **交付内容**：
-  1. `crates/octoii-ffi`（UniFFI 暴露 `FfiHost`、`FfiOverviewHandle`、`FfiSessionHandle`、`FfiTimelineHandle`、`FfiSubscription`，覆盖 `FixtureBackend::demo()` 全数据）+ `scripts/build-mobile-ffi.sh`（编 `OctoiiHostFFI.xcframework`）。
-  2. `apps/octoii-mobile`（`pnpm` + Expo New Arch + `expo-router` + 本地 Swift Expo Module `octoii-host-native` + `react-native-enriched-markdown` + `@legendapp/list` + `react-native-keyboard-controller` + `expo-glass-effect` + `expo-symbols`）。
-  3. 完整实现 **Phone Stack（Home + Thread 详情 + `RunFold` + `StepInlineDiff` + `ActionDock` 含多页审批/问答/Secret + Bottom Island）** 与 **Wide Mobile Master-Detail（iPhone Duo 横屏 1:1 对称盒模型 + 零分屏）**。
-  4. 删除 `apps/octoii-ios/` 与 `crates/octoii-ui/src/mobile/`，更新 `tools/check_layers.py` 与文档引用。
-- **验收门禁**：
-  - Rust 全门禁：`cargo fmt --check`、`cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`、`cargo test -p octoii-ffi -p octoii-ui -p octoii-desktop --locked`、`cargo check -p octoii-ffi --target aarch64-apple-ios --locked`、`python3 tools/check_layers.py --slice3-exit`（验证 iOS 图零 `octara`）。
-  - Mobile 门禁：`pnpm typecheck`、`pnpm test`、`expo prebuild --platform ios` + `xcodebuild` 模拟器构建成功。
-  - **真机模拟器实拍验收**：`iPhone 18 Pro Max`（Home Light/Dark + Thread 详情 Light/Dark，验证顶部 Status Bar 与底部 Home Indicator 100% 同色出血）+ `Octara 0.6.1 iPhone Duo`（横屏 Master-Detail Light/Dark，验证上下 `14pt / 14pt` 严格对称、顶栏 42pt 跨栏对齐、Markdown 代码高亮/表格、`RunFold`、审批 Island 与键盘跟随）。
-
-### Stage E2：极致阅读器增强 + 辅助原生 Sheet（Diff / Proc 树 / PTY）
-- **交付内容**：
-  1. 完善 `react-native-enriched-markdown` 流式渲染、`[ Cite | Copy ]` 手选引用进草稿胶囊、`RunFold` 延迟步骤骨架屏与长命令尾行截断。
-  2. 原生 `formSheet` 档位弹窗承载：只读 **`PatchView` Unified Diff**（消费 `FfiPatchDocument`）、**`Proc` 树切换 Sheet**、**按需 PTY 终端视图**（`@shopify/react-native-skia` 渲染 `FfiTerminalHandle`）。
-  3. 完整单元测试与真实模拟器交互回归。
-
-### Stage E3：真机远程日用闭环（远程隧道 + 生物识别 + 语音 + 灵动岛 + Synced Home）
-- **交付内容**：
-  1. `FfiHost::connect_remote(...)` 接通真实 `octoii-tunnel`（E2EE QUIC / X-Wing）+ `expo-camera` 扫码配对 + 6 位 SAS 核验 + `expo-secure-store` Keychain 凭据托管。
-  2. `expo-local-authentication` Face ID 审批门禁（与 `requires_biometrics` 绑定）。
-  3. 语音听写与长按对讲机（`expo-speech-recognition` + `expo-haptics`）。
-  4. `plugins/with-live-activity.ts` + `ActivityKit` WidgetKit 灵动岛与锁屏 Live Activity（消费 `project_live_activity`，零明文敏感载荷）。
-  5. Settings（外观 / Remote Hosts / Synced Home `MEMORY.md` 预算与编辑 / 安全设置）。
+### Stage T3：Expo 移动端落地 & 彻底替换 `apps/octoii-ios`
+- **交付**：
+  1. 新建 `crates/octoii-ffi`（UniFFI）+ `scripts/build-mobile-ffi.sh`（编 `OctoiiHostFFI.xcframework`）；
+  2. 新建 `apps/octoii-mobile/`（Expo + `modules/octoii-host-native` + 3 页 + Skia GPU 终端 + 快捷按键条 + `Gate` 审批 + Face ID + 扫码远程连接）；
+  3. 验收通过后删除 `apps/octoii-ios/`，更新 `Cargo.toml`、`tools/check_layers.py`（验证 iOS 编译图零 `octara`）与 [docs/ARCHITECTURE.md](/Users/devxiyang/code/devxiyang/octoii/docs/ARCHITECTURE.md)；
+  4. `iPhone 18 Pro Max` 与 `iPhone Duo` 真 iOS 27.2 模拟器实拍验收（Home + Skia TUI 详情 + 审批 + 横屏对称 Master-Detail）。
