@@ -23,8 +23,9 @@
 - **基于 `octoii-tunnel` 的纯用户态多路径漫游（零 VPN 槽位占用）**：
   - 直接通过 `octoii-tunnel` 单主连接 **`octoii/v1`**（优先 `X25519MLKEM768`）在 **`Direct`**（mDNS 物理局域网 <1ms 绕过 Fake-IP / 已有 Tailscale・WireGuard Overlay 直连）→ **`ICE`**（NAT 穿透）→ **`Relay`**（`octoii-relay` WebSocket/HTTPS TCP 443 回落）间无感切换，经 `watch_path()` 实时上报 `Via + RTT`；
   - 监听 OS 网络与 `utun` 网卡变动，Wi-Fi ↔ 5G 切换及开关系统代理/VPN 时保持会话不断连；弱网/重连时绝不静默假死，顶部轻状态点诚实展示 `LAN / P2P / Relay` 延迟或 `Reconnecting…`（终端保持可读可滚，发送操作进入本地 Outbox 显示 `Queued`）。
-- **字节流直通、0ms 秒开、懒附着与高延迟回显预测**：
-  - 复用 `octoii/v1` 同连接三档流优先级（`Urgent(1)` 控制/`keys`/`ask`/`events` > `Interactive(0)` PTY 字节流 > `Bulk(-1)` `Artifact`），支持 `DEC Mode 2026` 原子帧合批、慢网背压 `Resync` 检查点无缝重同步与 `termios.ECHO` / `in_alt_screen` 实时投影；
+- **字节流直通、20ms 视口秒开、自适应流压缩与高延迟回显预测**：
+  - 复用 `octoii/v1` 同连接三档流优先级（`Urgent(1)` 控制/`keys`/`ask`/`events` > `Interactive(0)` PTY 字节流 > `Bulk(-1)` `Artifact`/历史分页），配合 **Viewport-First 20ms 检查点**（首帧 < 8 KiB 只下发当前可见视口与必需模式位，上方数万行 scrollback 按需懒分页）、**`DEC Mode 2026` 原子合批（32ms 超时）+ 非 2026 高速刷屏 8ms（120Hz）微合批**、**自适应流压缩**（< 256B 小包绝不压缩保零延迟，≥ 512B 大块日志/检查点/历史流压缩提速 5–10×）、**QUIC 0-RTT 幂等重连**，以及慢网背压 `Resync` 与 `termios.ECHO` / `in_alt_screen` 实时投影；
+  - 保留 `octoii/v1` 原生 **`QUIC Datagram`** 低延迟通道，未来可直接承载 **Opus 20ms 实时语音流**，无需额外 WebRTC 媒体服务器；
   - **不可见窗格懒附着**：后台隐藏 Tab 仅订阅极轻 `events.watch` 状态徽章并暂停原始字节流传输，切入可见瞬间懒附着续流（30 个 Tab 依然极低电量与流量）；
   - **0ms 零白屏回前台**：本地保留每个活跃窗格最近一份轻量 VT 渲染检查点快照，iOS 退后台切回前台 **0ms 立即绘出上一帧**，后台异步追补增量或 `Resync`；
   - **保守本地回显预测**：仅当 `watch_path()` 探测 **RTT > 120ms 且 `termios.ECHO == true` 且非 Alt-Screen** 时，可选启用保守本地回显预测（虚显字符、回包即刻纠偏确认）；密码输入与 `vim/htop` 下硬件级强制关闭。
@@ -50,10 +51,10 @@ Rust 与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极
 
 ## 3. 可替换终端渲染抽象层（`TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`）
 
-- **`TerminalEngine`**：进程级共享的 GPU 渲染与字体/字形缓存引擎（多窗口共享同一实例，显存不翻倍），统一负责真彩色、CJK/Emoji/ZWJ 字宽一致（`DEC Mode 2027`）、原子帧刷新（`Mode 2026`）与增强输入编码（`CSI u`）；字体、配色与字号支持 `Synced Home` 同步与 `local.jsonc` 按设备覆写（MacBook / 4K 屏 / iPhone 独立字号）；
-- **`TerminalPane`**：单个窗格对应的渲染实例与 VT 状态，直接消费 `Terminal` 下发的纯净 PTY 二进制流，上报点击命中（`OSC 8` 超链接）、选区与缩放，并响应 `OSC 66` 与内联图形（`APC`）；
+- **`TerminalEngine`**：进程级共享的 GPU 渲染与字体/字形缓存引擎（多窗口共享同一实例，显存不翻倍），统一负责真彩色、CJK/Emoji/ZWJ 字宽一致（`DEC Mode 2027`）、原子帧刷新（`Mode 2026`）、SGR 扩展鼠标（`DEC Mode 1006`，彻底解决 4K 超宽屏 >223 列坐标溢出）与增强输入编码（`CSI u`，第一优先级保证 **`Shift+Enter` 换行不误发送**）；字体、配色与字号支持 `Synced Home` 同步与 `local.jsonc` 按设备覆写（MacBook / 4K 屏 / iPhone 独立字号）；
+- **`TerminalPane`**：单个窗格对应的渲染实例与 VT 状态，直接消费 `Terminal` 下发的纯净 PTY 二进制流，上报点击命中（`OSC 8` 超链接）、选区与缩放，并响应 `OSC 66`、`OSC 22` 光标形态与内联图形（`APC`）；
 - **`TerminalPool`（与 UI 视图树彻底解耦）**：按 `ProcInstance` 持有活跃 `TerminalPane` 与 `Terminal`，彻底杜绝 SwiftUI 切 Tab、拖分屏或切换 Zoom 重建视图时的黑屏闪烁与状态丢失；隐藏窗格自动暂停 GPU 帧刷新（0% GPU 消耗）；
-- **`TerminalView`**：面向 UI 框架的无状态薄挂载视图（Apple 侧桥接 `NSView + NSTextInputClient` / `UIView + UITextInput`，O(1) 重挂 `TerminalPane`），原生支持 **CJK IME 候选框精确跟随终端光标**、**非 `Mode 2004` 多行粘贴保护确认**，以及 **120Hz 本地缩放 + 远端 `resize(cols, rows)` 网格量化与尾部防抖（50–80ms）**（杜绝拖拽分屏时向远端轰炸 `SIGWINCH`）。
+- **`TerminalView`**：面向 UI 框架的无状态薄挂载视图（Apple 侧桥接 `NSView + NSTextInputClient` / `UIView + UITextInput`，O(1) 重挂 `TerminalPane`），原生支持 **像素级亚行平滑滚动（Sub-line Smooth Scroll，触控板与触摸屏）**、**CJK IME 候选框精确跟随终端光标**、**非 `Mode 2004` 多行粘贴保护确认**，以及 **120Hz 本地缩放 + 远端 `resize(cols, rows)` 网格量化与尾部防抖（50–80ms）**（杜绝拖拽分屏时向远端轰炸 `SIGWINCH`）。
 
 ---
 
@@ -65,11 +66,12 @@ macOS / iOS / iPadOS 共享 **`OctoiiKit`**（Swift 业务投影、`TerminalPool
 - **克制的 Chrome 外框与系统常驻雷达**：
   - **macOS 菜单栏常驻注意力图标**：后台实时展示待审批的 `ask` / `Blocked` / 压力告警数，一键或全局快捷键直跳精确窗格；
   - 侧边栏：多节点 `Session` 树 + 顶部注意力雷达（按 `ask` > `Blocked(Permission/Auth/ResourcePaused)` > `Blocked(Question)` > `Error` > `Done` 排序）；
-  - 窗格微顶栏：展示 `OSC 7` 实时 CWD、`OSC 7501` 4 状态与进度条、`OSC 7900 badge`（模型/上下文水位/环境徽章）及已退出状态（`[exited code]`）；滚动区支持按 `OSC 7900 region` 一键复制整块、上下跳块与打开 `ref`；
+  - 窗格微顶栏与语义块高阶交互：展示 `OSC 7` 实时 CWD、`OSC 7501` 4 状态与进度条、`OSC 7900 badge`（模型/上下文水位/环境徽章）及已退出状态（`[exited code]`）；基于 `OSC 133` 与 `OSC 7900 region` 零拷贝行号索引，原生提供 **`⌘↑ / ⌘↓` 语义跳块**、一键 **Copy Output**（仅复制纯命令输出不含提示符）、一键 **Send to Agent**（自动打包失败命令 + 退出码 + 输出切片经 `proc.send` 送给旁边的 Agent 修复）与打开 `ref`；
   - 节点健康胶囊：映射 `node.pressure`（绿/黄/红）与 `octoii-tunnel` 路径/RTT，展开直达 OS × OSC 资源视图，支持对吃满资源的 `Proc` 一键 **Pause / Resume / Kill**。
-- **原生系统体验与安全护栏**：
+- **原生系统体验、生态协同与安全护栏**：
   - `⌘K` 命令面板（合并内置操作与 `octoii.jsonc` 声明式 `actions`）；原生深浅色跟随并主动上报主题色（`OSC 10/11` / `DEC Mode 2031`）；
-  - 点击 `OSC 8 file://` 经 Ring 0 `fs.read` 侧滑只读预览远端文件；远端无头浏览器触发验证码/扫码时原生弹出 `octoii-browser` Handoff 接管浮层；拖拽/粘贴图片与文件自动走 `artifact.put` + `$OCTOII_ATTACHMENTS/` + `DEC Mode 2004` 注入；
+  - **Apple 生态原生协同**：① **macOS Dock 原生进度条**（映射活跃 `OSC 9;4` / `OSC 7501` 进度）；② **Apple Handoff（`NSUserActivity`）**（Mac ↔ iPhone/iPad 无缝接力跳转同一 `octoii://proc/<id>`）；③ **App Intents**（macOS Spotlight 直接检索 `Session` / `MEMORY.md` 跳转，并与快捷指令联动）；
+  - **`OSC 8` 悬停微预览与原生语法高亮**：`⌘ + 悬停` 至 `OSC 8 file://` 或报错路径时，经 `fs.read` 仅拉取前后 10 行（< 1 KiB）原地浮出源码微预览（配合 `OSC 22` 手型光标）；点击展开侧滑只读面板查看源码或 `OSC 7900 region(kind=diff)` Unified Diff 时，采用**轻量原生增量语法高亮引擎（零 WebView）**秒开渲染；远端无头浏览器触发验证码/扫码时原生弹出 `octoii-browser` Handoff 接管浮层；拖拽/粘贴图片与文件自动走 `artifact.put` + `$OCTOII_ATTACHMENTS/` + `DEC Mode 2004` 注入；
   - **`octoii://` 防钓鱼确认门禁**：外部唤起的写操作链接（`pair` / `join` / `ask`）强制弹出原生确认 Sheet 展示对端指纹与授权范围，绝不静默配对或静默放行；
   - **Keychain / Secure Enclave 生物识别保护**：本地 `Owner` Ed25519 私钥存 `AfterFirstUnlockThisDeviceOnly`（不进未加密备份），导出恢复短语与吊销设备强制 Touch ID / Face ID 鉴权。
 
@@ -84,10 +86,10 @@ macOS / iOS / iPadOS 共享 **`OctoiiKit`**（Swift 业务投影、`TerminalPool
 - **移动端终端六条铁律**：
   1. **Keyboard Safe-Zone**：软键盘弹起/收起仅做本地视口上推，**严禁触发远端 PTY `SIGWINCH` 重排**；
   2. **可折叠底部 Composer（原生语音听写）**：终端态支持一键展开轻量底部输入抽屉（或由 `OSC 7900 prompt(input=text)` / `prefill` 呼出），支持原生 iOS 语音听写、多行编辑与贴图，原子走 `proc.send` / `Mode 2004` 注入，彻底解决手机对着裸终端打字难的痛点；
-  3. **智能触摸手势与触觉反馈**：普通滚动区单指惯性翻阅分页历史；`in_alt_screen == true`（`vim/less/htop`）单指滚动自动转滚轮/方向键；非 `size_owner` 看宽屏支持双指捏合缩放字号（纯本地）与自由横滑；关键操作配克制 Haptics 触觉反馈；
+  3. **智能触摸手势、语义块操作与触觉反馈**：普通滚动区单指像素级亚行平滑翻阅分页历史；`in_alt_screen == true`（`vim/less/htop`）单指滚动自动转滚轮/方向键；非 `size_owner` 看宽屏支持双指捏合缩放字号（纯本地）与自由横滑；长按 `OSC 133` / `OSC 7900 region` 块支持一键 **Copy Output / Send to Agent**；关键操作配克制 Haptics 触觉反馈；
   4. **`Size Owner` 零破坏默认**：打开窗格默认发 `Request`（桌面闲置/锁屏自动 reflow 适配手机宽度；桌面正聚焦时不破坏宽屏，仅顶部轻提示一键「适配本屏（`Take`）」）；
   5. **单手高频操控与 `ECHO` 最高权威**：顶部 `OSC 7900 prompt` 声明式交互条（按 `input=none|text|number|secret` 精准决定是否弹键盘与占位提示 `ph`，`items` 透明展示按键角标如 `Allow [1↵]` 支持携带 `expected_prompt_id` 直发或 `prefill`，点击或任意击键即销毁）+ 底部紧凑辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；远端 `termios.ECHO == false` 时强制安全输入；
-  6. **服务端日志秒搜**：移动端搜索日志直接调用 `Terminal` 服务端 `grep`，绝不经 5G 拉取 10 MiB 全量滚动区。
+  6. **服务端日志秒搜与系统级实时外显**：移动端搜索日志直接调用 `Terminal` 服务端 `grep`，绝不经 5G 拉取 10 MiB 全量滚动区；深度接入 **iOS ActivityKit（灵动岛 / 锁屏 Live Activity）**（实时挂出远端 `OSC 7501` / `OSC 9;4` 任务进度，进入 `Blocked` 高亮提醒并支持点开 Face ID 放行）、**Apple Handoff（`NSUserActivity`）** 与 **App Intents（Siri / 操作按钮一键语音派发任务至指定 `Session`）**。
 - **未来 Android / Windows 原生零重构扩展位**：`octoii-client` + `octoii-ffi`（UniFFI）原生生成 Kotlin / C# 绑定，未来 Android（Jetpack Compose + Vulkan/GLES `TerminalView` + FCM/UnifiedPush 盲化推送）与 Windows（WinUI 3 + Direct3D/Vulkan `TerminalView`）仅需补 15% 平台原生壳，共享全部 Rust 核心。
 
 ---

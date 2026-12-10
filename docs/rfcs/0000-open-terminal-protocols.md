@@ -18,7 +18,7 @@
 
 ### A. 查询应答类（服务端唯一本地代答，绝不广播给多端）
 服务端固定向 PTY 注入标准现代终端能力环境（`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=octoii`），按统一 `TerminalEngine` 能力画像在服务端本地代答以下查询，确保无客户端附着时进程零超时、不降级，多端并发时不产生重复回包：
-- **`DA1 / DA2`、`DSR`、`CSI ? u`**（设备属性、光标位置与增强键盘能力查询）；
+- **`DA1 / DA2`、`DSR`、`CSI ? u` 与 `DECRQM / DECRPM`（`CSI ? <Ps> $ p`）**：设备属性、光标位置、增强键盘能力与私有模式支持度精准探测（1ms 内本地回复 `Mode 2026 / 2027 / 2031 / 2048` 等模式状态，确保无头启动的现代 CLI 与 Agent TUI 绝不瞎猜降级）；
 - **`XTVERSION`（`CSI > 0 q`）**：本地回复 `DCS > | octoii <version> ST`，穿透多层 SSH 仍可准确识别能力；
 - **`OSC 10 / 11 / 12 ; ?`、`OSC 4 ; <idx> ; ?`（16/256 色调色板查询）与 `DEC Mode 2031`**：前/背景/光标/调色板颜色查询与深浅色切换通知，服务端缓存最近活跃输入端（`active_client`）上报的主题与调色板（无端时默认暗色），同步追踪 `OSC 104 / 110–112` 重置，彻底消除 `neovim` / `lazygit` / `delta` 无头启动的查色超时；
 - **`DEC Mode 1004`（窗格焦点事件 `CSI I` / `CSI O`）与 `DEC Mode 2048`（带内窗口行列+像素尺寸通知 `CSI 48`）**：服务端按多端聚合规则分发焦点事件（仅在在线聚焦端数 `0 → ≥1` 发 `CSI I`、`≥1 → 0` 发 `CSI O`，防多端抖动）；`Mode 2048` 严格受唯一 `size_owner` 门禁控制。
@@ -36,11 +36,12 @@
 - **ECMA-48 跨块缓冲与单帧硬上限**：所有 OSC 解析器支持跨 `read()` 块缓冲，遇 `CAN (0x18)` / `SUB (0x1A)` 或超单帧字节上限（16 KiB）立即安全中止丢弃，防止畸形未闭合序列撑爆内存。
 
 ### D. 表现透传类（直透原生 `TerminalEngine` 渲染）
-- **`DEC Mode 2026`**（Synchronized Output 原子帧同步，服务端按帧合批下发省带宽）；
+- **`DEC Mode 2026`**（Synchronized Output 原子帧同步，服务端按 `BSU..ESU` 整帧合批下发并加 32ms 防卡死超时，彻底消除重绘撕裂与碎包带宽）；
 - **`DEC Mode 2027`**（Grapheme Cluster Mode，确保服务端无头 VT 与端侧渲染引擎对中文/Emoji/ZWJ 列宽计算 100% 一致，根绝光标错位）；
+- **`DEC Mode 1006`**（SGR 扩展鼠标模式，彻底解决 4K / 超宽屏超过 223 列时的传统 X10 鼠标坐标溢出与点击错位问题）；
 - **`DEC Mode 2004`**（Bracketed Paste，服务端追踪实时开关位——仅当目标开启时才包裹粘贴序列且强制剥离正文中的 `\x1b[201~` 防粘贴逃逸）；
 - **`DECSET 1049 / 47 / 1047`**（Alternate Screen，追踪 `in_alt_screen` 以在 `vim`/`less`/`htop` 等全屏程序运行期间自动暂停后台队列注入）；
-- **`OSC 8`**（原生超链接）、**`OSC 22`**（W3C CSS 标准鼠标指针形态 `pointer`/`text`/`ew-resize`/`wait`）、**`OSC 66`**（文本缩放与精确宽度）、**`CSI u`**（增强键盘协议）与 **`APC`**（终端内联图形协议，可选兼容 `OSC 1337;File=` 经典内联图）。
+- **`OSC 8`**（原生超链接）、**`OSC 22`**（W3C CSS 标准鼠标指针形态 `pointer`/`text`/`ew-resize`/`wait`）、**`OSC 66`**（文本缩放与精确宽度）、**`CSI u`**（增强键盘协议，第一优先级保障 **`Shift+Enter` 多行换行不误发送**及 `Ctrl+I`/`Ctrl+[` 精确区分）与 **`APC`**（终端内联图形协议，可选兼容 `OSC 1337;File=` 经典内联图）。
 - **明确不采纳边界**：不采纳 `OSC 72` / `OSC 5113`（大文件传输统一走 `octoii/v1` `Bulk(-1)` 独立流的 `artifact.put/get`，不经 PTY Base64 阻塞终端）；对 `OSC 633` 仅在 `OSC 133` 解析器中轻量兼容 `A/B/C/D` 别名，不引入编辑器私有字段。
 
 ---

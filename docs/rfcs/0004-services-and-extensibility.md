@@ -86,7 +86,7 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
   - `~/.octoii/home/` **绝不自动以 `rw` 挂载进普通项目 `FsScope`**；`octoii.jsonc` 与 `skills/` 严禁被 Agent 自动改写；Agent 更新 `memory/<topic>.md` 仅走受信任会话的受控记忆通道（带单文件上限与审计），杜绝恶意仓库 Prompt Injection 污染全局跨机记忆；
   - `node.sync` 与热重载前执行轻量明文密钥扫描，拦截误写入纯文本配置/记忆的 API Key 并提示改存 Ring 0 Vault `secret_ref`。
 - **本机覆写与跨机同步解耦**：`~/.octoii/local.jsonc` 永不参与 `node.sync`，按确定性规则叠加在同步的 `home/octoii.jsonc` 之上，解决 macOS 与 Linux 服务器代理端口、本地路径与硬件配额不同的痛点；
-- **只读解析与热重载**：内核/服务仅解析、校验与热重载纯文本文件，绝不手写保注释编辑器破坏用户 dotfiles；
+- **只读解析与 OS 零轮询热重载**：通过 OS 原生文件监听（macOS `FSEvents` / Linux `inotify`）零轮询监控 `~/.octoii/home/` 与 `local.jsonc`，50ms 内完成校验热重载并触发 `node.sync` 增量同步；绝不手写保注释编辑器破坏用户 dotfiles；
 - **冲突安全**：跨设备并发编辑基于修订号检测，产出显式冲突副本，删除留 Tombstone，绝不静默覆盖；
 - **声明式快捷键与 `⌘K` Action**：允许在 `octoii.jsonc` 的 `actions` 中声明自定义 `⌘K` 条目与快捷键，动作仅绑定端侧布局指令或调用 `octoii spawn / send / exec`，零脚本引擎负担。
 
@@ -96,11 +96,12 @@ Ring 3 工具总线统一代理用户与工作区声明的外部 MCP Server：
 
 ---
 
-## 5. 隧道端口/Socket 转发（基于 `octoii-tunnel-tcp` / `h3`）与可选可观测性
+## 5. 隧道转发、远端安全签名代理与可选可观测性
 
 - **`octoii forward`（TCP & Unix Socket 安全转发）**：直接复用 `octoii-tunnel` 的 **`octoii-tunnel-tcp`**（`ALPN: octoii-tunnel/tcp/v1`，基于显式命名服务/目标白名单的 `TcpForwardHandler` + `LocalTcpBridge`，绝非开放任意目标 SSRF 代理）及 `ssh://` 通道，提供断网自动重连的 `-L` / `-R` 转发与可选 `octoii-tunnel-h3` 本地 Web 预览：
   - 严格门禁：仅对具备 `REMOTE`（及端口/UDS 白名单或 `ADMIN`）的 `Actor` 开放，绝不向 `octoii share --read-only` 访客或不可信子进程放行；
   - `-L` 默认仅绑定 **`127.0.0.1`** 回环地址（除非显式 `--bind`），全程零公网裸露监听端口。
+- **按次审批门禁的远端签名代理（替代危险的 `ssh -A`）**：当远端服务器上的 `Proc` 需要执行 Git 签名或 SSH 认证时，严禁裸转发 `SSH_AUTH_SOCK` 将整把私钥签名权暴露给远端主机；通过 Ring 3 签名代理经 `octoii/v1` 将待签摘要路由回操作端，触发 Ring 0 `ask.request(Confirm, digest)` 逐次核验后由本机硬件密钥库完成单次签名，私钥永不离开本机 Secure Enclave。
 - **可选 OpenTelemetry（OTLP）导出**：默认关闭；开启后作为纯只读消费者订阅 `events.watch` 与 `node.metrics`，将宿主机压力、整棵 `Proc` 子树 OS 资源、4 状态变迁、`OSC 133` 命令耗时、`OSC 7900 badge` 与 `ProcSummary` 导出至标准 OTLP 后端，直接复用开源监控与成本分析生态。
 
 ---

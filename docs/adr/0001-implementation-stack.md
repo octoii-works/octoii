@@ -19,6 +19,7 @@
 | **确定性工具聚合沙箱（`CodeMode`）** | [RFC-0004](../rfcs/0004-services-and-extensibility.md) §1.2 | **`QuickJS-ng`**（`octoii-script`） | Wasm 确定性沙箱 | 仅用于工具爆炸治理，绝不演变为通用插件运行时 |
 | **持久化、加密与内容寻址** | [RFC-0002](../rfcs/0002-microkernel.md) §4.1 | **`octoii-storage`**（SQLite WAL + `blake3` + E2EE） | — | 仅由 Ring 0 持有写入权 |
 | **跨语言 FFI 契约**（`Client / Node / Session / Terminal`） | [RFC-0005](../rfcs/0005-clients-and-native-shells.md) §2 | **`UniFFI`**（一键产出 Swift / 未来 Kotlin & C# 绑定）+ 原始二进制缓冲回调 | C ABI 手写桥接 | 热路径 PTY 字节流直通二进制回调，禁每包转 JSON |
+| **流压缩、零轮询监听与原生高亮**（≥512B 压缩、`FSEvents`/`inotify`、零 WebView 源码/Diff 高亮） | [RFC-0002](../rfcs/0002-microkernel.md) / [RFC-0004](../rfcs/0004-services-and-extensibility.md) / [RFC-0005](../rfcs/0005-clients-and-native-shells.md) | **`zstd` / `lz4_flex`** · **`notify`** · **`tree-sitter`** | `flate2` / 原生系统调用 | 纯内部体验加速细节，绝不泄露进 RFC 公共契约 |
 
 ---
 
@@ -33,7 +34,7 @@ terminal-holder（独立冻结 v1 ABI 进程：持有 PTY Master + 有界环形�
    ▼
 octoii-daemon（Ring 0 微内核）
    ├─ 1. vte::Parser 前置扫描拦截层（~150 行纯 Rust，零 fork 上游）
-   │     · 拦截代答 Bucket A（OSC 4/10/11/12;? · DA1/DA2 · XTVERSION）
+   │     · 拦截代答 Bucket A（OSC 4/10/11/12;? · DA1/DA2 · DECRQM/DECRPM · XTVERSION）
    │     · 过滤 Bucket C（丢弃 OSC 52;? 与 >16KiB 畸形帧）
    │     · 解析验签 OSC 7577 / OSC 3008 / OSC 7900 / OSC 7901（常量时间 HMAC-SHA256）
    │     · 将 OSC 7577 与 OSC 7901 从转发字节流与 scrollback 中剥离（防重放与泄露）
