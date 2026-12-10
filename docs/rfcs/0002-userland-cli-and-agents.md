@@ -24,13 +24,13 @@
 
 | 命令 | 映射 Ring 0 原语 | 语义与管道约定 |
 |---|---|---|
-| `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--dry-run` |
-| `octoii send <target> [text]` | `proc.send` | 向目标 `Proc`（如 `parent`、`reviewer`）或 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
-| `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|cmd-done\|blocked\|done\|exit`，其中 `cmd-done` 精准匹配 `OSC 133;D`），零轮询 |
-| `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token），以及基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`--last-cmd` 精确返回上条命令输出与退出码、`--last-block`） |
+| `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--detach`（Agent 子进程默认 `CascadeStop`）、`--dry-run` |
+| `octoii send <target> [text]` / `octoii queue <ls\|rm\|clear>` | `proc.send` / `queue.*` | 向目标 `Proc`（如 `parent`、`reviewer`）或 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`、`--wait`（遇死锁环立返 `EDEADLK`）、`--coalesce` 及排队消息查看与撤回 |
+| `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|cmd-done\|blocked\|done\|exit`，其中 `cmd-done` 精准匹配 `OSC 133;D`，遇死锁环立返 `EDEADLK`），零轮询 |
+| `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token）、服务端滚动区检索（`--grep <pattern>`），以及基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`--last-cmd` 精确返回上条命令输出与退出码、`--last-block`） |
 | `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流、`writable`/`read_only` 输入与 Per-Proc `Size Owner` 排队协议 |
 | `octoii send-keys <target> ...` | `proc.attach` | 向目标 PTY 发送原始按键或控制序列 |
-| `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc` 或级联停止子树（`--cascade`），支持 `--clean-wt` 联动清理用户态 worktree |
+| `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc`、级联停止子树（`--cascade`）、整 Session（`--session`）或整节点紧急刹车（`--all`），支持 `--clean-wt` 联动清理用户态 worktree |
 | `octoii session <open\|ls\|archive\|delete>` | `session.*` | 管理持久 `Session` 完整生命周期（`archive` 优雅暂停并保留 `OSC 7577` 恢复锚点） |
 | `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 的**可见 `Tab` 与 `SplitTree`**（如 `octoii split --right\|--below [--no-focus] [--rm]`）；与后台 `spawn` 职责解耦，已退出窗格默认保留 `[exited code]` 方便审阅输出，除非显式传 `--rm` |
 | `octoii diff <target>` / `octoii wt clean <target>` | 纯用户态 VCS 封装 | 补齐 `--worktree` 生命周期闭环：一键查看隔离 worktree 相对基准分支的 diff，或在合并后安全清理 worktree 目录（纯 `git`/`jj` 封装，不自造合并引擎） |
@@ -39,13 +39,14 @@
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii status <state> [msg]` | 标准 TTY 输出 | 极薄辅助命令：向当前 TTY 输出一行标准 `OSC 7501`（支持 `--progress` / `--kind` / `--id`），让任意 Shell 脚本与 CI 一行接入状态雷达 |
 | `octoii sync` | `node.sync` | 触发或查看跨节点加密同步状态 |
-| `octoii node <pair\|ls\|revoke>` | `node.pair` | 管理 E2EE 远端节点（及 `ssh://` 主机别名） |
+| `octoii node <pair\|ls\|revoke>` / `octoii identity export` | `node.pair / grant` | 管理 E2EE 远端节点（及 `ssh://` 主机别名）、吊销丢失设备与导出加密离线恢复短语 |
 | `octoii ask <ls\|reply>` | `ask.reply` | 查看并回复无界面后台任务发出的 `AskRequest`（`Confirm / Text / Secret`） |
 | `octoii skill <setup\|status>` | 纯用户态配置 | 为外部 Agent 显式安装/体检标准 `SKILL.md` 与非阻塞位置提示（详见 §4） |
+| `octoii doctor` | 只读综合体检 | 一键诊断 daemon、`terminal-holder` ABI、沙箱能力（Seatbelt/Landlock/cgroups v2）、Vault、Shell 集成、`skill status` 与节点连通延迟 |
 | `octoii agent` | `proc.spawn` / `vault.proxy` | 启动内置一等 PTY TUI Agent（详见 §6） |
 
 ### 1.2 Unix 管道与标准退出码契约
-- 所有查询与编排命令支持 `--json` 机器可读输出；当 `!isatty(stdout)` 或存在 `NO_COLOR` 时自动输出无 ANSI 转义纯文本；
+- 所有查询与编排命令支持 `--json`（带显式 `schema_version`）机器可读输出；当 `!isatty(stdout)` 或存在 `NO_COLOR` 时自动输出无 ANSI 转义纯文本；
 - 一等支持管道组合（例：`git diff main | octoii send reviewer --wait`、`octoii read worker --last-cmd | octoii send parent`）；
 - 统一退出码：`0` 成功、`1` 运行错误、`2` 越权（`EPERM`）/ 拒绝 / 超时、`130` 信号中断。
 

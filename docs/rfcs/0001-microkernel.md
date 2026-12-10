@@ -32,18 +32,18 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 ```
 
 ### 1.1 `Node`（机器节点）
-- **身份与主人**：`NodeId`（由本地 Ed25519 公钥派生）唯一标识一台物理机或容器，默认绑定首次启动自动生成的本地主机主人 **`owner: ActorId`**（Ed25519 公钥身份，全程 Zero-Account、单人开箱零配置）。
+- **身份与主人**：`NodeId`（由本地 Ed25519 公钥派生）唯一标识一台物理机或容器，默认绑定首次启动自动生成的本地主机主人 **`owner: ActorId`**（Ed25519 公钥身份，全程 Zero-Account、单人开箱零配置；支持导出加密离线恢复短语，或由已配对自有设备背书授权新机并吊销丢失设备的 `NodeId`）。
 - **多传输接入与流控（同一套上层协议）**：
   - **连接握手能力协商**：任意传输建连时必须交换 `protocol_version` 与 `features[]` 能力位图，保证跨版本客户端与 daemon 平滑兼容；
   - **本地直连**：默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
   - **三层自适应跨网传输**：**mDNS 局域网直连（<1ms）→ QUIC NAT 穿透 P2P → 盲化 E2EE 中继（Blind Relay）**，并原生利用 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 切换零断连；
   - **QUIC 优先级分流与背压帧合并**：高优先级控制流（`keys` / `Ctrl-C` / `stop` / `ask` / `events`）与低优先级 PTY 字节流物理隔离，高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
-  - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥）。
-- **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理，供模型 API 与远端受控 HTTP 请求使用）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
+  - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥；远端已安装但未启动时自动按需唤醒 `systemd --user` 或 `octoii daemon ensure`，未安装仅给出提示，绝不静默下载执行）。
+- **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理：强制 Secret 与目标域名绑定、**严禁跨站 `3xx` 重定向带走认证头**、DNS 解析后**校验落地 IP 防内网/元数据 SSRF** 仅显式 `allow_private` 放行本地模型、并对 SSE/分块流采用**零缓冲滑动窗口防密钥回显**）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
 - **同步（`node.sync`）**：按 **`Session` 与纯文本命名空间划界**执行跨节点端到端加密同步（私有会话仅同步至本人设备，授权共享会话同步至对应成员设备），冲突可检测、绝不静默覆盖。
 
 ### 1.2 `Session`（持久化上下文容器）
-- **身份与生命周期**：`SessionId`，生命周期**长于任意单个 `Proc`**，具备明确三态 **`Active | Archived | Deleted`**（`archive` 优雅停掉活体进程并保留 `OSC 7577` 恢复锚点与日志，重开可一键恢复；`delete` 彻底回收会话存储与孤立 `Artifact`）。
+- **身份、归属节点与生命周期**：`SessionId` 绑定唯一权威 **`home_node: NodeId`**（其 `FsScope` 路径、事件日志与 PTY 归属该节点，绝不混用跨机本地路径），生命周期**长于任意单个 `Proc`**，具备明确三态 **`Active | Archived | Deleted`**（`archive` 优雅停掉活体进程并保留 `OSC 7577` 恢复锚点与日志，重开可一键恢复；`delete` 彻底回收会话存储与孤立 `Artifact`）。
 - **文件系统范围（`FsScope`）**：支持**零个、一个或多个目录挂载**（1:1 映射 Seatbelt / Landlock 沙箱规则，天然支撑多仓库联动、只读参考目录、非代码目录与 Ring 3 管理的 Worktree）：
   ```text
   FsScope {
@@ -64,7 +64,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 ### 1.3 `Proc`（唯一活体执行对象）
 全系统只有一种活体进程抽象，通过 `io: Pty | Pipe` 统一覆盖人类交互进程与机器间外设子进程：
 
-- **精确身份**：`ProcInstance = (ProcId, instance_gen)`，配合树形血缘 `spawned_by: Option<ProcId>` 与嵌套深度 `depth: u8`。
+- **精确身份与父退回收策略**：`ProcInstance = (ProcId, instance_gen)`，配合树形血缘 `spawned_by: Option<ProcId>`、嵌套深度 `depth: u8` 与显式 **`on_parent_exit: CascadeStop | Detached`**（人类创建的同级窗格默认 `Detached`；由 `Proc` 派生的子 Agent 默认 **`CascadeStop`**，父级崩溃或被停止时原子级连带清杀子树防后台空烧额度，显式 `--detach` 例外）。
 - **两种 I/O 形态（共享同一沙箱、凭证代注与生命周期回收）**：
   - **`io: Pty`**：人可见可交互的持久化终端进程（内置/外部 Agent、交互 Shell、构建测试）。由独立受鉴权 terminal holder 进程保活，daemon 重启按 `(holder_gen, terminal_id)` 认领恢复；画面契约为**原始 PTY 字节流**（重连检查点 ANSI + 增量字节流 + 服务端**有界环形 scrollback 缓冲**分页，默认 10 MiB / 5 万行可配置），内核经无头 VT 状态机维护权威检查点与语义标记快照。
   - **`io: Pipe`**：机器对机器的无头管道/socketpair 子进程（如 Ring 3 托管的 Stdio MCP、浏览器外设等），不经 PTY 避免换行与控制序列污染结构化流。
@@ -76,7 +76,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   - 生命周期态：`Starting | Running | Exited { reason: ExitReason } | Lost`，其中结构化 **`ExitReason`** 明确区分 `Code(i32) | Signal(i32) | OomKilled | BudgetExceeded | StoppedByCaller | Lost`；
   - 运行中 4 状态：`Idle | Working { progress } | Blocked { kind: Permission | Question | Auth, summary } | Done | Error`；
   - **终端输入态投影（`termios.ECHO` 1-bit）**：服务端随 PTY 附着流同步 `termios.ECHO` 状态变更（`false` 时移动端自动切换密码安全键盘并禁用本地回显预测；`true` 时客户端可启用低延迟本地回显预测）；
-  - **首消息就绪门控与安全文本注入**：新拉起 `Pty` 进程的持久化输入队列默认等待首次就绪信号（`Activity::Idle` / `OSC 133;A` / 声明式就绪规则，带安全超时兜底）后再注入；**严格剥离不可信文本中的原始 ESC / CSI / OSC 控制序列**（原始控制键仅能经 `proc.attach` 的 `keys` 发送，防子进程或访客借消息伪造 `OSC` 注入）；服务端依据无头 VT 实时状态，**仅当目标已开启 `DEC Mode 2004` 时**才包裹 `\x1b[200~...\x1b[201~`（且剥离正文中的 `\x1b[201~` 防粘贴逃逸），未开启则按安全纯文本写入；
+  - **首消息就绪门控、Alt-Screen 保护与安全文本注入**：新拉起 `Pty` 进程的持久化输入队列默认等待首次就绪信号（`Activity::Idle` / `OSC 133;A` / 声明式就绪规则，带安全超时兜底）后再注入；**当 PTY 处于 Alternate Screen（`DECSET 1049/47/1047`，如 `vim`/`less`/`htop`）且程序未显式发射 `OSC 7501 state=idle` 时，队列自动暂停投递**，防后台消息误当编辑按键破坏文件；**严格剥离不可信文本中的原始 ESC / CSI / OSC 控制序列**（原始控制键仅能经 `proc.attach` 的 `keys` 发送，防子进程或访客借消息伪造 `OSC` 注入）；服务端依据无头 VT 实时状态，**仅当目标已开启 `DEC Mode 2004` 时**才包裹 `\x1b[200~...\x1b[201~`（且剥离正文中的 `\x1b[201~` 防粘贴逃逸），未开启则按安全纯文本写入；
   - **开放终端协议四分桶处理矩阵（服务端无头多路复用铁律）**：
     - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`CSI ? u`、`DEC Mode 2031`（深浅色切换通知）。服务端固定注入标准能力环境（`TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=octoii`），按统一 `TerminalEngine` 的真实能力画像代答查询，并缓存最近活跃输入端（`active_client`）上报的主题色（无端时默认暗色），确保无头启动的程序永不降级、零超时、多端并发绝不产生重复回包错乱。
     - **B. 状态投影类（解析校验 + 持久检查点 + 发射事件）**：
@@ -87,7 +87,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
       - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**与未聚焦限频 **`BEL (\x07)`** 弱提醒兜底；
       - **通用不可信扩展 OSC 投影口**：预留统一扩展槽位（如 `OSC 7580`），内核仅执行单帧字节上限与基础 KV/Base64 格式校验，作为不可信展示提示写入检查点与事件流（内核不绑定具体业务字段，绝不触发副作用）。
     - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许投递给当前活跃输入端（`active_client`）受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
-    - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 仅追踪重连检查点必需的模式位。
+    - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、**`DEC Mode 2027`（Grapheme Cluster 字宽一致性，服务端无头 VT 与端侧渲染引擎对齐中文/Emoji/ZWJ 列宽，根绝光标错位）**、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 追踪重连检查点与 Alt-Screen 必需的模式位。
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
 ---
@@ -106,7 +106,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   1. **能力位图 `Caps`（8 bit）**：`READ`、`SEND`、`SPAWN`、`CROSS_SESSION`、`REMOTE`、`VAULT`（受控消费代理/注入）、`APPROVE`（回复 `ask.request`）、`ADMIN`（仅 `Owner`：Vault 管理 / 节点配对 / 签发与吊销 Grant）；
   2. **物理范围 `Scope`**：允许访问的 `SessionId` 集合、`FsScope`、`AccessMode` 单调阶梯（`ReadOnly < Ask < Auto < Full`）、`allowed_secrets` 白名单、`allowed_nodes` 白名单；
   3. **资源预算 `Budget`**：`max_depth`、`max_concurrent_children`、`max_total_spawns`、`idle_ttl_secs`。
-- **判定语义**：O(1) 同步确定性校验——越权立即返回 **`EPERM`**，绝不弹窗阻塞（杜绝失控进程靠审批疲劳骚扰人类骗权）。
+- **判定语义与即时吊销**：O(1) 同步确定性校验（daemon 内存维护实时撤销表，吊销 Grant 或停机微秒级生效，不等 TTL 自然过期）——越权立即返回 **`EPERM`**，绝不弹窗阻塞（杜绝失控进程靠审批疲劳骚扰人类骗权）。
 
 ### 2.2 `Event Stream` + 极薄 `ask`
 
@@ -145,10 +145,10 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 | **`session`** | `session.open / list / update / archive / delete` | 管理绑定 `FsScope` 的持久 `Session` 完整生命周期（`Active \| Archived \| Deleted`）、列举调用方获授权的 `Session`、或由具备权限的 `Actor` 更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
 | **`session`** | `fs.read` / `artifact.get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录），以及按 `blake3:<hash>` 延迟拉取二进制 `Artifact` |
 | **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；支持 `idempotency_key`，返回精确 `ProcInstance` |
-| **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带不可伪造署名（`[from: <actor_or_proc>]`）消息（支持 `idempotency_key`）；默认**异步入队**（等待首次就绪并在目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
+| **`proc`** | `proc.send` / `queue.*` | 向目标 `Proc` 或 `Session` 的持久化队列投递带不可伪造署名（`[from: <actor_or_proc>]`）消息（支持 `idempotency_key`），并支持 `queue.list / cancel / clear` 与同发信人 `coalesce` 合并模式；默认**异步入队**（等待首次就绪并在目标 `Idle` 且非未声明 Alt-Screen 时按序注入）；支持可选 `steer`（插队纠偏）与 `wait`（**内置 O(depth) 等待环路死锁检测，成环立返 `EDEADLK`**） |
 | **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与 `termios.ECHO` 状态，支持历史分页与背压 `Resync`；**「输入权」与「尺寸权」按单 `Proc` 粒度彻底解耦**：① 具备 `SEND` 能力的 `writable` 端可零摩擦直接发 `keys`（仅 `READ` 成员强制 `read_only`，既不可输入也不可抢尺寸；`active_client` 仅仲裁 `OSC 52` 与主题色回包）；② 尺寸由唯一 `size_owner`（单调 `size_epoch`）控制，支持 `claim_size(Request \| Take)`（`Request` 无主即占、有主则排队不抢屏；`Take` 显式接管且原主退让防 `SIGWINCH` 乒乓风暴）与 `release_size`（切窗/退后台/断连自动释放并顺延队首） |
-| **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态、恢复记录（`OSC 7577`）、无头 VT 文本快照/历史（`plain \| vt`），或基于 `OSC 133` / `OSC 7580` 索引执行**语义切片读取**（`last_cmd` 含精确退出码、`last_block`） |
-| **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc` 或整棵子树） |
+| **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态（含 `in_alt_screen`）、恢复记录（`OSC 7577`）、无头 VT 文本快照/历史（`plain \| vt`）、基于 `OSC 133` / `OSC 7580` 的**语义切片读取**（`last_cmd` 含退出码、`last_block`），以及**服务端滚动区检索（`grep`）**（仅回传命中行号与上下文） |
+| **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc`、子树、整 `Session` 或整节点紧急刹车） |
 | **横切** | `events.watch` | 按过滤条件订阅单调 `seq` 有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
 | **横切** | `ask.request / reply` | 无界面后台通用人工介入通道（`Confirm / Text / Secret` + `digest` 校验 + `idempotency_key`） |
 
