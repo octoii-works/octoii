@@ -1,6 +1,6 @@
 # RFC-0019：Ghostty 原生双端与极简 Durable Agent OS 架构总纲
 
-- **状态**：Proposed（取代 [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md) 的 Expo/RN 与 Octara 混合路线）
+- **状态**：Approved（取代 [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md) 的 Expo/RN 与 Octara 混合路线，定稿微内核总纲）
 - **基线提交**：`27ad8e24`
 - **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0011](0011-non-ui-architecture-overhaul.md) · [RFC-0014](0014-synced-home-and-userland-memory.md) · [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md)（Superseded）
 
@@ -19,11 +19,11 @@ Octoii 的本质是 **Durable Agent OS**，而不是重型 Markdown 聊天应用
 3. **唯一进程执行面：`PTY Proc`（内置 Agent 也是一等 PTY TUI 公民）**
    - 外部 CLI（Claude Code / Codex / OpenCode）、**内置 Agent（`octoii agent` 原生 Rust TUI，基于 `octoii-ai`）**、普通 Shell **100% 同构为 `PTY Proc`**。
    - 退役 `acp` / `direct` 外部 Harness 协议翻译层与 `StructuredSurface` 双轨架构，彻底消灭双轨 UI。
-4. **每个机制严格单职责、正交解耦**
-   - **编排与异步通信控制面（Rex × Herdr × Durable 投递队列）**：极简 `octoii` CLI（`spawn / send / wait / read / send-keys / stop`，带 `--json`、`--worktree`、`--host`、`--steer`、`--wait`）+ 持久化投递队列（支持跨 Proc、跨 Session、跨主机的异步入队与 `[from: ...]` 署名投递）+ 事件驱动 4 状态机（`OSC 7501` 主通道 + 声明式 `ScreenManifest` 兜底）；零阻塞 Hook，绝不篡改用户 `~/.claude` / `~/.codex`。
-   - **`CodeMode`（`octoii-script`）**：**专注解决外部工具与 MCP 工具数量过多问题**——通过 `search_tools` + `execute` 实现按需工具发现、有界脚本组合与结果过滤，避免几百个工具 schema 撑爆 LLM 上下文。
-   - **`Durable`（持久可恢复能力）**：贯穿 OS 的三层底座（进程持久、任务/编排与审批挂起持久、状态与记忆持久），跨休眠、断网、审批等待与 daemon 重启不丢进度、不重复触发副作用。
-   - **正交 OS 系统服务完整保留**：`Schedule`、`Synced Home`、`Managed MCP & Secret Vault`、`Browser Sidecar`、`Worktree + octoii-sandbox`、`Peer Mesh`（`octoii-tunnel` E2EE QUIC）。
+4. **极简微内核（Ring 0 三对象 × 10 原语 + Ring 3 用户态服务）**
+   - **Ring 0 只有 3 个不可再分的内核对象**：`Node`（机器 / E2EE Mesh / Vault / 同步）、`Session`（持久化上下文 / Workspace）、`Proc`（活体 PTY / Sandbox+Worktree / 持久输入队列 / 4 状态机），配 2 条贯穿机制：**无状态 `Capability Token`（超界即 `EPERM`）** + **唯一 `Event Stream`（NDJSON 事件流，含极薄 `Attention` 人工介入）**。
+   - **拆解重型 `Gate`**：交互式 PTY（Claude / Codex / `octoii agent`）直接在终端内提问并置为 `blocked`，不再维护三套重型审批状态机；静态硬边界归 `Capability + Budget`，无界面后台人工确认归极薄 `Attention`（`Confirm | Input | Secret`）。
+   - **逻辑微内核、单二进制部署**：`Schedule`、`Synced Home`、`Managed MCP & Secret Vault`、`CodeMode` 在代码边界上作为 Ring 3 服务通过 10 个原语与微内核解耦，但编译在同一 `octoii-daemon` 二进制中降低运维成本；`octoii agent`、外部 CLI、`Browser Sidecar` 与外部 MCP 作为独立隔离进程运行。
+   - **严格单职责**：编排走极简 `octoii` CLI（`spawn / send [--steer|--wait] / wait / read / events / attach / sync / stop`）；**`CodeMode` 专治外部/MCP 工具数量爆炸**；**`Durable`** 贯穿进程、编排/队列、状态与记忆三层。
 
 ---
 
@@ -40,38 +40,56 @@ flowchart TB
     end
 
     subgraph FFI["Layer 3 · 极简跨端边界"]
-        U["crates/octoii-ffi (UniFFI · 4 对象)<br/>OverviewStore · TerminalChannel · ActionGate · CommandSurface"]
+        U["crates/octoii-ffi (UniFFI · 4 对象)<br/>OverviewStore · TerminalChannel · ActionAttention · CommandSurface"]
         HOST["crates/octoii-host (瘦身后)<br/>直吐 TerminalByteStream · 零 vt100 · 零 timeline/diff"]
         KIT --> U --> HOST
     end
 
-    subgraph Daemon["Layer 2 · Durable Agent OS 内核 (octoii-daemon)"]
-        TERM["octoii-term (libghostty-vt 1.0)<br/>独立 holder 保活 · 原始字节流 · 4 状态机 (OSC 7501 + ScreenManifest)"]
-        CLI["octoii CLI / UDS 控制面<br/>spawn · send [--steer|--wait] · wait · read · send-keys · stop"]
-        CM["CodeMode (octoii-script)<br/>外部/MCP 工具爆炸治理 (search_tools + execute + Journal)"]
-        SVC["正交 OS 服务<br/>Durable 投递队列(跨Session异步) · Worktree+Sandbox · PeerMesh(E2EE) · Gate · Schedule · SyncedHome · Managed MCP"]
-        STORE["octoii-storage + siphon-sdk<br/>E2EE 持久日志 · Durable 检查点 · 会话与上下文存储"]
-        HOST <-->|"E2EE QUIC / UDS"| TERM
-        HOST <-->|"RPC"| SVC
-        CLI --> TERM
-        CLI --> SVC
-        CM --> SVC
-        SVC --> STORE
+    subgraph Daemon["Layer 2 · 逻辑微内核与单二进制宿主 (octoii-daemon)"]
+        K["Ring 0 微内核 (3 对象 · 10 原语)<br/>Node(Mesh/Sync/Vault) · Session · Proc(octoii-term/Sandbox/Worktree/Queue)<br/>+ Capability Token(EPERM) + Event Stream(4-State/Attention)"]
+        CLI["octoii CLI / UDS 控制面<br/>spawn · send [--steer|--wait] · wait · read · events · attach · sync · stop"]
+        R3["Ring 3 内置用户态服务 (通过 10 原语解耦)<br/>CodeMode(工具爆炸治理) · Schedule · Managed MCP(Secret 代注/Browser) · 文本文件同步"]
+        STORE["octoii-storage + siphon-sdk<br/>E2EE 持久日志 · Durable 检查点 · 会话与队列存储"]
+        HOST <-->|"E2EE QUIC / UDS"| K
+        CLI --> K
+        R3 --> K
+        K --> STORE
     end
 
-    subgraph Procs["Layer 1 · 100% 同构的 PTY 进程 (全部运行在 octoii-term)"]
-        B["octoii agent (内置 Rust TUI · octoii-ai)<br/>原生 OSC 7501 · 经 daemon 代理密钥/MCP/存储"]
+    subgraph Procs["Layer 1 · 100% 同构的 Ring 3 PTY 进程 (全部运行在 octoii-term)"]
+        B["octoii agent (内置 Rust TUI · octoii-ai)<br/>原生 OSC 7501 · 经内核代理密钥/MCP/存储"]
         EXT["外部 CLI Agent (Claude Code / Codex / OpenCode)<br/>声明式 AgentProfile + SKILL.md · 零阻塞 Hook"]
         SH["普通 Shell / 构建测试命令"]
-        TERM --- B
-        TERM --- EXT
-        TERM --- SH
+        K --- B
+        K --- EXT
+        K --- SH
     end
 ```
 
 ---
 
-## 2. 核心抽象与职责边界（单职责铁律）
+## 2. 微内核分层与核心抽象（Ring 0 × Ring 3）
+
+### 2.0 微内核边界：3 对象 + 2 机制 + 10 原语（从 51 个 Syscall 收敛）
+
+遵循 L4 微内核原则——**只有搬出内核就无法保证安全、隔离或身份不可伪造的能力，才留在 Ring 0**。整套内核从历史累积的 51 个冗余 Syscall 收敛为 **3 个核心对象** 与 **10 个正交操作**：
+
+- **3 个不可再分对象**：
+  1. **`Node`**：本机与配对的 E2EE 远端机器（`octoii-tunnel` Peer Mesh + 跨节点同步 + OS Keychain 密钥 Vault）；
+  2. **`Session`**：跨进程生命周期的持久容器（绑定 Workspace、加密历史、持久化队列、Worktree 产出）；
+  3. **`Proc`**：唯一活体执行对象（`octoii-term` PTY 字节流 + `Sandbox/Worktree` 挂载隔离 + 持久输入队列 + 4 状态 `Activity`）。
+- **2 条贯穿机制（取代重型 `Gate`）**：
+  - **`Capability Token`（静态硬边界）**：每个进程持有不可伪造的能力位图与 `ProcBudget`；越权直接返回 `EPERM`，零弹窗状态机；
+  - **`Event Stream` + 极薄 `Attention`**：统一 NDJSON 事件流承载状态变化、退出、队列与无界面后台的通用人工请求 `Attention { id, proc, kind: Confirm | Input | Secret, summary, choices }`；交互式 PTY 直接在终端内提问并标为 `blocked`。
+
+| 归属 | 10 个核心微内核操作 | 取代的冗余旧接口 |
+|---|---|---|
+| **`node` (2)** | `node.pair` · `node.sync`（CLI：`octoii sync`，统一同步跨机文本目录与加密 Session 状态） | 取代分散的 `Peer` / `SyncedHome` / `HostStatus` |
+| **`session` (1)** | `session.open / list` | 收敛 Session 生命周期管理 |
+| **`proc` (5)** | `proc.spawn` · `proc.send` · `proc.attach` · `proc.read` · `proc.stop` | 取代 4 套 Spawn + 4 套 Send/Mailbox + 4 套 Stop + 3 套 Read |
+| **横切 (2)** | `events.watch` · `attention.reply` + 受控出口 `tool.call` | 取代三套重型 `Gate` 审批状态机，统一事件流与受控 MCP/CodeMode/Browser 代理 |
+
+> **工程部署策略**：代码与 Crate 边界严格执行 Ring 0 / Ring 3 隔离（Ring 3 模块只能经 10 原语与内核交互），但 `Schedule`、`Managed MCP`、`CodeMode` 与文本同步编译在单二进制 `octoii-daemon` 中避免多守护进程运维复杂度；所有 Agent、`octoii-term` holder、`Browser Sidecar` 与外部 MCP 作为独立隔离进程运行。
 
 ### 2.1 唯一进程模型：`PTY Proc` + 4 状态机
 
@@ -90,12 +108,13 @@ flowchart TB
 | 命令 | 语义 |
 |---|---|
 | `octoii spawn` | 按声明式 `AgentProfile`（`builtin` / `claude` / `codex` / `opencode` / `shell`）派生 PTY 进程；支持 `--model`、`--effort low\|medium\|high\|max`、`--access read-only\|ask\|auto\|full`、`--worktree`、`--host <peer>`、`--no-focus`、`--oneshot`、`--resume` |
-| `octoii send <target> "<text>" [--steer] [--wait]` | 将带署名（`[from: <sender>] <text>`）的消息写入目标 Proc/Session 的持久化队列（经 `Gate::assert_message_route` 鉴权）；默认**异步入队**，加 `--steer` 支持运行中实时插队纠偏，加 `--wait` 则事件阻塞至目标完成本轮回到 `idle/done` |
+| `octoii send <target> "<text>" [--steer] [--wait]` | 将带署名（`[from: <sender>] <text>`）的消息写入目标 Proc/Session 的持久化队列（经 `Capability` 鉴权）；默认**异步入队**，加 `--steer` 支持运行中实时插队纠偏，加 `--wait` 则事件阻塞至目标完成本轮回到 `idle/done` |
 | `octoii wait <target> --until idle\|blocked\|done` | 事件驱动阻塞等待目标状态迁移（零轮询、零 token 浪费） |
 | `octoii read <target> [--lines N \| --diff]` | 读取 `libghostty-vt` 屏幕/历史文本或该 Proc 对应 Worktree 的变更 Diff |
 | `octoii send-keys <target> ...` | 向目标发送原始按键/控制序列（例如人工接管确认或纠偏） |
-| `octoii events [--filter ...]` | 输出统一 NDJSON 状态事件流（`proc.activity` / `proc.exited` / `gate.requested` / `queue.enqueued`）；`octoii wait` 即其消费者，外部脚本/Webhook 无需插件 Hook 即可订阅 |
+| `octoii events [--filter ...]` | 输出统一 NDJSON 状态事件流（`proc.activity` / `proc.exited` / `attention.requested` / `queue.enqueued`）；`octoii wait` 即其消费者，外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii attach <target>` | 在任意本地/SSH 终端附着 PTY，与 `OctoiiMac`/`OctoiiIOS` 走同一套 `TerminalByteStream` + `Observer`/`Controller` 协议 |
+| `octoii sync` | 触发/查看跨节点同步（对应内核 `node.sync`，同步 `MEMORY.md`/`skills`/`agents`/`octoii.jsonc` 与加密 Session 状态） |
 | `octoii stop <target> [--cascade]` | 按 Profile 的 `StopMode`（标准信号语义）优雅停止或级联终止子树 |
 
 **队列投递规则（极简三态，零接收端心智负担）**：
@@ -162,7 +181,7 @@ flowchart TB
 1. **统一 NDJSON 事件流（`octoii events --json`）**：所有状态变更（进程活动、退出、审批请求、队列入队）统一输出为可管道订阅的 NDJSON 流，不另造私有插件 Event Hook 框架。
 2. **管道友好与标准退出码**：核心 CLI 命令支持 `stdin` 管道喂入（如 `git diff | octoii send reviewer --wait`、`octoii read worker --diff | octoii send lead`）、`--json` 结构化输出与标准退出码（`0` 成功、`1` 失败、`2` 拒绝/超时、`130` 中断）。
 3. **人类意图 vs 运行时状态严格分离**：人读/改的声明（`octoii.jsonc`、`agents/*.md`、`skills/*.md`、`MEMORY.md`）全部是 `Synced Home` 纯文本文件；密钥、身份私钥、Durable `CodeModeJournal`、持久化投递队列与审计日志全部留在 `Keychain` + `octoii-storage`。
-4. **用户态能力进程化**：内核 RPC 只保留极少数正交微内核原语（`Proc/PTY`、`Session/Queue`、`Gate`、`Host/Mesh`、`Storage/SyncedHome`）；Git 合并/PR、代码搜索、Lint、浏览器自动化与第三方 SaaS 留在用户态进程/MCP/CLI，绝不把业务客户端写进内核。
+4. **用户态能力进程化**：微内核只保留 3 对象（`Node` / `Session` / `Proc`）与 10 个核心操作；Git 合并/PR、代码搜索、Lint、浏览器自动化与第三方 SaaS 留在用户态进程/MCP/CLI，绝不把业务客户端写进内核。
 5. **挂载即隔离**：带 `--worktree` 派生的 PTY 进程，其 `$PWD` 与 `octoii-sandbox` 可写根目录物理锁定为独立 Worktree（主工作树不可写），不依赖提示词自觉。
 6. **客户端平等化**：纯终端 `octoii attach` 与原生 `OctoiiMac` / `OctoiiIOS` 走同一套 `TerminalByteStream` 与 `Observer`/`Controller` 仲裁协议。
 
@@ -182,12 +201,12 @@ flowchart TB
 
 所有原生壳（`OctoiiMac`、`OctoiiIOS` 及未来非 Apple 端）只通过 UniFFI 访问 4 个对象：
 
-1. **`OverviewStore`**：订阅 Host / Workspace / Session / Proc 树、4 状态灯（`idle/working/blocked/done`）、未决 `Gate` 票据计数与连接状态。
+1. **`OverviewStore`**：订阅 `Node` / Workspace / `Session` / `Proc` 树、4 状态灯（`idle/working/blocked/done`）、未决 `Attention` 计数与连接状态。
 2. **`TerminalChannel`**：
    - `subscribe_bytes(listener)` → 原生回调 `on_attach(cols, rows, ansi)` / `on_data(bytes)` / `on_metadata(meta)` / `on_resync()`（零拷贝直喂 `GhosttyKit`）；
    - `acquire_control()` / `release_control()` / `send_keys(keys)` / `send_raw(bytes)` / `resize(cols, rows)` / `read_history(before_line, limit)`。
-3. **`ActionGate`**：读取与裁决 `Approval` / `Question` / `Secret` 票据（含 `review_digest` 校验）。
-4. **`CommandSurface`**：`create_session`、`spawn_proc`、`prompt_proc`、`stop_proc`、`pair_host`、`settings`、`synced_home`。
+3. **`ActionAttention`**：读取与回复无界面后台任务触发的 `Attention` 请求（`Confirm` / `Input` / `Secret`）。
+4. **`CommandSurface`**：`open_session`、`spawn_proc`、`send_proc`、`stop_proc`、`pair_node`、`sync_node`、`settings`。
 
 > **分层铁律**：Rust 内核与 `octoii-ffi` **零 UI 概念**（无 Theme、布局、分屏、Markdown 块）；原生端壳 **零 OS 状态机逻辑**（不管重连退避、E2EE、权限校验与持久化）。
 
@@ -229,10 +248,10 @@ apps/apple/
 
 ## 6. 分阶段落地路线与门禁
 
-- **Phase 1 · Rust 内核收口与 5 原语闭环（纯 Rust，全自动化单测护航）**
+- **Phase 1 · 微内核收口与 10 原语闭环（纯 Rust，全自动化单测护航）**
   1. `octoii-host` 新增 `TerminalByteStream`，剥离 `vt100`/`vte`/`timeline`/`diff`；
-  2. `octoii-daemon` 扩展现有 `AgentProfile`（补 `SteerMode` / `effort` / CLI 参数映射 / `ScreenManifest`）、将 `Mailbox` 简化为持久化 PTY 投递队列（署名入队 + 空闲自动出队 + 可选 `--steer`）、放开 PTY Agent `Worktree + octoii-sandbox` 隔离与 `ProviderBinding` `--session-id/--resume`、`Schedule` 对齐 `spawn`/`send`、退役 `acp`/`direct` harness；
-  3. `apps/octoii-cli` 落地 `octoii agent`（基于 `octoii-ai` 的 PTY TUI + `OSC 7501` + daemon 代理密钥/MCP/存储）与 `spawn/send/wait/read/send-keys/stop` 编排命令；
+  2. `octoii-daemon` 按 Ring 0 / Ring 3 收口：扩展 `AgentProfile`（`SteerMode` / `effort` / 参数映射 / `ScreenManifest`）、将重型 `Gate` 拆为无状态 `Capability` + 极薄 `Attention`、将 `Mailbox` 简化为持久化 PTY 投递队列（署名入队 + 空闲自动出队 + 可选 `--steer`）、放开 PTY Agent `Worktree + octoii-sandbox` 隔离与 `ProviderBinding` 续跑、`Schedule` 对齐 `spawn`/`send`、退役 `acp`/`direct` harness，并按 10 原语逐步收敛 `Syscall`（含 `node.sync` 与 `events.watch`）；
+  3. `apps/octoii-cli` 落地 `octoii agent`（基于 `octoii-ai` 的 PTY TUI + `OSC 7501` + daemon 代理密钥/MCP/存储）与 `spawn / send / wait / read / events / attach / sync / stop` 管道友好 CLI；
   4. 新增 `crates/octoii-ffi`（4 对象 UniFFI 导出），更新 `docs/ARCHITECTURE.md` 与 `tools/check_layers.py`，验证 `cargo check --target aarch64-apple-ios` 与全仓测试绿通。
 
 - **Phase 2 · `GhosttyKit.xcframework` + `OctoiiKit` 端到端垂直切片**
