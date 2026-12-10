@@ -22,7 +22,7 @@
 
 | 命令 | 映射 Ring 0 原语 | 语义与管道约定 |
 |---|---|---|
-| `octoii spawn` | `proc.spawn` | 零配置直跑（`-- <cmd>`）或按 `Runtime × Role` 派生 PTY 进程；支持 `--runtime`、`--role`、`--model`、`--effort`、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`（用户态语法糖）、`--node`、`--oneshot`、`--resume` |
+| `octoii spawn` | `proc.spawn` | 零配置直跑（`-- <cmd>`）或按 `Runtime × Role` 派生 PTY 进程；支持 `--runtime`、`--role`、`--tier fast\|balanced\|reasoning`、`--model`、`--effort`、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`（用户态语法糖）、`--node`、`--oneshot`、`--resume`、`--dry-run` |
 | `octoii send <target> [text]` | `proc.send` | 向目标 `Proc` 或其他 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
 | `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|blocked\|done\|exit`），零轮询 |
 | `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token） |
@@ -36,6 +36,7 @@
 | `octoii node <pair\|ls\|revoke>` | `node.pair` | 管理 E2EE 远端节点（及 `ssh://` 主机别名） |
 | `octoii ask <ls\|reply>` | `ask.reply` | 查看并回复无界面后台任务发出的 `AskRequest`（`Confirm / Text / Secret`） |
 | `octoii skill <setup\|status>` | 纯用户态配置 | 为外部 Agent 显式安装/体检标准 `SKILL.md` 与非阻塞位置提示（详见 §4.1） |
+| `octoii runtime ls` / `octoii role ls` | 纯用户态诊断 | 列出所有可用 `Runtime`（来源 + 二进制探测）与 `Role`（来源 + 生效权限摘要） |
 | `octoii agent` | `proc.spawn` / `vault.proxy` | 启动内置一等 PTY TUI Agent（详见 §6） |
 
 ### 1.2 Unix 管道与标准退出码契约
@@ -74,17 +75,24 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 # 示例：runtimes/<name>.toml（所有字段均可选；未配置的命令直接 `-- <cmd>` 零配置直跑）
 cmd = ["<cli-bin>"]
 model = ["--model", "{model}"]
+strip_provider_prefix = true           # 可选：为不接受 provider/ 前缀的 CLI 自动剥离前缀
 effort = ["--effort", "{effort}"]
 resume = ["--resume", "{session_id}"]
-prompt = ["--append-system-prompt", "{prompt}"]
-steer = "inline"          # inline | interrupt | queue
-stop = "interrupt"        # interrupt | terminate
+prompt = ["--append-system-prompt-file", "{prompt_file}"]
+steer = "inline"                       # inline | interrupt | queue
+stop = "interrupt"                     # interrupt | terminate
+
+[tiers]                                # 抽象能力档位映射，实现 Role 100% 跨 Runtime 复用
+fast      = "<fast-model>"
+balanced  = "<balanced-model>"
+reasoning = "<reasoning-model>"
 
 [access]
 read_only = ["..."]
 auto = ["..."]
 full = ["..."]
 ```
+- **零 Shell 注入**：参数组装一律产出精确 `Vec<String>` `argv`（绝不经过 `/bin/sh`）；未赋值的可选槽位整段省略；支持标量槽位、`{prompt_file}`（`0700` 临时文件，进程退出自动清理）与 `[env]` 环境变量槽位。
 - 可选附带 `screen_manifest`：仅作尚未支持 `OSC 7501` 的老 CLI 的状态兜底规则。
 
 ### 3.2 `Role`（纯业务角色：`agents/<name>.md`）
@@ -92,15 +100,20 @@ full = ["..."]
 
 ```markdown
 ---
-access: read-only
+tier: reasoning        # 推荐写抽象档位（fast | balanced | reasoning），跨 Runtime 零报错复用
 effort: high
+access: read-only
 skills: [code-review, security]
 ---
 你是严格的安全与架构审阅者，只基于 diff 指出可验证的问题。
 ```
 - **四层覆盖优先级**：`workspace (.octoii/agents/)` > `local` > `synced` > `内置预设`；
 - **结构级安全**：仓库级 `.octoii/agents/` 因 Schema 无 `cmd` 字段而从根源杜绝 RCE，且权限/预算策略只能收窄、绝不可放大；
-- **正交组合**：`octoii spawn --runtime <r> --role reviewer`（配置默认 `runtime` 后日常可直接 `octoii spawn --role reviewer`）。
+- **正交组合与确定性合并法则**：
+  - **偏好类**（`runtime` / `tier` / `model` / `effort`）：越具体越覆盖（`CLI 参数 > Role > Runtime 默认`，其中具体 `--model` 优先于 `tier`）；
+  - **知识类**（`skills` / `prompt`）：顺序追加（冻结 `MEMORY.md` → `Role` 正文 → `Skill` 渐进式摘要）；
+  - **安全边界类**（`access` / `FsScope` / `budget` / `Caps`）：严格**单调取交集**（子进程永远受 `min(parent, role, cli)` 约束）；
+  - 支持 `octoii spawn --dry-run` 直接预览合并后的最终 `argv`、`FsScope`、`AccessMode` 与 `Budget`。
 
 ---
 

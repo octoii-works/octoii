@@ -72,14 +72,16 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 - **开放终端协议与 4 状态观测（适用于 `io: Pty`）**：
   - 生命周期态：`Starting | Running | Exited { code } | Lost`；
   - 运行中 4 状态：`Idle | Working { progress } | Blocked { kind: Permission | Question | Auth, summary } | Done | Error`；
-  - **开放终端协议全量支持**：
-    - **`OSC 7501`（Program Status Protocol）**：主状态通道（含 `state`、`kind`、`progress`、`message`）；
-    - **`OSC 7577`（Signed Program Resume Protocol）**：程序自报崩溃/重启恢复契约，冷重启恢复时严格重新施加原 `FsScope`、`Capability Token` 与签名校验（防止借重启提权）；
-    - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 提示符与命令起止/退出码边界；
-    - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**；
-    - **`DEC Mode 2026`（Synchronized Output 原子帧同步）**、**`DEC Mode 2031`（系统深浅色切换通知）**、**`DEC Mode 2004`（Bracketed Paste 安全多行粘贴/注入）**；
-    - **`OSC 8`（原生超链接）**、**`OSC 66`（文本缩放与精确宽度）**、**增强键盘协议（`CSI u`）** 与 **终端内联图形协议（`APC`）** 原样透传至客户端；
-    - **`OSC 52`（跨机剪贴板安全过滤）**：仅允许当前活跃 `Controller` 视图受限写入（带长度上限），**默认严禁远端进程读取本机剪贴板**；
+  - **开放终端协议四分桶处理矩阵（服务端无头多路复用铁律）**：
+    - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`DEC Mode 2031`（深浅色切换通知）。服务端缓存最近活跃 `Controller` 上报的主题色（无端时使用默认暗色），确保无头后台进程零超时启动、多端并发绝不产生重复回包错乱。
+    - **B. 状态投影类（解析校验 + 持久检查点 + 发射事件）**：
+      - **`OSC 7501`（Program Status Protocol）**：完整支持 `state`（`idle|working|blocked|done|error|clear`）、`kind`（`permission|question|auth`）、`progress`（`0..=100`）、`app`、Base64 `msg`/`title` 及最多 8 层/128 字节的层级子任务 **`id`**；
+      - **`OSC 7577`（Signed Program Resume Protocol）**：服务端初始化 PTY 时注入每进程随机密钥 **`OSC7577_TOKEN`**，严格校验序列末尾 **`mac`**（防日志投毒 RCE），冷重启恢复时必须重新施加原 `FsScope` 与 `Capability Token`；
+      - **`OSC 3008`（层次上下文协议）**：解析 `type=shell|command|container|elevate|remote` 嵌套栈、`user` 与 `cmdline`；
+      - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 边界及 `133;C` 的 `cmdline` / `cmdline_url`；
+      - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**。
+    - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许当前活跃 `Controller` 视图受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
+    - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 仅追踪重连检查点必需的模式位。
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
 ---
