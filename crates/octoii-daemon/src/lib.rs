@@ -9,8 +9,6 @@ mod config;
 mod error;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod exec;
-#[cfg(all(feature = "harnesses", any(target_os = "macos", target_os = "linux")))]
-mod harness;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_publication;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

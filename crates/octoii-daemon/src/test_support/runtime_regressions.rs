@@ -870,8 +870,6 @@ pub(crate) async fn admit_builtin(runtime: &ProcManager, session: SessionId) -> 
     let mut state = ExecContext::clone(&runtime.state);
     let launch = drivers::prepare(
         None,
-        #[cfg(feature = "harnesses")]
-        &state.profile_root,
         &CallerPrincipal::human_root(),
         &builtin(),
         None,

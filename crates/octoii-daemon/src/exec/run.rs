@@ -300,8 +300,6 @@ impl ExecContext {
                 fresh,
                 attachments,
                 cancel: signal,
-                #[cfg(feature = "harnesses")]
-                interactions: super::interactions::TurnInteractions::new(self, instance),
             },
             tool_gateway,
             approval,

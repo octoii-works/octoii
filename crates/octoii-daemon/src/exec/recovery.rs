@@ -268,8 +268,6 @@ impl ExecContext {
         self.ensure_session_writer(record.session_id)?;
         let launch = drivers::prepare(
             self.models.as_ref(),
-            #[cfg(feature = "harnesses")]
-            &self.profile_root,
             &CallerPrincipal::human_root(),
             &request,
             preferences.default_model,
@@ -287,8 +285,6 @@ impl ExecContext {
                 },
                 drivers::Continuation::default(),
                 context,
-                #[cfg(feature = "harnesses")]
-                None,
             ),
         );
         Ok(())

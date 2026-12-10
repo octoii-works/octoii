@@ -6,15 +6,6 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii always-on headless execution node and RemoteExec host."
 
-[features]
-harnesses = [
-    "dep:agent-client-protocol",
-    "dep:tokio-util",
-    "dep:octoii-harness-core",
-    "dep:octoii-harness-codex",
-    "dep:octoii-harness-claude",
-]
-
 [dependencies]
 blake3.workspace = true
 bytes.workspace = true
@@ -61,12 +52,7 @@ url = "=2.5.9"
 zeroize = "1"
 
 [target.'cfg(unix)'.dependencies]
-agent-client-protocol = { version = "=5.6.1", features = ["unstable_protocol_v2"], optional = true }
-tokio-util = { version = "0.7", features = ["compat"], optional = true }
 nix = { version = "0.31", features = ["fs", "user"] }
-octoii-harness-core = { workspace = true, optional = true }
-octoii-harness-codex = { workspace = true, optional = true }
-octoii-harness-claude = { workspace = true, optional = true }
 
 [dev-dependencies]
 http = "1"

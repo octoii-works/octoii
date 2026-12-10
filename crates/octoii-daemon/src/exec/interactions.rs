@@ -16,14 +16,14 @@ pub(super) struct Pending {
     answer: oneshot::Sender<InteractionReply>,
 }
 
-#[cfg(any(feature = "harnesses", test))]
+#[cfg(test)]
 pub(super) struct Prompt {
     prompts: Interactions,
     id: String,
     answer: oneshot::Receiver<InteractionReply>,
 }
 
-#[cfg(any(feature = "harnesses", test))]
+#[cfg(test)]
 impl Prompt {
     fn open(prompts: &Interactions, target: ProcInstance, kind: InteractionKind) -> Result<Self> {
         let id = octoii_core::DispatchId(rand::random()).to_string();
@@ -60,7 +60,7 @@ impl Prompt {
     }
 }
 
-#[cfg(any(feature = "harnesses", test))]
+#[cfg(test)]
 impl Drop for Prompt {
     fn drop(&mut self) {
         self.prompts.remove(&self.id);
@@ -139,13 +139,13 @@ impl ProcManager {
     }
 }
 
-#[cfg(any(feature = "harnesses", test))]
+#[cfg(test)]
 pub(super) struct TurnInteractions {
     state: std::rc::Weak<super::ExecFields>,
     target: ProcInstance,
 }
 
-#[cfg(any(feature = "harnesses", test))]
+#[cfg(test)]
 impl TurnInteractions {
     pub(super) fn new(state: &super::ExecContext, target: ProcInstance) -> Self {
         Self {

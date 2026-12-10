@@ -10,12 +10,8 @@ members = [
     "crates/octoii-storage",
     "crates/octoii-client",
     "crates/octoii-runtime",
-    "crates/octoii-host",
     "crates/octoii-daemon",
     "apps/octoii-cli",
-    "crates/octoii-ui",
-    "apps/octoii-desktop",
-    "apps/octoii-ios",
 ]
 
 [workspace.package]
@@ -28,11 +24,6 @@ license = "MIT OR Apache-2.0"
 
 # Model vocabulary, catalogue and provider drivers
 octoii-ai = "0.0.2"
-
-# Public provider adapters for opt-in daemon hosts
-octoii-harness-core = "0.0.2"
-octoii-harness-codex = "0.0.2"
-octoii-harness-claude = "0.0.2"
 
 # Key-addressed peer transport
 octoii-e2ee = { version = "0.0.2", default-features = false }
@@ -48,20 +39,6 @@ octoii-storage = { path = "crates/octoii-storage" }
 octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
-
-octoii-host = { path = "crates/octoii-host" }
-octoii-ui = { path = "crates/octoii-ui" }
-
-# Native UI engine. Portable modules are enabled explicitly by the launchers.
-octara = "=0.8.1"
-octara-ui = "=0.8.1"
-octara-headless = "=0.8.1"
-octara-native = "=0.8.1"
-octara-markdown = "=0.8.1"
-octara-tui = "=0.8.1"
-octara-modules = { version = "=0.8.1", default-features = false }
-octara-inspect = "=0.8.1"
-octara-host-native = "=0.8.1"
 
 # Pure-Rust ecosystem crates
 blake3 = { version = "1.8", features = ["pure"] }

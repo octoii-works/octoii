@@ -1,9 +1,5 @@
 use crate::error::DaemonError;
-#[cfg(feature = "harnesses")]
-mod acp;
 mod builtin;
-#[cfg(feature = "harnesses")]
-mod direct;
 pub(crate) mod profiles;
 pub(crate) mod pty;
 mod remote_origin;
@@ -12,8 +8,6 @@ mod remote_stop;
 pub(crate) mod remote_terminal;
 pub(crate) mod terminal;
 pub use pty::run_term_holder_entry;
-#[cfg(feature = "harnesses")]
-use std::path::Path;
 use std::{sync::Arc, time::Duration};
 
 use octoii_core::{
@@ -24,14 +18,6 @@ use octoii_core::{
 use tokio::{sync::watch, task::JoinHandle};
 
 use octoii_ai::models::Models;
-
-#[cfg(feature = "harnesses")]
-mod acp_stdio;
-#[cfg(feature = "harnesses")]
-use {
-    self::acp::AcpSession,
-    self::direct::{DirectAccount, DirectSession},
-};
 
 use self::builtin::BuiltinSession;
 use crate::{
@@ -47,34 +33,6 @@ type Result<T> = std::result::Result<T, DaemonError>;
 const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 const RUN_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) const MAX_RUN_BYTES: usize = 512 * 1024;
-#[cfg(feature = "harnesses")]
-fn reported_command_output(output: &serde_json::Value) -> Option<String> {
-    let text = output
-        .as_str()
-        .or_else(|| output["aggregatedOutput"].as_str())
-        .or_else(|| output["output"].as_str())
-        .or_else(|| output["stdout"].as_str());
-    if let Some(text) = text {
-        return Some(octoii_core::command_output_tail(text).to_owned());
-    }
-    // Some harnesses return a list of text blocks. Keep only the rolling tail.
-    let mut tail = None;
-    for text in output
-        .as_array()?
-        .iter()
-        .filter(|block| block["type"] == "text")
-        .filter_map(|block| block["text"].as_str())
-    {
-        let text = octoii_core::command_output_tail(text);
-        let mut joined: String = tail.take().unwrap_or_default();
-        if !joined.is_empty() {
-            joined.push('\n');
-        }
-        joined.push_str(text);
-        tail = Some(octoii_core::command_output_tail(&joined).to_owned());
-    }
-    tail
-}
 
 pub(crate) const MAX_PROMPT_BYTES: usize = 128 * 1024;
 
@@ -86,79 +44,29 @@ pub(crate) enum Launch {
         role_model: Option<String>,
         stored_key: Option<octoii_protocol::settings::ProviderKey>,
     },
-    #[cfg(feature = "harnesses")]
-    Acp,
-    #[cfg(feature = "harnesses")]
-    Direct(DirectAccount),
 }
 
 impl Launch {
     pub(crate) fn initial_caps(&self) -> DriverCaps {
         match self {
             Self::Builtin { .. } => BuiltinSession::caps(),
-            #[cfg(feature = "harnesses")]
-            Self::Acp | Self::Direct(_) => DriverCaps::default(),
         }
     }
 }
 
 pub(crate) fn supports(driver: &DriverKind) -> bool {
-    match driver {
-        DriverKind::Builtin => true,
-        #[cfg(feature = "harnesses")]
-        DriverKind::Acp { .. } | DriverKind::Direct { .. } => true,
-        _ => false,
-    }
+    matches!(driver, DriverKind::Builtin)
 }
 
 pub(crate) fn settings_providers(
     root: &std::path::Path,
 ) -> Vec<octoii_protocol::settings::ProviderSettings> {
-    use {octoii_core::DirectProvider, octoii_protocol::settings::ProviderSettings};
-
-    let labels = [
-        (DirectProvider::Codex, "codex", "Codex Direct"),
-        (DirectProvider::Claude, "claude", "Claude Direct"),
-    ];
-    let mut providers: Vec<_> = labels
-        .into_iter()
-        .map(|(_provider, id, label)| {
-            #[cfg(feature = "harnesses")]
-            let detail = match crate::harness::registered_direct_accounts(root, _provider) {
-                Some(0) => "No private account registered".into(),
-                Some(count) => format!("{count} private account registration(s)"),
-                None => "Could not read account registrations".into(),
-            };
-            #[cfg(not(feature = "harnesses"))]
-            let detail = "Direct driver is unavailable in this build".into();
-            ProviderSettings {
-                id: id.into(),
-                label: label.into(),
-                detail,
-                key_configured: None,
-                can_check: false,
-            }
-        })
-        .collect();
-    providers.push(ProviderSettings {
-        id: "acp".into(),
-        label: "ACP (stdio)".into(),
-        detail: if cfg!(feature = "harnesses") {
-            "Available for an explicitly configured executable"
-        } else {
-            "ACP is unavailable in this build"
-        }
-        .into(),
-        key_configured: None,
-        can_check: false,
-    });
     let _ = root;
-    providers
+    Vec::new()
 }
 
 pub(crate) fn prepare(
     models: Option<&(Arc<Models>, String)>,
-    #[cfg(feature = "harnesses")] root: &Path,
     principal: &CallerPrincipal,
     request: &SpawnRequest,
     default_model: Option<String>,
@@ -213,24 +121,6 @@ pub(crate) fn prepare(
                 stored_key,
             })
         }
-        #[cfg(feature = "harnesses")]
-        (DriverKind::Acp { extension_id }, AccountSource::Default)
-            if extension_id == "stdio" && Path::new(&request.program).is_absolute() =>
-        {
-            Ok(Launch::Acp)
-        }
-        #[cfg(feature = "harnesses")]
-        (DriverKind::Direct { provider }, AccountSource::Isolated(account))
-            if request.program.is_empty() && request.args.is_empty() =>
-        {
-            Ok(Launch::Direct(DirectAccount::load(
-                root,
-                *provider,
-                account,
-                role_model,
-                default_model.as_deref(),
-            )?))
-        }
         _ => {
             Err(GateError::InvalidRequest("invalid structured executable or account".into()).into())
         }
@@ -245,8 +135,6 @@ pub(crate) struct Turn {
     tools: ToolGateway,
     live: Publisher,
     cancel: Option<watch::Receiver<bool>>,
-    #[cfg(feature = "harnesses")]
-    interactions: super::interactions::TurnInteractions,
 }
 
 pub(crate) struct Session {
@@ -257,8 +145,6 @@ pub(crate) struct Session {
     pub(super) handoff: Option<String>,
     pub(super) first_turn: bool,
     role_prompt: Option<String>,
-    #[cfg(feature = "harnesses")]
-    restart: Option<Box<(Launch, StructuredLaunch)>>,
 }
 
 impl Session {
@@ -268,56 +154,11 @@ impl Session {
 
     async fn fresh(mut self) -> Result<Self> {
         self.handoff = None;
-        #[cfg(feature = "harnesses")]
-        if let Some(restart) = self.restart.take() {
-            let (launch, spec) = *restart;
-            let previous = if matches!(launch, Launch::Direct(_)) {
-                self.native_session_id.take()
-            } else {
-                None
-            };
-            let (session, _) = launch.spawn(spec).await?;
-            if previous.is_some() && previous == session.native_session_id {
-                return Err(GateError::Unsupported(
-                    "provider returned the previous session during a fresh reset".into(),
-                )
-                .into());
-            }
-            drop(self);
-            return Ok(session);
-        }
         Ok(self)
     }
 }
 
 impl StructuredSurface for BuiltinSession {
-    type Turn = Turn;
-
-    fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
-        Box::pin(self.run_turn(turn))
-    }
-}
-
-#[cfg(feature = "harnesses")]
-impl StructuredSurface for AcpSession {
-    type Turn = Turn;
-
-    fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
-        Box::pin(async move {
-            self.run_entries(turn.id, Some(turn.dispatch), turn.prompt, |delta| {
-                turn.live.emit(Some(delta))
-            })
-            .await
-        })
-    }
-
-    fn is_closed(&self) -> bool {
-        AcpSession::is_closed(self)
-    }
-}
-
-#[cfg(feature = "harnesses")]
-impl StructuredSurface for DirectSession {
     type Turn = Turn;
 
     fn run(&mut self, turn: Turn) -> ProcFuture<'_, FinishedRun> {
@@ -370,8 +211,6 @@ pub(super) struct RunInput {
     pub(super) fresh: bool,
     pub(super) attachments: Option<Arc<RunAttachments>>,
     pub(super) cancel: Option<watch::Receiver<bool>>,
-    #[cfg(feature = "harnesses")]
-    pub(super) interactions: super::interactions::TurnInteractions,
 }
 
 pub(super) fn start_run(
@@ -440,8 +279,6 @@ pub(super) fn start_run(
                 tools,
                 live,
                 cancel: input.cancel,
-                #[cfg(feature = "harnesses")]
-                interactions: input.interactions,
             }),
         )
         .await
@@ -478,14 +315,9 @@ pub(super) struct Continuation {
 
 #[derive(Clone)]
 pub(crate) struct StructuredLaunch {
-    request: SpawnRequest,
     workspace: WorkspaceRegistration,
     continuation: Continuation,
     context: octoii_storage::AgentContext,
-    #[cfg(feature = "harnesses")]
-    admission: DriverAdmission,
-    #[cfg(feature = "harnesses")]
-    mcp: Option<octoii_harness_core::McpStdio>,
 }
 
 impl ProcDriver for Launch {
@@ -494,36 +326,16 @@ impl ProcDriver for Launch {
     type Error = DaemonError;
 
     async fn spawn(self, launch: StructuredLaunch) -> Result<Self::Handle> {
-        if launch.continuation.native.is_some()
-            && (!cfg!(feature = "harnesses")
-                || !matches!(launch.request.driver, DriverKind::Direct { .. }))
-        {
+        if launch.continuation.native.is_some() {
             return Err(GateError::Unsupported(
-                "native continuation requires a Direct driver".into(),
+                "native continuation is unavailable for the builtin driver".into(),
             )
             .into());
         }
-        #[cfg(feature = "harnesses")]
-        let restart = (!matches!(self, Self::Builtin { .. })).then(|| {
-            Box::new((
-                self.clone(),
-                StructuredLaunch {
-                    continuation: Continuation::default(),
-                    ..launch.clone()
-                },
-            ))
-        });
         let StructuredLaunch {
-            #[cfg(feature = "harnesses")]
-            request,
             workspace,
             continuation,
             context,
-            #[cfg(feature = "harnesses")]
-            admission,
-            #[cfg(feature = "harnesses")]
-            mcp,
-            ..
         } = launch;
         if crate::platform::workspace::workspace_identity(&workspace.root).map_err(host_error)?
             != workspace.identity
@@ -561,60 +373,8 @@ impl ProcDriver for Launch {
                         handoff: continuation.handoff,
                         first_turn: true,
                         role_prompt: None,
-                        #[cfg(feature = "harnesses")]
-                        restart: None,
                     },
                     BuiltinSession::caps(),
-                ))
-            }
-            #[cfg(feature = "harnesses")]
-            Launch::Acp => acp_stdio::open(&request, &workspace, admission, mcp)
-                .await
-                .map(|(session, caps)| {
-                    let native_session_id = Some(session.native_session_id());
-                    (
-                        Session {
-                            surface: Box::new(session),
-                            can_cancel_turn: false,
-                            model: None,
-                            native_session_id,
-                            handoff: continuation.handoff,
-                            first_turn: true,
-                            role_prompt,
-                            restart,
-                        },
-                        caps,
-                    )
-                }),
-            #[cfg(feature = "harnesses")]
-            Launch::Direct(account) => {
-                let (session, handoff) = tokio::time::timeout(SESSION_TIMEOUT, async {
-                    if let Some(native) = continuation.native {
-                        match DirectSession::open(account.clone(), &workspace.root, mcp.clone(), Some(native)).await {
-                            Ok(session) => return Ok((session, None)),
-                            Err(error) => tracing::debug!(%error, "native continuation unavailable; opening an independent provider context"),
-                        }
-                    }
-                    DirectSession::open(account, &workspace.root, mcp, None).await.map(|session| (session, continuation.handoff))
-                }).await.map_err(host_error)??;
-                let native_session_id = Some(session.native_session_id());
-                let can_cancel_turn = session.can_interrupt();
-                Ok((
-                    Session {
-                        surface: Box::new(session),
-                        can_cancel_turn,
-                        model: None,
-                        native_session_id,
-                        handoff,
-                        first_turn: true,
-                        role_prompt,
-                        restart,
-                    },
-                    DriverCaps {
-                        structured_events: true,
-                        native_resume: true,
-                        ..DriverCaps::default()
-                    },
                 ))
             }
         }
@@ -628,20 +388,14 @@ pub(super) fn start(
     admission: DriverAdmission,
     continuation: Continuation,
     context: octoii_storage::AgentContext,
-    #[cfg(feature = "harnesses")] mcp: Option<octoii_harness_core::McpStdio>,
 ) -> StructuredProc {
     let input = request.initial_input.take();
     let task = Task(tokio::task::spawn_local(async move {
         launch
             .spawn(StructuredLaunch {
-                request,
                 workspace,
                 continuation,
                 context,
-                #[cfg(feature = "harnesses")]
-                admission,
-                #[cfg(feature = "harnesses")]
-                mcp,
             })
             .await
     }));

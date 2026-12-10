@@ -136,8 +136,6 @@ impl ExecContext {
             };
             let mut launch = drivers::prepare(
                 self.models.as_ref(),
-                #[cfg(feature = "harnesses")]
-                &self.profile_root,
                 principal,
                 &spec,
                 preferences.default_model,
@@ -334,39 +332,6 @@ impl ExecContext {
                     // the exact occurrence's durable Mailbox envelope.
                     request.initial_input = None;
                 }
-                #[cfg(feature = "harnesses")]
-                let mcp = if matches!(
-                    request.driver,
-                    DriverKind::Acp { .. } | DriverKind::Direct { .. }
-                ) {
-                    let token = ProcToken::from_bytes(rand::random());
-                    let claims = self
-                        .kernel
-                        .proc_claims(instance, now_ms.saturating_add(TOKEN_TTL_MS))?;
-                    let program = std::env::current_exe()
-                        .map_err(host_error)?
-                        .with_file_name(octoii_protocol::release::CLI_EXECUTABLE);
-                    let socket = socket.to_str().ok_or_else(|| {
-                        GateError::InvalidRequest("Proc MCP socket path must be UTF-8".into())
-                    })?;
-                    let server = octoii_harness_core::McpStdio {
-                        name: "octoii".into(),
-                        command: program,
-                        args: vec!["exec".into(), "--proc-mcp".into()],
-                        environment: BTreeMap::from([
-                            ("OCTOII_SOCK".into(), socket.into()),
-                            ("OCTOII_TOKEN".into(), token.encode_env().with(Clone::clone)),
-                        ]),
-                    };
-                    Some((digest(&token), claims, server))
-                } else {
-                    None
-                };
-                #[cfg(feature = "harnesses")]
-                let mcp = mcp.map(|(digest, claims, server)| {
-                    self.bearers.insert(digest, claims);
-                    server
-                });
                 self.executions.insert_driver(
                     instance,
                     drivers::start(
@@ -376,8 +341,6 @@ impl ExecContext {
                         admission,
                         continuation,
                         context,
-                        #[cfg(feature = "harnesses")]
-                        mcp,
                     ),
                 );
                 self.index.register(instance);
