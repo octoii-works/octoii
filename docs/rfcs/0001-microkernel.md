@@ -79,7 +79,8 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
       - **`OSC 7577`（Signed Program Resume Protocol）**：服务端初始化 PTY 时注入每进程随机密钥 **`OSC7577_TOKEN`**，严格校验序列末尾 **`mac`**（防日志投毒 RCE），冷重启恢复时必须重新施加原 `FsScope` 与 `Capability Token`；
       - **`OSC 3008`（层次上下文协议）**：解析 `type=shell|command|container|elevate|remote` 嵌套栈、`user` 与 `cmdline`；
       - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 边界及 `133;C` 的 `cmdline` / `cmdline_url`；
-      - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**。
+      - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**；
+      - **通用不可信扩展 OSC 投影口**：预留统一扩展槽位（如 `OSC 7580`），内核仅执行单帧字节上限与基础 KV/Base64 格式校验，作为不可信展示提示写入检查点与事件流（内核不绑定具体业务字段，绝不触发副作用）。
     - **C. 安全过滤类（防攻击 / 防 OOM）**：`OSC 52`（跨机剪贴板）**严禁远端读取（`?` 一律丢弃）**，仅允许当前活跃 `Controller` 视图受限写入（带长度上限）；所有未验签 `OSC 7577` 静默丢弃；全部 OSC 解析强制单帧字节上限，防止畸形未闭合序列撑爆服务端内存。
     - **D. 表现透传类（直透端侧渲染引擎）**：`DEC Mode 2026`（Synchronized Output 原子帧同步，服务端可按帧合批下发省带宽）、`DEC Mode 2004`（Bracketed Paste）、`OSC 8`（原生超链接）、`OSC 66`（文本缩放与精确宽度）、增强键盘协议（`CSI u`）与终端内联图形协议（`APC`），服务端无头 VT 仅追踪重连检查点必需的模式位。
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。

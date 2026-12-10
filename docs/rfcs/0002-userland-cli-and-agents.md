@@ -94,6 +94,20 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
   - 专家角色、审阅清单与多 Agent 协作剧本统一使用开放 **Agent Skills 标准（`<skill>/SKILL.md` 渐进式披露 Progressive Disclosure）**，存放在用户同步目录或仓库 `.agents/skills/`；
 - 纯 Markdown 文档不含可执行 `cmd`，仓库级引入天然零 RCE 风险，且在内置 `octoii agent` 与所有主流外部 CLI 之间 100% 互通复用。
 
+### 3.4 可选 Ring 3 结构化 CLI 包装器与 Agent 扩展 OSC 协议（第三档增强）
+在「零配置直跑」与「极薄 `Preset`」之上，允许任意可选的 **Ring 3 独立包装进程**将支持结构化流模式的外部 CLI（如 `stream-json`、`app-server`）包装为标准 PTY 进程，与内置 `octoii agent` 共享同一套 Normal-Scrollback 流式 TUI 输出模块，并通过统一命名空间（如 `OSC 7580 ; type=...`）发射 **3 个极轻语义扩展 OSC**（补齐开放标准缺口，在普通终端静默降级）：
+
+| 扩展语义 | 携带内容（纯展示提示，零副作用） | 解锁体验 |
+|---|---|---|
+| **`meta`** | `model`、`effort`、`context_pct`、`tokens_in/out`、`cost` | 窗格微顶栏与移动端顶部胶囊显示模型与上下文水位，不挤占终端正文 |
+| **`block`** | 标记 `turn` / `tool` / `diff` 语义区块起止，可选附带 `artifact=<id>` 指针 | 支持一键复制整段回答、按区块跳转、按需侧滑查看完整 Diff/文件，终端渲染保持纯粹 |
+| **`actions`** | 伴随 `OSC 7501 state=blocked` 提供建议快捷按键（如 `Allow -> "1\r"`） | 移动端单手点击胶囊发 `send-keys`，无需拉起全键盘，零额外权限面 |
+
+**三条防膨胀红线**：
+1. 绝不用扩展 OSC 造私有 GUI / 组件布局协议（画面呈现只用标准 ANSI + `OSC 8/66` + `APC`）；
+2. 绝不在 OSC 里塞大体积数据（Diff/文件/截图落 `Session` `Artifact`，OSC 只传指针）；
+3. 全部扩展 OSC 严格视为**不可信展示提示**，绝不自动触发执行、授权或密钥访问；且包装器完全可插拔，上游改版时随时退回零配置直跑原生 TUI，Ring 0 零感知。
+
 ---
 
 ## 4. 外部 CLI 无侵入生态接入（`octoii skill setup / status`）
