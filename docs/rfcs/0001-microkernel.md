@@ -138,17 +138,28 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 | **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带署名（`[from: <sender>]`）消息；默认**异步入队**（目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
 | **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与控制席位：默认只读 `Observer`（不改变远端尺寸）；显式升级为唯一独占 `Controller`（校验 `owner_epoch`）后允许 `keys` 输入与 `resize`；支持分页读取历史 `history` |
 | **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态、恢复记录（`OSC 7577`）或无头 VT 文本快照/历史（支持 `plain \| vt` 格式） |
-| **`proc`** | `proc.stop` | 按标准信号语义（`SIGINT` / `SIGTERM` / `SIGKILL`）停止单个 `Proc` 或级联停止其子树 |
+| **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc` 或整棵子树） |
 | **横切** | `events.watch` | 按过滤条件订阅有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
 | **横切** | `ask.request / reply` | 无界面后台通用人工介入通道（`Confirm / Text / Secret` + `digest` 校验） |
 
 ---
 
-## 4. 三层 Durable 契约（崩溃恢复与幂等保证）
+## 4. 三层 Durable 契约与平台级硬保障
 
-1. **进程 Durable（Process）**：`io: Pty` 由独立 holder 托底，daemon 重启后自动认领活体终端、重挂 `Activity` 追踪并恢复事件流；整机重启后可依据持久化的 `OSC 7577` 恢复契约重建会话。
+### 4.1 三层 Durable 契约（崩溃恢复与幂等保证）
+1. **进程 Durable（Process）**：`io: Pty` 由独立 holder 托底，`octoii-daemon` 热升级或崩溃重启后自动按 `(holder_gen, terminal_id)` 零中断认领全部活体终端、重挂 `Activity` 追踪并恢复事件流；整机重启后可依据验签持久化的 `OSC 7577` 恢复契约重建会话。
 2. **队列与操作 Durable（Execution）**：`proc.send` 投递队列、`ask` 挂起记录与幂等状态检查点均原子落盘 `octoii-storage`；休眠、断网或 daemon 重启后恢复执行，绝不丢消息，绝不重复触发已结算副作用。
 3. **状态 Durable（State）**：所有内核状态变迁经加密 Append-only 日志提交（`octoii-storage` + 底层加密卷），支持跨节点增量同步、离线重放与审计追溯。
+
+### 4.2 Unix / Linux / macOS 平台硬保障（不增加上层概念负担）
+- **Linux（基线 6.12 LTS+）**：
+  - **`pidfd` + `cgroups v2`**：每个 `Proc` 绑定独立 cgroup 子组，`ProcBudget` 直接落盘为 `memory.max` / `cpu.max` / `pids.max` 硬配额，终止时写 `cgroup.kill = 1` 原子清杀全部逃逸子孙进程；
+  - **Capability-by-FD**：`FsScope` 经 `openat2(RESOLVE_BENEATH)` 校验并直接以目录 FD 授权 `Landlock`；受控 `Pipe` / `socketpair` 通过 Unix Socket `SCM_RIGHTS` 递入沙箱进程；
+  - **零落盘临时对象**：临时上下文与配置优先使用 `memfd_create`（经 `/proc/self/fd/N` 传递，进程退出内核自动销毁）；
+  - **服务自愈**：支持 `systemd` socket activation（按需唤醒零空闲占用）与 `sd_notify` / Watchdog。
+- **macOS**：
+  - 使用 Seatbelt 强制执行 `FsScope` 与网络边界、OS Keychain 托管 Vault、process group + `rlimit` 管控子进程树，临时文件使用 `0700` 目录配合 RAII 自动清理；
+  - 桌面端内置按需拉起/附着本机 `octoii-daemon`（Zero-Account、Zero-Telemetry、Local-First）。
 
 ---
 
