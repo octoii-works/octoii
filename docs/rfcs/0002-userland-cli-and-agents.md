@@ -20,16 +20,20 @@
 
 ### 1.1 命令矩阵
 
+所有子命令统一支持全局 **`-N / --node <node-or-ssh-uri>`**（透明指向本机、E2EE 远端节点或 `ssh://user@host`），以及**层级 `<target>` 寻址**（同 Session 内直接用 `--name <label>` 短名如 `reviewer`，跨 Session 用 `@session` 或 `session/proc`，不再靠复制长 ID）：
+
 | 命令 | 映射 Ring 0 原语 | 语义与管道约定 |
 |---|---|---|
-| `octoii spawn` | `proc.spawn` | 零配置直跑（`-- <cmd...>`）或按极薄 `Preset` 名（`octoii spawn <preset>`）派生 PTY 进程；支持 `--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`（用户态语法糖）、`--node`、`--dry-run` |
+| `octoii spawn` | `proc.spawn` | 在 Session 进程树中派生**后台** PTY 进程（**绝不抢占人类焦点或切屏**）；支持零配置直跑（`-- <cmd...>`）或 `Preset` 名（`octoii spawn <preset> [-- <args...>]`），支持 `--name <label>`、`--task "<text>"`（经 `proc.send` 队列首消息投递，或自动读 `stdin`）、`--access`、`--cwd`、`--mount <path:ro\|rw>`、`--worktree`、`--dry-run` |
 | `octoii send <target> [text]` | `proc.send` | 向目标 `Proc` 或其他 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
 | `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|blocked\|done\|exit`），零轮询 |
 | `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token） |
 | `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流与 `Observer`/`Controller` 协议 |
 | `octoii send-keys <target> ...` | `proc.attach` | 向目标 PTY 发送原始按键或控制序列 |
-| `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc` 或级联停止子树（`--cascade`） |
-| `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 内的 `Tab` 与 `SplitTree`（如 `octoii split --right\|--below [--no-focus]`） |
+| `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc` 或级联停止子树（`--cascade`），支持 `--clean-wt` 联动清理用户态 worktree |
+| `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 的**可见 `Tab` 与 `SplitTree`**（如 `octoii split --right\|--below [--no-focus] [--rm]`）；与后台 `spawn` 职责解耦，已退出窗格默认保留 `[exited code]` 方便审阅输出，除非显式传 `--rm` |
+| `octoii diff <target>` / `octoii wt clean <target>` | 纯用户态 VCS 封装 | 补齐 `--worktree` 生命周期闭环：一键查看隔离 worktree 相对基准分支的 diff，或在合并后安全清理 worktree 目录（纯 `git`/`jj` 封装，不自造合并引擎） |
+| `octoii export <target>` | `proc.read` | 导出开放标准 **`asciicast v2`（`.cast`）** 终端回放录像，供复盘、分享与评测 |
 | `octoii ls` | `session.list` / `proc.read` | 列举 Session 与 Proc 状态（支持 `--session`、`--state blocked` 过滤） |
 | `octoii events` | `events.watch` | 输出统一 NDJSON 事件流（支持 `--filter` 与游标续传），外部脚本/Webhook 无需插件 Hook 即可订阅 |
 | `octoii status <state> [msg]` | 标准 TTY 输出 | 极薄辅助命令：向当前 TTY 输出一行标准 `OSC 7501`（支持 `--progress` / `--kind` / `--id`），让任意 Shell 脚本与 CI 一行接入状态雷达 |
@@ -61,6 +65,9 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 - **大屏 / 小屏自适应投影**：
   - **桌面端 / 平板**：完整渲染 `Session → Tab → SplitTree` 多窗格自由分屏与 Zoom；
   - **手机端**：保留 `Session` 与 `Tab` 导航，自动将同一 `Tab` 下的分屏叶子拍平为单屏切换视图，绝不把多列分屏强挤进窄屏。
+- **全局深度链接协议（`octoii://`）与跨端文件/截图投递**：
+  - **统一 `octoii://` URI**：`octoii://proc/<id>`、`octoii://session/<id>`、`octoii://artifact/<blake3>`、`octoii://ask/<id>`、`octoii://pair?...`，与 `OSC 8` 超链接及系统推送通知无缝打通（通知点击、终端点击或脚本输出均可直接跳至精确目标）；
+  - **跨端文件/截图拖拽投递**：iOS/macOS 向远端 `Proc` 拖拽或粘贴图片/文件时，端侧先上传为内容寻址 `Session` `Artifact` → 远端 daemon 物化到该 `Proc` 沙箱内只读附件目录 `$OCTOII_ATTACHMENTS/<name>` → 再经 `DEC Mode 2004`（Bracketed Paste）把远端安全路径直接注入当前终端，兼容所有内置与外部 CLI。
 
 ---
 
@@ -86,6 +93,7 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 }
 ```
 - 可选字段极度克制：`cmd`、`access`、`mounts`、`steer`（`inline | interrupt | queue`）、`stop`（`interrupt | terminate`）以及仅面向老 CLI 的可选 `screen_manifest`；
+- **参数透传与初始任务解耦**：支持在 `Preset` 后用 `-- <extra-args...>` 直接追加任意原生命令行参数；初始任务统一经 `--task "<text>"`（或 `stdin` 管道）走 Ring 0 `proc.send` 持久化队列在进程就绪后注入，彻底不与外部 CLI 的 prompt flag 耦合；
 - 唯一合并法则：命令行显式参数覆盖 `Preset` 默认值，但**安全边界（`access` / `FsScope` / `Budget` / `Caps`）永远单调取交集（只紧不松）**。
 
 ### 3.3 开放知识与角色标准：`AGENTS.md` + `SKILL.md`
@@ -135,10 +143,10 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
 
 基于 `octoii-ai` 实现，作为 `octoii-cli` 的一等子命令 **`octoii agent`**，运行在普通 `proc.spawn(io: Pty)` 中，与外部 CLI 100% 同构：
 
-- **Normal Scrollback 流式 TUI**：底部紧凑输入行 + 上方自然滚动输出（不吞掉滚动缓冲），原生兼容服务端持久 scrollback、移动端触控滑动与 `octoii read`。
+- **Normal Scrollback 流式 TUI**：底部紧凑输入行 + 上方自然滚动输出（不吞掉滚动缓冲），与 §3.4 可选 Ring 3 结构化 CLI 包装器共享同一套输出与 `OSC 7580` 发射模块，原生兼容服务端持久 scrollback、移动端触控滑动与 `octoii read`。
 - **一等模型与推理控制**：原生支持 `--model`、`--effort low|medium|high|max`、`--oneshot "<prompt>"`、`--resume` 以及运行中斜杠命令 `/model`、`/effort`、`/mode`、`/compact`、`/clear`。
 - **密钥绝对隔离**：所有模型 API 请求经 Ring 0 **`vault.proxy`** 转发并由内核代注凭证，`octoii agent` 进程内存与环境中永不存在真实 API Key。
-- **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
+- **极简核心工具集**：仅内置 5 个本地基础工具（`read` / `edit` / `write` / `search` / `bash`；在 `AccessMode::ReadOnly` 下自动隐藏 `edit`/`write` 工具以消除无效 `EPERM` 试错轮次）；海量外部/MCP 工具按需经 Ring 3 `CodeMode`（RFC-0003）发现调用；多 Agent 编排直接复用 `octoii` CLI。
 - **全套开放协议与生态标准满配**：
   - 原生按目录树加载 **`AGENTS.md`** 与渐进式披露的 **`SKILL.md`**（启动仅载入 `name + description`，命中按需展开全文）；
   - 原生发射 **`OSC 7501`**（含 `state`、`kind`、`progress`、`message`、层级 `id`）、**`OSC 7577`**（带签名安全恢复）、**`OSC 8`**（可点击源码链接）、**`OSC 2`**（动态任务标题）并响应 **`DEC Mode 2026 / 2031 / 2004`**；

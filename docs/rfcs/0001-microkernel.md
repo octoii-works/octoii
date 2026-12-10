@@ -33,10 +33,12 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 
 ### 1.1 `Node`（机器节点）
 - **身份**：`NodeId`（由本地 Ed25519 公钥派生），唯一标识一台物理机或容器（桌面机、远端服务器、移动端设备）。
-- **多传输接入（同一套上层协议）**：
-  - 本地默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
-  - 跨网/移动端支持 **E2EE QUIC Mesh**（双向认证、NAT 穿透）；
-  - 服务器直连支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥，零配对直连）。
+- **多传输接入与流控（同一套上层协议）**：
+  - **连接握手能力协商**：任意传输建连时必须交换 `protocol_version` 与 `features[]` 能力位图，保证跨版本客户端与 daemon 平滑兼容；
+  - **本地直连**：默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
+  - **三层自适应跨网传输**：**mDNS 局域网直连（<1ms）→ QUIC NAT 穿透 P2P → 盲化 E2EE 中继（Blind Relay）**，并原生利用 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 切换零断连；
+  - **QUIC 优先级分流与背压帧合并**：高优先级控制流（`keys` / `Ctrl-C` / `stop` / `ask` / `events`）与低优先级 PTY 字节流物理隔离，高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
+  - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥）。
 - **Vault**：托管本机与用户密钥材料，仅通过两处内核边界受控使用：① **`vault.proxy`**（内核持有的本地凭证代注网络代理，供模型 API 与远端受控 HTTP 请求使用）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
 - **同步（`node.sync`）**：负责在已配对节点间执行端到端加密同步（纯文本用户目录与加密 `Session` 状态），冲突可检测、绝不静默覆盖。
 
@@ -54,7 +56,7 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   }
   ```
 - **职责**：
-  - 承载加密持久化日志（Append-only Event Log）、二进制 `Artifact` 与轻量不透明扩展元数据（供 Ring 3 同步逻辑布局拓扑等，内核不解析其语义）；
+  - 承载加密持久化日志（Append-only Event Log，单调递增 `u64 seq`）、**内容寻址二进制 `Artifact`（`blake3:<hash>`，事件流仅传轻量元数据指针、端侧按需延迟拉取）**与轻量不透明扩展元数据（通过单调 `rev` 与 **`expected_rev` 乐观 CAS** 更新，不依赖机器墙钟、不引入重型 CRDT）；
   - 承载跨重启保留的**持久化输入队列**（即使当前无活跃 `Proc`，消息仍可靠落盘）；
   - 关联从该 `Session` 派生的所有 `Proc` 树。
 
@@ -70,8 +72,10 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   - 子 `Proc` 的 `mounts` 只能是父 `Proc`（或所属 `Session`）`mounts` 的**子集或子目录**，且权限只能降级（`ReadWrite → ReadOnly`）；
   - `AccessMode::ReadOnly` 时所有挂载强制降级为 `ReadOnly`；`AccessMode::Full` 允许显式放开沙箱（仍守住 Vault 密钥零出界）。
 - **开放终端协议与 4 状态观测（适用于 `io: Pty`）**：
-  - 生命周期态：`Starting | Running | Exited { code } | Lost`；
+  - 生命周期态：`Starting | Running | Exited { reason: ExitReason } | Lost`，其中结构化 **`ExitReason`** 明确区分 `Code(i32) | Signal(i32) | OomKilled | BudgetExceeded | StoppedByCaller | Lost`；
   - 运行中 4 状态：`Idle | Working { progress } | Blocked { kind: Permission | Question | Auth, summary } | Done | Error`；
+  - **终端输入态投影（`termios.ECHO` 1-bit）**：服务端随 PTY 附着流同步 `termios.ECHO` 状态变更（`false` 时移动端自动切换密码安全键盘并禁用本地回显预测；`true` 时客户端可启用低延迟本地回显预测）；
+  - **首消息就绪门控**：新拉起 `Pty` 进程的持久化输入队列默认等待首次就绪信号（`Activity::Idle` / `OSC 133;A` / 声明式就绪规则，带安全超时兜底）后再经 `DEC Mode 2004` 注入，避免在冷启动半截吞字；
   - **开放终端协议四分桶处理矩阵（服务端无头多路复用铁律）**：
     - **A. 查询应答类（服务端唯一本地代答，绝不广播给多端）**：`OSC 10 / 11 / 12 ; ?`（前/背景/光标色查询）、`DA1/DA2`、`DSR`、`DEC Mode 2031`（深浅色切换通知）。服务端缓存最近活跃 `Controller` 上报的主题色（无端时使用默认暗色），确保无头后台进程零超时启动、多端并发绝不产生重复回包错乱。
     - **B. 状态投影类（解析校验 + 持久检查点 + 发射事件）**：
@@ -126,21 +130,22 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 
 ## 3. 微内核核心操作表（Pure Ring 0 Primitives）
 
-Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI）仅暴露以下正交原语，彻底零 Ring 3 业务协议泄露：
+Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI）仅暴露以下正交原语，彻底零 Ring 3 业务协议泄露。所有写操作原语（`proc.spawn`、`proc.send`、`ask.reply`）统一支持客户端生成 **`idempotency_key`（ULID / UUID v7）**，供弱网重试与离线 Outbox 严格幂等去重：
 
 | 归属 | 原语 | 语义与关键约束 |
 |---|---|---|
 | **`node`** | `node.pair` | 配对、列举或吊销远端 E2EE `Node` 身份与访问授权 |
 | **`node`** | `node.sync` | 跨节点端到端加密同步（纯文本用户目录与加密 `Session` 状态），CLI 映射为 `octoii sync` |
 | **`node`** | `vault.proxy` | 内核持有的本地凭证代注网络代理：校验 `Capability` 与目标白名单域名后注入 Secret 并转发 HTTPS，防响应回显（统一服务模型 API 与远端受控 HTTP 服务） |
-| **`session`** | `session.open / list / update` | 打开/创建绑定 `FsScope` 的持久 `Session`、列举可见 `Session`、或由人类更新挂载表与不透明扩展元数据 |
-| **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；返回精确 `ProcInstance` |
-| **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带署名（`[from: <sender>]`）消息；默认**异步入队**（目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
-| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与控制席位：默认只读 `Observer`（不改变远端尺寸）；显式升级为唯一独占 `Controller`（校验 `owner_epoch`）后允许 `keys` 输入与 `resize`；支持分页读取历史 `history` |
+| **`session`** | `session.open / list / update` | 打开/创建绑定 `FsScope` 的持久 `Session`、列举可见 `Session`、或由人类更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
+| **`session`** | `fs.read` / `artifact.get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录），以及按 `blake3:<hash>` 延迟拉取二进制 `Artifact` |
+| **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；支持 `idempotency_key`，返回精确 `ProcInstance` |
+| **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带署名（`[from: <sender>]`）消息（支持 `idempotency_key`）；默认**异步入队**（等待首次就绪并在目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
+| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流、控制席位与 `termios.ECHO` 状态；默认只读 `Observer`（不改变远端尺寸），显式升级为 `Controller` 后允许输入与尺寸控制；支持分页读取历史 `history` 与背压 `Resync` |
 | **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态、恢复记录（`OSC 7577`）或无头 VT 文本快照/历史（支持 `plain \| vt` 格式） |
 | **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc` 或整棵子树） |
-| **横切** | `events.watch` | 按过滤条件订阅有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
-| **横切** | `ask.request / reply` | 无界面后台通用人工介入通道（`Confirm / Text / Secret` + `digest` 校验） |
+| **横切** | `events.watch` | 按过滤条件订阅单调 `seq` 有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
+| **横切** | `ask.request / reply` | 无界面后台通用人工介入通道（`Confirm / Text / Secret` + `digest` 校验 + `idempotency_key`） |
 
 ---
 
@@ -152,8 +157,11 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 3. **状态 Durable（State）**：所有内核状态变迁经加密 Append-only 日志提交（`octoii-storage` + 底层加密卷），支持跨节点增量同步、离线重放与审计追溯。
 
 ### 4.2 Unix / Linux / macOS 平台硬保障（不增加上层概念负担）
+- **跨平台进程卫生（Linux & macOS 共同遵守）**：
+  - 所有内核内部 FD 严格设置 **`O_CLOEXEC`**，严禁向沙箱子进程泄露 daemon 句柄；
+  - 严格执行**宿主环境变量白名单**（默认仅透传 `PATH`/`HOME`/`LANG`/`TERM` 等基础项，绝不将宿主壳中残留的 `OPENAI_API_KEY`、`AWS_SECRET_ACCESS_KEY` 等敏感变量带入子进程）。
 - **Linux（基线 6.12 LTS+）**：
-  - **`pidfd` + `cgroups v2`**：每个 `Proc` 绑定独立 cgroup 子组，`ProcBudget` 直接落盘为 `memory.max` / `cpu.max` / `pids.max` 硬配额，终止时写 `cgroup.kill = 1` 原子清杀全部逃逸子孙进程；
+  - **`pidfd` + `cgroups v2`（`PR_SET_CHILD_SUBREAPER` 兜底）**：每个 `Proc` 绑定独立 cgroup 子组，`ProcBudget` 直接落盘为 `memory.max` / `cpu.max` / `pids.max` 硬配额，终止时写 `cgroup.kill = 1` 原子清杀全部逃逸子孙进程；在无 `cgroups v2` 权限的受限容器中自动启用 `PR_SET_CHILD_SUBREAPER` 防止孤儿进程逃逸；
   - **Capability-by-FD**：`FsScope` 经 `openat2(RESOLVE_BENEATH)` 校验并直接以目录 FD 授权 `Landlock`；受控 `Pipe` / `socketpair` 通过 Unix Socket `SCM_RIGHTS` 递入沙箱进程；
   - **零落盘临时对象**：临时上下文与配置优先使用 `memfd_create`（经 `/proc/self/fd/N` 传递，进程退出内核自动销毁）；
   - **服务自愈**：支持 `systemd` socket activation（按需唤醒零空闲占用）与 `sd_notify` / Watchdog。
