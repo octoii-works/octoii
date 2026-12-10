@@ -72,10 +72,13 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 - **开放终端协议与 4 状态观测（适用于 `io: Pty`）**：
   - 生命周期态：`Starting | Running | Exited { code } | Lost`；
   - 运行中 4 状态：`Idle | Working { progress } | Blocked { kind: Permission | Question | Auth, summary } | Done | Error`；
-  - **开放协议一等支持**：
+  - **开放终端协议全量支持**：
     - **`OSC 7501`（Program Status Protocol）**：主状态通道（含 `state`、`kind`、`progress`、`message`）；
     - **`OSC 7577`（Program Resume Protocol）**：程序自报崩溃/重启安全恢复契约（参数、会话路径、校验哈希），内核持久化供重启恢复；
-    - **`OSC 7` / `OSC 133` / `OSC 9;4` / `OSC 9` / `OSC 777`**：当前目录、Shell 命令起止/退出码、进度与通知；
+    - **`OSC 133`（Semantic Shell Integration）**：`A/B/C/D` 提示符与命令起止/退出码边界；
+    - **`OSC 7` / `OSC 9;9`（CWD）**、**`OSC 0 / 2`（动态标题）**、**`OSC 9;4`（结构化进度条）**、**`OSC 9 / 777 / 99`（统一通知事件）**；
+    - **`OSC 8`（原生超链接）**、**增强键盘协议（`CSI u`）** 与 **终端内联图形协议（`APC`）** 原样透传至客户端；
+    - **`OSC 52`（跨机剪贴板安全过滤）**：仅允许当前活跃 `Controller` 视图受限写入（带长度上限），**默认严禁远端进程读取本机剪贴板**；
   - **兜底匹配器**：当程序未发射 `OSC 7501` 时，内核按 Ring 3 传入的纯声明式屏幕特征规则对无头 VT 快照做节流匹配（内核本身不内置任何品牌特征）。
 
 ---
