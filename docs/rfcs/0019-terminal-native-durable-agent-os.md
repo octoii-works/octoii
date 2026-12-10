@@ -1,8 +1,8 @@
 # RFC-0019：终端原生双端与微内核 Durable Agent OS 架构总纲
 
-- **状态**：Approved（取代 [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md) 的 Expo/RN 与 Octara 混合路线，定稿微内核总纲）
+- **状态**：Approved（唯一生效架构总纲，历史 RFC 已清理归零）
 - **基线提交**：`27ad8e24`
-- **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md) · [RFC-0001](0001-agent-os-proc-kernel.md) · [RFC-0003](0003-octoii-term-spec.md) · [RFC-0011](0011-non-ui-architecture-overhaul.md) · [RFC-0014](0014-synced-home-and-userland-memory.md) · [RFC-0018](0018-expo-mobile-and-rust-ffi-architecture.md)（Superseded）
+- **关联文档**：[ARCHITECTURE.md](../ARCHITECTURE.md)
 
 ---
 
@@ -167,14 +167,14 @@ flowchart TB
 | **`Worktree + Sandbox`** | `octoii-daemon/src/worktree/` + `octoii-sandbox` | 解除对 PTY Agent 委派 Worktree 的限制，允许任意 PTY Agent 在隔离 Worktree + 保留 `xterm-256color` 交互能力的沙箱中并发运行，产出确定性 Diff。 |
 | **`Peer Mesh`** | `octoii-daemon/src/peer_mesh/` + `octoii-tunnel` | E2EE QUIC 零配置跨机互联，本机 Mac、远程 Linux/VPS 与 iPhone 透明共享同一套 `spawn / send / wait / attach / Gate` 语义。 |
 
-### 2.7 零私有 SDK 扩展体系（对齐 [RFC-0012](0012-three-layer-extensibility-and-plugins.md) × Rex × Herdr）
+### 2.7 零私有 SDK 扩展体系（三原语 × Rex × Herdr）
 
 坚决拒绝自造私有插件 SDK 或引入第二套脚本引擎（**不引入 Lua / Node / Bun 运行时**），全部扩展复用现有原语：
 
 1. **本地可覆盖的声明式 Manifest（借鉴 Herdr）**：`AgentProfile`（含启动参数映射、`SteerMode` 与 `ScreenManifest`）与 `Skill` 按 **本地覆盖 > `Synced Home` 同步 > 内置预设** 三层加载，用户改几行文本即可扩展新 CLI 或微调状态检测，无需重编 daemon。
-2. **CLI / Socket 即插件 API（借鉴 Herdr）**：外部工具或脚本可用任意语言编写，统一通过 `octoii` CLI / `ToolRegistry`（MCP / CLI）接入，强制过 `octoii-sandbox`、`Gate` 与 `Secret Vault`。
+2. **CLI / Socket 即插件 API（借鉴 Herdr）**：外部工具或脚本可用任意语言编写，统一通过 `octoii` CLI / `ToolRegistry`（MCP / CLI）接入，强制过 `octoii-sandbox`、`Capability` 与 `Secret Vault`。
 3. **声明式快捷键与 `⌘K` 自定义 Action（借鉴 Rex，仅限端侧配置）**：允许在配置中声明轻量快捷键和 `⌘K` 命令条目，动作仅绑定端侧布局指令或调用 `octoii spawn / send / exec`，零脚本引擎包袱。
-4. **未来扩展包形态（零新概念）**：任何可分享的扩展包（`octoii ext install`）本质只是一个目录，打包标准的 `skills/*.md` + `agents/*.md` + `mcp`/CLI 声明 + `triggers` + 可选 `⌘K` Action，完全复用 RFC-0012 既有安全与加载模型。
+4. **未来扩展包形态（零新概念）**：任何可分享的扩展包（`octoii ext install`）本质只是一个目录，打包标准的 `skills/*.md` + `agents/*.md` + `mcp`/CLI 声明 + `triggers` + 可选 `⌘K` Action，完全复用上述三原语安全与加载模型。
 
 ### 2.8 全局 Unix 路线约束
 

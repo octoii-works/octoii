@@ -29,7 +29,4 @@ and iOS 18.4.
 
 ## Specifications
 
-- [Agent-OS ProcKernel](docs/rfcs/0001-agent-os-proc-kernel.md)
-- [Siphon and the VolumeStore boundary](docs/rfcs/0002-siphon-slimming-and-state-store.md)
-- [Persistent terminal protocol](docs/rfcs/0003-octoii-term-spec.md)
-- [Octara Display Server](docs/rfcs/0004-octara-display-server.md)
+- [Terminal-Native Durable Agent OS](docs/rfcs/0019-terminal-native-durable-agent-os.md)
