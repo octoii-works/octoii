@@ -16,7 +16,7 @@
 2. **零 UI 耦合**：内核不知晓窗口、分屏、标签页、主题、富文本或端侧几何布局。
 3. **零业务与 VCS 协议耦合**：内核不认识 Git/Worktree、Tool Schema、MCP 协议、LLM 接口或脚本虚拟机；内核只提供目录挂载沙箱、受控隔离执行、开放终端协议与凭证代注机制。
 4. **密钥零出界**：身份私钥、主机凭证与用户 Secret 永远留在 Ring 0 Vault（OS Keychain），严禁暴露给调用方进程内存或明文日志，并对输出执行防密钥回显过滤。
-5. **权限单调不放大**：任何子 `Proc` 的 `Capability`、`FsScope`、`Scope` 与 `Budget` 只能等于或严格窄于父级；静态越权由内核 O(1) 同步拒绝（`EPERM`），绝不依赖用户态自觉。
+5. **权限单调不放大**：整条委派链（`Owner → 成员/访客/桥接器 → Proc → 子 Proc`）中，任何下游的 `Capability`、`FsScope`、`Scope` 与 `Budget` 只能等于或严格窄于上游；静态越权由内核 O(1) 同步拒绝（`EPERM`），绝不依赖用户态自觉。
 6. **逻辑微内核、单二进制部署**：Ring 3 内置服务（调度、工具路由、文本同步、逻辑布局等）在代码与模块边界上只能经 Ring 0 原语与内核交互，但可编译进单一 `octoii-daemon` 二进制运行以消除多守护进程运维复杂度；独立沙箱子进程（Agent、terminal holder、外设）按需物理隔离运行。
 
 ---
@@ -32,15 +32,15 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 ```
 
 ### 1.1 `Node`（机器节点）
-- **身份**：`NodeId`（由本地 Ed25519 公钥派生），唯一标识一台物理机或容器（桌面机、远端服务器、移动端设备）。
+- **身份与主人**：`NodeId`（由本地 Ed25519 公钥派生）唯一标识一台物理机或容器，默认绑定首次启动自动生成的本地主机主人 **`owner: ActorId`**（Ed25519 公钥身份，全程 Zero-Account、单人开箱零配置）。
 - **多传输接入与流控（同一套上层协议）**：
   - **连接握手能力协商**：任意传输建连时必须交换 `protocol_version` 与 `features[]` 能力位图，保证跨版本客户端与 daemon 平滑兼容；
   - **本地直连**：默认仅监听 **Unix Socket**（零网络暴露面），Linux 支持 `systemd` socket activation 按需唤醒；
   - **三层自适应跨网传输**：**mDNS 局域网直连（<1ms）→ QUIC NAT 穿透 P2P → 盲化 E2EE 中继（Blind Relay）**，并原生利用 **QUIC Connection Migration** 实现 Wi-Fi ↔ 5G 切换零断连；
   - **QUIC 优先级分流与背压帧合并**：高优先级控制流（`keys` / `Ctrl-C` / `stop` / `ask` / `events`）与低优先级 PTY 字节流物理隔离，高吞吐刷屏永不阻塞 `Ctrl-C`；慢端缓冲超阈值时丢弃陈旧中间帧，直接下发 `Resync` + 权威 VT 检查点；
   - **服务器零配对直连**：支持 **`ssh://` 隧道转发远端 UDS**（复用系统 SSH 配置与密钥）。
-- **Vault**：托管本机与用户密钥材料，仅通过两处内核边界受控使用：① **`vault.proxy`**（内核持有的本地凭证代注网络代理，供模型 API 与远端受控 HTTP 请求使用）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
-- **同步（`node.sync`）**：负责在已配对节点间执行端到端加密同步（纯文本用户目录与加密 `Session` 状态），冲突可检测、绝不静默覆盖。
+- **Vault**：托管本机与用户密钥材料，管理权（写入/删除/列举）严格锁死在 **`ADMIN`（`Owner`）**；普通成员、访客与子进程永远不可读取或修改 Vault，仅在获授权的 `Session` 内通过两处内核边界受控消费：① **`vault.proxy`**（内核持有的本地凭证代注网络代理，供模型 API 与远端受控 HTTP 请求使用）；② **`proc.spawn(secret_refs)`**（在隔离进程启动边界由内核直接注入）。
+- **同步（`node.sync`）**：按 **`Session` 与纯文本命名空间划界**执行跨节点端到端加密同步（私有会话仅同步至本人设备，授权共享会话同步至对应成员设备），冲突可检测、绝不静默覆盖。
 
 ### 1.2 `Session`（持久化上下文容器）
 - **身份**：`SessionId`，生命周期**长于任意单个 `Proc`**。
@@ -56,7 +56,8 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
   }
   ```
 - **职责**：
-  - 承载加密持久化日志（Append-only Event Log，单调递增 `u64 seq`）、**内容寻址二进制 `Artifact`（`blake3:<hash>`，事件流仅传轻量元数据指针、端侧按需延迟拉取）**与轻量不透明扩展元数据（通过单调 `rev` 与 **`expected_rev` 乐观 CAS** 更新，不依赖机器墙钟、不引入重型 CRDT）；
+  - 作为**权限隔离与 E2EE 同步边界**：默认仅对 `Owner` 可见，可按需向其他 `ActorId`（同事、家庭成员或外部 Bot 桥接器）签发仅限该 `Session` 的受限 `Capability Grant`，绝不泄露宿主机其他 `Session`、目录或 Vault；
+  - 承载加密持久化日志（Append-only Event Log，单调递增 `u64 seq`，每条事件记录不可伪造的 `actor_id`）、**内容寻址二进制 `Artifact`（`blake3:<hash>`，事件流仅传轻量元数据指针、端侧按需延迟拉取）**与轻量不透明扩展元数据（通过单调 `rev` 与 **`expected_rev` 乐观 CAS** 更新，不依赖机器墙钟、不引入重型 CRDT）；
   - 承载跨重启保留的**持久化输入队列**（即使当前无活跃 `Proc`，消息仍可靠落盘）；
   - 关联从该 `Session` 派生的所有 `Proc` 树。
 
@@ -93,20 +94,23 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
 
 ## 2. 两条贯穿机制（Security & Observation）
 
-### 2.1 `Capability Token`（静态无状态鉴权 + 预算）
+### 2.1 `Capability Grant / Token`（统一对象能力鉴权 + 预算）
 
-安全硬边界在 Ring 0 严格收口为 **静态无状态能力检查**：
+安全硬边界在 Ring 0 严格收口为 **一套统一的静态无状态对象能力（Object-Capability）机制**，同时覆盖单人多端、团队结对、家庭共享、外部 Bot 桥接与子进程树，无需云端账号或 RBAC 角色表：
 
-- **调用主体（`Principal`）**：`Human`（本机或已配对操作者）｜ `NodePeer(NodeId)` ｜ `Proc(ProcClaims)`。
-- **进程凭证**：每个 `Proc` 启动时获得短期不可伪造的 `OCTOII_SOCK` 与 `OCTOII_TOKEN`（绑定精确 `ProcInstance`、`SessionId` 与过期时间，遵循 `Pending → Active → Revoked` 两阶段激活），表达 3 个正交维度：
-  1. **能力位图 `Caps`（6 bit）**：`SPAWN`、`SEND`、`CROSS_SESSION`、`READ`、`REMOTE`、`VAULT`；
-  2. **物理范围 `Scope`**：`FsScope`、`AccessMode` 单调阶梯（`ReadOnly < Ask < Auto < Full`）、`allowed_secrets` 白名单、`allowed_nodes` 白名单；
+- **调用主体（`Principal`）**：
+  - **`Actor(ActorId, Grant)`**：去中心化 Ed25519 公钥身份——本机自动生成的 `Owner`、本人的其他设备、同事、家庭成员、以及 Ring 3 外部消息桥接器（Channel Bridge）全部统一抽象为 `Actor`；
+  - **`NodePeer(NodeId, ActorId)`**：代表指定 `Actor` 接入的远端设备节点；
+  - **`Proc(ProcClaims)`**：由 `Actor` 或父 `Proc` 派生的活体进程（启动时获得短期不可伪造的 `OCTOII_SOCK` 与 `OCTOII_TOKEN`，遵循 `Pending → Active → Revoked` 两阶段激活）。
+- **统一能力凭证（`Grant / Token`）**：支持基于 Ed25519 的单调链式委派、粒度精确至 `Node` 或单个 `Session`、支持 TTL 与即时吊销，表达 3 个正交维度：
+  1. **能力位图 `Caps`（8 bit）**：`READ`、`SEND`、`SPAWN`、`CROSS_SESSION`、`REMOTE`、`VAULT`（受控消费代理/注入）、`APPROVE`（回复 `ask.request`）、`ADMIN`（仅 `Owner`：Vault 管理 / 节点配对 / 签发与吊销 Grant）；
+  2. **物理范围 `Scope`**：允许访问的 `SessionId` 集合、`FsScope`、`AccessMode` 单调阶梯（`ReadOnly < Ask < Auto < Full`）、`allowed_secrets` 白名单、`allowed_nodes` 白名单；
   3. **资源预算 `Budget`**：`max_depth`、`max_concurrent_children`、`max_total_spawns`、`idle_ttl_secs`。
 - **判定语义**：O(1) 同步确定性校验——越权立即返回 **`EPERM`**，绝不弹窗阻塞（杜绝失控进程靠审批疲劳骚扰人类骗权）。
 
 ### 2.2 `Event Stream` + 极薄 `ask`
 
-- **唯一事件总线**：所有状态迁移以有序事件流对外发布（支持 NDJSON 订阅与游标续传）：
+- **唯一事件总线**：所有状态迁移以有序事件流对外发布（每条事件携带不可伪造的 `actor_id` / `proc` 署名，支持按授权 `Session` 过滤与游标续传）：
   - `proc.started` / `proc.activity` / `proc.resume_updated` / `proc.exited`
   - `queue.enqueued` / `queue.delivered`
   - `ask.opened` / `ask.replied`
@@ -121,10 +125,11 @@ Node (机器节点 · E2EE/SSH 传输 · Vault 凭证代注 · 跨节点同步)
         kind: Confirm | Text | Secret,
         summary: String,
         choices: Vec<String>,
-        digest: [u8; 32],   // 绑定待确认动作的精确内容哈希，防 TOCTOU 调包
+        digest: [u8; 32],                    // 绑定待确认动作的精确内容哈希，防 TOCTOU 调包
+        allowed_approvers: Vec<ActorId>,     // 空则默认该 Session 内所有持有 APPROVE 能力的 Actor
     }
     ```
-  - 任一在线操作端通过 `ask.reply(id, digest, answer)` 提交结果；`Secret` 回复直接写入 Vault 并立即擦除缓冲，绝不落明文日志。
+  - 仅持有该 `Session` **`APPROVE`** 能力（且在 `allowed_approvers` 内）的在线操作端可通过 `ask.reply(id, digest, answer)` 提交结果；`Secret` 回复直接写入 Vault 并立即擦除缓冲，绝不落明文日志。
 
 ---
 
@@ -134,14 +139,14 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 
 | 归属 | 原语 | 语义与关键约束 |
 |---|---|---|
-| **`node`** | `node.pair` | 配对、列举或吊销远端 E2EE `Node` 身份与访问授权 |
-| **`node`** | `node.sync` | 跨节点端到端加密同步（纯文本用户目录与加密 `Session` 状态），CLI 映射为 `octoii sync` |
+| **`node`** | `node.pair / grant` | 配对、列举或吊销远端 E2EE `Node` 身份，以及签发/吊销 `Actor` 级或单 `Session` 级 `Capability Grant`（含 TTL） |
+| **`node`** | `node.sync` | 按 `Session` 与命名空间划界的跨节点端到端加密同步，CLI 映射为 `octoii sync` |
 | **`node`** | `vault.proxy` | 内核持有的本地凭证代注网络代理：校验 `Capability` 与目标白名单域名后注入 Secret 并转发 HTTPS，防响应回显（统一服务模型 API 与远端受控 HTTP 服务） |
-| **`session`** | `session.open / list / update` | 打开/创建绑定 `FsScope` 的持久 `Session`、列举可见 `Session`、或由人类更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
+| **`session`** | `session.open / list / update` | 打开/创建绑定 `FsScope` 的持久 `Session`、列举调用方获授权的 `Session`、或由具备权限的 `Actor` 更新挂载表与不透明扩展元数据（支持 `expected_rev` 乐观 CAS） |
 | **`session`** | `fs.read` / `artifact.get` | 在 `Session` `FsScope` 边界内按行/字节范围只读切片读取文件（供端侧安全预览远端 `OSC 8 file://` 链接，绝不越出挂载目录），以及按 `blake3:<hash>` 延迟拉取二进制 `Artifact` |
 | **`proc`** | `proc.spawn` | 在指定 `Session` + `Node`（本机/远端）+ `io: Pty \| Pipe` + `FsScope` + `Capability/Scope/Budget` + 可选内核 `secret_refs` 下拉起隔离进程；支持 `idempotency_key`，返回精确 `ProcInstance` |
-| **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带署名（`[from: <sender>]`）消息（支持 `idempotency_key`）；默认**异步入队**（等待首次就绪并在目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
-| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与 `termios.ECHO` 状态，支持历史分页与背压 `Resync`；**「输入权」与「尺寸权」按单 `Proc` 粒度彻底解耦**：① `writable` 端可零摩擦直接发 `keys`（`read_only` 为只读旁观；`active_client` 仅仲裁 `OSC 52` 与主题色回包）；② 尺寸由唯一 `size_owner`（单调 `size_epoch`）控制，支持 `claim_size(Request \| Take)`（`Request` 无主即占、有主则排队不抢屏；`Take` 显式接管且原主退让防 `SIGWINCH` 乒乓风暴）与 `release_size`（切窗/退后台/断连自动释放并顺延队首） |
+| **`proc`** | `proc.send` | 向目标 `Proc` 或 `Session` 的持久化队列投递带不可伪造署名（`[from: <actor_or_proc>]`）消息（支持 `idempotency_key`）；默认**异步入队**（等待首次就绪并在目标 `Idle` 时按序自动注入，休眠则持久化保留）；支持可选 `steer`（运行中插队纠偏）与 `wait`（基于事件流等待目标回到 `Idle/Done`） |
+| **`proc`** | `proc.attach` | 附着 `Pty` 原始字节流与 `termios.ECHO` 状态，支持历史分页与背压 `Resync`；**「输入权」与「尺寸权」按单 `Proc` 粒度彻底解耦**：① 具备 `SEND` 能力的 `writable` 端可零摩擦直接发 `keys`（仅 `READ` 成员强制 `read_only`，既不可输入也不可抢尺寸；`active_client` 仅仲裁 `OSC 52` 与主题色回包）；② 尺寸由唯一 `size_owner`（单调 `size_epoch`）控制，支持 `claim_size(Request \| Take)`（`Request` 无主即占、有主则排队不抢屏；`Take` 显式接管且原主退让防 `SIGWINCH` 乒乓风暴）与 `release_size`（切窗/退后台/断连自动释放并顺延队首） |
 | **`proc`** | `proc.read` | 读取目标 `Proc` 当前状态、恢复记录（`OSC 7577`）或无头 VT 文本快照/历史（支持 `plain \| vt` 格式） |
 | **`proc`** | `proc.stop` | 严格区分信号语义：**`SIGINT`**（仅打断当前生成/命令，保留活体进程以支持紧接 `steer`）vs **`SIGTERM`**（优雅退出窗口，供程序落盘并发射最新 `OSC 7577`）→ 超时后 **`SIGKILL` / `cgroup.kill`**（原子级清杀单个 `Proc` 或整棵子树） |
 | **横切** | `events.watch` | 按过滤条件订阅单调 `seq` 有序事件流（支持断线游标续传）；`wait` 与外部脚本自动化均基于此构建 |
@@ -176,5 +181,5 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 以下能力**明确位于 Ring 3**，只消费本规范定义的内核原语：
 
 - **RFC-0002（用户态 CLI、托管与内置 Agent）**：管道友好 `octoii` CLI、零配置直跑 + 极薄 `Preset` + 开放标准 `AGENTS.md`/`SKILL.md`、`octoii skill setup/status`、用户态 Worktree 辅助、服务端逻辑布局协议与内置 `octoii agent`（Normal Scrollback 流式 PTY TUI）。
-- **RFC-0003（Ring 3 系统服务与零 SDK 扩展）**：`CodeMode`（解决外部/MCP 工具数量爆炸）、托管 MCP 与受控浏览器外设（经 `proc.spawn(io: Pipe, secret_refs)` 与 `vault.proxy` 运行）、`Schedule` 定时/事件触发器、纯文本同步目录、端口转发与零 SDK 扩展包。
+- **RFC-0003（Ring 3 系统服务与零 SDK 扩展）**：`CodeMode`（解决外部/MCP 工具数量爆炸）、托管 MCP 与受控浏览器外设（经 `proc.spawn(io: Pipe, secret_refs)` 与 `vault.proxy` 运行）、`Schedule` 定时/事件触发器、纯文本同步目录、端口转发、会话级零信任协作（`octoii share`）、外部消息桥接器（Channel Bridge / 家庭与团队 Bot）与零 SDK 扩展包。
 - **RFC-0004（客户端抽象与原生端壳）**：无头 `octoii-host`（原始字节流直通）、`octoii-ffi` 4 对象契约与全原生双端（`OctoiiMac` / `OctoiiIOS` 及抽象 `TerminalView` / `TerminalEngine` 适配层）。

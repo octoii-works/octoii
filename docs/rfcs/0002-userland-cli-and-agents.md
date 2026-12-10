@@ -16,7 +16,7 @@
 
 ## 1. 管道友好 `octoii` CLI 控制面
 
-`octoii` CLI 是 Ring 0 微内核的无状态命令行前端。调用时自动识别身份：若环境存在 `OCTOII_TOKEN` 则以受限 `Proc` 身份执行；否则以本机 `Human` 操作者身份执行。
+`octoii` CLI 是 Ring 0 微内核的无状态命令行前端。调用时自动识别身份：若环境存在 `OCTOII_TOKEN` 则以受限 `Proc` 身份执行；否则以本机默认 `Actor`（`Owner`）身份执行。
 
 ### 1.1 命令矩阵
 
@@ -28,7 +28,7 @@
 | `octoii send <target> [text]` | `proc.send` | 向目标 `Proc` 或其他 `Session` 持久化队列署名入队（`[from: <sender>]`）；省略 `[text]` 自动读取 `stdin` 管道，超长内容自动落 `Artifact` 并附路径；支持 `--steer`（插队纠偏）与 `--wait`（阻塞至目标回到 `Idle/Done`） |
 | `octoii wait <target>` | `events.watch` | 事件驱动阻塞等待目标状态迁移（`--until idle\|blocked\|done\|exit`），零轮询 |
 | `octoii read <target>` | `proc.read` | 读取无头 VT 屏幕/历史（`--lines N`、`--format plain\|vt`，默认 `plain` 省 token） |
-| `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流与 `Observer`/`Controller` 协议 |
+| `octoii attach <target>` | `proc.attach` | 在任意本地/SSH 终端附着 PTY，与原生客户端共享同一套原始字节流、`writable`/`read_only` 输入与 Per-Proc `Size Owner` 排队协议 |
 | `octoii send-keys <target> ...` | `proc.attach` | 向目标 PTY 发送原始按键或控制序列 |
 | `octoii stop <target>` | `proc.stop` | 按标准信号语义停止单个 `Proc` 或级联停止子树（`--cascade`），支持 `--clean-wt` 联动清理用户态 worktree |
 | `octoii tab` / `octoii split` | `session.update` + `proc.spawn` | 声明式操作当前 `Session` 的**可见 `Tab` 与 `SplitTree`**（如 `octoii split --right\|--below [--no-focus] [--rm]`）；与后台 `spawn` 职责解耦，已退出窗格默认保留 `[exited code]` 方便审阅输出，除非显式传 `--rm` |
@@ -66,7 +66,7 @@ Session (多目录 FsScope + 持久化队列 + 加密日志)
   - **桌面端 / 平板**：完整渲染 `Session → Tab → SplitTree` 多窗格自由分屏与 Zoom；
   - **手机端**：保留 `Session` 与 `Tab` 导航，自动将同一 `Tab` 下的分屏叶子拍平为单屏切换视图，绝不把多列分屏强挤进窄屏。
 - **全局深度链接协议（`octoii://`）与跨端文件/截图投递**：
-  - **统一 `octoii://` URI**：`octoii://proc/<id>`、`octoii://session/<id>`、`octoii://artifact/<blake3>`、`octoii://ask/<id>`、`octoii://pair?...`，与 `OSC 8` 超链接及系统推送通知无缝打通（通知点击、终端点击或脚本输出均可直接跳至精确目标）；
+  - **统一 `octoii://` URI**：`octoii://proc/<id>`、`octoii://session/<id>`、`octoii://artifact/<blake3>`、`octoii://ask/<id>`、`octoii://pair?...`、`octoii://join?...`，与 `OSC 8` 超链接及系统推送通知无缝打通（通知点击、终端点击或脚本输出均可直接跳至精确目标）；
   - **跨端文件/截图拖拽投递**：iOS/macOS 向远端 `Proc` 拖拽或粘贴图片/文件时，端侧先上传为内容寻址 `Session` `Artifact` → 远端 daemon 物化到该 `Proc` 沙箱内只读附件目录 `$OCTOII_ATTACHMENTS/<name>` → 再经 `DEC Mode 2004`（Bracketed Paste）把远端安全路径直接注入当前终端，兼容所有内置与外部 CLI。
 
 ---
