@@ -155,6 +155,6 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 
 以下能力**明确位于 Ring 3**，只消费本规范定义的内核原语：
 
-- **RFC-0002（用户态 CLI、托管与内置 Agent）**：管道友好 `octoii` CLI、`Runtime × Role` 正交模型、零配置直跑与 `octoii skill setup/status`、用户态 Worktree 辅助、服务端逻辑布局协议与内置 `octoii agent`（Normal Scrollback 流式 PTY TUI）。
+- **RFC-0002（用户态 CLI、托管与内置 Agent）**：管道友好 `octoii` CLI、零配置直跑 + 极薄 `Preset` + 开放标准 `AGENTS.md`/`SKILL.md`、`octoii skill setup/status`、用户态 Worktree 辅助、服务端逻辑布局协议与内置 `octoii agent`（Normal Scrollback 流式 PTY TUI）。
 - **RFC-0003（Ring 3 系统服务与零 SDK 扩展）**：`CodeMode`（解决外部/MCP 工具数量爆炸）、托管 MCP 与受控浏览器外设（经 `proc.spawn(io: Pipe, secret_refs)` 与 `vault.proxy` 运行）、`Schedule` 定时/事件触发器、纯文本同步目录、端口转发与零 SDK 扩展包。
 - **RFC-0004（客户端抽象与原生端壳）**：无头 `octoii-host`（原始字节流直通）、`octoii-ffi` 4 对象契约与全原生双端（`OctoiiMac` / `OctoiiIOS` 及抽象 `TerminalView` / `TerminalEngine` 适配层）。
