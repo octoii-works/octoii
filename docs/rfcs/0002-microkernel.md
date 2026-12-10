@@ -13,7 +13,7 @@
 > **一个概念只有在“搬出内核就无法保证身份不可伪造、物理隔离、进程保活或状态持久”时，才允许进入 Ring 0；其余一切必须留在 Ring 3（用户态服务、CLI 或外部进程）。**
 
 ### 0.2 六条硬不变量
-1. **零品牌与第三方库命名**：内核规范、模块目录与公开 API 绝不出现任何模型提供商、外部 CLI 或第三方终端库名称（终端抽象统一命名为 `TerminalEngine` / `TerminalSurface` / `TerminalView`，具体实现库仅作为可替换细节封装在内部适配层之后）。
+1. **零品牌与第三方库命名**：内核规范、模块目录与公开 API 绝不出现任何模型提供商、外部 CLI 或第三方终端库名称（终端抽象统一命名为 `TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`，具体实现库仅作为可替换细节封装在内部适配层之后）。
 2. **零 UI 耦合**：内核不知晓窗口、分屏、标签页、主题、富文本或端侧几何布局。
 3. **零业务与 VCS 协议耦合**：内核不认识 Git/Worktree、Tool Schema、MCP 协议、LLM 接口或脚本虚拟机；内核只提供目录挂载沙箱、受控隔离执行、开放终端协议与凭证代注机制。
 4. **密钥零出界**：身份私钥、主机凭证与用户 Secret 永远留在 Ring 0 Vault（OS Keychain），严禁暴露给调用方进程内存或明文日志，并对输出执行防密钥回显过滤。
@@ -185,4 +185,4 @@ Ring 0 对外（本地 UDS、跨机 E2EE Mesh、`ssh://`、CLI 与客户端 FFI�
 - **[RFC-0002](0002-microkernel.md)**（本规范）：Ring 0 微内核。
 - **[RFC-0003](0003-userland-cli-and-agents.md)**（Ring 3A）：管道友好 `octoii` CLI、服务端逻辑布局、极简托管、零污染 Shell 集成与内置 `octoii agent`。
 - **[RFC-0004](0004-services-and-extensibility.md)**（Ring 3B）：托管 MCP + `CodeMode`、`octoii-browser`、`Schedule`、`Synced Home` + 零 SDK 扩展、`octoii forward`、`octoii share` 与 Telegram/Discord/Slack Channel Bridge。
-- **[RFC-0005](0005-clients-and-native-shells.md)**（Ring 3C）：无头 `octoii-host`、`octoii-ffi` 4 对象契约、`TerminalEngine/Surface/View` 抽象、全原生 `OctoiiMac` / `OctoiiIOS` 端壳与盲化 E2EE 推送。
+- **[RFC-0005](0005-clients-and-native-shells.md)**（Ring 3C）：跨平台无头 `octoii-client`、`octoii-ffi` 4 对象契约（`Client / Node / Session / Terminal`）、`TerminalEngine/Pane/View/Pool` 抽象、Apple 共享 `OctoiiKit` 全原生 `Octoii` 端壳（macOS / iOS / iPadOS，天然预留 Android / Windows 原生接入）与盲化 E2EE 推送。
