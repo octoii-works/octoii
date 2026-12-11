@@ -1,20 +1,29 @@
-//! Octoii Ring 0 pure microkernel domain primitives (RFC-0002).
+//! Octoii pure microkernel domain primitives (RFC-0002).
 
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod error;
+pub mod fs_scope;
+pub mod grant;
 pub mod ids;
-pub mod ring0;
+pub mod proc;
 pub mod secrets;
+pub mod session;
 pub mod terminal;
 
 pub use access::AccessMode;
-pub use ids::{HostId, ProcId, ProcInstance, SessionId};
-pub use ring0::{
-    ActorId, BlockedKind, Caps, ExitReason, FsScope, GrantBudget, GrantClaims, GrantId, GrantScope,
-    HostPressureLevel, KernelError, KernelErrorCode, MountMode, NetScope, ParentExitPolicy,
-    PressureAction, PressureResource, ProcActivity, ProcIo, ProcResourceUsage, RevocationTable,
-    Ring0Session, SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot,
-    VerifiedMount, WaitGraph, decide_pressure_action, verify_grant_chain,
+pub use error::{KernelError, KernelErrorCode};
+pub use fs_scope::{FsScope, MountMode, VerifiedMount, normalize_absolute};
+pub use grant::{
+    ActorId, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, NetScope, RevocationTable,
+    SignedGrant, verify_grant_chain,
 };
+pub use ids::{NodeId, ProcId, ProcInstance, SessionId};
+pub use proc::{
+    BlockedKind, ExitReason, ParentExitPolicy, PressureAction, PressureLevel, PressureResource,
+    ProcActivity, ProcIo, ProcResourceUsage, SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot,
+    WaitGraph, decide_pressure_action,
+};
+pub use session::{Session, SessionStatus};
 pub use terminal::{PtySize, TerminalAttachmentId, TerminalKey, TerminalRole};

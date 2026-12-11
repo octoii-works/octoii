@@ -9,7 +9,7 @@ use octoii_daemon::kernel::Microkernel;
 use octoii_daemon::tunnel::TunnelServer;
 use octoii_ffi::{FfiError, FfiSessionStatus, OctoiiClientFfi};
 use octoii_layout::SessionLayout;
-use octoii_runtime::{HostClock, NodeProfile};
+use octoii_runtime::{Clock, LocalNode};
 
 #[tokio::test]
 async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
@@ -19,8 +19,8 @@ async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(ws.join("notes.txt"), "alpha\nbeta\ngamma\ndelta\n").unwrap();
 
-    let profile = NodeProfile::open(root.join("profile")).unwrap();
-    let daemon = Daemon::start_with_clock(profile, HostClock::fixed(10_000))
+    let node_dir = LocalNode::open(root.join("node")).unwrap();
+    let daemon = Daemon::start_with_clock(node_dir, Clock::fixed(10_000))
         .await
         .unwrap();
 
@@ -31,7 +31,7 @@ async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
 
     // 1. Node info & metrics
     let info = node.info().await.unwrap();
-    assert_eq!(info.host_id_hex, hex::encode(daemon.host_id().0));
+    assert_eq!(info.node_id_hex, hex::encode(daemon.node_id().0));
     assert!(info.vault_proxy_addr.is_some());
 
     let metrics = node.metrics().await.unwrap();
@@ -103,15 +103,15 @@ async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
 #[tokio::test]
 async fn ffi_quic_tunnel_end_to_end_grant_auth_and_revocation() {
     let dir = tempfile::tempdir().unwrap();
-    let host_profile = NodeProfile::open(dir.path().join("host")).unwrap();
-    let client_profile = NodeProfile::open(dir.path().join("client")).unwrap();
+    let host_node = LocalNode::open(dir.path().join("host")).unwrap();
+    let client_node = LocalNode::open(dir.path().join("client")).unwrap();
 
-    let clock = HostClock::fixed(50_000);
-    let kernel = Microkernel::new(host_profile.clone(), clock).unwrap();
+    let clock = Clock::fixed(50_000);
+    let kernel = Microkernel::new(host_node.clone(), clock).unwrap();
     let server = TunnelServer::bind(kernel.clone()).await.unwrap();
 
     let peer_addr_json = serde_json::to_string(&server.addr()).unwrap();
-    let client_key = client_profile.signer().to_bytes().to_vec();
+    let client_key = client_node.signer().to_bytes().to_vec();
 
     // Scenario A: empty grant chain ("[]") must fail with EPERM
     let unauth_client =
@@ -129,13 +129,13 @@ async fn ffi_quic_tunnel_end_to_end_grant_auth_and_revocation() {
     let grant = SignedGrant::sign(
         GrantClaims {
             id: grant_id,
-            issuer: host_profile.root_actor(),
-            subject: client_profile.root_actor(),
+            issuer: host_node.root_actor(),
+            subject: client_node.root_actor(),
             parent_grant_id: None,
             caps: Caps::READ,
             scope: GrantScope {
                 sessions: None,
-                allowed_nodes: Some([host_profile.host_id()].into_iter().collect()),
+                allowed_nodes: Some([host_node.node_id()].into_iter().collect()),
                 max_access: AccessMode::ReadOnly,
                 net_scope: NetScope::None,
                 fs_scope: None,
@@ -145,7 +145,7 @@ async fn ffi_quic_tunnel_end_to_end_grant_auth_and_revocation() {
             issued_ms: 40_000,
             expires_ms: Some(90_000),
         },
-        host_profile.signer(),
+        host_node.signer(),
     )
     .unwrap();
     let grant_chain_json = serde_json::to_string(&vec![grant]).unwrap();
@@ -155,10 +155,10 @@ async fn ffi_quic_tunnel_end_to_end_grant_auth_and_revocation() {
             .await
             .unwrap();
     let info = auth_client.node().info().await.unwrap();
-    assert_eq!(info.host_id_hex, hex::encode(host_profile.host_id().0));
+    assert_eq!(info.node_id_hex, hex::encode(host_node.node_id().0));
 
     // Scenario C: instant grant revocation immediately blocks subsequent calls with EPERM
-    kernel.ring0().revoke_grant(grant_id);
+    kernel.runtime().revoke_grant(grant_id);
     match auth_client.node().info().await.unwrap_err() {
         FfiError::Kernel { code, .. } => assert_eq!(code, KernelErrorCode::Eperm.as_str()),
         other => panic!("expected EPERM after grant revocation, got {other:?}"),

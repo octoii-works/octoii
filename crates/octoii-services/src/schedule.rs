@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use octoii_core::HostPressureLevel;
+use octoii_core::PressureLevel;
 use serde::{Deserialize, Serialize};
 
 /// Behavior when a trigger fires while an earlier run is still in flight.
@@ -276,7 +276,7 @@ impl ScheduleEngine {
     pub fn poll_interval_due(
         &mut self,
         now_ms: u64,
-        pressure: HostPressureLevel,
+        pressure: PressureLevel,
     ) -> Vec<TriggerDecision> {
         let mut decisions = Vec::new();
         let ids: Vec<String> = self.triggers.keys().cloned().collect();
@@ -319,7 +319,7 @@ impl ScheduleEngine {
 
             if matches!(
                 pressure,
-                HostPressureLevel::Elevated | HostPressureLevel::Critical
+                PressureLevel::Elevated | PressureLevel::Critical
             ) {
                 // Keep next_due_ms and queued_pending untouched so the trigger runs once pressure clears.
                 decisions.push(TriggerDecision::DeferredByPressure);
@@ -368,7 +368,7 @@ impl ScheduleEngine {
         topic: &str,
         chain_depth: u32,
         now_ms: u64,
-        pressure: HostPressureLevel,
+        pressure: PressureLevel,
     ) -> Vec<TriggerDecision> {
         let mut decisions = Vec::new();
         let ids: Vec<String> = self.triggers.keys().cloned().collect();
@@ -406,7 +406,7 @@ impl ScheduleEngine {
 
             if matches!(
                 pressure,
-                HostPressureLevel::Elevated | HostPressureLevel::Critical
+                PressureLevel::Elevated | PressureLevel::Critical
             ) {
                 decisions.push(TriggerDecision::DeferredByPressure);
                 continue;
@@ -541,17 +541,17 @@ mod tests {
 
         // Elevated and Critical pressure defer without advancing cursor.
         assert_eq!(
-            engine.poll_interval_due(1_000, HostPressureLevel::Elevated),
+            engine.poll_interval_due(1_000, PressureLevel::Elevated),
             vec![TriggerDecision::DeferredByPressure]
         );
         assert_eq!(
-            engine.poll_interval_due(2_000, HostPressureLevel::Critical),
+            engine.poll_interval_due(2_000, PressureLevel::Critical),
             vec![TriggerDecision::DeferredByPressure]
         );
 
         // As soon as pressure returns to Normal, the un-advanced trigger runs.
         assert_eq!(
-            engine.poll_interval_due(2_500, HostPressureLevel::Normal),
+            engine.poll_interval_due(2_500, PressureLevel::Normal),
             vec![TriggerDecision::Run {
                 trigger_id: "health".to_string(),
                 run_id: 1,
@@ -561,11 +561,11 @@ mod tests {
         engine.record_outcome("health", 1, true, b"ok", 2_600, 12);
 
         // Cursor updated to 2_500 + 10_000 = 12_500.
-        assert!(engine.poll_interval_due(12_499, HostPressureLevel::Normal).is_empty());
+        assert!(engine.poll_interval_due(12_499, PressureLevel::Normal).is_empty());
 
         // Due again at 12_500 -> monotonic run_id = 2.
         assert_eq!(
-            engine.poll_interval_due(12_500, HostPressureLevel::Normal),
+            engine.poll_interval_due(12_500, PressureLevel::Normal),
             vec![TriggerDecision::Run {
                 trigger_id: "health".to_string(),
                 run_id: 2,
@@ -585,7 +585,7 @@ mod tests {
         engine.register(skip_spec);
         engine.register(queue_spec);
 
-        let d1 = engine.poll_interval_due(0, HostPressureLevel::Normal);
+        let d1 = engine.poll_interval_due(0, PressureLevel::Normal);
         assert_eq!(
             d1,
             vec![
@@ -603,7 +603,7 @@ mod tests {
         );
 
         // Both still running at next interval due (t = 1_000).
-        let d2 = engine.poll_interval_due(1_000, HostPressureLevel::Normal);
+        let d2 = engine.poll_interval_due(1_000, PressureLevel::Normal);
         assert_eq!(
             d2,
             vec![
@@ -613,13 +613,13 @@ mod tests {
         );
 
         // Before next_due_ms (2_000), polling while running produces nothing.
-        assert!(engine.poll_interval_due(1_200, HostPressureLevel::Normal).is_empty());
+        assert!(engine.poll_interval_due(1_200, PressureLevel::Normal).is_empty());
 
         // Complete both active runs at t = 1_300; queued trigger drains immediately on poll.
         engine.record_outcome("a-skip", 1, true, b"done-a", 1_300, 10);
         engine.record_outcome("b-queue", 2, true, b"done-b", 1_300, 10);
 
-        let d3 = engine.poll_interval_due(1_400, HostPressureLevel::Normal);
+        let d3 = engine.poll_interval_due(1_400, PressureLevel::Normal);
         assert_eq!(
             d3,
             vec![TriggerDecision::Run {
@@ -644,7 +644,7 @@ mod tests {
 
         for i in 0..2 {
             let t = i * 1_000;
-            let run = match &engine.poll_interval_due(t, HostPressureLevel::Normal)[0] {
+            let run = match &engine.poll_interval_due(t, PressureLevel::Normal)[0] {
                 TriggerDecision::Run { run_id, .. } => *run_id,
                 other => panic!("unexpected decision: {other:?}"),
             };
@@ -654,7 +654,7 @@ mod tests {
         }
 
         // Third consecutive failure trips the circuit breaker with critical notification once.
-        let run3 = match &engine.poll_interval_due(2_000, HostPressureLevel::Normal)[0] {
+        let run3 = match &engine.poll_interval_due(2_000, PressureLevel::Normal)[0] {
             TriggerDecision::Run { run_id, .. } => *run_id,
             other => panic!("unexpected decision: {other:?}"),
         };
@@ -665,16 +665,16 @@ mod tests {
 
         // Polling when due emits PausedCircuitOpen only once, then stays silent.
         assert_eq!(
-            engine.poll_interval_due(3_000, HostPressureLevel::Normal),
+            engine.poll_interval_due(3_000, PressureLevel::Normal),
             vec![TriggerDecision::PausedCircuitOpen]
         );
-        assert!(engine.poll_interval_due(4_000, HostPressureLevel::Normal).is_empty());
+        assert!(engine.poll_interval_due(4_000, PressureLevel::Normal).is_empty());
 
         // Resume clears failure streak and circuit breaker.
         engine.resume("sync");
         assert!(!engine.is_circuit_open("sync"));
 
-        let d4 = engine.poll_interval_due(5_000, HostPressureLevel::Normal);
+        let d4 = engine.poll_interval_due(5_000, PressureLevel::Normal);
         assert!(matches!(d4.as_slice(), [TriggerDecision::Run { run_id: 4, .. }]));
 
         let (action4, tripped4) = engine.record_outcome("sync", 4, false, b"err", 5_010, 12);
@@ -702,7 +702,7 @@ mod tests {
         engine.register(spec);
 
         // First success during daytime notifies.
-        let r1 = match &engine.poll_interval_due(0, HostPressureLevel::Normal)[0] {
+        let r1 = match &engine.poll_interval_due(0, PressureLevel::Normal)[0] {
             TriggerDecision::Run { run_id, .. } => *run_id,
             other => panic!("unexpected: {other:?}"),
         };
@@ -712,7 +712,7 @@ mod tests {
         );
 
         // Identical output digest is suppressed.
-        let r2 = match &engine.poll_interval_due(1_000, HostPressureLevel::Normal)[0] {
+        let r2 = match &engine.poll_interval_due(1_000, PressureLevel::Normal)[0] {
             TriggerDecision::Run { run_id, .. } => *run_id,
             other => panic!("unexpected: {other:?}"),
         };
@@ -722,7 +722,7 @@ mod tests {
         );
 
         // Changed output inside quiet hours defers.
-        let r3 = match &engine.poll_interval_due(2_000, HostPressureLevel::Normal)[0] {
+        let r3 = match &engine.poll_interval_due(2_000, PressureLevel::Normal)[0] {
             TriggerDecision::Run { run_id, .. } => *run_id,
             other => panic!("unexpected: {other:?}"),
         };
@@ -747,12 +747,12 @@ mod tests {
 
         // Chain depth >= max_chain_depth is rejected immediately.
         assert_eq!(
-            engine.handle_event("proc.exited", 3, 1_000, HostPressureLevel::Normal),
+            engine.handle_event("proc.exited", 3, 1_000, PressureLevel::Normal),
             vec![TriggerDecision::RejectedChainDepth]
         );
 
         // Valid depth fires and completes.
-        let d1 = engine.handle_event("proc.exited", 2, 1_000, HostPressureLevel::Normal);
+        let d1 = engine.handle_event("proc.exited", 2, 1_000, PressureLevel::Normal);
         assert_eq!(
             d1,
             vec![TriggerDecision::Run {
@@ -765,19 +765,19 @@ mod tests {
 
         // Within cooldown window (< 1_000 + 5_000) -> skipped.
         assert_eq!(
-            engine.handle_event("proc.exited", 0, 5_999, HostPressureLevel::Normal),
+            engine.handle_event("proc.exited", 0, 5_999, PressureLevel::Normal),
             vec![TriggerDecision::SkippedCooldown]
         );
 
         // Pause -> PausedCircuitOpen, resume -> runs at cooldown boundary.
         engine.pause("on-exit");
         assert_eq!(
-            engine.handle_event("proc.exited", 0, 6_000, HostPressureLevel::Normal),
+            engine.handle_event("proc.exited", 0, 6_000, PressureLevel::Normal),
             vec![TriggerDecision::PausedCircuitOpen]
         );
         engine.resume("on-exit");
         assert_eq!(
-            engine.handle_event("proc.exited", 0, 6_000, HostPressureLevel::Normal),
+            engine.handle_event("proc.exited", 0, 6_000, PressureLevel::Normal),
             vec![TriggerDecision::Run {
                 trigger_id: "on-exit".to_string(),
                 run_id: 2,
@@ -809,7 +809,7 @@ mod tests {
         engine.register(on_err);
         engine.register(always);
 
-        let d1 = engine.poll_interval_due(0, HostPressureLevel::Normal);
+        let d1 = engine.poll_interval_due(0, PressureLevel::Normal);
         let r_always = match &d1[0] {
             TriggerDecision::Run { run_id, .. } => *run_id,
             other => panic!("unexpected: {other:?}"),

@@ -2,7 +2,7 @@
 
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
-use octoii_core::ring0::KernelError;
+use octoii_core::KernelError;
 
 /// Sends `SIGSTOP` to the target process group (`pgid == pid`) to atomically freeze the subtree.
 pub fn pause_process_group(pid: u32) -> Result<(), KernelError> {

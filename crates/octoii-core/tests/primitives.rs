@@ -1,26 +1,3 @@
-//! RFC-0002 Ring 0 microkernel primitives: 9 canonical error codes, multi-mount `FsScope`,
-//! Ed25519 chained `CapabilityGrant` & instant revocation, `Ring0Session` CAS lifecycle,
-//! `SizeOwnerQueue`, O(depth) `WaitGraph` deadlock detection, and `HostPressurePolicy`.
-
-pub mod error;
-pub mod fs_scope;
-pub mod grant;
-pub mod proc;
-pub mod session;
-
-pub use error::{KernelError, KernelErrorCode};
-pub use fs_scope::{FsScope, MountMode, VerifiedMount, normalize_absolute};
-pub use grant::{
-    ActorId, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, NetScope, RevocationTable,
-    SignedGrant, verify_grant_chain,
-};
-pub use proc::{
-    BlockedKind, ExitReason, HostPressureLevel, ParentExitPolicy, PressureAction,
-    PressureResource, ProcActivity, ProcIo, ProcResourceUsage, SizeClaimMode, SizeOwnerQueue,
-    SizeOwnerSnapshot, WaitGraph, decide_pressure_action,
-};
-pub use session::{Ring0Session, SessionStatus};
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -28,9 +5,9 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
 
-    use crate::{AccessMode, HostId, ProcId, PtySize, SessionId, TerminalAttachmentId};
+    use octoii_core::{AccessMode, NodeId, ProcId, PtySize, SessionId, TerminalAttachmentId};
 
-    use super::*;
+    use octoii_core::*;
 
     fn signing_key(seed: u8) -> SigningKey {
         SigningKey::from_bytes(&[seed; 32])
@@ -123,7 +100,7 @@ mod tests {
         let bridge_id = ActorId::from_verifying_key(&bridge_sk.verifying_key());
         let sess_a = SessionId([0xAA; 16]);
         let sess_b = SessionId([0xBB; 16]);
-        let node = HostId([0x11; 32]);
+        let node = NodeId([0x11; 32]);
 
         let g1_claims = GrantClaims {
             id: GrantId([1; 16]),
@@ -274,9 +251,9 @@ mod tests {
 
     #[test]
     fn session_cas_and_lifecycle_transitions() {
-        let mut sess = Ring0Session::open(
+        let mut sess = Session::open(
             SessionId([7; 16]),
-            HostId([9; 32]),
+            NodeId([9; 32]),
             FsScope::empty(PathBuf::from("/tmp")).unwrap(),
             100,
         );
@@ -399,27 +376,27 @@ mod tests {
 
         // Critical memory kills heaviest unfocused background proc, NEVER the heavier focused terminal!
         assert_eq!(
-            decide_pressure_action(HostPressureLevel::Critical, PressureResource::Memory, false, &procs),
+            decide_pressure_action(PressureLevel::Critical, PressureResource::Memory, false, &procs),
             PressureAction::Kill(bg_heavy)
         );
         // Critical CPU/IO freezes heaviest unfocused background proc
         assert_eq!(
-            decide_pressure_action(HostPressureLevel::Critical, PressureResource::CpuIo, false, &procs),
+            decide_pressure_action(PressureLevel::Critical, PressureResource::CpuIo, false, &procs),
             PressureAction::Freeze(bg_heavy)
         );
         // Critical Disk pauses non-critical writes
         assert_eq!(
-            decide_pressure_action(HostPressureLevel::Critical, PressureResource::Disk, false, &procs),
+            decide_pressure_action(PressureLevel::Critical, PressureResource::Disk, false, &procs),
             PressureAction::PauseNonCriticalWrites
         );
         // Notify-only mode never kills/freezes
         assert_eq!(
-            decide_pressure_action(HostPressureLevel::Critical, PressureResource::Memory, true, &procs),
+            decide_pressure_action(PressureLevel::Critical, PressureResource::Memory, true, &procs),
             PressureAction::NotifyAndBackoff
         );
         // If ONLY focused proc exists, Critical Memory still refuses to auto-kill it
         assert_eq!(
-            decide_pressure_action(HostPressureLevel::Critical, PressureResource::Memory, false, &procs[..1]),
+            decide_pressure_action(PressureLevel::Critical, PressureResource::Memory, false, &procs[..1]),
             PressureAction::NotifyAndBackoff
         );
     }

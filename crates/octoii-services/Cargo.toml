@@ -1,10 +1,10 @@
 [package]
-name = "octoii-ring3"
+name = "octoii-services"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii Ring 3B services: Managed MCP Gateway, QuickJS CodeMode, Synced Home, and Schedule triggers."
+description = "Octoii userland services: Managed MCP Gateway, QuickJS CodeMode, User Home, and Schedule triggers."
 
 [dependencies]
 blake3.workspace = true

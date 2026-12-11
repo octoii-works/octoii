@@ -17,7 +17,7 @@ use octoii_osc::filter::StreamEvent;
 use octoii_osc::osc7900::{BadgeOp, BadgePayload, BadgeScope, Osc7900Frame};
 use octoii_osc::osc7901::Osc7901Op;
 use octoii_protocol::{SpawnProcRequest, TerminalStreamEvent};
-use octoii_runtime::{HostClock, NodeProfile};
+use octoii_runtime::{Clock, LocalNode};
 use octoii_stream::codec::decode_payload;
 
 #[tokio::test]
@@ -28,8 +28,8 @@ async fn live_pty_streams_osc8_verbatim_emits_osc7900_and_verifies_strips_osc790
     std::fs::create_dir_all(&ws).unwrap();
 
     let holder_exe = PathBuf::from(env!("CARGO_BIN_EXE_octoii-daemon"));
-    let profile = NodeProfile::open(root.join("profile")).unwrap();
-    let daemon = Daemon::start_with_holder_exe(profile, HostClock::system(), holder_exe)
+    let node = LocalNode::open(root.join("node")).unwrap();
+    let daemon = Daemon::start_with_holder_exe(node, Clock::system(), holder_exe)
         .await
         .unwrap();
 

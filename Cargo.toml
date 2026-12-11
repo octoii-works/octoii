@@ -14,7 +14,7 @@ members = [
     "crates/octoii-ffi",
     "crates/octoii-runtime",
     "crates/octoii-vault-proxy",
-    "crates/octoii-ring3",
+    "crates/octoii-services",
     "crates/octoii-daemon",
     "apps/octoii-cli",
 ]

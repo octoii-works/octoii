@@ -5,11 +5,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use octoii_core::{ExitReason, HostId, KernelError};
+use octoii_core::{ExitReason, KernelError, NodeId};
 use octoii_protocol::{
     MAX_FRAME_BYTES, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
 };
-use octoii_runtime::{HostClock, NodeProfile};
+use octoii_runtime::{Clock, LocalNode};
 use octoii_term::{AttachFrame, EngineEvent, TermState};
 use octoii_vault_proxy::server::VaultProxyServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -22,7 +22,7 @@ use crate::tunnel::TunnelServer;
 
 /// Running Octoii Ring 0 Microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy.
 pub struct Daemon {
-    profile: NodeProfile,
+    node: LocalNode,
     kernel: Microkernel,
     vault_proxy: Option<VaultProxyServer>,
     tunnel: Option<TunnelServer>,
@@ -31,27 +31,26 @@ pub struct Daemon {
 }
 
 impl Daemon {
-    pub async fn start(profile: NodeProfile) -> io::Result<Self> {
-        Self::start_with_clock(profile, HostClock::system()).await
+    pub async fn start(node: LocalNode) -> io::Result<Self> {
+        Self::start_with_clock(node, Clock::system()).await
     }
 
-    pub async fn start_with_clock(profile: NodeProfile, clock: HostClock) -> io::Result<Self> {
-        let kernel = Microkernel::new(profile.clone(), clock)?;
-        Self::start_with_kernel(profile, kernel).await
+    pub async fn start_with_clock(node: LocalNode, clock: Clock) -> io::Result<Self> {
+        let kernel = Microkernel::new(node.clone(), clock)?;
+        Self::start_with_kernel(node, kernel).await
     }
 
     pub async fn start_with_holder_exe(
-        profile: NodeProfile,
-        clock: HostClock,
+        node: LocalNode,
+        clock: Clock,
         holder_exe: PathBuf,
     ) -> io::Result<Self> {
-        let kernel = Microkernel::with_holder_exe(profile.clone(), clock, holder_exe)?;
-        Self::start_with_kernel(profile, kernel).await
+        let kernel = Microkernel::with_holder_exe(node.clone(), clock, holder_exe)?;
+        Self::start_with_kernel(node, kernel).await
     }
 
-    async fn start_with_kernel(profile: NodeProfile, kernel: Microkernel) -> io::Result<Self> {
-
-        let vault_proxy = match kernel.ring0().bind_vault_proxy().await {
+    async fn start_with_kernel(node: LocalNode, kernel: Microkernel) -> io::Result<Self> {
+        let vault_proxy = match kernel.runtime().bind_vault_proxy().await {
             Ok(proxy) => {
                 kernel.set_vault_proxy_addr(Some(format!("http://{}", proxy.local_addr())));
                 Some(proxy)
@@ -62,7 +61,7 @@ impl Daemon {
             }
         };
 
-        let sock_path = profile.socket_path();
+        let sock_path = node.socket_path();
         if sock_path.exists() {
             let _ = std::fs::remove_file(&sock_path);
         }
@@ -95,7 +94,7 @@ impl Daemon {
         });
 
         Ok(Self {
-            profile,
+            node,
             kernel,
             vault_proxy,
             tunnel: None,
@@ -119,12 +118,12 @@ impl Daemon {
         self.tunnel.as_ref().map(TunnelServer::addr)
     }
 
-    pub fn host_id(&self) -> HostId {
-        self.profile.host_id()
+    pub fn node_id(&self) -> NodeId {
+        self.node.node_id()
     }
 
     pub fn socket_path(&self) -> PathBuf {
-        self.profile.socket_path()
+        self.node.socket_path()
     }
 
     pub fn vault_proxy_addr(&self) -> Option<String> {
@@ -145,7 +144,7 @@ impl Daemon {
         if let Some(proxy) = self.vault_proxy {
             proxy.shutdown().await;
         }
-        let _ = std::fs::remove_file(self.profile.socket_path());
+        let _ = std::fs::remove_file(self.node.socket_path());
     }
 }
 
@@ -456,8 +455,8 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::write(ws.join("hello.txt"), "line1\nline2\nline3\n").unwrap();
 
-        let profile = NodeProfile::open(dir.path().join("profile")).unwrap();
-        let daemon = Daemon::start_with_clock(profile, HostClock::fixed(10_000))
+        let node = LocalNode::open(dir.path().join("node")).unwrap();
+        let daemon = Daemon::start_with_clock(node, Clock::fixed(10_000))
             .await
             .unwrap();
         assert!(daemon.vault_proxy_addr().is_some());
@@ -476,7 +475,7 @@ mod tests {
         else {
             panic!("expected NodeInfo");
         };
-        assert_eq!(info.host_id, daemon.host_id());
+        assert_eq!(info.node_id, daemon.node_id());
         assert!(info.vault_proxy_addr.is_some());
 
         // 2. SessionCreate + SessionFsRead + SessionUpdateLayout CAS

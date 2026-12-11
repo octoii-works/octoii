@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
-use crate::{AccessMode, HostId, SessionId, ids::id_type};
+use crate::{AccessMode, NodeId, SessionId, ids::id_type};
 
 use super::error::KernelError;
 use super::fs_scope::FsScope;
@@ -91,7 +91,7 @@ pub struct GrantScope {
     /// Secret references permitted to be consumed via `vault.proxy` / `proc.spawn`.
     pub allowed_secrets: BTreeSet<String>,
     /// `None` means any authorized node; `Some(set)` restricts to specific `NodeId`s.
-    pub allowed_nodes: Option<BTreeSet<HostId>>,
+    pub allowed_nodes: Option<BTreeSet<NodeId>>,
 }
 
 impl Default for GrantScope {
@@ -342,7 +342,7 @@ pub fn verify_grant_chain<'a>(
     now_ms: u64,
     required_caps: Caps,
     session: Option<SessionId>,
-    node: Option<HostId>,
+    node: Option<NodeId>,
 ) -> Result<&'a GrantClaims, KernelError> {
     if chain.is_empty() {
         return Err(KernelError::eperm("empty capability grant chain"));

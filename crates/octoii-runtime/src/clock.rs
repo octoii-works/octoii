@@ -8,17 +8,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Shareable clock handle providing Unix epoch milliseconds.
 #[derive(Clone)]
-pub struct HostClock {
+pub struct Clock {
     fixed_ms: Option<Arc<AtomicU64>>,
 }
 
-impl Default for HostClock {
+impl Default for Clock {
     fn default() -> Self {
         Self::system()
     }
 }
 
-impl HostClock {
+impl Clock {
     pub fn system() -> Self {
         Self { fixed_ms: None }
     }

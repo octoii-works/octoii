@@ -544,7 +544,7 @@ impl SessionLayout {
         Ok(())
     }
 
-    /// Validates and serializes this `SessionLayout` as JSON for `Ring0Session.metadata`.
+    /// Validates and serializes this `SessionLayout` as JSON for `Session.metadata`.
     pub fn to_metadata_bytes(&self) -> Result<Vec<u8>, LayoutError> {
         self.validate()?;
         serde_json::to_vec(self).map_err(|e| LayoutError::MetadataCodec(e.to_string()))

@@ -1,9 +1,9 @@
 //! RFC-0002 §1.1: Native host pressure sampling (Linux PSI / disk `statvfs`)
-//! normalized into `HostPressureLevel`.
+//! normalized into `PressureLevel`.
 
 use std::path::Path;
 
-use octoii_core::ring0::HostPressureLevel;
+use octoii_core::PressureLevel;
 
 /// Parsed Linux PSI (`/proc/pressure/{memory,cpu,io}`) `some` / `full` avg10 percentages.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -35,13 +35,13 @@ pub fn parse_linux_psi(text: &str) -> PsiSample {
 }
 
 /// Normalizes a Linux PSI sample into the 3-level Ring 0 pressure state.
-pub fn classify_psi(sample: PsiSample) -> HostPressureLevel {
+pub fn classify_psi(sample: PsiSample) -> PressureLevel {
     if sample.full_avg10 >= 25.0 || sample.some_avg10 >= 60.0 {
-        HostPressureLevel::Critical
+        PressureLevel::Critical
     } else if sample.full_avg10 >= 5.0 || sample.some_avg10 >= 20.0 {
-        HostPressureLevel::Elevated
+        PressureLevel::Elevated
     } else {
-        HostPressureLevel::Normal
+        PressureLevel::Normal
     }
 }
 
@@ -58,27 +58,27 @@ pub fn disk_available_percent(path: &Path) -> Option<u8> {
 }
 
 /// Classifies disk pressure from available free space percentage.
-pub fn classify_disk_available_percent(avail_pct: u8) -> HostPressureLevel {
+pub fn classify_disk_available_percent(avail_pct: u8) -> PressureLevel {
     if avail_pct <= 3 {
-        HostPressureLevel::Critical
+        PressureLevel::Critical
     } else if avail_pct <= 10 {
-        HostPressureLevel::Elevated
+        PressureLevel::Elevated
     } else {
-        HostPressureLevel::Normal
+        PressureLevel::Normal
     }
 }
 
 /// Reads Linux `/proc/pressure/{memory,cpu,io}` when running on Linux.
 #[cfg(target_os = "linux")]
-pub fn probe_linux_pressure() -> (HostPressureLevel, HostPressureLevel) {
+pub fn probe_linux_pressure() -> (PressureLevel, PressureLevel) {
     let mem = std::fs::read_to_string("/proc/pressure/memory")
         .map(|s| classify_psi(parse_linux_psi(&s)))
-        .unwrap_or(HostPressureLevel::Normal);
+        .unwrap_or(PressureLevel::Normal);
     let cpu = std::fs::read_to_string("/proc/pressure/cpu")
         .map(|s| classify_psi(parse_linux_psi(&s)))
-        .unwrap_or(HostPressureLevel::Normal);
+        .unwrap_or(PressureLevel::Normal);
     let io = std::fs::read_to_string("/proc/pressure/io")
         .map(|s| classify_psi(parse_linux_psi(&s)))
-        .unwrap_or(HostPressureLevel::Normal);
+        .unwrap_or(PressureLevel::Normal);
     (mem, cpu.max(io))
 }

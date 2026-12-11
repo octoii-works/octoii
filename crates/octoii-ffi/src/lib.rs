@@ -488,7 +488,7 @@ mod tests {
     use super::*;
     use octoii_client::ClientError;
     use octoii_core::{
-        ExitReason, HostId, HostPressureLevel, KernelError, ProcActivity, ProcId, Ring0Session,
+        ExitReason, KernelError, NodeId, PressureLevel, ProcActivity, ProcId, Session,
         SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalRole,
     };
     use octoii_layout::SplitAxis;
@@ -530,30 +530,30 @@ mod tests {
     #[test]
     fn dto_conversions_and_compressed_checkpoint_history_decoding() {
         let info = FfiNodeInfo::from(NodeInfo {
-            host_id: HostId([0x11; 32]),
+            node_id: NodeId([0x11; 32]),
             name: "mac-studio".to_string(),
             os: "macos".to_string(),
             arch: "aarch64".to_string(),
             version: "0.0.1".to_string(),
             vault_proxy_addr: Some("127.0.0.1:41234".to_string()),
         });
-        assert_eq!(info.host_id_hex, "11".repeat(32));
+        assert_eq!(info.node_id_hex, "11".repeat(32));
         assert_eq!(info.vault_proxy_addr.as_deref(), Some("127.0.0.1:41234"));
 
         let metrics = FfiNodeMetrics::from(NodeMetrics {
             uptime_ms: 10_000,
             active_local_procs: 3,
             disk_available_percent: Some(72),
-            disk_pressure: HostPressureLevel::Normal,
-            memory_pressure: HostPressureLevel::Elevated,
-            cpu_io_pressure: HostPressureLevel::Critical,
+            disk_pressure: PressureLevel::Normal,
+            memory_pressure: PressureLevel::Elevated,
+            cpu_io_pressure: PressureLevel::Critical,
         });
         assert_eq!(metrics.disk_pressure, "normal");
         assert_eq!(metrics.memory_pressure, "elevated");
         assert_eq!(metrics.cpu_io_pressure, "critical");
 
         let scope = FsScope::empty(PathBuf::from("/tmp")).unwrap();
-        let mut session = Ring0Session::open(SessionId([0x22; 16]), HostId([0x11; 32]), scope, 50);
+        let mut session = Session::open(SessionId([0x22; 16]), NodeId([0x11; 32]), scope, 50);
         session.metadata = b"{\"schema_version\":1}".to_vec();
         let ffi_sess = FfiSession::from(session);
         assert_eq!(ffi_sess.id_hex, "22".repeat(16));
@@ -576,7 +576,7 @@ mod tests {
                 instance_gen: 7,
             },
             session_id: SessionId([0x22; 16]),
-            host_id: HostId([0x11; 32]),
+            node_id: NodeId([0x11; 32]),
             program: "/bin/zsh".to_string(),
             args: vec!["-l".to_string()],
             cwd: PathBuf::from("/tmp"),

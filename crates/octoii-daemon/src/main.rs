@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use octoii_runtime::NodeProfile;
+use octoii_runtime::LocalNode;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<OsString> = std::env::args_os().collect();
@@ -29,14 +29,14 @@ async fn run_daemon(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error
 
     let root = match args.get(1) {
         Some(dir) => PathBuf::from(dir),
-        None => NodeProfile::default_root()?,
+        None => LocalNode::default_root()?,
     };
-    let profile = NodeProfile::open(&root)?;
-    let daemon = octoii_daemon::Daemon::start(profile).await?;
+    let node = LocalNode::open(&root)?;
+    let daemon = octoii_daemon::Daemon::start(node).await?;
     tracing::info!(
-        host = %daemon.host_id(),
+        node = %daemon.node_id(),
         socket = %daemon.socket_path().display(),
-        "octoii-daemon Ring 0 microkernel listening"
+        "octoii-daemon microkernel listening"
     );
 
     tokio::signal::ctrl_c().await?;

@@ -1,9 +1,9 @@
-//! RFC-0002 §1.2: Ring 0 `Session` lifecycle (`Active | Archived | Deleted`),
+//! RFC-0002 §1.2: `Session` lifecycle (`Active | Archived | Deleted`),
 //! `home_node`, `FsScope`, and optimistic CAS (`expected_rev`).
 
 use serde::{Deserialize, Serialize};
 
-use crate::{HostId, SessionId};
+use crate::{NodeId, SessionId};
 
 use super::error::KernelError;
 use super::fs_scope::FsScope;
@@ -18,9 +18,9 @@ pub enum SessionStatus {
 
 /// Persistent context container bound to one authoritative `home_node` and multi-mount `FsScope`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct Ring0Session {
+pub struct Session {
     pub id: SessionId,
-    pub home_node: HostId,
+    pub home_node: NodeId,
     pub status: SessionStatus,
     pub fs_scope: FsScope,
     /// Monotonically increasing revision for optimistic CAS updates (never wall-clock based).
@@ -31,8 +31,8 @@ pub struct Ring0Session {
     pub updated_ms: u64,
 }
 
-impl Ring0Session {
-    pub fn open(id: SessionId, home_node: HostId, fs_scope: FsScope, now_ms: u64) -> Self {
+impl Session {
+    pub fn open(id: SessionId, home_node: NodeId, fs_scope: FsScope, now_ms: u64) -> Self {
         Self {
             id,
             home_node,

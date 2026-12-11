@@ -11,7 +11,7 @@ use octoii_core::{
     VerifiedMount,
 };
 use octoii_protocol::SpawnProcRequest;
-use octoii_runtime::NodeProfile;
+use octoii_runtime::LocalNode;
 
 #[derive(Parser)]
 #[command(name = "octoii", about = "Octoii Agent OS CLI (octoii/v1)")]
@@ -111,11 +111,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let root = match cli.home {
         Some(dir) => dir,
-        None => NodeProfile::default_root()?,
+        None => LocalNode::default_root()?,
     };
 
-    let profile = NodeProfile::open(&root)?;
-    let client = OctoiiClient::connect(profile.socket_path()).await?;
+    let node = LocalNode::open(&root)?;
+    let client = OctoiiClient::connect(node.socket_path()).await?;
 
     match cli.command {
         Command::Node { action } => match action {

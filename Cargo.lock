@@ -2721,22 +2721,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "octoii-ring3"
-version = "0.0.1"
-dependencies = [
- "blake3",
- "hex",
- "octoii-core",
- "octoii-script",
- "octoii-storage",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "octoii-runtime"
 version = "0.0.1"
 dependencies = [
@@ -2770,6 +2754,22 @@ dependencies = [
  "cc",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "octoii-services"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "octoii-core",
+ "octoii-script",
+ "octoii-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -4454,7 +4454,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "555ca4a960ec148b0448352af0e06b41c11c553c544cf729d6309ce5fc31841b"
 dependencies = [
  "anyhow",
+ "camino",
  "cargo_metadata",
+ "clap",
  "uniffi_bindgen",
  "uniffi_core",
  "uniffi_macros",

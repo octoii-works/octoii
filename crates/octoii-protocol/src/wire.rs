@@ -85,7 +85,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, WireError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::{HostPressureLevel, KernelErrorCode};
+    use octoii_core::{PressureLevel, KernelErrorCode};
     use crate::rpc::NodeMetrics;
 
     #[test]
@@ -101,9 +101,9 @@ mod tests {
                 uptime_ms: 1234,
                 active_local_procs: 3,
                 disk_available_percent: Some(64),
-                disk_pressure: HostPressureLevel::Normal,
-                memory_pressure: HostPressureLevel::Normal,
-                cpu_io_pressure: HostPressureLevel::Normal,
+                disk_pressure: PressureLevel::Normal,
+                memory_pressure: PressureLevel::Normal,
+                cpu_io_pressure: PressureLevel::Normal,
             })),
         );
         let encoded_reply = encode_frame(&reply).unwrap();

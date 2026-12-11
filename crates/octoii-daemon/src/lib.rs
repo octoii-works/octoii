@@ -1,9 +1,9 @@
-//! Octoii Ring 0 microkernel daemon speaking unified `octoii/v1`.
+//! Octoii microkernel daemon speaking unified `octoii/v1`.
 
 pub mod fs_read;
 pub mod kernel;
 pub mod pty;
-pub mod ring0;
+pub mod runtime;
 pub mod server;
 pub mod store;
 pub mod tunnel;

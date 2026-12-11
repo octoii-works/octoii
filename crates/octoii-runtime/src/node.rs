@@ -1,4 +1,4 @@
-//! Local Node profile directory, Ed25519 identity keypair, and secret credential store.
+//! Local Node directory, Ed25519 identity keypair, and secret credential store.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::SigningKey;
-use octoii_core::{ActorId, HostId, secrets::Redacted};
+use octoii_core::{ActorId, NodeId, secrets::Redacted};
 use rand::TryRng as _;
 use zeroize::Zeroizing;
 
@@ -94,16 +94,16 @@ impl CredentialStore for FileCredentialStore {
     }
 }
 
-/// Local Octoii Node profile owning its Ed25519 identity and filesystem paths.
+/// Local Octoii Node owning its Ed25519 identity, credentials, and filesystem paths.
 #[derive(Clone)]
-pub struct NodeProfile {
+pub struct LocalNode {
     root: PathBuf,
     name: String,
     signer: Arc<SigningKey>,
     credentials: Arc<dyn CredentialStore>,
 }
 
-impl NodeProfile {
+impl LocalNode {
     /// Default profile directory (`$OCTOII_HOME` or `$HOME/.octoii`).
     pub fn default_root() -> io::Result<PathBuf> {
         if let Ok(home) = std::env::var("OCTOII_HOME")
@@ -177,12 +177,12 @@ impl NodeProfile {
         &self.signer
     }
 
-    pub fn host_id(&self) -> HostId {
-        HostId::from_verifying_key(&self.signer.verifying_key())
+    pub fn node_id(&self) -> NodeId {
+        NodeId::from_verifying_key(&self.signer.verifying_key())
     }
 
     pub fn root_actor(&self) -> ActorId {
-        ActorId(self.host_id().0)
+        ActorId(self.node_id().0)
     }
 
     pub fn credentials(&self) -> Arc<dyn CredentialStore> {
@@ -227,9 +227,9 @@ mod tests {
     #[test]
     fn node_profile_persists_ed25519_identity_across_reopens() {
         let dir = tempfile::tempdir().unwrap();
-        let p1 = NodeProfile::open(dir.path()).unwrap();
-        let p2 = NodeProfile::open(dir.path()).unwrap();
-        assert_eq!(p1.host_id(), p2.host_id());
+        let p1 = LocalNode::open(dir.path()).unwrap();
+        let p2 = LocalNode::open(dir.path()).unwrap();
+        assert_eq!(p1.node_id(), p2.node_id());
         assert_eq!(p1.root_actor(), p2.root_actor());
 
         let secret = Redacted::new([0x42u8; 32]);

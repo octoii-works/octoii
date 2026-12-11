@@ -1,5 +1,5 @@
-//! RFC-0002 §1.1, §1.3 & §3: Ring 0 `Proc` I/O, lifecycle, `ExitReason`, `SizeOwnerQueue`,
-//! O(depth) `WaitGraph` `EDEADLK` cycle detector, and 3-level `HostPressurePolicy`.
+//! RFC-0002 §1.1, §1.3 & §3: Process I/O, lifecycle, `ExitReason`, `SizeOwnerQueue`,
+//! O(depth) `WaitGraph` `EDEADLK` cycle detector, and 3-level `PressurePolicy`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -238,7 +238,7 @@ impl WaitGraph {
 /// RFC-0002 §1.1: Normalized 3-level host resource pressure state.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HostPressureLevel {
+pub enum PressureLevel {
     #[default]
     Normal,
     Elevated,
@@ -279,16 +279,16 @@ pub struct ProcResourceUsage {
 /// - `Critical` + `CpuIo` -> freeze heaviest non-paused unfocused background `Proc` (falls back to heaviest non-paused)
 /// - `Critical` + `Memory` -> kill heaviest unfocused background `Proc` ONLY (never auto-kills focused interactive terminal)
 pub fn decide_pressure_action(
-    level: HostPressureLevel,
+    level: PressureLevel,
     resource: PressureResource,
     notify_only: bool,
     procs: &[ProcResourceUsage],
 ) -> PressureAction {
     match level {
-        HostPressureLevel::Normal => PressureAction::None,
-        HostPressureLevel::Elevated => PressureAction::NotifyAndBackoff,
-        HostPressureLevel::Critical if notify_only => PressureAction::NotifyAndBackoff,
-        HostPressureLevel::Critical => match resource {
+        PressureLevel::Normal => PressureAction::None,
+        PressureLevel::Elevated => PressureAction::NotifyAndBackoff,
+        PressureLevel::Critical if notify_only => PressureAction::NotifyAndBackoff,
+        PressureLevel::Critical => match resource {
             PressureResource::Disk => PressureAction::PauseNonCriticalWrites,
             PressureResource::CpuIo => {
                 let victim = procs

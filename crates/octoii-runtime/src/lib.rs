@@ -1,9 +1,9 @@
-//! Node identity, profile directory management, credential persistence, and host clock.
+//! Local node identity, directory management, credential persistence, and wall clock.
 
 #![forbid(unsafe_code)]
 
 pub mod clock;
-pub mod profile;
+pub mod node;
 
-pub use clock::HostClock;
-pub use profile::{CredentialStore, FileCredentialStore, MemoryCredentialStore, NodeProfile};
+pub use clock::Clock;
+pub use node::{CredentialStore, FileCredentialStore, LocalNode, MemoryCredentialStore};

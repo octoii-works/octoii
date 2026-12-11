@@ -7,16 +7,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use octoii_core::{
-    Caps, ExitReason, HostId, HostPressureLevel, KernelError, ParentExitPolicy, ProcActivity,
-    ProcId, ProcInstance, PtySize, Ring0Session, SessionId, SessionStatus, SignedGrant,
-    SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole,
+    Caps, ExitReason, KernelError, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
+    ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
+    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
     NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply, SpawnProcRequest,
     TerminalAttached, TerminalStreamEvent,
 };
-use octoii_runtime::{HostClock, NodeProfile};
+use octoii_runtime::{Clock, LocalNode};
 use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
 use octoii_term::{
     ControlPrincipal, EngineEvent, TermHandle, TermState, TerminalAttachment as PtyAttachment,
@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::fs_read::read_scoped_file_slice;
 use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
-use crate::ring0::{PtyPipeline, Ring0Runtime, pressure, process_control};
+use crate::runtime::{KernelRuntime, PtyPipeline, pressure, process_control};
 use crate::store::KernelPersistence;
 
 /// Result of dispatching one `RpcCall`; `TerminalAttach` also hands back a live PTY stream.
@@ -109,19 +109,19 @@ struct AttachmentRecord {
 }
 
 struct KernelStore {
-    sessions: BTreeMap<SessionId, Ring0Session>,
+    sessions: BTreeMap<SessionId, Session>,
     procs: BTreeMap<ProcInstance, LiveProc>,
     attachments: BTreeMap<TerminalAttachmentId, AttachmentRecord>,
 }
 
-/// Shared Ring 0 microkernel instance.
+/// Shared microkernel instance.
 #[derive(Clone)]
 pub struct Microkernel {
-    profile: NodeProfile,
-    clock: HostClock,
+    node: LocalNode,
+    clock: Clock,
     started_ms: u64,
     vault_proxy_addr: Arc<StdMutex<Option<String>>>,
-    ring0: Ring0Runtime,
+    runtime: KernelRuntime,
     persistence: KernelPersistence,
     pty: Arc<AsyncMutex<PtyManager>>,
     store: Arc<StdMutex<KernelStore>>,
@@ -130,42 +130,39 @@ pub struct Microkernel {
 }
 
 impl Microkernel {
-    pub fn new(profile: NodeProfile, clock: HostClock) -> std::io::Result<Self> {
-        let pty = PtyManager::new(profile.holder_dir(), profile.credentials())?;
-        Self::with_pty_manager(profile, clock, pty)
+    pub fn new(node: LocalNode, clock: Clock) -> std::io::Result<Self> {
+        let pty = PtyManager::new(node.holder_dir(), node.credentials())?;
+        Self::with_pty_manager(node, clock, pty)
     }
 
     pub fn with_holder_exe(
-        profile: NodeProfile,
-        clock: HostClock,
+        node: LocalNode,
+        clock: Clock,
         holder_exe: PathBuf,
     ) -> std::io::Result<Self> {
-        let pty = PtyManager::new_with_holder_exe(
-            profile.holder_dir(),
-            holder_exe,
-            profile.credentials(),
-        )?;
-        Self::with_pty_manager(profile, clock, pty)
+        let pty =
+            PtyManager::new_with_holder_exe(node.holder_dir(), holder_exe, node.credentials())?;
+        Self::with_pty_manager(node, clock, pty)
     }
 
     fn with_pty_manager(
-        profile: NodeProfile,
-        clock: HostClock,
+        node: LocalNode,
+        clock: Clock,
         pty: PtyManager,
     ) -> std::io::Result<Self> {
-        let persistence = KernelPersistence::open(profile.storage_dir())?;
+        let persistence = KernelPersistence::open(node.storage_dir())?;
         let sessions = persistence.load_sessions()?;
         let revocations = persistence.load_revocations()?;
-        let ring0 = Ring0Runtime::new();
-        ring0.load_revocations(revocations);
+        let runtime = KernelRuntime::new();
+        runtime.load_revocations(revocations);
         let started_ms = clock.now_ms();
         let (proc_events, _) = broadcast::channel(256);
         Ok(Self {
-            profile,
+            node,
             clock,
             started_ms,
             vault_proxy_addr: Arc::new(StdMutex::new(None)),
-            ring0,
+            runtime,
             persistence,
             pty: Arc::new(AsyncMutex::new(pty)),
             store: Arc::new(StdMutex::new(KernelStore {
@@ -178,19 +175,19 @@ impl Microkernel {
         })
     }
 
-    pub fn profile(&self) -> &NodeProfile {
-        &self.profile
+    pub fn node(&self) -> &LocalNode {
+        &self.node
     }
 
-    pub fn host_id(&self) -> HostId {
-        self.profile.host_id()
+    pub fn node_id(&self) -> NodeId {
+        self.node.node_id()
     }
 
-    pub fn ring0(&self) -> &Ring0Runtime {
-        &self.ring0
+    pub fn runtime(&self) -> &KernelRuntime {
+        &self.runtime
     }
 
-    pub fn clock(&self) -> &HostClock {
+    pub fn clock(&self) -> &Clock {
         &self.clock
     }
 
@@ -216,13 +213,13 @@ impl Microkernel {
         if is_local_root && grant_chain.is_empty() {
             return Ok(());
         }
-        self.ring0.verify_grant(
-            self.profile.root_actor(),
+        self.runtime.verify_grant(
+            self.node.root_actor(),
             grant_chain,
             self.clock.now_ms(),
             required_caps,
             session,
-            Some(self.profile.host_id()),
+            Some(self.node.node_id()),
         )?;
         Ok(())
     }
@@ -239,8 +236,8 @@ impl Microkernel {
                 self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
                 Ok(DispatchOutcome {
                     reply: RpcReply::NodeInfo(NodeInfo {
-                        host_id: self.profile.host_id(),
-                        name: self.profile.name().to_string(),
+                        node_id: self.node.node_id(),
+                        name: self.node.name().to_string(),
                         os: std::env::consts::OS.to_string(),
                         arch: std::env::consts::ARCH.to_string(),
                         version: env!("CARGO_PKG_VERSION").to_string(),
@@ -262,10 +259,10 @@ impl Microkernel {
                         .filter(|p| !p.view.state.is_terminal())
                         .count() as u32
                 };
-                let disk_available_percent = pressure::disk_available_percent(self.profile.root());
+                let disk_available_percent = pressure::disk_available_percent(self.node.root());
                 let disk_pressure = disk_available_percent
                     .map(pressure::classify_disk_available_percent)
-                    .unwrap_or(HostPressureLevel::Normal);
+                    .unwrap_or(PressureLevel::Normal);
                 let (memory_pressure, cpu_io_pressure) = sample_compute_pressure();
                 Ok(DispatchOutcome {
                     reply: RpcReply::NodeMetrics(NodeMetrics {
@@ -287,12 +284,12 @@ impl Microkernel {
                 self.authorize(is_local_root, grant_chain, Caps::SPAWN, None)?;
                 let id = SessionId(rand::random());
                 let now = self.clock.now_ms();
-                let mut session = Ring0Session::open(id, self.profile.host_id(), fs_scope, now);
+                let mut session = Session::open(id, self.node.node_id(), fs_scope, now);
                 let initial_layout = SessionLayout::new(id);
                 let layout_bytes = initial_layout
                     .to_metadata_bytes()
                     .map_err(|e| KernelError::einternal(e.to_string()))?;
-                // Store initial layout + title/tags metadata cleanly via Ring0Session metadata.
+                // Store initial layout + title/tags metadata cleanly via Session metadata.
                 let meta = serde_json::to_vec(&serde_json::json!({
                     "title": title,
                     "tags": tags,
@@ -590,7 +587,7 @@ impl Microkernel {
                 let (handle, rec) = self.require_attachment(target, attachment_id)?;
                 let writable = rec.role == TerminalRole::Controller;
                 let (snapshot, resized) =
-                    self.ring0
+                    self.runtime
                         .claim_size(target.proc_id, attachment_id, writable, mode, size)?;
                 if resized && let Some(owner) = snapshot.owner {
                     self.apply_pty_size(owner, snapshot.size, &handle).await?;
@@ -607,7 +604,7 @@ impl Microkernel {
                 let session_id = self.proc_session(target)?;
                 self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
                 let (handle, _) = self.require_attachment(target, attachment_id)?;
-                let snapshot = match self.ring0.release_size(target.proc_id, attachment_id) {
+                let snapshot = match self.runtime.release_size(target.proc_id, attachment_id) {
                     Some((snap, resized)) => {
                         if resized && let Some(next_owner) = snap.owner {
                             self.apply_pty_size(next_owner, snap.size, &handle).await?;
@@ -650,8 +647,8 @@ impl Microkernel {
             }
             RpcCall::GrantRevoke { grant_id } => {
                 self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
-                self.ring0.revoke_grant(grant_id);
-                let (grants, actors) = self.ring0.snapshot_revocations();
+                self.runtime.revoke_grant(grant_id);
+                let (grants, actors) = self.runtime.snapshot_revocations();
                 self.persistence
                     .save_revocations(&grants, &actors)
                     .map_err(|e| KernelError::einternal(format!("persist revocations failed: {e}")))?;
@@ -662,8 +659,8 @@ impl Microkernel {
             }
             RpcCall::ActorRevoke { actor } => {
                 self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
-                self.ring0.revoke_actor(actor);
-                let (grants, actors) = self.ring0.snapshot_revocations();
+                self.runtime.revoke_actor(actor);
+                let (grants, actors) = self.runtime.snapshot_revocations();
                 self.persistence
                     .save_revocations(&grants, &actors)
                     .map_err(|e| KernelError::einternal(format!("persist revocations failed: {e}")))?;
@@ -688,7 +685,7 @@ impl Microkernel {
                     value_prefix: header_prefix,
                     allow_private: false,
                 };
-                self.ring0.secret_vault().insert(
+                self.runtime.secret_vault().insert(
                     caller_token,
                     binding,
                     Zeroizing::new(secret_value),
@@ -700,7 +697,7 @@ impl Microkernel {
             }
             RpcCall::VaultRevokeCaller { caller_token } => {
                 self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
-                self.ring0.secret_vault().revoke_caller(&caller_token);
+                self.runtime.secret_vault().revoke_caller(&caller_token);
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
@@ -773,7 +770,7 @@ impl Microkernel {
         }
         if !req.sandboxed {
             for (k, v) in self
-                .ring0
+                .runtime
                 .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
             {
                 spec.env.insert(k.into(), v.into());
@@ -787,7 +784,7 @@ impl Microkernel {
         let (_term_id, handle) = match spawned {
             Ok(pair) => pair,
             Err(err) => {
-                self.ring0.remove_proc(instance.proc_id);
+                self.runtime.remove_proc(instance.proc_id);
                 return Err(KernelError::einternal(format!("PTY spawn failed: {err}")));
             }
         };
@@ -797,7 +794,7 @@ impl Microkernel {
         let view = ProcView {
             instance,
             session_id: req.session_id,
-            host_id: self.profile.host_id(),
+            node_id: self.node.node_id(),
             program: req.program,
             args: req.args,
             cwd,
@@ -891,7 +888,7 @@ impl Microkernel {
             }
             snapshot
         };
-        self.ring0.remove_proc(instance.proc_id);
+        self.runtime.remove_proc(instance.proc_id);
         let _ = self.proc_events.send(updated);
         if !to_cascade.is_empty() {
             let kernel = self.clone();
@@ -997,7 +994,7 @@ impl Microkernel {
         }
         let _lease = match waiter {
             Some(waiter_id) => Some(
-                self.ring0
+                self.runtime
                     .register_wait(waiter_id, targets.iter().map(|t| t.proc_id))?,
             ),
             None => None,
@@ -1097,7 +1094,7 @@ impl Microkernel {
         let size_owner = if role == TerminalRole::Controller
             && let Some(req_size) = initial_size
         {
-            let (snap, resized) = self.ring0.claim_size(
+            let (snap, resized) = self.runtime.claim_size(
                 target.proc_id,
                 attachment_id,
                 true,
@@ -1134,7 +1131,7 @@ impl Microkernel {
             checkpoint,
         };
 
-        let pipeline = self.ring0.pty_pipeline(target.proc_id);
+        let pipeline = self.runtime.pty_pipeline(target.proc_id);
         Ok(DispatchOutcome {
             reply: RpcReply::Attached(attached),
             stream: Some(AttachedStream {
@@ -1164,7 +1161,7 @@ impl Microkernel {
             return Ok(());
         };
         if let Ok(handle) = self.proc_handle(target) {
-            if let Some((snap, true)) = self.ring0.release_size(target.proc_id, attachment_id)
+            if let Some((snap, true)) = self.runtime.release_size(target.proc_id, attachment_id)
                 && let Some(next_owner) = snap.owner
             {
                 let _ = self.apply_pty_size(next_owner, snap.size, &handle).await;
@@ -1265,7 +1262,7 @@ impl Microkernel {
         let now_ms = self.clock.now_ms();
         let mut out = Vec::new();
         if let Some((processed, encoded)) =
-            self.ring0.feed_pty_output(target.proc_id, raw, now_ms)
+            self.runtime.feed_pty_output(target.proc_id, raw, now_ms)
         {
             if let Some(frame) = encoded {
                 out.push(TerminalStreamEvent::Output(frame));
@@ -1283,11 +1280,11 @@ impl Microkernel {
 }
 
 #[cfg(target_os = "linux")]
-fn sample_compute_pressure() -> (HostPressureLevel, HostPressureLevel) {
+fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
     pressure::probe_linux_pressure()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn sample_compute_pressure() -> (HostPressureLevel, HostPressureLevel) {
-    (HostPressureLevel::Normal, HostPressureLevel::Normal)
+fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
+    (PressureLevel::Normal, PressureLevel::Normal)
 }

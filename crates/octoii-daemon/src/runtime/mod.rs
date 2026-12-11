@@ -14,12 +14,12 @@ pub mod process_control;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock};
 
-use octoii_core::ring0::{
-    ActorId, Caps, GrantClaims, GrantId, HostPressureLevel, KernelError, PressureAction,
-    PressureResource, ProcResourceUsage, RevocationTable, SignedGrant, SizeClaimMode,
-    SizeOwnerQueue, SizeOwnerSnapshot, WaitGraph, decide_pressure_action, verify_grant_chain,
+use octoii_core::{
+    ActorId, Caps, GrantClaims, GrantId, KernelError, NodeId, PressureAction, PressureLevel,
+    PressureResource, ProcId, ProcResourceUsage, PtySize, RevocationTable, SessionId, SignedGrant,
+    SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot, TerminalAttachmentId, WaitGraph,
+    decide_pressure_action, verify_grant_chain,
 };
-use octoii_core::{HostId, ProcId, PtySize, SessionId, TerminalAttachmentId};
 use octoii_stream::batcher::FrameBatcher;
 use octoii_stream::codec::{EncodedFrame, encode_payload};
 use octoii_vault_proxy::ProxyError;
@@ -123,9 +123,9 @@ impl PtyPipeline {
     }
 }
 
-/// Shared Ring 0 runtime owned by `octoii-daemon`.
+/// Shared kernel runtime owned by `octoii-daemon`.
 #[derive(Clone, Default)]
-pub struct Ring0Runtime {
+pub struct KernelRuntime {
     size_owners: Arc<Mutex<BTreeMap<ProcId, SizeOwnerQueue>>>,
     wait_graph: Arc<Mutex<WaitGraph>>,
     revocations: Arc<RwLock<RevocationTable>>,
@@ -133,7 +133,7 @@ pub struct Ring0Runtime {
     vault: Arc<DaemonSecretVault>,
 }
 
-impl Ring0Runtime {
+impl KernelRuntime {
     pub fn new() -> Self {
         Self::default()
     }
@@ -285,7 +285,7 @@ impl Ring0Runtime {
         now_ms: u64,
         required_caps: Caps,
         session: Option<SessionId>,
-        node: Option<HostId>,
+        node: Option<NodeId>,
     ) -> Result<GrantClaims, KernelError> {
         let revocations = self
             .revocations
@@ -305,7 +305,7 @@ impl Ring0Runtime {
 
     pub fn evaluate_pressure(
         &self,
-        level: HostPressureLevel,
+        level: PressureLevel,
         resource: PressureResource,
         notify_only: bool,
         procs: &[ProcResourceUsage],
@@ -317,13 +317,13 @@ impl Ring0Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::ring0::KernelErrorCode;
+    use octoii_core::KernelErrorCode;
     use octoii_osc::osc7901::{Osc7901Message, Osc7901Op, encode_osc7901_frame_signed};
     use octoii_stream::codec::decode_payload;
 
     #[test]
-    fn ring0_runtime_integrates_osc_stream_wait_graph_and_size_owner() {
-        let rt = Ring0Runtime::new();
+    fn kernel_runtime_integrates_osc_stream_wait_graph_and_size_owner() {
+        let rt = KernelRuntime::new();
         let p1 = ProcId([1; 16]);
         let p2 = ProcId([2; 16]);
 
@@ -379,14 +379,14 @@ mod tests {
         let psi = pressure::parse_linux_psi(
             "some avg10=65.00 avg60=10.00 avg300=2.00 total=99\nfull avg10=30.00 avg60=5.00 avg300=1.00 total=42\n",
         );
-        assert_eq!(pressure::classify_psi(psi), HostPressureLevel::Critical);
+        assert_eq!(pressure::classify_psi(psi), PressureLevel::Critical);
         assert_eq!(
             pressure::classify_disk_available_percent(2),
-            HostPressureLevel::Critical
+            PressureLevel::Critical
         );
         assert_eq!(
             pressure::classify_disk_available_percent(50),
-            HostPressureLevel::Normal
+            PressureLevel::Normal
         );
     }
 }

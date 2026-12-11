@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octoii_core::{
-    FsScope, KernelError, ProcId, ProcInstance, PtySize, Ring0Session, SessionId, SessionStatus,
+    FsScope, KernelError, ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus,
     SignedGrant, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
@@ -279,7 +279,7 @@ impl OctoiiClient {
         title: impl Into<String>,
         fs_scope: FsScope,
         tags: Vec<String>,
-    ) -> Result<Ring0Session, ClientError> {
+    ) -> Result<Session, ClientError> {
         match self
             .call(RpcCall::SessionCreate {
                 title: title.into(),
@@ -293,14 +293,14 @@ impl OctoiiClient {
         }
     }
 
-    pub async fn session_list(&self) -> Result<Vec<Ring0Session>, ClientError> {
+    pub async fn session_list(&self) -> Result<Vec<Session>, ClientError> {
         match self.call(RpcCall::SessionList).await? {
             RpcReply::Sessions(list) => Ok(list),
             _ => Err(ClientError::UnexpectedReply),
         }
     }
 
-    pub async fn session_get(&self, session_id: SessionId) -> Result<Ring0Session, ClientError> {
+    pub async fn session_get(&self, session_id: SessionId) -> Result<Session, ClientError> {
         match self.call(RpcCall::SessionGet { session_id }).await? {
             RpcReply::Session(s) => Ok(s),
             _ => Err(ClientError::UnexpectedReply),
@@ -312,7 +312,7 @@ impl OctoiiClient {
         session_id: SessionId,
         expected_rev: u64,
         status: SessionStatus,
-    ) -> Result<Ring0Session, ClientError> {
+    ) -> Result<Session, ClientError> {
         match self
             .call(RpcCall::SessionUpdateState {
                 session_id,
@@ -331,7 +331,7 @@ impl OctoiiClient {
         session_id: SessionId,
         expected_rev: u64,
         layout: SessionLayout,
-    ) -> Result<Ring0Session, ClientError> {
+    ) -> Result<Session, ClientError> {
         match self
             .call(RpcCall::SessionUpdateLayout {
                 session_id,

@@ -29,7 +29,7 @@ pub struct TunnelServer {
 impl TunnelServer {
     /// Binds an E2EE QUIC tunnel using `kernel.profile().signer()` and serves `octoii/v1`.
     pub async fn bind(kernel: Microkernel) -> io::Result<Self> {
-        let keypair = Keypair::from_bytes(kernel.profile().signer().to_bytes());
+        let keypair = Keypair::from_bytes(kernel.node().signer().to_bytes());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let handler = OctoiiV1Handler {
@@ -117,7 +117,7 @@ async fn serve_quic_stream(
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let remote_actor = ActorId(remote_peer.to_bytes());
-    let is_owner = remote_peer.to_bytes() == kernel.host_id().0;
+    let is_owner = remote_peer.to_bytes() == kernel.node_id().0;
 
     let framed = Arc::new(AsyncMutex::new(framed));
     let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
@@ -245,19 +245,19 @@ mod tests {
         NetScope, SignedGrant,
     };
     use octoii_protocol::{RpcCall, RpcReply};
-    use octoii_runtime::{HostClock, NodeProfile};
+    use octoii_runtime::{Clock, LocalNode};
 
     #[tokio::test]
     async fn quic_e2ee_tunnel_enforces_signed_grant_peer_binding_and_instant_revocation() {
         let dir = tempfile::tempdir().unwrap();
-        let host_profile = NodeProfile::open(dir.path().join("host")).unwrap();
-        let client_profile = NodeProfile::open(dir.path().join("client")).unwrap();
+        let host_node = LocalNode::open(dir.path().join("host")).unwrap();
+        let client_node = LocalNode::open(dir.path().join("client")).unwrap();
 
-        let clock = HostClock::fixed(50_000);
-        let kernel = Microkernel::new(host_profile.clone(), clock).unwrap();
+        let clock = Clock::fixed(50_000);
+        let kernel = Microkernel::new(host_node.clone(), clock).unwrap();
         let server = TunnelServer::bind(kernel.clone()).await.unwrap();
 
-        let client_key = Keypair::from_bytes(client_profile.signer().to_bytes());
+        let client_key = Keypair::from_bytes(client_node.signer().to_bytes());
         let client_tunnel = Tunnel::builder(client_key)
             .without_ice()
             .bind()
@@ -292,13 +292,13 @@ mod tests {
         let grant = SignedGrant::sign(
             GrantClaims {
                 id: grant_id,
-                issuer: host_profile.root_actor(),
-                subject: client_profile.root_actor(),
+                issuer: host_node.root_actor(),
+                subject: client_node.root_actor(),
                 parent_grant_id: None,
                 caps: Caps::READ,
                 scope: GrantScope {
                     sessions: None,
-                    allowed_nodes: Some([host_profile.host_id()].into_iter().collect()),
+                    allowed_nodes: Some([host_node.node_id()].into_iter().collect()),
                     max_access: AccessMode::ReadOnly,
                     net_scope: NetScope::None,
                     fs_scope: None,
@@ -308,7 +308,7 @@ mod tests {
                 issued_ms: 40_000,
                 expires_ms: Some(90_000),
             },
-            host_profile.signer(),
+            host_node.signer(),
         )
         .unwrap();
 
@@ -324,12 +324,12 @@ mod tests {
             WireFrame::Response {
                 id: 2,
                 result: Ok(RpcReply::NodeInfo(info)),
-            } => assert_eq!(info.host_id, host_profile.host_id()),
+            } => assert_eq!(info.node_id, host_node.node_id()),
             other => panic!("expected NodeInfo, got {other:?}"),
         }
 
         // 3. Instant revocation immediately blocks subsequent requests using that grant.
-        kernel.ring0().revoke_grant(grant_id);
+        kernel.runtime().revoke_grant(grant_id);
         framed
             .send(bytes::Bytes::from(
                 encode_frame(&WireFrame::request(3, vec![grant], RpcCall::NodeInfo)).unwrap(),

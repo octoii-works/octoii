@@ -63,7 +63,7 @@ pub(crate) use id_type;
 
 id_type!(SessionId, 16);
 id_type!(ProcId, 16);
-id_type!(HostId, 32);
+id_type!(NodeId, 32);
 
 /// Generation-pinned handle for a single live `Proc` instance.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -72,7 +72,7 @@ pub struct ProcInstance {
     pub instance_gen: u64,
 }
 
-impl HostId {
+impl NodeId {
     pub fn from_verifying_key(key: &ed25519_dalek::VerifyingKey) -> Self {
         Self::from_verification_bytes(key.to_bytes())
     }
@@ -94,7 +94,7 @@ impl HostId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{HostId, ProcId, SessionId};
+    use crate::{NodeId, ProcId, SessionId};
 
     #[test]
     fn ids_use_fixed_lowercase_hex_and_fixed_raw_binary() {
@@ -114,7 +114,7 @@ mod tests {
                 assert!(tail.is_empty());
             };
         }
-        assert_id!(HostId, 32);
+        assert_id!(NodeId, 32);
         assert_id!(SessionId, 16);
         assert_id!(ProcId, 16);
     }

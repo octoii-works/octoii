@@ -2,7 +2,7 @@
 
 use octoii_client::ClientError;
 use octoii_core::{
-    ExitReason, HostPressureLevel, ProcId, Ring0Session, SessionId, SessionStatus, SizeClaimMode,
+    ExitReason, PressureLevel, ProcId, Session, SessionId, SessionStatus, SizeClaimMode,
     SizeOwnerSnapshot, TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
@@ -101,7 +101,7 @@ impl From<FfiSessionStatus> for SessionStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiNodeInfo {
-    pub host_id_hex: String,
+    pub node_id_hex: String,
     pub name: String,
     pub os: String,
     pub arch: String,
@@ -112,7 +112,7 @@ pub struct FfiNodeInfo {
 impl From<NodeInfo> for FfiNodeInfo {
     fn from(info: NodeInfo) -> Self {
         Self {
-            host_id_hex: hex::encode(info.host_id.0),
+            node_id_hex: hex::encode(info.node_id.0),
             name: info.name,
             os: info.os,
             arch: info.arch,
@@ -157,8 +157,8 @@ pub struct FfiSession {
     pub updated_ms: u64,
 }
 
-impl From<Ring0Session> for FfiSession {
-    fn from(s: Ring0Session) -> Self {
+impl From<Session> for FfiSession {
+    fn from(s: Session) -> Self {
         Self {
             id_hex: hex::encode(s.id.0),
             home_node_hex: hex::encode(s.home_node.0),
@@ -354,11 +354,11 @@ fn parse_id_16(raw: &str, field: &str) -> Result<[u8; 16], FfiError> {
     Ok(out)
 }
 
-fn pressure_to_str(level: HostPressureLevel) -> &'static str {
+fn pressure_to_str(level: PressureLevel) -> &'static str {
     match level {
-        HostPressureLevel::Normal => "normal",
-        HostPressureLevel::Elevated => "elevated",
-        HostPressureLevel::Critical => "critical",
+        PressureLevel::Normal => "normal",
+        PressureLevel::Elevated => "elevated",
+        PressureLevel::Critical => "critical",
     }
 }
 

@@ -4,10 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use octoii_core::{
-    AccessMode, ActorId, ExitReason, FsScope, GrantId, HostId, HostPressureLevel,
-    ParentExitPolicy, ProcActivity, ProcId, ProcInstance, PtySize, Ring0Session, SessionId,
-    SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
-    TerminalRole,
+    AccessMode, ActorId, ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel,
+    ProcActivity, ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus, SizeClaimMode,
+    SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -18,7 +17,7 @@ use serde::{Deserialize, Serialize};
 /// Static metadata identifying a Ring 0 Node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct NodeInfo {
-    pub host_id: HostId,
+    pub node_id: NodeId,
     pub name: String,
     pub os: String,
     pub arch: String,
@@ -32,9 +31,9 @@ pub struct NodeMetrics {
     pub uptime_ms: u64,
     pub active_local_procs: u32,
     pub disk_available_percent: Option<u8>,
-    pub disk_pressure: HostPressureLevel,
-    pub memory_pressure: HostPressureLevel,
-    pub cpu_io_pressure: HostPressureLevel,
+    pub disk_pressure: PressureLevel,
+    pub memory_pressure: PressureLevel,
+    pub cpu_io_pressure: PressureLevel,
 }
 
 /// Bounded line slice returned by `session.fs_read` (e.g. `OSC 8` hover micro-preview).
@@ -88,7 +87,7 @@ impl ProcStateView {
 pub struct ProcView {
     pub instance: ProcInstance,
     pub session_id: SessionId,
-    pub host_id: HostId,
+    pub node_id: NodeId,
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
@@ -244,8 +243,8 @@ pub enum RpcReply {
     Ack,
     NodeInfo(NodeInfo),
     NodeMetrics(NodeMetrics),
-    Session(Ring0Session),
-    Sessions(Vec<Ring0Session>),
+    Session(Session),
+    Sessions(Vec<Session>),
     FileSlice(FileSlice),
     Proc(ProcView),
     Procs(Vec<ProcView>),

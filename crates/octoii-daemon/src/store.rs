@@ -1,6 +1,6 @@
 //! Versioned Ring 0 persistence layer built on `octoii_storage::codec::RecordSchema`.
 //!
-//! Persists `Ring0Session` (including `FsScope` & `SessionLayout` metadata) and
+//! Persists `Session` (including `FsScope` & `SessionLayout` metadata) and
 //! `RevocationTable` snapshots atomically with `0600` permissions under `profile.storage_dir()`,
 //! and optionally mounts an encrypted Siphon `Volume::Catalog` via [`SiphonVolumeHandle`]
 //! (`NativeVolumeStore` in production, `MemVolumeStore` in tests).
@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
-use octoii_core::{ActorId, GrantId, RevocationTable, Ring0Session, SessionId};
-use octoii_runtime::profile::{ensure_private_dir, write_private_file};
+use octoii_core::{ActorId, GrantId, RevocationTable, Session, SessionId};
+use octoii_runtime::node::{ensure_private_dir, write_private_file};
 use octoii_storage::codec::{RecordSchema, families};
 use octoii_storage::{
     DaemonWriter, LeaseGuard, OctoiiStore, ReadView, ScanOrder, StoreError, SyncConfig,
@@ -27,15 +27,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
-const SESSION_SCHEMA: RecordSchema<Ring0Session> = RecordSchema::for_family(families::SESSION);
+const SESSION_SCHEMA: RecordSchema<Session> = RecordSchema::for_family(families::SESSION);
 const REVOCATION_SCHEMA: RecordSchema<RevocationSnapshot> =
     RecordSchema::for_family(families::ROSTER_REVOCATION);
 
 const SESSIONS_DIR: &str = "sessions";
 const REVOCATIONS_FILE: &str = "revocations.o1";
 
-const CATALOG_SESSIONS_PREFIX: &[u8] = b"ring0/v1/sessions/";
-const CATALOG_REVOCATIONS_KEY: &[u8] = b"ring0/v1/revocations";
+const CATALOG_SESSIONS_PREFIX: &[u8] = b"v1/sessions/";
+const CATALOG_REVOCATIONS_KEY: &[u8] = b"v1/revocations";
 const CATALOG_LEASE_TTL_MS: u64 = 30_000;
 const CATALOG_SCAN_PAGE_LIMIT: usize = 256;
 
@@ -58,7 +58,7 @@ pub struct SiphonCatalogEnrollment {
 
 enum VolumeCmd {
     LoadSessions {
-        reply: SyncSender<io::Result<BTreeMap<SessionId, Ring0Session>>>,
+        reply: SyncSender<io::Result<BTreeMap<SessionId, Session>>>,
     },
     SaveSession {
         key: Bytes,
@@ -248,11 +248,11 @@ impl SiphonVolumeHandle {
         Ok(handle)
     }
 
-    pub fn load_sessions(&self) -> io::Result<BTreeMap<SessionId, Ring0Session>> {
+    pub fn load_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {
         self.call(|reply| VolumeCmd::LoadSessions { reply })
     }
 
-    pub fn save_session(&self, session: &Ring0Session) -> io::Result<()> {
+    pub fn save_session(&self, session: &Session) -> io::Result<()> {
         let encoded = SESSION_SCHEMA
             .encode(session)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -363,7 +363,7 @@ async fn handle_volume_cmd<S: VolumeStore>(state: &mut WorkerState<S>, cmd: Volu
 
 async fn load_catalog_sessions<S: VolumeStore>(
     store: &OctoiiStore<S, DaemonWriter>,
-) -> io::Result<BTreeMap<SessionId, Ring0Session>> {
+) -> io::Result<BTreeMap<SessionId, Session>> {
     let view = store
         .open_view(Volume::Catalog)
         .await
@@ -509,7 +509,7 @@ impl KernelPersistence {
             .transpose()
     }
 
-    pub fn load_sessions(&self) -> io::Result<BTreeMap<SessionId, Ring0Session>> {
+    pub fn load_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {
         let mut sessions = self.load_local_sessions()?;
         if let Some(siphon) = &self.siphon {
             for (id, remote_session) in siphon.load_sessions()? {
@@ -524,7 +524,7 @@ impl KernelPersistence {
         Ok(sessions)
     }
 
-    pub fn save_session(&self, session: &Ring0Session) -> io::Result<()> {
+    pub fn save_session(&self, session: &Session) -> io::Result<()> {
         let encoded = SESSION_SCHEMA
             .encode(session)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -572,7 +572,7 @@ impl KernelPersistence {
         Ok(())
     }
 
-    fn load_local_sessions(&self) -> io::Result<BTreeMap<SessionId, Ring0Session>> {
+    fn load_local_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {
         let dir = self.root.join(SESSIONS_DIR);
         let mut sessions = BTreeMap::new();
         for entry in fs::read_dir(&dir)? {
@@ -609,7 +609,7 @@ fn atomic_write_private(target: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use octoii_core::{FsScope, HostId, MountMode, VerifiedMount};
+    use octoii_core::{FsScope, MountMode, NodeId, VerifiedMount};
     use octoii_layout::SessionLayout;
     use octoii_storage::{HlcTimestamp, MemVolumeStore};
 
@@ -619,12 +619,12 @@ mod tests {
         let store = KernelPersistence::open(dir.path()).unwrap();
 
         let sid = SessionId([0x11; 16]);
-        let host = HostId([0x22; 32]);
+        let host = NodeId([0x22; 32]);
         let mount =
             VerifiedMount::new(PathBuf::from("/workspace/app"), 1, 2, MountMode::ReadWrite)
                 .unwrap();
         let scope = FsScope::new(PathBuf::from("/workspace/app"), vec![mount]).unwrap();
-        let mut session = Ring0Session::open(sid, host, scope, 1000);
+        let mut session = Session::open(sid, host, scope, 1000);
         let mut layout = SessionLayout::new(sid);
         layout.open_tab("shell", octoii_core::ProcId([0x33; 16]));
         session
@@ -668,12 +668,12 @@ mod tests {
             .with_siphon_volume(handle1);
 
         let sid = SessionId([0x51; 16]);
-        let host = HostId([0x22; 32]);
+        let host = NodeId([0x22; 32]);
         let mount =
             VerifiedMount::new(PathBuf::from("/workspace/sync"), 1, 9, MountMode::ReadWrite)
                 .unwrap();
         let scope = FsScope::new(PathBuf::from("/workspace/sync"), vec![mount]).unwrap();
-        let mut session = Ring0Session::open(sid, host, scope, 5000);
+        let mut session = Session::open(sid, host, scope, 5000);
         let mut layout = SessionLayout::new(sid);
         layout.open_tab("editor", octoii_core::ProcId([0x61; 16]));
         session
@@ -722,9 +722,9 @@ mod tests {
         let local_only = KernelPersistence::open(local_dir.path()).unwrap();
 
         let sid = SessionId([0x71; 16]);
-        let host = HostId([0x44; 32]);
+        let host = NodeId([0x44; 32]);
         let scope = FsScope::empty(PathBuf::from("/workspace/merge")).unwrap();
-        let mut s_v1 = Ring0Session::open(sid, host, scope, 1000);
+        let mut s_v1 = Session::open(sid, host, scope, 1000);
         let g_local = GrantId([0x01; 16]);
         local_only.save_session(&s_v1).unwrap();
         local_only.save_revocations(&[g_local], &[]).unwrap();
