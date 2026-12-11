@@ -276,6 +276,7 @@ impl OctoiiSessionFfi {
                 sandboxed,
                 io: ProcIo::Pty,
                 idempotency_key: None,
+                secret_refs: Vec::new(),
             })
             .await?;
         Ok(FfiProc::from(proc_view))

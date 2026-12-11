@@ -31,6 +31,9 @@ pub enum WireFrame {
         id: u64,
         /// Optional Ed25519 delegation chain (required for remote/non-root callers).
         grant_chain: Vec<SignedGrant>,
+        /// Optional two-phase `OCTOII_TOKEN` identifying a spawned child `Proc` on local UDS.
+        #[serde(default)]
+        proc_token: Option<String>,
         call: RpcCall,
     },
     Response {
@@ -53,6 +56,17 @@ impl WireFrame {
             version: PROTOCOL_VERSION,
             id,
             grant_chain,
+            proc_token: None,
+            call,
+        }
+    }
+
+    pub fn proc_request(id: u64, proc_token: String, call: RpcCall) -> Self {
+        Self::Request {
+            version: PROTOCOL_VERSION,
+            id,
+            grant_chain: Vec::new(),
+            proc_token: Some(proc_token),
             call,
         }
     }
@@ -156,6 +170,7 @@ mod tests {
             version: 99,
             id: 1,
             grant_chain: vec![],
+            proc_token: None,
             call: RpcCall::NodeInfo,
         };
         let mut raw = Vec::new();

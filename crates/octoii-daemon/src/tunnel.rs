@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::kernel::Microkernel;
-use crate::server::{spawn_event_stream, spawn_terminal_stream};
+use crate::transport::{PeerContext, handle_inbound_frame};
 
 /// Running E2EE QUIC `octoii/v1` listener bound to a `Microkernel`.
 pub struct TunnelServer {
@@ -165,75 +165,18 @@ async fn serve_quic_stream(
                         continue;
                     }
                 };
-                match frame {
-                    WireFrame::Request {
-                        id,
-                        grant_chain,
-                        call,
-                        ..
-                    } => {
-                        // Bind delegated grant leaf subject to the cryptographically authenticated QUIC PeerId.
-                        if !is_owner {
-                            let subject_matches = grant_chain
-                                .last()
-                                .is_some_and(|leaf| leaf.claims.subject == remote_actor);
-                            if !subject_matches {
-                                let _ = tx
-                                    .send(WireFrame::response(
-                                        id,
-                                        Err(KernelError::eperm(
-                                            "grant subject does not match authenticated QUIC peer",
-                                        )),
-                                    ))
-                                    .await;
-                                continue;
-                            }
-                        }
-
-                        let k = kernel.clone();
-                        let tx_reply = tx.clone();
-                        let streams = Arc::clone(&active_streams);
-                        let conn_shutdown = shutdown.clone();
-                        tokio::spawn(async move {
-                            match k.dispatch(is_owner, &grant_chain, call).await {
-                                Ok(outcome) => {
-                                    let _ = tx_reply
-                                        .send(WireFrame::response(id, Ok(outcome.reply)))
-                                        .await;
-                                    if let Some(attached) = outcome.stream {
-                                        let handle = spawn_terminal_stream(
-                                            k.clone(),
-                                            attached,
-                                            tx_reply.clone(),
-                                            conn_shutdown.clone(),
-                                        );
-                                        streams.lock().await.push(handle);
-                                    }
-                                    if let Some(events) = outcome.events {
-                                        let handle = spawn_event_stream(
-                                            k,
-                                            events,
-                                            tx_reply,
-                                            conn_shutdown,
-                                        );
-                                        streams.lock().await.push(handle);
-                                    }
-                                }
-                                Err(err) => {
-                                    let _ = tx_reply.send(WireFrame::response(id, Err(err))).await;
-                                }
-                            }
-                        });
-                    }
-                    _ => {
-                        let _ = tx
-                            .send(WireFrame::response(
-                                0,
-                                Err(KernelError::eperm("unexpected frame from peer")),
-                            ))
-                            .await;
-                    }
-                }
+                handle_inbound_frame(
+                    PeerContext::RemoteQuic {
+                        peer_actor: remote_actor,
+                        is_owner,
+                    },
+                    frame,
+                    &kernel,
+                    &tx,
+                    &active_streams,
+                    &shutdown,
+                )
+                .await;
             }
             Next::Inbound(Ok(None)) => break,
             Next::Inbound(Err(err)) => return Err(io::Error::other(err)),

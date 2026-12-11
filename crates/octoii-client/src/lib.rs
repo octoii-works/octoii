@@ -146,6 +146,7 @@ pub struct OctoiiClient {
     mux: ClientMux,
     next_id: Arc<AtomicU64>,
     grant_chain: Arc<Vec<SignedGrant>>,
+    proc_token: Arc<Option<String>>,
 }
 
 impl OctoiiClient {
@@ -153,9 +154,34 @@ impl OctoiiClient {
         Self::connect_with_grants(socket_path, Vec::new()).await
     }
 
+    /// Connects to the local UDS daemon, automatically presenting `$OCTOII_TOKEN` if set
+    /// in the environment (RFC-0003 §1 child-process identity auto-detection).
+    pub async fn connect_auto(socket_path: impl AsRef<Path>) -> Result<Self, ClientError> {
+        match std::env::var("OCTOII_TOKEN") {
+            Ok(tok) if !tok.is_empty() => Self::connect_with_proc_token(socket_path, tok).await,
+            _ => Self::connect(socket_path).await,
+        }
+    }
+
+    /// Connects to the local UDS daemon authenticated as a spawned child `Proc` via `OCTOII_TOKEN`.
+    pub async fn connect_with_proc_token(
+        socket_path: impl AsRef<Path>,
+        proc_token: impl Into<String>,
+    ) -> Result<Self, ClientError> {
+        Self::connect_unix_inner(socket_path, Vec::new(), Some(proc_token.into())).await
+    }
+
     pub async fn connect_with_grants(
         socket_path: impl AsRef<Path>,
         grant_chain: Vec<SignedGrant>,
+    ) -> Result<Self, ClientError> {
+        Self::connect_unix_inner(socket_path, grant_chain, None).await
+    }
+
+    async fn connect_unix_inner(
+        socket_path: impl AsRef<Path>,
+        grant_chain: Vec<SignedGrant>,
+        proc_token: Option<String>,
     ) -> Result<Self, ClientError> {
         let stream = UnixStream::connect(socket_path.as_ref()).await?;
         let (mut reader, mut writer) = stream.into_split();
@@ -207,6 +233,7 @@ impl OctoiiClient {
             mux,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
+            proc_token: Arc::new(proc_token),
         })
     }
 
@@ -257,6 +284,7 @@ impl OctoiiClient {
             mux,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
+            proc_token: Arc::new(None),
         })
     }
 
@@ -273,7 +301,10 @@ impl OctoiiClient {
             }
             map.insert(id, reply_tx);
         }
-        let frame = WireFrame::request(id, (*self.grant_chain).clone(), call);
+        let frame = match self.proc_token.as_ref() {
+            Some(tok) => WireFrame::proc_request(id, tok.clone(), call),
+            None => WireFrame::request(id, (*self.grant_chain).clone(), call),
+        };
         if self.tx.send(frame).await.is_err() {
             if let Ok(mut map) = self.mux.pending.lock() {
                 map.remove(&id);

@@ -112,8 +112,8 @@ impl StreamingRedactor {
         out
     }
 
-    /// Flushes and redacts any remaining buffered tail bytes at end-of-stream.
-    pub fn finish(mut self) -> Vec<u8> {
+    /// Flushes and redacts any remaining buffered tail bytes without consuming the redactor.
+    pub fn flush(&mut self) -> Vec<u8> {
         if self.tail.is_empty() {
             return Vec::new();
         }
@@ -131,6 +131,11 @@ impl StreamingRedactor {
         }
         self.tail.zeroize();
         out
+    }
+
+    /// Flushes and redacts any remaining buffered tail bytes at end-of-stream.
+    pub fn finish(mut self) -> Vec<u8> {
+        self.flush()
     }
 }
 

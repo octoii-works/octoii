@@ -556,6 +556,7 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
                     sandboxed,
                     io: if pipe { ProcIo::Pipe } else { ProcIo::Pty },
                     idempotency_key: None,
+                    secret_refs: Vec::new(),
                 })
                 .await?;
             emit_json(serde_json::to_string_pretty(&proc_view))

@@ -60,6 +60,7 @@ async fn live_pty_streams_osc8_verbatim_emits_osc7900_and_verifies_strips_osc790
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
             idempotency_key: None,
+            secret_refs: Vec::new(),
         })
         .await
         .unwrap();
@@ -211,6 +212,7 @@ async fn live_pty_read_grep_interrupt_and_client_outbox_replay() {
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
             idempotency_key: None,
+            secret_refs: Vec::new(),
         })
         .await
         .unwrap();
@@ -485,6 +487,7 @@ async fn live_pty_grep_scrollback_limits_and_stop_signal_caps() {
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
             idempotency_key: None,
+            secret_refs: Vec::new(),
         })
         .await
         .unwrap();
@@ -801,6 +804,7 @@ async fn hardening1_headless_pty_pump_eventbus_prompt_race_queue_drain_and_gc() 
                 sandboxed: false,
                 io: ProcIo::Pipe,
                 idempotency_key: None,
+                secret_refs: Vec::new(),
             }),
         )
         .await
@@ -889,6 +893,7 @@ finally:
         parent_exit_policy: ParentExitPolicy::Detached,
         io: ProcIo::Pty,
         idempotency_key: Some("spawn-headless-1".into()),
+        secret_refs: Vec::new(),
     };
     let proc1 = client.proc_spawn(spawn_req.clone()).await.unwrap();
     let proc1_dup = client.proc_spawn(spawn_req).await.unwrap();
@@ -1086,6 +1091,102 @@ finally:
         .await
         .unwrap();
     assert!(!blob_path.exists());
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn m2b_secret_refs_spawn_injection_redacts_pty_echo_and_proc_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let holder_exe = PathBuf::from(env!("CARGO_BIN_EXE_octoii-daemon"));
+    let node = LocalNode::open(root.join("node")).unwrap();
+    let daemon = Daemon::start_with_holder_exe(node, Clock::system(), holder_exe)
+        .await
+        .unwrap();
+    let client = OctoiiClient::connect(daemon.socket_path()).await.unwrap();
+
+    let secret_val = "sk-live-super-secret-value-987654321";
+    client
+        .call(RpcCall::VaultBindSecret {
+            caller_token: "root-vault".into(),
+            secret_ref: "demo_api_key".into(),
+            allowed_hosts: vec!["api.example.com".into()],
+            header_name: "authorization".into(),
+            header_prefix: "Bearer ".into(),
+            secret_value: secret_val.into(),
+        })
+        .await
+        .unwrap();
+
+    let mount = VerifiedMount::new(ws.clone(), 1, 1, MountMode::ReadWrite).unwrap();
+    let fs_scope = FsScope::new(ws.clone(), vec![mount]).unwrap();
+    let session = client
+        .session_create("secret-redaction", fs_scope, vec![])
+        .await
+        .unwrap();
+
+    let proc_view = client
+        .proc_spawn(SpawnProcRequest {
+            session_id: session.id,
+            program: "/bin/sh".into(),
+            args: vec![],
+            cwd: Some(ws.clone()),
+            env: BTreeMap::new(),
+            size: PtySize { cols: 100, rows: 24 },
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::Detached,
+            sandboxed: false,
+            io: ProcIo::Pty,
+            idempotency_key: None,
+            secret_refs: vec!["demo_api_key".into()],
+        })
+        .await
+        .unwrap();
+
+    let (attached, mut rx) = client
+        .terminal_attach(proc_view.instance, TerminalRole::Controller, None)
+        .await
+        .unwrap();
+
+    // Intentionally attempt to echo both the injected Vault secret AND OCTOII_TOKEN to PTY!
+    let cmd = "printf 'SEC=%s TOK=%s DONE\\r\\n' \"$OCTOII_SECRET_DEMO_API_KEY\" \"$OCTOII_TOKEN\" && exit 0\n";
+    client
+        .terminal_input(
+            proc_view.instance,
+            attached.attachment_id,
+            vec![TerminalKey::Bytes(cmd.as_bytes().to_vec())],
+        )
+        .await
+        .unwrap();
+
+    let mut clean_bytes = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, rx.recv()).await {
+            Ok(Some(TerminalStreamEvent::Output(frame))) => {
+                clean_bytes.extend_from_slice(&decode_payload(&frame).unwrap());
+            }
+            Ok(Some(TerminalStreamEvent::Exited { .. })) | Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(_) => panic!("timed out waiting for redacted PTY output"),
+        }
+    }
+
+    let output = String::from_utf8_lossy(&clean_bytes);
+    assert!(
+        output.contains("SEC=[REDACTED] TOK=[REDACTED] DONE"),
+        "expected both Vault secret and OCTOII_TOKEN to be redacted, got: {output:?}"
+    );
+    assert!(
+        !output.contains(secret_val),
+        "raw Vault secret MUST NEVER appear in PTY output stream"
+    );
 
     daemon.shutdown().await;
 }

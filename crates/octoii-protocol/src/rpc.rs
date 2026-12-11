@@ -65,6 +65,10 @@ pub struct SpawnProcRequest {
     pub io: ProcIo,
     #[serde(default)]
     pub idempotency_key: Option<String>,
+    /// Secret references resolved from the kernel Vault and injected at spawn boundary
+    /// (with automatic output redaction so secret values never echo back out of PTY).
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
 }
 
 /// Public Ring 0 process lifecycle state.
@@ -639,6 +643,7 @@ mod tests {
             sandboxed: true,
             io: ProcIo::Pipe,
             idempotency_key: None,
+            secret_refs: Vec::new(),
         };
         let proc_view = ProcView {
             instance: inst,

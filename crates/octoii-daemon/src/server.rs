@@ -5,20 +5,17 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use octoii_core::{ExitReason, KernelError, NodeId};
-use octoii_protocol::{
-    MAX_FRAME_BYTES, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
-};
+use octoii_core::NodeId;
+use octoii_protocol::{MAX_FRAME_BYTES, WireFrame, decode_frame, encode_frame};
 use octoii_runtime::{Clock, LocalNode};
-use octoii_term::TermState;
 use octoii_vault_proxy::server::VaultProxyServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::kernel::{AttachedStream, Microkernel};
-use crate::runtime::SubscribedEventStream;
+use crate::kernel::Microkernel;
+use crate::transport::{PeerContext, handle_inbound_frame};
 use crate::tunnel::TunnelServer;
 
 /// Running Octoii Ring 0 Microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy.
@@ -188,6 +185,20 @@ async fn serve_connection(
     kernel: Microkernel,
     mut shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    // Enforce RFC-0002 §2.1 same-UID SO_PEERCRED verification on local UDS connections.
+    // SAFETY: `geteuid()` is a standard POSIX query with no preconditions or side effects.
+    let expected_uid = unsafe { nix::libc::geteuid() };
+    let peer_cred = stream.peer_cred()?;
+    if peer_cred.uid() != expected_uid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "UDS peer UID {} does not match daemon UID {expected_uid}",
+                peer_cred.uid()
+            ),
+        ));
+    }
+
     let (mut reader, mut writer) = stream.into_split();
     let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
 
@@ -211,55 +222,15 @@ async fn serve_connection(
             }
         };
 
-        match frame {
-            WireFrame::Request {
-                id,
-                grant_chain,
-                call,
-                ..
-            } => {
-                let k = kernel.clone();
-                let tx_reply = tx.clone();
-                let streams = Arc::clone(&active_streams);
-                let conn_shutdown = shutdown.clone();
-                tokio::spawn(async move {
-                    match k.dispatch(true, &grant_chain, call).await {
-                        Ok(outcome) => {
-                            let _ = tx_reply.send(WireFrame::response(id, Ok(outcome.reply))).await;
-                            if let Some(attached) = outcome.stream {
-                                let handle = spawn_terminal_stream(
-                                    k.clone(),
-                                    attached,
-                                    tx_reply.clone(),
-                                    conn_shutdown.clone(),
-                                );
-                                streams.lock().await.push(handle);
-                            }
-                            if let Some(events) = outcome.events {
-                                let handle = spawn_event_stream(
-                                    k,
-                                    events,
-                                    tx_reply,
-                                    conn_shutdown,
-                                );
-                                streams.lock().await.push(handle);
-                            }
-                        }
-                        Err(err) => {
-                            let _ = tx_reply.send(WireFrame::response(id, Err(err))).await;
-                        }
-                    }
-                });
-            }
-            _ => {
-                let _ = tx
-                    .send(WireFrame::response(
-                        0,
-                        Err(KernelError::eperm("unexpected frame from client")),
-                    ))
-                    .await;
-            }
-        }
+        handle_inbound_frame(
+            PeerContext::LocalUnix,
+            frame,
+            &kernel,
+            &tx,
+            &active_streams,
+            &shutdown,
+        )
+        .await;
     }
 
     for task in active_streams.lock().await.drain(..) {
@@ -268,106 +239,6 @@ async fn serve_connection(
     drop(tx);
     let _ = writer_task.await;
     Ok(())
-}
-
-pub(crate) fn spawn_terminal_stream(
-    kernel: Microkernel,
-    mut attached: AttachedStream,
-    tx: mpsc::Sender<WireFrame>,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let target = attached.target;
-        let attachment_id = attached.attachment_id;
-
-        if let TermState::Exited(exit) = attached.handle.info().state {
-            let _ = tx
-                .send(WireFrame::TerminalStream {
-                    attachment_id,
-                    event: TerminalStreamEvent::Exited {
-                        code: exit.code,
-                        reason: exit.code.map(ExitReason::Code).unwrap_or(ExitReason::Lost),
-                    },
-                })
-                .await;
-            let _ = kernel.detach_terminal(target, attachment_id).await;
-            return;
-        }
-
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                ev = attached.stream_rx.recv() => ev,
-            };
-            match next {
-                Ok(ev) => {
-                    let is_exit = matches!(ev, TerminalStreamEvent::Exited { .. });
-                    if tx
-                        .send(WireFrame::TerminalStream {
-                            attachment_id,
-                            event: ev,
-                        })
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    if is_exit {
-                        break;
-                    }
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    if let TermState::Exited(exit) = attached.handle.info().state {
-                        let _ = tx
-                            .send(WireFrame::TerminalStream {
-                                attachment_id,
-                                event: TerminalStreamEvent::Exited {
-                                    code: exit.code,
-                                    reason: exit
-                                        .code
-                                        .map(ExitReason::Code)
-                                        .unwrap_or(ExitReason::Lost),
-                                },
-                            })
-                            .await;
-                    }
-                    break;
-                }
-            }
-        }
-        let _ = kernel.detach_terminal(target, attachment_id).await;
-    })
-}
-
-pub(crate) fn spawn_event_stream(
-    kernel: Microkernel,
-    mut events: SubscribedEventStream,
-    tx: mpsc::Sender<WireFrame>,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let sub_id = events.sub_id;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = shutdown.changed() => None,
-                ev = events.next_event() => ev,
-            };
-            let Some(event) = next else {
-                break;
-            };
-            if tx
-                .send(WireFrame::KernelEvent { sub_id, event })
-                .await
-                .is_err()
-            {
-                break;
-            }
-        }
-        kernel.unwatch_events(sub_id);
-    })
 }
 
 /// Ensures a socket path exists and is reachable (helper for diagnostics/tests).

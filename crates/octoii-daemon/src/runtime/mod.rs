@@ -10,6 +10,7 @@
 pub mod event_bus;
 pub mod osc_pipe;
 pub mod pressure;
+pub mod proc_tokens;
 pub mod process_control;
 
 use std::collections::{BTreeMap, HashMap};
@@ -25,6 +26,7 @@ use octoii_stream::batcher::FrameBatcher;
 use octoii_stream::codec::{EncodedFrame, encode_payload};
 use octoii_vault_proxy::ProxyError;
 use octoii_vault_proxy::policy::SecretBinding;
+use octoii_vault_proxy::redact::StreamingRedactor;
 use octoii_vault_proxy::server::{
     HyperHttpForwarder, SecretVault, SystemHostResolver, VaultProxyServer,
 };
@@ -32,6 +34,7 @@ use zeroize::Zeroizing;
 
 pub use self::event_bus::{EventBus, SubscribedEventStream};
 use self::osc_pipe::{ProcessedPtyChunk, PtyOscSession};
+pub use self::proc_tokens::{ProcPrincipal, ProcTokenRegistry, ProcTokenState};
 
 /// RAII lease removing `waiter` from the Ring 0 `WaitGraph` when a wait settles or cancels.
 pub struct WaitLease {
@@ -73,6 +76,15 @@ impl DaemonSecretVault {
             guard.retain(|(tok, _), _| tok != caller_token);
         }
     }
+
+    /// Resolves a stored secret by `secret_ref` for kernel spawn-boundary injection (`proc.spawn(secret_refs)`).
+    pub fn lookup_secret_value(&self, secret_ref: &str) -> Option<Zeroizing<String>> {
+        let guard = self.entries.read().ok()?;
+        guard
+            .iter()
+            .find(|((_, r), _)| r == secret_ref)
+            .map(|(_, (_, secret))| Zeroizing::new(secret.as_str().to_string()))
+    }
 }
 
 impl SecretVault for DaemonSecretVault {
@@ -92,15 +104,20 @@ impl SecretVault for DaemonSecretVault {
     }
 }
 
-/// Shared per-PTY 4-bucket OSC filter (`octoii-osc`) + adaptive frame batcher (`octoii-stream`).
+/// Shared per-PTY 4-bucket OSC filter (`octoii-osc`), streaming secret/token redactor,
+/// and adaptive frame batcher (`octoii-stream`).
 pub struct PtyPipeline {
     osc: PtyOscSession,
+    redactor: StreamingRedactor,
     batcher: FrameBatcher,
 }
 
 impl PtyPipeline {
     pub fn feed(&mut self, raw: &[u8], now_ms: u64) -> (ProcessedPtyChunk, Option<EncodedFrame>) {
-        let processed = self.osc.feed(raw);
+        let mut processed = self.osc.feed(raw);
+        if !processed.clean_output.is_empty() {
+            processed.clean_output = self.redactor.push_chunk(&processed.clean_output);
+        }
         let batched = self
             .batcher
             .push(&processed.clean_output, self.osc.sync_output(), now_ms)
@@ -115,6 +132,10 @@ impl PtyPipeline {
     }
 
     pub fn flush_now(&mut self, now_ms: u64) -> Option<EncodedFrame> {
+        let tail = self.redactor.flush();
+        if !tail.is_empty() {
+            let _ = self.batcher.push(&tail, false, now_ms);
+        }
         self.batcher
             .flush_now(now_ms)
             .map(|bytes| encode_payload(&bytes))
@@ -177,6 +198,7 @@ pub struct KernelRuntime {
     revocations: Arc<RwLock<RevocationTable>>,
     pty_pipelines: Arc<Mutex<BTreeMap<ProcId, Arc<Mutex<PtyPipeline>>>>>,
     vault: Arc<DaemonSecretVault>,
+    proc_tokens: Arc<ProcTokenRegistry>,
     events: EventBus,
 }
 
@@ -187,6 +209,10 @@ impl KernelRuntime {
 
     pub fn events(&self) -> &EventBus {
         &self.events
+    }
+
+    pub fn proc_tokens(&self) -> &ProcTokenRegistry {
+        &self.proc_tokens
     }
 
     pub fn secret_vault(&self) -> Arc<DaemonSecretVault> {
@@ -252,20 +278,35 @@ impl KernelRuntime {
         Some(queue.release(attachment))
     }
 
-    /// Registers a per-PTY `octoii-osc` + `octoii-stream` pipeline and returns its per-PTY HMAC env tokens.
+    /// Registers a per-PTY `octoii-osc` + redactor + `octoii-stream` pipeline and returns its per-PTY HMAC env tokens.
     pub fn register_pty(
         &self,
         proc_id: ProcId,
         version: impl Into<String>,
     ) -> [(&'static str, String); 2] {
+        self.register_pty_with_redactions(proc_id, version, &[])
+    }
+
+    /// Registers a per-PTY pipeline with additional secret strings scrubbed from PTY output.
+    pub fn register_pty_with_redactions(
+        &self,
+        proc_id: ProcId,
+        version: impl Into<String>,
+        redacted_secrets: &[String],
+    ) -> [(&'static str, String); 2] {
         let osc = PtyOscSession::new(version);
         let [t1, t2] = osc.env_tokens();
         let owned = [(t1.0, t1.1.to_string()), (t2.0, t2.1.to_string())];
+        let mut secrets: Vec<&str> = redacted_secrets.iter().map(String::as_str).collect();
+        secrets.push(owned[0].1.as_str());
+        secrets.push(owned[1].1.as_str());
+        let redactor = StreamingRedactor::new(secrets);
         if let Ok(mut map) = self.pty_pipelines.lock() {
             map.insert(
                 proc_id,
                 Arc::new(Mutex::new(PtyPipeline {
                     osc,
+                    redactor,
                     batcher: FrameBatcher::new(),
                 })),
             );
@@ -273,14 +314,22 @@ impl KernelRuntime {
         owned
     }
 
-    /// Registers a sandboxed per-PTY pipeline with 4-bucket filtering and NO Tier-0 HMAC tokens.
-    pub fn register_sandboxed_pty(&self, proc_id: ProcId, version: impl Into<String>) {
+    /// Registers a sandboxed per-PTY pipeline with 4-bucket filtering, output secret redaction,
+    /// and NO Tier-0 HMAC tokens.
+    pub fn register_sandboxed_pty(
+        &self,
+        proc_id: ProcId,
+        version: impl Into<String>,
+        redacted_secrets: &[String],
+    ) {
         let osc = PtyOscSession::new_sandboxed(version);
+        let redactor = StreamingRedactor::new(redacted_secrets.iter().map(String::as_str));
         if let Ok(mut map) = self.pty_pipelines.lock() {
             map.insert(
                 proc_id,
                 Arc::new(Mutex::new(PtyPipeline {
                     osc,
+                    redactor,
                     batcher: FrameBatcher::new(),
                 })),
             );
