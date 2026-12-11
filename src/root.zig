@@ -103,6 +103,29 @@ test "ghostty-vt 1.0.2 native Zig module renders VT stream with zero leaks" {
     try std.testing.expect(std.mem.indexOf(u8, plain, "hello octoii-zig!") != null);
 }
 
+test "official C lz4 v1.10.0 compiles and round-trips via TranslateC" {
+    const lz4 = @import("lz4_c");
+    const input = "octoii-lz4-smoke-octoii-lz4-smoke-octoii-lz4-smoke-octoii-lz4-smoke";
+    var compressed: [256]u8 = undefined;
+    const c_len = lz4.LZ4_compress_default(
+        input.ptr,
+        &compressed,
+        @intCast(input.len),
+        @intCast(compressed.len),
+    );
+    try std.testing.expect(c_len > 0 and c_len < @as(c_int, @intCast(input.len)));
+
+    var restored: [input.len]u8 = undefined;
+    const d_len = lz4.LZ4_decompress_safe(
+        &compressed,
+        &restored,
+        c_len,
+        @intCast(restored.len),
+    );
+    try std.testing.expectEqual(@as(c_int, @intCast(input.len)), d_len);
+    try std.testing.expectEqualStrings(input, &restored);
+}
+
 test {
     std.testing.refAllDecls(@This());
 }

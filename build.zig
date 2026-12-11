@@ -16,6 +16,15 @@ pub fn build(b: *std.Build) void {
     });
     const ghostty_vt_mod = ghostty_dep.module("ghostty-vt");
 
+    const lz4_dep = b.dependency("lz4", .{});
+    const lz4_tc = b.addTranslateC(.{
+        .root_source_file = lz4_dep.path("lib/lz4.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const lz4_c_mod = lz4_tc.createModule();
+
     const tunnel_tc = b.addTranslateC(.{
         .root_source_file = b.path("include/octoii_tunnel.h"),
         .target = target,
@@ -32,7 +41,13 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
             .{ .name = "octoii_tunnel_c", .module = tunnel_c_mod },
+            .{ .name = "lz4_c", .module = lz4_c_mod },
         },
+    });
+    octoii_mod.addIncludePath(lz4_dep.path("lib"));
+    octoii_mod.addCSourceFile(.{
+        .file = lz4_dep.path("lib/lz4.c"),
+        .flags = &.{"-O2"},
     });
     linkTunnelFfi(octoii_mod, target, tunnel_lib_dir);
 

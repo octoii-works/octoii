@@ -20,6 +20,10 @@
             .url = "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz",
             .hash = "ghostty-1.4.1-dev-5UdBC6tzVAFCKYXjQM8Fnu5pDcW8PHI126veUy4iuVhQ",
         },
+        .lz4 = .{
+            .url = "https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz",
+            .hash = "N-V-__8AAPaNGQD6bmfRjArvYAnsL8DYxbXiNxVE_B6HRpUx",
+        },
     },
     .paths = .{
         "build.zig",
