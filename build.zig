@@ -10,6 +10,12 @@ pub fn build(b: *std.Build) void {
         "Path to directory containing liboctoii_tunnel_ffi.{a,dylib}",
     ) orelse "/Users/devxiyang/code/octoii-works/octoii-tunnel/target/release";
 
+    const siphon_lib_dir = b.option(
+        []const u8,
+        "siphon-lib-dir",
+        "Path to directory containing libsiphon.{a,dylib}",
+    ) orelse "/Users/devxiyang/code/devxiyang/siphon/target/release";
+
     const ghostty_dep = b.dependency("ghostty", .{
         .target = target,
         .optimize = optimize,
@@ -33,6 +39,22 @@ pub fn build(b: *std.Build) void {
     });
     const tunnel_c_mod = tunnel_tc.createModule();
 
+    const siphon_tc = b.addTranslateC(.{
+        .root_source_file = b.path("include/siphon.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const siphon_c_mod = siphon_tc.createModule();
+
+    const octoii_h_tc = b.addTranslateC(.{
+        .root_source_file = b.path("include/octoii.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const octoii_h_c_mod = octoii_h_tc.createModule();
+
     const quickjs_dep = b.dependency("quickjs_ng", .{});
     const quickjs_tc = b.addTranslateC(.{
         .root_source_file = quickjs_dep.path("quickjs.h"),
@@ -50,6 +72,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{
             .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
             .{ .name = "octoii_tunnel_c", .module = tunnel_c_mod },
+            .{ .name = "siphon_c", .module = siphon_c_mod },
+            .{ .name = "octoii_c", .module = octoii_h_c_mod },
             .{ .name = "lz4_c", .module = lz4_c_mod },
             .{ .name = "quickjs_c", .module = quickjs_c_mod },
         },
@@ -80,6 +104,15 @@ pub fn build(b: *std.Build) void {
         octoii_mod.linkSystemLibrary("m", .{});
     }
     linkTunnelFfi(octoii_mod, target, tunnel_lib_dir);
+    linkSiphonFfi(octoii_mod, siphon_lib_dir);
+
+    const lib = b.addLibrary(.{
+        .linkage = .static,
+        .name = "octoii",
+        .root_module = octoii_mod,
+    });
+    b.installArtifact(lib);
+    b.installFile("include/octoii.h", "include/octoii.h");
 
     const exe = b.addExecutable(.{
         .name = "octoii",
@@ -142,4 +175,15 @@ fn linkTunnelFfi(
         mod.linkSystemLibrary("iphlpapi", .{});
         mod.linkSystemLibrary("crypt32", .{});
     }
+}
+
+fn linkSiphonFfi(
+    mod: *std.Build.Module,
+    siphon_lib_dir: []const u8,
+) void {
+    mod.addLibraryPath(.{ .cwd_relative = siphon_lib_dir });
+    mod.addRPath(.{ .cwd_relative = siphon_lib_dir });
+    mod.linkSystemLibrary("siphon", .{
+        .preferred_link_mode = .dynamic,
+    });
 }

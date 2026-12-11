@@ -157,6 +157,14 @@ test "official C quickjs-ng v0.18.0 compiles, evaluates JS with memory/interrupt
     try std.testing.expectEqual(@as(i32, 42), out);
 }
 
+test "libsiphon C ABI and include/octoii.h translate cleanly via b.addTranslateC" {
+    const siphon = @import("siphon_c");
+    const octoii_c = @import("octoii_c");
+    try std.testing.expect(siphon.siphon_abi_version() >= 1);
+    try std.testing.expect(siphon.siphon_capabilities() != 0);
+    try std.testing.expectEqual(@as(u32, 1), octoii_c.OCTOII_ABI_VERSION);
+}
+
 test {
     std.testing.refAllDecls(@This());
 }
