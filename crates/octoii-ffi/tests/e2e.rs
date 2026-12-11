@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use octoii_core::{
     AccessMode, AskKind, Caps, FsScope, GrantBudget, GrantClaims, GrantId, GrantScope,
-    KernelErrorCode, NetScope, SessionId, SignedGrant,
+    KernelErrorCode, MAX_ARTIFACT_BYTES, NetScope, SessionId, SignedGrant,
 };
 use octoii_daemon::Daemon;
 use octoii_daemon::kernel::Microkernel;
@@ -653,4 +653,207 @@ async fn ffi_quic_events_and_ask_enforce_grant_session_isolation_and_approve_cap
 
     approve_client.close().await;
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn ffi_uds_artifacts_content_addressed_quota_and_session_isolation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let node_dir = LocalNode::open(root.join("node")).unwrap();
+    let daemon = Daemon::start_with_clock(node_dir, Clock::fixed(30_000))
+        .await
+        .unwrap();
+
+    let client = OctoiiClientFfi::connect_unix(daemon.socket_path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let node = client.node();
+
+    let session_a = node
+        .create_session(
+            "artifacts-a".to_string(),
+            ws.to_string_lossy().into_owned(),
+            false,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let sess_a_hex = session_a.snapshot().await.unwrap().id_hex;
+
+    let session_b = node
+        .create_session(
+            "artifacts-b".to_string(),
+            ws.to_string_lossy().into_owned(),
+            false,
+            vec![],
+        )
+        .await
+        .unwrap();
+
+    let stream = client.watch_events(0, Some(sess_a_hex.clone())).await.unwrap();
+    // Consume initial SessionUpdated event for Session A.
+    let ev_sess = recv_event_timeout(&stream).await;
+    assert_eq!(ev_sess.kind, "session_updated");
+
+    // 1. put_artifact writes blob, returns blake3:<64-hex> URI, and emits artifact_stored event.
+    let payload_1 = b"hello content-addressed artifact".to_vec();
+    let meta_1 = session_a
+        .put_artifact(
+            "text/plain".to_string(),
+            Some("hello.txt".to_string()),
+            payload_1.clone(),
+            Some("idem-put-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta_1.hash_hex.len(), 64);
+    assert!(
+        meta_1
+            .hash_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    );
+    assert_eq!(meta_1.uri, format!("blake3:{}", meta_1.hash_hex));
+    assert_eq!(meta_1.session_id_hex, sess_a_hex);
+    assert_eq!(meta_1.size_bytes, payload_1.len() as u64);
+    assert_eq!(meta_1.mime, "text/plain");
+    assert_eq!(meta_1.name.as_deref(), Some("hello.txt"));
+    assert_eq!(meta_1.created_ms, 30_000);
+
+    let ev_stored_1 = recv_event_timeout(&stream).await;
+    assert_eq!(ev_stored_1.kind, "artifact_stored");
+    assert_eq!(
+        ev_stored_1.session_id_hex.as_deref(),
+        Some(sess_a_hex.as_str())
+    );
+    let payload_json: serde_json::Value = serde_json::from_str(&ev_stored_1.payload_json).unwrap();
+    assert_eq!(
+        payload_json["artifact_stored"]["hash_hex"].as_str(),
+        Some(meta_1.hash_hex.as_str())
+    );
+    assert_eq!(
+        payload_json["artifact_stored"]["size_bytes"].as_u64(),
+        Some(payload_1.len() as u64)
+    );
+    assert_eq!(
+        payload_json["artifact_stored"]["mime"].as_str(),
+        Some("text/plain")
+    );
+
+    // 2. get_artifact / stat_artifact / list_artifacts roundtrip consistently.
+    let blob_1 = session_a
+        .get_artifact(meta_1.hash_hex.clone())
+        .await
+        .unwrap();
+    assert_eq!(blob_1.meta, meta_1);
+    assert_eq!(blob_1.bytes, payload_1);
+
+    let stat_1 = session_a
+        .stat_artifact(meta_1.hash_hex.clone())
+        .await
+        .unwrap();
+    assert_eq!(stat_1, meta_1);
+
+    let listed_1 = session_a.list_artifacts().await.unwrap();
+    assert_eq!(listed_1, vec![meta_1.clone()]);
+
+    // 3. Duplicate upload with same content deduplicates (1 record only, no duplicate event).
+    let dup_meta = session_a
+        .put_artifact(
+            "text/plain".to_string(),
+            Some("renamed.txt".to_string()),
+            payload_1.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup_meta, meta_1);
+
+    let idem_meta = session_a
+        .put_artifact(
+            "application/octet-stream".to_string(),
+            None,
+            b"ignored".to_vec(),
+            Some("idem-put-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(idem_meta, meta_1);
+    assert_eq!(session_a.list_artifacts().await.unwrap(), vec![meta_1.clone()]);
+
+    // Put a second distinct artifact so we can assert no extra event slipped between meta_1 and meta_2.
+    let payload_2 = b"second artifact".to_vec();
+    let meta_2 = session_a
+        .put_artifact(
+            "application/octet-stream".to_string(),
+            None,
+            payload_2.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_ne!(meta_2.hash_hex, meta_1.hash_hex);
+    let ev_stored_2 = recv_event_timeout(&stream).await;
+    assert_eq!(ev_stored_2.kind, "artifact_stored");
+    let payload_json_2: serde_json::Value = serde_json::from_str(&ev_stored_2.payload_json).unwrap();
+    assert_eq!(
+        payload_json_2["artifact_stored"]["hash_hex"].as_str(),
+        Some(meta_2.hash_hex.as_str())
+    );
+    assert_eq!(session_a.list_artifacts().await.unwrap().len(), 2);
+
+    // 4. Exceeding MAX_ARTIFACT_BYTES (2 MiB + 1) fails with ENOSPC.
+    let oversized_err = session_a
+        .put_artifact(
+            "application/octet-stream".to_string(),
+            Some("too-big.bin".to_string()),
+            vec![0x42; MAX_ARTIFACT_BYTES + 1],
+            None,
+        )
+        .await
+        .unwrap_err();
+    match oversized_err {
+        FfiError::Kernel { code, .. } => {
+            assert_eq!(code, KernelErrorCode::Enospc.as_str());
+        }
+        other => panic!("expected ENOSPC for oversized artifact, got {other:?}"),
+    }
+
+    // 5. Cross-session isolation: Session B cannot get or stat Session A's hash_hex (ENOENT).
+    match session_b
+        .get_artifact(meta_1.hash_hex.clone())
+        .await
+        .unwrap_err()
+    {
+        FfiError::Kernel { code, .. } => {
+            assert_eq!(code, KernelErrorCode::Enoent.as_str());
+        }
+        other => panic!("expected ENOENT on cross-session get_artifact, got {other:?}"),
+    }
+    match session_b
+        .stat_artifact(meta_1.hash_hex.clone())
+        .await
+        .unwrap_err()
+    {
+        FfiError::Kernel { code, .. } => {
+            assert_eq!(code, KernelErrorCode::Enoent.as_str());
+        }
+        other => panic!("expected ENOENT on cross-session stat_artifact, got {other:?}"),
+    }
+    assert!(session_b.list_artifacts().await.unwrap().is_empty());
+
+    // Malformed hash is also rejected with ENOENT.
+    match session_a.get_artifact("not-a-hash".to_string()).await.unwrap_err() {
+        FfiError::Kernel { code, .. } => {
+            assert_eq!(code, KernelErrorCode::Enoent.as_str());
+        }
+        other => panic!("expected ENOENT on malformed hash, got {other:?}"),
+    }
+
+    stream.unwatch().await.unwrap();
+    client.close().await;
+    daemon.shutdown().await;
 }

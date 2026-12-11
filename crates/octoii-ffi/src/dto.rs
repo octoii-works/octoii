@@ -2,9 +2,9 @@
 
 use octoii_client::ClientError;
 use octoii_core::{
-    ActorId, AskId, AskKind, AskRecord, AskStatus, ExitReason, KernelEvent, KernelEventKind,
-    PressureLevel, ProcId, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
-    TerminalRole,
+    ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, ExitReason,
+    KernelEvent, KernelEventKind, PressureLevel, ProcId, Session, SessionId, SessionStatus,
+    SizeClaimMode, SizeOwnerSnapshot, TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
 use octoii_protocol::{FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, TerminalStreamEvent};
@@ -399,6 +399,47 @@ impl From<AskRecord> for FfiAskRecord {
             answer: r.resolution.as_ref().and_then(|res| res.answer.clone()),
             created_ms: r.request.created_ms,
             replied_ms: r.resolution.as_ref().map(|res| res.replied_ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiArtifactMeta {
+    pub hash_hex: String,
+    pub uri: String,
+    pub session_id_hex: String,
+    pub size_bytes: u64,
+    pub mime: String,
+    pub name: Option<String>,
+    pub created_ms: u64,
+}
+
+impl From<ArtifactMeta> for FfiArtifactMeta {
+    fn from(meta: ArtifactMeta) -> Self {
+        let uri = meta.uri();
+        Self {
+            hash_hex: meta.hash_hex,
+            uri,
+            session_id_hex: hex::encode(meta.session_id.0),
+            size_bytes: meta.size_bytes,
+            mime: meta.mime,
+            name: meta.name,
+            created_ms: meta.created_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiArtifactBlob {
+    pub meta: FfiArtifactMeta,
+    pub bytes: Vec<u8>,
+}
+
+impl From<ArtifactBlob> for FfiArtifactBlob {
+    fn from(blob: ArtifactBlob) -> Self {
+        Self {
+            meta: FfiArtifactMeta::from(blob.meta),
+            bytes: blob.bytes,
         }
     }
 }

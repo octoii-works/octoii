@@ -17,9 +17,10 @@ use octoii_tunnel::{Keypair, PeerAddr, Tunnel};
 use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
-    FfiAskKind, FfiAskRecord, FfiAskStatus, FfiError, FfiFileSlice, FfiHistoryPage,
-    FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc, FfiSession, FfiSessionStatus,
-    FfiSizeClaimMode, FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole, FfiViewportCheckpoint,
+    FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiError,
+    FfiFileSlice, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc, FfiSession,
+    FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole,
+    FfiViewportCheckpoint,
 };
 use dto::{
     convert_terminal_event, parse_actor_id_hex, parse_ask_id_hex, parse_digest_hex,
@@ -369,6 +370,41 @@ impl OctoiiSessionFfi {
             .ask_reply(id, digest, answer, idempotency_key)
             .await?;
         Ok(FfiAskRecord::from(record))
+    }
+
+    pub async fn put_artifact(
+        &self,
+        mime: String,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        idempotency_key: Option<String>,
+    ) -> Result<FfiArtifactMeta, FfiError> {
+        let meta = self
+            .client
+            .artifact_put(self.session_id, mime, name, bytes, idempotency_key)
+            .await?;
+        Ok(FfiArtifactMeta::from(meta))
+    }
+
+    pub async fn get_artifact(&self, hash_hex: String) -> Result<FfiArtifactBlob, FfiError> {
+        let blob = self
+            .client
+            .artifact_get(self.session_id, hash_hex)
+            .await?;
+        Ok(FfiArtifactBlob::from(blob))
+    }
+
+    pub async fn stat_artifact(&self, hash_hex: String) -> Result<FfiArtifactMeta, FfiError> {
+        let meta = self
+            .client
+            .artifact_stat(self.session_id, hash_hex)
+            .await?;
+        Ok(FfiArtifactMeta::from(meta))
+    }
+
+    pub async fn list_artifacts(&self) -> Result<Vec<FfiArtifactMeta>, FfiError> {
+        let artifacts = self.client.artifact_list(self.session_id).await?;
+        Ok(artifacts.into_iter().map(FfiArtifactMeta::from).collect())
     }
 
     pub async fn attach_terminal(

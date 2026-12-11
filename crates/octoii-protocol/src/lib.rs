@@ -8,6 +8,7 @@
 pub mod rpc;
 pub mod wire;
 
+pub use octoii_core::{ArtifactBlob, ArtifactMeta};
 pub use rpc::{
     EventSubscription, FileSlice, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView,
     RpcCall, RpcReply, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,

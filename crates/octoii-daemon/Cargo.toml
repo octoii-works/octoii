@@ -7,6 +7,7 @@ license.workspace = true
 description = "Octoii Ring 0 microkernel daemon speaking unified octoii/v1."
 
 [dependencies]
+blake3.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true

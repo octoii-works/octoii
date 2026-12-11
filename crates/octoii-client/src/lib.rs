@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octoii_core::{
-    AskId, AskRecord, EventSubId, FsScope, KernelError, KernelEvent, ProcId, ProcInstance, PtySize,
-    Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerSnapshot,
-    TerminalAttachmentId, TerminalKey, TerminalRole,
+    ArtifactBlob, ArtifactMeta, AskId, AskRecord, EventSubId, FsScope, KernelError, KernelEvent,
+    ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
+    SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -657,6 +657,73 @@ impl OctoiiClient {
             .await?
         {
             RpcReply::Asks(list) => Ok(list),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn artifact_put(
+        &self,
+        session_id: SessionId,
+        mime: impl Into<String>,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        idempotency_key: Option<String>,
+    ) -> Result<ArtifactMeta, ClientError> {
+        match self
+            .call(RpcCall::ArtifactPut {
+                session_id,
+                mime: mime.into(),
+                name,
+                bytes,
+                idempotency_key,
+            })
+            .await?
+        {
+            RpcReply::ArtifactMeta(meta) => Ok(meta),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn artifact_get(
+        &self,
+        session_id: SessionId,
+        hash_hex: impl Into<String>,
+    ) -> Result<ArtifactBlob, ClientError> {
+        match self
+            .call(RpcCall::ArtifactGet {
+                session_id,
+                hash_hex: hash_hex.into(),
+            })
+            .await?
+        {
+            RpcReply::ArtifactBlob(blob) => Ok(blob),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn artifact_stat(
+        &self,
+        session_id: SessionId,
+        hash_hex: impl Into<String>,
+    ) -> Result<ArtifactMeta, ClientError> {
+        match self
+            .call(RpcCall::ArtifactStat {
+                session_id,
+                hash_hex: hash_hex.into(),
+            })
+            .await?
+        {
+            RpcReply::ArtifactMeta(meta) => Ok(meta),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn artifact_list(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Vec<ArtifactMeta>, ClientError> {
+        match self.call(RpcCall::ArtifactList { session_id }).await? {
+            RpcReply::Artifacts(list) => Ok(list),
             _ => Err(ClientError::UnexpectedReply),
         }
     }

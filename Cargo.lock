@@ -2566,6 +2566,7 @@ dependencies = [
 name = "octoii-daemon"
 version = "0.0.1"
 dependencies = [
+ "blake3",
  "bytes",
  "ed25519-dalek",
  "futures-util",

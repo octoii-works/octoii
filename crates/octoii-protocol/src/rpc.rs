@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use octoii_core::{
-    AccessMode, ActorId, AskId, AskKind, AskRecord, EventSubId, ExitReason, FsScope, GrantId,
-    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, PtySize, Session,
-    SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
-    TerminalRole,
+    AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, EventSubId,
+    ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
+    ProcInstance, PtySize, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
+    TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -278,6 +278,26 @@ pub enum RpcCall {
         session_id: Option<SessionId>,
         pending_only: bool,
     },
+
+    // --- Artifacts ---
+    ArtifactPut {
+        session_id: SessionId,
+        mime: String,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        idempotency_key: Option<String>,
+    },
+    ArtifactGet {
+        session_id: SessionId,
+        hash_hex: String,
+    },
+    ArtifactStat {
+        session_id: SessionId,
+        hash_hex: String,
+    },
+    ArtifactList {
+        session_id: SessionId,
+    },
 }
 
 /// Typed `octoii/v1` RPC replies.
@@ -298,4 +318,70 @@ pub enum RpcReply {
     EventSubscribed(EventSubscription),
     Ask(AskRecord),
     Asks(Vec<AskRecord>),
+    ArtifactMeta(ArtifactMeta),
+    ArtifactBlob(ArtifactBlob),
+    Artifacts(Vec<ArtifactMeta>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{WireFrame, decode_frame, encode_frame};
+
+    #[test]
+    fn artifact_rpc_frames_roundtrip_via_postcard() {
+        let sid = SessionId([0x12; 16]);
+        let hash_hex = "ab".repeat(32);
+        let meta = ArtifactMeta {
+            hash_hex: hash_hex.clone(),
+            session_id: sid,
+            size_bytes: 4,
+            mime: "application/octet-stream".to_string(),
+            name: Some("blob.bin".to_string()),
+            created_ms: 12345,
+        };
+        let blob = ArtifactBlob {
+            meta: meta.clone(),
+            bytes: vec![1, 2, 3, 4],
+        };
+
+        let frames = [
+            WireFrame::request(
+                1,
+                vec![],
+                RpcCall::ArtifactPut {
+                    session_id: sid,
+                    mime: "application/octet-stream".to_string(),
+                    name: Some("blob.bin".to_string()),
+                    bytes: vec![1, 2, 3, 4],
+                    idempotency_key: Some("idem-1".to_string()),
+                },
+            ),
+            WireFrame::request(
+                2,
+                vec![],
+                RpcCall::ArtifactGet {
+                    session_id: sid,
+                    hash_hex: hash_hex.clone(),
+                },
+            ),
+            WireFrame::request(
+                3,
+                vec![],
+                RpcCall::ArtifactStat {
+                    session_id: sid,
+                    hash_hex,
+                },
+            ),
+            WireFrame::request(4, vec![], RpcCall::ArtifactList { session_id: sid }),
+            WireFrame::response(1, Ok(RpcReply::ArtifactMeta(meta.clone()))),
+            WireFrame::response(2, Ok(RpcReply::ArtifactBlob(blob))),
+            WireFrame::response(4, Ok(RpcReply::Artifacts(vec![meta]))),
+        ];
+
+        for frame in frames {
+            let wire = encode_frame(&frame).unwrap();
+            assert_eq!(decode_frame(&wire).unwrap(), frame);
+        }
+    }
 }

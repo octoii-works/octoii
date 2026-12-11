@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use octoii_core::{
-    ActorId, AskId, AskRecord, AskRequest, AskStatus, BlockedKind, Caps, EventSubId, ExitReason,
-    KernelError, KernelEventKind, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
+    ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
+    Caps, EventSubId, ExitReason, KernelError, KernelEventKind, MAX_ARTIFACT_BYTES,
+    MAX_SESSION_ARTIFACT_BYTES, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
     ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole,
+    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole, validate_artifact_hash,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -137,6 +138,8 @@ struct KernelStore {
     asks: BTreeMap<AskId, AskRecord>,
     ask_open_idem: BTreeMap<String, AskId>,
     ask_reply_idem: BTreeMap<String, AskRecord>,
+    artifacts: BTreeMap<(SessionId, String), ArtifactMeta>,
+    artifact_put_idem: BTreeMap<String, ArtifactMeta>,
     event_subs: BTreeMap<EventSubId, watch::Sender<bool>>,
 }
 
@@ -181,6 +184,7 @@ impl Microkernel {
         let sessions = persistence.load_sessions()?;
         let revocations = persistence.load_revocations()?;
         let asks = persistence.load_asks()?;
+        let artifacts = persistence.load_artifacts()?;
         let runtime = KernelRuntime::new();
         runtime.load_revocations(revocations);
         let started_ms = clock.now_ms();
@@ -200,6 +204,8 @@ impl Microkernel {
                 asks,
                 ask_open_idem: BTreeMap::new(),
                 ask_reply_idem: BTreeMap::new(),
+                artifacts,
+                artifact_put_idem: BTreeMap::new(),
                 event_subs: BTreeMap::new(),
             })),
             next_attachment_id: Arc::new(AtomicU64::new(1)),
@@ -884,7 +890,190 @@ impl Microkernel {
                     .collect();
                 Ok(DispatchOutcome::ok(RpcReply::Asks(asks)))
             }
+            RpcCall::ArtifactPut {
+                session_id,
+                mime,
+                name,
+                bytes,
+                idempotency_key,
+            } => {
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let meta =
+                    self.put_artifact(session_id, caller.actor, mime, name, bytes, idempotency_key)?;
+                Ok(DispatchOutcome::ok(RpcReply::ArtifactMeta(meta)))
+            }
+            RpcCall::ArtifactGet {
+                session_id,
+                hash_hex,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let blob = self.get_artifact(session_id, &hash_hex).await?;
+                Ok(DispatchOutcome::ok(RpcReply::ArtifactBlob(blob)))
+            }
+            RpcCall::ArtifactStat {
+                session_id,
+                hash_hex,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                validate_artifact_hash(&hash_hex)?;
+                let meta = {
+                    let guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    guard
+                        .artifacts
+                        .get(&(session_id, hash_hex.clone()))
+                        .cloned()
+                        .ok_or_else(|| {
+                            KernelError::enoent(format!("artifact {hash_hex} not found"))
+                        })?
+                };
+                Ok(DispatchOutcome::ok(RpcReply::ArtifactMeta(meta)))
+            }
+            RpcCall::ArtifactList { session_id } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let artifacts = guard
+                    .artifacts
+                    .range((session_id, String::new())..)
+                    .take_while(|((sid, _), _)| *sid == session_id)
+                    .map(|(_, meta)| meta.clone())
+                    .collect();
+                Ok(DispatchOutcome::ok(RpcReply::Artifacts(artifacts)))
+            }
         }
+    }
+
+    fn put_artifact(
+        &self,
+        session_id: SessionId,
+        actor: ActorId,
+        mime: String,
+        name: Option<String>,
+        bytes: Vec<u8>,
+        idempotency_key: Option<String>,
+    ) -> Result<ArtifactMeta, KernelError> {
+        let now = self.clock.now_ms();
+        let idem_key = idempotency_key.map(|key| format!("{session_id}:{key}"));
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        if let Some(key) = idem_key.as_deref()
+            && let Some(cached) = guard.artifact_put_idem.get(key)
+        {
+            return Ok(cached.clone());
+        }
+        let session = guard
+            .sessions
+            .get(&session_id)
+            .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
+        if session.status == SessionStatus::Deleted {
+            return Err(KernelError::eperm(
+                "cannot store artifact inside deleted session",
+            ));
+        }
+        if bytes.len() > MAX_ARTIFACT_BYTES {
+            return Err(KernelError::enospc(format!(
+                "artifact size {} exceeds MAX_ARTIFACT_BYTES ({MAX_ARTIFACT_BYTES})",
+                bytes.len()
+            )));
+        }
+
+        let hash_hex = blake3::hash(&bytes).to_hex().to_string();
+        if let Some(existing) = guard.artifacts.get(&(session_id, hash_hex.clone())).cloned() {
+            if let Some(key) = idem_key {
+                record_artifact_idem(&mut guard.artifact_put_idem, key, existing.clone());
+            }
+            return Ok(existing);
+        }
+
+        let size_bytes = u64::try_from(bytes.len())
+            .map_err(|_| KernelError::enospc("artifact size overflows u64"))?;
+        let used_bytes = guard
+            .artifacts
+            .range((session_id, String::new())..)
+            .take_while(|((sid, _), _)| *sid == session_id)
+            .map(|(_, meta)| meta.size_bytes)
+            .fold(0u64, u64::saturating_add);
+        if used_bytes.saturating_add(size_bytes) > MAX_SESSION_ARTIFACT_BYTES {
+            return Err(KernelError::enospc(format!(
+                "session {session_id} artifact quota exceeded ({used_bytes} + {size_bytes} > {MAX_SESSION_ARTIFACT_BYTES})"
+            )));
+        }
+
+        let meta = ArtifactMeta {
+            hash_hex: hash_hex.clone(),
+            session_id,
+            size_bytes,
+            mime: mime.clone(),
+            name,
+            created_ms: now,
+        };
+        self.persistence
+            .save_artifact(&meta, &bytes)
+            .map_err(|e| KernelError::einternal(format!("persist artifact failed: {e}")))?;
+        if let Some(key) = idem_key {
+            record_artifact_idem(&mut guard.artifact_put_idem, key, meta.clone());
+        }
+        guard
+            .artifacts
+            .insert((session_id, hash_hex.clone()), meta.clone());
+        drop(guard);
+
+        self.runtime.events().publish(
+            now,
+            actor,
+            Some(session_id),
+            KernelEventKind::ArtifactStored {
+                session_id,
+                hash_hex,
+                size_bytes,
+                mime,
+            },
+        );
+        Ok(meta)
+    }
+
+    async fn get_artifact(
+        &self,
+        session_id: SessionId,
+        hash_hex: &str,
+    ) -> Result<ArtifactBlob, KernelError> {
+        validate_artifact_hash(hash_hex)?;
+        let meta = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            guard
+                .artifacts
+                .get(&(session_id, hash_hex.to_string()))
+                .cloned()
+                .ok_or_else(|| KernelError::enoent(format!("artifact {hash_hex} not found")))?
+        };
+        let persistence = self.persistence.clone();
+        let expected_hash = meta.hash_hex.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            let bytes = persistence
+                .read_artifact_bytes(&expected_hash)
+                .map_err(|e| KernelError::einternal(format!("read artifact failed: {e}")))?;
+            let actual_hash = blake3::hash(&bytes).to_hex().to_string();
+            if actual_hash != expected_hash {
+                return Err(KernelError::einternal(format!(
+                    "artifact integrity mismatch: expected {expected_hash}, got {actual_hash}"
+                )));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| KernelError::einternal(e.to_string()))??;
+        Ok(ArtifactBlob { meta, bytes })
     }
 
     fn open_ask(
@@ -1623,4 +1812,279 @@ fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
 #[cfg(not(target_os = "linux"))]
 fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
     (PressureLevel::Normal, PressureLevel::Normal)
+}
+
+fn record_artifact_idem(
+    map: &mut BTreeMap<String, ArtifactMeta>,
+    key: String,
+    meta: ArtifactMeta,
+) {
+    if map.len() >= MAX_IDEMPOTENCY_ENTRIES {
+        map.clear();
+    }
+    map.insert(key, meta);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::{
+        AccessMode, FsScope, GrantBudget, GrantClaims, GrantId, GrantScope, KernelErrorCode,
+        NetScope,
+    };
+    use octoii_runtime::{Clock, LocalNode};
+
+    #[tokio::test]
+    async fn artifact_put_quota_dedup_corruption_detection_and_restart_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = LocalNode::open(dir.path().join("node")).unwrap();
+        let clock = Clock::fixed(42_000);
+        let kernel = Microkernel::new(node.clone(), clock.clone()).unwrap();
+
+        let scope = FsScope::empty(dir.path().to_path_buf()).unwrap();
+        let sess_a = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::SessionCreate {
+                    title: "a".to_string(),
+                    fs_scope: scope.clone(),
+                    tags: vec![],
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::Session(s) => s,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        let sess_b = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::SessionCreate {
+                    title: "b".to_string(),
+                    fs_scope: scope,
+                    tags: vec![],
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::Session(s) => s,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+
+        // 1. Deleted session rejects ArtifactPut with EPERM, missing session returns ENOENT.
+        kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::SessionUpdateState {
+                    session_id: sess_b.id,
+                    expected_rev: 1,
+                    status: SessionStatus::Deleted,
+                },
+            )
+            .await
+            .unwrap();
+        let err_deleted = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactPut {
+                    session_id: sess_b.id,
+                    mime: "text/plain".to_string(),
+                    name: None,
+                    bytes: b"hi".to_vec(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_deleted.code, KernelErrorCode::Eperm);
+
+        let err_missing = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactPut {
+                    session_id: SessionId([0x99; 16]),
+                    mime: "text/plain".to_string(),
+                    name: None,
+                    bytes: b"hi".to_vec(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_missing.code, KernelErrorCode::Enoent);
+
+        // 2. Fill 32 MiB session quota with 16 distinct 2 MiB chunks; 17th fails with ENOSPC,
+        //    while re-uploading an existing chunk still deduplicates cleanly!
+        let mut last_meta = None;
+        for i in 0u8..16 {
+            let chunk = vec![i; MAX_ARTIFACT_BYTES];
+            let meta = match kernel
+                .dispatch(
+                    true,
+                    &[],
+                    RpcCall::ArtifactPut {
+                        session_id: sess_a.id,
+                        mime: "application/octet-stream".to_string(),
+                        name: Some(format!("chunk-{i}.bin")),
+                        bytes: chunk,
+                        idempotency_key: Some(format!("idem-{i}")),
+                    },
+                )
+                .await
+                .unwrap()
+                .reply
+            {
+                RpcReply::ArtifactMeta(m) => m,
+                other => panic!("unexpected reply: {other:?}"),
+            };
+            last_meta = Some(meta);
+        }
+        let quota_err = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactPut {
+                    session_id: sess_a.id,
+                    mime: "application/octet-stream".to_string(),
+                    name: None,
+                    bytes: vec![0xff; 1],
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(quota_err.code, KernelErrorCode::Enospc);
+
+        // Same content (without idempotency_key) still deduplicates at full quota.
+        let dedup_meta = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactPut {
+                    session_id: sess_a.id,
+                    mime: "application/octet-stream".to_string(),
+                    name: Some("different-name".to_string()),
+                    bytes: vec![15u8; MAX_ARTIFACT_BYTES],
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::ArtifactMeta(m) => m,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(Some(dedup_meta), last_meta);
+
+        // 3. Idempotency key returns cached ArtifactMeta.
+        let idem_meta = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactPut {
+                    session_id: sess_a.id,
+                    mime: "text/plain".to_string(),
+                    name: None,
+                    bytes: b"ignored".to_vec(),
+                    idempotency_key: Some("idem-0".to_string()),
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::ArtifactMeta(m) => m,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(idem_meta.size_bytes, MAX_ARTIFACT_BYTES as u64);
+
+        // 4. Restart kernel and verify metadata recovery + secondary blake3 corruption detection.
+        let target_hash = idem_meta.hash_hex.clone();
+        drop(kernel);
+        let restarted = Microkernel::new(node.clone(), clock).unwrap();
+        let listed = match restarted
+            .dispatch(true, &[], RpcCall::ArtifactList { session_id: sess_a.id })
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::Artifacts(list) => list,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(listed.len(), 16);
+
+        // Read-only grant cannot call ArtifactPut.
+        let ro_actor = ActorId([0x77; 32]);
+        let ro_grant = SignedGrant::sign(
+            GrantClaims {
+                id: GrantId([0x31; 16]),
+                issuer: node.root_actor(),
+                subject: ro_actor,
+                parent_grant_id: None,
+                caps: Caps::READ,
+                scope: GrantScope {
+                    sessions: Some([sess_a.id].into_iter().collect()),
+                    allowed_nodes: Some([node.node_id()].into_iter().collect()),
+                    max_access: AccessMode::ReadOnly,
+                    net_scope: NetScope::None,
+                    fs_scope: None,
+                    allowed_secrets: Default::default(),
+                },
+                budget: GrantBudget::default(),
+                issued_ms: 40_000,
+                expires_ms: Some(90_000),
+            },
+            node.signer(),
+        )
+        .unwrap();
+        let perm_err = restarted
+            .dispatch(
+                false,
+                &[ro_grant],
+                RpcCall::ArtifactPut {
+                    session_id: sess_a.id,
+                    mime: "text/plain".to_string(),
+                    name: None,
+                    bytes: b"x".to_vec(),
+                    idempotency_key: None,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(perm_err.code, KernelErrorCode::Eperm);
+
+        // Corrupt the .blob on disk and verify ArtifactGet returns EINTERNAL.
+        let blob_path = node
+            .storage_dir()
+            .join("artifacts")
+            .join(format!("{target_hash}.blob"));
+        std::fs::write(&blob_path, vec![0xee; MAX_ARTIFACT_BYTES]).unwrap();
+        let corrupt_err = restarted
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ArtifactGet {
+                    session_id: sess_a.id,
+                    hash_hex: target_hash,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(corrupt_err.code, KernelErrorCode::Einternal);
+    }
 }

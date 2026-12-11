@@ -16,7 +16,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
-use octoii_core::{ActorId, AskId, AskRecord, GrantId, RevocationTable, Session, SessionId};
+use octoii_core::{
+    ActorId, ArtifactMeta, AskId, AskRecord, GrantId, RevocationTable, Session, SessionId,
+    validate_artifact_hash,
+};
 use octoii_runtime::node::{ensure_private_dir, write_private_file};
 use octoii_storage::codec::{RecordSchema, families};
 use octoii_storage::{
@@ -31,9 +34,12 @@ const SESSION_SCHEMA: RecordSchema<Session> = RecordSchema::for_family(families:
 const REVOCATION_SCHEMA: RecordSchema<RevocationSnapshot> =
     RecordSchema::for_family(families::ROSTER_REVOCATION);
 const ASK_SCHEMA: RecordSchema<AskRecord> = RecordSchema::for_family(families::APPROVAL_REQUEST);
+const ARTIFACT_SCHEMA: RecordSchema<ArtifactMeta> =
+    RecordSchema::for_family(families::HOST_ARTIFACT);
 
 const SESSIONS_DIR: &str = "sessions";
 const ASKS_DIR: &str = "asks";
+const ARTIFACTS_DIR: &str = "artifacts";
 const REVOCATIONS_FILE: &str = "revocations.o1";
 
 const CATALOG_SESSIONS_PREFIX: &[u8] = b"v1/sessions/";
@@ -497,6 +503,7 @@ impl KernelPersistence {
         ensure_private_dir(&root)?;
         ensure_private_dir(&root.join(SESSIONS_DIR))?;
         ensure_private_dir(&root.join(ASKS_DIR))?;
+        ensure_private_dir(&root.join(ARTIFACTS_DIR))?;
         Ok(Self { root, siphon: None })
     }
 
@@ -604,6 +611,68 @@ impl KernelPersistence {
             .join(ASKS_DIR)
             .join(format!("{}.o1", record.request.id));
         atomic_write_private(&target, &encoded)
+    }
+
+    pub fn load_artifacts(&self) -> io::Result<BTreeMap<(SessionId, String), ArtifactMeta>> {
+        let dir = self.root.join(ARTIFACTS_DIR);
+        let mut artifacts = BTreeMap::new();
+        if !dir.exists() {
+            return Ok(artifacts);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            let is_meta = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|name| name.ends_with(".meta.o1"));
+            if !is_meta {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let meta = ARTIFACT_SCHEMA
+                .decode(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            validate_artifact_hash(&meta.hash_hex)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            artifacts.insert((meta.session_id, meta.hash_hex.clone()), meta);
+        }
+        Ok(artifacts)
+    }
+
+    pub fn save_artifact(&self, meta: &ArtifactMeta, bytes: &[u8]) -> io::Result<()> {
+        validate_artifact_hash(&meta.hash_hex)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let expected_len = u64::try_from(bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "artifact size overflow"))?;
+        if meta.size_bytes != expected_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "artifact metadata size_bytes does not match payload length",
+            ));
+        }
+        let dir = self.root.join(ARTIFACTS_DIR);
+        let blob_path = dir.join(format!("{}.blob", meta.hash_hex));
+        let skip_blob = match fs::metadata(&blob_path) {
+            Ok(existing) => existing.is_file() && existing.len() == expected_len,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err),
+        };
+        if !skip_blob {
+            atomic_write_private(&blob_path, bytes)?;
+        }
+
+        let encoded_meta = ARTIFACT_SCHEMA
+            .encode(meta)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let meta_path = dir.join(format!("{}_{}.meta.o1", meta.session_id, meta.hash_hex));
+        atomic_write_private(&meta_path, &encoded_meta)
+    }
+
+    pub fn read_artifact_bytes(&self, hash_hex: &str) -> io::Result<Vec<u8>> {
+        validate_artifact_hash(hash_hex)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let path = self.root.join(ARTIFACTS_DIR).join(format!("{hash_hex}.blob"));
+        fs::read(path)
     }
 
     fn load_local_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {
@@ -802,5 +871,61 @@ mod tests {
         s_v3.reopen(3000).unwrap();
         merged.save_session(&s_v3).unwrap();
         assert_eq!(h2.load_sessions().unwrap()[&sid].rev, 3);
+    }
+
+    #[test]
+    fn persistence_roundtrips_content_addressed_artifacts_and_shares_blobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KernelPersistence::open(dir.path()).unwrap();
+
+        let payload = b"shared-artifact-payload";
+        let hash_hex = blake3::hash(payload).to_hex().to_string();
+        let sid_a = SessionId([0x11; 16]);
+        let sid_b = SessionId([0x22; 16]);
+
+        let meta_a = ArtifactMeta {
+            hash_hex: hash_hex.clone(),
+            session_id: sid_a,
+            size_bytes: payload.len() as u64,
+            mime: "application/octet-stream".to_string(),
+            name: Some("a.bin".to_string()),
+            created_ms: 1000,
+        };
+        let meta_b = ArtifactMeta {
+            hash_hex: hash_hex.clone(),
+            session_id: sid_b,
+            size_bytes: payload.len() as u64,
+            mime: "text/plain".to_string(),
+            name: None,
+            created_ms: 2000,
+        };
+
+        store.save_artifact(&meta_a, payload).unwrap();
+        store.save_artifact(&meta_b, payload).unwrap();
+
+        let artifacts_dir = dir.path().join(ARTIFACTS_DIR);
+        let blob_path = artifacts_dir.join(format!("{hash_hex}.blob"));
+        let meta_a_path = artifacts_dir.join(format!("{sid_a}_{hash_hex}.meta.o1"));
+        let meta_b_path = artifacts_dir.join(format!("{sid_b}_{hash_hex}.meta.o1"));
+        assert!(blob_path.is_file());
+        assert!(meta_a_path.is_file());
+        assert!(meta_b_path.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&blob_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(fs::metadata(&meta_a_path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+
+        let reopened = KernelPersistence::open(dir.path()).unwrap();
+        let loaded = reopened.load_artifacts().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.get(&(sid_a, hash_hex.clone())), Some(&meta_a));
+        assert_eq!(loaded.get(&(sid_b, hash_hex.clone())), Some(&meta_b));
+        assert_eq!(reopened.read_artifact_bytes(&hash_hex).unwrap(), payload);
+
+        let err = reopened.read_artifact_bytes("../bad").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }

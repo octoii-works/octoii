@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod artifact;
 pub mod ask;
 pub mod error;
 pub mod event;
@@ -15,6 +16,10 @@ pub mod session;
 pub mod terminal;
 
 pub use access::AccessMode;
+pub use artifact::{
+    ArtifactBlob, ArtifactMeta, MAX_ARTIFACT_BYTES, MAX_SESSION_ARTIFACT_BYTES,
+    validate_artifact_hash,
+};
 pub use ask::{AskKind, AskRecord, AskRequest, AskResolution, AskStatus};
 pub use error::{KernelError, KernelErrorCode};
 pub use event::{EventSubId, KernelEvent, KernelEventKind};
