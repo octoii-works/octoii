@@ -6,16 +6,20 @@ rust-version.workspace = true
 license.workspace = true
 description = "Octoii userland services: Managed MCP Gateway, QuickJS CodeMode, User Home, and Schedule triggers."
 
+[features]
+default = ["codemode"]
+codemode = ["dep:octoii-script", "dep:tokio"]
+
 [dependencies]
 blake3.workspace = true
 hex.workspace = true
 octoii-core.workspace = true
-octoii-script.workspace = true
+octoii-script = { workspace = true, optional = true }
 octoii-storage.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

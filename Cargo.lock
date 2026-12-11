@@ -2569,11 +2569,15 @@ name = "octoii-cli"
 version = "0.0.1"
 dependencies = [
  "clap",
+ "hex",
  "octoii-client",
  "octoii-core",
+ "octoii-daemon",
  "octoii-protocol",
  "octoii-runtime",
+ "octoii-services",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

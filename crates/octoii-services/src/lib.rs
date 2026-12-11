@@ -9,7 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "codemode")]
 pub mod codemode;
 pub mod home;
+#[cfg(feature = "codemode")]
 pub mod mcp;
 pub mod schedule;
