@@ -1,7 +1,7 @@
 # RFC-0005：客户端引擎、FFI 契约与全原生端壳规范
 
-- **状态**：Approved（Ring 3C 客户端抽象与原生端壳定稿规范）
-- **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：微内核规范](0002-microkernel.md) · [RFC-0003：用户态 CLI、逻辑布局与 Agent 托管](0003-userland-cli-and-agents.md) · [RFC-0004：Ring 3B 系统服务与零 SDK 扩展](0004-services-and-extensibility.md)
+- **状态**：Approved（客户端抽象与原生端壳定稿规范）
+- **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：微内核规范](0002-microkernel.md) · [RFC-0003：用户态 CLI、逻辑布局与 Agent 托管](0003-userland-cli-and-agents.md) · [RFC-0004：系统服务与零 SDK 扩展](0004-services-and-extensibility.md)
 - **定位**：定义全平台共享的无头 Rust 客户端引擎 **`octoii-client`**、4 对象 **`octoii-ffi`** 跨语言契约（**`Client` / `Node` / `Session` / `Terminal`**）、可替换终端渲染抽象层（**`TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`**）、Apple 共享 Swift 包 **`OctoiiKit`** 与全原生 **`Octoii`** 端壳（macOS / iOS / iPadOS，零重构预留未来 Android / Windows 原生壳接入）以及盲化端到端加密推送。
 
 ---
@@ -12,7 +12,7 @@
 2. **零第三方库命名泄露**：公共模块、Swift 协议与 FFI 表面统一命名为 `TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`；具体终端渲染与 VT 实现库仅作为可替换细节隐藏在内部适配层之后。
 3. **原始 PTY 字节流直通，零双解析**：`octoii-client` 将剥离了 `OSC 7577/7901` 的纯净检查点 ANSI 与增量 PTY 字节流零拷贝直通给原生 `TerminalPane`，绝不把终端重解析成二次拼装的伪富文本假终端。
 4. **端壳零 OSC 解析（单一解析源）**：Swift（及未来 Kotlin/C#）绝不解析任何 ANSI / `OSC 7501` / `OSC 7900` / `OSC 7901`；所有语义协议仅在 Rust 侧解析验签一次，以强类型不可变视图模型（`BadgeItem`、`RegionMark`、`PromptState`、`ChatMessage`）推给 UI 层。
-5. **单一权威数据源**：所有 `Session`、`Tab/SplitTree` 逻辑布局、进程状态、监控指标与事件均以 Ring 0 daemon 为唯一权威源，端侧仅做轻量视图投影与幂等离线 Outbox。
+5. **单一权威数据源**：所有 `Session`、`Tab/SplitTree` 逻辑布局、进程状态、监控指标与事件均以微内核 daemon 为唯一权威源，端侧仅做轻量视图投影与幂等离线 Outbox。
 
 ---
 
@@ -38,7 +38,7 @@
 
 ## 2. `octoii-ffi` 极简 4 对象跨语言契约（UniFFI / C ABI）
 
-Rust 与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极薄 FFI 边界仅暴露 **4 个去前缀正交对象**，严禁泄露内部存储、协议或 Ring 3 业务细节；**120Hz 热路径铁律**：`Terminal` 的 PTY 原始字节流必须走**二进制缓冲直通回调**直接喂给 `TerminalPane` 渲染线程（严禁每包转 JSON 或阻塞 UI 主线程 `@MainActor`），并约定显式释放防循环引用：
+Rust 与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极薄 FFI 边界仅暴露 **4 个去前缀正交对象**，严禁泄露内部存储、协议或用户态业务细节；**120Hz 热路径铁律**：`Terminal` 的 PTY 原始字节流必须走**二进制缓冲直通回调**直接喂给 `TerminalPane` 渲染线程（严禁每包转 JSON 或阻塞 UI 主线程 `@MainActor`），并约定显式释放防循环引用：
 
 | 对象 | 职责与核心方法 |
 |---|---|
@@ -51,7 +51,7 @@ Rust 与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极
 
 ## 3. 可替换终端渲染抽象层（`TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`）
 
-- **`TerminalEngine`**：进程级共享的 GPU 渲染与字体/字形缓存引擎（多窗口共享同一实例，显存不翻倍），统一负责真彩色、CJK/Emoji/ZWJ 字宽一致（`DEC Mode 2027`）、原子帧刷新（`Mode 2026`）、SGR 扩展鼠标（`DEC Mode 1006`，彻底解决 4K 超宽屏 >223 列坐标溢出）与增强输入编码（`CSI u`，第一优先级保证 **`Shift+Enter` 换行不误发送**）；字体、配色与字号支持 `Synced Home` 同步与 `local.jsonc` 按设备覆写（MacBook / 4K 屏 / iPhone 独立字号）；
+- **`TerminalEngine`**：进程级共享的 GPU 渲染与字体/字形缓存引擎（多窗口共享同一实例，显存不翻倍），统一负责真彩色、CJK/Emoji/ZWJ 字宽一致（`DEC Mode 2027`）、原子帧刷新（`Mode 2026`）、SGR 扩展鼠标（`DEC Mode 1006`，彻底解决 4K 超宽屏 >223 列坐标溢出）与增强输入编码（`CSI u`，第一优先级保证 **`Shift+Enter` 换行不误发送**）；字体、配色与字号支持 `Home`（`~/.octoii/home/`）同步与 `local.jsonc` 按设备覆写（MacBook / 4K 屏 / iPhone 独立字号）；
 - **`TerminalPane`**：单个窗格对应的渲染实例与 VT 状态，直接消费 `Terminal` 下发的纯净 PTY 二进制流，上报点击命中（`OSC 8` 超链接）、选区与缩放，并响应 `OSC 66`、`OSC 22` 光标形态与内联图形（`APC`）；
 - **`TerminalPool`（与 UI 视图树彻底解耦）**：按 `ProcInstance` 持有活跃 `TerminalPane` 与 `Terminal`，彻底杜绝 SwiftUI 切 Tab、拖分屏或切换 Zoom 重建视图时的黑屏闪烁与状态丢失；隐藏窗格自动暂停 GPU 帧刷新（0% GPU 消耗）；
 - **`TerminalView`**：面向 UI 框架的无状态薄挂载视图（Apple 侧桥接 `NSView + NSTextInputClient` / `UIView + UITextInput`，O(1) 重挂 `TerminalPane`），原生支持 **像素级亚行平滑滚动（Sub-line Smooth Scroll，触控板与触摸屏）**、**CJK IME 候选框精确跟随终端光标**、**非 `Mode 2004` 多行粘贴保护确认**，以及 **120Hz 本地缩放 + 远端 `resize(cols, rows)` 网格量化与尾部防抖（50–80ms）**（杜绝拖拽分屏时向远端轰炸 `SIGWINCH`）。
@@ -82,7 +82,7 @@ macOS / iOS / iPadOS 共享 **`OctoiiKit`**（Swift 业务投影、`TerminalPool
 - **iPhone / iPad 自适应投影**：iPhone 保留 `Session` 与 `Tab` 导航并将同 `Tab` 分屏叶子拍平为单屏顺滑切换视图；**iPadOS 同源编译，大屏/台前调度下自动开启与 macOS 同构的完整 `SplitTree` 分屏、外接硬件键盘 `CSI u` 与 `⌘K` 命令面板**；
 - **双投影一键切换（极客终端 ↔ 家人气泡）**：
   - 默认渲染完整原生 `TerminalView`（随时可看全量 PTY 细节与操作）；
-  - 对家庭共享或 Bot 驱动的 `Session`，支持一键切换至清爽的 **iMessage 式对话气泡视图**——完全基于同一条 Ring 0 事件流中的 `proc.send`（入站）、验签 **`OSC 7901`**（出站多气泡与多附件 `refs`）、`Artifact` 与 `ask.request`（审批卡片）实时投影，**彻底零双轨后端**；
+  - 对家庭共享或 Bot 驱动的 `Session`，支持一键切换至清爽的 **iMessage 式对话气泡视图**——完全基于同一条内核事件流中的 `proc.send`（入站）、验签 **`OSC 7901`**（出站多气泡与多附件 `refs`）、`Artifact` 与 `ask.request`（审批卡片）实时投影，**彻底零双轨后端**；
 - **移动端终端六条铁律**：
   1. **Keyboard Safe-Zone**：软键盘弹起/收起仅做本地视口上推，**严禁触发远端 PTY `SIGWINCH` 重排**；
   2. **可折叠底部 Composer（原生语音听写）**：终端态支持一键展开轻量底部输入抽屉（或由 `OSC 7900 prompt(input=text)` / `prefill` 呼出），支持原生 iOS 语音听写、多行编辑与贴图，原子走 `proc.send` / `Mode 2004` 注入，彻底解决手机对着裸终端打字难的痛点；
