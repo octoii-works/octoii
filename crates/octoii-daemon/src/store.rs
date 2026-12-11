@@ -32,10 +32,9 @@ use zeroize::Zeroizing;
 
 const SESSION_SCHEMA: RecordSchema<Session> = RecordSchema::for_family(families::SESSION);
 const REVOCATION_SCHEMA: RecordSchema<RevocationSnapshot> =
-    RecordSchema::for_family(families::ROSTER_REVOCATION);
-const ASK_SCHEMA: RecordSchema<AskRecord> = RecordSchema::for_family(families::APPROVAL_REQUEST);
-const ARTIFACT_SCHEMA: RecordSchema<ArtifactMeta> =
-    RecordSchema::for_family(families::HOST_ARTIFACT);
+    RecordSchema::for_family(families::REVOCATION);
+const ASK_SCHEMA: RecordSchema<AskRecord> = RecordSchema::for_family(families::ASK_REQUEST);
+const ARTIFACT_SCHEMA: RecordSchema<ArtifactMeta> = RecordSchema::for_family(families::ARTIFACT);
 
 const SESSIONS_DIR: &str = "sessions";
 const ASKS_DIR: &str = "asks";

@@ -34,7 +34,7 @@ impl PtySize {
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum TerminalKey {
-    Bytes(Vec<u8>),
+    Bytes(#[serde(with = "serde_bytes")] Vec<u8>),
     Enter,
     Escape,
     Backspace,

@@ -24,8 +24,6 @@ pub struct KernelEvent {
 }
 
 /// Typed microkernel state transitions (RFC-0002 §2.2).
-///
-/// Externally tagged (no `tag = "..."`) so both JSON and binary `postcard` round-trip cleanly.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelEventKind {

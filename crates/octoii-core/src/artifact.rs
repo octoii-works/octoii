@@ -32,6 +32,7 @@ impl ArtifactMeta {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ArtifactBlob {
     pub meta: ArtifactMeta,
+    #[serde(with = "serde_bytes")]
     pub bytes: Vec<u8>,
 }
 
@@ -75,7 +76,7 @@ mod tests {
     }
 
     #[test]
-    fn artifact_meta_uri_and_postcard_roundtrip() {
+    fn artifact_meta_uri_and_cbor_roundtrip() {
         let hash_hex = "fe".repeat(32);
         let meta = ArtifactMeta {
             hash_hex: hash_hex.clone(),
@@ -91,8 +92,9 @@ mod tests {
             meta: meta.clone(),
             bytes: b"hello".to_vec(),
         };
-        let encoded = postcard::to_stdvec(&blob).unwrap();
-        let decoded: ArtifactBlob = postcard::from_bytes(&encoded).unwrap();
+        let mut encoded = Vec::new();
+        ciborium::into_writer(&blob, &mut encoded).unwrap();
+        let decoded: ArtifactBlob = ciborium::from_reader(encoded.as_slice()).unwrap();
         assert_eq!(decoded, blob);
     }
 }

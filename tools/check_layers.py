@@ -41,7 +41,9 @@ RUST_NON_CODE = re.compile(
     r'|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\\n])\'',
     re.DOTALL,
 )
-RAW_POSTCARD = re.compile(r"\bpostcard\s*::\s*(?:to_stdvec|from_bytes|take_from_bytes)\b")
+RAW_POSTCARD = re.compile(
+    r"\b(?:postcard\s*::\s*(?:to_stdvec|from_bytes|take_from_bytes)|ciborium\s*::\s*(?:into_writer|from_reader))\b"
+)
 
 
 def run(*cmd):

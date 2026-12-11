@@ -284,6 +284,7 @@ pub enum RpcCall {
         session_id: SessionId,
         mime: String,
         name: Option<String>,
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
         idempotency_key: Option<String>,
     },

@@ -5,10 +5,11 @@ use crate::{
     codec::{self, RecordFamily, VersionedRecord, families},
 };
 
-pub const MAX_SYNCED_FILE_BYTES: usize = 256 * 1024;
+pub const MAX_HOME_FILE_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SyncedFileRecord {
+pub struct HomeFileRecord {
+    #[serde(with = "serde_bytes")]
     pub content: Vec<u8>,
     pub blake3: [u8; 32],
     pub rev: u64,
@@ -17,13 +18,13 @@ pub struct SyncedFileRecord {
     pub deleted: bool,
 }
 
-impl VersionedRecord for SyncedFileRecord {
-    const FAMILY: RecordFamily = families::SYNCED_FILE;
+impl VersionedRecord for HomeFileRecord {
+    const FAMILY: RecordFamily = families::HOME_FILE;
 }
 
-impl SyncedFileRecord {
+impl HomeFileRecord {
     pub fn is_text(bytes: &[u8]) -> bool {
-        bytes.len() <= MAX_SYNCED_FILE_BYTES
+        bytes.len() <= MAX_HOME_FILE_BYTES
             && std::str::from_utf8(bytes).is_ok()
             && !bytes
                 .iter()
@@ -36,7 +37,7 @@ impl SyncedFileRecord {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
-        if bytes.len() > MAX_SYNCED_FILE_BYTES + 128 {
+        if bytes.len() > MAX_HOME_FILE_BYTES + 256 {
             return Err(invalid());
         }
         let row: Self = codec::decode_record(bytes)?;
@@ -58,6 +59,6 @@ impl SyncedFileRecord {
 
 fn invalid() -> StoreError {
     StoreError::Corrupt {
-        detail: "invalid Synced Home text record".into(),
+        detail: "invalid User Home text record".into(),
     }
 }

@@ -25,7 +25,8 @@ pub struct Session {
     pub fs_scope: FsScope,
     /// Monotonically increasing revision for optimistic CAS updates (never wall-clock based).
     pub rev: u64,
-    /// Opaque Ring 3 extension metadata (e.g. `Tab/SplitTree` logical layout JSON/postcard).
+    /// Opaque extension metadata (e.g. `Tab/SplitTree` logical layout JSON/CBOR).
+    #[serde(with = "serde_bytes")]
     pub metadata: Vec<u8>,
     pub created_ms: u64,
     pub updated_ms: u64,

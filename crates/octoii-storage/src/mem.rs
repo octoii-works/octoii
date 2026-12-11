@@ -469,7 +469,9 @@ fn invalid(reason: &str) -> StoreError {
 }
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    postcard::to_stdvec(value).map_err(|error| persistence("serialize", error))
+    let mut out = Vec::new();
+    ciborium::into_writer(value, &mut out).map_err(|error| persistence("serialize", error))?;
+    Ok(out)
 }
 
 impl Volume {

@@ -1,4 +1,4 @@
-//! Length-prefixed binary (`postcard`) wire framing for `octoii/v1`.
+//! Length-prefixed standard binary CBOR (RFC 8949 / `ciborium`) wire framing for `octoii/v1`.
 
 use octoii_core::{EventSubId, KernelError, KernelEvent, SignedGrant, TerminalAttachmentId};
 use serde::{Deserialize, Serialize};
@@ -62,22 +62,27 @@ impl WireFrame {
     }
 }
 
-/// Serializes `frame` into a postcard payload bounded by [`MAX_FRAME_BYTES`].
+/// Serializes `frame` into a CBOR payload bounded by [`MAX_FRAME_BYTES`].
 pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, WireError> {
-    let payload = postcard::to_stdvec(frame).map_err(|e| WireError::Codec(e.to_string()))?;
+    let mut payload = Vec::new();
+    ciborium::into_writer(frame, &mut payload).map_err(|e| WireError::Codec(e.to_string()))?;
     if payload.len() > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge { len: payload.len() });
     }
     Ok(payload)
 }
 
-/// Decodes a postcard payload bounded by [`MAX_FRAME_BYTES`] and validates protocol version.
+/// Decodes a CBOR payload bounded by [`MAX_FRAME_BYTES`] and validates protocol version.
 pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, WireError> {
     if bytes.len() > MAX_FRAME_BYTES {
         return Err(WireError::FrameTooLarge { len: bytes.len() });
     }
+    let mut cursor = std::io::Cursor::new(bytes);
     let frame: WireFrame =
-        postcard::from_bytes(bytes).map_err(|e| WireError::Codec(e.to_string()))?;
+        ciborium::from_reader(&mut cursor).map_err(|e| WireError::Codec(e.to_string()))?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(WireError::Codec("trailing bytes after wire frame".into()));
+    }
     if let WireFrame::Request { version, .. } = &frame
         && *version != PROTOCOL_VERSION
     {
@@ -123,7 +128,7 @@ mod tests {
             other => panic!("unexpected frame: {other:?}"),
         }
 
-        // KernelEvent postcard roundtrip (verifies externally tagged enum compatibility)
+        // KernelEvent CBOR roundtrip (verifies binary enum compatibility + compact encoding)
         let ev_frame = WireFrame::KernelEvent {
             sub_id: octoii_core::EventSubId(7),
             event: octoii_core::KernelEvent {
@@ -141,6 +146,11 @@ mod tests {
         let encoded_ev = encode_frame(&ev_frame).unwrap();
         assert_eq!(decode_frame(&encoded_ev).unwrap(), ev_frame);
 
+        // Trailing bytes must be rejected
+        let mut trailing = encoded_ev.clone();
+        trailing.push(0x00);
+        assert!(matches!(decode_frame(&trailing), Err(WireError::Codec(_))));
+
         // Bad version rejected
         let bad = WireFrame::Request {
             version: 99,
@@ -148,7 +158,8 @@ mod tests {
             grant_chain: vec![],
             call: RpcCall::NodeInfo,
         };
-        let raw = postcard::to_stdvec(&bad).unwrap();
+        let mut raw = Vec::new();
+        ciborium::into_writer(&bad, &mut raw).unwrap();
         assert!(matches!(
             decode_frame(&raw),
             Err(WireError::UnsupportedVersion(99))

@@ -1,5 +1,6 @@
-//! Typed version envelopes for persisted Octoii records.
+//! Typed CBOR (RFC 8949) version envelopes (`O1` + `(tag, version)`) for persisted Octoii records.
 
+use std::io::Cursor;
 use std::marker::PhantomData;
 
 use serde::{Serialize, de::DeserializeOwned};
@@ -31,47 +32,20 @@ impl RecordFamily {
     }
 }
 
-/// Assign each durable family one tag and one version, independent of the
-/// business DTOs bound to it by the writer and readers.
+/// Canonical persisted record families for Octoii microkernel and userland services.
 pub mod families {
     use super::RecordFamily;
 
     pub const SESSION: RecordFamily = RecordFamily::new(0x0001, 1);
     pub const PROC: RecordFamily = RecordFamily::new(0x0002, 1);
-    pub const PROC_ENTRY: RecordFamily = RecordFamily::new(0x0003, 1);
-    pub const APPROVAL_REQUEST: RecordFamily = RecordFamily::new(0x0004, 1);
-    pub const DRIVER_STATE: RecordFamily = RecordFamily::new(0x0005, 1);
-    pub const OUTBOX: RecordFamily = RecordFamily::new(0x0006, 1);
-    pub const PTY_SNAPSHOT: RecordFamily = RecordFamily::new(0x0007, 1);
+    pub const ASK_REQUEST: RecordFamily = RecordFamily::new(0x0003, 1);
+    pub const REVOCATION: RecordFamily = RecordFamily::new(0x0004, 1);
+    pub const ARTIFACT: RecordFamily = RecordFamily::new(0x0005, 1);
+    pub const QUEUE_ITEM: RecordFamily = RecordFamily::new(0x0006, 1);
+    pub const HOME_FILE: RecordFamily = RecordFamily::new(0x0007, 1);
     pub const SCHEDULE: RecordFamily = RecordFamily::new(0x0008, 1);
-    pub const ROSTER_REVOCATION: RecordFamily = RecordFamily::new(0x0009, 1);
-    pub const CATALOG_SESSION_INDEX: RecordFamily = RecordFamily::new(0x000a, 1);
-    pub const APPROVAL_RECEIPT: RecordFamily = RecordFamily::new(0x000b, 1);
-    pub const APPROVAL_TICKET: RecordFamily = RecordFamily::new(0x000c, 1);
-    pub const ALARM: RecordFamily = RecordFamily::new(0x000d, 1);
-    pub const EXEC_GRANT: RecordFamily = RecordFamily::new(0x000e, 1);
-    pub const READ_GRANT: RecordFamily = RecordFamily::new(0x000f, 1);
-    pub const LOCAL_BINDING: RecordFamily = RecordFamily::new(0x0010, 1);
-    pub const DISPATCH_RECORD: RecordFamily = RecordFamily::new(0x0011, 1);
-    pub const HOST_ARTIFACT: RecordFamily = RecordFamily::new(0x0012, 1);
-    pub const STORED_ADMISSION: RecordFamily = RecordFamily::new(0x0013, 1);
-    pub const ARTIFACT_MANIFEST: RecordFamily = RecordFamily::new(0x0014, 1);
-    pub const LAUNCH_RESERVATION: RecordFamily = RecordFamily::new(0x0015, 1);
-    pub const OPERATOR_APPROVAL: RecordFamily = RecordFamily::new(0x0016, 1);
-    pub const PTY_SNAPSHOT_BACKGROUND: RecordFamily = RecordFamily::new(0x0017, 1);
-    pub const EXEC_AUTHORITY: RecordFamily = RecordFamily::new(0x0018, 1);
-    pub const PENDING_DISPATCH: RecordFamily = RecordFamily::new(0x0019, 1);
-    pub const PTY_SNAPSHOT_SEQUENCE: RecordFamily = RecordFamily::new(0x001a, 1);
-    pub const PREFERENCES: RecordFamily = RecordFamily::new(0x001b, 1);
-    pub const QUARANTINED_INBOX: RecordFamily = RecordFamily::new(0x001c, 1);
-    pub const PENDING_EXIT: RecordFamily = RecordFamily::new(0x001d, 1);
-    pub const DISPATCH_RECEIPT: RecordFamily = RecordFamily::new(0x001e, 1);
-    pub const WORKSPACE_CONFIG_APPROVAL: RecordFamily = RecordFamily::new(0x001f, 1);
-    pub const CODE_MODE_JOURNAL: RecordFamily = RecordFamily::new(0x0020, 1);
-    pub const MAILBOX_ENVELOPE: RecordFamily = RecordFamily::new(0x0021, 1);
-    pub const WORKTREE_LEASE: RecordFamily = RecordFamily::new(0x0022, 1);
-    pub const SYNCED_FILE: RecordFamily = RecordFamily::new(0x0023, 1);
-    pub const AGENT_CONTEXT: RecordFamily = RecordFamily::new(0x0024, 1);
+    pub const CODE_MODE_JOURNAL: RecordFamily = RecordFamily::new(0x0009, 1);
+    pub const READ_GRANT: RecordFamily = RecordFamily::new(0x000a, 1);
 }
 
 /// Implement for a record in the crate that defines its persisted type.
@@ -97,10 +71,11 @@ impl<T: Serialize + DeserializeOwned> RecordSchema<T> {
         let mut bytes = Vec::from(ENVELOPE_MAGIC);
         bytes.extend_from_slice(&self.family.tag.to_be_bytes());
         bytes.extend_from_slice(&self.family.version.to_be_bytes());
-        postcard::to_extend(value, bytes).map_err(|error| StoreError::Persistence {
+        ciborium::into_writer(value, &mut bytes).map_err(|error| StoreError::Persistence {
             operation: "encode record".into(),
             detail: error.to_string(),
-        })
+        })?;
+        Ok(bytes)
     }
 
     pub fn decode(&self, bytes: &[u8]) -> Result<T, StoreError> {
@@ -130,7 +105,7 @@ pub fn decode_record<T: VersionedRecord>(bytes: &[u8]) -> Result<T, StoreError> 
     RecordSchema::for_family(T::FAMILY).decode(bytes)
 }
 
-/// The validated envelope header plus its still-encoded payload.
+/// The validated envelope header plus its still-encoded CBOR payload.
 struct RecordEnvelope<'a> {
     tag: u16,
     version: u16,
@@ -156,8 +131,9 @@ impl<'a> RecordEnvelope<'a> {
 }
 
 fn decode_payload<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, StoreError> {
-    let (value, rest) = postcard::take_from_bytes(bytes).map_err(corrupt)?;
-    if !rest.is_empty() {
+    let mut cursor = Cursor::new(bytes);
+    let value: T = ciborium::from_reader(&mut cursor).map_err(corrupt)?;
+    if cursor.position() as usize != bytes.len() {
         return Err(corrupt("trailing bytes after record payload"));
     }
     Ok(value)
@@ -175,31 +151,63 @@ mod tests {
     use serde::Deserialize;
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-    struct Record(u8);
+    struct RecordV1 {
+        value: u8,
+    }
 
-    impl VersionedRecord for Record {
-        const FAMILY: RecordFamily = families::DISPATCH_RECEIPT;
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct RecordV1Extended {
+        value: u8,
+        #[serde(default)]
+        extra: Option<String>,
+    }
+
+    impl VersionedRecord for RecordV1 {
+        const FAMILY: RecordFamily = families::ASK_REQUEST;
+    }
+
+    impl VersionedRecord for RecordV1Extended {
+        const FAMILY: RecordFamily = families::ASK_REQUEST;
     }
 
     #[test]
-    fn envelope_binds_magic_tag_version_and_entire_payload() {
-        let wire = encode_record(&Record(42)).unwrap();
-        assert_eq!(wire, *b"O1\x00\x1e\x00\x01\x2a");
-        assert_eq!(decode_record::<Record>(&wire), Ok(Record(42)));
+    fn envelope_binds_magic_tag_version_and_supports_cbor_field_evolution() {
+        let wire = encode_record(&RecordV1 { value: 42 }).unwrap();
+        assert_eq!(&wire[..6], b"O1\x00\x03\x00\x01");
+        assert_eq!(decode_record::<RecordV1>(&wire), Ok(RecordV1 { value: 42 }));
+
+        // Forward/backward additive field evolution works seamlessly in CBOR without shims.
+        assert_eq!(
+            decode_record::<RecordV1Extended>(&wire),
+            Ok(RecordV1Extended {
+                value: 42,
+                extra: None
+            })
+        );
+        let extended_wire = encode_record(&RecordV1Extended {
+            value: 42,
+            extra: Some("future".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            decode_record::<RecordV1>(&extended_wire),
+            Ok(RecordV1 { value: 42 })
+        );
+
         assert_eq!(
             RecordSchema::<u8>::for_family(families::SESSION).decode(&wire),
             Err(StoreError::SchemaMismatch {
                 expected: 1,
-                found: 30
+                found: 3
             })
         );
         for found in [0_u16, 2] {
             let mut damaged = wire.clone();
             damaged[4..6].copy_from_slice(&found.to_be_bytes());
             assert_eq!(
-                decode_record::<Record>(&damaged),
+                decode_record::<RecordV1>(&damaged),
                 Err(StoreError::UnsupportedSchemaVersion {
-                    tag: Record::FAMILY.tag(),
+                    tag: RecordV1::FAMILY.tag(),
                     found,
                     max_supported: 1
                 })
@@ -215,7 +223,7 @@ mod tests {
             &[wire.as_slice(), &[0]].concat(),
         ] {
             assert!(matches!(
-                decode_record::<Record>(bytes),
+                decode_record::<RecordV1>(bytes),
                 Err(StoreError::Corrupt { .. })
             ));
         }

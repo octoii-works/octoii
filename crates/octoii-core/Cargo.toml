@@ -10,13 +10,14 @@ description = "Octoii Ring 0 pure microkernel domain types, FsScope, SignedGrant
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
-postcard.workspace = true
+ciborium.workspace = true
 
 [lints]
 workspace = true

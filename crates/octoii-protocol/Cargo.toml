@@ -7,12 +7,13 @@ license.workspace = true
 description = "Octoii unified octoii/v1 RPC and terminal stream wire protocol (RFC-0002 & RFC-0005)."
 
 [dependencies]
+ciborium.workspace = true
 octoii-core.workspace = true
 octoii-layout.workspace = true
 octoii-osc.workspace = true
 octoii-stream.workspace = true
-postcard.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

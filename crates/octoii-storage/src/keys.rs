@@ -13,11 +13,7 @@ pub const PROC_PREFIX: &[u8] = b"procs/";
 pub const LOG_PREFIX: &[u8] = b"log/";
 pub const ARTIFACT_PREFIX: &[u8] = b"artifacts/";
 pub const SCRATCH_PREFIX: &[u8] = b"scratch/";
-pub const CATALOG_SESSION_INDEX: &[u8] = b"agent-os/v1/sessions";
-pub const HOST_CATALOG_PREFIX: &[u8] = b"mesh/v1/hosts/";
 pub const USER_FILE_PREFIX: &[u8] = b"files/v1/";
-pub const PREFERENCES_KEY: &[u8] = b"octoii/preferences/v1";
-pub const PROVIDER_KEY_PREFIX: &[u8] = b"octoii/provider-key/v1/";
 
 pub fn user_file_path(path: &str) -> bool {
     path.len() <= 1024

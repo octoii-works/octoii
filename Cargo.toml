@@ -48,6 +48,7 @@ octoii-script = { path = "crates/octoii-script" }
 base64 = "0.23"
 blake3 = { version = "1.8", features = ["pure"] }
 bytes = "1.10"
+ciborium = "0.2"
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "3.0", default-features = false }
 futures-util = "0.3"
@@ -63,6 +64,7 @@ nix = "0.31"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rand = "0.10"
 serde = { version = "1.0", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1.0"
 sha2 = "0.11"
 subtle = "2.6"

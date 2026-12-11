@@ -1,4 +1,4 @@
-//! Fixed-width identifiers keeping their raw binary representation in Postcard.
+//! Fixed-width identifiers keeping compact native binary bytes in CBOR and lowercase hex in JSON.
 
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +31,7 @@ macro_rules! id_type {
                 if serializer.is_human_readable() {
                     serializer.collect_str(self)
                 } else {
-                    self.0.serialize(serializer)
+                    serializer.serialize_bytes(&self.0)
                 }
             }
         }
@@ -52,7 +52,14 @@ macro_rules! id_type {
                     }
                     hex.parse().map_err(serde::de::Error::custom)
                 } else {
-                    <[u8; $width]>::deserialize(deserializer).map(Self)
+                    let bytes = serde_bytes::ByteBuf::deserialize(deserializer)?;
+                    let arr: [u8; $width] = bytes.as_slice().try_into().map_err(|_| {
+                        serde::de::Error::invalid_length(
+                            bytes.len(),
+                            &concat!("fixed-width ", stringify!($width), "-byte ", stringify!($name)),
+                        )
+                    })?;
+                    Ok(Self(arr))
                 }
             }
         }
@@ -109,10 +116,12 @@ mod tests {
                 assert!(serde_json::from_str::<$id>(&hex.to_uppercase()).is_err());
                 assert!(serde_json::from_str::<$id>("\"aa\"").is_err());
                 assert!(serde_json::from_value::<$id>(serde_json::json!(raw)).is_err());
-                assert_eq!(postcard::to_allocvec(&id).unwrap(), raw);
-                let (decoded, tail) = postcard::take_from_bytes::<$id>(&raw).unwrap();
+                let mut cbor = Vec::new();
+                ciborium::into_writer(&id, &mut cbor).unwrap();
+                // Native CBOR byte string: 1-2 byte header + raw fixed-width bytes.
+                assert!(cbor.len() <= $width + 2);
+                let decoded: $id = ciborium::from_reader(cbor.as_slice()).unwrap();
                 assert_eq!(decoded, id);
-                assert!(tail.is_empty());
             };
         }
         assert_id!(NodeId, 32);
