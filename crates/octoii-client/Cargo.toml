@@ -16,7 +16,7 @@ octoii-storage.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

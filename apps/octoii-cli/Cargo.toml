@@ -8,16 +8,16 @@ description = "Octoii CLI for the resident daemon and local read-only profile."
 
 [dependencies]
 clap.workspace = true
-hex = "0.4"
+hex.workspace = true
 octoii-client.workspace = true
 octoii-core.workspace = true
 octoii-e2ee.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
 tracing.workspace = true
@@ -26,13 +26,13 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-nix = { version = "0.31", features = ["term", "user"] }
+nix = { workspace = true, features = ["term", "user"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-zeroize = "1"
+zeroize.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nix = { version = "0.31", features = ["fs", "process"] }
+nix = { workspace = true, features = ["fs", "process"] }
 rand.workspace = true
 octoii-runtime = { workspace = true, features = ["os-keychain"] }
 plist = "1"

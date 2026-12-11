@@ -14,15 +14,15 @@ native = [
 
 [target.'cfg(unix)'.dependencies]
 futures-channel = { version = "0.3", optional = true }
-libc = { version = "0.2", optional = true }
+libc = { workspace = true, optional = true }
 octoii-e2ee = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
-zeroize = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "ios")))'.dependencies]
-hex = { version = "0.4", optional = true }
+hex = { workspace = true, optional = true }
 libloading = { version = "0.8.9", optional = true }
-sha2 = { version = "0.10", optional = true }
+sha2 = { workspace = true, optional = true }
 
 [dependencies]
 bytes = { workspace = true, features = ["serde"] }
@@ -31,16 +31,16 @@ serde.workspace = true
 thiserror.workspace = true
 
 [build-dependencies]
-hex = "0.4"
-sha2 = "0.10"
-tempfile = "3"
+hex.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
 postcard.workspace = true
 rand.workspace = true
 serde_json.workspace = true
-tempfile = "3"
+tempfile.workspace = true
 tokio.workspace = true
 
 [[test]]

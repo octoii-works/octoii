@@ -14,12 +14,12 @@ test-support = ["dep:tokio"]
 blake3.workspace = true
 bytes = { workspace = true, features = ["serde"] }
 futures-util.workspace = true
-hex = "0.4"
+hex.workspace = true
 postcard.workspace = true
 serde.workspace = true
 siphon-sdk = { path = "../siphon-sdk" }
 tokio = { workspace = true, features = ["sync"], optional = true }
-zeroize = "1"
+zeroize.workspace = true
 
 [dev-dependencies]
 rand.workspace = true

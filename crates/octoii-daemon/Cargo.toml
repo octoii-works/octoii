@@ -12,17 +12,20 @@ bytes.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 futures-util.workspace = true
-hex = "0.4"
+hex.workspace = true
 octoii-ai.workspace = true
 octoii-core.workspace = true
+octoii-osc.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
+octoii-stream.workspace = true
+octoii-vault-proxy.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-subtle = "2.6"
-tempfile = "3"
+subtle.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
@@ -31,31 +34,31 @@ tracing-subscriber.workspace = true
 octoii-runtime = { workspace = true, features = ["os-keychain"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
 octoii-e2ee.workspace = true
 octoii-exec-proto = { workspace = true, features = ["local"] }
 octoii-sandbox = { workspace = true, features = ["local"] }
 octoii-script.workspace = true
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { workspace = true, features = ["fs"] }
 octoii-runtime = { workspace = true, features = ["native-storage"] }
 octoii-storage = { workspace = true, features = ["native"] }
 octoii-term.workspace = true
 octoii-tunnel.workspace = true
 postcard.workspace = true
-sha2 = "0.10"
+sha2.workspace = true
 noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
-rustls = { version = "0.23.48", default-features = false }
-url = "=2.5.9"
-zeroize = "1"
+rustls.workspace = true
+url.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.31", features = ["fs", "user"] }
+nix = { workspace = true, features = ["fs", "user"] }
 
 [dev-dependencies]
-http = "1"
+http.workspace = true
 octoii-client = { workspace = true, features = ["native-read"] }
 octoii-runtime = { workspace = true, features = ["test-support"] }
 octoii-storage = { workspace = true, features = ["test-support"] }
@@ -64,9 +67,9 @@ octoii-e2ee.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
-hyper = { version = "1", features = ["server"] }
+hyper = { workspace = true, features = ["server"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

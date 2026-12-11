@@ -7,12 +7,13 @@ members = [
     "crates/octoii-exec-proto",
     "crates/octoii-core",
     "crates/octoii-osc",
+    "crates/octoii-stream",
     "crates/octoii-protocol",
     "crates/octoii-storage",
     "crates/octoii-client",
     "crates/octoii-runtime",
-    "crates/octoii-daemon",
     "crates/octoii-vault-proxy",
+    "crates/octoii-daemon",
     "apps/octoii-cli",
 ]
 
@@ -23,12 +24,10 @@ rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-
-# Model vocabulary, catalogue and provider drivers
+# First-party ecosystem crates
 octoii-ai = "0.0.2"
-
-# Key-addressed peer transport
 octoii-e2ee = { version = "0.0.2", default-features = false }
+octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
 octoii-tunnel = { version = "0.0.3", features = ["e2ee", "h3-transport"] }
 
 # Workspace crates
@@ -37,26 +36,47 @@ octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false }
 octoii-exec-proto = { path = "crates/octoii-exec-proto" }
 octoii-core = { path = "crates/octoii-core" }
 octoii-osc = { path = "crates/octoii-osc" }
+octoii-stream = { path = "crates/octoii-stream" }
 octoii-protocol = { path = "crates/octoii-protocol" }
 octoii-storage = { path = "crates/octoii-storage" }
-octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
+octoii-vault-proxy = { path = "crates/octoii-vault-proxy" }
 
-# Pure-Rust ecosystem crates
+# Unified ecosystem dependencies (single source of truth)
+base64 = "0.23"
 blake3 = { version = "1.8", features = ["pure"] }
 bytes = "1.10"
 clap = { version = "4.5", features = ["derive"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+libc = "0.2"
+lz4_flex = "0.14"
+nix = "0.31"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 rand = "0.8"
+rustix = "1.1"
+rustls = { version = "0.23", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+subtle = "2.6"
+tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+zeroize = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"
