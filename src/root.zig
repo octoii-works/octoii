@@ -5,6 +5,9 @@ pub const vt = @import("ghostty-vt");
 pub const tunnel = @import("tunnel/tunnel.zig");
 pub const cbor = @import("cbor/cbor.zig");
 pub const core = @import("core/root.zig");
+pub const osc = @import("osc/root.zig");
+pub const stream = @import("stream/root.zig");
+pub const layout = @import("layout/root.zig");
 
 pub const version = "0.1.0";
 
@@ -92,10 +95,10 @@ test "ghostty-vt 1.0.2 native Zig module renders VT stream with zero leaks" {
     });
     defer term.deinit(gpa);
 
-    var stream = term.vtStream();
-    defer stream.deinit();
+    var vt_stream = term.vtStream();
+    defer vt_stream.deinit();
 
-    stream.nextSlice("hello \x1b[32moctoii-zig\x1b[0m!");
+    vt_stream.nextSlice("hello \x1b[32moctoii-zig\x1b[0m!");
 
     const plain = try term.plainString(gpa);
     defer gpa.free(plain);
