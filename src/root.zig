@@ -15,6 +15,7 @@ pub const vault_proxy = @import("vault_proxy/root.zig");
 pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
 pub const cli = @import("cli/root.zig");
+pub const services = @import("services/root.zig");
 
 pub const version = "0.1.0";
 
