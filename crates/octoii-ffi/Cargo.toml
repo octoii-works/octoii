@@ -1,0 +1,26 @@
+[package]
+name = "octoii-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "UniFFI 0.33 4-object bindings (Client, Node, Session, Terminal) for macOS and iOS SwiftUI clients."
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+hex.workspace = true
+octoii-client.workspace = true
+octoii-core.workspace = true
+octoii-layout.workspace = true
+octoii-osc.workspace = true
+octoii-protocol.workspace = true
+octoii-stream.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+uniffi.workspace = true
+
+[lints]
+workspace = true

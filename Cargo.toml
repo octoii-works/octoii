@@ -11,6 +11,7 @@ members = [
     "crates/octoii-protocol",
     "crates/octoii-storage",
     "crates/octoii-client",
+    "crates/octoii-ffi",
     "crates/octoii-runtime",
     "crates/octoii-vault-proxy",
     "crates/octoii-daemon",
@@ -27,6 +28,7 @@ license = "MIT OR Apache-2.0"
 # First-party ecosystem crates
 octoii-e2ee = { version = "0.0.2", default-features = false }
 octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
+octoii-tunnel = { version = "0.0.3", features = ["e2ee", "h3-transport"] }
 
 # Workspace crates
 octoii-sandbox = { path = "crates/octoii-sandbox", default-features = false }
@@ -35,6 +37,7 @@ octoii-osc = { path = "crates/octoii-osc" }
 octoii-stream = { path = "crates/octoii-stream" }
 octoii-layout = { path = "crates/octoii-layout" }
 octoii-protocol = { path = "crates/octoii-protocol" }
+octoii-storage = { path = "crates/octoii-storage" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-vault-proxy = { path = "crates/octoii-vault-proxy" }
@@ -66,6 +69,7 @@ thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uniffi = { version = "0.33", features = ["tokio"] }
 url = "2"
 zeroize = "1"
 

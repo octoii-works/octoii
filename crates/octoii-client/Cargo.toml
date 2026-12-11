@@ -7,10 +7,12 @@ license.workspace = true
 description = "Async Rust client speaking unified octoii/v1 over local UDS."
 
 [dependencies]
+bytes.workspace = true
 octoii-core.workspace = true
 octoii-layout.workspace = true
 octoii-protocol.workspace = true
 octoii-stream.workspace = true
+octoii-tunnel.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 
