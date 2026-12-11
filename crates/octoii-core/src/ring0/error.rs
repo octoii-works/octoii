@@ -2,8 +2,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::GateError;
-
 /// The 9 canonical Ring 0 error codes defined in RFC-0002 §3.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -100,55 +98,5 @@ impl KernelError {
 
     pub fn einternal(message: impl Into<String>) -> Self {
         Self::new(KernelErrorCode::Einternal, message)
-    }
-}
-
-impl From<&GateError> for KernelErrorCode {
-    fn from(error: &GateError) -> Self {
-        match error {
-            GateError::Unauthorized
-            | GateError::Expired
-            | GateError::DelegationDepth
-            | GateError::AccessEscalation
-            | GateError::AccountUnauthorized
-            | GateError::PolicyApprovalRequired { .. } => Self::Eperm,
-
-            GateError::UnknownHost
-            | GateError::UnknownProc
-            | GateError::UnknownSession
-            | GateError::UnknownWorkspace
-            | GateError::InvalidProcRef => Self::Enoent,
-
-            GateError::AlreadyExists => Self::Eexist,
-
-            GateError::ProcBlocked { .. }
-            | GateError::Stopping
-            | GateError::AmbiguousProc
-            | GateError::InvalidTransition => Self::Ebusy,
-
-            GateError::ChildQuotaExceeded { .. }
-            | GateError::TurnBudgetExceeded { .. }
-            | GateError::CostBudgetExceeded { .. } => Self::Enospc,
-
-            GateError::WaitTimedOut => Self::Etimedout,
-
-            GateError::StaleInstance | GateError::StaleWorkspace => Self::ErevConflict,
-
-            GateError::NativeSubagentsUnverified
-            | GateError::IsolationUnavailable
-            | GateError::InvalidRequest(_)
-            | GateError::Unsupported(_)
-            | GateError::Driver(_)
-            | GateError::Persistence(_)
-            | GateError::InvalidSnapshot(_)
-            | GateError::CostAccountingUnavailable => Self::Einternal,
-        }
-    }
-}
-
-impl From<GateError> for KernelError {
-    fn from(error: GateError) -> Self {
-        let code = KernelErrorCode::from(&error);
-        Self::new(code, error.to_string())
     }
 }

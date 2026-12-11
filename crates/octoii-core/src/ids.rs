@@ -1,4 +1,6 @@
-//! Fixed-width identifiers keep their raw binary representation in Postcard.
+//! Fixed-width identifiers keeping their raw binary representation in Postcard.
+
+use serde::{Deserialize, Serialize};
 
 macro_rules! id_type {
     ($name:ident, $width:literal) => {
@@ -39,7 +41,9 @@ macro_rules! id_type {
                 if deserializer.is_human_readable() {
                     let hex = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
                     if hex.len() != 2 * $width
-                        || !hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                        || !hex
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
                     {
                         return Err(serde::de::Error::custom(concat!(
                             "expected lowercase fixed-width hexadecimal ",
@@ -57,10 +61,16 @@ macro_rules! id_type {
 
 pub(crate) use id_type;
 
-id_type!(WorkspaceId, 16);
 id_type!(SessionId, 16);
 id_type!(ProcId, 16);
 id_type!(HostId, 32);
+
+/// Generation-pinned handle for a single live `Proc` instance.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub struct ProcInstance {
+    pub proc_id: ProcId,
+    pub instance_gen: u64,
+}
 
 impl HostId {
     pub fn from_verifying_key(key: &ed25519_dalek::VerifyingKey) -> Self {
@@ -84,7 +94,7 @@ impl HostId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{DispatchId, HostId, ProcId, SessionId, WorkspaceId};
+    use crate::{HostId, ProcId, SessionId};
 
     #[test]
     fn ids_use_fixed_lowercase_hex_and_fixed_raw_binary() {
@@ -107,7 +117,5 @@ mod tests {
         assert_id!(HostId, 32);
         assert_id!(SessionId, 16);
         assert_id!(ProcId, 16);
-        assert_id!(WorkspaceId, 16);
-        assert_id!(DispatchId, 16);
     }
 }

@@ -4,58 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Host identity and model resources for the Octoii Proc runtime."
-
-[features]
-native-storage = ["octoii-storage/native"]
-os-keychain = ["dep:core-foundation", "dep:security-framework"]
-test-support = ["dep:bytes", "dep:futures-util", "dep:http"]
+description = "Node identity, profile directory layout, credential storage, and host clock for Octoii."
 
 [dependencies]
-bytes = { workspace = true, optional = true }
-http = { workspace = true, optional = true }
-futures-util = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 hex.workspace = true
-octoii-ai.workspace = true
 octoii-core.workspace = true
-octoii-protocol.workspace = true
-octoii-e2ee.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
-tempfile.workspace = true
-tokio.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-octoii-storage.workspace = true
-rustls = { workspace = true, features = ["aws_lc_rs", "std", "tls12"] }
-tokio-rustls.workspace = true
-url.workspace = true
-webpki-roots = "1"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-core-foundation = { version = "0.10", optional = true }
-security-framework = { version = "3.7", optional = true }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-base64.workspace = true
-chacha20poly1305 = "0.10"
-
 [dev-dependencies]
-bytes.workspace = true
-futures-util.workspace = true
-http.workspace = true
-octoii-storage = { workspace = true, features = ["test-support"] }
-
-[target.'cfg(unix)'.dev-dependencies]
-hyper = { workspace = true, features = ["server"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -4,23 +4,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Read-only Octoii profile projections and runtime client."
-
-[features]
-native-read = ["octoii-storage/native"]
+description = "Async Rust client speaking unified octoii/v1 over local UDS."
 
 [dependencies]
 octoii-core.workspace = true
+octoii-layout.workspace = true
 octoii-protocol.workspace = true
-octoii-storage.workspace = true
-serde.workspace = true
+octoii-stream.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
-bytes.workspace = true
-octoii-storage = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -45,10 +45,12 @@ impl Drop for WaitLease {
     }
 }
 
+type VaultEntries = HashMap<(String, String), (SecretBinding, Zeroizing<String>)>;
+
 /// Thread-safe secret store feeding `octoii-vault-proxy`.
 #[derive(Default)]
 pub struct DaemonSecretVault {
-    entries: RwLock<HashMap<(String, String), (SecretBinding, Zeroizing<String>)>>,
+    entries: RwLock<VaultEntries>,
 }
 
 impl DaemonSecretVault {

@@ -4,21 +4,19 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Portable Octoii process, daemon, and host contracts."
+description = "Octoii unified octoii/v1 RPC and terminal stream wire protocol (RFC-0002 & RFC-0005)."
 
 [dependencies]
-blake3.workspace = true
-ed25519-dalek.workspace = true
-jiff.workspace = true
-octoii-e2ee.workspace = true
 octoii-core.workspace = true
-pulldown-cmark.workspace = true
+octoii-layout.workspace = true
+octoii-osc.workspace = true
+octoii-stream.workspace = true
 postcard.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 thiserror.workspace = true
-url.workspace = true
-zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

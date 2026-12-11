@@ -4,72 +4,32 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Octoii always-on headless execution node and RemoteExec host."
+description = "Octoii Ring 0 microkernel daemon speaking unified octoii/v1."
 
 [dependencies]
-blake3.workspace = true
 bytes.workspace = true
-clap.workspace = true
-ed25519-dalek.workspace = true
-futures-util.workspace = true
 hex.workspace = true
-octoii-ai.workspace = true
+nix = { workspace = true, features = ["fs", "signal"] }
 octoii-core.workspace = true
+octoii-layout.workspace = true
 octoii-osc.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
+octoii-sandbox.workspace = true
 octoii-stream.workspace = true
+octoii-term.workspace = true
 octoii-vault-proxy.workspace = true
 rand.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-thiserror.workspace = true
-subtle.workspace = true
-tempfile.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
-octoii-runtime = { workspace = true, features = ["os-keychain"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
-mdns-sd = { version = "=0.21.6", default-features = false, features = ["async"] }
-octoii-e2ee.workspace = true
-octoii-exec-proto = { workspace = true, features = ["local"] }
-octoii-sandbox = { workspace = true, features = ["local"] }
-octoii-script.workspace = true
-rustix = { workspace = true, features = ["fs"] }
-octoii-runtime = { workspace = true, features = ["native-storage"] }
-octoii-storage = { workspace = true, features = ["native"] }
-octoii-term.workspace = true
-octoii-tunnel.workspace = true
-postcard.workspace = true
-sha2.workspace = true
-noq = { version = "1.5.0", default-features = false, features = ["rustls"] }
-rustls.workspace = true
-url.workspace = true
 zeroize.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "user", "signal"] }
-
 [dev-dependencies]
-http.workspace = true
-octoii-client = { workspace = true, features = ["native-read"] }
-octoii-runtime = { workspace = true, features = ["test-support"] }
-octoii-storage = { workspace = true, features = ["test-support"] }
-iroh = { package = "octoii-net", version = "=1.5.0", default-features = false }
-octoii-e2ee.workspace = true
-tokio = { workspace = true, features = ["test-util"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
-hyper = { workspace = true, features = ["server"] }
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
-tokio-rustls.workspace = true
+ed25519-dalek.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

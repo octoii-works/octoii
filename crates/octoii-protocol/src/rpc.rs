@@ -1,289 +1,256 @@
-//! Serializable framing and calls for local daemon transports.
+//! Ring 0 `octoii/v1` RPC request/reply and terminal stream event vocabulary.
 
-use std::fmt;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use octoii_core::{
-    DispatchId, EntryDelta, GateError, ProcEntry, ProcInstance, ProcTarget, ProcToken, SessionId,
-    TerminalActivityFrame, TerminalFrame, TerminalRole, WorkspaceId,
+    AccessMode, ActorId, ExitReason, FsScope, GrantId, HostId, HostPressureLevel,
+    ParentExitPolicy, ProcActivity, ProcId, ProcInstance, PtySize, Ring0Session, SessionId,
+    SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
+    TerminalRole,
 };
+use octoii_layout::SessionLayout;
+use octoii_osc::filter::StreamEvent;
+use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint};
+use octoii_stream::codec::EncodedFrame;
 use serde::{Deserialize, Serialize};
-use zeroize::ZeroizeOnDrop;
 
-use crate::{
-    config_rpc::ConfigEvent,
-    storage::StorageError,
-    syscall::{Syscall, SyscallReply},
-};
-
-pub const SOCKET_NAME: &str = "octoii.sock";
-pub const PROTOCOL: &str = "octoii/rpc/v1";
-const FRAME_REVISION: u8 = 1;
-
-#[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
-pub enum RpcCredential {
-    Host([u8; 32]),
-    Proc(#[serde(with = "proc_bearer")] ProcToken),
-}
-
-mod proc_bearer {
-    use octoii_core::ProcToken;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(
-        token: &ProcToken,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        token.with_secret(|bytes| bytes.serialize(serializer))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ProcToken, D::Error> {
-        <[u8; 32]>::deserialize(deserializer).map(ProcToken::from_bytes)
-    }
-}
-
-impl fmt::Debug for RpcCredential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Host(_) => f.write_str("Host([REDACTED])"),
-            Self::Proc(_) => f.write_str("Proc([REDACTED])"),
-        }
-    }
-}
-
+/// Static metadata identifying a Ring 0 Node.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum EntryFrame {
-    Live(EntryDelta),
-    Committed {
-        seq: u64,
-        item: ProcEntry,
+pub struct NodeInfo {
+    pub host_id: HostId,
+    pub name: String,
+    pub os: String,
+    pub arch: String,
+    pub version: String,
+    pub vault_proxy_addr: Option<String>,
+}
+
+/// Live Ring 0 host resource & pressure sample (`node.metrics`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeMetrics {
+    pub uptime_ms: u64,
+    pub active_local_procs: u32,
+    pub disk_available_percent: Option<u8>,
+    pub disk_pressure: HostPressureLevel,
+    pub memory_pressure: HostPressureLevel,
+    pub cpu_io_pressure: HostPressureLevel,
+}
+
+/// Bounded line slice returned by `session.fs_read` (e.g. `OSC 8` hover micro-preview).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileSlice {
+    pub path: PathBuf,
+    pub content: String,
+    pub start_line: u32,
+    pub total_lines: u32,
+    pub truncated: bool,
+}
+
+/// Request envelope for `proc.spawn`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SpawnProcRequest {
+    pub session_id: SessionId,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub env: BTreeMap<String, String>,
+    pub size: PtySize,
+    pub access_mode: AccessMode,
+    pub parent: Option<ProcInstance>,
+    pub parent_exit_policy: ParentExitPolicy,
+    pub sandboxed: bool,
+}
+
+/// Public Ring 0 process lifecycle state.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcStateView {
+    Running,
+    Paused,
+    Exited {
+        code: Option<i32>,
+        reason: ExitReason,
     },
-    /// Discard provisional items and reopen after the last committed sequence.
-    ResyncRequired,
-    /// The verified store could not supply the next part of the committed log.
-    ColdGap,
-    /// The Proc is terminal and its committed log has been drained.
-    Ended,
-    /// The exact cancellable dispatch on this Proc entry feed.
-    ActiveTurn(Option<DispatchId>),
-}
-
-#[derive(Debug, Serialize, Deserialize, thiserror::Error)]
-pub enum RpcError {
-    #[error("Agent-OS authentication failed")]
-    Unauthorized,
-    #[error("Agent-OS protocol version is unsupported")]
-    UnsupportedProtocol,
-    #[error(transparent)]
-    Gate(#[from] GateError),
-    #[error(transparent)]
-    Store(#[from] StorageError),
-    #[error("{message}")]
-    Host { message: String },
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct RpcRequest {
-    pub protocol: String,
-    revision: u8,
-    pub credential: RpcCredential,
-    pub call: RpcCall,
-}
-
-impl RpcRequest {
-    pub fn new(credential: RpcCredential, call: RpcCall) -> Self {
-        Self {
-            protocol: PROTOCOL.into(),
-            revision: FRAME_REVISION,
-            credential,
-            call,
-        }
-    }
-
-    pub fn is_current(&self) -> bool {
-        self.protocol == PROTOCOL && self.revision == FRAME_REVISION
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SessionHealthView {
-    Healthy {
-        lease_gen: u64,
-    },
-    Degraded {
-        since_ms: u64,
-        attempts: u32,
-        next_retry_ms: u64,
-    },
-    FenceLost {
-        observed_at_ms: u64,
+    Failed {
+        reason: String,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct SessionHealthChanged {
-    pub session: SessionId,
-    pub health: SessionHealthView,
-}
-
-/// The exact managed sidecar of a local Proc or operator MCP connection.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-pub enum SidecarTarget {
-    Proc(ProcInstance),
-    Operator(Option<SessionId>),
-}
-
-/// Human-only operations on the inherited managed sidecar connection.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum SidecarOperation {
-    SecretFill,
-    InspectForms,
-    ScreencastStart,
-    ScreencastInput,
-    ScreencastStop,
-    SubscribeAudit,
-    PasskeyRegister,
-    PasskeyAssert,
-}
-
-impl SidecarOperation {
-    pub fn streams(self) -> bool {
-        matches!(self, Self::ScreencastStart | Self::SubscribeAudit)
+impl ProcStateView {
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Exited { .. } | Self::Failed { .. })
     }
 }
 
-/// JSON that can contain transient credentials or private key material.
-#[derive(Eq, PartialEq, Serialize, Deserialize, ZeroizeOnDrop)]
-pub struct SidecarPayload(pub String);
-
-impl fmt::Debug for SidecarPayload {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("[redacted]")
-    }
+/// Snapshot of a Ring 0 `Proc`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcView {
+    pub instance: ProcInstance,
+    pub session_id: SessionId,
+    pub host_id: HostId,
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+    pub pid: Option<u32>,
+    pub pgid: Option<u32>,
+    pub access_mode: AccessMode,
+    pub parent: Option<ProcInstance>,
+    pub parent_exit_policy: ParentExitPolicy,
+    pub state: ProcStateView,
+    pub activity: ProcActivity,
+    pub created_ms: u64,
+    pub exited_ms: Option<u64>,
 }
 
-#[derive(Eq, PartialEq, Serialize, Deserialize)]
+/// Initial Viewport-First reply returned immediately on `terminal.attach`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalAttached {
+    pub target: ProcInstance,
+    pub attachment_id: TerminalAttachmentId,
+    pub role: TerminalRole,
+    pub size_owner: SizeOwnerSnapshot,
+    pub checkpoint: ViewportCheckpoint,
+}
+
+/// Server-to-client multiplexed terminal stream event.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TerminalStreamEvent {
+    /// Clean, filtered, batched, and adaptively compressed PTY output frame.
+    Output(EncodedFrame),
+    /// Active `SizeOwner` or PTY dimensions changed.
+    SizeOwnerChanged(SizeOwnerSnapshot),
+    /// Typed RFC-0000 / RFC-0001 semantic event (`OSC 7900/7901/7501/7577/3008/133/...`).
+    OscEvent(StreamEvent),
+    /// Process exited; stream will close after flushing final frames.
+    Exited {
+        code: Option<i32>,
+        reason: ExitReason,
+    },
+}
+
+/// Unified Ring 0 `octoii/v1` RPC calls.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcCall {
-    Syscall(Box<Syscall>),
-    ObserveTerminal {
-        target: ProcTarget,
-        role: TerminalRole,
+    // --- Node ---
+    NodeInfo,
+    NodeMetrics,
+
+    // --- Session ---
+    SessionCreate {
+        title: String,
+        fs_scope: FsScope,
+        tags: Vec<String>,
     },
-    ObserveEntries {
+    SessionList,
+    SessionGet {
+        session_id: SessionId,
+    },
+    SessionUpdateState {
+        session_id: SessionId,
+        expected_rev: u64,
+        status: SessionStatus,
+    },
+    SessionUpdateLayout {
+        session_id: SessionId,
+        expected_rev: u64,
+        layout: SessionLayout,
+    },
+    SessionFsRead {
+        session_id: SessionId,
+        path: PathBuf,
+        start_line: u32,
+        max_lines: u16,
+    },
+
+    // --- Proc ---
+    ProcSpawn(SpawnProcRequest),
+    ProcList {
+        session_id: Option<SessionId>,
+    },
+    ProcGet {
         target: ProcInstance,
-        after: Option<u64>,
     },
-    ObserveTerminalActivity,
-    ObserveSessionHealth {
-        session: SessionId,
+    ProcStop {
+        target: ProcInstance,
+        cascade: bool,
     },
-    RecoverSessionWriter {
-        session: SessionId,
+    ProcPause {
+        target: ProcInstance,
     },
-    ObserveConfigEvents {
-        workspace: Option<WorkspaceId>,
+    ProcResume {
+        target: ProcInstance,
     },
-    SidecarControl {
-        target: SidecarTarget,
-        operation: SidecarOperation,
-        params: SidecarPayload,
+    ProcWait {
+        waiter: Option<ProcId>,
+        targets: Vec<ProcInstance>,
+        timeout_ms: Option<u64>,
     },
-    ObserveOverview,
+
+    // --- Terminal ---
+    TerminalAttach {
+        target: ProcInstance,
+        role: TerminalRole,
+        initial_size: Option<PtySize>,
+    },
+    TerminalDetach {
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+    },
+    TerminalInput {
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+        keys: Vec<TerminalKey>,
+    },
+    TerminalClaimSize {
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+        mode: SizeClaimMode,
+        size: PtySize,
+    },
+    TerminalReleaseSize {
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+    },
+    TerminalHistory {
+        target: ProcInstance,
+        before_line: u64,
+        max_lines: u16,
+    },
+
+    // --- Grant & Vault ---
+    GrantRevoke {
+        grant_id: GrantId,
+    },
+    ActorRevoke {
+        actor: ActorId,
+    },
+    VaultBindSecret {
+        caller_token: String,
+        secret_ref: String,
+        allowed_hosts: Vec<String>,
+        header_name: String,
+        header_prefix: String,
+        secret_value: String,
+    },
+    VaultRevokeCaller {
+        caller_token: String,
+    },
 }
 
-#[derive(Serialize, Deserialize)]
+/// Typed `octoii/v1` RPC replies.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcReply {
-    Syscall(Box<SyscallReply>),
-    SessionHealth(SessionHealthChanged),
-    SidecarControl(SidecarPayload),
-}
-
-#[derive(Serialize, Deserialize)]
-pub enum RpcFrame {
-    Reply(Box<Result<RpcReply, RpcError>>),
-    Terminal(TerminalFrame),
-    Entry(Box<EntryFrame>),
-    TerminalActivity(Box<TerminalActivityFrame>),
-    SessionHealthChanged(SessionHealthChanged),
-    Config(Box<ConfigEvent>),
-    SidecarEvent(String),
-    Overview(Box<crate::overview::OverviewEvent>),
-}
-
-impl RpcFrame {
-    pub fn reply(result: Result<RpcReply, RpcError>) -> Self {
-        Self::Reply(Box::new(result))
-    }
-
-    pub fn syscall(result: Result<SyscallReply, RpcError>) -> Self {
-        Self::reply(result.map(|reply| RpcReply::Syscall(Box::new(reply))))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn rpc_credentials_guarantee_zeroizing_drop() {
-        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
-        assert_zeroize_on_drop::<RpcCredential>();
-        assert_zeroize_on_drop::<SidecarPayload>();
-    }
-
-    #[test]
-    fn unknown_credential_tags_do_not_decode_as_caller_authority() {
-        let mut unknown = [0; 33];
-        unknown[0] = 2;
-        assert!(postcard::from_bytes::<RpcCredential>(&unknown).is_err());
-    }
-
-    #[test]
-    fn request_admission_requires_the_canonical_label_and_initial_revision() {
-        let request = RpcRequest::new(
-            RpcCredential::Host([0; 32]),
-            RpcCall::Syscall(Box::new(Syscall::List { session: None })),
-        );
-        let wire = postcard::to_allocvec(&request).unwrap();
-        let decoded: RpcRequest = postcard::from_bytes(&wire).unwrap();
-        assert_eq!(decoded.protocol, "octoii/rpc/v1");
-        assert_eq!(decoded.revision, 1);
-        assert!(decoded.is_current());
-
-        for revision in [0, 2] {
-            let mut invalid = postcard::from_bytes::<RpcRequest>(&wire).unwrap();
-            invalid.revision = revision;
-            let invalid = postcard::to_allocvec(&invalid).unwrap();
-            assert!(
-                !postcard::from_bytes::<RpcRequest>(&invalid)
-                    .unwrap()
-                    .is_current()
-            );
-        }
-
-        let invalid = RpcRequest {
-            protocol: "octoii/v1".into(),
-            ..request
-        };
-        let invalid = postcard::to_allocvec(&invalid).unwrap();
-        assert!(
-            !postcard::from_bytes::<RpcRequest>(&invalid)
-                .unwrap()
-                .is_current()
-        );
-    }
-
-    #[test]
-    fn credentials_redact_diagnostics_and_round_trip_by_role() {
-        for (credential, name) in [
-            (RpcCredential::Host([3; 32]), "Host"),
-            (RpcCredential::Proc(ProcToken::from_bytes([5; 32])), "Proc"),
-        ] {
-            assert_eq!(format!("{credential:?}"), format!("{name}([REDACTED])"));
-            let bytes = postcard::to_allocvec(&credential).unwrap();
-            let decoded: RpcCredential = postcard::from_bytes(&bytes).unwrap();
-            assert_eq!(postcard::to_allocvec(&decoded).unwrap(), bytes);
-        }
-    }
+    Ack,
+    NodeInfo(NodeInfo),
+    NodeMetrics(NodeMetrics),
+    Session(Ring0Session),
+    Sessions(Vec<Ring0Session>),
+    FileSlice(FileSlice),
+    Proc(ProcView),
+    Procs(Vec<ProcView>),
+    Stopped(Vec<ProcInstance>),
+    Attached(TerminalAttached),
+    SizeOwner(SizeOwnerSnapshot),
+    History(HistoryPage),
 }

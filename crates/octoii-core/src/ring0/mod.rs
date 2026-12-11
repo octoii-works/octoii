@@ -28,7 +28,7 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
 
-    use crate::{AccessMode, GateError, HostId, ProcId, PtySize, SessionId, TerminalAttachmentId};
+    use crate::{AccessMode, HostId, ProcId, PtySize, SessionId, TerminalAttachmentId};
 
     use super::*;
 
@@ -37,19 +37,16 @@ mod tests {
     }
 
     #[test]
-    fn canonical_error_mapping_covers_all_9_codes() {
-        assert_eq!(KernelErrorCode::from(&GateError::Unauthorized), KernelErrorCode::Eperm);
-        assert_eq!(KernelErrorCode::from(&GateError::UnknownProc), KernelErrorCode::Enoent);
-        assert_eq!(KernelErrorCode::from(&GateError::AlreadyExists), KernelErrorCode::Eexist);
-        assert_eq!(KernelErrorCode::from(&GateError::Stopping), KernelErrorCode::Ebusy);
-        assert_eq!(KernelErrorCode::from(&GateError::WaitTimedOut), KernelErrorCode::Etimedout);
-        assert_eq!(KernelErrorCode::from(&GateError::StaleInstance), KernelErrorCode::ErevConflict);
-        assert_eq!(
-            KernelErrorCode::from(&GateError::TurnBudgetExceeded { used: 5, limit: 5 }),
-            KernelErrorCode::Enospc
-        );
-        assert_eq!(KernelError::edeadlk("cycle").code, KernelErrorCode::Edeadlk);
-        assert_eq!(KernelError::einternal("boom").code, KernelErrorCode::Einternal);
+    fn canonical_error_constructors_cover_all_9_codes() {
+        assert_eq!(KernelError::eperm("a").code.as_str(), "EPERM");
+        assert_eq!(KernelError::enoent("b").code.as_str(), "ENOENT");
+        assert_eq!(KernelError::eexist("c").code.as_str(), "EEXIST");
+        assert_eq!(KernelError::ebusy("d").code.as_str(), "EBUSY");
+        assert_eq!(KernelError::edeadlk("e").code.as_str(), "EDEADLK");
+        assert_eq!(KernelError::enospc("f").code.as_str(), "ENOSPC");
+        assert_eq!(KernelError::etimedout("g").code.as_str(), "ETIMEDOUT");
+        assert_eq!(KernelError::erev_conflict("h").code.as_str(), "EREV_CONFLICT");
+        assert_eq!(KernelError::einternal("i").code.as_str(), "EINTERNAL");
     }
 
     #[test]

@@ -1,0 +1,1188 @@
+//! Octoii Ring 0 Microkernel state machine and `octoii/v1` RPC dispatcher.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use octoii_core::{
+    Caps, ExitReason, HostId, HostPressureLevel, KernelError, ParentExitPolicy, ProcActivity,
+    ProcId, ProcInstance, PtySize, Ring0Session, SessionId, SessionStatus, SignedGrant,
+    SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole,
+};
+use octoii_layout::SessionLayout;
+use octoii_protocol::{
+    NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply, SpawnProcRequest,
+    TerminalAttached, TerminalStreamEvent,
+};
+use octoii_runtime::{HostClock, NodeProfile};
+use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
+use octoii_term::{
+    ControlPrincipal, EngineEvent, TermHandle, TermState, TerminalAttachment as PtyAttachment,
+    ViewerId, ViewerRole,
+};
+use octoii_vault_proxy::policy::SecretBinding;
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use zeroize::Zeroizing;
+
+use crate::fs_read::read_scoped_file_slice;
+use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
+use crate::ring0::{Ring0Runtime, pressure, process_control};
+
+/// Result of dispatching one `RpcCall`; `TerminalAttach` also hands back a live PTY stream.
+pub struct DispatchOutcome {
+    pub reply: RpcReply,
+    pub stream: Option<AttachedStream>,
+}
+
+/// Live PTY attachment handed to the connection transport for streaming.
+pub struct AttachedStream {
+    pub target: ProcInstance,
+    pub attachment_id: TerminalAttachmentId,
+    pub attachment_gen: u64,
+    pub handle: TermHandle,
+    pub pty_stream: PtyAttachment,
+}
+
+struct LiveProc {
+    view: ProcView,
+    handle: TermHandle,
+}
+
+#[derive(Clone)]
+struct AttachmentRecord {
+    target: ProcInstance,
+    role: TerminalRole,
+    attachment_gen: u64,
+    owner_epoch: Option<u64>,
+}
+
+struct KernelStore {
+    sessions: BTreeMap<SessionId, Ring0Session>,
+    procs: BTreeMap<ProcInstance, LiveProc>,
+    attachments: BTreeMap<TerminalAttachmentId, AttachmentRecord>,
+}
+
+/// Shared Ring 0 microkernel instance.
+#[derive(Clone)]
+pub struct Microkernel {
+    profile: NodeProfile,
+    clock: HostClock,
+    started_ms: u64,
+    vault_proxy_addr: Arc<StdMutex<Option<String>>>,
+    ring0: Ring0Runtime,
+    pty: Arc<AsyncMutex<PtyManager>>,
+    store: Arc<StdMutex<KernelStore>>,
+    next_attachment_id: Arc<AtomicU64>,
+    proc_events: broadcast::Sender<ProcView>,
+}
+
+impl Microkernel {
+    pub fn new(profile: NodeProfile, clock: HostClock) -> std::io::Result<Self> {
+        let pty = PtyManager::new(profile.holder_dir(), profile.credentials())?;
+        let started_ms = clock.now_ms();
+        let (proc_events, _) = broadcast::channel(256);
+        Ok(Self {
+            profile,
+            clock,
+            started_ms,
+            vault_proxy_addr: Arc::new(StdMutex::new(None)),
+            ring0: Ring0Runtime::new(),
+            pty: Arc::new(AsyncMutex::new(pty)),
+            store: Arc::new(StdMutex::new(KernelStore {
+                sessions: BTreeMap::new(),
+                procs: BTreeMap::new(),
+                attachments: BTreeMap::new(),
+            })),
+            next_attachment_id: Arc::new(AtomicU64::new(1)),
+            proc_events,
+        })
+    }
+
+    pub fn host_id(&self) -> HostId {
+        self.profile.host_id()
+    }
+
+    pub fn ring0(&self) -> &Ring0Runtime {
+        &self.ring0
+    }
+
+    pub fn clock(&self) -> &HostClock {
+        &self.clock
+    }
+
+    pub fn set_vault_proxy_addr(&self, addr: Option<String>) {
+        if let Ok(mut guard) = self.vault_proxy_addr.lock() {
+            *guard = addr;
+        }
+    }
+
+    pub fn vault_proxy_addr(&self) -> Option<String> {
+        self.vault_proxy_addr.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Authorizes an incoming call. Local UDS root calls pass `is_local_root = true` and empty
+    /// `grant_chain`; remote/delegated calls MUST present a valid Ed25519 `SignedGrant` chain.
+    fn authorize(
+        &self,
+        is_local_root: bool,
+        grant_chain: &[SignedGrant],
+        required_caps: Caps,
+        session: Option<SessionId>,
+    ) -> Result<(), KernelError> {
+        if is_local_root && grant_chain.is_empty() {
+            return Ok(());
+        }
+        self.ring0.verify_grant(
+            self.profile.root_actor(),
+            grant_chain,
+            self.clock.now_ms(),
+            required_caps,
+            session,
+            Some(self.profile.host_id()),
+        )?;
+        Ok(())
+    }
+
+    /// Dispatches a single `octoii/v1` RPC call.
+    pub async fn dispatch(
+        &self,
+        is_local_root: bool,
+        grant_chain: &[SignedGrant],
+        call: RpcCall,
+    ) -> Result<DispatchOutcome, KernelError> {
+        match call {
+            RpcCall::NodeInfo => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::NodeInfo(NodeInfo {
+                        host_id: self.profile.host_id(),
+                        name: self.profile.name().to_string(),
+                        os: std::env::consts::OS.to_string(),
+                        arch: std::env::consts::ARCH.to_string(),
+                        version: env!("CARGO_PKG_VERSION").to_string(),
+                        vault_proxy_addr: self.vault_proxy_addr(),
+                    }),
+                    stream: None,
+                })
+            }
+            RpcCall::NodeMetrics => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                let active_local_procs = {
+                    let guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    guard
+                        .procs
+                        .values()
+                        .filter(|p| !p.view.state.is_terminal())
+                        .count() as u32
+                };
+                let disk_available_percent = pressure::disk_available_percent(self.profile.root());
+                let disk_pressure = disk_available_percent
+                    .map(pressure::classify_disk_available_percent)
+                    .unwrap_or(HostPressureLevel::Normal);
+                let (memory_pressure, cpu_io_pressure) = sample_compute_pressure();
+                Ok(DispatchOutcome {
+                    reply: RpcReply::NodeMetrics(NodeMetrics {
+                        uptime_ms: self.clock.now_ms().saturating_sub(self.started_ms),
+                        active_local_procs,
+                        disk_available_percent,
+                        disk_pressure,
+                        memory_pressure,
+                        cpu_io_pressure,
+                    }),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionCreate {
+                title,
+                fs_scope,
+                tags,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::SPAWN, None)?;
+                let id = SessionId(rand::random());
+                let now = self.clock.now_ms();
+                let mut session = Ring0Session::open(id, self.profile.host_id(), fs_scope, now);
+                let initial_layout = SessionLayout::new(id);
+                let layout_bytes = initial_layout
+                    .to_metadata_bytes()
+                    .map_err(|e| KernelError::einternal(e.to_string()))?;
+                // Store initial layout + title/tags metadata cleanly via Ring0Session metadata.
+                let meta = serde_json::to_vec(&serde_json::json!({
+                    "title": title,
+                    "tags": tags,
+                    "layout": serde_json::from_slice::<serde_json::Value>(&layout_bytes).unwrap_or_default(),
+                }))
+                .map_err(|e| KernelError::einternal(e.to_string()))?;
+                session.metadata = meta;
+                let mut guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                guard.sessions.insert(id, session.clone());
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Session(session),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionList => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let sessions = guard.sessions.values().cloned().collect();
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Sessions(sessions),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionGet { session_id } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let session = guard
+                    .sessions
+                    .get(&session_id)
+                    .cloned()
+                    .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Session(session),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionUpdateState {
+                session_id,
+                expected_rev,
+                status,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
+                let now = self.clock.now_ms();
+                let mut guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let session = guard
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
+                if session.rev != expected_rev {
+                    return Err(KernelError::erev_conflict(format!(
+                        "expected rev {expected_rev}, actual {}",
+                        session.rev
+                    )));
+                }
+                match status {
+                    SessionStatus::Active => session.reopen(now)?,
+                    SessionStatus::Archived => session.archive(now)?,
+                    SessionStatus::Deleted => session.delete(now)?,
+                }
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Session(session.clone()),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionUpdateLayout {
+                session_id,
+                expected_rev,
+                layout,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                if layout.session_id != session_id {
+                    return Err(KernelError::eperm("layout session_id mismatch"));
+                }
+                let encoded = layout
+                    .to_metadata_bytes()
+                    .map_err(|e| KernelError::einternal(e.to_string()))?;
+                let now = self.clock.now_ms();
+                let mut guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let session = guard
+                    .sessions
+                    .get_mut(&session_id)
+                    .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
+                session.update_metadata(expected_rev, encoded, now)?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Session(session.clone()),
+                    stream: None,
+                })
+            }
+            RpcCall::SessionFsRead {
+                session_id,
+                path,
+                start_line,
+                max_lines,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let fs_scope = {
+                    let guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    let session = guard.sessions.get(&session_id).ok_or_else(|| {
+                        KernelError::enoent(format!("session {session_id} not found"))
+                    })?;
+                    session.fs_scope.clone()
+                };
+                let slice = tokio::task::spawn_blocking(move || {
+                    read_scoped_file_slice(&fs_scope, &path, start_line, max_lines)
+                })
+                .await
+                .map_err(|e| KernelError::einternal(e.to_string()))??;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::FileSlice(slice),
+                    stream: None,
+                })
+            }
+            RpcCall::ProcSpawn(req) => {
+                self.authorize(is_local_root, grant_chain, Caps::SPAWN, Some(req.session_id))?;
+                let view = self.spawn_proc(req).await?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Proc(view),
+                    stream: None,
+                })
+            }
+            RpcCall::ProcList { session_id } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, session_id)?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let procs = guard
+                    .procs
+                    .values()
+                    .filter(|p| session_id.is_none_or(|sid| p.view.session_id == sid))
+                    .map(|p| p.view.clone())
+                    .collect();
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Procs(procs),
+                    stream: None,
+                })
+            }
+            RpcCall::ProcGet { target } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let view = guard
+                    .procs
+                    .get(&target)
+                    .map(|p| p.view.clone())
+                    .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Proc(view),
+                    stream: None,
+                })
+            }
+            RpcCall::ProcStop { target, cascade } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
+                let stopped = self.stop_proc(target, cascade).await?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Stopped(stopped),
+                    stream: None,
+                })
+            }
+            RpcCall::ProcPause { target } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                self.pause_or_resume_proc(target, true)?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::ProcResume { target } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                self.pause_or_resume_proc(target, false)?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::ProcWait {
+                waiter,
+                targets,
+                timeout_ms,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                let view = self.wait_procs(waiter, targets, timeout_ms).await?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Proc(view),
+                    stream: None,
+                })
+            }
+            RpcCall::TerminalAttach {
+                target,
+                role,
+                initial_size,
+            } => {
+                let session_id = self.proc_session(target)?;
+                let caps = match role {
+                    TerminalRole::Observer => Caps::READ,
+                    TerminalRole::Controller => Caps::SEND,
+                };
+                self.authorize(is_local_root, grant_chain, caps, Some(session_id))?;
+                self.attach_terminal(target, role, initial_size).await
+            }
+            RpcCall::TerminalDetach {
+                target,
+                attachment_id,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                self.detach_terminal(target, attachment_id).await?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::TerminalInput {
+                target,
+                attachment_id,
+                keys,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let (handle, rec) = self.require_attachment(target, attachment_id)?;
+                if rec.role != TerminalRole::Controller {
+                    return Err(KernelError::eperm("observer attachment cannot write input"));
+                }
+                let viewer = ViewerId(attachment_id.0);
+                let owner_epoch = match rec.owner_epoch {
+                    Some(epoch) => epoch,
+                    None => {
+                        let epoch = handle
+                            .set_owner(viewer, rec.attachment_gen)
+                            .await
+                            .map_err(|e| KernelError::einternal(e.to_string()))?;
+                        if let Ok(mut guard) = self.store.lock()
+                            && let Some(entry) = guard.attachments.get_mut(&attachment_id)
+                        {
+                            entry.owner_epoch = Some(epoch);
+                        }
+                        epoch
+                    }
+                };
+                let term_keys: Vec<_> = keys.into_iter().map(to_term_key).collect();
+                handle
+                    .send_keys(viewer, rec.attachment_gen, owner_epoch, &term_keys)
+                    .await
+                    .map_err(|e| KernelError::einternal(e.to_string()))?;
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::TerminalClaimSize {
+                target,
+                attachment_id,
+                mode,
+                size,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let (handle, rec) = self.require_attachment(target, attachment_id)?;
+                let writable = rec.role == TerminalRole::Controller;
+                let (snapshot, resized) =
+                    self.ring0
+                        .claim_size(target.proc_id, attachment_id, writable, mode, size)?;
+                if resized && let Some(owner) = snapshot.owner {
+                    self.apply_pty_size(owner, snapshot.size, &handle).await?;
+                }
+                Ok(DispatchOutcome {
+                    reply: RpcReply::SizeOwner(snapshot),
+                    stream: None,
+                })
+            }
+            RpcCall::TerminalReleaseSize {
+                target,
+                attachment_id,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let (handle, _) = self.require_attachment(target, attachment_id)?;
+                let snapshot = match self.ring0.release_size(target.proc_id, attachment_id) {
+                    Some((snap, resized)) => {
+                        if resized && let Some(next_owner) = snap.owner {
+                            self.apply_pty_size(next_owner, snap.size, &handle).await?;
+                        }
+                        snap
+                    }
+                    None => SizeOwnerSnapshot {
+                        owner: None,
+                        size_epoch: 0,
+                        size: PtySize::default(),
+                    },
+                };
+                Ok(DispatchOutcome {
+                    reply: RpcReply::SizeOwner(snapshot),
+                    stream: None,
+                })
+            }
+            RpcCall::TerminalHistory {
+                target,
+                before_line,
+                max_lines,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let handle = self.proc_handle(target)?;
+                let limit = usize::from(max_lines.clamp(1, 2000));
+                let page = handle.fetch_scrollback(before_line, limit);
+                let start_line = page.lines.first().map(|l| l.line).unwrap_or(0);
+                let end_line = page.lines.last().map(|l| l.line).unwrap_or(0);
+                let mut raw = Vec::new();
+                for line in &page.lines {
+                    raw.extend_from_slice(line.ansi.as_bytes());
+                    raw.push(b'\n');
+                }
+                let history = HistoryPage::build(start_line, end_line, &raw, page.next_before.is_some());
+                Ok(DispatchOutcome {
+                    reply: RpcReply::History(history),
+                    stream: None,
+                })
+            }
+            RpcCall::GrantRevoke { grant_id } => {
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
+                self.ring0.revoke_grant(grant_id);
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::ActorRevoke { actor } => {
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
+                self.ring0.revoke_actor(actor);
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::VaultBindSecret {
+                caller_token,
+                secret_ref,
+                allowed_hosts,
+                header_name,
+                header_prefix,
+                secret_value,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
+                let binding = SecretBinding {
+                    secret_ref,
+                    allowed_hosts,
+                    header_name,
+                    value_prefix: header_prefix,
+                    allow_private: false,
+                };
+                self.ring0.secret_vault().insert(
+                    caller_token,
+                    binding,
+                    Zeroizing::new(secret_value),
+                );
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+            RpcCall::VaultRevokeCaller { caller_token } => {
+                self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
+                self.ring0.secret_vault().revoke_caller(&caller_token);
+                Ok(DispatchOutcome {
+                    reply: RpcReply::Ack,
+                    stream: None,
+                })
+            }
+        }
+    }
+
+    async fn spawn_proc(&self, req: SpawnProcRequest) -> Result<ProcView, KernelError> {
+        if !req.size.is_valid() {
+            return Err(KernelError::einternal("invalid PTY dimensions"));
+        }
+        let session = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            guard
+                .sessions
+                .get(&req.session_id)
+                .cloned()
+                .ok_or_else(|| KernelError::enoent(format!("session {} not found", req.session_id)))?
+        };
+        if session.status == SessionStatus::Deleted {
+            return Err(KernelError::eperm("cannot spawn inside deleted session"));
+        }
+
+        let cwd: PathBuf = match req.cwd {
+            Some(ref path) => {
+                let canon = std::fs::canonicalize(path)
+                    .map_err(|e| KernelError::enoent(format!("invalid cwd: {e}")))?;
+                if !session.fs_scope.mounts.is_empty() {
+                    session.fs_scope.check_path(&canon, false)?;
+                }
+                canon
+            }
+            None => {
+                if !session.fs_scope.cwd.as_os_str().is_empty() {
+                    session.fs_scope.cwd.clone()
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| KernelError::einternal(e.to_string()))?
+                }
+            }
+        };
+
+        let instance = ProcInstance {
+            proc_id: ProcId(rand::random()),
+            instance_gen: 1,
+        };
+        let mut spec = build_spawn_spec(
+            &req.program,
+            &req.args,
+            &cwd,
+            req.size,
+            &req.env,
+            req.sandboxed,
+        )
+        .map_err(|e| KernelError::eperm(e.to_string()))?;
+
+        spec.env
+            .insert("OCTOII_PROC_ID".into(), instance.proc_id.to_string().into());
+        spec.env.insert(
+            "OCTOII_SESSION_ID".into(),
+            req.session_id.to_string().into(),
+        );
+        if let Some(proxy_addr) = self.vault_proxy_addr() {
+            spec.env
+                .insert("OCTOII_VAULT_PROXY".into(), proxy_addr.into());
+        }
+        if !req.sandboxed {
+            for (k, v) in self
+                .ring0
+                .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
+            {
+                spec.env.insert(k.into(), v.into());
+            }
+        }
+
+        let spawned = {
+            let mut pty = self.pty.lock().await;
+            pty.spawn(spec).await
+        };
+        let (_term_id, handle) = match spawned {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.ring0.remove_proc(instance.proc_id);
+                return Err(KernelError::einternal(format!("PTY spawn failed: {err}")));
+            }
+        };
+
+        let info = handle.info();
+        let now = self.clock.now_ms();
+        let view = ProcView {
+            instance,
+            session_id: req.session_id,
+            host_id: self.profile.host_id(),
+            program: req.program,
+            args: req.args,
+            cwd,
+            pid: Some(info.identity.pid),
+            pgid: u32::try_from(info.identity.pgid).ok(),
+            access_mode: req.access_mode,
+            parent: req.parent,
+            parent_exit_policy: req.parent_exit_policy,
+            state: ProcStateView::Running,
+            activity: ProcActivity::Idle,
+            created_ms: now,
+            exited_ms: None,
+        };
+
+        let events = handle.subscribe_events();
+        {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            guard.procs.insert(
+                instance,
+                LiveProc {
+                    view: view.clone(),
+                    handle: handle.clone(),
+                },
+            );
+        }
+        let _ = self.proc_events.send(view.clone());
+        self.spawn_exit_watcher(instance, handle, events);
+        Ok(view)
+    }
+
+    fn spawn_exit_watcher(
+        &self,
+        instance: ProcInstance,
+        handle: TermHandle,
+        mut events: broadcast::Receiver<EngineEvent>,
+    ) {
+        let kernel = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let TermState::Exited(exit) = handle.info().state {
+                    let reason = exit
+                        .code
+                        .map(ExitReason::Code)
+                        .unwrap_or(ExitReason::Lost);
+                    kernel.record_proc_exit(instance, exit.code, reason);
+                    break;
+                }
+                match events.recv().await {
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        let code = match handle.info().state {
+                            TermState::Exited(exit) => exit.code,
+                            _ => None,
+                        };
+                        let reason = code.map(ExitReason::Code).unwrap_or(ExitReason::Lost);
+                        kernel.record_proc_exit(instance, code, reason);
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    fn record_proc_exit(&self, instance: ProcInstance, code: Option<i32>, reason: ExitReason) {
+        let now = self.clock.now_ms();
+        let mut to_cascade = Vec::new();
+        let updated = {
+            let Ok(mut guard) = self.store.lock() else {
+                return;
+            };
+            let Some(live) = guard.procs.get_mut(&instance) else {
+                return;
+            };
+            if live.view.state.is_terminal() {
+                return;
+            }
+            live.view.state = ProcStateView::Exited { code, reason };
+            live.view.exited_ms = Some(now);
+            let snapshot = live.view.clone();
+            for (&child_inst, child) in &guard.procs {
+                if child.view.parent == Some(instance)
+                    && child.view.parent_exit_policy == ParentExitPolicy::CascadeStop
+                    && !child.view.state.is_terminal()
+                {
+                    to_cascade.push(child_inst);
+                }
+            }
+            snapshot
+        };
+        self.ring0.remove_proc(instance.proc_id);
+        let _ = self.proc_events.send(updated);
+        if !to_cascade.is_empty() {
+            let kernel = self.clone();
+            tokio::spawn(async move {
+                for child in to_cascade {
+                    let _ = kernel.stop_proc(child, true).await;
+                }
+            });
+        }
+    }
+
+    async fn stop_proc(
+        &self,
+        target: ProcInstance,
+        cascade: bool,
+    ) -> Result<Vec<ProcInstance>, KernelError> {
+        let targets: Vec<(ProcInstance, TermHandle)> = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            if !guard.procs.contains_key(&target) {
+                return Err(KernelError::enoent(format!(
+                    "proc {} not found",
+                    target.proc_id
+                )));
+            }
+            let mut set = vec![target];
+            if cascade {
+                let mut i = 0;
+                while i < set.len() {
+                    let parent = set[i];
+                    for (&inst, proc) in &guard.procs {
+                        if proc.view.parent == Some(parent) && !set.contains(&inst) {
+                            set.push(inst);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            set.into_iter()
+                .filter_map(|inst| guard.procs.get(&inst).map(|p| (inst, p.handle.clone())))
+                .collect()
+        };
+
+        let mut stopped = Vec::new();
+        for (inst, handle) in targets {
+            let code = match handle
+                .kill(
+                    ControlPrincipal::authorized_by_host(),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                Ok(receipt) => receipt.exit.code,
+                Err(_) => None,
+            };
+            self.record_proc_exit(inst, code, ExitReason::StoppedByCaller);
+            stopped.push(inst);
+        }
+        Ok(stopped)
+    }
+
+    fn pause_or_resume_proc(
+        &self,
+        target: ProcInstance,
+        pause: bool,
+    ) -> Result<(), KernelError> {
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let live = guard
+            .procs
+            .get_mut(&target)
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+        if live.view.state.is_terminal() {
+            return Err(KernelError::ebusy("cannot signal exited proc"));
+        }
+        let pgid = live
+            .view
+            .pgid
+            .ok_or_else(|| KernelError::einternal("proc has no valid pgid"))?;
+        if pause {
+            process_control::pause_process_group(pgid)?;
+            live.view.state = ProcStateView::Paused;
+        } else {
+            process_control::resume_process_group(pgid)?;
+            live.view.state = ProcStateView::Running;
+        }
+        let _ = self.proc_events.send(live.view.clone());
+        Ok(())
+    }
+
+    async fn wait_procs(
+        &self,
+        waiter: Option<ProcId>,
+        targets: Vec<ProcInstance>,
+        timeout_ms: Option<u64>,
+    ) -> Result<ProcView, KernelError> {
+        if targets.is_empty() {
+            return Err(KernelError::enoent("proc.wait requires at least one target"));
+        }
+        let _lease = match waiter {
+            Some(waiter_id) => Some(
+                self.ring0
+                    .register_wait(waiter_id, targets.iter().map(|t| t.proc_id))?,
+            ),
+            None => None,
+        };
+        let mut rx = self.proc_events.subscribe();
+        {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            for target in &targets {
+                let proc = guard.procs.get(target).ok_or_else(|| {
+                    KernelError::enoent(format!("proc {} not found", target.proc_id))
+                })?;
+                if proc.view.state.is_terminal() {
+                    return Ok(proc.view.clone());
+                }
+            }
+        }
+
+        let wait_fut = async {
+            loop {
+                match rx.recv().await {
+                    Ok(view) if targets.contains(&view.instance) && view.state.is_terminal() => {
+                        return Ok(view);
+                    }
+                    Ok(_) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let guard = self
+                            .store
+                            .lock()
+                            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                        for target in &targets {
+                            if let Some(proc) = guard.procs.get(target)
+                                && proc.view.state.is_terminal()
+                            {
+                                return Ok(proc.view.clone());
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => {
+                        return Err(KernelError::einternal("proc event bus closed"));
+                    }
+                }
+            }
+        };
+
+        match timeout_ms {
+            Some(ms) => tokio::time::timeout(Duration::from_millis(ms), wait_fut)
+                .await
+                .map_err(|_| KernelError::etimedout("proc.wait timed out"))?,
+            None => wait_fut.await,
+        }
+    }
+
+    async fn attach_terminal(
+        &self,
+        target: ProcInstance,
+        role: TerminalRole,
+        initial_size: Option<PtySize>,
+    ) -> Result<DispatchOutcome, KernelError> {
+        let handle = self.proc_handle(target)?;
+        let attachment_id =
+            TerminalAttachmentId(self.next_attachment_id.fetch_add(1, Ordering::Relaxed));
+        let viewer = ViewerId(attachment_id.0);
+        let viewer_role = match role {
+            TerminalRole::Observer => ViewerRole::Observer,
+            TerminalRole::Controller => ViewerRole::Controller,
+        };
+        let pty_stream = handle
+            .attach(viewer, viewer_role)
+            .await
+            .map_err(|e| KernelError::einternal(format!("PTY attach failed: {e}")))?;
+
+        let attachment_gen = pty_stream.attachment_gen;
+        let owner_epoch = pty_stream.owner_epoch;
+        {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            guard.attachments.insert(
+                attachment_id,
+                AttachmentRecord {
+                    target,
+                    role,
+                    attachment_gen,
+                    owner_epoch,
+                },
+            );
+        }
+
+        let current_size = PtySize {
+            cols: pty_stream.snapshot.size.cols,
+            rows: pty_stream.snapshot.size.rows,
+        };
+        let size_owner = if role == TerminalRole::Controller
+            && let Some(req_size) = initial_size
+        {
+            let (snap, resized) = self.ring0.claim_size(
+                target.proc_id,
+                attachment_id,
+                true,
+                SizeClaimMode::Request,
+                req_size,
+            )?;
+            if resized && let Some(owner) = snap.owner {
+                self.apply_pty_size(owner, snap.size, &handle).await?;
+            }
+            snap
+        } else {
+            SizeOwnerSnapshot {
+                owner: None,
+                size_epoch: 0,
+                size: current_size,
+            }
+        };
+
+        let checkpoint = ViewportCheckpoint::build(
+            pty_stream.snapshot.stream_offset,
+            pty_stream.snapshot.size.cols,
+            pty_stream.snapshot.size.rows,
+            VtModeBits::default(),
+            &pty_stream.snapshot.ansi,
+            pty_stream.snapshot.stream_offset > 0,
+            0,
+        );
+
+        let attached = TerminalAttached {
+            target,
+            attachment_id,
+            role,
+            size_owner,
+            checkpoint,
+        };
+
+        Ok(DispatchOutcome {
+            reply: RpcReply::Attached(attached),
+            stream: Some(AttachedStream {
+                target,
+                attachment_id,
+                attachment_gen,
+                handle,
+                pty_stream,
+            }),
+        })
+    }
+
+    pub async fn detach_terminal(
+        &self,
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+    ) -> Result<(), KernelError> {
+        let rec = {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            guard.attachments.remove(&attachment_id)
+        };
+        let Some(rec) = rec else {
+            return Ok(());
+        };
+        if let Ok(handle) = self.proc_handle(target) {
+            if let Some((snap, true)) = self.ring0.release_size(target.proc_id, attachment_id)
+                && let Some(next_owner) = snap.owner
+            {
+                let _ = self.apply_pty_size(next_owner, snap.size, &handle).await;
+            }
+            let _ = handle
+                .detach(ViewerId(attachment_id.0), rec.attachment_gen)
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn apply_pty_size(
+        &self,
+        owner: TerminalAttachmentId,
+        size: PtySize,
+        handle: &TermHandle,
+    ) -> Result<(), KernelError> {
+        let attachment_gen = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            match guard.attachments.get(&owner) {
+                Some(rec) => rec.attachment_gen,
+                None => return Ok(()),
+            }
+        };
+        let viewer = ViewerId(owner.0);
+        let epoch = handle
+            .set_owner(viewer, attachment_gen)
+            .await
+            .map_err(|e| KernelError::einternal(e.to_string()))?;
+        if let Ok(mut guard) = self.store.lock()
+            && let Some(rec) = guard.attachments.get_mut(&owner)
+        {
+            rec.owner_epoch = Some(epoch);
+        }
+        handle
+            .resize(viewer, attachment_gen, epoch, to_term_size(size))
+            .await
+            .map_err(|e| KernelError::einternal(e.to_string()))?;
+        Ok(())
+    }
+
+    fn proc_session(&self, target: ProcInstance) -> Result<SessionId, KernelError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        guard
+            .procs
+            .get(&target)
+            .map(|p| p.view.session_id)
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))
+    }
+
+    fn proc_handle(&self, target: ProcInstance) -> Result<TermHandle, KernelError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        guard
+            .procs
+            .get(&target)
+            .map(|p| p.handle.clone())
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))
+    }
+
+    fn require_attachment(
+        &self,
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+    ) -> Result<(TermHandle, AttachmentRecord), KernelError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let rec = guard
+            .attachments
+            .get(&attachment_id)
+            .filter(|r| r.target == target)
+            .cloned()
+            .ok_or_else(|| KernelError::eperm("invalid terminal attachment"))?;
+        let handle = guard
+            .procs
+            .get(&target)
+            .map(|p| p.handle.clone())
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+        Ok((handle, rec))
+    }
+
+    /// Processes a raw PTY chunk through the per-proc 4-bucket OSC filter and adaptive batcher.
+    pub fn process_stream_chunk(
+        &self,
+        target: ProcInstance,
+        raw: &[u8],
+    ) -> Vec<TerminalStreamEvent> {
+        let now_ms = self.clock.now_ms();
+        let mut out = Vec::new();
+        if let Some((processed, encoded)) =
+            self.ring0.feed_pty_output(target.proc_id, raw, now_ms)
+        {
+            if let Some(frame) = encoded {
+                out.push(TerminalStreamEvent::Output(frame));
+            }
+            for ev in processed.events {
+                out.push(TerminalStreamEvent::OscEvent(ev));
+            }
+        } else if !raw.is_empty() {
+            out.push(TerminalStreamEvent::Output(
+                octoii_stream::codec::encode_payload(raw),
+            ));
+        }
+        out
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_compute_pressure() -> (HostPressureLevel, HostPressureLevel) {
+    pressure::probe_linux_pressure()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sample_compute_pressure() -> (HostPressureLevel, HostPressureLevel) {
+    (HostPressureLevel::Normal, HostPressureLevel::Normal)
+}

@@ -1,178 +1,237 @@
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod commands;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod credentials;
-#[cfg(unix)]
-mod exec;
-#[cfg(any(target_os = "linux", test))]
-mod host_publication;
-mod init;
-#[cfg(target_os = "macos")]
-mod launchd;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod proc_watch;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-mod tty;
+//! Clean Octoii Ring 0 CLI speaking unified `octoii/v1`.
 
-use std::{io, path::PathBuf};
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+use octoii_client::OctoiiClient;
+use octoii_core::{
+    AccessMode, FsScope, MountMode, ParentExitPolicy, ProcId, ProcInstance, PtySize, SessionId,
+    VerifiedMount,
+};
+use octoii_protocol::SpawnProcRequest;
+use octoii_runtime::NodeProfile;
 
 #[derive(Parser)]
-#[command(about = "Local-first personal assistant")]
-#[command(version = octoii_protocol::release::BUILD_VERSION)]
-#[cfg_attr(
-    any(target_os = "macos", target_os = "linux"),
-    command(after_help = "Run octoii --skill for the Agent-OS command guide.")
-)]
+#[command(name = "octoii", about = "Octoii Agent OS CLI (octoii/v1)")]
 struct Cli {
-    #[arg(long, global = true, value_name = "PATH")]
-    data_dir: Option<PathBuf>,
+    /// Override profile directory (defaults to $OCTOII_HOME or ~/.octoii).
+    #[arg(long, global = true)]
+    home: Option<PathBuf>,
+
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Initialize your local identity and encrypted store.
-    Init {
-        /// Read the 64-hex-digit Linux profile key from standard input.
-        #[cfg(target_os = "linux")]
-        #[arg(long)]
-        unlock_key_stdin: bool,
-        /// Stage the systemd-wrapped key before provisioning a new Linux profile.
-        #[cfg(target_os = "linux")]
-        #[arg(long, hide = true, requires = "unlock_key_stdin")]
-        seal_service_key: bool,
-        /// Read the reviewed Host publication line from standard input before the unlock key.
-        #[cfg(target_os = "linux")]
-        #[arg(long, hide = true, requires = "unlock_key_stdin")]
-        host_publication_stdin: bool,
+    /// Query node identity or live host metrics.
+    Node {
+        #[command(subcommand)]
+        action: NodeCommand,
     },
-    /// Execute a bounded script as the current Proc.
-    Exec(exec::Exec),
-    /// Run the local daemon or manage its resident service.
-    Daemon(commands::daemon_ctl::DaemonArgs),
-    /// Configure authenticated cross-machine execution peers.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Peer(commands::peer::PeerArgs),
-    /// Create and manage durable Session schedules.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Schedule(commands::schedule::ScheduleArgs),
-    /// Read or replace encrypted profile preferences.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Preferences(commands::preferences::PreferencesArgs),
-    /// Inspect and reload the read-only declaration in octoii.jsonc.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Config(commands::config::ConfigArgs),
-    /// Run an authorized tool from the resident catalog.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Do(commands::tools::DoArgs),
-    /// Inspect and approve external MCP configuration and set transport credentials.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Mcp(commands::tools::McpArgs),
-    /// Run and inspect Agent-OS processes.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Proc(commands::proc::ProcArgs),
-    /// Create and inspect Agent-OS sessions.
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    Session(commands::session::SessionArgs),
+    /// Manage Ring 0 sessions.
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+    /// Manage Ring 0 processes.
+    Proc {
+        #[command(subcommand)]
+        action: ProcCommand,
+    },
 }
 
-fn main() {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    {
-        let mut args = std::env::args_os().skip(1);
-        if args.next().is_some_and(|argument| argument == "--skill") && args.next().is_none() {
-            commands::print_skill();
-            return;
-        }
-    }
-    if let Err(error) = run_cli() {
-        if let Some(exit) = error.downcast_ref::<CommandExit>() {
-            std::process::exit(exit.0);
-        }
-        exit_with_error(error);
-    }
+#[derive(Subcommand)]
+enum NodeCommand {
+    Info,
+    Metrics,
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("process outcome {0}")]
-struct CommandExit(i32);
-
-fn exit_with_error(error: impl std::fmt::Display) -> ! {
-    eprintln!("{error}");
-    std::process::exit(1);
+#[derive(Subcommand)]
+enum SessionCommand {
+    Create {
+        #[arg(long, default_value = "default")]
+        title: String,
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    List,
+    Get {
+        session_id: SessionId,
+    },
+    FsRead {
+        session_id: SessionId,
+        path: PathBuf,
+        #[arg(long, default_value_t = 1)]
+        start_line: u32,
+        #[arg(long, default_value_t = 10)]
+        max_lines: u16,
+    },
 }
 
-#[tokio::main(flavor = "current_thread")]
-async fn run_cli() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .with_writer(io::stderr)
-        .with_ansi(false)
-        .init();
-    run(Cli::parse()).await
+#[derive(Subcommand)]
+enum ProcCommand {
+    Spawn {
+        #[arg(long)]
+        session: SessionId,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long)]
+        sandboxed: bool,
+        #[arg(required = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
+    List {
+        #[arg(long)]
+        session: Option<SessionId>,
+    },
+    Stop {
+        proc_id: ProcId,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+        #[arg(long)]
+        cascade: bool,
+    },
+    Pause {
+        proc_id: ProcId,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+    },
+    Resume {
+        proc_id: ProcId,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+    },
 }
 
-async fn run(cli: Cli) -> Result<()> {
-    let directory = data_dir(cli.data_dir)?;
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let root = match cli.home {
+        Some(dir) => dir,
+        None => NodeProfile::default_root()?,
+    };
+
+    let profile = NodeProfile::open(&root)?;
+    let client = OctoiiClient::connect(profile.socket_path()).await?;
+
     match cli.command {
-        Command::Init {
-            #[cfg(target_os = "linux")]
-            unlock_key_stdin,
-            #[cfg(target_os = "linux")]
-            seal_service_key,
-            #[cfg(target_os = "linux")]
-            host_publication_stdin,
-        } => {
-            #[cfg(target_os = "macos")]
-            return init::run(&directory).await;
-            #[cfg(target_os = "linux")]
-            let credentials = {
-                let publication = host_publication_stdin
-                    .then(|| host_publication::read_bootstrap(std::io::stdin().lock()))
-                    .transpose()?;
-                let key = commands::daemon_ctl::input_key(unlock_key_stdin)?;
-                if let Some(publication) = publication {
-                    host_publication::install(&publication, &directory)?;
-                }
-                if seal_service_key {
-                    commands::daemon_ctl::stage_linux_service_key(&directory, &key)?;
-                }
-                credentials::OsCredentialStore::unlocked(key)
-            };
-            #[cfg(target_os = "linux")]
-            init::run(&directory, std::sync::Arc::new(credentials)).await
-        }
-        Command::Exec(args) => args.run().await,
-        Command::Daemon(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Peer(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Schedule(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Proc(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Preferences(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Config(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Do(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Mcp(args) => args.run(&directory).await,
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        Command::Session(args) => args.run(&directory).await,
+        Command::Node { action } => match action {
+            NodeCommand::Info => {
+                println!("{}", serde_json::to_string_pretty(&client.node_info().await?)?);
+            }
+            NodeCommand::Metrics => {
+                println!("{}", serde_json::to_string_pretty(&client.node_metrics().await?)?);
+            }
+        },
+        Command::Session { action } => match action {
+            SessionCommand::Create { title, root } => {
+                let cwd = match root {
+                    Some(dir) => std::fs::canonicalize(dir)?,
+                    None => std::fs::canonicalize(std::env::current_dir()?)?,
+                };
+                let meta = std::fs::metadata(&cwd)?;
+                let mount =
+                    VerifiedMount::new(cwd.clone(), meta.dev(), meta.ino(), MountMode::ReadWrite)?;
+                let scope = FsScope::new(cwd, vec![mount])?;
+                let session = client.session_create(title, scope, vec![]).await?;
+                println!("{}", serde_json::to_string_pretty(&session)?);
+            }
+            SessionCommand::List => {
+                println!("{}", serde_json::to_string_pretty(&client.session_list().await?)?);
+            }
+            SessionCommand::Get { session_id } => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&client.session_get(session_id).await?)?
+                );
+            }
+            SessionCommand::FsRead {
+                session_id,
+                path,
+                start_line,
+                max_lines,
+            } => {
+                let slice = client
+                    .session_fs_read(session_id, path, start_line, max_lines)
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&slice)?);
+            }
+        },
+        Command::Proc { action } => match action {
+            ProcCommand::Spawn {
+                session,
+                cwd,
+                sandboxed,
+                mut command,
+            } => {
+                let program = command.remove(0);
+                let proc_view = client
+                    .proc_spawn(SpawnProcRequest {
+                        session_id: session,
+                        program,
+                        args: command,
+                        cwd,
+                        env: BTreeMap::new(),
+                        size: PtySize::default(),
+                        access_mode: AccessMode::Auto,
+                        parent: None,
+                        parent_exit_policy: ParentExitPolicy::Detached,
+                        sandboxed,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&proc_view)?);
+            }
+            ProcCommand::List { session } => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&client.proc_list(session).await?)?
+                );
+            }
+            ProcCommand::Stop {
+                proc_id,
+                instance_gen,
+                cascade,
+            } => {
+                let stopped = client
+                    .proc_stop(
+                        ProcInstance {
+                            proc_id,
+                            instance_gen,
+                        },
+                        cascade,
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&stopped)?);
+            }
+            ProcCommand::Pause {
+                proc_id,
+                instance_gen,
+            } => {
+                client
+                    .proc_pause(ProcInstance {
+                        proc_id,
+                        instance_gen,
+                    })
+                    .await?;
+                println!("paused");
+            }
+            ProcCommand::Resume {
+                proc_id,
+                instance_gen,
+            } => {
+                client
+                    .proc_resume(ProcInstance {
+                        proc_id,
+                        instance_gen,
+                    })
+                    .await?;
+                println!("resumed");
+            }
+        },
     }
-}
 
-fn data_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    explicit
-        .or_else(|| std::env::var_os("OCTOII_HOME").map(Into::into))
-        .or_else(|| std::env::home_dir().map(|home| home.join(".octoii")))
-        .ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotFound, "specify --data-dir or OCTOII_HOME").into()
-        })
+    Ok(())
 }

@@ -1,22 +1,18 @@
-//! Portable data contracts and pure input validation for Octoii hosts.
+//! Unified `octoii/v1` RPC and terminal streaming wire protocol (RFC-0002 & RFC-0005).
+//!
+//! Pure, deterministic, zero-I/O crate shared by `octoii-daemon`, `octoii-client`,
+//! `octoii-ffi`, and `octoii-cli`.
 
-pub mod approval;
-pub mod attachments;
-pub mod config;
-pub mod config_rpc;
-pub mod directives;
-pub mod framing;
-pub mod interaction;
-pub mod jsonc;
-pub mod orchestration;
-pub mod overview;
-pub mod peer;
-pub mod projection;
-pub mod release;
+#![forbid(unsafe_code)]
+
 pub mod rpc;
-pub mod settings;
-pub mod storage;
-pub mod synced_home;
-pub mod syscall;
-pub mod terminal;
-pub mod tools;
+pub mod wire;
+
+pub use rpc::{
+    FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply, SpawnProcRequest,
+    TerminalAttached, TerminalStreamEvent,
+};
+pub use wire::{
+    MAX_FRAME_BYTES, PROTOCOL_ALPN, PROTOCOL_VERSION, WireError, WireFrame, decode_frame,
+    encode_frame,
+};

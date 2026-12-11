@@ -4,26 +4,18 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Agent-OS Proc kernel, authorization, driver contracts and tool vocabulary."
+description = "Octoii Ring 0 pure microkernel domain types, FsScope, SignedGrant, and state invariants."
 
 [dependencies]
-blake3.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
-jiff.workspace = true
-jiff-tzdb = "0.1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-url.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
 
 [dev-dependencies]
 postcard.workspace = true
-
-[[bench]]
-name = "kernel_delta"
-harness = false
 
 [lints]
 workspace = true

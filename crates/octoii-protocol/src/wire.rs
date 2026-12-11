@@ -1,0 +1,135 @@
+//! Length-prefixed binary (`postcard`) wire framing for `octoii/v1`.
+
+use octoii_core::{KernelError, SignedGrant, TerminalAttachmentId};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::rpc::{RpcCall, RpcReply, TerminalStreamEvent};
+
+/// Unified QUIC/UDS ALPN identifier for Octoii microkernel v1.
+pub const PROTOCOL_ALPN: &[u8] = b"octoii/v1";
+/// Wire envelope version.
+pub const PROTOCOL_VERSION: u16 = 1;
+/// Maximum single frame payload size (4 MiB) to prevent OOM DoS.
+pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("frame length {len} exceeds maximum {MAX_FRAME_BYTES}")]
+    FrameTooLarge { len: usize },
+    #[error("unsupported protocol version {0} (expected {PROTOCOL_VERSION})")]
+    UnsupportedVersion(u16),
+    #[error("codec error: {0}")]
+    Codec(String),
+}
+
+/// Top-level multiplexed `octoii/v1` wire frame.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum WireFrame {
+    Request {
+        version: u16,
+        id: u64,
+        /// Optional Ed25519 delegation chain (required for remote/non-root callers).
+        grant_chain: Vec<SignedGrant>,
+        call: RpcCall,
+    },
+    Response {
+        id: u64,
+        result: Result<RpcReply, KernelError>,
+    },
+    TerminalStream {
+        attachment_id: TerminalAttachmentId,
+        event: TerminalStreamEvent,
+    },
+}
+
+impl WireFrame {
+    pub fn request(id: u64, grant_chain: Vec<SignedGrant>, call: RpcCall) -> Self {
+        Self::Request {
+            version: PROTOCOL_VERSION,
+            id,
+            grant_chain,
+            call,
+        }
+    }
+
+    pub fn response(id: u64, result: Result<RpcReply, KernelError>) -> Self {
+        Self::Response { id, result }
+    }
+}
+
+/// Serializes `frame` into a postcard payload bounded by [`MAX_FRAME_BYTES`].
+pub fn encode_frame(frame: &WireFrame) -> Result<Vec<u8>, WireError> {
+    let payload = postcard::to_stdvec(frame).map_err(|e| WireError::Codec(e.to_string()))?;
+    if payload.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge { len: payload.len() });
+    }
+    Ok(payload)
+}
+
+/// Decodes a postcard payload bounded by [`MAX_FRAME_BYTES`] and validates protocol version.
+pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, WireError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge { len: bytes.len() });
+    }
+    let frame: WireFrame =
+        postcard::from_bytes(bytes).map_err(|e| WireError::Codec(e.to_string()))?;
+    if let WireFrame::Request { version, .. } = &frame
+        && *version != PROTOCOL_VERSION
+    {
+        return Err(WireError::UnsupportedVersion(*version));
+    }
+    Ok(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::{HostPressureLevel, KernelErrorCode};
+    use crate::rpc::NodeMetrics;
+
+    #[test]
+    fn wire_frame_roundtrip_and_version_validation() {
+        let req = WireFrame::request(42, vec![], RpcCall::NodeMetrics);
+        let encoded = encode_frame(&req).unwrap();
+        let decoded = decode_frame(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let reply = WireFrame::response(
+            42,
+            Ok(RpcReply::NodeMetrics(NodeMetrics {
+                uptime_ms: 1234,
+                active_local_procs: 3,
+                disk_available_percent: Some(64),
+                disk_pressure: HostPressureLevel::Normal,
+                memory_pressure: HostPressureLevel::Normal,
+                cpu_io_pressure: HostPressureLevel::Normal,
+            })),
+        );
+        let encoded_reply = encode_frame(&reply).unwrap();
+        assert_eq!(decode_frame(&encoded_reply).unwrap(), reply);
+
+        let err_reply = WireFrame::response(43, Err(KernelError::edeadlk("wait cycle")));
+        let decoded_err = decode_frame(&encode_frame(&err_reply).unwrap()).unwrap();
+        match decoded_err {
+            WireFrame::Response {
+                id: 43,
+                result: Err(err),
+            } => assert_eq!(err.code, KernelErrorCode::Edeadlk),
+            other => panic!("unexpected frame: {other:?}"),
+        }
+
+        // Bad version rejected
+        let bad = WireFrame::Request {
+            version: 99,
+            id: 1,
+            grant_chain: vec![],
+            call: RpcCall::NodeInfo,
+        };
+        let raw = postcard::to_stdvec(&bad).unwrap();
+        assert!(matches!(
+            decode_frame(&raw),
+            Err(WireError::UnsupportedVersion(99))
+        ));
+    }
+}

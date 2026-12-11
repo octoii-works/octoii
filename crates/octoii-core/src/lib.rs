@@ -1,33 +1,20 @@
-//! Octoii product state, agent execution, and provider contracts.
+//! Octoii Ring 0 pure microkernel domain primitives (RFC-0002).
 
-mod canonical;
-pub mod declarations;
-pub mod driver;
-pub mod entry;
-pub mod gate;
-mod host_contact;
-mod ids;
-pub mod kernel;
-pub mod mailbox;
-pub mod preferences;
-pub mod proc;
-mod remote;
+#![forbid(unsafe_code)]
+
+pub mod access;
+pub mod ids;
 pub mod ring0;
-pub mod schedule;
 pub mod secrets;
-pub mod session;
 pub mod terminal;
-pub mod verify;
 
-pub use driver::*;
-pub use entry::*;
-pub use gate::*;
-pub use host_contact::{EndpointCandidate, HostContact, HostContactError, HostProfile};
-pub use ids::{HostId, ProcId, SessionId, WorkspaceId};
-pub use kernel::*;
-pub use mailbox::*;
-pub use proc::*;
-pub use session::*;
-pub use terminal::*;
-
-pub use preferences::{Preferences, SecurityPreferences};
+pub use access::AccessMode;
+pub use ids::{HostId, ProcId, ProcInstance, SessionId};
+pub use ring0::{
+    ActorId, BlockedKind, Caps, ExitReason, FsScope, GrantBudget, GrantClaims, GrantId, GrantScope,
+    HostPressureLevel, KernelError, KernelErrorCode, MountMode, NetScope, ParentExitPolicy,
+    PressureAction, PressureResource, ProcActivity, ProcIo, ProcResourceUsage, RevocationTable,
+    Ring0Session, SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot,
+    VerifiedMount, WaitGraph, decide_pressure_action, verify_grant_chain,
+};
+pub use terminal::{PtySize, TerminalAttachmentId, TerminalKey, TerminalRole};
