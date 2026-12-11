@@ -4,17 +4,33 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const tunnel_lib_dir = b.option(
-        []const u8,
-        "tunnel-lib-dir",
-        "Path to directory containing liboctoii_tunnel_ffi.{a,dylib}",
-    ) orelse "/Users/devxiyang/code/octoii-works/octoii-tunnel/target/release";
+    const tunnel_lib_dir = resolveLibDir(
+        b,
+        b.option(
+            []const u8,
+            "tunnel-lib-dir",
+            "Path to directory containing liboctoii_tunnel_ffi.{a,dylib} (env: OCTOII_TUNNEL_LIB_DIR)",
+        ),
+        "OCTOII_TUNNEL_LIB_DIR",
+        &.{
+            "../octoii-tunnel/target/release",
+            "../../octoii-works/octoii-tunnel/target/release",
+        },
+    );
 
-    const siphon_lib_dir = b.option(
-        []const u8,
-        "siphon-lib-dir",
-        "Path to directory containing libsiphon.{a,dylib}",
-    ) orelse "/Users/devxiyang/code/devxiyang/siphon/target/release";
+    const siphon_lib_dir = resolveLibDir(
+        b,
+        b.option(
+            []const u8,
+            "siphon-lib-dir",
+            "Path to directory containing libsiphon.{a,dylib} (env: OCTOII_SIPHON_LIB_DIR)",
+        ),
+        "OCTOII_SIPHON_LIB_DIR",
+        &.{
+            "../siphon/target/release",
+            "../../octoii-works/siphon/target/release",
+        },
+    );
 
     const ghostty_dep = b.dependency("ghostty", .{
         .target = target,
@@ -175,6 +191,27 @@ fn linkTunnelFfi(
         mod.linkSystemLibrary("iphlpapi", .{});
         mod.linkSystemLibrary("crypt32", .{});
     }
+}
+
+fn resolveLibDir(
+    b: *std.Build,
+    cli_opt: ?[]const u8,
+    env_key: []const u8,
+    relative_candidates: []const []const u8,
+) []const u8 {
+    if (cli_opt) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    if (b.graph.environ_map.get(env_key)) |dir| {
+        if (dir.len > 0) return dir;
+    }
+    const cwd = std.Io.Dir.cwd();
+    for (relative_candidates) |candidate| {
+        if (cwd.realPathFileAlloc(b.graph.io, candidate, b.allocator)) |abs_path| {
+            return abs_path;
+        } else |_| {}
+    }
+    return relative_candidates[0];
 }
 
 fn linkSiphonFfi(
