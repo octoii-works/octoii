@@ -13,11 +13,19 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["server"] }
 hyper-util.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 url.workspace = true
+webpki-roots.workspace = true
 zeroize = { workspace = true, features = ["derive"] }
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true

@@ -193,12 +193,14 @@ impl KernelRuntime {
         Arc::clone(&self.vault)
     }
 
-    /// Starts a loopback-only `127.0.0.1:0` `vault.proxy` bound to this daemon's `DaemonSecretVault`.
+    /// Starts a loopback-only `127.0.0.1:0` `vault.proxy` bound to this daemon's `DaemonSecretVault`,
+    /// automatically honoring host `HTTPS_PROXY` / `ALL_PROXY` egress configuration when set.
     pub async fn bind_vault_proxy(&self) -> std::io::Result<VaultProxyServer> {
+        let forwarder = HyperHttpForwarder::from_env().unwrap_or_default();
         VaultProxyServer::bind(
             Arc::clone(&self.vault),
             Arc::new(SystemHostResolver),
-            Arc::new(HyperHttpForwarder),
+            Arc::new(forwarder),
         )
         .await
     }

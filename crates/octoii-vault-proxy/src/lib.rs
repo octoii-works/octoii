@@ -2,10 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod egress;
 pub mod policy;
 pub mod redact;
 pub mod server;
 pub mod ssrf;
+pub mod tls;
+
+pub use tls::build_tls_client_config;
 
 use http::StatusCode;
 use thiserror::Error;

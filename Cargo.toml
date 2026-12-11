@@ -63,7 +63,11 @@ lz4_flex = "0.14"
 nix = "0.31"
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 rand = "0.10"
+rcgen = "0.14"
 regex = "1.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_bytes = "0.11"
 serde_json = "1.0"
@@ -72,10 +76,12 @@ subtle = "2.6"
 tempfile = "3"
 thiserror = "2.0"
 tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uniffi = { version = "0.33", features = ["tokio"] }
 url = "2"
+webpki-roots = "1"
 zeroize = "1"
 
 [workspace.lints.rust]

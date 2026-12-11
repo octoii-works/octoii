@@ -14,7 +14,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
@@ -23,6 +23,8 @@ use crate::policy::{validate_target_url, SecretBinding, ValidatedTarget};
 use crate::redact::StreamingRedactor;
 use crate::ssrf::validate_resolved_addrs;
 use crate::ProxyError;
+
+pub use crate::egress::HyperHttpForwarder;
 
 pub const HEADER_PROXY_TOKEN: &str = "x-octoii-proxy-token";
 pub const HEADER_SECRET_REF: &str = "x-octoii-secret-ref";
@@ -71,41 +73,6 @@ pub trait UpstreamForwarder: Send + Sync {
         resolved_addr: SocketAddr,
         req: Request<ProxyBoxBody>,
     ) -> ForwardFuture<'a>;
-}
-
-/// Direct `hyper` HTTP/1 forwarder that connects to the already-validated `SocketAddr`
-/// and never follows `3xx` redirects.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct HyperHttpForwarder;
-
-impl UpstreamForwarder for HyperHttpForwarder {
-    fn forward<'a>(
-        &'a self,
-        _target: &'a ValidatedTarget,
-        resolved_addr: SocketAddr,
-        req: Request<ProxyBoxBody>,
-    ) -> ForwardFuture<'a> {
-        Box::pin(async move {
-            let stream = TcpStream::connect(resolved_addr)
-                .await
-                .map_err(|e| ProxyError::UpstreamFailed(e.to_string()))?;
-            let io = TokioIo::new(stream);
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|e| ProxyError::UpstreamFailed(e.to_string()))?;
-
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| ProxyError::UpstreamFailed(e.to_string()))?;
-            let (parts, body) = resp.into_parts();
-            Ok(Response::from_parts(parts, body.boxed()))
-        })
-    }
 }
 
 /// Running loopback `vault.proxy` HTTP server handle.
@@ -417,6 +384,7 @@ mod tests {
     use std::sync::Mutex;
 
     use http_body_util::Empty;
+    use tokio::net::TcpStream;
 
     struct StaticVault {
         token: String,
@@ -590,7 +558,7 @@ mod tests {
         map.insert("local-llm.internal".to_string(), vec![upstream_addr]);
         let resolver = Arc::new(MapResolver { map });
 
-        let proxy = VaultProxyServer::bind(vault, resolver, Arc::new(HyperHttpForwarder))
+        let proxy = VaultProxyServer::bind(vault, resolver, Arc::new(HyperHttpForwarder::default()))
             .await
             .unwrap();
         assert_eq!(proxy.local_addr().ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
@@ -687,7 +655,7 @@ mod tests {
         map.insert("redir.internal".to_string(), vec![redirect_addr]);
         let resolver = Arc::new(MapResolver { map });
 
-        let proxy = VaultProxyServer::bind(vault, resolver, Arc::new(HyperHttpForwarder))
+        let proxy = VaultProxyServer::bind(vault, resolver, Arc::new(HyperHttpForwarder::default()))
             .await
             .unwrap();
 
@@ -735,5 +703,856 @@ mod tests {
         proxy.shutdown().await;
         redirect_handle.abort();
         attacker_handle.abort();
+    }
+
+    fn sse_echo_response(secret: &str) -> Response<ProxyBoxBody> {
+        let secret_val = secret.to_string();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, hyper::Error>>(4);
+        tokio::spawn(async move {
+            let mid = secret_val.len() / 2;
+            let part1 = format!("data: echo={}", &secret_val[..mid]);
+            let part2 = format!("{}\n\n", &secret_val[mid..]);
+            let _ = tx.send(Ok(Frame::data(Bytes::from(part1)))).await;
+            let _ = tx.send(Ok(Frame::data(Bytes::from(part2)))).await;
+        });
+
+        struct ChannelBody {
+            rx: tokio::sync::mpsc::Receiver<Result<Frame<Bytes>, hyper::Error>>,
+        }
+        impl Body for ChannelBody {
+            type Data = Bytes;
+            type Error = hyper::Error;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                self.rx.poll_recv(cx)
+            }
+        }
+
+        Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/event-stream")
+            .header("x-upstream-echo", format!("leaked={secret}"))
+            .body(ChannelBody { rx }.boxed())
+            .unwrap()
+    }
+
+    fn generate_test_ca() -> rcgen::CertifiedIssuer<'static, rcgen::KeyPair> {
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap()
+    }
+
+    fn sign_test_leaf(
+        ca_issuer: &rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+        san_hosts: &[&str],
+    ) -> (
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ) {
+        let sans: Vec<String> = san_hosts.iter().map(|s| (*s).to_string()).collect();
+        let mut leaf_params = rcgen::CertificateParams::new(sans).unwrap();
+        leaf_params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, ca_issuer).unwrap();
+        let leaf_der = leaf_cert.der().clone();
+        let leaf_key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+            rustls_pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        );
+
+        (vec![leaf_der, ca_issuer.der().clone()], leaf_key_der)
+    }
+
+    fn generate_test_ca_and_leaf(
+        san_hosts: &[&str],
+    ) -> (
+        rustls_pki_types::CertificateDer<'static>,
+        Vec<rustls_pki_types::CertificateDer<'static>>,
+        rustls_pki_types::PrivateKeyDer<'static>,
+    ) {
+        let ca_issuer = generate_test_ca();
+        let (chain, key) = sign_test_leaf(&ca_issuer, san_hosts);
+        (ca_issuer.der().clone(), chain, key)
+    }
+
+    fn build_test_tls_acceptor(
+        cert_chain: Vec<rustls_pki_types::CertificateDer<'static>>,
+        key: rustls_pki_types::PrivateKeyDer<'static>,
+    ) -> tokio_rustls::TlsAcceptor {
+        let provider = crate::tls::ring_crypto_provider();
+        let mut server_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key)
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg))
+    }
+
+    async fn spawn_mock_https_upstream<F, Fut>(
+        acceptor: tokio_rustls::TlsAcceptor,
+        handler: F,
+    ) -> (SocketAddr, JoinHandle<()>)
+    where
+        F: Fn(Request<Incoming>, Option<String>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response<ProxyBoxBody>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let Ok(tls_stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let sni = tls_stream.get_ref().1.server_name().map(str::to_string);
+                    let io = TokioIo::new(tls_stream);
+                    let svc = service_fn(move |req| {
+                        let handler = Arc::clone(&handler);
+                        let sni = sni.clone();
+                        async move { Ok::<_, std::convert::Infallible>(handler(req, sni).await) }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn spawn_mock_http_connect_proxy(
+        backend_addr: SocketAddr,
+        expected_auth: Option<String>,
+        tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+        force_status: Option<&'static str>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured_clone);
+                let expected_auth = expected_auth.clone();
+                let tls_acceptor = tls_acceptor.clone();
+                tokio::spawn(async move {
+                    let mut stream: crate::egress::BoxedStream = match tls_acceptor {
+                        Some(acc) => {
+                            let Ok(tls) = acc.accept(tcp).await else {
+                                return;
+                            };
+                            Box::new(tls)
+                        }
+                        None => Box::new(tcp),
+                    };
+
+                    let mut raw = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !raw.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = stream.read(&mut byte).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        raw.push(byte[0]);
+                    }
+                    let req_text = String::from_utf8_lossy(&raw).to_string();
+                    captured.lock().unwrap().push(req_text.clone());
+
+                    if let Some(status) = force_status {
+                        let _ = stream
+                            .write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes())
+                            .await;
+                        let _ = stream.flush().await;
+                        return;
+                    }
+
+                    if let Some(expected) = expected_auth {
+                        let authorized = req_text.lines().any(|line| {
+                            line.split_once(':').is_some_and(|(name, val)| {
+                                name.trim().eq_ignore_ascii_case("proxy-authorization")
+                                    && val.trim() == expected
+                            })
+                        });
+                        if !authorized {
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n")
+                                .await;
+                            let _ = stream.flush().await;
+                            return;
+                        }
+                    }
+
+                    let Ok(mut backend) = TcpStream::connect(backend_addr).await else {
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        let _ = stream.flush().await;
+                        return;
+                    };
+
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = stream.flush().await;
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut backend).await;
+                });
+            }
+        });
+
+        (addr, captured, handle)
+    }
+
+    async fn spawn_mock_socks5h_proxy(
+        backend_addr: SocketAddr,
+        expected_creds: Option<(String, String)>,
+        force_rep: Option<u8>,
+    ) -> (SocketAddr, Arc<Mutex<Vec<(u8, String, u16)>>>, JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = Arc::clone(&captured);
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    break;
+                };
+                let captured = Arc::clone(&captured_clone);
+                let expected_creds = expected_creds.clone();
+                tokio::spawn(async move {
+                    let mut head = [0u8; 2];
+                    if client.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+
+                    if let Some((exp_u, exp_p)) = expected_creds {
+                        if !methods.contains(&0x02) {
+                            let _ = client.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x02]).await;
+
+                        let mut auth_head = [0u8; 2];
+                        if client.read_exact(&mut auth_head).await.is_err() || auth_head[0] != 0x01
+                        {
+                            return;
+                        }
+                        let mut uname = vec![0u8; auth_head[1] as usize];
+                        if client.read_exact(&mut uname).await.is_err() {
+                            return;
+                        }
+                        let mut plen = [0u8; 1];
+                        if client.read_exact(&mut plen).await.is_err() {
+                            return;
+                        }
+                        let mut passwd = vec![0u8; plen[0] as usize];
+                        if client.read_exact(&mut passwd).await.is_err() {
+                            return;
+                        }
+                        if uname != exp_u.as_bytes() || passwd != exp_p.as_bytes() {
+                            let _ = client.write_all(&[0x01, 0x01]).await;
+                            return;
+                        }
+                        let _ = client.write_all(&[0x01, 0x00]).await;
+                    } else {
+                        if !methods.contains(&0x00) {
+                            let _ = client.write_all(&[0x05, 0xFF]).await;
+                            return;
+                        }
+                        let _ = client.write_all(&[0x05, 0x00]).await;
+                    }
+
+                    let mut req_head = [0u8; 4];
+                    if client.read_exact(&mut req_head).await.is_err()
+                        || req_head[0] != 0x05
+                        || req_head[1] != 0x01
+                    {
+                        return;
+                    }
+                    let atyp = req_head[3];
+                    let host = match atyp {
+                        0x03 => {
+                            let mut dlen = [0u8; 1];
+                            if client.read_exact(&mut dlen).await.is_err() {
+                                return;
+                            }
+                            let mut domain = vec![0u8; dlen[0] as usize];
+                            if client.read_exact(&mut domain).await.is_err() {
+                                return;
+                            }
+                            String::from_utf8_lossy(&domain).to_string()
+                        }
+                        0x01 => {
+                            let mut ip = [0u8; 4];
+                            if client.read_exact(&mut ip).await.is_err() {
+                                return;
+                            }
+                            Ipv4Addr::from(ip).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut port_buf = [0u8; 2];
+                    if client.read_exact(&mut port_buf).await.is_err() {
+                        return;
+                    }
+                    let port = u16::from_be_bytes(port_buf);
+                    captured.lock().unwrap().push((atyp, host, port));
+
+                    if let Some(rep) = force_rep {
+                        let _ = client
+                            .write_all(&[0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    }
+
+                    let Ok(mut backend) = TcpStream::connect(backend_addr).await else {
+                        let _ = client
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    };
+
+                    let _ = client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut backend).await;
+                });
+            }
+        });
+
+        (addr, captured, handle)
+    }
+
+    #[tokio::test]
+    async fn https_direct_end_to_end_injects_secret_verifies_tls_and_redacts_stream() {
+        let secret = "sk-octoii-tls-direct-887766".to_string();
+        let trusted_issuer = generate_test_ca();
+        let trusted_ca = trusted_issuer.der().clone();
+        let (trusted_chain, trusted_key) = sign_test_leaf(&trusted_issuer, &["api.trusted.test"]);
+        let (_untrusted_ca, untrusted_chain, untrusted_key) =
+            generate_test_ca_and_leaf(&["api.forged.test"]);
+        // Signed by the trusted CA, but issued for a mismatched SAN hostname.
+        let (wrong_host_chain, wrong_host_key) =
+            sign_test_leaf(&trusted_issuer, &["other.wrong.test"]);
+
+        let captured = Arc::new(Mutex::new(None::<(http::HeaderMap, Option<String>)>));
+        let captured_clone = Arc::clone(&captured);
+        let secret_clone = secret.clone();
+
+        let (trusted_addr, trusted_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(trusted_chain, trusted_key),
+            move |req, sni| {
+                let captured = Arc::clone(&captured_clone);
+                let secret_val = secret_clone.clone();
+                async move {
+                    *captured.lock().unwrap() = Some((req.headers().clone(), sni));
+                    sse_echo_response(&secret_val)
+                }
+            },
+        )
+        .await;
+
+        let (forged_addr, forged_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(untrusted_chain, untrusted_key),
+            |_req, _sni| async move { Response::new(text_body("should never reach")) },
+        )
+        .await;
+
+        let (wrong_host_addr, wrong_host_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(wrong_host_chain, wrong_host_key),
+            |_req, _sni| async move { Response::new(text_body("should never reach")) },
+        )
+        .await;
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "tls-svc".to_string(),
+            (
+                SecretBinding {
+                    secret_ref: "tls-svc".to_string(),
+                    allowed_hosts: vec![
+                        "api.trusted.test".to_string(),
+                        "api.forged.test".to_string(),
+                        "api.wronghost.test".to_string(),
+                    ],
+                    header_name: "authorization".to_string(),
+                    value_prefix: "Bearer ".to_string(),
+                    allow_private: true,
+                },
+                secret.clone(),
+            ),
+        );
+        let vault = Arc::new(StaticVault {
+            token: "caller-tok".to_string(),
+            entries,
+        });
+
+        let mut map = HashMap::new();
+        map.insert("api.trusted.test".to_string(), vec![trusted_addr]);
+        map.insert("api.forged.test".to_string(), vec![forged_addr]);
+        map.insert("api.wronghost.test".to_string(), vec![wrong_host_addr]);
+        let resolver = Arc::new(MapResolver { map });
+
+        let tls_cfg = crate::tls::build_tls_client_config(&[trusted_ca]).unwrap();
+        let forwarder = Arc::new(HyperHttpForwarder::with_tls_config(
+            crate::policy::UpstreamProxy::Direct,
+            tls_cfg,
+        ));
+
+        let proxy = VaultProxyServer::bind(Arc::clone(&vault), Arc::clone(&resolver), forwarder)
+            .await
+            .unwrap();
+
+        // 1. Valid trusted HTTPS server passes TLS/SNI verification, injects secret, redacts echo.
+        let target_url = format!("https://api.trusted.test:{}/v1/chat", trusted_addr.port());
+        let (status, headers, body) =
+            send_proxy_request(proxy.local_addr(), "caller-tok", "tls-svc", &target_url).await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(body).unwrap(), "data: echo=[REDACTED]\n\n");
+        assert_eq!(
+            headers.get("x-upstream-echo").unwrap().to_str().unwrap(),
+            "leaked=[REDACTED]"
+        );
+
+        let (upstream_headers, observed_sni) = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(observed_sni.as_deref(), Some("api.trusted.test"));
+        assert_eq!(
+            upstream_headers.get("authorization").unwrap().to_str().unwrap(),
+            format!("Bearer {secret}")
+        );
+        assert!(upstream_headers.get(HEADER_PROXY_TOKEN).is_none());
+        assert!(upstream_headers.get(HEADER_SECRET_REF).is_none());
+        assert!(upstream_headers.get(HEADER_TARGET_URL).is_none());
+
+        // 2. Untrusted/forged certificate is rejected at TLS verification -> 502 Bad Gateway.
+        let forged_url = format!("https://api.forged.test:{}/v1/chat", forged_addr.port());
+        let (forged_status, _, _) =
+            send_proxy_request(proxy.local_addr(), "caller-tok", "tls-svc", &forged_url).await;
+        assert_eq!(forged_status, StatusCode::BAD_GATEWAY);
+
+        // 3. Wrong SAN hostname (even if signed by an untrusted or mismatched cert) is rejected -> 502.
+        let wrong_url = format!(
+            "https://api.wronghost.test:{}/v1/chat",
+            wrong_host_addr.port()
+        );
+        let (wrong_status, _, _) =
+            send_proxy_request(proxy.local_addr(), "caller-tok", "tls-svc", &wrong_url).await;
+        assert_eq!(wrong_status, StatusCode::BAD_GATEWAY);
+
+        proxy.shutdown().await;
+
+        // 4. Default forwarder (without test CA extra_root) also rejects self-signed test CA.
+        let default_proxy =
+            VaultProxyServer::bind(vault, resolver, Arc::new(HyperHttpForwarder::default()))
+                .await
+                .unwrap();
+        let (default_status, _, _) = send_proxy_request(
+            default_proxy.local_addr(),
+            "caller-tok",
+            "tls-svc",
+            &target_url,
+        )
+        .await;
+        assert_eq!(default_status, StatusCode::BAD_GATEWAY);
+        default_proxy.shutdown().await;
+
+        trusted_handle.abort();
+        forged_handle.abort();
+        wrong_host_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn https_via_http_connect_tunnel_separates_proxy_auth_from_origin_secret() {
+        use base64::Engine as _;
+
+        let secret = "sk-octoii-connect-secret-554433".to_string();
+        let (origin_ca, origin_chain, origin_key) =
+            generate_test_ca_and_leaf(&["api.origin.test"]);
+
+        let captured_origin = Arc::new(Mutex::new(None::<(http::HeaderMap, Option<String>)>));
+        let captured_origin_clone = Arc::clone(&captured_origin);
+        let secret_clone = secret.clone();
+
+        let (backend_addr, backend_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(origin_chain, origin_key),
+            move |req, sni| {
+                let captured = Arc::clone(&captured_origin_clone);
+                let secret_val = secret_clone.clone();
+                async move {
+                    *captured.lock().unwrap() = Some((req.headers().clone(), sni));
+                    sse_echo_response(&secret_val)
+                }
+            },
+        )
+        .await;
+
+        let expected_proxy_auth = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode("proxyuser:proxypass")
+        );
+        let (connect_addr, captured_connects, connect_handle) =
+            spawn_mock_http_connect_proxy(backend_addr, Some(expected_proxy_auth), None, None)
+                .await;
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "origin-svc".to_string(),
+            (
+                SecretBinding {
+                    secret_ref: "origin-svc".to_string(),
+                    allowed_hosts: vec![
+                        "api.origin.test".to_string(),
+                        "api.ssrf-trap.test".to_string(),
+                    ],
+                    header_name: "authorization".to_string(),
+                    value_prefix: "Bearer ".to_string(),
+                    allow_private: false,
+                },
+                secret.clone(),
+            ),
+        );
+        let vault = Arc::new(StaticVault {
+            token: "caller-tok".to_string(),
+            entries,
+        });
+
+        let mut map = HashMap::new();
+        // Public resolved IP passes SSRF check; CONNECT proxy routes to local TLS backend.
+        map.insert(
+            "api.origin.test".to_string(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)), 8443)],
+        );
+        map.insert(
+            "api.ssrf-trap.test".to_string(),
+            vec!["169.254.169.254:443".parse().unwrap()],
+        );
+        let resolver = Arc::new(MapResolver { map });
+
+        let proxy_url = format!("http://proxyuser:proxypass@127.0.0.1:{}", connect_addr.port());
+        let upstream_proxy = crate::policy::UpstreamProxy::parse(Some(&proxy_url)).unwrap();
+        let tls_cfg = crate::tls::build_tls_client_config(&[origin_ca]).unwrap();
+        let forwarder = Arc::new(HyperHttpForwarder::with_tls_config(upstream_proxy, tls_cfg));
+
+        let proxy = VaultProxyServer::bind(vault, resolver, forwarder)
+            .await
+            .unwrap();
+
+        // 1. SSRF metadata target must be blocked with 403 BEFORE touching the CONNECT proxy.
+        let (ssrf_status, _, _) = send_proxy_request(
+            proxy.local_addr(),
+            "caller-tok",
+            "origin-svc",
+            "https://api.ssrf-trap.test/latest/meta-data/",
+        )
+        .await;
+        assert_eq!(ssrf_status, StatusCode::FORBIDDEN);
+        assert!(captured_connects.lock().unwrap().is_empty());
+
+        // 2. End-to-end HTTPS through CONNECT tunnel.
+        let (status, headers, body) = send_proxy_request(
+            proxy.local_addr(),
+            "caller-tok",
+            "origin-svc",
+            "https://api.origin.test:8443/v1/responses",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(body).unwrap(), "data: echo=[REDACTED]\n\n");
+        assert_eq!(
+            headers.get("x-upstream-echo").unwrap().to_str().unwrap(),
+            "leaked=[REDACTED]"
+        );
+
+        // Verify strict separation between CONNECT proxy and origin server.
+        let connect_reqs = captured_connects.lock().unwrap().clone();
+        assert_eq!(connect_reqs.len(), 1);
+        let raw_connect = &connect_reqs[0];
+        assert!(raw_connect.starts_with("CONNECT api.origin.test:8443 HTTP/1.1\r\n"));
+        assert!(raw_connect.contains("Host: api.origin.test:8443\r\n"));
+        assert!(raw_connect.contains("Proxy-Authorization: Basic "));
+        assert!(!raw_connect.contains(&secret));
+        assert!(!raw_connect.to_ascii_lowercase().contains("\nauthorization:"));
+        assert!(!raw_connect.to_ascii_lowercase().contains("x-octoii-"));
+
+        let (origin_headers, origin_sni) = captured_origin.lock().unwrap().clone().unwrap();
+        assert_eq!(origin_sni.as_deref(), Some("api.origin.test"));
+        assert_eq!(
+            origin_headers.get("authorization").unwrap().to_str().unwrap(),
+            format!("Bearer {secret}")
+        );
+        assert!(origin_headers.get(http::header::PROXY_AUTHORIZATION).is_none());
+        assert!(origin_headers.get(HEADER_PROXY_TOKEN).is_none());
+        assert!(origin_headers.get(HEADER_SECRET_REF).is_none());
+        assert!(origin_headers.get(HEADER_TARGET_URL).is_none());
+
+        proxy.shutdown().await;
+        connect_handle.abort();
+        backend_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn https_proxy_connect_tls_in_tls_and_rejects_non_200() {
+        let secret = "sk-octoii-tls-proxy-secret-221100".to_string();
+        let (origin_ca, origin_chain, origin_key) =
+            generate_test_ca_and_leaf(&["api.inner.test"]);
+        let (ip_proxy_ca, ip_proxy_chain, ip_proxy_key) =
+            generate_test_ca_and_leaf(&["127.0.0.1"]);
+
+        let secret_clone = secret.clone();
+        let (backend_addr, backend_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(origin_chain, origin_key),
+            move |_req, sni| {
+                let secret_val = secret_clone.clone();
+                async move {
+                    assert_eq!(sni.as_deref(), Some("api.inner.test"));
+                    sse_echo_response(&secret_val)
+                }
+            },
+        )
+        .await;
+
+        let (tls_proxy_addr, captured_ok, tls_proxy_handle) = spawn_mock_http_connect_proxy(
+            backend_addr,
+            None,
+            Some(build_test_tls_acceptor(ip_proxy_chain, ip_proxy_key)),
+            None,
+        )
+        .await;
+        let (reject_proxy_addr, _, reject_proxy_handle) = spawn_mock_http_connect_proxy(
+            backend_addr,
+            None,
+            None,
+            Some("407 Proxy Authentication Required"),
+        )
+        .await;
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "inner-svc".to_string(),
+            (
+                SecretBinding {
+                    secret_ref: "inner-svc".to_string(),
+                    allowed_hosts: vec!["api.inner.test".to_string()],
+                    header_name: "authorization".to_string(),
+                    value_prefix: "Bearer ".to_string(),
+                    allow_private: false,
+                },
+                secret,
+            ),
+        );
+        let vault = Arc::new(StaticVault {
+            token: "caller-tok".to_string(),
+            entries,
+        });
+
+        let mut map = HashMap::new();
+        map.insert(
+            "api.inner.test".to_string(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443)],
+        );
+        let resolver = Arc::new(MapResolver { map });
+        let tls_cfg = crate::tls::build_tls_client_config(&[origin_ca, ip_proxy_ca]).unwrap();
+        let https_proxy_url = format!("https://127.0.0.1:{}", tls_proxy_addr.port());
+        let forwarder = Arc::new(HyperHttpForwarder::with_tls_config(
+            crate::policy::UpstreamProxy::parse(Some(&https_proxy_url)).unwrap(),
+            tls_cfg.clone(),
+        ));
+        let proxy = VaultProxyServer::bind(Arc::clone(&vault), Arc::clone(&resolver), forwarder)
+            .await
+            .unwrap();
+
+        let (status, _, body) = send_proxy_request(
+            proxy.local_addr(),
+            "caller-tok",
+            "inner-svc",
+            "https://api.inner.test/v1/chat",
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(body).unwrap(), "data: echo=[REDACTED]\n\n");
+        assert_eq!(captured_ok.lock().unwrap().len(), 1);
+        proxy.shutdown().await;
+
+        // Non-200 CONNECT response is rejected cleanly with 502.
+        let bad_proxy_url = format!("http://127.0.0.1:{}", reject_proxy_addr.port());
+        let reject_forwarder = Arc::new(HyperHttpForwarder::with_tls_config(
+            crate::policy::UpstreamProxy::parse(Some(&bad_proxy_url)).unwrap(),
+            tls_cfg,
+        ));
+        let reject_proxy = VaultProxyServer::bind(vault, resolver, reject_forwarder)
+            .await
+            .unwrap();
+        let (err_status, _, _) = send_proxy_request(
+            reject_proxy.local_addr(),
+            "caller-tok",
+            "inner-svc",
+            "https://api.inner.test/v1/chat",
+        )
+        .await;
+        assert_eq!(err_status, StatusCode::BAD_GATEWAY);
+        reject_proxy.shutdown().await;
+
+        tls_proxy_handle.abort();
+        reject_proxy_handle.abort();
+        backend_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn https_via_socks5h_tunnel_establishes_end_to_end_tls() {
+        let secret = "sk-octoii-socks5h-secret-112233".to_string();
+        let (origin_ca, origin_chain, origin_key) =
+            generate_test_ca_and_leaf(&["api.socks-origin.test"]);
+
+        let captured_origin = Arc::new(Mutex::new(None::<(http::HeaderMap, Option<String>)>));
+        let captured_origin_clone = Arc::clone(&captured_origin);
+        let secret_clone = secret.clone();
+
+        let (backend_addr, backend_handle) = spawn_mock_https_upstream(
+            build_test_tls_acceptor(origin_chain, origin_key),
+            move |req, sni| {
+                let captured = Arc::clone(&captured_origin_clone);
+                let secret_val = secret_clone.clone();
+                async move {
+                    *captured.lock().unwrap() = Some((req.headers().clone(), sni));
+                    sse_echo_response(&secret_val)
+                }
+            },
+        )
+        .await;
+
+        let (socks_addr, captured_socks, socks_handle) = spawn_mock_socks5h_proxy(
+            backend_addr,
+            Some(("socksuser".to_string(), "sockspass".to_string())),
+            None,
+        )
+        .await;
+
+        let mut entries = HashMap::new();
+        entries.insert(
+            "socks-svc".to_string(),
+            (
+                SecretBinding {
+                    secret_ref: "socks-svc".to_string(),
+                    allowed_hosts: vec!["api.socks-origin.test".to_string()],
+                    header_name: "authorization".to_string(),
+                    value_prefix: "Bearer ".to_string(),
+                    allow_private: false,
+                },
+                secret.clone(),
+            ),
+        );
+        let vault = Arc::new(StaticVault {
+            token: "caller-tok".to_string(),
+            entries,
+        });
+
+        let mut map = HashMap::new();
+        map.insert(
+            "api.socks-origin.test".to_string(),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 8443)],
+        );
+        let resolver = Arc::new(MapResolver { map });
+
+        let socks_url = format!("socks5h://socksuser:sockspass@127.0.0.1:{}", socks_addr.port());
+        let upstream_proxy = crate::policy::UpstreamProxy::parse(Some(&socks_url)).unwrap();
+        let tls_cfg = crate::tls::build_tls_client_config(&[origin_ca]).unwrap();
+        let forwarder = Arc::new(HyperHttpForwarder::with_tls_config(
+            upstream_proxy,
+            tls_cfg.clone(),
+        ));
+
+        let proxy = VaultProxyServer::bind(Arc::clone(&vault), Arc::clone(&resolver), forwarder)
+            .await
+            .unwrap();
+
+        let (status, headers, body) = send_proxy_request(
+            proxy.local_addr(),
+            "caller-tok",
+            "socks-svc",
+            "https://api.socks-origin.test:8443/v1/chat",
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(String::from_utf8(body).unwrap(), "data: echo=[REDACTED]\n\n");
+        assert_eq!(
+            headers.get("x-upstream-echo").unwrap().to_str().unwrap(),
+            "leaked=[REDACTED]"
+        );
+
+        let socks_reqs = captured_socks.lock().unwrap().clone();
+        assert_eq!(
+            socks_reqs,
+            vec![(0x03u8, "api.socks-origin.test".to_string(), 8443u16)]
+        );
+
+        let (origin_headers, origin_sni) = captured_origin.lock().unwrap().clone().unwrap();
+        assert_eq!(origin_sni.as_deref(), Some("api.socks-origin.test"));
+        assert_eq!(
+            origin_headers.get("authorization").unwrap().to_str().unwrap(),
+            format!("Bearer {secret}")
+        );
+        assert!(origin_headers.get(HEADER_PROXY_TOKEN).is_none());
+        assert!(origin_headers.get(HEADER_SECRET_REF).is_none());
+        assert!(origin_headers.get(HEADER_TARGET_URL).is_none());
+
+        proxy.shutdown().await;
+
+        // Also test no-auth SOCKS5h + error REP != 0x00 rejection.
+        let (noauth_socks_addr, captured_noauth, noauth_handle) =
+            spawn_mock_socks5h_proxy(backend_addr, None, Some(0x05)).await;
+        let noauth_url = format!("socks5h://127.0.0.1:{}", noauth_socks_addr.port());
+        let err_forwarder = Arc::new(HyperHttpForwarder::with_tls_config(
+            crate::policy::UpstreamProxy::parse(Some(&noauth_url)).unwrap(),
+            tls_cfg,
+        ));
+        let err_proxy = VaultProxyServer::bind(vault, resolver, err_forwarder)
+            .await
+            .unwrap();
+        let (err_status, _, _) = send_proxy_request(
+            err_proxy.local_addr(),
+            "caller-tok",
+            "socks-svc",
+            "https://api.socks-origin.test:8443/v1/chat",
+        )
+        .await;
+        assert_eq!(err_status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            captured_noauth.lock().unwrap().as_slice(),
+            &[(0x03u8, "api.socks-origin.test".to_string(), 8443u16)]
+        );
+        err_proxy.shutdown().await;
+
+        noauth_handle.abort();
+        socks_handle.abort();
+        backend_handle.abort();
     }
 }
