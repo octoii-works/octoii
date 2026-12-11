@@ -81,6 +81,22 @@ pub const AttachmentOscEvent = struct {
     }
 };
 
+pub const AttachmentExitEvent = struct {
+    instance: core.ProcInstance,
+    code: ?i32,
+    reason: core.ExitReason,
+};
+
+pub const PushBatch = struct {
+    arena: std.heap.ArenaAllocator,
+    frames: []protocol.WireFrame,
+
+    pub fn deinit(self: *PushBatch) void {
+        self.arena.deinit();
+        self.* = undefined;
+    }
+};
+
 pub const Microkernel = struct {
     const ProcBackend = union(enum) {
         pty: *pty_mod.PtyProc,
@@ -100,11 +116,14 @@ pub const Microkernel = struct {
         backend: ProcBackend,
         size_owner: core.SizeOwnerQueue,
         exited: bool = false,
+        stopping: bool = false,
         exited_ms: ?u64 = null,
         exit_code: ?i32 = null,
         exit_reason: ?core.ExitReason = null,
         activity: core.ProcActivity = .idle,
         activity_summary: ?[]u8 = null,
+        focused: bool = false,
+        paused: bool = false,
 
         fn retain(self: *ProcEntry) void {
             _ = self.refcount.fetchAdd(1, .monotonic);
@@ -132,12 +151,16 @@ pub const Microkernel = struct {
         outputs: std.ArrayList(AttachmentOutputFrame) = .empty,
         osc_events: std.ArrayList(AttachmentOscEvent) = .empty,
         osc_seq: u64 = 0,
+        size_owners: std.ArrayList(core.SizeOwnerSnapshot) = .empty,
+        exit_events: std.ArrayList(AttachmentExitEvent) = .empty,
 
         fn deinit(self: *AttachmentEntry, gpa: std.mem.Allocator) void {
             for (self.outputs.items) |*o| o.deinit(gpa);
             self.outputs.deinit(gpa);
             for (self.osc_events.items) |*e| e.deinit(gpa);
             self.osc_events.deinit(gpa);
+            self.size_owners.deinit(gpa);
+            self.exit_events.deinit(gpa);
         }
     };
 
@@ -282,6 +305,12 @@ pub const Microkernel = struct {
     tunnel_rtt_ms: ?u32 = null,
     sync_peers: std.ArrayList(protocol.PeerSyncState) = .empty,
 
+    stream_cond: std.Io.Condition = .init,
+    stream_epoch: u64 = 0,
+    shutting_down: std.atomic.Value(bool) = .init(false),
+    last_pressure: [3]core.PressureLevel = .{ .normal, .normal, .normal },
+    non_critical_writes_paused: bool = false,
+
     pub fn init(io: std.Io, gpa: std.mem.Allocator, cfg: MicrokernelConfig) !*Microkernel {
         const self = try gpa.create(Microkernel);
         errdefer gpa.destroy(self);
@@ -392,6 +421,8 @@ pub const Microkernel = struct {
 
     pub fn deinit(self: *Microkernel) void {
         const gpa = self.gpa;
+        self.shutting_down.store(true, .release);
+        self.notifyStreamWaiters();
 
         // First stop & join all live proc threads (prevents any async callback after teardown)
         var proc_it = self.procs.valueIterator();
@@ -472,6 +503,400 @@ pub const Microkernel = struct {
         defer self.mutex.unlock(self.io);
         const auth = try self.authorizeLocked(caller, .{}, null, now_ms);
         return auth.caps;
+    }
+
+    pub fn notifyStreamWaiters(self: *Microkernel) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.signalStreamWaitersLocked();
+    }
+
+    pub fn setRevokeHook(self: *Microkernel, hook: RevokeHook) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.revoke_hook = hook;
+    }
+
+    pub fn isActorRevoked(self: *Microkernel, actor: core.ActorId) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.revocations.isActorRevoked(actor);
+    }
+
+    /// Authenticates an inbound `.hello` handshake under the kernel lock.
+    /// If `expected_subject` is provided (e.g. QUIC verified PeerId), requires a valid
+    /// delegated grant chain whose leaf subject equals `expected_subject`.
+    pub fn authenticateHello(
+        self: *Microkernel,
+        caller: CallerContext,
+        expected_subject: ?core.ActorId,
+        now_ms: u64,
+    ) kernel_error.Error!core.Caps {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (expected_subject != null and caller == .local_owner) return error.Eperm;
+        const auth = try self.authorizeLocked(caller, .{}, null, now_ms);
+        if (expected_subject) |expected| {
+            const leaf = auth.leaf orelse return error.Eperm;
+            if (!leaf.subject.eql(expected)) return error.Eperm;
+        }
+        return auth.caps;
+    }
+
+    pub fn setProcFocused(self: *Microkernel, target: core.ProcInstance, focused: bool) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const entry = self.procs.get(target.proc_id) orelse return false;
+        if (!entry.instance.eql(target)) return false;
+        entry.focused = focused;
+        return true;
+    }
+
+    /// Atomically drains pending push frames (`.terminal_output`, `.terminal_osc`,
+    /// `.terminal_size_owner`, `.terminal_exited`, `.kernel_event`) for a connection's
+    /// tracked attachments and event subscribers, waiting up to `wait_timeout_ms` when empty.
+    pub fn drainConnectionFrames(
+        self: *Microkernel,
+        gpa: std.mem.Allocator,
+        att_ids: []const core.TerminalAttachmentId,
+        sub_ids: []const core.EventSubId,
+        seen_epoch: *u64,
+        cancel_flag: *const std.atomic.Value(bool),
+        wait_timeout_ms: u64,
+    ) !PushBatch {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var frames: std.ArrayList(protocol.WireFrame) = .empty;
+
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const deadline_ms: u64 = nowAwakeMs(self.io) +| wait_timeout_ms;
+        while (!cancel_flag.load(.acquire) and !self.shutting_down.load(.acquire)) {
+            for (att_ids) |att_id| {
+                const att = self.attachments.get(att_id) orelse continue;
+
+                const out_items = try att.outputs.toOwnedSlice(self.gpa);
+                defer {
+                    for (out_items) |*o| o.deinit(self.gpa);
+                    self.gpa.free(out_items);
+                }
+                for (out_items) |o| {
+                    try frames.append(arena, .{ .terminal_output = .{
+                        .attachment_id = att_id,
+                        .seq = o.seq,
+                        .encoding = o.encoding,
+                        .payload = protocol.Bytes.init(try arena.dupe(u8, o.payload)),
+                    } });
+                }
+
+                const osc_items = try att.osc_events.toOwnedSlice(self.gpa);
+                defer {
+                    for (osc_items) |*e| e.deinit(self.gpa);
+                    self.gpa.free(osc_items);
+                }
+                for (osc_items) |e| {
+                    try frames.append(arena, .{ .terminal_osc = .{
+                        .attachment_id = att_id,
+                        .seq = e.seq,
+                        .kind = try arena.dupe(u8, e.kind),
+                        .payload_json = try arena.dupe(u8, e.payload_json),
+                    } });
+                }
+
+                const sz_items = try att.size_owners.toOwnedSlice(self.gpa);
+                defer self.gpa.free(sz_items);
+                for (sz_items) |snap| {
+                    try frames.append(arena, .{ .terminal_size_owner = .{
+                        .attachment_id = att_id,
+                        .snapshot = snap,
+                    } });
+                }
+
+                const ex_items = try att.exit_events.toOwnedSlice(self.gpa);
+                defer self.gpa.free(ex_items);
+                for (ex_items) |ex| {
+                    try frames.append(arena, .{ .terminal_exited = .{
+                        .attachment_id = att_id,
+                        .instance = ex.instance,
+                        .code = ex.code,
+                        .reason = ex.reason,
+                    } });
+                }
+            }
+
+            for (sub_ids) |sub_id| {
+                const sub = self.subscribers.get(sub_id) orelse continue;
+                const raw_list = try sub.pending_cbor.toOwnedSlice(self.gpa);
+                defer {
+                    for (raw_list) |b| self.gpa.free(b);
+                    self.gpa.free(raw_list);
+                }
+                for (raw_list) |bytes| {
+                    var dec = cbor.Decoder.init(bytes, protocol.wire.default_decode_options) catch return error.Einternal;
+                    const ev = protocol.wire.ProtocolCodec.decodeAtDepth(core.KernelEvent, &dec, arena, 0) catch return error.Einternal;
+                    try frames.append(arena, .{ .kernel_event = .{
+                        .sub_id = sub_id,
+                        .event = ev,
+                    } });
+                }
+            }
+
+            seen_epoch.* = self.stream_epoch;
+            if (frames.items.len > 0 or wait_timeout_ms == 0) break;
+
+            const now = nowAwakeMs(self.io);
+            if (now >= deadline_ms) break;
+            const rem_ns: i96 = @as(i96, deadline_ms - now) * std.time.ns_per_ms;
+            self.stream_cond.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{ .raw = .{ .nanoseconds = rem_ns }, .clock = .awake },
+            }) catch break;
+        }
+
+        return .{
+            .arena = arena_state,
+            .frames = try frames.toOwnedSlice(arena),
+        };
+    }
+
+    /// Cleans up all attachments (including releasing `size_owner` & PTY resize) and
+    /// event subscribers belonging to a disconnected transport client.
+    pub fn cleanupConnection(
+        self: *Microkernel,
+        att_ids: []const core.TerminalAttachmentId,
+        sub_ids: []const core.EventSubId,
+    ) void {
+        const DeferredResize = struct {
+            entry: *ProcEntry,
+            size: core.PtySize,
+        };
+        var resizes: std.ArrayList(DeferredResize) = .empty;
+        defer {
+            for (resizes.items) |item| item.entry.release(self.gpa);
+            resizes.deinit(self.gpa);
+        }
+
+        self.mutex.lockUncancelable(self.io);
+        for (sub_ids) |sub_id| {
+            if (self.subscribers.fetchRemove(sub_id)) |kv| {
+                kv.value.deinit(self.gpa);
+                self.gpa.destroy(kv.value);
+            }
+        }
+        var changed_any = false;
+        for (att_ids) |att_id| {
+            if (self.attachments.fetchRemove(att_id)) |kv| {
+                const att = kv.value;
+                const proc_inst = att.proc_instance;
+                if (self.procs.get(proc_inst.proc_id)) |entry| {
+                    const prev_snap = entry.size_owner.snapshot();
+                    const rel = entry.size_owner.release(att_id);
+                    if (sizeSnapshotChanged(prev_snap, rel.snapshot)) {
+                        self.broadcastSizeOwnerLocked(proc_inst, rel.snapshot, null);
+                        changed_any = true;
+                    }
+                    if (rel.resized and entry.backend == .pty) {
+                        entry.retain();
+                        resizes.append(self.gpa, .{
+                            .entry = entry,
+                            .size = rel.snapshot.size,
+                        }) catch entry.release(self.gpa);
+                    }
+                }
+                att.deinit(self.gpa);
+                self.gpa.destroy(att);
+            }
+        }
+        if (changed_any) self.signalStreamWaitersLocked();
+        self.mutex.unlock(self.io);
+
+        for (resizes.items) |item| {
+            if (item.entry.backend == .pty) {
+                item.entry.backend.pty.resize(item.size) catch {};
+            }
+        }
+    }
+
+    /// Applies a single Ring 0 `PressureAction` (pausing/killing target process outside `mutex`)
+    /// and publishes `KernelEventKind.node_pressure` when the pressure level changes or an action runs.
+    pub fn applyPressureAction(
+        self: *Microkernel,
+        action: core.PressureAction,
+        resource: core.PressureResource,
+        level: core.PressureLevel,
+        now_ms: u64,
+    ) !void {
+        self.mutex.lockUncancelable(self.io);
+        var levels = self.last_pressure;
+        levels[@backingInt(resource)] = level;
+        self.mutex.unlock(self.io);
+        try self.executePressureOutcome(action, .{
+            .disk = levels[@backingInt(core.PressureResource.disk)],
+            .memory = levels[@backingInt(core.PressureResource.memory)],
+            .cpu_io = levels[@backingInt(core.PressureResource.cpu_io)],
+        }, now_ms);
+    }
+
+    /// Samples `pressure_probe`, decides defenses via `core.decidePressureAction`,
+    /// executes process pause/kill strictly outside `mutex`, and emits `.node_pressure`
+    /// only when levels change or an enforcement action triggers.
+    pub fn tickPressureGuard(self: *Microkernel, now_ms: u64, notify_only: bool) !void {
+        const snap = self.pressure_probe.sample(self.io, now_ms);
+        const snap_levels: [3]core.PressureLevel = .{
+            snap.pressure_cpu_io,
+            snap.pressure_memory,
+            snap.pressure_disk,
+        };
+
+        var usages: std.ArrayList(core.ProcResourceUsage) = .empty;
+        defer usages.deinit(self.gpa);
+
+        self.mutex.lockUncancelable(self.io);
+        var locked = true;
+        defer if (locked) self.mutex.unlock(self.io);
+        const level_changed = !std.mem.eql(core.PressureLevel, &self.last_pressure, &snap_levels);
+        const any_pressure = snap.pressure_memory != .normal or
+            snap.pressure_cpu_io != .normal or
+            snap.pressure_disk != .normal;
+
+        if (any_pressure) {
+            var it = self.procs.valueIterator();
+            while (it.next()) |ep| {
+                const entry = ep.*;
+                if (entry.exited or entry.stopping) continue;
+                try usages.append(self.gpa, .{
+                    .proc_id = entry.instance.proc_id,
+                    .rss_bytes = if (entry.io_kind == .pipe) 2 else 1,
+                    .cpu_permille = 100,
+                    .focused = entry.focused,
+                    .paused = entry.paused,
+                });
+            }
+        }
+        self.mutex.unlock(self.io);
+        locked = false;
+
+        if (!any_pressure and !level_changed) return;
+
+        var chosen_action: core.PressureAction = .none;
+        const order = [_]struct { res: core.PressureResource, lvl: core.PressureLevel }{
+            .{ .res = .memory, .lvl = snap.pressure_memory },
+            .{ .res = .cpu_io, .lvl = snap.pressure_cpu_io },
+            .{ .res = .disk, .lvl = snap.pressure_disk },
+        };
+        for (order) |item| {
+            if (item.lvl == .normal) continue;
+            const act = core.decidePressureAction(item.lvl, item.res, notify_only, usages.items);
+            switch (act) {
+                .kill, .freeze, .pause_non_critical_writes => {
+                    chosen_action = act;
+                    break;
+                },
+                .notify_and_backoff => if (chosen_action == .none) {
+                    chosen_action = act;
+                },
+                .none => {},
+            }
+        }
+
+        try self.executePressureOutcome(chosen_action, .{
+            .disk = snap.pressure_disk,
+            .memory = snap.pressure_memory,
+            .cpu_io = snap.pressure_cpu_io,
+        }, now_ms);
+    }
+
+    const NodePressureTuple = struct {
+        disk: core.PressureLevel,
+        memory: core.PressureLevel,
+        cpu_io: core.PressureLevel,
+    };
+
+    fn executePressureOutcome(
+        self: *Microkernel,
+        action: core.PressureAction,
+        new_levels: NodePressureTuple,
+        now_ms: u64,
+    ) !void {
+        var target_entry: ?*ProcEntry = null;
+        defer if (target_entry) |e| e.release(self.gpa);
+
+        self.mutex.lockUncancelable(self.io);
+        switch (action) {
+            .freeze => |pid| {
+                if (self.procs.get(pid)) |entry| {
+                    if (!entry.exited and !entry.stopping and !entry.paused) {
+                        entry.retain();
+                        target_entry = entry;
+                    }
+                }
+            },
+            .kill => |pid| {
+                if (self.procs.get(pid)) |entry| {
+                    if (!entry.exited and !entry.stopping) {
+                        entry.stopping = true;
+                        entry.retain();
+                        target_entry = entry;
+                    }
+                }
+            },
+            else => {},
+        }
+        self.mutex.unlock(self.io);
+
+        var enforced = false;
+        switch (action) {
+            .freeze => {
+                if (target_entry) |entry| {
+                    switch (entry.backend) {
+                        .pty => |p| p.pause() catch {},
+                        .pipe => |p| p.pause() catch {},
+                    }
+                    self.mutex.lockUncancelable(self.io);
+                    entry.paused = true;
+                    self.mutex.unlock(self.io);
+                    enforced = true;
+                }
+            },
+            .kill => {
+                if (target_entry) |entry| {
+                    switch (entry.backend) {
+                        .pty => |p| p.signal(.kill) catch {},
+                        .pipe => |p| p.signal(.kill) catch {},
+                    }
+                    enforced = true;
+                }
+            },
+            .pause_non_critical_writes => {
+                self.mutex.lockUncancelable(self.io);
+                if (!self.non_critical_writes_paused) {
+                    self.non_critical_writes_paused = true;
+                    enforced = true;
+                }
+                self.mutex.unlock(self.io);
+            },
+            .none, .notify_and_backoff => {},
+        }
+
+        const next_arr: [3]core.PressureLevel = .{
+            new_levels.cpu_io,
+            new_levels.memory,
+            new_levels.disk,
+        };
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (new_levels.disk != .critical) self.non_critical_writes_paused = false;
+        const level_changed = !std.mem.eql(core.PressureLevel, &self.last_pressure, &next_arr);
+        if (level_changed or enforced) {
+            self.last_pressure = next_arr;
+            try self.emitEventLocked(self.owner_actor, null, now_ms, .{ .node_pressure = .{
+                .disk = new_levels.disk,
+                .memory = new_levels.memory,
+                .cpu_io = new_levels.cpu_io,
+            } });
+        }
     }
 
     /// Unified RPC dispatch covering all 11 RFC-0002 primitive families.
@@ -1034,6 +1459,9 @@ pub const Microkernel = struct {
                     .pty => |p| try p.pause(),
                     .pipe => |p| try p.pause(),
                 }
+                self.mutex.lockUncancelable(self.io);
+                entry.paused = true;
+                self.mutex.unlock(self.io);
                 return okResult(.ok);
             },
             .proc_resume => |req| {
@@ -1044,6 +1472,9 @@ pub const Microkernel = struct {
                     .pty => |p| try p.resumeProc(),
                     .pipe => |p| try p.resumeProc(),
                 }
+                self.mutex.lockUncancelable(self.io);
+                entry.paused = false;
+                self.mutex.unlock(self.io);
                 return okResult(.ok);
             },
             .proc_wait => |req| {
@@ -1182,6 +1613,7 @@ pub const Microkernel = struct {
                 try self.attachments.put(self.gpa, att_id, att);
 
                 var resize_to: ?core.PtySize = null;
+                const prev_owner = entry.size_owner.snapshot();
                 if (req.role == .controller) {
                     if (req.initial_size) |sz| {
                         const res = try entry.size_owner.claim(self.gpa, att_id, true, .request, sz);
@@ -1189,6 +1621,9 @@ pub const Microkernel = struct {
                     }
                 }
                 const snap_owner = entry.size_owner.snapshot();
+                if (sizeSnapshotChanged(prev_owner, snap_owner)) {
+                    self.broadcastSizeOwnerLocked(entry.instance, snap_owner, att_id);
+                }
                 self.mutex.unlock(self.io);
                 locked = false;
 
@@ -1224,7 +1659,11 @@ pub const Microkernel = struct {
                 var resize_to: ?core.PtySize = null;
                 var proc_opt: ?*ProcEntry = null;
                 if (self.procs.get(att.proc_instance.proc_id)) |entry| {
+                    const prev_owner = entry.size_owner.snapshot();
                     const rel = entry.size_owner.release(req.attachment_id);
+                    if (sizeSnapshotChanged(prev_owner, rel.snapshot)) {
+                        self.broadcastSizeOwnerLocked(att.proc_instance, rel.snapshot, req.attachment_id);
+                    }
                     if (rel.resized) {
                         resize_to = rel.snapshot.size;
                         entry.retain();
@@ -1273,7 +1712,11 @@ pub const Microkernel = struct {
                 _ = try self.authorizeLocked(caller, core.Caps.SEND, att.session_id, now_ms);
                 const entry = self.procs.get(att.proc_instance.proc_id) orelse return error.Enoent;
                 if (entry.io_kind != .pty) return error.Eperm;
+                const prev_owner = entry.size_owner.snapshot();
                 const claim_res = try entry.size_owner.claim(self.gpa, req.attachment_id, att.writable, req.mode, req.size);
+                if (sizeSnapshotChanged(prev_owner, claim_res.snapshot)) {
+                    self.broadcastSizeOwnerLocked(entry.instance, claim_res.snapshot, null);
+                }
                 entry.retain();
                 self.mutex.unlock(self.io);
                 locked = false;
@@ -1291,7 +1734,11 @@ pub const Microkernel = struct {
                 const att = self.attachments.get(req.attachment_id) orelse return error.Enoent;
                 _ = try self.authorizeLocked(caller, core.Caps.SEND, att.session_id, now_ms);
                 const entry = self.procs.get(att.proc_instance.proc_id) orelse return error.Enoent;
+                const prev_owner = entry.size_owner.snapshot();
                 const rel_res = entry.size_owner.release(req.attachment_id);
+                if (sizeSnapshotChanged(prev_owner, rel_res.snapshot)) {
+                    self.broadcastSizeOwnerLocked(entry.instance, rel_res.snapshot, null);
+                }
                 entry.retain();
                 self.mutex.unlock(self.io);
                 locked = false;
@@ -2133,6 +2580,7 @@ pub const Microkernel = struct {
             errdefer self.gpa.free(copy);
             try sub.pending_cbor.append(self.gpa, copy);
         }
+        self.signalStreamWaitersLocked();
     }
 
     fn storeIdempotencyLocked(
@@ -2180,11 +2628,38 @@ pub const Microkernel = struct {
     // Async Pty / Pipe Callbacks -> Microkernel State & Subscriber Dispatch
     // -------------------------------------------------------------------------
 
+    fn signalStreamWaitersLocked(self: *Microkernel) void {
+        self.stream_epoch +%= 1;
+        self.stream_cond.broadcast(self.io);
+    }
+
+    fn broadcastSizeOwnerLocked(
+        self: *Microkernel,
+        instance: core.ProcInstance,
+        snap: core.SizeOwnerSnapshot,
+        exclude_att: ?core.TerminalAttachmentId,
+    ) void {
+        var queued_any = false;
+        var it = self.attachments.valueIterator();
+        while (it.next()) |att_ptr| {
+            const att = att_ptr.*;
+            if (!att.proc_instance.eql(instance)) continue;
+            if (exclude_att) |ex| {
+                if (att.id.eql(ex)) continue;
+            }
+            if (att.size_owners.items.len >= MAX_ATTACH_OUTPUT_FRAMES) continue;
+            att.size_owners.append(self.gpa, snap) catch continue;
+            queued_any = true;
+        }
+        if (queued_any) self.signalStreamWaitersLocked();
+    }
+
     fn onPtyOutput(ctx: ?*anyopaque, instance: core.ProcInstance, frame: pty_mod.OutputFrame) void {
         const self: *Microkernel = @ptrCast(@alignCast(ctx.?));
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        var pushed_any = false;
         var it = self.attachments.valueIterator();
         while (it.next()) |att_ptr| {
             const att = att_ptr.*;
@@ -2197,8 +2672,11 @@ pub const Microkernel = struct {
                 .payload = copy,
             }) catch {
                 self.gpa.free(copy);
+                continue;
             };
+            pushed_any = true;
         }
+        if (pushed_any) self.signalStreamWaitersLocked();
     }
 
     fn onPtyActivity(
@@ -2268,6 +2746,34 @@ pub const Microkernel = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
+        var pushed_osc = false;
+        if (serializeOscEvent(self.gpa, ev)) |serialized| {
+            defer serialized.deinit(self.gpa);
+            var it = self.attachments.valueIterator();
+            while (it.next()) |att_ptr| {
+                const att = att_ptr.*;
+                if (!att.proc_instance.eql(instance)) continue;
+                if (att.osc_events.items.len >= MAX_ATTACH_OUTPUT_FRAMES) continue;
+                const kind_dup = self.gpa.dupe(u8, serialized.kind) catch continue;
+                const json_dup = self.gpa.dupe(u8, serialized.payload_json) catch {
+                    self.gpa.free(kind_dup);
+                    continue;
+                };
+                att.osc_seq += 1;
+                att.osc_events.append(self.gpa, .{
+                    .seq = att.osc_seq,
+                    .kind = kind_dup,
+                    .payload_json = json_dup,
+                }) catch {
+                    self.gpa.free(kind_dup);
+                    self.gpa.free(json_dup);
+                    continue;
+                };
+                pushed_osc = true;
+            }
+        }
+        if (pushed_osc) self.signalStreamWaitersLocked();
+
         switch (ev) {
             .osc7901 => |msg| {
                 if (msg.authenticated) {
@@ -2306,11 +2812,27 @@ pub const Microkernel = struct {
         if (self.procs.get(instance.proc_id)) |entry| {
             if (entry.instance.eql(instance)) {
                 entry.exited = true;
+                entry.paused = false;
                 entry.exited_ms = now_ms;
                 entry.exit_code = code;
                 entry.exit_reason = reason;
             }
         }
+        var pushed_exit = false;
+        var att_it = self.attachments.valueIterator();
+        while (att_it.next()) |att_ptr| {
+            const att = att_ptr.*;
+            if (!att.proc_instance.eql(instance)) continue;
+            if (att.exit_events.items.len >= MAX_ATTACH_OUTPUT_FRAMES) continue;
+            att.exit_events.append(self.gpa, .{
+                .instance = instance,
+                .code = code,
+                .reason = reason,
+            }) catch continue;
+            pushed_exit = true;
+        }
+        if (pushed_exit) self.signalStreamWaitersLocked();
+
         var proc_it = self.procs.valueIterator();
         while (proc_it.next()) |cp| {
             const child = cp.*;
@@ -2431,8 +2953,53 @@ fn cloneAskRecord(arena: std.mem.Allocator, rec: core.AskRecord) !core.AskRecord
     };
 }
 
+fn sizeSnapshotChanged(a: core.SizeOwnerSnapshot, b: core.SizeOwnerSnapshot) bool {
+    const same_owner = (a.owner == null and b.owner == null) or
+        (a.owner != null and b.owner != null and a.owner.?.eql(b.owner.?));
+    return !same_owner or a.size_epoch != b.size_epoch or !a.size.eql(b.size);
+}
+
+const SerializedOsc = struct {
+    kind: []const u8,
+    payload_json: []u8,
+
+    fn deinit(self: SerializedOsc, gpa: std.mem.Allocator) void {
+        gpa.free(self.payload_json);
+    }
+};
+
+fn serializeOscEvent(gpa: std.mem.Allocator, ev: osc.StreamEvent) ?SerializedOsc {
+    const json_bytes = switch (ev) {
+        .osc133 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc7 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc8 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc52 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc9_4 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc7501 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc7577 => |v| blk: {
+            if (!v.authenticated) return null;
+            break :blk std.json.Stringify.valueAlloc(gpa, v, .{});
+        },
+        .osc7900 => |v| std.json.Stringify.valueAlloc(gpa, v, .{}),
+        .osc7901 => |v| blk: {
+            if (!v.authenticated) return null;
+            break :blk std.json.Stringify.valueAlloc(gpa, v, .{});
+        },
+    } catch return null;
+    return .{
+        .kind = @tagName(ev),
+        .payload_json = json_bytes,
+    };
+}
+
 fn nowRealMs(io: std.Io) u64 {
     const ns = std.Io.Clock.real.now(io).nanoseconds;
+    if (ns <= 0) return 0;
+    return @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+fn nowAwakeMs(io: std.Io) u64 {
+    const ns = std.Io.Clock.awake.now(io).nanoseconds;
     if (ns <= 0) return 0;
     return @intCast(@divTrunc(ns, std.time.ns_per_ms));
 }
