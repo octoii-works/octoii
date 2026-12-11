@@ -3,6 +3,8 @@
 const std = @import("std");
 pub const vt = @import("ghostty-vt");
 pub const tunnel = @import("tunnel/tunnel.zig");
+pub const cbor = @import("cbor/cbor.zig");
+pub const core = @import("core/root.zig");
 
 pub const version = "0.1.0";
 
