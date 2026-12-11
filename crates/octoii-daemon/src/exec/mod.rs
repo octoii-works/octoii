@@ -232,6 +232,7 @@ pub(crate) struct ExecFields {
     pub(crate) local_outcomes: slots::Map<ProcInstance, health::LocalOutcome>,
     interrupted: slots::Set<ProcInstance>,
     interactions: interactions::Interactions,
+    pub(crate) ring0: crate::ring0::Ring0Runtime,
     changes: broadcast::Sender<ProcRecord>,
 }
 
@@ -357,6 +358,7 @@ impl ProcManager {
             local_outcomes: Default::default(),
             interrupted: Default::default(),
             interactions: Default::default(),
+            ring0: crate::ring0::Ring0Runtime::new(),
             changes: broadcast::channel(256).0,
         }));
         {

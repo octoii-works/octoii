@@ -55,7 +55,7 @@ url.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-nix = { workspace = true, features = ["fs", "user"] }
+nix = { workspace = true, features = ["fs", "user", "signal"] }
 
 [dev-dependencies]
 http.workspace = true

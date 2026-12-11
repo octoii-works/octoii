@@ -1,0 +1,346 @@
+//! Ring 0 microkernel runtime services embedded inside `octoii-daemon`:
+//! - Per-Proc `PtyOscSession` (`octoii-osc` 4-bucket filter + `OSC 7900/7901` trackers)
+//! - Per-Proc `FrameBatcher` (`octoii-stream` Mode 2026 / 8ms coalescing + LZ4 encoding)
+//! - Per-Proc `SizeOwnerQueue` (decoupled PTY resize arbitration)
+//! - Global `WaitGraph` (`EDEADLK` cycle detection with RAII `WaitLease`)
+//! - Global `RevocationTable` (O(1) instant grant/actor revocation)
+//! - Native Unix `proc.pause` / `proc.resume` and host pressure probe
+//! - Loopback `vault.proxy` server bridge (`octoii-vault-proxy`)
+
+pub mod osc_pipe;
+pub mod pressure;
+pub mod process_control;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex, RwLock};
+
+use octoii_core::ring0::{
+    ActorId, Caps, GrantClaims, GrantId, HostPressureLevel, KernelError, PressureAction,
+    PressureResource, ProcResourceUsage, RevocationTable, SignedGrant, SizeClaimMode,
+    SizeOwnerQueue, SizeOwnerSnapshot, WaitGraph, decide_pressure_action, verify_grant_chain,
+};
+use octoii_core::{HostId, ProcId, PtySize, SessionId, TerminalAttachmentId};
+use octoii_stream::batcher::FrameBatcher;
+use octoii_stream::codec::{EncodedFrame, encode_payload};
+use octoii_vault_proxy::ProxyError;
+use octoii_vault_proxy::policy::SecretBinding;
+use octoii_vault_proxy::server::{
+    HyperHttpForwarder, SecretVault, SystemHostResolver, VaultProxyServer,
+};
+use zeroize::Zeroizing;
+
+use self::osc_pipe::{ProcessedPtyChunk, PtyOscSession};
+
+/// RAII lease removing `waiter` from the Ring 0 `WaitGraph` when a wait settles or cancels.
+pub struct WaitLease {
+    graph: Arc<Mutex<WaitGraph>>,
+    waiter: ProcId,
+}
+
+impl Drop for WaitLease {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.graph.lock() {
+            g.clear_waiter(self.waiter);
+        }
+    }
+}
+
+/// Thread-safe secret store feeding `octoii-vault-proxy`.
+#[derive(Default)]
+pub struct DaemonSecretVault {
+    entries: RwLock<HashMap<(String, String), (SecretBinding, Zeroizing<String>)>>,
+}
+
+impl DaemonSecretVault {
+    pub fn insert(
+        &self,
+        caller_token: impl Into<String>,
+        binding: SecretBinding,
+        secret: Zeroizing<String>,
+    ) {
+        let key = (caller_token.into(), binding.secret_ref.clone());
+        if let Ok(mut guard) = self.entries.write() {
+            guard.insert(key, (binding, secret));
+        }
+    }
+
+    pub fn revoke_caller(&self, caller_token: &str) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|(tok, _), _| tok != caller_token);
+        }
+    }
+}
+
+impl SecretVault for DaemonSecretVault {
+    fn resolve(
+        &self,
+        caller_token: &str,
+        secret_ref: &str,
+    ) -> Result<(SecretBinding, Zeroizing<String>), ProxyError> {
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| ProxyError::Unauthorized)?;
+        let (binding, secret) = guard
+            .get(&(caller_token.to_string(), secret_ref.to_string()))
+            .ok_or_else(|| ProxyError::SecretNotFound(secret_ref.to_string()))?;
+        Ok((binding.clone(), Zeroizing::new(secret.as_str().to_string())))
+    }
+}
+
+struct PtyPipeline {
+    osc: PtyOscSession,
+    batcher: FrameBatcher,
+}
+
+/// Shared Ring 0 runtime owned by `octoii-daemon`.
+#[derive(Clone, Default)]
+pub struct Ring0Runtime {
+    size_owners: Arc<Mutex<BTreeMap<ProcId, SizeOwnerQueue>>>,
+    wait_graph: Arc<Mutex<WaitGraph>>,
+    revocations: Arc<RwLock<RevocationTable>>,
+    pty_pipelines: Arc<Mutex<BTreeMap<ProcId, PtyPipeline>>>,
+    vault: Arc<DaemonSecretVault>,
+}
+
+impl Ring0Runtime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn secret_vault(&self) -> Arc<DaemonSecretVault> {
+        Arc::clone(&self.vault)
+    }
+
+    /// Starts a loopback-only `127.0.0.1:0` `vault.proxy` bound to this daemon's `DaemonSecretVault`.
+    pub async fn bind_vault_proxy(&self) -> std::io::Result<VaultProxyServer> {
+        VaultProxyServer::bind(
+            Arc::clone(&self.vault),
+            Arc::new(SystemHostResolver),
+            Arc::new(HyperHttpForwarder),
+        )
+        .await
+    }
+
+    /// Registers a WaitGraph edge for `waiter -> targets`, rejecting cycles immediately with `EDEADLK`.
+    pub fn register_wait(
+        &self,
+        waiter: ProcId,
+        targets: impl IntoIterator<Item = ProcId>,
+    ) -> Result<WaitLease, KernelError> {
+        let mut graph = self
+            .wait_graph
+            .lock()
+            .map_err(|_| KernelError::einternal("wait graph lock poisoned"))?;
+        graph.register_wait(waiter, targets)?;
+        Ok(WaitLease {
+            graph: Arc::clone(&self.wait_graph),
+            waiter,
+        })
+    }
+
+    /// Claims or requests PTY `Size Owner` for a `Proc`, decoupled from writable input.
+    pub fn claim_size(
+        &self,
+        proc_id: ProcId,
+        attachment: TerminalAttachmentId,
+        writable: bool,
+        mode: SizeClaimMode,
+        size: PtySize,
+    ) -> Result<(SizeOwnerSnapshot, bool), KernelError> {
+        let mut map = self
+            .size_owners
+            .lock()
+            .map_err(|_| KernelError::einternal("size_owners lock poisoned"))?;
+        let queue = map
+            .entry(proc_id)
+            .or_insert_with(|| SizeOwnerQueue::new(PtySize::default()));
+        queue.claim(attachment, writable, mode, size)
+    }
+
+    /// Releases PTY `Size Owner` (or queued wait entry) and returns promoted owner snapshot.
+    pub fn release_size(
+        &self,
+        proc_id: ProcId,
+        attachment: TerminalAttachmentId,
+    ) -> Option<(SizeOwnerSnapshot, bool)> {
+        let mut map = self.size_owners.lock().ok()?;
+        let queue = map.get_mut(&proc_id)?;
+        Some(queue.release(attachment))
+    }
+
+    /// Registers a per-PTY `octoii-osc` + `octoii-stream` pipeline and returns its per-PTY HMAC env tokens.
+    pub fn register_pty(
+        &self,
+        proc_id: ProcId,
+        version: impl Into<String>,
+    ) -> [(&'static str, String); 2] {
+        let osc = PtyOscSession::new(version);
+        let [t1, t2] = osc.env_tokens();
+        let owned = [(t1.0, t1.1.to_string()), (t2.0, t2.1.to_string())];
+        if let Ok(mut map) = self.pty_pipelines.lock() {
+            map.insert(
+                proc_id,
+                PtyPipeline {
+                    osc,
+                    batcher: FrameBatcher::new(),
+                },
+            );
+        }
+        owned
+    }
+
+    /// Feeds raw PTY output through the 4-bucket OSC filter and adaptive Mode 2026 / 8ms batcher.
+    pub fn feed_pty_output(
+        &self,
+        proc_id: ProcId,
+        raw: &[u8],
+        now_ms: u64,
+    ) -> Option<(ProcessedPtyChunk, Option<EncodedFrame>)> {
+        let mut map = self.pty_pipelines.lock().ok()?;
+        let pipe = map.get_mut(&proc_id)?;
+        let processed = pipe.osc.feed(raw);
+        let batched = pipe
+            .batcher
+            .push(&processed.clean_output, pipe.osc.sync_output(), now_ms)
+            .map(|bytes| encode_payload(&bytes));
+        Some((processed, batched))
+    }
+
+    /// Removes all Ring 0 state associated with an exited `Proc`.
+    pub fn remove_proc(&self, proc_id: ProcId) {
+        if let Ok(mut map) = self.size_owners.lock() {
+            map.remove(&proc_id);
+        }
+        if let Ok(mut g) = self.wait_graph.lock() {
+            g.remove_proc(proc_id);
+        }
+        if let Ok(mut map) = self.pty_pipelines.lock() {
+            map.remove(&proc_id);
+        }
+    }
+
+    pub fn revoke_grant(&self, id: GrantId) {
+        if let Ok(mut r) = self.revocations.write() {
+            r.revoke_grant(id);
+        }
+    }
+
+    pub fn revoke_actor(&self, actor: ActorId) {
+        if let Ok(mut r) = self.revocations.write() {
+            r.revoke_actor(actor);
+        }
+    }
+
+    pub fn verify_grant(
+        &self,
+        root_owner: ActorId,
+        chain: &[SignedGrant],
+        now_ms: u64,
+        required_caps: Caps,
+        session: Option<SessionId>,
+        node: Option<HostId>,
+    ) -> Result<GrantClaims, KernelError> {
+        let revocations = self
+            .revocations
+            .read()
+            .map_err(|_| KernelError::einternal("revocations lock poisoned"))?;
+        verify_grant_chain(
+            root_owner,
+            chain,
+            &revocations,
+            now_ms,
+            required_caps,
+            session,
+            node,
+        )
+        .cloned()
+    }
+
+    pub fn evaluate_pressure(
+        &self,
+        level: HostPressureLevel,
+        resource: PressureResource,
+        notify_only: bool,
+        procs: &[ProcResourceUsage],
+    ) -> PressureAction {
+        decide_pressure_action(level, resource, notify_only, procs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use octoii_core::ring0::KernelErrorCode;
+    use octoii_osc::osc7901::{Osc7901Message, Osc7901Op, encode_osc7901_frame_signed};
+    use octoii_stream::codec::decode_payload;
+
+    #[test]
+    fn ring0_runtime_integrates_osc_stream_wait_graph_and_size_owner() {
+        let rt = Ring0Runtime::new();
+        let p1 = ProcId([1; 16]);
+        let p2 = ProcId([2; 16]);
+
+        // 1. WaitGraph detects A -> B -> A deadlock immediately and cleans up via RAII WaitLease.
+        {
+            let _lease_a = rt.register_wait(p1, [p2]).unwrap();
+            let err = rt.register_wait(p2, [p1]).err().unwrap();
+            assert_eq!(err.code, KernelErrorCode::Edeadlk);
+        }
+        // After _lease_a dropped, p2 -> p1 succeeds.
+        let _lease_b = rt.register_wait(p2, [p1]).unwrap();
+
+        // 2. PTY OSC + Stream pipeline strips signed OSC 7901, emits event, and batches cleanly.
+        let tokens = rt.register_pty(p1, "0.0.1");
+        let tok_7901 = tokens[1].1.as_bytes();
+        let signed = encode_osc7901_frame_signed(
+            &Osc7901Message {
+                id: "m1".to_string(),
+                op: Osc7901Op::Upsert,
+                to: None,
+                body: Some("hello".to_string()),
+                body_ref: None,
+                refs: vec![],
+            },
+            tok_7901,
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"ok:");
+        raw.extend_from_slice(signed.as_bytes());
+        raw.extend_from_slice(b"\x1b]52;c;?\x07");
+
+        let (processed, encoded) = rt.feed_pty_output(p1, &raw, 100).unwrap();
+        assert_eq!(processed.clean_output, b"ok:");
+        assert_eq!(processed.signed_messages.len(), 1);
+        let decoded = decode_payload(&encoded.unwrap()).unwrap();
+        assert_eq!(decoded.as_ref(), b"ok:");
+
+        // 3. SizeOwner arbitration works per-Proc.
+        let (snap, resized) = rt
+            .claim_size(
+                p1,
+                TerminalAttachmentId(10),
+                true,
+                SizeClaimMode::Request,
+                PtySize { cols: 120, rows: 40 },
+            )
+            .unwrap();
+        assert_eq!(snap.owner, Some(TerminalAttachmentId(10)));
+        assert!(resized);
+
+        // 4. Pressure PSI parser & classification.
+        let psi = pressure::parse_linux_psi(
+            "some avg10=65.00 avg60=10.00 avg300=2.00 total=99\nfull avg10=30.00 avg60=5.00 avg300=1.00 total=42\n",
+        );
+        assert_eq!(pressure::classify_psi(psi), HostPressureLevel::Critical);
+        assert_eq!(
+            pressure::classify_disk_available_percent(2),
+            HostPressureLevel::Critical
+        );
+        assert_eq!(
+            pressure::classify_disk_available_percent(50),
+            HostPressureLevel::Normal
+        );
+    }
+}

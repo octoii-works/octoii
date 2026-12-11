@@ -377,6 +377,18 @@ async fn finish_wait(
         Ok::<_, DaemonError>(())
     };
     admit().await?;
+    // RFC-0002 §3: Register Proc-to-Proc wait edges in O(depth) WaitGraph to reject cycles (EDEADLK).
+    let _wait_lease = if let Some(claims) = principal.proc_claims() {
+        let targets: Vec<ProcId> = wait.records.iter().map(|r| r.id).collect();
+        Some(
+            state
+                .ring0
+                .register_wait(claims.instance.proc_id, targets)
+                .map_err(|err| GateError::InvalidRequest(err.to_string()))?,
+        )
+    } else {
+        None
+    };
     let timeout_ms = match (timeout_ms, principal.proc_claims()) {
         (None, None) => None,
         (timeout, Some(claims)) => {

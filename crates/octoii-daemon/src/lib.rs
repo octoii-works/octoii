@@ -26,6 +26,8 @@ mod platform;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod release;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod ring0;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod rpc;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod service;
