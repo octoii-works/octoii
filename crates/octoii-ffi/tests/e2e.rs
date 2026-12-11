@@ -11,7 +11,7 @@ use octoii_daemon::kernel::Microkernel;
 use octoii_daemon::tunnel::TunnelServer;
 use octoii_ffi::{
     FfiAskKind, FfiAskStatus, FfiDeliveryMode, FfiError, FfiKernelEvent, FfiQueueItemStatus,
-    FfiSessionStatus, OctoiiClientFfi, OctoiiEventStreamFfi,
+    FfiSessionStatus, FfiStopSignal, OctoiiClientFfi, OctoiiEventStreamFfi,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{OpenAskRequest, RpcCall, RpcReply};
@@ -101,6 +101,29 @@ async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
         .unwrap();
     assert_eq!(archived.rev, 3);
     assert_eq!(archived.status, FfiSessionStatus::Archived);
+
+    // 6. read_proc / grep_proc / stop_proc validate hex arguments and map missing procs to ENOENT.
+    assert!(matches!(
+        session.read_proc("bad-hex".to_string(), 1, 10).await,
+        Err(FfiError::InvalidArgument(_))
+    ));
+    let missing_proc_hex = "fe".repeat(16);
+    assert!(matches!(
+        session.read_proc(missing_proc_hex.clone(), 1, 10).await,
+        Err(FfiError::Kernel { ref code, .. }) if code == KernelErrorCode::Enoent.as_str()
+    ));
+    assert!(matches!(
+        session
+            .grep_proc(missing_proc_hex.clone(), 1, "needle".to_string(), true, 10)
+            .await,
+        Err(FfiError::Kernel { ref code, .. }) if code == KernelErrorCode::Enoent.as_str()
+    ));
+    assert!(matches!(
+        session
+            .stop_proc(missing_proc_hex, 1, FfiStopSignal::Interrupt, false)
+            .await,
+        Err(FfiError::Kernel { ref code, .. }) if code == KernelErrorCode::Enoent.as_str()
+    ));
 
     client.close().await;
     daemon.shutdown().await;

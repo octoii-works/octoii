@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use octoii_client::OctoiiClient;
 use octoii_core::{
     AccessMode, FsScope, MountMode, ParentExitPolicy, ProcId, ProcInstance, PtySize, SessionId,
-    VerifiedMount,
+    StopSignal, VerifiedMount,
 };
 use octoii_protocol::SpawnProcRequest;
 use octoii_runtime::LocalNode;
@@ -71,6 +71,23 @@ enum SessionCommand {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliStopSignal {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+impl From<CliStopSignal> for StopSignal {
+    fn from(signal: CliStopSignal) -> Self {
+        match signal {
+            CliStopSignal::Interrupt => Self::Interrupt,
+            CliStopSignal::Terminate => Self::Terminate,
+            CliStopSignal::Kill => Self::Kill,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum ProcCommand {
     Spawn {
@@ -91,6 +108,8 @@ enum ProcCommand {
         proc_id: ProcId,
         #[arg(long = "gen", default_value_t = 1)]
         instance_gen: u64,
+        #[arg(long, value_enum, default_value_t = CliStopSignal::Terminate)]
+        signal: CliStopSignal,
         #[arg(long)]
         cascade: bool,
     },
@@ -193,6 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ProcCommand::Stop {
                 proc_id,
                 instance_gen,
+                signal,
                 cascade,
             } => {
                 let stopped = client
@@ -201,6 +221,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             proc_id,
                             instance_gen,
                         },
+                        signal.into(),
                         cascade,
                     )
                     .await?;
@@ -234,4 +255,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_stop_signal_cli_flags_parse_with_terminate_default() {
+        let pid = ProcId([0xab; 16]).to_string();
+
+        let default_cli = Cli::try_parse_from(["octoii", "proc", "stop", &pid]).unwrap();
+        match default_cli.command {
+            Command::Proc {
+                action: ProcCommand::Stop { signal, .. },
+            } => assert_eq!(signal, CliStopSignal::Terminate),
+            _ => panic!("expected proc stop command"),
+        }
+
+        for (flag, expected) in [
+            ("interrupt", CliStopSignal::Interrupt),
+            ("terminate", CliStopSignal::Terminate),
+            ("kill", CliStopSignal::Kill),
+        ] {
+            let cli = Cli::try_parse_from(["octoii", "proc", "stop", &pid, "--signal", flag])
+                .unwrap();
+            match cli.command {
+                Command::Proc {
+                    action: ProcCommand::Stop { signal, .. },
+                } => assert_eq!(signal, expected),
+                _ => panic!("expected proc stop command"),
+            }
+        }
+    }
 }

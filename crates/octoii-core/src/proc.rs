@@ -5,9 +5,36 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ProcId, PtySize, TerminalAttachmentId};
+use crate::{ProcId, ProcInstance, PtySize, TerminalAttachmentId};
 
 use super::error::KernelError;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopSignal {
+    Interrupt,
+    #[default]
+    Terminate,
+    Kill,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GrepMatch {
+    pub line: u64,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ProcReadSnapshot {
+    pub target: ProcInstance,
+    pub cols: u16,
+    pub rows: u16,
+    pub in_alt_screen: bool,
+    pub visible_text: String,
+    pub history_tail: Option<String>,
+    pub last_resume_tool: Option<String>,
+    pub last_resume_id: Option<String>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

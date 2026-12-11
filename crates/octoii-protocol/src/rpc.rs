@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use octoii_core::{
     AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, DeliveryMode,
-    EventSubId, ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel,
-    ProcActivity, ProcId, ProcInstance, PtySize, QueueItem, QueueItemId, Session, SessionId,
-    SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
-    TerminalRole,
+    EventSubId, ExitReason, FsScope, GrantId, GrepMatch, NodeId, ParentExitPolicy, PressureLevel,
+    ProcActivity, ProcId, ProcInstance, ProcReadSnapshot, PtySize, QueueItem, QueueItemId,
+    Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
+    TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -204,7 +204,18 @@ pub enum RpcCall {
     },
     ProcStop {
         target: ProcInstance,
+        signal: StopSignal,
         cascade: bool,
+    },
+    ProcRead {
+        target: ProcInstance,
+        history_lines: u16,
+    },
+    ProcGrep {
+        target: ProcInstance,
+        pattern: String,
+        case_insensitive: bool,
+        max_matches: u16,
     },
     ProcPause {
         target: ProcInstance,
@@ -340,6 +351,8 @@ pub enum RpcReply {
     Proc(ProcView),
     Procs(Vec<ProcView>),
     Stopped(Vec<ProcInstance>),
+    ProcSnapshot(ProcReadSnapshot),
+    GrepMatches(Vec<GrepMatch>),
     Attached(TerminalAttached),
     SizeOwner(SizeOwnerSnapshot),
     History(HistoryPage),
@@ -476,6 +489,84 @@ mod tests {
             WireFrame::response(10, Ok(RpcReply::QueueItem(item.clone()))),
             WireFrame::response(11, Ok(RpcReply::QueueItems(vec![item]))),
             WireFrame::response(13, Ok(RpcReply::ClearedCount(3))),
+        ];
+
+        for frame in frames {
+            let wire = encode_frame(&frame).unwrap();
+            assert_eq!(decode_frame(&wire).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn proc_stop_read_grep_rpc_frames_roundtrip_via_cbor() {
+        let inst = ProcInstance {
+            proc_id: ProcId([0x77; 16]),
+            instance_gen: 4,
+        };
+        let snapshot = ProcReadSnapshot {
+            target: inst,
+            cols: 120,
+            rows: 40,
+            in_alt_screen: false,
+            visible_text: "hello\nERR_NEEDLE_42\n".to_string(),
+            history_tail: Some("older line".to_string()),
+            last_resume_tool: Some("codex".to_string()),
+            last_resume_id: Some("res-42".to_string()),
+        };
+        let matches = vec![GrepMatch {
+            line: 12,
+            text: "ERR_NEEDLE_42".to_string(),
+        }];
+
+        let frames = [
+            WireFrame::request(
+                20,
+                vec![],
+                RpcCall::ProcStop {
+                    target: inst,
+                    signal: StopSignal::Interrupt,
+                    cascade: false,
+                },
+            ),
+            WireFrame::request(
+                21,
+                vec![],
+                RpcCall::ProcStop {
+                    target: inst,
+                    signal: StopSignal::Terminate,
+                    cascade: true,
+                },
+            ),
+            WireFrame::request(
+                22,
+                vec![],
+                RpcCall::ProcStop {
+                    target: inst,
+                    signal: StopSignal::Kill,
+                    cascade: true,
+                },
+            ),
+            WireFrame::request(
+                23,
+                vec![],
+                RpcCall::ProcRead {
+                    target: inst,
+                    history_lines: 200,
+                },
+            ),
+            WireFrame::request(
+                24,
+                vec![],
+                RpcCall::ProcGrep {
+                    target: inst,
+                    pattern: "needle".to_string(),
+                    case_insensitive: true,
+                    max_matches: 25,
+                },
+            ),
+            WireFrame::response(20, Ok(RpcReply::Stopped(vec![inst]))),
+            WireFrame::response(23, Ok(RpcReply::ProcSnapshot(snapshot))),
+            WireFrame::response(24, Ok(RpcReply::GrepMatches(matches))),
         ];
 
         for frame in frames {

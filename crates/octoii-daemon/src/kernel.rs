@@ -8,12 +8,12 @@ use std::time::Duration;
 
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
-    Caps, DeliveryMode, EventSubId, ExitReason, KernelError, KernelEventKind, MAX_ARTIFACT_BYTES,
-    MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS, NodeId,
-    ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, PtySize, QueueItem,
-    QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole, format_pty_injection,
-    sanitize_untrusted_text, validate_artifact_hash,
+    Caps, DeliveryMode, EventSubId, ExitReason, GrepMatch, KernelError, KernelEventKind,
+    MAX_ARTIFACT_BYTES, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS,
+    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcReadSnapshot,
+    PtySize, QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus,
+    SignedGrant, SizeClaimMode, SizeOwnerSnapshot, StopSignal, TerminalAttachmentId, TerminalRole,
+    format_pty_injection, sanitize_untrusted_text, validate_artifact_hash,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -38,6 +38,11 @@ use crate::runtime::{
 use crate::store::KernelPersistence;
 
 const MAX_IDEMPOTENCY_ENTRIES: usize = 2048;
+const MAX_READ_HISTORY_LINES: u16 = 2000;
+const MAX_GREP_PATTERN_BYTES: usize = 256;
+const MAX_GREP_MATCHES: u16 = 500;
+const MAX_GREP_SCAN_LINES: usize = 20_000;
+const GREP_PAGE_SIZE: usize = 256;
 
 /// Authenticated caller identity & session scope returned by `Microkernel::authorize`.
 struct CallerIdentity {
@@ -577,15 +582,41 @@ impl Microkernel {
                     events: None,
                 })
             }
-            RpcCall::ProcStop { target, cascade } => {
+            RpcCall::ProcStop {
+                target,
+                signal,
+                cascade,
+            } => {
                 let session_id = self.proc_session(target)?;
-                self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
-                let stopped = self.stop_proc(target, cascade).await?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Stopped(stopped),
-                    stream: None,
-                    events: None,
-                })
+                let required_caps = match signal {
+                    StopSignal::Interrupt => Caps::SEND,
+                    StopSignal::Terminate | StopSignal::Kill => Caps::ADMIN,
+                };
+                self.authorize(is_local_root, grant_chain, required_caps, Some(session_id))?;
+                let stopped = self.stop_proc(target, signal, cascade).await?;
+                Ok(DispatchOutcome::ok(RpcReply::Stopped(stopped)))
+            }
+            RpcCall::ProcRead {
+                target,
+                history_lines,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let snapshot = self.read_proc(target, history_lines).await?;
+                Ok(DispatchOutcome::ok(RpcReply::ProcSnapshot(snapshot)))
+            }
+            RpcCall::ProcGrep {
+                target,
+                pattern,
+                case_insensitive,
+                max_matches,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let matches = self
+                    .grep_proc(target, pattern, case_insensitive, max_matches)
+                    .await?;
+                Ok(DispatchOutcome::ok(RpcReply::GrepMatches(matches)))
             }
             RpcCall::ProcPause { target } => {
                 let session_id = self.proc_session(target)?;
@@ -1719,7 +1750,7 @@ impl Microkernel {
             let kernel = self.clone();
             tokio::spawn(async move {
                 for child in to_cascade {
-                    let _ = kernel.stop_proc(child, true).await;
+                    let _ = kernel.stop_proc(child, StopSignal::Terminate, true).await;
                 }
             });
         }
@@ -1728,9 +1759,10 @@ impl Microkernel {
     async fn stop_proc(
         &self,
         target: ProcInstance,
+        signal: StopSignal,
         cascade: bool,
     ) -> Result<Vec<ProcInstance>, KernelError> {
-        let targets: Vec<(ProcInstance, TermHandle)> = {
+        let targets: Vec<(ProcInstance, TermHandle, bool)> = {
             let guard = self
                 .store
                 .lock()
@@ -1755,17 +1787,57 @@ impl Microkernel {
                 }
             }
             set.into_iter()
-                .filter_map(|inst| guard.procs.get(&inst).map(|p| (inst, p.handle.clone())))
+                .filter_map(|inst| {
+                    guard
+                        .procs
+                        .get(&inst)
+                        .map(|p| (inst, p.handle.clone(), p.view.state.is_terminal()))
+                })
                 .collect()
         };
 
+        if signal == StopSignal::Interrupt {
+            let mut signaled = Vec::new();
+            for (inst, handle, is_terminal) in targets {
+                if is_terminal {
+                    if inst == target {
+                        return Err(KernelError::ebusy("cannot interrupt exited proc"));
+                    }
+                    continue;
+                }
+                match handle
+                    .interrupt(ControlPrincipal::authorized_by_host())
+                    .await
+                {
+                    Ok(()) => signaled.push(inst),
+                    Err(octoii_term::TermError::Rejected(_)) => {
+                        if inst == target {
+                            return Err(KernelError::ebusy("cannot interrupt exited proc"));
+                        }
+                    }
+                    Err(err) => {
+                        if inst == target {
+                            return Err(KernelError::einternal(format!(
+                                "failed to interrupt proc {}: {err}",
+                                inst.proc_id
+                            )));
+                        }
+                    }
+                }
+            }
+            return Ok(signaled);
+        }
+
+        let grace = match signal {
+            StopSignal::Terminate => Duration::from_secs(2),
+            StopSignal::Kill => Duration::ZERO,
+            StopSignal::Interrupt => unreachable!(),
+        };
+
         let mut stopped = Vec::new();
-        for (inst, handle) in targets {
+        for (inst, handle, _) in targets {
             let code = match handle
-                .kill(
-                    ControlPrincipal::authorized_by_host(),
-                    Duration::from_secs(2),
-                )
+                .kill(ControlPrincipal::authorized_by_host(), grace)
                 .await
             {
                 Ok(receipt) => receipt.exit.code,
@@ -1775,6 +1847,126 @@ impl Microkernel {
             stopped.push(inst);
         }
         Ok(stopped)
+    }
+
+    async fn read_proc(
+        &self,
+        target: ProcInstance,
+        history_lines: u16,
+    ) -> Result<ProcReadSnapshot, KernelError> {
+        let handle = self.proc_handle(target)?;
+        let clamped_history = usize::from(history_lines.min(MAX_READ_HISTORY_LINES));
+        let screen = tokio::task::spawn_blocking(move || handle.read_screen(clamped_history))
+            .await
+            .map_err(|e| KernelError::einternal(e.to_string()))?;
+
+        let (last_resume_tool, last_resume_id) = self
+            .runtime
+            .pty_pipeline(target.proc_id)
+            .and_then(|pipe| pipe.lock().ok().and_then(|g| g.last_resume()))
+            .map(|(tool, id)| ((!tool.is_empty()).then_some(tool), (!id.is_empty()).then_some(id)))
+            .unwrap_or((None, None));
+
+        Ok(ProcReadSnapshot {
+            target,
+            cols: screen.cols,
+            rows: screen.rows,
+            in_alt_screen: screen.alt_screen,
+            visible_text: screen.visible_text,
+            history_tail: screen.history_tail,
+            last_resume_tool,
+            last_resume_id,
+        })
+    }
+
+    async fn grep_proc(
+        &self,
+        target: ProcInstance,
+        pattern: String,
+        case_insensitive: bool,
+        max_matches: u16,
+    ) -> Result<Vec<GrepMatch>, KernelError> {
+        if pattern.is_empty() || pattern.len() > MAX_GREP_PATTERN_BYTES {
+            return Err(KernelError::eperm(
+                "proc.grep pattern must be between 1 and 256 bytes",
+            ));
+        }
+        let max_matches = usize::from(max_matches.clamp(1, MAX_GREP_MATCHES));
+        let handle = self.proc_handle(target)?;
+
+        tokio::task::spawn_blocking(move || {
+            let needle = case_insensitive.then(|| pattern.to_lowercase());
+            let is_match = |text: &str| -> bool {
+                match &needle {
+                    Some(lower) => text.to_lowercase().contains(lower),
+                    None => text.contains(&pattern),
+                }
+            };
+
+            let mut before_line = u64::MAX;
+            let mut scanned_lines = 0usize;
+            let mut pages = Vec::new();
+            let mut next_visible_line_base: u64 = 0;
+
+            loop {
+                let remaining = MAX_GREP_SCAN_LINES.saturating_sub(scanned_lines);
+                if remaining == 0 {
+                    break;
+                }
+                let page = handle.fetch_scrollback(before_line, remaining.min(GREP_PAGE_SIZE));
+                if page.lines.is_empty() {
+                    break;
+                }
+                if pages.is_empty()
+                    && let Some(last) = page.lines.last()
+                {
+                    next_visible_line_base = last.line.saturating_add(1);
+                }
+                scanned_lines = scanned_lines.saturating_add(page.lines.len());
+                let next = page.next_before;
+                pages.push(page);
+                match next {
+                    Some(next_before) if next_before < before_line => {
+                        before_line = next_before;
+                    }
+                    _ => break,
+                }
+            }
+
+            let mut matches = Vec::new();
+            'scrollback: for page in pages.into_iter().rev() {
+                for line in page.lines {
+                    if is_match(&line.text) {
+                        matches.push(GrepMatch {
+                            line: line.line,
+                            text: line.text,
+                        });
+                        if matches.len() >= max_matches {
+                            break 'scrollback;
+                        }
+                    }
+                }
+            }
+
+            if matches.len() < max_matches {
+                let screen = handle.read_screen(0);
+                for (offset, text) in screen.visible_text.lines().enumerate() {
+                    if is_match(text) {
+                        matches.push(GrepMatch {
+                            line: next_visible_line_base.saturating_add(offset as u64),
+                            text: text.to_string(),
+                        });
+                        if matches.len() >= max_matches {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            matches
+        })
+        .await
+        .map_err(|e| KernelError::einternal(e.to_string()))
     }
 
     fn pause_or_resume_proc(

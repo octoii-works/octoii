@@ -2582,11 +2582,13 @@ name = "octoii-client"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "ciborium",
  "octoii-core",
  "octoii-layout",
  "octoii-protocol",
  "octoii-stream",
  "octoii-tunnel",
+ "serde",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

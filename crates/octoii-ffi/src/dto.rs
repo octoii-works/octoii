@@ -3,9 +3,9 @@
 use octoii_client::ClientError;
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, DeliveryMode,
-    ExitReason, KernelEvent, KernelEventKind, PressureLevel, ProcId, QueueItem, QueueItemId,
-    QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
-    TerminalRole,
+    ExitReason, GrepMatch, KernelEvent, KernelEventKind, PressureLevel, ProcId, ProcReadSnapshot,
+    QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode,
+    SizeOwnerSnapshot, StopSignal, TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
 use octoii_protocol::{FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, TerminalStreamEvent};
@@ -228,6 +228,77 @@ impl From<ProcView> for FfiProc {
             exit_code,
             created_ms: p.created_ms,
             exited_ms: p.exited_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiStopSignal {
+    Interrupt,
+    Terminate,
+    Kill,
+}
+
+impl From<FfiStopSignal> for StopSignal {
+    fn from(signal: FfiStopSignal) -> Self {
+        match signal {
+            FfiStopSignal::Interrupt => Self::Interrupt,
+            FfiStopSignal::Terminate => Self::Terminate,
+            FfiStopSignal::Kill => Self::Kill,
+        }
+    }
+}
+
+impl From<StopSignal> for FfiStopSignal {
+    fn from(signal: StopSignal) -> Self {
+        match signal {
+            StopSignal::Interrupt => Self::Interrupt,
+            StopSignal::Terminate => Self::Terminate,
+            StopSignal::Kill => Self::Kill,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGrepMatch {
+    pub line: u64,
+    pub text: String,
+}
+
+impl From<GrepMatch> for FfiGrepMatch {
+    fn from(m: GrepMatch) -> Self {
+        Self {
+            line: m.line,
+            text: m.text,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiProcSnapshot {
+    pub proc_id_hex: String,
+    pub instance_gen: u64,
+    pub cols: u16,
+    pub rows: u16,
+    pub in_alt_screen: bool,
+    pub visible_text: String,
+    pub history_tail: Option<String>,
+    pub last_resume_tool: Option<String>,
+    pub last_resume_id: Option<String>,
+}
+
+impl From<ProcReadSnapshot> for FfiProcSnapshot {
+    fn from(snap: ProcReadSnapshot) -> Self {
+        Self {
+            proc_id_hex: hex::encode(snap.target.proc_id.0),
+            instance_gen: snap.target.instance_gen,
+            cols: snap.cols,
+            rows: snap.rows,
+            in_alt_screen: snap.in_alt_screen,
+            visible_text: snap.visible_text,
+            history_tail: snap.history_tail,
+            last_resume_tool: snap.last_resume_tool,
+            last_resume_id: snap.last_resume_id,
         }
     }
 }

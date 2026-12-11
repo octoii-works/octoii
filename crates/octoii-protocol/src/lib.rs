@@ -9,7 +9,8 @@ pub mod rpc;
 pub mod wire;
 
 pub use octoii_core::{
-    ArtifactBlob, ArtifactMeta, DeliveryMode, QueueItem, QueueItemId, QueueItemStatus,
+    ArtifactBlob, ArtifactMeta, DeliveryMode, GrepMatch, ProcReadSnapshot, QueueItem, QueueItemId,
+    QueueItemStatus, StopSignal,
 };
 pub use rpc::{
     EventSubscription, FileSlice, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView,

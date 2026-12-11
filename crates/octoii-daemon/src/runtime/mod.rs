@@ -137,6 +137,28 @@ impl PtyPipeline {
             .status()
             .is_some_and(|s| s.state == octoii_osc::open_osc::Osc7501State::Idle)
     }
+
+    pub fn last_resume(&self) -> Option<(String, String)> {
+        let anchor = self.osc.last_resume()?;
+        let tool = anchor
+            .fields
+            .get("tool")
+            .or(anchor.cmd.as_ref())
+            .or_else(|| anchor.fields.get("app"))
+            .cloned()
+            .unwrap_or_default();
+        let resume_id = anchor
+            .id
+            .as_ref()
+            .or_else(|| anchor.fields.get("resume_id"))
+            .cloned()
+            .unwrap_or_default();
+        if tool.is_empty() && resume_id.is_empty() {
+            None
+        } else {
+            Some((tool, resume_id))
+        }
+    }
 }
 
 /// Shared kernel runtime owned by `octoii-daemon`.
@@ -382,6 +404,20 @@ mod tests {
         assert_eq!(processed.signed_messages.len(), 1);
         let decoded = decode_payload(&encoded.unwrap()).unwrap();
         assert_eq!(decoded.as_ref(), b"ok:");
+        assert_eq!(rt.pty_pipeline(p1).unwrap().lock().unwrap().last_resume(), None);
+
+        let tok_7577 = tokens[0].1.as_bytes();
+        let mut r_fields = BTreeMap::new();
+        r_fields.insert("tool".to_string(), "codex".to_string());
+        r_fields.insert("id".to_string(), "res-99".to_string());
+        let signed_7577 =
+            octoii_osc::open_osc::encode_osc7577_frame_signed(&r_fields, tok_7577).unwrap();
+        let (proc_7577, _) = rt.feed_pty_output(p1, signed_7577.as_bytes(), 101).unwrap();
+        assert!(proc_7577.clean_output.is_empty());
+        assert_eq!(
+            rt.pty_pipeline(p1).unwrap().lock().unwrap().last_resume(),
+            Some(("codex".to_string(), "res-99".to_string()))
+        );
 
         // 3. SizeOwner arbitration works per-Proc.
         let (snap, resized) = rt

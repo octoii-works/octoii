@@ -20,10 +20,10 @@ use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
     FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiDeliveryMode,
-    FfiError, FfiFileSlice, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc,
-    FfiQueueItem, FfiQueueItemStatus, FfiSession, FfiSessionStatus, FfiSizeClaimMode,
-    FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole, FfiViewportCheckpoint,
-    parse_queue_item_id_hex,
+    FfiError, FfiFileSlice, FfiGrepMatch, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo,
+    FfiNodeMetrics, FfiProc, FfiProcSnapshot, FfiQueueItem, FfiQueueItemStatus, FfiSession,
+    FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiStopSignal, FfiTerminalEvent,
+    FfiTerminalRole, FfiViewportCheckpoint, parse_queue_item_id_hex,
 };
 use dto::{
     convert_terminal_event, parse_actor_id_hex, parse_ask_id_hex, parse_digest_hex,
@@ -287,6 +287,7 @@ impl OctoiiSessionFfi {
         &self,
         proc_id_hex: String,
         instance_gen: u64,
+        signal: FfiStopSignal,
         cascade: bool,
     ) -> Result<u32, FfiError> {
         let proc_id = parse_proc_id_hex(&proc_id_hex)?;
@@ -297,10 +298,55 @@ impl OctoiiSessionFfi {
                     proc_id,
                     instance_gen,
                 },
+                signal.into(),
                 cascade,
             )
             .await?;
         Ok(u32::try_from(stopped.len()).unwrap_or(u32::MAX))
+    }
+
+    pub async fn read_proc(
+        &self,
+        proc_id_hex: String,
+        instance_gen: u64,
+        history_lines: u16,
+    ) -> Result<FfiProcSnapshot, FfiError> {
+        let proc_id = parse_proc_id_hex(&proc_id_hex)?;
+        let snap = self
+            .client
+            .proc_read(
+                ProcInstance {
+                    proc_id,
+                    instance_gen,
+                },
+                history_lines,
+            )
+            .await?;
+        Ok(FfiProcSnapshot::from(snap))
+    }
+
+    pub async fn grep_proc(
+        &self,
+        proc_id_hex: String,
+        instance_gen: u64,
+        pattern: String,
+        case_insensitive: bool,
+        max_matches: u16,
+    ) -> Result<Vec<FfiGrepMatch>, FfiError> {
+        let proc_id = parse_proc_id_hex(&proc_id_hex)?;
+        let matches = self
+            .client
+            .proc_grep(
+                ProcInstance {
+                    proc_id,
+                    instance_gen,
+                },
+                pattern,
+                case_insensitive,
+                max_matches,
+            )
+            .await?;
+        Ok(matches.into_iter().map(FfiGrepMatch::from).collect())
     }
 
     pub async fn pause_proc(&self, proc_id_hex: String, instance_gen: u64) -> Result<(), FfiError> {
@@ -1249,5 +1295,47 @@ mod tests {
         assert_eq!(ffi.status, FfiQueueItemStatus::Delivered);
         assert_eq!(ffi.created_ms, 1000);
         assert_eq!(ffi.delivered_ms, Some(1005));
+    }
+
+    #[test]
+    fn stop_signal_proc_snapshot_and_grep_match_dto_conversions() {
+        use octoii_core::{GrepMatch, ProcReadSnapshot, StopSignal};
+
+        assert_eq!(StopSignal::from(FfiStopSignal::Interrupt), StopSignal::Interrupt);
+        assert_eq!(StopSignal::from(FfiStopSignal::Terminate), StopSignal::Terminate);
+        assert_eq!(StopSignal::from(FfiStopSignal::Kill), StopSignal::Kill);
+        assert_eq!(FfiStopSignal::from(StopSignal::Interrupt), FfiStopSignal::Interrupt);
+        assert_eq!(FfiStopSignal::from(StopSignal::Terminate), FfiStopSignal::Terminate);
+        assert_eq!(FfiStopSignal::from(StopSignal::Kill), FfiStopSignal::Kill);
+
+        let snap = FfiProcSnapshot::from(ProcReadSnapshot {
+            target: ProcInstance {
+                proc_id: ProcId([0x44; 16]),
+                instance_gen: 9,
+            },
+            cols: 100,
+            rows: 30,
+            in_alt_screen: true,
+            visible_text: "ERR_NEEDLE_42".to_string(),
+            history_tail: Some("prev line".to_string()),
+            last_resume_tool: Some("claude".to_string()),
+            last_resume_id: Some("res-77".to_string()),
+        });
+        assert_eq!(snap.proc_id_hex, "44".repeat(16));
+        assert_eq!(snap.instance_gen, 9);
+        assert_eq!(snap.cols, 100);
+        assert_eq!(snap.rows, 30);
+        assert!(snap.in_alt_screen);
+        assert_eq!(snap.visible_text, "ERR_NEEDLE_42");
+        assert_eq!(snap.history_tail.as_deref(), Some("prev line"));
+        assert_eq!(snap.last_resume_tool.as_deref(), Some("claude"));
+        assert_eq!(snap.last_resume_id.as_deref(), Some("res-77"));
+
+        let grep_match = FfiGrepMatch::from(GrepMatch {
+            line: 42,
+            text: "ERR_NEEDLE_42".to_string(),
+        });
+        assert_eq!(grep_match.line, 42);
+        assert_eq!(grep_match.text, "ERR_NEEDLE_42");
     }
 }

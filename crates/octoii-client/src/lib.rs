@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod outbox;
+
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,9 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octoii_core::{
-    ArtifactBlob, ArtifactMeta, AskId, AskRecord, EventSubId, FsScope, KernelError, KernelEvent,
-    ProcId, ProcInstance, PtySize, QueueItem, QueueItemId, Session, SessionId, SessionStatus,
-    SignedGrant, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
+    ArtifactBlob, ArtifactMeta, AskId, AskRecord, EventSubId, FsScope, GrepMatch, KernelError,
+    KernelEvent, ProcId, ProcInstance, ProcReadSnapshot, PtySize, QueueItem, QueueItemId,
+    Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
+    TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -21,6 +24,7 @@ use octoii_protocol::{
 };
 use octoii_stream::checkpoint::HistoryPage;
 use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
+pub use outbox::{Outbox, OutboxAction, OutboxEntry, OutboxFlushReport};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -405,10 +409,56 @@ impl OctoiiClient {
     pub async fn proc_stop(
         &self,
         target: ProcInstance,
+        signal: StopSignal,
         cascade: bool,
     ) -> Result<Vec<ProcInstance>, ClientError> {
-        match self.call(RpcCall::ProcStop { target, cascade }).await? {
+        match self
+            .call(RpcCall::ProcStop {
+                target,
+                signal,
+                cascade,
+            })
+            .await?
+        {
             RpcReply::Stopped(stopped) => Ok(stopped),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_read(
+        &self,
+        target: ProcInstance,
+        history_lines: u16,
+    ) -> Result<ProcReadSnapshot, ClientError> {
+        match self
+            .call(RpcCall::ProcRead {
+                target,
+                history_lines,
+            })
+            .await?
+        {
+            RpcReply::ProcSnapshot(snapshot) => Ok(snapshot),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_grep(
+        &self,
+        target: ProcInstance,
+        pattern: impl Into<String>,
+        case_insensitive: bool,
+        max_matches: u16,
+    ) -> Result<Vec<GrepMatch>, ClientError> {
+        match self
+            .call(RpcCall::ProcGrep {
+                target,
+                pattern: pattern.into(),
+                case_insensitive,
+                max_matches,
+            })
+            .await?
+        {
+            RpcReply::GrepMatches(matches) => Ok(matches),
             _ => Err(ClientError::UnexpectedReply),
         }
     }
