@@ -28,7 +28,7 @@ pub enum QueueItemStatus {
     Cancelled,
 }
 
-/// Persisted Ring 0 message delivery record.
+/// Persisted kernel message delivery record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct QueueItem {
     pub id: QueueItemId,
@@ -40,6 +40,8 @@ pub struct QueueItem {
     pub status: QueueItemStatus,
     pub created_ms: u64,
     pub delivered_ms: Option<u64>,
+    #[serde(default)]
+    pub attribute_sender: bool,
 }
 
 /// Strictly strips all ESC sequences (CSI, OSC, DCS/APC/PM/SOS, and 2-byte/nF ESC sequences)
@@ -150,6 +152,14 @@ fn skip_escape_sequence(bytes: &[u8], start: usize) -> usize {
     }
 }
 
+/// Prepends an unforgeable `[from: <actor-prefix>] ` attribution tag to sanitized text.
+pub fn format_attributed_text(sender: ActorId, text: &str) -> String {
+    let full = hex::encode(sender.0);
+    let short = &full[..12];
+    let sanitized = sanitize_untrusted_text(text);
+    format!("[from: {short}] {sanitized}")
+}
+
 /// Sanitizes untrusted text and formats it for safe PTY injection, wrapping with
 /// Bracketed Paste (`CSI 200 ~ ... CSI 201 ~ \r`) when Mode 2004 is active.
 pub fn format_pty_injection(text: &str, bracketed_paste: bool) -> Vec<u8> {
@@ -229,6 +239,7 @@ mod tests {
             status: QueueItemStatus::Queued,
             created_ms: 12_345,
             delivered_ms: None,
+            attribute_sender: false,
         };
         let mut buf = Vec::new();
         ciborium::into_writer(&item, &mut buf).unwrap();

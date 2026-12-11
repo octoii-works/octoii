@@ -7,7 +7,7 @@
 //! All records are wrapped in `octoii_storage`'s `O1` magic + `(tag, version)` envelopes so
 //! schema evolution and Siphon volume migration share a single binary format.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -677,6 +677,36 @@ impl KernelPersistence {
         fs::read(path)
     }
 
+    /// Removes session artifact metadata files and garbage-collects unreferenced content blobs.
+    pub fn delete_session_artifacts(
+        &self,
+        session_id: SessionId,
+        removed_hashes: &[String],
+        still_referenced: &BTreeSet<String>,
+    ) -> io::Result<()> {
+        let dir = self.root.join(ARTIFACTS_DIR);
+        for hash_hex in removed_hashes {
+            if validate_artifact_hash(hash_hex).is_err() {
+                continue;
+            }
+            let meta_path = dir.join(format!("{session_id}_{hash_hex}.meta.o1"));
+            match fs::remove_file(&meta_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            if !still_referenced.contains(hash_hex) {
+                let blob_path = dir.join(format!("{hash_hex}.blob"));
+                match fs::remove_file(&blob_path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn load_queue_items(&self) -> io::Result<Vec<QueueItem>> {
         let dir = self.root.join(QUEUE_DIR);
         let mut items = Vec::new();
@@ -984,6 +1014,7 @@ mod tests {
             status: QueueItemStatus::Queued,
             created_ms: 2_000,
             delivered_ms: None,
+            attribute_sender: false,
         };
         let item_earlier = QueueItem {
             id: QueueItemId([0x01; 16]),
@@ -995,6 +1026,7 @@ mod tests {
             status: QueueItemStatus::Delivered,
             created_ms: 1_000,
             delivered_ms: Some(1_100),
+            attribute_sender: false,
         };
 
         store.save_queue_item(&item_later).unwrap();

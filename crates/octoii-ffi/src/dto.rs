@@ -152,6 +152,8 @@ impl From<NodeMetrics> for FfiNodeMetrics {
 pub struct FfiSession {
     pub id_hex: String,
     pub home_node_hex: String,
+    pub title: String,
+    pub tags: Vec<String>,
     pub status: FfiSessionStatus,
     pub rev: u64,
     pub cwd: String,
@@ -165,6 +167,8 @@ impl From<Session> for FfiSession {
         Self {
             id_hex: hex::encode(s.id.0),
             home_node_hex: hex::encode(s.home_node.0),
+            title: s.title,
+            tags: s.tags,
             status: s.status.into(),
             rev: s.rev,
             cwd: s.fs_scope.cwd.to_string_lossy().into_owned(),
@@ -764,6 +768,7 @@ fn kernel_event_kind_str(kind: &KernelEventKind) -> &'static str {
         KernelEventKind::AskReplied { .. } => "ask_replied",
         KernelEventKind::ArtifactStored { .. } => "artifact_stored",
         KernelEventKind::NodePressure { .. } => "node_pressure",
+        KernelEventKind::Osc7901Message { .. } => "osc7901_message",
     }
 }
 

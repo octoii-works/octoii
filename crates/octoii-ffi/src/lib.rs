@@ -275,6 +275,7 @@ impl OctoiiSessionFfi {
                 parent_exit_policy: ParentExitPolicy::Detached,
                 sandboxed,
                 io: ProcIo::Pty,
+                idempotency_key: None,
             })
             .await?;
         Ok(FfiProc::from(proc_view))
@@ -471,6 +472,7 @@ impl OctoiiSessionFfi {
                 text,
                 mode: mode.into(),
                 idempotency_key,
+                attribute_sender: false,
             })
             .await?;
         Ok(FfiQueueItem::from(item))
@@ -600,6 +602,29 @@ impl OctoiiTerminalFfi {
         }
         self.client
             .terminal_input(self.target, self.attachment_id, vec![TerminalKey::Bytes(data)])
+            .await?;
+        Ok(())
+    }
+
+    /// Sends an interactive `OSC 7900 prompt` button payload with atomic `expected_prompt_id`
+    /// verification (`EREV_CONFLICT` if the prompt was dismissed or superseded).
+    pub async fn send_prompt_action(
+        &self,
+        data: Vec<u8>,
+        expected_prompt_id: String,
+    ) -> Result<(), FfiError> {
+        if data.is_empty() || expected_prompt_id.is_empty() {
+            return Err(FfiError::InvalidArgument(
+                "data and expected_prompt_id must be non-empty".to_string(),
+            ));
+        }
+        self.client
+            .terminal_input_with_prompt(
+                self.target,
+                self.attachment_id,
+                vec![TerminalKey::Bytes(data)],
+                Some(expected_prompt_id),
+            )
             .await?;
         Ok(())
     }
@@ -1306,6 +1331,7 @@ mod tests {
             status: QueueItemStatus::Delivered,
             created_ms: 1000,
             delivered_ms: Some(1005),
+            attribute_sender: false,
         };
         let ffi = FfiQueueItem::from(item);
         assert_eq!(ffi.id_hex, hex_id);

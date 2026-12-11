@@ -555,6 +555,7 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
                     parent_exit_policy: ParentExitPolicy::Detached,
                     sandboxed,
                     io: if pipe { ProcIo::Pipe } else { ProcIo::Pty },
+                    idempotency_key: None,
                 })
                 .await?;
             emit_json(serde_json::to_string_pretty(&proc_view))
@@ -628,6 +629,7 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
                     text,
                     mode: mode.into(),
                     idempotency_key,
+                    attribute_sender: false,
                 })
                 .await?;
             emit_json(serde_json::to_string_pretty(&item))

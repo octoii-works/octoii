@@ -282,6 +282,7 @@ mod tests {
             text: text.to_string(),
             mode: DeliveryMode::Steer,
             idempotency_key: Some("caller-key-overridden".to_string()),
+            attribute_sender: false,
         })
     }
 
@@ -402,6 +403,7 @@ mod tests {
                             status: QueueItemStatus::Delivered,
                             created_ms: 100,
                             delivered_ms: Some(101),
+                            attribute_sender: false,
                         });
                         let payload = encode_frame(&WireFrame::response(id, Ok(reply))).unwrap();
                         w1.write_all(&(payload.len() as u32).to_be_bytes())
@@ -461,6 +463,7 @@ mod tests {
                 status: QueueItemStatus::Delivered,
                 created_ms: 300,
                 delivered_ms: Some(301),
+                attribute_sender: false,
             });
             let payload = encode_frame(&WireFrame::response(id, Ok(reply))).unwrap();
             w2.write_all(&(payload.len() as u32).to_be_bytes())

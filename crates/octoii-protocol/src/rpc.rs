@@ -63,6 +63,8 @@ pub struct SpawnProcRequest {
     pub sandboxed: bool,
     #[serde(default)]
     pub io: ProcIo,
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
 }
 
 /// Public Ring 0 process lifecycle state.
@@ -172,6 +174,8 @@ pub struct SendProcMessageRequest {
     pub text: String,
     pub mode: DeliveryMode,
     pub idempotency_key: Option<String>,
+    #[serde(default)]
+    pub attribute_sender: bool,
 }
 
 /// Unified `octoii/v1` RPC calls.
@@ -266,6 +270,9 @@ pub enum RpcCall {
         target: ProcInstance,
         attachment_id: TerminalAttachmentId,
         keys: Vec<TerminalKey>,
+        /// Optional `OSC 7900 prompt` ID for atomic anti-race validation (RFC-0001 §2.3).
+        #[serde(default)]
+        expected_prompt_id: Option<String>,
     },
     TerminalClaimSize {
         target: ProcInstance,
@@ -471,6 +478,7 @@ mod tests {
             status: octoii_core::QueueItemStatus::Queued,
             created_ms: 9001,
             delivered_ms: None,
+            attribute_sender: false,
         };
 
         let frames = [
@@ -483,6 +491,7 @@ mod tests {
                     text: "continue".to_string(),
                     mode: DeliveryMode::Steer,
                     idempotency_key: Some("k-1".to_string()),
+                    attribute_sender: false,
                 }),
             ),
             WireFrame::request(
@@ -629,6 +638,7 @@ mod tests {
             parent_exit_policy: ParentExitPolicy::CascadeStop,
             sandboxed: true,
             io: ProcIo::Pipe,
+            idempotency_key: None,
         };
         let proc_view = ProcView {
             instance: inst,

@@ -464,7 +464,7 @@ mod tests {
         let ws = std::fs::canonicalize(dir.path()).unwrap();
 
         for bad in [
-            "OCTOII_PROC_ID",
+            "OCTOII_PROC",
             "LD_PRELOAD",
             "DYLD_INSERT_LIBRARIES",
             "OSC7577_TOKEN",

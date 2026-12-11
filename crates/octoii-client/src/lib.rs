@@ -584,11 +584,25 @@ impl OctoiiClient {
         attachment_id: TerminalAttachmentId,
         keys: Vec<TerminalKey>,
     ) -> Result<(), ClientError> {
+        self.terminal_input_with_prompt(target, attachment_id, keys, None)
+            .await
+    }
+
+    /// Sends raw terminal keys while atomically validating an `OSC 7900 prompt` ID
+    /// (`EREV_CONFLICT` if the prompt has already been dismissed or superseded).
+    pub async fn terminal_input_with_prompt(
+        &self,
+        target: ProcInstance,
+        attachment_id: TerminalAttachmentId,
+        keys: Vec<TerminalKey>,
+        expected_prompt_id: Option<String>,
+    ) -> Result<(), ClientError> {
         match self
             .call(RpcCall::TerminalInput {
                 target,
                 attachment_id,
                 keys,
+                expected_prompt_id,
             })
             .await?
         {

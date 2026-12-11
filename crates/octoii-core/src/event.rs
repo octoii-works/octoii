@@ -84,4 +84,14 @@ pub enum KernelEventKind {
         memory: PressureLevel,
         cpu_io: PressureLevel,
     },
+    /// Verified & deduplicated Tier-0 `OSC 7901` outbound message (RFC-0001 §3).
+    Osc7901Message {
+        instance: ProcInstance,
+        session_id: SessionId,
+        message_id: String,
+        op: String,
+        to: Option<String>,
+        body: Option<String>,
+        body_ref: Option<String>,
+    },
 }

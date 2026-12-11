@@ -21,6 +21,10 @@ pub enum SessionStatus {
 pub struct Session {
     pub id: SessionId,
     pub home_node: NodeId,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub status: SessionStatus,
     pub fs_scope: FsScope,
     /// Monotonically increasing revision for optimistic CAS updates (never wall-clock based).
@@ -37,6 +41,8 @@ impl Session {
         Self {
             id,
             home_node,
+            title: String::new(),
+            tags: Vec::new(),
             status: SessionStatus::Active,
             fs_scope,
             rev: 1,
@@ -44,6 +50,12 @@ impl Session {
             created_ms: now_ms,
             updated_ms: now_ms,
         }
+    }
+
+    pub fn with_title_and_tags(mut self, title: impl Into<String>, tags: Vec<String>) -> Self {
+        self.title = title.into();
+        self.tags = tags;
+        self
     }
 
     /// Optimistic CAS update of opaque Ring 3 metadata (e.g. logical layout).

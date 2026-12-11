@@ -138,6 +138,14 @@ impl PtyPipeline {
             .is_some_and(|s| s.state == octoii_osc::open_osc::Osc7501State::Idle)
     }
 
+    pub fn validate_prompt_click(&mut self, expected_prompt_id: &str) -> bool {
+        self.osc.validate_prompt_click(expected_prompt_id)
+    }
+
+    pub fn clear_active_prompt(&mut self) {
+        self.osc.clear_active_prompt();
+    }
+
     pub fn last_resume(&self) -> Option<(String, String)> {
         let anchor = self.osc.last_resume()?;
         let tool = anchor
@@ -261,6 +269,20 @@ impl KernelRuntime {
             );
         }
         owned
+    }
+
+    /// Registers a sandboxed per-PTY pipeline with 4-bucket filtering and NO Tier-0 HMAC tokens.
+    pub fn register_sandboxed_pty(&self, proc_id: ProcId, version: impl Into<String>) {
+        let osc = PtyOscSession::new_sandboxed(version);
+        if let Ok(mut map) = self.pty_pipelines.lock() {
+            map.insert(
+                proc_id,
+                Arc::new(Mutex::new(PtyPipeline {
+                    osc,
+                    batcher: FrameBatcher::new(),
+                })),
+            );
+        }
     }
 
     /// Returns a cloned handle to a proc's `PtyPipeline` so an active attachment can drain

@@ -59,6 +59,7 @@ async fn live_pty_streams_osc8_verbatim_emits_osc7900_and_verifies_strips_osc790
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -209,6 +210,7 @@ async fn live_pty_read_grep_interrupt_and_client_outbox_replay() {
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -352,6 +354,7 @@ sys.stdout.flush()
                     text: "echo OUTBOX_OK && exit 0".to_string(),
                     mode: DeliveryMode::Steer,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
                 5_000,
             )
@@ -367,6 +370,7 @@ sys.stdout.flush()
                     text: "echo DUPLICATE_LOCAL".to_string(),
                     mode: DeliveryMode::Steer,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
                 5_001,
             )
@@ -395,6 +399,7 @@ sys.stdout.flush()
             text: "echo SHOULD_NOT_REPLAY".to_string(),
             mode: DeliveryMode::Steer,
             idempotency_key: Some("e2e-outbox-steer-1".to_string()),
+            attribute_sender: false,
         })
         .await
         .unwrap();
@@ -479,6 +484,7 @@ async fn live_pty_grep_scrollback_limits_and_stop_signal_caps() {
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
             io: ProcIo::Pty,
+            idempotency_key: None,
         })
         .await
         .unwrap();
@@ -681,6 +687,405 @@ sys.stdout.flush()
             ..
         }
     ));
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn hardening1_headless_pty_pump_eventbus_prompt_race_queue_drain_and_gc() {
+    use octoii_core::{KernelEventKind, ProcActivity, QueueItemStatus, SessionStatus};
+    use octoii_layout::SessionLayout;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let holder_exe = PathBuf::from(env!("CARGO_BIN_EXE_octoii-daemon"));
+    let node = LocalNode::open(root.join("node")).unwrap();
+    let daemon = Daemon::start_with_holder_exe(node, Clock::system(), holder_exe)
+        .await
+        .unwrap();
+    let client = OctoiiClient::connect(daemon.socket_path()).await.unwrap();
+
+    let mount = VerifiedMount::new(ws.clone(), 1, 1, MountMode::ReadWrite).unwrap();
+    let fs_scope = FsScope::new(ws.clone(), vec![mount]).unwrap();
+
+    // 1. SessionCreate keeps title/tags intact and stores pure SessionLayout in metadata,
+    //    and SessionUpdateLayout preserves title/tags across rev increments.
+    let session = client
+        .session_create("hardening-title", fs_scope.clone(), vec!["tag1".into()])
+        .await
+        .unwrap();
+    assert_eq!(session.title, "hardening-title");
+    assert_eq!(session.tags, vec!["tag1".to_string()]);
+    let mut layout = SessionLayout::from_metadata_bytes(&session.metadata).unwrap();
+    layout.open_tab("Second", octoii_core::ProcId([0x42; 16]));
+    let updated = client
+        .session_update_layout(session.id, session.rev, layout)
+        .await
+        .unwrap();
+    assert_eq!(updated.title, "hardening-title");
+    assert_eq!(updated.tags, vec!["tag1".to_string()]);
+    assert_eq!(
+        SessionLayout::from_metadata_bytes(&updated.metadata)
+            .unwrap()
+            .tabs
+            .len(),
+        1
+    );
+
+    // 2. VaultBindSecret rejects Caps::VAULT (requires Caps::ADMIN); GrantBudget & max_access enforced.
+    let kernel = daemon.kernel().clone();
+    let vault_only_grant = SignedGrant::sign(
+        GrantClaims {
+            id: GrantId([0x91; 16]),
+            issuer: daemon.kernel().node().root_actor(),
+            subject: octoii_core::ActorId([0x92; 32]),
+            parent_grant_id: None,
+            caps: Caps::VAULT.union(Caps::SPAWN).union(Caps::READ),
+            scope: GrantScope {
+                sessions: Some([session.id].into_iter().collect()),
+                allowed_nodes: Some([daemon.node_id()].into_iter().collect()),
+                max_access: AccessMode::ReadOnly,
+                net_scope: NetScope::ProxyOnly,
+                fs_scope: None,
+                allowed_secrets: Default::default(),
+            },
+            budget: GrantBudget {
+                max_depth: 1,
+                max_concurrent_children: 1,
+                max_total_spawns: 1,
+                idle_ttl_secs: None,
+            },
+            issued_ms: 1,
+            expires_ms: None,
+        },
+        daemon.kernel().node().signer(),
+    )
+    .unwrap();
+
+    let vault_err = kernel
+        .dispatch(
+            false,
+            std::slice::from_ref(&vault_only_grant),
+            RpcCall::VaultBindSecret {
+                caller_token: "tok".into(),
+                secret_ref: "api".into(),
+                allowed_hosts: vec!["api.example.com".into()],
+                header_name: "authorization".into(),
+                header_prefix: "Bearer ".into(),
+                secret_value: "secret".into(),
+            },
+        )
+        .await
+        .map(|o| o.reply)
+        .unwrap_err();
+    assert_eq!(vault_err.code, KernelErrorCode::Eperm);
+
+    // Delegated grant requesting AccessMode::Auto > ReadOnly ceiling must be rejected with EPERM.
+    let access_err = kernel
+        .dispatch(
+            false,
+            std::slice::from_ref(&vault_only_grant),
+            RpcCall::ProcSpawn(SpawnProcRequest {
+                session_id: session.id,
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "true".into()],
+                cwd: Some(ws.clone()),
+                env: BTreeMap::new(),
+                size: PtySize::default(),
+                access_mode: AccessMode::Auto,
+                parent: None,
+                parent_exit_policy: ParentExitPolicy::Detached,
+                sandboxed: false,
+                io: ProcIo::Pipe,
+                idempotency_key: None,
+            }),
+        )
+        .await
+        .map(|o| o.reply)
+        .unwrap_err();
+    assert_eq!(access_err.code, KernelErrorCode::Eperm);
+
+    // 3. Headless PTY pump (ZERO clients attached!) answers Bucket A DA1 query, publishes
+    //    OSC 7501/7577/7901 to EventBus, and drains queued messages when Alt-Screen exits.
+    let (_sub, mut ev_rx) = client.events_watch(0, Some(session.id)).await.unwrap();
+
+    let headless_py = r#"import base64, hashlib, hmac, os, select, sys, termios, time, tty
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+try:
+    tty.setraw(fd)
+    time.sleep(0.1)
+    # Emit DA1 query while ZERO clients are attached; daemon headless pump MUST answer.
+    sys.stdout.write('\x1b[c')
+    sys.stdout.flush()
+    r, _, _ = select.select([fd], [], [], 3.0)
+    assert r, 'headless PTY never received Bucket A DA1 reply'
+    reply = os.read(fd, 64)
+    assert b'\x1b[?' in reply and b'c' in reply, f'unexpected DA1 reply: {reply!r}'
+
+    # Emit OSC 7501 working, signed OSC 7577, and signed OSC 7901 while headless.
+    tok7577 = os.environ['OSC7577_TOKEN'].encode('utf-8')
+    p7577 = 'id=h-res-1;tool=agent'
+    m7577 = hmac.new(tok7577, b'osc7577-v1\x00' + p7577.encode('utf-8'), hashlib.sha256).hexdigest()
+
+    tok7901 = os.environ['OSC7901_TOKEN'].encode('utf-8')
+    b64 = lambda s: base64.urlsafe_b64encode(s.encode('utf-8')).rstrip(b'=').decode('ascii')
+    p7901 = f'v=1:op=upsert:id=h-msg-1:body={b64("headless bubble")}'
+    m7901 = hmac.new(tok7901, b'osc7901-v1\x00' + p7901.encode('utf-8'), hashlib.sha256).hexdigest()
+
+    # Enter Alt-Screen so queued messages pause until we exit Alt-Screen!
+    sys.stdout.write(
+        '\x1b]7501;state=working;progress=42\x1b\\'
+        + f'\x1b]7577;{p7577};mac={m7577}\x1b\\'
+        + f'\x1b]7901;{p7901}:mac={m7901}\x1b\\'
+        + '\x1b[?1049h'
+    )
+    sys.stdout.flush()
+
+    time.sleep(0.35)
+    sys.stdout.write('\x1b[?1049l')
+    sys.stdout.flush()
+
+    # Now the daemon background drainer MUST deliver the queued message automatically.
+    buf = b''
+    deadline = time.time() + 4.0
+    while time.time() < deadline and b'QUEUED_AFTER_ALT' not in buf:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            buf += os.read(fd, 256)
+    assert b'QUEUED_AFTER_ALT' in buf, f'never received auto-drained queued msg: {buf!r}'
+
+    # Emit OSC 7900 prompt for anti-race expected_prompt_id test.
+    sys.stdout.write('\x1b]7900;t=prompt:id=p-ok:input=none:items=QWxsb3c;MQ0;primary;send\x1b\\')
+    sys.stdout.flush()
+
+    buf2 = b''
+    deadline2 = time.time() + 4.0
+    while time.time() < deadline2 and b'1' not in buf2:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            buf2 += os.read(fd, 64)
+    assert b'1' in buf2, f'never received prompt click payload: {buf2!r}'
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"#;
+    let script_path = ws.join("headless.py");
+    std::fs::write(&script_path, headless_py).unwrap();
+
+    let spawn_req = SpawnProcRequest {
+        session_id: session.id,
+        program: "python3".into(),
+        args: vec!["-u".into(), script_path.to_string_lossy().into_owned()],
+        cwd: Some(ws.clone()),
+        env: BTreeMap::new(),
+        size: PtySize { cols: 80, rows: 24 },
+        access_mode: AccessMode::Auto,
+        sandboxed: false,
+        parent: None,
+        parent_exit_policy: ParentExitPolicy::Detached,
+        io: ProcIo::Pty,
+        idempotency_key: Some("spawn-headless-1".into()),
+    };
+    let proc1 = client.proc_spawn(spawn_req.clone()).await.unwrap();
+    let proc1_dup = client.proc_spawn(spawn_req).await.unwrap();
+    assert_eq!(proc1.instance, proc1_dup.instance);
+
+    let mut saw_activity = false;
+    let mut saw_resume = false;
+    let mut saw_7901 = false;
+    let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < ev_deadline && !(saw_activity && saw_resume && saw_7901) {
+        let rem = ev_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(ev)) = tokio::time::timeout(rem, ev_rx.recv()).await {
+            match ev.kind {
+                KernelEventKind::ProcActivity {
+                    instance,
+                    activity: ProcActivity::Working { progress: Some(42) },
+                    ..
+                } if instance == proc1.instance => saw_activity = true,
+                KernelEventKind::ProcResumeUpdated {
+                    instance,
+                    tool,
+                    resume_id,
+                    ..
+                } if instance == proc1.instance && tool == "agent" && resume_id == "h-res-1" => {
+                    saw_resume = true;
+                }
+                KernelEventKind::Osc7901Message {
+                    instance,
+                    message_id,
+                    body,
+                    ..
+                } if instance == proc1.instance
+                    && message_id == "h-msg-1"
+                    && body.as_deref() == Some("headless bubble") =>
+                {
+                    saw_7901 = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    let snap = client.proc_read(proc1.instance, 50).await.unwrap();
+    let p_state = client.proc_list(Some(session.id)).await.unwrap();
+    assert!(
+        saw_activity,
+        "expected headless ProcActivity on EventBus; screen={:?} state={:?}",
+        snap.visible_text, p_state
+    );
+    assert!(saw_resume, "expected headless ProcResumeUpdated on EventBus");
+    assert!(saw_7901, "expected headless Osc7901Message on EventBus");
+
+    // Enqueue message while child is in Alt-Screen -> MUST remain Queued, then auto-drain on exit!
+    let queued_item = client
+        .proc_send(SendProcMessageRequest {
+            session_id: session.id,
+            target: Some(proc1.instance),
+            text: "QUEUED_AFTER_ALT".into(),
+            mode: DeliveryMode::Enqueue,
+            idempotency_key: Some("q-alt-1".into()),
+            attribute_sender: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued_item.status, QueueItemStatus::Queued);
+
+    let mut saw_delivered = false;
+    let q_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < q_deadline {
+        let rem = q_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Ok(Some(ev)) = tokio::time::timeout(rem, ev_rx.recv()).await
+            && matches!(
+                ev.kind,
+                KernelEventKind::QueueDelivered { item_id, .. } if item_id == queued_item.id.0
+            )
+        {
+            saw_delivered = true;
+            break;
+        }
+    }
+    assert!(
+        saw_delivered,
+        "expected automatic background QueueDelivered after Alt-Screen exit"
+    );
+
+    // Attach now and verify expected_prompt_id anti-race validation.
+    let (attached, _stream_rx) = client
+        .terminal_attach(proc1.instance, TerminalRole::Controller, None)
+        .await
+        .unwrap();
+
+    let prompt_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut bad_err_checked = false;
+    loop {
+        if !bad_err_checked {
+            let bad = client
+                .terminal_input_with_prompt(
+                    proc1.instance,
+                    attached.attachment_id,
+                    vec![TerminalKey::Bytes(b"1\r".to_vec())],
+                    Some("p-wrong".into()),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                bad,
+                octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::ErevConflict
+            ));
+            bad_err_checked = true;
+        }
+        match client
+            .terminal_input_with_prompt(
+                proc1.instance,
+                attached.attachment_id,
+                vec![TerminalKey::Bytes(b"1\r".to_vec())],
+                Some("p-ok".into()),
+            )
+            .await
+        {
+            Ok(()) => break,
+            Err(_) if tokio::time::Instant::now() < prompt_deadline => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => panic!("expected p-ok prompt click to succeed, got {e}"),
+        }
+    }
+    let replay_err = client
+        .terminal_input_with_prompt(
+            proc1.instance,
+            attached.attachment_id,
+            vec![TerminalKey::Bytes(b"1\r".to_vec())],
+            Some("p-ok".into()),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        replay_err,
+        octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::ErevConflict
+    ));
+
+    let waited = client
+        .proc_wait(None, vec![proc1.instance], Some(5_000))
+        .await
+        .unwrap();
+    assert!(matches!(
+        waited.state,
+        ProcStateView::Exited { code: Some(0), .. }
+    ));
+
+    // 4. session.delete ref-counted Artifact GC.
+    let session2 = client
+        .session_create("gc-peer", fs_scope, vec![])
+        .await
+        .unwrap();
+    let payload = b"shared-artifact-blob-bytes".to_vec();
+    let a1 = client
+        .artifact_put(
+            session.id,
+            "text/plain",
+            Some("a.txt".into()),
+            payload.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let a2 = client
+        .artifact_put(session2.id, "text/plain", Some("b.txt".into()), payload, None)
+        .await
+        .unwrap();
+    assert_eq!(a1.hash_hex, a2.hash_hex);
+    let blob_path = daemon
+        .kernel()
+        .node()
+        .storage_dir()
+        .join("artifacts")
+        .join(format!("{}.blob", a1.hash_hex));
+    assert!(blob_path.exists());
+
+    let s1_now = client.session_get(session.id).await.unwrap();
+    client
+        .session_update_state(session.id, s1_now.rev, SessionStatus::Deleted)
+        .await
+        .unwrap();
+    assert!(blob_path.exists());
+    assert_eq!(
+        client
+            .artifact_get(session2.id, a2.hash_hex.clone())
+            .await
+            .unwrap()
+            .bytes,
+        b"shared-artifact-blob-bytes"
+    );
+
+    client
+        .session_update_state(session2.id, session2.rev, SessionStatus::Deleted)
+        .await
+        .unwrap();
+    assert!(!blob_path.exists());
 
     daemon.shutdown().await;
 }

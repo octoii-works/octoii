@@ -43,7 +43,7 @@ pub use proc::{
 };
 pub use queue::{
     DeliveryMode, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_QUEUE_ITEMS, QueueItem, QueueItemStatus,
-    format_pty_injection, sanitize_untrusted_text,
+    format_attributed_text, format_pty_injection, sanitize_untrusted_text,
 };
 pub use session::{Session, SessionStatus};
 pub use terminal::{PtySize, TerminalAttachmentId, TerminalKey, TerminalRole};

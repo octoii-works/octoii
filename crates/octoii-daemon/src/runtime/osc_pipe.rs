@@ -76,6 +76,29 @@ impl PtyOscSession {
         }
     }
 
+    /// Creates a sandboxed PTY filter session with NO Tier-0 HMAC tokens (rejects all
+    /// `OSC 7577`/`7901` while still enforcing 4-bucket filtering, Bucket A replies, and
+    /// `OSC 52;?` blocking).
+    pub fn new_sandboxed(version: impl Into<String>) -> Self {
+        let filter = PtyStreamFilter::new(FilterConfig {
+            osc7577_token: None,
+            osc7901_token: None,
+            version: version.into(),
+            ..FilterConfig::default()
+        });
+        Self {
+            filter,
+            badges: BadgeTracker::new(),
+            regions: RegionTracker::new(),
+            deduper: Osc7901Deduplicator::new(),
+            status: None,
+            prompt: None,
+            last_resume: None,
+            osc7577_token: Zeroizing::new(String::new()),
+            osc7901_token: Zeroizing::new(String::new()),
+        }
+    }
+
     /// Returns the `(OSC7577_TOKEN, OSC7901_TOKEN)` environment bindings for PTY spawn.
     pub fn env_tokens(&self) -> [(&'static str, &str); 2] {
         [
@@ -129,6 +152,11 @@ impl PtyOscSession {
             }
             _ => false,
         }
+    }
+
+    /// Destroys any active `OSC 7900 prompt` on manual human keystroke (RFC-0001 §2.3).
+    pub fn clear_active_prompt(&mut self) {
+        self.prompt = None;
     }
 
     /// Feeds raw PTY master output bytes through the 4-bucket filter and updates semantic state.

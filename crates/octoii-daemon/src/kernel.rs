@@ -8,15 +8,18 @@ use std::time::Duration;
 
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
-    Caps, DeliveryMode, EventSubId, ExitReason, GrepMatch, GrepQuery, KernelError, KernelEventKind,
-    MAX_ARTIFACT_BYTES, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS,
-    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcIo,
-    ProcReadSnapshot, PtySize, QueueItem, QueueItemId, QueueItemStatus, Session, SessionId,
-    SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
-    TerminalAttachmentId, TerminalRole, format_pty_injection, sanitize_untrusted_text,
-    validate_artifact_hash,
+    Caps, DeliveryMode, EventSubId, ExitReason, GrantClaims, GrantId, GrepMatch, GrepQuery,
+    KernelError, KernelEventKind, MAX_ARTIFACT_BYTES, MAX_QUEUE_TEXT_BYTES,
+    MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS, NodeId, ParentExitPolicy, PressureLevel,
+    ProcActivity, ProcId, ProcInstance, ProcIo, ProcReadSnapshot, PtySize, QueueItem, QueueItemId,
+    QueueItemStatus, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
+    SizeOwnerSnapshot, StopSignal, TerminalAttachmentId, TerminalRole, format_attributed_text,
+    format_pty_injection, sanitize_untrusted_text, validate_artifact_hash,
 };
 use octoii_layout::SessionLayout;
+use octoii_osc::filter::StreamEvent;
+use octoii_osc::open_osc::{Osc133Kind, Osc7501Kind, Osc7501Payload, Osc7501State};
+use octoii_osc::osc7901::Osc7901Op;
 use octoii_protocol::{
     EventSubscription, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView, RpcCall,
     RpcReply, SendProcMessageRequest, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
@@ -24,8 +27,8 @@ use octoii_protocol::{
 use octoii_runtime::{Clock, LocalNode};
 use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
 use octoii_term::{
-    ControlPrincipal, EngineEvent, TermHandle, TermState, TerminalAttachment as PtyAttachment,
-    ViewerId, ViewerRole,
+    AttachFrame, ControlPrincipal, EngineEvent, TermHandle, TermState,
+    TerminalAttachment as PtyAttachment, ViewerId, ViewerRole,
 };
 use octoii_vault_proxy::policy::SecretBinding;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
@@ -44,10 +47,11 @@ const MAX_READ_HISTORY_LINES: u16 = 2000;
 const MAX_GREP_SCAN_LINES: usize = 20_000;
 const GREP_PAGE_SIZE: usize = 256;
 
-/// Authenticated caller identity & session scope returned by `Microkernel::authorize`.
+/// Authenticated caller identity, session scope, and delegated grant claims returned by `Microkernel::authorize`.
 struct CallerIdentity {
     actor: ActorId,
     allowed_sessions: Option<BTreeSet<SessionId>>,
+    grant_claims: Option<GrantClaims>,
 }
 
 /// Result of dispatching one `RpcCall`; streaming calls also attach a PTY or event stream.
@@ -68,61 +72,15 @@ impl DispatchOutcome {
 }
 
 /// Live PTY attachment handed to the connection transport for streaming.
+///
+/// Consumes the already-filtered, batched, and deduplicated per-PTY broadcast stream
+/// produced by the daemon's always-on headless PTY pump (single source of truth).
 pub struct AttachedStream {
     pub target: ProcInstance,
     pub attachment_id: TerminalAttachmentId,
-    pub attachment_gen: u64,
     pub handle: TermHandle,
-    pub pty_stream: PtyAttachment,
-    pub pipeline: Option<Arc<StdMutex<PtyPipeline>>>,
-}
-
-impl AttachedStream {
-    /// Processes a raw PTY chunk through the attached proc's 4-bucket OSC filter and adaptive
-    /// batcher, returning `(stream_events, local_query_reply_bytes)`.
-    pub fn process_chunk(
-        &self,
-        raw: &[u8],
-        now_ms: u64,
-    ) -> (Vec<TerminalStreamEvent>, Vec<u8>) {
-        let mut events = Vec::new();
-        let mut local_replies = Vec::new();
-        if let Some(pipeline) = &self.pipeline
-            && let Ok(mut guard) = pipeline.lock()
-        {
-            let (processed, encoded) = guard.feed(raw, now_ms);
-            if let Some(frame) = encoded {
-                events.push(TerminalStreamEvent::Output(frame));
-            }
-            for ev in processed.events {
-                events.push(TerminalStreamEvent::OscEvent(ev));
-            }
-            local_replies = processed.local_replies;
-        } else if !raw.is_empty() {
-            events.push(TerminalStreamEvent::Output(
-                octoii_stream::codec::encode_payload(raw),
-            ));
-        }
-        (events, local_replies)
-    }
-
-    pub fn poll_flush(&self, now_ms: u64) -> Option<TerminalStreamEvent> {
-        let pipeline = self.pipeline.as_ref()?;
-        let mut guard = pipeline.lock().ok()?;
-        guard.poll_flush(now_ms).map(TerminalStreamEvent::Output)
-    }
-
-    pub fn flush_now(&self, now_ms: u64) -> Option<TerminalStreamEvent> {
-        let pipeline = self.pipeline.as_ref()?;
-        let mut guard = pipeline.lock().ok()?;
-        guard.flush_now(now_ms).map(TerminalStreamEvent::Output)
-    }
-
-    pub fn next_deadline_ms(&self) -> Option<u64> {
-        let pipeline = self.pipeline.as_ref()?;
-        let guard = pipeline.lock().ok()?;
-        guard.next_deadline_ms()
-    }
+    pub stream_rx: broadcast::Receiver<TerminalStreamEvent>,
+    pub(crate) _pty_attachment: PtyAttachment,
 }
 
 #[derive(Clone)]
@@ -134,6 +92,7 @@ enum ProcBackend {
 struct LiveProc {
     view: ProcView,
     backend: ProcBackend,
+    stream_tx: Option<broadcast::Sender<TerminalStreamEvent>>,
     stopping_by_caller: bool,
 }
 
@@ -156,6 +115,9 @@ struct KernelStore {
     artifact_put_idem: BTreeMap<String, ArtifactMeta>,
     queue: Vec<QueueItem>,
     send_idem: BTreeMap<String, QueueItem>,
+    spawn_idem: BTreeMap<String, ProcView>,
+    grant_spawn_counts: BTreeMap<GrantId, u32>,
+    draining_procs: BTreeSet<ProcInstance>,
     event_subs: BTreeMap<EventSubId, watch::Sender<bool>>,
 }
 
@@ -225,6 +187,9 @@ impl Microkernel {
                 artifact_put_idem: BTreeMap::new(),
                 queue,
                 send_idem: BTreeMap::new(),
+                spawn_idem: BTreeMap::new(),
+                grant_spawn_counts: BTreeMap::new(),
+                draining_procs: BTreeSet::new(),
                 event_subs: BTreeMap::new(),
             })),
             next_attachment_id: Arc::new(AtomicU64::new(1)),
@@ -272,6 +237,7 @@ impl Microkernel {
             return Ok(CallerIdentity {
                 actor: self.node.root_actor(),
                 allowed_sessions: None,
+                grant_claims: None,
             });
         }
         let claims = self.runtime.verify_grant(
@@ -284,7 +250,8 @@ impl Microkernel {
         )?;
         Ok(CallerIdentity {
             actor: claims.subject,
-            allowed_sessions: claims.scope.sessions,
+            allowed_sessions: claims.scope.sessions.clone(),
+            grant_claims: Some(claims),
         })
     }
 
@@ -358,19 +325,12 @@ impl Microkernel {
                 let caller = self.authorize(is_local_root, grant_chain, Caps::SPAWN, None)?;
                 let id = SessionId(rand::random());
                 let now = self.clock.now_ms();
-                let mut session = Session::open(id, self.node.node_id(), fs_scope, now);
+                let mut session =
+                    Session::open(id, self.node.node_id(), fs_scope, now).with_title_and_tags(title, tags);
                 let initial_layout = SessionLayout::new(id);
-                let layout_bytes = initial_layout
+                session.metadata = initial_layout
                     .to_metadata_bytes()
                     .map_err(|e| KernelError::einternal(e.to_string()))?;
-                // Store initial layout + title/tags metadata cleanly via Session metadata.
-                let meta = serde_json::to_vec(&serde_json::json!({
-                    "title": title,
-                    "tags": tags,
-                    "layout": serde_json::from_slice::<serde_json::Value>(&layout_bytes).unwrap_or_default(),
-                }))
-                .map_err(|e| KernelError::einternal(e.to_string()))?;
-                session.metadata = meta;
                 self.persistence
                     .save_session(&session)
                     .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
@@ -437,30 +397,86 @@ impl Microkernel {
                 let caller =
                     self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
                 let now = self.clock.now_ms();
-                let mut guard = self
-                    .store
-                    .lock()
-                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-                let session = guard
-                    .sessions
-                    .get_mut(&session_id)
-                    .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
-                if session.rev != expected_rev {
-                    return Err(KernelError::erev_conflict(format!(
-                        "expected rev {expected_rev}, actual {}",
-                        session.rev
-                    )));
-                }
-                match status {
-                    SessionStatus::Active => session.reopen(now)?,
-                    SessionStatus::Archived => session.archive(now)?,
-                    SessionStatus::Deleted => session.delete(now)?,
-                }
-                let updated = session.clone();
-                drop(guard);
+                let (updated, procs_to_stop, artifact_gc) = {
+                    let mut guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    let session = guard.sessions.get_mut(&session_id).ok_or_else(|| {
+                        KernelError::enoent(format!("session {session_id} not found"))
+                    })?;
+                    if session.rev != expected_rev {
+                        return Err(KernelError::erev_conflict(format!(
+                            "expected rev {expected_rev}, actual {}",
+                            session.rev
+                        )));
+                    }
+                    match status {
+                        SessionStatus::Active => session.reopen(now)?,
+                        SessionStatus::Archived => session.archive(now)?,
+                        SessionStatus::Deleted => session.delete(now)?,
+                    }
+                    let updated = session.clone();
+                    let procs_to_stop: Vec<ProcInstance> = if matches!(
+                        status,
+                        SessionStatus::Archived | SessionStatus::Deleted
+                    ) {
+                        guard
+                            .procs
+                            .iter()
+                            .filter(|(_, p)| {
+                                p.view.session_id == session_id && !p.view.state.is_terminal()
+                            })
+                            .map(|(&inst, _)| inst)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    let artifact_gc = if status == SessionStatus::Deleted {
+                        for entry in &mut guard.queue {
+                            if entry.session_id == session_id
+                                && entry.status == QueueItemStatus::Queued
+                            {
+                                entry.status = QueueItemStatus::Cancelled;
+                                let _ = self.persistence.save_queue_item(entry);
+                            }
+                        }
+                        let removed_keys: Vec<(SessionId, String)> = guard
+                            .artifacts
+                            .range((session_id, String::new())..)
+                            .take_while(|((sid, _), _)| *sid == session_id)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        let mut removed_hashes = Vec::with_capacity(removed_keys.len());
+                        for key in removed_keys {
+                            guard.artifacts.remove(&key);
+                            removed_hashes.push(key.1);
+                        }
+                        let still_referenced: BTreeSet<String> = guard
+                            .artifacts
+                            .keys()
+                            .map(|(_, hash)| hash.clone())
+                            .collect();
+                        Some((removed_hashes, still_referenced))
+                    } else {
+                        None
+                    };
+                    (updated, procs_to_stop, artifact_gc)
+                };
                 self.persistence
                     .save_session(&updated)
                     .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
+                if let Some((removed_hashes, still_referenced)) = artifact_gc {
+                    self.persistence
+                        .delete_session_artifacts(session_id, &removed_hashes, &still_referenced)
+                        .map_err(|e| {
+                            KernelError::einternal(format!("gc session artifacts failed: {e}"))
+                        })?;
+                }
+                for inst in procs_to_stop {
+                    let _ = self.stop_proc(inst, StopSignal::Terminate, true).await;
+                }
                 self.runtime.events().publish(
                     now,
                     caller.actor,
@@ -548,7 +564,7 @@ impl Microkernel {
                     Caps::SPAWN,
                     Some(req.session_id),
                 )?;
-                let view = self.spawn_proc(req, caller.actor).await?;
+                let view = self.spawn_proc(req, caller).await?;
                 Ok(DispatchOutcome::ok(RpcReply::Proc(view)))
             }
             RpcCall::ProcList { session_id } => {
@@ -702,12 +718,29 @@ impl Microkernel {
                 target,
                 attachment_id,
                 keys,
+                expected_prompt_id,
             } => {
                 let session_id = self.proc_session(target)?;
                 self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
                 let (handle, rec) = self.require_attachment(target, attachment_id)?;
                 if rec.role != TerminalRole::Controller {
                     return Err(KernelError::eperm("observer attachment cannot write input"));
+                }
+                if let Some(prompt_id) = expected_prompt_id {
+                    let valid = self
+                        .runtime
+                        .pty_pipeline(target.proc_id)
+                        .and_then(|pipe| pipe.lock().ok().map(|mut g| g.validate_prompt_click(&prompt_id)))
+                        .unwrap_or(false);
+                    if !valid {
+                        return Err(KernelError::erev_conflict(format!(
+                            "stale or mismatched expected_prompt_id '{prompt_id}'"
+                        )));
+                    }
+                } else if let Some(pipe) = self.runtime.pty_pipeline(target.proc_id)
+                    && let Ok(mut guard) = pipe.lock()
+                {
+                    guard.clear_active_prompt();
                 }
                 let viewer = ViewerId(attachment_id.0);
                 let owner_epoch = match rec.owner_epoch {
@@ -842,7 +875,7 @@ impl Microkernel {
                 header_prefix,
                 secret_value,
             } => {
-                self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
                 let binding = SecretBinding {
                     secret_ref,
                     allowed_hosts,
@@ -862,7 +895,7 @@ impl Microkernel {
                 })
             }
             RpcCall::VaultRevokeCaller { caller_token } => {
-                self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
+                self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
                 self.runtime.secret_vault().revoke_caller(&caller_token);
                 Ok(DispatchOutcome::ok(RpcReply::Ack))
             }
@@ -1169,6 +1202,7 @@ impl Microkernel {
                 )));
             }
 
+            let force_attribute = req.attribute_sender || actor != self.node.root_actor();
             let item = QueueItem {
                 id: QueueItemId(rand::random()),
                 session_id: req.session_id,
@@ -1179,6 +1213,7 @@ impl Microkernel {
                 status: QueueItemStatus::Queued,
                 created_ms: now,
                 delivered_ms: None,
+                attribute_sender: force_attribute,
             };
             self.persistence
                 .save_queue_item(&item)
@@ -1208,7 +1243,7 @@ impl Microkernel {
                     .get(&inst)
                     .filter(|live| matches!(live.view.state, ProcStateView::Running))
                     .and_then(|live| match &live.backend {
-                        ProcBackend::Pty(handle) => Some((inst, handle.clone())),
+                        ProcBackend::Pty(_) => Some(inst),
                         ProcBackend::Pipe(_) => None,
                     })
             });
@@ -1226,59 +1261,122 @@ impl Microkernel {
             },
         );
 
-        if let Some((inst, handle)) = live_target {
-            let (allowed, bracketed_paste) = self.can_deliver_to_pty(inst.proc_id);
-            if allowed {
-                let bytes = format_pty_injection(&item.text, bracketed_paste);
-                if handle.write_query_response(bytes).await.is_ok() {
-                    let delivered_now = self.clock.now_ms();
-                    let delivered_opt = {
-                        let mut guard = self
-                            .store
-                            .lock()
-                            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-                        let mut result = None;
-                        if let Some(entry) = guard.queue.iter_mut().find(|q| q.id == item.id) {
-                            if entry.status == QueueItemStatus::Queued {
-                                let mut delivered = entry.clone();
-                                delivered.status = QueueItemStatus::Delivered;
-                                delivered.delivered_ms = Some(delivered_now);
-                                self.persistence.save_queue_item(&delivered).map_err(|e| {
-                                    KernelError::einternal(format!(
-                                        "persist delivered queue item failed: {e}"
-                                    ))
-                                })?;
-                                *entry = delivered.clone();
-                                result = Some((delivered, true));
-                            } else {
-                                result = Some((entry.clone(), false));
-                            }
-                        }
-                        if let (Some((current, _)), Some(key)) = (&result, idem_key) {
-                            record_idem(&mut guard.send_idem, key, current.clone());
-                        }
-                        result
-                    };
-                    if let Some((current, newly_delivered)) = delivered_opt {
-                        if newly_delivered {
-                            self.runtime.events().publish(
-                                delivered_now,
-                                actor,
-                                Some(current.session_id),
-                                KernelEventKind::QueueDelivered {
-                                    session_id: current.session_id,
-                                    target: inst,
-                                    item_id: current.id.0,
-                                },
-                            );
-                        }
-                        return Ok(current);
-                    }
+        if let Some(inst) = live_target {
+            self.drain_queue_for_proc(item.session_id, inst).await;
+            if let Ok(mut guard) = self.store.lock()
+                && let Some(current) = guard.queue.iter().find(|q| q.id == item.id).cloned()
+            {
+                if let Some(key) = idem_key {
+                    record_idem(&mut guard.send_idem, key, current.clone());
                 }
+                return Ok(current);
             }
         }
 
         Ok(item)
+    }
+
+    /// Drains all pending (`Queued`) messages targeted at `inst` (or session-wide `None`)
+    /// whenever `inst` is a live PTY permitted to receive input (not in un-idled Alt-Screen).
+    async fn drain_queue_for_proc(&self, session_id: SessionId, inst: ProcInstance) {
+        let handle = {
+            let Ok(mut guard) = self.store.lock() else {
+                return;
+            };
+            if !guard.draining_procs.insert(inst) {
+                return;
+            }
+            let handle = guard
+                .procs
+                .get(&inst)
+                .filter(|live| {
+                    live.view.session_id == session_id
+                        && matches!(live.view.state, ProcStateView::Running)
+                })
+                .and_then(|live| match &live.backend {
+                    ProcBackend::Pty(h) => Some(h.clone()),
+                    ProcBackend::Pipe(_) => None,
+                });
+            match handle {
+                Some(h) => h,
+                None => {
+                    guard.draining_procs.remove(&inst);
+                    return;
+                }
+            }
+        };
+
+        loop {
+            let (allowed, bracketed_paste) = self.can_deliver_to_pty(inst.proc_id);
+            if !allowed {
+                break;
+            }
+            let next_item = {
+                let Ok(guard) = self.store.lock() else {
+                    break;
+                };
+                guard
+                    .queue
+                    .iter()
+                    .find(|q| {
+                        q.session_id == session_id
+                            && q.status == QueueItemStatus::Queued
+                            && (q.target == Some(inst) || q.target.is_none())
+                    })
+                    .cloned()
+            };
+            let Some(item) = next_item else {
+                break;
+            };
+
+            let payload_text = if item.attribute_sender {
+                format_attributed_text(item.sender, &item.text)
+            } else {
+                item.text.clone()
+            };
+            let bytes = format_pty_injection(&payload_text, bracketed_paste);
+            if handle.write_query_response(bytes).await.is_err() {
+                break;
+            }
+
+            let delivered_now = self.clock.now_ms();
+            let newly_delivered = {
+                let Ok(mut guard) = self.store.lock() else {
+                    break;
+                };
+                let mut changed = None;
+                if let Some(entry) = guard.queue.iter_mut().find(|q| q.id == item.id)
+                    && entry.status == QueueItemStatus::Queued
+                {
+                    let mut delivered = entry.clone();
+                    delivered.status = QueueItemStatus::Delivered;
+                    delivered.delivered_ms = Some(delivered_now);
+                    if self.persistence.save_queue_item(&delivered).is_ok() {
+                        *entry = delivered.clone();
+                        changed = Some(delivered);
+                    }
+                }
+                changed
+            };
+            if let Some(delivered) = newly_delivered {
+                self.runtime.events().publish(
+                    delivered_now,
+                    delivered.sender,
+                    Some(delivered.session_id),
+                    KernelEventKind::QueueDelivered {
+                        session_id: delivered.session_id,
+                        target: inst,
+                        item_id: delivered.id.0,
+                    },
+                );
+            } else {
+                break;
+            }
+        }
+
+        if let Ok(mut guard) = self.store.lock() {
+            guard.draining_procs.remove(&inst);
+        }
     }
 
     fn cancel_queue_item(
@@ -1570,21 +1668,82 @@ impl Microkernel {
     async fn spawn_proc(
         &self,
         req: SpawnProcRequest,
-        actor: ActorId,
+        caller: CallerIdentity,
     ) -> Result<ProcView, KernelError> {
+        let actor = caller.actor;
+        let idem_key = req
+            .idempotency_key
+            .as_ref()
+            .map(|key| format!("{}:{key}", req.session_id));
+
         if req.io == ProcIo::Pty && !req.size.is_valid() {
             return Err(KernelError::einternal("invalid PTY dimensions"));
         }
+
         let session = {
             let guard = self
                 .store
                 .lock()
                 .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-            guard
+            if let Some(key) = idem_key.as_deref()
+                && let Some(cached) = guard.spawn_idem.get(key)
+            {
+                return Ok(cached.clone());
+            }
+            let session = guard
                 .sessions
                 .get(&req.session_id)
                 .cloned()
-                .ok_or_else(|| KernelError::enoent(format!("session {} not found", req.session_id)))?
+                .ok_or_else(|| {
+                    KernelError::enoent(format!("session {} not found", req.session_id))
+                })?;
+
+            // Enforce GrantScope & GrantBudget ceilings for delegated callers (RFC-0002 §2.1).
+            if let Some(claims) = &caller.grant_claims {
+                if req.access_mode > claims.scope.max_access {
+                    return Err(KernelError::eperm(format!(
+                        "requested access_mode {:?} exceeds grant ceiling {:?}",
+                        req.access_mode, claims.scope.max_access
+                    )));
+                }
+                let mut depth: u8 = 0;
+                let mut cursor = req.parent;
+                while let Some(parent_inst) = cursor {
+                    depth = depth.saturating_add(1);
+                    if depth > claims.budget.max_depth {
+                        return Err(KernelError::eperm(format!(
+                            "spawn depth {depth} exceeds grant max_depth {}",
+                            claims.budget.max_depth
+                        )));
+                    }
+                    cursor = guard.procs.get(&parent_inst).and_then(|p| p.view.parent);
+                }
+                let active_in_session = guard
+                    .procs
+                    .values()
+                    .filter(|p| {
+                        p.view.session_id == req.session_id && !p.view.state.is_terminal()
+                    })
+                    .count();
+                if active_in_session >= usize::from(claims.budget.max_concurrent_children) {
+                    return Err(KernelError::eperm(format!(
+                        "active procs ({active_in_session}) reached grant max_concurrent_children ({})",
+                        claims.budget.max_concurrent_children
+                    )));
+                }
+                let total_spawns = guard
+                    .grant_spawn_counts
+                    .get(&claims.id)
+                    .copied()
+                    .unwrap_or(0);
+                if total_spawns >= claims.budget.max_total_spawns {
+                    return Err(KernelError::eperm(format!(
+                        "grant max_total_spawns ({}) exhausted",
+                        claims.budget.max_total_spawns
+                    )));
+                }
+            }
+            session
         };
         if session.status == SessionStatus::Deleted {
             return Err(KernelError::eperm("cannot spawn inside deleted session"));
@@ -1608,14 +1767,25 @@ impl Microkernel {
                 }
             }
         };
+        if let Some(claims) = &caller.grant_claims
+            && let Some(grant_fs) = &claims.scope.fs_scope
+            && !grant_fs.mounts.is_empty()
+        {
+            grant_fs.check_path(&cwd, false)?;
+        }
 
         let instance = ProcInstance {
             proc_id: ProcId(rand::random()),
             instance_gen: 1,
         };
         let mut kernel_env = vec![
-            ("OCTOII_PROC_ID", instance.proc_id.to_string()),
-            ("OCTOII_SESSION_ID", req.session_id.to_string()),
+            ("OCTOII_PROC", instance.proc_id.to_string()),
+            ("OCTOII_SESSION", req.session_id.to_string()),
+            ("OCTOII_NODE", self.node.node_id().to_string()),
+            (
+                "OCTOII_SOCK",
+                self.node.socket_path().to_string_lossy().into_owned(),
+            ),
         ];
         if let Some(proxy_addr) = self.vault_proxy_addr() {
             kernel_env.push(("OCTOII_VAULT_PROXY", proxy_addr));
@@ -1626,7 +1796,9 @@ impl Microkernel {
                 handle: TermHandle,
                 pid: u32,
                 pgid: Option<u32>,
-                events: broadcast::Receiver<EngineEvent>,
+                pump_stream: Box<PtyAttachment>,
+                pipeline: Arc<StdMutex<PtyPipeline>>,
+                stream_tx: broadcast::Sender<TerminalStreamEvent>,
             },
             Pipe {
                 handle: Arc<PipeHandle>,
@@ -1650,7 +1822,10 @@ impl Microkernel {
                 for (k, v) in kernel_env {
                     spec.env.insert(k.into(), v.into());
                 }
-                if !req.sandboxed {
+                if req.sandboxed {
+                    self.runtime
+                        .register_sandboxed_pty(instance.proc_id, env!("CARGO_PKG_VERSION"));
+                } else {
                     for (k, v) in self
                         .runtime
                         .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
@@ -1670,13 +1845,28 @@ impl Microkernel {
                         return Err(KernelError::einternal(format!("PTY spawn failed: {err}")));
                     }
                 };
+                let pump_stream = match handle.attach(ViewerId(0), ViewerRole::Observer).await {
+                    Ok(att) => att,
+                    Err(err) => {
+                        self.runtime.remove_proc(instance.proc_id);
+                        return Err(KernelError::einternal(format!(
+                            "internal PTY pump attach failed: {err}"
+                        )));
+                    }
+                };
+                let pipeline = self
+                    .runtime
+                    .pty_pipeline(instance.proc_id)
+                    .ok_or_else(|| KernelError::einternal("missing registered PTY pipeline"))?;
+                let (stream_tx, _) = broadcast::channel(512);
                 let info = handle.info();
-                let events = handle.subscribe_events();
                 SpawnedBackend::Pty {
                     handle,
                     pid: info.identity.pid,
                     pgid: u32::try_from(info.identity.pgid).ok(),
-                    events,
+                    pump_stream: Box::new(pump_stream),
+                    pipeline,
+                    stream_tx,
                 }
             }
             ProcIo::Pipe => {
@@ -1703,13 +1893,27 @@ impl Microkernel {
             }
         };
 
-        let (pid, pgid, backend) = match &spawned {
+        let (pid, pgid, backend, stream_tx_opt) = match &spawned {
             SpawnedBackend::Pty {
-                handle, pid, pgid, ..
-            } => (*pid, *pgid, ProcBackend::Pty(handle.clone())),
+                handle,
+                pid,
+                pgid,
+                stream_tx,
+                ..
+            } => (
+                *pid,
+                *pgid,
+                ProcBackend::Pty(handle.clone()),
+                Some(stream_tx.clone()),
+            ),
             SpawnedBackend::Pipe {
                 handle, pid, pgid, ..
-            } => (*pid, Some(*pgid), ProcBackend::Pipe(Arc::clone(handle))),
+            } => (
+                *pid,
+                Some(*pgid),
+                ProcBackend::Pipe(Arc::clone(handle)),
+                None,
+            ),
         };
 
         let now = self.clock.now_ms();
@@ -1742,9 +1946,17 @@ impl Microkernel {
                 LiveProc {
                     view: view.clone(),
                     backend,
+                    stream_tx: stream_tx_opt,
                     stopping_by_caller: false,
                 },
             );
+            if let Some(claims) = &caller.grant_claims {
+                let count = guard.grant_spawn_counts.entry(claims.id).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            if let Some(key) = idem_key {
+                record_idem(&mut guard.spawn_idem, key, view.clone());
+            }
         }
         let _ = self.proc_events.send(view.clone());
         self.runtime.events().publish(
@@ -1758,8 +1970,26 @@ impl Microkernel {
             },
         );
         match spawned {
-            SpawnedBackend::Pty { handle, events, .. } => {
-                self.spawn_exit_watcher(instance, handle, events);
+            SpawnedBackend::Pty {
+                handle,
+                pump_stream,
+                pipeline,
+                stream_tx,
+                ..
+            } => {
+                self.spawn_pty_pump(
+                    instance,
+                    view.session_id,
+                    handle,
+                    *pump_stream,
+                    pipeline,
+                    stream_tx,
+                );
+                let kernel = self.clone();
+                let sid = view.session_id;
+                tokio::spawn(async move {
+                    kernel.drain_queue_for_proc(sid, instance).await;
+                });
             }
             SpawnedBackend::Pipe {
                 handle, exit_rx, ..
@@ -1768,6 +1998,255 @@ impl Microkernel {
             }
         }
         Ok(view)
+    }
+
+    /// Always-on headless per-PTY output pump: continuously runs the 4-bucket OSC filter,
+    /// answers Bucket A queries locally (even with 0 clients attached), projects OSC 7501/7577/
+    /// 7901/133 into `EventBus` & `ProcView.activity`, triggers background queue draining,
+    /// and fans out clean batched `TerminalStreamEvent`s to all attached clients.
+    fn spawn_pty_pump(
+        &self,
+        instance: ProcInstance,
+        session_id: SessionId,
+        handle: TermHandle,
+        mut pump_stream: PtyAttachment,
+        pipeline: Arc<StdMutex<PtyPipeline>>,
+        stream_tx: broadcast::Sender<TerminalStreamEvent>,
+    ) {
+        let kernel = self.clone();
+        let pump_gen = pump_stream.attachment_gen;
+        tokio::spawn(async move {
+            let mut lifecycle_rx = handle.subscribe_events();
+            let mut exited_info: Option<Option<i32>> = match handle.info().state {
+                TermState::Exited(exit) => Some(exit.code),
+                _ => None,
+            };
+
+            let process_bytes = |raw: &[u8], now_ms: u64| -> (Vec<u8>, bool) {
+                let mut local_replies = Vec::new();
+                let mut should_drain_queue = false;
+                let Ok(mut guard) = pipeline.lock() else {
+                    return (local_replies, false);
+                };
+                let was_alt = guard.in_alt_screen();
+                let (processed, encoded) = guard.feed(raw, now_ms);
+                let now_alt = guard.in_alt_screen();
+                drop(guard);
+
+                if was_alt && !now_alt {
+                    should_drain_queue = true;
+                }
+                if let Some(frame) = encoded {
+                    let _ = stream_tx.send(TerminalStreamEvent::Output(frame));
+                }
+                for ev in &processed.events {
+                    let _ = stream_tx.send(TerminalStreamEvent::OscEvent(ev.clone()));
+                    match ev {
+                        StreamEvent::Osc7501(st) => {
+                            let activity = map_osc7501_activity(st);
+                            if matches!(st.state, Osc7501State::Idle | Osc7501State::Clear) {
+                                should_drain_queue = true;
+                            }
+                            kernel.update_proc_activity(instance, session_id, activity);
+                        }
+                        StreamEvent::Osc133(sh) => {
+                            if matches!(
+                                sh.kind,
+                                Osc133Kind::PromptStart | Osc133Kind::CommandFinished
+                            ) {
+                                should_drain_queue = true;
+                                kernel.update_proc_activity(
+                                    instance,
+                                    session_id,
+                                    ProcActivity::Idle,
+                                );
+                            }
+                        }
+                        StreamEvent::Osc7577(anchor) => {
+                            let tool = anchor
+                                .fields
+                                .get("tool")
+                                .or(anchor.cmd.as_ref())
+                                .or_else(|| anchor.fields.get("app"))
+                                .cloned()
+                                .unwrap_or_default();
+                            let resume_id = anchor
+                                .id
+                                .as_ref()
+                                .or_else(|| anchor.fields.get("resume_id"))
+                                .cloned()
+                                .unwrap_or_default();
+                            if !tool.is_empty() || !resume_id.is_empty() {
+                                kernel.runtime.events().publish(
+                                    now_ms,
+                                    kernel.node.root_actor(),
+                                    Some(session_id),
+                                    KernelEventKind::ProcResumeUpdated {
+                                        instance,
+                                        session_id,
+                                        tool,
+                                        resume_id,
+                                    },
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for (msg, _outcome) in &processed.signed_messages {
+                    let op = match msg.op {
+                        Osc7901Op::Upsert => "upsert".to_string(),
+                        Osc7901Op::Delete => "delete".to_string(),
+                    };
+                    kernel.runtime.events().publish(
+                        now_ms,
+                        kernel.node.root_actor(),
+                        Some(session_id),
+                        KernelEventKind::Osc7901Message {
+                            instance,
+                            session_id,
+                            message_id: msg.id.clone(),
+                            op,
+                            to: msg.to.clone(),
+                            body: msg.body.clone(),
+                            body_ref: msg.body_ref.clone(),
+                        },
+                    );
+                }
+                local_replies = processed.local_replies;
+                (local_replies, should_drain_queue)
+            };
+
+            loop {
+                if let Some(code) = exited_info {
+                    while let Ok(Some(AttachFrame::Data { bytes, .. })) = tokio::time::timeout(
+                        Duration::from_millis(20),
+                        pump_stream.next_frame(),
+                    )
+                    .await
+                    {
+                        let _ = process_bytes(&bytes, kernel.clock.now_ms());
+                    }
+                    if let Ok(mut guard) = pipeline.lock()
+                        && let Some(frame) = guard.flush_now(kernel.clock.now_ms())
+                    {
+                        let _ = stream_tx.send(TerminalStreamEvent::Output(frame));
+                    }
+                    let reason = code.map(ExitReason::Code).unwrap_or(ExitReason::Lost);
+                    let _ = stream_tx.send(TerminalStreamEvent::Exited { code, reason });
+                    let _ = handle.detach(ViewerId(0), pump_gen).await;
+                    kernel.record_proc_exit(instance, code, reason);
+                    break;
+                }
+
+                let now_ms = kernel.clock.now_ms();
+                let pending_deadline = pipeline.lock().ok().and_then(|g| g.next_deadline_ms());
+                enum PumpTick {
+                    Frame(Option<AttachFrame>),
+                    Flush(u64),
+                    Exited(Option<i32>),
+                    Ignore,
+                }
+                let tick = if let Some(deadline) = pending_deadline {
+                    let wait_ms = deadline.saturating_sub(now_ms).clamp(1, 50);
+                    tokio::select! {
+                        biased;
+                        frame = pump_stream.next_frame() => PumpTick::Frame(frame),
+                        _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => PumpTick::Flush(deadline),
+                        ev = lifecycle_rx.recv() => match ev {
+                            Ok(EngineEvent::Lifecycle(TermState::Exited(exit))) => PumpTick::Exited(exit.code),
+                            _ => PumpTick::Ignore,
+                        },
+                    }
+                } else {
+                    tokio::select! {
+                        biased;
+                        frame = pump_stream.next_frame() => PumpTick::Frame(frame),
+                        ev = lifecycle_rx.recv() => match ev {
+                            Ok(EngineEvent::Lifecycle(TermState::Exited(exit))) => PumpTick::Exited(exit.code),
+                            _ => PumpTick::Ignore,
+                        },
+                    }
+                };
+
+                match tick {
+                    PumpTick::Ignore => continue,
+                    PumpTick::Exited(code) => {
+                        exited_info = Some(code);
+                    }
+                    PumpTick::Flush(deadline) => {
+                        let flush_now_ms = kernel.clock.now_ms().max(deadline);
+                        if let Ok(mut guard) = pipeline.lock()
+                            && let Some(frame) = guard.poll_flush(flush_now_ms)
+                        {
+                            let _ = stream_tx.send(TerminalStreamEvent::Output(frame));
+                        }
+                    }
+                    PumpTick::Frame(None) => {
+                        let code = match handle.info().state {
+                            TermState::Exited(exit) => exit.code,
+                            _ => None,
+                        };
+                        exited_info = Some(code);
+                    }
+                    PumpTick::Frame(Some(AttachFrame::Data { bytes, .. })) => {
+                        let (local_replies, should_drain) =
+                            process_bytes(&bytes, kernel.clock.now_ms());
+                        if !local_replies.is_empty() {
+                            let _ = handle.write_query_response(local_replies).await;
+                        }
+                        if should_drain {
+                            let k = kernel.clone();
+                            tokio::spawn(async move {
+                                k.drain_queue_for_proc(session_id, instance).await;
+                            });
+                        }
+                    }
+                    PumpTick::Frame(Some(AttachFrame::ResyncRequired)) => {
+                        if let Ok(mut guard) = pipeline.lock()
+                            && let Some(frame) = guard.flush_now(kernel.clock.now_ms())
+                        {
+                            let _ = stream_tx.send(TerminalStreamEvent::Output(frame));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn update_proc_activity(
+        &self,
+        instance: ProcInstance,
+        session_id: SessionId,
+        activity: ProcActivity,
+    ) {
+        let now = self.clock.now_ms();
+        let changed = {
+            let Ok(mut guard) = self.store.lock() else {
+                return;
+            };
+            let Some(live) = guard.procs.get_mut(&instance) else {
+                return;
+            };
+            if live.view.activity == activity {
+                false
+            } else {
+                live.view.activity = activity.clone();
+                true
+            }
+        };
+        if changed {
+            self.runtime.events().publish(
+                now,
+                self.node.root_actor(),
+                Some(session_id),
+                KernelEventKind::ProcActivity {
+                    instance,
+                    session_id,
+                    activity,
+                },
+            );
+        }
     }
 
     fn spawn_pipe_exit_watcher(
@@ -1795,40 +2274,6 @@ impl Microkernel {
                         .unwrap_or(ExitReason::Lost);
                     kernel.record_proc_exit(instance, code, reason);
                     break;
-                }
-            }
-        });
-    }
-
-    fn spawn_exit_watcher(
-        &self,
-        instance: ProcInstance,
-        handle: TermHandle,
-        mut events: broadcast::Receiver<EngineEvent>,
-    ) {
-        let kernel = self.clone();
-        tokio::spawn(async move {
-            loop {
-                if let TermState::Exited(exit) = handle.info().state {
-                    let reason = exit
-                        .code
-                        .map(ExitReason::Code)
-                        .unwrap_or(ExitReason::Lost);
-                    kernel.record_proc_exit(instance, exit.code, reason);
-                    break;
-                }
-                match events.recv().await {
-                    Ok(_) => continue,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => {
-                        let code = match handle.info().state {
-                            TermState::Exited(exit) => exit.code,
-                            _ => None,
-                        };
-                        let reason = code.map(ExitReason::Code).unwrap_or(ExitReason::Lost);
-                        kernel.record_proc_exit(instance, code, reason);
-                        break;
-                    }
                 }
             }
         });
@@ -2226,7 +2671,27 @@ impl Microkernel {
         role: TerminalRole,
         initial_size: Option<PtySize>,
     ) -> Result<DispatchOutcome, KernelError> {
-        let handle = self.proc_pty_handle(target)?;
+        let (handle, stream_rx) = {
+            let guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            let live = guard.procs.get(&target).ok_or_else(|| {
+                KernelError::enoent(format!("proc {} not found", target.proc_id))
+            })?;
+            let handle = match &live.backend {
+                ProcBackend::Pty(h) => h.clone(),
+                ProcBackend::Pipe(_) => {
+                    return Err(KernelError::eperm("operation requires PTY proc"));
+                }
+            };
+            let rx = live
+                .stream_tx
+                .as_ref()
+                .ok_or_else(|| KernelError::einternal("missing PTY stream broadcaster"))?
+                .subscribe();
+            (handle, rx)
+        };
         let attachment_id =
             TerminalAttachmentId(self.next_attachment_id.fetch_add(1, Ordering::Relaxed));
         let viewer = ViewerId(attachment_id.0);
@@ -2301,16 +2766,14 @@ impl Microkernel {
             checkpoint,
         };
 
-        let pipeline = self.runtime.pty_pipeline(target.proc_id);
         Ok(DispatchOutcome {
             reply: RpcReply::Attached(attached),
             stream: Some(AttachedStream {
                 target,
                 attachment_id,
-                attachment_gen,
                 handle,
-                pty_stream,
-                pipeline,
+                stream_rx,
+                _pty_attachment: pty_stream,
             }),
             events: None,
         })
@@ -2481,6 +2944,35 @@ fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
 #[cfg(not(target_os = "linux"))]
 fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
     (PressureLevel::Normal, PressureLevel::Normal)
+}
+
+fn map_osc7501_activity(payload: &Osc7501Payload) -> ProcActivity {
+    match payload.state {
+        Osc7501State::Idle | Osc7501State::Clear => ProcActivity::Idle,
+        Osc7501State::Working => ProcActivity::Working {
+            progress: payload.progress,
+        },
+        Osc7501State::Blocked => ProcActivity::Blocked {
+            kind: match payload.kind {
+                Some(Osc7501Kind::Permission) => BlockedKind::Permission,
+                Some(Osc7501Kind::Auth) => BlockedKind::Auth,
+                Some(Osc7501Kind::Question) | None => BlockedKind::Question,
+            },
+            summary: payload
+                .msg
+                .clone()
+                .or_else(|| payload.title.clone())
+                .unwrap_or_default(),
+        },
+        Osc7501State::Done => ProcActivity::Done,
+        Osc7501State::Error => ProcActivity::Error {
+            summary: payload
+                .msg
+                .clone()
+                .or_else(|| payload.title.clone())
+                .unwrap_or_default(),
+        },
+    }
 }
 
 fn record_idem<T>(map: &mut BTreeMap<String, T>, key: String, value: T) {
@@ -2833,6 +3325,7 @@ mod tests {
                     text: "x".repeat(MAX_QUEUE_TEXT_BYTES + 1),
                     mode: DeliveryMode::Enqueue,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
             )
             .await
@@ -2851,6 +3344,7 @@ mod tests {
                     text: "\x1b[31m\x1b]7901;evil\x07\x00".to_string(),
                     mode: DeliveryMode::Enqueue,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
             )
             .await
@@ -2892,6 +3386,7 @@ mod tests {
                     text: "blocked".to_string(),
                     mode: DeliveryMode::Enqueue,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
             )
             .await
@@ -2912,6 +3407,7 @@ mod tests {
                         text: format!("msg-{i}"),
                         mode: DeliveryMode::Enqueue,
                         idempotency_key: None,
+                        attribute_sender: false,
                     }),
                 )
                 .await
@@ -2927,6 +3423,7 @@ mod tests {
                     text: "overflow".to_string(),
                     mode: DeliveryMode::Enqueue,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
             )
             .await
@@ -2945,6 +3442,7 @@ mod tests {
                     text: "a".repeat(MAX_QUEUE_TEXT_BYTES),
                     mode: DeliveryMode::Coalesce,
                     idempotency_key: None,
+                    attribute_sender: false,
                 }),
             )
             .await
@@ -3076,6 +3574,7 @@ mod tests {
                     parent_exit_policy: ParentExitPolicy::Detached,
                     sandboxed: false,
                     io: ProcIo::Pipe,
+                    idempotency_key: None,
                 })
                 .await
                 .unwrap_err();
@@ -3089,8 +3588,10 @@ mod tests {
 
         let py_script = r#"import json, os, sys
 raw_in = sys.stdin.buffer.read()
-assert os.environ.get('OCTOII_PROC_ID')
-assert os.environ.get('OCTOII_SESSION_ID')
+assert os.environ.get('OCTOII_PROC')
+assert os.environ.get('OCTOII_SESSION')
+assert os.environ.get('OCTOII_NODE')
+assert os.environ.get('OCTOII_SOCK')
 assert os.environ.get('OCTOII_VAULT_PROXY')
 assert 'OSC7577_TOKEN' not in os.environ
 assert 'OSC7901_TOKEN' not in os.environ
@@ -3112,6 +3613,7 @@ sys.stderr.buffer.flush()
                 parent_exit_policy: ParentExitPolicy::Detached,
                 sandboxed: false,
                 io: ProcIo::Pipe,
+                idempotency_key: None,
             })
             .await
             .unwrap();
@@ -3237,6 +3739,7 @@ sys.stderr.buffer.flush()
                 parent_exit_policy: ParentExitPolicy::Detached,
                 sandboxed: false,
                 io: ProcIo::Pipe,
+                idempotency_key: None,
             })
             .await
             .unwrap();
@@ -3264,6 +3767,7 @@ while True:
                 parent_exit_policy: ParentExitPolicy::CascadeStop,
                 sandboxed: false,
                 io: ProcIo::Pipe,
+                idempotency_key: None,
             })
             .await
             .unwrap();

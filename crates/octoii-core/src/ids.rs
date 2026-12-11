@@ -38,28 +38,52 @@ macro_rules! id_type {
 
         impl<'de> serde::Deserialize<'de> for $name {
             fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                if deserializer.is_human_readable() {
-                    let hex = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-                    if hex.len() != 2 * $width
-                        || !hex
-                            .bytes()
-                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                    {
-                        return Err(serde::de::Error::custom(concat!(
-                            "expected lowercase fixed-width hexadecimal ",
-                            stringify!($name)
-                        )));
-                    }
-                    hex.parse().map_err(serde::de::Error::custom)
-                } else {
-                    let bytes = serde_bytes::ByteBuf::deserialize(deserializer)?;
-                    let arr: [u8; $width] = bytes.as_slice().try_into().map_err(|_| {
-                        serde::de::Error::invalid_length(
-                            bytes.len(),
-                            &concat!("fixed-width ", stringify!($width), "-byte ", stringify!($name)),
+                struct IdVisitor;
+
+                impl<'de> serde::de::Visitor<'de> for IdVisitor {
+                    type Value = $name;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        write!(
+                            f,
+                            concat!(
+                                "fixed-width ",
+                                stringify!($width),
+                                "-byte binary or lowercase hex ",
+                                stringify!($name)
+                            )
                         )
-                    })?;
-                    Ok(Self(arr))
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, hex: &str) -> Result<Self::Value, E> {
+                        if hex.len() != 2 * $width
+                            || !hex
+                                .bytes()
+                                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+                        {
+                            return Err(E::custom(concat!(
+                                "expected lowercase fixed-width hexadecimal ",
+                                stringify!($name)
+                            )));
+                        }
+                        hex.parse().map_err(E::custom)
+                    }
+
+                    fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+                        let arr: [u8; $width] = bytes.try_into().map_err(|_| {
+                            E::invalid_length(
+                                bytes.len(),
+                                &concat!("fixed-width ", stringify!($width), "-byte ", stringify!($name)),
+                            )
+                        })?;
+                        Ok($name(arr))
+                    }
+                }
+
+                if deserializer.is_human_readable() {
+                    deserializer.deserialize_any(IdVisitor)
+                } else {
+                    deserializer.deserialize_bytes(IdVisitor)
                 }
             }
         }
