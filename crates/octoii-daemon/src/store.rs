@@ -17,8 +17,8 @@ use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
 use octoii_core::{
-    ActorId, ArtifactMeta, AskId, AskRecord, GrantId, RevocationTable, Session, SessionId,
-    validate_artifact_hash,
+    ActorId, ArtifactMeta, AskId, AskRecord, GrantId, QueueItem, RevocationTable, Session,
+    SessionId, validate_artifact_hash,
 };
 use octoii_runtime::node::{ensure_private_dir, write_private_file};
 use octoii_storage::codec::{RecordSchema, families};
@@ -35,10 +35,12 @@ const REVOCATION_SCHEMA: RecordSchema<RevocationSnapshot> =
     RecordSchema::for_family(families::REVOCATION);
 const ASK_SCHEMA: RecordSchema<AskRecord> = RecordSchema::for_family(families::ASK_REQUEST);
 const ARTIFACT_SCHEMA: RecordSchema<ArtifactMeta> = RecordSchema::for_family(families::ARTIFACT);
+const QUEUE_SCHEMA: RecordSchema<QueueItem> = RecordSchema::for_family(families::QUEUE_ITEM);
 
 const SESSIONS_DIR: &str = "sessions";
 const ASKS_DIR: &str = "asks";
 const ARTIFACTS_DIR: &str = "artifacts";
+const QUEUE_DIR: &str = "queue";
 const REVOCATIONS_FILE: &str = "revocations.o1";
 
 const CATALOG_SESSIONS_PREFIX: &[u8] = b"v1/sessions/";
@@ -503,6 +505,7 @@ impl KernelPersistence {
         ensure_private_dir(&root.join(SESSIONS_DIR))?;
         ensure_private_dir(&root.join(ASKS_DIR))?;
         ensure_private_dir(&root.join(ARTIFACTS_DIR))?;
+        ensure_private_dir(&root.join(QUEUE_DIR))?;
         Ok(Self { root, siphon: None })
     }
 
@@ -672,6 +675,38 @@ impl KernelPersistence {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         let path = self.root.join(ARTIFACTS_DIR).join(format!("{hash_hex}.blob"));
         fs::read(path)
+    }
+
+    pub fn load_queue_items(&self) -> io::Result<Vec<QueueItem>> {
+        let dir = self.root.join(QUEUE_DIR);
+        let mut items = Vec::new();
+        if !dir.exists() {
+            return Ok(items);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("o1") {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let item = QUEUE_SCHEMA
+                .decode(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            items.push(item);
+        }
+        items.sort_by(|a, b| a.created_ms.cmp(&b.created_ms).then_with(|| a.id.cmp(&b.id)));
+        Ok(items)
+    }
+
+    pub fn save_queue_item(&self, item: &QueueItem) -> io::Result<()> {
+        let encoded = QUEUE_SCHEMA
+            .encode(item)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let target = self
+            .root
+            .join(QUEUE_DIR)
+            .join(format!("{}_{}.o1", item.session_id, item.id));
+        atomic_write_private(&target, &encoded)
     }
 
     fn load_local_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {
@@ -926,5 +961,61 @@ mod tests {
 
         let err = reopened.read_artifact_bytes("../bad").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn persistence_roundtrips_queue_items_ordered_by_created_ms() {
+        use octoii_core::{DeliveryMode, ProcId, ProcInstance, QueueItemId, QueueItemStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = KernelPersistence::open(dir.path()).unwrap();
+
+        let sid = SessionId([0x11; 16]);
+        let item_later = QueueItem {
+            id: QueueItemId([0x02; 16]),
+            session_id: sid,
+            target: Some(ProcInstance {
+                proc_id: ProcId([0x33; 16]),
+                instance_gen: 1,
+            }),
+            sender: ActorId([0x44; 32]),
+            text: "second".to_string(),
+            mode: DeliveryMode::Enqueue,
+            status: QueueItemStatus::Queued,
+            created_ms: 2_000,
+            delivered_ms: None,
+        };
+        let item_earlier = QueueItem {
+            id: QueueItemId([0x01; 16]),
+            session_id: sid,
+            target: None,
+            sender: ActorId([0x44; 32]),
+            text: "first".to_string(),
+            mode: DeliveryMode::Steer,
+            status: QueueItemStatus::Delivered,
+            created_ms: 1_000,
+            delivered_ms: Some(1_100),
+        };
+
+        store.save_queue_item(&item_later).unwrap();
+        store.save_queue_item(&item_earlier).unwrap();
+
+        let item_path = dir
+            .path()
+            .join(QUEUE_DIR)
+            .join(format!("{}_{}.o1", sid, item_earlier.id));
+        assert!(item_path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&item_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let reopened = KernelPersistence::open(dir.path()).unwrap();
+        let loaded = reopened.load_queue_items().unwrap();
+        assert_eq!(loaded, vec![item_earlier, item_later]);
     }
 }

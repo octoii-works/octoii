@@ -11,6 +11,7 @@ pub mod fs_scope;
 pub mod grant;
 pub mod ids;
 pub mod proc;
+pub mod queue;
 pub mod secrets;
 pub mod session;
 pub mod terminal;
@@ -28,11 +29,15 @@ pub use grant::{
     ActorId, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, NetScope, RevocationTable,
     SignedGrant, verify_grant_chain,
 };
-pub use ids::{AskId, NodeId, ProcId, ProcInstance, SessionId};
+pub use ids::{AskId, NodeId, ProcId, ProcInstance, QueueItemId, SessionId};
 pub use proc::{
     BlockedKind, ExitReason, ParentExitPolicy, PressureAction, PressureLevel, PressureResource,
     ProcActivity, ProcIo, ProcResourceUsage, SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot,
     WaitGraph, decide_pressure_action,
+};
+pub use queue::{
+    DeliveryMode, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_QUEUE_ITEMS, QueueItem, QueueItemStatus,
+    format_pty_injection, sanitize_untrusted_text,
 };
 pub use session::{Session, SessionStatus};
 pub use terminal::{PtySize, TerminalAttachmentId, TerminalKey, TerminalRole};

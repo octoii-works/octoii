@@ -2,9 +2,10 @@
 
 use octoii_client::ClientError;
 use octoii_core::{
-    ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, ExitReason,
-    KernelEvent, KernelEventKind, PressureLevel, ProcId, Session, SessionId, SessionStatus,
-    SizeClaimMode, SizeOwnerSnapshot, TerminalRole,
+    ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, DeliveryMode,
+    ExitReason, KernelEvent, KernelEventKind, PressureLevel, ProcId, QueueItem, QueueItemId,
+    QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
+    TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
 use octoii_protocol::{FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, TerminalStreamEvent};
@@ -444,6 +445,91 @@ impl From<ArtifactBlob> for FfiArtifactBlob {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiDeliveryMode {
+    Enqueue,
+    Steer,
+    Coalesce,
+}
+
+impl From<DeliveryMode> for FfiDeliveryMode {
+    fn from(mode: DeliveryMode) -> Self {
+        match mode {
+            DeliveryMode::Enqueue => Self::Enqueue,
+            DeliveryMode::Steer => Self::Steer,
+            DeliveryMode::Coalesce => Self::Coalesce,
+        }
+    }
+}
+
+impl From<FfiDeliveryMode> for DeliveryMode {
+    fn from(mode: FfiDeliveryMode) -> Self {
+        match mode {
+            FfiDeliveryMode::Enqueue => Self::Enqueue,
+            FfiDeliveryMode::Steer => Self::Steer,
+            FfiDeliveryMode::Coalesce => Self::Coalesce,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiQueueItemStatus {
+    Queued,
+    Delivered,
+    Cancelled,
+}
+
+impl From<QueueItemStatus> for FfiQueueItemStatus {
+    fn from(status: QueueItemStatus) -> Self {
+        match status {
+            QueueItemStatus::Queued => Self::Queued,
+            QueueItemStatus::Delivered => Self::Delivered,
+            QueueItemStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<FfiQueueItemStatus> for QueueItemStatus {
+    fn from(status: FfiQueueItemStatus) -> Self {
+        match status {
+            FfiQueueItemStatus::Queued => Self::Queued,
+            FfiQueueItemStatus::Delivered => Self::Delivered,
+            FfiQueueItemStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiQueueItem {
+    pub id_hex: String,
+    pub session_id_hex: String,
+    pub target_proc_id_hex: Option<String>,
+    pub target_proc_gen: Option<u64>,
+    pub sender_hex: String,
+    pub text: String,
+    pub mode: FfiDeliveryMode,
+    pub status: FfiQueueItemStatus,
+    pub created_ms: u64,
+    pub delivered_ms: Option<u64>,
+}
+
+impl From<QueueItem> for FfiQueueItem {
+    fn from(item: QueueItem) -> Self {
+        Self {
+            id_hex: hex::encode(item.id.0),
+            session_id_hex: hex::encode(item.session_id.0),
+            target_proc_id_hex: item.target.map(|t| hex::encode(t.proc_id.0)),
+            target_proc_gen: item.target.map(|t| t.instance_gen),
+            sender_hex: hex::encode(item.sender.0),
+            text: item.text,
+            mode: item.mode.into(),
+            status: item.status.into(),
+            created_ms: item.created_ms,
+            delivered_ms: item.delivered_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiKernelEvent {
     pub seq: u64,
@@ -511,6 +597,10 @@ pub(crate) fn parse_proc_id_hex(raw: &str) -> Result<ProcId, FfiError> {
 
 pub(crate) fn parse_ask_id_hex(raw: &str) -> Result<AskId, FfiError> {
     parse_hex_bytes::<16>(raw, "ask_id_hex").map(AskId)
+}
+
+pub fn parse_queue_item_id_hex(raw: &str) -> Result<QueueItemId, FfiError> {
+    parse_hex_bytes::<16>(raw, "item_id_hex").map(QueueItemId)
 }
 
 pub(crate) fn parse_digest_hex(raw: &str) -> Result<[u8; 32], FfiError> {

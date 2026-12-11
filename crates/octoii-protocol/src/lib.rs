@@ -8,10 +8,13 @@
 pub mod rpc;
 pub mod wire;
 
-pub use octoii_core::{ArtifactBlob, ArtifactMeta};
+pub use octoii_core::{
+    ArtifactBlob, ArtifactMeta, DeliveryMode, QueueItem, QueueItemId, QueueItemStatus,
+};
 pub use rpc::{
     EventSubscription, FileSlice, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView,
-    RpcCall, RpcReply, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
+    RpcCall, RpcReply, SendProcMessageRequest, SpawnProcRequest, TerminalAttached,
+    TerminalStreamEvent,
 };
 pub use wire::{
     MAX_FRAME_BYTES, PROTOCOL_ALPN, PROTOCOL_VERSION, WireError, WireFrame, decode_frame,

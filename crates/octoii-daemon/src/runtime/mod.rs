@@ -123,6 +123,20 @@ impl PtyPipeline {
     pub fn next_deadline_ms(&self) -> Option<u64> {
         self.batcher.next_deadline_ms()
     }
+
+    pub fn in_alt_screen(&self) -> bool {
+        self.osc.in_alt_screen()
+    }
+
+    pub fn bracketed_paste(&self) -> bool {
+        self.osc.bracketed_paste()
+    }
+
+    pub fn is_explicitly_idle(&self) -> bool {
+        self.osc
+            .status()
+            .is_some_and(|s| s.state == octoii_osc::open_osc::Osc7501State::Idle)
+    }
 }
 
 /// Shared kernel runtime owned by `octoii-daemon`.

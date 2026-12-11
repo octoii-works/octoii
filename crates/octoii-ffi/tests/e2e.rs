@@ -10,8 +10,8 @@ use octoii_daemon::Daemon;
 use octoii_daemon::kernel::Microkernel;
 use octoii_daemon::tunnel::TunnelServer;
 use octoii_ffi::{
-    FfiAskKind, FfiAskStatus, FfiError, FfiKernelEvent, FfiSessionStatus, OctoiiClientFfi,
-    OctoiiEventStreamFfi,
+    FfiAskKind, FfiAskStatus, FfiDeliveryMode, FfiError, FfiKernelEvent, FfiQueueItemStatus,
+    FfiSessionStatus, OctoiiClientFfi, OctoiiEventStreamFfi,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{OpenAskRequest, RpcCall, RpcReply};
@@ -856,4 +856,207 @@ async fn ffi_uds_artifacts_content_addressed_quota_and_session_isolation() {
     stream.unwatch().await.unwrap();
     client.close().await;
     daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ffi_uds_queue_send_steer_coalesce_sanitize_and_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let node_path = root.join("node");
+    let node_dir = LocalNode::open(node_path.clone()).unwrap();
+    let daemon = Daemon::start_with_clock(node_dir, Clock::fixed(40_000))
+        .await
+        .unwrap();
+
+    let client = OctoiiClientFfi::connect_unix(daemon.socket_path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let node = client.node();
+
+    let session = node
+        .create_session(
+            "queue-e2e".to_string(),
+            ws.to_string_lossy().into_owned(),
+            false,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let sid_hex = session.snapshot().await.unwrap().id_hex;
+
+    let stream = client.watch_events(0, Some(sid_hex.clone())).await.unwrap();
+    let ev_sess = recv_event_timeout(&stream).await;
+    assert_eq!(ev_sess.kind, "session_updated");
+
+    // 1. Untrusted text with forged OSC 7901 + bracketed-paste breakout `\x1b[201~` is stripped cleanly.
+    let item1 = session
+        .send_message(
+            None,
+            None,
+            "hello \x1b]7901;evil\x07\x1b[201~world".to_string(),
+            FfiDeliveryMode::Enqueue,
+            Some("queue-idem-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(item1.text, "hello world");
+    assert!(!item1.text.contains('\x1b'));
+    assert_eq!(item1.mode, FfiDeliveryMode::Enqueue);
+    assert_eq!(item1.status, FfiQueueItemStatus::Queued);
+    assert_eq!(item1.created_ms, 40_000);
+    assert_eq!(item1.delivered_ms, None);
+
+    let ev_q1 = recv_event_timeout(&stream).await;
+    assert_eq!(ev_q1.kind, "queue_enqueued");
+    assert_eq!(ev_q1.session_id_hex.as_deref(), Some(sid_hex.as_str()));
+
+    // Idempotent retry returns the cached QueueItem without duplicating.
+    let item1_dup = session
+        .send_message(
+            None,
+            None,
+            "ignored duplicate text".to_string(),
+            FfiDeliveryMode::Enqueue,
+            Some("queue-idem-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(item1_dup, item1);
+
+    // 2. `Steer` cuts in front of pending `Enqueue` items.
+    let item2_steer = session
+        .send_message(
+            None,
+            None,
+            "urgent steer".to_string(),
+            FfiDeliveryMode::Steer,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(item2_steer.mode, FfiDeliveryMode::Steer);
+    let ev_q2 = recv_event_timeout(&stream).await;
+    assert_eq!(ev_q2.kind, "queue_enqueued");
+
+    let pending = session.list_queue(None, None, true).await.unwrap();
+    assert_eq!(
+        pending.iter().map(|i| i.id_hex.clone()).collect::<Vec<_>>(),
+        vec![item2_steer.id_hex.clone(), item1.id_hex.clone()]
+    );
+
+    // 3. `Coalesce` merges onto the last matching `Queued` item from the same sender + target.
+    let coalesced = session
+        .send_message(
+            None,
+            None,
+            "second line\x1b[31m!\x1b[0m".to_string(),
+            FfiDeliveryMode::Coalesce,
+            Some("queue-idem-coalesce".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(coalesced.id_hex, item1.id_hex);
+    assert_eq!(coalesced.text, "hello world\nsecond line!");
+
+    let coalesced_idem = session
+        .send_message(
+            None,
+            None,
+            "should not append again".to_string(),
+            FfiDeliveryMode::Coalesce,
+            Some("queue-idem-coalesce".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(coalesced_idem, coalesced);
+
+    let pending_after_coalesce = session.list_queue(None, None, true).await.unwrap();
+    assert_eq!(pending_after_coalesce.len(), 2);
+    assert_eq!(pending_after_coalesce[0].id_hex, item2_steer.id_hex);
+    assert_eq!(pending_after_coalesce[1].id_hex, item1.id_hex);
+    assert_eq!(pending_after_coalesce[1].text, "hello world\nsecond line!");
+
+    // 4. `cancel_queue_item` marks item Cancelled; repeating returns EBUSY.
+    let cancelled = session
+        .cancel_queue_item(item2_steer.id_hex.clone())
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, FfiQueueItemStatus::Cancelled);
+
+    match session.cancel_queue_item(item2_steer.id_hex.clone()).await.unwrap_err() {
+        FfiError::Kernel { code, .. } => assert_eq!(code, KernelErrorCode::Ebusy.as_str()),
+        other => panic!("expected EBUSY cancelling already-cancelled item, got {other:?}"),
+    }
+
+    // 5. `clear_queue` clears all pending items matching (session, target) while leaving other targets intact.
+    let target_hex = "ab".repeat(16);
+    let _target_item_a = session
+        .send_message(
+            Some(target_hex.clone()),
+            Some(1),
+            "target-msg-a".to_string(),
+            FfiDeliveryMode::Enqueue,
+            None,
+        )
+        .await
+        .unwrap();
+    let _target_item_b = session
+        .send_message(
+            Some(target_hex.clone()),
+            Some(1),
+            "target-msg-b".to_string(),
+            FfiDeliveryMode::Enqueue,
+            None,
+        )
+        .await
+        .unwrap();
+    let cleared = session
+        .clear_queue(Some(target_hex.clone()), Some(1))
+        .await
+        .unwrap();
+    assert_eq!(cleared, 2);
+    assert!(
+        session
+            .list_queue(Some(target_hex.clone()), Some(1), true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // One pending item (`coalesced`) remains queued alongside 3 cancelled items.
+    assert_eq!(session.list_queue(None, None, true).await.unwrap().len(), 1);
+    assert_eq!(session.list_queue(None, None, false).await.unwrap().len(), 4);
+
+    stream.unwatch().await.unwrap();
+    client.close().await;
+    daemon.shutdown().await;
+
+    // 6. Restart Daemon and verify persisted queue state recovers from disk cleanly.
+    let node_reopened = LocalNode::open(node_path).unwrap();
+    let daemon2 = Daemon::start_with_clock(node_reopened, Clock::fixed(41_000))
+        .await
+        .unwrap();
+    let client2 = OctoiiClientFfi::connect_unix(daemon2.socket_path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let session2 = client2.node().open_session(sid_hex).await.unwrap();
+
+    let recovered_pending = session2.list_queue(None, None, true).await.unwrap();
+    assert_eq!(recovered_pending, vec![coalesced]);
+
+    let recovered_all = session2.list_queue(None, None, false).await.unwrap();
+    assert_eq!(recovered_all.len(), 4);
+    assert_eq!(
+        recovered_all
+            .iter()
+            .filter(|i| i.status == FfiQueueItemStatus::Cancelled)
+            .count(),
+        3
+    );
+
+    client2.close().await;
+    daemon2.shutdown().await;
 }

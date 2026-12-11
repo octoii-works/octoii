@@ -71,6 +71,7 @@ pub(crate) use id_type;
 id_type!(SessionId, 16);
 id_type!(ProcId, 16);
 id_type!(AskId, 16);
+id_type!(QueueItemId, 16);
 id_type!(NodeId, 32);
 
 /// Generation-pinned handle for a single live `Proc` instance.
@@ -102,7 +103,7 @@ impl NodeId {
 
 #[cfg(test)]
 mod tests {
-    use crate::{AskId, NodeId, ProcId, SessionId};
+    use crate::{AskId, NodeId, ProcId, QueueItemId, SessionId};
 
     #[test]
     fn ids_use_fixed_lowercase_hex_and_fixed_raw_binary() {
@@ -128,5 +129,6 @@ mod tests {
         assert_id!(SessionId, 16);
         assert_id!(ProcId, 16);
         assert_id!(AskId, 16);
+        assert_id!(QueueItemId, 16);
     }
 }

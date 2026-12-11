@@ -12,15 +12,18 @@ use octoii_core::{
     PtySize, SessionId, SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
 };
 use octoii_layout::SessionLayout;
-use octoii_protocol::{OpenAskRequest, SpawnProcRequest, TerminalStreamEvent};
+use octoii_protocol::{
+    OpenAskRequest, SendProcMessageRequest, SpawnProcRequest, TerminalStreamEvent,
+};
 use octoii_tunnel::{Keypair, PeerAddr, Tunnel};
 use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
-    FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiError,
-    FfiFileSlice, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc, FfiSession,
-    FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole,
-    FfiViewportCheckpoint,
+    FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiDeliveryMode,
+    FfiError, FfiFileSlice, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc,
+    FfiQueueItem, FfiQueueItemStatus, FfiSession, FfiSessionStatus, FfiSizeClaimMode,
+    FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole, FfiViewportCheckpoint,
+    parse_queue_item_id_hex,
 };
 use dto::{
     convert_terminal_event, parse_actor_id_hex, parse_ask_id_hex, parse_digest_hex,
@@ -407,6 +410,58 @@ impl OctoiiSessionFfi {
         Ok(artifacts.into_iter().map(FfiArtifactMeta::from).collect())
     }
 
+    pub async fn send_message(
+        &self,
+        target_proc_id_hex: Option<String>,
+        target_proc_gen: Option<u64>,
+        text: String,
+        mode: FfiDeliveryMode,
+        idempotency_key: Option<String>,
+    ) -> Result<FfiQueueItem, FfiError> {
+        let target = parse_optional_proc_instance(target_proc_id_hex, target_proc_gen)?;
+        let item = self
+            .client
+            .proc_send(SendProcMessageRequest {
+                session_id: self.session_id,
+                target,
+                text,
+                mode: mode.into(),
+                idempotency_key,
+            })
+            .await?;
+        Ok(FfiQueueItem::from(item))
+    }
+
+    pub async fn list_queue(
+        &self,
+        target_proc_id_hex: Option<String>,
+        target_proc_gen: Option<u64>,
+        pending_only: bool,
+    ) -> Result<Vec<FfiQueueItem>, FfiError> {
+        let target = parse_optional_proc_instance(target_proc_id_hex, target_proc_gen)?;
+        let items = self
+            .client
+            .queue_list(self.session_id, target, pending_only)
+            .await?;
+        Ok(items.into_iter().map(FfiQueueItem::from).collect())
+    }
+
+    pub async fn cancel_queue_item(&self, item_id_hex: String) -> Result<FfiQueueItem, FfiError> {
+        let item_id = parse_queue_item_id_hex(&item_id_hex)?;
+        let item = self.client.queue_cancel(self.session_id, item_id).await?;
+        Ok(FfiQueueItem::from(item))
+    }
+
+    pub async fn clear_queue(
+        &self,
+        target_proc_id_hex: Option<String>,
+        target_proc_gen: Option<u64>,
+    ) -> Result<u32, FfiError> {
+        let target = parse_optional_proc_instance(target_proc_id_hex, target_proc_gen)?;
+        let cleared = self.client.queue_clear(self.session_id, target).await?;
+        Ok(cleared)
+    }
+
     pub async fn attach_terminal(
         &self,
         proc_id_hex: String,
@@ -582,6 +637,23 @@ impl OctoiiEventStreamFfi {
     pub async fn unwatch(&self) -> Result<(), FfiError> {
         self.client.events_unwatch(self.sub_id).await?;
         Ok(())
+    }
+}
+
+fn parse_optional_proc_instance(
+    proc_id_hex: Option<String>,
+    instance_gen: Option<u64>,
+) -> Result<Option<ProcInstance>, FfiError> {
+    match (proc_id_hex, instance_gen) {
+        (Some(hex), Some(instance_gen)) => Ok(Some(ProcInstance {
+            proc_id: parse_proc_id_hex(&hex)?,
+            instance_gen,
+        })),
+        (None, None) => Ok(None),
+        _ => Err(FfiError::InvalidArgument(
+            "target_proc_id_hex and target_proc_gen must both be specified or both omitted"
+                .to_string(),
+        )),
     }
 }
 
@@ -1126,5 +1198,56 @@ mod tests {
             assert_eq!(ffi_ev.kind, expected_kind);
             assert_eq!(ffi_ev.payload_json, expected_json);
         }
+    }
+
+    #[test]
+    fn queue_item_hex_parsers_and_dto_conversions() {
+        use octoii_core::{ActorId, DeliveryMode, QueueItem, QueueItemId, QueueItemStatus};
+
+        let raw_id = [0x9a; 16];
+        let hex_id = "9a".repeat(16);
+        assert_eq!(parse_queue_item_id_hex(&hex_id).unwrap(), QueueItemId(raw_id));
+        assert!(matches!(
+            parse_queue_item_id_hex("abcd"),
+            Err(FfiError::InvalidArgument(_))
+        ));
+
+        assert!(matches!(
+            parse_optional_proc_instance(Some("ab".repeat(16)), None),
+            Err(FfiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_optional_proc_instance(None, Some(1)),
+            Err(FfiError::InvalidArgument(_))
+        ));
+        assert_eq!(parse_optional_proc_instance(None, None).unwrap(), None);
+
+        let sid = SessionId([0x22; 16]);
+        let pid = ProcInstance {
+            proc_id: ProcId([0x33; 16]),
+            instance_gen: 5,
+        };
+        let item = QueueItem {
+            id: QueueItemId(raw_id),
+            session_id: sid,
+            target: Some(pid),
+            sender: ActorId([0x12; 32]),
+            text: "hello".to_string(),
+            mode: DeliveryMode::Coalesce,
+            status: QueueItemStatus::Delivered,
+            created_ms: 1000,
+            delivered_ms: Some(1005),
+        };
+        let ffi = FfiQueueItem::from(item);
+        assert_eq!(ffi.id_hex, hex_id);
+        assert_eq!(ffi.session_id_hex, "22".repeat(16));
+        assert_eq!(ffi.target_proc_id_hex.as_deref(), Some("33".repeat(16).as_str()));
+        assert_eq!(ffi.target_proc_gen, Some(5));
+        assert_eq!(ffi.sender_hex, "12".repeat(32));
+        assert_eq!(ffi.text, "hello");
+        assert_eq!(ffi.mode, FfiDeliveryMode::Coalesce);
+        assert_eq!(ffi.status, FfiQueueItemStatus::Delivered);
+        assert_eq!(ffi.created_ms, 1000);
+        assert_eq!(ffi.delivered_ms, Some(1005));
     }
 }

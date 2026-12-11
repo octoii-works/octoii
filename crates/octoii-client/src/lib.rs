@@ -10,14 +10,14 @@ use std::sync::{Arc, Mutex};
 
 use octoii_core::{
     ArtifactBlob, ArtifactMeta, AskId, AskRecord, EventSubId, FsScope, KernelError, KernelEvent,
-    ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
+    ProcId, ProcInstance, PtySize, QueueItem, QueueItemId, Session, SessionId, SessionStatus,
+    SignedGrant, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
     EventSubscription, FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, OpenAskRequest,
-    PROTOCOL_ALPN, ProcView, RpcCall, RpcReply, SpawnProcRequest, TerminalAttached,
-    TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
+    PROTOCOL_ALPN, ProcView, RpcCall, RpcReply, SendProcMessageRequest, SpawnProcRequest,
+    TerminalAttached, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
 };
 use octoii_stream::checkpoint::HistoryPage;
 use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
@@ -724,6 +724,60 @@ impl OctoiiClient {
     ) -> Result<Vec<ArtifactMeta>, ClientError> {
         match self.call(RpcCall::ArtifactList { session_id }).await? {
             RpcReply::Artifacts(list) => Ok(list),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_send(&self, req: SendProcMessageRequest) -> Result<QueueItem, ClientError> {
+        match self.call(RpcCall::ProcSend(req)).await? {
+            RpcReply::QueueItem(item) => Ok(item),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn queue_list(
+        &self,
+        session_id: SessionId,
+        target: Option<ProcInstance>,
+        pending_only: bool,
+    ) -> Result<Vec<QueueItem>, ClientError> {
+        match self
+            .call(RpcCall::QueueList {
+                session_id,
+                target,
+                pending_only,
+            })
+            .await?
+        {
+            RpcReply::QueueItems(items) => Ok(items),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn queue_cancel(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<QueueItem, ClientError> {
+        match self
+            .call(RpcCall::QueueCancel {
+                session_id,
+                item_id,
+            })
+            .await?
+        {
+            RpcReply::QueueItem(item) => Ok(item),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn queue_clear(
+        &self,
+        session_id: SessionId,
+        target: Option<ProcInstance>,
+    ) -> Result<u32, ClientError> {
+        match self.call(RpcCall::QueueClear { session_id, target }).await? {
+            RpcReply::ClearedCount(count) => Ok(count),
             _ => Err(ClientError::UnexpectedReply),
         }
     }

@@ -4,10 +4,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use octoii_core::{
-    AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, EventSubId,
-    ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
-    ProcInstance, PtySize, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
-    TerminalAttachmentId, TerminalKey, TerminalRole,
+    AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, DeliveryMode,
+    EventSubId, ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel,
+    ProcActivity, ProcId, ProcInstance, PtySize, QueueItem, QueueItemId, Session, SessionId,
+    SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
+    TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -146,6 +147,16 @@ pub struct OpenAskRequest {
     pub choices: Vec<String>,
     pub digest: [u8; 32],
     pub allowed_approvers: Vec<ActorId>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Request envelope for `proc.send`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SendProcMessageRequest {
+    pub session_id: SessionId,
+    pub target: Option<ProcInstance>,
+    pub text: String,
+    pub mode: DeliveryMode,
     pub idempotency_key: Option<String>,
 }
 
@@ -299,6 +310,22 @@ pub enum RpcCall {
     ArtifactList {
         session_id: SessionId,
     },
+
+    // --- Delivery Queue ---
+    ProcSend(SendProcMessageRequest),
+    QueueList {
+        session_id: SessionId,
+        target: Option<ProcInstance>,
+        pending_only: bool,
+    },
+    QueueCancel {
+        session_id: SessionId,
+        item_id: QueueItemId,
+    },
+    QueueClear {
+        session_id: SessionId,
+        target: Option<ProcInstance>,
+    },
 }
 
 /// Typed `octoii/v1` RPC replies.
@@ -322,6 +349,9 @@ pub enum RpcReply {
     ArtifactMeta(ArtifactMeta),
     ArtifactBlob(ArtifactBlob),
     Artifacts(Vec<ArtifactMeta>),
+    QueueItem(QueueItem),
+    QueueItems(Vec<QueueItem>),
+    ClearedCount(u32),
 }
 
 #[cfg(test)]
@@ -378,6 +408,74 @@ mod tests {
             WireFrame::response(1, Ok(RpcReply::ArtifactMeta(meta.clone()))),
             WireFrame::response(2, Ok(RpcReply::ArtifactBlob(blob))),
             WireFrame::response(4, Ok(RpcReply::Artifacts(vec![meta]))),
+        ];
+
+        for frame in frames {
+            let wire = encode_frame(&frame).unwrap();
+            assert_eq!(decode_frame(&wire).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn queue_rpc_frames_roundtrip_via_cbor() {
+        let sid = SessionId([0x21; 16]);
+        let inst = ProcInstance {
+            proc_id: ProcId([0x32; 16]),
+            instance_gen: 2,
+        };
+        let item_id = QueueItemId([0x43; 16]);
+        let item = QueueItem {
+            id: item_id,
+            session_id: sid,
+            target: Some(inst),
+            sender: ActorId([0x54; 32]),
+            text: "continue".to_string(),
+            mode: DeliveryMode::Steer,
+            status: octoii_core::QueueItemStatus::Queued,
+            created_ms: 9001,
+            delivered_ms: None,
+        };
+
+        let frames = [
+            WireFrame::request(
+                10,
+                vec![],
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sid,
+                    target: Some(inst),
+                    text: "continue".to_string(),
+                    mode: DeliveryMode::Steer,
+                    idempotency_key: Some("k-1".to_string()),
+                }),
+            ),
+            WireFrame::request(
+                11,
+                vec![],
+                RpcCall::QueueList {
+                    session_id: sid,
+                    target: Some(inst),
+                    pending_only: true,
+                },
+            ),
+            WireFrame::request(
+                12,
+                vec![],
+                RpcCall::QueueCancel {
+                    session_id: sid,
+                    item_id,
+                },
+            ),
+            WireFrame::request(
+                13,
+                vec![],
+                RpcCall::QueueClear {
+                    session_id: sid,
+                    target: None,
+                },
+            ),
+            WireFrame::response(10, Ok(RpcReply::QueueItem(item.clone()))),
+            WireFrame::response(11, Ok(RpcReply::QueueItems(vec![item]))),
+            WireFrame::response(13, Ok(RpcReply::ClearedCount(3))),
         ];
 
         for frame in frames {

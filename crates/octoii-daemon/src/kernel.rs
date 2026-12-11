@@ -8,15 +8,17 @@ use std::time::Duration;
 
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
-    Caps, EventSubId, ExitReason, KernelError, KernelEventKind, MAX_ARTIFACT_BYTES,
-    MAX_SESSION_ARTIFACT_BYTES, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
-    ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole, validate_artifact_hash,
+    Caps, DeliveryMode, EventSubId, ExitReason, KernelError, KernelEventKind, MAX_ARTIFACT_BYTES,
+    MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS, NodeId,
+    ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, PtySize, QueueItem,
+    QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
+    SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole, format_pty_injection,
+    sanitize_untrusted_text, validate_artifact_hash,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
     EventSubscription, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView, RpcCall,
-    RpcReply, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
+    RpcReply, SendProcMessageRequest, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
 };
 use octoii_runtime::{Clock, LocalNode};
 use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
@@ -140,6 +142,8 @@ struct KernelStore {
     ask_reply_idem: BTreeMap<String, AskRecord>,
     artifacts: BTreeMap<(SessionId, String), ArtifactMeta>,
     artifact_put_idem: BTreeMap<String, ArtifactMeta>,
+    queue: Vec<QueueItem>,
+    send_idem: BTreeMap<String, QueueItem>,
     event_subs: BTreeMap<EventSubId, watch::Sender<bool>>,
 }
 
@@ -185,6 +189,7 @@ impl Microkernel {
         let revocations = persistence.load_revocations()?;
         let asks = persistence.load_asks()?;
         let artifacts = persistence.load_artifacts()?;
+        let queue = persistence.load_queue_items()?;
         let runtime = KernelRuntime::new();
         runtime.load_revocations(revocations);
         let started_ms = clock.now_ms();
@@ -206,6 +211,8 @@ impl Microkernel {
                 ask_reply_idem: BTreeMap::new(),
                 artifacts,
                 artifact_put_idem: BTreeMap::new(),
+                queue,
+                send_idem: BTreeMap::new(),
                 event_subs: BTreeMap::new(),
             })),
             next_attachment_id: Arc::new(AtomicU64::new(1)),
@@ -946,7 +953,324 @@ impl Microkernel {
                     .collect();
                 Ok(DispatchOutcome::ok(RpcReply::Artifacts(artifacts)))
             }
+            RpcCall::ProcSend(req) => {
+                let caller = self.authorize(
+                    is_local_root,
+                    grant_chain,
+                    Caps::SEND,
+                    Some(req.session_id),
+                )?;
+                let item = self.send_proc_message(req, caller.actor).await?;
+                Ok(DispatchOutcome::ok(RpcReply::QueueItem(item)))
+            }
+            RpcCall::QueueList {
+                session_id,
+                target,
+                pending_only,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let items = guard
+                    .queue
+                    .iter()
+                    .filter(|item| {
+                        item.session_id == session_id
+                            && target.is_none_or(|t| item.target == Some(t))
+                            && (!pending_only || item.status == QueueItemStatus::Queued)
+                    })
+                    .cloned()
+                    .collect();
+                Ok(DispatchOutcome::ok(RpcReply::QueueItems(items)))
+            }
+            RpcCall::QueueCancel {
+                session_id,
+                item_id,
+            } => {
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let item = self.cancel_queue_item(session_id, item_id)?;
+                Ok(DispatchOutcome::ok(RpcReply::QueueItem(item)))
+            }
+            RpcCall::QueueClear { session_id, target } => {
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let cleared = self.clear_queue(session_id, target)?;
+                Ok(DispatchOutcome::ok(RpcReply::ClearedCount(cleared)))
+            }
         }
+    }
+
+    /// Returns `(allowed, bracketed_paste)` for immediate PTY delivery on `proc_id`.
+    ///
+    /// Delivery is paused whenever the PTY is inside Alt-Screen (`?1049h`) without having
+    /// explicitly declared `OSC 7501 state=idle`.
+    pub fn can_deliver_to_pty(&self, proc_id: ProcId) -> (bool, bool) {
+        let Some(pipeline) = self.runtime.pty_pipeline(proc_id) else {
+            return (true, false);
+        };
+        let Ok(guard) = pipeline.lock() else {
+            return (false, false);
+        };
+        let allowed = !(guard.in_alt_screen() && !guard.is_explicitly_idle());
+        (allowed, guard.bracketed_paste())
+    }
+
+    async fn send_proc_message(
+        &self,
+        req: SendProcMessageRequest,
+        actor: ActorId,
+    ) -> Result<QueueItem, KernelError> {
+        let now = self.clock.now_ms();
+        let idem_key = req
+            .idempotency_key
+            .as_ref()
+            .map(|key| format!("{}:{key}", req.session_id));
+
+        let (item, live_target) = {
+            let mut guard = self
+                .store
+                .lock()
+                .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+            if let Some(key) = idem_key.as_deref()
+                && let Some(cached) = guard.send_idem.get(key)
+            {
+                return Ok(cached.clone());
+            }
+            let session = guard.sessions.get(&req.session_id).ok_or_else(|| {
+                KernelError::enoent(format!("session {} not found", req.session_id))
+            })?;
+            if session.status == SessionStatus::Deleted {
+                return Err(KernelError::eperm(
+                    "cannot send message inside deleted session",
+                ));
+            }
+            if req.text.len() > MAX_QUEUE_TEXT_BYTES {
+                return Err(KernelError::enospc(format!(
+                    "message text length {} exceeds MAX_QUEUE_TEXT_BYTES ({MAX_QUEUE_TEXT_BYTES})",
+                    req.text.len()
+                )));
+            }
+            if let Some(inst) = req.target
+                && let Some(live) = guard.procs.get(&inst)
+                && live.view.session_id != req.session_id
+            {
+                return Err(KernelError::eperm(
+                    "target proc belongs to a different session",
+                ));
+            }
+
+            let sanitized = sanitize_untrusted_text(&req.text);
+            if sanitized.is_empty() {
+                return Err(KernelError::eperm("message text is empty after sanitization"));
+            }
+
+            if req.mode == DeliveryMode::Coalesce {
+                let updated_opt = if let Some(existing) = guard.queue.iter_mut().rfind(|item| {
+                    item.session_id == req.session_id
+                        && item.target == req.target
+                        && item.sender == actor
+                        && item.status == QueueItemStatus::Queued
+                }) {
+                    let combined_len = existing.text.len() + 1 + sanitized.len();
+                    if combined_len > MAX_QUEUE_TEXT_BYTES {
+                        return Err(KernelError::enospc(format!(
+                            "coalesced message text length {combined_len} exceeds MAX_QUEUE_TEXT_BYTES ({MAX_QUEUE_TEXT_BYTES})"
+                        )));
+                    }
+                    let mut updated = existing.clone();
+                    updated.text.push('\n');
+                    updated.text.push_str(&sanitized);
+                    self.persistence.save_queue_item(&updated).map_err(|e| {
+                        KernelError::einternal(format!("persist queue item failed: {e}"))
+                    })?;
+                    *existing = updated.clone();
+                    Some(updated)
+                } else {
+                    None
+                };
+                if let Some(updated) = updated_opt {
+                    if let Some(key) = idem_key {
+                        record_idem(&mut guard.send_idem, key, updated.clone());
+                    }
+                    return Ok(updated);
+                }
+            }
+
+            let queued_count = guard
+                .queue
+                .iter()
+                .filter(|item| {
+                    item.session_id == req.session_id && item.status == QueueItemStatus::Queued
+                })
+                .count();
+            if queued_count >= MAX_SESSION_QUEUE_ITEMS {
+                return Err(KernelError::enospc(format!(
+                    "session {} pending queue limit ({MAX_SESSION_QUEUE_ITEMS}) exceeded",
+                    req.session_id
+                )));
+            }
+
+            let item = QueueItem {
+                id: QueueItemId(rand::random()),
+                session_id: req.session_id,
+                target: req.target,
+                sender: actor,
+                text: sanitized,
+                mode: req.mode,
+                status: QueueItemStatus::Queued,
+                created_ms: now,
+                delivered_ms: None,
+            };
+            self.persistence
+                .save_queue_item(&item)
+                .map_err(|e| KernelError::einternal(format!("persist queue item failed: {e}")))?;
+
+            match req.mode {
+                DeliveryMode::Steer => {
+                    if let Some(pos) = guard.queue.iter().position(|q| {
+                        q.session_id == req.session_id && q.status == QueueItemStatus::Queued
+                    }) {
+                        guard.queue.insert(pos, item.clone());
+                    } else {
+                        guard.queue.push(item.clone());
+                    }
+                }
+                DeliveryMode::Enqueue | DeliveryMode::Coalesce => {
+                    guard.queue.push(item.clone());
+                }
+            }
+            if let Some(key) = idem_key.as_ref() {
+                record_idem(&mut guard.send_idem, key.clone(), item.clone());
+            }
+
+            let live_target = req.target.and_then(|inst| {
+                guard
+                    .procs
+                    .get(&inst)
+                    .filter(|live| matches!(live.view.state, ProcStateView::Running))
+                    .map(|live| (inst, live.handle.clone()))
+            });
+            (item, live_target)
+        };
+
+        self.runtime.events().publish(
+            now,
+            actor,
+            Some(item.session_id),
+            KernelEventKind::QueueEnqueued {
+                session_id: item.session_id,
+                target: item.target,
+                item_id: item.id.0,
+            },
+        );
+
+        if let Some((inst, handle)) = live_target {
+            let (allowed, bracketed_paste) = self.can_deliver_to_pty(inst.proc_id);
+            if allowed {
+                let bytes = format_pty_injection(&item.text, bracketed_paste);
+                if handle.write_query_response(bytes).await.is_ok() {
+                    let delivered_now = self.clock.now_ms();
+                    let delivered_opt = {
+                        let mut guard = self
+                            .store
+                            .lock()
+                            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                        let mut result = None;
+                        if let Some(entry) = guard.queue.iter_mut().find(|q| q.id == item.id) {
+                            if entry.status == QueueItemStatus::Queued {
+                                let mut delivered = entry.clone();
+                                delivered.status = QueueItemStatus::Delivered;
+                                delivered.delivered_ms = Some(delivered_now);
+                                self.persistence.save_queue_item(&delivered).map_err(|e| {
+                                    KernelError::einternal(format!(
+                                        "persist delivered queue item failed: {e}"
+                                    ))
+                                })?;
+                                *entry = delivered.clone();
+                                result = Some((delivered, true));
+                            } else {
+                                result = Some((entry.clone(), false));
+                            }
+                        }
+                        if let (Some((current, _)), Some(key)) = (&result, idem_key) {
+                            record_idem(&mut guard.send_idem, key, current.clone());
+                        }
+                        result
+                    };
+                    if let Some((current, newly_delivered)) = delivered_opt {
+                        if newly_delivered {
+                            self.runtime.events().publish(
+                                delivered_now,
+                                actor,
+                                Some(current.session_id),
+                                KernelEventKind::QueueDelivered {
+                                    session_id: current.session_id,
+                                    target: inst,
+                                    item_id: current.id.0,
+                                },
+                            );
+                        }
+                        return Ok(current);
+                    }
+                }
+            }
+        }
+
+        Ok(item)
+    }
+
+    fn cancel_queue_item(
+        &self,
+        session_id: SessionId,
+        item_id: QueueItemId,
+    ) -> Result<QueueItem, KernelError> {
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let entry = guard
+            .queue
+            .iter_mut()
+            .find(|item| item.session_id == session_id && item.id == item_id)
+            .ok_or_else(|| KernelError::enoent(format!("queue item {item_id} not found")))?;
+        if entry.status != QueueItemStatus::Queued {
+            return Err(KernelError::ebusy("queue item is not pending"));
+        }
+        let mut updated = entry.clone();
+        updated.status = QueueItemStatus::Cancelled;
+        self.persistence
+            .save_queue_item(&updated)
+            .map_err(|e| KernelError::einternal(format!("persist cancelled queue item failed: {e}")))?;
+        *entry = updated.clone();
+        Ok(updated)
+    }
+
+    fn clear_queue(
+        &self,
+        session_id: SessionId,
+        target: Option<ProcInstance>,
+    ) -> Result<u32, KernelError> {
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let mut cleared: u32 = 0;
+        for entry in &mut guard.queue {
+            if entry.session_id == session_id
+                && entry.status == QueueItemStatus::Queued
+                && target.is_none_or(|t| entry.target == Some(t))
+            {
+                let mut updated = entry.clone();
+                updated.status = QueueItemStatus::Cancelled;
+                self.persistence.save_queue_item(&updated).map_err(|e| {
+                    KernelError::einternal(format!("persist cleared queue item failed: {e}"))
+                })?;
+                *entry = updated;
+                cleared = cleared.saturating_add(1);
+            }
+        }
+        Ok(cleared)
     }
 
     fn put_artifact(
@@ -988,7 +1312,7 @@ impl Microkernel {
         let hash_hex = blake3::hash(&bytes).to_hex().to_string();
         if let Some(existing) = guard.artifacts.get(&(session_id, hash_hex.clone())).cloned() {
             if let Some(key) = idem_key {
-                record_artifact_idem(&mut guard.artifact_put_idem, key, existing.clone());
+                record_idem(&mut guard.artifact_put_idem, key, existing.clone());
             }
             return Ok(existing);
         }
@@ -1019,7 +1343,7 @@ impl Microkernel {
             .save_artifact(&meta, &bytes)
             .map_err(|e| KernelError::einternal(format!("persist artifact failed: {e}")))?;
         if let Some(key) = idem_key {
-            record_artifact_idem(&mut guard.artifact_put_idem, key, meta.clone());
+            record_idem(&mut guard.artifact_put_idem, key, meta.clone());
         }
         guard
             .artifacts
@@ -1814,15 +2138,11 @@ fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
     (PressureLevel::Normal, PressureLevel::Normal)
 }
 
-fn record_artifact_idem(
-    map: &mut BTreeMap<String, ArtifactMeta>,
-    key: String,
-    meta: ArtifactMeta,
-) {
+fn record_idem<T>(map: &mut BTreeMap<String, T>, key: String, value: T) {
     if map.len() >= MAX_IDEMPOTENCY_ENTRIES {
         map.clear();
     }
-    map.insert(key, meta);
+    map.insert(key, value);
 }
 
 #[cfg(test)]
@@ -2086,5 +2406,290 @@ mod tests {
             .map(|o| o.reply)
             .unwrap_err();
         assert_eq!(corrupt_err.code, KernelErrorCode::Einternal);
+    }
+
+    #[test]
+    fn can_deliver_to_pty_respects_alt_screen_osc7501_idle_and_mode_2004() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = LocalNode::open(dir.path().join("node")).unwrap();
+        let kernel = Microkernel::new(node, Clock::fixed(10_000)).unwrap();
+
+        let p1 = ProcId([0xaa; 16]);
+        let p_unregistered = ProcId([0xbb; 16]);
+
+        // Unregistered/sandboxed proc defaults to (allowed=true, bracketed_paste=false).
+        assert_eq!(kernel.can_deliver_to_pty(p_unregistered), (true, false));
+
+        let _ = kernel.runtime().register_pty(p1, "0.0.1");
+        assert_eq!(kernel.can_deliver_to_pty(p1), (true, false));
+
+        // Enter Alt-Screen (?1049h) -> paused!
+        let _ = kernel.runtime().feed_pty_output(p1, b"\x1b[?1049h", 100);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (false, false));
+
+        // Enable Mode 2004 (?2004h) while in Alt-Screen -> still paused, bracketed_paste=true.
+        let _ = kernel.runtime().feed_pty_output(p1, b"\x1b[?2004h", 101);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (false, true));
+
+        // Explicit OSC 7501 state=idle allows delivery even inside Alt-Screen!
+        let _ = kernel
+            .runtime()
+            .feed_pty_output(p1, b"\x1b]7501;state=idle\x07", 102);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (true, true));
+
+        // Moving back to OSC 7501 state=working pauses delivery again in Alt-Screen.
+        let _ = kernel
+            .runtime()
+            .feed_pty_output(p1, b"\x1b]7501;state=working\x07", 103);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (false, true));
+
+        // Exiting Alt-Screen (?1049l) unblocks delivery while keeping Mode 2004 enabled.
+        let _ = kernel.runtime().feed_pty_output(p1, b"\x1b[?1049l", 104);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (true, true));
+
+        // Disabling Mode 2004 (?2004l) clears bracketed_paste.
+        let _ = kernel.runtime().feed_pty_output(p1, b"\x1b[?2004l", 105);
+        assert_eq!(kernel.can_deliver_to_pty(p1), (true, false));
+    }
+
+    #[tokio::test]
+    async fn proc_send_enforces_limits_sanitization_auth_and_cancel_clear_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = LocalNode::open(dir.path().join("node")).unwrap();
+        let kernel = Microkernel::new(node.clone(), Clock::fixed(50_000)).unwrap();
+
+        let scope = FsScope::empty(dir.path().to_path_buf()).unwrap();
+        let sess = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::SessionCreate {
+                    title: "q-test".to_string(),
+                    fs_scope: scope,
+                    tags: vec![],
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::Session(s) => s,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+
+        // 1. Oversized text (> MAX_QUEUE_TEXT_BYTES) returns ENOSPC.
+        let err_big = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sess.id,
+                    target: None,
+                    text: "x".repeat(MAX_QUEUE_TEXT_BYTES + 1),
+                    mode: DeliveryMode::Enqueue,
+                    idempotency_key: None,
+                }),
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_big.code, KernelErrorCode::Enospc);
+
+        // 2. Text that becomes empty after sanitization returns EPERM.
+        let err_empty = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sess.id,
+                    target: None,
+                    text: "\x1b[31m\x1b]7901;evil\x07\x00".to_string(),
+                    mode: DeliveryMode::Enqueue,
+                    idempotency_key: None,
+                }),
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_empty.code, KernelErrorCode::Eperm);
+
+        // 3. Read-only grant cannot send/cancel/clear, but can list.
+        let ro_grant = SignedGrant::sign(
+            GrantClaims {
+                id: GrantId([0x61; 16]),
+                issuer: node.root_actor(),
+                subject: ActorId([0x62; 32]),
+                parent_grant_id: None,
+                caps: Caps::READ,
+                scope: GrantScope {
+                    sessions: Some([sess.id].into_iter().collect()),
+                    allowed_nodes: Some([node.node_id()].into_iter().collect()),
+                    max_access: AccessMode::ReadOnly,
+                    net_scope: NetScope::None,
+                    fs_scope: None,
+                    allowed_secrets: Default::default(),
+                },
+                budget: GrantBudget::default(),
+                issued_ms: 40_000,
+                expires_ms: Some(90_000),
+            },
+            node.signer(),
+        )
+        .unwrap();
+
+        let err_ro = kernel
+            .dispatch(
+                false,
+                std::slice::from_ref(&ro_grant),
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sess.id,
+                    target: None,
+                    text: "blocked".to_string(),
+                    mode: DeliveryMode::Enqueue,
+                    idempotency_key: None,
+                }),
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_ro.code, KernelErrorCode::Eperm);
+
+        // 4. Fill MAX_SESSION_QUEUE_ITEMS (256); 257th Enqueue fails with ENOSPC,
+        //    while Coalesce still merges up to MAX_QUEUE_TEXT_BYTES.
+        for i in 0..MAX_SESSION_QUEUE_ITEMS {
+            kernel
+                .dispatch(
+                    true,
+                    &[],
+                    RpcCall::ProcSend(SendProcMessageRequest {
+                        session_id: sess.id,
+                        target: None,
+                        text: format!("msg-{i}"),
+                        mode: DeliveryMode::Enqueue,
+                        idempotency_key: None,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+        let err_full = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sess.id,
+                    target: None,
+                    text: "overflow".to_string(),
+                    mode: DeliveryMode::Enqueue,
+                    idempotency_key: None,
+                }),
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_full.code, KernelErrorCode::Enospc);
+
+        // Coalesce overflowing MAX_QUEUE_TEXT_BYTES returns ENOSPC.
+        let err_coalesce_big = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::ProcSend(SendProcMessageRequest {
+                    session_id: sess.id,
+                    target: None,
+                    text: "a".repeat(MAX_QUEUE_TEXT_BYTES),
+                    mode: DeliveryMode::Coalesce,
+                    idempotency_key: None,
+                }),
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_coalesce_big.code, KernelErrorCode::Enospc);
+
+        let list_reply = kernel
+            .dispatch(
+                false,
+                &[ro_grant],
+                RpcCall::QueueList {
+                    session_id: sess.id,
+                    target: None,
+                    pending_only: true,
+                },
+            )
+            .await
+            .unwrap()
+            .reply;
+        let items = match list_reply {
+            RpcReply::QueueItems(v) => v,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(items.len(), MAX_SESSION_QUEUE_ITEMS);
+
+        // Cancel one item -> second cancel returns EBUSY, unknown id returns ENOENT.
+        let cancelled = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::QueueCancel {
+                    session_id: sess.id,
+                    item_id: items[0].id,
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::QueueItem(i) => i,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(cancelled.status, QueueItemStatus::Cancelled);
+
+        let err_busy = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::QueueCancel {
+                    session_id: sess.id,
+                    item_id: items[0].id,
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_busy.code, KernelErrorCode::Ebusy);
+
+        let err_missing = kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::QueueCancel {
+                    session_id: sess.id,
+                    item_id: QueueItemId([0xfe; 16]),
+                },
+            )
+            .await
+            .map(|o| o.reply)
+            .unwrap_err();
+        assert_eq!(err_missing.code, KernelErrorCode::Enoent);
+
+        // Clear remaining 255 items.
+        let cleared = match kernel
+            .dispatch(
+                true,
+                &[],
+                RpcCall::QueueClear {
+                    session_id: sess.id,
+                    target: None,
+                },
+            )
+            .await
+            .unwrap()
+            .reply
+        {
+            RpcReply::ClearedCount(c) => c,
+            other => panic!("unexpected reply: {other:?}"),
+        };
+        assert_eq!(cleared as usize, MAX_SESSION_QUEUE_ITEMS - 1);
     }
 }
