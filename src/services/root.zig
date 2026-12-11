@@ -13,6 +13,7 @@ pub const home = @import("home.zig");
 pub const schedule = @import("schedule.zig");
 pub const mcp = @import("mcp.zig");
 pub const codemode = @import("codemode.zig");
+pub const runner = @import("runner.zig");
 
 // Top-level convenience re-exports
 pub const SecretLeakKind = home.SecretLeakKind;
@@ -46,10 +47,16 @@ pub const ArtifactOffloader = codemode.ArtifactOffloader;
 pub const CodeModeJournal = codemode.CodeModeJournal;
 pub const ExecutionOutcome = codemode.ExecutionOutcome;
 
+pub const RunnerAction = runner.RunnerAction;
+pub const InitialTrigger = runner.InitialTrigger;
+pub const RunnerConfig = runner.RunnerConfig;
+pub const ServiceRunner = runner.ServiceRunner;
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(home);
     std.testing.refAllDecls(schedule);
     std.testing.refAllDecls(mcp);
     std.testing.refAllDecls(codemode);
+    std.testing.refAllDecls(runner);
 }

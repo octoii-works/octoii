@@ -533,7 +533,7 @@ pub const PtyProc = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
-        self.refreshEchoLocked();
+        _ = self.refreshEchoLocked();
         const cols: u16 = @intCast(self.term.cols);
         const rows: u16 = @intCast(self.term.rows);
         const cursor_col: u16 = @intCast(self.term.screens.active.cursor.x);
@@ -687,13 +687,17 @@ pub const PtyProc = struct {
             self.mutex.lockUncancelable(self.io);
             const now_ms = nowAwakeMs(self.io);
             const deadline_opt = self.batcher.nextDeadlineMs();
+            const cur_echo = self.echo_enabled;
             self.mutex.unlock(self.io);
 
             const timeout_ms: i32 = if (deadline_opt) |dl| blk: {
                 if (dl <= now_ms) break :blk 0;
                 const diff = dl - now_ms;
                 break :blk @intCast(@min(diff, 250));
-            } else 100;
+            } else if (!cur_echo)
+                25
+            else
+                100;
 
             pfds[0].revents = 0;
             pfds[1].revents = 0;
@@ -729,8 +733,9 @@ pub const PtyProc = struct {
                 eof_or_hup = true;
             }
 
-            // Flush batcher deadline if elapsed
+            // Flush batcher deadline if elapsed and project silent termios ECHO transitions
             self.flushBatcherIfDue(eof_or_hup);
+            self.checkEchoFlip();
 
             // Check if child exited (either EOF on master or non-blocking waitpid)
             if (self.pollChildExit(eof_or_hup)) break;
@@ -817,7 +822,14 @@ pub const PtyProc = struct {
             }
         }
 
-        self.refreshEchoLocked();
+        if (self.refreshEchoLocked() and self.callbacks.on_osc != null) {
+            if (buildEchoProjectionEvent(self.gpa, self.echo_enabled)) |echo_ev| {
+                out_cbs.append(self.gpa, .{ .osc = echo_ev }) catch {
+                    var tmp_ev = echo_ev;
+                    tmp_ev.deinit(self.gpa);
+                };
+            } else |_| {}
+        }
 
         for (feed_res.events) |*ev| {
             self.applyStreamEventLocked(ev, &out_cbs) catch {};
@@ -1082,10 +1094,49 @@ pub const PtyProc = struct {
         }
     }
 
-    fn refreshEchoLocked(self: *PtyProc) void {
+    fn refreshEchoLocked(self: *PtyProc) bool {
         if (std.posix.tcgetattr(self.master_fd)) |attrs| {
-            self.echo_enabled = attrs.lflag.ECHO;
+            const next_echo = attrs.lflag.ECHO;
+            if (next_echo != self.echo_enabled) {
+                self.echo_enabled = next_echo;
+                return true;
+            }
         } else |_| {}
+        return false;
+    }
+
+    fn checkEchoFlip(self: *PtyProc) void {
+        self.mutex.lockUncancelable(self.io);
+        const flipped = self.refreshEchoLocked();
+        const echo_on = self.echo_enabled;
+        self.mutex.unlock(self.io);
+
+        if (flipped) {
+            if (self.callbacks.on_osc) |f| {
+                if (buildEchoProjectionEvent(self.gpa, echo_on)) |ev_const| {
+                    var ev = ev_const;
+                    defer ev.deinit(self.gpa);
+                    f(self.callbacks.ctx, self.instance, self.session_id, ev);
+                } else |_| {}
+            }
+        }
+    }
+
+    fn buildEchoProjectionEvent(gpa: std.mem.Allocator, echo_on: bool) !osc.StreamEvent {
+        const kind = try gpa.dupe(u8, "echo");
+        errdefer gpa.free(kind);
+        const app = try gpa.dupe(u8, "termios");
+        errdefer gpa.free(app);
+        const msg = try gpa.dupe(u8, if (echo_on) "echo=true" else "echo=false");
+        errdefer gpa.free(msg);
+        const id = try gpa.dupe(u8, if (echo_on) "on" else "off");
+        return .{ .osc7501 = .{
+            .state = if (echo_on) .idle else .blocked,
+            .kind = kind,
+            .app = app,
+            .message = msg,
+            .id = id,
+        } };
     }
 
     fn isAltScreenLocked(self: *const PtyProc) bool {
@@ -1573,4 +1624,91 @@ test "PtyProc runs real /bin/sh with Ghostty-VT, FrameBatcher, resize, signals, 
     try std.testing.expectEqual(@as(usize, 1), rec.verified_7901);
     try std.testing.expectEqual(@as(usize, 1), rec.all_7901);
     try std.testing.expect(rec.output_bytes > 0);
+}
+
+test "PtyProc projects real-time termios ECHO disable/restore flips via on_osc and buildCheckpoint" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    const EchoRec = struct {
+        io: std.Io,
+        mutex: std.Io.Mutex = .init,
+        saw_secret_prompt: bool = false,
+        saw_echo_off_cb: bool = false,
+        saw_echo_on_cb: bool = false,
+    };
+    var rec: EchoRec = .{ .io = io };
+
+    const hooks: PtyCallbacks = .{
+        .ctx = @ptrCast(&rec),
+        .on_output = struct {
+            fn cb(ctx: ?*anyopaque, _: core.ProcInstance, frame: OutputFrame) void {
+                const r: *EchoRec = @ptrCast(@alignCast(ctx.?));
+                const decoded = stream.decodePayload(std.heap.c_allocator, frame.encoding, frame.payload) catch return;
+                defer std.heap.c_allocator.free(decoded);
+                if (std.mem.indexOf(u8, decoded, "secret_prompt") != null) {
+                    r.mutex.lockUncancelable(r.io);
+                    r.saw_secret_prompt = true;
+                    r.mutex.unlock(r.io);
+                }
+            }
+        }.cb,
+        .on_osc = struct {
+            fn cb(ctx: ?*anyopaque, _: core.ProcInstance, _: core.SessionId, ev: osc.StreamEvent) void {
+                const r: *EchoRec = @ptrCast(@alignCast(ctx.?));
+                if (ev == .osc7501) {
+                    const v = ev.osc7501;
+                    if (v.kind) |k| {
+                        if (std.mem.eql(u8, k, "echo")) {
+                            r.mutex.lockUncancelable(r.io);
+                            defer r.mutex.unlock(r.io);
+                            if (v.id) |id| {
+                                if (std.mem.eql(u8, id, "off")) r.saw_echo_off_cb = true;
+                                if (std.mem.eql(u8, id, "on")) r.saw_echo_on_cb = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }.cb,
+    };
+
+    var pty = try PtyProc.spawn(io, gpa, .{
+        .instance = .{ .proc_id = core.ProcId.fromBytes(@splat(0x44)), .instance_gen = 1 },
+        .session_id = core.SessionId.fromBytes(@splat(0x55)),
+        .program = "/bin/sh",
+        .args = &.{ "-c", "stty -echo; printf 'secret_prompt\\n'; sleep 0.3; stty echo; printf 'echo_restored\\n'; sleep 0.1" },
+        .pty_size = .{ .cols = 80, .rows = 24 },
+        .callbacks = hooks,
+    });
+    defer pty.deinit();
+
+    // Wait until child enters ECHO=false and emits `secret_prompt`
+    var observed_echo_false = false;
+    var cp_echo_false = true;
+    for (0..60) |_| {
+        rec.mutex.lockUncancelable(io);
+        const prompt_seen = rec.saw_secret_prompt;
+        rec.mutex.unlock(io);
+        if (prompt_seen and !pty.isEchoEnabled()) {
+            observed_echo_false = true;
+            var cp = try pty.buildCheckpoint(gpa);
+            cp_echo_false = cp.modes.echo;
+            cp.deinit(gpa);
+            break;
+        }
+        io.sleep(.{ .nanoseconds = 15 * std.time.ns_per_ms }, .awake) catch {};
+    }
+    try std.testing.expect(observed_echo_false);
+    try std.testing.expect(!cp_echo_false);
+
+    const exit_res = try pty.waitExit(5_000);
+    try std.testing.expect(!exit_res.timed_out);
+    try std.testing.expectEqual(@as(?i32, 0), exit_res.code);
+    try std.testing.expect(pty.isEchoEnabled());
+
+    rec.mutex.lockUncancelable(io);
+    defer rec.mutex.unlock(io);
+    try std.testing.expect(rec.saw_echo_off_cb);
+    try std.testing.expect(rec.saw_echo_on_cb);
 }

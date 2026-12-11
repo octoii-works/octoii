@@ -16,14 +16,18 @@ pub const FamilyId = struct {
     pub const revocations: u16 = 2;
     pub const artifact_meta: u16 = 3;
     pub const kernel_event: u16 = 4;
+    pub const home_file: u16 = 5;
+    pub const outbox: u16 = 6;
 };
 
-/// Storage-layer binary byte rules matching frozen `core` fields containing arbitrary bytes.
+/// Storage-layer binary byte rules matching frozen `core` fields containing arbitrary bytes,
+/// plus container-declared `isCborBinaryField(field_name)`.
 pub const StorageRules = struct {
     pub fn isBinaryField(comptime Container: type, comptime field_name: []const u8) bool {
         if (Container == core.Session and std.mem.eql(u8, field_name, "metadata")) return true;
         if (Container == core.ArtifactBlob and std.mem.eql(u8, field_name, "bytes")) return true;
         if (Container == core.TerminalKey and std.mem.eql(u8, field_name, "bytes")) return true;
+        if (@hasDecl(Container, "isCborBinaryField")) return Container.isCborBinaryField(field_name);
         return false;
     }
 };

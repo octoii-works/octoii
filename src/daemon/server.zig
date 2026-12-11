@@ -24,6 +24,7 @@ pub const DaemonConfig = struct {
     /// Background pressure guard poll interval (`0` disables background thread; manual `tickPressureGuard()` still works).
     guard_interval_ms: u64 = 500,
     guard_notify_only: bool = false,
+    enable_vault_proxy_server: bool = false,
 };
 
 pub const Daemon = struct {
@@ -32,6 +33,7 @@ pub const Daemon = struct {
     mk: *kernel_mod.Microkernel,
     uds: ?*uds_mod.UdsServer = null,
     quic: ?*quic_mod.QuicServer = null,
+    vault_proxy_srv: ?*vault_proxy.VaultProxyServer = null,
 
     guard_interval_ms: u64,
     guard_notify_only: bool,
@@ -46,6 +48,12 @@ pub const Daemon = struct {
 
         var mk = try kernel_mod.Microkernel.init(io, gpa, cfg.kernel);
         errdefer mk.deinit();
+
+        var vps: ?*vault_proxy.VaultProxyServer = null;
+        if (cfg.enable_vault_proxy_server) {
+            vps = try vault_proxy.VaultProxyServer.start(io, gpa, &mk.vault);
+        }
+        errdefer if (vps) |v| v.deinit();
 
         var uds: ?*uds_mod.UdsServer = null;
         if (cfg.uds_path) |path| {
@@ -69,6 +77,7 @@ pub const Daemon = struct {
             .mk = mk,
             .uds = uds,
             .quic = quic,
+            .vault_proxy_srv = vps,
             .guard_interval_ms = cfg.guard_interval_ms,
             .guard_notify_only = cfg.guard_notify_only,
         };
@@ -100,6 +109,10 @@ pub const Daemon = struct {
             u.deinit();
             self.uds = null;
         }
+        if (self.vault_proxy_srv) |v| {
+            v.deinit();
+            self.vault_proxy_srv = null;
+        }
         self.mk.deinit();
         self.gpa.destroy(self);
     }
@@ -118,6 +131,14 @@ pub const Daemon = struct {
 
     pub fn quicPeerId(self: *const Daemon) !?tunnel.PeerId {
         return if (self.quic) |q| try q.peerId() else null;
+    }
+
+    pub fn vaultProxyServer(self: *const Daemon) ?*vault_proxy.VaultProxyServer {
+        return self.vault_proxy_srv;
+    }
+
+    pub fn vaultProxyUrlAlloc(self: *const Daemon, gpa: std.mem.Allocator) !?[]u8 {
+        return if (self.vault_proxy_srv) |v| try v.urlAlloc(gpa) else null;
     }
 
     /// Runs a single deterministic pressure guard evaluation & enforcement tick.
@@ -760,7 +781,14 @@ test "Daemon background pressure guard thread starts and shuts down cleanly" {
             .pressure_probe = mock_probe.probe(),
         },
         .guard_interval_ms = 25,
+        .enable_vault_proxy_server = true,
     });
+    defer daemon.deinit();
+
+    try std.testing.expect(daemon.vaultProxyServer() != null);
+    const vp_url = (try daemon.vaultProxyUrlAlloc(gpa)).?;
+    defer gpa.free(vp_url);
+    try std.testing.expect(std.mem.startsWith(u8, vp_url, "http://127.0.0.1:"));
+
     io.sleep(.{ .nanoseconds = 60 * std.time.ns_per_ms }, .awake) catch {};
-    daemon.deinit();
 }

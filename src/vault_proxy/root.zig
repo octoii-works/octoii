@@ -7,6 +7,7 @@ pub const ssrf = @import("ssrf.zig");
 pub const policy = @import("policy.zig");
 pub const redact = @import("redact.zig");
 pub const egress = @import("egress.zig");
+pub const server = @import("server.zig");
 
 pub const isForbiddenIp4 = ssrf.isForbiddenIp4;
 pub const isForbiddenIp6 = ssrf.isForbiddenIp6;
@@ -33,10 +34,14 @@ pub const VaultProxy = egress.VaultProxy;
 pub const StdHttpTransport = egress.StdHttpTransport;
 pub const MockTransport = egress.MockTransport;
 
+pub const VaultProxyServer = server.VaultProxyServer;
+pub const CallerGrant = server.CallerGrant;
+
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(ssrf);
     std.testing.refAllDecls(policy);
     std.testing.refAllDecls(redact);
     std.testing.refAllDecls(egress);
+    std.testing.refAllDecls(server);
 }
