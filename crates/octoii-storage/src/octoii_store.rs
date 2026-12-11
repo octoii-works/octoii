@@ -11,19 +11,9 @@ use crate::volume::{
     VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter, WatchStream, WriteOp,
 };
 
-mod delivery;
-mod driver_state;
-mod orchestration;
-pub use delivery::{Alarm, OutboxMessage};
-pub use driver_state::AgentContext;
-pub use orchestration::{
-    MAX_MAILBOX_PENDING, MailboxAppend, MailboxRecord, OrchestrationBatch, WorktreeIdentity,
-    WorktreeLease, WorktreeLeaseState,
-};
-
 #[cfg(all(unix, feature = "native"))]
 use crate::keys::LOG_PREFIX;
-use crate::keys::{StoreKey, orchestration_key};
+use crate::keys::StoreKey;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Volume {
@@ -261,6 +251,7 @@ impl<S: VolumeReader> OctoiiStore<S, DaemonWriter> {
     pub async fn open_view(&self, volume: Volume) -> Result<S::View, StoreError> {
         self.substrate.open_view(self.volume_id(volume)).await
     }
+
     pub async fn advance(
         &self,
         volume: Volume,
@@ -305,9 +296,6 @@ impl<S: VolumeWriter> OctoiiStore<S, DaemonWriter> {
         }
         let ops = match volume {
             Volume::Session(_) => session_ops(ops, expected)?,
-            _ if ops.iter().filter_map(operation_key).any(orchestration_key) => {
-                return Err(StoreError::Unauthorized);
-            }
             _ => ops,
         };
         self.substrate.commit(lease, expected, ops).await
@@ -344,16 +332,9 @@ impl<S: InboxStore> OctoiiStore<S, DaemonWriter> {
 }
 
 fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<WriteOp>, StoreError> {
-    let mut decisions = BTreeSet::new();
-    let mut checked = Vec::with_capacity(ops.len());
-    for op in ops {
-        if let Some(key) = operation_key(&op) {
-            if orchestration_key(key) {
-                return Err(invalid_operation(
-                    "Session orchestration keys require a typed head-CAS batch",
-                ));
-            }
-            match (StoreKey::decode(key), &op) {
+    for op in &ops {
+        if let Some(key) = operation_key(op) {
+            match (StoreKey::decode(key), op) {
                 (None, _) => return Err(invalid_operation("invalid Session key")),
                 (Some(StoreKey::Authority), WriteOp::Put { .. } | WriteOp::Delete { .. })
                     if expected.is_none() =>
@@ -362,23 +343,11 @@ fn session_ops(ops: Vec<WriteOp>, expected: Option<&Cursor>) -> Result<Vec<Write
                         "writing Session authority requires a head cursor",
                     ));
                 }
-                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Delete { .. }) => {
-                    return Err(invalid_operation("approval decisions cannot be deleted"));
-                }
-                (Some(StoreKey::ApprovalDecision(_)), WriteOp::Put { key, .. }) => {
-                    if !decisions.insert(key.clone()) {
-                        return Err(invalid_operation(
-                            "duplicate approval decision in one commit",
-                        ));
-                    }
-                    checked.push(WriteOp::ExpectAbsent { key: key.clone() });
-                }
                 _ => {}
             }
         }
-        checked.push(op);
     }
-    Ok(checked)
+    Ok(ops)
 }
 
 fn operation_key(op: &WriteOp) -> Option<&[u8]> {
@@ -400,6 +369,7 @@ fn invalid_operation(reason: &'static str) -> StoreError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keys::{user_file_key, user_file_path};
 
     #[test]
     fn volume_coordinates_match_the_frozen_domains() {
@@ -444,15 +414,11 @@ mod tests {
     }
 
     #[test]
-    fn encodes_exact_session_keys() {
+    fn encodes_exact_session_keys_and_user_file_paths() {
         let proc = *b"id/with/slashes\0";
         let log = StoreKey::Log {
             proc,
             seq: 0x202f62,
-        };
-        let driver = StoreKey::Driver {
-            proc,
-            key: b"ckpt/turn",
         };
         let keys = [
             (StoreKey::Authority, Bytes::from_static(b"authority")),
@@ -468,38 +434,12 @@ mod tests {
                     .into(),
             ),
             (
-                StoreKey::ApprovalRequest(b"req"),
-                Bytes::from_static(b"approvals/req/req"),
-            ),
-            (
-                StoreKey::ApprovalDecision(b"req"),
-                Bytes::from_static(b"approvals/dec/req"),
-            ),
-            (
-                StoreKey::Dispatch([0x2f; 16]),
-                Bytes::from_static(b"dispatches/////////////////"),
-            ),
-            (
-                StoreKey::Outbox(proc),
-                [b"outbox/".as_slice(), proc.as_slice()].concat().into(),
-            ),
-            (
-                StoreKey::Alarm(proc),
-                [b"alarms/".as_slice(), proc.as_slice()].concat().into(),
-            ),
-            (
                 StoreKey::Artifact(b"one"),
                 Bytes::from_static(b"artifacts/one"),
             ),
             (
                 StoreKey::Scratch(b"draft"),
                 Bytes::from_static(b"scratch/draft"),
-            ),
-            (
-                driver,
-                [b"driver/".as_slice(), proc.as_slice(), b"/ckpt/turn"]
-                    .concat()
-                    .into(),
             ),
         ];
         for (key, encoded) in keys {
@@ -508,8 +448,48 @@ mod tests {
         }
         assert_eq!(StoreKey::decode(b"timeline/1"), None);
         assert_eq!(StoreKey::decode(b"_inbox/my_entry"), None);
+        assert_eq!(StoreKey::decode(b"approvals/req/req"), None);
         assert_eq!(StoreKey::Authority.merge_rule(), MergeRule::Fenced);
         assert_eq!(StoreKey::Meta.merge_rule(), MergeRule::LastWriteWins);
+
+        assert!(user_file_path("notes/todo.md"));
+        assert!(!user_file_path("../secret"));
+        assert!(!user_file_path("a\\b"));
+        assert_eq!(
+            user_file_key("notes/todo.md"),
+            Some(Bytes::from_static(b"files/v1/notes/todo.md"))
+        );
+        assert_eq!(user_file_key("/abs/path"), None);
+    }
+
+    #[test]
+    fn session_authority_requires_head_cursor() {
+        let put_auth = WriteOp::Put {
+            key: StoreKey::Authority.encode(),
+            value: Bytes::from_static(b"root"),
+            blobs: Vec::new(),
+        };
+        assert!(matches!(
+            session_ops(vec![put_auth], None),
+            Err(StoreError::InvalidOperation { .. })
+        ));
+
+        let put_meta = WriteOp::Put {
+            key: StoreKey::Meta.encode(),
+            value: Bytes::from_static(b"title"),
+            blobs: Vec::new(),
+        };
+        assert!(session_ops(vec![put_meta], None).is_ok());
+
+        let unknown = WriteOp::Put {
+            key: Bytes::from_static(b"legacy/unknown"),
+            value: Bytes::new(),
+            blobs: Vec::new(),
+        };
+        assert!(matches!(
+            session_ops(vec![unknown], None),
+            Err(StoreError::InvalidOperation { .. })
+        ));
     }
 
     #[test]
@@ -570,97 +550,6 @@ mod tests {
                 store.volume_id(Volume::Session([1; 16]))
             ])
         );
-    }
-
-    #[test]
-    fn session_decisions_are_conditionally_inserted_under_their_own_key() {
-        let req = StoreKey::ApprovalRequest(b"same").encode();
-        let dec = StoreKey::ApprovalDecision(b"same").encode();
-        let put = |key| WriteOp::Put {
-            key,
-            value: Bytes::new(),
-            blobs: Vec::new(),
-        };
-        let ops = session_ops(vec![put(req.clone()), put(dec.clone())], None).unwrap();
-        let [
-            WriteOp::Put { key: request, .. },
-            WriteOp::ExpectAbsent { key: expect },
-            WriteOp::Put { key: decision, .. },
-        ] = ops.as_slice()
-        else {
-            panic!("incorrect approval batch");
-        };
-        assert_eq!(request, &req);
-        assert_eq!(expect, &dec);
-        assert_eq!(decision, &dec);
-        assert_ne!(request, decision);
-        assert!(session_ops(vec![put(dec.clone()), put(dec)], None).is_err());
-    }
-
-    #[test]
-    fn concurrent_approval_decisions_have_one_winner() {
-        use std::sync::Barrier;
-
-        use crate::mem::MemVolumeStore;
-        use crate::volume::{HlcTimestamp, ReadView};
-
-        let host = HostId([7; 32]);
-        let backend = MemVolumeStore::new(host, || HlcTimestamp {
-            physical_ms: 100,
-            logical: 1,
-            node_id: 8,
-        });
-        let store = OctoiiStore::daemon_writer(backend, host);
-        let volume = Volume::Session([8; 16]);
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let request = StoreKey::ApprovalRequest(b"request").encode();
-        let decision = StoreKey::ApprovalDecision(b"request").encode();
-        let put = |key, value: &'static [u8]| WriteOp::Put {
-            key,
-            value: Bytes::from_static(value),
-            blobs: Vec::new(),
-        };
-        let lease = runtime.block_on(async {
-            store.open_volume(volume).await.unwrap();
-            let lease = store.acquire_lease(volume, 1000).await.unwrap();
-            store
-                .commit(volume, &lease, None, vec![put(request.clone(), b"pending")])
-                .await
-                .unwrap();
-            lease
-        });
-
-        let barrier = Barrier::new(2);
-        let compete = |value: &'static [u8]| {
-            barrier.wait();
-            runtime.handle().block_on(store.commit(
-                volume,
-                &lease,
-                None,
-                vec![put(decision.clone(), value)],
-            ))
-        };
-        let (approve, deny) = std::thread::scope(|scope| {
-            let approve = scope.spawn(|| compete(b"approve"));
-            let deny = scope.spawn(|| compete(b"deny"));
-            (approve.join().unwrap(), deny.join().unwrap())
-        });
-        let (winner, loser) = match (approve, deny) {
-            (Ok(_), Err(loser)) => (b"approve".as_slice(), loser),
-            (Err(loser), Ok(_)) => (b"deny".as_slice(), loser),
-            _ => panic!("exactly one approval decision must be accepted"),
-        };
-        assert!(matches!(loser, StoreError::PreconditionFailed { key, .. } if key == decision));
-        runtime.block_on(async {
-            let view = store.open_view(volume).await.unwrap();
-            assert_eq!(
-                view.get(&request).await.unwrap().as_deref(),
-                Some(b"pending".as_slice())
-            );
-            assert_eq!(view.get(&decision).await.unwrap().as_deref(), Some(winner));
-        });
     }
 
     #[tokio::test]
