@@ -66,6 +66,19 @@ impl ExecContext {
         id: TerminalAttachmentId,
         generation: u64,
     ) -> Result<TermHandle> {
+        Ok(self
+            .terminal_attachment_grant(principal, target, session, id, generation)?
+            .0)
+    }
+
+    pub(super) fn terminal_attachment_grant(
+        &self,
+        principal: &CallerPrincipal,
+        target: ProcInstance,
+        session: SessionId,
+        id: TerminalAttachmentId,
+        generation: u64,
+    ) -> Result<(TermHandle, bool)> {
         if self.kernel.proc(target)?.session_id != session {
             return Err(GateError::Unauthorized.into());
         }
@@ -73,18 +86,16 @@ impl ExecContext {
             .executions
             .terminal(target)
             .ok_or(GateError::StaleInstance)?;
-        let valid = self
+        let grant = self
             .terminal_attachments
             .get(&(target, id.0))
-            .is_some_and(|grant| {
+            .filter(|grant| {
                 grant.generation == generation
                     && grant.principal == *principal
                     && grant.binding == held.binding
-            });
-        if !valid {
-            return Err(GateError::Unauthorized.into());
-        }
-        Ok(held.handle)
+            })
+            .ok_or(GateError::Unauthorized)?;
+        Ok((held.handle, grant.writable))
     }
 
     pub(super) fn resolve(
@@ -851,6 +862,7 @@ impl ExecContext {
         let mut entered = 0;
         let mut left = 0;
         let mut inactive = Vec::new();
+        let mut terminated = Vec::new();
         let mut events = Vec::new();
         for change in delta.procs() {
             let before = change.before.as_ref();
@@ -864,6 +876,18 @@ impl ExecContext {
                 })
             {
                 inactive.push(before.record.instance());
+            }
+            if let Some(after) = after
+                && matches!(
+                    after.record.state,
+                    ProcState::Exited { .. } | ProcState::Failed { .. } | ProcState::Lost
+                )
+            {
+                terminated.push(after.record.id);
+            } else if let Some(before) = before
+                && after.is_none_or(|after| after.record.instance() != before.record.instance())
+            {
+                terminated.push(before.record.id);
             }
             if let Some(after) = after
                 && self.changes.receiver_count() != 0
@@ -885,6 +909,9 @@ impl ExecContext {
         }
         for instance in inactive {
             self.idle_since.remove(&instance);
+        }
+        for proc_id in terminated {
+            self.ring0.remove_proc(proc_id);
         }
         for row in events {
             let _ = self.changes.send(row);

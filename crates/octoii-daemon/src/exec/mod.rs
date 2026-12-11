@@ -89,6 +89,7 @@ mod delivery;
 mod dispatch;
 mod exec_exits;
 mod relocate_workspace;
+mod ring0_syscalls;
 pub(crate) mod tool_gateway;
 mod tool_registry;
 use tool_gateway::ToolGateway;
@@ -251,6 +252,7 @@ struct AttachmentGrant {
     principal: CallerPrincipal,
     generation: u64,
     binding: LocalProcState,
+    writable: bool,
 }
 
 pub(crate) struct Attached {
@@ -724,6 +726,7 @@ impl ProcManager {
                 principal: principal.clone(),
                 generation: terminal.attachment_gen,
                 binding: held.binding,
+                writable: role == TerminalRole::Controller,
             },
         );
         let reply = octoii_core::TerminalAttachment {
@@ -775,6 +778,8 @@ impl ProcManager {
         }) {
             state.terminal_attachments.remove(&key);
         }
+        self.release_ring0_size_and_sync(reply.target, reply.attachment_id, &attached.handle)
+            .await;
         let _ = terminal::PtyTerminal(&attached.handle)
             .detach(reply.attachment_id, reply.attachment_gen)
             .await;
@@ -791,6 +796,7 @@ impl ProcManager {
         let state = self.state.clone();
         let handle = state.terminal_attachment(principal, target, session, id, generation)?;
         state.terminal_attachments.remove(&(target, id.0));
+        self.release_ring0_size_and_sync(target, id, &handle).await;
         terminal::PtyTerminal(&handle)
             .detach(id, generation)
             .await

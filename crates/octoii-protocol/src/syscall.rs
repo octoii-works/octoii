@@ -280,12 +280,66 @@ pub enum Syscall {
         request_id: String,
         response: InteractionReply,
     },
+    /// Freeze the target local process group (`SIGSTOP`).
+    ProcPause {
+        target: ProcInstance,
+    },
+    /// Resume a frozen local process group (`SIGCONT`).
+    ProcResume {
+        target: ProcInstance,
+    },
+    /// Arbitrate PTY `Size Owner` decoupled from writable input.
+    ProcClaimSize {
+        target: ProcInstance,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
+        attachment_gen: u64,
+        mode: octoii_core::ring0::SizeClaimMode,
+        size: PtySize,
+    },
+    /// Release PTY `Size Owner` (or queued wait entry) and promote next eligible client.
+    ProcReleaseSize {
+        target: ProcInstance,
+        session: SessionId,
+        attachment_id: TerminalAttachmentId,
+        attachment_gen: u64,
+    },
+    /// Bounded safe file read confined to a Session's `FsScope` (max 64 KiB / 500 lines).
+    SessionFsRead {
+        session: SessionId,
+        path: PathBuf,
+        start_line: u32,
+        max_lines: u16,
+    },
+    /// Live Ring 0 host resource & pressure metrics.
+    NodeMetrics,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostStatus {
     pub working: u32,
     pub peers: Vec<octoii_core::HostProfile>,
+}
+
+/// Bounded line slice returned by `Syscall::SessionFsRead` (e.g. `OSC 8` hover preview).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FileSlice {
+    pub path: PathBuf,
+    pub content: String,
+    pub start_line: u32,
+    pub total_lines: u32,
+    pub truncated: bool,
+}
+
+/// Live Ring 0 host health & pressure sample returned by `Syscall::NodeMetrics`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct NodeMetrics {
+    pub uptime_ms: u64,
+    pub active_local_procs: u32,
+    pub disk_available_percent: Option<u8>,
+    pub disk_pressure: octoii_core::ring0::HostPressureLevel,
+    pub memory_pressure: octoii_core::ring0::HostPressureLevel,
+    pub cpu_io_pressure: octoii_core::ring0::HostPressureLevel,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -330,4 +384,7 @@ pub enum SyscallReply {
     SessionSearch(SessionSearchReply),
     Workspaces(Vec<WorkspaceRegistration>),
     SyncedHome(SyncedHomeReply),
+    SizeOwner(octoii_core::ring0::SizeOwnerSnapshot),
+    FileSlice(FileSlice),
+    NodeMetrics(NodeMetrics),
 }

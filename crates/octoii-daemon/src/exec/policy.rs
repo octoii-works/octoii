@@ -246,6 +246,35 @@ impl ExecContext {
                 )
                 .await?
             }
+            Syscall::ProcPause { target } | Syscall::ProcResume { target } => {
+                self.check_proc_policy(
+                    principal,
+                    *target,
+                    Operation::ControlProc(*target),
+                    "proc.stop",
+                    &[],
+                )
+                .await?
+            }
+            Syscall::ProcClaimSize { target, .. } | Syscall::ProcReleaseSize { target, .. } => {
+                self.check_proc_policy(
+                    principal,
+                    *target,
+                    Operation::ReadProc(*target),
+                    "proc.attach",
+                    &[],
+                )
+                .await?
+            }
+            Syscall::SessionFsRead { session, .. } => {
+                self.kernel.authorize(
+                    principal,
+                    Operation::ReadSession(*session),
+                    self.clock.now_ms(),
+                )?;
+                self.check_session_tool(principal, Some(*session), "session.read", &[])
+                    .await?;
+            }
             Syscall::ExecuteProc { .. } => {
                 self.check_session_tool(principal, None, "proc.execute", &[])
                     .await?

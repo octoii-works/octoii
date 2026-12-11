@@ -367,6 +367,14 @@ impl ExecContext {
             launch
                 .env
                 .insert("OCTOII_SESSION_ID".into(), session.to_string().into());
+            if !sandbox_command && !sync_snapshots {
+                for (key, value) in self
+                    .ring0
+                    .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
+                {
+                    launch.env.insert(key.into(), value.into());
+                }
+            }
             let credential = if sync_snapshots {
                 // No managed credentials may reach a program whose display is published.
                 None
@@ -517,6 +525,7 @@ impl ExecContext {
         if let Err(error) = &result
             && failure_state != Some(ProcState::Running)
         {
+            self.ring0.remove_proc(instance.proc_id);
             let final_state = match orphan {
                 Some(handle) => match handle
                     .kill(

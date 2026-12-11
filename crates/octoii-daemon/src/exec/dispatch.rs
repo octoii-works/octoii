@@ -429,6 +429,46 @@ impl ProcManager {
                     .map_err(host_error)?;
                 Ok(SyscallReply::Ack)
             }
+            Syscall::ProcPause { target } => self.proc_pause(principal, target),
+            Syscall::ProcResume { target } => self.proc_resume(principal, target),
+            Syscall::ProcClaimSize {
+                target,
+                session,
+                attachment_id,
+                attachment_gen,
+                mode,
+                size,
+            } => {
+                self.proc_claim_size(
+                    principal,
+                    target,
+                    session,
+                    attachment_id,
+                    attachment_gen,
+                    mode,
+                    size,
+                )
+                .await
+            }
+            Syscall::ProcReleaseSize {
+                target,
+                session,
+                attachment_id,
+                attachment_gen,
+            } => {
+                self.proc_release_size(principal, target, session, attachment_id, attachment_gen)
+                    .await
+            }
+            Syscall::SessionFsRead {
+                session,
+                path,
+                start_line,
+                max_lines,
+            } => {
+                self.session_fs_read(principal, session, path, start_line, max_lines)
+                    .await
+            }
+            Syscall::NodeMetrics => self.node_metrics(principal),
             syscall => {
                 let state = self.state.clone();
                 let principal = principal.clone();

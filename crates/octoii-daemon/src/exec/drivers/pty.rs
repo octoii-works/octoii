@@ -153,6 +153,7 @@ fn reserved(name: &str) -> bool {
         || name.starts_with("__OCTOII_")
         || name.starts_with("LD_")
         || name.starts_with("DYLD_")
+        || matches!(name, "OSC7577_TOKEN" | "OSC7901_TOKEN")
 }
 
 pub(crate) fn term_size(size: PtySize) -> octoii_term::PtySize {
