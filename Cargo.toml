@@ -27,7 +27,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # First-party ecosystem crates
 octoii-e2ee = { version = "0.0.3", default-features = false }
-octoii-term = { version = "0.0.2", features = ["ghostty-vt"] }
+octoii-term = "0.1"
 octoii-tunnel = { version = "0.0.4", features = ["e2ee", "h3-transport"] }
 
 # Workspace crates

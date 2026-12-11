@@ -38,7 +38,7 @@ async fn verified_library_drains_dropped_requests_and_terminates_the_watch() {
         std::env::consts::DLL_SUFFIX
     ));
     std::fs::copy(&file, &library).unwrap();
-    std::fs::write(&lock, format!("siphon_abi_v1\nsha256 {digest:x}\n")).unwrap();
+    std::fs::write(&lock, format!("siphon_abi_v1\nsha256 {}\n", hex::encode(digest))).unwrap();
     let native = NativeSiphon::load_locked(&lock).unwrap();
     std::fs::write(library, b"substituted after verification").unwrap();
     assert!(matches!(
@@ -146,7 +146,7 @@ async fn native_commit_survives_future_drop_and_releases_pins_after_close() {
         &ScopeKey([27; 32]),
         &recipient,
         &authority,
-        &mut rand::rngs::OsRng,
+        &mut rand::rng(),
     )
     .unwrap()
     .encode();
@@ -156,7 +156,7 @@ async fn native_commit_survives_future_drop_and_releases_pins_after_close() {
         &ScopeKey([27; 32]),
         &peer_recipient,
         &authority,
-        &mut rand::rngs::OsRng,
+        &mut rand::rng(),
     )
     .unwrap()
     .encode();
@@ -324,7 +324,7 @@ async fn native_commit_survives_future_drop_and_releases_pins_after_close() {
         &ScopeKey([27; 32]),
         &desktop_key.public_key(),
         &authority,
-        &mut rand::rngs::OsRng,
+        &mut rand::rng(),
     )
     .unwrap()
     .encode();

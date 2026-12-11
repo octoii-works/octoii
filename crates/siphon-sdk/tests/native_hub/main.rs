@@ -178,7 +178,7 @@ async fn pulls_an_archived_attachment_from_a_real_hub_into_an_independent_pack()
             &ScopeKey([7 + epoch as u8; 32]),
             public,
             &authority,
-            &mut rand::rngs::OsRng,
+            &mut rand::rng(),
         )
         .unwrap()
         .encode()

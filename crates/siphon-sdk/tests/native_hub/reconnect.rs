@@ -109,7 +109,7 @@ async fn reconnect(native: &NativeSiphon, order: ReconnectOrder) {
             &ScopeKey([7; 32]),
             public,
             &authority,
-            &mut rand::rngs::OsRng,
+            &mut rand::rng(),
         )
         .unwrap()
         .encode()
