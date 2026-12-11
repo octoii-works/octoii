@@ -10,6 +10,7 @@ pub mod event;
 pub mod fs_scope;
 pub mod grant;
 pub mod ids;
+pub mod invite;
 pub mod proc;
 pub mod queue;
 pub mod secrets;
@@ -30,6 +31,10 @@ pub use grant::{
     SignedGrant, verify_grant_chain,
 };
 pub use ids::{AskId, NodeId, ProcId, ProcInstance, QueueItemId, SessionId};
+pub use invite::{
+    INVITE_SCHEMA_VERSION, InviteSummary, JOIN_URI_PREFIX, JoinInvite, MAX_INVITE_URI_BYTES,
+    PAIR_URI_PREFIX, PairInvite, format_node_fingerprint,
+};
 pub use proc::{
     BlockedKind, ExitReason, GrepMatch, GrepQuery, GrepSpan, ParentExitPolicy, PressureAction,
     PressureLevel, PressureResource, ProcActivity, ProcIo, ProcReadSnapshot, ProcResourceUsage,

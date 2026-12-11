@@ -142,15 +142,58 @@ pub struct GrantClaims {
     pub expires_ms: Option<u64>,
 }
 
-const GRANT_SIGNATURE_DOMAIN: &[u8] = b"octoii-grant-v1\x00";
+const GRANT_SIGNATURE_DOMAIN: &[u8] = b"octoii-grant-cbor-v1\x00";
+
+/// Recursively sorts CBOR map entries by RFC 8949 §4.2.1 bytewise lexicographic key order.
+pub(crate) fn canonicalize_cbor_value(value: &mut ciborium::Value) -> Result<(), KernelError> {
+    match value {
+        ciborium::Value::Array(items) => {
+            for item in items {
+                canonicalize_cbor_value(item)?;
+            }
+        }
+        ciborium::Value::Map(entries) => {
+            for (k, v) in entries.iter_mut() {
+                canonicalize_cbor_value(k)?;
+                canonicalize_cbor_value(v)?;
+            }
+            let mut keyed: Vec<(Vec<u8>, ciborium::Value, ciborium::Value)> =
+                Vec::with_capacity(entries.len());
+            for (k, v) in entries.drain(..) {
+                let mut key_bytes = Vec::new();
+                ciborium::into_writer(&k, &mut key_bytes)
+                    .map_err(|e| KernelError::einternal(format!("cbor key encode failed: {e}")))?;
+                keyed.push((key_bytes, k, v));
+            }
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.extend(keyed.into_iter().map(|(_, k, v)| (k, v)));
+        }
+        ciborium::Value::Tag(_, inner) => {
+            canonicalize_cbor_value(inner)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Encodes any `Serialize` value into RFC 8949 §4.2 deterministic CBOR bytes.
+pub(crate) fn to_deterministic_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, KernelError> {
+    let mut cbor_val = ciborium::Value::serialized(value)
+        .map_err(|e| KernelError::einternal(format!("cbor serialization failed: {e}")))?;
+    canonicalize_cbor_value(&mut cbor_val)?;
+    let mut out = Vec::new();
+    ciborium::into_writer(&cbor_val, &mut out)
+        .map_err(|e| KernelError::einternal(format!("cbor encode failed: {e}")))?;
+    Ok(out)
+}
 
 impl GrantClaims {
-    fn canonical_signing_bytes(&self) -> Result<Vec<u8>, KernelError> {
-        let json = serde_json::to_vec(self)
-            .map_err(|e| KernelError::einternal(format!("grant serialization failed: {e}")))?;
-        let mut msg = Vec::with_capacity(GRANT_SIGNATURE_DOMAIN.len() + json.len());
+    /// Returns domain-separated RFC 8949 §4.2 deterministic CBOR bytes for Ed25519 signing.
+    pub fn canonical_signing_bytes(&self) -> Result<Vec<u8>, KernelError> {
+        let cbor = to_deterministic_cbor(self)?;
+        let mut msg = Vec::with_capacity(GRANT_SIGNATURE_DOMAIN.len() + cbor.len());
         msg.extend_from_slice(GRANT_SIGNATURE_DOMAIN);
-        msg.extend_from_slice(&json);
+        msg.extend_from_slice(&cbor);
         Ok(msg)
     }
 
@@ -268,7 +311,8 @@ impl GrantClaims {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SignedGrant {
     pub claims: GrantClaims,
-    /// 64-byte Ed25519 signature serialized as Vec<u8> for serde compatibility.
+    /// 64-byte Ed25519 signature encoded as a native CBOR byte string (`serde_bytes`).
+    #[serde(with = "serde_bytes")]
     pub signature: Vec<u8>,
 }
 
