@@ -9,6 +9,15 @@ description = "UniFFI 0.33 4-object bindings (Client, Node, Session, Terminal) f
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+default = []
+bindgen = ["uniffi/cli"]
+
 [dependencies]
 hex.workspace = true
 octoii-client.workspace = true
