@@ -1,0 +1,106 @@
+//! Octoii Zig 0.17.1 root library module.
+
+const std = @import("std");
+pub const vt = @import("ghostty-vt");
+pub const tunnel = @import("tunnel/tunnel.zig");
+
+pub const version = "0.1.0";
+
+/// Example Zig 0.17.1 custom formatter (`{f}`) for smoke verification of AGENTS.md.
+pub const Tag = enum(u8) {
+    core = 1,
+    daemon = 2,
+
+    pub fn format(self: Tag, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        try w.print("tag:{s}({d})", .{ @tagName(self), @backingInt(self) });
+    }
+};
+
+test "zig 0.17.1 AGENTS.md idioms compile and leak-check cleanly" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. @splat, @backingInt / @fromBackingInt, custom {f} formatter
+    var zeroed: [32]u8 = @splat(0);
+    std.crypto.secureZero(u8, &zeroed);
+    const tag: Tag = @fromBackingInt(2);
+    try std.testing.expectEqual(@as(u8, 2), @backingInt(tag));
+
+    var fmt_buf: [64]u8 = undefined;
+    const formatted = try std.fmt.bufPrint(&fmt_buf, "{f}", .{tag});
+    try std.testing.expectEqualStrings("tag:daemon(2)", formatted);
+
+    // 2. Unmanaged std.ArrayList & std.array_hash_map.Auto
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, "octoii");
+    try std.testing.expectEqualStrings("octoii", list.items);
+
+    var map: std.array_hash_map.Auto(u64, u32) = .empty;
+    defer map.deinit(gpa);
+    try map.put(gpa, 7, 42);
+    try std.testing.expectEqual(@as(?u32, 42), map.get(7));
+
+    // 3. std.Io.Writer.Allocating & std.Io.Reader.fixed
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try aw.writer.writeAll("hello-io");
+    var r: std.Io.Reader = .fixed(aw.written());
+    var out: [8]u8 = undefined;
+    try r.readSliceAll(&out);
+    try std.testing.expectEqualStrings("hello-io", &out);
+
+    // 4. std.crypto built-ins: Ed25519 + Blake3 + HmacSha256 + timing_safe
+    const kp = std.crypto.sign.Ed25519.KeyPair.generate(io);
+    const sig = try kp.sign("octoii-v1", null);
+    try sig.verify("octoii-v1", kp.public_key);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash("octoii-v1", &digest, .{});
+    try std.testing.expect(std.crypto.timing_safe.eql([32]u8, digest, digest));
+
+    var mac: [32]u8 = undefined;
+    std.crypto.auth.hmac.sha2.HmacSha256.create(&mac, "msg", "secret");
+    try std.testing.expect(std.crypto.timing_safe.eql([32]u8, mac, mac));
+
+    // 5. std.Io.Clock
+    const now = std.Io.Clock.real.now(io);
+    try std.testing.expect(now.nanoseconds > 0);
+}
+
+test "zig 0.17.1 built-in fuzzing smoke check with std.testing.Smith" {
+    try std.testing.fuzz({}, struct {
+        fn testOne(_: void, smith: *std.testing.Smith) !void {
+            var buf: [128]u8 = undefined;
+            const n = smith.slice(&buf);
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(buf[0..n], &digest, .{});
+            try std.testing.expectEqual(@as(usize, 32), digest.len);
+        }
+    }.testOne, .{});
+}
+
+test "ghostty-vt 1.0.2 native Zig module renders VT stream with zero leaks" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+
+    var term: vt.Terminal = try .init(io, gpa, .{
+        .cols = 80,
+        .rows = 24,
+    });
+    defer term.deinit(gpa);
+
+    var stream = term.vtStream();
+    defer stream.deinit();
+
+    stream.nextSlice("hello \x1b[32moctoii-zig\x1b[0m!");
+
+    const plain = try term.plainString(gpa);
+    defer gpa.free(plain);
+
+    try std.testing.expect(std.mem.indexOf(u8, plain, "hello octoii-zig!") != null);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+}

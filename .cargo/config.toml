@@ -1,6 +1,0 @@
-[net]
-git-fetch-with-cli = true
-
-[env]
-MACOSX_DEPLOYMENT_TARGET = "15.4"
-IPHONEOS_DEPLOYMENT_TARGET = "18.4"

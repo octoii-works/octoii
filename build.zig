@@ -1,0 +1,100 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const tunnel_lib_dir = b.option(
+        []const u8,
+        "tunnel-lib-dir",
+        "Path to directory containing liboctoii_tunnel_ffi.{a,dylib}",
+    ) orelse "/Users/devxiyang/code/octoii-works/octoii-tunnel/target/release";
+
+    const ghostty_dep = b.dependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+    });
+    const ghostty_vt_mod = ghostty_dep.module("ghostty-vt");
+
+    const tunnel_tc = b.addTranslateC(.{
+        .root_source_file = b.path("include/octoii_tunnel.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const tunnel_c_mod = tunnel_tc.createModule();
+
+    const octoii_mod = b.addModule("octoii", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
+            .{ .name = "octoii_tunnel_c", .module = tunnel_c_mod },
+        },
+    });
+    linkTunnelFfi(octoii_mod, target, tunnel_lib_dir);
+
+    const exe = b.addExecutable(.{
+        .name = "octoii",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "octoii", .module = octoii_mod },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run the octoii CLI");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    const mod_tests = b.addTest(.{
+        .root_module = octoii_mod,
+    });
+    const run_mod_tests = b.addRunArtifact(mod_tests);
+
+    const exe_tests = b.addTest(.{
+        .root_module = exe.root_module,
+    });
+    const run_exe_tests = b.addRunArtifact(exe_tests);
+
+    const test_step = b.step("test", "Run all unit and integration tests");
+    test_step.dependOn(&run_mod_tests.step);
+    test_step.dependOn(&run_exe_tests.step);
+}
+
+fn linkTunnelFfi(
+    mod: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    tunnel_lib_dir: []const u8,
+) void {
+    mod.addLibraryPath(.{ .cwd_relative = tunnel_lib_dir });
+    mod.linkSystemLibrary("octoii_tunnel_ffi", .{
+        .preferred_link_mode = .static,
+    });
+    if (target.result.os.tag.isDarwin()) {
+        mod.linkFramework("Security", .{});
+        mod.linkFramework("CoreFoundation", .{});
+        mod.linkFramework("SystemConfiguration", .{});
+        mod.linkSystemLibrary("resolv", .{});
+        mod.linkSystemLibrary("iconv", .{});
+    } else if (target.result.os.tag == .linux) {
+        mod.linkSystemLibrary("pthread", .{});
+        mod.linkSystemLibrary("dl", .{});
+        mod.linkSystemLibrary("m", .{});
+    } else if (target.result.os.tag == .windows) {
+        mod.linkSystemLibrary("ws2_32", .{});
+        mod.linkSystemLibrary("bcrypt", .{});
+        mod.linkSystemLibrary("userenv", .{});
+        mod.linkSystemLibrary("ntdll", .{});
+        mod.linkSystemLibrary("iphlpapi", .{});
+        mod.linkSystemLibrary("crypt32", .{});
+    }
+}
