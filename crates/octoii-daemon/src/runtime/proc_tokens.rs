@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::RwLock;
 
-use octoii_core::{AccessMode, ActorId, Caps, KernelError, ProcInstance, SessionId};
+use octoii_core::{AccessMode, ActorId, Caps, KernelError, NetScope, ProcInstance, SessionId};
 use zeroize::Zeroizing;
 
 /// Lifecycle state of a per-process `OCTOII_TOKEN`.
@@ -23,6 +23,7 @@ pub struct ProcPrincipal {
     pub owner_actor: ActorId,
     pub caps: Caps,
     pub access_mode: AccessMode,
+    pub net_scope: NetScope,
     pub allowed_secrets: BTreeSet<String>,
 }
 
@@ -44,6 +45,7 @@ impl ProcTokenRegistry {
     /// Issues a fresh 256-bit `OCTOII_TOKEN` in `Pending` state for `instance`.
     ///
     /// Child processes NEVER receive `Caps::ADMIN`, even when spawned by the root owner.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue(
         &self,
         instance: ProcInstance,
@@ -51,6 +53,7 @@ impl ProcTokenRegistry {
         owner_actor: ActorId,
         caller_caps: Caps,
         access_mode: AccessMode,
+        net_scope: NetScope,
         allowed_secrets: BTreeSet<String>,
     ) -> Zeroizing<String> {
         let raw_bytes: [u8; 32] = rand::random();
@@ -65,6 +68,7 @@ impl ProcTokenRegistry {
                 owner_actor,
                 caps: effective_caps,
                 access_mode,
+                net_scope,
                 allowed_secrets,
             },
             state: ProcTokenState::Pending,
@@ -167,6 +171,7 @@ mod tests {
             owner,
             Caps::OWNER_FULL,
             AccessMode::Auto,
+            NetScope::Full,
             BTreeSet::new(),
         );
         assert_eq!(reg.state_of(inst), Some(ProcTokenState::Pending));
@@ -197,6 +202,7 @@ mod tests {
             owner,
             Caps::READ.union(Caps::SEND),
             AccessMode::ReadOnly,
+            NetScope::None,
             BTreeSet::new(),
         );
         let err_cross = reg

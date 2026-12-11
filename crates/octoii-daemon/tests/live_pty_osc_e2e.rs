@@ -61,6 +61,7 @@ async fn live_pty_streams_osc8_verbatim_emits_osc7900_and_verifies_strips_osc790
             io: ProcIo::Pty,
             idempotency_key: None,
             secret_refs: Vec::new(),
+        net_scope: None,
         })
         .await
         .unwrap();
@@ -213,6 +214,7 @@ async fn live_pty_read_grep_interrupt_and_client_outbox_replay() {
             io: ProcIo::Pty,
             idempotency_key: None,
             secret_refs: Vec::new(),
+        net_scope: None,
         })
         .await
         .unwrap();
@@ -488,6 +490,7 @@ async fn live_pty_grep_scrollback_limits_and_stop_signal_caps() {
             io: ProcIo::Pty,
             idempotency_key: None,
             secret_refs: Vec::new(),
+        net_scope: None,
         })
         .await
         .unwrap();
@@ -805,6 +808,7 @@ async fn hardening1_headless_pty_pump_eventbus_prompt_race_queue_drain_and_gc() 
                 io: ProcIo::Pipe,
                 idempotency_key: None,
                 secret_refs: Vec::new(),
+        net_scope: None,
             }),
         )
         .await
@@ -894,6 +898,7 @@ finally:
         io: ProcIo::Pty,
         idempotency_key: Some("spawn-headless-1".into()),
         secret_refs: Vec::new(),
+        net_scope: None,
     };
     let proc1 = client.proc_spawn(spawn_req.clone()).await.unwrap();
     let proc1_dup = client.proc_spawn(spawn_req).await.unwrap();
@@ -1144,6 +1149,7 @@ async fn m2b_secret_refs_spawn_injection_redacts_pty_echo_and_proc_token() {
             io: ProcIo::Pty,
             idempotency_key: None,
             secret_refs: vec!["demo_api_key".into()],
+            net_scope: None,
         })
         .await
         .unwrap();

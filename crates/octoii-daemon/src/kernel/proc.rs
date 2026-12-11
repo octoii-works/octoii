@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use octoii_core::{
-    ActorId, BlockedKind, Caps, ExitReason, GrepMatch, GrepQuery, KernelError, KernelEventKind,
-    ParentExitPolicy, ProcActivity, ProcId, ProcInstance, ProcIo, ProcReadSnapshot, SessionId,
-    SessionStatus, StopSignal,
+    AccessMode, ActorId, BlockedKind, Caps, ExitReason, GrepMatch, GrepQuery, KernelError,
+    KernelEventKind, MountMode, NetScope, ParentExitPolicy, ProcActivity, ProcId, ProcInstance,
+    ProcIo, ProcReadSnapshot, SessionId, SessionStatus, StopSignal,
 };
 use octoii_protocol::{ProcStateView, ProcView, SpawnProcRequest, TerminalStreamEvent};
+use octoii_sandbox::{SandboxNetPolicy, ScopedMount, ScopedPolicy};
 use octoii_term::{
     ControlPrincipal, TermHandle, TerminalAttachment as PtyAttachment, ViewerId, ViewerRole,
 };
@@ -77,13 +78,33 @@ impl Microkernel {
             return Err(KernelError::einternal("invalid PTY dimensions"));
         }
 
-        // Enforce monotonic access-mode ceiling when spawned by another child Proc.
-        if let Some(proc_principal) = &caller.proc_principal
-            && req.access_mode > proc_principal.access_mode
+        // Compute effective NetScope (fail-closed `None` by default when sandboxed) and enforce
+        // monotonic attenuation against both parent Proc and delegated Grant ceilings.
+        let effective_net = req.net_scope.unwrap_or(if req.sandboxed {
+            NetScope::None
+        } else {
+            NetScope::Full
+        });
+        if let Some(proc_principal) = &caller.proc_principal {
+            if req.access_mode > proc_principal.access_mode {
+                return Err(KernelError::eperm(format!(
+                    "requested access_mode {:?} exceeds parent proc ceiling {:?}",
+                    req.access_mode, proc_principal.access_mode
+                )));
+            }
+            if effective_net > proc_principal.net_scope {
+                return Err(KernelError::eperm(format!(
+                    "requested net_scope {:?} exceeds parent proc ceiling {:?}",
+                    effective_net, proc_principal.net_scope
+                )));
+            }
+        }
+        if let Some(claims) = &caller.grant_claims
+            && effective_net > claims.scope.net_scope
         {
             return Err(KernelError::eperm(format!(
-                "requested access_mode {:?} exceeds parent proc ceiling {:?}",
-                req.access_mode, proc_principal.access_mode
+                "requested net_scope {:?} exceeds grant ceiling {:?}",
+                effective_net, claims.scope.net_scope
             )));
         }
 
@@ -235,9 +256,11 @@ impl Microkernel {
             actor,
             caller.caps,
             req.access_mode,
+            effective_net,
             allowed_secrets,
         );
 
+        let vault_proxy_addr = self.vault_proxy_addr();
         let mut kernel_env: Vec<(String, String)> = vec![
             ("OCTOII_PROC".to_string(), instance.proc_id.to_string()),
             ("OCTOII_SESSION".to_string(), req.session_id.to_string()),
@@ -248,9 +271,59 @@ impl Microkernel {
             ),
             ("OCTOII_TOKEN".to_string(), proc_token.as_str().to_string()),
         ];
-        if let Some(proxy_addr) = self.vault_proxy_addr() {
-            kernel_env.push(("OCTOII_VAULT_PROXY".to_string(), proxy_addr));
+        if let Some(proxy_addr) = &vault_proxy_addr {
+            kernel_env.push(("OCTOII_VAULT_PROXY".to_string(), proxy_addr.clone()));
+            if effective_net == NetScope::ProxyOnly {
+                kernel_env.push(("NO_PROXY".to_string(), "127.0.0.1,localhost".to_string()));
+                kernel_env.push(("no_proxy".to_string(), "127.0.0.1,localhost".to_string()));
+            }
         }
+
+        // Build OS-level multi-mount + NetScope sandbox policy when `sandboxed == true`.
+        let sandbox_policy: Option<ScopedPolicy> = if req.sandboxed {
+            let effective_fs = match caller
+                .grant_claims
+                .as_ref()
+                .and_then(|c| c.scope.fs_scope.as_ref())
+            {
+                Some(grant_fs) if !grant_fs.mounts.is_empty() => {
+                    session.fs_scope.attenuate(grant_fs, req.access_mode)?
+                }
+                _ => session.fs_scope.clamp_access_mode(req.access_mode),
+            };
+            let mounts: Vec<ScopedMount> = if effective_fs.mounts.is_empty() {
+                vec![ScopedMount {
+                    path: cwd.clone(),
+                    writable: req.access_mode != AccessMode::ReadOnly,
+                }]
+            } else {
+                effective_fs
+                    .mounts
+                    .iter()
+                    .map(|m| ScopedMount {
+                        path: m.path.clone(),
+                        writable: m.mode == MountMode::ReadWrite,
+                    })
+                    .collect()
+            };
+            let net = match effective_net {
+                NetScope::None => SandboxNetPolicy::None,
+                NetScope::ProxyOnly => SandboxNetPolicy::ProxyOnly {
+                    loopback_port: vault_proxy_addr
+                        .as_deref()
+                        .and_then(parse_loopback_proxy_port),
+                    unix_socket: Some(self.node.socket_path()),
+                },
+                NetScope::Full => SandboxNetPolicy::Full,
+            };
+            Some(ScopedPolicy {
+                cwd: cwd.clone(),
+                mounts,
+                net,
+            })
+        } else {
+            None
+        };
 
         // Collect every sensitive value injected into child env for automatic PTY echo redaction.
         let mut redacted_secrets: Vec<String> = vec![proc_token.as_str().to_string()];
@@ -284,7 +357,7 @@ impl Microkernel {
                     &cwd,
                     req.size,
                     &req.env,
-                    req.sandboxed,
+                    sandbox_policy.as_ref(),
                 )
                 .map_err(|e| {
                     self.runtime.proc_tokens().revoke(instance);
@@ -357,7 +430,7 @@ impl Microkernel {
                     &cwd,
                     &req.env,
                     &env_refs,
-                    req.sandboxed,
+                    sandbox_policy,
                 )
                 .map_err(|err| {
                     self.runtime.proc_tokens().revoke(instance);
@@ -431,7 +504,7 @@ impl Microkernel {
                     view: view.clone(),
                     backend,
                     stream_tx: stream_tx_opt,
-                    stopping_by_caller: false,
+                    pending_exit_reason: None,
                 },
             );
             if let Some(claims) = &caller.grant_claims {
@@ -532,11 +605,7 @@ impl Microkernel {
             if live.view.state.is_terminal() {
                 return;
             }
-            let effective_reason = if live.stopping_by_caller {
-                ExitReason::StoppedByCaller
-            } else {
-                reason
-            };
+            let effective_reason = live.pending_exit_reason.unwrap_or(reason);
             live.view.state = ProcStateView::Exited {
                 code,
                 reason: effective_reason,
@@ -584,6 +653,17 @@ impl Microkernel {
         signal: StopSignal,
         cascade: bool,
     ) -> Result<Vec<ProcInstance>, KernelError> {
+        self.stop_proc_with_reason(target, signal, cascade, ExitReason::StoppedByCaller)
+            .await
+    }
+
+    pub(super) async fn stop_proc_with_reason(
+        &self,
+        target: ProcInstance,
+        signal: StopSignal,
+        cascade: bool,
+        exit_reason: ExitReason,
+    ) -> Result<Vec<ProcInstance>, KernelError> {
         let targets: Vec<(ProcInstance, ProcBackend, bool)> = {
             let mut guard = self
                 .store
@@ -608,13 +688,13 @@ impl Microkernel {
                     i += 1;
                 }
             }
-            let mark_caller_stop = signal != StopSignal::Interrupt;
+            let mark_exit_reason = signal != StopSignal::Interrupt;
             set.into_iter()
                 .filter_map(|inst| {
                     guard.procs.get_mut(&inst).map(|p| {
                         let is_terminal = p.view.state.is_terminal();
-                        if mark_caller_stop && !is_terminal {
-                            p.stopping_by_caller = true;
+                        if mark_exit_reason && !is_terminal {
+                            p.pending_exit_reason = Some(exit_reason);
                         }
                         (inst, p.backend.clone(), is_terminal)
                     })
@@ -931,4 +1011,14 @@ fn secret_ref_to_env_name(secret_ref: &str) -> Result<String, KernelError> {
         }
     }
     Ok(format!("OCTOII_SECRET_{suffix}"))
+}
+
+fn parse_loopback_proxy_port(addr: &str) -> Option<u16> {
+    let stripped = addr
+        .strip_prefix("http://")
+        .or_else(|| addr.strip_prefix("https://"))
+        .unwrap_or(addr);
+    let host_port = stripped.split('/').next()?;
+    let (_, port_str) = host_port.rsplit_once(':')?;
+    port_str.parse::<u16>().ok()
 }

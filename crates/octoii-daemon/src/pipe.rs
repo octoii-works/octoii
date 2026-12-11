@@ -15,6 +15,7 @@ use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use octoii_core::{KernelError, StopSignal};
 use octoii_protocol::PipeChunk;
+use octoii_sandbox::ScopedPolicy;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command as TokioCommand};
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -76,7 +77,8 @@ impl PipeHandle {
         env: &BTreeMap<String, String>,
         sandboxed: bool,
     ) -> io::Result<SpawnedPipe> {
-        Self::spawn_with_kernel_env(program, args, cwd, env, &[], sandboxed)
+        let policy = sandboxed.then(|| ScopedPolicy::workspace(cwd.to_path_buf()));
+        Self::spawn_with_kernel_env(program, args, cwd, env, &[], policy)
     }
 
     pub(crate) fn spawn_with_kernel_env(
@@ -85,7 +87,7 @@ impl PipeHandle {
         cwd: &Path,
         user_env: &BTreeMap<String, String>,
         kernel_env: &[(&str, String)],
-        sandboxed: bool,
+        sandbox_policy: Option<ScopedPolicy>,
     ) -> io::Result<SpawnedPipe> {
         if program.is_empty() {
             return Err(io::Error::new(
@@ -95,18 +97,15 @@ impl PipeHandle {
         }
 
         let (dir, _dev, _ino) = open_verified_dir(cwd)?;
-        let mut sanitized_env = build_sanitized_env(user_env, sandboxed)?;
+        let mut sanitized_env = build_sanitized_env(user_env, sandbox_policy.is_some())?;
         for (key, value) in kernel_env {
             sanitized_env.insert((*key).into(), value.into());
         }
 
-        let mut std_cmd = if sandboxed {
-            let prepared = octoii_sandbox::prepare_workspace_exec(
-                PathBuf::from(program),
-                cwd.to_owned(),
-                &dir,
-            )
-            .map_err(io::Error::other)?;
+        let mut std_cmd = if let Some(policy) = sandbox_policy {
+            let prepared =
+                octoii_sandbox::prepare_scoped_exec(PathBuf::from(program), policy, &dir)
+                    .map_err(io::Error::other)?;
             let mut cmd = StdCommand::new(&prepared.program);
             cmd.args(&prepared.args);
             cmd.args(args);

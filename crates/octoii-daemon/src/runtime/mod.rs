@@ -30,7 +30,15 @@ use octoii_vault_proxy::redact::StreamingRedactor;
 use octoii_vault_proxy::server::{
     HyperHttpForwarder, SecretVault, SystemHostResolver, VaultProxyServer,
 };
+use tokio::sync::broadcast;
 use zeroize::Zeroizing;
+
+/// Real-time notification emitted whenever a capability grant or actor is revoked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RevocationNotice {
+    Grant(GrantId),
+    Actor(ActorId),
+}
 
 pub use self::event_bus::{EventBus, SubscribedEventStream};
 use self::osc_pipe::{ProcessedPtyChunk, PtyOscSession};
@@ -191,15 +199,32 @@ impl PtyPipeline {
 }
 
 /// Shared kernel runtime owned by `octoii-daemon`.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct KernelRuntime {
     size_owners: Arc<Mutex<BTreeMap<ProcId, SizeOwnerQueue>>>,
     wait_graph: Arc<Mutex<WaitGraph>>,
     revocations: Arc<RwLock<RevocationTable>>,
+    revocation_tx: broadcast::Sender<RevocationNotice>,
     pty_pipelines: Arc<Mutex<BTreeMap<ProcId, Arc<Mutex<PtyPipeline>>>>>,
     vault: Arc<DaemonSecretVault>,
     proc_tokens: Arc<ProcTokenRegistry>,
     events: EventBus,
+}
+
+impl Default for KernelRuntime {
+    fn default() -> Self {
+        let (revocation_tx, _) = broadcast::channel(256);
+        Self {
+            size_owners: Arc::default(),
+            wait_graph: Arc::default(),
+            revocations: Arc::default(),
+            revocation_tx,
+            pty_pipelines: Arc::default(),
+            vault: Arc::default(),
+            proc_tokens: Arc::default(),
+            events: EventBus::default(),
+        }
+    }
 }
 
 impl KernelRuntime {
@@ -372,12 +397,24 @@ impl KernelRuntime {
         if let Ok(mut r) = self.revocations.write() {
             r.revoke_grant(id);
         }
+        let _ = self.revocation_tx.send(RevocationNotice::Grant(id));
     }
 
     pub fn revoke_actor(&self, actor: ActorId) {
         if let Ok(mut r) = self.revocations.write() {
             r.revoke_actor(actor);
         }
+        let _ = self.revocation_tx.send(RevocationNotice::Actor(actor));
+    }
+
+    pub fn is_actor_revoked(&self, actor: ActorId) -> bool {
+        self.revocations
+            .read()
+            .is_ok_and(|r| r.is_actor_revoked(actor))
+    }
+
+    pub fn subscribe_revocations(&self) -> broadcast::Receiver<RevocationNotice> {
+        self.revocation_tx.subscribe()
     }
 
     pub fn load_revocations(&self, table: RevocationTable) {

@@ -34,21 +34,27 @@ pub(crate) async fn handle_inbound_frame(
     active_streams: &Arc<AsyncMutex<Vec<JoinHandle<()>>>>,
     shutdown: &watch::Receiver<bool>,
 ) {
-    let WireFrame::Request {
-        id,
-        grant_chain,
-        proc_token,
-        call,
-        ..
-    } = frame
-    else {
-        let _ = tx
-            .send(WireFrame::response(
-                0,
-                Err(KernelError::eperm("unexpected frame from client")),
-            ))
-            .await;
-        return;
+    let (id, grant_chain, proc_token, call) = match frame {
+        WireFrame::Hello { .. } => {
+            let _ = tx.send(WireFrame::hello()).await;
+            return;
+        }
+        WireFrame::Request {
+            id,
+            grant_chain,
+            proc_token,
+            call,
+            ..
+        } => (id, grant_chain, proc_token, call),
+        _ => {
+            let _ = tx
+                .send(WireFrame::response(
+                    0,
+                    Err(KernelError::eperm("unexpected frame from client")),
+                ))
+                .await;
+            return;
+        }
     };
 
     let (is_local_root, verified_proc_token) = match peer {

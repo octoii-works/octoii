@@ -13,8 +13,8 @@ use std::sync::mpsc;
 use crate::{ProcessIdentity, Result, SandboxError};
 
 use super::{
-    LandlockAccess, LandlockRule, PlatformSandbox, ProcessSnapshot, SeccompPolicy, check,
-    observe_exit, owned_file, signal_group, verify_identity,
+    LandlockAccess, LandlockRule, PlatformSandbox, ProcessSnapshot, SandboxNetPolicy,
+    ScopedPolicy, SeccompPolicy, check, observe_exit, owned_file, signal_group, verify_identity,
 };
 
 pub(super) fn parent_pid() -> libc::pid_t {
@@ -152,7 +152,10 @@ pub(super) fn prepare(
             filter: seccomp_filter(seccomp)?,
             ruleset: landlock_ruleset(landlock, false)?,
         },
-        PlatformSandbox::Workspace { .. } => workspace_isolation(cwd)?,
+        PlatformSandbox::Workspace { root } => {
+            scoped_isolation(&ScopedPolicy::workspace(root.clone()), cwd)?
+        }
+        PlatformSandbox::Scoped(policy) => scoped_isolation(policy, cwd)?,
         PlatformSandbox::Seatbelt { .. } => {
             return Err(SandboxError::Unsupported("macOS Seatbelt on Linux"));
         }
@@ -160,14 +163,55 @@ pub(super) fn prepare(
     Ok((Command::new(program), isolation))
 }
 
-fn workspace_isolation(cwd: Option<&File>) -> Result<Isolation> {
+fn scoped_isolation(policy: &ScopedPolicy, cwd: Option<&File>) -> Result<Isolation> {
     let cwd = cwd.ok_or(SandboxError::Invalid(
         "workspace confinement requires a pinned cwd",
     ))?;
-    let ruleset = landlock_ruleset(&runtime_rules(false)?, false)?;
-    add_landlock_fd(&ruleset, cwd, LandlockAccess::ReadWriteExecute, false, true)?;
+    let allow_network = !matches!(policy.net, SandboxNetPolicy::None);
+    let mut rules = runtime_rules(allow_network)?;
+    for mount in &policy.mounts {
+        if mount.path != policy.cwd {
+            rules.push(LandlockRule {
+                path: mount.path.clone(),
+                access: if mount.writable {
+                    LandlockAccess::ReadWriteExecute
+                } else {
+                    LandlockAccess::ReadExecute
+                },
+            });
+        }
+    }
+    if let SandboxNetPolicy::ProxyOnly {
+        unix_socket: Some(sock),
+        ..
+    } = &policy.net
+        && sock.exists()
+    {
+        rules.push(LandlockRule {
+            path: sock.clone(),
+            access: LandlockAccess::ReadWrite,
+        });
+    }
+    let ruleset = landlock_ruleset(&rules, false)?;
+    let cwd_writable = policy
+        .mounts
+        .iter()
+        .filter(|m| policy.cwd.starts_with(&m.path))
+        .max_by_key(|m| m.path.as_os_str().len())
+        .is_some_and(|m| m.writable);
+    add_landlock_fd(
+        &ruleset,
+        cwd,
+        if cwd_writable {
+            LandlockAccess::ReadWriteExecute
+        } else {
+            LandlockAccess::ReadExecute
+        },
+        false,
+        cwd_writable,
+    )?;
     allow_null_device(&ruleset)?;
-    let filter = seccomp_filter(&SeccompPolicy::default())?;
+    let filter = seccomp_filter_for_mcp(&SeccompPolicy::default(), allow_network, false)?;
     Ok(Isolation::LandlockSeccomp { ruleset, filter })
 }
 

@@ -597,6 +597,7 @@ async fn e2e_pipe_proc_raw_bytes_stdin_close_stderr_eof_events_and_vault_env() {
                 io: ProcIo::Pipe,
                 idempotency_key: None,
                 secret_refs: Vec::new(),
+            net_scope: None,
             })
             .await
             .unwrap_err();
@@ -637,6 +638,7 @@ sys.stderr.buffer.flush()
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         })
         .await
         .unwrap();
@@ -764,6 +766,7 @@ async fn e2e_pipe_proc_rejects_pty_ops_supports_pause_interrupt_kill_and_cascade
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         })
         .await
         .unwrap();
@@ -793,6 +796,7 @@ while True:
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         })
         .await
         .unwrap();
@@ -964,6 +968,7 @@ async fn e2e_two_phase_proc_token_uds_auth_and_exit_revocation() {
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         })
         .await
         .unwrap();
@@ -1018,6 +1023,7 @@ async fn e2e_two_phase_proc_token_uds_auth_and_exit_revocation() {
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         })
         .await
         .unwrap_err();
@@ -1053,6 +1059,271 @@ async fn e2e_two_phase_proc_token_uds_auth_and_exit_revocation() {
         revoked_err,
         octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
     ));
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_scoped_sandbox_enforces_multi_mount_ro_rw_and_access_mode_clamp() {
+    use octoii_core::{MountMode, VerifiedMount};
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let rw_dir = root.join("rw");
+    let ro_dir = root.join("ro");
+    let outside_dir = root.join("secret");
+    std::fs::create_dir_all(&rw_dir).unwrap();
+    std::fs::create_dir_all(&ro_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(ro_dir.join("ref.txt"), b"ro-ok").unwrap();
+    std::fs::write(outside_dir.join("hidden.txt"), b"nope").unwrap();
+
+    let node = LocalNode::open(dir.path().join("node")).unwrap();
+    let daemon = crate::Daemon::start_with_clock(node, Clock::fixed(91_000))
+        .await
+        .unwrap();
+    let client = octoii_client::OctoiiClient::connect(daemon.socket_path())
+        .await
+        .unwrap();
+
+    // Negotiate WireFrame::Hello over UDS as well.
+    let features = client.negotiate_hello().await.unwrap();
+    assert!(features.iter().any(|f| f == "scoped_sandbox"));
+
+    let scope = FsScope::new(
+        rw_dir.clone(),
+        vec![
+            VerifiedMount::new(rw_dir.clone(), 1, 1, MountMode::ReadWrite).unwrap(),
+            VerifiedMount::new(ro_dir.clone(), 1, 2, MountMode::ReadOnly).unwrap(),
+        ],
+    )
+    .unwrap();
+    let session = client
+        .session_create("multi-mount", scope, vec![])
+        .await
+        .unwrap();
+
+    // 1. Auto access_mode: RW mount writable, RO mount readable-only, sibling blocked.
+    let script = format!(
+        "set -e; [ \"$(/bin/cat '{ro}/ref.txt')\" = 'ro-ok' ]; \
+         if (printf x > '{ro}/deny.txt') 2>/dev/null; then exit 21; fi; \
+         if /bin/cat '{out}/hidden.txt' >/dev/null 2>&1; then exit 22; fi; \
+         printf ok > '{rw}/wrote.txt'; echo MULTI_OK",
+        ro = ro_dir.display(),
+        out = outside_dir.display(),
+        rw = rw_dir.display(),
+    );
+    let p1 = client
+        .proc_spawn(SpawnProcRequest {
+            session_id: session.id,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script],
+            cwd: Some(rw_dir.clone()),
+            env: BTreeMap::new(),
+            size: PtySize::default(),
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::Detached,
+            sandboxed: true,
+            io: ProcIo::Pipe,
+            idempotency_key: None,
+            secret_refs: Vec::new(),
+            net_scope: Some(NetScope::None),
+        })
+        .await
+        .unwrap();
+    let p1_done = client
+        .proc_wait(None, vec![p1.instance], Some(5_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        p1_done.state,
+        ProcStateView::Exited {
+            code: Some(0),
+            reason: ExitReason::Code(0),
+        }
+    );
+    assert_eq!(std::fs::read(rw_dir.join("wrote.txt")).unwrap(), b"ok");
+    assert!(!ro_dir.join("deny.txt").exists());
+
+    // 2. AccessMode::ReadOnly clamps EVEN the RW mount to ReadOnly inside OS sandbox!
+    let p2 = client
+        .proc_spawn(SpawnProcRequest {
+            session_id: session.id,
+            program: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                format!(
+                    "if (printf bad > '{rw}/clamped.txt') 2>/dev/null; then exit 31; fi; echo CLAMPED_OK",
+                    rw = rw_dir.display()
+                ),
+            ],
+            cwd: Some(rw_dir.clone()),
+            env: BTreeMap::new(),
+            size: PtySize::default(),
+            access_mode: AccessMode::ReadOnly,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::Detached,
+            sandboxed: true,
+            io: ProcIo::Pipe,
+            idempotency_key: None,
+            secret_refs: Vec::new(),
+            net_scope: None,
+        })
+        .await
+        .unwrap();
+    let p2_done = client
+        .proc_wait(None, vec![p2.instance], Some(5_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        p2_done.state,
+        ProcStateView::Exited {
+            code: Some(0),
+            reason: ExitReason::Code(0),
+        }
+    );
+    assert!(!rw_dir.join("clamped.txt").exists());
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_pressure_guard_freezes_kills_unfocused_and_protects_disk_wal() {
+    use crate::runtime::pressure::HostPressureSnapshot;
+    use octoii_core::{BlockedKind, MountMode, PressureAction, ProcActivity, VerifiedMount};
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws = std::fs::canonicalize(dir.path()).unwrap().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let node = LocalNode::open(dir.path().join("node")).unwrap();
+    let daemon = crate::Daemon::start_with_clock(node, Clock::fixed(92_000))
+        .await
+        .unwrap();
+    let client = octoii_client::OctoiiClient::connect(daemon.socket_path())
+        .await
+        .unwrap();
+
+    let scope = FsScope::new(
+        ws.clone(),
+        vec![VerifiedMount::new(ws.clone(), 1, 1, MountMode::ReadWrite).unwrap()],
+    )
+    .unwrap();
+    let session = client
+        .session_create("pressure-test", scope, vec![])
+        .await
+        .unwrap();
+
+    let bg = client
+        .proc_spawn(SpawnProcRequest {
+            session_id: session.id,
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exec /bin/sleep 30".into()],
+            cwd: Some(ws.clone()),
+            env: BTreeMap::new(),
+            size: PtySize::default(),
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::Detached,
+            sandboxed: false,
+            io: ProcIo::Pipe,
+            idempotency_key: None,
+            secret_refs: Vec::new(),
+            net_scope: None,
+        })
+        .await
+        .unwrap();
+
+    let (_, mut ev_rx) = client.events_watch(0, None).await.unwrap();
+
+    // 1. Disk Critical -> PauseNonCriticalWrites flag enabled + NodePressure event published.
+    let disk_act = daemon
+        .kernel()
+        .enforce_pressure_snapshot(
+            HostPressureSnapshot {
+                memory: PressureLevel::Normal,
+                cpu_io: PressureLevel::Normal,
+                disk: PressureLevel::Critical,
+                disk_available_percent: Some(2),
+            },
+            false,
+        )
+        .await;
+    assert_eq!(disk_act, PressureAction::PauseNonCriticalWrites);
+    assert!(daemon.kernel().non_critical_writes_paused());
+
+    // 2. CpuIo Critical -> freezes unfocused background proc (`Paused` + `BlockedKind::ResourcePaused`).
+    let cpu_act = daemon
+        .kernel()
+        .enforce_pressure_snapshot(
+            HostPressureSnapshot {
+                memory: PressureLevel::Normal,
+                cpu_io: PressureLevel::Critical,
+                disk: PressureLevel::Normal,
+                disk_available_percent: Some(60),
+            },
+            false,
+        )
+        .await;
+    assert_eq!(cpu_act, PressureAction::Freeze(bg.instance.proc_id));
+    let paused_view = client.proc_get(bg.instance).await.unwrap();
+    assert_eq!(paused_view.state, ProcStateView::Paused);
+    assert!(matches!(
+        paused_view.activity,
+        ProcActivity::Blocked {
+            kind: BlockedKind::ResourcePaused,
+            ..
+        }
+    ));
+
+    // Resume before memory-critical kill test so child can handle SIGTERM cleanly.
+    client.proc_resume(bg.instance).await.unwrap();
+
+    // 3. Memory Critical -> kills unfocused background proc with `ExitReason::HostPressureKilled`.
+    let mem_act = daemon
+        .kernel()
+        .enforce_pressure_snapshot(
+            HostPressureSnapshot {
+                memory: PressureLevel::Critical,
+                cpu_io: PressureLevel::Normal,
+                disk: PressureLevel::Normal,
+                disk_available_percent: Some(60),
+            },
+            false,
+        )
+        .await;
+    assert_eq!(mem_act, PressureAction::Kill(bg.instance.proc_id));
+    let killed_view = client
+        .proc_wait(None, vec![bg.instance], Some(5_000))
+        .await
+        .unwrap();
+    assert!(matches!(
+        killed_view.state,
+        ProcStateView::Exited {
+            reason: ExitReason::HostPressureKilled,
+            ..
+        }
+    ));
+
+    // Confirm at least one NodePressure event arrived on EventBus.
+    let mut saw_pressure = false;
+    while let Ok(Some(ev)) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), ev_rx.recv()).await
+    {
+        if matches!(ev.kind, KernelEventKind::NodePressure { .. }) {
+            saw_pressure = true;
+            break;
+        }
+    }
+    assert!(saw_pressure, "expected NodePressure event on EventBus");
+
+    // 4. Normal snapshot clears non_critical_writes_paused.
+    let normal_act = daemon
+        .kernel()
+        .enforce_pressure_snapshot(HostPressureSnapshot::default(), false)
+        .await;
+    assert_eq!(normal_act, PressureAction::None);
+    assert!(!daemon.kernel().non_critical_writes_paused());
 
     daemon.shutdown().await;
 }

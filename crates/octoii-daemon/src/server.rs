@@ -4,6 +4,7 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use octoii_core::NodeId;
 use octoii_protocol::{MAX_FRAME_BYTES, WireFrame, decode_frame, encode_frame};
@@ -15,10 +16,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::kernel::Microkernel;
+use crate::runtime::pressure;
 use crate::transport::{PeerContext, handle_inbound_frame};
 use crate::tunnel::TunnelServer;
 
-/// Running Octoii Ring 0 Microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy.
+const PRESSURE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Running Octoii microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy
+/// with an automatic background host-pressure monitor loop.
 pub struct Daemon {
     node: LocalNode,
     kernel: Microkernel,
@@ -26,6 +31,7 @@ pub struct Daemon {
     tunnel: Option<TunnelServer>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
+    pressure_task: JoinHandle<()>,
 }
 
 impl Daemon {
@@ -91,6 +97,26 @@ impl Daemon {
             }
         });
 
+        let p_kernel = kernel.clone();
+        let p_root = node.root().to_path_buf();
+        let mut p_shutdown = shutdown_tx.subscribe();
+        let pressure_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(PRESSURE_POLL_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick so daemon startup never blocks on pressure probe.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = p_shutdown.changed() => break,
+                    _ = ticker.tick() => {
+                        let snap = pressure::sample_host_pressure(&p_root);
+                        let _ = p_kernel.enforce_pressure_snapshot(snap, false).await;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             node,
             kernel,
@@ -98,6 +124,7 @@ impl Daemon {
             tunnel: None,
             shutdown_tx,
             accept_task,
+            pressure_task,
         })
     }
 
@@ -134,6 +161,8 @@ impl Daemon {
 
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
+        self.pressure_task.abort();
+        let _ = self.pressure_task.await;
         self.accept_task.abort();
         let _ = self.accept_task.await;
         if let Some(tunnel) = self.tunnel {

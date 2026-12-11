@@ -19,8 +19,9 @@ pub use path::PathPolicy;
 #[cfg(all(feature = "local", any(target_os = "linux", target_os = "macos")))]
 pub use process::{
     LandlockAccess, LandlockRule, LocalProcess, LocalPtyControl, LocalPtyReader, McpCommand,
-    McpPipes, McpWorkspace, OutputChannel, OutputSink, PlatformSandbox, SeccompPolicy,
-    WorkspaceExec, prepare_workspace_exec, reap_orphan,
+    McpPipes, McpWorkspace, OutputChannel, OutputSink, PlatformSandbox, SandboxNetPolicy,
+    ScopedMount, ScopedPolicy, SeccompPolicy, WorkspaceExec, prepare_scoped_exec,
+    prepare_workspace_exec, reap_orphan,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -477,6 +478,167 @@ mod tests {
                     signal: None
                 }
             );
+        });
+    }
+
+    #[test]
+    fn scoped_sandbox_enforces_multi_mount_rw_ro_and_sibling_isolation() {
+        block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().canonicalize().unwrap();
+            let rw_dir = parent.join("rw");
+            let ro_dir = parent.join("ro");
+            let outside_dir = parent.join("secret");
+            std::fs::create_dir(&rw_dir).unwrap();
+            std::fs::create_dir(&ro_dir).unwrap();
+            std::fs::create_dir(&outside_dir).unwrap();
+            std::fs::write(ro_dir.join("data.txt"), b"readonly-ok").unwrap();
+            std::fs::write(outside_dir.join("hidden.txt"), b"top-secret").unwrap();
+
+            let policy = ScopedPolicy {
+                cwd: rw_dir.clone(),
+                mounts: vec![
+                    ScopedMount {
+                        path: rw_dir.clone(),
+                        writable: true,
+                    },
+                    ScopedMount {
+                        path: ro_dir.clone(),
+                        writable: false,
+                    },
+                ],
+                net: SandboxNetPolicy::None,
+            };
+            let executor = LocalExecutor::new(
+                PathPolicy::new([rw_dir.clone(), ro_dir.clone()]).unwrap(),
+                PlatformSandbox::Scoped(policy),
+            );
+
+            let script = r#"
+                # 1. Reading RO mount must succeed
+                if [ "$(/bin/cat "$1/data.txt")" != "readonly-ok" ]; then exit 11; fi
+                # 2. Writing RO mount must fail
+                if (printf nope > "$1/blocked.txt") 2>/dev/null; then exit 12; fi
+                # 3. Reading unmounted sibling must fail
+                if /bin/cat "$2/hidden.txt" >/dev/null 2>&1; then exit 13; fi
+                # 4. Writing RW mount must succeed
+                printf written > ok.txt
+            "#;
+            let mut proc = executor
+                .spawn_cmd(CommandSpec {
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        script.into(),
+                        "scoped-fs".into(),
+                        ro_dir.to_string_lossy().into_owned(),
+                        outside_dir.to_string_lossy().into_owned(),
+                    ],
+                    env: BTreeMap::new(),
+                    cwd: Some(rw_dir.clone()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(proc.wait().unwrap().code, Some(0));
+            assert_eq!(std::fs::read(rw_dir.join("ok.txt")).unwrap(), b"written");
+            assert!(!ro_dir.join("blocked.txt").exists());
+        });
+    }
+
+    #[test]
+    fn scoped_sandbox_enforces_net_none_and_proxy_only_port_filtering() {
+        use std::net::{TcpListener, TcpStream};
+
+        const PROBE_ALLOWED_ENV: &str = "OCTOII_SANDBOX_NET_ALLOWED";
+        const PROBE_BLOCKED_ENV: &str = "OCTOII_SANDBOX_NET_BLOCKED";
+        if let Some(blocked) = std::env::var_os(PROBE_BLOCKED_ENV) {
+            let blocked_addr = blocked.to_string_lossy();
+            assert!(
+                TcpStream::connect(&*blocked_addr).is_err(),
+                "blocked port {blocked_addr} must not be reachable"
+            );
+            if let Some(allowed) = std::env::var_os(PROBE_ALLOWED_ENV) {
+                let allowed_addr = allowed.to_string_lossy();
+                TcpStream::connect(&*allowed_addr)
+                    .expect("allowed proxy port must be reachable");
+            }
+            return;
+        }
+
+        block_on(async {
+            let temp = tempfile::tempdir_in("/tmp").unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let probe_bin = root.join("net-probe");
+            std::fs::copy(std::env::current_exe().unwrap(), &probe_bin).unwrap();
+
+            let allowed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let blocked_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let allowed_addr = allowed_listener.local_addr().unwrap();
+            let blocked_addr = blocked_listener.local_addr().unwrap();
+
+            // 1. NetPolicy::None blocks TCP completely.
+            let exec_none = LocalExecutor::new(
+                PathPolicy::new([root.clone()]).unwrap(),
+                PlatformSandbox::Scoped(ScopedPolicy {
+                    cwd: root.clone(),
+                    mounts: vec![ScopedMount {
+                        path: root.clone(),
+                        writable: true,
+                    }],
+                    net: SandboxNetPolicy::None,
+                }),
+            );
+            let mut c1 = exec_none
+                .spawn_cmd(CommandSpec {
+                    program: probe_bin.clone(),
+                    args: vec![
+                        "--exact".into(),
+                        "tests::scoped_sandbox_enforces_net_none_and_proxy_only_port_filtering"
+                            .into(),
+                    ],
+                    env: [(PROBE_BLOCKED_ENV.into(), blocked_addr.to_string())].into(),
+                    cwd: Some(root.clone()),
+                })
+                .await
+                .unwrap();
+            assert_eq!(c1.wait().unwrap().code, Some(0));
+
+            // 2. NetPolicy::ProxyOnly { loopback_port: Some(allowed) } permits ONLY allowed port.
+            #[cfg(target_os = "macos")]
+            {
+                let exec_proxy = LocalExecutor::new(
+                    PathPolicy::new([root.clone()]).unwrap(),
+                    PlatformSandbox::Scoped(ScopedPolicy {
+                        cwd: root.clone(),
+                        mounts: vec![ScopedMount {
+                            path: root.clone(),
+                            writable: true,
+                        }],
+                        net: SandboxNetPolicy::ProxyOnly {
+                            loopback_port: Some(allowed_addr.port()),
+                            unix_socket: None,
+                        },
+                    }),
+                );
+                let mut c2 = exec_proxy
+                    .spawn_cmd(CommandSpec {
+                        program: probe_bin,
+                        args: vec![
+                            "--exact".into(),
+                            "tests::scoped_sandbox_enforces_net_none_and_proxy_only_port_filtering"
+                                .into(),
+                        ],
+                        env: [
+                            (PROBE_ALLOWED_ENV.into(), allowed_addr.to_string()),
+                            (PROBE_BLOCKED_ENV.into(), blocked_addr.to_string()),
+                        ]
+                        .into(),
+                        cwd: Some(root),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(c2.wait().unwrap().code, Some(0));
+            }
         });
     }
 }

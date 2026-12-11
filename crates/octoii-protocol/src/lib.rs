@@ -18,6 +18,6 @@ pub use rpc::{
     TerminalStreamEvent,
 };
 pub use wire::{
-    MAX_FRAME_BYTES, PROTOCOL_ALPN, PROTOCOL_VERSION, WireError, WireFrame, decode_frame,
-    encode_frame,
+    MAX_FRAME_BYTES, PROTOCOL_ALPN, PROTOCOL_FEATURES, PROTOCOL_VERSION, WireError, WireFrame,
+    decode_frame, encode_frame,
 };

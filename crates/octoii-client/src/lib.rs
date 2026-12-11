@@ -24,7 +24,7 @@ use octoii_protocol::{
     encode_frame,
 };
 use octoii_stream::checkpoint::HistoryPage;
-use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
+use octoii_tunnel::{FramedStream, PeerAddr, StreamPriority, Tunnel};
 pub use outbox::{Outbox, OutboxAction, OutboxEntry, OutboxFlushReport};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -55,6 +55,7 @@ type PendingEventRxMap = HashMap<EventSubId, mpsc::UnboundedReceiver<KernelEvent
 #[derive(Clone, Default)]
 struct ClientMux {
     closed: Arc<AtomicBool>,
+    hello_waiter: Arc<Mutex<Option<oneshot::Sender<Vec<String>>>>>,
     pending: Arc<Mutex<PendingMap>>,
     streams: Arc<Mutex<StreamMap>>,
     pending_rxs: Arc<Mutex<PendingStreamRxMap>>,
@@ -115,12 +116,22 @@ impl ClientMux {
                     map.remove(&sub_id);
                 }
             }
+            WireFrame::Hello { features, .. } => {
+                if let Ok(mut slot) = self.hello_waiter.lock()
+                    && let Some(waiter) = slot.take()
+                {
+                    let _ = waiter.send(features);
+                }
+            }
             WireFrame::Request { .. } => {}
         }
     }
 
     fn clear_all(&self) {
         self.closed.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.hello_waiter.lock() {
+            slot.take();
+        }
         if let Ok(mut map) = self.pending.lock() {
             map.clear();
         }
@@ -248,7 +259,7 @@ impl OctoiiClient {
             .await
             .map_err(|e| ClientError::Wire(e.to_string()))?;
         let (send, recv) = session
-            .open_bi()
+            .open_bi_with_priority(StreamPriority::Urgent)
             .await
             .map_err(|e| ClientError::Wire(e.to_string()))?;
         let mut framed = FramedStream::with_max_frame_len(send, recv, MAX_FRAME_BYTES)
@@ -286,6 +297,33 @@ impl OctoiiClient {
             grant_chain: Arc::new(grant_chain),
             proc_token: Arc::new(None),
         })
+    }
+
+    /// Performs an optional `octoii/v1` `WireFrame::Hello` capability negotiation handshake
+    /// and returns the server's advertised feature flags.
+    pub async fn negotiate_hello(&self) -> Result<Vec<String>, ClientError> {
+        if self.mux.is_closed() {
+            return Err(ClientError::Closed);
+        }
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut slot = self
+                .mux
+                .hello_waiter
+                .lock()
+                .map_err(|_| ClientError::Closed)?;
+            if self.mux.is_closed() {
+                return Err(ClientError::Closed);
+            }
+            *slot = Some(tx);
+        }
+        if self.tx.send(WireFrame::hello()).await.is_err() {
+            if let Ok(mut slot) = self.mux.hello_waiter.lock() {
+                slot.take();
+            }
+            return Err(ClientError::Closed);
+        }
+        rx.await.map_err(|_| ClientError::Closed)
     }
 
     pub async fn call(&self, call: RpcCall) -> Result<RpcReply, ClientError> {
@@ -434,6 +472,13 @@ impl OctoiiClient {
     ) -> Result<Vec<ProcView>, ClientError> {
         match self.call(RpcCall::ProcList { session_id }).await? {
             RpcReply::Procs(list) => Ok(list),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_get(&self, target: ProcInstance) -> Result<ProcView, ClientError> {
+        match self.call(RpcCall::ProcGet { target }).await? {
+            RpcReply::Proc(view) => Ok(view),
             _ => Err(ClientError::UnexpectedReply),
         }
     }

@@ -13,7 +13,10 @@ use std::time::Duration;
 
 use crate::{ProcessIdentity, Result, SandboxError};
 
-use super::{PlatformSandbox, ProcessSnapshot, check, observe_exit, owned_file};
+use super::{
+    PlatformSandbox, ProcessSnapshot, SandboxNetPolicy, ScopedPolicy, check, observe_exit,
+    owned_file,
+};
 
 pub(super) enum Isolation {
     None,
@@ -40,21 +43,22 @@ pub(super) fn prepare(
     tty: Option<&File>,
 ) -> Result<(Command, Isolation)> {
     let workspace;
-    let mut directory = None;
-    let sandbox = if let PlatformSandbox::Workspace { root } = sandbox {
-        let pin = SeatbeltDirectory::from_cwd(
-            root,
-            cwd.ok_or(SandboxError::Invalid(
-                "workspace confinement requires a pinned cwd",
-            ))?,
-        )?;
-        workspace = PlatformSandbox::Seatbelt {
-            profile: workspace_profile(pin.path(), tty)?,
-        };
-        directory = Some(pin);
-        &workspace
-    } else {
-        sandbox
+    let mut directories = Vec::new();
+    let sandbox = match sandbox {
+        PlatformSandbox::Workspace { root } => {
+            let policy = ScopedPolicy::workspace(root.clone());
+            let (profile, pinned) = materialize_scoped(&policy, cwd, tty)?;
+            workspace = PlatformSandbox::Seatbelt { profile };
+            directories = pinned;
+            &workspace
+        }
+        PlatformSandbox::Scoped(policy) => {
+            let (profile, pinned) = materialize_scoped(policy, cwd, tty)?;
+            workspace = PlatformSandbox::Seatbelt { profile };
+            directories = pinned;
+            &workspace
+        }
+        other => other,
     };
     match sandbox {
         PlatformSandbox::None => Ok((Command::new(program), Isolation::None)),
@@ -84,16 +88,32 @@ pub(super) fn prepare(
             // the command. A profile failure exits without running it.
             let mut command = Command::new(LAUNCHER);
             command.args(["-p", profile, "--"]).arg(program);
-            Ok((
-                command,
-                Isolation::Seatbelt {
-                    directories: directory.into_iter().collect(),
-                },
-            ))
+            Ok((command, Isolation::Seatbelt { directories }))
         }
         PlatformSandbox::Linux { .. } => Err(SandboxError::Unsupported("Linux sandbox on macOS")),
-        PlatformSandbox::Workspace { .. } => unreachable!("workspace policy was materialized"),
+        PlatformSandbox::Workspace { .. } | PlatformSandbox::Scoped(_) => {
+            unreachable!("scoped/workspace policy was materialized")
+        }
     }
+}
+
+fn materialize_scoped(
+    policy: &ScopedPolicy,
+    cwd: Option<&File>,
+    tty: Option<&File>,
+) -> Result<(String, Vec<SeatbeltDirectory>)> {
+    let cwd_file = cwd.ok_or(SandboxError::Invalid(
+        "workspace confinement requires a pinned cwd",
+    ))?;
+    let cwd_pin = SeatbeltDirectory::from_cwd(&policy.cwd, cwd_file)?;
+    let mut pinned = vec![cwd_pin];
+    for mount in &policy.mounts {
+        if mount.path != policy.cwd {
+            pinned.push(SeatbeltDirectory::open_pinned(&mount.path)?);
+        }
+    }
+    let profile = scoped_profile(policy, tty)?;
+    Ok((profile, pinned))
 }
 
 pub(super) fn prepare_mcp(
@@ -285,6 +305,15 @@ impl SeatbeltDirectory {
         Ok(resolved)
     }
 
+    fn open_pinned(root: &Path) -> Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(root)?;
+        Self::from_cwd(root, &file)
+    }
+
     fn path(&self) -> &Path {
         Path::new(OsStr::from_bytes(self.path.as_bytes()))
     }
@@ -315,32 +344,73 @@ fn profile_path(path: &Path) -> Result<String> {
     Ok(path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn workspace_profile(root: &Path, tty: Option<&File>) -> Result<String> {
-    let root = profile_path(root)?;
+fn scoped_profile(policy: &ScopedPolicy, tty: Option<&File>) -> Result<String> {
     let terminal_rule = tty
         .map(terminal_ioctl_rule)
         .transpose()?
         .unwrap_or_default();
+
+    let mut mount_rules = String::new();
+    for mount in &policy.mounts {
+        let p = profile_path(&mount.path)?;
+        mount_rules.push_str(&format!(
+            r#"(allow file-read-metadata file-test-existence (path-ancestors "{p}"))
+(allow file-read* file-map-executable process-exec (subpath "{p}"))
+"#
+        ));
+        if mount.writable {
+            mount_rules.push_str(&format!(r#"(allow file-write* (subpath "{p}"))"#));
+            mount_rules.push('\n');
+        }
+    }
+
+    let network_rules = match &policy.net {
+        SandboxNetPolicy::None => "(deny network*)\n(deny mach-lookup)\n".to_string(),
+        SandboxNetPolicy::ProxyOnly {
+            loopback_port,
+            unix_socket,
+        } => {
+            let mut rules = String::from("(deny network*)\n(deny mach-lookup)\n");
+            match loopback_port {
+                Some(port) => {
+                    rules.push_str(&format!(
+                        "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+                    ));
+                }
+                None => {
+                    rules.push_str("(allow network-outbound (remote tcp \"localhost:*\"))\n");
+                }
+            }
+            if let Some(sock) = unix_socket {
+                let s = profile_path(sock)?;
+                rules.push_str(&format!(
+                    "(allow file-read-metadata file-test-existence (path-ancestors \"{s}\"))\n(allow network-outbound (remote unix-socket (literal \"{s}\")))\n"
+                ));
+            }
+            rules
+        }
+        SandboxNetPolicy::Full => {
+            "(allow network-outbound (remote tcp \"*:*\") (remote udp \"*:*\"))\n(allow mach-lookup (global-name \"com.apple.mDNSResponder\"))\n".to_string()
+        }
+    };
+
     // Import only the OS loader bootstrap rules. The more general system
     // profile would also admit system IPC and broader filesystem paths.
     Ok(format!(
         r#"(version 1)
 (deny default)
 (import "dyld-support.sb")
-(deny network*)
-(deny mach-lookup)
-(allow sysctl-read)
+{network_rules}(allow sysctl-read)
 (allow process-info* (target self))
 (allow process-fork)
-(allow process-exec (subpath "/bin") (subpath "/usr/bin") (subpath "{root}"))
-(allow file-read-metadata file-test-existence (path-ancestors "{root}"))
+(allow process-exec (subpath "/bin") (subpath "/usr/bin"))
 (allow file-read* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib")
     (subpath "/System/Library") (literal "/private/var/select/sh")
-    (literal "/dev/null") (literal "/dev/urandom") (subpath "{root}"))
+    (literal "/dev/null") (literal "/dev/urandom"))
 (allow file-map-executable (subpath "/bin") (subpath "/usr/bin")
-    (subpath "/usr/lib") (subpath "/System/Library") (subpath "{root}"))
-(allow file-write* (literal "/dev/null") (subpath "{root}"))
-{terminal_rule}
+    (subpath "/usr/lib") (subpath "/System/Library"))
+(allow file-write* (literal "/dev/null"))
+{mount_rules}{terminal_rule}
 "#
     ))
 }

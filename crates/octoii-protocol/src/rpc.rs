@@ -5,10 +5,10 @@ use std::path::PathBuf;
 
 use octoii_core::{
     AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, DeliveryMode,
-    EventSubId, ExitReason, FsScope, GrantId, GrepMatch, GrepQuery, NodeId, ParentExitPolicy,
-    PressureLevel, ProcActivity, ProcId, ProcInstance, ProcIo, ProcReadSnapshot, PtySize,
-    QueueItem, QueueItemId, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
-    StopSignal, TerminalAttachmentId, TerminalKey, TerminalRole,
+    EventSubId, ExitReason, FsScope, GrantId, GrepMatch, GrepQuery, NetScope, NodeId,
+    ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcIo, ProcReadSnapshot,
+    PtySize, QueueItem, QueueItemId, Session, SessionId, SessionStatus, SizeClaimMode,
+    SizeOwnerSnapshot, StopSignal, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -69,6 +69,10 @@ pub struct SpawnProcRequest {
     /// (with automatic output redaction so secret values never echo back out of PTY).
     #[serde(default)]
     pub secret_refs: Vec<String>,
+    /// Optional explicit network ceiling (`None` defaults to `NetScope::None` when `sandboxed`,
+    /// or `NetScope::Full` otherwise; never exceeds parent grant/proc `NetScope`).
+    #[serde(default)]
+    pub net_scope: Option<NetScope>,
 }
 
 /// Public Ring 0 process lifecycle state.
@@ -644,6 +648,7 @@ mod tests {
             io: ProcIo::Pipe,
             idempotency_key: None,
             secret_refs: Vec::new(),
+            net_scope: None,
         };
         let proc_view = ProcView {
             instance: inst,

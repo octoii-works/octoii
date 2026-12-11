@@ -29,6 +29,50 @@ use pty::PtyTerminal;
 pub(crate) use pty::open_pty;
 pub use pty::{LocalPtyControl, LocalPtyReader};
 
+/// A canonical directory mount inside [`ScopedPolicy`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedMount {
+    pub path: PathBuf,
+    pub writable: bool,
+}
+
+/// Monotonic network confinement policy for [`ScopedPolicy`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum SandboxNetPolicy {
+    /// Deny all outbound and inbound sockets.
+    #[default]
+    None,
+    /// Allow outbound connections only to the host's loopback `vault.proxy` port
+    /// and/or an explicit local Unix socket path.
+    ProxyOnly {
+        loopback_port: Option<u16>,
+        unix_socket: Option<PathBuf>,
+    },
+    /// Permit outbound TCP/UDP networking and system DNS resolution.
+    Full,
+}
+
+/// Multi-mount filesystem and network confinement policy derived from `FsScope` + `NetScope`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScopedPolicy {
+    pub cwd: PathBuf,
+    pub mounts: Vec<ScopedMount>,
+    pub net: SandboxNetPolicy,
+}
+
+impl ScopedPolicy {
+    pub fn workspace(root: PathBuf) -> Self {
+        Self {
+            cwd: root.clone(),
+            mounts: vec![ScopedMount {
+                path: root,
+                writable: true,
+            }],
+            net: SandboxNetPolicy::None,
+        }
+    }
+}
+
 /// An explicit policy for the subprocess. Paths and Seatbelt profiles are supplied
 /// by the executor's caller and should come from trusted configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +81,8 @@ pub enum PlatformSandbox {
     None,
     /// Limit a managed command to its exact working directory and system runtime files.
     Workspace { root: PathBuf },
+    /// Limit a managed command to an explicit multi-mount `FsScope` and `NetScope`.
+    Scoped(ScopedPolicy),
     /// Run through the system Seatbelt launcher on macOS.
     Seatbelt { profile: String },
     /// Apply both policies on Linux. Landlock requires ABI 3 or later.
@@ -324,17 +370,59 @@ fn prepare_command(
     sandbox: &PlatformSandbox,
     tty: Option<&File>,
 ) -> Result<Command> {
-    if let PlatformSandbox::Workspace { root } = sandbox {
-        let directory = cwd.as_ref().ok_or(SandboxError::Invalid(
-            "workspace confinement requires a pinned cwd",
-        ))?;
-        validate_workspace_directory(root, directory)?;
+    match sandbox {
+        PlatformSandbox::Workspace { root } => {
+            let directory = cwd.as_ref().ok_or(SandboxError::Invalid(
+                "workspace confinement requires a pinned cwd",
+            ))?;
+            validate_workspace_directory(root, directory)?;
+        }
+        PlatformSandbox::Scoped(policy) => {
+            let directory = cwd.as_ref().ok_or(SandboxError::Invalid(
+                "scoped confinement requires a pinned cwd",
+            ))?;
+            validate_scoped_policy(policy, directory)?;
+        }
+        _ => {}
     }
     let (mut command, isolation) =
         platform::prepare(spec.program, &spec.env, sandbox, cwd.as_ref(), tty)?;
     command.args(spec.args).env_clear().envs(spec.env);
     prepare_child(&mut command, isolation, cwd, tty.is_some(), None)?;
     Ok(command)
+}
+
+fn validate_scoped_policy(policy: &ScopedPolicy, directory: &File) -> Result<()> {
+    validate_workspace_directory(&policy.cwd, directory)?;
+    if policy.mounts.is_empty() {
+        return Err(SandboxError::Invalid(
+            "scoped confinement requires at least one mount",
+        ));
+    }
+    for mount in &policy.mounts {
+        let meta = mount.path.symlink_metadata()?;
+        if !mount.path.is_absolute() || !meta.is_dir() || mount.path.canonicalize()? != mount.path {
+            return Err(SandboxError::Invalid(
+                "scoped mount must be an existing canonical absolute directory",
+            ));
+        }
+    }
+    if !policy.mounts.iter().any(|m| policy.cwd.starts_with(&m.path)) {
+        return Err(SandboxError::Invalid(
+            "scoped cwd must lie within at least one mount",
+        ));
+    }
+    if let SandboxNetPolicy::ProxyOnly {
+        unix_socket: Some(sock),
+        ..
+    } = &policy.net
+        && !sock.is_absolute()
+    {
+        return Err(SandboxError::Invalid(
+            "scoped proxy unix_socket must be absolute",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_workspace_directory(root: &std::path::Path, directory: &File) -> Result<()> {
@@ -378,11 +466,19 @@ pub fn prepare_workspace_exec(
     root: PathBuf,
     cwd: &File,
 ) -> Result<WorkspaceExec> {
-    validate_workspace_directory(&root, cwd)?;
+    prepare_scoped_exec(program, ScopedPolicy::workspace(root), cwd)
+}
+
+pub fn prepare_scoped_exec(
+    program: PathBuf,
+    policy: ScopedPolicy,
+    cwd: &File,
+) -> Result<WorkspaceExec> {
+    validate_scoped_policy(&policy, cwd)?;
     let (command, isolation) = platform::prepare(
         program,
         &Default::default(),
-        &PlatformSandbox::Workspace { root },
+        &PlatformSandbox::Scoped(policy),
         Some(cwd),
         None,
     )?;

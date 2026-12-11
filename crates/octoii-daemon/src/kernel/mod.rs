@@ -21,16 +21,18 @@ mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use octoii_core::{
-    ActorId, ArtifactMeta, AskId, AskRecord, Caps, EventSubId, GrantClaims, GrantId, KernelError,
-    NodeId, PressureLevel, ProcInstance, QueueItem, Session, SessionId, SignedGrant,
+    ActorId, ArtifactMeta, AskId, AskRecord, Caps, EventSubId, ExitReason, GrantClaims, GrantId,
+    KernelError, KernelEventKind, NodeId, PressureAction, PressureLevel, ProcInstance,
+    ProcResourceUsage, QueueItem, Session, SessionId, SignedGrant, StopSignal,
     TerminalAttachmentId, TerminalRole,
 };
 use octoii_protocol::{
-    EventSubscription, NodeInfo, NodeMetrics, ProcView, RpcCall, RpcReply, TerminalStreamEvent,
+    EventSubscription, NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply,
+    TerminalStreamEvent,
 };
 use octoii_runtime::{Clock, LocalNode};
 use octoii_term::{TermHandle, TerminalAttachment as PtyAttachment};
@@ -40,7 +42,8 @@ use zeroize::Zeroizing;
 
 use crate::pipe::PipeHandle;
 use crate::pty::PtyManager;
-use crate::runtime::{KernelRuntime, ProcPrincipal, SubscribedEventStream, pressure};
+use crate::runtime::pressure::{self, HostPressureSnapshot};
+use crate::runtime::{KernelRuntime, ProcPrincipal, SubscribedEventStream};
 use crate::store::KernelPersistence;
 
 pub(super) const MAX_IDEMPOTENCY_ENTRIES: usize = 2048;
@@ -93,7 +96,7 @@ pub(super) struct LiveProc {
     pub(super) view: ProcView,
     pub(super) backend: ProcBackend,
     pub(super) stream_tx: Option<broadcast::Sender<TerminalStreamEvent>>,
-    pub(super) stopping_by_caller: bool,
+    pub(super) pending_exit_reason: Option<ExitReason>,
 }
 
 #[derive(Clone)]
@@ -135,6 +138,8 @@ pub struct Microkernel {
     pub(super) next_attachment_id: Arc<AtomicU64>,
     pub(super) next_event_sub_id: Arc<AtomicU64>,
     pub(super) proc_events: broadcast::Sender<ProcView>,
+    pub(super) non_critical_writes_paused: Arc<AtomicBool>,
+    pub(super) last_pressure: Arc<StdMutex<HostPressureSnapshot>>,
 }
 
 impl Microkernel {
@@ -195,6 +200,8 @@ impl Microkernel {
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             next_event_sub_id: Arc::new(AtomicU64::new(1)),
             proc_events,
+            non_critical_writes_paused: Arc::new(AtomicBool::new(false)),
+            last_pressure: Arc::new(StdMutex::new(HostPressureSnapshot::default())),
         })
     }
 
@@ -230,6 +237,111 @@ impl Microkernel {
         {
             let _ = cancel_tx.send(true);
         }
+    }
+
+    pub fn non_critical_writes_paused(&self) -> bool {
+        self.non_critical_writes_paused.load(Ordering::Acquire)
+    }
+
+    /// Evaluates one host resource pressure snapshot (RFC-0002 §1.1):
+    /// - Publishes `KernelEventKind::NodePressure` on state change or sustained non-Normal pressure.
+    /// - Applies deterministic defense (`PauseNonCriticalWrites`, `Freeze`, or `Kill` of unfocused
+    ///   background procs only — never auto-kills a controller-focused interactive terminal).
+    pub async fn enforce_pressure_snapshot(
+        &self,
+        snapshot: HostPressureSnapshot,
+        notify_only: bool,
+    ) -> PressureAction {
+        let changed = self
+            .last_pressure
+            .lock()
+            .map(|mut prev| {
+                let diff = *prev != snapshot;
+                *prev = snapshot;
+                diff
+            })
+            .unwrap_or(true);
+
+        let (worst_level, worst_resource) = snapshot.worst();
+        if changed || worst_level != PressureLevel::Normal {
+            self.runtime.events().publish(
+                self.clock.now_ms(),
+                self.node.root_actor(),
+                None,
+                KernelEventKind::NodePressure {
+                    memory: snapshot.memory,
+                    cpu_io: snapshot.cpu_io,
+                    disk: snapshot.disk,
+                },
+            );
+        }
+
+        let (usage, instances): (Vec<ProcResourceUsage>, BTreeMap<octoii_core::ProcId, ProcInstance>) = {
+            let Ok(guard) = self.store.lock() else {
+                return PressureAction::None;
+            };
+            let focused_targets: BTreeSet<ProcInstance> = guard
+                .attachments
+                .values()
+                .filter(|att| att.role == TerminalRole::Controller)
+                .map(|att| att.target)
+                .collect();
+            let mut usage = Vec::new();
+            let mut instances = BTreeMap::new();
+            for (&inst, live) in &guard.procs {
+                if live.view.state.is_terminal() {
+                    continue;
+                }
+                let rss_bytes = live
+                    .view
+                    .pid
+                    .map(pressure::probe_proc_rss_bytes)
+                    .unwrap_or(0);
+                usage.push(ProcResourceUsage {
+                    proc_id: inst.proc_id,
+                    rss_bytes,
+                    cpu_permille: 0,
+                    focused: focused_targets.contains(&inst),
+                    paused: matches!(live.view.state, ProcStateView::Paused),
+                });
+                instances.insert(inst.proc_id, inst);
+            }
+            (usage, instances)
+        };
+
+        let action = self
+            .runtime
+            .evaluate_pressure(worst_level, worst_resource, notify_only, &usage);
+
+        match action {
+            PressureAction::None => {
+                self.non_critical_writes_paused
+                    .store(false, Ordering::Release);
+            }
+            PressureAction::PauseNonCriticalWrites => {
+                self.non_critical_writes_paused
+                    .store(true, Ordering::Release);
+            }
+            PressureAction::NotifyAndBackoff => {}
+            PressureAction::Freeze(proc_id) => {
+                if let Some(&inst) = instances.get(&proc_id) {
+                    let _ = self.pause_or_resume_proc(inst, true, self.node.root_actor());
+                }
+            }
+            PressureAction::Kill(proc_id) => {
+                if let Some(&inst) = instances.get(&proc_id) {
+                    let _ = self
+                        .stop_proc_with_reason(
+                            inst,
+                            StopSignal::Terminate,
+                            true,
+                            ExitReason::HostPressureKilled,
+                        )
+                        .await;
+                }
+            }
+        }
+        action
     }
 
     /// Authorizes an incoming call across the 3 RFC-0002 §2.1 principals:
@@ -338,18 +450,14 @@ impl Microkernel {
                         .filter(|p| !p.view.state.is_terminal())
                         .count() as u32
                 };
-                let disk_available_percent = pressure::disk_available_percent(self.node.root());
-                let disk_pressure = disk_available_percent
-                    .map(pressure::classify_disk_available_percent)
-                    .unwrap_or(PressureLevel::Normal);
-                let (memory_pressure, cpu_io_pressure) = sample_compute_pressure();
+                let snap = pressure::sample_host_pressure(self.node.root());
                 Ok(DispatchOutcome::ok(RpcReply::NodeMetrics(NodeMetrics {
                     uptime_ms: self.clock.now_ms().saturating_sub(self.started_ms),
                     active_local_procs,
-                    disk_available_percent,
-                    disk_pressure,
-                    memory_pressure,
-                    cpu_io_pressure,
+                    disk_available_percent: snap.disk_available_percent,
+                    disk_pressure: snap.disk,
+                    memory_pressure: snap.memory,
+                    cpu_io_pressure: snap.cpu_io,
                 })))
             }
 
@@ -1018,16 +1126,6 @@ impl Microkernel {
             .ok_or_else(|| KernelError::eperm("invalid terminal attachment"))?;
         Ok((handle, rec))
     }
-}
-
-#[cfg(target_os = "linux")]
-fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
-    pressure::probe_linux_pressure()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn sample_compute_pressure() -> (PressureLevel, PressureLevel) {
-    (PressureLevel::Normal, PressureLevel::Normal)
 }
 
 pub(super) fn record_idem<T>(map: &mut BTreeMap<String, T>, key: String, value: T) {

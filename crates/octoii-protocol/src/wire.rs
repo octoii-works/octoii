@@ -10,6 +10,16 @@ use crate::rpc::{RpcCall, RpcReply, TerminalStreamEvent};
 pub const PROTOCOL_ALPN: &[u8] = b"octoii/v1";
 /// Wire envelope version.
 pub const PROTOCOL_VERSION: u16 = 1;
+/// Advertised `octoii/v1` protocol capabilities exchanged via `WireFrame::Hello`.
+pub const PROTOCOL_FEATURES: &[&str] = &[
+    "cbor",
+    "lz4",
+    "osc7900",
+    "osc7901",
+    "pipe",
+    "events",
+    "scoped_sandbox",
+];
 /// Maximum single frame payload size (4 MiB) to prevent OOM DoS.
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
@@ -26,6 +36,11 @@ pub enum WireError {
 /// Top-level multiplexed `octoii/v1` wire frame.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum WireFrame {
+    /// Optional capability negotiation frame exchanged at connection start.
+    Hello {
+        version: u16,
+        features: Vec<String>,
+    },
     Request {
         version: u16,
         id: u64,
@@ -51,6 +66,13 @@ pub enum WireFrame {
 }
 
 impl WireFrame {
+    pub fn hello() -> Self {
+        Self::Hello {
+            version: PROTOCOL_VERSION,
+            features: PROTOCOL_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
     pub fn request(id: u64, grant_chain: Vec<SignedGrant>, call: RpcCall) -> Self {
         Self::Request {
             version: PROTOCOL_VERSION,
@@ -97,10 +119,13 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WireFrame, WireError> {
     if cursor.position() as usize != bytes.len() {
         return Err(WireError::Codec("trailing bytes after wire frame".into()));
     }
-    if let WireFrame::Request { version, .. } = &frame
-        && *version != PROTOCOL_VERSION
-    {
-        return Err(WireError::UnsupportedVersion(*version));
+    match &frame {
+        WireFrame::Request { version, .. } | WireFrame::Hello { version, .. }
+            if *version != PROTOCOL_VERSION =>
+        {
+            return Err(WireError::UnsupportedVersion(*version));
+        }
+        _ => {}
     }
     Ok(frame)
 }

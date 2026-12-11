@@ -277,6 +277,7 @@ impl OctoiiSessionFfi {
                 io: ProcIo::Pty,
                 idempotency_key: None,
                 secret_refs: Vec::new(),
+                net_scope: None,
             })
             .await?;
         Ok(FfiProc::from(proc_view))

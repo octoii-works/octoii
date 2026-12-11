@@ -13,16 +13,97 @@ use std::time::Duration;
 use nix::libc;
 use octoii_core::{PtySize, TerminalKey, secrets::Redacted};
 use octoii_runtime::CredentialStore;
+use octoii_sandbox::{SandboxNetPolicy, ScopedMount, ScopedPolicy};
 use octoii_term::{
     HolderAuthToken, HolderCredentialStore, HolderLaunchConfig, HolderLauncher, KeyInput,
     TermError, TermHandle, TermId, TermManager, TermOptions, TermSpawnSpec,
     process::{self, PreExecHook, ProcessError, PtyProcess, VerifiedDirectory},
 };
+use serde::{Deserialize, Serialize};
 
 const DEVICE_MARKER: &str = "__OCTOII_DIR_DEVICE";
 const INODE_MARKER: &str = "__OCTOII_DIR_INODE";
 const SANDBOX_MARKER: &str = "__OCTOII_SANDBOX";
+const SANDBOX_POLICY_MARKER: &str = "__OCTOII_SANDBOX_POLICY";
 pub const HOLDER_ENTRY: &str = "__term-holder";
+
+#[derive(Serialize, Deserialize)]
+struct WireScopedMount {
+    path: PathBuf,
+    writable: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum WireNetPolicy {
+    None,
+    ProxyOnly {
+        loopback_port: Option<u16>,
+        unix_socket: Option<PathBuf>,
+    },
+    Full,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireScopedPolicy {
+    cwd: PathBuf,
+    mounts: Vec<WireScopedMount>,
+    net: WireNetPolicy,
+}
+
+impl From<&ScopedPolicy> for WireScopedPolicy {
+    fn from(p: &ScopedPolicy) -> Self {
+        Self {
+            cwd: p.cwd.clone(),
+            mounts: p
+                .mounts
+                .iter()
+                .map(|m| WireScopedMount {
+                    path: m.path.clone(),
+                    writable: m.writable,
+                })
+                .collect(),
+            net: match &p.net {
+                SandboxNetPolicy::None => WireNetPolicy::None,
+                SandboxNetPolicy::ProxyOnly {
+                    loopback_port,
+                    unix_socket,
+                } => WireNetPolicy::ProxyOnly {
+                    loopback_port: *loopback_port,
+                    unix_socket: unix_socket.clone(),
+                },
+                SandboxNetPolicy::Full => WireNetPolicy::Full,
+            },
+        }
+    }
+}
+
+impl From<WireScopedPolicy> for ScopedPolicy {
+    fn from(w: WireScopedPolicy) -> Self {
+        Self {
+            cwd: w.cwd,
+            mounts: w
+                .mounts
+                .into_iter()
+                .map(|m| ScopedMount {
+                    path: m.path,
+                    writable: m.writable,
+                })
+                .collect(),
+            net: match w.net {
+                WireNetPolicy::None => SandboxNetPolicy::None,
+                WireNetPolicy::ProxyOnly {
+                    loopback_port,
+                    unix_socket,
+                } => SandboxNetPolicy::ProxyOnly {
+                    loopback_port,
+                    unix_socket,
+                },
+                WireNetPolicy::Full => SandboxNetPolicy::Full,
+            },
+        }
+    }
+}
 
 /// Entrypoint executed when `octoii-daemon` re-execs itself as the out-of-process PTY holder.
 pub fn run_term_holder_entry(args: impl IntoIterator<Item = OsString>) -> io::Result<()> {
@@ -60,12 +141,23 @@ fn spawn_verified_pty(spec: &TermSpawnSpec) -> process::Result<PtyProcess> {
     }
 
     let sandboxed = spec.env.remove(OsStr::new(SANDBOX_MARKER));
+    let sandbox_policy_raw = spec.env.remove(OsStr::new(SANDBOX_POLICY_MARKER));
     let hook = if let Some(val) = sandboxed {
         if val != "1" {
             return Err(ProcessError::Invalid("invalid sandbox marker"));
         }
+        let policy = if let Some(raw_json) = sandbox_policy_raw {
+            let text = raw_json
+                .to_str()
+                .ok_or(ProcessError::Invalid("non-UTF-8 sandbox policy"))?;
+            let wire: WireScopedPolicy = serde_json::from_str(text)
+                .map_err(|_| ProcessError::Invalid("malformed sandbox policy JSON"))?;
+            ScopedPolicy::from(wire)
+        } else {
+            ScopedPolicy::workspace(cwd.to_owned())
+        };
         let prepared =
-            octoii_sandbox::prepare_workspace_exec(spec.program.clone(), cwd.to_owned(), &dir)
+            octoii_sandbox::prepare_scoped_exec(spec.program.clone(), policy, &dir)
                 .map_err(io::Error::other)?;
         spec.program.clone_from(&prepared.program);
         spec.args.splice(0..0, prepared.args.iter().cloned());
@@ -146,15 +238,16 @@ fn is_interactive_shell(program: &Path, args: &[String]) -> bool {
         )
 }
 
-/// Builds a sanitized `TermSpawnSpec` pinned to `(cwd, dev, ino)` with optional OS sandbox.
+/// Builds a sanitized `TermSpawnSpec` pinned to `(cwd, dev, ino)` with optional OS sandbox policy.
 pub fn build_spawn_spec(
     program: &str,
     args: &[String],
     cwd: &Path,
     size: PtySize,
     overrides: &BTreeMap<String, String>,
-    sandboxed: bool,
+    sandbox_policy: Option<&ScopedPolicy>,
 ) -> io::Result<TermSpawnSpec> {
+    let sandboxed = sandbox_policy.is_some();
     let (_file, dev, ino) = open_verified_dir(cwd)?;
     let mut spec = TermSpawnSpec::new(program);
     spec.args = args.iter().map(OsString::from).collect();
@@ -163,11 +256,15 @@ pub fn build_spawn_spec(
     spec.interactive_shell = !sandboxed && is_interactive_shell(&spec.program, args);
 
     spec.env = build_sanitized_env(overrides, sandboxed)?;
-    if sandboxed {
+    if let Some(policy) = sandbox_policy {
         spec.env
             .entry("TERM".into())
             .or_insert_with(|| "dumb".into());
         spec.env.insert(SANDBOX_MARKER.into(), "1".into());
+        let encoded = serde_json::to_string(&WireScopedPolicy::from(policy))
+            .map_err(io::Error::other)?;
+        spec.env
+            .insert(SANDBOX_POLICY_MARKER.into(), encoded.into());
     } else {
         spec.env
             .entry("TERM".into())
