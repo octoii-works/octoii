@@ -14,6 +14,7 @@ members = [
     "crates/octoii-ffi",
     "crates/octoii-runtime",
     "crates/octoii-vault-proxy",
+    "crates/octoii-ring3",
     "crates/octoii-daemon",
     "apps/octoii-cli",
 ]
@@ -41,6 +42,7 @@ octoii-storage = { path = "crates/octoii-storage" }
 octoii-client = { path = "crates/octoii-client" }
 octoii-runtime = { path = "crates/octoii-runtime" }
 octoii-vault-proxy = { path = "crates/octoii-vault-proxy" }
+octoii-script = { path = "crates/octoii-script" }
 
 # Unified ecosystem dependencies (single source of truth)
 base64 = "0.23"

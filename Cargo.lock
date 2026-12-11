@@ -2720,6 +2720,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "octoii-ring3"
+version = "0.0.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "octoii-core",
+ "octoii-script",
+ "octoii-storage",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "octoii-runtime"
 version = "0.0.1"
 dependencies = [

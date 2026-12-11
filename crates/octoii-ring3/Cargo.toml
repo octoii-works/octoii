@@ -1,0 +1,24 @@
+[package]
+name = "octoii-ring3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Octoii Ring 3B services: Managed MCP Gateway, QuickJS CodeMode, Synced Home, and Schedule triggers."
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+octoii-core.workspace = true
+octoii-script.workspace = true
+octoii-storage.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
