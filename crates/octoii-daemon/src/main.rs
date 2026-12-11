@@ -3,14 +3,23 @@ use std::path::PathBuf;
 
 use octoii_runtime::NodeProfile;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<OsString> = std::env::args_os().collect();
-    if args.get(1).is_some_and(|arg| arg == octoii_daemon::pty::HOLDER_ENTRY) {
+    if args
+        .get(1)
+        .is_some_and(|arg| arg == octoii_daemon::pty::HOLDER_ENTRY)
+    {
         octoii_daemon::run_term_holder_entry(args.into_iter().skip(2))?;
         return Ok(());
     }
 
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run_daemon(args))
+}
+
+async fn run_daemon(args: Vec<OsString>) -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

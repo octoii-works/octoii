@@ -2570,6 +2570,7 @@ dependencies = [
  "futures-util",
  "hex",
  "nix",
+ "octoii-client",
  "octoii-core",
  "octoii-layout",
  "octoii-osc",

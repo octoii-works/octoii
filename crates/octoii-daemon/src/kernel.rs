@@ -28,7 +28,7 @@ use zeroize::Zeroizing;
 
 use crate::fs_read::read_scoped_file_slice;
 use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
-use crate::ring0::{Ring0Runtime, pressure, process_control};
+use crate::ring0::{PtyPipeline, Ring0Runtime, pressure, process_control};
 use crate::store::KernelPersistence;
 
 /// Result of dispatching one `RpcCall`; `TerminalAttach` also hands back a live PTY stream.
@@ -44,6 +44,55 @@ pub struct AttachedStream {
     pub attachment_gen: u64,
     pub handle: TermHandle,
     pub pty_stream: PtyAttachment,
+    pub pipeline: Option<Arc<StdMutex<PtyPipeline>>>,
+}
+
+impl AttachedStream {
+    /// Processes a raw PTY chunk through the attached proc's 4-bucket OSC filter and adaptive
+    /// batcher, returning `(stream_events, local_query_reply_bytes)`.
+    pub fn process_chunk(
+        &self,
+        raw: &[u8],
+        now_ms: u64,
+    ) -> (Vec<TerminalStreamEvent>, Vec<u8>) {
+        let mut events = Vec::new();
+        let mut local_replies = Vec::new();
+        if let Some(pipeline) = &self.pipeline
+            && let Ok(mut guard) = pipeline.lock()
+        {
+            let (processed, encoded) = guard.feed(raw, now_ms);
+            if let Some(frame) = encoded {
+                events.push(TerminalStreamEvent::Output(frame));
+            }
+            for ev in processed.events {
+                events.push(TerminalStreamEvent::OscEvent(ev));
+            }
+            local_replies = processed.local_replies;
+        } else if !raw.is_empty() {
+            events.push(TerminalStreamEvent::Output(
+                octoii_stream::codec::encode_payload(raw),
+            ));
+        }
+        (events, local_replies)
+    }
+
+    pub fn poll_flush(&self, now_ms: u64) -> Option<TerminalStreamEvent> {
+        let pipeline = self.pipeline.as_ref()?;
+        let mut guard = pipeline.lock().ok()?;
+        guard.poll_flush(now_ms).map(TerminalStreamEvent::Output)
+    }
+
+    pub fn flush_now(&self, now_ms: u64) -> Option<TerminalStreamEvent> {
+        let pipeline = self.pipeline.as_ref()?;
+        let mut guard = pipeline.lock().ok()?;
+        guard.flush_now(now_ms).map(TerminalStreamEvent::Output)
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        let pipeline = self.pipeline.as_ref()?;
+        let guard = pipeline.lock().ok()?;
+        guard.next_deadline_ms()
+    }
 }
 
 struct LiveProc {
@@ -83,6 +132,27 @@ pub struct Microkernel {
 impl Microkernel {
     pub fn new(profile: NodeProfile, clock: HostClock) -> std::io::Result<Self> {
         let pty = PtyManager::new(profile.holder_dir(), profile.credentials())?;
+        Self::with_pty_manager(profile, clock, pty)
+    }
+
+    pub fn with_holder_exe(
+        profile: NodeProfile,
+        clock: HostClock,
+        holder_exe: PathBuf,
+    ) -> std::io::Result<Self> {
+        let pty = PtyManager::new_with_holder_exe(
+            profile.holder_dir(),
+            holder_exe,
+            profile.credentials(),
+        )?;
+        Self::with_pty_manager(profile, clock, pty)
+    }
+
+    fn with_pty_manager(
+        profile: NodeProfile,
+        clock: HostClock,
+        pty: PtyManager,
+    ) -> std::io::Result<Self> {
         let persistence = KernelPersistence::open(profile.storage_dir())?;
         let sessions = persistence.load_sessions()?;
         let revocations = persistence.load_revocations()?;
@@ -1064,6 +1134,7 @@ impl Microkernel {
             checkpoint,
         };
 
+        let pipeline = self.ring0.pty_pipeline(target.proc_id);
         Ok(DispatchOutcome {
             reply: RpcReply::Attached(attached),
             stream: Some(AttachedStream {
@@ -1072,6 +1143,7 @@ impl Microkernel {
                 attachment_gen,
                 handle,
                 pty_stream,
+                pipeline,
             }),
         })
     }

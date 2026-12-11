@@ -90,9 +90,37 @@ impl SecretVault for DaemonSecretVault {
     }
 }
 
-struct PtyPipeline {
+/// Shared per-PTY 4-bucket OSC filter (`octoii-osc`) + adaptive frame batcher (`octoii-stream`).
+pub struct PtyPipeline {
     osc: PtyOscSession,
     batcher: FrameBatcher,
+}
+
+impl PtyPipeline {
+    pub fn feed(&mut self, raw: &[u8], now_ms: u64) -> (ProcessedPtyChunk, Option<EncodedFrame>) {
+        let processed = self.osc.feed(raw);
+        let batched = self
+            .batcher
+            .push(&processed.clean_output, self.osc.sync_output(), now_ms)
+            .map(|bytes| encode_payload(&bytes));
+        (processed, batched)
+    }
+
+    pub fn poll_flush(&mut self, now_ms: u64) -> Option<EncodedFrame> {
+        self.batcher
+            .poll_flush(now_ms)
+            .map(|bytes| encode_payload(&bytes))
+    }
+
+    pub fn flush_now(&mut self, now_ms: u64) -> Option<EncodedFrame> {
+        self.batcher
+            .flush_now(now_ms)
+            .map(|bytes| encode_payload(&bytes))
+    }
+
+    pub fn next_deadline_ms(&self) -> Option<u64> {
+        self.batcher.next_deadline_ms()
+    }
 }
 
 /// Shared Ring 0 runtime owned by `octoii-daemon`.
@@ -101,7 +129,7 @@ pub struct Ring0Runtime {
     size_owners: Arc<Mutex<BTreeMap<ProcId, SizeOwnerQueue>>>,
     wait_graph: Arc<Mutex<WaitGraph>>,
     revocations: Arc<RwLock<RevocationTable>>,
-    pty_pipelines: Arc<Mutex<BTreeMap<ProcId, PtyPipeline>>>,
+    pty_pipelines: Arc<Mutex<BTreeMap<ProcId, Arc<Mutex<PtyPipeline>>>>>,
     vault: Arc<DaemonSecretVault>,
 }
 
@@ -183,13 +211,20 @@ impl Ring0Runtime {
         if let Ok(mut map) = self.pty_pipelines.lock() {
             map.insert(
                 proc_id,
-                PtyPipeline {
+                Arc::new(Mutex::new(PtyPipeline {
                     osc,
                     batcher: FrameBatcher::new(),
-                },
+                })),
             );
         }
         owned
+    }
+
+    /// Returns a cloned handle to a proc's `PtyPipeline` so an active attachment can drain
+    /// trailing output safely even after the proc exits and is removed from the table.
+    pub fn pty_pipeline(&self, proc_id: ProcId) -> Option<Arc<Mutex<PtyPipeline>>> {
+        let map = self.pty_pipelines.lock().ok()?;
+        map.get(&proc_id).cloned()
     }
 
     /// Feeds raw PTY output through the 4-bucket OSC filter and adaptive Mode 2026 / 8ms batcher.
@@ -199,14 +234,9 @@ impl Ring0Runtime {
         raw: &[u8],
         now_ms: u64,
     ) -> Option<(ProcessedPtyChunk, Option<EncodedFrame>)> {
-        let mut map = self.pty_pipelines.lock().ok()?;
-        let pipe = map.get_mut(&proc_id)?;
-        let processed = pipe.osc.feed(raw);
-        let batched = pipe
-            .batcher
-            .push(&processed.clean_output, pipe.osc.sync_output(), now_ms)
-            .map(|bytes| encode_payload(&bytes));
-        Some((processed, batched))
+        let pipe = self.pty_pipeline(proc_id)?;
+        let mut guard = pipe.lock().ok()?;
+        Some(guard.feed(raw, now_ms))
     }
 
     /// Removes all Ring 0 state associated with an exited `Proc`.

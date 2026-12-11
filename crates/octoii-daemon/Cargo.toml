@@ -32,6 +32,8 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+octoii-client.workspace = true
+octoii-osc.workspace = true
 octoii-storage = { workspace = true, features = ["native", "test-support"] }
 tempfile.workspace = true
 

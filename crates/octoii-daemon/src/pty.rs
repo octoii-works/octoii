@@ -204,9 +204,21 @@ pub struct PtyManager {
 
 impl PtyManager {
     pub fn new(holder_dir: PathBuf, credentials: Arc<dyn CredentialStore>) -> io::Result<Self> {
+        let holder_exe = match std::env::var_os("OCTOII_TERM_HOLDER_EXE") {
+            Some(path) if !path.is_empty() => PathBuf::from(path),
+            _ => std::env::current_exe()?,
+        };
+        Self::new_with_holder_exe(holder_dir, holder_exe, credentials)
+    }
+
+    pub fn new_with_holder_exe(
+        holder_dir: PathBuf,
+        holder_exe: PathBuf,
+        credentials: Arc<dyn CredentialStore>,
+    ) -> io::Result<Self> {
         let launcher = HolderLauncher::new(
             holder_dir,
-            std::env::current_exe()?,
+            holder_exe,
             Arc::new(HolderCreds { credentials }),
         )
         .with_entry_argument(HOLDER_ENTRY);
@@ -225,9 +237,13 @@ impl PtyManager {
                 Err(err) => return Err(io::Error::other(err)),
             }
         }
+        let options = TermOptions {
+            auto_respond_queries: false,
+            ..TermOptions::default()
+        };
         let mgr = self
             .launcher
-            .connect_or_spawn_holder(TermOptions::default(), Vec::new())
+            .connect_or_spawn_holder(options, Vec::new())
             .await
             .map_err(io::Error::other)?;
         self.active = Some(mgr.clone());

@@ -8,16 +8,16 @@ use std::io;
 use std::sync::Arc;
 
 use futures_util::future::BoxFuture;
-use octoii_core::{ActorId, ExitReason, KernelError};
+use octoii_core::{ActorId, KernelError};
 use octoii_protocol::{
-    MAX_FRAME_BYTES, PROTOCOL_ALPN, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
+    MAX_FRAME_BYTES, PROTOCOL_ALPN, WireFrame, decode_frame, encode_frame,
 };
-use octoii_term::{AttachFrame, TermState};
 use octoii_tunnel::{FramedStream, Keypair, PeerAddr, PeerId, ProtocolHandler, Router, Session, Tunnel};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::kernel::{AttachedStream, Microkernel};
+use crate::kernel::Microkernel;
+use crate::server::spawn_terminal_stream;
 
 /// Running E2EE QUIC `octoii/v1` listener bound to a `Microkernel`.
 pub struct TunnelServer {
@@ -201,7 +201,7 @@ async fn serve_quic_stream(
                                         .send(WireFrame::response(id, Ok(outcome.reply)))
                                         .await;
                                     if let Some(attached) = outcome.stream {
-                                        let handle = spawn_quic_terminal_stream(
+                                        let handle = spawn_terminal_stream(
                                             k,
                                             attached,
                                             tx_reply,
@@ -235,61 +235,6 @@ async fn serve_quic_stream(
         task.abort();
     }
     Ok(())
-}
-
-fn spawn_quic_terminal_stream(
-    kernel: Microkernel,
-    mut attached: AttachedStream,
-    tx: mpsc::Sender<WireFrame>,
-    mut shutdown: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let target = attached.target;
-        let attachment_id = attached.attachment_id;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                frame = attached.pty_stream.next_frame() => frame,
-            };
-            let Some(frame) = next else {
-                if let TermState::Exited(exit) = attached.handle.info().state {
-                    let _ = tx
-                        .send(WireFrame::TerminalStream {
-                            attachment_id,
-                            event: TerminalStreamEvent::Exited {
-                                code: exit.code,
-                                reason: exit
-                                    .code
-                                    .map(ExitReason::Code)
-                                    .unwrap_or(ExitReason::Lost),
-                            },
-                        })
-                        .await;
-                }
-                break;
-            };
-            match frame {
-                AttachFrame::Data { bytes, .. } => {
-                    for ev in kernel.process_stream_chunk(target, &bytes) {
-                        if tx
-                            .send(WireFrame::TerminalStream {
-                                attachment_id,
-                                event: ev,
-                            })
-                            .await
-                            .is_err()
-                        {
-                            let _ = kernel.detach_terminal(target, attachment_id).await;
-                            return;
-                        }
-                    }
-                }
-                AttachFrame::ResyncRequired => break,
-            }
-        }
-        let _ = kernel.detach_terminal(target, attachment_id).await;
-    })
 }
 
 #[cfg(test)]

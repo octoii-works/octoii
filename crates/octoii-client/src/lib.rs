@@ -40,6 +40,46 @@ pub enum ClientError {
 
 type PendingMap = HashMap<u64, oneshot::Sender<Result<RpcReply, KernelError>>>;
 type StreamMap = HashMap<TerminalAttachmentId, mpsc::UnboundedSender<TerminalStreamEvent>>;
+type PendingStreamRxMap =
+    HashMap<TerminalAttachmentId, mpsc::UnboundedReceiver<TerminalStreamEvent>>;
+
+fn dispatch_inbound_frame(
+    frame: WireFrame,
+    pending: &Mutex<PendingMap>,
+    streams: &Mutex<StreamMap>,
+    pending_rxs: &Mutex<PendingStreamRxMap>,
+) {
+    match frame {
+        WireFrame::Response { id, result } => {
+            if let Ok(RpcReply::Attached(ref attached)) = result {
+                let (stx, srx) = mpsc::unbounded_channel();
+                if let Ok(mut map) = streams.lock() {
+                    map.insert(attached.attachment_id, stx);
+                }
+                if let Ok(mut rxs) = pending_rxs.lock() {
+                    rxs.insert(attached.attachment_id, srx);
+                }
+            }
+            if let Ok(mut map) = pending.lock()
+                && let Some(waiter) = map.remove(&id)
+            {
+                let _ = waiter.send(result);
+            }
+        }
+        WireFrame::TerminalStream {
+            attachment_id,
+            event,
+        } => {
+            if let Ok(mut map) = streams.lock()
+                && let Some(sub) = map.get(&attachment_id)
+                && sub.send(event).is_err()
+            {
+                map.remove(&attachment_id);
+            }
+        }
+        WireFrame::Request { .. } => {}
+    }
+}
 
 /// Connected `octoii/v1` client supporting concurrent RPCs and live terminal streams.
 #[derive(Clone)]
@@ -47,6 +87,7 @@ pub struct OctoiiClient {
     tx: mpsc::Sender<WireFrame>,
     pending: Arc<Mutex<PendingMap>>,
     streams: Arc<Mutex<StreamMap>>,
+    pending_rxs: Arc<Mutex<PendingStreamRxMap>>,
     next_id: Arc<AtomicU64>,
     grant_chain: Arc<Vec<SignedGrant>>,
 }
@@ -65,6 +106,7 @@ impl OctoiiClient {
         let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let streams: Arc<Mutex<StreamMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rxs: Arc<Mutex<PendingStreamRxMap>> = Arc::new(Mutex::new(HashMap::new()));
 
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -85,6 +127,7 @@ impl OctoiiClient {
 
         let pending_reader = Arc::clone(&pending);
         let streams_reader = Arc::clone(&streams);
+        let pending_rxs_reader = Arc::clone(&pending_rxs);
         tokio::spawn(async move {
             loop {
                 let mut len_buf = [0u8; 4];
@@ -102,32 +145,20 @@ impl OctoiiClient {
                 let Ok(frame) = decode_frame(&payload) else {
                     break;
                 };
-                match frame {
-                    WireFrame::Response { id, result } => {
-                        if let Ok(mut map) = pending_reader.lock()
-                            && let Some(waiter) = map.remove(&id)
-                        {
-                            let _ = waiter.send(result);
-                        }
-                    }
-                    WireFrame::TerminalStream {
-                        attachment_id,
-                        event,
-                    } => {
-                        if let Ok(mut map) = streams_reader.lock()
-                            && let Some(sub) = map.get(&attachment_id)
-                            && sub.send(event).is_err()
-                        {
-                            map.remove(&attachment_id);
-                        }
-                    }
-                    WireFrame::Request { .. } => {}
-                }
+                dispatch_inbound_frame(
+                    frame,
+                    &pending_reader,
+                    &streams_reader,
+                    &pending_rxs_reader,
+                );
             }
             if let Ok(mut map) = pending_reader.lock() {
                 map.clear();
             }
             if let Ok(mut map) = streams_reader.lock() {
+                map.clear();
+            }
+            if let Ok(mut map) = pending_rxs_reader.lock() {
                 map.clear();
             }
         });
@@ -136,6 +167,7 @@ impl OctoiiClient {
             tx,
             pending,
             streams,
+            pending_rxs,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
         })
@@ -161,9 +193,11 @@ impl OctoiiClient {
         let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
         let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let streams: Arc<Mutex<StreamMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let pending_rxs: Arc<Mutex<PendingStreamRxMap>> = Arc::new(Mutex::new(HashMap::new()));
 
         let pending_loop = Arc::clone(&pending);
         let streams_loop = Arc::clone(&streams);
+        let pending_rxs_loop = Arc::clone(&pending_rxs);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -178,24 +212,12 @@ impl OctoiiClient {
                     inc = framed.recv() => {
                         let Ok(Some(raw)) = inc else { break };
                         let Ok(frame) = decode_frame(&raw.into_bytes()) else { break };
-                        match frame {
-                            WireFrame::Response { id, result } => {
-                                if let Ok(mut map) = pending_loop.lock()
-                                    && let Some(waiter) = map.remove(&id)
-                                {
-                                    let _ = waiter.send(result);
-                                }
-                            }
-                            WireFrame::TerminalStream { attachment_id, event } => {
-                                if let Ok(mut map) = streams_loop.lock()
-                                    && let Some(sub) = map.get(&attachment_id)
-                                    && sub.send(event).is_err()
-                                {
-                                    map.remove(&attachment_id);
-                                }
-                            }
-                            WireFrame::Request { .. } => {}
-                        }
+                        dispatch_inbound_frame(
+                            frame,
+                            &pending_loop,
+                            &streams_loop,
+                            &pending_rxs_loop,
+                        );
                     }
                 }
             }
@@ -205,12 +227,16 @@ impl OctoiiClient {
             if let Ok(mut map) = streams_loop.lock() {
                 map.clear();
             }
+            if let Ok(mut map) = pending_rxs_loop.lock() {
+                map.clear();
+            }
         });
 
         Ok(Self {
             tx,
             pending,
             streams,
+            pending_rxs,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
         })
@@ -418,10 +444,17 @@ impl OctoiiClient {
             RpcReply::Attached(a) => a,
             _ => return Err(ClientError::UnexpectedReply),
         };
-        let (tx, rx) = mpsc::unbounded_channel();
-        if let Ok(mut map) = self.streams.lock() {
-            map.insert(attached.attachment_id, tx);
-        }
+        let rx = if let Ok(mut rxs) = self.pending_rxs.lock()
+            && let Some(rx) = rxs.remove(&attached.attachment_id)
+        {
+            rx
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            if let Ok(mut map) = self.streams.lock() {
+                map.insert(attached.attachment_id, tx);
+            }
+            rx
+        };
         Ok((attached, rx))
     }
 

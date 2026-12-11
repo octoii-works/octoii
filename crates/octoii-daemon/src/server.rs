@@ -10,7 +10,7 @@ use octoii_protocol::{
     MAX_FRAME_BYTES, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
 };
 use octoii_runtime::{HostClock, NodeProfile};
-use octoii_term::{AttachFrame, TermState};
+use octoii_term::{AttachFrame, EngineEvent, TermState};
 use octoii_vault_proxy::server::VaultProxyServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -37,6 +37,19 @@ impl Daemon {
 
     pub async fn start_with_clock(profile: NodeProfile, clock: HostClock) -> io::Result<Self> {
         let kernel = Microkernel::new(profile.clone(), clock)?;
+        Self::start_with_kernel(profile, kernel).await
+    }
+
+    pub async fn start_with_holder_exe(
+        profile: NodeProfile,
+        clock: HostClock,
+        holder_exe: PathBuf,
+    ) -> io::Result<Self> {
+        let kernel = Microkernel::with_holder_exe(profile.clone(), clock, holder_exe)?;
+        Self::start_with_kernel(profile, kernel).await
+    }
+
+    async fn start_with_kernel(profile: NodeProfile, kernel: Microkernel) -> io::Result<Self> {
 
         let vault_proxy = match kernel.ring0().bind_vault_proxy().await {
             Ok(proxy) => {
@@ -248,7 +261,7 @@ async fn serve_connection(
     Ok(())
 }
 
-fn spawn_terminal_stream(
+pub(crate) fn spawn_terminal_stream(
     kernel: Microkernel,
     mut attached: AttachedStream,
     tx: mpsc::Sender<WireFrame>,
@@ -257,32 +270,23 @@ fn spawn_terminal_stream(
     tokio::spawn(async move {
         let target = attached.target;
         let attachment_id = attached.attachment_id;
+        let mut lifecycle_rx = attached.handle.subscribe_events();
+        let mut exited_info: Option<Option<i32>> = match attached.handle.info().state {
+            TermState::Exited(exit) => Some(exit.code),
+            _ => None,
+        };
+
         loop {
-            let next = tokio::select! {
-                biased;
-                _ = shutdown.changed() => break,
-                frame = attached.pty_stream.next_frame() => frame,
-            };
-            let Some(frame) = next else {
-                if let TermState::Exited(exit) = attached.handle.info().state {
-                    let _ = tx
-                        .send(WireFrame::TerminalStream {
-                            attachment_id,
-                            event: TerminalStreamEvent::Exited {
-                                code: exit.code,
-                                reason: exit
-                                    .code
-                                    .map(ExitReason::Code)
-                                    .unwrap_or(ExitReason::Lost),
-                            },
-                        })
-                        .await;
-                }
-                break;
-            };
-            match frame {
-                AttachFrame::Data { bytes, .. } => {
-                    for ev in kernel.process_stream_chunk(target, &bytes) {
+            if let Some(code) = exited_info {
+                // Drain any final PTY chunks already queued before flushing batcher & signaling exit.
+                while let Ok(Some(AttachFrame::Data { bytes, .. })) = tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    attached.pty_stream.next_frame(),
+                )
+                .await
+                {
+                    let (events, _) = attached.process_chunk(&bytes, kernel.clock().now_ms());
+                    for ev in events {
                         if tx
                             .send(WireFrame::TerminalStream {
                                 attachment_id,
@@ -296,7 +300,137 @@ fn spawn_terminal_stream(
                         }
                     }
                 }
-                AttachFrame::ResyncRequired => break,
+                if let Some(ev) = attached.flush_now(kernel.clock().now_ms()) {
+                    let _ = tx
+                        .send(WireFrame::TerminalStream {
+                            attachment_id,
+                            event: ev,
+                        })
+                        .await;
+                }
+                let _ = tx
+                    .send(WireFrame::TerminalStream {
+                        attachment_id,
+                        event: TerminalStreamEvent::Exited {
+                            code,
+                            reason: code.map(ExitReason::Code).unwrap_or(ExitReason::Lost),
+                        },
+                    })
+                    .await;
+                break;
+            }
+
+            let now_ms = kernel.clock().now_ms();
+            let pending_deadline = attached.next_deadline_ms();
+            enum StreamTick {
+                Shutdown,
+                Frame(Option<AttachFrame>),
+                Flush(u64),
+                Exited(Option<i32>),
+                Ignore,
+            }
+            let tick = if let Some(deadline) = pending_deadline {
+                let wait_ms = deadline.saturating_sub(now_ms).clamp(1, 50);
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => StreamTick::Shutdown,
+                    frame = attached.pty_stream.next_frame() => StreamTick::Frame(frame),
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(wait_ms)) => StreamTick::Flush(deadline),
+                    ev = lifecycle_rx.recv() => match ev {
+                        Ok(EngineEvent::Lifecycle(TermState::Exited(exit))) => StreamTick::Exited(exit.code),
+                        _ => StreamTick::Ignore,
+                    },
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => StreamTick::Shutdown,
+                    frame = attached.pty_stream.next_frame() => StreamTick::Frame(frame),
+                    ev = lifecycle_rx.recv() => match ev {
+                        Ok(EngineEvent::Lifecycle(TermState::Exited(exit))) => StreamTick::Exited(exit.code),
+                        _ => StreamTick::Ignore,
+                    },
+                }
+            };
+
+            match tick {
+                StreamTick::Shutdown => break,
+                StreamTick::Ignore => continue,
+                StreamTick::Exited(code) => {
+                    exited_info = Some(code);
+                    continue;
+                }
+                StreamTick::Flush(deadline) => {
+                    let flush_now_ms = kernel.clock().now_ms().max(deadline);
+                    if let Some(ev) = attached.poll_flush(flush_now_ms)
+                        && tx
+                            .send(WireFrame::TerminalStream {
+                                attachment_id,
+                                event: ev,
+                            })
+                            .await
+                            .is_err()
+                    {
+                        let _ = kernel.detach_terminal(target, attachment_id).await;
+                        return;
+                    }
+                }
+                StreamTick::Frame(None) => {
+                    if let Some(ev) = attached.flush_now(kernel.clock().now_ms()) {
+                        let _ = tx
+                            .send(WireFrame::TerminalStream {
+                                attachment_id,
+                                event: ev,
+                            })
+                            .await;
+                    }
+                    if let TermState::Exited(exit) = attached.handle.info().state {
+                        let _ = tx
+                            .send(WireFrame::TerminalStream {
+                                attachment_id,
+                                event: TerminalStreamEvent::Exited {
+                                    code: exit.code,
+                                    reason: exit
+                                        .code
+                                        .map(ExitReason::Code)
+                                        .unwrap_or(ExitReason::Lost),
+                                },
+                            })
+                            .await;
+                    }
+                    break;
+                }
+                StreamTick::Frame(Some(AttachFrame::Data { bytes, .. })) => {
+                    let (events, local_replies) =
+                        attached.process_chunk(&bytes, kernel.clock().now_ms());
+                    if !local_replies.is_empty() {
+                        let _ = attached.handle.write_query_response(local_replies).await;
+                    }
+                    for ev in events {
+                        if tx
+                            .send(WireFrame::TerminalStream {
+                                attachment_id,
+                                event: ev,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            let _ = kernel.detach_terminal(target, attachment_id).await;
+                            return;
+                        }
+                    }
+                }
+                StreamTick::Frame(Some(AttachFrame::ResyncRequired)) => {
+                    if let Some(ev) = attached.flush_now(kernel.clock().now_ms()) {
+                        let _ = tx
+                            .send(WireFrame::TerminalStream {
+                                attachment_id,
+                                event: ev,
+                            })
+                            .await;
+                    }
+                    break;
+                }
             }
         }
         let _ = kernel.detach_terminal(target, attachment_id).await;
