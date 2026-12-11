@@ -56,6 +56,8 @@ zig build test -Doptimize=ReleaseSafe --summary all
 - `zig-out/lib/liboctoii.a` — static C ABI library exporting all 51 `octoii_*` symbols
 - `zig-out/include/octoii.h` — frozen `OCTOII_ABI_VERSION = 1` header for C / Swift / `OctoiiKit` consumers
 
-## Engineering Guide
+## Engineering Guide & Roadmap
 
-See [AGENTS.md](AGENTS.md) for the Zig 0.17.1 syntax contract, allocator rules, and verification gates, and [docs/adr/0001-implementation-stack.md](docs/adr/0001-implementation-stack.md) for the dependency stack.
+- [AGENTS.md](AGENTS.md) — Zig 0.17.1 syntax contract, allocator rules, and verification gates
+- [docs/adr/0001-implementation-stack.md](docs/adr/0001-implementation-stack.md) — dependency stack & architecture assembly
+- [docs/ROADMAP.md](docs/ROADMAP.md) — completed baseline (Phase 0–5) and Stage 1–4 execution milestones

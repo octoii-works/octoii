@@ -2,21 +2,21 @@
 
 - **状态**：Approved（客户端抽象与原生端壳定稿规范）
 - **前置规范**：[RFC-0000：基础公开协议栈](0000-open-terminal-protocols.md) · [RFC-0001：自定义开放终端语义与签名消息协议](0001-terminal-semantics-and-message-protocol.md) · [RFC-0002：微内核规范](0002-microkernel.md) · [RFC-0003：用户态 CLI、逻辑布局与 Agent 托管](0003-userland-cli-and-agents.md) · [RFC-0004：系统服务与零 SDK 扩展](0004-services-and-extensibility.md)
-- **定位**：定义全平台共享的无头 Rust 客户端引擎 **`octoii-client`**、4 对象 **`octoii-ffi`** 跨语言契约（**`Client` / `Node` / `Session` / `Terminal`**）、可替换终端渲染抽象层（**`TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`**）、Apple 共享 Swift 包 **`OctoiiKit`** 与全原生 **`Octoii`** 端壳（macOS / iOS / iPadOS，零重构预留未来 Android / Windows 原生壳接入）以及盲化端到端加密推送。
+- **定位**：定义全平台共享的无头客户端引擎 **`octoii-client`**、4 对象 **`octoii-ffi`** 跨语言契约（**`Client` / `Node` / `Session` / `Terminal`**）、可替换终端渲染抽象层（**`TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`**）、Apple 共享 Swift 包 **`OctoiiKit`** 与全原生 **`Octoii`** 端壳（macOS / iOS / iPadOS，零重构预留未来 Android / Windows 原生壳接入）以及盲化端到端加密推送。
 
 ---
 
 ## 0. 客户端五条铁律
 
-1. **100% 原生端壳、Rust 共享心脏**：全平台 85% 复杂度（传输漫游、加密、离线 Outbox、`Size Owner`、OSC 协议解析与视图模型投影）下沉至跨平台 Rust **`octoii-client` + `octoii-ffi`**；各平台仅写 15% 全原生 UI 壳（当前一等主力 Apple 生态共享 **`OctoiiKit`**，采用 SwiftUI + AppKit/UIKit + Metal；未来 Android Kotlin/Compose 与 Windows WinUI 3/Native 直接消费同一 FFI 契约，绝不引入 Electron、WebView 或跨端 JS UI 框架）。
+1. **100% 原生端壳、原生共享心脏**：全平台 85% 复杂度（传输漫游、加密、离线 Outbox、`Size Owner`、OSC 协议解析与视图模型投影）下沉至跨平台共享核心 **`octoii-client` + `octoii-ffi`**；各平台仅写 15% 全原生 UI 壳（当前一等主力 Apple 生态共享 **`OctoiiKit`**，采用 SwiftUI + AppKit/UIKit + Metal；未来 Android Kotlin/Compose 与 Windows WinUI 3/Native 直接消费同一 FFI 契约，绝不引入 Electron、WebView 或跨端 JS UI 框架）。
 2. **零第三方库命名泄露**：公共模块、Swift 协议与 FFI 表面统一命名为 `TerminalEngine` / `TerminalPane` / `TerminalView` / `TerminalPool`；具体终端渲染与 VT 实现库仅作为可替换细节隐藏在内部适配层之后。
 3. **原始 PTY 字节流直通，零双解析**：`octoii-client` 将剥离了 `OSC 7577/7901` 的纯净检查点 ANSI 与增量 PTY 字节流零拷贝直通给原生 `TerminalPane`，绝不把终端重解析成二次拼装的伪富文本假终端。
-4. **端壳零 OSC 解析（单一解析源）**：Swift（及未来 Kotlin/C#）绝不解析任何 ANSI / `OSC 7501` / `OSC 7900` / `OSC 7901`；所有语义协议仅在 Rust 侧解析验签一次，以强类型不可变视图模型（`BadgeItem`、`RegionMark`、`PromptState`、`ChatMessage`）推给 UI 层。
+4. **端壳零 OSC 解析（单一解析源）**：Swift（及未来 Kotlin/C#）绝不解析任何 ANSI / `OSC 7501` / `OSC 7900` / `OSC 7901`；所有语义协议仅在共享引擎侧解析验签一次，以强类型不可变视图模型（`BadgeItem`、`RegionMark`、`PromptState`、`ChatMessage`）推给 UI 层。
 5. **单一权威数据源**：所有 `Session`、`Tab/SplitTree` 逻辑布局、进程状态、监控指标与事件均以微内核 daemon 为唯一权威源，端侧仅做轻量视图投影与幂等离线 Outbox。
 
 ---
 
-## 1. 跨平台无头客户端引擎：`octoii-client`（Rust）
+## 1. 跨平台无头客户端引擎：`octoii-client`
 
 `octoii-client` 封装全部传输、加密、状态同步与断网恢复复杂度，使上层平台端壳保持极薄：
 
@@ -36,9 +36,9 @@
 
 ---
 
-## 2. `octoii-ffi` 极简 4 对象跨语言契约（UniFFI / C ABI）
+## 2. `octoii-ffi` 极简 4 对象跨语言契约（稳定 C ABI）
 
-Rust 与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极薄 FFI 边界仅暴露 **4 个去前缀正交对象**，严禁泄露内部存储、协议或用户态业务细节；**120Hz 热路径铁律**：`Terminal` 的 PTY 原始字节流必须走**二进制缓冲直通回调**直接喂给 `TerminalPane` 渲染线程（严禁每包转 JSON 或阻塞 UI 主线程 `@MainActor`），并约定显式释放防循环引用：
+共享核心引擎与原生端壳（Swift `OctoiiKit` 及未来 Kotlin / C#）之间通过极薄 C ABI 边界仅暴露 **4 个去前缀正交对象**（辅以全局事件流句柄），严禁泄露内部存储、协议或用户态业务细节；**120Hz 热路径铁律**：`Terminal` 的 PTY 原始字节流必须走**二进制缓冲直通回调**直接喂给 `TerminalPane` 渲染线程（严禁每包转 JSON 或阻塞 UI 主线程 `@MainActor`），并约定显式释放防循环引用：
 
 | 对象 | 职责与核心方法 |
 |---|---|
@@ -90,7 +90,7 @@ macOS / iOS / iPadOS 共享 **`OctoiiKit`**（Swift 业务投影、`TerminalPool
   4. **`Size Owner` 零破坏默认**：打开窗格默认发 `Request`（桌面闲置/锁屏自动 reflow 适配手机宽度；桌面正聚焦时不破坏宽屏，仅顶部轻提示一键「适配本屏（`Take`）」）；
   5. **单手高频操控与 `ECHO` 最高权威**：顶部 `OSC 7900 prompt` 声明式交互条（按 `input=none|text|number|secret` 精准决定是否弹键盘与占位提示 `ph`，`items` 透明展示按键角标如 `Allow [1↵]` 支持携带 `expected_prompt_id` 直发或 `prefill`，点击或任意击键即销毁）+ 底部紧凑辅助键栏（`Esc` / `Tab` / `Ctrl-C` / 方向键）；远端 `termios.ECHO == false` 时强制安全输入；
   6. **服务端日志秒搜与系统级实时外显**：移动端搜索日志直接调用 `Terminal` 服务端 `grep`，绝不经 5G 拉取 10 MiB 全量滚动区；深度接入 **iOS ActivityKit（灵动岛 / 锁屏 Live Activity）**（实时挂出远端 `OSC 7501` / `OSC 9;4` 任务进度，进入 `Blocked` 高亮提醒并支持点开 Face ID 放行）、**Apple Handoff（`NSUserActivity`）** 与 **App Intents（Siri / 操作按钮一键语音派发任务至指定 `Session`）**。
-- **未来 Android / Windows 原生零重构扩展位**：`octoii-client` + `octoii-ffi`（UniFFI）原生生成 Kotlin / C# 绑定，未来 Android（Jetpack Compose + Vulkan/GLES `TerminalView` + FCM/UnifiedPush 盲化推送）与 Windows（WinUI 3 + Direct3D/Vulkan `TerminalView`）仅需补 15% 平台原生壳，共享全部 Rust 核心。
+- **未来 Android / Windows 原生零重构扩展位**：`octoii-client` + `octoii-ffi` 暴露零语言锁定的稳定 C ABI（直接对接 Swift、JNI/Kotlin、P/Invoke C#），未来 Android（Jetpack Compose + Vulkan/GLES `TerminalView` + FCM/UnifiedPush 盲化推送）与 Windows（WinUI 3 + Direct3D/Vulkan `TerminalView`）仅需补 15% 平台原生壳，共享全部核心引擎。
 
 ---
 
