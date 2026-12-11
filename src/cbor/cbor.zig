@@ -986,3 +986,9 @@ test "fuzz cbor decoder and canonical roundtrip with std.testing.Smith" {
         }
     }.testOne, .{});
 }
+
+pub const serde = @import("serde.zig");
+
+test {
+    std.testing.refAllDecls(serde);
+}

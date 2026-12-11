@@ -8,6 +8,7 @@ pub const core = @import("core/root.zig");
 pub const osc = @import("osc/root.zig");
 pub const stream = @import("stream/root.zig");
 pub const layout = @import("layout/root.zig");
+pub const protocol = @import("protocol/root.zig");
 
 pub const version = "0.1.0";
 
