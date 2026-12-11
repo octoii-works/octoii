@@ -1,14 +1,15 @@
-# Octoii Zig 0.17.1 Engineering & Migration Guide (`AGENTS.md`)
+# Octoii Zig 0.17.1 Engineering Guide (`AGENTS.md`)
 
 > **Toolchain Pin**: **Zig 0.17.1** (`minimum_zig_version = "0.17.1"`).
-> **Architecture Mandate**: **零兼容、零遗留、零垫片、零历史包袱、零 Rust 机械直译**。所有模块严格按 `docs/rfc/RFC-0000` ~ `RFC-0005` 的外部语义与线协议规范，用纯正 **Zig 0.17.1 原生设计哲学**从零重构。
-> **Target Audience**: Every human engineer and AI agent (Architect / Implementer / Reviewer) contributing to `octoii-zig`.
+> **Single Source of Truth**: `docs/rfcs/0000-*.md` ~ `0005-*.md`. Clean-slate Zig 0.17.1 implementation from 0 to 1—zero legacy shims, zero Rust baggage.
+> **Target Audience**: Every human engineer and AI agent (Architect / Implementer / Reviewer) contributing to `octoii`.
 
 ---
 
-## 0. Zig-Native Design Philosophy
+## 0. Zig-Native Design & Dependency Philosophy
 
-Write idiomatic Zig 0.17.1 from first principles—do **not** translate Rust patterns line-by-line. Use Zig's strengths (`comptime`, `packed struct`, tagged unions, `ArenaAllocator`, `MultiArrayList`, zero-copy slices, explicit `std.Io`) wherever they make the design simpler, smaller, and faster. Only external RFC semantics, security invariants, and wire/crypto formats (`octoii/v1` CBOR, `O1` envelope, `"octoii-grant-cbor-v1\x00"`, `octoii://pair|join`, OSC, 9 `KernelErrorCode`s) need to match the spec.
+- **Zig-Native First Principles**: Write idiomatic Zig 0.17.1 directly from the RFCs (`docs/rfcs/`). Use Zig's strengths (`comptime`, `packed struct`, tagged unions, `ArenaAllocator`, `MultiArrayList`, zero-copy slices, explicit `std.Io`) wherever they make the architecture simpler, smaller, and faster.
+- **Mature Libraries Only**: Prefer Zig 0.17.1 `std` and battle-tested, industrial C/Zig libraries via `build.zig.zon` / `zig cc` / `b.addTranslateC` (e.g., `libghostty-vt`, `octoii-tunnel-ffi`, `libsiphon`, `lz4`, `quickjs-ng`, `PCRE2`/`RE2`). Never pull in immature or unmaintained third-party libraries—if a library isn't rock-solid, write a clean, focused Zig implementation instead.
 
 ---
 
@@ -165,24 +166,24 @@ test "fuzz cbor decoder" {
 
 ---
 
-## 3. Target Module Layout & Migration Phases
-
-Reference Rust Oracle (read-only for byte-for-byte CBOR / RFC parity tests): `/Users/devxiyang/code/devxiyang/octoii` (`refactor/microkernel`).
+## 3. Target Module Layout & Phases
 
 ```text
-octoii-zig/
+octoii/
 ├── AGENTS.md                 # This specification (authoritative)
-├── build.zig / build.zig.zon # Zig 0.17.1 build graph + ghostty-vt 1.0.2 + TranslateC FFI
-├── docs/rfc/                 # RFC-0000 .. RFC-0005 (Single Source of Truth)
+├── build.zig / build.zig.zon # Zig 0.17.1 build graph + ghostty-vt 1.0.2 + TranslateC C/FFI deps
+├── docs/rfcs/                # RFC-0000 .. RFC-0005 (Sole Source of Truth)
+├── include/                  # Versioned C headers for b.addTranslateC
 └── src/
     ├── root.zig              # Top-level library exports & module wiring
     ├── main.zig              # CLI / daemon entrypoint
-    ├── core/                 # Phase 1: IDs, KernelError (9 codes), Session, Proc, Grant, Ask, Event, Artifact, Clock
+    ├── cbor/                 # Phase 1: Deterministic RFC 8949 §4.2 CBOR codec
+    ├── core/                 # Phase 1: IDs, KernelError (9 codes), Session, Proc, Grant, Ask, Event, Artifact, Invite
     ├── osc/                  # Phase 1: OSC 133/7900/7901/7577/7/8/52 streaming parser & HMAC gate
-    ├── stream/               # Phase 1: FrameBatcher (DEC 2026 / 8ms), LZ4 codec (2 MiB cap), ViewportCheckpoint
+    ├── stream/               # Phase 1: FrameBatcher (DEC 2026 / 8ms), official C lz4 (2 MiB cap), ViewportCheckpoint
     ├── layout/               # Phase 1: SplitTree, TabLayout, SessionLayout (JSON + invariants)
-    ├── protocol/             # Phase 1: Canonical CBOR codec + octoii/v1 WireFrame & RpcCall/RpcReply
-    ├── tunnel/               # Phase 0/2: Thin Zig wrapper around octoii-tunnel-ffi C ABI
+    ├── protocol/             # Phase 1: octoii/v1 WireFrame & RpcCall/RpcReply over CBOR
+    ├── tunnel/               # Phase 0: Thin Zig wrapper around octoii-tunnel-ffi C ABI
     ├── storage/              # Phase 2: O1 versioned envelope + local atomic 0600 store + libsiphon C ABI
     ├── sandbox/              # Phase 2: FsScope + NetScope + macOS Seatbelt / Linux Landlock
     ├── vault_proxy/          # Phase 2: SSRF-checked egress proxy, TLS, secret injection & streaming redaction
@@ -206,9 +207,9 @@ zig build -Doptimize=ReleaseSafe
 ```
 
 Additional gates per layer:
-- **Pure modules (`core`, `osc`, `stream`, `layout`, `protocol`)**: Must have `std.testing.fuzz` targets for all decoders/parsers and zero ambient `std.Io` clock/OS calls.
-- **Wire / Protocol / Storage (`protocol`, `core`, `storage`)**: Must include golden CBOR / `O1` envelope byte vectors verified byte-for-byte against the Rust reference repo (`/Users/devxiyang/code/devxiyang/octoii`).
-- **FFI / C ABI (`tunnel`, `storage`, `services`, `ffi`)**: Every C-allocated handle MUST have an explicit Zig `deinit()` wrapper, null-check, and leak-free round-trip test.
+- **Pure modules (`cbor`, `core`, `osc`, `stream`, `layout`, `protocol`)**: Must have `std.testing.fuzz` targets for all decoders/parsers and zero ambient `std.Io` clock/OS calls.
+- **Wire / Crypto / Storage (`cbor`, `core`, `protocol`, `storage`)**: Must include deterministic RFC golden byte vectors and round-trip tests.
+- **FFI / C ABI (`tunnel`, `stream`, `storage`, `services`, `ffi`)**: Every C-allocated handle MUST have an explicit Zig `deinit()` wrapper, null-check, and leak-free round-trip test.
 
 ---
 
