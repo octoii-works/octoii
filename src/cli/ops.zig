@@ -7,6 +7,7 @@ const client = @import("../client/root.zig");
 const common = @import("common.zig");
 const core = @import("../core/root.zig");
 const daemon_uds = @import("../daemon/uds.zig");
+const nodes = @import("nodes.zig");
 const osc = @import("../osc/root.zig");
 const protocol = @import("../protocol/root.zig");
 const sandbox = @import("../sandbox/root.zig");
@@ -18,7 +19,7 @@ const ResolvedProc = struct {
     session_id: core.SessionId,
 };
 
-fn connectClient(
+pub fn connectClient(
     ctx: common.RunContext,
     sock_path: []const u8,
     node_override: ?[]const u8,
@@ -38,7 +39,7 @@ fn connectClient(
         if (std.mem.eql(u8, node, "local")) {
             return try client.OctoiiClient.connectUnix(ctx.io, ctx.gpa, sock_path, opts);
         }
-        return error.UnsupportedNode;
+        return try nodes.connectAliasQuic(ctx, node);
     }
     return try client.OctoiiClient.connectUnix(ctx.io, ctx.gpa, sock_path, opts);
 }
@@ -52,7 +53,7 @@ fn isLowerHexPrefix(s: []const u8, max_len: usize) bool {
     return true;
 }
 
-fn resolveSessionId(
+pub fn resolveSessionId(
     ctx: common.RunContext,
     cli: *client.OctoiiClient,
     raw_opt: ?[]const u8,
@@ -91,7 +92,7 @@ fn resolveSessionId(
     return error.AmbiguousTarget;
 }
 
-fn resolveProcWithSession(
+pub fn resolveProcWithSession(
     ctx: common.RunContext,
     cli: *client.OctoiiClient,
     raw: []const u8,
@@ -2672,6 +2673,11 @@ fn cmdNodeInner(
     if (args.len == 0) return error.InvalidArgument;
     const sub = args[0];
     const rest = args[1..];
+
+    if (std.mem.eql(u8, sub, "pair")) return try nodes.cmdPair(ctx, json, rest);
+    if (std.mem.eql(u8, sub, "join")) return try nodes.cmdJoin(ctx, json, rest);
+    if (std.mem.eql(u8, sub, "ls")) return try nodes.cmdLs(ctx, json, rest);
+    if (std.mem.eql(u8, sub, "rm")) return try nodes.cmdRm(ctx, json, rest);
 
     const cli = try connectClient(ctx, sock_path, node_override);
     defer cli.deinit();

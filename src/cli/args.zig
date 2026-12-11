@@ -259,28 +259,37 @@ pub const MAIN_HELP =
     \\  --json                 Structured JSON output (schema_version=1)
     \\  --no-color             Disable ANSI color output on TTY streams
     \\  --sock <path>          Override daemon UNIX socket path
-    \\  -N, --node <addr>      Target remote node (QUIC addr JSON or UDS)
+    \\  -N, --node <addr>      Target remote node (alias in nodes.o1, QUIC JSON, or UDS)
     \\  -V, --version          Print version
     \\  -h, --help             Show help
     \\
     \\Commands:
-    \\  daemon                 Run the Ring-0 microkernel + UDS/QUIC daemon
+    \\  daemon [install|uninstall] Run or manage the Ring-0 microkernel daemon
     \\  doctor                 Run read-only environment & daemon diagnostics
     \\  ls                     List sessions and processes
     \\  inbox                  Prioritized attention radar (asks/blocked/error/done)
     \\  session <subcmd>       Manage sessions (open|ls|get|archive|reopen|delete)
     \\  spawn                  Spawn a sandboxed PTY or pipe process
     \\  read <target>          Read terminal screen, tail, grep, or semantic slices
+    \\  attach <target>        Attach interactively to a running PTY process
+    \\  send-keys <target>     Send named key tokens or UTF-8 keystrokes to PTY
     \\  send <target> [text]   Queue or steer attributed input to a proc or session
     \\  queue <subcmd>         Inspect or cancel queued messages (ls|rm|clear)
     \\  wait <target>          Event-driven wait (idle|cmd-done|blocked|done|exit)
+    \\  grep <target> <pat>    Search proc scrollback (literal or regex)
+    \\  top                    Display host metrics, pressure levels, and active procs
+    \\  export <target>        Export proc output as asciicast v2 NDJSON
+    \\  tab <subcmd>           Manage SessionLayout tabs (ls|new|focus|rm)
+    \\  split <--right|--below> Split pane and spawn PTY with CAS layout update
     \\  pause <target>         Freeze process subtree
     \\  resume <target>        Unfreeze process subtree
     \\  stop <target>          Send interrupt/terminate/kill signal to process
     \\  ask <subcmd>           List or reply to AskRequests (ls|reply|cancel)
     \\  artifact <subcmd>      Content-addressed BLAKE3 artifacts (put|get|stat|ls)
     \\  events                 Stream kernel events as NDJSON
-    \\  node <subcmd>          Node info, metrics, sync, and grant revocation
+    \\  node <subcmd>          Node info, metrics, sync, pairing, and revocation
+    \\  home <subcmd>          Inspect home config, secret leaks, memory, skills
+    \\  exec <js|--proc-mcp>   Evaluate CodeMode JS or run 2-tool Stdio MCP server
     \\  status <state> [msg]   Emit OSC 7501 program status escape sequence
     \\  reply [text]           Emit HMAC-signed OSC 7901 message sequence
     \\  shell-init <shell>     Emit non-polluting shell integration (zsh|bash|fish)
@@ -291,16 +300,38 @@ pub const MAIN_HELP =
 
 pub fn helpForCommand(cmd: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, cmd, "daemon")) return
-    \\Usage: octoii [--sock <path>] daemon [options]
-    \\Options:
-    \\  --data-dir <dir>       Persistent Ring-0 data directory
-    \\  --name <node-name>     Human node name (default: hostname)
-    \\  --quic                 Enable E2EE QUIC server (octoii-tunnel)
-    \\  --ice                  Enable ICE/relay with QUIC
-    \\  --guard-ms <ms>        Pressure guard interval in ms (default: 500, 0=off)
-    \\  --notify-only          Emit pressure events without throttling/killing
+    \\Usage:
+    \\  octoii [--sock <path>] daemon [--data-dir <dir>] [--name <n>] [--quic] [--ice] [--vault-proxy] [--guard-ms <ms>] [--notify-only]
+    \\  octoii [--sock <path>] daemon install [--dry-run] [--output <path>] [--platform macos|linux] [--quic] [--vault-proxy]
+    \\  octoii daemon uninstall [--dry-run] [--output <path>] [--platform macos|linux]
     \\
     ;
+    if (std.mem.eql(u8, cmd, "attach")) return
+    \\Usage: octoii attach <target> [--read-only] [--take-size] [--detach-key <hex-or-char>]
+    \\Streams Checkpoint + live PTY bytes (default detach key: Ctrl-] / 0x1d).
+    \\
+    ;
+    if (std.mem.eql(u8, cmd, "send-keys")) return
+    \\Usage: octoii send-keys <target> [--prompt-id <id>] <key-or-text...>
+    \\Maps Enter, Tab, Escape/Esc, BSpace, Up/Down/Right/Left, C-c/d/z/l and literal UTF-8.
+    \\
+    ;
+    if (std.mem.eql(u8, cmd, "grep")) return
+    \\Usage: octoii grep <target> <pattern> [--regex] [-i|--ignore-case] [-C <N>] [--max <N>]
+    \\
+    ;
+    if (std.mem.eql(u8, cmd, "top")) return "Usage: octoii top [--json]\n";
+    if (std.mem.eql(u8, cmd, "export")) return "Usage: octoii export <target> [--lines <N>]\n";
+    if (std.mem.eql(u8, cmd, "tab")) return
+    \\Usage: octoii tab <ls|new|focus|rm> [--session <sid>] [--title <t>] [--proc <target>] [<tab_id>]
+    \\
+    ;
+    if (std.mem.eql(u8, cmd, "split")) return
+    \\Usage: octoii split <--right|--below> [--session <sid>] [--tab <id>] [--pane <id>] [--no-focus] [--ratio <100..900>] -- <cmd...>
+    \\
+    ;
+    if (std.mem.eql(u8, cmd, "home")) return "Usage: octoii home <check|config|memory|skills> [--root <octoii_root>]\n";
+    if (std.mem.eql(u8, cmd, "exec")) return "Usage: octoii exec <js-code> | --proc-mcp\n";
     if (std.mem.eql(u8, cmd, "doctor")) return
     \\Usage: octoii doctor [--json]
     \\Inspects socket path, daemon reachability, OS sandbox support, and env vars.
@@ -401,12 +432,16 @@ pub fn helpForCommand(cmd: []const u8) ?[]const u8 {
     \\
     ;
     if (std.mem.eql(u8, cmd, "node")) return
-    \\Usage: octoii node <info|metrics|sync|revoke|revocations> ...
+    \\Usage: octoii node <info|metrics|sync|revoke|revocations|pair|join|ls|rm> ...
     \\  info
     \\  metrics
     \\  sync [--peer <node_id>] [--session <sid>]
     \\  revoke <grant_id> | --actor <actor_id> [--reason <text>]
     \\  revocations
+    \\  pair --peer-addr <json> [--ttl <secs>] [--data-dir <dir>]
+    \\  join <alias> <uri> [--peer-addr <json>] [--data-dir <dir>]
+    \\  ls [--data-dir <dir>]
+    \\  rm <alias> [--data-dir <dir>]
     \\
     ;
     if (std.mem.eql(u8, cmd, "status")) return

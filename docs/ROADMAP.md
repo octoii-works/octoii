@@ -18,25 +18,26 @@
 
 ---
 
-## Stage 1 · 日常可用 CLI 与运行时闭环（Phase 6，下一优先里程碑）
+## Stage 1 · 日常可用 CLI 与运行时闭环（Phase 6 — 核心已完成）
 
 **目标**：打通内核与用户态运行时的“最后一公里”真接线，全面反超迁移前 Rust 基线，使 `octoii` 在 macOS + Linux 上可立刻作为日常主力工具替代 `tmux + ssh` 并承载外部 CLI Agent。
 
 ### Milestone 6A · 运行时核心接线（反超 Rust 基线）
-- [ ] **`vault.proxy` 本机 Loopback HTTP/CONNECT 服务**（`src/vault_proxy/server.zig` + `src/daemon/`）：监听 `127.0.0.1:0`，校验 per-proc token / `secret_ref` / 目标域名与 SSRF，透明服务子进程 `OCTOII_VAULT_PROXY`；补齐 `octoii vault set|ls|rm` 与 macOS Keychain / 加密本地持久化。
-- [ ] **`ServiceRunner` 用户态编排主循环**（`src/services/runner.zig`）：基于 `OctoiiClient` 订阅 `events.watch`，接入 `Home` JSONC 热加载（`FSEvents` / `inotify`）、`PressureLevel` 退避、`ScheduleEngine` 定时与事件触发、MCP 池化与 `CodeMode` 执行入口。
-- [ ] **客户端离线幂等 `Outbox`**（`src/client/outbox.zig`）：原子 CBOR 落盘 FIFO 队列（`proc.send` / `ask.reply` + `idempotency_key`），断网缓存、重连按序幂等 `flush()`；同步补齐端侧 `Size Owner` 状态机辅助。
-- [ ] **自举 `terminal-holder` 进程隔离**（`src/daemon/holder.zig` + `src/main.zig`）：同一 `octoii` 二进制通过冻结 v1 ABI 子入口拉起独立 holder 持有 PTY master 与有界环形缓冲，`octoii daemon` 重启或热升级不断连、不丢会话。
-- [ ] **`HomeFileRecord` 同步模型与 `termios.ECHO` 投影**：补齐 256 KiB UTF-8 + BLAKE3 + rev CAS `HomeFileRecord` 及 PTY `termios.ECHO` 实时状态随流投影。
+- [x] **`vault.proxy` 本机 Loopback HTTP/CONNECT 服务**（`src/vault_proxy/server.zig` + `src/daemon/server.zig`）：监听 `127.0.0.1:0`，常量时间 BLAKE3 token 校验（堆零明文 token 滞留）、`MAX_ACTIVE_CONNS = 64`、SSRF/域名白名单与流式脱敏，支持 `octoii daemon --vault-proxy` 开启。（后续按需补 `octoii vault set|ls|rm` 与 macOS Keychain 持久化）
+- [x] **`ServiceRunner` 用户态编排主循环**（`src/services/runner.zig`）：基于 `OctoiiClient` 订阅 `events.watch`，接入 `Home` JSONC 热加载（明文密钥拦截保护旧配置）、`PressureLevel` 退避与 `ScheduleEngine` 定时/事件触发执行。
+- [x] **客户端离线幂等 `Outbox`**（`src/client/outbox.zig`）：`0600` 原子 CBOR FIFO 队列（`proc.send` / `ask.reply` + `idempotency_key`），永久错误丢弃、瞬态错误保序中断并重连幂等 `flush()`。
+- [x] **自举 `terminal-holder` 进程隔离**（`src/daemon/holder.zig` + `src/main.zig`）：冻结 v1 ABI（8B 头 + 63B 状态帧、`ByteRing`、`0600` UDS + 同 UID + 32B 常量时间 token、`0600` 一次性 `BootstrapSpec`），实测独立 `fork + setsid` 进程在 daemon 断连/重启后无感重认领活 PTY。
+- [x] **`HomeFileRecord` 同步模型与 `termios.ECHO` 投影**：`src/storage/home_file.zig`（256 KiB UTF-8 + BLAKE3 + rev CAS + Fuzz）及 `src/daemon/pty.zig` 实时 `termios.ECHO` 双向翻转投影。
 
 ### Milestone 6B · 高频 CLI 体验闭环（RFC-0003）
-- [ ] **`octoii attach <target>`**：本地 TTY raw mode 双向接入，直通 120Hz PTY 流，响应 `SIGWINCH` 执行 `claim_size(Request|Take)` / `release_size`，支持断连优雅恢复终端状态。
-- [ ] **跨机节点簿与 `-N / --node` 真路由**：`~/.octoii/nodes` 节点簿、`octoii node pair|join|ls|revoke`（`octoii://pair` / `octoii://join`）与 `-N <node>` / `-N ssh://user@host` 透明跨机执行。
-- [ ] **核心操作命令补全**：
-  - `octoii grep` / `octoii top` / `octoii stats` / `octoii send-keys` / `octoii export`（`asciicast v2`）
-  - `octoii tab` / `octoii split`（驱动 `SessionLayout` + `expected_rev` CAS）
-  - `octoii home` / `octoii schedule` / `octoii tool` / `octoii exec`（含 `--proc-mcp` 2-tool 压缩 MCP 入口）
-- [ ] **零摩擦工作流语法糖与自启**：`Preset` 快捷模板、`--name <label>` 与 `self`/`parent` 相对寻址、`octoii spawn --worktree` + `octoii diff` / `wt clean`、`octoii skill setup|status`、`octoii daemon install|uninstall`（macOS `launchd` / Linux `systemd --user`）。
+- [x] **`octoii attach <target>` & `octoii send-keys`**（`src/cli/attach.zig`）：本地 TTY raw mode（`defer` 保证恢复）、`SIGWINCH` `claim_size` / `release_size`、120Hz 输出泵与常用控制键注入。
+- [x] **跨机节点簿与 `-N / --node` 真路由**（`src/cli/nodes.zig`）：`<data_dir>/nodes.o1` `0600` 节点簿（全量 `secureZero`）、`octoii node pair|join|ls|rm`（`octoii://pair` / `octoii://join` 签名校验）与 `-N <alias>` 真 E2EE QUIC 跨机执行。（后续按需补 `-N ssh://user@host`）
+- [x] **核心操作命令补全**（`src/cli/layout_cmd.zig`、`src/cli/services_cmd.zig`、`src/cli/daemon_cmd.zig`）：
+  - `octoii grep` / `octoii top` / `octoii export`（`asciicast v2`）
+  - `octoii tab`（`ls|new|focus|rm`） / `octoii split`（`SessionLayout` + `expected_rev` CAS）
+  - `octoii home`（`check|config|memory|skills`） / `octoii exec`（含 `--proc-mcp` 2-tool Stdio MCP 服务端）
+  - `octoii daemon install|uninstall`（macOS `launchd` plist / Linux `systemd --user` unit，含 `--dry-run` / `--output`）
+- [ ] **可选体验语法糖（按需补齐）**：`Preset` 快捷模板、`--name <label>` 相对寻址、`octoii spawn --worktree` + `octoii diff` / `wt clean`、`octoii skill setup|status`、`octoii vault set|ls|rm` + OS Keychain、`octoii schedule` / `octoii tool` CLI。
 
 **Stage 1 出口标准**：
 1. 重启 `octoii daemon` 时，正在运行交互程序的 PTY 通过 `terminal-holder` 无感存活并可重新 `octoii attach`；

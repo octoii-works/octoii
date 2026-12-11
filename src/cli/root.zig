@@ -2,10 +2,14 @@
 
 const std = @import("std");
 pub const args = @import("args.zig");
+pub const attach = @import("attach.zig");
 pub const common = @import("common.zig");
 pub const daemon_cmd = @import("daemon_cmd.zig");
+pub const layout_cmd = @import("layout_cmd.zig");
+pub const nodes = @import("nodes.zig");
 pub const ops = @import("ops.zig");
 pub const osc_cmd = @import("osc_cmd.zig");
+pub const services_cmd = @import("services_cmd.zig");
 
 const client = @import("../client/root.zig");
 const core = @import("../core/root.zig");
@@ -83,6 +87,8 @@ pub fn run(ctx: RunContext) u8 {
     if (std.mem.eql(u8, cmd, "status")) return osc_cmd.cmdStatus(eff_ctx, globals.json, cmd_args);
     if (std.mem.eql(u8, cmd, "reply")) return osc_cmd.cmdReply(eff_ctx, globals.json, cmd_args);
     if (std.mem.eql(u8, cmd, "shell-init")) return osc_cmd.cmdShellInit(eff_ctx, globals.json, cmd_args);
+    if (std.mem.eql(u8, cmd, "home")) return services_cmd.cmdHome(eff_ctx, globals.json, cmd_args);
+    if (std.mem.eql(u8, cmd, "exec")) return services_cmd.cmdExec(eff_ctx, globals.json, cmd_args);
     if (std.mem.eql(u8, cmd, "doctor")) {
         return ops.cmdDoctor(eff_ctx, globals.json, globals.sock_override, globals.node_override, cmd_args);
     }
@@ -104,7 +110,14 @@ pub fn run(ctx: RunContext) u8 {
     if (std.mem.eql(u8, cmd, "session")) return ops.cmdSession(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "spawn")) return ops.cmdSpawn(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "read")) return ops.cmdRead(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "attach")) return attach.cmdAttach(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "send-keys")) return attach.cmdSendKeys(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "send")) return ops.cmdSend(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "grep")) return layout_cmd.cmdGrep(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "top")) return layout_cmd.cmdTop(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "export")) return layout_cmd.cmdExport(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "tab")) return layout_cmd.cmdTab(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
+    if (std.mem.eql(u8, cmd, "split")) return layout_cmd.cmdSplit(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "queue")) return ops.cmdQueue(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "wait")) return ops.cmdWait(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
     if (std.mem.eql(u8, cmd, "pause")) return ops.cmdPause(eff_ctx, globals.json, sock_path, globals.node_override, cmd_args);
@@ -133,9 +146,18 @@ fn cmdVersion(ctx: RunContext, json: bool) u8 {
 
 test {
     std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(args);
+    std.testing.refAllDecls(attach);
+    std.testing.refAllDecls(common);
+    std.testing.refAllDecls(daemon_cmd);
+    std.testing.refAllDecls(layout_cmd);
+    std.testing.refAllDecls(nodes);
+    std.testing.refAllDecls(ops);
+    std.testing.refAllDecls(osc_cmd);
+    std.testing.refAllDecls(services_cmd);
 }
 
-fn runCliCapture(
+pub fn runCliCapture(
     io: std.Io,
     gpa: std.mem.Allocator,
     env: *const std.process.Environ.Map,

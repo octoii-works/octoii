@@ -18,6 +18,7 @@ pub const FamilyId = struct {
     pub const kernel_event: u16 = 4;
     pub const home_file: u16 = 5;
     pub const outbox: u16 = 6;
+    pub const node_book: u16 = 7;
 };
 
 /// Storage-layer binary byte rules matching frozen `core` fields containing arbitrary bytes,
