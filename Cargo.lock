@@ -2817,15 +2817,26 @@ name = "octoii-services"
 version = "0.0.1"
 dependencies = [
  "blake3",
+ "bytes",
  "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "octoii-client",
  "octoii-core",
+ "octoii-daemon",
+ "octoii-protocol",
+ "octoii-runtime",
  "octoii-script",
  "octoii-storage",
+ "octoii-vault-proxy",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

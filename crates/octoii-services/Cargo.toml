@@ -8,12 +8,29 @@ description = "Octoii userland services: Managed MCP Gateway, QuickJS CodeMode, 
 
 [features]
 default = ["codemode"]
-codemode = ["dep:octoii-script", "dep:tokio"]
+codemode = [
+    "dep:bytes",
+    "dep:http",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:octoii-client",
+    "dep:octoii-protocol",
+    "dep:octoii-script",
+    "dep:tokio",
+]
 
 [dependencies]
 blake3.workspace = true
+bytes = { workspace = true, optional = true }
 hex.workspace = true
+http = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+octoii-client = { workspace = true, optional = true }
 octoii-core.workspace = true
+octoii-protocol = { workspace = true, optional = true }
 octoii-script = { workspace = true, optional = true }
 octoii-storage.workspace = true
 serde.workspace = true
@@ -22,7 +39,11 @@ thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 
 [dev-dependencies]
+octoii-daemon = { path = "../octoii-daemon" }
+octoii-runtime.workspace = true
+octoii-vault-proxy.workspace = true
 tempfile.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

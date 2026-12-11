@@ -107,6 +107,15 @@ pub struct ProcReadSnapshot {
     pub history_tail: Option<String>,
     pub last_resume_tool: Option<String>,
     pub last_resume_id: Option<String>,
+    /// Bounded output captured between the most recent `OSC 133;C` and `OSC 133;D` markers (`--last-cmd`).
+    #[serde(default)]
+    pub last_command_output: Option<String>,
+    /// Exit code reported by the most recent `OSC 133;D;<code>` marker.
+    #[serde(default)]
+    pub last_command_exit_code: Option<i32>,
+    /// Bounded output captured inside the most recent completed `OSC 7900 region` (`--last-block`).
+    #[serde(default)]
+    pub last_region_output: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

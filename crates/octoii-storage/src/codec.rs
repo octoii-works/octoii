@@ -46,6 +46,7 @@ pub mod families {
     pub const SCHEDULE: RecordFamily = RecordFamily::new(0x0008, 1);
     pub const CODE_MODE_JOURNAL: RecordFamily = RecordFamily::new(0x0009, 1);
     pub const READ_GRANT: RecordFamily = RecordFamily::new(0x000a, 1);
+    pub const EVENT_LOG: RecordFamily = RecordFamily::new(0x000b, 1);
 }
 
 /// Implement for a record in the crate that defines its persisted type.

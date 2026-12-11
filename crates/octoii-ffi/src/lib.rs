@@ -1371,6 +1371,9 @@ mod tests {
             history_tail: Some("prev line".to_string()),
             last_resume_tool: Some("claude".to_string()),
             last_resume_id: Some("res-77".to_string()),
+            last_command_output: None,
+            last_command_exit_code: None,
+            last_region_output: None,
         });
         assert_eq!(snap.proc_id_hex, "44".repeat(16));
         assert_eq!(snap.instance_gen, 9);

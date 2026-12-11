@@ -161,6 +161,22 @@ impl PtyPipeline {
         self.osc.bracketed_paste()
     }
 
+    pub fn vt_modes(&self) -> octoii_stream::checkpoint::VtModeBits {
+        self.osc.vt_modes()
+    }
+
+    pub fn last_command_output(&self) -> Option<String> {
+        self.osc.last_command_output().map(str::to_owned)
+    }
+
+    pub fn last_command_exit_code(&self) -> Option<i32> {
+        self.osc.last_command_exit_code()
+    }
+
+    pub fn last_region_output(&self) -> Option<String> {
+        self.osc.last_region_output().map(str::to_owned)
+    }
+
     pub fn is_explicitly_idle(&self) -> bool {
         self.osc
             .status()
@@ -230,6 +246,14 @@ impl Default for KernelRuntime {
 impl KernelRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_event_log(log_path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let events = EventBus::with_log_path(log_path)?;
+        Ok(Self {
+            events,
+            ..Self::default()
+        })
     }
 
     pub fn events(&self) -> &EventBus {

@@ -787,17 +787,36 @@ impl Microkernel {
             .await
             .map_err(|e| KernelError::einternal(e.to_string()))?;
 
-        let (last_resume_tool, last_resume_id) = self
+        let (
+            last_resume_tool,
+            last_resume_id,
+            last_command_output,
+            last_command_exit_code,
+            last_region_output,
+        ) = self
             .runtime
             .pty_pipeline(target.proc_id)
-            .and_then(|pipe| pipe.lock().ok().and_then(|g| g.last_resume()))
-            .map(|(tool, id)| {
-                (
-                    (!tool.is_empty()).then_some(tool),
-                    (!id.is_empty()).then_some(id),
-                )
+            .and_then(|pipe| {
+                pipe.lock().ok().map(|g| {
+                    let (tool, id) = g
+                        .last_resume()
+                        .map(|(tool, id)| {
+                            (
+                                (!tool.is_empty()).then_some(tool),
+                                (!id.is_empty()).then_some(id),
+                            )
+                        })
+                        .unwrap_or((None, None));
+                    (
+                        tool,
+                        id,
+                        g.last_command_output(),
+                        g.last_command_exit_code(),
+                        g.last_region_output(),
+                    )
+                })
             })
-            .unwrap_or((None, None));
+            .unwrap_or((None, None, None, None, None));
 
         Ok(ProcReadSnapshot {
             target,
@@ -808,6 +827,9 @@ impl Microkernel {
             history_tail: screen.history_tail,
             last_resume_tool,
             last_resume_id,
+            last_command_output,
+            last_command_exit_code,
+            last_region_output,
         })
     }
 

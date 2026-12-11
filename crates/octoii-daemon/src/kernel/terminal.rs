@@ -8,7 +8,7 @@ use octoii_core::{
     TerminalKey, TerminalRole,
 };
 use octoii_protocol::{RpcReply, TerminalAttached};
-use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
+use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint};
 use octoii_term::{TermHandle, ViewerId, ViewerRole};
 
 use crate::pty::{to_term_key, to_term_size};
@@ -99,11 +99,16 @@ impl Microkernel {
             }
         };
 
+        let modes = self
+            .runtime
+            .pty_pipeline(target.proc_id)
+            .and_then(|pipe| pipe.lock().ok().map(|g| g.vt_modes()))
+            .unwrap_or_default();
         let checkpoint = ViewportCheckpoint::build(
             pty_stream.snapshot.stream_offset,
             pty_stream.snapshot.size.cols,
             pty_stream.snapshot.size.rows,
-            VtModeBits::default(),
+            modes,
             &pty_stream.snapshot.ansi,
             pty_stream.snapshot.stream_offset > 0,
             0,

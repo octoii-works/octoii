@@ -553,6 +553,9 @@ mod tests {
             history_tail: Some("older line".to_string()),
             last_resume_tool: Some("codex".to_string()),
             last_resume_id: Some("res-42".to_string()),
+            last_command_output: Some("ok\n".to_string()),
+            last_command_exit_code: Some(0),
+            last_region_output: Some("region body".to_string()),
         };
         let matches = vec![GrepMatch {
             line: 12,

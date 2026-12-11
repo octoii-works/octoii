@@ -169,7 +169,7 @@ impl Microkernel {
         let asks = persistence.load_asks()?;
         let artifacts = persistence.load_artifacts()?;
         let queue = persistence.load_queue_items()?;
-        let runtime = KernelRuntime::new();
+        let runtime = KernelRuntime::with_event_log(node.storage_dir().join("events.o1.log"))?;
         runtime.load_revocations(revocations);
         let started_ms = clock.now_ms();
         let (proc_events, _) = broadcast::channel(256);
