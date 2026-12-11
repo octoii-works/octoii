@@ -17,7 +17,7 @@ octoii-osc.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
 octoii-sandbox = { workspace = true, features = ["local"] }
-octoii-storage.workspace = true
+octoii-storage = { workspace = true, features = ["native"] }
 octoii-stream.workspace = true
 octoii-term.workspace = true
 octoii-tunnel.workspace = true
@@ -32,6 +32,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+octoii-storage = { workspace = true, features = ["native", "test-support"] }
 tempfile.workspace = true
 
 [lints]
