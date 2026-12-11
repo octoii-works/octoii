@@ -16,6 +16,11 @@ pub const daemon = @import("daemon/root.zig");
 pub const client = @import("client/root.zig");
 pub const cli = @import("cli/root.zig");
 pub const services = @import("services/root.zig");
+pub const ffi = @import("ffi/root.zig");
+
+comptime {
+    ffi.exportAll();
+}
 
 pub const version = "0.1.0";
 

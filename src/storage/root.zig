@@ -6,6 +6,7 @@ const std = @import("std");
 pub const envelope = @import("envelope.zig");
 pub const keys = @import("keys.zig");
 pub const local = @import("local.zig");
+pub const siphon = @import("siphon.zig");
 pub const volume = @import("volume.zig");
 
 pub const ENVELOPE_MAGIC = envelope.ENVELOPE_MAGIC;
@@ -30,5 +31,6 @@ test {
     std.testing.refAllDecls(envelope);
     std.testing.refAllDecls(keys);
     std.testing.refAllDecls(local);
+    std.testing.refAllDecls(siphon);
     std.testing.refAllDecls(volume);
 }
