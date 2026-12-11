@@ -17,6 +17,7 @@ pub const pressure = @import("pressure.zig");
 pub const kernel = @import("kernel.zig");
 pub const session_loop = @import("session_loop.zig");
 pub const uds = @import("uds.zig");
+pub const holder = @import("holder.zig");
 pub const quic = @import("quic.zig");
 pub const server = @import("server.zig");
 
@@ -53,6 +54,7 @@ test {
     std.testing.refAllDecls(kernel);
     std.testing.refAllDecls(session_loop);
     std.testing.refAllDecls(uds);
+    std.testing.refAllDecls(holder);
     std.testing.refAllDecls(quic);
     std.testing.refAllDecls(server);
 }

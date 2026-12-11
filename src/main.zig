@@ -26,6 +26,11 @@ pub fn main(init: std.process.Init) !u8 {
         try argv.append(arena, arg);
     }
 
+    // Frozen v1 `terminal-holder` self-bootstrap entry must run before CLI parsing.
+    if (argv.items.len >= 1 and std.mem.eql(u8, argv.items[0], octoii.daemon.holder.HOLDER_ENTRY)) {
+        return octoii.daemon.holder.runHolderEntry(init.io, init.gpa, argv.items[1..]);
+    }
+
     const stdin_file = std.Io.File.stdin();
     const stdout_file = std.Io.File.stdout();
     const stderr_file = std.Io.File.stderr();
