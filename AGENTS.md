@@ -1,8 +1,14 @@
 # Octoii Zig 0.17.1 Engineering & Migration Guide (`AGENTS.md`)
 
 > **Toolchain Pin**: **Zig 0.17.1** (`minimum_zig_version = "0.17.1"`).
-> **Architecture Mandate**: **零兼容、零遗留、零垫片、零历史包袱**。所有模块严格按 `docs/rfc/RFC-0000` ~ `RFC-0005` 从零以纯正 Zig 0.17.1 规范实现。
+> **Architecture Mandate**: **零兼容、零遗留、零垫片、零历史包袱、零 Rust 机械直译**。所有模块严格按 `docs/rfc/RFC-0000` ~ `RFC-0005` 的外部语义与线协议规范，用纯正 **Zig 0.17.1 原生设计哲学**从零重构。
 > **Target Audience**: Every human engineer and AI agent (Architect / Implementer / Reviewer) contributing to `octoii-zig`.
+
+---
+
+## 0. Zig-Native Design Philosophy
+
+Write idiomatic Zig 0.17.1 from first principles—do **not** translate Rust patterns line-by-line. Use Zig's strengths (`comptime`, `packed struct`, tagged unions, `ArenaAllocator`, `MultiArrayList`, zero-copy slices, explicit `std.Io`) wherever they make the design simpler, smaller, and faster. Only external RFC semantics, security invariants, and wire/crypto formats (`octoii/v1` CBOR, `O1` envelope, `"octoii-grant-cbor-v1\x00"`, `octoii://pair|join`, OSC, 9 `KernelErrorCode`s) need to match the spec.
 
 ---
 
