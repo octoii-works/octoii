@@ -12,6 +12,7 @@ pub mod mailbox;
 pub mod preferences;
 pub mod proc;
 mod remote;
+pub mod ring0;
 pub mod schedule;
 pub mod secrets;
 pub mod session;
