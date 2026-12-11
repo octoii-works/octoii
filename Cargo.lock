@@ -2920,6 +2920,7 @@ version = "0.0.1"
 dependencies = [
  "bytes",
  "ed25519-dalek 2.2.0",
+ "futures-util",
  "hex",
  "nix 0.31.4",
  "octoii-core",
