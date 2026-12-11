@@ -12,6 +12,7 @@ members = [
     "crates/octoii-client",
     "crates/octoii-runtime",
     "crates/octoii-daemon",
+    "crates/octoii-vault-proxy",
     "apps/octoii-cli",
 ]
 
