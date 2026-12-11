@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::kernel::{AttachedStream, Microkernel};
+use crate::runtime::SubscribedEventStream;
 use crate::tunnel::TunnelServer;
 
 /// Running Octoii Ring 0 Microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy.
@@ -227,8 +228,17 @@ async fn serve_connection(
                             let _ = tx_reply.send(WireFrame::response(id, Ok(outcome.reply))).await;
                             if let Some(attached) = outcome.stream {
                                 let handle = spawn_terminal_stream(
-                                    k,
+                                    k.clone(),
                                     attached,
+                                    tx_reply.clone(),
+                                    conn_shutdown.clone(),
+                                );
+                                streams.lock().await.push(handle);
+                            }
+                            if let Some(events) = outcome.events {
+                                let handle = spawn_event_stream(
+                                    k,
+                                    events,
                                     tx_reply,
                                     conn_shutdown,
                                 );
@@ -433,6 +443,35 @@ pub(crate) fn spawn_terminal_stream(
             }
         }
         let _ = kernel.detach_terminal(target, attachment_id).await;
+    })
+}
+
+pub(crate) fn spawn_event_stream(
+    kernel: Microkernel,
+    mut events: SubscribedEventStream,
+    tx: mpsc::Sender<WireFrame>,
+    mut shutdown: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let sub_id = events.sub_id;
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = shutdown.changed() => None,
+                ev = events.next_event() => ev,
+            };
+            let Some(event) = next else {
+                break;
+            };
+            if tx
+                .send(WireFrame::KernelEvent { sub_id, event })
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+        kernel.unwatch_events(sub_id);
     })
 }
 

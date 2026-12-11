@@ -5,17 +5,19 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use octoii_core::{
-    FsScope, KernelError, ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus,
-    SignedGrant, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
+    AskId, AskRecord, EventSubId, FsScope, KernelError, KernelEvent, ProcId, ProcInstance, PtySize,
+    Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerSnapshot,
+    TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
-    FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, PROTOCOL_ALPN, ProcView, RpcCall, RpcReply,
-    SpawnProcRequest, TerminalAttached, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
+    EventSubscription, FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, OpenAskRequest,
+    PROTOCOL_ALPN, ProcView, RpcCall, RpcReply, SpawnProcRequest, TerminalAttached,
+    TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
 };
 use octoii_stream::checkpoint::HistoryPage;
 use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
@@ -42,52 +44,101 @@ type PendingMap = HashMap<u64, oneshot::Sender<Result<RpcReply, KernelError>>>;
 type StreamMap = HashMap<TerminalAttachmentId, mpsc::UnboundedSender<TerminalStreamEvent>>;
 type PendingStreamRxMap =
     HashMap<TerminalAttachmentId, mpsc::UnboundedReceiver<TerminalStreamEvent>>;
+type EventStreamMap = HashMap<EventSubId, mpsc::UnboundedSender<KernelEvent>>;
+type PendingEventRxMap = HashMap<EventSubId, mpsc::UnboundedReceiver<KernelEvent>>;
 
-fn dispatch_inbound_frame(
-    frame: WireFrame,
-    pending: &Mutex<PendingMap>,
-    streams: &Mutex<StreamMap>,
-    pending_rxs: &Mutex<PendingStreamRxMap>,
-) {
-    match frame {
-        WireFrame::Response { id, result } => {
-            if let Ok(RpcReply::Attached(ref attached)) = result {
-                let (stx, srx) = mpsc::unbounded_channel();
-                if let Ok(mut map) = streams.lock() {
-                    map.insert(attached.attachment_id, stx);
-                }
-                if let Ok(mut rxs) = pending_rxs.lock() {
-                    rxs.insert(attached.attachment_id, srx);
-                }
-            }
-            if let Ok(mut map) = pending.lock()
-                && let Some(waiter) = map.remove(&id)
-            {
-                let _ = waiter.send(result);
-            }
-        }
-        WireFrame::TerminalStream {
-            attachment_id,
-            event,
-        } => {
-            if let Ok(mut map) = streams.lock()
-                && let Some(sub) = map.get(&attachment_id)
-                && sub.send(event).is_err()
-            {
-                map.remove(&attachment_id);
-            }
-        }
-        WireFrame::Request { .. } => {}
-    }
-}
-
-/// Connected `octoii/v1` client supporting concurrent RPCs and live terminal streams.
-#[derive(Clone)]
-pub struct OctoiiClient {
-    tx: mpsc::Sender<WireFrame>,
+#[derive(Clone, Default)]
+struct ClientMux {
+    closed: Arc<AtomicBool>,
     pending: Arc<Mutex<PendingMap>>,
     streams: Arc<Mutex<StreamMap>>,
     pending_rxs: Arc<Mutex<PendingStreamRxMap>>,
+    event_streams: Arc<Mutex<EventStreamMap>>,
+    pending_event_rxs: Arc<Mutex<PendingEventRxMap>>,
+}
+
+impl ClientMux {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+    fn dispatch_inbound(&self, frame: WireFrame) {
+        match frame {
+            WireFrame::Response { id, result } => {
+                match &result {
+                    Ok(RpcReply::Attached(attached)) => {
+                        let (stx, srx) = mpsc::unbounded_channel();
+                        if let Ok(mut map) = self.streams.lock() {
+                            map.insert(attached.attachment_id, stx);
+                        }
+                        if let Ok(mut rxs) = self.pending_rxs.lock() {
+                            rxs.insert(attached.attachment_id, srx);
+                        }
+                    }
+                    Ok(RpcReply::EventSubscribed(sub)) => {
+                        let (etx, erx) = mpsc::unbounded_channel();
+                        if let Ok(mut map) = self.event_streams.lock() {
+                            map.insert(sub.sub_id, etx);
+                        }
+                        if let Ok(mut rxs) = self.pending_event_rxs.lock() {
+                            rxs.insert(sub.sub_id, erx);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Ok(mut map) = self.pending.lock()
+                    && let Some(waiter) = map.remove(&id)
+                {
+                    let _ = waiter.send(result);
+                }
+            }
+            WireFrame::TerminalStream {
+                attachment_id,
+                event,
+            } => {
+                if let Ok(mut map) = self.streams.lock()
+                    && let Some(sub) = map.get(&attachment_id)
+                    && sub.send(event).is_err()
+                {
+                    map.remove(&attachment_id);
+                }
+            }
+            WireFrame::KernelEvent { sub_id, event } => {
+                if let Ok(mut map) = self.event_streams.lock()
+                    && let Some(sub) = map.get(&sub_id)
+                    && sub.send(event).is_err()
+                {
+                    map.remove(&sub_id);
+                }
+            }
+            WireFrame::Request { .. } => {}
+        }
+    }
+
+    fn clear_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.streams.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.pending_rxs.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.event_streams.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.pending_event_rxs.lock() {
+            map.clear();
+        }
+    }
+}
+
+/// Connected `octoii/v1` client supporting concurrent RPCs, event streams, and live terminals.
+#[derive(Clone)]
+pub struct OctoiiClient {
+    tx: mpsc::Sender<WireFrame>,
+    mux: ClientMux,
     next_id: Arc<AtomicU64>,
     grant_chain: Arc<Vec<SignedGrant>>,
 }
@@ -104,9 +155,7 @@ impl OctoiiClient {
         let stream = UnixStream::connect(socket_path.as_ref()).await?;
         let (mut reader, mut writer) = stream.into_split();
         let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
-        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let streams: Arc<Mutex<StreamMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let pending_rxs: Arc<Mutex<PendingStreamRxMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let mux = ClientMux::default();
 
         tokio::spawn(async move {
             while let Some(frame) = rx.recv().await {
@@ -125,9 +174,7 @@ impl OctoiiClient {
             }
         });
 
-        let pending_reader = Arc::clone(&pending);
-        let streams_reader = Arc::clone(&streams);
-        let pending_rxs_reader = Arc::clone(&pending_rxs);
+        let reader_mux = mux.clone();
         tokio::spawn(async move {
             loop {
                 let mut len_buf = [0u8; 4];
@@ -145,29 +192,14 @@ impl OctoiiClient {
                 let Ok(frame) = decode_frame(&payload) else {
                     break;
                 };
-                dispatch_inbound_frame(
-                    frame,
-                    &pending_reader,
-                    &streams_reader,
-                    &pending_rxs_reader,
-                );
+                reader_mux.dispatch_inbound(frame);
             }
-            if let Ok(mut map) = pending_reader.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = streams_reader.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = pending_rxs_reader.lock() {
-                map.clear();
-            }
+            reader_mux.clear_all();
         });
 
         Ok(Self {
             tx,
-            pending,
-            streams,
-            pending_rxs,
+            mux,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
         })
@@ -191,13 +223,9 @@ impl OctoiiClient {
             .map_err(|e| ClientError::Wire(e.to_string()))?;
 
         let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
-        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let streams: Arc<Mutex<StreamMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let pending_rxs: Arc<Mutex<PendingStreamRxMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let mux = ClientMux::default();
 
-        let pending_loop = Arc::clone(&pending);
-        let streams_loop = Arc::clone(&streams);
-        let pending_rxs_loop = Arc::clone(&pending_rxs);
+        let loop_mux = mux.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -212,46 +240,37 @@ impl OctoiiClient {
                     inc = framed.recv() => {
                         let Ok(Some(raw)) = inc else { break };
                         let Ok(frame) = decode_frame(&raw.into_bytes()) else { break };
-                        dispatch_inbound_frame(
-                            frame,
-                            &pending_loop,
-                            &streams_loop,
-                            &pending_rxs_loop,
-                        );
+                        loop_mux.dispatch_inbound(frame);
                     }
                 }
             }
-            if let Ok(mut map) = pending_loop.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = streams_loop.lock() {
-                map.clear();
-            }
-            if let Ok(mut map) = pending_rxs_loop.lock() {
-                map.clear();
-            }
+            loop_mux.clear_all();
         });
 
         Ok(Self {
             tx,
-            pending,
-            streams,
-            pending_rxs,
+            mux,
             next_id: Arc::new(AtomicU64::new(1)),
             grant_chain: Arc::new(grant_chain),
         })
     }
 
     pub async fn call(&self, call: RpcCall) -> Result<RpcReply, ClientError> {
+        if self.mux.is_closed() {
+            return Err(ClientError::Closed);
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = oneshot::channel();
         {
-            let mut map = self.pending.lock().map_err(|_| ClientError::Closed)?;
+            let mut map = self.mux.pending.lock().map_err(|_| ClientError::Closed)?;
+            if self.mux.is_closed() {
+                return Err(ClientError::Closed);
+            }
             map.insert(id, reply_tx);
         }
         let frame = WireFrame::request(id, (*self.grant_chain).clone(), call);
         if self.tx.send(frame).await.is_err() {
-            if let Ok(mut map) = self.pending.lock() {
+            if let Ok(mut map) = self.mux.pending.lock() {
                 map.remove(&id);
             }
             return Err(ClientError::Closed);
@@ -444,13 +463,15 @@ impl OctoiiClient {
             RpcReply::Attached(a) => a,
             _ => return Err(ClientError::UnexpectedReply),
         };
-        let rx = if let Ok(mut rxs) = self.pending_rxs.lock()
+        let rx = if let Ok(mut rxs) = self.mux.pending_rxs.lock()
             && let Some(rx) = rxs.remove(&attached.attachment_id)
         {
             rx
+        } else if self.mux.is_closed() {
+            return Err(ClientError::Closed);
         } else {
             let (tx, rx) = mpsc::unbounded_channel();
-            if let Ok(mut map) = self.streams.lock() {
+            if let Ok(mut map) = self.mux.streams.lock() {
                 map.insert(attached.attachment_id, tx);
             }
             rx
@@ -463,7 +484,7 @@ impl OctoiiClient {
         target: ProcInstance,
         attachment_id: TerminalAttachmentId,
     ) -> Result<(), ClientError> {
-        if let Ok(mut map) = self.streams.lock() {
+        if let Ok(mut map) = self.mux.streams.lock() {
             map.remove(&attachment_id);
         }
         match self
@@ -550,6 +571,92 @@ impl OctoiiClient {
             .await?
         {
             RpcReply::History(page) => Ok(page),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn events_watch(
+        &self,
+        after_seq: u64,
+        session_id: Option<SessionId>,
+    ) -> Result<(EventSubscription, mpsc::UnboundedReceiver<KernelEvent>), ClientError> {
+        let sub = match self
+            .call(RpcCall::EventsWatch {
+                after_seq,
+                session_id,
+            })
+            .await?
+        {
+            RpcReply::EventSubscribed(s) => s,
+            _ => return Err(ClientError::UnexpectedReply),
+        };
+        let rx = if let Ok(mut rxs) = self.mux.pending_event_rxs.lock()
+            && let Some(rx) = rxs.remove(&sub.sub_id)
+        {
+            rx
+        } else if self.mux.is_closed() {
+            return Err(ClientError::Closed);
+        } else {
+            let (tx, rx) = mpsc::unbounded_channel();
+            if let Ok(mut map) = self.mux.event_streams.lock() {
+                map.insert(sub.sub_id, tx);
+            }
+            rx
+        };
+        Ok((sub, rx))
+    }
+
+    pub async fn events_unwatch(&self, sub_id: EventSubId) -> Result<(), ClientError> {
+        if let Ok(mut map) = self.mux.event_streams.lock() {
+            map.remove(&sub_id);
+        }
+        match self.call(RpcCall::EventsUnwatch { sub_id }).await? {
+            RpcReply::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn ask_request(&self, req: OpenAskRequest) -> Result<AskRecord, ClientError> {
+        match self.call(RpcCall::AskRequest(req)).await? {
+            RpcReply::Ask(record) => Ok(record),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn ask_reply(
+        &self,
+        id: AskId,
+        digest: [u8; 32],
+        answer: String,
+        idempotency_key: Option<String>,
+    ) -> Result<AskRecord, ClientError> {
+        match self
+            .call(RpcCall::AskReply {
+                id,
+                digest,
+                answer,
+                idempotency_key,
+            })
+            .await?
+        {
+            RpcReply::Ask(record) => Ok(record),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn ask_list(
+        &self,
+        session_id: Option<SessionId>,
+        pending_only: bool,
+    ) -> Result<Vec<AskRecord>, ClientError> {
+        match self
+            .call(RpcCall::AskList {
+                session_id,
+                pending_only,
+            })
+            .await?
+        {
+            RpcReply::Asks(list) => Ok(list),
             _ => Err(ClientError::UnexpectedReply),
         }
     }

@@ -1,6 +1,6 @@
 //! Length-prefixed binary (`postcard`) wire framing for `octoii/v1`.
 
-use octoii_core::{KernelError, SignedGrant, TerminalAttachmentId};
+use octoii_core::{EventSubId, KernelError, KernelEvent, SignedGrant, TerminalAttachmentId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -40,6 +40,10 @@ pub enum WireFrame {
     TerminalStream {
         attachment_id: TerminalAttachmentId,
         event: TerminalStreamEvent,
+    },
+    KernelEvent {
+        sub_id: EventSubId,
+        event: KernelEvent,
     },
 }
 
@@ -118,6 +122,24 @@ mod tests {
             } => assert_eq!(err.code, KernelErrorCode::Edeadlk),
             other => panic!("unexpected frame: {other:?}"),
         }
+
+        // KernelEvent postcard roundtrip (verifies externally tagged enum compatibility)
+        let ev_frame = WireFrame::KernelEvent {
+            sub_id: octoii_core::EventSubId(7),
+            event: octoii_core::KernelEvent {
+                seq: 1,
+                timestamp_ms: 999,
+                actor: octoii_core::ActorId([0xaa; 32]),
+                session_id: Some(octoii_core::SessionId([0xbb; 16])),
+                kind: octoii_core::KernelEventKind::SessionUpdated {
+                    session_id: octoii_core::SessionId([0xbb; 16]),
+                    rev: 1,
+                    status: octoii_core::SessionStatus::Active,
+                },
+            },
+        };
+        let encoded_ev = encode_frame(&ev_frame).unwrap();
+        assert_eq!(decode_frame(&encoded_ev).unwrap(), ev_frame);
 
         // Bad version rejected
         let bad = WireFrame::Request {

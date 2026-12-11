@@ -17,7 +17,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::kernel::Microkernel;
-use crate::server::spawn_terminal_stream;
+use crate::server::{spawn_event_stream, spawn_terminal_stream};
 
 /// Running E2EE QUIC `octoii/v1` listener bound to a `Microkernel`.
 pub struct TunnelServer {
@@ -202,8 +202,17 @@ async fn serve_quic_stream(
                                         .await;
                                     if let Some(attached) = outcome.stream {
                                         let handle = spawn_terminal_stream(
-                                            k,
+                                            k.clone(),
                                             attached,
+                                            tx_reply.clone(),
+                                            conn_shutdown.clone(),
+                                        );
+                                        streams.lock().await.push(handle);
+                                    }
+                                    if let Some(events) = outcome.events {
+                                        let handle = spawn_event_stream(
+                                            k,
+                                            events,
                                             tx_reply,
                                             conn_shutdown,
                                         );

@@ -9,8 +9,8 @@ pub mod rpc;
 pub mod wire;
 
 pub use rpc::{
-    FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply, SpawnProcRequest,
-    TerminalAttached, TerminalStreamEvent,
+    EventSubscription, FileSlice, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView,
+    RpcCall, RpcReply, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
 };
 pub use wire::{
     MAX_FRAME_BYTES, PROTOCOL_ALPN, PROTOCOL_VERSION, WireError, WireFrame, decode_frame,

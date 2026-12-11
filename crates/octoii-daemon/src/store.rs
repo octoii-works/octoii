@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
-use octoii_core::{ActorId, GrantId, RevocationTable, Session, SessionId};
+use octoii_core::{ActorId, AskId, AskRecord, GrantId, RevocationTable, Session, SessionId};
 use octoii_runtime::node::{ensure_private_dir, write_private_file};
 use octoii_storage::codec::{RecordSchema, families};
 use octoii_storage::{
@@ -30,8 +30,10 @@ use zeroize::Zeroizing;
 const SESSION_SCHEMA: RecordSchema<Session> = RecordSchema::for_family(families::SESSION);
 const REVOCATION_SCHEMA: RecordSchema<RevocationSnapshot> =
     RecordSchema::for_family(families::ROSTER_REVOCATION);
+const ASK_SCHEMA: RecordSchema<AskRecord> = RecordSchema::for_family(families::APPROVAL_REQUEST);
 
 const SESSIONS_DIR: &str = "sessions";
+const ASKS_DIR: &str = "asks";
 const REVOCATIONS_FILE: &str = "revocations.o1";
 
 const CATALOG_SESSIONS_PREFIX: &[u8] = b"v1/sessions/";
@@ -494,6 +496,7 @@ impl KernelPersistence {
         let root = storage_dir.as_ref().to_path_buf();
         ensure_private_dir(&root)?;
         ensure_private_dir(&root.join(SESSIONS_DIR))?;
+        ensure_private_dir(&root.join(ASKS_DIR))?;
         Ok(Self { root, siphon: None })
     }
 
@@ -570,6 +573,37 @@ impl KernelPersistence {
             siphon.save_revocations(revoked_grants, revoked_actors)?;
         }
         Ok(())
+    }
+
+    pub fn load_asks(&self) -> io::Result<BTreeMap<AskId, AskRecord>> {
+        let dir = self.root.join(ASKS_DIR);
+        let mut asks = BTreeMap::new();
+        if !dir.exists() {
+            return Ok(asks);
+        }
+        for entry in fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("o1") {
+                continue;
+            }
+            let bytes = fs::read(&path)?;
+            let record = ASK_SCHEMA
+                .decode(&bytes)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            asks.insert(record.request.id, record);
+        }
+        Ok(asks)
+    }
+
+    pub fn save_ask(&self, record: &AskRecord) -> io::Result<()> {
+        let encoded = ASK_SCHEMA
+            .encode(record)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        let target = self
+            .root
+            .join(ASKS_DIR)
+            .join(format!("{}.o1", record.request.id));
+        atomic_write_private(&target, &encoded)
     }
 
     fn load_local_sessions(&self) -> io::Result<BTreeMap<SessionId, Session>> {

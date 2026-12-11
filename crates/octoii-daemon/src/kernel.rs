@@ -1,20 +1,21 @@
 //! Octoii Ring 0 Microkernel state machine and `octoii/v1` RPC dispatcher.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use octoii_core::{
-    Caps, ExitReason, KernelError, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
+    ActorId, AskId, AskRecord, AskRequest, AskStatus, BlockedKind, Caps, EventSubId, ExitReason,
+    KernelError, KernelEventKind, NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId,
     ProcInstance, PtySize, Session, SessionId, SessionStatus, SignedGrant, SizeClaimMode,
     SizeOwnerSnapshot, TerminalAttachmentId, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
-    NodeInfo, NodeMetrics, ProcStateView, ProcView, RpcCall, RpcReply, SpawnProcRequest,
-    TerminalAttached, TerminalStreamEvent,
+    EventSubscription, NodeInfo, NodeMetrics, OpenAskRequest, ProcStateView, ProcView, RpcCall,
+    RpcReply, SpawnProcRequest, TerminalAttached, TerminalStreamEvent,
 };
 use octoii_runtime::{Clock, LocalNode};
 use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint, VtModeBits};
@@ -23,18 +24,39 @@ use octoii_term::{
     ViewerId, ViewerRole,
 };
 use octoii_vault_proxy::policy::SecretBinding;
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use zeroize::Zeroizing;
 
 use crate::fs_read::read_scoped_file_slice;
 use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
-use crate::runtime::{KernelRuntime, PtyPipeline, pressure, process_control};
+use crate::runtime::{
+    KernelRuntime, PtyPipeline, SubscribedEventStream, pressure, process_control,
+};
 use crate::store::KernelPersistence;
 
-/// Result of dispatching one `RpcCall`; `TerminalAttach` also hands back a live PTY stream.
+const MAX_IDEMPOTENCY_ENTRIES: usize = 2048;
+
+/// Authenticated caller identity & session scope returned by `Microkernel::authorize`.
+struct CallerIdentity {
+    actor: ActorId,
+    allowed_sessions: Option<BTreeSet<SessionId>>,
+}
+
+/// Result of dispatching one `RpcCall`; streaming calls also attach a PTY or event stream.
 pub struct DispatchOutcome {
     pub reply: RpcReply,
     pub stream: Option<AttachedStream>,
+    pub events: Option<SubscribedEventStream>,
+}
+
+impl DispatchOutcome {
+    fn ok(reply: RpcReply) -> Self {
+        Self {
+            reply,
+            stream: None,
+            events: None,
+        }
+    }
 }
 
 /// Live PTY attachment handed to the connection transport for streaming.
@@ -112,6 +134,10 @@ struct KernelStore {
     sessions: BTreeMap<SessionId, Session>,
     procs: BTreeMap<ProcInstance, LiveProc>,
     attachments: BTreeMap<TerminalAttachmentId, AttachmentRecord>,
+    asks: BTreeMap<AskId, AskRecord>,
+    ask_open_idem: BTreeMap<String, AskId>,
+    ask_reply_idem: BTreeMap<String, AskRecord>,
+    event_subs: BTreeMap<EventSubId, watch::Sender<bool>>,
 }
 
 /// Shared microkernel instance.
@@ -126,6 +152,7 @@ pub struct Microkernel {
     pty: Arc<AsyncMutex<PtyManager>>,
     store: Arc<StdMutex<KernelStore>>,
     next_attachment_id: Arc<AtomicU64>,
+    next_event_sub_id: Arc<AtomicU64>,
     proc_events: broadcast::Sender<ProcView>,
 }
 
@@ -153,6 +180,7 @@ impl Microkernel {
         let persistence = KernelPersistence::open(node.storage_dir())?;
         let sessions = persistence.load_sessions()?;
         let revocations = persistence.load_revocations()?;
+        let asks = persistence.load_asks()?;
         let runtime = KernelRuntime::new();
         runtime.load_revocations(revocations);
         let started_ms = clock.now_ms();
@@ -169,8 +197,13 @@ impl Microkernel {
                 sessions,
                 procs: BTreeMap::new(),
                 attachments: BTreeMap::new(),
+                asks,
+                ask_open_idem: BTreeMap::new(),
+                ask_reply_idem: BTreeMap::new(),
+                event_subs: BTreeMap::new(),
             })),
             next_attachment_id: Arc::new(AtomicU64::new(1)),
+            next_event_sub_id: Arc::new(AtomicU64::new(1)),
             proc_events,
         })
     }
@@ -209,11 +242,14 @@ impl Microkernel {
         grant_chain: &[SignedGrant],
         required_caps: Caps,
         session: Option<SessionId>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<CallerIdentity, KernelError> {
         if is_local_root && grant_chain.is_empty() {
-            return Ok(());
+            return Ok(CallerIdentity {
+                actor: self.node.root_actor(),
+                allowed_sessions: None,
+            });
         }
-        self.runtime.verify_grant(
+        let claims = self.runtime.verify_grant(
             self.node.root_actor(),
             grant_chain,
             self.clock.now_ms(),
@@ -221,7 +257,18 @@ impl Microkernel {
             session,
             Some(self.node.node_id()),
         )?;
-        Ok(())
+        Ok(CallerIdentity {
+            actor: claims.subject,
+            allowed_sessions: claims.scope.sessions,
+        })
+    }
+
+    pub fn unwatch_events(&self, sub_id: EventSubId) {
+        if let Ok(mut guard) = self.store.lock()
+            && let Some(cancel_tx) = guard.event_subs.remove(&sub_id)
+        {
+            let _ = cancel_tx.send(true);
+        }
     }
 
     /// Dispatches a single `octoii/v1` RPC call.
@@ -244,6 +291,7 @@ impl Microkernel {
                         vault_proxy_addr: self.vault_proxy_addr(),
                     }),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::NodeMetrics => {
@@ -274,6 +322,7 @@ impl Microkernel {
                         cpu_io_pressure,
                     }),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::SessionCreate {
@@ -281,7 +330,7 @@ impl Microkernel {
                 fs_scope,
                 tags,
             } => {
-                self.authorize(is_local_root, grant_chain, Caps::SPAWN, None)?;
+                let caller = self.authorize(is_local_root, grant_chain, Caps::SPAWN, None)?;
                 let id = SessionId(rand::random());
                 let now = self.clock.now_ms();
                 let mut session = Session::open(id, self.node.node_id(), fs_scope, now);
@@ -300,27 +349,43 @@ impl Microkernel {
                 self.persistence
                     .save_session(&session)
                     .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
-                let mut guard = self
-                    .store
-                    .lock()
-                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-                guard.sessions.insert(id, session.clone());
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Session(session),
-                    stream: None,
-                })
+                {
+                    let mut guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    guard.sessions.insert(id, session.clone());
+                }
+                self.runtime.events().publish(
+                    now,
+                    caller.actor,
+                    Some(session.id),
+                    KernelEventKind::SessionUpdated {
+                        session_id: session.id,
+                        rev: session.rev,
+                        status: session.status,
+                    },
+                );
+                Ok(DispatchOutcome::ok(RpcReply::Session(session)))
             }
             RpcCall::SessionList => {
-                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                let caller = self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
                 let guard = self
                     .store
                     .lock()
                     .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-                let sessions = guard.sessions.values().cloned().collect();
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Sessions(sessions),
-                    stream: None,
-                })
+                let sessions = guard
+                    .sessions
+                    .values()
+                    .filter(|s| {
+                        caller
+                            .allowed_sessions
+                            .as_ref()
+                            .is_none_or(|allowed| allowed.contains(&s.id))
+                    })
+                    .cloned()
+                    .collect();
+                Ok(DispatchOutcome::ok(RpcReply::Sessions(sessions)))
             }
             RpcCall::SessionGet { session_id } => {
                 self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
@@ -336,6 +401,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Session(session),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::SessionUpdateState {
@@ -343,7 +409,8 @@ impl Microkernel {
                 expected_rev,
                 status,
             } => {
-                self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::ADMIN, Some(session_id))?;
                 let now = self.clock.now_ms();
                 let mut guard = self
                     .store
@@ -369,17 +436,25 @@ impl Microkernel {
                 self.persistence
                     .save_session(&updated)
                     .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Session(updated),
-                    stream: None,
-                })
+                self.runtime.events().publish(
+                    now,
+                    caller.actor,
+                    Some(updated.id),
+                    KernelEventKind::SessionUpdated {
+                        session_id: updated.id,
+                        rev: updated.rev,
+                        status: updated.status,
+                    },
+                );
+                Ok(DispatchOutcome::ok(RpcReply::Session(updated)))
             }
             RpcCall::SessionUpdateLayout {
                 session_id,
                 expected_rev,
                 layout,
             } => {
-                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
                 if layout.session_id != session_id {
                     return Err(KernelError::eperm("layout session_id mismatch"));
                 }
@@ -401,10 +476,17 @@ impl Microkernel {
                 self.persistence
                     .save_session(&updated)
                     .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Session(updated),
-                    stream: None,
-                })
+                self.runtime.events().publish(
+                    now,
+                    caller.actor,
+                    Some(updated.id),
+                    KernelEventKind::SessionUpdated {
+                        session_id: updated.id,
+                        rev: updated.rev,
+                        status: updated.status,
+                    },
+                );
+                Ok(DispatchOutcome::ok(RpcReply::Session(updated)))
             }
             RpcCall::SessionFsRead {
                 session_id,
@@ -431,18 +513,21 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::FileSlice(slice),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::ProcSpawn(req) => {
-                self.authorize(is_local_root, grant_chain, Caps::SPAWN, Some(req.session_id))?;
-                let view = self.spawn_proc(req).await?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Proc(view),
-                    stream: None,
-                })
+                let caller = self.authorize(
+                    is_local_root,
+                    grant_chain,
+                    Caps::SPAWN,
+                    Some(req.session_id),
+                )?;
+                let view = self.spawn_proc(req, caller.actor).await?;
+                Ok(DispatchOutcome::ok(RpcReply::Proc(view)))
             }
             RpcCall::ProcList { session_id } => {
-                self.authorize(is_local_root, grant_chain, Caps::READ, session_id)?;
+                let caller = self.authorize(is_local_root, grant_chain, Caps::READ, session_id)?;
                 let guard = self
                     .store
                     .lock()
@@ -450,13 +535,16 @@ impl Microkernel {
                 let procs = guard
                     .procs
                     .values()
-                    .filter(|p| session_id.is_none_or(|sid| p.view.session_id == sid))
+                    .filter(|p| {
+                        session_id.is_none_or(|sid| p.view.session_id == sid)
+                            && caller
+                                .allowed_sessions
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(&p.view.session_id))
+                    })
                     .map(|p| p.view.clone())
                     .collect();
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Procs(procs),
-                    stream: None,
-                })
+                Ok(DispatchOutcome::ok(RpcReply::Procs(procs)))
             }
             RpcCall::ProcGet { target } => {
                 let session_id = self.proc_session(target)?;
@@ -473,6 +561,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Proc(view),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::ProcStop { target, cascade } => {
@@ -482,25 +571,22 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Stopped(stopped),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::ProcPause { target } => {
                 let session_id = self.proc_session(target)?;
-                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
-                self.pause_or_resume_proc(target, true)?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Ack,
-                    stream: None,
-                })
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                self.pause_or_resume_proc(target, true, caller.actor)?;
+                Ok(DispatchOutcome::ok(RpcReply::Ack))
             }
             RpcCall::ProcResume { target } => {
                 let session_id = self.proc_session(target)?;
-                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
-                self.pause_or_resume_proc(target, false)?;
-                Ok(DispatchOutcome {
-                    reply: RpcReply::Ack,
-                    stream: None,
-                })
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                self.pause_or_resume_proc(target, false, caller.actor)?;
+                Ok(DispatchOutcome::ok(RpcReply::Ack))
             }
             RpcCall::ProcWait {
                 waiter,
@@ -512,6 +598,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Proc(view),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::TerminalAttach {
@@ -537,6 +624,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::TerminalInput {
@@ -574,6 +662,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::TerminalClaimSize {
@@ -595,6 +684,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::SizeOwner(snapshot),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::TerminalReleaseSize {
@@ -620,6 +710,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::SizeOwner(snapshot),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::TerminalHistory {
@@ -643,6 +734,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::History(history),
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::GrantRevoke { grant_id } => {
@@ -655,6 +747,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::ActorRevoke { actor } => {
@@ -667,6 +760,7 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::VaultBindSecret {
@@ -693,20 +787,217 @@ impl Microkernel {
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
+                    events: None,
                 })
             }
             RpcCall::VaultRevokeCaller { caller_token } => {
                 self.authorize(is_local_root, grant_chain, Caps::VAULT, None)?;
                 self.runtime.secret_vault().revoke_caller(&caller_token);
+                Ok(DispatchOutcome::ok(RpcReply::Ack))
+            }
+            RpcCall::EventsWatch {
+                after_seq,
+                session_id,
+            } => {
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::READ, session_id)?;
+                let sub_id =
+                    EventSubId(self.next_event_sub_id.fetch_add(1, Ordering::Relaxed));
+                let (latest_seq, stream, cancel_tx) = self.runtime.events().subscribe(
+                    sub_id,
+                    after_seq,
+                    session_id,
+                    caller.allowed_sessions,
+                );
+                {
+                    let mut guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    guard.event_subs.insert(sub_id, cancel_tx);
+                }
                 Ok(DispatchOutcome {
-                    reply: RpcReply::Ack,
+                    reply: RpcReply::EventSubscribed(EventSubscription { sub_id, latest_seq }),
                     stream: None,
+                    events: Some(stream),
                 })
+            }
+            RpcCall::EventsUnwatch { sub_id } => {
+                self.authorize(is_local_root, grant_chain, Caps::READ, None)?;
+                self.unwatch_events(sub_id);
+                Ok(DispatchOutcome::ok(RpcReply::Ack))
+            }
+            RpcCall::AskRequest(req) => {
+                let caller = self.authorize(
+                    is_local_root,
+                    grant_chain,
+                    Caps::SEND,
+                    Some(req.session_id),
+                )?;
+                let record = self.open_ask(req, caller.actor)?;
+                Ok(DispatchOutcome::ok(RpcReply::Ask(record)))
+            }
+            RpcCall::AskReply {
+                id,
+                digest,
+                answer,
+                idempotency_key,
+            } => {
+                let session_id = {
+                    let guard = self
+                        .store
+                        .lock()
+                        .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                    guard
+                        .asks
+                        .get(&id)
+                        .map(|a| a.request.session_id)
+                        .ok_or_else(|| KernelError::enoent(format!("ask {id} not found")))?
+                };
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::APPROVE, Some(session_id))?;
+                let record = self.reply_ask(id, caller.actor, digest, answer, idempotency_key)?;
+                Ok(DispatchOutcome::ok(RpcReply::Ask(record)))
+            }
+            RpcCall::AskList {
+                session_id,
+                pending_only,
+            } => {
+                let caller =
+                    self.authorize(is_local_root, grant_chain, Caps::READ, session_id)?;
+                let guard = self
+                    .store
+                    .lock()
+                    .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+                let asks = guard
+                    .asks
+                    .values()
+                    .filter(|a| {
+                        session_id.is_none_or(|sid| a.request.session_id == sid)
+                            && caller
+                                .allowed_sessions
+                                .as_ref()
+                                .is_none_or(|allowed| allowed.contains(&a.request.session_id))
+                            && (!pending_only || a.status == AskStatus::Pending)
+                    })
+                    .cloned()
+                    .collect();
+                Ok(DispatchOutcome::ok(RpcReply::Asks(asks)))
             }
         }
     }
 
-    async fn spawn_proc(&self, req: SpawnProcRequest) -> Result<ProcView, KernelError> {
+    fn open_ask(
+        &self,
+        req: OpenAskRequest,
+        actor: ActorId,
+    ) -> Result<AskRecord, KernelError> {
+        let now = self.clock.now_ms();
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        if let Some(key) = req.idempotency_key.as_deref()
+            && let Some(existing_id) = guard.ask_open_idem.get(key)
+            && let Some(existing) = guard.asks.get(existing_id)
+        {
+            return Ok(existing.clone());
+        }
+        let session = guard.sessions.get(&req.session_id).ok_or_else(|| {
+            KernelError::enoent(format!("session {} not found", req.session_id))
+        })?;
+        if session.status == SessionStatus::Deleted {
+            return Err(KernelError::eperm("cannot open ask inside deleted session"));
+        }
+        let id = AskId(rand::random());
+        let record = AskRecord::open(AskRequest {
+            id,
+            session_id: req.session_id,
+            proc: req.proc,
+            kind: req.kind,
+            summary: req.summary,
+            choices: req.choices,
+            digest: req.digest,
+            allowed_approvers: req.allowed_approvers,
+            created_ms: now,
+        })?;
+        self.persistence
+            .save_ask(&record)
+            .map_err(|e| KernelError::einternal(format!("persist ask failed: {e}")))?;
+        if let Some(key) = req.idempotency_key {
+            if guard.ask_open_idem.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                guard.ask_open_idem.clear();
+            }
+            guard.ask_open_idem.insert(key, id);
+        }
+        guard.asks.insert(id, record.clone());
+        drop(guard);
+
+        self.runtime.events().publish(
+            now,
+            actor,
+            Some(record.request.session_id),
+            KernelEventKind::AskOpened {
+                ask: record.request.clone(),
+            },
+        );
+        Ok(record)
+    }
+
+    fn reply_ask(
+        &self,
+        id: AskId,
+        approver: ActorId,
+        digest: [u8; 32],
+        answer: String,
+        idempotency_key: Option<String>,
+    ) -> Result<AskRecord, KernelError> {
+        let now = self.clock.now_ms();
+        let mut guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        if let Some(key) = idempotency_key.as_deref()
+            && let Some(cached) = guard.ask_reply_idem.get(key)
+        {
+            return Ok(cached.clone());
+        }
+        let record = guard
+            .asks
+            .get_mut(&id)
+            .ok_or_else(|| KernelError::enoent(format!("ask {id} not found")))?;
+        record.apply_reply(approver, digest, answer, now)?;
+        let updated = record.clone();
+        self.persistence
+            .save_ask(&updated)
+            .map_err(|e| KernelError::einternal(format!("persist ask reply failed: {e}")))?;
+        if let Some(key) = idempotency_key {
+            if guard.ask_reply_idem.len() >= MAX_IDEMPOTENCY_ENTRIES {
+                guard.ask_reply_idem.clear();
+            }
+            guard.ask_reply_idem.insert(key, updated.clone());
+        }
+        drop(guard);
+
+        self.runtime.events().publish(
+            now,
+            approver,
+            Some(updated.request.session_id),
+            KernelEventKind::AskReplied {
+                id,
+                session_id: updated.request.session_id,
+                status: updated.status,
+                approver,
+            },
+        );
+        Ok(updated)
+    }
+
+    async fn spawn_proc(
+        &self,
+        req: SpawnProcRequest,
+        actor: ActorId,
+    ) -> Result<ProcView, KernelError> {
         if !req.size.is_valid() {
             return Err(KernelError::einternal("invalid PTY dimensions"));
         }
@@ -824,6 +1115,16 @@ impl Microkernel {
             );
         }
         let _ = self.proc_events.send(view.clone());
+        self.runtime.events().publish(
+            now,
+            actor,
+            Some(view.session_id),
+            KernelEventKind::ProcStarted {
+                instance,
+                session_id: view.session_id,
+                program: view.program.clone(),
+            },
+        );
         self.spawn_exit_watcher(instance, handle, events);
         Ok(view)
     }
@@ -889,6 +1190,17 @@ impl Microkernel {
             snapshot
         };
         self.runtime.remove_proc(instance.proc_id);
+        self.runtime.events().publish(
+            now,
+            self.node.root_actor(),
+            Some(updated.session_id),
+            KernelEventKind::ProcExited {
+                instance,
+                session_id: updated.session_id,
+                code,
+                reason,
+            },
+        );
         let _ = self.proc_events.send(updated);
         if !to_cascade.is_empty() {
             let kernel = self.clone();
@@ -956,7 +1268,9 @@ impl Microkernel {
         &self,
         target: ProcInstance,
         pause: bool,
+        actor: ActorId,
     ) -> Result<(), KernelError> {
+        let now = self.clock.now_ms();
         let mut guard = self
             .store
             .lock()
@@ -972,14 +1286,35 @@ impl Microkernel {
             .view
             .pgid
             .ok_or_else(|| KernelError::einternal("proc has no valid pgid"))?;
-        if pause {
+        let activity = if pause {
             process_control::pause_process_group(pgid)?;
             live.view.state = ProcStateView::Paused;
+            let act = ProcActivity::Blocked {
+                kind: BlockedKind::ResourcePaused,
+                summary: "paused by caller".to_string(),
+            };
+            live.view.activity = act.clone();
+            act
         } else {
             process_control::resume_process_group(pgid)?;
             live.view.state = ProcStateView::Running;
-        }
-        let _ = self.proc_events.send(live.view.clone());
+            live.view.activity = ProcActivity::Idle;
+            ProcActivity::Idle
+        };
+        let session_id = live.view.session_id;
+        let snapshot = live.view.clone();
+        drop(guard);
+        self.runtime.events().publish(
+            now,
+            actor,
+            Some(session_id),
+            KernelEventKind::ProcActivity {
+                instance: target,
+                session_id,
+                activity,
+            },
+        );
+        let _ = self.proc_events.send(snapshot);
         Ok(())
     }
 
@@ -1142,6 +1477,7 @@ impl Microkernel {
                 pty_stream,
                 pipeline,
             }),
+            events: None,
         })
     }
 

@@ -7,6 +7,7 @@
 //! - Native Unix `proc.pause` / `proc.resume` and host pressure probe
 //! - Loopback `vault.proxy` server bridge (`octoii-vault-proxy`)
 
+pub mod event_bus;
 pub mod osc_pipe;
 pub mod pressure;
 pub mod process_control;
@@ -29,6 +30,7 @@ use octoii_vault_proxy::server::{
 };
 use zeroize::Zeroizing;
 
+pub use self::event_bus::{EventBus, SubscribedEventStream};
 use self::osc_pipe::{ProcessedPtyChunk, PtyOscSession};
 
 /// RAII lease removing `waiter` from the Ring 0 `WaitGraph` when a wait settles or cancels.
@@ -131,11 +133,16 @@ pub struct KernelRuntime {
     revocations: Arc<RwLock<RevocationTable>>,
     pty_pipelines: Arc<Mutex<BTreeMap<ProcId, Arc<Mutex<PtyPipeline>>>>>,
     vault: Arc<DaemonSecretVault>,
+    events: EventBus,
 }
 
 impl KernelRuntime {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn events(&self) -> &EventBus {
+        &self.events
     }
 
     pub fn secret_vault(&self) -> Arc<DaemonSecretVault> {

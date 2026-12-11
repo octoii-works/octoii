@@ -2,8 +2,9 @@
 
 use octoii_client::ClientError;
 use octoii_core::{
-    ExitReason, PressureLevel, ProcId, Session, SessionId, SessionStatus, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalRole,
+    ActorId, AskId, AskKind, AskRecord, AskStatus, ExitReason, KernelEvent, KernelEventKind,
+    PressureLevel, ProcId, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
+    TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
 use octoii_protocol::{FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, TerminalStreamEvent};
@@ -301,6 +302,132 @@ impl TryFrom<HistoryPage> for FfiHistoryPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAskKind {
+    Confirm,
+    Text,
+    Secret,
+}
+
+impl From<AskKind> for FfiAskKind {
+    fn from(kind: AskKind) -> Self {
+        match kind {
+            AskKind::Confirm => Self::Confirm,
+            AskKind::Text => Self::Text,
+            AskKind::Secret => Self::Secret,
+        }
+    }
+}
+
+impl From<FfiAskKind> for AskKind {
+    fn from(kind: FfiAskKind) -> Self {
+        match kind {
+            FfiAskKind::Confirm => Self::Confirm,
+            FfiAskKind::Text => Self::Text,
+            FfiAskKind::Secret => Self::Secret,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiAskStatus {
+    Pending,
+    Replied,
+    Cancelled,
+}
+
+impl From<AskStatus> for FfiAskStatus {
+    fn from(status: AskStatus) -> Self {
+        match status {
+            AskStatus::Pending => Self::Pending,
+            AskStatus::Replied => Self::Replied,
+            AskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+impl From<FfiAskStatus> for AskStatus {
+    fn from(status: FfiAskStatus) -> Self {
+        match status {
+            FfiAskStatus::Pending => Self::Pending,
+            FfiAskStatus::Replied => Self::Replied,
+            FfiAskStatus::Cancelled => Self::Cancelled,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiAskRecord {
+    pub id_hex: String,
+    pub session_id_hex: String,
+    pub proc_id_hex: Option<String>,
+    pub proc_gen: Option<u64>,
+    pub kind: FfiAskKind,
+    pub summary: String,
+    pub choices: Vec<String>,
+    pub digest_hex: String,
+    pub allowed_approvers_hex: Vec<String>,
+    pub status: FfiAskStatus,
+    pub approver_hex: Option<String>,
+    pub answer: Option<String>,
+    pub created_ms: u64,
+    pub replied_ms: Option<u64>,
+}
+
+impl From<AskRecord> for FfiAskRecord {
+    fn from(r: AskRecord) -> Self {
+        Self {
+            id_hex: hex::encode(r.request.id.0),
+            session_id_hex: hex::encode(r.request.session_id.0),
+            proc_id_hex: r.request.proc.map(|p| hex::encode(p.proc_id.0)),
+            proc_gen: r.request.proc.map(|p| p.instance_gen),
+            kind: r.request.kind.into(),
+            summary: r.request.summary,
+            choices: r.request.choices,
+            digest_hex: hex::encode(r.request.digest),
+            allowed_approvers_hex: r
+                .request
+                .allowed_approvers
+                .into_iter()
+                .map(|a| hex::encode(a.0))
+                .collect(),
+            status: r.status.into(),
+            approver_hex: r
+                .resolution
+                .as_ref()
+                .map(|res| hex::encode(res.approver.0)),
+            answer: r.resolution.as_ref().and_then(|res| res.answer.clone()),
+            created_ms: r.request.created_ms,
+            replied_ms: r.resolution.as_ref().map(|res| res.replied_ms),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiKernelEvent {
+    pub seq: u64,
+    pub timestamp_ms: u64,
+    pub actor_hex: String,
+    pub session_id_hex: Option<String>,
+    pub kind: String,
+    pub payload_json: String,
+}
+
+impl From<KernelEvent> for FfiKernelEvent {
+    fn from(event: KernelEvent) -> Self {
+        let kind = kernel_event_kind_str(&event.kind).to_string();
+        let payload_json = serde_json::to_string(&event.kind).unwrap_or_else(|_| "{}".to_string());
+        Self {
+            seq: event.seq,
+            timestamp_ms: event.timestamp_ms,
+            actor_hex: hex::encode(event.actor.0),
+            session_id_hex: event.session_id.map(|sid| hex::encode(sid.0)),
+            kind,
+            payload_json,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiTerminalEvent {
     Output { bytes: Vec<u8> },
@@ -334,24 +461,53 @@ pub(crate) fn convert_terminal_event(event: TerminalStreamEvent) -> Result<FfiTe
 }
 
 pub(crate) fn parse_session_id_hex(raw: &str) -> Result<SessionId, FfiError> {
-    parse_id_16(raw, "session_id_hex").map(SessionId)
+    parse_hex_bytes::<16>(raw, "session_id_hex").map(SessionId)
 }
 
 pub(crate) fn parse_proc_id_hex(raw: &str) -> Result<ProcId, FfiError> {
-    parse_id_16(raw, "proc_id_hex").map(ProcId)
+    parse_hex_bytes::<16>(raw, "proc_id_hex").map(ProcId)
 }
 
-fn parse_id_16(raw: &str, field: &str) -> Result<[u8; 16], FfiError> {
-    if raw.len() != 32 {
+pub(crate) fn parse_ask_id_hex(raw: &str) -> Result<AskId, FfiError> {
+    parse_hex_bytes::<16>(raw, "ask_id_hex").map(AskId)
+}
+
+pub(crate) fn parse_digest_hex(raw: &str) -> Result<[u8; 32], FfiError> {
+    parse_hex_bytes::<32>(raw, "digest_hex")
+}
+
+pub(crate) fn parse_actor_id_hex(raw: &str) -> Result<ActorId, FfiError> {
+    parse_hex_bytes::<32>(raw, "actor_id_hex").map(ActorId)
+}
+
+fn parse_hex_bytes<const N: usize>(raw: &str, field: &str) -> Result<[u8; N], FfiError> {
+    let expected_chars = N * 2;
+    if raw.len() != expected_chars {
         return Err(FfiError::InvalidArgument(format!(
-            "{field} must be 32 hex characters, got {}",
+            "{field} must be {expected_chars} hex characters, got {}",
             raw.len()
         )));
     }
-    let mut out = [0u8; 16];
+    let mut out = [0u8; N];
     hex::decode_to_slice(raw, &mut out)
         .map_err(|e| FfiError::InvalidArgument(format!("invalid {field}: {e}")))?;
     Ok(out)
+}
+
+fn kernel_event_kind_str(kind: &KernelEventKind) -> &'static str {
+    match kind {
+        KernelEventKind::SessionUpdated { .. } => "session_updated",
+        KernelEventKind::ProcStarted { .. } => "proc_started",
+        KernelEventKind::ProcActivity { .. } => "proc_activity",
+        KernelEventKind::ProcResumeUpdated { .. } => "proc_resume_updated",
+        KernelEventKind::ProcExited { .. } => "proc_exited",
+        KernelEventKind::QueueEnqueued { .. } => "queue_enqueued",
+        KernelEventKind::QueueDelivered { .. } => "queue_delivered",
+        KernelEventKind::AskOpened { .. } => "ask_opened",
+        KernelEventKind::AskReplied { .. } => "ask_replied",
+        KernelEventKind::ArtifactStored { .. } => "artifact_stored",
+        KernelEventKind::NodePressure { .. } => "node_pressure",
+    }
 }
 
 fn pressure_to_str(level: PressureLevel) -> &'static str {

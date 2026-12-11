@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use octoii_core::{
-    AccessMode, ActorId, ExitReason, FsScope, GrantId, NodeId, ParentExitPolicy, PressureLevel,
-    ProcActivity, ProcId, ProcInstance, PtySize, Session, SessionId, SessionStatus, SizeClaimMode,
-    SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey, TerminalRole,
+    AccessMode, ActorId, AskId, AskKind, AskRecord, EventSubId, ExitReason, FsScope, GrantId,
+    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, PtySize, Session,
+    SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot, TerminalAttachmentId, TerminalKey,
+    TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -128,7 +129,27 @@ pub enum TerminalStreamEvent {
     },
 }
 
-/// Unified Ring 0 `octoii/v1` RPC calls.
+/// Subscription acknowledgement returned by `events.watch`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EventSubscription {
+    pub sub_id: EventSubId,
+    pub latest_seq: u64,
+}
+
+/// Request envelope for `ask.request`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct OpenAskRequest {
+    pub session_id: SessionId,
+    pub proc: Option<ProcInstance>,
+    pub kind: AskKind,
+    pub summary: String,
+    pub choices: Vec<String>,
+    pub digest: [u8; 32],
+    pub allowed_approvers: Vec<ActorId>,
+    pub idempotency_key: Option<String>,
+}
+
+/// Unified `octoii/v1` RPC calls.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RpcCall {
     // --- Node ---
@@ -235,6 +256,28 @@ pub enum RpcCall {
     VaultRevokeCaller {
         caller_token: String,
     },
+
+    // --- Event Bus & Human-in-the-Loop Ask ---
+    EventsWatch {
+        /// Replay events strictly newer than `after_seq` (0 = replay retained log from start).
+        after_seq: u64,
+        /// Optional session filter.
+        session_id: Option<SessionId>,
+    },
+    EventsUnwatch {
+        sub_id: EventSubId,
+    },
+    AskRequest(OpenAskRequest),
+    AskReply {
+        id: AskId,
+        digest: [u8; 32],
+        answer: String,
+        idempotency_key: Option<String>,
+    },
+    AskList {
+        session_id: Option<SessionId>,
+        pending_only: bool,
+    },
 }
 
 /// Typed `octoii/v1` RPC replies.
@@ -252,4 +295,7 @@ pub enum RpcReply {
     Attached(TerminalAttached),
     SizeOwner(SizeOwnerSnapshot),
     History(HistoryPage),
+    EventSubscribed(EventSubscription),
+    Ask(AskRecord),
+    Asks(Vec<AskRecord>),
 }

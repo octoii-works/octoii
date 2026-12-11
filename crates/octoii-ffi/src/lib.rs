@@ -8,20 +8,23 @@ use std::sync::Arc;
 
 use octoii_client::OctoiiClient;
 use octoii_core::{
-    AccessMode, FsScope, MountMode, ParentExitPolicy, ProcInstance, PtySize, SessionId,
-    SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
+    AccessMode, EventSubId, FsScope, KernelEvent, MountMode, ParentExitPolicy, ProcInstance,
+    PtySize, SessionId, SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
 };
 use octoii_layout::SessionLayout;
-use octoii_protocol::{SpawnProcRequest, TerminalStreamEvent};
+use octoii_protocol::{OpenAskRequest, SpawnProcRequest, TerminalStreamEvent};
 use octoii_tunnel::{Keypair, PeerAddr, Tunnel};
 use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
-    FfiError, FfiFileSlice, FfiHistoryPage, FfiNodeInfo, FfiNodeMetrics, FfiProc, FfiSession,
-    FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole,
-    FfiViewportCheckpoint,
+    FfiAskKind, FfiAskRecord, FfiAskStatus, FfiError, FfiFileSlice, FfiHistoryPage,
+    FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics, FfiProc, FfiSession, FfiSessionStatus,
+    FfiSizeClaimMode, FfiSizeOwner, FfiTerminalEvent, FfiTerminalRole, FfiViewportCheckpoint,
 };
-use dto::{convert_terminal_event, parse_proc_id_hex, parse_session_id_hex};
+use dto::{
+    convert_terminal_event, parse_actor_id_hex, parse_ask_id_hex, parse_digest_hex,
+    parse_proc_id_hex, parse_session_id_hex,
+};
 
 uniffi::setup_scaffolding!();
 
@@ -83,6 +86,24 @@ impl OctoiiClientFfi {
                 Err(err.into())
             }
         }
+    }
+
+    pub async fn watch_events(
+        &self,
+        after_seq: u64,
+        session_id_hex: Option<String>,
+    ) -> Result<Arc<OctoiiEventStreamFfi>, FfiError> {
+        let session_id = session_id_hex
+            .as_deref()
+            .map(parse_session_id_hex)
+            .transpose()?;
+        let (sub, rx) = self.client.events_watch(after_seq, session_id).await?;
+        Ok(Arc::new(OctoiiEventStreamFfi {
+            client: self.client.clone(),
+            sub_id: sub.sub_id,
+            latest_seq: sub.latest_seq,
+            rx: Mutex::new(rx),
+        }))
     }
 
     pub async fn close(&self) {
@@ -147,6 +168,19 @@ impl OctoiiNodeFfi {
             client: self.client.clone(),
             session_id,
         }))
+    }
+
+    pub async fn list_asks(
+        &self,
+        session_id_hex: Option<String>,
+        pending_only: bool,
+    ) -> Result<Vec<FfiAskRecord>, FfiError> {
+        let session_id = session_id_hex
+            .as_deref()
+            .map(parse_session_id_hex)
+            .transpose()?;
+        let asks = self.client.ask_list(session_id, pending_only).await?;
+        Ok(asks.into_iter().map(FfiAskRecord::from).collect())
     }
 }
 
@@ -291,6 +325,52 @@ impl OctoiiSessionFfi {
         Ok(())
     }
 
+    pub async fn open_ask(
+        &self,
+        kind: FfiAskKind,
+        summary: String,
+        choices: Vec<String>,
+        digest_hex: String,
+        allowed_approvers_hex: Vec<String>,
+        idempotency_key: Option<String>,
+    ) -> Result<FfiAskRecord, FfiError> {
+        let digest = parse_digest_hex(&digest_hex)?;
+        let allowed_approvers = allowed_approvers_hex
+            .iter()
+            .map(|raw| parse_actor_id_hex(raw))
+            .collect::<Result<Vec<_>, _>>()?;
+        let record = self
+            .client
+            .ask_request(OpenAskRequest {
+                session_id: self.session_id,
+                proc: None,
+                kind: kind.into(),
+                summary,
+                choices,
+                digest,
+                allowed_approvers,
+                idempotency_key,
+            })
+            .await?;
+        Ok(FfiAskRecord::from(record))
+    }
+
+    pub async fn reply_ask(
+        &self,
+        ask_id_hex: String,
+        digest_hex: String,
+        answer: String,
+        idempotency_key: Option<String>,
+    ) -> Result<FfiAskRecord, FfiError> {
+        let id = parse_ask_id_hex(&ask_id_hex)?;
+        let digest = parse_digest_hex(&digest_hex)?;
+        let record = self
+            .client
+            .ask_reply(id, digest, answer, idempotency_key)
+            .await?;
+        Ok(FfiAskRecord::from(record))
+    }
+
     pub async fn attach_terminal(
         &self,
         proc_id_hex: String,
@@ -432,6 +512,39 @@ impl OctoiiTerminalFfi {
         self.client
             .terminal_detach(self.target, self.attachment_id)
             .await?;
+        Ok(())
+    }
+}
+
+/// Lightweight FFI event stream handle backed by `events.watch`.
+#[derive(uniffi::Object)]
+pub struct OctoiiEventStreamFfi {
+    client: OctoiiClient,
+    sub_id: EventSubId,
+    latest_seq: u64,
+    rx: Mutex<mpsc::UnboundedReceiver<KernelEvent>>,
+}
+
+#[uniffi::export]
+impl OctoiiEventStreamFfi {
+    pub fn sub_id(&self) -> u64 {
+        self.sub_id.0
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.latest_seq
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl OctoiiEventStreamFfi {
+    pub async fn next_event(&self) -> Option<FfiKernelEvent> {
+        let mut rx = self.rx.lock().await;
+        rx.recv().await.map(FfiKernelEvent::from)
+    }
+
+    pub async fn unwatch(&self) -> Result<(), FfiError> {
+        self.client.events_unwatch(self.sub_id).await?;
         Ok(())
     }
 }
@@ -747,5 +860,235 @@ mod tests {
         )
         .await;
         assert!(matches!(err_grants, Err(FfiError::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn ask_and_event_hex_parsers_and_dto_conversions() {
+        use octoii_core::{
+            ActorId, AskId, AskKind, AskRecord, AskRequest, AskStatus, KernelEvent,
+            KernelEventKind,
+        };
+
+        let ask_id_raw = [0xcd; 16];
+        let digest_raw = [0xef; 32];
+        let actor_raw = [0x12; 32];
+
+        assert_eq!(parse_ask_id_hex(&"cd".repeat(16)).unwrap(), AskId(ask_id_raw));
+        assert_eq!(parse_digest_hex(&"ef".repeat(32)).unwrap(), digest_raw);
+        assert_eq!(
+            parse_actor_id_hex(&"12".repeat(32)).unwrap(),
+            ActorId(actor_raw)
+        );
+
+        assert!(matches!(
+            parse_ask_id_hex("abcd"),
+            Err(FfiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_digest_hex(&"ef".repeat(16)),
+            Err(FfiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_digest_hex(&"zz".repeat(32)),
+            Err(FfiError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_actor_id_hex("not-hex"),
+            Err(FfiError::InvalidArgument(_))
+        ));
+
+        let sid = SessionId([0x22; 16]);
+        let pid = ProcInstance {
+            proc_id: ProcId([0x33; 16]),
+            instance_gen: 4,
+        };
+        let mut confirm_record = AskRecord::open(AskRequest {
+            id: AskId(ask_id_raw),
+            session_id: sid,
+            proc: Some(pid),
+            kind: AskKind::Confirm,
+            summary: "Deploy release?".to_string(),
+            choices: vec!["allow".to_string(), "deny".to_string()],
+            digest: digest_raw,
+            allowed_approvers: vec![ActorId(actor_raw)],
+            created_ms: 1_000,
+        })
+        .unwrap();
+        confirm_record
+            .apply_reply(ActorId(actor_raw), digest_raw, "allow".to_string(), 2_000)
+            .unwrap();
+
+        let ffi_confirm = FfiAskRecord::from(confirm_record);
+        assert_eq!(ffi_confirm.id_hex, "cd".repeat(16));
+        assert_eq!(ffi_confirm.session_id_hex, "22".repeat(16));
+        assert_eq!(ffi_confirm.proc_id_hex.as_deref(), Some("33".repeat(16).as_str()));
+        assert_eq!(ffi_confirm.proc_gen, Some(4));
+        assert_eq!(ffi_confirm.kind, FfiAskKind::Confirm);
+        assert_eq!(ffi_confirm.digest_hex, "ef".repeat(32));
+        assert_eq!(ffi_confirm.allowed_approvers_hex, vec!["12".repeat(32)]);
+        assert_eq!(ffi_confirm.status, FfiAskStatus::Replied);
+        assert_eq!(ffi_confirm.approver_hex.as_deref(), Some("12".repeat(32).as_str()));
+        assert_eq!(ffi_confirm.answer.as_deref(), Some("allow"));
+        assert_eq!(ffi_confirm.created_ms, 1_000);
+        assert_eq!(ffi_confirm.replied_ms, Some(2_000));
+
+        let mut secret_record = AskRecord::open(AskRequest {
+            id: AskId([0xaa; 16]),
+            session_id: sid,
+            proc: None,
+            kind: AskKind::Secret,
+            summary: "Token".to_string(),
+            choices: vec![],
+            digest: digest_raw,
+            allowed_approvers: vec![],
+            created_ms: 3_000,
+        })
+        .unwrap();
+        secret_record
+            .apply_reply(
+                ActorId(actor_raw),
+                digest_raw,
+                "top-secret".to_string(),
+                3_500,
+            )
+            .unwrap();
+        let ffi_secret = FfiAskRecord::from(secret_record);
+        assert_eq!(ffi_secret.kind, FfiAskKind::Secret);
+        assert_eq!(ffi_secret.status, FfiAskStatus::Replied);
+        assert_eq!(ffi_secret.answer, None);
+
+        let kinds = [
+            (
+                "session_updated",
+                Some(sid),
+                KernelEventKind::SessionUpdated {
+                    session_id: sid,
+                    rev: 2,
+                    status: SessionStatus::Active,
+                },
+            ),
+            (
+                "proc_started",
+                Some(sid),
+                KernelEventKind::ProcStarted {
+                    instance: pid,
+                    session_id: sid,
+                    program: "zsh".to_string(),
+                },
+            ),
+            (
+                "proc_activity",
+                Some(sid),
+                KernelEventKind::ProcActivity {
+                    instance: pid,
+                    session_id: sid,
+                    activity: ProcActivity::Working { progress: Some(50) },
+                },
+            ),
+            (
+                "proc_resume_updated",
+                Some(sid),
+                KernelEventKind::ProcResumeUpdated {
+                    instance: pid,
+                    session_id: sid,
+                    tool: "codex".to_string(),
+                    resume_id: "res-1".to_string(),
+                },
+            ),
+            (
+                "proc_exited",
+                Some(sid),
+                KernelEventKind::ProcExited {
+                    instance: pid,
+                    session_id: sid,
+                    code: Some(0),
+                    reason: ExitReason::Code(0),
+                },
+            ),
+            (
+                "queue_enqueued",
+                Some(sid),
+                KernelEventKind::QueueEnqueued {
+                    session_id: sid,
+                    target: Some(pid),
+                    item_id: [0x01; 16],
+                },
+            ),
+            (
+                "queue_delivered",
+                Some(sid),
+                KernelEventKind::QueueDelivered {
+                    session_id: sid,
+                    target: pid,
+                    item_id: [0x01; 16],
+                },
+            ),
+            (
+                "ask_opened",
+                Some(sid),
+                KernelEventKind::AskOpened {
+                    ask: AskRequest {
+                        id: AskId(ask_id_raw),
+                        session_id: sid,
+                        proc: None,
+                        kind: AskKind::Text,
+                        summary: "Reason?".to_string(),
+                        choices: vec![],
+                        digest: digest_raw,
+                        allowed_approvers: vec![],
+                        created_ms: 4_000,
+                    },
+                },
+            ),
+            (
+                "ask_replied",
+                Some(sid),
+                KernelEventKind::AskReplied {
+                    id: AskId(ask_id_raw),
+                    session_id: sid,
+                    status: AskStatus::Replied,
+                    approver: ActorId(actor_raw),
+                },
+            ),
+            (
+                "artifact_stored",
+                Some(sid),
+                KernelEventKind::ArtifactStored {
+                    session_id: sid,
+                    hash_hex: "ab".repeat(32),
+                    size_bytes: 64,
+                    mime: "text/plain".to_string(),
+                },
+            ),
+            (
+                "node_pressure",
+                None,
+                KernelEventKind::NodePressure {
+                    disk: PressureLevel::Normal,
+                    memory: PressureLevel::Elevated,
+                    cpu_io: PressureLevel::Critical,
+                },
+            ),
+        ];
+
+        for (idx, (expected_kind, expected_sid, kind)) in kinds.into_iter().enumerate() {
+            let expected_json = serde_json::to_string(&kind).unwrap();
+            let ev = KernelEvent {
+                seq: idx as u64 + 1,
+                timestamp_ms: 5_000 + idx as u64,
+                actor: ActorId(actor_raw),
+                session_id: expected_sid,
+                kind,
+            };
+            let ffi_ev = FfiKernelEvent::from(ev);
+            assert_eq!(ffi_ev.seq, idx as u64 + 1);
+            assert_eq!(ffi_ev.actor_hex, "12".repeat(32));
+            assert_eq!(
+                ffi_ev.session_id_hex,
+                expected_sid.map(|s| hex::encode(s.0))
+            );
+            assert_eq!(ffi_ev.kind, expected_kind);
+            assert_eq!(ffi_ev.payload_json, expected_json);
+        }
     }
 }

@@ -1,14 +1,20 @@
 //! End-to-end integration tests for `octoii-ffi` against real `octoii-daemon` over UDS and QUIC.
 
+use std::time::Duration;
+
 use octoii_core::{
-    AccessMode, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, KernelErrorCode, NetScope,
-    SessionId, SignedGrant,
+    AccessMode, AskKind, Caps, FsScope, GrantBudget, GrantClaims, GrantId, GrantScope,
+    KernelErrorCode, NetScope, SessionId, SignedGrant,
 };
 use octoii_daemon::Daemon;
 use octoii_daemon::kernel::Microkernel;
 use octoii_daemon::tunnel::TunnelServer;
-use octoii_ffi::{FfiError, FfiSessionStatus, OctoiiClientFfi};
+use octoii_ffi::{
+    FfiAskKind, FfiAskStatus, FfiError, FfiKernelEvent, FfiSessionStatus, OctoiiClientFfi,
+    OctoiiEventStreamFfi,
+};
 use octoii_layout::SessionLayout;
+use octoii_protocol::{OpenAskRequest, RpcCall, RpcReply};
 use octoii_runtime::{Clock, LocalNode};
 
 #[tokio::test]
@@ -165,5 +171,486 @@ async fn ffi_quic_tunnel_end_to_end_grant_auth_and_revocation() {
     }
 
     auth_client.close().await;
+    server.shutdown().await;
+}
+
+async fn recv_event_timeout(stream: &OctoiiEventStreamFfi) -> FfiKernelEvent {
+    tokio::time::timeout(Duration::from_secs(3), stream.next_event())
+        .await
+        .expect("timed out waiting for kernel event")
+        .expect("kernel event stream closed unexpectedly")
+}
+
+#[tokio::test]
+async fn ffi_uds_events_watch_cursor_replay_and_ask_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let ws = root.join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let node_dir = LocalNode::open(root.join("node")).unwrap();
+    let expected_root_actor_hex = hex::encode(node_dir.root_actor().0);
+    let daemon = Daemon::start_with_clock(node_dir, Clock::fixed(20_000))
+        .await
+        .unwrap();
+
+    let client = OctoiiClientFfi::connect_unix(daemon.socket_path().to_string_lossy().into_owned())
+        .await
+        .unwrap();
+    let node = client.node();
+
+    // Watch from cursor 0 before session/ask mutations
+    let stream = client.watch_events(0, None).await.unwrap();
+    assert!(stream.sub_id() > 0);
+    assert_eq!(stream.latest_seq(), 0);
+
+    let session = node
+        .create_session(
+            "ask-e2e".to_string(),
+            ws.to_string_lossy().into_owned(),
+            false,
+            vec![],
+        )
+        .await
+        .unwrap();
+    let sid_hex = session.snapshot().await.unwrap().id_hex;
+
+    // Open Confirm ask with idempotency_key; duplicate open returns the same record.
+    let confirm_digest_hex = "11".repeat(32);
+    let ask1 = session
+        .open_ask(
+            FfiAskKind::Confirm,
+            "Approve release deploy?".to_string(),
+            vec!["allow".to_string(), "deny".to_string()],
+            confirm_digest_hex.clone(),
+            vec![],
+            Some("open-confirm-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask1.status, FfiAskStatus::Pending);
+    assert_eq!(ask1.kind, FfiAskKind::Confirm);
+
+    let ask1_idem = session
+        .open_ask(
+            FfiAskKind::Confirm,
+            "Approve release deploy?".to_string(),
+            vec!["allow".to_string(), "deny".to_string()],
+            confirm_digest_hex.clone(),
+            vec![],
+            Some("open-confirm-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ask1_idem.id_hex, ask1.id_hex);
+    assert_eq!(node.list_asks(Some(sid_hex.clone()), true).await.unwrap().len(), 1);
+
+    // Wrong digest_hex must be rejected with EREV_CONFLICT.
+    let wrong_digest_err = session
+        .reply_ask(
+            ask1.id_hex.clone(),
+            "99".repeat(32),
+            "allow".to_string(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    match wrong_digest_err {
+        FfiError::Kernel { code, .. } => {
+            assert_eq!(code, KernelErrorCode::ErevConflict.as_str());
+        }
+        other => panic!("expected EREV_CONFLICT, got {other:?}"),
+    }
+
+    // Valid Confirm approval with idempotency_key succeeds and replays cleanly.
+    let replied = session
+        .reply_ask(
+            ask1.id_hex.clone(),
+            confirm_digest_hex.clone(),
+            "allow".to_string(),
+            Some("reply-confirm-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replied.status, FfiAskStatus::Replied);
+    assert_eq!(replied.answer.as_deref(), Some("allow"));
+    assert_eq!(
+        replied.approver_hex.as_deref(),
+        Some(expected_root_actor_hex.as_str())
+    );
+    assert_eq!(replied.replied_ms, Some(20_000));
+
+    let replied_idem = session
+        .reply_ask(
+            ask1.id_hex.clone(),
+            confirm_digest_hex,
+            "deny".to_string(),
+            Some("reply-confirm-1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replied_idem, replied);
+
+    // Initial stream receives session_updated -> ask_opened -> ask_replied in order.
+    let ev1 = recv_event_timeout(&stream).await;
+    assert_eq!(ev1.kind, "session_updated");
+    assert_eq!(ev1.session_id_hex.as_deref(), Some(sid_hex.as_str()));
+
+    let ev2 = recv_event_timeout(&stream).await;
+    assert_eq!(ev2.kind, "ask_opened");
+    assert!(ev2.seq > ev1.seq);
+
+    let ev3 = recv_event_timeout(&stream).await;
+    assert_eq!(ev3.kind, "ask_replied");
+    assert!(ev3.seq > ev2.seq);
+
+    stream.unwatch().await.unwrap();
+
+    // Recreate watch starting at intermediate cursor `ev2.seq` -> replays only subsequent events.
+    let replay_stream = client.watch_events(ev2.seq, None).await.unwrap();
+    assert!(replay_stream.latest_seq() >= ev3.seq);
+    let replayed_ev = recv_event_timeout(&replay_stream).await;
+    assert_eq!(replayed_ev.seq, ev3.seq);
+    assert_eq!(replayed_ev.kind, "ask_replied");
+
+    // Secret ask redacts `answer` and drops from `pending_only = true` after reply.
+    let secret_digest_hex = "22".repeat(32);
+    let secret_ask = session
+        .open_ask(
+            FfiAskKind::Secret,
+            "Enter deploy token".to_string(),
+            vec![],
+            secret_digest_hex.clone(),
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node.list_asks(Some(sid_hex.clone()), true)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|a| a.id_hex)
+            .collect::<Vec<_>>(),
+        vec![secret_ask.id_hex.clone()]
+    );
+
+    let secret_value = "sk-e2e-never-persist-plaintext";
+    let secret_replied = session
+        .reply_ask(
+            secret_ask.id_hex.clone(),
+            secret_digest_hex,
+            secret_value.to_string(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(secret_replied.status, FfiAskStatus::Replied);
+    assert_eq!(secret_replied.answer, None);
+
+    assert!(
+        node.list_asks(Some(sid_hex.clone()), true)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let all_asks = node.list_asks(Some(sid_hex), false).await.unwrap();
+    assert_eq!(all_asks.len(), 2);
+    assert!(
+        all_asks
+            .iter()
+            .find(|a| a.id_hex == secret_ask.id_hex)
+            .unwrap()
+            .answer
+            .is_none()
+    );
+
+    let ev4 = recv_event_timeout(&replay_stream).await;
+    assert_eq!(ev4.kind, "ask_opened");
+    assert!(!ev4.payload_json.contains(secret_value));
+    let ev5 = recv_event_timeout(&replay_stream).await;
+    assert_eq!(ev5.kind, "ask_replied");
+    assert!(!ev5.payload_json.contains(secret_value));
+
+    replay_stream.unwatch().await.unwrap();
+    client.close().await;
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn ffi_quic_events_and_ask_enforce_grant_session_isolation_and_approve_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let host_node = LocalNode::open(dir.path().join("host")).unwrap();
+    let client_node = LocalNode::open(dir.path().join("client")).unwrap();
+
+    let clock = Clock::fixed(60_000);
+    let kernel = Microkernel::new(host_node.clone(), clock).unwrap();
+    let server = TunnelServer::bind(kernel.clone()).await.unwrap();
+
+    let scope = FsScope::empty(dir.path().to_path_buf()).unwrap();
+    let sess_a = match kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::SessionCreate {
+                title: "session-a".to_string(),
+                fs_scope: scope.clone(),
+                tags: vec![],
+            },
+        )
+        .await
+        .unwrap()
+        .reply
+    {
+        RpcReply::Session(s) => s,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let sess_b = match kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::SessionCreate {
+                title: "session-b".to_string(),
+                fs_scope: scope,
+                tags: vec![],
+            },
+        )
+        .await
+        .unwrap()
+        .reply
+    {
+        RpcReply::Session(s) => s,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+
+    let digest_a = [0xa1; 32];
+    let digest_b = [0xb2; 32];
+    let ask_a = match kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::AskRequest(OpenAskRequest {
+                session_id: sess_a.id,
+                proc: None,
+                kind: AskKind::Confirm,
+                summary: "Approve action in A".to_string(),
+                choices: vec!["allow".to_string(), "deny".to_string()],
+                digest: digest_a,
+                allowed_approvers: vec![],
+                idempotency_key: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .reply
+    {
+        RpcReply::Ask(a) => a,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+    let ask_b = match kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::AskRequest(OpenAskRequest {
+                session_id: sess_b.id,
+                proc: None,
+                kind: AskKind::Confirm,
+                summary: "Approve action in B".to_string(),
+                choices: vec!["allow".to_string(), "deny".to_string()],
+                digest: digest_b,
+                allowed_approvers: vec![],
+                idempotency_key: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .reply
+    {
+        RpcReply::Ask(b) => b,
+        other => panic!("unexpected reply: {other:?}"),
+    };
+
+    let sess_a_hex = hex::encode(sess_a.id.0);
+    let ask_a_id_hex = hex::encode(ask_a.request.id.0);
+    let digest_a_hex = hex::encode(digest_a);
+    let ask_b_id_hex = hex::encode(ask_b.request.id.0);
+    let digest_b_hex = hex::encode(digest_b);
+
+    let peer_addr_json = serde_json::to_string(&server.addr()).unwrap();
+    let client_key = client_node.signer().to_bytes().to_vec();
+
+    // Grant 1: scoped ONLY to {Session A} and Caps::READ (no APPROVE).
+    let read_grant = SignedGrant::sign(
+        GrantClaims {
+            id: GrantId([0x81; 16]),
+            issuer: host_node.root_actor(),
+            subject: client_node.root_actor(),
+            parent_grant_id: None,
+            caps: Caps::READ,
+            scope: GrantScope {
+                sessions: Some([sess_a.id].into_iter().collect()),
+                allowed_nodes: Some([host_node.node_id()].into_iter().collect()),
+                max_access: AccessMode::ReadOnly,
+                net_scope: NetScope::None,
+                fs_scope: None,
+                allowed_secrets: Default::default(),
+            },
+            budget: GrantBudget::default(),
+            issued_ms: 50_000,
+            expires_ms: Some(90_000),
+        },
+        host_node.signer(),
+    )
+    .unwrap();
+    let read_grant_json = serde_json::to_string(&vec![read_grant]).unwrap();
+
+    let read_client = OctoiiClientFfi::connect_tunnel(
+        client_key.clone(),
+        peer_addr_json.clone(),
+        read_grant_json,
+    )
+    .await
+    .unwrap();
+
+    // 1. `watch_events(0, None)` receives ONLY Session A events, never Session B events.
+    let stream = read_client.watch_events(0, None).await.unwrap();
+
+    // Publish one more Session B event strictly before a marker Session A event.
+    kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::AskRequest(OpenAskRequest {
+                session_id: sess_b.id,
+                proc: None,
+                kind: AskKind::Text,
+                summary: "Secret B update".to_string(),
+                choices: vec![],
+                digest: [0xb3; 32],
+                allowed_approvers: vec![],
+                idempotency_key: None,
+            }),
+        )
+        .await
+        .unwrap();
+    kernel
+        .dispatch(
+            true,
+            &[],
+            RpcCall::AskRequest(OpenAskRequest {
+                session_id: sess_a.id,
+                proc: None,
+                kind: AskKind::Text,
+                summary: "Marker A2".to_string(),
+                choices: vec![],
+                digest: [0xa2; 32],
+                allowed_approvers: vec![],
+                idempotency_key: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut seen_events = Vec::new();
+    for _ in 0..3 {
+        seen_events.push(recv_event_timeout(&stream).await);
+    }
+    assert_eq!(seen_events[0].kind, "session_updated");
+    assert_eq!(seen_events[1].kind, "ask_opened");
+    assert_eq!(seen_events[2].kind, "ask_opened");
+    assert!(seen_events[2].payload_json.contains("Marker A2"));
+    assert!(
+        seen_events
+            .iter()
+            .all(|ev| ev.session_id_hex.as_deref() == Some(sess_a_hex.as_str()))
+    );
+
+    // 2. `list_asks(None, false)` returns only Session A asks.
+    let visible_asks = read_client.node().list_asks(None, false).await.unwrap();
+    assert_eq!(visible_asks.len(), 2);
+    assert!(
+        visible_asks
+            .iter()
+            .all(|a| a.session_id_hex == sess_a_hex && a.id_hex != ask_b_id_hex)
+    );
+
+    // 3. `reply_ask` with READ-only grant is rejected with EPERM.
+    let sess_a_ro = read_client
+        .node()
+        .open_session(sess_a_hex.clone())
+        .await
+        .unwrap();
+    match sess_a_ro
+        .reply_ask(
+            ask_a_id_hex.clone(),
+            digest_a_hex.clone(),
+            "allow".to_string(),
+            None,
+        )
+        .await
+        .unwrap_err()
+    {
+        FfiError::Kernel { code, .. } => assert_eq!(code, KernelErrorCode::Eperm.as_str()),
+        other => panic!("expected EPERM on READ-only grant reply_ask, got {other:?}"),
+    }
+
+    stream.unwatch().await.unwrap();
+    read_client.close().await;
+
+    // Grant 2: scoped to {Session A} with Caps::READ | Caps::APPROVE succeeds on Ask A
+    // while still blocked on Ask B.
+    let approve_grant = SignedGrant::sign(
+        GrantClaims {
+            id: GrantId([0x82; 16]),
+            issuer: host_node.root_actor(),
+            subject: client_node.root_actor(),
+            parent_grant_id: None,
+            caps: Caps::READ.union(Caps::APPROVE),
+            scope: GrantScope {
+                sessions: Some([sess_a.id].into_iter().collect()),
+                allowed_nodes: Some([host_node.node_id()].into_iter().collect()),
+                max_access: AccessMode::ReadOnly,
+                net_scope: NetScope::None,
+                fs_scope: None,
+                allowed_secrets: Default::default(),
+            },
+            budget: GrantBudget::default(),
+            issued_ms: 50_000,
+            expires_ms: Some(90_000),
+        },
+        host_node.signer(),
+    )
+    .unwrap();
+    let approve_grant_json = serde_json::to_string(&vec![approve_grant]).unwrap();
+
+    let approve_client =
+        OctoiiClientFfi::connect_tunnel(client_key, peer_addr_json, approve_grant_json)
+            .await
+            .unwrap();
+    let sess_a_rw = approve_client.node().open_session(sess_a_hex).await.unwrap();
+
+    let approved = sess_a_rw
+        .reply_ask(ask_a_id_hex, digest_a_hex, "allow".to_string(), None)
+        .await
+        .unwrap();
+    assert_eq!(approved.status, FfiAskStatus::Replied);
+    assert_eq!(approved.answer.as_deref(), Some("allow"));
+    assert_eq!(
+        approved.approver_hex.as_deref(),
+        Some(hex::encode(client_node.root_actor().0).as_str())
+    );
+
+    // Cross-session reply on Ask B must still be rejected with EPERM.
+    match sess_a_rw
+        .reply_ask(ask_b_id_hex, digest_b_hex, "allow".to_string(), None)
+        .await
+        .unwrap_err()
+    {
+        FfiError::Kernel { code, .. } => assert_eq!(code, KernelErrorCode::Eperm.as_str()),
+        other => panic!("expected EPERM on cross-session reply_ask, got {other:?}"),
+    }
+
+    approve_client.close().await;
     server.shutdown().await;
 }

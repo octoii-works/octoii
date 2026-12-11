@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod ask;
 pub mod error;
+pub mod event;
 pub mod fs_scope;
 pub mod grant;
 pub mod ids;
@@ -13,13 +15,15 @@ pub mod session;
 pub mod terminal;
 
 pub use access::AccessMode;
+pub use ask::{AskKind, AskRecord, AskRequest, AskResolution, AskStatus};
 pub use error::{KernelError, KernelErrorCode};
+pub use event::{EventSubId, KernelEvent, KernelEventKind};
 pub use fs_scope::{FsScope, MountMode, VerifiedMount, normalize_absolute};
 pub use grant::{
     ActorId, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, NetScope, RevocationTable,
     SignedGrant, verify_grant_chain,
 };
-pub use ids::{NodeId, ProcId, ProcInstance, SessionId};
+pub use ids::{AskId, NodeId, ProcId, ProcInstance, SessionId};
 pub use proc::{
     BlockedKind, ExitReason, ParentExitPolicy, PressureAction, PressureLevel, PressureResource,
     ProcActivity, ProcIo, ProcResourceUsage, SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot,
