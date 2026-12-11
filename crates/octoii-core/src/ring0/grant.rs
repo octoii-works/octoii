@@ -323,6 +323,14 @@ impl RevocationTable {
     pub fn is_actor_revoked(&self, actor: ActorId) -> bool {
         self.revoked_actors.contains(&actor)
     }
+
+    pub fn revoked_grants(&self) -> Vec<GrantId> {
+        self.revoked_grants.iter().copied().collect()
+    }
+
+    pub fn revoked_actors(&self) -> Vec<ActorId> {
+        self.revoked_actors.iter().copied().collect()
+    }
 }
 
 /// Verifies a root-to-leaf Ed25519 delegation chain in O(chain_len), checking signatures,

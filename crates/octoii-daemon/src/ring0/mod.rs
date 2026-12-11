@@ -234,6 +234,20 @@ impl Ring0Runtime {
         }
     }
 
+    pub fn load_revocations(&self, table: RevocationTable) {
+        if let Ok(mut r) = self.revocations.write() {
+            *r = table;
+        }
+    }
+
+    pub fn snapshot_revocations(&self) -> (Vec<GrantId>, Vec<ActorId>) {
+        if let Ok(r) = self.revocations.read() {
+            (r.revoked_grants(), r.revoked_actors())
+        } else {
+            (Vec::new(), Vec::new())
+        }
+    }
+
     pub fn verify_grant(
         &self,
         root_owner: ActorId,

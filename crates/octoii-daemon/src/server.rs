@@ -18,12 +18,14 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::kernel::{AttachedStream, Microkernel};
+use crate::tunnel::TunnelServer;
 
 /// Running Octoii Ring 0 Microkernel daemon listening on its Unix Domain Socket + loopback VaultProxy.
 pub struct Daemon {
     profile: NodeProfile,
     kernel: Microkernel,
     vault_proxy: Option<VaultProxyServer>,
+    tunnel: Option<TunnelServer>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
 }
@@ -83,9 +85,25 @@ impl Daemon {
             profile,
             kernel,
             vault_proxy,
+            tunnel: None,
             shutdown_tx,
             accept_task,
         })
+    }
+
+    /// Starts the E2EE QUIC `octoii/v1` listener backed by `octoii-tunnel` and returns its `PeerAddr`.
+    pub async fn enable_tunnel(&mut self) -> io::Result<octoii_tunnel::PeerAddr> {
+        if let Some(existing) = &self.tunnel {
+            return Ok(existing.addr());
+        }
+        let server = TunnelServer::bind(self.kernel.clone()).await?;
+        let addr = server.addr();
+        self.tunnel = Some(server);
+        Ok(addr)
+    }
+
+    pub fn tunnel_addr(&self) -> Option<octoii_tunnel::PeerAddr> {
+        self.tunnel.as_ref().map(TunnelServer::addr)
     }
 
     pub fn host_id(&self) -> HostId {
@@ -108,6 +126,9 @@ impl Daemon {
         let _ = self.shutdown_tx.send(true);
         self.accept_task.abort();
         let _ = self.accept_task.await;
+        if let Some(tunnel) = self.tunnel {
+            tunnel.shutdown().await;
+        }
         if let Some(proxy) = self.vault_proxy {
             proxy.shutdown().await;
         }

@@ -5,6 +5,8 @@ pub mod kernel;
 pub mod pty;
 pub mod ring0;
 pub mod server;
+pub mod store;
+pub mod tunnel;
 
 pub use pty::run_term_holder_entry;
 pub use server::Daemon;

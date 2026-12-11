@@ -14,10 +14,11 @@ use octoii_core::{
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
-    FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, ProcView, RpcCall, RpcReply,
+    FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, PROTOCOL_ALPN, ProcView, RpcCall, RpcReply,
     SpawnProcRequest, TerminalAttached, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
 };
 use octoii_stream::checkpoint::HistoryPage;
+use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -127,6 +128,81 @@ impl OctoiiClient {
                 map.clear();
             }
             if let Ok(mut map) = streams_reader.lock() {
+                map.clear();
+            }
+        });
+
+        Ok(Self {
+            tx,
+            pending,
+            streams,
+            next_id: Arc::new(AtomicU64::new(1)),
+            grant_chain: Arc::new(grant_chain),
+        })
+    }
+
+    /// Connects to a remote Node over `octoii-tunnel` E2EE QUIC using unified `octoii/v1`.
+    pub async fn connect_tunnel(
+        tunnel: &Tunnel,
+        peer: PeerAddr,
+        grant_chain: Vec<SignedGrant>,
+    ) -> Result<Self, ClientError> {
+        let session = tunnel
+            .connect(peer, PROTOCOL_ALPN)
+            .await
+            .map_err(|e| ClientError::Wire(e.to_string()))?;
+        let (send, recv) = session
+            .open_bi()
+            .await
+            .map_err(|e| ClientError::Wire(e.to_string()))?;
+        let mut framed = FramedStream::with_max_frame_len(send, recv, MAX_FRAME_BYTES)
+            .map_err(|e| ClientError::Wire(e.to_string()))?;
+
+        let (tx, mut rx) = mpsc::channel::<WireFrame>(256);
+        let pending: Arc<Mutex<PendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let streams: Arc<Mutex<StreamMap>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let pending_loop = Arc::clone(&pending);
+        let streams_loop = Arc::clone(&streams);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    out = rx.recv() => {
+                        let Some(frame) = out else { break };
+                        let Ok(payload) = encode_frame(&frame) else { break };
+                        if framed.send(bytes::Bytes::from(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    inc = framed.recv() => {
+                        let Ok(Some(raw)) = inc else { break };
+                        let Ok(frame) = decode_frame(&raw.into_bytes()) else { break };
+                        match frame {
+                            WireFrame::Response { id, result } => {
+                                if let Ok(mut map) = pending_loop.lock()
+                                    && let Some(waiter) = map.remove(&id)
+                                {
+                                    let _ = waiter.send(result);
+                                }
+                            }
+                            WireFrame::TerminalStream { attachment_id, event } => {
+                                if let Ok(mut map) = streams_loop.lock()
+                                    && let Some(sub) = map.get(&attachment_id)
+                                    && sub.send(event).is_err()
+                                {
+                                    map.remove(&attachment_id);
+                                }
+                            }
+                            WireFrame::Request { .. } => {}
+                        }
+                    }
+                }
+            }
+            if let Ok(mut map) = pending_loop.lock() {
+                map.clear();
+            }
+            if let Ok(mut map) = streams_loop.lock() {
                 map.clear();
             }
         });

@@ -8,6 +8,7 @@ description = "Octoii Ring 0 microkernel daemon speaking unified octoii/v1."
 
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 hex.workspace = true
 nix = { workspace = true, features = ["fs", "signal"] }
 octoii-core.workspace = true
@@ -15,7 +16,7 @@ octoii-layout.workspace = true
 octoii-osc.workspace = true
 octoii-protocol.workspace = true
 octoii-runtime.workspace = true
-octoii-sandbox.workspace = true
+octoii-sandbox = { workspace = true, features = ["local"] }
 octoii-storage.workspace = true
 octoii-stream.workspace = true
 octoii-term.workspace = true

@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 use crate::fs_read::read_scoped_file_slice;
 use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
 use crate::ring0::{Ring0Runtime, pressure, process_control};
+use crate::store::KernelPersistence;
 
 /// Result of dispatching one `RpcCall`; `TerminalAttach` also hands back a live PTY stream.
 pub struct DispatchOutcome {
@@ -72,6 +73,7 @@ pub struct Microkernel {
     started_ms: u64,
     vault_proxy_addr: Arc<StdMutex<Option<String>>>,
     ring0: Ring0Runtime,
+    persistence: KernelPersistence,
     pty: Arc<AsyncMutex<PtyManager>>,
     store: Arc<StdMutex<KernelStore>>,
     next_attachment_id: Arc<AtomicU64>,
@@ -81,6 +83,11 @@ pub struct Microkernel {
 impl Microkernel {
     pub fn new(profile: NodeProfile, clock: HostClock) -> std::io::Result<Self> {
         let pty = PtyManager::new(profile.holder_dir(), profile.credentials())?;
+        let persistence = KernelPersistence::open(profile.storage_dir())?;
+        let sessions = persistence.load_sessions()?;
+        let revocations = persistence.load_revocations()?;
+        let ring0 = Ring0Runtime::new();
+        ring0.load_revocations(revocations);
         let started_ms = clock.now_ms();
         let (proc_events, _) = broadcast::channel(256);
         Ok(Self {
@@ -88,16 +95,21 @@ impl Microkernel {
             clock,
             started_ms,
             vault_proxy_addr: Arc::new(StdMutex::new(None)),
-            ring0: Ring0Runtime::new(),
+            ring0,
+            persistence,
             pty: Arc::new(AsyncMutex::new(pty)),
             store: Arc::new(StdMutex::new(KernelStore {
-                sessions: BTreeMap::new(),
+                sessions,
                 procs: BTreeMap::new(),
                 attachments: BTreeMap::new(),
             })),
             next_attachment_id: Arc::new(AtomicU64::new(1)),
             proc_events,
         })
+    }
+
+    pub fn profile(&self) -> &NodeProfile {
+        &self.profile
     }
 
     pub fn host_id(&self) -> HostId {
@@ -218,6 +230,9 @@ impl Microkernel {
                 }))
                 .map_err(|e| KernelError::einternal(e.to_string()))?;
                 session.metadata = meta;
+                self.persistence
+                    .save_session(&session)
+                    .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
                 let mut guard = self
                     .store
                     .lock()
@@ -282,8 +297,13 @@ impl Microkernel {
                     SessionStatus::Archived => session.archive(now)?,
                     SessionStatus::Deleted => session.delete(now)?,
                 }
+                let updated = session.clone();
+                drop(guard);
+                self.persistence
+                    .save_session(&updated)
+                    .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
                 Ok(DispatchOutcome {
-                    reply: RpcReply::Session(session.clone()),
+                    reply: RpcReply::Session(updated),
                     stream: None,
                 })
             }
@@ -309,8 +329,13 @@ impl Microkernel {
                     .get_mut(&session_id)
                     .ok_or_else(|| KernelError::enoent(format!("session {session_id} not found")))?;
                 session.update_metadata(expected_rev, encoded, now)?;
+                let updated = session.clone();
+                drop(guard);
+                self.persistence
+                    .save_session(&updated)
+                    .map_err(|e| KernelError::einternal(format!("persist session failed: {e}")))?;
                 Ok(DispatchOutcome {
-                    reply: RpcReply::Session(session.clone()),
+                    reply: RpcReply::Session(updated),
                     stream: None,
                 })
             }
@@ -556,6 +581,10 @@ impl Microkernel {
             RpcCall::GrantRevoke { grant_id } => {
                 self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
                 self.ring0.revoke_grant(grant_id);
+                let (grants, actors) = self.ring0.snapshot_revocations();
+                self.persistence
+                    .save_revocations(&grants, &actors)
+                    .map_err(|e| KernelError::einternal(format!("persist revocations failed: {e}")))?;
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
@@ -564,6 +593,10 @@ impl Microkernel {
             RpcCall::ActorRevoke { actor } => {
                 self.authorize(is_local_root, grant_chain, Caps::ADMIN, None)?;
                 self.ring0.revoke_actor(actor);
+                let (grants, actors) = self.ring0.snapshot_revocations();
+                self.persistence
+                    .save_revocations(&grants, &actors)
+                    .map_err(|e| KernelError::einternal(format!("persist revocations failed: {e}")))?;
                 Ok(DispatchOutcome {
                     reply: RpcReply::Ack,
                     stream: None,
