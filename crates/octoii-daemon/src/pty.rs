@@ -85,10 +85,11 @@ pub fn is_reserved_env(name: &str) -> bool {
         || name.starts_with("__OCTOII_")
         || name.starts_with("LD_")
         || name.starts_with("DYLD_")
+        || name.starts_with("__XPC_DYLD_")
         || matches!(name, "OSC7577_TOKEN" | "OSC7901_TOKEN")
 }
 
-fn pass_default_env(name: &OsStr) -> bool {
+pub(crate) fn pass_default_env(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
         matches!(
             name,
@@ -107,6 +108,34 @@ fn pass_default_env(name: &OsStr) -> bool {
                 | "XDG_CACHE_HOME"
         ) || name.starts_with("LC_")
     })
+}
+
+/// Builds a sanitized child environment from the allowlist (or minimal sandbox `PATH`)
+/// and validates caller overrides against reserved internal/loader/HMAC variables.
+pub(crate) fn build_sanitized_env(
+    overrides: &BTreeMap<String, String>,
+    sandboxed: bool,
+) -> io::Result<BTreeMap<OsString, OsString>> {
+    let mut env = if sandboxed {
+        let mut minimal = BTreeMap::new();
+        minimal.insert("PATH".into(), "/usr/bin:/bin".into());
+        minimal
+    } else {
+        std::env::vars_os()
+            .filter(|(k, _)| pass_default_env(k))
+            .collect()
+    };
+
+    for (key, value) in overrides {
+        if is_reserved_env(key) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reserved environment variable '{key}'"),
+            ));
+        }
+        env.insert(key.into(), value.into());
+    }
+    Ok(env)
 }
 
 fn is_interactive_shell(program: &Path, args: &[String]) -> bool {
@@ -133,27 +162,16 @@ pub fn build_spawn_spec(
     spec.size = to_term_size(size);
     spec.interactive_shell = !sandboxed && is_interactive_shell(&spec.program, args);
 
+    spec.env = build_sanitized_env(overrides, sandboxed)?;
     if sandboxed {
-        spec.env.insert("PATH".into(), "/usr/bin:/bin".into());
-        spec.env.insert("TERM".into(), "dumb".into());
+        spec.env
+            .entry("TERM".into())
+            .or_insert_with(|| "dumb".into());
         spec.env.insert(SANDBOX_MARKER.into(), "1".into());
     } else {
-        spec.env = std::env::vars_os()
-            .filter(|(k, _)| pass_default_env(k))
-            .collect();
         spec.env
             .entry("TERM".into())
             .or_insert_with(|| "xterm-256color".into());
-    }
-
-    for (key, value) in overrides {
-        if is_reserved_env(key) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("reserved environment variable '{key}'"),
-            ));
-        }
-        spec.env.insert(key.into(), value.into());
     }
 
     spec.env.insert(DEVICE_MARKER.into(), dev.to_string().into());

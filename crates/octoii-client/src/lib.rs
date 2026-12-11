@@ -19,8 +19,9 @@ use octoii_core::{
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
     EventSubscription, FileSlice, MAX_FRAME_BYTES, NodeInfo, NodeMetrics, OpenAskRequest,
-    PROTOCOL_ALPN, ProcView, RpcCall, RpcReply, SendProcMessageRequest, SpawnProcRequest,
-    TerminalAttached, TerminalStreamEvent, WireFrame, decode_frame, encode_frame,
+    PROTOCOL_ALPN, PipeChunk, ProcView, RpcCall, RpcReply, SendProcMessageRequest,
+    SpawnProcRequest, TerminalAttached, TerminalStreamEvent, WireFrame, decode_frame,
+    encode_frame,
 };
 use octoii_stream::checkpoint::HistoryPage;
 use octoii_tunnel::{FramedStream, PeerAddr, Tunnel};
@@ -482,6 +483,44 @@ impl OctoiiClient {
             .await?
         {
             RpcReply::Proc(view) => Ok(view),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_pipe_write(
+        &self,
+        target: ProcInstance,
+        bytes: Vec<u8>,
+        close_stdin: bool,
+    ) -> Result<(), ClientError> {
+        match self
+            .call(RpcCall::ProcPipeWrite {
+                target,
+                bytes,
+                close_stdin,
+            })
+            .await?
+        {
+            RpcReply::Ack => Ok(()),
+            _ => Err(ClientError::UnexpectedReply),
+        }
+    }
+
+    pub async fn proc_pipe_read(
+        &self,
+        target: ProcInstance,
+        max_bytes: u32,
+        timeout_ms: Option<u64>,
+    ) -> Result<PipeChunk, ClientError> {
+        match self
+            .call(RpcCall::ProcPipeRead {
+                target,
+                max_bytes,
+                timeout_ms,
+            })
+            .await?
+        {
+            RpcReply::PipeChunk(chunk) => Ok(chunk),
             _ => Err(ClientError::UnexpectedReply),
         }
     }

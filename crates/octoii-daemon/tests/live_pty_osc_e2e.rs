@@ -10,7 +10,7 @@ use std::time::Duration;
 use octoii_client::{OctoiiClient, Outbox, OutboxAction, OutboxFlushReport};
 use octoii_core::{
     AccessMode, Caps, DeliveryMode, ExitReason, FsScope, GrantBudget, GrantClaims, GrantId,
-    GrantScope, GrepQuery, KernelErrorCode, MountMode, NetScope, ParentExitPolicy, PtySize,
+    GrantScope, GrepQuery, KernelErrorCode, MountMode, NetScope, ParentExitPolicy, ProcIo, PtySize,
     SignedGrant, StopSignal, TerminalKey, TerminalRole, VerifiedMount,
 };
 use octoii_daemon::Daemon;
@@ -58,6 +58,7 @@ async fn live_pty_streams_osc8_verbatim_emits_osc7900_and_verifies_strips_osc790
             sandboxed: false,
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
+            io: ProcIo::Pty,
         })
         .await
         .unwrap();
@@ -207,6 +208,7 @@ async fn live_pty_read_grep_interrupt_and_client_outbox_replay() {
             sandboxed: false,
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
+            io: ProcIo::Pty,
         })
         .await
         .unwrap();
@@ -476,6 +478,7 @@ async fn live_pty_grep_scrollback_limits_and_stop_signal_caps() {
             sandboxed: false,
             parent: None,
             parent_exit_policy: ParentExitPolicy::Detached,
+            io: ProcIo::Pty,
         })
         .await
         .unwrap();
@@ -644,6 +647,24 @@ sys.stdout.flush()
     }
 
     // Immediate StopSignal::Kill terminates the process as StoppedByCaller.
+    // Also verify Pipe RPCs reject PTY procs with EPERM.
+    let pipe_write_err = client
+        .proc_pipe_write(inst, b"hi".to_vec(), false)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        pipe_write_err,
+        octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+    ));
+    let pipe_read_err = client
+        .proc_pipe_read(inst, 64, Some(100))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        pipe_read_err,
+        octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+    ));
+
     let killed = client
         .proc_stop(inst, StopSignal::Kill, false)
         .await

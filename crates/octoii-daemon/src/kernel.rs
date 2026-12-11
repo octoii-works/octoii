@@ -10,10 +10,11 @@ use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
     Caps, DeliveryMode, EventSubId, ExitReason, GrepMatch, GrepQuery, KernelError, KernelEventKind,
     MAX_ARTIFACT_BYTES, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS,
-    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcReadSnapshot,
-    PtySize, QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus,
-    SignedGrant, SizeClaimMode, SizeOwnerSnapshot, StopSignal, TerminalAttachmentId, TerminalRole,
-    format_pty_injection, sanitize_untrusted_text, validate_artifact_hash,
+    NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcIo,
+    ProcReadSnapshot, PtySize, QueueItem, QueueItemId, QueueItemStatus, Session, SessionId,
+    SessionStatus, SignedGrant, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
+    TerminalAttachmentId, TerminalRole, format_pty_injection, sanitize_untrusted_text,
+    validate_artifact_hash,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -31,6 +32,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, watch};
 use zeroize::Zeroizing;
 
 use crate::fs_read::read_scoped_file_slice;
+use crate::pipe::PipeHandle;
 use crate::pty::{PtyManager, build_spawn_spec, to_term_key, to_term_size};
 use crate::runtime::{
     KernelRuntime, PtyPipeline, SubscribedEventStream, pressure, process_control,
@@ -123,9 +125,16 @@ impl AttachedStream {
     }
 }
 
+#[derive(Clone)]
+enum ProcBackend {
+    Pty(TermHandle),
+    Pipe(Arc<PipeHandle>),
+}
+
 struct LiveProc {
     view: ProcView,
-    handle: TermHandle,
+    backend: ProcBackend,
+    stopping_by_caller: bool,
 }
 
 #[derive(Clone)]
@@ -636,6 +645,33 @@ impl Microkernel {
                     events: None,
                 })
             }
+            RpcCall::ProcPipeWrite {
+                target,
+                bytes,
+                close_stdin,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::SEND, Some(session_id))?;
+                let (handle, is_terminal) = self.proc_pipe_handle(target)?;
+                if is_terminal {
+                    return Err(KernelError::ebusy("cannot write to exited proc"));
+                }
+                handle.write_stdin(&bytes, close_stdin).await?;
+                Ok(DispatchOutcome::ok(RpcReply::Ack))
+            }
+            RpcCall::ProcPipeRead {
+                target,
+                max_bytes,
+                timeout_ms,
+            } => {
+                let session_id = self.proc_session(target)?;
+                self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
+                let (handle, _) = self.proc_pipe_handle(target)?;
+                let chunk = handle
+                    .read_chunk(usize::try_from(max_bytes).unwrap_or(usize::MAX), timeout_ms)
+                    .await;
+                Ok(DispatchOutcome::ok(RpcReply::PipeChunk(chunk)))
+            }
             RpcCall::TerminalAttach {
                 target,
                 role,
@@ -755,7 +791,7 @@ impl Microkernel {
             } => {
                 let session_id = self.proc_session(target)?;
                 self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
-                let handle = self.proc_handle(target)?;
+                let handle = self.proc_pty_handle(target)?;
                 let limit = usize::from(max_lines.clamp(1, 2000));
                 let page = handle.fetch_scrollback(before_line, limit);
                 let start_line = page.lines.first().map(|l| l.line).unwrap_or(0);
@@ -1171,7 +1207,10 @@ impl Microkernel {
                     .procs
                     .get(&inst)
                     .filter(|live| matches!(live.view.state, ProcStateView::Running))
-                    .map(|live| (inst, live.handle.clone()))
+                    .and_then(|live| match &live.backend {
+                        ProcBackend::Pty(handle) => Some((inst, handle.clone())),
+                        ProcBackend::Pipe(_) => None,
+                    })
             });
             (item, live_target)
         };
@@ -1533,7 +1572,7 @@ impl Microkernel {
         req: SpawnProcRequest,
         actor: ActorId,
     ) -> Result<ProcView, KernelError> {
-        if !req.size.is_valid() {
+        if req.io == ProcIo::Pty && !req.size.is_valid() {
             return Err(KernelError::einternal("invalid PTY dimensions"));
         }
         let session = {
@@ -1574,48 +1613,105 @@ impl Microkernel {
             proc_id: ProcId(rand::random()),
             instance_gen: 1,
         };
-        let mut spec = build_spawn_spec(
-            &req.program,
-            &req.args,
-            &cwd,
-            req.size,
-            &req.env,
-            req.sandboxed,
-        )
-        .map_err(|e| KernelError::eperm(e.to_string()))?;
-
-        spec.env
-            .insert("OCTOII_PROC_ID".into(), instance.proc_id.to_string().into());
-        spec.env.insert(
-            "OCTOII_SESSION_ID".into(),
-            req.session_id.to_string().into(),
-        );
+        let mut kernel_env = vec![
+            ("OCTOII_PROC_ID", instance.proc_id.to_string()),
+            ("OCTOII_SESSION_ID", req.session_id.to_string()),
+        ];
         if let Some(proxy_addr) = self.vault_proxy_addr() {
-            spec.env
-                .insert("OCTOII_VAULT_PROXY".into(), proxy_addr.into());
-        }
-        if !req.sandboxed {
-            for (k, v) in self
-                .runtime
-                .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
-            {
-                spec.env.insert(k.into(), v.into());
-            }
+            kernel_env.push(("OCTOII_VAULT_PROXY", proxy_addr));
         }
 
-        let spawned = {
-            let mut pty = self.pty.lock().await;
-            pty.spawn(spec).await
-        };
-        let (_term_id, handle) = match spawned {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.runtime.remove_proc(instance.proc_id);
-                return Err(KernelError::einternal(format!("PTY spawn failed: {err}")));
+        enum SpawnedBackend {
+            Pty {
+                handle: TermHandle,
+                pid: u32,
+                pgid: Option<u32>,
+                events: broadcast::Receiver<EngineEvent>,
+            },
+            Pipe {
+                handle: Arc<PipeHandle>,
+                pid: u32,
+                pgid: u32,
+                exit_rx: watch::Receiver<Option<Option<i32>>>,
+            },
+        }
+
+        let spawned = match req.io {
+            ProcIo::Pty => {
+                let mut spec = build_spawn_spec(
+                    &req.program,
+                    &req.args,
+                    &cwd,
+                    req.size,
+                    &req.env,
+                    req.sandboxed,
+                )
+                .map_err(|e| KernelError::eperm(e.to_string()))?;
+                for (k, v) in kernel_env {
+                    spec.env.insert(k.into(), v.into());
+                }
+                if !req.sandboxed {
+                    for (k, v) in self
+                        .runtime
+                        .register_pty(instance.proc_id, env!("CARGO_PKG_VERSION"))
+                    {
+                        spec.env.insert(k.into(), v.into());
+                    }
+                }
+
+                let spawned = {
+                    let mut pty = self.pty.lock().await;
+                    pty.spawn(spec).await
+                };
+                let (_term_id, handle) = match spawned {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.runtime.remove_proc(instance.proc_id);
+                        return Err(KernelError::einternal(format!("PTY spawn failed: {err}")));
+                    }
+                };
+                let info = handle.info();
+                let events = handle.subscribe_events();
+                SpawnedBackend::Pty {
+                    handle,
+                    pid: info.identity.pid,
+                    pgid: u32::try_from(info.identity.pgid).ok(),
+                    events,
+                }
+            }
+            ProcIo::Pipe => {
+                let (handle, pid, pgid, exit_rx) = PipeHandle::spawn_with_kernel_env(
+                    &req.program,
+                    &req.args,
+                    &cwd,
+                    &req.env,
+                    &kernel_env,
+                    req.sandboxed,
+                )
+                .map_err(|err| match err.kind() {
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::PermissionDenied => {
+                        KernelError::eperm(err.to_string())
+                    }
+                    _ => KernelError::einternal(format!("pipe spawn failed: {err}")),
+                })?;
+                SpawnedBackend::Pipe {
+                    handle,
+                    pid,
+                    pgid,
+                    exit_rx,
+                }
             }
         };
 
-        let info = handle.info();
+        let (pid, pgid, backend) = match &spawned {
+            SpawnedBackend::Pty {
+                handle, pid, pgid, ..
+            } => (*pid, *pgid, ProcBackend::Pty(handle.clone())),
+            SpawnedBackend::Pipe {
+                handle, pid, pgid, ..
+            } => (*pid, Some(*pgid), ProcBackend::Pipe(Arc::clone(handle))),
+        };
+
         let now = self.clock.now_ms();
         let view = ProcView {
             instance,
@@ -1624,8 +1720,8 @@ impl Microkernel {
             program: req.program,
             args: req.args,
             cwd,
-            pid: Some(info.identity.pid),
-            pgid: u32::try_from(info.identity.pgid).ok(),
+            pid: Some(pid),
+            pgid,
             access_mode: req.access_mode,
             parent: req.parent,
             parent_exit_policy: req.parent_exit_policy,
@@ -1633,9 +1729,9 @@ impl Microkernel {
             activity: ProcActivity::Idle,
             created_ms: now,
             exited_ms: None,
+            io: req.io,
         };
 
-        let events = handle.subscribe_events();
         {
             let mut guard = self
                 .store
@@ -1645,7 +1741,8 @@ impl Microkernel {
                 instance,
                 LiveProc {
                     view: view.clone(),
-                    handle: handle.clone(),
+                    backend,
+                    stopping_by_caller: false,
                 },
             );
         }
@@ -1660,8 +1757,47 @@ impl Microkernel {
                 program: view.program.clone(),
             },
         );
-        self.spawn_exit_watcher(instance, handle, events);
+        match spawned {
+            SpawnedBackend::Pty { handle, events, .. } => {
+                self.spawn_exit_watcher(instance, handle, events);
+            }
+            SpawnedBackend::Pipe {
+                handle, exit_rx, ..
+            } => {
+                self.spawn_pipe_exit_watcher(instance, handle, exit_rx);
+            }
+        }
         Ok(view)
+    }
+
+    fn spawn_pipe_exit_watcher(
+        &self,
+        instance: ProcInstance,
+        handle: Arc<PipeHandle>,
+        mut exit_rx: watch::Receiver<Option<Option<i32>>>,
+    ) {
+        let kernel = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Some(code) = *exit_rx.borrow_and_update() {
+                    let reason = code
+                        .map(ExitReason::Code)
+                        .or_else(|| handle.exit_signal().map(ExitReason::Signal))
+                        .unwrap_or(ExitReason::Lost);
+                    kernel.record_proc_exit(instance, code, reason);
+                    break;
+                }
+                if exit_rx.changed().await.is_err() {
+                    let code = exit_rx.borrow().flatten();
+                    let reason = code
+                        .map(ExitReason::Code)
+                        .or_else(|| handle.exit_signal().map(ExitReason::Signal))
+                        .unwrap_or(ExitReason::Lost);
+                    kernel.record_proc_exit(instance, code, reason);
+                    break;
+                }
+            }
+        });
     }
 
     fn spawn_exit_watcher(
@@ -1701,7 +1837,7 @@ impl Microkernel {
     fn record_proc_exit(&self, instance: ProcInstance, code: Option<i32>, reason: ExitReason) {
         let now = self.clock.now_ms();
         let mut to_cascade = Vec::new();
-        let updated = {
+        let (updated, effective_reason) = {
             let Ok(mut guard) = self.store.lock() else {
                 return;
             };
@@ -1711,7 +1847,15 @@ impl Microkernel {
             if live.view.state.is_terminal() {
                 return;
             }
-            live.view.state = ProcStateView::Exited { code, reason };
+            let effective_reason = if live.stopping_by_caller {
+                ExitReason::StoppedByCaller
+            } else {
+                reason
+            };
+            live.view.state = ProcStateView::Exited {
+                code,
+                reason: effective_reason,
+            };
             live.view.exited_ms = Some(now);
             let snapshot = live.view.clone();
             for (&child_inst, child) in &guard.procs {
@@ -1722,7 +1866,7 @@ impl Microkernel {
                     to_cascade.push(child_inst);
                 }
             }
-            snapshot
+            (snapshot, effective_reason)
         };
         self.runtime.remove_proc(instance.proc_id);
         self.runtime.events().publish(
@@ -1733,7 +1877,7 @@ impl Microkernel {
                 instance,
                 session_id: updated.session_id,
                 code,
-                reason,
+                reason: effective_reason,
             },
         );
         let _ = self.proc_events.send(updated);
@@ -1753,8 +1897,8 @@ impl Microkernel {
         signal: StopSignal,
         cascade: bool,
     ) -> Result<Vec<ProcInstance>, KernelError> {
-        let targets: Vec<(ProcInstance, TermHandle, bool)> = {
-            let guard = self
+        let targets: Vec<(ProcInstance, ProcBackend, bool)> = {
+            let mut guard = self
                 .store
                 .lock()
                 .map_err(|_| KernelError::einternal("store lock poisoned"))?;
@@ -1777,42 +1921,60 @@ impl Microkernel {
                     i += 1;
                 }
             }
+            let mark_caller_stop = signal != StopSignal::Interrupt;
             set.into_iter()
                 .filter_map(|inst| {
-                    guard
-                        .procs
-                        .get(&inst)
-                        .map(|p| (inst, p.handle.clone(), p.view.state.is_terminal()))
+                    guard.procs.get_mut(&inst).map(|p| {
+                        let is_terminal = p.view.state.is_terminal();
+                        if mark_caller_stop && !is_terminal {
+                            p.stopping_by_caller = true;
+                        }
+                        (inst, p.backend.clone(), is_terminal)
+                    })
                 })
                 .collect()
         };
 
         if signal == StopSignal::Interrupt {
             let mut signaled = Vec::new();
-            for (inst, handle, is_terminal) in targets {
+            for (inst, backend, is_terminal) in targets {
                 if is_terminal {
                     if inst == target {
                         return Err(KernelError::ebusy("cannot interrupt exited proc"));
                     }
                     continue;
                 }
-                match handle
-                    .interrupt(ControlPrincipal::authorized_by_host())
-                    .await
-                {
-                    Ok(()) => signaled.push(inst),
-                    Err(octoii_term::TermError::Rejected(_)) => {
-                        if inst == target {
-                            return Err(KernelError::ebusy("cannot interrupt exited proc"));
+                match backend {
+                    ProcBackend::Pty(handle) => {
+                        match handle
+                            .interrupt(ControlPrincipal::authorized_by_host())
+                            .await
+                        {
+                            Ok(()) => signaled.push(inst),
+                            Err(octoii_term::TermError::Rejected(_)) => {
+                                if inst == target {
+                                    return Err(KernelError::ebusy("cannot interrupt exited proc"));
+                                }
+                            }
+                            Err(err) => {
+                                if inst == target {
+                                    return Err(KernelError::einternal(format!(
+                                        "failed to interrupt proc {}: {err}",
+                                        inst.proc_id
+                                    )));
+                                }
+                            }
                         }
                     }
-                    Err(err) => {
-                        if inst == target {
-                            return Err(KernelError::einternal(format!(
-                                "failed to interrupt proc {}: {err}",
-                                inst.proc_id
-                            )));
+                    ProcBackend::Pipe(handle) => {
+                        if handle.has_exited() {
+                            if inst == target {
+                                return Err(KernelError::ebusy("cannot interrupt exited proc"));
+                            }
+                            continue;
                         }
+                        let _ = handle.signal(StopSignal::Interrupt).await;
+                        signaled.push(inst);
                     }
                 }
             }
@@ -1826,13 +1988,20 @@ impl Microkernel {
         };
 
         let mut stopped = Vec::new();
-        for (inst, handle, _) in targets {
-            let code = match handle
-                .kill(ControlPrincipal::authorized_by_host(), grace)
-                .await
-            {
-                Ok(receipt) => receipt.exit.code,
-                Err(_) => None,
+        for (inst, backend, is_terminal) in targets {
+            if is_terminal {
+                stopped.push(inst);
+                continue;
+            }
+            let code = match backend {
+                ProcBackend::Pty(handle) => match handle
+                    .kill(ControlPrincipal::authorized_by_host(), grace)
+                    .await
+                {
+                    Ok(receipt) => receipt.exit.code,
+                    Err(_) => None,
+                },
+                ProcBackend::Pipe(handle) => handle.signal(signal).await,
             };
             self.record_proc_exit(inst, code, ExitReason::StoppedByCaller);
             stopped.push(inst);
@@ -1845,7 +2014,7 @@ impl Microkernel {
         target: ProcInstance,
         history_lines: u16,
     ) -> Result<ProcReadSnapshot, KernelError> {
-        let handle = self.proc_handle(target)?;
+        let handle = self.proc_pty_handle(target)?;
         let clamped_history = usize::from(history_lines.min(MAX_READ_HISTORY_LINES));
         let screen = tokio::task::spawn_blocking(move || handle.read_screen(clamped_history))
             .await
@@ -1877,7 +2046,7 @@ impl Microkernel {
     ) -> Result<Vec<GrepMatch>, KernelError> {
         // Validate & compile regex up front so malformed patterns fail fast without blocking pool.
         let _ = crate::grep::compile_grep_regex(&query)?;
-        let handle = self.proc_handle(target)?;
+        let handle = self.proc_pty_handle(target)?;
 
         tokio::task::spawn_blocking(move || {
             let mut before_line = u64::MAX;
@@ -2057,7 +2226,7 @@ impl Microkernel {
         role: TerminalRole,
         initial_size: Option<PtySize>,
     ) -> Result<DispatchOutcome, KernelError> {
-        let handle = self.proc_handle(target)?;
+        let handle = self.proc_pty_handle(target)?;
         let attachment_id =
             TerminalAttachmentId(self.next_attachment_id.fetch_add(1, Ordering::Relaxed));
         let viewer = ViewerId(attachment_id.0);
@@ -2152,6 +2321,7 @@ impl Microkernel {
         target: ProcInstance,
         attachment_id: TerminalAttachmentId,
     ) -> Result<(), KernelError> {
+        let handle = self.proc_pty_handle(target)?;
         let rec = {
             let mut guard = self
                 .store
@@ -2162,16 +2332,14 @@ impl Microkernel {
         let Some(rec) = rec else {
             return Ok(());
         };
-        if let Ok(handle) = self.proc_handle(target) {
-            if let Some((snap, true)) = self.runtime.release_size(target.proc_id, attachment_id)
-                && let Some(next_owner) = snap.owner
-            {
-                let _ = self.apply_pty_size(next_owner, snap.size, &handle).await;
-            }
-            let _ = handle
-                .detach(ViewerId(attachment_id.0), rec.attachment_gen)
-                .await;
+        if let Some((snap, true)) = self.runtime.release_size(target.proc_id, attachment_id)
+            && let Some(next_owner) = snap.owner
+        {
+            let _ = self.apply_pty_size(next_owner, snap.size, &handle).await;
         }
+        let _ = handle
+            .detach(ViewerId(attachment_id.0), rec.attachment_gen)
+            .await;
         Ok(())
     }
 
@@ -2220,16 +2388,37 @@ impl Microkernel {
             .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))
     }
 
-    fn proc_handle(&self, target: ProcInstance) -> Result<TermHandle, KernelError> {
+    fn proc_pty_handle(&self, target: ProcInstance) -> Result<TermHandle, KernelError> {
         let guard = self
             .store
             .lock()
             .map_err(|_| KernelError::einternal("store lock poisoned"))?;
-        guard
+        let live = guard
             .procs
             .get(&target)
-            .map(|p| p.handle.clone())
-            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+        match &live.backend {
+            ProcBackend::Pty(handle) => Ok(handle.clone()),
+            ProcBackend::Pipe(_) => Err(KernelError::eperm("operation requires PTY proc")),
+        }
+    }
+
+    fn proc_pipe_handle(
+        &self,
+        target: ProcInstance,
+    ) -> Result<(Arc<PipeHandle>, bool), KernelError> {
+        let guard = self
+            .store
+            .lock()
+            .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let live = guard
+            .procs
+            .get(&target)
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+        match &live.backend {
+            ProcBackend::Pipe(handle) => Ok((Arc::clone(handle), live.view.state.is_terminal())),
+            ProcBackend::Pty(_) => Err(KernelError::eperm("operation requires Pipe proc")),
+        }
     }
 
     fn require_attachment(
@@ -2241,17 +2430,20 @@ impl Microkernel {
             .store
             .lock()
             .map_err(|_| KernelError::einternal("store lock poisoned"))?;
+        let live = guard
+            .procs
+            .get(&target)
+            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
+        let handle = match &live.backend {
+            ProcBackend::Pty(handle) => handle.clone(),
+            ProcBackend::Pipe(_) => return Err(KernelError::eperm("operation requires PTY proc")),
+        };
         let rec = guard
             .attachments
             .get(&attachment_id)
             .filter(|r| r.target == target)
             .cloned()
             .ok_or_else(|| KernelError::eperm("invalid terminal attachment"))?;
-        let handle = guard
-            .procs
-            .get(&target)
-            .map(|p| p.handle.clone())
-            .ok_or_else(|| KernelError::enoent(format!("proc {} not found", target.proc_id)))?;
         Ok((handle, rec))
     }
 
@@ -2844,5 +3036,361 @@ mod tests {
             other => panic!("unexpected reply: {other:?}"),
         };
         assert_eq!(cleared as usize, MAX_SESSION_QUEUE_ITEMS - 1);
+    }
+
+    #[tokio::test]
+    async fn e2e_pipe_proc_raw_bytes_stdin_close_stderr_eof_events_and_vault_env() {
+        use octoii_client::OctoiiClient;
+        use octoii_core::{FsScope, MountMode, VerifiedMount};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let node = LocalNode::open(root.join("node")).unwrap();
+        let daemon = crate::Daemon::start_with_clock(node, Clock::fixed(60_000))
+            .await
+            .unwrap();
+        let client = OctoiiClient::connect(daemon.socket_path()).await.unwrap();
+
+        let mount = VerifiedMount::new(ws.clone(), 1, 1, MountMode::ReadWrite).unwrap();
+        let fs_scope = FsScope::new(ws.clone(), vec![mount]).unwrap();
+        let session = client
+            .session_create("pipe-e2e", fs_scope, vec![])
+            .await
+            .unwrap();
+
+        // Reserved env keys cannot be forged by caller.
+        for reserved in ["OCTOII_VAULT_PROXY", "OSC7577_TOKEN", "OSC7901_TOKEN"] {
+            let err = client
+                .proc_spawn(SpawnProcRequest {
+                    session_id: session.id,
+                    program: "/bin/sh".into(),
+                    args: vec!["-c".into(), "true".into()],
+                    cwd: Some(ws.clone()),
+                    env: BTreeMap::from([(reserved.to_string(), "forged".to_string())]),
+                    size: PtySize::default(),
+                    access_mode: AccessMode::Auto,
+                    parent: None,
+                    parent_exit_policy: ParentExitPolicy::Detached,
+                    sandboxed: false,
+                    io: ProcIo::Pipe,
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+            ));
+        }
+
+        let (_sub, mut ev_rx) = client.events_watch(0, Some(session.id)).await.unwrap();
+
+        let py_script = r#"import json, os, sys
+raw_in = sys.stdin.buffer.read()
+assert os.environ.get('OCTOII_PROC_ID')
+assert os.environ.get('OCTOII_SESSION_ID')
+assert os.environ.get('OCTOII_VAULT_PROXY')
+assert 'OSC7577_TOKEN' not in os.environ
+assert 'OSC7901_TOKEN' not in os.environ
+sys.stdout.buffer.write(b'OUT:' + raw_in)
+sys.stdout.buffer.flush()
+sys.stderr.buffer.write(b'ERR:' + json.dumps({'ok': True}).encode('utf-8') + b'\n\x00\xfe')
+sys.stderr.buffer.flush()
+"#;
+        let proc_view = client
+            .proc_spawn(SpawnProcRequest {
+                session_id: session.id,
+                program: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), py_script.into()],
+                cwd: Some(ws.clone()),
+                env: BTreeMap::new(),
+                size: PtySize { cols: 0, rows: 0 },
+                access_mode: AccessMode::Auto,
+                parent: None,
+                parent_exit_policy: ParentExitPolicy::Detached,
+                sandboxed: false,
+                io: ProcIo::Pipe,
+            })
+            .await
+            .unwrap();
+        assert_eq!(proc_view.io, ProcIo::Pipe);
+        let inst = proc_view.instance;
+
+        let part1 = b"{\"jsonrpc\":\"2.0\",\"id\":1}\n";
+        let part2: &[u8] = &[0x00, 0x01, b'\n', b'\r', b'\n', 0xfe, 0xff];
+        client
+            .proc_pipe_write(inst, part1.to_vec(), false)
+            .await
+            .unwrap();
+        client
+            .proc_pipe_write(inst, part2.to_vec(), true)
+            .await
+            .unwrap();
+
+        // Writing after stdin was closed returns EBUSY.
+        let closed_err = client
+            .proc_pipe_write(inst, b"late".to_vec(), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            closed_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Ebusy
+        ));
+
+        let mut got_stdout = Vec::new();
+        let mut got_stderr = Vec::new();
+        let mut saw_eof = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let chunk = client.proc_pipe_read(inst, 65_536, Some(1_000)).await.unwrap();
+            got_stdout.extend_from_slice(&chunk.stdout);
+            got_stderr.extend_from_slice(&chunk.stderr);
+            if chunk.eof {
+                saw_eof = true;
+                break;
+            }
+        }
+        assert!(saw_eof, "expected eof=true from proc_pipe_read");
+
+        let mut expected_stdout = b"OUT:".to_vec();
+        expected_stdout.extend_from_slice(part1);
+        expected_stdout.extend_from_slice(part2);
+        assert_eq!(
+            got_stdout, expected_stdout,
+            "Pipe stdout must preserve LF and binary bytes verbatim without PTY CRLF translation"
+        );
+        assert_eq!(got_stderr, b"ERR:{\"ok\": true}\n\x00\xfe");
+
+        let waited = client.proc_wait(None, vec![inst], Some(5_000)).await.unwrap();
+        assert_eq!(waited.io, ProcIo::Pipe);
+        assert!(matches!(
+            waited.state,
+            ProcStateView::Exited {
+                code: Some(0),
+                reason: ExitReason::Code(0),
+            }
+        ));
+
+        let mut saw_exited_event = false;
+        let ev_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < ev_deadline {
+            let rem = ev_deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, ev_rx.recv()).await {
+                Ok(Some(ev)) => {
+                    if matches!(
+                        ev.kind,
+                        KernelEventKind::ProcExited {
+                            instance,
+                            code: Some(0),
+                            reason: ExitReason::Code(0),
+                            ..
+                        } if instance == inst
+                    ) {
+                        saw_exited_event = true;
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(saw_exited_event, "expected KernelEventKind::ProcExited");
+
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_pipe_proc_rejects_pty_ops_supports_pause_interrupt_kill_and_cascade_stop() {
+        use octoii_client::OctoiiClient;
+        use octoii_core::{FsScope, MountMode, VerifiedMount};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = root.join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let node = LocalNode::open(root.join("node")).unwrap();
+        let daemon = crate::Daemon::start_with_clock(node, Clock::fixed(70_000))
+            .await
+            .unwrap();
+        let client = OctoiiClient::connect(daemon.socket_path()).await.unwrap();
+
+        let mount = VerifiedMount::new(ws.clone(), 1, 1, MountMode::ReadWrite).unwrap();
+        let fs_scope = FsScope::new(ws.clone(), vec![mount]).unwrap();
+        let session = client
+            .session_create("pipe-lifecycle", fs_scope, vec![])
+            .await
+            .unwrap();
+
+        // Spawn long-lived parent Pipe proc and a CascadeStop child Pipe proc trapping SIGINT.
+        let parent = client
+            .proc_spawn(SpawnProcRequest {
+                session_id: session.id,
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "exec sleep 30".into()],
+                cwd: Some(ws.clone()),
+                env: BTreeMap::new(),
+                size: PtySize::default(),
+                access_mode: AccessMode::Auto,
+                parent: None,
+                parent_exit_policy: ParentExitPolicy::Detached,
+                sandboxed: false,
+                io: ProcIo::Pipe,
+            })
+            .await
+            .unwrap();
+
+        let trap_script = r#"import signal, sys, time
+def on_int(signum, frame):
+    sys.stdout.buffer.write(b"GOT_INT\n")
+    sys.stdout.buffer.flush()
+signal.signal(signal.SIGINT, on_int)
+sys.stdout.buffer.write(b"READY\n")
+sys.stdout.buffer.flush()
+while True:
+    time.sleep(0.05)
+"#;
+        let child = client
+            .proc_spawn(SpawnProcRequest {
+                session_id: session.id,
+                program: "python3".into(),
+                args: vec!["-u".into(), "-c".into(), trap_script.into()],
+                cwd: Some(ws.clone()),
+                env: BTreeMap::new(),
+                size: PtySize::default(),
+                access_mode: AccessMode::Auto,
+                parent: Some(parent.instance),
+                parent_exit_policy: ParentExitPolicy::CascadeStop,
+                sandboxed: false,
+                io: ProcIo::Pipe,
+            })
+            .await
+            .unwrap();
+
+        // PTY-only RPCs MUST return EPERM on Pipe procs.
+        let attach_err = client
+            .terminal_attach(child.instance, TerminalRole::Observer, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            attach_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+        let read_err = client.proc_read(child.instance, 10).await.unwrap_err();
+        assert!(matches!(
+            read_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+        let grep_err = client
+            .proc_grep(child.instance, GrepQuery::literal("READY"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            grep_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+        let hist_err = client
+            .terminal_history(child.instance, u64::MAX, 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            hist_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+        let detach_err = client
+            .terminal_detach(child.instance, TerminalAttachmentId(999))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            detach_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+        let input_err = client
+            .terminal_input(child.instance, TerminalAttachmentId(999), vec![])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            input_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
+        ));
+
+        // Wait until child signals READY.
+        let mut buf = Vec::new();
+        let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !buf.windows(6).any(|w| w == b"READY\n") {
+            assert!(tokio::time::Instant::now() < ready_deadline);
+            let chunk = client
+                .proc_pipe_read(child.instance, 1024, Some(1_000))
+                .await
+                .unwrap();
+            buf.extend_from_slice(&chunk.stdout);
+        }
+
+        // Pause & Resume work on Pipe proc.
+        client.proc_pause(child.instance).await.unwrap();
+        let paused_list = client.proc_list(Some(session.id)).await.unwrap();
+        assert!(
+            paused_list
+                .iter()
+                .any(|p| p.instance == child.instance && p.state == ProcStateView::Paused)
+        );
+        client.proc_resume(child.instance).await.unwrap();
+
+        // Interrupt delivers SIGINT without killing the trapping Pipe proc.
+        let signaled = client
+            .proc_stop(child.instance, StopSignal::Interrupt, false)
+            .await
+            .unwrap();
+        assert_eq!(signaled, vec![child.instance]);
+
+        let mut int_buf = Vec::new();
+        let int_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !int_buf.windows(8).any(|w| w == b"GOT_INT\n") {
+            assert!(tokio::time::Instant::now() < int_deadline);
+            let chunk = client
+                .proc_pipe_read(child.instance, 1024, Some(1_000))
+                .await
+                .unwrap();
+            assert!(!chunk.eof);
+            int_buf.extend_from_slice(&chunk.stdout);
+        }
+        let running_list = client.proc_list(Some(session.id)).await.unwrap();
+        assert!(
+            running_list
+                .iter()
+                .any(|p| p.instance == child.instance && p.state == ProcStateView::Running)
+        );
+
+        // Stopping parent with Kill (cascade=false) MUST trigger CascadeStop on child!
+        let stopped_parent = client
+            .proc_stop(parent.instance, StopSignal::Kill, false)
+            .await
+            .unwrap();
+        assert_eq!(stopped_parent, vec![parent.instance]);
+
+        let child_exited = client
+            .proc_wait(None, vec![child.instance], Some(5_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            child_exited.state,
+            ProcStateView::Exited {
+                reason: ExitReason::StoppedByCaller,
+                ..
+            }
+        ));
+
+        // Interrupting an already-exited Pipe proc returns EBUSY.
+        let int_exited_err = client
+            .proc_stop(child.instance, StopSignal::Interrupt, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            int_exited_err,
+            octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Ebusy
+        ));
+
+        daemon.shutdown().await;
     }
 }

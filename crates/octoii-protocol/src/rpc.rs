@@ -6,10 +6,9 @@ use std::path::PathBuf;
 use octoii_core::{
     AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, DeliveryMode,
     EventSubId, ExitReason, FsScope, GrantId, GrepMatch, GrepQuery, NodeId, ParentExitPolicy,
-    PressureLevel,
-    ProcActivity, ProcId, ProcInstance, ProcReadSnapshot, PtySize, QueueItem, QueueItemId,
-    Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
-    TerminalAttachmentId, TerminalKey, TerminalRole,
+    PressureLevel, ProcActivity, ProcId, ProcInstance, ProcIo, ProcReadSnapshot, PtySize,
+    QueueItem, QueueItemId, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
+    StopSignal, TerminalAttachmentId, TerminalKey, TerminalRole,
 };
 use octoii_layout::SessionLayout;
 use octoii_osc::filter::StreamEvent;
@@ -62,6 +61,8 @@ pub struct SpawnProcRequest {
     pub parent: Option<ProcInstance>,
     pub parent_exit_policy: ParentExitPolicy,
     pub sandboxed: bool,
+    #[serde(default)]
+    pub io: ProcIo,
 }
 
 /// Public Ring 0 process lifecycle state.
@@ -103,6 +104,18 @@ pub struct ProcView {
     pub activity: ProcActivity,
     pub created_ms: u64,
     pub exited_ms: Option<u64>,
+    #[serde(default)]
+    pub io: ProcIo,
+}
+
+/// Bounded raw byte chunk drained from a headless `ProcIo::Pipe` child process.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PipeChunk {
+    #[serde(with = "serde_bytes")]
+    pub stdout: Vec<u8>,
+    #[serde(with = "serde_bytes")]
+    pub stderr: Vec<u8>,
+    pub eof: bool,
 }
 
 /// Initial Viewport-First reply returned immediately on `terminal.attach`.
@@ -225,6 +238,17 @@ pub enum RpcCall {
     ProcWait {
         waiter: Option<ProcId>,
         targets: Vec<ProcInstance>,
+        timeout_ms: Option<u64>,
+    },
+    ProcPipeWrite {
+        target: ProcInstance,
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+        close_stdin: bool,
+    },
+    ProcPipeRead {
+        target: ProcInstance,
+        max_bytes: u32,
         timeout_ms: Option<u64>,
     },
 
@@ -352,6 +376,7 @@ pub enum RpcReply {
     Stopped(Vec<ProcInstance>),
     ProcSnapshot(ProcReadSnapshot),
     GrepMatches(Vec<GrepMatch>),
+    PipeChunk(PipeChunk),
     Attached(TerminalAttached),
     SizeOwner(SizeOwnerSnapshot),
     History(HistoryPage),
@@ -576,6 +601,82 @@ mod tests {
             WireFrame::response(20, Ok(RpcReply::Stopped(vec![inst]))),
             WireFrame::response(23, Ok(RpcReply::ProcSnapshot(snapshot))),
             WireFrame::response(24, Ok(RpcReply::GrepMatches(matches))),
+        ];
+
+        for frame in frames {
+            let wire = encode_frame(&frame).unwrap();
+            assert_eq!(decode_frame(&wire).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn pipe_rpc_frames_roundtrip_via_cbor() {
+        let sid = SessionId([0x88; 16]);
+        let nid = NodeId([0x99; 32]);
+        let inst = ProcInstance {
+            proc_id: ProcId([0xaa; 16]),
+            instance_gen: 3,
+        };
+        let spawn_req = SpawnProcRequest {
+            session_id: sid,
+            program: "/usr/bin/python3".to_string(),
+            args: vec!["-u".to_string(), "server.py".to_string()],
+            cwd: Some(PathBuf::from("/tmp/ws")),
+            env: BTreeMap::from([("MCP_MODE".to_string(), "stdio".to_string())]),
+            size: PtySize::default(),
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::CascadeStop,
+            sandboxed: true,
+            io: ProcIo::Pipe,
+        };
+        let proc_view = ProcView {
+            instance: inst,
+            session_id: sid,
+            node_id: nid,
+            program: "/usr/bin/python3".to_string(),
+            args: vec!["-u".to_string(), "server.py".to_string()],
+            cwd: PathBuf::from("/tmp/ws"),
+            pid: Some(4242),
+            pgid: Some(4242),
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::CascadeStop,
+            state: ProcStateView::Running,
+            activity: ProcActivity::Idle,
+            created_ms: 1234,
+            exited_ms: None,
+            io: ProcIo::Pipe,
+        };
+        let chunk = PipeChunk {
+            stdout: vec![0x00, b'{', b'"', b'o', b'k', b'"', b'}', b'\n', 0xff],
+            stderr: b"warn\nline2\n".to_vec(),
+            eof: true,
+        };
+
+        let frames = [
+            WireFrame::request(30, vec![], RpcCall::ProcSpawn(spawn_req)),
+            WireFrame::request(
+                31,
+                vec![],
+                RpcCall::ProcPipeWrite {
+                    target: inst,
+                    bytes: vec![0x00, 0x01, b'\n', b'\r', 0xfe, 0xff],
+                    close_stdin: true,
+                },
+            ),
+            WireFrame::request(
+                32,
+                vec![],
+                RpcCall::ProcPipeRead {
+                    target: inst,
+                    max_bytes: 65_536,
+                    timeout_ms: Some(1500),
+                },
+            ),
+            WireFrame::response(30, Ok(RpcReply::Proc(proc_view))),
+            WireFrame::response(31, Ok(RpcReply::Ack)),
+            WireFrame::response(32, Ok(RpcReply::PipeChunk(chunk))),
         ];
 
         for frame in frames {

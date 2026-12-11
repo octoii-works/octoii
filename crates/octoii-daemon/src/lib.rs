@@ -3,6 +3,7 @@
 pub mod fs_read;
 pub mod grep;
 pub mod kernel;
+pub mod pipe;
 pub mod pty;
 pub mod runtime;
 pub mod server;

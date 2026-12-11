@@ -9,7 +9,7 @@ use std::sync::Arc;
 use octoii_client::OctoiiClient;
 use octoii_core::{
     AccessMode, EventSubId, FsScope, KernelEvent, MountMode, ParentExitPolicy, ProcInstance,
-    PtySize, SessionId, SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
+    ProcIo, PtySize, SessionId, SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
@@ -274,6 +274,7 @@ impl OctoiiSessionFfi {
                 parent: None,
                 parent_exit_policy: ParentExitPolicy::Detached,
                 sandboxed,
+                io: ProcIo::Pty,
             })
             .await?;
         Ok(FfiProc::from(proc_view))
@@ -856,10 +857,35 @@ mod tests {
             activity: ProcActivity::Done,
             created_ms: 100,
             exited_ms: Some(200),
+            io: ProcIo::Pty,
         });
+        assert_eq!(proc_ffi.io, "pty");
         assert_eq!(proc_ffi.state, "exited");
         assert_eq!(proc_ffi.exit_code, Some(0));
         assert_eq!(proc_ffi.instance_gen, 7);
+
+        let pipe_ffi = FfiProc::from(ProcView {
+            instance: ProcInstance {
+                proc_id: ProcId([0x34; 16]),
+                instance_gen: 1,
+            },
+            session_id: SessionId([0x22; 16]),
+            node_id: NodeId([0x11; 32]),
+            program: "python3".to_string(),
+            args: vec![],
+            cwd: PathBuf::from("/tmp"),
+            pid: Some(43),
+            pgid: Some(43),
+            access_mode: AccessMode::Auto,
+            parent: None,
+            parent_exit_policy: ParentExitPolicy::CascadeStop,
+            state: ProcStateView::Running,
+            activity: ProcActivity::Idle,
+            created_ms: 100,
+            exited_ms: None,
+            io: ProcIo::Pipe,
+        });
+        assert_eq!(pipe_ffi.io, "pipe");
 
         let owner = FfiSizeOwner::from(SizeOwnerSnapshot {
             owner: Some(TerminalAttachmentId(9)),

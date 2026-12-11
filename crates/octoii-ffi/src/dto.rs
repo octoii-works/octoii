@@ -4,7 +4,7 @@ use octoii_client::ClientError;
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, DeliveryMode,
     ExitReason, GrepMatch, GrepQuery, GrepSpan, KernelEvent, KernelEventKind, PressureLevel,
-    ProcId, ProcReadSnapshot,
+    ProcId, ProcIo, ProcReadSnapshot,
     QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode,
     SizeOwnerSnapshot, StopSignal, TerminalRole,
 };
@@ -204,6 +204,7 @@ pub struct FfiProc {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: String,
+    pub io: String,
     pub state: String,
     pub exit_code: Option<i32>,
     pub created_ms: u64,
@@ -212,6 +213,10 @@ pub struct FfiProc {
 
 impl From<ProcView> for FfiProc {
     fn from(p: ProcView) -> Self {
+        let io = match p.io {
+            ProcIo::Pty => "pty".to_string(),
+            ProcIo::Pipe => "pipe".to_string(),
+        };
         let (state, exit_code) = match p.state {
             ProcStateView::Running => ("running".to_string(), None),
             ProcStateView::Paused => ("paused".to_string(), None),
@@ -225,6 +230,7 @@ impl From<ProcView> for FfiProc {
             program: p.program,
             args: p.args,
             cwd: p.cwd.to_string_lossy().into_owned(),
+            io,
             state,
             exit_code,
             created_ms: p.created_ms,

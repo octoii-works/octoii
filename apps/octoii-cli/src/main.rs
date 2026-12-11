@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use octoii_client::OctoiiClient;
 use octoii_core::{
     AccessMode, AskId, AskKind, DeliveryMode, FsScope, GrepQuery, MountMode, ParentExitPolicy,
-    ProcId, ProcInstance, PtySize, QueueItemId, SessionId, SessionStatus, StopSignal,
+    ProcId, ProcInstance, ProcIo, PtySize, QueueItemId, SessionId, SessionStatus, StopSignal,
     VerifiedMount,
 };
 use octoii_protocol::{
@@ -181,6 +181,8 @@ enum ProcCommand {
         cwd: Option<PathBuf>,
         #[arg(long)]
         sandboxed: bool,
+        #[arg(long)]
+        pipe: bool,
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -264,6 +266,25 @@ enum ProcCommand {
         proc_ids: Vec<ProcId>,
         #[arg(long = "gen", default_value_t = 1)]
         instance_gen: u64,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    PipeWrite {
+        proc_id: ProcId,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+        #[arg(long)]
+        close_stdin: bool,
+        #[arg(long)]
+        stdin: bool,
+        data: Option<String>,
+    },
+    PipeRead {
+        proc_id: ProcId,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+        #[arg(long, default_value_t = 65_536)]
+        max_bytes: u32,
         #[arg(long)]
         timeout_ms: Option<u64>,
     },
@@ -517,6 +538,7 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
             session,
             cwd,
             sandboxed,
+            pipe,
             mut command,
         } => {
             let program = command.remove(0);
@@ -532,6 +554,7 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
                     parent: None,
                     parent_exit_policy: ParentExitPolicy::Detached,
                     sandboxed,
+                    io: if pipe { ProcIo::Pipe } else { ProcIo::Pty },
                 })
                 .await?;
             emit_json(serde_json::to_string_pretty(&proc_view))
@@ -655,6 +678,52 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
                 .collect();
             let view = client.proc_wait(None, targets, timeout_ms).await?;
             emit_json(serde_json::to_string_pretty(&view))
+        }
+        ProcCommand::PipeWrite {
+            proc_id,
+            instance_gen,
+            close_stdin,
+            stdin,
+            data,
+        } => {
+            if stdin && data.is_some() {
+                return Err("cannot specify both DATA and --stdin".into());
+            }
+            let bytes = if stdin {
+                let mut buf = Vec::new();
+                std::io::stdin().read_to_end(&mut buf)?;
+                buf
+            } else if let Some(text) = data {
+                text.into_bytes()
+            } else if close_stdin {
+                Vec::new()
+            } else {
+                return Err("provide DATA, --stdin, or --close-stdin".into());
+            };
+            let target = proc_instance(proc_id, instance_gen);
+            let written_bytes = bytes.len();
+            client.proc_pipe_write(target, bytes, close_stdin).await?;
+            emit_json(serde_json::to_string_pretty(&serde_json::json!({
+                "target": target,
+                "written_bytes": written_bytes,
+                "close_stdin": close_stdin,
+            })))
+        }
+        ProcCommand::PipeRead {
+            proc_id,
+            instance_gen,
+            max_bytes,
+            timeout_ms,
+        } => {
+            let target = proc_instance(proc_id, instance_gen);
+            let chunk = client.proc_pipe_read(target, max_bytes, timeout_ms).await?;
+            emit_json(serde_json::to_string_pretty(&serde_json::json!({
+                "stdout": String::from_utf8_lossy(&chunk.stdout),
+                "stderr": String::from_utf8_lossy(&chunk.stderr),
+                "stdout_bytes": chunk.stdout.len(),
+                "stderr_bytes": chunk.stderr.len(),
+                "eof": chunk.eof,
+            })))
         }
     }
 }
@@ -1506,6 +1575,7 @@ mod tests {
             "--session",
             &sid,
             "--sandboxed",
+            "--pipe",
             "/bin/sh",
             "-c",
             "echo hi",
@@ -1517,15 +1587,79 @@ mod tests {
                     ProcCommand::Spawn {
                         session,
                         sandboxed,
+                        pipe,
                         command,
                         ..
                     },
             } => {
                 assert_eq!(session.to_string(), sid);
                 assert!(sandboxed);
+                assert!(pipe);
                 assert_eq!(command, vec!["/bin/sh", "-c", "echo hi"]);
             }
             _ => panic!("expected proc spawn command"),
+        }
+
+        let pipe_write_cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "pipe-write",
+            &pid,
+            "--gen",
+            "2",
+            "--close-stdin",
+            "{\"ok\":true}\n",
+        ])
+        .unwrap();
+        match pipe_write_cli.command {
+            Command::Proc {
+                action:
+                    ProcCommand::PipeWrite {
+                        proc_id,
+                        instance_gen,
+                        close_stdin,
+                        stdin,
+                        data,
+                    },
+            } => {
+                assert_eq!(proc_id.to_string(), pid);
+                assert_eq!(instance_gen, 2);
+                assert!(close_stdin);
+                assert!(!stdin);
+                assert_eq!(data.as_deref(), Some("{\"ok\":true}\n"));
+            }
+            _ => panic!("expected proc pipe-write command"),
+        }
+
+        let pipe_read_cli = Cli::try_parse_from([
+            "octoii",
+            "proc",
+            "pipe-read",
+            &pid,
+            "--gen",
+            "3",
+            "--max-bytes",
+            "4096",
+            "--timeout-ms",
+            "500",
+        ])
+        .unwrap();
+        match pipe_read_cli.command {
+            Command::Proc {
+                action:
+                    ProcCommand::PipeRead {
+                        proc_id,
+                        instance_gen,
+                        max_bytes,
+                        timeout_ms,
+                    },
+            } => {
+                assert_eq!(proc_id.to_string(), pid);
+                assert_eq!(instance_gen, 3);
+                assert_eq!(max_bytes, 4096);
+                assert_eq!(timeout_ms, Some(500));
+            }
+            _ => panic!("expected proc pipe-read command"),
         }
 
         let pause_cli =
