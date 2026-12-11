@@ -3,7 +3,8 @@
 use octoii_client::ClientError;
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, DeliveryMode,
-    ExitReason, GrepMatch, KernelEvent, KernelEventKind, PressureLevel, ProcId, ProcReadSnapshot,
+    ExitReason, GrepMatch, GrepQuery, GrepSpan, KernelEvent, KernelEventKind, PressureLevel,
+    ProcId, ProcReadSnapshot,
     QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode,
     SizeOwnerSnapshot, StopSignal, TerminalRole,
 };
@@ -260,9 +261,55 @@ impl From<StopSignal> for FfiStopSignal {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGrepSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl From<GrepSpan> for FfiGrepSpan {
+    fn from(s: GrepSpan) -> Self {
+        Self {
+            start: s.start,
+            end: s.end,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiGrepQuery {
+    pub pattern: String,
+    pub regex: bool,
+    pub case_insensitive: bool,
+    pub smart_case: bool,
+    pub word: bool,
+    pub invert_match: bool,
+    pub context_before: u8,
+    pub context_after: u8,
+    pub max_matches: u16,
+}
+
+impl From<FfiGrepQuery> for GrepQuery {
+    fn from(q: FfiGrepQuery) -> Self {
+        Self {
+            pattern: q.pattern,
+            regex: q.regex,
+            case_insensitive: q.case_insensitive,
+            smart_case: q.smart_case,
+            word: q.word,
+            invert_match: q.invert_match,
+            context_before: q.context_before,
+            context_after: q.context_after,
+            max_matches: q.max_matches,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct FfiGrepMatch {
     pub line: u64,
     pub text: String,
+    pub is_match: bool,
+    pub spans: Vec<FfiGrepSpan>,
 }
 
 impl From<GrepMatch> for FfiGrepMatch {
@@ -270,6 +317,8 @@ impl From<GrepMatch> for FfiGrepMatch {
         Self {
             line: m.line,
             text: m.text,
+            is_match: m.is_match,
+            spans: m.spans.into_iter().map(FfiGrepSpan::from).collect(),
         }
     }
 }

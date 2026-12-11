@@ -18,10 +18,83 @@ pub enum StopSignal {
     Kill,
 }
 
+/// UTF-8 byte offset span `[start, end)` of a match inside [`GrepMatch::text`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GrepSpan {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Structured server-side scrollback search query (`proc.grep`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GrepQuery {
+    pub pattern: String,
+    /// When `true`, interpret `pattern` as a regular expression; when `false`, escape as literal text.
+    #[serde(default)]
+    pub regex: bool,
+    #[serde(default)]
+    pub case_insensitive: bool,
+    /// When `true` and `case_insensitive` is `false`, match case-insensitively if `pattern` has no uppercase characters.
+    #[serde(default)]
+    pub smart_case: bool,
+    /// Match whole word boundaries (`\b(?:...)\b`).
+    #[serde(default)]
+    pub word: bool,
+    /// Invert matching (`grep -v`), returning lines that do NOT match `pattern`.
+    #[serde(default)]
+    pub invert_match: bool,
+    /// Number of surrounding lines to include before each match (clamped `<= 10`).
+    #[serde(default)]
+    pub context_before: u8,
+    /// Number of surrounding lines to include after each match (clamped `<= 10`).
+    #[serde(default)]
+    pub context_after: u8,
+    /// Maximum number of matched lines returned (clamped `1..=500`).
+    #[serde(default = "default_grep_max_matches")]
+    pub max_matches: u16,
+}
+
+const fn default_grep_max_matches() -> u16 {
+    100
+}
+
+impl GrepQuery {
+    pub fn literal(pattern: impl Into<String>) -> Self {
+        Self {
+            pattern: pattern.into(),
+            regex: false,
+            case_insensitive: false,
+            smart_case: false,
+            word: false,
+            invert_match: false,
+            context_before: 0,
+            context_after: 0,
+            max_matches: default_grep_max_matches(),
+        }
+    }
+
+    pub fn regex(pattern: impl Into<String>) -> Self {
+        Self {
+            regex: true,
+            ..Self::literal(pattern)
+        }
+    }
+}
+
+/// Single line returned by `proc.grep`, including whether it is a match or context line
+/// and exact UTF-8 byte spans for client-side highlighting.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct GrepMatch {
     pub line: u64,
     pub text: String,
+    #[serde(default = "default_true")]
+    pub is_match: bool,
+    #[serde(default)]
+    pub spans: Vec<GrepSpan>,
+}
+
+const fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

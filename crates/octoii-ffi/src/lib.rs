@@ -20,7 +20,8 @@ use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
     FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiDeliveryMode,
-    FfiError, FfiFileSlice, FfiGrepMatch, FfiHistoryPage, FfiKernelEvent, FfiNodeInfo,
+    FfiError, FfiFileSlice, FfiGrepMatch, FfiGrepQuery, FfiGrepSpan, FfiHistoryPage,
+    FfiKernelEvent, FfiNodeInfo,
     FfiNodeMetrics, FfiProc, FfiProcSnapshot, FfiQueueItem, FfiQueueItemStatus, FfiSession,
     FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiStopSignal, FfiTerminalEvent,
     FfiTerminalRole, FfiViewportCheckpoint, parse_queue_item_id_hex,
@@ -329,9 +330,7 @@ impl OctoiiSessionFfi {
         &self,
         proc_id_hex: String,
         instance_gen: u64,
-        pattern: String,
-        case_insensitive: bool,
-        max_matches: u16,
+        query: FfiGrepQuery,
     ) -> Result<Vec<FfiGrepMatch>, FfiError> {
         let proc_id = parse_proc_id_hex(&proc_id_hex)?;
         let matches = self
@@ -341,9 +340,7 @@ impl OctoiiSessionFfi {
                     proc_id,
                     instance_gen,
                 },
-                pattern,
-                case_insensitive,
-                max_matches,
+                query.into(),
             )
             .await?;
         Ok(matches.into_iter().map(FfiGrepMatch::from).collect())
@@ -1334,8 +1331,12 @@ mod tests {
         let grep_match = FfiGrepMatch::from(GrepMatch {
             line: 42,
             text: "ERR_NEEDLE_42".to_string(),
+            is_match: true,
+            spans: vec![octoii_core::GrepSpan { start: 4, end: 13 }],
         });
         assert_eq!(grep_match.line, 42);
         assert_eq!(grep_match.text, "ERR_NEEDLE_42");
+        assert!(grep_match.is_match);
+        assert_eq!(grep_match.spans, vec![FfiGrepSpan { start: 4, end: 13 }]);
     }
 }

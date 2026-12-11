@@ -31,9 +31,10 @@ pub use grant::{
 };
 pub use ids::{AskId, NodeId, ProcId, ProcInstance, QueueItemId, SessionId};
 pub use proc::{
-    BlockedKind, ExitReason, GrepMatch, ParentExitPolicy, PressureAction, PressureLevel,
-    PressureResource, ProcActivity, ProcIo, ProcReadSnapshot, ProcResourceUsage, SizeClaimMode,
-    SizeOwnerQueue, SizeOwnerSnapshot, StopSignal, WaitGraph, decide_pressure_action,
+    BlockedKind, ExitReason, GrepMatch, GrepQuery, GrepSpan, ParentExitPolicy, PressureAction,
+    PressureLevel, PressureResource, ProcActivity, ProcIo, ProcReadSnapshot, ProcResourceUsage,
+    SizeClaimMode, SizeOwnerQueue, SizeOwnerSnapshot, StopSignal, WaitGraph,
+    decide_pressure_action,
 };
 pub use queue::{
     DeliveryMode, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_QUEUE_ITEMS, QueueItem, QueueItemStatus,

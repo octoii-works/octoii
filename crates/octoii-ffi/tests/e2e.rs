@@ -10,8 +10,8 @@ use octoii_daemon::Daemon;
 use octoii_daemon::kernel::Microkernel;
 use octoii_daemon::tunnel::TunnelServer;
 use octoii_ffi::{
-    FfiAskKind, FfiAskStatus, FfiDeliveryMode, FfiError, FfiKernelEvent, FfiQueueItemStatus,
-    FfiSessionStatus, FfiStopSignal, OctoiiClientFfi, OctoiiEventStreamFfi,
+    FfiAskKind, FfiAskStatus, FfiDeliveryMode, FfiError, FfiGrepQuery, FfiKernelEvent,
+    FfiQueueItemStatus, FfiSessionStatus, FfiStopSignal, OctoiiClientFfi, OctoiiEventStreamFfi,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{OpenAskRequest, RpcCall, RpcReply};
@@ -114,7 +114,21 @@ async fn ffi_uds_end_to_end_session_layout_and_fs_read() {
     ));
     assert!(matches!(
         session
-            .grep_proc(missing_proc_hex.clone(), 1, "needle".to_string(), true, 10)
+            .grep_proc(
+                missing_proc_hex.clone(),
+                1,
+                FfiGrepQuery {
+                    pattern: "needle".to_string(),
+                    regex: false,
+                    case_insensitive: true,
+                    smart_case: false,
+                    word: false,
+                    invert_match: false,
+                    context_before: 0,
+                    context_after: 0,
+                    max_matches: 10,
+                },
+            )
             .await,
         Err(FfiError::Kernel { ref code, .. }) if code == KernelErrorCode::Enoent.as_str()
     ));

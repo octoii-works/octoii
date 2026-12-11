@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskRecord, AskRequest, AskStatus, BlockedKind,
-    Caps, DeliveryMode, EventSubId, ExitReason, GrepMatch, KernelError, KernelEventKind,
+    Caps, DeliveryMode, EventSubId, ExitReason, GrepMatch, GrepQuery, KernelError, KernelEventKind,
     MAX_ARTIFACT_BYTES, MAX_QUEUE_TEXT_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_QUEUE_ITEMS,
     NodeId, ParentExitPolicy, PressureLevel, ProcActivity, ProcId, ProcInstance, ProcReadSnapshot,
     PtySize, QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus,
@@ -39,8 +39,6 @@ use crate::store::KernelPersistence;
 
 const MAX_IDEMPOTENCY_ENTRIES: usize = 2048;
 const MAX_READ_HISTORY_LINES: u16 = 2000;
-const MAX_GREP_PATTERN_BYTES: usize = 256;
-const MAX_GREP_MATCHES: u16 = 500;
 const MAX_GREP_SCAN_LINES: usize = 20_000;
 const GREP_PAGE_SIZE: usize = 256;
 
@@ -605,17 +603,10 @@ impl Microkernel {
                 let snapshot = self.read_proc(target, history_lines).await?;
                 Ok(DispatchOutcome::ok(RpcReply::ProcSnapshot(snapshot)))
             }
-            RpcCall::ProcGrep {
-                target,
-                pattern,
-                case_insensitive,
-                max_matches,
-            } => {
+            RpcCall::ProcGrep { target, query } => {
                 let session_id = self.proc_session(target)?;
                 self.authorize(is_local_root, grant_chain, Caps::READ, Some(session_id))?;
-                let matches = self
-                    .grep_proc(target, pattern, case_insensitive, max_matches)
-                    .await?;
+                let matches = self.grep_proc(target, query).await?;
                 Ok(DispatchOutcome::ok(RpcReply::GrepMatches(matches)))
             }
             RpcCall::ProcPause { target } => {
@@ -1882,27 +1873,13 @@ impl Microkernel {
     async fn grep_proc(
         &self,
         target: ProcInstance,
-        pattern: String,
-        case_insensitive: bool,
-        max_matches: u16,
+        query: GrepQuery,
     ) -> Result<Vec<GrepMatch>, KernelError> {
-        if pattern.is_empty() || pattern.len() > MAX_GREP_PATTERN_BYTES {
-            return Err(KernelError::eperm(
-                "proc.grep pattern must be between 1 and 256 bytes",
-            ));
-        }
-        let max_matches = usize::from(max_matches.clamp(1, MAX_GREP_MATCHES));
+        // Validate & compile regex up front so malformed patterns fail fast without blocking pool.
+        let _ = crate::grep::compile_grep_regex(&query)?;
         let handle = self.proc_handle(target)?;
 
         tokio::task::spawn_blocking(move || {
-            let needle = case_insensitive.then(|| pattern.to_lowercase());
-            let is_match = |text: &str| -> bool {
-                match &needle {
-                    Some(lower) => text.to_lowercase().contains(lower),
-                    None => text.contains(&pattern),
-                }
-            };
-
             let mut before_line = u64::MAX;
             let mut scanned_lines = 0usize;
             let mut pages = Vec::new();
@@ -1933,40 +1910,24 @@ impl Microkernel {
                 }
             }
 
-            let mut matches = Vec::new();
-            'scrollback: for page in pages.into_iter().rev() {
+            let mut lines: Vec<(u64, String)> = Vec::with_capacity(scanned_lines + 64);
+            for page in pages.into_iter().rev() {
                 for line in page.lines {
-                    if is_match(&line.text) {
-                        matches.push(GrepMatch {
-                            line: line.line,
-                            text: line.text,
-                        });
-                        if matches.len() >= max_matches {
-                            break 'scrollback;
-                        }
-                    }
+                    lines.push((line.line, line.text));
                 }
             }
-
-            if matches.len() < max_matches {
-                let screen = handle.read_screen(0);
-                for (offset, text) in screen.visible_text.lines().enumerate() {
-                    if is_match(text) {
-                        matches.push(GrepMatch {
-                            line: next_visible_line_base.saturating_add(offset as u64),
-                            text: text.to_string(),
-                        });
-                        if matches.len() >= max_matches {
-                            break;
-                        }
-                    }
-                }
+            let screen = handle.read_screen(0);
+            for (offset, text) in screen.visible_text.lines().enumerate() {
+                lines.push((
+                    next_visible_line_base.saturating_add(offset as u64),
+                    text.to_string(),
+                ));
             }
 
-            matches
+            crate::grep::grep_lines(&lines, &query)
         })
         .await
-        .map_err(|e| KernelError::einternal(e.to_string()))
+        .map_err(|e| KernelError::einternal(e.to_string()))?
     }
 
     fn pause_or_resume_proc(

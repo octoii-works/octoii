@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use octoii_core::{
     AccessMode, ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, DeliveryMode,
-    EventSubId, ExitReason, FsScope, GrantId, GrepMatch, NodeId, ParentExitPolicy, PressureLevel,
+    EventSubId, ExitReason, FsScope, GrantId, GrepMatch, GrepQuery, NodeId, ParentExitPolicy,
+    PressureLevel,
     ProcActivity, ProcId, ProcInstance, ProcReadSnapshot, PtySize, QueueItem, QueueItemId,
     Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot, StopSignal,
     TerminalAttachmentId, TerminalKey, TerminalRole,
@@ -213,9 +214,7 @@ pub enum RpcCall {
     },
     ProcGrep {
         target: ProcInstance,
-        pattern: String,
-        case_insensitive: bool,
-        max_matches: u16,
+        query: GrepQuery,
     },
     ProcPause {
         target: ProcInstance,
@@ -516,6 +515,8 @@ mod tests {
         let matches = vec![GrepMatch {
             line: 12,
             text: "ERR_NEEDLE_42".to_string(),
+            is_match: true,
+            spans: vec![octoii_core::GrepSpan { start: 4, end: 13 }],
         }];
 
         let frames = [
@@ -559,9 +560,17 @@ mod tests {
                 vec![],
                 RpcCall::ProcGrep {
                     target: inst,
-                    pattern: "needle".to_string(),
-                    case_insensitive: true,
-                    max_matches: 25,
+                    query: GrepQuery {
+                        pattern: "needle_\\d+".to_string(),
+                        regex: true,
+                        case_insensitive: true,
+                        smart_case: false,
+                        word: false,
+                        invert_match: false,
+                        context_before: 1,
+                        context_after: 1,
+                        max_matches: 25,
+                    },
                 },
             ),
             WireFrame::response(20, Ok(RpcReply::Stopped(vec![inst]))),

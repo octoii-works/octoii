@@ -10,8 +10,8 @@ use std::time::Duration;
 use octoii_client::{OctoiiClient, Outbox, OutboxAction, OutboxFlushReport};
 use octoii_core::{
     AccessMode, Caps, DeliveryMode, ExitReason, FsScope, GrantBudget, GrantClaims, GrantId,
-    GrantScope, KernelErrorCode, MountMode, NetScope, ParentExitPolicy, PtySize, SignedGrant,
-    StopSignal, TerminalKey, TerminalRole, VerifiedMount,
+    GrantScope, GrepQuery, KernelErrorCode, MountMode, NetScope, ParentExitPolicy, PtySize,
+    SignedGrant, StopSignal, TerminalKey, TerminalRole, VerifiedMount,
 };
 use octoii_daemon::Daemon;
 use octoii_osc::filter::StreamEvent;
@@ -268,17 +268,27 @@ sys.stdout.flush()
     assert_eq!(snapshot.last_resume_tool.as_deref(), Some("codex"));
     assert_eq!(snapshot.last_resume_id.as_deref(), Some("res-42"));
 
-    // Verify server-side proc.grep matches ONLY the needle line (case-insensitive).
-    let matches = client.proc_grep(inst, "needle_42", true, 10).await.unwrap();
+    // Verify server-side proc.grep matches ONLY the needle line (regex + case-insensitive + spans).
+    let mut rx_query = GrepQuery::regex(r"needle_\d+");
+    rx_query.case_insensitive = true;
+    rx_query.max_matches = 10;
+    let matches = client.proc_grep(inst, rx_query).await.unwrap();
     assert_eq!(
         matches.len(),
         1,
         "expected only the single needle line, got: {matches:?}"
     );
+    assert!(matches[0].is_match);
     assert!(matches[0].text.contains("ERR_NEEDLE_42: failed step"));
+    assert_eq!(matches[0].spans.len(), 1);
+    let sp = matches[0].spans[0];
+    assert_eq!(
+        &matches[0].text[sp.start as usize..sp.end as usize],
+        "NEEDLE_42"
+    );
     assert!(
         client
-            .proc_grep(inst, "needle_42", false, 10)
+            .proc_grep(inst, GrepQuery::literal("needle_42"))
             .await
             .unwrap()
             .is_empty()
@@ -515,22 +525,27 @@ sys.stdout.flush()
     );
 
     // Grep spans scrollback + visible screen in strictly ascending line order.
-    let all_matches = client.proc_grep(inst, "NEEDLE", false, 10).await.unwrap();
+    let mut all_q = GrepQuery::literal("NEEDLE");
+    all_q.max_matches = 10;
+    let all_matches = client.proc_grep(inst, all_q).await.unwrap();
     assert_eq!(all_matches.len(), 2, "got matches: {all_matches:?}");
     assert!(all_matches[0].text.contains("SCROLL_NEEDLE_TOP"));
     assert!(all_matches[1].text.contains("VISIBLE_NEEDLE_BOT"));
     assert!(all_matches[0].line < all_matches[1].line);
 
-    let limited = client.proc_grep(inst, "NEEDLE", false, 1).await.unwrap();
+    let mut lim_q = GrepQuery::literal("NEEDLE");
+    lim_q.max_matches = 1;
+    let limited = client.proc_grep(inst, lim_q).await.unwrap();
     assert_eq!(limited.len(), 1);
     assert!(limited[0].text.contains("SCROLL_NEEDLE_TOP"));
 
-    // Pattern validation rejects empty or >256-byte patterns with EPERM.
-    for bad_pat in [String::new(), "x".repeat(257)] {
-        let err = client
-            .proc_grep(inst, bad_pat, false, 10)
-            .await
-            .unwrap_err();
+    // Pattern validation rejects empty, >256-byte, and malformed regex patterns with EPERM.
+    for bad_query in [
+        GrepQuery::literal(""),
+        GrepQuery::literal("x".repeat(257)),
+        GrepQuery::regex("[unclosed"),
+    ] {
+        let err = client.proc_grep(inst, bad_query).await.unwrap_err();
         assert!(matches!(
             err,
             octoii_client::ClientError::Kernel(ref k) if k.code == KernelErrorCode::Eperm
@@ -584,9 +599,10 @@ sys.stdout.flush()
                 std::slice::from_ref(&send_grant),
                 RpcCall::ProcGrep {
                     target: inst,
-                    pattern: "NEEDLE".to_string(),
-                    case_insensitive: false,
-                    max_matches: 5,
+                    query: GrepQuery {
+                        max_matches: 5,
+                        ..GrepQuery::literal("NEEDLE")
+                    },
                 },
             )
             .await

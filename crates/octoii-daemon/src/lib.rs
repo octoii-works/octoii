@@ -1,6 +1,7 @@
 //! Octoii microkernel daemon speaking unified `octoii/v1`.
 
 pub mod fs_read;
+pub mod grep;
 pub mod kernel;
 pub mod pty;
 pub mod runtime;

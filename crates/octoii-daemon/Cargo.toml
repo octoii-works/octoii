@@ -24,6 +24,7 @@ octoii-term.workspace = true
 octoii-tunnel.workspace = true
 octoii-vault-proxy.workspace = true
 rand.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
