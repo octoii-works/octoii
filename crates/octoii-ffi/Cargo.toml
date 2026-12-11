@@ -17,10 +17,16 @@ octoii-layout.workspace = true
 octoii-osc.workspace = true
 octoii-protocol.workspace = true
 octoii-stream.workspace = true
+octoii-tunnel.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 uniffi.workspace = true
+
+[dev-dependencies]
+octoii-daemon = { path = "../octoii-daemon" }
+octoii-runtime.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

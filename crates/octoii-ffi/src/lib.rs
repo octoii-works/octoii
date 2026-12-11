@@ -9,10 +9,11 @@ use std::sync::Arc;
 use octoii_client::OctoiiClient;
 use octoii_core::{
     AccessMode, FsScope, MountMode, ParentExitPolicy, ProcInstance, PtySize, SessionId,
-    TerminalAttachmentId, TerminalKey, VerifiedMount,
+    SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{SpawnProcRequest, TerminalStreamEvent};
+use octoii_tunnel::{Keypair, PeerAddr, Tunnel};
 use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
@@ -28,6 +29,7 @@ uniffi::setup_scaffolding!();
 #[derive(uniffi::Object)]
 pub struct OctoiiClientFfi {
     client: OctoiiClient,
+    tunnel: Mutex<Option<Tunnel>>,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -40,7 +42,54 @@ impl OctoiiClientFfi {
             ));
         }
         let client = OctoiiClient::connect(&socket_path).await?;
-        Ok(Arc::new(Self { client }))
+        Ok(Arc::new(Self {
+            client,
+            tunnel: Mutex::new(None),
+        }))
+    }
+
+    #[uniffi::constructor]
+    pub async fn connect_tunnel(
+        client_signing_key: Vec<u8>,
+        peer_addr_json: String,
+        grant_chain_json: String,
+    ) -> Result<Arc<Self>, FfiError> {
+        let key_bytes: [u8; 32] = client_signing_key.as_slice().try_into().map_err(|_| {
+            FfiError::InvalidArgument(format!(
+                "client_signing_key must be 32 bytes, got {}",
+                client_signing_key.len()
+            ))
+        })?;
+        let keypair = Keypair::from_bytes(key_bytes);
+
+        let peer_addr: PeerAddr = serde_json::from_str(&peer_addr_json)
+            .map_err(|e| FfiError::InvalidArgument(format!("invalid peer_addr_json: {e}")))?;
+        let grant_chain: Vec<SignedGrant> = serde_json::from_str(&grant_chain_json)
+            .map_err(|e| FfiError::InvalidArgument(format!("invalid grant_chain_json: {e}")))?;
+
+        let tunnel = Tunnel::builder(keypair)
+            .without_ice()
+            .bind()
+            .await
+            .map_err(|e| FfiError::Transport(e.to_string()))?;
+
+        match OctoiiClient::connect_tunnel(&tunnel, peer_addr, grant_chain).await {
+            Ok(client) => Ok(Arc::new(Self {
+                client,
+                tunnel: Mutex::new(Some(tunnel)),
+            })),
+            Err(err) => {
+                tunnel.close().await;
+                Err(err.into())
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        let tunnel = self.tunnel.lock().await.take();
+        if let Some(tunnel) = tunnel {
+            tunnel.close().await;
+        }
     }
 }
 
@@ -392,7 +441,8 @@ fn build_fs_scope(root_path: &str, read_only: bool) -> Result<FsScope, FfiError>
         return FsScope::empty(PathBuf::new())
             .map_err(|e| FfiError::InvalidArgument(e.to_string()));
     }
-    let path = PathBuf::from(root_path);
+    let raw_path = PathBuf::from(root_path);
+    let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
     let (dev, ino) = stat_dev_ino(&path);
     let mode = if read_only {
         MountMode::ReadOnly
@@ -662,5 +712,40 @@ mod tests {
             validate_layout_json(sid, &bad_ver_json),
             Err(FfiError::InvalidArgument(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn connect_tunnel_rejects_invalid_arguments() {
+        // Invalid signing key length (31 / 33 bytes)
+        for bad_len in [31usize, 33] {
+            let err = OctoiiClientFfi::connect_tunnel(
+                vec![0x11; bad_len],
+                "{}".to_string(),
+                "[]".to_string(),
+            )
+            .await;
+            assert!(matches!(err, Err(FfiError::InvalidArgument(_))));
+        }
+
+        // Invalid peer_addr_json
+        let err_addr = OctoiiClientFfi::connect_tunnel(
+            vec![0x22; 32],
+            "not-valid-peer-addr".to_string(),
+            "[]".to_string(),
+        )
+        .await;
+        assert!(matches!(err_addr, Err(FfiError::InvalidArgument(_))));
+
+        // Valid dummy PeerAddr JSON? Check invalid grant_chain_json even if peer_addr_json parses:
+        let keypair = Keypair::from_bytes([0x33; 32]);
+        let dummy_addr = PeerAddr::new(keypair.peer_id());
+        let dummy_addr_json = serde_json::to_string(&dummy_addr).unwrap();
+        let err_grants = OctoiiClientFfi::connect_tunnel(
+            vec![0x33; 32],
+            dummy_addr_json,
+            "not-valid-grants".to_string(),
+        )
+        .await;
+        assert!(matches!(err_grants, Err(FfiError::InvalidArgument(_))));
     }
 }
