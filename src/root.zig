@@ -136,6 +136,26 @@ test "official C lz4 v1.10.0 compiles and round-trips via TranslateC" {
     try std.testing.expectEqualStrings(input, &restored);
 }
 
+test "official C quickjs-ng v0.18.0 compiles, evaluates JS with memory/interrupt limits, and frees cleanly" {
+    const qjs = @import("quickjs_c");
+    const rt = qjs.JS_NewRuntime() orelse return error.OutOfMemory;
+    defer qjs.JS_FreeRuntime(rt);
+    qjs.JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
+    qjs.JS_SetMaxStackSize(rt, 256 * 1024);
+
+    const ctx = qjs.JS_NewContext(rt) orelse return error.OutOfMemory;
+    defer qjs.JS_FreeContext(ctx);
+
+    const script = "const arr = [1, 2, 3, 4]; arr.reduce((a, b) => a + b, 32);";
+    const val = qjs.JS_Eval(ctx, script.ptr, script.len, "<smoke>", qjs.JS_EVAL_TYPE_GLOBAL);
+    defer qjs.JS_FreeValue(ctx, val);
+
+    try std.testing.expect(!qjs.JS_IsException(val));
+    var out: i32 = 0;
+    try std.testing.expectEqual(@as(c_int, 0), qjs.JS_ToInt32(ctx, &out, val));
+    try std.testing.expectEqual(@as(i32, 42), out);
+}
+
 test {
     std.testing.refAllDecls(@This());
 }

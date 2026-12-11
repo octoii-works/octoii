@@ -24,6 +24,10 @@
             .url = "https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz",
             .hash = "N-V-__8AAPaNGQD6bmfRjArvYAnsL8DYxbXiNxVE_B6HRpUx",
         },
+        .quickjs_ng = .{
+            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.18.0.tar.gz",
+            .hash = "N-V-__8AAEonRQDLGmzE5rsLWtgt8tvcL5ZUZSQFr0vq4ree",
+        },
     },
     .paths = .{
         "build.zig",

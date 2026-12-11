@@ -33,6 +33,15 @@ pub fn build(b: *std.Build) void {
     });
     const tunnel_c_mod = tunnel_tc.createModule();
 
+    const quickjs_dep = b.dependency("quickjs_ng", .{});
+    const quickjs_tc = b.addTranslateC(.{
+        .root_source_file = quickjs_dep.path("quickjs.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const quickjs_c_mod = quickjs_tc.createModule();
+
     const octoii_mod = b.addModule("octoii", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
@@ -42,6 +51,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "ghostty-vt", .module = ghostty_vt_mod },
             .{ .name = "octoii_tunnel_c", .module = tunnel_c_mod },
             .{ .name = "lz4_c", .module = lz4_c_mod },
+            .{ .name = "quickjs_c", .module = quickjs_c_mod },
         },
     });
     octoii_mod.addIncludePath(lz4_dep.path("lib"));
@@ -49,6 +59,26 @@ pub fn build(b: *std.Build) void {
         .file = lz4_dep.path("lib/lz4.c"),
         .flags = &.{"-O2"},
     });
+    octoii_mod.addIncludePath(quickjs_dep.path("."));
+    octoii_mod.addCSourceFiles(.{
+        .root = quickjs_dep.path("."),
+        .files = &.{
+            "dtoa.c",
+            "libregexp.c",
+            "libunicode.c",
+            "quickjs.c",
+        },
+        .flags = &.{
+            "-std=c11",
+            "-D_GNU_SOURCE",
+            "-DQUICKJS_NG_BUILD",
+            "-funsigned-char",
+            "-O2",
+        },
+    });
+    if (!target.result.os.tag.isDarwin() and target.result.os.tag != .windows) {
+        octoii_mod.linkSystemLibrary("m", .{});
+    }
     linkTunnelFfi(octoii_mod, target, tunnel_lib_dir);
 
     const exe = b.addExecutable(.{
