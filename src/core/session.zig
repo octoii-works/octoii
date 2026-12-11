@@ -76,6 +76,33 @@ pub const Session = struct {
         self.* = undefined;
     }
 
+    pub fn clone(self: Session, gpa: std.mem.Allocator) std.mem.Allocator.Error!Session {
+        const title_dup = if (self.title.len > 0) try gpa.dupe(u8, self.title) else &[_]u8{};
+        errdefer if (title_dup.len > 0) gpa.free(title_dup);
+
+        const tags_dup = try dupeTags(gpa, self.tags);
+        errdefer freeTags(gpa, tags_dup);
+
+        var scope_dup = try self.fs_scope.clone(gpa);
+        errdefer scope_dup.deinit(gpa);
+
+        const meta_dup = if (self.metadata.len > 0) try gpa.dupe(u8, self.metadata) else &[_]u8{};
+        errdefer if (meta_dup.len > 0) gpa.free(meta_dup);
+
+        return .{
+            .id = self.id,
+            .home_node = self.home_node,
+            .title = title_dup,
+            .tags = tags_dup,
+            .status = self.status,
+            .fs_scope = scope_dup,
+            .rev = self.rev,
+            .metadata = meta_dup,
+            .created_ms = self.created_ms,
+            .updated_ms = self.updated_ms,
+        };
+    }
+
     pub fn setTitleAndTags(
         self: *Session,
         gpa: std.mem.Allocator,
@@ -201,6 +228,10 @@ test "Session CAS updates and lifecycle transitions enforce invariants" {
     defer sess.deinit(gpa);
 
     try sess.setTitleAndTags(gpa, "main-session", &.{ "zig", "kernel" });
+    var cloned = try sess.clone(gpa);
+    defer cloned.deinit(gpa);
+    try std.testing.expectEqualStrings("main-session", cloned.title);
+    try std.testing.expectEqual(@as(usize, 2), cloned.tags.len);
     try std.testing.expectEqualStrings("main-session", sess.title);
     try std.testing.expectEqual(@as(usize, 2), sess.tags.len);
     try std.testing.expectEqual(SessionStatus.active, sess.status);

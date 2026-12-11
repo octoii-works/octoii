@@ -145,6 +145,24 @@ pub fn isSensitiveEnvName(env_name: []const u8) bool {
     return false;
 }
 
+/// Returns `true` if `env_name` is sensitive, kernel-reserved (`OCTOII_*`, `__OCTOII_*`),
+/// or a dynamic linker injection variable (`LD_*`, `DYLD_*`, `__XPC_DYLD_*`) that MUST be
+/// rejected in caller-supplied `extra_env` at the spawn boundary.
+pub fn isReservedOrDangerousEnvName(env_name: []const u8) bool {
+    if (isSensitiveEnvName(env_name)) return true;
+    const blocked_prefixes = [_][]const u8{
+        "OCTOII_",
+        "__OCTOII_",
+        "LD_",
+        "DYLD_",
+        "__XPC_DYLD_",
+    };
+    for (blocked_prefixes) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(env_name, prefix)) return true;
+    }
+    return false;
+}
+
 /// Returns `true` if `env_name` is permitted by the child environment allowlist.
 pub fn isAllowedHostEnv(env_name: []const u8, allow_proxy_vars: bool) bool {
     if (isSensitiveEnvName(env_name)) return false;
@@ -215,6 +233,12 @@ test "SecretRef validates, maps to OCTOII_SECRET_ env names, and guards sensitiv
     try std.testing.expect(isSensitiveEnvName("OCTOII_SECRET_DEMO"));
     try std.testing.expect(isSensitiveEnvName("VERY_LONG_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA_API_KEY"));
     try std.testing.expect(!isSensitiveEnvName("PATH"));
+    try std.testing.expect(isReservedOrDangerousEnvName("OCTOII_PROC_ID"));
+    try std.testing.expect(isReservedOrDangerousEnvName("__OCTOII_INTERNAL"));
+    try std.testing.expect(isReservedOrDangerousEnvName("DYLD_INSERT_LIBRARIES"));
+    try std.testing.expect(isReservedOrDangerousEnvName("LD_PRELOAD"));
+    try std.testing.expect(isReservedOrDangerousEnvName("__XPC_DYLD_LIBRARY_PATH"));
+    try std.testing.expect(!isReservedOrDangerousEnvName("MY_APP_MODE"));
 
     try std.testing.expect(isAllowedHostEnv("PATH", false));
     try std.testing.expect(!isAllowedHostEnv("OPENAI_API_KEY", true));

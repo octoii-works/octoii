@@ -333,6 +333,48 @@ pub const LocalStore = struct {
         };
     }
 
+    /// Scans `ring0/v1/artifacts/<session_id>/<hash>.meta.o1` to rebuild in-memory artifact metadata & quotas on restart.
+    pub fn loadAllArtifacts(self: *const LocalStore, io: std.Io) !LoadedList(core.ArtifactMeta) {
+        var arena_state = std.heap.ArenaAllocator.init(self.gpa);
+        errdefer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var list: std.ArrayList(core.ArtifactMeta) = .empty;
+        var root_art = self.root_dir.openDir(io, "ring0/v1/artifacts", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => return .{ .arena = arena_state, .items = &.{} },
+            else => return err,
+        };
+        defer root_art.close(io);
+
+        var sess_it = root_art.iterate();
+        while (try sess_it.next(io)) |sess_entry| {
+            if (sess_entry.kind != .directory) continue;
+            if (std.mem.startsWith(u8, sess_entry.name, ".")) continue;
+
+            var sdir = root_art.openDir(io, sess_entry.name, .{ .iterate = true }) catch continue;
+            defer sdir.close(io);
+
+            var art_it = sdir.iterate();
+            while (try art_it.next(io)) |entry| {
+                if (entry.kind != .file) continue;
+                if (!std.mem.endsWith(u8, entry.name, ".meta.o1")) continue;
+                if (std.mem.startsWith(u8, entry.name, ".")) continue;
+
+                const raw = try readFileAllocBounded(io, self.gpa, sdir, entry.name, envelope.MAX_ENVELOPE_BYTES);
+                defer self.gpa.free(raw);
+
+                const meta = try ArtifactMetaEnvelope.decodeIntoArena(arena, raw);
+                try core.artifact.validateArtifactHash(meta.hash_hex);
+                try list.append(arena, meta);
+            }
+        }
+
+        return .{
+            .arena = arena_state,
+            .items = try list.toOwnedSlice(arena),
+        };
+    }
+
     pub fn appendEvent(self: *LocalStore, io: std.Io, event: core.KernelEvent) !void {
         if (event.seq == 0 or event.seq <= self.last_event_seq) return error.NonMonotonicSeq;
 
@@ -513,6 +555,16 @@ test "LocalStore persists sessions, revocations, artifacts (with BLAKE3 tamper d
     try std.testing.expectEqual(@as(u64, 2), loaded_sess.value.rev);
     try std.testing.expectEqualStrings("alpha", loaded_sess.value.title);
     try std.testing.expectEqualSlices(u8, &.{ 0x00, 0xfe, 0x99 }, loaded_sess.value.metadata);
+
+    var all_sessions = try restarted.loadAllSessions(io);
+    defer all_sessions.deinit();
+    try std.testing.expectEqual(@as(usize, 1), all_sessions.items.len);
+    try std.testing.expect(all_sessions.items[0].id.eql(sid));
+
+    var all_artifacts = try restarted.loadAllArtifacts(io);
+    defer all_artifacts.deinit();
+    try std.testing.expectEqual(@as(usize, 1), all_artifacts.items.len);
+    try std.testing.expectEqualStrings(&hash_hex, all_artifacts.items[0].hash_hex);
 
     var loaded_rev = try restarted.loadRevocations(io);
     defer loaded_rev.deinit(gpa);
