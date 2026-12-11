@@ -11,7 +11,7 @@ use crate::volume::{
     VolumeId, VolumePrivacy, VolumeReader, VolumeSpec, VolumeWriter, WatchStream, WriteOp,
 };
 
-#[cfg(all(unix, feature = "native"))]
+#[cfg(all(any(unix, windows), feature = "native"))]
 use crate::keys::LOG_PREFIX;
 use crate::keys::StoreKey;
 
@@ -119,7 +119,7 @@ impl<R> OctoiiStore<R, ReadOnlyEnvelope> {
     }
 }
 
-#[cfg(all(unix, feature = "native"))]
+#[cfg(all(any(unix, windows), feature = "native"))]
 impl OctoiiStore<crate::native::NativeVolumeStore, ReadOnlyEnvelope> {
     /// Open a pack observer using the per-volume grants issued to this reader.
     pub fn open_read_only(
@@ -230,7 +230,7 @@ impl<S: VolumeAdmin> OctoiiStore<S, DaemonWriter> {
     }
 }
 
-#[cfg(all(unix, feature = "native"))]
+#[cfg(all(any(unix, windows), feature = "native"))]
 impl OctoiiStore<crate::native::NativeVolumeStore, DaemonWriter> {
     pub async fn seal_entries(
         &self,

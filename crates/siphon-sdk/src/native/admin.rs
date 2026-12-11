@@ -1,6 +1,5 @@
 use std::{
-    ffi::{CString, c_char, c_void},
-    os::unix::ffi::OsStrExt,
+    ffi::{c_char, c_void},
     path::Path,
     ptr::{self, NonNull},
 };
@@ -14,6 +13,7 @@ use crate::volume::{
 
 use super::{
     Callback, Engine, Error, LocalFuture, NativeVolumeWriter, OK, VolumeCursorWire, complete,
+    path_to_c_string,
     scan::decode_blob,
     writer::{decode_cursor, take},
 };
@@ -173,7 +173,7 @@ impl NativeVolumeWriter {
         key: &[u8; 32],
         options: BackupOptions,
     ) -> Result<LocalFuture<Result<BackupManifest, Error>>, Error> {
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Path)?;
+        let path = path_to_c_string(path)?;
         let incomplete = u32::from(options.cold_segments == ColdSegmentPolicy::AllowIncomplete);
         let response = self.request(|engine, auth, id| {
             let api = engine.abi.admin.ok_or(Error::MissingCapabilities)?;
@@ -203,7 +203,7 @@ impl NativeVolumeWriter {
         key: &[u8; 32],
         options: RestoreOptions,
     ) -> Result<LocalFuture<Result<BackupManifest, Error>>, Error> {
-        let path = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Path)?;
+        let path = path_to_c_string(path)?;
         let trusted: Vec<_> = options
             .trusted_heads
             .iter()

@@ -10,7 +10,6 @@ use std::{
     future::Future,
     io,
     marker::PhantomData,
-    os::unix::ffi::OsStrExt,
     path::Path,
     pin::Pin,
     ptr::{self, NonNull},
@@ -20,8 +19,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(all(unix, not(target_os = "ios")))]
+use std::{ffi::OsString, os::unix::ffi::OsStringExt, path::PathBuf};
 #[cfg(not(target_os = "ios"))]
-use std::{ffi::OsString, io::Read, os::unix::ffi::OsStringExt, path::PathBuf};
+use std::io::Read;
 
 use futures_channel::{mpsc, oneshot};
 use futures_util::StreamExt;
@@ -396,14 +397,28 @@ enum NativeLibrary {
     Linked,
 }
 
+pub(super) fn path_to_c_string(path: &Path) -> Result<CString, Error> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Path)
+    }
+    #[cfg(windows)]
+    {
+        let s = path.to_str().ok_or(Error::Path)?;
+        CString::new(s).map_err(|_| Error::Path)
+    }
+}
+
 /// Owning lease for the verified library copy. Unix creates the randomized
 /// directory atomically with owner-only permissions.
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(unix, not(target_os = "ios")))]
 struct LibraryDirectory(PathBuf);
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(unix, not(target_os = "ios")))]
 impl LibraryDirectory {
     fn new() -> io::Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
         let template = std::env::temp_dir().join("siphon-verified.XXXXXX");
         let mut path = CString::new(template.as_os_str().as_bytes())?.into_bytes_with_nul();
         // SAFETY: mkdtemp mutates this writable NUL-terminated buffer in place.
@@ -413,12 +428,33 @@ impl LibraryDirectory {
         path.pop();
         Ok(Self(PathBuf::from(OsString::from_vec(path))))
     }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(all(unix, not(target_os = "ios")))]
 impl Drop for LibraryDirectory {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(windows)]
+struct LibraryDirectory(tempfile::TempDir);
+
+#[cfg(windows)]
+impl LibraryDirectory {
+    fn new() -> io::Result<Self> {
+        let dir = tempfile::Builder::new()
+            .prefix("siphon-verified.")
+            .tempdir()?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
     }
 }
 
@@ -504,7 +540,7 @@ impl NativeSiphon {
     pub fn load_verified(path: &Path, sha256: [u8; 32]) -> Result<Self, Error> {
         let mut source = std::fs::File::open(path)?;
         let directory = LibraryDirectory::new()?;
-        let copy = directory.0.join(path.file_name().ok_or(Error::Path)?);
+        let copy = directory.path().join(path.file_name().ok_or(Error::Path)?);
         let mut output = std::fs::File::create_new(&copy)?;
         let mut hasher = Sha256::new();
         let mut buffer = vec![0; 64 * 1024];
@@ -623,7 +659,7 @@ impl NativeSiphon {
     }
 
     fn open_with(&self, directory: &Path, open: Open) -> Result<Engine, Error> {
-        let path = CString::new(directory.as_os_str().as_bytes()).map_err(|_| Error::Path)?;
+        let path = path_to_c_string(directory)?;
         // SAFETY: The C string remains valid through the synchronous call.
         let handle = NonNull::new(unsafe { open(path.as_ptr()) }).ok_or(Error::Open)?;
         Ok(Engine::from_open_handle(handle, self.0.clone()))
@@ -1264,14 +1300,19 @@ mod tests {
         );
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn verified_copy_directory_is_private_and_scoped() {
-        use std::os::unix::fs::PermissionsExt;
-
         let directory = LibraryDirectory::new().unwrap();
-        let path = directory.0.clone();
-        let permissions = std::fs::metadata(&path).unwrap().permissions();
-        assert_eq!(permissions.mode() & 0o077, 0);
+        let path = directory.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let permissions = std::fs::metadata(&path).unwrap().permissions();
+            assert_eq!(permissions.mode() & 0o077, 0);
+        }
+        #[cfg(windows)]
+        assert!(path.is_dir());
         drop(directory);
         assert!(!path.exists());
     }

@@ -202,7 +202,7 @@ impl SiphonVolumeHandle {
     }
 
     /// Opens a packaged native Siphon pack directory and enrolls `Volume::Catalog` as writer.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn open_native(
         executable: PathBuf,
         pack_dir: PathBuf,

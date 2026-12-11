@@ -23,12 +23,18 @@ fn main() -> Result<(), Box<dyn Error>> {
         (Some(archive), Some(pin)) => (PathBuf::from(archive), pin),
         _ => return Err(format!("{ARCHIVE} and {PIN} must be provided together").into()),
     };
-    if !matches!(
-        env::var("CARGO_CFG_TARGET_OS")?.as_str(),
-        "linux" | "macos" | "ios"
-    ) {
-        return Err("packaged static Siphon archives require a Linux, macOS, or iOS target".into());
+    let target_os = env::var("CARGO_CFG_TARGET_OS")?;
+    if !matches!(target_os.as_str(), "linux" | "macos" | "ios" | "windows") {
+        return Err(
+            "packaged static Siphon archives require a Linux, macOS, iOS, or Windows target".into(),
+        );
     }
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let archive_name = if target_os == "windows" && target_env == "msvc" {
+        "siphon_pack.lib"
+    } else {
+        "libsiphon_pack.a"
+    };
 
     let mut digest = [0; 32];
     let pin = pin.to_str().ok_or("invalid Siphon archive SHA-256 pin")?;
@@ -41,14 +47,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("cargo::rerun-if-changed={path}");
 
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("Cargo did not set OUT_DIR")?);
-    stage_archive(&archive, digest, &out)?;
+    stage_archive(&archive, digest, &out, archive_name)?;
     println!("cargo::rustc-link-search=native={}", out.display());
     println!("cargo::rustc-link-lib=static=siphon_pack");
     println!("cargo::rustc-cfg=siphon_packaged_static");
     Ok(())
 }
 
-fn stage_archive(path: &Path, digest: [u8; 32], out: &Path) -> io::Result<()> {
+fn stage_archive(path: &Path, digest: [u8; 32], out: &Path, archive_name: &str) -> io::Result<()> {
     if !path.metadata()?.is_file() {
         return Err(invalid_archive());
     }
@@ -74,7 +80,7 @@ fn stage_archive(path: &Path, digest: [u8; 32], out: &Path) -> io::Result<()> {
         ));
     }
     validate_archive(copy.as_file_mut())?;
-    copy.persist(out.join("libsiphon_pack.a"))?;
+    copy.persist(out.join(archive_name))?;
     Ok(())
 }
 
