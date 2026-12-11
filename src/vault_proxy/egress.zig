@@ -228,7 +228,6 @@ pub const StdHttpTransport = struct {
         redactor: *redact.StreamRedactor,
         out_body: *std.Io.Writer,
     ) TransportError!TransportResponseHead {
-        _ = io;
         const self: *StdHttpTransport = @ptrCast(@alignCast(ptr));
 
         const protocol = std.http.Client.Protocol.fromUri(req.uri) orelse return error.Eperm;
@@ -239,6 +238,25 @@ pub const StdHttpTransport = struct {
         defer gpa.free(http_headers);
         for (req.headers, 0..) |h, i| {
             http_headers[i] = .{ .name = h.name, .value = h.value };
+        }
+
+        // Pre-populate system CA bundle & `client.now` before `connectTcpOptions(.tls)` so
+        // `Connection.Tls.create` never hits an uninitialized `client.now.?` assertion.
+        if (protocol == .tls) tls_ca: {
+            if (std.http.Client.disable_tls) return error.Eperm;
+            {
+                self.client.ca_bundle_lock.lockShared(io) catch return error.Einternal;
+                defer self.client.ca_bundle_lock.unlockShared(io);
+                if (self.client.now != null) break :tls_ca;
+            }
+            var bundle: std.crypto.Certificate.Bundle = .empty;
+            defer bundle.deinit(self.client.allocator);
+            const now = std.Io.Clock.real.now(io);
+            bundle.rescan(self.client.allocator, io, now) catch return error.Einternal;
+            self.client.ca_bundle_lock.lock(io) catch return error.Einternal;
+            defer self.client.ca_bundle_lock.unlock(io);
+            self.client.now = now;
+            std.mem.swap(std.crypto.Certificate.Bundle, &self.client.ca_bundle, &bundle);
         }
 
         var conn: ?*std.http.Client.Connection = null;
@@ -270,7 +288,7 @@ pub const StdHttpTransport = struct {
         errdefer if (!conn_handed_off) {
             if (conn) |c| {
                 c.closing = true;
-                self.client.connection_pool.release(self.client.io, c);
+                self.client.connection_pool.release(c, self.client.io);
             }
         };
 
