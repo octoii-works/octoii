@@ -9,6 +9,9 @@ pub const osc = @import("osc/root.zig");
 pub const stream = @import("stream/root.zig");
 pub const layout = @import("layout/root.zig");
 pub const protocol = @import("protocol/root.zig");
+pub const storage = @import("storage/root.zig");
+pub const sandbox = @import("sandbox/root.zig");
+pub const vault_proxy = @import("vault_proxy/root.zig");
 
 pub const version = "0.1.0";
 
