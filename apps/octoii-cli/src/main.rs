@@ -11,9 +11,9 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use octoii_client::OctoiiClient;
 use octoii_core::{
-    AccessMode, AskId, AskKind, DeliveryMode, FsScope, GrepQuery, MountMode, ParentExitPolicy,
-    ProcId, ProcInstance, ProcIo, PtySize, QueueItemId, SessionId, SessionStatus, StopSignal,
-    VerifiedMount,
+    AccessMode, AskId, AskKind, DeliveryMode, FsScope, GrepQuery, MountMode, NetScope,
+    ParentExitPolicy, ProcId, ProcInstance, ProcIo, PtySize, QueueItemId, SessionId,
+    SessionStatus, StopSignal, VerifiedMount,
 };
 use octoii_protocol::{
     OpenAskRequest, RpcCall, RpcReply, SendProcMessageRequest, SpawnProcRequest,
@@ -71,11 +71,87 @@ enum Command {
         #[command(subcommand)]
         action: EventsCommand,
     },
-    /// Inspect and validate offline Synced Home configuration and state.
+    /// Inspect and validate offline User Home configuration and state.
     Home {
         #[command(subcommand)]
         action: HomeCommand,
     },
+    /// Show concise overview of node info, host pressure, active sessions, procs, and pending asks.
+    Status,
+    /// Show pending human-in-the-loop asks and pending delivery queue items.
+    Inbox {
+        #[arg(long)]
+        session: Option<SessionId>,
+    },
+    /// Verify local node identity, UDS connectivity, protocol capabilities, vault proxy, and home hygiene.
+    Doctor,
+    /// Ergonomic top-level shortcut for `octoii ask reply`.
+    Reply {
+        ask_id: AskId,
+        #[arg(long, value_parser = parse_digest_hex)]
+        digest: [u8; 32],
+        #[arg(long)]
+        answer: String,
+        #[arg(long)]
+        idempotency_key: Option<String>,
+    },
+    /// Ergonomic top-level shortcut for `octoii proc wait`.
+    Wait {
+        #[arg(required = true)]
+        proc_ids: Vec<ProcId>,
+        #[arg(long = "gen", default_value_t = 1)]
+        instance_gen: u64,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+    },
+    /// Emit zero-pollution RFC-0003 shell integration (OSC 133 + OSC 7) for zsh, bash, or fish.
+    ShellInit {
+        #[arg(value_enum)]
+        shell: CliShellKind,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliShellKind {
+    Zsh,
+    Bash,
+    Fish,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliAccessMode {
+    ReadOnly,
+    Ask,
+    Auto,
+    Full,
+}
+
+impl From<CliAccessMode> for AccessMode {
+    fn from(m: CliAccessMode) -> Self {
+        match m {
+            CliAccessMode::ReadOnly => Self::ReadOnly,
+            CliAccessMode::Ask => Self::Ask,
+            CliAccessMode::Auto => Self::Auto,
+            CliAccessMode::Full => Self::Full,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliNetScope {
+    None,
+    ProxyOnly,
+    Full,
+}
+
+impl From<CliNetScope> for NetScope {
+    fn from(n: CliNetScope) -> Self {
+        match n {
+            CliNetScope::None => Self::None,
+            CliNetScope::ProxyOnly => Self::ProxyOnly,
+            CliNetScope::Full => Self::Full,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -175,14 +251,21 @@ impl From<CliAskKind> for AskKind {
 #[derive(Debug, Subcommand)]
 enum ProcCommand {
     Spawn {
+        /// Owning session ID (defaults to `$OCTOII_SESSION` when running inside Octoii).
         #[arg(long)]
-        session: SessionId,
+        session: Option<SessionId>,
         #[arg(long)]
         cwd: Option<PathBuf>,
         #[arg(long)]
         sandboxed: bool,
         #[arg(long)]
         pipe: bool,
+        #[arg(long, value_enum, default_value_t = CliAccessMode::Auto)]
+        access: CliAccessMode,
+        #[arg(long, value_enum)]
+        net: Option<CliNetScope>,
+        #[arg(long = "secret-ref")]
+        secret_refs: Vec<String>,
         #[arg(required = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
@@ -201,6 +284,12 @@ enum ProcCommand {
         instance_gen: u64,
         #[arg(long, default_value_t = 0)]
         history_lines: u16,
+        /// Output only the most recent `OSC 133;C..D` completed command output slice.
+        #[arg(long)]
+        last_cmd: bool,
+        /// Output only the most recent completed `OSC 7900 region` semantic block slice.
+        #[arg(long)]
+        last_block: bool,
     },
     Grep {
         proc_id: ProcId,
@@ -438,17 +527,30 @@ async fn main() -> ExitCode {
 
 async fn run() -> CliResult<ExitCode> {
     let cli = Cli::parse();
+    let explicit_home = cli.home.is_some();
     let root = match cli.home {
         Some(dir) => dir,
         None => LocalNode::default_root()?,
     };
 
+    if let Command::ShellInit { shell } = cli.command {
+        write_stdout_line(shell_init_snippet(shell))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if let Command::Home { action } = cli.command {
         return handle_home_command(&root, action);
     }
 
-    let node = LocalNode::open(&root)?;
-    let client = OctoiiClient::connect(node.socket_path()).await?;
+    if let Command::Doctor = cli.command {
+        return handle_doctor(&root).await;
+    }
+
+    let sock_path = match std::env::var_os("OCTOII_SOCK") {
+        Some(path) if !path.is_empty() && !explicit_home => PathBuf::from(path),
+        _ => LocalNode::open(&root)?.socket_path(),
+    };
+    let client = OctoiiClient::connect_auto(&sock_path).await?;
 
     match cli.command {
         Command::Node { action } => handle_node(&client, action).await?,
@@ -458,7 +560,40 @@ async fn run() -> CliResult<ExitCode> {
         Command::Ask { action } => handle_ask(&client, action).await?,
         Command::Artifact { action } => handle_artifact(&client, action).await?,
         Command::Events { action } => handle_events(&client, action).await?,
-        Command::Home { .. } => unreachable!("handled above without connecting to daemon"),
+        Command::Status => handle_status(&client).await?,
+        Command::Inbox { session } => handle_inbox(&client, session).await?,
+        Command::Reply {
+            ask_id,
+            digest,
+            answer,
+            idempotency_key,
+        } => {
+            handle_ask(
+                &client,
+                AskCommand::Reply {
+                    ask_id,
+                    digest,
+                    answer,
+                    idempotency_key,
+                },
+            )
+            .await?;
+        }
+        Command::Wait {
+            proc_ids,
+            instance_gen,
+            timeout_ms,
+        } => {
+            let targets = proc_ids
+                .into_iter()
+                .map(|id| proc_instance(id, instance_gen))
+                .collect();
+            let view = client.proc_wait(None, targets, timeout_ms).await?;
+            emit_json(serde_json::to_string_pretty(&view))?;
+        }
+        Command::Home { .. } | Command::ShellInit { .. } | Command::Doctor => {
+            unreachable!("handled above")
+        }
     }
 
     Ok(ExitCode::SUCCESS)
@@ -539,25 +674,35 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
             cwd,
             sandboxed,
             pipe,
+            access,
+            net,
+            secret_refs,
             mut command,
         } => {
+            let session_id = match session {
+                Some(s) => s,
+                None => std::env::var("OCTOII_SESSION")
+                    .ok()
+                    .and_then(|s| s.parse::<SessionId>().ok())
+                    .ok_or("provide --session or run inside an Octoii proc with $OCTOII_SESSION")?,
+            };
             let program = command.remove(0);
             let proc_view = client
                 .proc_spawn(SpawnProcRequest {
-                    session_id: session,
+                    session_id,
                     program,
                     args: command,
                     cwd,
                     env: BTreeMap::new(),
                     size: PtySize::default(),
-                    access_mode: AccessMode::Auto,
+                    access_mode: access.into(),
                     parent: None,
                     parent_exit_policy: ParentExitPolicy::Detached,
                     sandboxed,
                     io: if pipe { ProcIo::Pipe } else { ProcIo::Pty },
                     idempotency_key: None,
-                    secret_refs: Vec::new(),
-                    net_scope: None,
+                    secret_refs,
+                    net_scope: net.map(Into::into),
                 })
                 .await?;
             emit_json(serde_json::to_string_pretty(&proc_view))
@@ -580,11 +725,25 @@ async fn handle_proc(client: &OctoiiClient, action: ProcCommand) -> CliResult<()
             proc_id,
             instance_gen,
             history_lines,
+            last_cmd,
+            last_block,
         } => {
             let snapshot = client
                 .proc_read(proc_instance(proc_id, instance_gen), history_lines)
                 .await?;
-            emit_json(serde_json::to_string_pretty(&snapshot))
+            if last_cmd {
+                if let Some(out) = snapshot.last_command_output {
+                    write_stdout_line(out.trim_end_matches('\n'))?;
+                }
+                Ok(())
+            } else if last_block {
+                if let Some(out) = snapshot.last_region_output {
+                    write_stdout_line(out.trim_end_matches('\n'))?;
+                }
+                Ok(())
+            } else {
+                emit_json(serde_json::to_string_pretty(&snapshot))
+            }
         }
         ProcCommand::Grep {
             proc_id,
@@ -995,6 +1154,135 @@ fn check_config_file(
     Ok(())
 }
 
+async fn handle_status(client: &OctoiiClient) -> CliResult<()> {
+    let info = client.node_info().await?;
+    let metrics = client.node_metrics().await?;
+    let sessions = client.session_list().await?;
+    let procs = client.proc_list(None).await?;
+    let pending_asks = client.ask_list(None, true).await?;
+    let active_sessions = sessions
+        .iter()
+        .filter(|s| s.status == SessionStatus::Active)
+        .count();
+    let running_procs = procs.iter().filter(|p| !p.state.is_terminal()).count();
+    emit_json(serde_json::to_string_pretty(&serde_json::json!({
+        "node": info,
+        "metrics": metrics,
+        "sessions_total": sessions.len(),
+        "active_sessions": active_sessions,
+        "procs_total": procs.len(),
+        "running_procs": running_procs,
+        "pending_asks": pending_asks.len(),
+    })))
+}
+
+async fn handle_inbox(client: &OctoiiClient, session: Option<SessionId>) -> CliResult<()> {
+    let pending_asks = client.ask_list(session, true).await?;
+    let pending_queue = match session {
+        Some(sid) => client.queue_list(sid, None, true).await?,
+        None => {
+            let mut all = Vec::new();
+            for s in client.session_list().await? {
+                if s.status == SessionStatus::Active
+                    && let Ok(items) = client.queue_list(s.id, None, true).await
+                {
+                    all.extend(items);
+                }
+            }
+            all
+        }
+    };
+    emit_json(serde_json::to_string_pretty(&serde_json::json!({
+        "pending_asks": pending_asks,
+        "pending_queue": pending_queue,
+    })))
+}
+
+async fn handle_doctor(root: &Path) -> CliResult<ExitCode> {
+    let mut ok = true;
+    let node = LocalNode::open(root)?;
+    let sock_path = node.socket_path();
+
+    let mut home_ok = true;
+    let mut home_error: Option<String> = None;
+    if let Err(err) = home::load_merged_config(root) {
+        home_ok = false;
+        ok = false;
+        home_error = Some(err.to_string());
+    }
+
+    let (daemon_reachable, features, vault_proxy_addr, daemon_error) =
+        match OctoiiClient::connect_auto(&sock_path).await {
+            Ok(client) => {
+                let feats = client.negotiate_hello().await.unwrap_or_default();
+                match client.node_info().await {
+                    Ok(info) => (true, feats, info.vault_proxy_addr, None),
+                    Err(err) => {
+                        ok = false;
+                        (false, feats, None, Some(err.to_string()))
+                    }
+                }
+            }
+            Err(err) => {
+                ok = false;
+                (false, Vec::new(), None, Some(err.to_string()))
+            }
+        };
+
+    emit_json(serde_json::to_string_pretty(&serde_json::json!({
+        "ok": ok,
+        "node_id": node.node_id(),
+        "socket_path": sock_path,
+        "daemon_reachable": daemon_reachable,
+        "protocol_features": features,
+        "vault_proxy_addr": vault_proxy_addr,
+        "daemon_error": daemon_error,
+        "home_config_ok": home_ok,
+        "home_error": home_error,
+    })))?;
+    Ok(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn shell_init_snippet(shell: CliShellKind) -> &'static str {
+    match shell {
+        CliShellKind::Zsh => {
+            r#"# Octoii zero-pollution shell integration (OSC 133 + OSC 7)
+__octoii_precmd() {
+  local ec=$?
+  printf '\033]133;D;%d\007\033]7;file://%s%s\007\033]133;A\007' "$ec" "${HOST:-localhost}" "$PWD"
+}
+__octoii_preexec() {
+  printf '\033]133;C\007'
+}
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd __octoii_precmd
+add-zsh-hook preexec __octoii_preexec"#
+        }
+        CliShellKind::Bash => {
+            r#"# Octoii zero-pollution shell integration (OSC 133 + OSC 7)
+__octoii_prompt_cmd() {
+  local ec=$?
+  printf '\033]133;D;%d\007\033]7;file://%s%s\007\033]133;A\007' "$ec" "${HOSTNAME:-localhost}" "$PWD"
+}
+PROMPT_COMMAND="__octoii_prompt_cmd${PROMPT_COMMAND:+;$PROMPT_COMMAND}""#
+        }
+        CliShellKind::Fish => {
+            r#"# Octoii zero-pollution shell integration (OSC 133 + OSC 7)
+function __octoii_prompt --on-event fish_prompt
+  set -l ec $status
+  printf '\033]133;D;%d\007\033]7;file://%s%s\007\033]133;A\007' "$ec" (hostname) "$PWD"
+end
+function __octoii_preexec --on-event fish_preexec
+  printf '\033]133;C\007'
+end"#
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,6 +1441,7 @@ mod tests {
                         proc_id,
                         instance_gen,
                         history_lines,
+                        ..
                     },
             } => {
                 assert_eq!(proc_id.to_string(), pid);
@@ -1596,7 +1885,7 @@ mod tests {
                         ..
                     },
             } => {
-                assert_eq!(session.to_string(), sid);
+                assert_eq!(session.unwrap().to_string(), sid);
                 assert!(sandboxed);
                 assert!(pipe);
                 assert_eq!(command, vec!["/bin/sh", "-c", "echo hi"]);
@@ -1718,5 +2007,96 @@ mod tests {
                 action: ArtifactCommand::List { .. }
             }
         ));
+    }
+
+    #[test]
+    fn ergonomic_rfc0003_commands_and_flags_parse_cleanly() {
+        let sid = sample_session_id();
+        let pid = sample_proc_id();
+        let aid = AskId([0x99; 16]).to_string();
+        let digest = hex::encode([0xaa; 32]);
+
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "status"]).unwrap().command,
+            Command::Status
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "doctor"]).unwrap().command,
+            Command::Doctor
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "inbox", "--session", &sid])
+                .unwrap()
+                .command,
+            Command::Inbox { session: Some(_) }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "reply", &aid, "--digest", &digest, "--answer", "yes"])
+                .unwrap()
+                .command,
+            Command::Reply { .. }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "wait", &pid, "--timeout-ms", "5000"])
+                .unwrap()
+                .command,
+            Command::Wait {
+                timeout_ms: Some(5000),
+                ..
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "shell-init", "zsh"])
+                .unwrap()
+                .command,
+            Command::ShellInit {
+                shell: CliShellKind::Zsh
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from([
+                "octoii",
+                "proc",
+                "spawn",
+                "--session",
+                &sid,
+                "--sandboxed",
+                "--access",
+                "read-only",
+                "--net",
+                "proxy-only",
+                "--secret-ref",
+                "openai_key",
+                "--",
+                "/bin/sh",
+                "-c",
+                "true"
+            ])
+            .unwrap()
+            .command,
+            Command::Proc {
+                action: ProcCommand::Spawn {
+                    sandboxed: true,
+                    access: CliAccessMode::ReadOnly,
+                    net: Some(CliNetScope::ProxyOnly),
+                    ..
+                }
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["octoii", "proc", "read", &pid, "--last-cmd"])
+                .unwrap()
+                .command,
+            Command::Proc {
+                action: ProcCommand::Read {
+                    last_cmd: true,
+                    last_block: false,
+                    ..
+                }
+            }
+        ));
+        assert!(shell_init_snippet(CliShellKind::Zsh).contains("133;A"));
+        assert!(shell_init_snippet(CliShellKind::Bash).contains("133;D"));
+        assert!(shell_init_snippet(CliShellKind::Fish).contains("133;C"));
     }
 }

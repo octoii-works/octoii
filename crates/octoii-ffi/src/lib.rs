@@ -6,25 +6,28 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use octoii_client::OctoiiClient;
+use octoii_client::{OctoiiClient, Outbox, OutboxAction};
 use octoii_core::{
-    AccessMode, EventSubId, FsScope, KernelEvent, MountMode, ParentExitPolicy, ProcInstance,
-    ProcIo, PtySize, SessionId, SignedGrant, TerminalAttachmentId, TerminalKey, VerifiedMount,
+    AccessMode, EventSubId, FsScope, JoinInvite, KernelEvent, MountMode, PairInvite,
+    ParentExitPolicy, ProcInstance, ProcIo, PtySize, SessionId, SignedGrant, TerminalAttachmentId,
+    TerminalKey, VerifiedMount,
 };
 use octoii_layout::SessionLayout;
 use octoii_protocol::{
     OpenAskRequest, SendProcMessageRequest, SpawnProcRequest, TerminalStreamEvent,
 };
+use octoii_stream::codec::decode_payload;
 use octoii_tunnel::{Keypair, PeerAddr, Tunnel};
 use tokio::sync::{Mutex, mpsc};
 
 pub use dto::{
-    FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiDeliveryMode,
-    FfiError, FfiFileSlice, FfiGrepMatch, FfiGrepQuery, FfiGrepSpan, FfiHistoryPage,
-    FfiKernelEvent, FfiNodeInfo,
-    FfiNodeMetrics, FfiProc, FfiProcSnapshot, FfiQueueItem, FfiQueueItemStatus, FfiSession,
-    FfiSessionStatus, FfiSizeClaimMode, FfiSizeOwner, FfiStopSignal, FfiTerminalEvent,
-    FfiTerminalRole, FfiViewportCheckpoint, parse_queue_item_id_hex,
+    FfiArtifactBlob, FfiArtifactMeta, FfiAskKind, FfiAskRecord, FfiAskStatus, FfiBadgeItem,
+    FfiChatMessage, FfiDeliveryMode, FfiError, FfiFileSlice, FfiGrepMatch, FfiGrepQuery,
+    FfiGrepSpan, FfiHistoryPage, FfiJoinInvite, FfiKernelEvent, FfiNodeInfo, FfiNodeMetrics,
+    FfiOscEvent, FfiOutboxFlushReport, FfiPairInvite, FfiProc, FfiProcSnapshot, FfiPromptAction,
+    FfiPromptState, FfiQueueItem, FfiQueueItemStatus, FfiRegionMark, FfiSession, FfiSessionStatus,
+    FfiSizeClaimMode, FfiSizeOwner, FfiStopSignal, FfiTerminalEvent, FfiTerminalRole,
+    FfiViewportCheckpoint, parse_queue_item_id_hex,
 };
 use dto::{
     convert_terminal_event, parse_actor_id_hex, parse_ask_id_hex, parse_digest_hex,
@@ -32,6 +35,118 @@ use dto::{
 };
 
 uniffi::setup_scaffolding!();
+
+/// 120Hz push callback implemented by Swift/Kotlin UI shells to receive decompressed
+/// terminal bytes and strongly-typed OSC events directly from Rust without async-hop overhead.
+#[uniffi::export(with_foreign)]
+pub trait TerminalStreamCallback: Send + Sync {
+    fn on_output(&self, bytes: Vec<u8>);
+    fn on_size_owner_changed(&self, owner: FfiSizeOwner);
+    fn on_osc_event(&self, event: FfiOscEvent);
+    fn on_exited(&self, code: Option<i32>, reason: String);
+    fn on_closed(&self);
+}
+
+/// Parses and validates a compact CBOR `octoii://pair?p=...` QR pairing URI.
+#[uniffi::export]
+pub fn parse_pair_uri(uri: String) -> Result<FfiPairInvite, FfiError> {
+    let inv = PairInvite::decode_uri(&uri).map_err(|e| FfiError::InvalidArgument(e.message))?;
+    Ok(FfiPairInvite::from(inv))
+}
+
+/// Parses and validates a compact CBOR `octoii://join?p=...` invite URI with anti-phishing summary.
+#[uniffi::export]
+pub fn parse_join_uri(uri: String) -> Result<FfiJoinInvite, FfiError> {
+    let inv = JoinInvite::decode_uri(&uri).map_err(|e| FfiError::InvalidArgument(e.message))?;
+    FfiJoinInvite::try_from(inv)
+}
+
+/// Durable client-side offline outbox (`RFC-0002 §2.2`) for zero-loss mobile reconnect replay.
+#[derive(uniffi::Object)]
+pub struct OctoiiOutboxFfi {
+    inner: Mutex<Outbox>,
+}
+
+#[uniffi::export]
+impl OctoiiOutboxFfi {
+    #[uniffi::constructor]
+    pub fn open(path: String) -> Result<Arc<Self>, FfiError> {
+        if path.trim().is_empty() {
+            return Err(FfiError::InvalidArgument("outbox path cannot be empty".into()));
+        }
+        let outbox = Outbox::open(PathBuf::from(path))
+            .map_err(|e| FfiError::Transport(format!("failed to open outbox: {e}")))?;
+        Ok(Arc::new(Self {
+            inner: Mutex::new(outbox),
+        }))
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl OctoiiOutboxFfi {
+    pub async fn pending_count(&self) -> u32 {
+        self.inner.lock().await.len() as u32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_proc_send(
+        &self,
+        idempotency_key: String,
+        session_id_hex: String,
+        target_proc_id_hex: Option<String>,
+        target_proc_gen: Option<u64>,
+        text: String,
+        mode: FfiDeliveryMode,
+        now_ms: u64,
+    ) -> Result<bool, FfiError> {
+        let session_id = parse_session_id_hex(&session_id_hex)?;
+        let target = parse_optional_proc_instance(target_proc_id_hex, target_proc_gen)?;
+        let mut guard = self.inner.lock().await;
+        guard
+            .enqueue(
+                idempotency_key.clone(),
+                OutboxAction::ProcSend(SendProcMessageRequest {
+                    session_id,
+                    target,
+                    text,
+                    mode: mode.into(),
+                    idempotency_key: Some(idempotency_key),
+                    attribute_sender: false,
+                }),
+                now_ms,
+            )
+            .map_err(|e| FfiError::Transport(e.to_string()))
+    }
+
+    pub async fn enqueue_ask_reply(
+        &self,
+        idempotency_key: String,
+        ask_id_hex: String,
+        digest_hex: String,
+        answer: String,
+        now_ms: u64,
+    ) -> Result<bool, FfiError> {
+        let id = parse_ask_id_hex(&ask_id_hex)?;
+        let digest = parse_digest_hex(&digest_hex)?;
+        let mut guard = self.inner.lock().await;
+        guard
+            .enqueue(
+                idempotency_key,
+                OutboxAction::AskReply { id, digest, answer },
+                now_ms,
+            )
+            .map_err(|e| FfiError::Transport(e.to_string()))
+    }
+
+    pub async fn flush(&self, client: Arc<OctoiiClientFfi>) -> Result<FfiOutboxFlushReport, FfiError> {
+        let mut guard = self.inner.lock().await;
+        let report = guard
+            .flush(&client.client)
+            .await
+            .map_err(|e| FfiError::Transport(e.to_string()))?;
+        Ok(FfiOutboxFlushReport::from(report))
+    }
+}
 
 /// Top-level `Client` FFI object managing the multiplexed `octoii/v1` connection.
 #[derive(uniffi::Object)]
@@ -555,12 +670,13 @@ impl OctoiiSessionFfi {
             attachment_id: attached.attachment_id,
             checkpoint,
             size_owner,
-            rx: Mutex::new(rx),
+            rx: Mutex::new(Some(rx)),
         }))
     }
 }
 
-/// `Terminal` FFI object exposing binary stream consumption, input keys, `SizeOwner`, and history paging.
+/// `Terminal` FFI object exposing 120Hz binary push callbacks, pull stream consumption,
+/// input keys, `SizeOwner`, and history paging.
 #[derive(uniffi::Object)]
 pub struct OctoiiTerminalFfi {
     client: OctoiiClient,
@@ -568,7 +684,7 @@ pub struct OctoiiTerminalFfi {
     attachment_id: TerminalAttachmentId,
     checkpoint: FfiViewportCheckpoint,
     size_owner: FfiSizeOwner,
-    rx: Mutex<mpsc::UnboundedReceiver<TerminalStreamEvent>>,
+    rx: Mutex<Option<mpsc::UnboundedReceiver<TerminalStreamEvent>>>,
 }
 
 #[uniffi::export]
@@ -588,8 +704,51 @@ impl OctoiiTerminalFfi {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl OctoiiTerminalFfi {
+    /// Starts a dedicated Rust push task delivering decompressed PTY output bytes and
+    /// strongly-typed `FfiOscEvent`s directly into `callback` (120Hz zero-polling hot path).
+    pub async fn start_streaming(
+        &self,
+        callback: Arc<dyn TerminalStreamCallback>,
+    ) -> Result<(), FfiError> {
+        let mut rx = {
+            let mut slot = self.rx.lock().await;
+            slot.take().ok_or_else(|| {
+                FfiError::InvalidArgument("terminal stream is already being consumed".to_string())
+            })?
+        };
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                match ev {
+                    TerminalStreamEvent::Output(frame) => {
+                        if let Ok(bytes) = decode_payload(&frame) {
+                            callback.on_output(bytes.to_vec());
+                        }
+                    }
+                    TerminalStreamEvent::SizeOwnerChanged(owner) => {
+                        callback.on_size_owner_changed(FfiSizeOwner::from(owner));
+                    }
+                    TerminalStreamEvent::OscEvent(osc) => {
+                        callback.on_osc_event(FfiOscEvent::from(&osc));
+                    }
+                    TerminalStreamEvent::Exited { code, reason } => {
+                        let reason_str = match convert_terminal_event(
+                            TerminalStreamEvent::Exited { code, reason },
+                        ) {
+                            Ok(FfiTerminalEvent::Exited { reason, .. }) => reason,
+                            _ => "lost".to_string(),
+                        };
+                        callback.on_exited(code, reason_str);
+                    }
+                }
+            }
+            callback.on_closed();
+        });
+        Ok(())
+    }
+
     pub async fn next_event(&self) -> Option<FfiTerminalEvent> {
-        let mut rx = self.rx.lock().await;
+        let mut slot = self.rx.lock().await;
+        let rx = slot.as_mut()?;
         while let Some(ev) = rx.recv().await {
             if let Ok(converted) = convert_terminal_event(ev) {
                 return Some(converted);
@@ -1395,5 +1554,134 @@ mod tests {
         assert_eq!(grep_match.text, "ERR_NEEDLE_42");
         assert!(grep_match.is_match);
         assert_eq!(grep_match.spans, vec![FfiGrepSpan { start: 4, end: 13 }]);
+    }
+
+    #[test]
+    fn typed_osc_events_and_invite_uri_parsers_roundtrip() {
+        use octoii_core::{
+            ActorId, Caps, GrantBudget, GrantClaims, GrantId, GrantScope, NetScope, NodeId,
+            SignedGrant,
+        };
+        use octoii_osc::osc7900::{
+            BadgeOp, BadgePayload, BadgeScope, BadgeTone, Osc7900Frame, PromptInput, PromptItem,
+            PromptMode, PromptOp, PromptPayload, PromptStyle, RegionKind, RegionOp, RegionPayload,
+        };
+        use octoii_osc::osc7901::{Osc7901Message, Osc7901Op};
+
+        let badge = FfiOscEvent::from(&StreamEvent::Osc7900(Osc7900Frame::Badge(
+            BadgePayload {
+                op: BadgeOp::Set,
+                id: "model".into(),
+                scope: BadgeScope::Cmd,
+                tone: BadgeTone::Info,
+                value: Some("opus".into()),
+                label: Some("Opus".into()),
+            },
+        )));
+        assert!(matches!(
+            badge,
+            FfiOscEvent::Badge { item } if item.id == "model" && item.tone == "info"
+        ));
+
+        let region = FfiOscEvent::from(&StreamEvent::Osc7900(Osc7900Frame::Region(
+            RegionPayload {
+                op: RegionOp::Start,
+                id: "r1".into(),
+                kind: Some(RegionKind::Diff),
+                title: Some("Patch".into()),
+                status: None,
+                reference: None,
+                truncated: false,
+            },
+        )));
+        assert!(matches!(
+            region,
+            FfiOscEvent::Region { mark } if mark.id == "r1" && mark.kind.as_deref() == Some("diff")
+        ));
+
+        let prompt = FfiOscEvent::from(&StreamEvent::Osc7900(Osc7900Frame::Prompt(
+            PromptPayload {
+                op: PromptOp::Set,
+                id: "p1".into(),
+                input: PromptInput::None,
+                placeholder: None,
+                submit: b"\r".to_vec(),
+                items: vec![PromptItem {
+                    label: "Allow".into(),
+                    send: b"1\r".to_vec(),
+                    style: PromptStyle::Primary,
+                    mode: PromptMode::Send,
+                }],
+            },
+        )));
+        assert!(matches!(
+            prompt,
+            FfiOscEvent::Prompt { state } if state.id == "p1" && state.items[0].button_display.contains("Allow")
+        ));
+
+        let chat = FfiOscEvent::from(&StreamEvent::Osc7901(Osc7901Message {
+            id: "m1".into(),
+            op: Osc7901Op::Upsert,
+            to: Some("user".into()),
+            body: Some("done".into()),
+            body_ref: None,
+            refs: vec![],
+        }));
+        assert!(matches!(
+            chat,
+            FfiOscEvent::ChatMessage { msg } if msg.id == "m1" && msg.body.as_deref() == Some("done")
+        ));
+
+        // Pair URI parse roundtrip
+        let node_id = NodeId([0xab; 32]);
+        let pair_uri = PairInvite::new(
+            node_id,
+            "macbook-pro",
+            vec!["127.0.0.1:4433".into()],
+            None,
+            999_999,
+            [0x12; 16],
+        )
+        .encode_uri()
+        .unwrap();
+        let parsed_pair = parse_pair_uri(pair_uri).unwrap();
+        assert_eq!(parsed_pair.node_name, "macbook-pro");
+        assert_eq!(parsed_pair.node_id_hex, hex::encode(node_id.0));
+        assert_eq!(parsed_pair.fingerprint.len(), 19);
+
+        // Join URI parse roundtrip
+        let tmp = tempfile::tempdir().unwrap();
+        let host_node = octoii_runtime::LocalNode::open(tmp.path().join("host")).unwrap();
+        let issuer = host_node.root_actor();
+        let subject = ActorId([0x66; 32]);
+        let grant = SignedGrant::sign(
+            GrantClaims {
+                id: GrantId([0x77; 16]),
+                parent_grant_id: None,
+                issuer,
+                subject,
+                caps: Caps::COLLABORATOR_RO,
+                scope: GrantScope {
+                    sessions: None,
+                    fs_scope: None,
+                    net_scope: NetScope::None,
+                    max_access: AccessMode::ReadOnly,
+                    allowed_secrets: Default::default(),
+                    allowed_nodes: None,
+                },
+                budget: GrantBudget::default(),
+                issued_ms: 1000,
+                expires_ms: Some(2000),
+            },
+            host_node.signer(),
+        )
+        .unwrap();
+        let join_uri = JoinInvite::new(node_id, "macbook-pro", vec![], None, vec![grant])
+            .unwrap()
+            .encode_uri()
+            .unwrap();
+        let parsed_join = parse_join_uri(join_uri).unwrap();
+        assert_eq!(parsed_join.granted_caps_bits, Caps::COLLABORATOR_RO.0);
+        assert!(parsed_join.is_wildcard_sessions);
     }
 }

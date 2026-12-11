@@ -1,14 +1,20 @@
 //! UniFFI 0.33 DTO records, enums, error mapping, and pure conversion helpers.
 
-use octoii_client::ClientError;
+use octoii_client::{ClientError, OutboxFlushReport};
 use octoii_core::{
     ActorId, ArtifactBlob, ArtifactMeta, AskId, AskKind, AskRecord, AskStatus, DeliveryMode,
-    ExitReason, GrepMatch, GrepQuery, GrepSpan, KernelEvent, KernelEventKind, PressureLevel,
-    ProcId, ProcIo, ProcReadSnapshot,
-    QueueItem, QueueItemId, QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode,
-    SizeOwnerSnapshot, StopSignal, TerminalRole,
+    ExitReason, GrepMatch, GrepQuery, GrepSpan, JoinInvite, KernelEvent, KernelEventKind,
+    PairInvite, PressureLevel, ProcId, ProcIo, ProcReadSnapshot, QueueItem, QueueItemId,
+    QueueItemStatus, Session, SessionId, SessionStatus, SizeClaimMode, SizeOwnerSnapshot,
+    StopSignal, TerminalRole,
 };
 use octoii_osc::filter::StreamEvent;
+use octoii_osc::open_osc::Osc7501State;
+use octoii_osc::osc7900::{
+    BadgeOp, BadgeScope, BadgeTone, Osc7900Frame, PromptInput, PromptMode, PromptOp, PromptStyle,
+    RegionOp, RegionStatus,
+};
+use octoii_osc::osc7901::Osc7901Op;
 use octoii_protocol::{FileSlice, NodeInfo, NodeMetrics, ProcStateView, ProcView, TerminalStreamEvent};
 use octoii_stream::checkpoint::{HistoryPage, ViewportCheckpoint};
 use octoii_stream::codec::decode_payload;
@@ -344,6 +350,9 @@ pub struct FfiProcSnapshot {
     pub history_tail: Option<String>,
     pub last_resume_tool: Option<String>,
     pub last_resume_id: Option<String>,
+    pub last_command_output: Option<String>,
+    pub last_command_exit_code: Option<i32>,
+    pub last_region_output: Option<String>,
 }
 
 impl From<ProcReadSnapshot> for FfiProcSnapshot {
@@ -358,6 +367,9 @@ impl From<ProcReadSnapshot> for FfiProcSnapshot {
             history_tail: snap.history_tail,
             last_resume_tool: snap.last_resume_tool,
             last_resume_id: snap.last_resume_id,
+            last_command_output: snap.last_command_output,
+            last_command_exit_code: snap.last_command_exit_code,
+            last_region_output: snap.last_region_output,
         }
     }
 }
@@ -387,6 +399,11 @@ pub struct FfiViewportCheckpoint {
     pub stream_offset: u64,
     pub cols: u16,
     pub rows: u16,
+    pub alt_screen: bool,
+    pub bracketed_paste: bool,
+    pub sync_output: bool,
+    pub sgr_mouse_1006: bool,
+    pub termios_echo: bool,
     pub has_scrollback_history: bool,
     pub total_scrollback_lines: u64,
 }
@@ -403,6 +420,11 @@ impl TryFrom<ViewportCheckpoint> for FfiViewportCheckpoint {
             stream_offset: ckpt.stream_offset,
             cols: ckpt.cols,
             rows: ckpt.rows,
+            alt_screen: ckpt.modes.alt_screen,
+            bracketed_paste: ckpt.modes.bracketed_paste,
+            sync_output: ckpt.modes.sync_output,
+            sgr_mouse_1006: ckpt.modes.sgr_mouse_1006,
+            termios_echo: ckpt.modes.termios_echo,
             has_scrollback_history: ckpt.has_scrollback_history,
             total_scrollback_lines: ckpt.total_scrollback_lines,
         })
@@ -681,6 +703,306 @@ impl From<KernelEvent> for FfiKernelEvent {
             session_id_hex: event.session_id.map(|sid| hex::encode(sid.0)),
             kind,
             payload_json,
+        }
+    }
+}
+
+/// Strongly-typed `OSC 7900 t=badge` record (RFC-0001 §2.1 / RFC-0005 §2).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiBadgeItem {
+    pub id: String,
+    pub op: String,
+    pub scope: String,
+    pub tone: String,
+    pub value: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Strongly-typed `OSC 7900 t=region` record (RFC-0001 §2.2 / RFC-0005 §2).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiRegionMark {
+    pub id: String,
+    pub op: String,
+    pub kind: Option<String>,
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub reference: Option<String>,
+    pub truncated: bool,
+}
+
+/// Single anti-spoofing action button inside `OSC 7900 t=prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPromptAction {
+    pub label: String,
+    pub button_display: String,
+    pub key_display_label: String,
+    pub send_bytes: Vec<u8>,
+    pub style: String,
+    pub mode: String,
+}
+
+/// Strongly-typed `OSC 7900 t=prompt` record (RFC-0001 §2.3 / RFC-0005 §2).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPromptState {
+    pub id: String,
+    pub op: String,
+    pub input: String,
+    pub placeholder: Option<String>,
+    pub submit_bytes: Vec<u8>,
+    pub items: Vec<FfiPromptAction>,
+}
+
+/// Strongly-typed verified `OSC 7901` outbound message (RFC-0001 §3 / RFC-0005 §2).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiChatMessage {
+    pub id: String,
+    pub op: String,
+    pub to: Option<String>,
+    pub body: Option<String>,
+    pub body_ref: Option<String>,
+    pub refs: Vec<String>,
+}
+
+/// Strongly-typed OSC event delivered to native UI shells without JSON parsing on the hot path.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOscEvent {
+    Badge { item: FfiBadgeItem },
+    Region { mark: FfiRegionMark },
+    Prompt { state: FfiPromptState },
+    ChatMessage { msg: FfiChatMessage },
+    Status { state: String, label: Option<String> },
+    ResumeAnchor { tool: Option<String>, resume_id: Option<String>, cwd: Option<String> },
+    Cwd { path: String },
+    Title { title: String },
+    Notify { title: Option<String>, body: String },
+    Other { kind: String, json: String },
+}
+
+impl From<&StreamEvent> for FfiOscEvent {
+    fn from(event: &StreamEvent) -> Self {
+        match event {
+            StreamEvent::Osc7900(Osc7900Frame::Badge(b)) => Self::Badge {
+                item: FfiBadgeItem {
+                    id: b.id.clone(),
+                    op: match b.op {
+                        BadgeOp::Set => "set",
+                        BadgeOp::Del => "del",
+                        BadgeOp::Clear => "clear",
+                    }
+                    .to_string(),
+                    scope: match b.scope {
+                        BadgeScope::Cmd => "cmd",
+                        BadgeScope::Shell => "shell",
+                    }
+                    .to_string(),
+                    tone: match b.tone {
+                        BadgeTone::Neutral => "neutral",
+                        BadgeTone::Info => "info",
+                        BadgeTone::Warn => "warn",
+                        BadgeTone::Error => "error",
+                    }
+                    .to_string(),
+                    value: b.value.clone(),
+                    label: b.label.clone(),
+                },
+            },
+            StreamEvent::Osc7900(Osc7900Frame::Region(r)) => Self::Region {
+                mark: FfiRegionMark {
+                    id: r.id.clone(),
+                    op: match r.op {
+                        RegionOp::Start => "start",
+                        RegionOp::End => "end",
+                    }
+                    .to_string(),
+                    kind: r.kind.as_ref().map(|k| k.as_str().to_string()),
+                    title: r.title.clone(),
+                    status: r.status.map(|s| {
+                        match s {
+                            RegionStatus::Ok => "ok",
+                            RegionStatus::Err => "err",
+                            RegionStatus::Cancel => "cancel",
+                        }
+                        .to_string()
+                    }),
+                    reference: r.reference.clone(),
+                    truncated: r.truncated,
+                },
+            },
+            StreamEvent::Osc7900(Osc7900Frame::Prompt(p)) => Self::Prompt {
+                state: FfiPromptState {
+                    id: p.id.clone(),
+                    op: match p.op {
+                        PromptOp::Set => "set",
+                        PromptOp::Clear => "clear",
+                    }
+                    .to_string(),
+                    input: match p.input {
+                        PromptInput::None => "none",
+                        PromptInput::Text => "text",
+                        PromptInput::Number => "number",
+                        PromptInput::Secret => "secret",
+                    }
+                    .to_string(),
+                    placeholder: p.placeholder.clone(),
+                    submit_bytes: p.submit.clone(),
+                    items: p
+                        .items
+                        .iter()
+                        .map(|item| FfiPromptAction {
+                            label: item.label.clone(),
+                            button_display: item.button_display(),
+                            key_display_label: item.key_display_label(),
+                            send_bytes: item.send.clone(),
+                            style: match item.style {
+                                PromptStyle::Default => "default",
+                                PromptStyle::Primary => "primary",
+                                PromptStyle::Danger => "danger",
+                            }
+                            .to_string(),
+                            mode: match item.mode {
+                                PromptMode::Send => "send",
+                                PromptMode::Prefill => "prefill",
+                            }
+                            .to_string(),
+                        })
+                        .collect(),
+                },
+            },
+            StreamEvent::Osc7901(m) => Self::ChatMessage {
+                msg: FfiChatMessage {
+                    id: m.id.clone(),
+                    op: match m.op {
+                        Osc7901Op::Upsert => "upsert",
+                        Osc7901Op::Delete => "delete",
+                    }
+                    .to_string(),
+                    to: m.to.clone(),
+                    body: m.body.clone(),
+                    body_ref: m.body_ref.clone(),
+                    refs: m.refs.iter().map(|r| r.uri.clone()).collect(),
+                },
+            },
+            StreamEvent::Osc7501(st) => Self::Status {
+                state: match st.state {
+                    Osc7501State::Idle => "idle",
+                    Osc7501State::Working => "working",
+                    Osc7501State::Blocked => "blocked",
+                    Osc7501State::Done => "done",
+                    Osc7501State::Error => "error",
+                    Osc7501State::Clear => "clear",
+                }
+                .to_string(),
+                label: st.msg.clone(),
+            },
+            StreamEvent::Osc7577(anchor) => Self::ResumeAnchor {
+                tool: anchor
+                    .fields
+                    .get("tool")
+                    .or(anchor.cmd.as_ref())
+                    .cloned(),
+                resume_id: anchor
+                    .id
+                    .as_ref()
+                    .or_else(|| anchor.fields.get("resume_id"))
+                    .cloned(),
+                cwd: anchor.cwd.clone(),
+            },
+            StreamEvent::Cwd(cwd) => Self::Cwd {
+                path: cwd.path.clone(),
+            },
+            StreamEvent::Title(title) => Self::Title {
+                title: title.clone(),
+            },
+            StreamEvent::Notify(n) => Self::Notify {
+                title: n.title.clone(),
+                body: n.body.clone(),
+            },
+            other => Self::Other {
+                kind: osc_event_kind(other).to_string(),
+                json: serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+            },
+        }
+    }
+}
+
+/// Decoded `octoii://pair` QR invitation with human-verifiable node fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiPairInvite {
+    pub node_id_hex: String,
+    pub fingerprint: String,
+    pub node_name: String,
+    pub addrs: Vec<String>,
+    pub relay_url: Option<String>,
+    pub expires_ms: u64,
+    pub nonce_hex: String,
+}
+
+impl From<PairInvite> for FfiPairInvite {
+    fn from(inv: PairInvite) -> Self {
+        let fingerprint = inv.fingerprint();
+        Self {
+            node_id_hex: hex::encode(inv.node_id.0),
+            fingerprint,
+            node_name: inv.node_name,
+            addrs: inv.addrs,
+            relay_url: inv.relay_url,
+            expires_ms: inv.expires_ms,
+            nonce_hex: hex::encode(&inv.nonce),
+        }
+    }
+}
+
+/// Decoded `octoii://join` link with anti-phishing summary and ready-to-pass `grant_chain_json`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FfiJoinInvite {
+    pub node_id_hex: String,
+    pub fingerprint: String,
+    pub node_name: String,
+    pub addrs: Vec<String>,
+    pub relay_url: Option<String>,
+    pub grant_chain_json: String,
+    pub granted_caps_bits: u8,
+    pub is_wildcard_sessions: bool,
+    pub session_count: u32,
+    pub expires_ms: Option<u64>,
+}
+
+impl TryFrom<JoinInvite> for FfiJoinInvite {
+    type Error = FfiError;
+
+    fn try_from(inv: JoinInvite) -> Result<Self, Self::Error> {
+        let summary = inv.summary().map_err(|e| FfiError::InvalidArgument(e.message))?;
+        let grant_chain_json = serde_json::to_string(&inv.grant_chain)
+            .map_err(|e| FfiError::Transport(format!("failed to encode grant chain JSON: {e}")))?;
+        Ok(Self {
+            node_id_hex: hex::encode(summary.node_id.0),
+            fingerprint: summary.node_fingerprint,
+            node_name: summary.node_name,
+            addrs: inv.addrs,
+            relay_url: inv.relay_url,
+            grant_chain_json,
+            granted_caps_bits: summary.granted_caps.0,
+            is_wildcard_sessions: summary.is_wildcard_sessions,
+            session_count: summary.session_count as u32,
+            expires_ms: summary.expires_ms,
+        })
+    }
+}
+
+/// Summary returned by [`crate::OctoiiOutboxFfi::flush`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOutboxFlushReport {
+    pub delivered: u32,
+    pub dropped_permanent: u32,
+    pub remaining: u32,
+}
+
+impl From<OutboxFlushReport> for FfiOutboxFlushReport {
+    fn from(r: OutboxFlushReport) -> Self {
+        Self {
+            delivered: r.delivered as u32,
+            dropped_permanent: r.dropped_permanent as u32,
+            remaining: r.remaining as u32,
         }
     }
 }
