@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 
 use ed25519_dalek::SigningKey;
 use octoii_core::{ActorId, HostId, secrets::Redacted};
-use rand::RngCore;
+use rand::TryRng as _;
 use zeroize::Zeroizing;
 
 #[cfg(unix)]
@@ -141,7 +141,9 @@ impl NodeProfile {
             SigningKey::from_bytes(&seed)
         } else {
             let mut seed = Zeroizing::new([0u8; 32]);
-            rand::rngs::OsRng.fill_bytes(&mut *seed);
+            rand::rngs::SysRng
+                .try_fill_bytes(&mut *seed)
+                .map_err(io::Error::other)?;
             let encoded = Zeroizing::new(hex::encode(*seed));
             write_private_file(&key_path, encoded.as_bytes())?;
             SigningKey::from_bytes(&seed)
