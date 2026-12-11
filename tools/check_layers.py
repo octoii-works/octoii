@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-PURE_PACKAGES = {"octoii-core", "octoii-protocol", "octoii-osc", "octoii-stream"}
+PURE_PACKAGES = {"octoii-core", "octoii-protocol", "octoii-osc", "octoii-stream", "octoii-layout"}
 CLIENT_PACKAGES = {"octoii-client", "octoii-ffi", "octoii-cli"}
 DAEMON_PACKAGES = {"octoii-daemon", "terminal-holder"}
 

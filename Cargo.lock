@@ -3155,6 +3155,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "octoii-layout"
+version = "0.0.1"
+dependencies = [
+ "octoii-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "octoii-net"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -8,6 +8,7 @@ members = [
     "crates/octoii-core",
     "crates/octoii-osc",
     "crates/octoii-stream",
+    "crates/octoii-layout",
     "crates/octoii-protocol",
     "crates/octoii-storage",
     "crates/octoii-client",
