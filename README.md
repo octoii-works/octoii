@@ -61,3 +61,9 @@ zig build test -Doptimize=ReleaseSafe --summary all
 - [AGENTS.md](AGENTS.md) — Zig 0.17.1 syntax contract, allocator rules, and verification gates
 - [docs/adr/0001-implementation-stack.md](docs/adr/0001-implementation-stack.md) — dependency stack & architecture assembly
 - [docs/ROADMAP.md](docs/ROADMAP.md) — completed baseline (Phase 0–5) and Stage 1–4 execution milestones
+
+## License
+
+Octoii is available under the [MIT License](LICENSE). External libraries retain
+their own licenses. The current build requires a separately supplied legacy
+`libsiphon` binary, which is not distributed with this repository.
