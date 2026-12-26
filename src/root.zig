@@ -26,6 +26,11 @@ test "only the seven reserved names identify built-in tools" {
     try std.testing.expect(BuiltinTool.fromName("Read") == null);
 }
 
+pub const native = @import("native.zig");
+pub const stream = @import("stream.zig");
+pub const provider = @import("provider.zig");
+pub const config = @import("config.zig");
+pub const embedding = @import("embedding.zig");
 pub const journal = @import("journal.zig");
 pub const instructions = @import("instructions.zig");
 pub const blobs = @import("blobs.zig");
@@ -50,6 +55,11 @@ test {
     _ = history;
     _ = registry;
     _ = context;
+    _ = native;
+    _ = stream;
+    _ = provider;
+    _ = config;
+    _ = embedding;
     _ = journal;
     _ = @import("recovery.zig");
     _ = instructions;

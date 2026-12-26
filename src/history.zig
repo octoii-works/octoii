@@ -4,7 +4,9 @@ const Message = @import("thread.zig").Message;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const testing = std.testing;
-const bits = if (@bitSizeOf(usize) >= 64) 18 else 11;
+// A 53-bit cursor has the same representation on wasm32 and native:
+// 17 query bits, 18 bits for the prefix length and 18 for the next hit.
+const bits = 18;
 const mask = (1 << bits) - 1;
 const max_terms = 16;
 
@@ -12,21 +14,42 @@ fn content(arena: Allocator, m: Message) ![]const u8 {
     return switch (m) {
         .user => m.user.text,
         .assistant => m.assistant,
+        .reply => m.reply.text,
         .result => m.result.value.text,
         .call => try std.json.Stringify.valueAlloc(arena, m.call.action, .{}),
     };
 }
 
-pub fn read(arena: Allocator, messages: []const Message, uri: []const u8) ![]const u8 {
-    const prefix = "history://c";
+pub fn internal(path: []const u8) bool {
+    return mem.startsWith(u8, path, "history://") or mem.startsWith(u8, path, "blob://");
+}
+
+fn reference(messages: []const Message, uri: []const u8, prefix: []const u8) !usize {
     if (!mem.startsWith(u8, uri, prefix) or uri.len > prefix.len + 20) return error.InvalidReference;
     const digits = uri[prefix.len..];
     if (digits.len == 0 or digits[0] == '0') return error.InvalidReference;
     for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidReference;
     const seq = std.fmt.parseInt(usize, digits, 10) catch return error.InvalidReference;
     if (seq > messages.len) return error.NotFound;
-    const bytes = try content(arena, messages[seq - 1]);
+    return seq;
+}
+
+/// Resolve through the active history. A digest or storage key alone grants
+/// no access, even when the backing store deduplicates identical attachments.
+pub fn attachment(messages: []const Message, uri: []const u8) !@import("model.zig").Image {
+    const seq = try reference(messages, uri, "blob://c");
+    const message = messages[seq - 1];
+    if (message != .result) return error.NotFound;
+    return message.result.value.image orelse error.NotFound;
+}
+
+pub fn read(arena: Allocator, messages: []const Message, uri: []const u8) ![]const u8 {
+    const seq = try reference(messages, uri, "history://c");
+    const message = messages[seq - 1];
+    const bytes = try content(arena, message);
     if (bytes.len > 1024 * 1024) return error.RecordTooLarge;
+    if (message == .result and message.result.value.image != null)
+        return std.fmt.allocPrint(arena, "{s}\n[blob://c{d}]", .{ bytes, seq });
     return bytes;
 }
 
@@ -75,11 +98,11 @@ fn number(n: usize) f64 {
 
 /// Pass zero first, then next_offset verbatim. Keep the cursor representable
 /// as a JavaScript integer. It fixes the query fingerprint and upper bound.
-pub fn search(arena: Allocator, messages: []const Message, query: []const u8, offset: usize, limit: usize) ![]const u8 {
+pub fn search(arena: Allocator, messages: []const Message, query: []const u8, offset: u64, limit: usize) ![]const u8 {
     if (limit == 0 or limit > 100 or query.len > 512 or !std.unicode.utf8ValidateSlice(query)) return error.InvalidQuery;
-    const tag: usize = @intCast(std.hash.Wyhash.hash(0, query) & (if (bits == 18) 0x1ffff else 0x3ff));
-    const through = if (offset == 0) messages.len else (offset >> bits) & mask;
-    const start = offset & mask;
+    const tag = std.hash.Wyhash.hash(0, query) & 0x1ffff;
+    const through: usize = if (offset == 0) messages.len else @intCast((offset >> bits) & mask);
+    const start: usize = @intCast(offset & mask);
     if (through > mask) return error.HistoryTooLarge;
     if (through > messages.len or (offset != 0 and (offset >> (2 * bits) != tag or start == 0))) return error.InvalidCursor;
     var terms: [max_terms][]const u8 = undefined;
@@ -140,7 +163,7 @@ pub fn search(arena: Allocator, messages: []const Message, query: []const u8, of
         .snippet = doc.snippet,
         .uri = try std.fmt.allocPrint(arena, "history://c{d}", .{doc.seq}),
     };
-    const next: ?usize = if (end == docs.items.len) null else (tag << (2 * bits)) | (through << bits) | end;
+    const next: ?u64 = if (end == docs.items.len) null else (tag << (2 * bits)) | (@as(u64, through) << bits) | end;
     return std.json.Stringify.valueAlloc(arena, .{ .items = hits, .next_offset = next, .through = through }, .{});
 }
 
@@ -149,7 +172,7 @@ test "BM25 ranks repeated matches and pins pages across appends" {
     defer scratch.deinit();
     const a = scratch.allocator();
     const messages = [_]Message{ .{ .assistant = "abc" }, .{ .assistant = "ABC" }, .{ .assistant = "abc abc" }, .{ .assistant = "abc abc abc" } };
-    const Page = struct { items: []Hit, next_offset: ?usize, through: usize };
+    const Page = struct { items: []Hit, next_offset: ?u64, through: usize };
     const first = try std.json.parseFromSliceLeaky(Page, a, try search(a, messages[0..3], "abc", 0, 1), .{});
     try testing.expectEqual(3, first.items[0].seq);
     const cursor = first.next_offset.?;
@@ -161,6 +184,26 @@ test "BM25 ranks repeated matches and pins pages across appends" {
     try testing.expectError(error.InvalidCursor, search(a, &messages, "other", cursor, 2));
     try testing.expectError(error.NotFound, read(a, &messages, "history://c5"));
     try testing.expectError(error.InvalidReference, read(a, &messages, "history://c-1"));
+}
+
+test "long history pagination fits JavaScript and preserves the prefix on wasm32" {
+    var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const messages = try a.alloc(Message, 16386);
+    @memset(messages, .{ .assistant = "" });
+    messages[0] = .{ .assistant = "needle" };
+    messages[16384] = .{ .assistant = "needle" };
+    messages[16385] = .{ .assistant = "needle needle" };
+    const Page = struct { items: []Hit, next_offset: ?u64, through: usize };
+    const first = try std.json.parseFromSliceLeaky(Page, a, try search(a, messages[0..16385], "needle", 0, 1), .{});
+    const cursor = first.next_offset.?;
+    try testing.expect(cursor > std.math.maxInt(u32) and cursor < 1 << 53);
+    const second = try std.json.parseFromSliceLeaky(Page, a, try search(a, messages, "needle", cursor, 1), .{});
+    try testing.expectEqual(16385, second.through);
+    try testing.expectEqual(16385, second.items[0].seq);
+    try testing.expectEqual(null, second.next_offset);
+    try testing.expectError(error.InvalidCursor, search(a, messages, "needle", cursor | (1 << 53), 1));
 }
 
 test "fuzz history references and query tokenization" {

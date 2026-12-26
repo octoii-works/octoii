@@ -13,6 +13,16 @@ pub const Limits = struct {
     margin: u64 = 0,
     threshold: u8 = 80,
 
+    /// Native providers specify only their shared context window.
+    pub fn forWindow(window: u32, threshold: u8) Limits {
+        return .{
+            .shared = window,
+            .output = @min(4096, window / 4),
+            .margin = @min(256, window / 64),
+            .threshold = threshold,
+        };
+    }
+
     pub fn budget(self: Limits, fixed: u64) !Budget {
         if (self.threshold > 100 or self.threshold == 0) return error.InvalidThreshold;
         if (self.input == null and self.shared == null) return error.MissingLimit;
@@ -47,6 +57,7 @@ pub const Window = struct {
     summary_reserve: u64,
     keep_turns: usize = 4,
     batch_open: bool = false,
+    current_tokens: ?u64 = null,
 };
 
 pub const Mode = enum { automatic, manual, overflow };
@@ -73,7 +84,6 @@ pub const Budget = struct {
     /// The caller must hold one OverflowRetry per provider overflow episode.
     pub fn select(self: Budget, window: Window, mode: Mode, guard: GainGuard) !?Range {
         const base = try std.math.add(u64, self.fixed, window.required);
-        try self.check(base);
         if (window.batch_open) return error.BatchPending;
         var history: u64 = 0;
         var previous: ?u64 = null;
@@ -82,7 +92,7 @@ pub const Budget = struct {
             previous = step.through_seq;
             history = try std.math.add(u64, history, step.tokens);
         }
-        const before = try std.math.add(u64, try std.math.add(u64, base, history), window.old_summary);
+        const before = window.current_tokens orelse try std.math.add(u64, try std.math.add(u64, base, history), window.old_summary);
         if (mode == .automatic) {
             if (before < self.trigger) return null;
             if (guard.streak >= 3) return error.LowGainLimit;
@@ -91,6 +101,7 @@ pub const Budget = struct {
                 return null;
             }
         }
+        try self.check(base);
         if (window.steps.len == 0) return error.NoCompressibleSteps;
         const floor = try std.math.add(u64, base, window.summary_reserve);
         try self.check(floor);
@@ -376,4 +387,12 @@ test "fuzz bounded summary decoder" {
             parsed.deinit();
         }
     }.check, .{});
+}
+
+test "shared window reserves are bounded and deducted exactly once" {
+    const large = Limits.forWindow(128000, 80);
+    try std.testing.expectEqual(123648, (try large.budget(512)).usable);
+    const small = Limits.forWindow(4096, 75);
+    try std.testing.expectEqual(3008, (try small.budget(0)).usable);
+    try std.testing.expectEqual(2256, (try small.budget(0)).trigger);
 }

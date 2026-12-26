@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Octoii configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "model": { "$ref": "#/$defs/model" },
+    "reasoning": { "type": ["string", "null"] },
+    "providers": {
+      "type": "object",
+      "propertyNames": { "minLength": 1, "pattern": "^[^/]+$" },
+      "additionalProperties": { "$ref": "#/$defs/provider" }
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disabled": {
+          "type": "array",
+          "items": { "enum": ["read", "write", "edit", "grep", "glob", "shell", "execute"] }
+        }
+      }
+    },
+    "compaction": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "threshold": { "type": "integer", "minimum": 1, "maximum": 100, "default": 80 },
+        "keepTurns": { "type": "integer", "minimum": 0, "maximum": 65535, "default": 4 },
+        "model": { "$ref": "#/$defs/model" }
+      }
+    },
+    "mcp": { "type": "object", "description": "Host-defined service declarations. Loading settings does not connect to services." }
+  },
+  "$defs": {
+    "model": {
+      "type": ["string", "null"],
+      "pattern": "^[^/\\x00-\\x20\\x7f]+/[^\\x00-\\x20\\x7f]+$",
+      "maxLength": 512,
+      "description": "Provider name followed by a slash and a model identifier. Runtime limit is 512 UTF-8 bytes."
+    },
+    "provider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocol", "baseUrl"],
+      "properties": {
+        "protocol": { "type": "string", "minLength": 1, "examples": ["responses", "completions"] },
+        "baseUrl": { "type": "string", "format": "uri", "pattern": "^https?://[^@/?#]+(?:/[^?#]*)?$" },
+        "contextWindow": { "type": ["integer", "null"], "minimum": 1, "maximum": 4294967295, "description": "Required for each model selected in the CLI." },
+        "imageInput": { "type": "boolean", "default": true },
+        "stream": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

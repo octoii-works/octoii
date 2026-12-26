@@ -11,6 +11,48 @@ pub const Ref = struct {
     digest: Digest,
 };
 
+/// Per-revision projection of committed reference and expiration records.
+/// Rebuild from the authoritative view. Never infer expiry from missing bytes.
+pub const ReferenceIndex = struct {
+    thread: @import("storage.zig").ThreadId,
+    revision: u64,
+    entries: std.AutoHashMapUnmanaged(u64, Reference) = .empty,
+
+    pub fn deinit(self: *ReferenceIndex, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+        self.entries = .empty;
+    }
+
+    pub fn retain(self: *ReferenceIndex, gpa: Allocator, ref: Ref) !void {
+        const id = @backingInt(ref.id);
+        if (id == 0) return error.Corrupt;
+        if (self.entries.get(id)) |prior| {
+            if (!std.mem.eql(u8, &prior.key, &ref.digest) or prior.expired) return error.Corrupt;
+            return;
+        }
+        if (self.entries.count() >= 1 << 20) return error.ReferenceLimit;
+        try self.entries.putNoClobber(gpa, id, .{ .key = ref.digest });
+    }
+
+    pub fn expire(self: *ReferenceIndex, ref: Ref) !void {
+        const item = self.entries.getPtr(@backingInt(ref.id)) orelse return error.Corrupt;
+        if (!std.mem.eql(u8, &item.key, &ref.digest)) return error.Corrupt;
+        item.expired = true;
+    }
+
+    pub fn resolve(self: *const ReferenceIndex, ref: Ref) !Digest {
+        const item = self.entries.get(@backingInt(ref.id)) orelse return error.NotFound;
+        if (!std.mem.eql(u8, &item.key, &ref.digest)) return error.NotFound;
+        if (item.expired) return error.Expired;
+        return item.key;
+    }
+
+    pub fn mark(self: *const ReferenceIndex, gpa: Allocator, roots: *std.AutoHashMapUnmanaged(Digest, void)) !void {
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry| if (!entry.expired) try roots.put(gpa, entry.key, {});
+    }
+};
+
 /// The bytes remain valid through expiration and collection until release.
 /// A copied lease shares the same lifetime and cannot release a second reader.
 pub const Lease = struct {

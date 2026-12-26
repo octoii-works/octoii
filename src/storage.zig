@@ -423,7 +423,7 @@ test "lost acknowledgement, duplicate, checkpoint-only commit and pinned reads" 
         .revision = 2,
         .before = first.after,
         .after = first.after,
-        .checkpoint = "approved",
+        .checkpoint = "prepared",
     };
     try testing.expectError(error.OutcomeUnknown, store.commitWithFault(gpa, second, .lost_ack));
     try testing.expectEqual(.published, try store.reconcile(second));
@@ -437,7 +437,7 @@ test "lost acknowledgement, duplicate, checkpoint-only commit and pinned reads" 
     req.revision = 2;
     req.page_revision = 1;
     const current = try store.load(req);
-    try testing.expectEqualStrings("approved", current.checkpoint);
+    try testing.expectEqualStrings("prepared", current.checkpoint);
     try testing.expectEqualStrings(first_line, current.jsonl);
     try testing.expectEqual(first.after, current.cursor);
     store.entries.items[0].change.jsonl = first_line[0 .. first_line.len - 1];

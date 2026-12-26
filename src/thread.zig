@@ -16,7 +16,7 @@ pub const Ticket = struct {
     attempt: u32 = 1,
 };
 
-pub const Input = struct { id: InputId, text: []const u8 };
+pub const Input = struct { id: InputId, text: []const u8, pipe_offset: ?u32 = null };
 pub const Read = struct { path: []const u8, offset: u32 = 1, limit: u32 = 2000 };
 pub const Grep = @import("search.zig").Grep;
 pub const Glob = @import("search.zig").Glob;
@@ -44,7 +44,7 @@ pub const Action = union(enum) {
 
     pub fn parallelSafe(self: Action) bool {
         return switch (self) {
-            .read => |r| !std.mem.startsWith(u8, r.path, "history://"),
+            .read => |r| !@import("history.zig").internal(r.path),
             .grep, .glob => true,
             .external => |e| e.parallel,
             else => false,
@@ -82,23 +82,39 @@ pub const ToolSet = struct {
     }
 };
 
+/// Hosts select which calls produce hook effects. The core never prompts.
+pub const HookScope = enum {
+    none,
+    mutations,
+    all,
+
+    fn matches(self: HookScope, action: Action) bool {
+        return switch (self) {
+            .none => false,
+            .mutations => action.mayMutate(),
+            .all => true,
+        };
+    }
+};
+
 pub const Options = struct {
     seed: u32 = 1,
     bindings: []const @import("registry.zig").Binding = &.{},
     /// Immutable host binding names borrowed for the lifetime of this Thread.
     external: []const []const u8 = &.{},
-    before_tool_call: bool = false,
-    after_tool_call: bool = false,
+    before_tool_call: HookScope = .none,
+    provider_identity: [32]u8 = @splat(0),
+    after_tool_call: HookScope = .none,
     image_input: bool = true,
     tools: ToolSet = .{},
 };
 
-pub const Decision = enum { allow, deny, pending, failed };
+pub const HookOutcome = enum { proceed, skip, failed };
 pub const Invocation = struct { ticket: Ticket, action: Action, parent: ?OperationId = null };
 pub const Outcome = enum { ok, failed, cancelled };
 pub const Result = struct {
     outcome: Outcome,
-    rejection: ?enum { disabled, denied, hook_failed, script_failed } = null,
+    rejection: ?enum { disabled, skipped, hook_failed, script_failed } = null,
     text: []const u8 = "",
     image: ?model.Image = null,
     version: ?u64 = null,
@@ -110,8 +126,34 @@ pub const Result = struct {
 pub const Message = union(enum) {
     user: Input,
     assistant: []const u8,
-    call: struct { id: OperationId, action: Action },
+    call: struct { id: OperationId, action: Action, origin: ?model.Origin = null },
     result: struct { id: OperationId, value: Result, batch_end: bool },
+    reply: model.Reply,
+};
+
+pub const Failure = enum { transport, rate_limit, temporary, authentication, quota, invalid, interrupted, overflow, cancelled };
+pub const ModelFailure = struct {
+    ticket: Ticket,
+    reason: Failure,
+    usage: model.Usage = .{},
+    retry_after_ms: u64 = 0,
+};
+pub const Retry = struct {
+    pub const max_retries = 2;
+    pub const max_wait_ms = 10_000;
+    count: u8 = 0,
+    spent_ms: u64 = 0,
+    due_ms: ?u64 = null,
+    fingerprint: ?[32]u8 = null,
+    tools: ToolSet = .{},
+};
+
+pub const Configuration = struct {
+    tools: ToolSet,
+    binding: ?struct {
+        provider_identity: [32]u8,
+        image_input: bool,
+    } = null,
 };
 
 pub const Event = struct {
@@ -123,11 +165,14 @@ pub const Event = struct {
         response: struct { ticket: Ticket, value: model.Response },
         interrupted: Ticket,
         tools_changed: ToolSet,
-        hook_resolved: struct { ticket: Ticket, decision: Decision, arguments: ?[]const u8 = null },
+        hook_resolved: struct { ticket: Ticket, outcome: HookOutcome, arguments: ?[]const u8 = null },
         // Null means the output hook failed. It cannot change execution status.
         transformed: struct { ticket: Ticket, text: ?[]const u8 },
         tool_result: struct { ticket: Ticket, value: Result },
         cancel: TurnId,
+        model_failed: ModelFailure,
+        retry_due: Ticket,
+        configure: Configuration,
     },
 };
 
@@ -139,10 +184,12 @@ pub const Effect = union(enum) {
     cancel_operation: Ticket,
     accepted: struct { input: InputId, turn: TurnId },
     finished: struct { turn: TurnId, outcome: Outcome, text: []const u8 = "" },
+    wait_model: struct { ticket: Ticket, due_ms: u64 },
 };
 
 pub const Status = enum { idle, running, waiting };
 
+pub const Source = struct { thread: ThreadId, turn: TurnId };
 pub const Receipt = struct { input: Input, turn: TurnId };
 pub const Phase = enum { parallel, idle, model_request, hook, tool, after, uncertain, resolving_mutation };
 
@@ -157,6 +204,7 @@ pub const Slot = struct {
 pub const Thread = struct {
     compacting: bool = false,
     restored: bool = false,
+    retry: Retry = .{},
     attempt: u32 = 1,
     context_state: @import("compaction.zig").State = .{},
     parallel: []Slot = &.{},
@@ -164,6 +212,7 @@ pub const Thread = struct {
     gpa: Allocator,
     id: ThreadId,
     options: Options,
+    config_revision: u64 = 0,
     script: ?*Script = null,
     actual: ?Result = null,
     now_ms: u64 = 0,
@@ -172,11 +221,13 @@ pub const Thread = struct {
     operation: u64 = 0,
     phase: Phase = .idle,
     history: std.ArrayList(Message) = .empty,
+    inherited: std.AutoHashMapUnmanaged(usize, Source) = .empty,
     receipts: std.ArrayList(Receipt) = .empty,
     consumed: usize = 0,
     // Each completed model response owns its decoded batch, including path strings.
     batches: std.ArrayList(std.heap.ArenaAllocator) = .empty,
     actions: []const Action = &.{},
+    origins: []const model.Origin = &.{},
     next: usize = 0,
     effects: [max_effects]Effect = undefined,
 
@@ -198,7 +249,20 @@ pub const Thread = struct {
         for (self.batches.items) |batch| batch.deinit();
         self.batches.deinit(self.gpa);
         self.history.deinit(self.gpa);
+        self.inherited.deinit(self.gpa);
         self.receipts.deinit(self.gpa);
+    }
+
+    /// Resolve user messages in order. An inherited input ID belongs to the
+    /// original Thread and must never match a locally accepted receipt.
+    pub fn inputTurn(self: *const Thread, seq: usize, input: InputId, receipt: *usize) !TurnId {
+        if (self.inherited.get(seq)) |source| return source.turn;
+        while (receipt.* < self.consumed) {
+            const r = self.receipts.items[receipt.*];
+            receipt.* += 1;
+            if (r.input.id == input) return r.turn;
+        }
+        return error.MissingReceipt;
     }
 
     fn freeResult(self: *Thread, value: Result) void {
@@ -234,6 +298,9 @@ pub const Thread = struct {
         for (self.receipts.items[self.consumed..]) |r| self.history.appendAssumeCapacity(.{ .user = r.input });
         self.consumed = self.receipts.items.len;
         self.phase = .model_request;
+        self.retry.fingerprint = null;
+        self.retry.tools = self.options.tools;
+        self.retry.due_ms = null;
         self.operation += 1;
         self.attempt = 1;
         return .{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items, .tools = self.options.tools } };
@@ -241,8 +308,10 @@ pub const Thread = struct {
 
     fn finish(self: *Thread, outcome: Outcome, text: []const u8) Effect {
         self.phase = .idle;
+        self.retry.due_ms = null;
         self.consumed = self.receipts.items.len;
         self.actions = &.{};
+        self.origins = &.{};
         self.next = 0;
         return .{ .finished = .{ .turn = @fromBackingInt(self.turn), .outcome = outcome, .text = text } };
     }
@@ -258,20 +327,50 @@ pub const Thread = struct {
         return self.step(.{ .now_ms = now_ms, .data = .{ .input = input } });
     }
 
+    pub fn configure(self: *Thread, now_ms: u64, patch: Configuration) ![]const Effect {
+        return self.step(.{ .now_ms = now_ms, .data = .{ .configure = patch } });
+    }
+
     pub fn cancel(self: *Thread, now_ms: u64, turn: TurnId) ![]const Effect {
         return self.step(.{ .now_ms = now_ms, .data = .{ .cancel = turn } });
     }
 
-    /// Returned effects and nested slices are borrowed until the next driver call.
-    // A restored host may request outstanding work once. Uncertain writes
-    // remain pending until the host reconciles their original ticket.
+    fn retryModel(self: *Thread, failure: ModelFailure) ![]const Effect {
+        if (self.phase != .model_request or self.retry.due_ms != null or !std.meta.eql(failure.ticket, self.ticket())) return &.{};
+        switch (failure.reason) {
+            .transport, .rate_limit, .temporary => {},
+            .cancelled => return self.one(self.finish(.cancelled, "")),
+            else => return self.one(self.finish(.failed, @tagName(failure.reason))),
+        }
+        if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.options.tools))
+            return self.one(self.finish(.failed, "RetryUnavailable"));
+        const delay = @max(failure.retry_after_ms, @as(u64, 200) << @intCast(self.retry.count));
+        if (delay > Retry.max_wait_ms - self.retry.spent_ms) return self.one(self.finish(.failed, "RetryBudgetExceeded"));
+        const due = try std.math.add(u64, self.now_ms, delay);
+        self.attempt = try std.math.add(u32, self.attempt, 1);
+        self.retry.count += 1;
+        self.retry.spent_ms += delay;
+        self.retry.due_ms = due;
+        return self.one(.{ .wait_model = .{ .ticket = self.ticket(), .due_ms = due } });
+    }
+
+    // Uncertain writes require reconciliation on the original ticket.
     fn resumePending(self: *Thread) ![]const Effect {
         if (!self.restored) return &.{};
         var count: usize = 0;
         switch (self.phase) {
             .idle, .resolving_mutation, .tool => {},
             .model_request => {
+                if (self.retry.due_ms) |due| {
+                    self.restored = false;
+                    return self.one(.{ .wait_model = .{ .ticket = self.ticket(), .due_ms = due } });
+                }
+                if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.options.tools)) {
+                    self.restored = false;
+                    return self.one(self.finish(.failed, "RetryUnavailable"));
+                }
                 self.attempt = try std.math.add(u32, self.attempt, 1);
+                self.retry.count += 1;
                 self.effects[0] = .{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items, .tools = self.options.tools } };
                 count = 1;
             },
@@ -319,6 +418,29 @@ pub const Thread = struct {
     }
 
     pub fn step(self: *Thread, event: Event) ![]const Effect {
+        const previous_time = self.now_ms;
+        errdefer self.now_ms = previous_time;
+        const patch: Configuration = switch (event.data) {
+            .configure => |change| change,
+            .tools_changed => |tools| .{ .tools = tools },
+            else => return self.applyEvent(event),
+        };
+        // A model binding belongs to the current request until the Turn is
+        // idle. Tool restrictions can take effect during outstanding hooks.
+        if (patch.binding != null and self.phase != .idle) return error.Busy;
+        const revision = try std.math.add(u64, self.config_revision, 1);
+        const previous = self.options;
+        errdefer self.options = previous;
+        const effects = try self.applyEvent(.{ .now_ms = event.now_ms, .data = .{ .tools_changed = patch.tools } });
+        if (patch.binding) |binding| {
+            self.options.provider_identity = binding.provider_identity;
+            self.options.image_input = binding.image_input;
+        }
+        self.config_revision = revision;
+        return effects;
+    }
+
+    fn applyEvent(self: *Thread, event: Event) ![]const Effect {
         self.now_ms = event.now_ms;
         if (event.data == .resume_pending) return self.resumePending();
         const was_restored = self.restored;
@@ -337,10 +459,13 @@ pub const Thread = struct {
             };
         }
         switch (event.data) {
-            .resume_pending => unreachable,
+            .configure, .resume_pending => unreachable,
             .input => |input| {
+                if (input.pipe_offset) |offset| {
+                    if (offset >= input.text.len or input.text[offset] != '\n') return error.InvalidPipeOffset;
+                }
                 for (self.receipts.items) |r| if (r.input.id == input.id) {
-                    if (!std.mem.eql(u8, r.input.text, input.text)) return error.InputConflict;
+                    if (r.input.pipe_offset != input.pipe_offset or !std.mem.eql(u8, r.input.text, input.text)) return error.InputConflict;
                     return self.one(.{ .accepted = .{ .input = input.id, .turn = r.turn } });
                 };
                 if (self.phase == .resolving_mutation) return error.Cancelling;
@@ -350,22 +475,31 @@ pub const Thread = struct {
                 try self.receipts.ensureUnusedCapacity(self.gpa, 1);
                 if (start) try self.history.ensureUnusedCapacity(self.gpa, 1);
                 const text = try self.gpa.dupe(u8, input.text);
+                if (start) self.retry = .{};
                 self.turn = turn;
-                self.receipts.appendAssumeCapacity(.{ .input = .{ .id = input.id, .text = text }, .turn = @fromBackingInt(turn) });
+                self.receipts.appendAssumeCapacity(.{ .input = .{ .id = input.id, .text = text, .pipe_offset = input.pipe_offset }, .turn = @fromBackingInt(turn) });
                 self.effects[0] = .{ .accepted = .{ .input = input.id, .turn = @fromBackingInt(turn) } };
                 if (!start) return self.effects[0..1];
                 self.effects[1] = self.request();
                 return self.effects[0..2];
             },
+            .model_failed => |f| return self.retryModel(f),
+            .retry_due => |ticket_id| {
+                const due = self.retry.due_ms orelse return &.{};
+                if (self.phase != .model_request or !std.meta.eql(ticket_id, self.ticket()) or self.now_ms < due) return &.{};
+                if (!std.meta.eql(self.options.tools, self.retry.tools)) return self.one(self.finish(.failed, "ToolPolicyChanged"));
+                self.retry.due_ms = null;
+                return self.one(.{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items, .tools = self.retry.tools } });
+            },
             .response => |r| {
-                if (self.phase != .model_request or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
+                if (self.phase != .model_request or self.retry.due_ms != null or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
                 return self.acceptResponse(r.value) catch |err| switch (err) {
                     error.OutOfMemory, error.Overflow => return err,
                     else => self.one(self.finish(.failed, @errorName(err))),
                 };
             },
             .interrupted => |t| {
-                if (self.phase != .model_request or !std.meta.eql(self.ticket(), t)) return &.{};
+                if (self.phase != .model_request or self.retry.due_ms != null or !std.meta.eql(self.ticket(), t)) return &.{};
                 return self.one(self.finish(.failed, "model stream interrupted"));
             },
             .tools_changed => |tools| {
@@ -383,10 +517,9 @@ pub const Thread = struct {
             },
             .hook_resolved => |r| {
                 if (self.phase != .hook or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
-                if (r.decision == .pending) return &.{};
                 const action = self.currentAction();
                 try self.reserveCompletion();
-                if (r.decision == .allow and self.options.tools.contains(action)) {
+                if (r.outcome == .proceed and self.options.tools.contains(action)) {
                     if (r.arguments) |args| {
                         if (self.attempt >= 16) return error.RewriteLimit;
                         const replacement = try self.rewritten(action, args);
@@ -402,11 +535,10 @@ pub const Thread = struct {
                     }
                     return self.one(self.dispatch(action));
                 }
-                return self.one(self.complete(.{ .outcome = .failed, .rejection = switch (r.decision) {
-                    .deny => .denied,
+                return self.one(self.complete(.{ .outcome = .failed, .rejection = switch (r.outcome) {
+                    .skip => .skipped,
                     .failed => .hook_failed,
-                    .allow => .disabled,
-                    .pending => unreachable,
+                    .proceed => .disabled,
                 } }));
             },
             .transformed => |r| {
@@ -438,7 +570,7 @@ pub const Thread = struct {
                     self.cancelRemaining();
                     return self.one(self.finish(.cancelled, ""));
                 }
-                if (self.options.after_tool_call) {
+                if (self.options.after_tool_call.matches(self.currentAction())) {
                     self.actual = try self.copyResult(r.value);
                     self.phase = .after;
                     return self.one(self.resumeAfter().?);
@@ -484,15 +616,19 @@ pub const Thread = struct {
 
     // Recheck attachments supplied by external hosts before copying any payload.
     pub fn copyResult(self: *Thread, value: Result) !Result {
+        if (value.image != null and !self.options.image_input)
+            return self.copyStoredResult(.{ .outcome = .failed, .text = "ImageInputUnsupported", .version = value.version });
+        return self.copyStoredResult(value);
+    }
+
+    /// Recovery keeps the original attachment. Projection applies the
+    /// current model's capabilities without altering recorded results.
+    pub fn copyStoredResult(self: *Thread, value: Result) !Result {
         var result = value;
         if (value.image) |supplied| {
-            if (!self.options.image_input) {
-                result = .{ .outcome = .failed, .text = "ImageInputUnsupported", .version = value.version };
-            } else {
-                const image = try model.Image.inspect(supplied.data) orelse return error.InvalidImage;
-                if (image.format != supplied.format or image.width != supplied.width or image.height != supplied.height)
-                    return error.InvalidImage;
-            }
+            const image = try model.Image.inspect(supplied.data) orelse return error.InvalidImage;
+            if (image.format != supplied.format or image.width != supplied.width or image.height != supplied.height)
+                return error.InvalidImage;
         }
         result.text = try self.gpa.dupe(u8, result.text);
         errdefer self.gpa.free(result.text);
@@ -518,12 +654,12 @@ pub const Thread = struct {
         self.next += 1;
         self.operation += 1;
         self.attempt = 1;
-        self.history.appendAssumeCapacity(.{ .call = .{ .id = self.ticket().operation, .action = action } });
+        self.history.appendAssumeCapacity(.{ .call = .{ .id = self.ticket().operation, .action = action, .origin = if (self.origins.len != 0) self.origins[self.next - 1] else null } });
         return action;
     }
 
-    // A denied call may skip the rest of a disabled batch and immediately
-    // inject every input that arrived during the approval wait.
+    // A skipped call may skip the rest of a disabled batch and immediately
+    // inject every input that arrived during the hook.
     fn reserveCompletion(self: *Thread) !void {
         const remaining = self.actions.len - self.next;
         const queued = self.receipts.items.len - self.consumed;
@@ -575,27 +711,35 @@ pub const Thread = struct {
         return .{ .ticket = self.ticket(), .action = action, .parent = if (self.script) |script| script.parent.operation else null };
     }
 
-    fn lookupHistory(self: *Thread, arena: Allocator, action: Action) ![]const u8 {
+    fn lookupHistory(self: *Thread, arena: Allocator, action: Action) !Result {
         const history = @import("history.zig");
         // Exclude the requesting call itself, including its script source.
         const messages = self.history.items[0 .. self.history.items.len - 1];
-        if (action == .read) return history.read(arena, messages, action.read.path);
-        const query = try std.json.parseFromSliceLeaky(struct { query: []const u8, offset: usize = 0, limit: usize = 10 }, arena, action.external.arguments, .{});
-        return history.search(arena, messages, query.query, query.offset, query.limit);
+        if (action == .read) {
+            const r = action.read;
+            if (std.mem.startsWith(u8, r.path, "blob://")) {
+                if (!self.options.image_input) return error.ImageInputUnsupported;
+                if (r.offset != 1 or r.limit != 2000) return error.ImageRangeUnsupported;
+                return .{ .outcome = .ok, .image = try history.attachment(messages, r.path) };
+            }
+            return .{ .outcome = .ok, .text = try history.read(arena, messages, r.path) };
+        }
+        const query = try std.json.parseFromSliceLeaky(struct { query: []const u8, offset: u64 = 0, limit: usize = 10 }, arena, action.external.arguments, .{});
+        return .{ .outcome = .ok, .text = try history.search(arena, messages, query.query, query.offset, query.limit) };
     }
 
     fn dispatch(self: *Thread, action: Action) Effect {
-        if ((action == .read and std.mem.startsWith(u8, action.read.path, "history://")) or
+        if ((action == .read and @import("history.zig").internal(action.read.path)) or
             (action == .external and std.mem.eql(u8, action.external.name, "history.search")))
         {
             var scratch = std.heap.ArenaAllocator.init(self.gpa);
             defer scratch.deinit();
-            const text = self.lookupHistory(scratch.allocator(), action) catch |err| {
+            const value = self.lookupHistory(scratch.allocator(), action) catch |err| {
                 const message = if (self.script != null) @errorName(err) else self.gpa.dupe(u8, @errorName(err)) catch "";
                 return self.complete(.{ .outcome = .failed, .text = message });
             };
-            const content = if (self.script != null) text else self.gpa.dupe(u8, text) catch return self.scriptFailure(error.OutOfMemory);
-            return self.complete(.{ .outcome = .ok, .text = content });
+            if (self.script != null) return self.complete(value);
+            return self.complete(self.copyResult(value) catch |err| return self.scriptFailure(err));
         }
         if (action == .execute) {
             self.script = Script.start(self.batchArena(), self.ticket(), self.options, action.execute.code, self.now_ms) catch |err| return self.scriptFailure(err);
@@ -629,8 +773,8 @@ pub const Thread = struct {
             self.attempt = 1;
             slot.ticket = self.ticket();
             const call = self.parallelCall(slot.*);
-            const effect: Effect = if (self.options.before_tool_call) .{ .run_hook = call } else .{ .invoke_tool = call };
-            slot.stage = if (self.options.before_tool_call) .hook else .tool;
+            const effect: Effect = if (self.options.before_tool_call.matches(slot.action)) .{ .run_hook = call } else .{ .invoke_tool = call };
+            slot.stage = if (self.options.before_tool_call.matches(slot.action)) .hook else .tool;
             self.effects[i] = effect;
         }
         self.batch_count = slots.len;
@@ -672,7 +816,7 @@ pub const Thread = struct {
             }
             for (self.parallel, 0..) |slot, i| {
                 const result = try self.copyResult(slot.result orelse Result{ .outcome = .cancelled });
-                self.history.appendAssumeCapacity(.{ .call = .{ .id = slot.ticket.operation, .action = slot.action } });
+                self.history.appendAssumeCapacity(.{ .call = .{ .id = slot.ticket.operation, .action = slot.action, .origin = if (self.origins.len != 0) self.origins[i] else null } });
                 self.history.appendAssumeCapacity(.{ .result = .{ .id = slot.ticket.operation, .value = result, .batch_end = i + 1 == self.parallel.len } });
             }
         } else if (cancelled) self.record(.{ .outcome = .cancelled });
@@ -733,8 +877,8 @@ pub const Thread = struct {
                     } else try self.finishSlot(slot, .{ .outcome = .failed, .rejection = .disabled }, null);
                 },
                 .hook_resolved => |r| {
-                    if (slot.stage != .hook or r.decision == .pending) return &.{};
-                    if (r.decision == .allow and self.options.tools.contains(slot.action)) {
+                    if (slot.stage != .hook) return &.{};
+                    if (r.outcome == .proceed and self.options.tools.contains(slot.action)) {
                         if (r.arguments) |args| {
                             if (slot.ticket.attempt >= 16) return error.RewriteLimit;
                             const replacement = try self.rewritten(slot.action, args);
@@ -747,12 +891,12 @@ pub const Thread = struct {
                         slot.stage = .tool;
                         return self.one(.{ .invoke_tool = self.parallelCall(slot.*) });
                     }
-                    try self.finishSlot(slot, .{ .outcome = .failed, .rejection = if (r.decision == .failed) .hook_failed else .denied }, null);
+                    try self.finishSlot(slot, .{ .outcome = .failed, .rejection = if (r.outcome == .failed) .hook_failed else .skipped }, null);
                 },
                 .tool_result => |r| {
                     if (slot.stage != .tool) return &.{};
                     const actual = try self.saveSlotResult(r.value);
-                    if (self.options.after_tool_call) {
+                    if (self.options.after_tool_call.matches(slot.action)) {
                         slot.stage = .after;
                         slot.result = actual;
                         return self.one(.{ .run_after = .{ .call = self.parallelCall(slot.*), .value = actual } });
@@ -810,7 +954,7 @@ pub const Thread = struct {
                 self.record(.{ .outcome = .failed, .rejection = .disabled });
                 continue;
             }
-            if (self.options.before_tool_call) {
+            if (self.options.before_tool_call.matches(action)) {
                 self.phase = .hook;
                 return .{ .run_hook = self.invocation(action) };
             }
@@ -832,6 +976,12 @@ pub const Thread = struct {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const alloc = arena.allocator();
+        if (response.origins.len != 0 and response.origins.len != response.calls.len) return error.InvalidOrigin;
+        const origins = try alloc.alloc(model.Origin, response.origins.len);
+        for (origins, response.origins) |*dst, src| {
+            dst.* = try src.copy(alloc);
+            dst.binding = self.options.provider_identity;
+        }
         const actions = try alloc.alloc(Action, response.calls.len);
         for (response.calls, actions) |call, *action| {
             action.* = try decodeAction(alloc, call);
@@ -841,11 +991,17 @@ pub const Thread = struct {
         } else true;
         const slots = try alloc.alloc(Slot, if (concurrent) actions.len else 0);
         const text = try alloc.dupe(u8, response.text);
+        if (response.refused and actions.len != 0) return error.Refused;
+        const reply = if (response.items.len == 0) null else try model.Reply.copy(alloc, self.options.provider_identity, text, response.items);
         try self.history.ensureUnusedCapacity(self.gpa, actions.len * 2 + 1 + (self.receipts.items.len - self.consumed));
         try self.batches.append(self.gpa, arena);
+        self.context_state.observe(self.history.items.len, response);
         self.actions = actions;
+        self.origins = origins;
         self.next = 0;
-        if (text.len != 0) self.history.appendAssumeCapacity(.{ .assistant = text });
+        if (reply) |value| {
+            self.history.appendAssumeCapacity(.{ .reply = value });
+        } else if (text.len != 0) self.history.appendAssumeCapacity(.{ .assistant = text });
         if (concurrent) {
             for (slots, actions) |*slot, action| slot.* = .{ .ticket = undefined, .stage = .hook, .action = action };
             self.next = actions.len;

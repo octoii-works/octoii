@@ -27,12 +27,48 @@ pub fn build(b: *std.Build) void {
     addImageCodec(b, core, target, optimize);
     addQuickJS(b, qjs, target, core);
     b.getInstallStep().dependOn(&b.addInstallFile(qjs.path("LICENSE"), "share/licenses/octoii/quickjs-ng.txt").step);
+    const abi = b.createModule(.{
+        .root_source_file = b.path("src/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii", .module = core }},
+    });
     const lib = b.addLibrary(.{
         .name = "octoii",
         .linkage = .static,
-        .root_module = core,
+        .root_module = abi,
     });
+    lib.bundle_compiler_rt = true;
+    lib.bundle_ubsan_rt = true;
     b.installArtifact(lib);
+    const header = b.addInstallFile(b.path("include/octoii.h"), "include/octoii.h");
+    b.getInstallStep().dependOn(&header.step);
+    const embed = b.step("embed", "Build the embedding library or WASI reactor");
+    if (target.result.os.tag == .wasi) {
+        const reactor = b.addExecutable(.{ .name = "octoii-reactor", .root_module = abi });
+        reactor.entry = .disabled;
+        reactor.wasi_exec_model = .reactor;
+        abi.export_symbol_names = &.{
+            "octoii_abi_version", "octoii_wire_version", "octoii_create", "octoii_step",
+            "octoii_restore",     "octoii_data",         "octoii_size",   "octoii_status",
+            "octoii_turn",        "octoii_destroy",      "octoii_alloc",  "octoii_free",
+        };
+        reactor.stack_size = 4 * 1024 * 1024;
+        const install = b.addInstallArtifact(reactor, .{});
+        embed.dependOn(&install.step);
+    } else {
+        const reference = b.addExecutable(.{ .name = "octoii-native-probe", .root_module = b.createModule(.{
+            .root_source_file = b.path("probes/native.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "octoii", .module = core }},
+        }) });
+        const native_probe = b.step("native-probe", "Build the native disk-backed acceptance driver");
+        native_probe.dependOn(&b.addInstallArtifact(reference, .{}).step);
+        embed.dependOn(&header.step);
+        embed.dependOn(&b.addInstallArtifact(lib, .{}).step);
+    }
 
     const cli = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),

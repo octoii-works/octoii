@@ -127,6 +127,10 @@ const Page = struct {
 
 /// The caller owns the returned JSON page. Offsets count matching rows.
 pub fn query(gpa: Allocator, ws: *const Workspace, input: Query) ![]u8 {
+    return queryWithReader(gpa, ws, input, ws);
+}
+
+pub fn queryWithReader(gpa: Allocator, ws: *const Workspace, input: Query, reader: anytype) ![]u8 {
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -167,7 +171,7 @@ pub fn query(gpa: Allocator, ws: *const Workspace, input: Query) ![]u8 {
             }
             continue;
         };
-        const text = (try ws.read(path)).text;
+        const text = (try reader.read(path)).text;
         if (text.len > bytes) return error.SearchBudgetExceeded;
         bytes -= text.len;
         if (std.mem.indexOfScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text)) continue;

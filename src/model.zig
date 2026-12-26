@@ -6,11 +6,123 @@ const Allocator = std.mem.Allocator;
 pub const Image = @import("image.zig").Image;
 
 pub const Call = struct { name: []const u8, arguments: []const u8 };
-pub const Response = struct { text: []const u8 = "", calls: []const Call = &.{} };
+pub const Origin = struct {
+    protocol: enum { responses, completions, external },
+    item_id: ?[]const u8 = null,
+    call_id: ?[]const u8 = null,
+    binding: [32]u8 = @splat(0),
+
+    pub fn copy(self: Origin, arena: Allocator) !Origin {
+        var out = self;
+        inline for (.{ "item_id", "call_id" }) |key| {
+            if (@field(self, key)) |id| {
+                if (id.len > 1024 or !std.unicode.utf8ValidateSlice(id)) return error.InvalidIdentifier;
+                @field(out, key) = try arena.dupe(u8, id);
+            }
+        }
+        return out;
+    }
+};
+
+/// Input and output are inclusive counts for the OpenAI protocols. Cache
+/// and reasoning fields are breakdowns, never additional context tokens.
+pub const Usage = struct {
+    total: ?u64 = null,
+    input: ?u64 = null,
+    output: ?u64 = null,
+    reasoning: ?u64 = null,
+    cached: ?u64 = null,
+    cache_write: ?u64 = null,
+
+    /// Incremental reports are distinct from cumulative provider snapshots.
+    /// Apply atomically so overflow cannot partially change attempt accounting.
+    pub fn add(self: *Usage, delta: Usage) !void {
+        var next = self.*;
+        inline for (@typeInfo(Usage).@"struct".field_names) |key| {
+            if (@field(delta, key)) |n| @field(next, key) = try std.math.add(u64, @field(next, key) orelse 0, n);
+        }
+        self.* = next;
+    }
+
+    pub fn update(self: *Usage, snapshot: Usage) void {
+        inline for (@typeInfo(Usage).@"struct".field_names) |key| {
+            if (@field(snapshot, key)) |n| @field(self, key) = n;
+        }
+    }
+};
+
+pub const Part = struct {
+    kind: enum { text, refusal, summary },
+    text: []const u8,
+};
+
+pub const Item = struct {
+    index: u16,
+    id: ?[]const u8 = null,
+    kind: enum { message, reasoning },
+    parts: []const Part,
+    encrypted_content: ?[]const u8 = null,
+};
+
+pub const Reply = struct {
+    binding: [32]u8,
+    text: []const u8,
+    items: []const Item,
+
+    pub fn copy(arena: Allocator, binding: [32]u8, text: []const u8, input: []const Item) !Reply {
+        if (input.len > 128) return error.TooManyItems;
+        const items = try arena.alloc(Item, input.len);
+        var remaining: usize = Builder.max_bytes;
+        var visible: usize = 0;
+        for (input, items, 0..) |item, *out, i| {
+            if (item.index >= 128 or (i > 0 and item.index <= items[i - 1].index) or item.parts.len > 64) return error.InvalidPosition;
+            out.* = item;
+            if (item.id) |id| {
+                if (id.len > 1024) return error.InvalidIdentifier;
+                out.id = try arena.dupe(u8, id);
+            }
+            if (item.encrypted_content) |token| {
+                if (item.kind != .reasoning or token.len > remaining) return error.InvalidContinuation;
+                remaining -= token.len;
+                out.encrypted_content = try arena.dupe(u8, token);
+            }
+            const parts = try arena.alloc(Part, item.parts.len);
+            for (item.parts, parts) |src, *dst| {
+                if ((src.kind == .summary) != (item.kind == .reasoning) or src.text.len > remaining) return error.InvalidPart;
+                remaining -= src.text.len;
+                dst.kind = src.kind;
+                if (src.kind == .summary) {
+                    dst.text = try arena.dupe(u8, src.text);
+                } else {
+                    if (!std.mem.startsWith(u8, text[visible..], src.text)) return error.SnapshotMismatch;
+                    dst.text = text[visible..][0..src.text.len];
+                    visible += src.text.len;
+                }
+            }
+            out.parts = parts;
+        }
+        if (visible != text.len) return error.SnapshotMismatch;
+        return .{ .binding = binding, .text = text, .items = items };
+    }
+};
+
+pub const Response = struct {
+    text: []const u8 = "",
+    calls: []const Call = &.{},
+    origins: []const Origin = &.{},
+    items: []const Item = &.{},
+    refused: bool = false,
+    usage: Usage = .{},
+    usage_basis: ?u64 = null,
+    /// Input of the final request alone when usage spans several continuations.
+    context_tokens: ?u64 = null,
+};
 pub const Event = union(enum) {
     text: []const u8,
     call: Call,
     arguments: []const u8,
+    usage_delta: Usage,
+    usage: struct { snapshot: Usage, context_tokens: ?u64 = null },
     completed,
     interrupted,
 };
@@ -30,6 +142,8 @@ pub const Builder = struct {
     calls: []Call = &.{},
     remaining: usize = max_bytes,
     closed: bool = false,
+    usage: Usage = .{},
+    context_tokens: ?u64 = null,
 
     pub fn deinit(self: *Builder, gpa: Allocator) void {
         gpa.free(self.calls);
@@ -49,6 +163,11 @@ pub const Builder = struct {
         errdefer self.closed = true;
         switch (event) {
             .interrupted => return error.Interrupted,
+            .usage_delta => |delta| try self.usage.add(delta),
+            .usage => |report| {
+                self.usage.update(report.snapshot);
+                if (report.context_tokens) |n| self.context_tokens = n;
+            },
             .completed => {
                 self.closed = true;
                 if (!std.unicode.utf8ValidateSlice(self.text.items)) return error.InvalidText;
@@ -58,7 +177,7 @@ pub const Builder = struct {
                     if (!try std.json.validate(gpa, args)) return error.InvalidArguments;
                     call.* = .{ .name = item.name, .arguments = args };
                 }
-                return .{ .text = self.text.items, .calls = self.calls };
+                return .{ .text = self.text.items, .calls = self.calls, .usage = self.usage, .context_tokens = self.context_tokens };
             },
             .text => |bytes| {
                 if (bytes.len > self.remaining) return error.ResponseTooLarge;

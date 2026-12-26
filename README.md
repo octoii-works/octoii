@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent under development. The design puts one Zig core behind a native CLI, an embedded library and a WebAssembly host. Each host supplies its own workspace and model access.
 
-**Current status** — The library runs a recoverable Thread with fixed model responses, six built-in workspace and process tools, and QuickJS-ng Code Mode. It supports disk journals, structured compaction through an injected model callback, and scoped instructions and skills. The CLI currently supports help and version output. Live providers, a native workspace executor, interactive terminal and public C ABI are planned for Phase 3.
+**Current status** — The native CLI supports interactive and non-interactive tasks against Responses and Chat Completions endpoints. The library includes QuickJS-ng Code Mode, a recoverable Thread, disk journals, structured compaction and scoped instructions and skills. The CLI persists Threads and reconciles interrupted file edits. It accepts complete JSON responses or incremental SSE streams. The [embedding guide](docs/EMBEDDING.md) covers C ABI v1 and the WASI reactor.
 
 ## Build
 
@@ -15,9 +15,73 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/octoii --version
 ```
 
+## Run one task
+
+The [configuration schema](docs/config.schema.json) supports editor validation. Associate it with the file in your editor settings. The parser rejects unknown keys, including an inline `$schema` property. Runtime checks also enforce byte limits, duplicate key rejection, endpoint trust and the selected model's context window. A failed `/reload` reports the source layer and schema location and leaves the previous configuration active.
+
+Put the following in `~/.octoii/config.json`, substituting the model and base URL of a trusted endpoint. Use `responses` or `completions` for the protocol. The CLI appends `/responses` or `/chat/completions`. For authenticated HTTPS on macOS or Linux, run `/login` at an idle prompt and verify the displayed endpoint before entering the key. Input is hidden. An empty line, Esc or Ctrl+C cancels. The command stores the key locally without making a model request. You can also configure a separate `~/.octoii/auth.json` object mapping the provider name to `{"baseUrl":"<exact configured URL>","apiKey":"<token>"}`. Keep this file private. Project endpoints and MCP services remain inactive candidates.
+
+```json
+{
+  "model": "local/example",
+  "providers": {
+    "local": {"protocol": "completions", "baseUrl": "http://127.0.0.1:11434/v1", "contextWindow": 32768}
+  },
+  "compaction": {"threshold": 80, "keepTurns": 4}
+}
+```
+
+```sh
+./zig-out/bin/octoii -p "Explain the current workspace"
+git diff | ./zig-out/bin/octoii -p --json "Review these changes"
+./zig-out/bin/octoii -p -m local/example "Find references to Thread"
+```
+
+The native CLI runs with the current process's filesystem access. Both interactive and `-p` modes can read and change files **without prompting**, including files outside the current directory. Absolute paths, parent components and explicit symlinks follow operating system rules. The working directory anchors relative paths and Thread selection. The selected provider receives the prompt, pipe input, instructions, skill metadata and requested tool results. Choose a trusted provider and use an isolated host when you need a smaller access scope.
+
+The CLI provides `read`, `glob`, `grep`, `execute`, `write` and `edit`. Shell execution is unavailable in the CLI. Set `tools.disabled` to omit specific tools. Directory searches skip hidden entries unless `hidden` is true and do not recurse through symlinks. Skills list their actual SKILL.md path for on-demand reads.
+
+Set `contextWindow` to the model's full context capacity in tokens. The core reserves up to 4,096 tokens for output and 256 for safety, capped at one quarter and one sixty-fourth of the window respectively. Enter the full window without subtracting either reserve.
+
+The latest successful provider usage supplies the measured portion of the active context. For a response spanning several requests, a provider can supply `context_tokens` for the last request alone. Octoii then adds the output count to that value and keeps cumulative usage separate. For Responses and Chat Completions, cached and reasoning tokens are already included in the totals. Only unseen material such as tool results and new user inputs is added to that measurement. A missing or zero report leaves the last compatible measurement in use. If the model, instructions, tool declarations or projection change, the CLI estimates the new projection locally. It uses roughly four encoded UTF-8 bytes per token, plus message framing and image tiles. Use `/context` for the measured and estimated amounts. The reported usage does not establish a model's context limit. Set `imageInput` to false for a text-only deployment.
+
+The CLI requests streaming by default. Set `stream` to false for providers that reject streaming requests. A JSONL `progress` event carries provisional text only. The host waits for the final validated response before dispatching tools. Run `python3 probes/stream.py` to check fragmented UTF-8, live delivery, conflicting snapshots and interruption.
+
+Plain mode writes the final answer to stdout. In JSON mode require the final `result` event and inspect its status. Run `python3 probes/provider.py` after building to test both protocols, tool replay and interrupted responses using a temporary directory and loopback server. No account is needed.
+
+For an opt-in live test, run `python3 probes/live.py` with a configured provider. It incurs provider usage and creates a Thread in the normal store. It checks edits and file creation in a temporary working directory, then starts another process to verify recall. The process retains normal filesystem access.
+
+## Model attempts and context
+
+A conversation turn can retry temporary service errors, rate limits and transport failures twice, with a cumulative wait budget of 10 seconds. The first delay is 200 ms and the second is 400 ms. A longer numeric `Retry-After` is honored if the budget permits. An unreadable minimum, an excessive wait, invalid credentials, exhausted quota, explicit truncation or a protocol error ends the attempt without a blind retry. Retried requests may incur provider charges.
+
+The journal commits the request fingerprint, attempt ticket, retry budget and deadline. Restarting during a wait keeps that deadline. If the encoded request has changed, the CLI refuses to reuse the attempt. New guidance waits for the next logical request. Failed attempts can have usage too. Reports stay in the checkpoint until the next committed message archives them in JSONL. Summary attempts carry their own purpose and chunk number. Cached and reasoning counts are breakdowns of reported totals.
+
+Responses output preserves ordered blocks, visible refusals, reasoning summaries and opaque continuations. The latter are replayed only to compatible bindings. Other models and the summarizer see visible text without the opaque data. Run `python3 probes/retry.py` and `python3 probes/projection.py` to exercise retries, restarts and model switching without a real account.
+
+## Continue a Thread
+
+The CLI stores journals under `~/.octoii/threads/<workspace-hash>/<thread-id>`. They include input, pipe data, model output and tool results. Keep this directory private. From the same working directory, run `octoii -c` for the latest committed Thread, `octoii -r` for the picker or `octoii -r THREAD_ID` for an exact match. An unfinished request requires its original provider binding, model and tool policy. A completed Thread can start a new turn with `-m provider/model`.
+
+Use `/fork` at an idle prompt to continue from the last committed turn in a new Thread. The new journal has independent input receipts and copies the source history, summary and image dependencies before publication. It records the original Thread and turn for inherited messages. It does not copy pending calls, replay tools or change workspace files.
+
+A durable Thread awaiting reconciliation returns exit code 3 and a `waiting` result in JSON mode. Edits check the original file version again under lock. After an interrupted write, a matching content digest can establish the observed result without repeating the operation. A mismatch remains pending for reconciliation.
+
+Automatic compaction uses the configured threshold and prefers to preserve the last four turns. Set `compaction.model` to a qualified model name to use a separate summary model. That provider receives the history selected for summarization. The summary request declares no tools. Use `/compact` at an idle prompt for immediate compaction. A provider error with code `context_length_exceeded` permits one retry after a successful reduction. Run `python3 probes/compaction.py` to verify all three paths across process restarts.
+
+### Terminal controls
+
+Use Enter to submit a task or add guidance to a running turn. The CLI commits guidance before reporting it queued. Esc cancels the current model request and turn. Ctrl+C clears a draft first and cancels on an empty line. Ctrl+D exits on an empty prompt. Use the arrow keys to navigate history and edit UTF-8 text, Tab to complete a slash command, and Shift+Enter for a newline on terminals that send a distinct key sequence. The horizontal view follows the cursor when the window narrows.
+
+Ctrl+O toggles tool details and displays the most recent tool output preview. Use `--verbose` to start expanded. Bracketed paste is treated as literal input, even when it begins with a slash. Run `python3 probes/terminal.py` for the interactive loopback tests.
+
+Interactive commands include `/new`, `/fork`, `/resume THREAD_ID`, `/context`, `/compact`, `/model [provider/model]`, `/login`, `/reload`, `/help` and `/exit`. Run `python3 probes/recovery.py` for cross-process editing, conflict, instruction change and configuration reload checks with a pseudo-terminal.
+
+The native filesystem adapter uses exclusive creation and advisory locks for conditional replacements. Concurrent writers must cooperate with file locking. Replacement writes are in place and may be partial after interruption. Reconcile `OutcomeUnknown` before any retry.
+
 ## In-memory tool calls
 
-Use `Thread.initWithOptions` with `.before_tool_call = true` to receive a `run_hook` effect before each call. Return `hook_resolved` with the same ticket and a decision. Only `invoke_tool` authorizes the host to execute the action. A pending decision leaves the call suspended in memory. The host must enforce its current restrictions when performing the operation.
+Select `.none` (default), `.mutations` or `.all` independently for `before_tool_call` and `after_tool_call`. The host owns policy and user interaction. A `run_hook` effect carries an invocation. Respond with `hook_resolved` on the original ticket and an `outcome` of `proceed`, `skip` or `failed`. Only `invoke_tool` requests execution. The native CLI uses a pre-mutation hook to record the expected content digest for recovery.
 
 The in-memory `write` action requires `path`, `content` and `version`. Version zero requires a new file. To replace a file, supply the positive version returned by `read`. A stale version fails without changing the file.
 
@@ -43,7 +107,7 @@ The deadline covers capture and process exit, even after both pipes close. The d
 
 ## Code Mode
 
-The seventh tool, `execute`, accepts a JavaScript async function body. The core evaluates the script in QuickJS-ng. An approved parent script does not approve its children. Each child has a separate ticket and a parent operation ID.
+The seventh tool, `execute`, accepts a JavaScript async function body. The core evaluates the script in QuickJS-ng. Hooks apply independently to each child. Each child has a separate ticket and a parent operation ID.
 
 ```js
 const file = await tools.read({ path: "config.json" })
@@ -54,15 +118,15 @@ Register external tools in `Options.bindings`. Keep the bindings immutable for t
 
 Use `tools.search()`, `tools.describe("repo.lookup")` and `tools["repo.lookup"]({ q: 3 })` for discovery and invocation. Call `image((await tools.read({path:"photo.jpg"})).structuredContent)` to return one selected attachment. A script may issue up to 32 calls. Compatible reads run together. Direct results enter history in declaration order. Script promises settle in delivery order, preserved by replay in a fresh VM with the original clock and seed. QuickJS has a 16 MiB heap limit, a 256 KiB stack limit, an interrupt budget and a pending-job limit.
 
-A before hook can supply replacement JSON in `hook_resolved.arguments` with an allow decision. The core validates it and asks for fresh approval on a new attempt. Only the latest ticket can authorize execution.
+A before hook can supply replacement JSON in `hook_resolved.arguments` with `proceed`. The core validates the arguments and invokes the hook again with a new attempt. It ignores late responses for the previous attempt.
 
-Enable `after_tool_call` to receive `run_after` for completed host actions. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
+Select `.after_tool_call = .all` to receive `run_after` for completed host actions. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
 
 ## Recovery and request planning
 
 Use `journal.Journal.init` in memory or `Journal.open` with a dedicated native directory per Thread. Drive the Thread exclusively through `Journal.step`. It holds dependent effects until commit succeeds. On a lost acknowledgement, retry `publish` on the same instance without resubmitting the event. The single-writer journal stores a CBOR checkpoint, segmented JSONL history and content-addressed attachments. Use `collect` to reclaim unreachable blobs.
 
-After reopening, call `restore` with matching options for full history or `restoreWindow` for the pinned messages and recent context. Window recovery keeps placeholders for covered positions, so memory usage still grows with the number of messages. Call `hydrate` before accessing older messages directly. Journal-backed history tools load them automatically. Scripts can use `tools.history.search(query, offset, limit)` and read a returned `history://` reference.
+After reopening, call `restore` with matching options for full history or `restoreWindow` for the pinned messages and recent context. Window recovery keeps placeholders for covered positions, so memory usage still grows with the number of messages. Call `hydrate` before accessing older messages directly. Journal-backed history tools load them automatically. Scripts can use `tools.history.search(query, offset, limit)` and read a returned `history://` reference. An image result includes a `blob://cN` link to that attachment in the current Thread. Paging uses the same JavaScript-safe numeric cursor on native and Wasm.
 
 Send `resume_pending` once after restore to re-present hooks and retry outstanding model requests and eligible reads. The attempt number changes on retries. Inspect `pending()` for unresolved mutations and supply their reconciled result on the original ticket. The core never automatically repeats an uncertain write, shell command or ordinary external call.
 

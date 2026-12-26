@@ -17,6 +17,50 @@ pub const State = struct {
     prepared_operation: u64 = 0,
     instruction_revision: u64 = 0,
     manual_turn: ?u64 = null,
+    measurement: ?Measurement = null,
+
+    /// Called only after a completed response and its entire batch validate.
+    pub fn observe(self: *State, input_end: usize, response: Response) void {
+        const key = response.usage_basis orelse return;
+        if (self.measurement) |m| if (m.basis != key) {
+            self.measurement = null;
+        };
+        const usage = response.usage;
+        // Like the original Window, count the final request only. Usage can
+        // include earlier requests which no longer occupy context.
+        const final_input = if ((response.context_tokens orelse 0) > 0) response.context_tokens else null;
+        const input = final_input orelse usage.input orelse 0;
+        const output = usage.output orelse 0;
+        const sum = std.math.add(u64, input, output) catch return;
+        const total = if (final_input != null) 0 else usage.total orelse 0;
+        if (input == 0 and total == 0) return;
+        const measured = @max(total, sum);
+        if (measured > std.math.maxInt(u32)) return;
+        const covers_output = output > 0 or total > input;
+        self.measurement = .{ .basis = key, .input_end = input_end, .tokens = measured, .assistant = covers_output and (response.text.len != 0 or response.items.len != 0), .calls = if (covers_output) response.calls.len else 0 };
+    }
+};
+
+const Measurement = struct {
+    basis: u64,
+    input_end: usize,
+    tokens: u64,
+    assistant: bool,
+    calls: usize,
+
+    fn covers(self: *Measurement, seq: usize, message: Message) bool {
+        if (seq <= self.input_end) return true;
+        if (self.assistant and (message == .assistant or message == .reply)) {
+            self.assistant = false;
+            return true;
+        }
+        if (self.calls != 0 and message == .call) {
+            self.calls -= 1;
+            return true;
+        }
+        // Tool results are local, even when interleaved with measured calls.
+        return false;
+    }
 };
 
 const Material = @import("preparation.zig").Material;
@@ -33,6 +77,7 @@ pub const Target = struct {
     /// Includes the projected instructions, schemas and protocol framing.
     fixed: u64,
     images: bool = true,
+    binding: ?[32]u8 = null,
     count: *const fn (Part) anyerror!u64,
 };
 
@@ -47,6 +92,9 @@ pub const SummaryRequest = struct {
 };
 
 pub const Config = struct {
+    pub fn usageBasis(self: Config) u64 {
+        return std.hash.Wyhash.hash(self.revision, std.mem.asBytes(&self.model.id));
+    }
     /// Increment on changes to material, instructions, settings or bindings.
     revision: u64,
     model: Target,
@@ -78,6 +126,9 @@ pub const Prepared = union(enum) {
 
 fn project(arena: Allocator, target: Target, seq: usize, message: Message) !Item {
     var item = Item{ .seq = seq, .message = message };
+    if (item.message == .reply and (target.binding == null or !std.mem.eql(u8, &target.binding.?, &item.message.reply.binding)))
+        item.message = .{ .assistant = message.reply.text };
+    if (item.message == .call) item.message.call.origin = null;
     if (item.message == .result) {
         const result = &item.message.result.value;
         const omit = !target.images and result.image != null;
@@ -105,7 +156,16 @@ const Plan = struct {
     window: ctx.Window,
     pins: []const usize,
     total: u64,
+    local_total: u64,
+    measured: u64,
 };
+
+pub const Estimate = struct { measured: u64, estimated: u64, total: u64 };
+pub fn estimate(arena: Allocator, t: *const core.Thread, config: Config) !Estimate {
+    if (t.history.items.len == 0) return .{ .measured = 0, .estimated = config.model.fixed, .total = config.model.fixed };
+    const p = try plan(arena, t, config);
+    return .{ .measured = p.measured, .estimated = p.total - p.measured, .total = p.total };
+}
 
 fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     const state = t.context_state;
@@ -125,12 +185,9 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     for (log, 1..) |m, seq| {
         if (seq <= state.through_seq and !contains(state.pins, seq)) continue;
         if (m != .user) continue;
-        while (receipt < t.consumed and t.receipts.items[receipt].input.id != m.user.id) receipt += 1;
-        if (receipt == t.consumed) return error.MissingReceipt;
-        const next = t.receipts.items[receipt].turn;
+        const next = try t.inputTurn(seq, m.user.id, &receipt);
         if (turn != null and turn.? != next) boundaries[seq - 2] = true;
         turn = next;
-        receipt += 1;
         if (@backingInt(next) == t.turn) {
             if (first == 0) first = seq;
             last = seq;
@@ -144,12 +201,19 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     var running: u64 = 0;
     const old = try summaryCost(config.model, state.summary);
     var total = try add(u64, config.model.fixed, old);
+    var anchor = state.measurement;
+    if (anchor) |m| if (m.basis != config.usageBasis() or m.input_end > log.len or m.input_end < state.through_seq) {
+        anchor = null;
+    };
+    const measured = if (anchor) |m| m.tokens else 0;
+    var projected = if (anchor != null) measured else total;
     for (log, 1..) |m, seq| {
         if (seq <= state.through_seq and !contains(state.pins, seq)) continue;
         const item = try project(arena, config.model, seq, m);
         try messages.append(arena, item.message);
         const cost = try config.model.count(.{ .item = item });
         total = try add(u64, total, cost);
+        if (anchor == null or !anchor.?.covers(seq, m)) projected = try add(u64, projected, cost);
         if (contains(pins, seq)) {
             required = try add(u64, required, cost);
             continue;
@@ -157,7 +221,7 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
         running = try add(u64, running, cost);
         const ended = boundaries[seq - 1];
         const complete = ended or (m == .result and m.result.batch_end) or
-            (m == .assistant and (seq == log.len or log[seq] != .call));
+            ((m == .assistant or m == .reply) and (seq == log.len or log[seq] != .call));
         if (complete) {
             try steps.append(arena, .{ .through_seq = seq, .tokens = running, .ends_turn = ended });
             running = 0;
@@ -166,17 +230,21 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     return .{
         .messages = messages.items,
         .pins = pins,
-        .total = total,
-        .window = .{ .steps = steps.items, .required = try add(u64, required, running), .old_summary = old, .summary_reserve = config.summary_reserve, .keep_turns = config.keep_turns },
+        .total = projected,
+        .local_total = total,
+        .measured = measured,
+        .window = .{ .current_tokens = projected, .steps = steps.items, .required = try add(u64, required, running), .old_summary = old, .summary_reserve = config.summary_reserve, .keep_turns = config.keep_turns },
     };
 }
 
 fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config, p: Plan, range: ctx.Range) ![]const u8 {
     const ticket = t.ticket();
+    const initial_phase = t.phase;
     const baseline = t.context_state;
     const length = t.history.items.len;
     const tools = t.options.tools;
-    const target = config.summary_model orelse config.model;
+    var target = config.summary_model orelse config.model;
+    target.binding = null;
     const budget = try target.limits.budget(target.fixed);
     var previous = baseline.summary;
     const end: usize = @intCast(range.through_seq);
@@ -223,7 +291,7 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
             .items = items.items[start..stop],
             .tokens = cost,
         });
-        if (t.phase != .model_request or !std.meta.eql(ticket, t.ticket()) or t.history.items.len != length or
+        if (t.phase != initial_phase or !std.meta.eql(ticket, t.ticket()) or t.history.items.len != length or
             t.context_state.through_seq != baseline.through_seq or !std.meta.eql(t.options.tools, tools) or
             live.revision != config.revision or live.model.id != config.model.id or
             (live.summary_model orelse live.model).id != target.id) return error.StaleSummary;
@@ -258,7 +326,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
     const budget = try config.model.limits.budget(config.model.fixed);
     const state = t.context_state;
     const basis = std.hash.Wyhash.hash(config.revision, std.mem.asBytes(&config.model.id));
-    var guard = if (state.turn == t.turn and state.basis == basis) state.guard else ctx.GainGuard{};
+    const guard = if (state.turn == t.turn and state.basis == basis) state.guard else ctx.GainGuard{};
     if (mode == .overflow and state.overflow_operation == t.operation) return error.RepeatedOverflow;
     const p = try plan(arena, t, config);
     if (t.context_state.manual_turn == t.turn) t.context_state.manual_turn = null;
@@ -281,11 +349,32 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
             .low_gain_limit = guard.streak >= 3,
         } };
     }
+    return .{ .reissue = (try compact(arena, t, live, config, p, range.?, mode, guard, budget, basis)).? };
+}
+
+/// Compact a completed turn without inventing a user input or a model request.
+pub fn compactIdle(arena: Allocator, journal: *Journal, t: *core.Thread, live: *const Config) !void {
+    if (t.phase != .idle or t.compacting) return error.BatchPending;
+    if (t.history.items.len == 0) return error.NoCompressibleSteps;
+    try journal.checkIdle(t);
+    const config = live.*;
+    const budget = try config.model.limits.budget(config.model.fixed);
+    const p = try plan(arena, t, config);
+    const basis = std.hash.Wyhash.hash(config.revision, std.mem.asBytes(&config.model.id));
+    const range = (try budget.select(p.window, .manual, .{})) orelse return error.NoCompressibleSteps;
+    _ = try compact(arena, t, live, config, p, range, .manual, .{}, budget, basis);
+    try journal.saveIdle(t);
+}
+
+fn compact(arena: Allocator, t: *core.Thread, live: *const Config, config: Config, p: Plan, chosen: ctx.Range, mode: ctx.Mode, prior: ctx.GainGuard, budget: ctx.Budget, basis: u64) !?core.Effect {
+    var guard = prior;
+    const state = t.context_state;
     t.compacting = true;
     defer t.compacting = false;
-    const chosen = range.?;
     const summary = try stage(arena, t, live, config, p, chosen);
-    var after = p.total - p.window.old_summary;
+    // Replacing the prefix invalidates the provider measurement. Evaluate
+    // the replacement using the same local units as the selected steps.
+    var after = p.local_total - p.window.old_summary;
     for (p.window.steps[0..chosen.count]) |s| after -= s.tokens;
     after = try add(u64, after, try summaryCost(config.model, summary));
     if (mode == .overflow and after >= p.total) return error.NoReduction;
@@ -299,7 +388,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
         try pinned.append(owned.allocator(), seq);
     };
     try t.batches.ensureUnusedCapacity(t.gpa, 1);
-    const next = try t.reissue();
+    const next = if (t.phase == .idle) null else try t.reissue();
     t.batches.appendAssumeCapacity(owned);
     t.context_state = .{
         .summary = text,
@@ -312,7 +401,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
         .instruction_revision = config.revision,
         .overflow_operation = if (mode == .overflow or state.overflow_operation == t.operation - 1) t.operation else 0,
     };
-    return .{ .reissue = next };
+    return next;
 }
 
 /// Host entry point for a journal-backed Thread. Only return a sendable
@@ -549,8 +638,10 @@ test "a released task before the previous boundary participates in the next summ
     var config: Config = undefined;
     var h = Harness{ .thread = &t, .journal = &j, .config = &config };
     const request = try h.start();
+    t.context_state.observe(5, .{ .usage_basis = config.usageBasis(), .usage = .{ .input = 52 } });
     const first = try prepareCommitted(arena.allocator(), &j, &t, request, &config, .automatic);
     try testing.expect(!h.released);
+    try testing.expect(t.context_state.measurement == null);
     try testing.expectEqualSlices(usize, &.{1}, t.context_state.pins);
     _ = try j.step(&t, .{ .now_ms = 6, .data = .{ .response = .{ .ticket = first.ticket, .value = .{ .text = "finished" } } } }, .none);
     const next = (try j.step(&t, .{ .now_ms = 7, .data = .{ .input = .{ .id = @fromBackingInt(2), .text = "continue" } } }, .none))[1];
@@ -589,4 +680,61 @@ test "manual intent waits for an entire tool batch even below the automatic thre
     try testing.expectEqual(1, h.calls);
     try testing.expectEqualStrings(fixture, ready.summary);
     try testing.expect(t.context_state.manual_turn == null);
+}
+
+test "provider usage covers the input and model output but not local results or steering" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var t = core.Thread.init(gpa, @fromBackingInt(44));
+    defer t.deinit();
+    var journal = Journal.init(t.id);
+    defer journal.deinit(gpa);
+    var config: Config = .{ .revision = 1, .model = .{ .id = 12, .fixed = 2, .limits = .{ .input = 200 }, .count = countTest }, .summary_reserve = 5, .summarize = Harness.summarize };
+    const first = (try journal.step(&t, .{ .now_ms = 1, .data = .{ .input = .{ .id = @fromBackingInt(1), .text = "task" } } }, .none))[1];
+    const read = @import("model.zig").Call{ .name = "read", .arguments = "{\"path\":\"a\"}" };
+    const response: Response = .{ .text = "looking", .calls = &.{ read, read }, .usage_basis = config.usageBasis(), .usage = .{ .input = 70, .output = 10, .cached = 60, .reasoning = 5, .total = 80 } };
+    const calls = try journal.step(&t, .{ .now_ms = 2, .data = .{ .response = .{ .ticket = first.request_model.ticket, .value = response } } }, .none);
+    const tickets = [_]core.Ticket{ calls[1].invoke_tool.ticket, calls[0].invoke_tool.ticket };
+    _ = try journal.step(&t, .{ .now_ms = 3, .data = .{ .input = .{ .id = @fromBackingInt(2), .text = "steer" } } }, .none);
+    for (tickets) |ticket| _ = try journal.step(&t, .{ .now_ms = 4, .data = .{ .tool_result = .{ .ticket = ticket, .value = .{ .outcome = .ok, .text = "file" } } } }, .none);
+    var saved = try journal.restore(gpa, .{});
+    defer saved.deinit();
+    try testing.expectEqual(Estimate{ .measured = 80, .estimated = 30, .total = 110 }, try estimate(a, &saved, config));
+    saved.context_state.observe(7, .{ .usage_basis = config.usageBasis(), .usage = .{ .total = 0 } });
+    try testing.expectEqual(110, (try estimate(a, &saved, config)).total);
+    config.revision += 1;
+    try testing.expectEqual(Estimate{ .measured = 0, .estimated = 72, .total = 72 }, try estimate(a, &saved, config));
+    config.revision -= 1;
+    config.model.id += 1;
+    try testing.expectEqual(0, (try estimate(a, &saved, config)).measured);
+    config.model.id -= 1;
+    saved.context_state.observe(1, .{ .usage_basis = config.usageBasis(), .usage = .{ .input = 50 } });
+    try testing.expectEqual(Estimate{ .measured = 50, .estimated = 60, .total = 110 }, try estimate(a, &saved, config));
+}
+
+test "measured context controls the trigger while replacement costs stay local" {
+    const budget = try (ctx.Limits{ .input = 100 }).budget(5);
+    var window: ctx.Window = .{ .steps = &.{.{ .through_seq = 2, .tokens = 90, .ends_turn = true }}, .summary_reserve = 5, .current_tokens = 35 };
+    try testing.expect(try budget.select(window, .automatic, .{}) == null);
+    window.steps = &.{.{ .through_seq = 2, .tokens = 10, .ends_turn = true }};
+    window.current_tokens = 92;
+    const cut = (try budget.select(window, .automatic, .{})).?;
+    try testing.expectEqual(92, cut.before);
+    try testing.expectEqual(10, cut.projected);
+}
+
+test "continuations distinguish cumulative billing from the last request's context" {
+    var builder: @import("model.zig").Builder = .{};
+    defer builder.deinit(testing.allocator);
+    _ = try builder.push(testing.allocator, .{ .usage = .{ .snapshot = .{ .total = 9000, .input = 8800, .output = 200 }, .context_tokens = 1900 } });
+    _ = try builder.push(testing.allocator, .{ .text = "done" });
+    var response = (try builder.push(testing.allocator, .completed)).?;
+    response.usage_basis = 4;
+    var state: State = .{};
+    state.observe(1, response);
+    try testing.expectEqual(9000, response.usage.total.?);
+    try testing.expectEqual(2100, state.measurement.?.tokens);
+    try testing.expect(state.measurement.?.assistant);
 }

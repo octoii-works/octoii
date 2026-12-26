@@ -86,6 +86,8 @@ pub const Disk = struct {
     gpa: Allocator,
     dir: Dir,
     lock: Io.File,
+    generation: u64 = 0,
+    pending: ?Digest = null,
     history: Dir,
     objects: Dir,
     head: Snapshot,
@@ -113,6 +115,8 @@ pub const Disk = struct {
         const objects = try dir.createDirPathOpen(io, "blobs", .{ .open_options = .{ .iterate = true } });
         errdefer objects.close(io);
         var disk: Disk = .{ .io = io, .gpa = gpa, .dir = dir, .lock = lock, .history = history, .objects = objects, .head = undefined };
+        disk.generation = try disk.readGeneration();
+        _ = try disk.nextGeneration();
         const bytes = dir.readFileAlloc(io, "state.cbor", gpa, .limited(max_state + 1)) catch |err| switch (err) {
             error.FileNotFound => blk: {
                 var it = history.iterate();
@@ -122,6 +126,7 @@ pub const Disk = struct {
                 try disk.replace(initial);
                 break :blk initial;
             },
+            error.StreamTooLong => return error.Corrupt,
             else => return err,
         };
         defer gpa.free(bytes);
@@ -132,6 +137,7 @@ pub const Disk = struct {
             const tail = try disk.page(gpa, disk.head.state.revision, disk.head.state.cursor.segment);
             gpa.free(tail);
         }
+        try disk.checkWriter();
         try disk.cleanTail();
         return disk;
     }
@@ -146,6 +152,7 @@ pub const Disk = struct {
             var buf: [40]u8 = undefined;
             if (!std.mem.eql(u8, segmentName(&buf, number), entry.name)) continue;
             if (number > state.segments.len) {
+                try self.checkWriter();
                 try self.history.deleteFile(self.io, entry.name);
             } else if (number == state.cursor.segment) {
                 const file = try self.history.openFile(self.io, entry.name, .{ .mode = .read_write });
@@ -153,6 +160,7 @@ pub const Disk = struct {
                 const len = try file.length(self.io);
                 if (len < state.cursor.offset) return error.Corrupt;
                 if (len > state.cursor.offset) {
+                    try self.checkWriter();
                     try file.setLength(self.io, state.cursor.offset);
                     try file.sync(self.io);
                 }
@@ -161,15 +169,39 @@ pub const Disk = struct {
         try syncDir(self.history, self.io);
     }
 
-    /// Allocate a generation under the independent writer lock. An older
-    /// live Thread cannot be presented to another reopened journal.
-    pub fn nextGeneration(self: *Disk) !u64 {
+    fn readGeneration(self: *const Disk) !u64 {
         var buf: [8]u8 = undefined;
-        const n = try self.lock.readPositionalAll(self.io, &buf, 0);
-        if (n != 0 and n != 8) return error.Corrupt;
-        const generation = try std.math.add(u64, if (n == 0) 0 else std.mem.readInt(u64, &buf, .big), 1);
+        const length = try self.lock.length(self.io);
+        if (length == 0) return 0;
+        if (length != buf.len or try self.lock.readPositionalAll(self.io, &buf, 0) != buf.len) return error.Corrupt;
+        return std.mem.readInt(u64, &buf, .big);
+    }
+
+    /// For cooperating native writers. The path must still name this handle,
+    /// the exclusive lock must exclude an independent shared open, and no
+    /// intervening opener may have advanced the generation.
+    pub fn checkWriter(self: *const Disk) !void {
+        const named = self.dir.statFile(self.io, "writer.lock", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => return error.StaleWriter,
+            else => return err,
+        };
+        const held = try self.lock.stat(self.io);
+        if (named.kind != .file or named.inode != held.inode or held.nlink != 1) return error.StaleWriter;
+        if (self.dir.openFile(self.io, "writer.lock", .{ .lock = .shared, .lock_nonblocking = true, .follow_symlinks = false })) |probe| {
+            probe.close(self.io);
+            return error.StaleWriter;
+        } else |err| if (err != error.WouldBlock) return err;
+        if (try self.readGeneration() != self.generation) return error.StaleWriter;
+    }
+
+    pub fn nextGeneration(self: *Disk) !u64 {
+        try self.checkWriter();
+        const generation = try std.math.add(u64, self.generation, 1);
+        var buf: [8]u8 = undefined;
         std.mem.writeInt(u64, &buf, generation, .big);
         try self.lock.writePositionalAll(self.io, &buf, 0);
+        try self.lock.sync(self.io);
+        self.generation = generation;
         return generation;
     }
 
@@ -183,16 +215,19 @@ pub const Disk = struct {
     }
 
     fn replace(self: *Disk, bytes: []const u8) !void {
+        try self.checkWriter();
         const f = try self.dir.createFile(self.io, "state.tmp", .{});
         defer f.close(self.io);
         try f.writePositionalAll(self.io, bytes, 0);
         try self.hit(.state_written);
         try f.sync(self.io);
         try self.hit(.state_synced);
+        try self.checkWriter();
         try self.dir.rename("state.tmp", self.dir, "state.cbor", self.io);
         try self.hit(.replaced);
         try syncDir(self.dir, self.io);
         try self.hit(.directory_synced);
+        try self.checkWriter();
     }
 
     /// One pinned segment per request. Stale snapshots never fall through to
@@ -204,7 +239,10 @@ pub const Disk = struct {
         const i: usize = @intCast(number - 1);
         const meta = state.segments[i];
         const start: Cursor = if (i == 0) .{} else .{ .segment = i, .seq = state.segments[i - 1].seq, .offset = state.segments[i - 1].len };
-        const end = try storage.advance(gpa, start, data);
+        const end = storage.advance(gpa, start, data) catch |err| switch (err) {
+            error.OutOfMemory, error.UnsupportedVersion => return err,
+            else => return error.Corrupt,
+        };
         if (end.segment != number or end.seq != meta.seq or end.offset != meta.len) return error.Corrupt;
         return data;
     }
@@ -263,9 +301,17 @@ pub const Disk = struct {
     /// Journal supplies the complete live set under the writer lock. Reads
     /// return owned copies, so no client borrows a file during collection.
     pub fn sweep(self: *Disk, roots: *const Roots) !usize {
+        try self.checkWriter();
+        if (self.pending != null) return error.PendingCommit;
         const bytes = try readFile(self.dir, self.io, self.gpa, "state.cbor", max_state);
         defer self.gpa.free(bytes);
         if (!std.mem.eql(u8, &self.head.fingerprint, &hash(bytes))) return error.CommitConflict;
+        // Do not delete anything if a marked dependency is already damaged.
+        var keys = roots.keyIterator();
+        while (keys.next()) |key| {
+            const data = try self.readBlob(self.gpa, key.*);
+            self.gpa.free(data);
+        }
         var it = self.objects.iterate();
         var removed: usize = 0;
         while (try it.next(self.io)) |entry| {
@@ -276,6 +322,7 @@ pub const Disk = struct {
                 _ = std.fmt.hexToBytes(&digest, entry.name) catch continue;
                 if (roots.contains(digest)) continue;
             }
+            try self.checkWriter();
             try self.objects.deleteFile(self.io, entry.name);
             removed += 1;
         }
@@ -283,6 +330,16 @@ pub const Disk = struct {
         return removed;
     }
 
+    /// Resolve the committed identity before accessing shared content.
+    pub fn readRef(self: *const Disk, gpa: Allocator, index: *const blobs.ReferenceIndex, ref: blobs.Ref) ![]u8 {
+        if (index.thread != self.head.state.thread) return error.WrongThread;
+        if (index.revision != self.head.state.revision) return error.Expired;
+        const key = try index.resolve(ref);
+        if (@backingInt(ref.id) > self.head.state.refs) return error.Corrupt;
+        return self.readBlob(gpa, key);
+    }
+
+    /// Physical lookup of a known live object. Absence here is corruption.
     pub fn readBlob(self: *const Disk, gpa: Allocator, key: Digest) ![]u8 {
         const data = try readFile(self.objects, self.io, gpa, &std.fmt.bytesToHex(key, .lower), blobs.max_bytes);
         errdefer gpa.free(data);
@@ -296,13 +353,19 @@ pub const Disk = struct {
             defer self.gpa.free(existing);
             if (!std.mem.eql(u8, existing, data)) return error.Corrupt;
             return;
-        } else |err| if (err != error.FileNotFound) return err;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            error.StreamTooLong => return error.Corrupt,
+            else => return err,
+        }
+        try self.checkWriter();
         const file = try self.objects.createFile(self.io, "pending.tmp", .{});
         defer file.close(self.io);
         try file.writePositionalAll(self.io, data, 0);
         try self.hit(.blob_written);
         try file.sync(self.io);
         try self.hit(.blob_synced);
+        try self.checkWriter();
         try self.objects.rename("pending.tmp", self.objects, &name, self.io);
         try self.hit(.blob_renamed);
     }
@@ -331,6 +394,7 @@ pub const Disk = struct {
                 var name: [40]u8 = undefined;
                 const f = try self.history.createFile(self.io, segmentName(&name, number), .{ .truncate = false });
                 defer f.close(self.io);
+                try self.checkWriter();
                 try f.setLength(self.io, offset);
                 if (self.interrupt == .partial_line and used == rest.len) {
                     try f.writePositionalAll(self.io, rest[0 .. used - 1], offset);
@@ -360,13 +424,45 @@ pub const Disk = struct {
         const state = self.head.state;
         if (c.thread != state.thread or @backingInt(c.commit_id) != c.revision or c.revision != try std.math.add(u64, c.expected_revision, 1)) return error.InvalidRevision;
         if (c.checkpoint.len > storage.max_checkpoint or c.jsonl.len > storage.max_page) return error.PageTooLarge;
+        try self.checkWriter();
+        var staged = std.crypto.hash.Blake3.init(.{});
+        staged.update(&c.digest());
+        for (attachments.refs.items) |ref| {
+            if (ref.expired or !attachments.blobs.contains(ref.key)) return error.Corrupt;
+            staged.update(&ref.key);
+        }
+        var identity: Digest = undefined;
+        staged.final(&identity);
+        if (self.pending) |prior| if (!std.mem.eql(u8, &prior, &identity)) return error.CommitConflict;
         const disk_bytes = try readFile(self.dir, self.io, self.gpa, "state.cbor", max_state);
         defer self.gpa.free(disk_bytes);
-        if (!std.mem.eql(u8, &self.head.fingerprint, &hash(disk_bytes)) or state.revision == c.revision) {
+        const changed = !std.mem.eql(u8, &self.head.fingerprint, &hash(disk_bytes));
+        // A changed head is reconcilable only for our outstanding publication.
+        // Never accept a replay that would rewind a previously observed head.
+        if (changed and (self.pending == null or c.expected_revision != state.revision)) return error.CommitConflict;
+        if (changed or state.revision == c.revision) {
             var actual = try Snapshot.decode(self.gpa, disk_bytes, c.thread);
             errdefer actual.arena.deinit();
             if (actual.state.revision != c.revision or !std.mem.eql(u8, &actual.state.change, &c.digest()) or !std.meta.eql(actual.state.cursor, c.after)) return error.CommitConflict;
+            // Recover a lost confirmation only after rechecking every touched
+            // segment and staged payload against the published snapshot.
+            var view = self.*;
+            view.head = actual;
+            if (c.after.seq != 0) {
+                var number = c.before.segment;
+                while (number <= c.after.segment) : (number += 1) {
+                    const page_bytes = try view.page(self.gpa, c.revision, number);
+                    self.gpa.free(page_bytes);
+                }
+            }
+            var keys = attachments.blobs.keyIterator();
+            while (keys.next()) |key| {
+                const data = try self.readBlob(self.gpa, key.*);
+                self.gpa.free(data);
+            }
             try syncDir(self.dir, self.io);
+            try self.checkWriter();
+            self.pending = null;
             self.head.arena.deinit();
             self.head = actual;
             return;
@@ -376,8 +472,16 @@ pub const Disk = struct {
         var temp = std.heap.ArenaAllocator.init(self.gpa);
         defer temp.deinit();
         const arena = temp.allocator();
+        if (c.jsonl.len == 0 and c.before.seq != 0) {
+            const tail = try self.readSegment(self.gpa, c.expected_revision, c.before.segment);
+            self.gpa.free(tail);
+        }
+        self.pending = identity;
         var it = attachments.blobs.iterator();
-        while (it.next()) |entry| try self.writeBlob(entry.key_ptr.*, entry.value_ptr.bytes);
+        while (it.next()) |entry| {
+            if (!std.mem.eql(u8, entry.key_ptr, &try blobs.digest(entry.value_ptr.bytes))) return error.Corrupt;
+            try self.writeBlob(entry.key_ptr.*, entry.value_ptr.bytes);
+        }
         try syncDir(self.objects, self.io);
         try self.hit(.blobs_synced);
         const segments = try self.append(arena, c);
@@ -389,6 +493,7 @@ pub const Disk = struct {
         if (fault == .lost_ack) return error.OutcomeUnknown;
         self.head.arena.deinit();
         self.head = next;
+        self.pending = null;
     }
 };
 
@@ -561,4 +666,122 @@ test "fuzz native State decoding" {
             snap.arena.deinit();
         }
     }.check, .{});
+}
+
+test "lost lock and handoff fence a stale writer even without a revision change" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var old = try Disk.open(gpa, io, tmp.dir, change.thread);
+    defer old.deinit();
+    old.lock.unlock(io);
+    try testing.expectError(error.StaleWriter, old.checkWriter());
+    var current = try Disk.open(gpa, io, tmp.dir, change.thread);
+    defer current.deinit();
+    var attachments: blobs.Store = .{};
+    defer attachments.deinit(gpa);
+    try testing.expectError(error.StaleWriter, old.nextGeneration());
+    try testing.expectError(error.StaleWriter, old.commit(change, &attachments, .none));
+    try testing.expectError(error.StaleWriter, old.sweep(&.empty));
+    try current.commit(change, &attachments, .none);
+    try testing.expectError(error.StaleWriter, old.commit(change, &attachments, .none));
+    try tmp.dir.rename("writer.lock", tmp.dir, "retired.lock", io);
+    const replacement = try tmp.dir.createFile(io, "writer.lock", .{});
+    replacement.close(io);
+    try testing.expectError(error.StaleWriter, current.checkWriter());
+}
+
+test "unknown publication protects candidates and rechecks bytes before acknowledgement" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(gpa, io, tmp.dir, change.thread);
+    defer disk.deinit();
+    var attachments: blobs.Store = .{};
+    defer attachments.deinit(gpa);
+    const ref = try attachments.put(gpa, "pending");
+    try testing.expectError(error.OutcomeUnknown, disk.commit(change, &attachments, .before_publish));
+    try testing.expectError(error.PendingCommit, disk.sweep(&.empty));
+    var other = change;
+    other.checkpoint = "other";
+    try testing.expectError(error.CommitConflict, disk.commit(other, &attachments, .none));
+    var empty: blobs.Store = .{};
+    try testing.expectError(error.CommitConflict, disk.commit(change, &empty, .none));
+    try testing.expectError(error.OutcomeUnknown, disk.commit(change, &attachments, .lost_ack));
+    try disk.objects.deleteFile(io, &std.fmt.bytesToHex(ref.digest, .lower));
+    try testing.expectError(error.Corrupt, disk.commit(change, &attachments, .none));
+    try disk.writeBlob(ref.digest, "pending");
+    const shortened = try disk.history.createFile(io, "000001.jsonl", .{});
+    shortened.close(io);
+    try testing.expectError(error.Corrupt, disk.commit(change, &attachments, .none));
+    try testing.expectEqual(0, disk.head.state.revision);
+}
+
+test "reference expiry, missing content and incomplete collection marks remain distinct" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(gpa, io, tmp.dir, change.thread);
+    defer disk.deinit();
+    var attachments: blobs.Store = .{};
+    defer attachments.deinit(gpa);
+    const a = try attachments.put(gpa, "shared");
+    const b = try attachments.put(gpa, "shared");
+    const c = try attachments.put(gpa, "other");
+    try disk.commit(change, &attachments, .none);
+    var index: blobs.ReferenceIndex = .{ .thread = change.thread, .revision = 1 };
+    defer index.deinit(gpa);
+    try index.retain(gpa, a);
+    try index.retain(gpa, b);
+    try index.expire(a);
+    try testing.expectError(error.NotFound, disk.readRef(gpa, &index, c));
+    try testing.expectError(error.Expired, disk.readRef(gpa, &index, a));
+    try testing.expectError(error.Corrupt, index.retain(gpa, a));
+    var roots: Roots = .empty;
+    defer roots.deinit(gpa);
+    try index.mark(gpa, &roots);
+    try testing.expectEqual(1, roots.count());
+    const bytes = try disk.readRef(gpa, &index, b);
+    defer gpa.free(bytes);
+    try disk.objects.deleteFile(io, &std.fmt.bytesToHex(b.digest, .lower));
+    try testing.expectError(error.Corrupt, disk.readRef(gpa, &index, b));
+    try testing.expectError(error.Expired, disk.readRef(gpa, &index, a));
+    try testing.expectError(error.Corrupt, disk.sweep(&roots));
+    const intact = try disk.readBlob(gpa, c.digest);
+    defer gpa.free(intact);
+    try testing.expectEqualStrings("other", intact);
+    try testing.expectEqualStrings("shared", bytes);
+}
+
+test "an older valid State cannot rewind a writer through a duplicate commit" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(gpa, io, tmp.dir, change.thread);
+    defer disk.deinit();
+    var attachments: blobs.Store = .{};
+    defer attachments.deinit(gpa);
+    try disk.commit(change, &attachments, .none);
+    const old = try readFile(tmp.dir, io, gpa, "state.cbor", max_state);
+    defer gpa.free(old);
+    var next = change;
+    next.commit_id = @fromBackingInt(2);
+    next.expected_revision = 1;
+    next.revision = 2;
+    next.before = change.after;
+    next.jsonl = "";
+    next.checkpoint = "hook";
+    try disk.commit(next, &attachments, .none);
+    try disk.replace(old);
+    try testing.expectError(error.CommitConflict, disk.commit(change, &attachments, .none));
+    try testing.expectError(error.CommitConflict, disk.sweep(&.empty));
+    try testing.expectEqual(2, disk.head.state.revision);
 }

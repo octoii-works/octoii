@@ -18,7 +18,13 @@ const ReceiptKey = struct {
     digest: blobs.Digest,
 };
 
+pub const Evidence = struct {
+    instructions: ?blobs.Digest = null,
+    expected_file: ?struct { ticket: core.Ticket, digest: blobs.Digest } = null,
+};
+
 const Checkpoint = struct {
+    evidence: Evidence = .{},
     attempt: u32,
     receipts: []const ReceiptKey,
     history_count: usize,
@@ -32,6 +38,7 @@ const Checkpoint = struct {
     phase: core.Phase,
     consumed: usize,
     actions: []const core.Action,
+    origins: []const @import("model.zig").Origin = &.{},
     next: usize,
     options: core.Options,
     actual: ?core.Result,
@@ -46,6 +53,35 @@ const Checkpoint = struct {
     },
 };
 
+pub const Attempt = struct {
+    ticket: core.Ticket,
+    purpose: enum { conversation, summary } = .conversation,
+    chunk: ?usize = null,
+    model_id: ?u64 = null,
+    failure: ?core.Failure = null,
+    usage: @import("model.zig").Usage,
+};
+
+// Unarchived attempts are bounded and travel with the checkpoint. The next
+// message stores them once, without changing model or history positions.
+const Saved = struct {
+    version: u8 = 4,
+    config_revision: u64 = 0,
+    state: Checkpoint,
+    retry: core.Retry,
+    reports: []const Attempt,
+
+    fn decode(arena: Allocator, bytes: []const u8) !Saved {
+        if (bytes.len == 0) return error.Corrupt;
+        if (bytes[0] != 0x85) return error.UnsupportedVersion;
+        const saved = try cbor.decode(Saved, arena, bytes);
+        if (saved.version != 4) return error.UnsupportedVersion;
+        if (saved.retry.count > core.Retry.max_retries or saved.retry.spent_ms > core.Retry.max_wait_ms or saved.reports.len > 256 or
+            (saved.retry.due_ms != null and (saved.state.phase != .model_request or saved.retry.count == 0))) return error.Corrupt;
+        return saved;
+    }
+};
+
 const Record = struct {
     v: u8 = 1,
     seq: []const u8,
@@ -55,6 +91,8 @@ const Record = struct {
     message: ?core.Message = null,
     image: ?blobs.Ref = null,
     overflow: ?blobs.Ref = null,
+    source: ?core.Source = null,
+    attempts: []const Attempt = &.{},
 
     // RFC-0004 requires decimal strings for portable IDs and offsets, even
     // when a particular value would also fit in a JavaScript number.
@@ -67,8 +105,27 @@ const Record = struct {
             .@"struct" => |info| {
                 try writer.beginObject();
                 inline for (info.field_names) |field| {
-                    try writer.objectField(field);
-                    try writeField(writer, @field(value, field));
+                    if (comptime @TypeOf(value) == Record and std.mem.eql(u8, field, "attempts")) {
+                        if (value.attempts.len != 0) {
+                            try writer.objectField(field);
+                            try writer.beginArray();
+                            for (value.attempts) |attempt| try writeField(writer, attempt);
+                            try writer.endArray();
+                        }
+                    } else if (comptime @TypeOf(value) == Record and std.mem.eql(u8, field, "source")) {
+                        if (value.source) |source| {
+                            try writer.objectField(field);
+                            try writeField(writer, source);
+                        }
+                    } else if (comptime @TypeOf(value) == core.Input and std.mem.eql(u8, field, "pipe_offset")) {
+                        if (value.pipe_offset) |offset| {
+                            try writer.objectField(field);
+                            try writer.write(offset);
+                        }
+                    } else {
+                        try writer.objectField(field);
+                        try writeField(writer, @field(value, field));
+                    }
                 }
                 try writer.endObject();
             },
@@ -89,6 +146,8 @@ const Record = struct {
 };
 
 pub const Journal = struct {
+    reports: std.ArrayList(Attempt) = .empty,
+    evidence: Evidence = .{},
     store_data: store.Store,
     disk: ?Disk = null,
     needs_restore: bool = false,
@@ -117,6 +176,12 @@ pub const Journal = struct {
         return j;
     }
 
+    pub fn checkWriter(self: *const Journal) !void {
+        if (self.blocked) return error.PendingCommit;
+        if (self.needs_restore) return error.RestoreRequired;
+        if (self.disk) |*disk| try disk.checkWriter();
+    }
+
     pub fn revision(self: *const Journal) u64 {
         return if (self.disk) |d| d.head.state.revision else self.store_data.revision();
     }
@@ -141,6 +206,7 @@ pub const Journal = struct {
         self.clear(gpa);
         if (self.disk) |*d| d.deinit();
         self.index.deinit(gpa);
+        self.reports.deinit(gpa);
         self.store_data.deinit(gpa);
         self.attachments.deinit(gpa);
     }
@@ -154,10 +220,10 @@ pub const Journal = struct {
         self.count = 0;
     }
 
-    fn append(self: *Journal, gpa: Allocator, arena: Allocator, buf: *std.ArrayList(u8), seq: *u64, receipt: ?core.Receipt, message: ?core.Message) !void {
+    fn append(self: *Journal, gpa: Allocator, arena: Allocator, buf: *std.ArrayList(u8), seq: *u64, receipt: ?core.Receipt, message: ?core.Message, source: ?core.Source, attempts: []const Attempt) !void {
         seq.* = try std.math.add(u64, seq.*, 1);
         const key = try std.fmt.allocPrint(arena, "{d}", .{seq.*});
-        var row: Record = .{ .seq = key, .id = key, .type = if (message) |msg| @tagName(msg) else "receipt", .receipt = receipt, .message = message };
+        var row: Record = .{ .seq = key, .id = key, .type = if (message) |msg| @tagName(msg) else "receipt", .receipt = receipt, .message = message, .source = source, .attempts = attempts };
         if (row.message) |*msg| if (msg.* == .result) {
             if (msg.result.value.image) |*image| {
                 row.image = try self.putBlob(gpa, image.data);
@@ -192,10 +258,10 @@ pub const Journal = struct {
         try self.index.ensureTotalCapacity(gpa, t.receipts.items.len);
         errdefer self.index.items.len = self.receipt_count;
         for (t.receipts.items[self.receipt_count..]) |receipt| {
-            try self.append(gpa, arena, &buf, &seq, receipt, null);
+            try self.append(gpa, arena, &buf, &seq, receipt, null, null, &.{});
             self.index.appendAssumeCapacity(.{ .seq = seq, .id = receipt.input.id, .turn = receipt.turn, .digest = try blobs.digest(receipt.input.text) });
         }
-        for (t.history.items[self.history_count..]) |msg| try self.append(gpa, arena, &buf, &seq, null, msg);
+        for (t.history.items[self.history_count..], self.history_count + 1..) |msg, pos| try self.append(gpa, arena, &buf, &seq, null, msg, t.inherited.get(pos), if (pos == self.history_count + 1) self.reports.items else &.{});
         const slots = try arena.dupe(core.Slot, t.parallel);
         const slot_images = try arena.alloc(?blobs.Ref, slots.len);
         for (slots, slot_images) |*slot, *ref| {
@@ -206,6 +272,7 @@ pub const Journal = struct {
             };
         }
         var state: Checkpoint = .{
+            .evidence = self.evidence,
             .attempt = t.attempt,
             .receipts = self.index.items,
             .history_count = t.history.items.len,
@@ -221,6 +288,7 @@ pub const Journal = struct {
             .consumed = t.consumed,
             .options = t.options,
             .actions = t.actions,
+            .origins = t.origins,
             .next = t.next,
             .script = null,
         };
@@ -239,7 +307,7 @@ pub const Journal = struct {
                 image.data = "";
             }
         }
-        const checkpoint = try cbor.encode(gpa, state);
+        const checkpoint = try cbor.encode(gpa, Saved{ .config_revision = t.config_revision, .state = state, .retry = t.retry, .reports = if (t.history.items.len == self.history_count) self.reports.items else &.{} });
         errdefer gpa.free(checkpoint);
         if (checkpoint.len > store.max_checkpoint) return error.CheckpointTooLarge;
         const after = try store.advance(gpa, cursor, buf.items);
@@ -266,11 +334,118 @@ pub const Journal = struct {
             // the authorized prefix before dispatch or script replay.
             if (try needsPrefix(t, event)) try self.hydrate(t);
         }
+        const report: ?Attempt = if (t.phase != .model_request or t.retry.due_ms != null) null else switch (event.data) {
+            .response => |r| if (std.meta.eql(r.ticket, t.ticket())) .{ .ticket = r.ticket, .usage = r.value.usage, .model_id = r.value.usage_basis } else null,
+            .model_failed => |f| if (std.meta.eql(f.ticket, t.ticket())) .{ .ticket = f.ticket, .usage = f.usage, .failure = f.reason } else null,
+            .interrupted => |id| if (std.meta.eql(id, t.ticket())) .{ .ticket = id, .usage = .{}, .failure = .interrupted } else null,
+            else => null,
+        };
+        if (report != null) try self.reserveReport(t.gpa);
         const effects = try t.step(event);
+        if (report) |entry| self.reports.appendAssumeCapacity(entry);
         self.count = effects.len;
         @memcpy(self.withheld[0..effects.len], effects);
         self.blocked = true;
         return self.publish(t, fault);
+    }
+
+    fn reserveReport(self: *Journal, gpa: Allocator) !void {
+        if (self.reports.items.len >= 256) return error.AttemptLimit;
+        try self.reports.ensureUnusedCapacity(gpa, 1);
+    }
+
+    /// Freeze the exact transport body before the first dispatch. Credentials
+    /// and connection settings are not part of this byte string.
+    pub fn bindRequest(self: *Journal, t: *core.Thread, ticket: core.Ticket, bytes: []const u8) !void {
+        if (self.blocked) return error.PendingCommit;
+        if (self.needs_restore or self.generation != t.journal_generation) return error.StaleWriter;
+        if (t.id != self.store_data.thread or t.phase != .model_request or !std.meta.eql(ticket, t.ticket()) or
+            t.retry.due_ms != null or self.history_count != t.history.items.len or self.receipt_count != t.receipts.items.len) return error.InvalidRequest;
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &hash, .{});
+        if (t.retry.fingerprint) |previous| {
+            if (!std.mem.eql(u8, &previous, &hash)) return error.RequestChanged;
+            return;
+        }
+        t.retry.fingerprint = hash;
+        self.count = 0;
+        self.blocked = true;
+        _ = self.publish(t, .none) catch |err| switch (err) {
+            error.OutcomeUnknown => try self.publish(t, .none),
+            else => return err,
+        };
+    }
+
+    /// Record a summary or overflow attempt before issuing a replacement.
+    pub fn recordAttempt(self: *Journal, t: *core.Thread, report: Attempt) !void {
+        if (self.blocked) return error.PendingCommit;
+        if (self.needs_restore or self.generation != t.journal_generation) return error.StaleWriter;
+        if (t.id != self.store_data.thread or !std.meta.eql(t.ticket(), report.ticket) or
+            self.history_count != t.history.items.len or self.receipt_count != t.receipts.items.len) return error.WrongThread;
+        try self.reserveReport(t.gpa);
+        self.reports.appendAssumeCapacity(report);
+        self.count = 0;
+        self.blocked = true;
+        _ = self.publish(t, .none) catch |err| switch (err) {
+            error.OutcomeUnknown => try self.publish(t, .none),
+            else => return err,
+        };
+    }
+
+    pub fn checkIdle(self: *Journal, t: *const core.Thread) !void {
+        if (self.blocked) return error.PendingCommit;
+        if (self.needs_restore) return error.RestoreRequired;
+        if (t.journal_generation != self.generation) return error.StaleWriter;
+        if (t.phase != .idle or t.id != self.store_data.thread or t.history.items.len != self.history_count or
+            t.receipts.items.len != self.receipt_count or t.consumed != self.receipt_count) return error.WrongThread;
+    }
+
+    /// The destination is private staging storage. Only expose it after
+    /// this function returns a fully restored, independently owned Thread.
+    pub fn forkInto(self: *Journal, t: *core.Thread, dest: *Journal, options: core.Options) !core.Thread {
+        try self.checkIdle(t);
+        if (t.turn == 0 or t.history.items.len == 0) return error.EmptyThread;
+        if (dest.store_data.thread == t.id or dest.revision() != 0 or dest.blocked or dest.needs_restore) return error.InvalidDestination;
+        try self.hydrate(t);
+        var staged = core.Thread.initWithOptions(t.gpa, dest.store_data.thread, options);
+        // History and summary are borrowed during the copy only. Each image
+        // is interned in the destination blob store by prepare().
+        defer staged.inherited.deinit(t.gpa);
+        staged.config_revision = t.config_revision;
+        staged.operation = t.operation;
+        staged.turn = t.turn;
+        staged.now_ms = t.now_ms;
+        var receipt: usize = 0;
+        var turn: ?core.TurnId = null;
+        var image_bytes: usize = 0;
+        for (t.history.items, 1..) |message, seq| {
+            if (message == .user) turn = try t.inputTurn(seq, message.user.id, &receipt);
+            const origin = t.inherited.get(seq) orelse core.Source{ .thread = t.id, .turn = turn orelse return error.MissingReceipt };
+            try staged.inherited.put(t.gpa, seq, origin);
+            if (message == .result) if (message.result.value.image) |img| {
+                image_bytes += img.data.len;
+            };
+            const last = seq == t.history.items.len;
+            if (!last and seq - dest.history_count < 256 and image_bytes < 4 * 1024 * 1024) continue;
+            staged.history.items = t.history.items[0..seq];
+            if (last) staged.context_state = .{
+                .summary = t.context_state.summary,
+                .through_seq = t.context_state.through_seq,
+                .pins = t.context_state.pins,
+            };
+            dest.count = 0;
+            dest.blocked = true;
+            _ = try dest.publish(&staged, .none);
+            image_bytes = 0;
+        }
+        return dest.restoreWindow(t.gpa, options);
+    }
+
+    pub fn saveIdle(self: *Journal, t: *core.Thread) !void {
+        try self.checkIdle(t);
+        self.count = 0;
+        self.blocked = true;
+        _ = try self.publish(t, .none);
     }
 
     /// Publish the projection and replacement request as one transition.
@@ -306,6 +481,7 @@ pub const Journal = struct {
             const published = self.store_data.uncertain and try self.store_data.reconcile(change) == .published;
             if (!published) _ = try self.store_data.commitWithFault(t.gpa, change, fault);
         }
+        if (self.history_count < t.history.items.len) self.reports.clearRetainingCapacity();
         self.history_count = t.history.items.len;
         self.receipt_count = t.receipts.items.len;
         self.consumed = t.consumed;
@@ -333,7 +509,7 @@ pub const Journal = struct {
         defer scratch.deinit();
         const arena = scratch.allocator();
         if (self.revision() != 0) {
-            const state = try cbor.decode(Checkpoint, arena, disk.head.state.checkpoint);
+            const state = (try Saved.decode(arena, disk.head.state.checkpoint)).state;
             if (state.actual_image) |r| try live.put(gpa, r.digest, {});
             for (state.slot_images) |maybe| if (maybe) |r| try live.put(gpa, r.digest, {});
             if (state.script) |s| for (s.refs) |r| try live.put(gpa, r.digest, {});
@@ -371,12 +547,12 @@ pub const Journal = struct {
                     error.OutOfMemory => return err,
                     else => continue,
                 };
-                if (action == .read and std.mem.startsWith(u8, action.read.path, "history://")) return true;
+                if (action == .read and @import("history.zig").internal(action.read.path)) return true;
             }
         }
         if (t.script != null) return true;
         if (t.phase != .model_request and t.phase != .idle) for (t.actions) |action| {
-            if (action == .execute or (action == .read and std.mem.startsWith(u8, action.read.path, "history://"))) return true;
+            if (action == .execute or (action == .read and @import("history.zig").internal(action.read.path))) return true;
         };
         return false;
     }
@@ -409,6 +585,7 @@ pub const Journal = struct {
         const text = try t.gpa.dupe(u8, r.input.text);
         t.gpa.free(t.receipts.items[i].input.text);
         t.receipts.items[i].input.text = text;
+        t.receipts.items[i].input.pipe_offset = r.input.pipe_offset;
     }
 
     /// Keep global message positions even for a compacted prefix. No skipped
@@ -458,14 +635,18 @@ pub const Journal = struct {
                 } else if (message <= through and std.mem.findScalar(usize, t.context_state.pins, message) == null) continue;
                 const row = try self.decodeRow(gpa, arena, line);
                 var saved = row.message orelse return error.Corrupt;
+                if (row.source) |source| {
+                    if (source.thread == t.id or @backingInt(source.turn) == 0 or @backingInt(source.turn) > t.turn) return error.Corrupt;
+                    try t.inherited.put(gpa, message, source);
+                }
                 if (saved == .result) {
                     if (row.image) |ref| {
                         if (saved.result.value.image == null) return error.Corrupt;
                         const data = try self.copyBlob(gpa, ref);
                         defer gpa.free(data);
                         saved.result.value.image.?.data = data;
-                        saved.result.value = try t.copyResult(saved.result.value);
-                    } else saved.result.value = try t.copyResult(saved.result.value);
+                        saved.result.value = try t.copyStoredResult(saved.result.value);
+                    } else saved.result.value = try t.copyStoredResult(saved.result.value);
                 }
                 dest.* = saved;
             }
@@ -501,8 +682,20 @@ pub const Journal = struct {
         try t.batches.append(gpa, std.heap.ArenaAllocator.init(gpa));
         const arena = t.batches.items[0].allocator();
         const checkpoint = if (self.disk) |d| d.head.state.checkpoint else (try self.store_data.load(.{ .thread = id, .revision = rev, .operation = @fromBackingInt(0) })).checkpoint;
-        const state = try cbor.decode(Checkpoint, arena, checkpoint);
-        if (!std.mem.eql(u8, try cbor.encode(arena, state.options), try cbor.encode(arena, options))) return error.BindingMismatch;
+        const saved = try Saved.decode(arena, checkpoint);
+        const state = saved.state;
+        t.config_revision = saved.config_revision;
+        t.retry = saved.retry;
+        try self.reports.ensureTotalCapacity(gpa, saved.reports.len);
+        for (saved.reports) |entry| if (entry.ticket.thread != id) return error.Corrupt;
+        // Only an idle Thread may start a new turn with a changed model or tool policy.
+        var original = state.options;
+        if (state.phase == .idle) {
+            original.provider_identity = options.provider_identity;
+            original.image_input = options.image_input;
+            original.tools = options.tools;
+        }
+        if (!std.mem.eql(u8, try cbor.encode(arena, original), try cbor.encode(arena, options))) return error.BindingMismatch;
         if ((state.phase == .parallel) != (state.parallel.len != 0) or
             (state.phase == .after and state.actual == null) or
             (state.actual_image != null and state.actual == null)) return error.Corrupt;
@@ -540,6 +733,8 @@ pub const Journal = struct {
         t.consumed = state.consumed;
         t.phase = if (state.phase == .tool) .uncertain else state.phase;
         t.actions = state.actions;
+        if (state.origins.len != 0 and state.origins.len != state.actions.len) return error.Corrupt;
+        t.origins = state.origins;
         t.next = state.next;
         if (state.script) |s| {
             if (s.images.len != s.refs.len or s.parent.thread != id) return error.Corrupt;
@@ -576,6 +771,9 @@ pub const Journal = struct {
         self.receipt_count = t.receipts.items.len;
         self.index.clearRetainingCapacity();
         self.index.appendSliceAssumeCapacity(state.receipts);
+        self.reports.clearRetainingCapacity();
+        self.reports.appendSliceAssumeCapacity(saved.reports);
+        self.evidence = state.evidence;
         self.deferred_through = through;
         self.needs_restore = false;
         t.restored = true;
@@ -615,9 +813,9 @@ test "publication holds dispatch across a lost acknowledgement and retries only 
     try testing.expectEqual(.waiting, recovered.status());
 }
 
-test "restore a pending script approval without reissuing its completed read" {
+test "restore a script hook without reissuing its completed read" {
     const gpa = testing.allocator;
-    const opts: core.Options = .{ .before_tool_call = true };
+    const opts: core.Options = .{ .before_tool_call = .all };
     var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), opts);
     defer t.deinit();
     var j = Journal.init(t.id);
@@ -627,16 +825,16 @@ test "restore a pending script approval without reissuing its completed read" {
         \\{"code":"const r=await tools.read({path:'a'});await tools.write({path:'b',content:r.structuredContent.text,version:0});return r.structuredContent.text"}
     };
     const parent = (try j.step(&t, .{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = .{ .calls = &.{call} } } } }, .none))[0].run_hook;
-    const read = (try j.step(&t, .{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = parent.ticket, .decision = .allow } } }, .none))[0].run_hook;
-    _ = try j.step(&t, .{ .now_ms = 4, .data = .{ .hook_resolved = .{ .ticket = read.ticket, .decision = .allow } } }, .none);
+    const read = (try j.step(&t, .{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = parent.ticket, .outcome = .proceed } } }, .none))[0].run_hook;
+    _ = try j.step(&t, .{ .now_ms = 4, .data = .{ .hook_resolved = .{ .ticket = read.ticket, .outcome = .proceed } } }, .none);
     const pending = (try j.step(&t, .{ .now_ms = 5, .data = .{ .tool_result = .{ .ticket = read.ticket, .value = .{ .text = "old", .outcome = .ok } } } }, .none))[0].run_hook;
     try testing.expectError(error.BindingMismatch, j.restore(gpa, .{}));
     var restored = try j.restore(gpa, opts);
     defer restored.deinit();
     try testing.expectEqual(.waiting, restored.status());
-    const granted = (try j.step(&restored, .{ .now_ms = 6, .data = .{ .hook_resolved = .{ .ticket = pending.ticket, .decision = .allow } } }, .none))[0].invoke_tool;
-    try testing.expectEqualStrings("old", granted.action.write.content);
-    const result = (try j.step(&restored, .{ .now_ms = 7, .data = .{ .tool_result = .{ .ticket = granted.ticket, .value = .{ .outcome = .ok } } } }, .none))[0].request_model;
+    const dispatched = (try j.step(&restored, .{ .now_ms = 6, .data = .{ .hook_resolved = .{ .ticket = pending.ticket, .outcome = .proceed } } }, .none))[0].invoke_tool;
+    try testing.expectEqualStrings("old", dispatched.action.write.content);
+    const result = (try j.step(&restored, .{ .now_ms = 7, .data = .{ .tool_result = .{ .ticket = dispatched.ticket, .value = .{ .outcome = .ok } } } }, .none))[0].request_model;
     try testing.expectEqual(3, result.messages.len);
     try testing.expectEqualStrings("\"old\"", result.messages[2].result.value.text);
     var again = try j.restore(gpa, opts);
@@ -647,7 +845,7 @@ test "restore a pending script approval without reissuing its completed read" {
 
 test "restore after execution runs only the result hook" {
     const gpa = testing.allocator;
-    const opts: core.Options = .{ .after_tool_call = true };
+    const opts: core.Options = .{ .after_tool_call = .all };
     var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), opts);
     defer t.deinit();
     var j = Journal.init(t.id);
@@ -801,7 +999,7 @@ test "a hundred thousand records restore only the compacted window and preserve 
     {
         var j = try Journal.open(gpa, testing.io, tmp.dir, id);
         defer j.deinit(gpa);
-        const checkpoint = try cbor.encode(gpa, Checkpoint{
+        const checkpoint = try cbor.encode(gpa, Saved{ .retry = .{}, .reports = &.{}, .state = .{
             .history_count = 100000,
             .receipt_count = 0,
             .receipts = &.{},
@@ -819,7 +1017,7 @@ test "a hundred thousand records restore only the compacted window and preserve 
             .actions = &.{},
             .next = 0,
             .consumed = 0,
-        });
+        } });
         defer gpa.free(checkpoint);
         try @import("disk.zig").installWindowFixture(&j.disk.?, checkpoint);
     }
@@ -834,4 +1032,125 @@ test "a hundred thousand records restore only the compacted window and preserve 
     const reads = j.disk.?.history_reads;
     try testing.expectEqual(2, reads.segments);
     try testing.expectEqual(2 * 136 * 168, reads.bytes);
+}
+
+test "fork copies completed history and image dependencies without parent receipts" {
+    const gpa = testing.allocator;
+    var child = Journal.init(@fromBackingInt(202));
+    defer child.deinit(gpa);
+    const bytes = @embedFile("codec/fixtures/red.png");
+    {
+        var original = Journal.init(@fromBackingInt(101));
+        defer original.deinit(gpa);
+        var parent = core.Thread.initWithOptions(gpa, @fromBackingInt(101), .{ .seed = 123 });
+        defer parent.deinit();
+        try testing.expectError(error.EmptyThread, original.forkInto(&parent, &child, .{}));
+        const ticket = (try original.step(&parent, start, .none))[1].request_model.ticket;
+        try testing.expectError(error.WrongThread, original.forkInto(&parent, &child, .{}));
+        const call = @import("model.zig").Call{ .name = "read", .arguments = "{\"path\":\"p\"}" };
+        const invoke = (try original.step(&parent, .{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = .{ .calls = &.{call} } } } }, .none))[0].invoke_tool;
+        const request = (try original.step(&parent, .{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = invoke.ticket, .value = .{ .outcome = .ok, .image = (try Image.inspect(bytes)).? } } } }, .none))[0].request_model;
+        _ = try original.step(&parent, .{ .now_ms = 4, .data = .{ .response = .{ .ticket = request.ticket, .value = .{ .text = "done" } } } }, .none);
+        var branch = try original.forkInto(&parent, &child, .{});
+        defer branch.deinit();
+        try testing.expectEqual(1, branch.options.seed);
+        try testing.expectEqual(0, branch.receipts.items.len);
+        try testing.expectEqual(parent.id, branch.inherited.get(3).?.thread);
+        try testing.expectEqual(4, parent.history.items.len);
+    }
+    var text_only = try child.restore(gpa, .{ .image_input = false });
+    defer text_only.deinit();
+    const stored = try @import("history.zig").attachment(text_only.history.items, "blob://c3");
+    try testing.expectEqualSlices(u8, bytes, stored.data);
+    var restored = try child.restore(gpa, .{});
+    defer restored.deinit();
+    try testing.expectEqualSlices(u8, bytes, restored.history.items[2].result.value.image.?.data);
+    const new = try child.step(&restored, .{ .now_ms = 5, .data = .{ .input = .{ .id = @fromBackingInt(1), .text = "different" } } }, .none);
+    try testing.expectEqual(2, new.len);
+    try testing.expectEqual(5, new[1].request_model.messages.len);
+    try testing.expectEqual(restored.id, new[1].request_model.ticket.thread);
+    try testing.expectEqual(1, restored.receipts.items.len);
+    var cursor: usize = 0;
+    try testing.expectEqual(1, @backingInt(try restored.inputTurn(1, @fromBackingInt(1), &cursor)));
+    try testing.expectEqual(2, @backingInt(try restored.inputTurn(5, @fromBackingInt(1), &cursor)));
+}
+
+test "backoff survives lost acknowledgement and stale packets cannot dispatch" {
+    const gpa = testing.allocator;
+    var journal = Journal.init(@fromBackingInt(720));
+    defer journal.deinit(gpa);
+    var t = core.Thread.init(gpa, @fromBackingInt(720));
+    defer t.deinit();
+    const first = (try journal.step(&t, start, .none))[1].request_model;
+    try journal.bindRequest(&t, first.ticket, "original");
+    const failure: core.Event = .{ .now_ms = 20, .data = .{ .model_failed = .{ .ticket = first.ticket, .reason = .rate_limit, .retry_after_ms = 900, .usage = .{ .input = 27 } } } };
+    try testing.expectError(error.OutcomeUnknown, journal.step(&t, failure, .lost_ack));
+    const wait = (try journal.publish(&t, .none))[0].wait_model;
+    try testing.expectEqual(920, wait.due_ms);
+    try testing.expectEqual(first.ticket.operation, wait.ticket.operation);
+    try testing.expectEqual(2, wait.ticket.attempt);
+    var again = try journal.restore(gpa, .{});
+    defer again.deinit();
+    const pending = try journal.step(&again, .{ .now_ms = 200, .data = .resume_pending }, .none);
+    try testing.expectEqual(wait, pending[0].wait_model);
+    const early = try journal.step(&again, .{ .now_ms = 919, .data = .{ .retry_due = wait.ticket } }, .none);
+    try testing.expectEqual(0, early.len);
+    const stale: core.Event = .{ .now_ms = 920, .data = .{ .response = .{ .ticket = first.ticket, .value = .{ .text = "stale", .usage = .{ .input = 99 } } } } };
+    try testing.expectEqual(0, (try journal.step(&again, stale, .none)).len);
+    _ = try journal.step(&again, .{ .now_ms = 920, .data = .{ .input = .{ .id = @fromBackingInt(2), .text = "new instruction" } } }, .none);
+    const ready = (try journal.step(&again, .{ .now_ms = 920, .data = .{ .retry_due = wait.ticket } }, .none))[0].request_model;
+    try testing.expectEqual(1, ready.messages.len);
+    try testing.expectError(error.RequestChanged, journal.bindRequest(&again, ready.ticket, "new"));
+    try journal.bindRequest(&again, ready.ticket, "original");
+    try testing.expectEqual(0, (try journal.step(&again, stale, .none)).len);
+    try testing.expectEqual(1, journal.reports.items.len);
+    try testing.expectEqual(27, journal.reports.items[0].usage.input.?);
+    const next = (try journal.step(&again, .{ .now_ms = 930, .data = .{ .response = .{ .ticket = ready.ticket, .value = .{ .text = "done", .usage = .{ .input = 42 } } } } }, .none))[0].request_model;
+    try testing.expectEqual(3, next.messages.len);
+    try testing.expectEqualStrings("new instruction", next.messages[2].user.text);
+    try testing.expectEqual(0, journal.reports.items.len);
+    try testing.expect(again.retry.fingerprint == null);
+    try testing.expectEqual(1, again.retry.count);
+    const exhausted = try journal.step(&again, .{ .now_ms = 999, .data = .{ .model_failed = .{ .ticket = next.ticket, .reason = .rate_limit, .retry_after_ms = 9500 } } }, .none);
+    try testing.expectEqual(.failed, exhausted[0].finished.outcome);
+}
+
+test "a configuration commit survives a lost acknowledgement and leaves the Turn idle" {
+    const gpa = testing.allocator;
+    var thread = core.Thread.init(gpa, @fromBackingInt(7));
+    defer thread.deinit();
+    var journal = Journal.init(thread.id);
+    defer journal.deinit(gpa);
+    const patch: core.Configuration = .{
+        .tools = .{ .edit = false },
+        .binding = .{ .provider_identity = @splat(42), .image_input = false },
+    };
+    try testing.expectError(error.OutcomeUnknown, journal.step(&thread, .{ .now_ms = 1, .data = .{ .configure = patch } }, .lost_ack));
+    try testing.expectEqual(0, (try journal.publish(&thread, .none)).len);
+    try testing.expectEqual(0, thread.turn);
+    try testing.expectEqual(1, thread.config_revision);
+    try testing.expect(!thread.options.image_input and !thread.options.tools.edit);
+    var restored = try journal.restoreWindow(gpa, thread.options);
+    defer restored.deinit();
+    try testing.expectEqual(1, restored.config_revision);
+    try testing.expectEqual(.idle, restored.status());
+
+    const ticket = (try journal.step(&restored, start, .none))[1].request_model.ticket;
+    const revision = journal.revision();
+    try testing.expectError(error.Busy, journal.step(&restored, .{ .now_ms = 2, .data = .{ .configure = patch } }, .none));
+    try testing.expectEqual(revision, journal.revision());
+    try testing.expectEqual(1, restored.config_revision);
+    try testing.expectEqual(ticket, restored.ticket());
+    _ = try journal.step(&restored, .{ .now_ms = 3, .data = .{ .tools_changed = .{ .read = false } } }, .none);
+    try testing.expectEqual(2, restored.config_revision);
+    try testing.expect(!restored.options.tools.read);
+    try testing.expectEqual(ticket, restored.ticket());
+
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const state = (try journal.store_data.load(.{ .thread = thread.id, .revision = journal.revision(), .operation = ticket.operation })).checkpoint;
+    var current = try Saved.decode(arena.allocator(), state);
+    current.version = 255;
+    const invalid = try cbor.encode(arena.allocator(), current);
+    try testing.expectError(error.UnsupportedVersion, Saved.decode(arena.allocator(), invalid));
 }

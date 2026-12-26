@@ -70,12 +70,15 @@ const input: core.Input = .{ .id = @fromBackingInt(1), .text = "Fix the typo" };
 pub fn deliver(t: *core.Thread, now_ms: u64, ticket: core.Ticket, events: []const model.Event) ![]const core.Effect {
     var builder: model.Builder = .{};
     defer builder.deinit(t.gpa);
-    for (events) |event| {
+    for (events, 0..) |event, index| {
         const result = builder.push(t.gpa, event) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return t.step(.{ .now_ms = now_ms, .data = .{ .interrupted = ticket } }),
         };
-        if (result) |value| return t.step(.{ .now_ms = now_ms, .data = .{ .response = .{ .ticket = ticket, .value = value } } });
+        if (result) |value| {
+            if (index + 1 != events.len) break;
+            return t.step(.{ .now_ms = now_ms, .data = .{ .response = .{ .ticket = ticket, .value = value } } });
+        }
     }
     return t.step(.{ .now_ms = now_ms, .data = .{ .interrupted = ticket } });
 }
@@ -232,62 +235,61 @@ const write: model.Event = .{ .call = .{ .name = "write", .arguments =
     \\{"path":"config","version":0,"content":"created"}
 } };
 
-fn decide(t: *core.Thread, ticket: core.Ticket, decision: core.Decision) ![]const core.Effect {
-    return t.step(.{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = ticket, .decision = decision } } });
+fn resolveHook(t: *core.Thread, ticket: core.Ticket, outcome: core.HookOutcome) ![]const core.Effect {
+    return t.step(.{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = ticket, .outcome = outcome } } });
 }
 
-test "pending approval is bound to one attempt and cannot be resolved by a tool result" {
+test "a hook result is bound to one attempt and cannot be resolved by a tool result" {
     const gpa = testing.allocator;
     var ws: Workspace = .{};
     defer ws.deinit(gpa);
-    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&t, 1, first, &.{ write, read, .completed }))[0].run_hook;
     try testing.expectEqualStrings("created", hook.action.write.content);
-    try testing.expectEqual(0, (try decide(&t, hook.ticket, .pending)).len);
     var wrong = hook.ticket;
     wrong.attempt += 1;
-    try testing.expectEqual(0, (try decide(&t, wrong, .allow)).len);
+    try testing.expectEqual(0, (try resolveHook(&t, wrong, .proceed)).len);
     try testing.expectEqual(0, (try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{
         .ticket = hook.ticket,
         .value = .{ .outcome = .ok },
     } } })).len);
     try testing.expectEqual(.waiting, t.status());
-    const granted = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
-    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
-    const value = try execute(gpa, &ws, granted.action);
+    const dispatched = (try resolveHook(&t, hook.ticket, .proceed))[0].invoke_tool;
+    try testing.expectEqual(0, (try resolveHook(&t, hook.ticket, .proceed)).len);
+    const value = try execute(gpa, &ws, dispatched.action);
     try testing.expectEqual(.ok, value.outcome);
     try testing.expectEqual(1, value.version.?);
     const next = (try t.step(.{ .now_ms = 4, .data = .{ .tool_result = .{
-        .ticket = granted.ticket,
+        .ticket = dispatched.ticket,
         .value = value,
     } } }))[0].run_hook;
     try testing.expect(next.action == .read);
-    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
-    const request = (try decide(&t, next.ticket, .deny))[0].request_model;
-    try testing.expectEqual(.denied, request.messages[4].result.value.rejection.?);
+    try testing.expectEqual(0, (try resolveHook(&t, hook.ticket, .proceed)).len);
+    const request = (try resolveHook(&t, next.ticket, .skip))[0].request_model;
+    try testing.expectEqual(.skipped, request.messages[4].result.value.rejection.?);
     try testing.expectEqualStrings("created", (try ws.read("config")).text);
 }
 
-test "approval cannot overwrite a file created during the wait" {
+test "a delayed hook cannot overwrite a file created during the wait" {
     const gpa = testing.allocator;
     var ws: Workspace = .{};
     defer ws.deinit(gpa);
-    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&t, 1, first, &.{ write, .completed }))[0].run_hook;
     try ws.put(gpa, "config", "concurrent");
-    const granted = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
-    const value = try execute(gpa, &ws, granted.action);
+    const dispatched = (try resolveHook(&t, hook.ticket, .proceed))[0].invoke_tool;
+    const value = try execute(gpa, &ws, dispatched.action);
     try testing.expectEqual(.failed, value.outcome);
     try testing.expectEqualStrings("VersionConflict", value.text);
     try testing.expectEqualStrings("concurrent", (try ws.read("config")).text);
 }
 
 test "revocation closes pending and queued calls before steering is delivered" {
-    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&t, 1, first, &.{ edit, write, .completed }))[0].run_hook;
@@ -301,21 +303,21 @@ test "revocation closes pending and queued calls before steering is delivered" {
     try testing.expectEqual(33, request.messages.len);
     for ([_]usize{ 2, 4 }) |i| try testing.expectEqual(.disabled, request.messages[i].result.value.rejection.?);
     try testing.expectEqualStrings("Steer", request.messages[5].user.text);
-    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
+    try testing.expectEqual(0, (try resolveHook(&t, hook.ticket, .proceed)).len);
 }
 
 test "hook failure and cancellation never fall through to dispatch" {
-    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&t, 1, first, &.{ read, edit, .completed }))[0].run_hook;
-    const next = (try decide(&t, hook.ticket, .failed))[0].run_hook;
+    const next = (try resolveHook(&t, hook.ticket, .failed))[0].run_hook;
     try testing.expectEqual(.hook_failed, t.history.items[2].result.value.rejection.?);
     const effects = try t.cancel(4, first.turn);
     try testing.expectEqual(next.ticket, effects[0].cancel_operation);
     try testing.expectEqual(.cancelled, effects[1].finished.outcome);
     try testing.expectEqual(.idle, t.status());
-    try testing.expectEqual(0, (try decide(&t, next.ticket, .allow)).len);
+    try testing.expectEqual(0, (try resolveHook(&t, next.ticket, .proceed)).len);
 }
 
 test "cancelling a dispatched write keeps the turn open until resolved" {
@@ -352,7 +354,7 @@ test "glob and grep respect the same admission pipeline as file tools" {
     var ws: Workspace = .{};
     defer ws.deinit(gpa);
     try ws.put(gpa, "src/test.zig", "const answer = 42;");
-    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
     const events = [_]model.Event{
@@ -368,7 +370,7 @@ test "glob and grep respect the same admission pipeline as file tools" {
     try testing.expectEqual(2, effects.len);
     const tickets = [_]core.Ticket{ effects[1].run_hook.ticket, effects[0].run_hook.ticket };
     for ([_][]const u8{ "answer = 42;", "src/test.zig" }, tickets) |expected, ticket| {
-        const call = (try decide(&t, ticket, .allow))[0].invoke_tool;
+        const call = (try resolveHook(&t, ticket, .proceed))[0].invoke_tool;
         const result = try execute(gpa, &ws, call.action);
         try testing.expectEqual(.ok, result.outcome);
         try testing.expect(std.mem.find(u8, result.text, expected) != null);
@@ -388,11 +390,11 @@ test "shell is opt-in and cancellation after dispatch needs reconciliation" {
     const next = (try deliver(&t, 1, first, &.{ command, .completed }))[0].request_model;
     try testing.expect(!next.tools.shell);
     try testing.expectEqual(.disabled, next.messages[2].result.value.rejection.?);
-    var host = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = true, .tools = .{ .shell = true } });
+    var host = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = .all, .tools = .{ .shell = true } });
     defer host.deinit();
     const enabled = (try host.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&host, 1, enabled, &.{ command, .completed }))[0].run_hook;
-    const call = (try decide(&host, hook.ticket, .allow))[0].invoke_tool;
+    const call = (try resolveHook(&host, hook.ticket, .proceed))[0].invoke_tool;
     try testing.expectEqual(500, call.action.shell.timeoutMs);
     _ = try host.cancel(4, call.ticket.turn);
     try testing.expectEqual(.waiting, host.status());
@@ -405,11 +407,11 @@ fn imageRoundTrip(gpa: Allocator) !void {
     var ws: Workspace = .{};
     defer ws.deinit(gpa);
     try ws.put(gpa, "config", gif);
-    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const ticket = (try t.send(0, input))[1].request_model.ticket;
     const hook = (try deliver(&t, 1, ticket, &.{ read, .completed }))[0].run_hook;
-    const invocation = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+    const invocation = (try resolveHook(&t, hook.ticket, .proceed))[0].invoke_tool;
     const value = try execute(gpa, &ws, invocation.action);
     try testing.expectEqualStrings("image/gif", value.image.?.format.mimeType());
     try testing.expectEqualStrings("", value.text);
@@ -421,7 +423,7 @@ fn imageRoundTrip(gpa: Allocator) !void {
     try testing.expectEqualSlices(u8, gif, recorded.value.image.?.data);
 }
 
-test "an approved read keeps its original image in the model request after overwrite" {
+test "a completed read keeps its original image in the model request after overwrite" {
     try testing.checkAllAllocationFailures(testing.allocator, imageRoundTrip, .{});
 }
 
@@ -550,7 +552,7 @@ test "Code Mode admits every child, replays one write and pairs only its parent"
     const gpa = testing.allocator;
     var ws: Workspace = .{};
     defer ws.deinit(gpa);
-    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const code =
         \\const path = String(Date.now()) + Math.random();
@@ -560,13 +562,12 @@ test "Code Mode admits every child, replays one write and pairs only its parent"
     ;
     const parent = (try scriptCall(&t, code))[0].run_hook;
     try testing.expect(parent.parent == null);
-    var effects = try decide(&t, parent.ticket, .allow);
+    var effects = try resolveHook(&t, parent.ticket, .proceed);
     for (0..2) |i| {
         const hook = effects[0].run_hook;
         try testing.expectEqual(parent.ticket.operation, hook.parent.?);
         try testing.expect(if (i == 0) hook.action == .write else hook.action == .read);
-        try testing.expectEqual(0, (try decide(&t, hook.ticket, .pending)).len);
-        const call = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+        const call = (try resolveHook(&t, hook.ticket, .proceed))[0].invoke_tool;
         const value = try execute(gpa, &ws, call.action);
         try testing.expectEqual(.ok, value.outcome);
         try testing.expectEqual(1, value.version.?);
@@ -579,14 +580,14 @@ test "Code Mode admits every child, replays one write and pairs only its parent"
     try testing.expectEqual(1, ws.files.count());
 }
 
-test "script catches child denial without leaking it as a direct model call" {
-    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+test "script catches a skipped child without leaking it as a direct model call" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const parent = (try scriptCall(&t, "try { await tools.read({path:'a'}) } catch(e) {return e.message}"))[0].run_hook;
-    const child = (try decide(&t, parent.ticket, .allow))[0].run_hook;
-    const req = (try decide(&t, child.ticket, .deny))[0].request_model;
-    try testing.expectEqualStrings("\"denied\"", req.messages[2].result.value.text);
-    try testing.expectEqual(0, (try decide(&t, child.ticket, .allow)).len);
+    const child = (try resolveHook(&t, parent.ticket, .proceed))[0].run_hook;
+    const req = (try resolveHook(&t, child.ticket, .skip))[0].request_model;
+    try testing.expectEqualStrings("\"skipped\"", req.messages[2].result.value.text);
+    try testing.expectEqual(0, (try resolveHook(&t, child.ticket, .proceed)).len);
 }
 
 test "external registration is callable only through Code Mode" {
@@ -622,12 +623,12 @@ test "scripts cannot dispatch recursively, hang, or abandon queued writes" {
     }
 }
 
-test "immediate script completion after long approval wait includes all steering" {
-    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = true });
+test "immediate script completion after long hook delay includes all steering" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = .all });
     defer t.deinit();
     const hook = (try scriptCall(&t, "return tools.search('read')"))[0].run_hook;
     for (2..60) |i| _ = try t.send(i, .{ .id = @fromBackingInt(i), .text = "queued" });
-    const req = (try decide(&t, hook.ticket, .allow))[0].request_model;
+    const req = (try resolveHook(&t, hook.ticket, .proceed))[0].request_model;
     try testing.expectEqual(61, req.messages.len);
     try testing.expectEqualStrings("[\"read\"]", req.messages[2].result.value.text);
 }
@@ -694,20 +695,20 @@ test "history search and read stay inside the active Thread" {
     try testing.expectEqualStrings("\"Fix the typo\"", response.messages[2].result.value.text);
 }
 
-test "rewritten child arguments require fresh approval and replay the original request" {
-    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+test "rewritten child arguments require a new hook attempt and replay the original request" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = .all });
     defer t.deinit();
     const parent = (try scriptCall(&t, "return (await tools.read({path:'a'})).structuredContent.text"))[0].run_hook;
-    const original = (try decide(&t, parent.ticket, .allow))[0].run_hook;
-    var change: core.Event = .{ .now_ms = 11, .data = .{ .hook_resolved = .{ .ticket = original.ticket, .decision = .allow, .arguments = "{\"path\":\"\"}" } } };
+    const original = (try resolveHook(&t, parent.ticket, .proceed))[0].run_hook;
+    var change: core.Event = .{ .now_ms = 11, .data = .{ .hook_resolved = .{ .ticket = original.ticket, .outcome = .proceed, .arguments = "{\"path\":\"\"}" } } };
     try testing.expectError(error.InvalidPath, t.step(change));
     change.data.hook_resolved.arguments = "{\"path\":\"b\"}";
     const replacement = (try t.step(change))[0].run_hook;
     try testing.expectEqualStrings("b", replacement.action.read.path);
-    try testing.expectEqual(0, (try decide(&t, original.ticket, .allow)).len);
-    const approved = (try decide(&t, replacement.ticket, .allow))[0].invoke_tool;
-    try testing.expectEqualStrings("b", approved.action.read.path);
-    const out = try t.step(.{ .now_ms = 12, .data = .{ .tool_result = .{ .ticket = approved.ticket, .value = .{ .outcome = .ok, .text = "B" } } } });
+    try testing.expectEqual(0, (try resolveHook(&t, original.ticket, .proceed)).len);
+    const dispatched = (try resolveHook(&t, replacement.ticket, .proceed))[0].invoke_tool;
+    try testing.expectEqualStrings("b", dispatched.action.read.path);
+    const out = try t.step(.{ .now_ms = 12, .data = .{ .tool_result = .{ .ticket = dispatched.ticket, .value = .{ .outcome = .ok, .text = "B" } } } });
     try testing.expectEqualStrings("\"B\"", out[0].request_model.messages[2].result.value.text);
 }
 
@@ -751,4 +752,42 @@ test "out of order direct results enter history in declaration order" {
     try testing.expectEqualStrings("A", messages[2].result.value.text);
     try testing.expectEqualStrings("B", messages[4].result.value.text);
     try testing.expect(!messages[2].result.batch_end and messages[4].result.batch_end);
+}
+
+test "history attachment references cannot escape the active Thread or reach the host" {
+    const a = testing.allocator;
+    var thread = core.Thread.init(a, @fromBackingInt(42));
+    defer thread.deinit();
+    const first = (try thread.send(1, input))[1].request_model;
+    const call = (try deliver(&thread, 2, first.ticket, &.{ read, .completed }))[0].invoke_tool;
+    const image = (try model.Image.inspect(gif)).?;
+    const next = (try thread.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = .{ .outcome = .ok, .image = image } } } }))[0].request_model;
+    const reference = model.Event{ .call = .{ .name = "read", .arguments =
+        \\{"path":"history://c3"}
+    } };
+    const metadata = (try deliver(&thread, 4, next.ticket, &.{ reference, .completed }))[0].request_model;
+    try testing.expect(std.mem.indexOf(u8, metadata.messages[4].result.value.text, "blob://c3") != null);
+    const blob = model.Event{ .call = .{ .name = "read", .arguments =
+        \\{"path":"blob://c3"}
+    } };
+    const found = (try deliver(&thread, 5, metadata.ticket, &.{ blob, .completed }))[0].request_model;
+    try testing.expectEqualSlices(u8, gif, found.messages[6].result.value.image.?.data);
+    const code = try std.json.Stringify.valueAlloc(a, .{ .code = "image((await tools.read({path:'blob://c3'})).structuredContent)" }, .{});
+    defer a.free(code);
+    const scripted = (try deliver(&thread, 6, found.ticket, &.{ .{ .call = .{ .name = "execute", .arguments = code } }, .completed }))[0].request_model;
+    try testing.expectEqualSlices(u8, gif, scripted.messages[8].result.value.image.?.data);
+    var other = core.Thread.init(a, @fromBackingInt(43));
+    defer other.deinit();
+    const start = (try other.send(1, input))[1].request_model;
+    const missing = (try deliver(&other, 2, start.ticket, &.{ blob, .completed }))[0].request_model;
+    try testing.expectEqualStrings("NotFound", missing.messages[2].result.value.text);
+}
+
+test "trailing provider events invalidate the complete response before tool dispatch" {
+    var thread = core.Thread.init(testing.allocator, @fromBackingInt(23));
+    defer thread.deinit();
+    const ticket = (try thread.send(1, input))[1].request_model.ticket;
+    const effects = try deliver(&thread, 2, ticket, &.{ write, .completed, .completed });
+    try testing.expectEqual(1, effects.len);
+    try testing.expectEqual(.failed, effects[0].finished.outcome);
 }

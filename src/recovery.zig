@@ -93,3 +93,40 @@ test "script attachment and frozen external version survive a disk restart" {
     const out = try j.step(&t, result(t.pending().?.ticket, "label"), .none);
     try testing.expectEqualSlices(u8, bytes, out[0].request_model.messages[2].result.value.image.?.data);
 }
+
+test "a dispatched edit survives loss of the process before publication of its result" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const Workspace = @import("native.zig").Workspace;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const ws: Workspace = .{ .arena = arena.allocator(), .root = tmp.dir, .io = testing.io };
+    const opts: core.Options = .{ .before_tool_call = .mutations };
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "note", .data = "before" });
+    {
+        var j = try Journal.open(gpa, testing.io, tmp.dir, id);
+        defer j.deinit(gpa);
+        var t = core.Thread.initWithOptions(gpa, id, opts);
+        defer t.deinit();
+        const code = try std.fmt.allocPrint(arena.allocator(), "await tools.edit({{path:'note',version:{d},old:'before',new:'after'}})", .{(try ws.read("note")).version});
+        const hook = (try script(&j, &t, code))[0].run_hook;
+        j.evidence.expected_file = .{ .ticket = hook.ticket, .digest = try ws.expected(hook.action) };
+        const call = (try j.step(&t, .{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = hook.ticket, .outcome = .proceed } } }, .none))[0].invoke_tool;
+        try testing.expectEqual(.ok, (try ws.execute(call.action)).outcome);
+    }
+    var j = try Journal.open(gpa, testing.io, tmp.dir, id);
+    defer j.deinit(gpa);
+    var t = try j.restore(gpa, opts);
+    defer t.deinit();
+    try testing.expectEqual(0, (try j.step(&t, restart, .none)).len);
+    const evidence = j.evidence.expected_file.?;
+    const pending = t.pending().?;
+    try testing.expectEqual(pending.ticket, evidence.ticket);
+    const observed = try ws.reconcile(pending.action, evidence.digest);
+    try testing.expectEqualStrings("after", (try ws.read("note")).text);
+    const next = try j.step(&t, .{ .now_ms = 5, .data = .{ .tool_result = .{ .ticket = pending.ticket, .value = observed } } }, .none);
+    try testing.expect(next[0] == .request_model);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "note", .data = "other" });
+    try testing.expectError(error.ReconciliationRequired, ws.reconcile(pending.action, evidence.digest));
+}

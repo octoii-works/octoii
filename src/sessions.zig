@@ -1,0 +1,131 @@
+//! Native Thread selection. Never fall back from an explicit ID to a different Thread.
+const std = @import("std");
+const core = @import("octoii");
+const Io = std.Io;
+const Dir = Io.Dir;
+const Allocator = std.mem.Allocator;
+const Journal = core.journal.Journal;
+
+fn child(dir: Dir, io: Io, name: []const u8, iterate: bool) !Dir {
+    dir.createDir(io, name, .fromMode(0o700)) catch |err| switch (err) {
+        error.PathAlreadyExists => {},
+        else => return err,
+    };
+    return dir.openDir(io, name, .{ .follow_symlinks = false, .iterate = iterate });
+}
+
+pub fn directory(io: Io, arena: Allocator, home: []const u8) !Dir {
+    const user = try Dir.openDirAbsolute(io, home, .{});
+    defer user.close(io);
+    const config = try child(user, io, ".octoii", false);
+    defer config.close(io);
+    const threads = try child(config, io, "threads", false);
+    defer threads.close(io);
+    const path = try Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const hash = try core.blobs.digest(path);
+    return child(threads, io, &std.fmt.bytesToHex(hash, .lower), true);
+}
+
+pub fn parseId(name: []const u8) !u64 {
+    if (name.len != 18 or !std.mem.startsWith(u8, name, "th")) return error.InvalidThreadId;
+    for (name[2..]) |c| if (!(std.ascii.isDigit(c) or (c >= 'a' and c <= 'f'))) return error.InvalidThreadId;
+    return std.fmt.parseInt(u64, name[2..], 16);
+}
+
+pub const Entry = struct {
+    name: []const u8,
+    time: i96,
+    fn newer(_: void, a: Entry, b: Entry) bool {
+        if (a.time == b.time) return std.mem.order(u8, a.name, b.name) == .lt;
+        return a.time > b.time;
+    }
+};
+
+pub fn list(arena: Allocator, io: Io, dir: Dir) ![]Entry {
+    var it = dir.iterate();
+    var entries: std.ArrayList(Entry) = .empty;
+    while (try it.next(io)) |item| {
+        if (item.kind != .directory) continue;
+        _ = parseId(item.name) catch continue;
+        const sub = try dir.openDir(io, item.name, .{ .follow_symlinks = false });
+        defer sub.close(io);
+        const stat = sub.statFile(io, "state.cbor", .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (stat.kind != .file) return error.Corrupt;
+        // Opening an empty interactive session creates a revision-zero
+        // checkpoint. Only committed inputs create a history segment.
+        const history = try sub.openDir(io, "history", .{ .iterate = true, .follow_symlinks = false });
+        defer history.close(io);
+        var segments = history.iterate();
+        if (try segments.next(io) == null) continue;
+        if (entries.items.len >= 65536) return error.TooManyThreads;
+        try entries.append(arena, .{ .name = try arena.dupe(u8, item.name), .time = stat.mtime.nanoseconds });
+    }
+    std.mem.sort(Entry, entries.items, {}, Entry.newer);
+    return entries.items;
+}
+
+pub const Session = struct {
+    journal: Journal,
+    thread: core.Thread,
+    name: []const u8,
+
+    pub fn open(gpa: Allocator, arena: Allocator, io: Io, parent: Dir, selected: ?[]const u8, options: core.thread.Options) !Session {
+        var id: u64 = undefined;
+        const name = if (selected) |name| blk: {
+            id = try parseId(name);
+            break :blk name;
+        } else blk: {
+            io.random(std.mem.asBytes(&id));
+            const name = try std.fmt.allocPrint(arena, "th{x:0>16}", .{id});
+            try parent.createDir(io, name, .fromMode(0o700));
+            break :blk name;
+        };
+        const dir = try parent.openDir(io, name, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        if (selected != null) {
+            const stat = try dir.statFile(io, "state.cbor", .{ .follow_symlinks = false });
+            if (stat.kind != .file) return error.Corrupt;
+        }
+        var journal = try Journal.open(gpa, io, dir, @fromBackingInt(id));
+        errdefer journal.deinit(gpa);
+        const thread = if (selected != null) try journal.restoreWindow(gpa, options) else core.Thread.initWithOptions(gpa, @fromBackingInt(id), options);
+        return .{ .name = name, .journal = journal, .thread = thread };
+    }
+
+    pub fn fork(self: *Session, arena: Allocator, io: Io, parent: Dir, options: core.thread.Options) !Session {
+        const gpa = self.thread.gpa;
+        try self.journal.checkIdle(&self.thread);
+        var id: u64 = undefined;
+        io.random(std.mem.asBytes(&id));
+        const name = try std.fmt.allocPrint(arena, "th{x:0>16}", .{id});
+        const staging = try std.mem.concat(arena, u8, &.{ ".fork-", name });
+        try parent.createDir(io, staging, .fromMode(0o700));
+        errdefer parent.deleteTree(io, staging) catch {};
+        const dir = try parent.openDir(io, staging, .{ .follow_symlinks = false });
+        defer dir.close(io);
+        var journal = try Journal.open(gpa, io, dir, @fromBackingInt(id));
+        errdefer journal.deinit(gpa);
+        var thread = try self.journal.forkInto(&self.thread, &journal, options);
+        errdefer thread.deinit();
+        try parent.renamePreserve(staging, parent, name, io);
+        const parent_file: Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
+        try parent_file.sync(io);
+        return .{ .journal = journal, .thread = thread, .name = name };
+    }
+
+    pub fn deinit(self: *Session) void {
+        const gpa = self.thread.gpa;
+        self.thread.deinit();
+        self.journal.deinit(gpa);
+    }
+
+    pub fn step(self: *Session, event: core.thread.Event) ![]const core.thread.Effect {
+        return self.journal.step(&self.thread, event, .none) catch |err| switch (err) {
+            error.OutcomeUnknown => self.journal.publish(&self.thread, .none),
+            else => return err,
+        };
+    }
+};

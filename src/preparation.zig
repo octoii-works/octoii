@@ -38,6 +38,23 @@ pub const Material = struct {
         return null;
     }
 
+    /// Scope project instructions by the actual target, including writes
+    /// through an absolute path or a symlink. Outside files have no project
+    /// subdirectory rules. The default instructions remain in scope.
+    pub fn instructionPath(arena: Allocator, io: std.Io, roots: files.NativeRoots, path: []const u8) ![]const u8 {
+        const root = try roots.project.realPathFileAlloc(io, ".", arena);
+        const target = roots.project.realPathFileAlloc(io, path, arena) catch |err| switch (err) {
+            error.FileNotFound => blk: {
+                const dir = try roots.project.realPathFileAlloc(io, std.fs.path.dirnamePosix(path) orelse ".", arena);
+                break :blk try std.fs.path.join(arena, &.{ dir, std.fs.path.basenamePosix(path) });
+            },
+            else => return err,
+        };
+        if (std.mem.eql(u8, root, "/")) return target[1..];
+        if (target.len <= root.len or target[root.len] != '/' or !std.mem.startsWith(u8, target, root)) return ".";
+        return target[root.len + 1 ..];
+    }
+
     /// Return the triggering source so the host can explain a blocked action.
     pub fn changedNative(self: Material, arena: Allocator, io: std.Io, roots: files.NativeRoots, action: core.Action) !?files.Source {
         const path = switch (action) {
@@ -45,8 +62,8 @@ pub const Material = struct {
             .write => |a| a.path,
             else => return null,
         };
-        const dir = std.fs.path.dirnamePosix(path) orelse ".";
-        return self.changed(path, try roots.rules(arena, io, &.{dir}));
+        const scoped = try instructionPath(arena, io, roots, path);
+        return self.changed(scoped, try roots.rules(arena, io, &.{std.fs.path.dirnamePosix(scoped) orelse "."}));
     }
 
     /// Use immediately before dispatching a direct or nested file mutation.
@@ -87,18 +104,15 @@ pub fn plan(arena: Allocator, t: *const core.Thread, costs: []const Cost, limits
     var previous: u64 = 0;
     var running: u64 = 0;
     var pinned: u64 = 0;
-    for (t.history.items, costs) |message, cost| {
+    for (t.history.items, costs, 1..) |message, cost, seq| {
         if (cost.seq <= previous) return error.InvalidStepOrder;
         if (message == .user) {
-            while (receipt < t.receipts.items.len and t.receipts.items[receipt].input.id != message.user.id) receipt += 1;
-            if (receipt == t.receipts.items.len) return error.MissingReceipt;
-            const turn = @backingInt(t.receipts.items[receipt].turn);
+            const turn = @backingInt(try t.inputTurn(seq, message.user.id, &receipt));
             if (last_turn != 0 and turn != last_turn) {
                 try steps.append(arena, .{ .through_seq = previous, .tokens = running, .ends_turn = true });
                 running = 0;
             }
             last_turn = turn;
-            receipt += 1;
         }
         previous = cost.seq;
         if (last_turn == t.turn and message == .user) {
