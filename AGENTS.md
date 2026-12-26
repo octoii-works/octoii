@@ -12,6 +12,8 @@ Use Zig 0.17.1. The approved [RFC series](docs/rfcs/0000-architecture.md) define
 
 ## Zig and ownership
 
+- Write source code, identifiers, comments and user-facing strings in English. Non-English fixtures are allowed when needed for tests.
+
 - Use gpa for owned state and arena for short-lived request data. Pair allocations with defer, errdefer or explicit deinit. Never retain borrowed buffers across a state transition or a pointer into a moving collection.
 - Use typed IDs, checked counters and bounded allocations. Validate lengths, recursion depth and item counts before allocating. Keep credentials out of persisted state and diagnostics.
 - Use Zig 0.17.1 syntax, including @backingInt, @fromBackingInt, @splat, @typeInfo and unmanaged collections with explicit allocators. Check local std declarations when unsure.

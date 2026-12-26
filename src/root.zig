@@ -25,3 +25,14 @@ test "only the seven reserved names identify built-in tools" {
     try std.testing.expect(BuiltinTool.fromName("github.create_issue") == null);
     try std.testing.expect(BuiltinTool.fromName("Read") == null);
 }
+
+pub const model = @import("model.zig");
+pub const thread = @import("thread.zig");
+pub const Thread = thread.Thread;
+pub const memory = @import("memory.zig");
+
+test {
+    _ = model;
+    _ = thread;
+    _ = memory;
+}
