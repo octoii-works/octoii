@@ -3,6 +3,8 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+pub const Image = @import("image.zig").Image;
+
 pub const Call = struct { name: []const u8, arguments: []const u8 };
 pub const Response = struct { text: []const u8 = "", calls: []const Call = &.{} };
 pub const Event = union(enum) {

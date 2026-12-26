@@ -1,12 +1,13 @@
 //! In-memory Thread driver. The host owns I/O and feeds back one event at a time.
 const std = @import("std");
+const Script = @import("script.zig").Script;
 const model = @import("model.zig");
 const Allocator = std.mem.Allocator;
 
-pub const ThreadId = enum(u64) { _ };
+pub const ThreadId = @import("storage.zig").ThreadId;
 pub const TurnId = enum(u64) { _ };
 pub const InputId = enum(u64) { _ };
-pub const OperationId = enum(u64) { _ };
+pub const OperationId = @import("storage.zig").OperationId;
 
 pub const Ticket = struct {
     thread: ThreadId,
@@ -16,38 +17,125 @@ pub const Ticket = struct {
 };
 
 pub const Input = struct { id: InputId, text: []const u8 };
-pub const Read = struct { path: []const u8 };
+pub const Read = struct { path: []const u8, offset: u32 = 1, limit: u32 = 2000 };
+pub const Grep = @import("search.zig").Grep;
+pub const Glob = @import("search.zig").Glob;
+pub const Shell = struct {
+    command: []const u8,
+    timeoutMs: u32 = 120000,
+
+    pub fn validate(self: Shell) !void {
+        if (self.command.len == 0 or self.command.len > 64 * 1024 or std.mem.findScalar(u8, self.command, 0) != null or
+            self.timeoutMs == 0 or self.timeoutMs > 600000) return error.InvalidCommand;
+    }
+};
+/// Version zero requires a missing path. Positive versions require an exact match.
+pub const Write = struct { path: []const u8, version: u64, content: []const u8 };
 pub const Edit = struct { path: []const u8, version: u64, old: []const u8, new: []const u8 };
-pub const Action = union(enum) { read: Read, edit: Edit };
+pub const Action = union(enum) {
+    read: Read,
+    write: Write,
+    edit: Edit,
+    grep: Grep,
+    glob: Glob,
+    shell: Shell,
+    execute: struct { code: []const u8 },
+    external: struct { name: []const u8, arguments: []const u8, version: u32 = 1, parallel: bool = false },
+
+    pub fn parallelSafe(self: Action) bool {
+        return switch (self) {
+            .read => |r| !std.mem.startsWith(u8, r.path, "history://"),
+            .grep, .glob => true,
+            .external => |e| e.parallel,
+            else => false,
+        };
+    }
+
+    fn mayMutate(self: Action) bool {
+        return switch (self) {
+            .read, .glob, .grep => false,
+            .write, .edit, .shell, .external => true,
+            .execute => false,
+        };
+    }
+};
+pub const ToolSet = struct {
+    read: bool = true,
+    write: bool = true,
+    edit: bool = true,
+    grep: bool = true,
+    glob: bool = true,
+    shell: bool = false,
+    execute: bool = true,
+
+    fn contains(self: ToolSet, action: Action) bool {
+        return switch (action) {
+            .read => self.read,
+            .write => self.write,
+            .edit => self.edit,
+            .glob => self.glob,
+            .grep => self.grep,
+            .shell => self.shell,
+            .execute => self.execute,
+            .external => |ext| self.execute and (self.read or !std.mem.eql(u8, ext.name, "history.search")),
+        };
+    }
+};
+
+pub const Options = struct {
+    seed: u32 = 1,
+    bindings: []const @import("registry.zig").Binding = &.{},
+    /// Immutable host binding names borrowed for the lifetime of this Thread.
+    external: []const []const u8 = &.{},
+    before_tool_call: bool = false,
+    after_tool_call: bool = false,
+    image_input: bool = true,
+    tools: ToolSet = .{},
+};
+
+pub const Decision = enum { allow, deny, pending, failed };
+pub const Invocation = struct { ticket: Ticket, action: Action, parent: ?OperationId = null };
 pub const Outcome = enum { ok, failed, cancelled };
 pub const Result = struct {
     outcome: Outcome,
+    rejection: ?enum { disabled, denied, hook_failed, script_failed } = null,
     text: []const u8 = "",
+    image: ?model.Image = null,
     version: ?u64 = null,
+    next_offset: ?usize = null,
+    exit_code: ?u8 = null,
+    truncated: bool = false,
 };
 
 pub const Message = union(enum) {
     user: Input,
     assistant: []const u8,
     call: struct { id: OperationId, action: Action },
-    result: struct { id: OperationId, value: Result },
+    result: struct { id: OperationId, value: Result, batch_end: bool },
 };
 
 pub const Event = struct {
     now_ms: u64,
     data: union(enum) {
         input: Input,
+        resume_pending,
         // Only a successfully finalized response may cross this boundary.
         response: struct { ticket: Ticket, value: model.Response },
         interrupted: Ticket,
+        tools_changed: ToolSet,
+        hook_resolved: struct { ticket: Ticket, decision: Decision, arguments: ?[]const u8 = null },
+        // Null means the output hook failed. It cannot change execution status.
+        transformed: struct { ticket: Ticket, text: ?[]const u8 },
         tool_result: struct { ticket: Ticket, value: Result },
         cancel: TurnId,
     },
 };
 
 pub const Effect = union(enum) {
-    request_model: struct { ticket: Ticket, messages: []const Message },
-    invoke_tool: struct { ticket: Ticket, action: Action },
+    request_model: struct { ticket: Ticket, messages: []const Message, tools: ToolSet },
+    run_hook: Invocation,
+    run_after: struct { call: Invocation, value: Result },
+    invoke_tool: Invocation,
     cancel_operation: Ticket,
     accepted: struct { input: InputId, turn: TurnId },
     finished: struct { turn: TurnId, outcome: Outcome, text: []const u8 = "" },
@@ -55,12 +143,31 @@ pub const Effect = union(enum) {
 
 pub const Status = enum { idle, running, waiting };
 
-const Receipt = struct { input: Input, turn: TurnId };
-const Phase = enum { idle, model_request, tool, resolving_edit };
+pub const Receipt = struct { input: Input, turn: TurnId };
+pub const Phase = enum { parallel, idle, model_request, hook, tool, after, uncertain, resolving_mutation };
 
+pub const max_effects = 130;
+pub const Slot = struct {
+    ticket: Ticket,
+    action: Action,
+    stage: enum { hook, tool, after, done },
+    result: ?Result = null,
+    pending: ?Script.Pending = null,
+};
 pub const Thread = struct {
+    compacting: bool = false,
+    restored: bool = false,
+    attempt: u32 = 1,
+    context_state: @import("compaction.zig").State = .{},
+    parallel: []Slot = &.{},
+    batch_count: usize = 0,
     gpa: Allocator,
     id: ThreadId,
+    options: Options,
+    script: ?*Script = null,
+    actual: ?Result = null,
+    now_ms: u64 = 0,
+    journal_generation: u64 = 0,
     turn: u64 = 0,
     operation: u64 = 0,
     phase: Phase = .idle,
@@ -71,16 +178,21 @@ pub const Thread = struct {
     batches: std.ArrayList(std.heap.ArenaAllocator) = .empty,
     actions: []const Action = &.{},
     next: usize = 0,
-    effects: [2]Effect = undefined,
+    effects: [max_effects]Effect = undefined,
 
     pub fn init(gpa: Allocator, id: ThreadId) Thread {
-        return .{ .gpa = gpa, .id = id };
+        return initWithOptions(gpa, id, .{});
+    }
+
+    pub fn initWithOptions(gpa: Allocator, id: ThreadId, options: Options) Thread {
+        return .{ .gpa = gpa, .id = id, .options = options };
     }
 
     pub fn deinit(self: *Thread) void {
+        if (self.actual) |value| self.freeResult(value);
         for (self.receipts.items) |r| self.gpa.free(r.input.text);
         for (self.history.items) |m| switch (m) {
-            .result => |r| self.gpa.free(r.value.text),
+            .result => |r| self.freeResult(r.value),
             else => {},
         };
         for (self.batches.items) |batch| batch.deinit();
@@ -89,21 +201,32 @@ pub const Thread = struct {
         self.receipts.deinit(self.gpa);
     }
 
+    fn freeResult(self: *Thread, value: Result) void {
+        self.gpa.free(value.text);
+        if (value.image) |image| self.gpa.free(image.data);
+    }
+
     pub fn status(self: *const Thread) Status {
         return switch (self.phase) {
             .idle => .idle,
-            .resolving_edit => .waiting,
+            .parallel => blk: {
+                for (self.parallel) |slot| if (slot.stage == .hook) break :blk .waiting;
+                break :blk .running;
+            },
+            .hook, .uncertain, .resolving_mutation => .waiting,
             else => .running,
         };
     }
 
-    fn ticket(self: *const Thread) Ticket {
-        return .{ .thread = self.id, .turn = @fromBackingInt(self.turn), .operation = @fromBackingInt(self.operation) };
+    pub fn ticket(self: *const Thread) Ticket {
+        return .{ .thread = self.id, .turn = @fromBackingInt(self.turn), .operation = @fromBackingInt(self.operation), .attempt = self.attempt };
     }
 
     fn one(self: *Thread, effect: Effect) []const Effect {
         self.effects[0] = effect;
-        return self.effects[0..1];
+        const len = @max(1, self.batch_count);
+        self.batch_count = 0;
+        return self.effects[0..len];
     }
 
     // Callers reserve space for all pending inputs before mutating state.
@@ -112,7 +235,8 @@ pub const Thread = struct {
         self.consumed = self.receipts.items.len;
         self.phase = .model_request;
         self.operation += 1;
-        return .{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items } };
+        self.attempt = 1;
+        return .{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items, .tools = self.options.tools } };
     }
 
     fn finish(self: *Thread, outcome: Outcome, text: []const u8) Effect {
@@ -121,6 +245,13 @@ pub const Thread = struct {
         self.actions = &.{};
         self.next = 0;
         return .{ .finished = .{ .turn = @fromBackingInt(self.turn), .outcome = outcome, .text = text } };
+    }
+
+    pub fn reissue(self: *Thread) !Effect {
+        if (self.phase != .model_request) return error.NoModelRequest;
+        if (self.operation == std.math.maxInt(u64)) return error.Overflow;
+        try self.history.ensureUnusedCapacity(self.gpa, self.receipts.items.len - self.consumed);
+        return self.request();
     }
 
     pub fn send(self: *Thread, now_ms: u64, input: Input) ![]const Effect {
@@ -132,14 +263,87 @@ pub const Thread = struct {
     }
 
     /// Returned effects and nested slices are borrowed until the next driver call.
+    // A restored host may request outstanding work once. Uncertain writes
+    // remain pending until the host reconciles their original ticket.
+    fn resumePending(self: *Thread) ![]const Effect {
+        if (!self.restored) return &.{};
+        var count: usize = 0;
+        switch (self.phase) {
+            .idle, .resolving_mutation, .tool => {},
+            .model_request => {
+                self.attempt = try std.math.add(u32, self.attempt, 1);
+                self.effects[0] = .{ .request_model = .{ .ticket = self.ticket(), .messages = self.history.items, .tools = self.options.tools } };
+                count = 1;
+            },
+            .hook, .after, .uncertain => {
+                const action = self.currentAction();
+                if (self.phase == .hook) {
+                    self.effects[0] = .{ .run_hook = self.invocation(action) };
+                } else if (self.phase == .after) {
+                    self.effects[0] = self.resumeAfter().?;
+                } else if (action.parallelSafe() and self.options.tools.contains(action) and (self.script == null or self.options.tools.execute)) {
+                    self.attempt = try std.math.add(u32, self.attempt, 1);
+                    self.phase = .tool;
+                    self.effects[0] = .{ .invoke_tool = self.invocation(action) };
+                } else {
+                    self.restored = false;
+                    return &.{};
+                }
+                count = 1;
+            },
+            .parallel => {
+                if (self.parallel.len == 0 or self.parallel.len > model.Builder.max_calls) return error.Corrupt;
+                for (self.parallel) |slot| {
+                    if (!slot.action.parallelSafe() or (slot.stage == .after and slot.result == null)) return error.Corrupt;
+                    if (slot.stage == .tool) {
+                        if (slot.ticket.attempt == std.math.maxInt(u32)) return error.Overflow;
+                        if (!self.options.tools.contains(slot.action) or (self.script != null and !self.options.tools.execute)) return error.Disabled;
+                    }
+                }
+                for (self.parallel) |*slot| {
+                    if (slot.stage == .done) continue;
+                    if (slot.stage == .tool) slot.ticket.attempt += 1;
+                    const call = self.parallelCall(slot.*);
+                    self.effects[count] = switch (slot.stage) {
+                        .hook => .{ .run_hook = call },
+                        .after => .{ .run_after = .{ .call = call, .value = slot.result.? } },
+                        .tool => .{ .invoke_tool = call },
+                        .done => unreachable,
+                    };
+                    count += 1;
+                }
+            },
+        }
+        self.restored = false;
+        return self.effects[0..count];
+    }
+
     pub fn step(self: *Thread, event: Event) ![]const Effect {
+        self.now_ms = event.now_ms;
+        if (event.data == .resume_pending) return self.resumePending();
+        const was_restored = self.restored;
+        const previous_phase = self.phase;
+        const previous_operation = self.operation;
+        defer if (was_restored and (self.phase != previous_phase or self.operation != previous_operation)) {
+            self.restored = false;
+        };
+        if (self.phase == .parallel and event.data != .input) {
+            return self.parallelStep(event) catch |err| switch (err) {
+                error.ImageLimit, error.JournalLimit, error.OutputLimit => {
+                    if (self.script == null or (event.data != .tool_result and event.data != .transformed)) return err;
+                    return self.abortParallelScript(err, if (event.data == .tool_result) event.data.tool_result.ticket else event.data.transformed.ticket);
+                },
+                else => return err,
+            };
+        }
         switch (event.data) {
+            .resume_pending => unreachable,
             .input => |input| {
                 for (self.receipts.items) |r| if (r.input.id == input.id) {
                     if (!std.mem.eql(u8, r.input.text, input.text)) return error.InputConflict;
                     return self.one(.{ .accepted = .{ .input = input.id, .turn = r.turn } });
                 };
-                if (self.phase == .resolving_edit) return error.Cancelling;
+                if (self.phase == .resolving_mutation) return error.Cancelling;
                 const start = self.phase == .idle;
                 const turn = if (start) try std.math.add(u64, self.turn, 1) else self.turn;
                 if (start and self.operation == std.math.maxInt(u64)) return error.Overflow;
@@ -151,7 +355,7 @@ pub const Thread = struct {
                 self.effects[0] = .{ .accepted = .{ .input = input.id, .turn = @fromBackingInt(turn) } };
                 if (!start) return self.effects[0..1];
                 self.effects[1] = self.request();
-                return &self.effects;
+                return self.effects[0..2];
             },
             .response => |r| {
                 if (self.phase != .model_request or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
@@ -164,38 +368,142 @@ pub const Thread = struct {
                 if (self.phase != .model_request or !std.meta.eql(self.ticket(), t)) return &.{};
                 return self.one(self.finish(.failed, "model stream interrupted"));
             },
+            .tools_changed => |tools| {
+                if (self.phase == .hook and (!tools.contains(self.currentAction()) or (self.script != null and !tools.execute))) {
+                    try self.reserveCompletion();
+                    self.options.tools = tools;
+                    const revoked = self.ticket();
+                    const n = self.one(self.complete(.{ .outcome = .failed, .rejection = .disabled })).len;
+                    std.mem.copyBackwards(Effect, self.effects[1 .. n + 1], self.effects[0..n]);
+                    self.effects[0] = .{ .cancel_operation = revoked };
+                    return self.effects[0 .. n + 1];
+                }
+                self.options.tools = tools;
+                return &.{};
+            },
+            .hook_resolved => |r| {
+                if (self.phase != .hook or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
+                if (r.decision == .pending) return &.{};
+                const action = self.currentAction();
+                try self.reserveCompletion();
+                if (r.decision == .allow and self.options.tools.contains(action)) {
+                    if (r.arguments) |args| {
+                        if (self.attempt >= 16) return error.RewriteLimit;
+                        const replacement = try self.rewritten(action, args);
+                        if (self.script) |script| {
+                            script.pending.?.action = replacement;
+                        } else {
+                            const actions = try self.batchArena().dupe(Action, self.actions);
+                            actions[self.next - 1] = replacement;
+                            self.actions = actions;
+                        }
+                        self.attempt += 1;
+                        return self.one(.{ .run_hook = self.invocation(replacement) });
+                    }
+                    return self.one(self.dispatch(action));
+                }
+                return self.one(self.complete(.{ .outcome = .failed, .rejection = switch (r.decision) {
+                    .deny => .denied,
+                    .failed => .hook_failed,
+                    .allow => .disabled,
+                    .pending => unreachable,
+                } }));
+            },
+            .transformed => |r| {
+                if (self.phase != .after or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
+                try self.reserveCompletion();
+                const text = r.text orelse "Result transformation failed";
+                if (text.len > @import("codemode.zig").max_output) return error.OutputLimit;
+                var actual = self.actual.?;
+                if (self.script) |script| {
+                    self.actual = null;
+                    defer self.freeResult(actual);
+                    script.settle(self.batchArena(), actual, text) catch |err| return self.one(self.scriptFailure(err));
+                    return self.one(self.advance());
+                }
+                const display = try self.gpa.dupe(u8, text);
+                self.actual = null;
+                self.gpa.free(actual.text);
+                actual.text = display;
+                return self.one(self.complete(actual));
+            },
             .tool_result => |r| {
-                if ((self.phase != .tool and self.phase != .resolving_edit) or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
-                try self.history.ensureUnusedCapacity(self.gpa, 1 + self.receipts.items.len - self.consumed);
-                var result = r.value;
-                result.text = try self.gpa.dupe(u8, result.text);
-                self.record(result);
-                if (self.phase == .resolving_edit) {
+                if ((self.phase != .tool and self.phase != .uncertain and self.phase != .resolving_mutation) or !std.meta.eql(self.ticket(), r.ticket)) return &.{};
+                try self.reserveCompletion();
+                if (self.phase == .resolving_mutation) {
+                    if (self.script) |script| {
+                        try script.settle(self.batchArena(), r.value, null);
+                        self.record(.{ .outcome = .cancelled });
+                    } else self.record(try self.copyResult(r.value));
                     self.cancelRemaining();
                     return self.one(self.finish(.cancelled, ""));
                 }
-                if (self.next < self.actions.len) return self.one(self.invoke());
-                return self.one(self.request());
+                if (self.options.after_tool_call) {
+                    self.actual = try self.copyResult(r.value);
+                    self.phase = .after;
+                    return self.one(self.resumeAfter().?);
+                }
+                if (self.script != null) {
+                    if (r.value.image != null and !self.options.image_input)
+                        return self.one(self.complete(.{ .outcome = .failed, .text = "ImageInputUnsupported" }));
+                    return self.one(self.complete(r.value));
+                }
+                return self.one(self.complete(try self.copyResult(r.value)));
             },
             .cancel => |id| {
-                if (self.phase == .idle or self.phase == .resolving_edit or id != self.ticket().turn) return &.{};
+                if (self.phase == .idle or self.phase == .resolving_mutation or id != self.ticket().turn) return &.{};
                 self.effects[0] = .{ .cancel_operation = self.ticket() };
-                if (self.phase == .tool) {
-                    if (self.actions[self.next - 1] == .edit) {
-                        self.phase = .resolving_edit;
+                if (self.phase == .after) {
+                    var value = self.actual.?;
+                    if (self.script) |script| {
+                        try script.settle(self.batchArena(), value, "");
+                        self.freeResult(value);
+                        self.record(.{ .outcome = .cancelled });
+                    } else {
+                        // Keep the real status, without exposing untransformed data.
+                        self.freeResult(value);
+                        value.text = "";
+                        value.image = null;
+                        self.record(value);
+                    }
+                    self.actual = null;
+                    self.cancelRemaining();
+                } else if (self.phase == .tool or self.phase == .uncertain or self.phase == .hook) {
+                    if (self.phase != .hook and self.currentAction().mayMutate()) {
+                        self.phase = .resolving_mutation;
                         return self.effects[0..1];
                     }
                     self.record(.{ .outcome = .cancelled });
                     self.cancelRemaining();
                 }
                 self.effects[1] = self.finish(.cancelled, "");
-                return &self.effects;
+                return self.effects[0..2];
             },
         }
     }
 
+    // Recheck attachments supplied by external hosts before copying any payload.
+    pub fn copyResult(self: *Thread, value: Result) !Result {
+        var result = value;
+        if (value.image) |supplied| {
+            if (!self.options.image_input) {
+                result = .{ .outcome = .failed, .text = "ImageInputUnsupported", .version = value.version };
+            } else {
+                const image = try model.Image.inspect(supplied.data) orelse return error.InvalidImage;
+                if (image.format != supplied.format or image.width != supplied.width or image.height != supplied.height)
+                    return error.InvalidImage;
+            }
+        }
+        result.text = try self.gpa.dupe(u8, result.text);
+        errdefer self.gpa.free(result.text);
+        if (result.image) |*image| image.data = try self.gpa.dupe(u8, image.data);
+        return result;
+    }
+
     fn record(self: *Thread, result: Result) void {
-        self.history.appendAssumeCapacity(.{ .result = .{ .id = self.ticket().operation, .value = result } });
+        const id = if (self.script) |script| script.parent.operation else self.ticket().operation;
+        self.history.appendAssumeCapacity(.{ .result = .{ .id = id, .value = result, .batch_end = self.next == self.actions.len } });
+        self.script = null;
     }
 
     fn cancelRemaining(self: *Thread) void {
@@ -209,14 +517,306 @@ pub const Thread = struct {
         const action = self.actions[self.next];
         self.next += 1;
         self.operation += 1;
-        self.phase = .tool;
+        self.attempt = 1;
         self.history.appendAssumeCapacity(.{ .call = .{ .id = self.ticket().operation, .action = action } });
         return action;
     }
 
-    fn invoke(self: *Thread) Effect {
-        const action = self.beginCall();
-        return .{ .invoke_tool = .{ .ticket = self.ticket(), .action = action } };
+    // A denied call may skip the rest of a disabled batch and immediately
+    // inject every input that arrived during the approval wait.
+    fn reserveCompletion(self: *Thread) !void {
+        const remaining = self.actions.len - self.next;
+        const queued = self.receipts.items.len - self.consumed;
+        try self.history.ensureUnusedCapacity(self.gpa, 1 + 2 * remaining + queued);
+    }
+
+    fn batchArena(self: *Thread) Allocator {
+        return self.batches.items[self.batches.items.len - 1].allocator();
+    }
+
+    /// Restoring an issued write exposes a reconciliation request, never a
+    /// second invocation. Pending hooks can be presented without running tools.
+    pub fn pending(self: *Thread) ?Invocation {
+        return switch (self.phase) {
+            .hook, .uncertain, .resolving_mutation => self.invocation(self.currentAction()),
+            else => null,
+        };
+    }
+
+    pub fn resumeAfter(self: *Thread) ?Effect {
+        if (self.phase != .after) return null;
+        return .{ .run_after = .{ .call = self.invocation(self.currentAction()), .value = self.actual.? } };
+    }
+
+    fn rewritten(self: *Thread, action: Action, args: []const u8) !Action {
+        if (args.len > model.Builder.max_arguments) return error.ResponseTooLarge;
+        const arena = self.batchArena();
+        if (action == .external) {
+            const ext = action.external;
+            if (std.mem.eql(u8, ext.name, "history.search")) return error.UnsupportedRewrite;
+            for (self.script.?.input.bindings) |binding| {
+                if (!std.mem.eql(u8, binding.name, ext.name)) continue;
+                try binding.validate(arena, args);
+                break;
+            } else try (@import("registry.zig").Binding{ .name = ext.name, .version = ext.version }).validate(arena, args);
+            var replacement = action;
+            replacement.external.arguments = try arena.dupe(u8, args);
+            return replacement;
+        }
+        return decodeAction(arena, .{ .name = @tagName(action), .arguments = args });
+    }
+
+    fn currentAction(self: *Thread) Action {
+        if (self.script) |script| return script.pending.?.action;
+        return self.actions[self.next - 1];
+    }
+
+    fn invocation(self: *Thread, action: Action) Invocation {
+        return .{ .ticket = self.ticket(), .action = action, .parent = if (self.script) |script| script.parent.operation else null };
+    }
+
+    fn lookupHistory(self: *Thread, arena: Allocator, action: Action) ![]const u8 {
+        const history = @import("history.zig");
+        // Exclude the requesting call itself, including its script source.
+        const messages = self.history.items[0 .. self.history.items.len - 1];
+        if (action == .read) return history.read(arena, messages, action.read.path);
+        const query = try std.json.parseFromSliceLeaky(struct { query: []const u8, offset: usize = 0, limit: usize = 10 }, arena, action.external.arguments, .{});
+        return history.search(arena, messages, query.query, query.offset, query.limit);
+    }
+
+    fn dispatch(self: *Thread, action: Action) Effect {
+        if ((action == .read and std.mem.startsWith(u8, action.read.path, "history://")) or
+            (action == .external and std.mem.eql(u8, action.external.name, "history.search")))
+        {
+            var scratch = std.heap.ArenaAllocator.init(self.gpa);
+            defer scratch.deinit();
+            const text = self.lookupHistory(scratch.allocator(), action) catch |err| {
+                const message = if (self.script != null) @errorName(err) else self.gpa.dupe(u8, @errorName(err)) catch "";
+                return self.complete(.{ .outcome = .failed, .text = message });
+            };
+            const content = if (self.script != null) text else self.gpa.dupe(u8, text) catch return self.scriptFailure(error.OutOfMemory);
+            return self.complete(.{ .outcome = .ok, .text = content });
+        }
+        if (action == .execute) {
+            self.script = Script.start(self.batchArena(), self.ticket(), self.options, action.execute.code, self.now_ms) catch |err| return self.scriptFailure(err);
+            return self.advance();
+        }
+        self.phase = .tool;
+        return .{ .invoke_tool = self.invocation(action) };
+    }
+
+    fn scriptFailure(self: *Thread, err: anyerror) Effect {
+        self.record(.{ .outcome = .failed, .rejection = .script_failed, .text = self.gpa.dupe(u8, @errorName(err)) catch "" });
+        return self.advance();
+    }
+
+    fn complete(self: *Thread, result: Result) Effect {
+        if (self.script) |script| {
+            script.settle(self.batchArena(), result, null) catch |err| return self.scriptFailure(err);
+        } else self.record(result);
+        return self.advance();
+    }
+
+    fn parallelCall(self: *Thread, slot: Slot) Invocation {
+        return .{ .ticket = slot.ticket, .action = slot.action, .parent = if (self.script) |script| script.parent.operation else null };
+    }
+
+    fn beginParallel(self: *Thread, slots: []Slot) Effect {
+        self.parallel = slots;
+        self.phase = .parallel;
+        for (slots, 0..) |*slot, i| {
+            self.operation += 1;
+            self.attempt = 1;
+            slot.ticket = self.ticket();
+            const call = self.parallelCall(slot.*);
+            const effect: Effect = if (self.options.before_tool_call) .{ .run_hook = call } else .{ .invoke_tool = call };
+            slot.stage = if (self.options.before_tool_call) .hook else .tool;
+            self.effects[i] = effect;
+        }
+        self.batch_count = slots.len;
+        return self.effects[0];
+    }
+
+    fn finishSlot(self: *Thread, slot: *Slot, value: Result, display: ?[]const u8) !void {
+        if (self.script) |script| {
+            try script.deliver(self.batchArena(), slot.pending.?, value, display);
+            slot.result = null;
+        } else {
+            var saved = value;
+            if (display) |text| saved.text = try self.batchArena().dupe(u8, text);
+            slot.result = saved;
+        }
+        slot.stage = .done;
+    }
+
+    fn saveSlotResult(self: *Thread, value: Result) !Result {
+        if (value.text.len > 1024 * 1024) return error.OutputLimit;
+        var result = value;
+        if (value.image) |image| {
+            if (!self.options.image_input) return .{ .outcome = .failed, .rejection = .disabled };
+            const checked = try model.Image.inspect(image.data) orelse return error.InvalidImage;
+            result.image = checked;
+            result.image.?.data = try self.batchArena().dupe(u8, image.data);
+        }
+        result.text = try self.batchArena().dupe(u8, value.text);
+        return result;
+    }
+
+    fn flushParallel(self: *Thread, cancelled: bool) ![]const Effect {
+        if (self.script == null) {
+            // Allocate all copies before appending the call/result pairs.
+            const base = self.history.items.len;
+            errdefer {
+                for (self.history.items[base..]) |msg| if (msg == .result) self.freeResult(msg.result.value);
+                self.history.items.len = base;
+            }
+            for (self.parallel, 0..) |slot, i| {
+                const result = try self.copyResult(slot.result orelse Result{ .outcome = .cancelled });
+                self.history.appendAssumeCapacity(.{ .call = .{ .id = slot.ticket.operation, .action = slot.action } });
+                self.history.appendAssumeCapacity(.{ .result = .{ .id = slot.ticket.operation, .value = result, .batch_end = i + 1 == self.parallel.len } });
+            }
+        } else if (cancelled) self.record(.{ .outcome = .cancelled });
+        self.parallel = &.{};
+        if (cancelled) {
+            self.cancelRemaining();
+            return self.one(self.finish(.cancelled, ""));
+        }
+        return self.one(self.advance());
+    }
+
+    // A resource failure is terminal for this script. Outstanding parallel
+    // work is read-only and can be revoked without mutation reconciliation.
+    fn abortParallelScript(self: *Thread, err: anyerror, completed: Ticket) []const Effect {
+        const slots = self.parallel;
+        self.parallel = &.{};
+        const n = self.one(self.scriptFailure(err)).len;
+        var revoked: [model.Builder.max_calls]Ticket = undefined;
+        var count: usize = 0;
+        for (slots) |slot| {
+            if (slot.stage == .done or std.meta.eql(completed, slot.ticket)) continue;
+            revoked[count] = slot.ticket;
+            count += 1;
+        }
+        std.mem.copyBackwards(Effect, self.effects[count..][0..n], self.effects[0..n]);
+        for (revoked[0..count], 0..) |ticket_id, i| self.effects[i] = .{ .cancel_operation = ticket_id };
+        return self.effects[0 .. count + n];
+    }
+
+    fn parallelStep(self: *Thread, event: Event) ![]const Effect {
+        const match = switch (event.data) {
+            .tool_result => |r| r.ticket,
+            .hook_resolved => |r| r.ticket,
+            .transformed => |r| r.ticket,
+            .cancel => |turn| blk: {
+                if (turn != self.ticket().turn) return &.{};
+                break :blk null;
+            },
+            .tools_changed => null,
+            else => return &.{},
+        };
+        try self.history.ensureUnusedCapacity(self.gpa, 2 * self.parallel.len + 2 * (self.actions.len - self.next) + (self.receipts.items.len - self.consumed));
+        var revoked: [max_effects]Ticket = undefined;
+        var count: usize = 0;
+        const cancelling = event.data == .cancel;
+        if (event.data == .tools_changed) self.options.tools = event.data.tools_changed;
+        for (self.parallel) |*slot| {
+            if (slot.stage == .done) continue;
+            if (match) |id| if (!std.meta.eql(id, slot.ticket)) continue;
+            switch (event.data) {
+                .cancel, .tools_changed => {
+                    if (!cancelling and (slot.stage != .hook or (self.options.tools.contains(slot.action) and (self.script == null or self.options.tools.execute)))) continue;
+                    revoked[count] = slot.ticket;
+                    count += 1;
+                    if (cancelling) {
+                        if (slot.stage == .after) slot.result.?.text = "";
+                        slot.stage = .done;
+                    } else try self.finishSlot(slot, .{ .outcome = .failed, .rejection = .disabled }, null);
+                },
+                .hook_resolved => |r| {
+                    if (slot.stage != .hook or r.decision == .pending) return &.{};
+                    if (r.decision == .allow and self.options.tools.contains(slot.action)) {
+                        if (r.arguments) |args| {
+                            if (slot.ticket.attempt >= 16) return error.RewriteLimit;
+                            const replacement = try self.rewritten(slot.action, args);
+                            if (!replacement.parallelSafe()) return error.UnsupportedRewrite;
+                            slot.action = replacement;
+                            if (slot.pending) |*pending_call| pending_call.action = replacement;
+                            slot.ticket.attempt += 1;
+                            return self.one(.{ .run_hook = self.parallelCall(slot.*) });
+                        }
+                        slot.stage = .tool;
+                        return self.one(.{ .invoke_tool = self.parallelCall(slot.*) });
+                    }
+                    try self.finishSlot(slot, .{ .outcome = .failed, .rejection = if (r.decision == .failed) .hook_failed else .denied }, null);
+                },
+                .tool_result => |r| {
+                    if (slot.stage != .tool) return &.{};
+                    const actual = try self.saveSlotResult(r.value);
+                    if (self.options.after_tool_call) {
+                        slot.stage = .after;
+                        slot.result = actual;
+                        return self.one(.{ .run_after = .{ .call = self.parallelCall(slot.*), .value = actual } });
+                    }
+                    try self.finishSlot(slot, actual, null);
+                },
+                .transformed => |r| {
+                    if (slot.stage != .after) return &.{};
+                    const display = r.text orelse "Result transformation failed";
+                    if (display.len > 65536) return error.OutputLimit;
+                    try self.finishSlot(slot, slot.result.?, display);
+                },
+                else => unreachable,
+            }
+        }
+        var n: usize = 0;
+        for (self.parallel) |slot| {
+            if (slot.stage != .done) break;
+        } else n = (try self.flushParallel(cancelling)).len;
+        if (count + n > self.effects.len) return error.BatchTooLarge;
+        if (count != 0) {
+            std.mem.copyBackwards(Effect, self.effects[count..][0..n], self.effects[0..n]);
+            for (revoked[0..count], 0..) |id, i| self.effects[i] = .{ .cancel_operation = id };
+        }
+        return self.effects[0 .. count + n];
+    }
+
+    fn advance(self: *Thread) Effect {
+        while (self.script != null or self.next < self.actions.len) {
+            const action = if (self.script) |script| child: {
+                if (!self.options.tools.execute) return self.scriptFailure(error.ScriptDisabled);
+                const progress = script.next(self.gpa, self.batchArena()) catch |err| return self.scriptFailure(err);
+                switch (progress) {
+                    .end => |result| {
+                        self.record(result);
+                        continue;
+                    },
+                    .batch => |children| {
+                        const slots = self.batchArena().alloc(Slot, children.len) catch |err| return self.scriptFailure(err);
+                        for (children, slots) |pending_call, *slot| {
+                            if (!self.options.tools.contains(pending_call.action)) return self.scriptFailure(error.ToolDisabled);
+                            slot.* = .{ .action = pending_call.action, .pending = pending_call, .stage = .hook, .ticket = undefined };
+                        }
+                        return self.beginParallel(slots);
+                    },
+                    .child => |child_action| {
+                        self.operation += 1;
+                        self.attempt = 1;
+                        break :child child_action;
+                    },
+                }
+            } else self.beginCall();
+            if (!self.options.tools.contains(action)) {
+                if (self.script != null) return self.complete(.{ .outcome = .failed, .rejection = .disabled });
+                self.record(.{ .outcome = .failed, .rejection = .disabled });
+                continue;
+            }
+            if (self.options.before_tool_call) {
+                self.phase = .hook;
+                return .{ .run_hook = self.invocation(action) };
+            }
+            return self.dispatch(action);
+        }
+        return self.request();
     }
 
     fn acceptResponse(self: *Thread, response: model.Response) ![]const Effect {
@@ -228,27 +828,58 @@ pub const Thread = struct {
                 call.name.len + call.arguments.len > remaining) return error.ResponseTooLarge;
             remaining -= call.name.len + call.arguments.len;
         }
-        _ = try std.math.add(u64, self.operation, response.calls.len + 1);
+        _ = try std.math.add(u64, self.operation, response.calls.len * (1 + @import("codemode.zig").max_calls) + 1);
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
         const alloc = arena.allocator();
         const actions = try alloc.alloc(Action, response.calls.len);
         for (response.calls, actions) |call, *action| {
-            const options: std.json.ParseOptions = .{ .allocate = .alloc_always };
-            if (std.mem.eql(u8, call.name, "read")) {
-                action.* = .{ .read = try std.json.parseFromSliceLeaky(Read, alloc, call.arguments, options) };
-            } else if (std.mem.eql(u8, call.name, "edit")) {
-                action.* = .{ .edit = try std.json.parseFromSliceLeaky(Edit, alloc, call.arguments, options) };
-            } else return error.UnsupportedTool;
+            action.* = try decodeAction(alloc, call);
         }
+        const concurrent = actions.len > 1 and for (actions) |action| {
+            if (!action.parallelSafe() or !self.options.tools.contains(action)) break false;
+        } else true;
+        const slots = try alloc.alloc(Slot, if (concurrent) actions.len else 0);
         const text = try alloc.dupe(u8, response.text);
         try self.history.ensureUnusedCapacity(self.gpa, actions.len * 2 + 1 + (self.receipts.items.len - self.consumed));
         try self.batches.append(self.gpa, arena);
         self.actions = actions;
         self.next = 0;
         if (text.len != 0) self.history.appendAssumeCapacity(.{ .assistant = text });
-        if (actions.len > 0) return self.one(self.invoke());
+        if (concurrent) {
+            for (slots, actions) |*slot, action| slot.* = .{ .ticket = undefined, .stage = .hook, .action = action };
+            self.next = actions.len;
+            return self.one(self.beginParallel(slots));
+        }
+        if (actions.len > 0) return self.one(self.advance());
         if (self.consumed < self.receipts.items.len) return self.one(self.request());
         return self.one(self.finish(.ok, text));
     }
 };
+
+pub fn decodeAction(alloc: Allocator, call: model.Call) !Action {
+    var action: Action = undefined;
+    const options: std.json.ParseOptions = .{ .allocate = .alloc_always };
+    inline for (@typeInfo(Action).@"union".field_names, @typeInfo(Action).@"union".field_types) |name, Args| {
+        if (comptime std.mem.eql(u8, name, "external")) continue;
+        if (std.mem.eql(u8, call.name, name)) {
+            const args = try std.json.parseFromSliceLeaky(Args, alloc, call.arguments, options);
+            action = @unionInit(Action, name, args);
+            break;
+        }
+    } else return error.UnsupportedTool;
+    switch (action) {
+        .external => unreachable,
+        .execute => |script| if (script.code.len > @import("codemode.zig").max_output) return error.ScriptLimit,
+        .shell => |cmd| try cmd.validate(),
+        inline else => |args| {
+            if (args.path.len == 0 or std.mem.findScalar(u8, args.path, 0) != null) return error.InvalidPath;
+            if (@TypeOf(args) == Read and (args.offset == 0 or args.limit == 0 or args.limit > 2000)) return error.InvalidRange;
+            if (@TypeOf(args) == Grep or @TypeOf(args) == Glob) {
+                if (args.limit == 0 or args.limit > 200 or args.pattern.len == 0 or args.pattern.len > 1024)
+                    return error.InvalidSearch;
+            }
+        },
+    }
+    return action;
+}

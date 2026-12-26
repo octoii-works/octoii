@@ -25,3 +25,10 @@ jobs:
       - run: zig build -Doptimize=ReleaseSafe
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: ./zig-out/bin/octoii --version
+      - uses: actions/setup-node@v4
+        if: runner.os == 'Linux'
+        with:
+          node-version: 24
+      - name: Run the Zig test binaries under WASI
+        if: runner.os == 'Linux'
+        run: zig build test -Dtarget=wasm32-wasi --summary all

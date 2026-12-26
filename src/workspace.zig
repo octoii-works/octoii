@@ -9,6 +9,8 @@ pub const File = struct {
 /// In-memory host with exact, case-sensitive path keys.
 pub const Workspace = struct {
     files: std.StringHashMapUnmanaged(File) = .empty,
+    image_preview: []const u8 = "",
+    search_page: []const u8 = "",
 
     pub fn deinit(self: *Workspace, gpa: Allocator) void {
         var it = self.files.iterator();
@@ -17,6 +19,8 @@ pub const Workspace = struct {
             gpa.free(entry.value_ptr.text);
         }
         self.files.deinit(gpa);
+        gpa.free(self.search_page);
+        gpa.free(self.image_preview);
         self.* = .{};
     }
 
@@ -40,6 +44,14 @@ pub const Workspace = struct {
     pub fn read(self: *const Workspace, path: []const u8) !File {
         if (path.len == 0) return error.InvalidPath;
         return self.files.get(path) orelse error.FileNotFound;
+    }
+
+    /// Compare and write in one host operation. No version is valid for
+    /// both creation and replacement.
+    pub fn write(self: *Workspace, gpa: Allocator, path: []const u8, version: u64, content: []const u8) !void {
+        const current = if (self.files.get(path)) |file| file.version else 0;
+        if (current != version) return error.VersionConflict;
+        try self.put(gpa, path, content);
     }
 
     pub fn edit(self: *Workspace, gpa: Allocator, path: []const u8, version: u64, old: []const u8, new: []const u8) !void {
@@ -128,4 +140,16 @@ fn exerciseFailures(gpa: Allocator) !void {
 
 test "allocation failures are atomic and leak free" {
     try testing.checkAllAllocationFailures(testing.allocator, exerciseFailures, .{});
+}
+
+test "conditional writes distinguish create, replace and stale versions" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try testing.expectError(error.VersionConflict, ws.write(gpa, "p", 1, "missing"));
+    try ws.write(gpa, "p", 0, "first");
+    try testing.expectError(error.VersionConflict, ws.write(gpa, "p", 0, "duplicate"));
+    try ws.write(gpa, "p", 1, "second");
+    try testing.expectError(error.VersionConflict, ws.write(gpa, "p", 1, "stale"));
+    try expectFile(&ws, "p", 2, "second");
 }

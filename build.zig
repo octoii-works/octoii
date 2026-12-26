@@ -1,12 +1,11 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    const qjs = b.dependency("quickjs_ng", .{});
     if (b.option(bool, "quickjs-probe", "Enable the Native and WASI QuickJS-ng prototype") orelse false) {
-        if (b.lazyDependency("quickjs_ng", .{})) |dep| {
-            const probe = b.step("probe", "Verify QuickJS-ng on Native and WASI (requires Node.js)");
-            addProbe(b, dep, b.graph.host, probe);
-            addProbe(b, dep, b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }), probe);
-        }
+        const probe = b.step("probe", "Verify QuickJS-ng on Native and WASI (requires Node.js)");
+        addProbe(b, qjs, b.graph.host, probe);
+        addProbe(b, qjs, b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }), probe);
     }
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
@@ -15,6 +14,19 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
+        const process = b.addTranslateC(.{
+            .root_source_file = b.path("src/host/process.h"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        core.addImport("process_c", process.createModule());
+        core.addCSourceFile(.{ .file = b.path("src/host/process.c") });
+    }
+    addImageCodec(b, core, target, optimize);
+    addQuickJS(b, qjs, target, core);
+    b.getInstallStep().dependOn(&b.addInstallFile(qjs.path("LICENSE"), "share/licenses/octoii/quickjs-ng.txt").step);
     const lib = b.addLibrary(.{
         .name = "octoii",
         .linkage = .static,
@@ -40,23 +52,100 @@ pub fn build(b: *std.Build) void {
     const tests = b.step("test", "Run library and CLI tests");
     for ([_]*std.Build.Module{ core, cli }) |module| {
         const unit = b.addTest(.{ .root_module = module });
-        tests.dependOn(&b.addRunArtifact(unit).step);
+        if (target.result.os.tag == .wasi) {
+            unit.stack_size = 4 * 1024 * 1024;
+            const wasi = b.addSystemCommand(&.{"node"});
+            wasi.addFileArg(b.path("probes/wasi.mjs"));
+            wasi.addArtifactArg(unit);
+            tests.dependOn(&wasi.step);
+        } else {
+            tests.dependOn(&b.addRunArtifact(unit).step);
+        }
     }
 }
 
 fn addProbe(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, step: *std.Build.Step) void {
     const wasi = target.result.os.tag == .wasi;
-    const header = b.addTranslateC(.{
-        .root_source_file = dep.path("quickjs.h"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-        .link_libc = true,
-    });
     const mod = b.createModule(.{
         .root_source_file = b.path("probes/quickjs.zig"),
         .target = target,
         .optimize = .ReleaseSafe,
         .strip = true,
+        .link_libc = true,
+    });
+    addQuickJS(b, dep, target, mod);
+    const exe = b.addExecutable(.{ .name = "quickjs-probe", .root_module = mod });
+    if (wasi) exe.stack_size = 2 * 1024 * 1024;
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg(b.path("probes/run.mjs"));
+    run.addArtifactArg(exe);
+    step.dependOn(&run.step);
+}
+
+fn addImageCodec(b: *std.Build, core: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
+    const header = b.addTranslateC(.{
+        .root_source_file = b.path("src/codec/image.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    core.addImport("image_c", header.createModule());
+    core.link_libc = true;
+    const webp = b.dependency("webp", .{});
+    b.getInstallStep().dependOn(&b.addInstallFile(webp.path("COPYING"), "share/licenses/octoii/libwebp.txt").step);
+    core.addIncludePath(webp.path("."));
+    core.addIncludePath(b.dependency("stb", .{}).path("."));
+    core.addIncludePath(b.dependency("resize", .{}).path("."));
+    core.addCSourceFile(.{ .file = b.path("src/codec/image.c"), .flags = &.{ "-std=c11", "-O2" } });
+    // Use portable C on every target, without CPU-specific object files.
+    const config = b.addWriteFiles();
+    _ = config.add("src/webp/config.h", "/* Portable decoder configuration. */\n");
+    core.addIncludePath(config.getDirectory());
+    core.addCSourceFiles(.{
+        .root = webp.path("src"),
+        .flags = &.{ "-std=c11", "-DHAVE_CONFIG_H", "-O2" },
+        .files = &.{
+            "dec/alpha_dec.c",
+            "dec/buffer_dec.c",
+            "dec/frame_dec.c",
+            "dec/idec_dec.c",
+            "dec/io_dec.c",
+            "dec/quant_dec.c",
+            "dec/tree_dec.c",
+            "dec/vp8_dec.c",
+            "dec/vp8l_dec.c",
+            "dec/webp_dec.c",
+            "dsp/alpha_processing.c",
+            "dsp/cpu.c",
+            "dsp/dec.c",
+            "dsp/dec_clip_tables.c",
+            "dsp/filters.c",
+            "dsp/lossless.c",
+            "dsp/rescaler.c",
+            "dsp/upsampling.c",
+            "dsp/yuv.c",
+            "utils/bit_reader_utils.c",
+            "utils/color_cache_utils.c",
+            "utils/filters_utils.c",
+            "utils/huffman_utils.c",
+            "utils/palette.c",
+            "utils/quant_levels_dec_utils.c",
+            "utils/rescaler_utils.c",
+            "utils/random_utils.c",
+            "utils/thread_utils.c",
+            "utils/utils.c",
+            "demux/demux.c",
+            "demux/anim_decode.c",
+        },
+    });
+}
+
+fn addQuickJS(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.ResolvedTarget, mod: *std.Build.Module) void {
+    const wasi = target.result.os.tag == .wasi;
+    const header = b.addTranslateC(.{
+        .root_source_file = dep.path("quickjs.h"),
+        .target = target,
+        .optimize = .ReleaseSafe,
         .link_libc = true,
     });
     mod.addImport("qjs", header.createModule());
@@ -71,10 +160,4 @@ fn addProbe(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resolve
         mod.linkSystemLibrary("wasi-emulated-process-clocks", .{});
         mod.linkSystemLibrary("wasi-emulated-signal", .{});
     }
-    const exe = b.addExecutable(.{ .name = "quickjs-probe", .root_module = mod });
-    if (wasi) exe.stack_size = 2 * 1024 * 1024;
-    const run = b.addSystemCommand(&.{"node"});
-    run.addFileArg(b.path("probes/run.mjs"));
-    run.addArtifactArg(exe);
-    step.dependOn(&run.step);
 }

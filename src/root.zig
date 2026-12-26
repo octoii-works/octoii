@@ -26,13 +26,36 @@ test "only the seven reserved names identify built-in tools" {
     try std.testing.expect(BuiltinTool.fromName("Read") == null);
 }
 
+pub const journal = @import("journal.zig");
+pub const instructions = @import("instructions.zig");
+pub const blobs = @import("blobs.zig");
+pub const preparation = @import("preparation.zig");
+pub const compaction = @import("compaction.zig");
+pub const history = @import("history.zig");
+pub const registry = @import("registry.zig");
+pub const context = @import("context.zig");
+pub const storage = @import("storage.zig");
+pub const codemode = @import("codemode.zig");
 pub const model = @import("model.zig");
 pub const thread = @import("thread.zig");
 pub const Thread = thread.Thread;
+pub const shell = @import("shell.zig");
 pub const memory = @import("memory.zig");
 
 test {
     _ = model;
+    _ = codemode;
+    _ = preparation;
+    _ = compaction;
+    _ = history;
+    _ = registry;
+    _ = context;
+    _ = journal;
+    _ = @import("recovery.zig");
+    _ = instructions;
+    _ = blobs;
+    _ = storage;
     _ = thread;
     _ = memory;
+    _ = shell;
 }

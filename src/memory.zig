@@ -1,23 +1,65 @@
-//! Deterministic host for in-memory read and conditional edit operations.
+//! Deterministic workspace host. Process execution is never implicit.
 const std = @import("std");
 const core = @import("thread.zig");
 const model = @import("model.zig");
 pub const Workspace = @import("workspace.zig").Workspace;
 const Allocator = std.mem.Allocator;
 
-/// The returned text borrows the workspace until the next successful write.
+/// Result text borrows the workspace until its next operation or deinit.
 pub fn execute(gpa: Allocator, ws: *Workspace, action: core.Action) error{OutOfMemory}!core.Result {
-    const file = switch (action) {
-        .read => |r| ws.read(r.path),
-        .edit => |e| blk: {
-            ws.edit(gpa, e.path, e.version, e.old, e.new) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .outcome = .failed, .text = @errorName(err) },
-            };
-            break :blk ws.read(e.path);
+    return apply(gpa, ws, action) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .outcome = .failed, .text = @errorName(err) },
+    };
+}
+
+fn apply(gpa: Allocator, ws: *Workspace, action: core.Action) !core.Result {
+    switch (action) {
+        .external, .execute => return error.UnsupportedTool,
+        .shell => return error.ProcessUnavailable,
+        inline .glob, .grep => |args, tag| {
+            const search = @import("search.zig");
+            const page = try search.query(gpa, ws, @unionInit(search.Query, @tagName(tag), args));
+            gpa.free(ws.search_page);
+            ws.search_page = page;
+            return .{ .outcome = .ok, .text = page };
         },
-    } catch |err| return .{ .outcome = .failed, .text = @errorName(err) };
-    return .{ .outcome = .ok, .text = file.text, .version = file.version };
+        .read => |r| {
+            if (r.offset == 0 or r.limit == 0 or r.limit > 2000) return error.InvalidRange;
+            const file = try ws.read(r.path);
+            const text = file.text;
+            if (try model.Image.inspectSource(text)) |image| {
+                if (r.offset != 1 or r.limit != 2000) return error.ImageRangeUnsupported;
+                return .{ .outcome = .ok, .image = try image.fit(gpa, &ws.image_preview), .version = file.version };
+            }
+            if (std.mem.findScalar(u8, text, 0) != null or !std.unicode.utf8ValidateSlice(text))
+                return error.UnsupportedBinary;
+            var start: usize = 0;
+            var line: usize = 1;
+            while (line < r.offset) : (line += 1) {
+                const nl = std.mem.findScalarPos(u8, text, start, '\n') orelse return error.InvalidRange;
+                start = nl + 1;
+            }
+            if (start == text.len and r.offset > 1) return error.InvalidRange;
+            var end = start;
+            while (end < text.len and line - r.offset < r.limit) : (line += 1) {
+                const next = if (std.mem.findScalarPos(u8, text, end, '\n')) |nl| nl + 1 else text.len;
+                if (next - start > 64 * 1024) break;
+                end = next;
+            }
+            if (end == start and end < text.len) return error.LineTooLong;
+            return .{ .outcome = .ok, .text = text[start..end], .version = file.version, .next_offset = if (end < text.len) line else null };
+        },
+        .write => |w| try ws.write(gpa, w.path, w.version, w.content),
+        .edit => |e| try ws.edit(gpa, e.path, e.version, e.old, e.new),
+    }
+    const path = switch (action) {
+        .write => |w| w.path,
+        .edit => |e| e.path,
+        else => unreachable,
+    };
+    const file = try ws.read(path);
+    return .{ .outcome = .ok, .text = if (file.text.len <= 64 * 1024) file.text else "Updated", .version = file.version };
 }
 
 const testing = std.testing;
@@ -184,4 +226,529 @@ test "fuzz fragmented edit arguments through stream and schema validation" {
             }
         }
     }.check, .{});
+}
+
+const write: model.Event = .{ .call = .{ .name = "write", .arguments =
+    \\{"path":"config","version":0,"content":"created"}
+} };
+
+fn decide(t: *core.Thread, ticket: core.Ticket, decision: core.Decision) ![]const core.Effect {
+    return t.step(.{ .now_ms = 3, .data = .{ .hook_resolved = .{ .ticket = ticket, .decision = decision } } });
+}
+
+test "pending approval is bound to one attempt and cannot be resolved by a tool result" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&t, 1, first, &.{ write, read, .completed }))[0].run_hook;
+    try testing.expectEqualStrings("created", hook.action.write.content);
+    try testing.expectEqual(0, (try decide(&t, hook.ticket, .pending)).len);
+    var wrong = hook.ticket;
+    wrong.attempt += 1;
+    try testing.expectEqual(0, (try decide(&t, wrong, .allow)).len);
+    try testing.expectEqual(0, (try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{
+        .ticket = hook.ticket,
+        .value = .{ .outcome = .ok },
+    } } })).len);
+    try testing.expectEqual(.waiting, t.status());
+    const granted = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
+    const value = try execute(gpa, &ws, granted.action);
+    try testing.expectEqual(.ok, value.outcome);
+    try testing.expectEqual(1, value.version.?);
+    const next = (try t.step(.{ .now_ms = 4, .data = .{ .tool_result = .{
+        .ticket = granted.ticket,
+        .value = value,
+    } } }))[0].run_hook;
+    try testing.expect(next.action == .read);
+    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
+    const request = (try decide(&t, next.ticket, .deny))[0].request_model;
+    try testing.expectEqual(.denied, request.messages[4].result.value.rejection.?);
+    try testing.expectEqualStrings("created", (try ws.read("config")).text);
+}
+
+test "approval cannot overwrite a file created during the wait" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&t, 1, first, &.{ write, .completed }))[0].run_hook;
+    try ws.put(gpa, "config", "concurrent");
+    const granted = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+    const value = try execute(gpa, &ws, granted.action);
+    try testing.expectEqual(.failed, value.outcome);
+    try testing.expectEqualStrings("VersionConflict", value.text);
+    try testing.expectEqualStrings("concurrent", (try ws.read("config")).text);
+}
+
+test "revocation closes pending and queued calls before steering is delivered" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&t, 1, first, &.{ edit, write, .completed }))[0].run_hook;
+    for (2..30) |i| {
+        _ = try t.send(2, .{ .id = @fromBackingInt(i), .text = "Steer" });
+    }
+    const effects = try t.step(.{ .now_ms = 3, .data = .{ .tools_changed = .{ .edit = false, .write = false } } });
+    try testing.expectEqual(hook.ticket, effects[0].cancel_operation);
+    const request = effects[1].request_model;
+    try testing.expect(!request.tools.edit and !request.tools.write);
+    try testing.expectEqual(33, request.messages.len);
+    for ([_]usize{ 2, 4 }) |i| try testing.expectEqual(.disabled, request.messages[i].result.value.rejection.?);
+    try testing.expectEqualStrings("Steer", request.messages[5].user.text);
+    try testing.expectEqual(0, (try decide(&t, hook.ticket, .allow)).len);
+}
+
+test "hook failure and cancellation never fall through to dispatch" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&t, 1, first, &.{ read, edit, .completed }))[0].run_hook;
+    const next = (try decide(&t, hook.ticket, .failed))[0].run_hook;
+    try testing.expectEqual(.hook_failed, t.history.items[2].result.value.rejection.?);
+    const effects = try t.cancel(4, first.turn);
+    try testing.expectEqual(next.ticket, effects[0].cancel_operation);
+    try testing.expectEqual(.cancelled, effects[1].finished.outcome);
+    try testing.expectEqual(.idle, t.status());
+    try testing.expectEqual(0, (try decide(&t, next.ticket, .allow)).len);
+}
+
+test "cancelling a dispatched write keeps the turn open until resolved" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const issued = (try deliver(&t, 1, first, &.{ write, .completed }))[0].invoke_tool;
+    try testing.expectEqual(issued.ticket, (try t.cancel(2, first.turn))[0].cancel_operation);
+    try testing.expectEqual(.waiting, t.status());
+    const effects = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{
+        .ticket = issued.ticket,
+        .value = .{ .outcome = .ok, .version = 1 },
+    } } });
+    try testing.expectEqual(.cancelled, effects[0].finished.outcome);
+    try testing.expectEqual(.ok, t.history.items[2].result.value.outcome);
+}
+
+test "read pages preserve line endings, version and continuation" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "p", "first\r\nsecond\nthird");
+    const page = try execute(gpa, &ws, .{ .read = .{ .path = "p", .limit = 2 } });
+    try testing.expectEqualStrings("first\r\nsecond\n", page.text);
+    try testing.expectEqual(3, page.next_offset.?);
+    const last = try execute(gpa, &ws, .{ .read = .{ .path = "p", .offset = @intCast(page.next_offset.?) } });
+    try testing.expectEqual(page.version, last.version);
+    try testing.expectEqualStrings("third", last.text);
+    try testing.expect(last.next_offset == null);
+}
+
+test "glob and grep respect the same admission pipeline as file tools" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "src/test.zig", "const answer = 42;");
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const events = [_]model.Event{
+        .{ .call = .{ .name = "glob", .arguments =
+        \\{"pattern":"**/*.zig"}
+        } },
+        .{ .call = .{ .name = "grep", .arguments =
+        \\{"pattern":"answer","include":"*.zig"}
+        } },
+        .completed,
+    };
+    var effects = try deliver(&t, 1, first, &events);
+    try testing.expectEqual(2, effects.len);
+    const tickets = [_]core.Ticket{ effects[1].run_hook.ticket, effects[0].run_hook.ticket };
+    for ([_][]const u8{ "answer = 42;", "src/test.zig" }, tickets) |expected, ticket| {
+        const call = (try decide(&t, ticket, .allow))[0].invoke_tool;
+        const result = try execute(gpa, &ws, call.action);
+        try testing.expectEqual(.ok, result.outcome);
+        try testing.expect(std.mem.find(u8, result.text, expected) != null);
+        effects = try t.step(.{ .now_ms = 4, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = result } } });
+    }
+    try testing.expectEqual(5, effects[0].request_model.messages.len);
+    try testing.expect(std.mem.find(u8, t.history.items[2].result.value.text, "answer") == null);
+}
+
+test "shell is opt-in and cancellation after dispatch needs reconciliation" {
+    const command: model.Event = .{ .call = .{ .name = "shell", .arguments =
+        \\{"command":"printf ok","timeoutMs":500}
+    } };
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const next = (try deliver(&t, 1, first, &.{ command, .completed }))[0].request_model;
+    try testing.expect(!next.tools.shell);
+    try testing.expectEqual(.disabled, next.messages[2].result.value.rejection.?);
+    var host = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = true, .tools = .{ .shell = true } });
+    defer host.deinit();
+    const enabled = (try host.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&host, 1, enabled, &.{ command, .completed }))[0].run_hook;
+    const call = (try decide(&host, hook.ticket, .allow))[0].invoke_tool;
+    try testing.expectEqual(500, call.action.shell.timeoutMs);
+    _ = try host.cancel(4, call.ticket.turn);
+    try testing.expectEqual(.waiting, host.status());
+}
+
+const gif = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff" ++
+    "\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+
+fn imageRoundTrip(gpa: Allocator) !void {
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "config", gif);
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const ticket = (try t.send(0, input))[1].request_model.ticket;
+    const hook = (try deliver(&t, 1, ticket, &.{ read, .completed }))[0].run_hook;
+    const invocation = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+    const value = try execute(gpa, &ws, invocation.action);
+    try testing.expectEqualStrings("image/gif", value.image.?.format.mimeType());
+    try testing.expectEqualStrings("", value.text);
+    const effects = try t.step(.{ .now_ms = 4, .data = .{ .tool_result = .{ .ticket = invocation.ticket, .value = value } } });
+    try ws.put(gpa, "config", "replacement");
+    const recorded = effects[0].request_model.messages[2].result;
+    try testing.expectEqual(invocation.ticket.operation, recorded.id);
+    try testing.expectEqual(1, recorded.value.version.?);
+    try testing.expectEqualSlices(u8, gif, recorded.value.image.?.data);
+}
+
+test "an approved read keeps its original image in the model request after overwrite" {
+    try testing.checkAllAllocationFailures(testing.allocator, imageRoundTrip, .{});
+}
+
+test "read distinguishes images from text, rejects binary and disallows image pagination" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "fake.png", "ordinary text");
+    try ws.put(gpa, "binary", "\x00\x01");
+    try ws.put(gpa, "picture", gif);
+    const plain = try execute(gpa, &ws, .{ .read = .{ .path = "fake.png" } });
+    try testing.expect(plain.image == null);
+    try testing.expectEqualStrings("ordinary text", plain.text);
+    const binary = try execute(gpa, &ws, .{ .read = .{ .path = "binary" } });
+    try testing.expectEqualStrings("UnsupportedBinary", binary.text);
+    const page = try execute(gpa, &ws, .{ .read = .{ .path = "picture", .limit = 1 } });
+    try testing.expectEqualStrings("ImageRangeUnsupported", page.text);
+}
+
+test "text-only models get a paired error instead of raw image bytes" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "config", gif);
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .image_input = false });
+    defer t.deinit();
+    const first = (try t.send(0, input))[1].request_model.ticket;
+    const call = (try deliver(&t, 1, first, &.{ read, .completed }))[0].invoke_tool;
+    const value = try execute(gpa, &ws, call.action);
+    const effects = try t.step(.{ .now_ms = 2, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = value } } });
+    const result = effects[0].request_model.messages[2].result.value;
+    try testing.expectEqual(.failed, result.outcome);
+    try testing.expectEqualStrings("ImageInputUnsupported", result.text);
+    try testing.expect(result.image == null);
+}
+
+test "read returns a bounded first-frame PNG for wide images" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    inline for (.{ "png", "jpg", "gif", "webp" }) |ext| {
+        const source = @embedFile("codec/fixtures/red." ++ ext);
+        try ws.put(gpa, "picture", source);
+        const original = try ws.read("picture");
+        const result = try execute(gpa, &ws, .{ .read = .{ .path = "picture" } });
+        try testing.expectEqual(.ok, result.outcome);
+        const img = result.image.?;
+        try testing.expectEqualStrings("image/png", img.format.mimeType());
+        try testing.expectEqual(1568, img.width);
+        try testing.expectEqual(49, img.height);
+        try testing.expectEqual(original.version, result.version.?);
+        try testing.expectEqualSlices(u8, source, (try ws.read("picture")).text);
+    }
+}
+
+fn bmpFixture(gpa: Allocator, width: u32, height: u32) ![]u8 {
+    const bytes = try gpa.alloc(u8, 54 + width * height * 3);
+    @memset(bytes, 0);
+    @memcpy(bytes[0..2], "BM");
+    std.mem.writeInt(u32, bytes[2..6], @intCast(bytes.len), .little);
+    bytes[10] = 54;
+    bytes[14] = 40;
+    std.mem.writeInt(u32, bytes[18..22], width, .little);
+    std.mem.writeInt(u32, bytes[22..26], height, .little);
+    bytes[26] = 1;
+    bytes[28] = 24;
+    return bytes;
+}
+
+test "read downsizes a BMP larger than the attachment byte limit" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    const bytes = try bmpFixture(gpa, 800, 2000);
+    defer gpa.free(bytes);
+    try ws.put(gpa, "large.bmp", bytes);
+    const result = try execute(gpa, &ws, .{ .read = .{ .path = "large.bmp" } });
+    try testing.expectEqual(.ok, result.outcome);
+    const img = result.image.?;
+    try testing.expectEqual(627, img.width);
+    try testing.expectEqual(1568, img.height);
+    try testing.expect(img.data.len <= model.Image.max_bytes);
+    try testing.expectEqualSlices(u8, bytes, (try ws.read("large.bmp")).text);
+}
+
+test "invalid oversized image does not destroy the last preview" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    const source = @embedFile("codec/fixtures/red.png");
+    try ws.put(gpa, "image", source);
+    const result = try execute(gpa, &ws, .{ .read = .{ .path = "image" } });
+    const stored = result.image.?.data.ptr;
+    try ws.put(gpa, "image", source[0..60] ++ source[source.len - 12 ..]);
+    const failure = try execute(gpa, &ws, .{ .read = .{ .path = "image" } });
+    try testing.expectEqual(.failed, failure.outcome);
+    try testing.expectEqualStrings("ImageResizeFailed", failure.text);
+    try testing.expect(stored == ws.image_preview.ptr);
+}
+
+test "byte-only overflow retries when the first PNG exceeds the output limit" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    const bytes = try bmpFixture(gpa, 1400, 1400);
+    defer gpa.free(bytes);
+    var prng = std.Random.DefaultPrng.init(7);
+    prng.random().bytes(bytes[54..]);
+    try ws.put(gpa, "noise.bmp", bytes);
+    const result = try execute(gpa, &ws, .{ .read = .{ .path = "noise.bmp" } });
+    try testing.expectEqual(.ok, result.outcome);
+    const img = result.image.?;
+    try testing.expectEqual(700, img.width);
+    try testing.expectEqual(700, img.height);
+    try testing.expect(img.data.len <= model.Image.max_bytes);
+}
+
+fn scriptCall(t: *core.Thread, code: []const u8) ![]const core.Effect {
+    const ticket = (try t.send(0, input))[1].request_model.ticket;
+    const args = try std.json.Stringify.valueAlloc(t.gpa, .{ .code = code }, .{});
+    defer t.gpa.free(args);
+    return deliver(t, 10, ticket, &.{ .{ .call = .{ .name = "execute", .arguments = args } }, .completed });
+}
+
+test "Code Mode admits every child, replays one write and pairs only its parent" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    var t = core.Thread.initWithOptions(gpa, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const code =
+        \\const path = String(Date.now()) + Math.random();
+        \\await tools.write({path, version:0, content:"once"});
+        \\const file = await tools.read({path});
+        \\return file.structuredContent.text;
+    ;
+    const parent = (try scriptCall(&t, code))[0].run_hook;
+    try testing.expect(parent.parent == null);
+    var effects = try decide(&t, parent.ticket, .allow);
+    for (0..2) |i| {
+        const hook = effects[0].run_hook;
+        try testing.expectEqual(parent.ticket.operation, hook.parent.?);
+        try testing.expect(if (i == 0) hook.action == .write else hook.action == .read);
+        try testing.expectEqual(0, (try decide(&t, hook.ticket, .pending)).len);
+        const call = (try decide(&t, hook.ticket, .allow))[0].invoke_tool;
+        const value = try execute(gpa, &ws, call.action);
+        try testing.expectEqual(.ok, value.outcome);
+        try testing.expectEqual(1, value.version.?);
+        effects = try t.step(.{ .now_ms = 100 + i, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = value } } });
+    }
+    const messages = effects[0].request_model.messages;
+    try testing.expectEqual(3, messages.len);
+    try testing.expectEqual(parent.ticket.operation, messages[2].result.id);
+    try testing.expectEqualStrings("\"once\"", messages[2].result.value.text);
+    try testing.expectEqual(1, ws.files.count());
+}
+
+test "script catches child denial without leaking it as a direct model call" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const parent = (try scriptCall(&t, "try { await tools.read({path:'a'}) } catch(e) {return e.message}"))[0].run_hook;
+    const child = (try decide(&t, parent.ticket, .allow))[0].run_hook;
+    const req = (try decide(&t, child.ticket, .deny))[0].request_model;
+    try testing.expectEqualStrings("\"denied\"", req.messages[2].result.value.text);
+    try testing.expectEqual(0, (try decide(&t, child.ticket, .allow)).len);
+}
+
+test "external registration is callable only through Code Mode" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .external = &.{"repo.lookup"} });
+    defer t.deinit();
+    const call = (try scriptCall(&t, "const r = await tools['repo.lookup']({q:3}); return r.structuredContent.text;"))[0].invoke_tool;
+    try testing.expectEqualStrings("repo.lookup", call.action.external.name);
+    try testing.expectEqualStrings("{\"q\":3}", call.action.external.arguments);
+    const req = (try t.step(.{ .now_ms = 100, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = .{ .outcome = .ok, .text = "found" } } } }))[0].request_model;
+    try testing.expectEqualStrings("\"found\"", req.messages[2].result.value.text);
+    const out = try deliver(&t, 101, req.ticket, &.{ .{ .call = .{ .name = "external", .arguments = "{}" } }, .completed });
+    try testing.expectEqual(.failed, out[0].finished.outcome);
+}
+
+test "cancel during a script mutation waits and cannot run the following child" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const call = (try scriptCall(&t, "await tools.write({path:'p',version:0,content:'once'});await tools.read({path:'p'});"))[0].invoke_tool;
+    try testing.expectEqual(1, (try t.cancel(20, call.ticket.turn)).len);
+    try testing.expectEqual(.waiting, t.status());
+    const out = try t.step(.{ .now_ms = 21, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = .{ .outcome = .ok } } } });
+    try testing.expectEqual(.cancelled, out[0].finished.outcome);
+    try testing.expectEqual(call.parent.?, t.history.items[2].result.id);
+    try testing.expectEqual(.idle, t.status());
+}
+
+test "scripts cannot dispatch recursively, hang, or abandon queued writes" {
+    for ([_][]const u8{ "await tools.execute({code:'return 0'})", "for(;;){}", "await new Promise(()=>{})", "tools.write({path:'a',version:0,content:'x'});return 1" }) |code| {
+        var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+        defer t.deinit();
+        const req = (try scriptCall(&t, code))[0].request_model;
+        try testing.expectEqual(.failed, req.messages[2].result.value.outcome);
+    }
+}
+
+test "immediate script completion after long approval wait includes all steering" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = true });
+    defer t.deinit();
+    const hook = (try scriptCall(&t, "return tools.search('read')"))[0].run_hook;
+    for (2..60) |i| _ = try t.send(i, .{ .id = @fromBackingInt(i), .text = "queued" });
+    const req = (try decide(&t, hook.ticket, .allow))[0].request_model;
+    try testing.expectEqual(61, req.messages.len);
+    try testing.expectEqualStrings("[\"read\"]", req.messages[2].result.value.text);
+}
+
+test "parallel scripted reads deliver in completion order and keep Promise.all order" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const batch = try scriptCall(&t,
+        \\const a=tools.read({path:"a"}),b=tools.read({path:"b"});
+        \\const first=await Promise.race([a,b]);
+        \\return [first.structuredContent.text,...(await Promise.all([a,b])).map(r=>r.structuredContent.text)]
+    );
+    try testing.expectEqual(2, batch.len);
+    const a = batch[0].invoke_tool.ticket;
+    const b = batch[1].invoke_tool.ticket;
+    const finished: core.Event = .{ .now_ms = 2, .data = .{ .tool_result = .{ .ticket = b, .value = .{ .outcome = .ok, .text = "B" } } } };
+    try testing.expectEqual(0, (try t.step(finished)).len);
+    try testing.expectEqual(0, (try t.step(finished)).len);
+    const out = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = a, .value = .{ .outcome = .ok, .text = "A" } } } });
+    try testing.expectEqualStrings("[\"B\",\"A\",\"B\"]", out[0].request_model.messages[2].result.value.text);
+}
+
+test "script images must be selected explicitly and keep their original bytes" {
+    const gpa = testing.allocator;
+    var ws: Workspace = .{};
+    defer ws.deinit(gpa);
+    try ws.put(gpa, "p", gif);
+    for ([_]bool{ true, false }) |select| {
+        var t = core.Thread.init(gpa, @fromBackingInt(11));
+        defer t.deinit();
+        const call = (try scriptCall(&t, if (select) "image((await tools.read({path:'p'})).structuredContent)" else "await tools.read({path:'p'})"))[0].invoke_tool;
+        const value = try execute(gpa, &ws, call.action);
+        const req = (try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = call.ticket, .value = value } } }))[0].request_model;
+        const result = req.messages[2].result.value;
+        try testing.expectEqual(.ok, result.outcome);
+        try testing.expectEqual(select, result.image != null);
+        if (select) try testing.expectEqualSlices(u8, gif, result.image.?.data);
+    }
+}
+
+test "external schemas validate before admission and preserve binding version" {
+    const opts: core.Options = .{ .bindings = &.{.{ .name = "sql.query", .version = 9, .input_schema =
+        \\{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}
+    }} };
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), opts);
+    defer t.deinit();
+    const bad = (try scriptCall(&t, "await tools['sql.query']({id:'bad'})"))[0].request_model;
+    try testing.expectEqual(.failed, bad.messages[2].result.value.outcome);
+    var second = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), opts);
+    defer second.deinit();
+    const call = (try scriptCall(&second, "await tools['sql.query']({id:tools.describe('sql.query').version})"))[0].invoke_tool;
+    try testing.expectEqual(9, call.action.external.version);
+    try testing.expectEqualStrings("{\"id\":9}", call.action.external.arguments);
+}
+
+test "history search and read stay inside the active Thread" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const response = (try scriptCall(&t,
+        \\const hits=await tools.history.search("typo");
+        \\const original=await tools.read({path:hits.structuredContent.items[0].uri});
+        \\return original.structuredContent.text
+    ))[0].request_model;
+    try testing.expectEqualStrings("\"Fix the typo\"", response.messages[2].result.value.text);
+}
+
+test "rewritten child arguments require fresh approval and replay the original request" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = true });
+    defer t.deinit();
+    const parent = (try scriptCall(&t, "return (await tools.read({path:'a'})).structuredContent.text"))[0].run_hook;
+    const original = (try decide(&t, parent.ticket, .allow))[0].run_hook;
+    var change: core.Event = .{ .now_ms = 11, .data = .{ .hook_resolved = .{ .ticket = original.ticket, .decision = .allow, .arguments = "{\"path\":\"\"}" } } };
+    try testing.expectError(error.InvalidPath, t.step(change));
+    change.data.hook_resolved.arguments = "{\"path\":\"b\"}";
+    const replacement = (try t.step(change))[0].run_hook;
+    try testing.expectEqualStrings("b", replacement.action.read.path);
+    try testing.expectEqual(0, (try decide(&t, original.ticket, .allow)).len);
+    const approved = (try decide(&t, replacement.ticket, .allow))[0].invoke_tool;
+    try testing.expectEqualStrings("b", approved.action.read.path);
+    const out = try t.step(.{ .now_ms = 12, .data = .{ .tool_result = .{ .ticket = approved.ticket, .value = .{ .outcome = .ok, .text = "B" } } } });
+    try testing.expectEqualStrings("\"B\"", out[0].request_model.messages[2].result.value.text);
+}
+
+test "parallel script image limit closes the parent and revokes remaining work" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const batch = try scriptCall(&t, "await Promise.all(['a','b','c','d'].map(path=>tools.read({path})))");
+    try testing.expectEqual(4, batch.len);
+    var tickets: [4]core.Ticket = undefined;
+    for (&tickets, batch) |*ticket, effect| ticket.* = effect.invoke_tool.ticket;
+    const img = (try model.Image.inspect(gif)).?;
+    for (tickets, 0..) |ticket, i| {
+        const out = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = ticket, .value = .{ .outcome = .ok, .image = img } } } });
+        if (i != 2) {
+            try testing.expectEqual(0, out.len);
+            continue;
+        }
+        try testing.expectEqual(2, out.len);
+        try testing.expectEqual(tickets[3], out[0].cancel_operation);
+        const messages = out[1].request_model.messages;
+        try testing.expectEqual(3, messages.len);
+        try testing.expectEqual(.failed, messages[2].result.value.outcome);
+        try testing.expectEqualStrings("ImageLimit", messages[2].result.value.text);
+    }
+}
+
+test "out of order direct results enter history in declaration order" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const req = (try t.send(0, input))[1].request_model;
+    const batch = try deliver(&t, 1, req.ticket, &.{
+        .{ .call = .{ .name = "read", .arguments = "{\"path\":\"a\"}" } },
+        .{ .call = .{ .name = "read", .arguments = "{\"path\":\"b\"}" } },
+        .completed,
+    });
+    const a = batch[0].invoke_tool.ticket;
+    const b = batch[1].invoke_tool.ticket;
+    try testing.expectEqual(0, (try t.step(.{ .now_ms = 2, .data = .{ .tool_result = .{ .ticket = b, .value = .{ .outcome = .ok, .text = "B" } } } })).len);
+    const out = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = a, .value = .{ .outcome = .ok, .text = "A" } } } });
+    const messages = out[0].request_model.messages;
+    try testing.expectEqualStrings("A", messages[2].result.value.text);
+    try testing.expectEqualStrings("B", messages[4].result.value.text);
+    try testing.expect(!messages[2].result.batch_end and messages[4].result.batch_end);
 }
