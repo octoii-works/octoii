@@ -12,14 +12,15 @@ pub const Script = struct {
     images: []const Image = &.{},
     pending: ?Pending = null,
     bytes: usize = 0,
+    cursor: u16 = 0,
 
     pub const Pending = struct { id: u32, action: core.Action, name: []const u8, args: []const u8 };
-    pub const Progress = union(enum) { child: core.Action, batch: []const Pending, end: core.Result };
+    pub const Progress = union(enum) { yielded, child: core.Action, batch: []const Pending, end: core.Result };
 
     fn register(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u8) !void {
         if (name.len == 0 or name.len > 128 or !std.unicode.utf8ValidateSlice(name) or
-            std.meta.stringToEnum(std.meta.Tag(core.Action), name) != null) return error.InvalidBinding;
-        for ([_][]const u8{ "search", "describe", "history", "history.search", "__proto__", "then" }) |reserved|
+            @import("root.zig").BuiltinTool.fromName(name) != null) return error.InvalidBinding;
+        for ([_][]const u8{ "external", "search", "describe", "history", "history.search", "__proto__", "then" }) |reserved|
             if (std.mem.eql(u8, name, reserved)) return error.InvalidBinding;
         for (names.items) |previous| if (std.mem.eql(u8, previous, name)) return error.InvalidBinding;
         try names.append(arena, try arena.dupe(u8, name));
@@ -41,8 +42,20 @@ pub const Script = struct {
             bytes += binding.input_schema.len + binding.description.len;
             if (bytes > 128 * 1024) return error.CatalogLimit;
         }
+        const specs = @import("tool_spec.zig");
+        var bindings: std.ArrayList(@import("registry.zig").Binding) = .empty;
+        try bindings.appendSlice(arena, options.bindings);
+        inline for (@typeInfo(core.Action).@"union".field_names, @typeInfo(core.Action).@"union".field_types) |name, Args| {
+            if (comptime !@hasField(core.ToolSet, name) or std.mem.eql(u8, name, "execute")) continue;
+            if (@field(options.tools, name)) try bindings.append(arena, .{
+                .name = name,
+                .version = 1,
+                .description = specs.description(name, true),
+                .input_schema = try std.json.Stringify.valueAlloc(arena, try specs.schema(arena, Args), .{}),
+            });
+        }
         const script = try arena.create(Script);
-        script.* = .{ .parent = parent, .input = .{ .code = code, .names = names.items, .bindings = options.bindings, .now = now, .seed = options.seed ^ @as(u32, @truncate(@backingInt(parent.operation))) } };
+        script.* = .{ .parent = parent, .input = .{ .code = code, .names = names.items, .bindings = bindings.items, .now = now, .seed = options.seed ^ @as(u32, @truncate(@backingInt(parent.operation))) } };
         return script;
     }
 
@@ -53,7 +66,7 @@ pub const Script = struct {
 
     pub fn deliver(self: *Script, arena: Allocator, call: Pending, result: core.Result, display: ?[]const u8) !void {
         if (result.text.len > js.max_output) return error.OutputLimit;
-        const reason: ?[]const u8 = if (result.rejection) |r| @tagName(r) else if (result.outcome != .ok)
+        const reason: ?[]const u8 = if (result.rejection == .invalid_arguments) result.text else if (result.rejection) |r| @tagName(r) else if (result.outcome != .ok)
             (if (result.text.len > 0) result.text else @tagName(result.outcome))
         else
             null;
@@ -79,6 +92,7 @@ pub const Script = struct {
             .version = result.version,
             .nextOffset = result.next_offset,
             .exitCode = result.exit_code,
+            .outputPath = result.output_path,
             .truncated = result.truncated,
         }, .{});
         if (encoded.len + self.bytes > 1024 * 1024) return error.JournalLimit;
@@ -95,12 +109,16 @@ pub const Script = struct {
         }
         for (self.input.names) |name| {
             if (!std.mem.eql(u8, name, call.name)) continue;
-            var action: core.Action = if (std.meta.stringToEnum(std.meta.Tag(core.Action), name) != null)
-                try core.decodeAction(arena, .{ .name = name, .arguments = args })
+            var action: core.Action = if (@import("root.zig").BuiltinTool.fromName(name) != null)
+                try core.admitCall(arena, .{ .name = name, .arguments = args })
             else
                 .{ .external = .{ .name = name, .arguments = args } };
+            if (action != .external) return .{ .id = call.id, .name = name, .args = args, .action = action };
             for (self.input.bindings) |b| if (std.mem.eql(u8, b.name, name)) {
-                try b.validate(arena, args);
+                b.validate(arena, args) catch |err| {
+                    action = try core.invalidCall(arena, .{ .name = name, .arguments = args }, err);
+                    break;
+                };
                 action.external.version = b.version;
                 action.external.parallel = b.parallel;
                 break;
@@ -141,11 +159,15 @@ pub const Script = struct {
         }
     }
 
-    pub fn next(self: *Script, gpa: Allocator, arena: Allocator) !Progress {
+    pub fn next(self: *Script, gpa: Allocator, arena: Allocator, suspended: bool, live: *?*js.Machine) !Progress {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        const step = try js.replay(scratch.allocator(), self.input, self.entries.items);
+        const step = try js.drive(gpa, scratch.allocator(), self.input, self.entries.items, self.cursor, suspended, live);
         switch (step) {
+            .yielded => |cursor| {
+                self.cursor = cursor;
+                return .yielded;
+            },
             .done, .failed => |text| return .{ .end = .{ .outcome = if (step == .done) .ok else .failed, .text = try gpa.dupe(u8, text) } },
             .image => |selection| {
                 if (selection.index >= self.images.len) return error.InvalidImage;

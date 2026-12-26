@@ -89,10 +89,30 @@ def scenario(exe, server, home, mode):
             os.close(master)
             os.close(slave)
         assert len(server.calls) == 2
+        if mode == "fork":
+            states = {p.parent.name: p.stat().st_mtime_ns
+                      for p in (conf / "threads").glob("*/*/state.cbor")}
+            parent_time = states.pop(first["threadId"])
+            child_time, = states.values()
+            assert child_time > parent_time, (child_time, parent_time)
     server.overflow = mode == "overflow"
     second = ask("-c", "continue")
     assert (first["threadId"] != second["threadId"]) == (mode == "fork")
     assert second["turnId"] == "t2"
+    if mode == "fork":
+        parent, = (conf / "threads").glob("*/" + first["threadId"])
+        child, = (conf / "threads").glob("*/" + second["threadId"])
+        # The long answer was stored in an overflow Blob. Check the actual
+        # files so a provider-side visibility filter cannot hide a full copy.
+        assert any((parent / "blobs").iterdir())
+        assert not any((child / "blobs").iterdir())
+        rows = [json.loads(line) for f in sorted((child / "history").glob("*.jsonl"))
+                for line in f.read_text().splitlines()]
+        inherited = [r for r in rows if r.get("source")]
+        assert len(inherited) == 1 and inherited[0]["message"]["user"]["text"] == "start"
+        assert all(r["type"] != "overflow" for r in rows)
+        assert b"remembered" in (child / "state.cbor").read_bytes()
+        assert b"long answer" not in (child / "state.cbor").read_bytes()
     if mode in ("measured-low", "continued"):
         assert [c["model"] for c in server.calls] == ["chat", "chat"]
         assert "long answer" in str(server.calls[-1])

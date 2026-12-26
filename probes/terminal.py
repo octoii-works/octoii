@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -24,7 +25,7 @@ class Endpoint(BaseHTTPRequestHandler):
         messages = body["input"]
         self.server.requests.append(messages)
         last = next(m["content"] for m in reversed(messages) if m["role"] == "user")
-        if last == "stream":
+        if last in ("stream", "final barrier"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -36,9 +37,20 @@ class Endpoint(BaseHTTPRequestHandler):
                 dict(type="response.output_text.delta", output_index=0, item_id="a",
                      content_index=0, delta="streaming now"),
             ]
+            if last == "final barrier":
+                final = dict(item, content=[dict(type="output_text", text="streaming now")])
+                frames.extend([
+                    dict(type="response.output_text.done", output_index=0, item_id="a",
+                         content_index=0, text="streaming now"),
+                    dict(type="response.output_item.done", output_index=0, item=final),
+                    dict(type="response.completed", response=dict(status="completed", output=[final])),
+                ])
             for frame in frames:
                 self.wfile.write(("data: " + json.dumps(frame) + "\n\n").encode())
             self.wfile.flush()
+            if last == "final barrier":
+                # Hold HTTP EOF after writing the complete SSE response.
+                self.server.pending.set()
             self.server.release.wait(timeout=15)
             return
         if last.startswith("hold"):
@@ -111,21 +123,46 @@ def run(exe, server, home):
                 expect(prompt)
                 assert [m["content"] for m in server.requests[-1] if m["role"]=="user"][-2:] == [
                     "hold guide", "adjust scope"]
+                server.release = Event()
+                server.pending = Event()
+                prior = len(server.requests)
+                send(b"final barrier\r")
+                assert server.pending.wait(8)
+                expect(b"streaming now")
+                send(b"last moment update\r")
+                expect(b"Guidance queued.")
+                server.release.set()
+                assert b"answer" in expect(prompt)
+                assert len(server.requests) == prior + 2
+                assert [m["content"] for m in server.requests[-1] if m["role"] == "user"][-2:] == [
+                    "final barrier", "last moment update"]
+                assert sum(m.get("content") == "last moment update" for m in server.requests[-1]) == 1
                 for i, key in enumerate([b"\x1b", b"\x03"]):
                     server.release = Event()
                     server.pending = Event()
                     send(f"hold {i}\r".encode())
                     assert server.pending.wait(8)
+                    send(f"unused guidance {i}\r".encode())
+                    expect(b"Guidance queued.")
                     send(b"draft\x03")
                     assert proc.poll() is None
                     send(key)
                     try:
-                        assert b"Cancelled." in expect(prompt, 4)
+                        notice = expect(prompt, 4)
+                        assert b"Cancelled." in notice and b"Unprocessed input" in notice, notice
+                        assert f"unused guidance {i}".encode() in notice, notice
                     finally:
                         server.release.set()
                 server.release = Event()
+                send(b"/unprocessed\r")
+                report = expect(prompt)
+                assert report.count(b"Unprocessed input") == 2 and b"adjust scope" not in report, report
+                assert all("unused guidance" not in json.dumps(req) for req in server.requests)
                 send(b"stream\r")
                 expect(b"streaming now")
+                for i in range(11):
+                    send(f"batch guidance {i}\r".encode())
+                    expect(b"Guidance queued.")
                 send(b"\x1b")
                 try:
                     assert b"Cancelled." in expect(prompt, 4)
@@ -134,6 +171,29 @@ def run(exe, server, home):
                 send(b"\x04")
                 assert proc.wait(timeout=5)==0
                 assert mode() == initial
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        with subprocess.Popen([exe,"-c"], cwd=home, stdin=slave, stdout=slave, stderr=slave, env=dict(HOME=home)) as proc:
+            try:
+                expect(prompt)
+                send(b"/unprocessed\r")
+                report = expect(prompt)
+                assert report.count(b"Unprocessed input") == 10, report
+                assert b"batch guidance 10" in report and b"batch guidance 0" not in report
+                cursor = re.search(rb"/unprocessed before (\d+)", report)[1]
+                send(b"/unprocessed before " + cursor + b"\r")
+                earlier = expect(prompt)
+                assert b"unused guidance 0" in earlier and b"unused guidance 1" in earlier, earlier
+                assert b"batch guidance 0" in earlier and earlier.count(b"Unprocessed input") == 3
+                send(b"/unprocessed " + cursor + b"\r")
+                single = expect(prompt)
+                assert single.count(b"Unprocessed input") == 1 and b"batch guidance 1" in single, single
+                send(b"next task\r")
+                assert b"answer" in expect(prompt)
+                assert "guidance" not in json.dumps(server.requests[-1])
+                send(b"/exit\r")
+                assert proc.wait(timeout=5) == 0
             finally:
                 if proc.poll() is None:
                     proc.kill()

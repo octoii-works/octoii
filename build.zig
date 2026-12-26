@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
         embed.dependOn(&b.addInstallArtifact(lib, .{}).step);
     }
 
-    const cli = b.createModule(.{
+    const cli = b.addModule("octoii_cli", .{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
@@ -85,9 +85,27 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run the Octoii CLI").dependOn(&run.step);
 
+    if (target.result.os.tag != .wasi) {
+        const registered = b.addExecutable(.{
+            .name = "octoii-registered",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("probes/registered.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "octoii", .module = core },
+                    .{ .name = "octoii_cli", .module = cli },
+                },
+            }),
+        });
+        b.step("registered-probe", "Build the registered provider example").dependOn(&b.addInstallArtifact(registered, .{}).step);
+    }
+
     const tests = b.step("test", "Run library and CLI tests");
-    for ([_]*std.Build.Module{ core, cli }) |module| {
-        const unit = b.addTest(.{ .root_module = module });
+    const test_bins = b.step("test-bins", "Install test executables for a separate target machine");
+    for ([_]*std.Build.Module{ core, cli }, [_][]const u8{ "octoii-test-core", "octoii-test-cli" }) |module, name| {
+        const unit = b.addTest(.{ .name = name, .root_module = module });
+        test_bins.dependOn(&b.addInstallArtifact(unit, .{}).step);
         if (target.result.os.tag == .wasi) {
             unit.stack_size = 4 * 1024 * 1024;
             const wasi = b.addSystemCommand(&.{"node"});
@@ -185,11 +203,14 @@ fn addQuickJS(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
         .link_libc = true,
     });
     mod.addImport("qjs", header.createModule());
+    const flags: []const []const u8 = &.{ "-std=c11", "-D_GNU_SOURCE", "-DQUICKJS_NG_BUILD", "-funsigned-char", "-O2" };
+    mod.addIncludePath(dep.path("."));
     mod.addCSourceFiles(.{
         .root = dep.path("."),
-        .files = &.{ "dtoa.c", "libregexp.c", "libunicode.c", "quickjs.c" },
-        .flags = &.{ "-std=c11", "-D_GNU_SOURCE", "-DQUICKJS_NG_BUILD", "-funsigned-char", "-O2" },
+        .files = &.{ "dtoa.c", "libregexp.c", "libunicode.c" },
+        .flags = flags,
     });
+    mod.addCSourceFile(.{ .file = b.path("src/host/quickjs_runtime.c"), .flags = flags });
     if (wasi) {
         mod.addCMacro("_WASI_EMULATED_PROCESS_CLOCKS", "1");
         mod.addCMacro("_WASI_EMULATED_SIGNAL", "1");

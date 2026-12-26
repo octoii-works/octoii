@@ -102,6 +102,14 @@ pub const Disk = struct {
         }
     }
 
+    pub fn inspectCheckpoint(gpa: Allocator, io: Io, dir: Dir, id: storage.ThreadId) ![]u8 {
+        const raw = try readFile(dir, io, gpa, "state.cbor", max_state);
+        defer gpa.free(raw);
+        const view = try Snapshot.decode(gpa, raw, id);
+        defer view.arena.deinit();
+        return gpa.dupe(u8, view.state.checkpoint);
+    }
+
     pub fn open(gpa: Allocator, io: Io, parent: Dir, id: storage.ThreadId) !Disk {
         const dir = try parent.openDir(io, ".", .{ .iterate = true });
         errdefer dir.close(io);
@@ -220,6 +228,10 @@ pub const Disk = struct {
         defer f.close(self.io);
         try f.writePositionalAll(self.io, bytes, 0);
         try self.hit(.state_written);
+        // Automatic Linux mtimes can share a clock tick across consecutive
+        // commits. Stamp the private file before publication so a fast fork
+        // sorts after its parent when the CLI resumes the latest Thread.
+        try f.setTimestamps(self.io, .{ .modify_timestamp = .{ .new = Io.Timestamp.now(self.io, .real) } });
         try f.sync(self.io);
         try self.hit(.state_synced);
         try self.checkWriter();

@@ -6,3 +6,7 @@ zig-pkg/
 *.swo
 .env
 .env.*
+
+__pycache__/
+
+.octoii/shell/

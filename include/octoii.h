@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 typedef struct octoii_thread octoii_thread;
-enum { OCTOII_ABI = 1, OCTOII_WIRE = 2 };
+enum { OCTOII_ABI = 1, OCTOII_WIRE = 6 };
 enum { OCTOII_JSON = 1, OCTOII_CBOR = 2 };
 enum { OCTOII_BATCH = 1, OCTOII_SNAPSHOT = 2 };
 enum { OCTOII_IDLE = 0, OCTOII_RUNNING = 1, OCTOII_WAITING = 2 };

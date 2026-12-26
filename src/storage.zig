@@ -188,6 +188,42 @@ pub const Ack = struct {
     duplicate: bool,
 };
 
+/// Storage operations are scoped to one serialized host connection. The host
+/// must drain old replies before reconnecting a restored Journal.
+pub const Request = struct {
+    thread: ThreadId,
+    operation: OperationId,
+    revision: u64,
+};
+pub const Head = struct {
+    revision: u64,
+    cursor: HistoryCursor,
+    digest: ?[32]u8,
+};
+pub const Effect = union(enum) {
+    load: struct { request: Request, target: union(enum) { head, page: u64 } },
+    commit: struct {
+        request: Request,
+        change: ChangeSet,
+        // The host persists referenced objects before moving the head.
+        attachments: *const @import("blobs.zig").Store,
+    },
+};
+pub const Event = union(enum) {
+    loaded: struct {
+        request: Request,
+        result: union(enum) { page: Loaded, head: Head, missing, expired, failed, corrupt },
+    },
+    committed: struct { request: Request, ack: Ack },
+    commit_failed: struct { request: Request, outcome: enum { unpublished, unknown } },
+
+    pub fn identity(self: Event) Request {
+        return switch (self) {
+            inline else => |reply| reply.request,
+        };
+    }
+};
+
 pub const Fault = enum { none, before_publish, lost_ack };
 pub const Resolution = enum { retry, published };
 
@@ -257,6 +293,27 @@ pub const Store = struct {
             .page_end = data.after,
             .jsonl = data.jsonl,
         };
+    }
+
+    /// Return the authoritative latest head, never a historical read.
+    pub fn headState(self: *const Store) !Head {
+        const rev = self.revision();
+        if (rev == 0) return .{ .revision = 0, .cursor = .{}, .digest = null };
+        const change = try self.entryAt(rev);
+        return .{ .revision = rev, .cursor = change.after, .digest = change.digest() };
+    }
+
+    pub fn pageAt(self: *const Store, seq: u64) !u64 {
+        if (seq == 0) return error.InvalidRange;
+        var low: u64 = 1;
+        var high = self.revision();
+        while (low < high) {
+            const mid = low + (high - low) / 2;
+            if ((try self.entryAt(mid)).after.seq < seq) low = mid + 1 else high = mid;
+        }
+        const entry = try self.entryAt(low);
+        if (entry.before.seq >= seq or entry.after.seq < seq) return error.NotFound;
+        return low;
     }
 
     fn checkBase(self: *const Store, c: ChangeSet) !void {

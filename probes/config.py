@@ -14,6 +14,8 @@ validator = Draft202012Validator(schema)
 provider = dict(protocol="responses", baseUrl="https://example.org/v1", contextWindow=8192)
 cases = [
     ({}, True),
+    *[(dict(shellLogRetentionDays=value), valid) for value, valid in
+      [(None, True), (1, True), (36500, True), (0, False), (36501, False), ("7", False)]],
     (dict(providers=dict(local=provider)), True),
     (dict(compaction=dict(threshold=100, keepTurns=0)), True),
     (dict(tools=dict(disabled=["shell", "execute"])), True),
@@ -40,6 +42,9 @@ with tempfile.TemporaryDirectory() as tmp:
         path = folder / ".octoii/config.json"
         for config, valid in cases:
             assert validator.is_valid(config) == valid, config
+            # The editor schema describes the union of the two layers.
+            if source == "project" and "shellLogRetentionDays" in config:
+                valid = False
             path.write_text(json.dumps(config))
             # Omit the primary model so valid configurations stop before transport.
             result = subprocess.run([root / "zig-out/bin/octoii", "-p", "--json", "test"],
@@ -53,4 +58,4 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert source + " config at " in event["text"], event
                 assert "secret" not in result.stdout + result.stderr, result
         path.unlink()
-print(f"Schema and native parser agree on {len(cases)} cases in both configuration layers")
+print(f"Checked {len(cases)} schema cases and both native configuration layers")

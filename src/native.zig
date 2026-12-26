@@ -45,16 +45,58 @@ pub const Workspace = struct {
         return .{ .text = bytes, .version = version(bytes) };
     }
 
-    pub fn read(self: Workspace, path: []const u8) !File {
+    fn openFile(self: Workspace, path: []const u8) !Io.File {
         try check(path);
         if (path[path.len - 1] == '/') return error.InvalidPath;
         const dir = try self.open(std.fs.path.dirnamePosix(path) orelse ".", false);
         defer dir.close(self.io);
         const leaf = std.fs.path.basenamePosix(path);
         if ((try dir.statFile(self.io, leaf, .{ .follow_symlinks = true })).kind != .file) return error.NotRegularFile;
-        const file = try dir.openFile(self.io, leaf, .{ .follow_symlinks = true, .allow_directory = false, .lock = .shared, .lock_nonblocking = true });
+        return dir.openFile(self.io, leaf, .{ .follow_symlinks = true, .allow_directory = false, .lock = .shared, .lock_nonblocking = true });
+    }
+
+    pub fn read(self: Workspace, path: []const u8) !File {
+        const file = try self.openFile(path);
         defer file.close(self.io);
         return self.snapshot(file);
+    }
+
+    fn largeFile(self: Workspace, file: Io.File, action: core.Action) !core.Result {
+        const before = try file.stat(self.io);
+        if (before.size > @import("shell_output.zig").default_file_limit) return error.FileTooLarge;
+        const buffer = try self.arena.alloc(u8, 1024 * 1024 + 1);
+        var reader = file.reader(self.io, buffer);
+        const r = &reader.interface;
+        const result: core.Result = switch (action) {
+            .grep => |args| .{ .outcome = .ok, .text = try search.streamFile(self.arena, r, args) },
+            .read => |args| blk: {
+                if (args.offset == 0 or args.limit == 0 or args.limit > 2000) return error.InvalidRange;
+                for (1..args.offset) |_| _ = r.discardDelimiterInclusive('\n') catch |err| switch (err) {
+                    error.EndOfStream => return error.InvalidRange,
+                    else => return err,
+                };
+                var text: std.ArrayList(u8) = .empty;
+                var lines: usize = 0;
+                while (lines < args.limit) : (lines += 1) {
+                    const line = r.peekDelimiterInclusive('\n') catch |err| switch (err) {
+                        error.EndOfStream => r.buffered(),
+                        error.StreamTooLong => return error.LineTooLong,
+                        else => return err,
+                    };
+                    if (line.len == 0 or text.items.len + line.len > 65536) break;
+                    try text.appendSlice(self.arena, line);
+                    r.toss(line.len);
+                }
+                const more = reader.logicalPos() < before.size;
+                if (lines == 0) return if (more) error.LineTooLong else error.InvalidRange;
+                if (!std.unicode.utf8ValidateSlice(text.items) or mem.findScalar(u8, text.items, 0) != null) return error.UnsupportedBinary;
+                break :blk .{ .outcome = .ok, .text = text.items, .next_offset = if (more) args.offset + lines else null };
+            },
+            else => unreachable,
+        };
+        const after = try file.stat(self.io);
+        if (before.size != after.size or before.mtime.nanoseconds != after.mtime.nanoseconds) return error.FileChanged;
+        return result;
     }
 
     fn walk(self: Workspace, dir: Io.Dir, prefix: []const u8, hidden: bool, index: *memory.Workspace, remaining: *usize, depth: usize) !void {
@@ -151,7 +193,10 @@ pub const Workspace = struct {
         var index: memory.Workspace = .{};
         switch (action) {
             .read => |args| {
-                const file = try self.read(args.path);
+                const handle = try self.openFile(args.path);
+                defer handle.close(self.io);
+                if ((try handle.stat(self.io)).size > max_bytes) return self.largeFile(handle, action);
+                const file = try self.snapshot(handle);
                 try index.files.put(self.arena, args.path, file);
                 return memory.execute(self.arena, &index, action);
             },
@@ -163,7 +208,9 @@ pub const Workspace = struct {
                     try self.walk(dir, if (mem.eql(u8, root, ".")) "" else root, args.hidden, &index, &budget, 0);
                 } else |err| switch (err) {
                     error.NotDir => {
-                        _ = try self.read(root);
+                        const handle = try self.openFile(root);
+                        defer handle.close(self.io);
+                        if (tag == .grep and (try handle.stat(self.io)).size > 8 * 1024 * 1024) return self.largeFile(handle, action);
                         try index.put(self.arena, root, "");
                     },
                     else => return err,
@@ -249,4 +296,32 @@ test "native paths use process access for absolute, parent and symlink targets" 
     try t.expect(mem.indexOf(u8, hits.text, absolute) != null);
     const glob = try ws.execute(.{ .glob = .{ .path = "../.octoii/skills/test", .pattern = "*.md" } });
     try t.expect(mem.indexOf(u8, glob.text, relative) != null);
+}
+
+test "large explicit log paths support bounded reads and grep beyond directory budgets" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var dir = t.tmpDir(.{});
+    defer dir.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const ws: Workspace = .{ .root = dir.dir, .io = t.io, .arena = scratch.allocator() };
+    const file = try dir.dir.createFile(t.io, "shell.out", .{});
+    defer file.close(t.io);
+    try file.writeStreamingAll(t.io, "needle one\nneedle two\n");
+    const block = try t.allocator.alloc(u8, 65536);
+    defer t.allocator.free(block);
+    @memset(block, 'a');
+    block[block.len - 1] = '\n';
+    for (0..321) |_| try file.writeStreamingAll(t.io, block);
+    try file.writeStreamingAll(t.io, "tail");
+    const matches = try ws.execute(.{ .grep = .{ .path = "shell.out", .pattern = "needle", .limit = 1 } });
+    try t.expect(std.mem.indexOf(u8, matches.text, "needle one") != null);
+    try t.expect(std.mem.indexOf(u8, matches.text, "\"nextOffset\":1") != null);
+    const penultimate = try ws.execute(.{ .read = .{ .path = "shell.out", .offset = 323 } });
+    try t.expectEqual(65536, penultimate.text.len);
+    try t.expectEqual(324, penultimate.next_offset.?);
+    const last = try ws.execute(.{ .read = .{ .path = "shell.out", .offset = 324 } });
+    try t.expectEqualStrings("tail", last.text);
+    try t.expect(last.next_offset == null);
 }

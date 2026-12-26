@@ -10,7 +10,7 @@ const stdin = Io.File.stdin;
 const stdout = Io.File.stdout;
 const native = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux;
 const limit = 1024 * 1024;
-const commands = [_][]const u8{ "/new", "/resume", "/fork", "/model", "/compact", "/context", "/login", "/reload", "/help", "/exit" };
+const commands = [_][]const u8{ "/new", "/resume", "/fork", "/model", "/compact", "/context", "/unprocessed", "/login", "/reload", "/help", "/exit" };
 const Raw = struct {
     saved: if (native) std.posix.termios else void,
     fn start(io: Io) !Raw {
@@ -73,6 +73,10 @@ pub const Editor = struct {
     reader: *Io.Reader,
     verbose: bool,
     exit_after_turn: bool = false,
+    model_change: ?struct {
+        context: *anyopaque,
+        select: *const fn (*anyopaque, *Session, []const u8) anyerror!bool,
+    } = null,
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     pasted: bool = false,
@@ -336,9 +340,7 @@ pub const Editor = struct {
 const Transport = struct {
     client: *std.http.Client,
     arena: Allocator,
-    binding: core.config.Provider,
-    token: ?[]const u8,
-    request: []const u8,
+    request: @import("transport.zig").Prepared,
     finished: Io.Event = .unset,
     report: *http.Report,
     mutex: Io.Mutex = .init,
@@ -359,7 +361,7 @@ const Transport = struct {
     }
     fn run(self: *Transport, summary: bool) anyerror!core.model.Response {
         defer self.finished.set(self.client.io);
-        return http.generate(self.client, self.arena, self.binding, self.token, self.request, if (summary) null else .{ .context = self, .text = delta }, self.report);
+        return self.request.send(self.client, self.arena, if (summary) null else .{ .context = self, .text = delta }, self.report);
     }
     fn render(self: *Transport, editor: *Editor) !void {
         var local: [256]u8 = undefined;
@@ -380,40 +382,65 @@ const Transport = struct {
     }
 };
 
+const ShellJob = struct {
+    finished: Io.Event = .unset,
+
+    fn run(self: *ShellJob, io: Io, arena: Allocator, dir: Io.Dir, env: *const std.process.Environ.Map, args: core.thread.Shell) !core.shell.Output {
+        defer self.finished.set(io);
+        return core.shell.runLogged(arena, io, .cwd(), env, args, .trusted, dir);
+    }
+};
+
 pub const Active = struct {
     editor: *Editor,
     session: *Session,
 
-    pub fn request(self: Active, client: *std.http.Client, arena: Allocator, binding: core.config.Provider, token: ?[]const u8, model_request: []const u8, summary: bool, report: *http.Report) !core.model.Response {
+    pub fn request(self: Active, client: *std.http.Client, arena: Allocator, model_request: @import("transport.zig").Prepared, summary: bool, report: *http.Report) !core.model.Response {
         const editor = self.editor;
         const io = editor.io;
         const raw = try Raw.start(io);
         defer raw.stop(io);
         defer stdout().writeStreamingAll(io, "\r\x1b[2K") catch {};
-        var job = Transport{ .client = client, .arena = arena, .binding = binding, .token = token, .request = model_request, .report = report };
+        var job = Transport{ .client = client, .arena = arena, .request = model_request, .report = report };
         var future = try io.concurrent(Transport.run, .{ &job, summary });
         defer _ = future.cancel(io) catch {};
         const label = if (summary) "Compacting | Esc cancels  " else "Working | Esc cancels  ";
-        try self.pump(label, &job, null);
+        try self.pump(label, &job, &job.finished, null);
         return future.await(io);
     }
 
-    pub fn wait(self: Active, due_ms: u64) !void {
+    pub fn shell(self: Active, arena: Allocator, dir: Io.Dir, env: *const std.process.Environ.Map, call: core.thread.Invocation) !core.shell.Output {
         const io = self.editor.io;
         const raw = try Raw.start(io);
         defer raw.stop(io);
         defer stdout().writeStreamingAll(io, "\r\x1b[2K") catch {};
-        try self.pump("Retrying | Esc cancels  ", null, due_ms);
+        var job = ShellJob{};
+        var future = try io.concurrent(ShellJob.run, .{ &job, io, arena, dir, env, call.action.shell });
+        defer _ = future.cancel(io) catch {};
+        self.pump("Shell | Esc cancels  ", null, &job.finished, null) catch |err| {
+            if (err != error.UserCancelled) return err;
+            _ = try self.session.step(.{ .now_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), .data = .{ .cancel = call.ticket.turn } });
+            return future.cancel(io);
+        };
+        return future.await(io);
     }
 
-    fn pump(self: Active, label: []const u8, job: ?*Transport, due: ?u64) !void {
+    pub fn wait(self: Active, due_ms: u64, comptime label: []const u8) !void {
+        const io = self.editor.io;
+        const raw = try Raw.start(io);
+        defer raw.stop(io);
+        defer stdout().writeStreamingAll(io, "\r\x1b[2K") catch {};
+        try self.pump(label ++ " | Esc cancels  ", null, null, due_ms);
+    }
+
+    fn pump(self: Active, label: []const u8, job: ?*Transport, finished: ?*Io.Event, due: ?u64) !void {
         const editor = self.editor;
         const io = editor.io;
         try editor.draw(label);
         var cols = columns();
         while (true) {
-            if (job) |worker| {
-                if (worker.finished.isSet()) break;
+            if (finished) |done| {
+                if (done.isSet()) break;
             } else if (Io.Timestamp.now(io, .real).toMilliseconds() >= due.?) break;
             if (!try ready(editor.reader, 25)) {
                 const resized = columns();
@@ -443,6 +470,10 @@ pub const Active = struct {
                     const line = try editor.take();
                     if (!line.pasted and std.mem.eql(u8, line.text, "/exit")) {
                         editor.exit_after_turn = true;
+                    } else if (!line.pasted and std.mem.startsWith(u8, line.text, "/model ") and editor.model_change != null and self.session.thread.phase != .idle) {
+                        const handler = editor.model_change.?;
+                        const accepted = try handler.select(handler.context, self.session, line.text[7..]);
+                        try stdout().writeStreamingAll(io, if (accepted) "\r\x1b[2KModel selected for the next request.\n" else "\r\x1b[2KModel unchanged. Check the model name and configuration.\n");
                     } else if (self.session.thread.phase == .idle or (!line.pasted and line.text[0] == '/')) {
                         try stdout().writeStreamingAll(io, "\r\x1b[2KWait for this operation to finish before entering commands.\n");
                     } else {

@@ -59,7 +59,17 @@
     }
     for (const name of names) tools[name] = (args = {}) => submit(name, args);
     const catalog = Object.freeze(names.slice());
-    tools.search = (query = "") => catalog.filter(name => name.includes(query)).slice(0, 32);
+    tools.search = (query = "") => {
+      const key = query.toLowerCase();
+      const matches = [];
+      for (const name of catalog) {
+        const description = bindings.find(v => v.name === name)?.description ?? "";
+        if (!name.toLowerCase().includes(key) && !description.toLowerCase().includes(key)) continue;
+        matches.push({ name, description });
+        if (matches.length === 32) break;
+      }
+      return matches;
+    };
     tools.describe = name => {
       const binding = bindings.find(v => v.name === name);
       if (binding) return { name, version: binding.version, description: binding.description,
@@ -106,10 +116,14 @@
         if (!call) throw new Error("Unexpected settlement");
         delete queue[data.id];
         delivered++;
-        if (data.error) call.reject(new Error(data.error));
-        else {
-          const { text, version, nextOffset, exitCode, truncated } = data;
-          let structuredContent = { text, version, nextOffset, exitCode, truncated };
+        if (data.error) {
+          const error = new Error(data.error);
+          if (data.outputPath) error.outputPath = data.outputPath;
+          if (data.exitCode != null) error.exitCode = data.exitCode;
+          call.reject(error);
+        } else {
+          const { text, version, nextOffset, exitCode, truncated, outputPath } = data;
+          let structuredContent = { text, version, nextOffset, exitCode, truncated, outputPath };
           if (data.image) {
             structuredContent = Object.freeze({ ...data.image, version });
             images.set(structuredContent, data.image.index);

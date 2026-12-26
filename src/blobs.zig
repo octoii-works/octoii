@@ -120,6 +120,19 @@ pub const Store = struct {
         return index;
     }
 
+    pub const Object = struct { ref: Ref, bytes: []const u8 };
+
+    /// Enumerate references in ID order while an asynchronous commit is
+    /// waiting. The bytes are borrowed until the next store mutation.
+    pub fn objectAt(self: *const Store, index: usize) !Object {
+        if (index >= self.refs.items.len) return error.NotFound;
+        const reference = self.refs.items[index];
+        if (reference.expired) return error.Expired;
+        const blob = self.blobs.get(reference.key) orelse return error.Corrupt;
+        if (!std.mem.eql(u8, &reference.key, &try digest(blob.bytes))) return error.Corrupt;
+        return .{ .ref = .{ .id = @fromBackingInt(index + 1), .digest = reference.key }, .bytes = blob.bytes };
+    }
+
     /// Acquire a protected view. Release it exactly once on this store.
     pub fn read(self: *Store, gpa: Allocator, ref: Ref) !Lease {
         const index = try self.lookup(ref);

@@ -23,8 +23,10 @@ class Endpoint(BaseHTTPRequestHandler):
         mode = self.server.mode
         headers = {}
         status = 200
-        if len(records) == 1 or mode == "unavailable":
-            if mode in ("restart", "cancel", "long", "quota"):
+        if len(records) == 1 or mode in ("unavailable", "failed-guide"):
+            if mode == "failed-guide" and len(records) > 1:
+                status = 401
+            elif mode in ("restart", "cancel", "long", "quota", "failed-guide"):
                 status = 429
                 headers["Retry-After"] = dict(long="90", cancel="4").get(mode, "1")
             elif mode == "disconnect":
@@ -65,7 +67,7 @@ def run(exe, server, home, mode):
     (folder/"config.json").write_text(json.dumps(dict(model="local/test",providers=dict(local=provider))))
     env = dict(HOME=home)
     task = ["task"]
-    if mode in ("restart", "cancel"):
+    if mode in ("restart", "cancel", "failed-guide"):
         master, slave = pty.openpty()
         try:
             with subprocess.Popen([exe,"task"],cwd=home,env=env,stdin=slave,stdout=slave,stderr=slave) as child:
@@ -88,11 +90,17 @@ def run(exe, server, home, mode):
             os.close(master)
             os.close(slave)
         task=["-c"]
+        if mode == "failed-guide":
+            task.append("unused secret guidance")
     response=subprocess.run([exe,"-p","--json",*task],cwd=home,env=env,input="",text=True,capture_output=True,timeout=10)
     result=json.loads(response.stdout.splitlines()[-1])
     errors=dict(unauthorized="AuthenticationFailed",quota="QuotaExceeded",long="RateLimited",
                 cancel="MissingTask",unavailable="TemporaryProviderFailure")
-    if mode in errors:
+    if mode == "failed-guide":
+        assert response.returncode == 2 and result["code"] == "AuthenticationFailed", response
+        assert result["unprocessed"] == ["2"] and "unused secret guidance" not in response.stdout
+        assert len(server.requests) == 2
+    elif mode in errors:
         assert response.returncode!=0 and result["code"]==errors[mode],response
         assert len(server.requests)==(3 if mode=="unavailable" else 1)
     else:
@@ -117,7 +125,7 @@ if __name__ == "__main__":
         thread=Thread(target=server.serve_forever)
         thread.start()
         try:
-            for mode in ("temporary","disconnect","restart","cancel","unavailable","long","quota","unauthorized"):
+            for mode in ("temporary","disconnect","restart","failed-guide","cancel","unavailable","long","quota","unauthorized"):
                 with TemporaryDirectory() as home:
                     run(binary,server,home,mode)
         finally:

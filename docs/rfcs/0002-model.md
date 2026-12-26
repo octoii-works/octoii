@@ -8,8 +8,8 @@ Thread 持有完整历史。内核采用 Responses 风格的 Item 和工具配�
 
 1. [Context](0005-context.md) 选择本轮指令、结构化摘要和最近历史。
 2. 根据目标模型的能力构造 Request，包含 model、instructions、items、tools 和 options。模型标识按第一个斜杠分为 provider 和模型名。能力包括窗口、最大输出、输入模态、推理和工具支持，允许显式覆盖目录值。
-3. 内置适配器编码请求并解析返回字节。宿主提供认证、传输和取消。首批优先 Responses 与 Chat Completions，另规划 Anthropic Messages 和 Gemini。Responses 默认 store=false，历史重建不依赖 previous_response_id。
-4. 宿主也可按稳定名称注册外部 Provider，直接接收 Request 并返回相同的流事件。无需模拟 HTTP。注册名冲突报错，不允许静默替换。恢复时缺少实现则等待重新绑定。
+3. 内置适配器编码请求并解析返回字节。宿主提供认证、传输和取消。首批优先 Responses 与 Chat Completions，另规划 Anthropic Messages 和 Gemini。模型请求统一采用无状态 Responses 语义。每次请求都从 Thread 构建完整的当前窗口，包括指令、必要的工具调用与结果以及适用的摘要。Responses 始终设置 store=false，不发送 previous_response_id 或 conversation。不得依赖服务端会话、连接复用或上次请求的缓存命中。
+4. 宿主也可按稳定名称注册外部 Provider，直接接收 Request 并返回相同的流事件。接收独立、完整的逻辑请求，无需模拟 HTTP。注册名冲突报错，不允许静默替换。恢复时缺少实现则等待重新绑定。
 
 ### 请求用途
 

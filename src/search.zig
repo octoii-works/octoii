@@ -269,3 +269,34 @@ test "fuzz glob and regex grammars" {
         }
     }.check, .{});
 }
+
+/// Search a single large file without keeping its contents in memory. The
+/// caller bounds file size and holds the shared lock through the final stat.
+pub fn streamFile(arena: Allocator, file: *std.Io.Reader, args: Grep) ![]const u8 {
+    if (args.limit == 0 or args.limit > 200) return error.InvalidLimit;
+    var budget: usize = 256 * 1024 * 1024;
+    const filter = try globPattern(arena, args.include);
+    const regex = try linePattern(arena, args);
+    var page: Page = .{ .hits = try arena.alloc(Hit, args.limit), .skip = args.offset };
+    var next: ?usize = null;
+    const name = std.fs.path.basenamePosix(args.path);
+    if ((args.hidden or name[0] != '.') and try filter.find(name, &budget) != null) {
+        var number: usize = 0;
+        while (try file.takeDelimiter('\n')) |data| {
+            number += 1;
+            const line = std.mem.trimEnd(u8, data, "\r");
+            if (!std.unicode.utf8ValidateSlice(line) or std.mem.findScalar(u8, line, 0) != null) return error.UnsupportedBinary;
+            const end = try regex.find(line, &budget) orelse continue;
+            const part = preview(line, end);
+            if (page.skip != 0) {
+                page.skip -= 1;
+                continue;
+            }
+            if (!page.append(.{ .path = args.path, .line = number, .text = try arena.dupe(u8, part), .truncated = line.len != part.len })) {
+                next = try std.math.add(usize, args.offset, page.count);
+                break;
+            }
+        }
+    }
+    return std.json.Stringify.valueAlloc(arena, .{ .matches = page.hits[0..page.count], .nextOffset = next }, .{ .emit_null_optional_fields = false });
+}

@@ -17,6 +17,10 @@ pub const Request = struct {
     binding: ?[32]u8 = null,
 };
 pub const Binding = struct {
+    pub fn validate(binding: Binding) !void {
+        if ((binding.generate == null) == (binding.events == null) or binding.name.len == 0 or binding.name.len > 128 or !std.unicode.utf8ValidateSlice(binding.name) or binding.version == 0 or std.meta.stringToEnum(Protocol, binding.name) != null) return error.InvalidBinding;
+    }
+
     name: []const u8,
     version: u32,
     context: ?*anyopaque = null,
@@ -41,7 +45,7 @@ pub fn externalWithUsage(gpa: Allocator, arena: Allocator, bindings: []const Bin
     if (bindings.len > 128) return error.TooManyBindings;
     var selected: ?Binding = null;
     for (bindings, 0..) |binding, i| {
-        if ((binding.generate == null) == (binding.events == null) or binding.name.len == 0 or binding.name.len > 128 or !std.unicode.utf8ValidateSlice(binding.name) or binding.version == 0 or std.meta.stringToEnum(Protocol, binding.name) != null) return error.InvalidBinding;
+        try binding.validate();
         for (bindings[0..i]) |previous| if (eq(u8, binding.name, previous.name)) return error.DuplicateBinding;
         if (eq(u8, name, binding.name)) selected = binding;
     }
@@ -85,41 +89,15 @@ pub fn externalWithUsage(gpa: Allocator, arena: Allocator, bindings: []const Bin
     return error.Interrupted;
 }
 
-fn schema(arena: Allocator, comptime Args: type) !V {
-    var properties: V = .{ .object = .empty };
-    var required: V = .{ .array = json.Array.init(arena) };
-    const info = @typeInfo(Args).@"struct";
-    inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
-        var spec: V = .{ .object = .empty };
-        const kind = if (T == []const u8) "string" else if (T == bool) "boolean" else "integer";
-        try spec.object.put(arena, "type", .{ .string = kind });
-        try properties.object.put(arena, name, spec);
-        if (attrs.defaultValue(T) == null) try required.array.append(.{ .string = name });
-    }
-    var result: V = .{ .object = .empty };
-    try result.object.put(arena, "type", .{ .string = "object" });
-    try result.object.put(arena, "properties", properties);
-    try result.object.put(arena, "required", required);
-    try result.object.put(arena, "additionalProperties", .{ .bool = false });
-    return result;
-}
+const specs = @import("tool_spec.zig");
 
 fn toolList(arena: Allocator, j: *json.Stringify, proto: Protocol, tools: core.ToolSet) !void {
-    const descriptions = [_][]const u8{
-        "Read a file and its version. Lines start at 1.",
-        "Write content using the read version, or 0 to create a file.",
-        "Replace exactly one occurrence of old with new using the read version.",
-        "Search text files by pattern.",
-        "Find paths matching a glob.",
-        "Run a shell command.",
-        "Run async JavaScript. Await tools.read({path}) and use structuredContent. Return explicit output.",
-    };
     try j.objectField("tools");
     try j.beginArray();
-    inline for (@typeInfo(core.Action).@"union".field_names, @typeInfo(core.Action).@"union".field_types, 0..) |name, Args, i| {
-        if (comptime eq(u8, name, "external")) continue;
+    inline for (@typeInfo(core.Action).@"union".field_names, @typeInfo(core.Action).@"union".field_types) |name, Args| {
+        if (comptime !@hasField(core.ToolSet, name)) continue;
         if (@field(tools, name)) {
-            const f = .{ .name = name, .description = descriptions[i], .parameters = try schema(arena, Args), .strict = false };
+            const f = .{ .name = name, .description = specs.description(name, false), .parameters = try specs.schema(arena, Args), .strict = false };
             if (proto == .responses) try j.write(.{ .type = "function", .name = f.name, .description = f.description, .parameters = f.parameters, .strict = false }) else try j.write(.{ .type = "function", .function = f });
         }
     }
@@ -131,9 +109,10 @@ fn writeCall(arena: Allocator, j: *json.Stringify, responses: bool, message: cor
     const id = try std.fmt.allocPrint(arena, "c{d}", .{@backingInt(call.id)});
     const args = switch (call.action) {
         .external => return error.InvalidTool,
+        .invalid => |bad| bad.arguments,
         inline else => |arg| try json.Stringify.valueAlloc(arena, arg, .{}),
     };
-    const name = @tagName(call.action);
+    const name = if (call.action == .invalid) call.action.invalid.name else @tagName(call.action);
     if (responses) try j.write(.{ .type = "function_call", .call_id = id, .name = name, .arguments = args }) else try j.write(.{ .role = "assistant", .tool_calls = .{.{ .id = id, .type = "function", .function = .{ .name = name, .arguments = args } }} });
 }
 
@@ -438,7 +417,11 @@ test "wire adapters preserve input blocks and declare only enabled tools" {
         const messages = try list(root, if (proto == .responses) "input" else "messages");
         try std.testing.expectEqual(2, (try list(messages[0], "content")).len);
         try std.testing.expectEqual(5, (try list(root, "tools")).len);
-        if (proto == .responses) try std.testing.expect(!(try field(root, "store")).bool);
+        if (proto == .responses) {
+            try std.testing.expect(!(try field(root, "store")).bool);
+            try std.testing.expect(!root.object.contains("previous_response_id"));
+            try std.testing.expect(!root.object.contains("conversation"));
+        }
     }
 }
 

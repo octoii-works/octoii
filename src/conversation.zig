@@ -7,44 +7,12 @@ const Allocator = std.mem.Allocator;
 const compact = core.compaction;
 const json = std.json;
 
-pub const Endpoint = struct {
-    binding: core.config.Provider,
-    model: []const u8,
-    token: ?[]const u8,
-    id: u64,
-
-    pub fn init(arena: Allocator, settings: core.config.Settings, name: []const u8, credentials: ?[]const u8) !Endpoint {
-        const target = try core.config.splitModel(name);
-        const binding = try settings.provider(arena, target.provider);
-        _ = std.meta.stringToEnum(core.provider.Protocol, binding.protocol) orelse return error.UnsupportedProtocol;
-        if (binding.contextWindow == null) return error.MissingLimit;
-        const token = if (credentials) |data| try http.auth(arena, data, target.provider, binding.baseUrl) else null;
-        const identity = try json.Stringify.valueAlloc(arena, .{ .target = name, .provider = binding }, .{});
-        return .{ .binding = binding, .model = target.model, .token = token, .id = std.hash.Wyhash.hash(0, identity) };
-    }
-
-    fn encode(self: Endpoint, arena: Allocator, request: core.provider.Request) ![]const u8 {
-        var projected = request;
-        projected.stream = self.binding.stream;
-        const protocol = std.meta.stringToEnum(core.provider.Protocol, self.binding.protocol) orelse return error.UnsupportedProtocol;
-        return core.provider.encode(arena, protocol, projected);
-    }
-
-    fn makeTarget(self: Endpoint, fixed: u64, threshold: u8, images: bool) compact.Target {
-        const b = self.binding;
-        return .{
-            .id = self.id,
-            .fixed = fixed,
-            .images = images and b.imageInput,
-            .count = count,
-            .limits = core.context.Limits.forWindow(b.contextWindow.?, threshold),
-        };
-    }
-};
+const transport = @import("transport.zig");
+pub const Endpoint = transport.Endpoint;
 
 // Estimate only unmeasured text and candidate windows at four UTF-8 bytes per token.
 // Count projected image tiles separately from their transport encoding.
-fn count(part: compact.Part) !u64 {
+pub fn count(part: compact.Part) !u64 {
     var buffer: [512]u8 = undefined;
     var counter = std.Io.Writer.Discarding.init(&buffer);
     var extra: u64 = 8;
@@ -78,15 +46,18 @@ pub const Host = struct {
     report: http.Report = .{},
     last_error: ?anyerror = null,
 
-    fn send(self: *Host, arena: Allocator, endpoint: Endpoint, request: []const u8, summary: bool) !core.model.Response {
+    fn send(self: *Host, arena: Allocator, request: transport.Prepared, summary: bool) !core.model.Response {
         if (self.session) |session| try session.journal.checkWriter();
         self.report = .{};
-        if (self.active) |ui| return ui.request(self.client, arena, endpoint.binding, endpoint.token, request, summary, &self.report);
-        return http.generate(self.client, arena, endpoint.binding, endpoint.token, request, if (summary) null else self.observer, &self.report);
+        if (self.active) |ui| return ui.request(self.client, arena, request, summary, &self.report);
+        return request.send(self.client, arena, if (summary) null else self.observer, &self.report);
     }
 
     pub fn config(self: *Host, arena: Allocator, tools: core.thread.ToolSet) !compact.Config {
-        const protocol = std.meta.stringToEnum(core.provider.Protocol, self.conversation.binding.protocol).?;
+        const protocol = switch (self.conversation.source) {
+            .network => |n| n.protocol,
+            .registered => core.provider.Protocol.responses,
+        };
         const base = try core.provider.encode(arena, protocol, .{ .model = self.conversation.model, .instructions = self.system, .messages = &.{}, .tools = tools, .reasoning = self.settings.reasoning });
         const threshold = self.settings.compaction.threshold;
         var target = self.conversation.makeTarget((base.len + 3) / 4 + 32, threshold, true);
@@ -114,7 +85,7 @@ pub const Host = struct {
             .instructions = compact.SummaryRequest.instructions,
             .messages = &.{.{ .user = .{ .id = @fromBackingInt(1), .text = text } }},
         });
-        const response = self.send(a, self.summary, body, true) catch |err| {
+        const response = self.send(a, body, true) catch |err| {
             try self.record(req.ticket, req.chunk, self.report.usage, self.report.classify(err));
             return err;
         };
@@ -139,6 +110,8 @@ pub const Host = struct {
     pub fn generate(self: *Host, arena: Allocator, session: *Session, effect: core.thread.Effect) !core.thread.Event {
         self.session = session;
         const t = &session.thread;
+        if (effect != .request_model or !std.mem.eql(u8, &effect.request_model.binding.provider_identity, &self.binding_id))
+            return error.BindingMismatch;
         const cfg = try self.config(arena, t.options.tools);
         var mode: core.context.Mode = .automatic;
         var request = effect;
@@ -153,8 +126,8 @@ pub const Host = struct {
                 .reasoning = self.settings.reasoning,
                 .tools = conversation.tools,
             });
-            try session.journal.bindRequest(t, conversation.ticket, body);
-            var response = self.send(arena, self.conversation, body, false) catch |err| {
+            try session.journal.bindRequest(t, conversation.ticket, body.fingerprintInput());
+            var response = self.send(arena, body, false) catch |err| {
                 if (err != error.ContextOverflow or mode == .overflow) {
                     self.last_error = err;
                     return .{ .now_ms = @intCast(std.Io.Timestamp.now(self.client.io, .real).toMilliseconds()), .data = .{ .model_failed = .{
@@ -166,7 +139,7 @@ pub const Host = struct {
                 }
                 try self.record(conversation.ticket, null, self.report.usage, .overflow);
                 mode = .overflow;
-                request = .{ .request_model = .{ .ticket = conversation.ticket, .messages = conversation.messages, .tools = conversation.tools } };
+                request = .{ .request_model = .{ .config_revision = t.retry.config_revision, .binding = core.thread.ModelBinding.from(t.options), .ticket = conversation.ticket, .messages = conversation.messages, .tools = conversation.tools } };
                 continue;
             };
             response.usage_basis = cfg.usageBasis();

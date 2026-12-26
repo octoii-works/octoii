@@ -15,7 +15,7 @@ pub fn execute(gpa: Allocator, ws: *Workspace, action: core.Action) error{OutOfM
 
 fn apply(gpa: Allocator, ws: *Workspace, action: core.Action) !core.Result {
     switch (action) {
-        .external, .execute => return error.UnsupportedTool,
+        .external, .execute, .invalid => return error.UnsupportedTool,
         .shell => return error.ProcessUnavailable,
         inline .glob, .grep => |args, tag| {
             const search = @import("search.zig");
@@ -168,11 +168,11 @@ test "cancelling an edit waits for its real outcome and skips the rest of the ba
     try testing.expectEqual(.cancelled, t.history.items[4].result.value.outcome);
 }
 
-test "an invalid batch never dispatches the preceding edit" {
+test "malformed argument JSON invalidates the whole response before any edit" {
     var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
     defer t.deinit();
     const first = (try t.send(0, input))[1].request_model.ticket;
-    const bad: model.Event = .{ .call = .{ .name = "read", .arguments = "{}" } };
+    const bad: model.Event = .{ .call = .{ .name = "read", .arguments = "{" } };
     const ended = try deliver(&t, 2, first, &.{ edit, bad, .completed });
     try testing.expectEqual(1, ended.len);
     try testing.expectEqual(.failed, ended[0].finished.outcome);
@@ -224,6 +224,7 @@ test "fuzz fragmented edit arguments through stream and schema validation" {
             });
             switch (effects[0]) {
                 .invoke_tool => |call| try testing.expect(call.action == .edit),
+                .request_model => |req| try testing.expectEqual(.invalid_arguments, req.messages[2].result.value.rejection.?),
                 .finished => |f| try testing.expectEqual(.failed, f.outcome),
                 else => return error.UnexpectedEffect,
             }
@@ -626,7 +627,7 @@ test "scripts cannot dispatch recursively, hang, or abandon queued writes" {
 test "immediate script completion after long hook delay includes all steering" {
     var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(2), .{ .before_tool_call = .all });
     defer t.deinit();
-    const hook = (try scriptCall(&t, "return tools.search('read')"))[0].run_hook;
+    const hook = (try scriptCall(&t, "return tools.search('read').filter(t => t.name === 'read' && t.description).map(t => t.name)"))[0].run_hook;
     for (2..60) |i| _ = try t.send(i, .{ .id = @fromBackingInt(i), .text = "queued" });
     const req = (try resolveHook(&t, hook.ticket, .proceed))[0].request_model;
     try testing.expectEqual(61, req.messages.len);
@@ -790,4 +791,368 @@ test "trailing provider events invalidate the complete response before tool disp
     const effects = try deliver(&thread, 2, ticket, &.{ write, .completed, .completed });
     try testing.expectEqual(1, effects.len);
     try testing.expectEqual(.failed, effects[0].finished.outcome);
+}
+
+test "Code Mode describes enabled tool parameters without exposing unavailable tools" {
+    var thread = core.Thread.init(testing.allocator, @fromBackingInt(93));
+    defer thread.deinit();
+    const request = (try scriptCall(&thread,
+        \\const read = tools.describe("read");
+        \\return [read.inputSchema.properties.limit.maximum,
+        \\  tools.describe("grep").inputSchema.properties.offset.minimum,
+        \\  tools.describe("shell"), tools.describe("execute"),
+        \\  read.description.includes("structuredContent")];
+    ))[0].request_model;
+    try testing.expectEqualStrings("[2000,0,null,null,true]", request.messages[2].result.value.text);
+}
+
+test "script receives the saved output path for both success and nonzero exit" {
+    for ([_]bool{ false, true }) |fails| {
+        var thread = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(11), .{ .tools = .{ .shell = true } });
+        defer thread.deinit();
+        const call = (try scriptCall(&thread,
+            \\try { return (await tools.shell({command:"fixture"})).structuredContent.outputPath }
+            \\catch(e) { return e.outputPath }
+        ))[0].invoke_tool;
+        const resolved = try thread.step(.{ .now_ms = 12, .data = .{ .tool_result = .{
+            .ticket = call.ticket,
+            .value = .{ .outcome = if (fails) .failed else .ok, .exit_code = if (fails) 1 else 0, .text = "tail", .truncated = true, .output_path = "/log" },
+        } } });
+        try testing.expectEqualStrings("\"/log\"", resolved[0].request_model.messages[2].result.value.text);
+    }
+}
+
+test "cancelling a pending result hook retains status without transferring the raw payload" {
+    for ([_]bool{ false, true }) |parallel| {
+        var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .after_tool_call = .all });
+        defer t.deinit();
+        const request = (try t.send(1, input))[1].request_model.ticket;
+        const calls = try deliver(&t, 2, request, if (parallel) &.{ read, read, .completed } else &.{ read, .completed });
+        const ticket = calls[0].invoke_tool.ticket;
+        const value: core.Result = .{
+            .outcome = .ok,
+            .version = 8,
+            .text = "raw",
+            .output_path = "/tmp/private.log",
+            .image = (try model.Image.inspect(@embedFile("codec/fixtures/red.png"))).?,
+        };
+        const hook = (try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = ticket, .value = value } } }))[0].run_after;
+        try testing.expectEqualStrings("raw", hook.value.text);
+        const effects = try t.cancel(4, ticket.turn);
+        try testing.expectEqual(.cancelled, effects[effects.len - 1].finished.outcome);
+        try testing.expectEqualDeep(core.Result{ .outcome = .ok, .version = 8 }, t.history.items[2].result.value);
+        try testing.expectEqual(0, (try t.step(.{ .now_ms = 5, .data = .{ .transformed = .{ .ticket = ticket, .text = "late" } } })).len);
+    }
+}
+
+test "parallel result publication can retry the same event after every allocation failure" {
+    for ([_]bool{ false, true }) |cancel| {
+        for (0..64) |offset| {
+            var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+            var t = core.Thread.initWithOptions(failing.allocator(), @fromBackingInt(1), .{ .after_tool_call = .all });
+            defer t.deinit();
+            const request = (try t.send(1, input))[1].request_model.ticket;
+            const calls = try deliver(&t, 2, request, &.{ read, read, .completed });
+            const a = calls[0].invoke_tool.ticket;
+            const b = calls[1].invoke_tool.ticket;
+            for ([_]core.Ticket{ b, a }) |ticket| {
+                const value: core.Result = .{ .outcome = .ok, .text = "original", .output_path = "/tmp/out" };
+                _ = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = ticket, .value = value } } });
+            }
+            _ = try t.step(.{ .now_ms = 4, .data = .{ .transformed = .{ .ticket = b, .text = "second" } } });
+            const event: core.Event = .{ .now_ms = 5, .data = if (cancel) .{ .cancel = a.turn } else .{ .transformed = .{ .ticket = a, .text = "first" } } };
+            failing.fail_index = failing.alloc_index + offset;
+            failing.resize_fail_index = failing.resize_index;
+            const effects = t.step(event) catch |err| retry: {
+                try testing.expectEqual(error.OutOfMemory, err);
+                try testing.expectEqual(4, t.now_ms);
+                try testing.expectEqual(.parallel, t.phase);
+                try testing.expectEqual(1, t.history.items.len);
+                try testing.expectEqual(.after, t.parallel[0].stage);
+                try testing.expectEqualStrings("original", t.parallel[0].result.?.text);
+                try testing.expectEqual(.done, t.parallel[1].stage);
+                failing.fail_index = std.math.maxInt(usize);
+                failing.resize_fail_index = std.math.maxInt(usize);
+                break :retry try t.step(event);
+            };
+            try testing.expectEqual(5, t.history.items.len);
+            try testing.expectEqualStrings(if (cancel) "" else "first", t.history.items[2].result.value.text);
+            try testing.expectEqualStrings("second", t.history.items[4].result.value.text);
+            if (cancel) {
+                try testing.expectEqual(a, effects[0].cancel_operation);
+                try testing.expectEqual(.cancelled, effects[1].finished.outcome);
+            } else try testing.expect(effects[0] == .request_model);
+            if (!failing.has_induced_failure) {
+                try testing.expect(offset >= 2);
+                break;
+            }
+        } else return error.FailureSweepIncomplete;
+    }
+}
+
+test "failed reconfiguration rolls back every parallel script settlement before retry" {
+    // Leave one glob hook pending so the test can inspect the replay journal
+    // before QuickJS consumes the settlements.
+    const code =
+        \\const calls = Array.from({length: 31}, (_,i) => tools.read({path:String(i)}));
+        \\calls.push(tools.glob({pattern:"*"}));
+        \\return (await Promise.allSettled(calls)).length;
+    ;
+    const patch: core.Configuration = .{ .tools = .{ .read = false } };
+    for (0..64) |offset| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var t = core.Thread.initWithOptions(failing.allocator(), @fromBackingInt(1), .{ .before_tool_call = .all });
+        defer t.deinit();
+        const parent = (try scriptCall(&t, code))[0].run_hook.ticket;
+        const children = try resolveHook(&t, parent, .proceed);
+        try testing.expectEqual(32, children.len);
+        const last = children[31].run_hook.ticket;
+        // Give settlements a fresh arena so earlier parsing allocations do
+        // not determine how many child allocator calls this test exercises.
+        try t.batches.append(t.gpa, std.heap.ArenaAllocator.init(t.gpa));
+        failing.fail_index = failing.alloc_index + offset;
+        failing.resize_fail_index = failing.resize_index;
+        const revoked = t.configure(6, patch) catch |err| retry: {
+            try testing.expectEqual(error.OutOfMemory, err);
+            try testing.expect(t.options.tools.read);
+            try testing.expectEqual(0, t.config_revision);
+            try testing.expectEqual(0, t.script.?.entries.items.len);
+            try testing.expectEqual(0, t.script.?.bytes);
+            for (t.parallel) |slot| try testing.expectEqual(.hook, slot.stage);
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            break :retry try t.configure(6, patch);
+        };
+        try testing.expectEqual(31, revoked.len);
+        try testing.expectEqual(31, t.script.?.entries.items.len);
+        for (t.script.?.entries.items, 0..) |entry, i| {
+            try testing.expectEqual(i, entry.id);
+            try testing.expectEqual(t.parallel[i].ticket, revoked[i].cancel_operation);
+        }
+        try testing.expectEqual(last, t.parallel[31].ticket);
+        try testing.expectEqual(.hook, t.parallel[31].stage);
+        if (!failing.has_induced_failure) {
+            try testing.expect(offset > 1);
+            break;
+        }
+    } else return error.FailureSweepIncomplete;
+}
+
+fn injectStep(t: *core.Thread, failing: *testing.FailingAllocator, offset: usize, event: core.Event) ![]const core.Effect {
+    const ticket = t.ticket();
+    const phase = t.phase;
+    const time = t.now_ms;
+    const history = t.history.items.len;
+    const batches = t.batches.items.len;
+    const script = t.script;
+    const entries = if (script) |s| s.entries.items.len else 0;
+    const pending = if (script) |s| s.pending else null;
+    failing.fail_index = failing.alloc_index + offset;
+    failing.resize_fail_index = failing.resize_index;
+    const effects = t.step(event) catch |err| {
+        try testing.expectEqual(error.OutOfMemory, err);
+        try testing.expectEqual(ticket, t.ticket());
+        try testing.expectEqual(phase, t.phase);
+        try testing.expectEqual(time, t.now_ms);
+        try testing.expectEqual(history, t.history.items.len);
+        try testing.expectEqual(batches, t.batches.items.len);
+        try testing.expectEqual(script, t.script);
+        if (script) |s| {
+            try testing.expectEqual(entries, s.entries.items.len);
+            try testing.expectEqualDeep(pending, s.pending);
+        }
+        if (phase == .after) try testing.expectEqualStrings("saved", t.resumeAfter().?.run_after.value.text);
+        if (phase == .model_request) try testing.expectEqual(null, t.context_state.measurement);
+        if (phase == .parallel) {
+            try testing.expectEqual(.done, t.parallel[0].stage);
+            try testing.expectEqual(.tool, t.parallel[1].stage);
+        }
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        return t.step(event);
+    };
+    try testing.expect(!failing.has_induced_failure);
+    return effects;
+}
+
+test "internal history and script replay roll back the entire model batch on allocation failure" {
+    const calls = [_]model.Call{
+        .{ .name = "read", .arguments =
+        \\{"path":"history://c1"}
+        },
+        .{ .name = "execute", .arguments =
+        \\{"code":"const hits=await tools.history.search('typo'); return (await tools.read({path:hits.structuredContent.items[0].uri})).structuredContent.text"}
+        },
+    };
+    for (0..256) |offset| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var t = core.Thread.init(failing.allocator(), @fromBackingInt(1));
+        defer t.deinit();
+        const ticket = (try t.send(1, input))[1].request_model.ticket;
+        const data: model.Response = .{ .calls = &calls, .usage_basis = 7, .usage = .{ .input = 32 } };
+        const effects = try injectStep(&t, &failing, offset, .{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = data } } });
+        try testing.expectEqual(1, effects.len);
+        const messages = effects[0].request_model.messages;
+        try testing.expectEqual(5, messages.len);
+        try testing.expectEqualStrings(input.text, messages[2].result.value.text);
+        try testing.expectEqualStrings("\"Fix the typo\"", messages[4].result.value.text);
+        try testing.expectEqual(1, t.batches.items.len);
+        try testing.expect(t.context_state.measurement != null);
+        if (!failing.has_induced_failure) break;
+    } else return error.FailureSweepIncomplete;
+}
+
+test "retrying a write receipt or result hook after replay allocation failure never reissues the write" {
+    for ([_]bool{ false, true }) |hook| {
+        for (0..256) |offset| {
+            var failing = testing.FailingAllocator.init(testing.allocator, .{});
+            var t = core.Thread.initWithOptions(failing.allocator(), @fromBackingInt(1), .{ .after_tool_call = if (hook) .mutations else .none });
+            defer t.deinit();
+            const issued = (try scriptCall(&t,
+                \\await tools.write({path:"config",content:"changed",version:0});
+                \\return (await tools.read({path:"config"})).structuredContent.text
+            ))[0].invoke_tool;
+            try testing.expect(issued.action == .write);
+            const receipt: core.Event = .{ .now_ms = 11, .data = .{ .tool_result = .{ .ticket = issued.ticket, .value = .{ .outcome = .ok, .version = 1, .text = "saved" } } } };
+            if (hook) _ = try t.step(receipt);
+            const event = if (hook) core.Event{ .now_ms = 12, .data = .{ .transformed = .{ .ticket = issued.ticket, .text = "confirmed" } } } else receipt;
+            const effects = try injectStep(&t, &failing, offset, event);
+            try testing.expectEqual(1, effects.len);
+            const next = effects[0].invoke_tool;
+            try testing.expect(next.action == .read);
+            try testing.expectEqual(1, t.script.?.entries.items.len);
+            try testing.expectEqual(0, (try t.step(receipt)).len);
+            if (!failing.has_induced_failure) break;
+        } else return error.FailureSweepIncomplete;
+    }
+}
+
+test "last parallel script receipt restores the previous delivery order on allocation failure" {
+    for (0..256) |offset| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{});
+        var t = core.Thread.init(failing.allocator(), @fromBackingInt(1));
+        defer t.deinit();
+        const batch = try scriptCall(&t,
+            \\const pair=await Promise.all([tools.read({path:"a"}),tools.read({path:"b"})]);
+            \\return pair.map(item=>item.structuredContent.text);
+        );
+        const a = batch[0].invoke_tool.ticket;
+        const b = batch[1].invoke_tool.ticket;
+        _ = try t.step(.{ .now_ms = 11, .data = .{ .tool_result = .{ .ticket = a, .value = .{ .outcome = .ok, .text = "a" } } } });
+        const effects = try injectStep(&t, &failing, offset, .{ .now_ms = 12, .data = .{ .tool_result = .{ .ticket = b, .value = .{ .outcome = .ok, .text = "b" } } } });
+        try testing.expectEqualStrings("[\"a\",\"b\"]", effects[0].request_model.messages[2].result.value.text);
+        if (!failing.has_induced_failure) break;
+    } else return error.FailureSweepIncomplete;
+}
+
+test "Code Mode yields a complete job slice before dispatch and keeps the live VM" {
+    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    defer t.deinit();
+    const effects = try scriptCall(&t,
+        \\const a=tools.read({path:"a"});
+        \\for (let i=0;i<270;i++) await 0;
+        \\return (await Promise.all([a,tools.read({path:"b"})])).length;
+    );
+    try testing.expectEqual(1, effects.len);
+    const first = effects[0].schedule_timer;
+    try testing.expectEqual(128, first.jobs);
+    const machine = t.machine.?;
+    const second = (try t.step(.{ .now_ms = 11, .data = .{ .timer_fired = first } }))[0].schedule_timer;
+    try testing.expectEqual(256, second.jobs);
+    try testing.expectEqual(machine, t.machine.?);
+    try testing.expectEqual(0, (try t.step(.{ .now_ms = 12, .data = .{ .timer_fired = first } })).len);
+    try testing.expectEqual(256, machine.jobs);
+    const calls = try t.step(.{ .now_ms = 13, .data = .{ .timer_fired = second } });
+    try testing.expectEqual(2, calls.len);
+    try testing.expectEqualStrings("a", calls[0].invoke_tool.action.read.path);
+    try testing.expectEqualStrings("b", calls[1].invoke_tool.action.read.path);
+    try testing.expect(t.machine == null);
+    const left = calls[0].invoke_tool.ticket;
+    const right = calls[1].invoke_tool.ticket;
+    for ([_]core.Ticket{ right, left }) |ticket| {
+        _ = try t.step(.{ .now_ms = 14, .data = .{ .tool_result = .{ .ticket = ticket, .value = .{ .outcome = .ok } } } });
+    }
+    try testing.expectEqualStrings("2", t.history.items[2].result.value.text);
+}
+
+test "timer cancellation and total job exhaustion release the engine without dispatch" {
+    for ([_]bool{ false, true }) |cancel| {
+        var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+        defer t.deinit();
+        var effect = (try scriptCall(&t, "const x=tools.write({path:'x',content:'later',version:0}); while(true) await 1"))[0];
+        const first = effect.schedule_timer;
+        if (cancel) {
+            const cancelled = try t.cancel(11, first.ticket.turn);
+            try testing.expectEqual(first.ticket, cancelled[0].cancel_operation);
+            try testing.expectEqual(.cancelled, cancelled[1].finished.outcome);
+        } else {
+            for (1..8) |slice| {
+                try testing.expectEqual(128 * slice, effect.schedule_timer.jobs);
+                effect = (try t.step(.{ .now_ms = 10 + slice, .data = .{ .timer_fired = effect.schedule_timer } }))[0];
+            }
+            try testing.expectEqualStrings("JobLimit", effect.request_model.messages[2].result.value.text);
+        }
+        try testing.expect(t.machine == null);
+        try testing.expectEqual(0, (try t.step(.{ .now_ms = 20, .data = .{ .timer_fired = first } })).len);
+    }
+}
+
+test "schema-invalid calls retain identity while valid siblings alone enter hooks" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .before_tool_call = .all, .after_tool_call = .all });
+    defer t.deinit();
+    const ticket = (try t.send(1, input))[1].request_model.ticket;
+    const bad: model.Event = .{ .call = .{ .name = "write", .arguments = "{\"path\":\"config\",\"content\":\"discard\",\"version\":\"0\"}" } };
+    const batch = try deliver(&t, 2, ticket, &.{ bad, read, bad, .completed });
+    try testing.expectEqual(1, batch.len);
+    const hook = batch[0].run_hook;
+    try testing.expect(hook.action == .read);
+    const request = (try resolveHook(&t, hook.ticket, .skip))[0].request_model;
+    try testing.expectEqual(7, request.messages.len);
+    for ([_]usize{ 1, 5 }) |i| {
+        const call = request.messages[i].call;
+        const failed = request.messages[i + 1].result;
+        try testing.expectEqual(call.id, failed.id);
+        try testing.expectEqualStrings("write", call.action.invalid.name);
+        try testing.expectEqualStrings(bad.call.arguments, call.action.invalid.arguments);
+        try testing.expectEqual(.invalid_arguments, failed.value.rejection.?);
+        try testing.expect(std.mem.find(u8, failed.value.text, "ExpectedInteger") != null);
+        try testing.expectEqual(i == 5, failed.batch_end);
+    }
+    try testing.expect(request.messages[1].call.id != request.messages[5].call.id);
+    try testing.expectEqual(.skipped, request.messages[4].result.value.rejection.?);
+    const corrected = (try deliver(&t, 4, request.ticket, &.{ write, .completed }))[0].run_hook;
+    try testing.expect(corrected.action == .write);
+}
+
+test "flat schemas reject coercion but allow many JSON escapes in a single value" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const content: [200]u8 = @splat('\n');
+    const many = try std.json.Stringify.valueAlloc(a, core.Write{ .path = "file", .version = 0, .content = &content }, .{});
+    const action = try core.admitCall(a, .{ .name = "write", .arguments = many });
+    try testing.expectEqual(200, action.write.content.len);
+    for ([_][]const u8{ "{}", "[]", "null", "{\"path\":[97]}", "{\"path\":\"x\",\"limit\":0}", "{\"path\":\"x\",\"offset\":\"1\"}", "{\"path\":\"x\",\"extra\":true}" }) |args| {
+        const rejected = try core.admitCall(a, .{ .name = "read", .arguments = args });
+        try testing.expect(rejected == .invalid);
+    }
+    try testing.expectError(error.InvalidArguments, core.admitCall(a, .{ .name = "read", .arguments = "{\"path\":" }));
+}
+
+test "scripts catch invalid built-in and external arguments and can correct a call" {
+    var t = core.Thread.initWithOptions(testing.allocator, @fromBackingInt(1), .{ .bindings = &.{.{ .name = "fixture", .version = 1, .input_schema =
+        \\{"type":"object","required":["id"],"properties":{"id":{"type":"integer"}}}
+    }} });
+    defer t.deinit();
+    const issued = (try scriptCall(&t,
+        \\for (const f of [()=>tools.read({}),()=>tools.fixture({id:"wrong"})]) {
+        \\  try {await f();throw Error("accepted")} catch(e){if (!e.message.includes("Invalid arguments")) throw e}
+        \\}
+        \\return (await tools.fixture({id:1})).structuredContent.text
+    ))[0].invoke_tool;
+    try testing.expectEqualStrings("{\"id\":1}", issued.action.external.arguments);
+    try testing.expectEqual(2, t.script.?.entries.items.len);
+    const req = (try t.step(.{ .now_ms = 11, .data = .{ .tool_result = .{ .ticket = issued.ticket, .value = .{ .outcome = .ok, .text = "ok" } } } }))[0].request_model;
+    try testing.expectEqual(3, req.messages.len);
+    try testing.expectEqualStrings("\"ok\"", req.messages[2].result.value.text);
 }

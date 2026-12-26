@@ -11,8 +11,10 @@ static int simulate_shell;
 
 static octoii_thread *create(void) {
     const char *setup = simulate_shell
-        ? "{\"v\":2,\"id\":7,\"options\":{\"seed\":43,\"before_tool_call\":\"mutations\",\"tools\":{\"shell\":true}}}"
-        : "{\"v\":2,\"id\":7,\"options\":{\"seed\":43,\"before_tool_call\":\"mutations\"}}";
+        ? "{\"v\":6,\"id\":7,\"options\":{\"seed\":43,\"before_tool_call\":\"mutations\",\"tools\":{\"shell\":true}}}"
+        : "{\"v\":6,\"id\":7,\"options\":{\"seed\":43,\"before_tool_call\":\"mutations\"}}";
+    if (getenv("OCTOII_TEST_AFTER"))
+        setup = "{\"v\":6,\"id\":7,\"options\":{\"seed\":43,\"before_tool_call\":\"mutations\",\"after_tool_call\":\"all\"}}";
     octoii_thread *h = NULL;
     CHECK(octoii_create(999, setup, strlen(setup), &h) == OCTOII_INCOMPATIBLE);
     CHECK(h == NULL);
@@ -38,8 +40,8 @@ static octoii_thread *reopen(octoii_thread *h) {
 }
 
 static void check_cancel(void) {
-    const char input[] = "{\"v\":2,\"event\":{\"now_ms\":1,\"data\":{\"input\":{\"id\":1,\"text\":\"task\"}}}}";
-    const uint8_t cancel[] = {0x82, 2, 0x82, 2, 0x82, 8, 1};
+    const char input[] = "{\"v\":6,\"event\":{\"now_ms\":1,\"data\":{\"input\":{\"id\":1,\"text\":\"task\"}}}}";
+    const uint8_t cancel[] = {0x82, 6, 0x82, 2, 0x82, 8, 1};
     octoii_thread *h = create();
     uint8_t *buf = octoii_alloc(sizeof input - 1);
     CHECK(buf);
@@ -66,6 +68,8 @@ int main(int argc, char **argv) {
     while (fgets(line, sizeof line, stdin)) {
         size_t n = strlen(line);
         CHECK(n && line[n - 1] == '\n');
+        const uint64_t previous = octoii_turn(h);
+        const int idle = octoii_status(h) == OCTOII_IDLE;
         if (n == 1) {
             h = reopen(h);
         } else {
@@ -74,10 +78,13 @@ int main(int argc, char **argv) {
         }
         const uint8_t *batch = octoii_data(h, OCTOII_BATCH);
         n = octoii_size(h, OCTOII_BATCH);
-        CHECK(batch && n && octoii_turn(h) == 1);
+        const uint64_t turn = octoii_turn(h);
+        CHECK(batch && n && turn > 0);
+        CHECK(turn == previous || (idle && turn == previous + 1));
         CHECK(octoii_step(h, 0, OCTOII_JSON, "{}", 2) == OCTOII_INCOMPATIBLE);
         CHECK(octoii_step(h, OCTOII_WIRE, OCTOII_JSON, "{", 1) == OCTOII_INVALID_EVENT);
         CHECK(octoii_data(h, OCTOII_BATCH) == batch && octoii_size(h, OCTOII_BATCH) == n);
+        CHECK(octoii_turn(h) == turn);
         CHECK(fwrite(batch, 1, n, stdout) == n);
         CHECK(putchar('\n') != EOF && fflush(stdout) == 0);
     }

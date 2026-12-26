@@ -46,7 +46,7 @@ pub fn list(arena: Allocator, io: Io, dir: Dir) ![]Entry {
     var entries: std.ArrayList(Entry) = .empty;
     while (try it.next(io)) |item| {
         if (item.kind != .directory) continue;
-        _ = parseId(item.name) catch continue;
+        const id = parseId(item.name) catch continue;
         const sub = try dir.openDir(io, item.name, .{ .follow_symlinks = false });
         defer sub.close(io);
         const stat = sub.statFile(io, "state.cbor", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -54,12 +54,11 @@ pub fn list(arena: Allocator, io: Io, dir: Dir) ![]Entry {
             else => return err,
         };
         if (stat.kind != .file) return error.Corrupt;
-        // Opening an empty interactive session creates a revision-zero
-        // checkpoint. Only committed inputs create a history segment.
+        // A fork may consist of a summary with no retained raw messages.
         const history = try sub.openDir(io, "history", .{ .iterate = true, .follow_symlinks = false });
         defer history.close(io);
         var segments = history.iterate();
-        if (try segments.next(io) == null) continue;
+        if (try segments.next(io) == null and !try Journal.hasSummary(arena, io, sub, @fromBackingInt(id))) continue;
         if (entries.items.len >= 65536) return error.TooManyThreads;
         try entries.append(arena, .{ .name = try arena.dupe(u8, item.name), .time = stat.mtime.nanoseconds });
     }
@@ -108,12 +107,23 @@ pub const Session = struct {
         defer dir.close(io);
         var journal = try Journal.open(gpa, io, dir, @fromBackingInt(id));
         errdefer journal.deinit(gpa);
-        var thread = try self.journal.forkInto(&self.thread, &journal, options);
+        const base = try parent.realPathFileAlloc(io, ".", arena);
+        const target = try std.fs.path.join(arena, &.{ base, name });
+        var thread = try self.journal.forkNamed(&self.thread, &journal, options, target);
         errdefer thread.deinit();
         try parent.renamePreserve(staging, parent, name, io);
         const parent_file: Io.File = .{ .handle = parent.handle, .flags = .{ .nonblocking = false } };
         try parent_file.sync(io);
         return .{ .journal = journal, .thread = thread, .name = name };
+    }
+
+    pub fn maintainOutputs(self: *Session, now_ms: u64) !void {
+        if (self.thread.phase != .idle or self.journal.outputs.items.len == 0) return;
+        self.journal.expireOutputs(&self.thread, now_ms, .none) catch |err| switch (err) {
+            error.OutcomeUnknown => _ = try self.journal.publish(&self.thread, .none),
+            else => return err,
+        };
+        _ = try self.journal.collectOutputs();
     }
 
     pub fn deinit(self: *Session) void {
@@ -129,3 +139,35 @@ pub const Session = struct {
         };
     }
 };
+
+test "summary-only forks remain selectable but new empty sessions do not" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var root = t.tmpDir(.{ .iterate = true });
+    defer root.cleanup();
+    var scratch = std.heap.ArenaAllocator.init(t.allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var empty = try Session.open(t.allocator, a, t.io, root.dir, null, .{});
+    defer empty.deinit();
+    var source = try Session.open(t.allocator, a, t.io, root.dir, null, .{});
+    defer source.deinit();
+    const ticket = (try source.step(.{ .now_ms = 1, .data = .{ .input = .{ .id = @fromBackingInt(1), .text = "source" } } }))[1].request_model.ticket;
+    _ = try source.step(.{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = .{ .text = "answer" } } } });
+    source.thread.context_state = .{ .through_seq = 2, .summary = "retained" };
+    try source.journal.saveIdle(&source.thread);
+    var branch = try source.fork(a, t.io, root.dir, .{});
+    const name = branch.name;
+    branch.deinit();
+    const entries = try list(a, t.io, root.dir);
+    try t.expectEqual(2, entries.len);
+    try t.expectEqualStrings(name, entries[0].name);
+    try t.expect(entries[0].time > entries[1].time);
+    for (entries) |entry| try t.expect(!std.mem.eql(u8, entry.name, empty.name));
+    var reopened = try Session.open(t.allocator, a, t.io, root.dir, name, .{});
+    defer reopened.deinit();
+    try t.expectEqual(0, reopened.thread.history.items.len);
+    try t.expectEqualStrings("retained", reopened.thread.context_state.summary);
+    _ = try reopened.step(.{ .now_ms = 3, .data = .{ .input = .{ .id = @fromBackingInt(1), .text = "new task" } } });
+    try t.expectEqual(3, reopened.thread.history_ids.id(1));
+}

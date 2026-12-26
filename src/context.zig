@@ -191,14 +191,12 @@ pub const Summary = struct {
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, allowed: []const u64, through_seq: u64) !std.json.Parsed(Summary) {
         if (bytes.len > 64 * 1024) return error.SummaryTooLarge;
         for (allowed, 0..) |seq, i| {
-            if (seq > through_seq or (i != 0 and seq <= allowed[i - 1])) return error.InvalidSources;
+            if (seq == 0 or seq > through_seq or (i != 0 and seq <= allowed[i - 1])) return error.InvalidSources;
         }
-        try checkShape(gpa, bytes);
-        const parsed = try std.json.parseFromSlice(Summary, gpa, bytes, .{ .allocate = .alloc_always });
+        const parsed = try parseBounded(gpa, bytes, through_seq);
         errdefer parsed.deinit();
         inline for (@typeInfo(Summary).@"struct".field_names) |field| {
             for (@field(parsed.value, field)) |entry| {
-                if (entry.text.len > 4096) return error.SummaryTooLarge;
                 for (entry.sources) |seq| {
                     var lo: usize = 0;
                     var hi = allowed.len;
@@ -208,6 +206,22 @@ pub const Summary = struct {
                     }
                     if (lo == allowed.len or allowed[lo] != seq) return error.InvalidSource;
                 }
+            }
+        }
+        return parsed;
+    }
+
+    /// Check a previously committed summary before using its citations.
+    /// A fork retains provenance even when the source rows are unavailable.
+    pub fn parseBounded(gpa: std.mem.Allocator, bytes: []const u8, through_seq: u64) !std.json.Parsed(Summary) {
+        if (bytes.len > 64 * 1024) return error.SummaryTooLarge;
+        try checkShape(gpa, bytes);
+        const parsed = try std.json.parseFromSlice(Summary, gpa, bytes, .{ .allocate = .alloc_always });
+        errdefer parsed.deinit();
+        inline for (@typeInfo(Summary).@"struct".field_names) |field| {
+            for (@field(parsed.value, field)) |entry| {
+                if (entry.text.len > 4096) return error.SummaryTooLarge;
+                for (entry.sources) |seq| if (seq == 0 or seq > through_seq) return error.InvalidSource;
             }
         }
         return parsed;
@@ -395,4 +409,16 @@ test "shared window reserves are bounded and deducted exactly once" {
     const small = Limits.forWindow(4096, 75);
     try std.testing.expectEqual(3008, (try small.budget(0)).usable);
     try std.testing.expectEqual(2256, (try small.budget(0)).trigger);
+}
+
+test "committed provenance must use positive IDs within the covered boundary" {
+    const zero =
+        \\{"Rules":[],"Facts":[],"Decisions":[],"Progress":[],"Pending":[{"text":"task","sources":[0]}]}
+    ;
+    try testing.expectError(error.InvalidSource, Summary.parseBounded(testing.allocator, zero, 10));
+    try testing.expectError(error.InvalidSources, Summary.parse(testing.allocator, zero, &.{0}, 10));
+    try testing.expectError(error.InvalidSource, Summary.parseBounded(testing.allocator, fixture, 49));
+    const prior = try Summary.parseBounded(testing.allocator, fixture, 50);
+    defer prior.deinit();
+    try testing.expectEqualSlices(u64, &.{ 42, 50 }, prior.value.Facts[0].sources);
 }

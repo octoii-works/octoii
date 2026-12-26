@@ -25,13 +25,19 @@ class Endpoint(BaseHTTPRequestHandler):
             target = json.dumps(self.server.target)
             if self.server.mode == "rules":
                 (self.server.workspace / "AGENTS.md").write_text("No file changes.")
-            version = "r.structuredContent.version" if self.server.mode != "conflict" else "0"
+            version = {"invalid": "0", "conflict": "(r.structuredContent.version === 1 ? 2 : 1)"}.get(
+                self.server.mode, "r.structuredContent.version")
             code = f"""const path = {target};
                 const r = await tools.read({{path}});
                 await tools.edit({{path,version:{version},old:'before',new:'after'}});
                 return r.structuredContent.text;"""
+            if self.server.mode == "subtree":
+                code = """await tools.write({path:"child/nested/first.txt",version:0,content:"forbidden"})"""
             item = dict(type="function_call", name="execute", call_id="external",
                         arguments=json.dumps(dict(code=code)))
+        elif self.server.mode == "subtree" and len(self.server.requests) == 2:
+            item = dict(type="function_call", name="write", call_id="sibling",
+                        arguments=json.dumps(dict(path="sibling/out.txt", version=0, content="allowed")))
         else:
             item = dict(type="message", role="assistant",
                         content=[dict(type="output_text", text="done")])
@@ -83,6 +89,13 @@ def scenario(server, exe, home, mode):
     server.workspace = workspace
     note = workspace / "note.txt"
     server.target = "note.txt"
+    if mode == "subtree":
+        (workspace / "child").mkdir()
+        (workspace / "child/nested").mkdir()
+        (workspace / "child/nested/AGENTS.md").write_text("Consult the maintainer.")
+        (workspace / "sibling").mkdir()
+        (workspace / "AGENTS.md").write_text("Writing is allowed.")
+        (workspace / "child/AGENTS.md").write_text("No child writes.")
     if mode == "outside":
         (workspace / "project").mkdir()
         server.target = str(note)
@@ -104,13 +117,29 @@ def scenario(server, exe, home, mode):
 
     result = run("change note", data="context", cwd=workspace / "project" if mode == "outside" else home)
     assert result["status"] == "completed", result
+    if mode == "subtree":
+        first, second, third = server.requests
+        assert "No child writes." not in first[0]["content"]
+        assert "Writing is allowed." in second[0]["content"]
+        assert 'subtree, overriding conflicting parent rules there: "child"' in second[0]["content"]
+        assert 'there: "child/nested"' in second[0]["content"]
+        assert "Consult the maintainer." in second[0]["content"]
+        assert "No child writes." in second[0]["content"]
+        assert json.loads(second[-1]["output"])["outcome"] == "failed"
+        assert not (workspace / "child/nested/first.txt").exists()
+        assert json.loads(third[-1]["output"])["outcome"] == "ok"
+        assert (workspace / "sibling/out.txt").read_text() == "allowed"
+        print("scoped first script write and independent sibling OK")
+        return
     tid = result["threadId"]
     assert len(server.requests) == 2
     output = json.loads(server.requests[1][-1]["output"])
-    if mode in ("rules", "conflict"):
+    if mode in ("rules", "conflict", "invalid"):
         assert note.read_text() == "before" and output["outcome"] == "failed", output
         if mode == "rules":
             assert "No file changes." in server.requests[-1][0]["content"]
+        elif mode == "invalid":
+            assert "InvalidVersion" in output["text"], output
         else:
             assert "VersionConflict" in output["text"], output
         print(mode, "precondition OK")
@@ -216,7 +245,7 @@ if __name__ == "__main__":
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
-            for mode in ("edit", "terminal", "outside", "conflict", "rules"):
+            for mode in ("edit", "terminal", "outside", "conflict", "invalid", "rules", "subtree"):
                 with TemporaryDirectory() as home:
                     scenario(server, exe, home, mode)
         finally:

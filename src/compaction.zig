@@ -4,7 +4,8 @@ const ctx = @import("context.zig");
 const core = @import("thread.zig");
 const Allocator = std.mem.Allocator;
 
-/// Sequence numbers are one-based positions in the append-only message log.
+/// through_seq and pins are local one-based positions. Summary citations
+/// and projected Item.seq use stable IDs from Thread.history_ids.
 /// Slices live in the Thread's batch arenas, including after restore.
 pub const State = struct {
     through_seq: usize = 0,
@@ -133,8 +134,11 @@ fn project(arena: Allocator, target: Target, seq: usize, message: Message) !Item
         const result = &item.message.result.value;
         const omit = !target.images and result.image != null;
         if (omit) result.image = null;
-        if (omit or result.text.len > 8192) {
-            var end = @min(result.text.len, 8192);
+        // The shell already selected a diagnostic tail. Preserve it instead
+        // of applying the generic head-only preview a second time.
+        const limit: usize = if (result.exit_code != null or result.output_path != null) 52 * 1024 else 8192;
+        if (omit or result.text.len > limit) {
+            var end = @min(result.text.len, limit);
             while (end > 0 and end < result.text.len and result.text[end] & 0xc0 == 0x80) end -= 1;
             result.text = try std.fmt.allocPrint(arena, "{s}\n[history://c{d}]", .{ result.text[0..end], seq });
             result.truncated = true;
@@ -162,7 +166,6 @@ const Plan = struct {
 
 pub const Estimate = struct { measured: u64, estimated: u64, total: u64 };
 pub fn estimate(arena: Allocator, t: *const core.Thread, config: Config) !Estimate {
-    if (t.history.items.len == 0) return .{ .measured = 0, .estimated = config.model.fixed, .total = config.model.fixed };
     const p = try plan(arena, t, config);
     return .{ .measured = p.measured, .estimated = p.total - p.measured, .total = p.total };
 }
@@ -170,7 +173,8 @@ pub fn estimate(arena: Allocator, t: *const core.Thread, config: Config) !Estima
 fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     const state = t.context_state;
     const log = t.history.items;
-    if (log.len > 262143 or state.through_seq > log.len or state.pins.len > 2 or t.consumed > t.receipts.items.len)
+    try t.history_ids.validate(log.len);
+    if (log.len > 262143 or state.through_seq < t.history_ids.count() or state.through_seq > log.len or state.pins.len > 2 or t.consumed > t.receipts.items.len)
         return error.InvalidWindow;
     for (state.pins, 0..) |seq, i| {
         if (seq == 0 or seq > state.through_seq or log[seq - 1] != .user or
@@ -182,26 +186,28 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     const boundaries = try arena.alloc(bool, log.len);
     @memset(boundaries, false);
     var turn: ?core.TurnId = null;
+    var visible_end: usize = 0;
     for (log, 1..) |m, seq| {
         if (seq <= state.through_seq and !contains(state.pins, seq)) continue;
+        defer visible_end = seq;
         if (m != .user) continue;
         const next = try t.inputTurn(seq, m.user.id, &receipt);
-        if (turn != null and turn.? != next) boundaries[seq - 2] = true;
+        if (turn != null and turn.? != next) boundaries[visible_end - 1] = true;
         turn = next;
         if (@backingInt(next) == t.turn) {
             if (first == 0) first = seq;
             last = seq;
         }
     }
-    if (first == 0) return error.MissingReceipt;
-    const pins = try arena.dupe(usize, if (first == last) &.{first} else &.{ first, last });
+    if (first == 0 and t.phase != .idle) return error.MissingReceipt;
+    const pins: []const usize = if (first == 0) &.{} else try arena.dupe(usize, if (first == last) &.{first} else &.{ first, last });
     var messages: std.ArrayList(Message) = .empty;
     var steps: std.ArrayList(ctx.Step) = .empty;
     var required: u64 = 0;
     var running: u64 = 0;
     const old = try summaryCost(config.model, state.summary);
     var total = try add(u64, config.model.fixed, old);
-    var anchor = state.measurement;
+    var anchor = if (visible_end == 0) null else state.measurement;
     if (anchor) |m| if (m.basis != config.usageBasis() or m.input_end > log.len or m.input_end < state.through_seq) {
         anchor = null;
     };
@@ -209,7 +215,7 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
     var projected = if (anchor != null) measured else total;
     for (log, 1..) |m, seq| {
         if (seq <= state.through_seq and !contains(state.pins, seq)) continue;
-        const item = try project(arena, config.model, seq, m);
+        const item = try project(arena, config.model, t.history_ids.id(seq), m);
         try messages.append(arena, item.message);
         const cost = try config.model.count(.{ .item = item });
         total = try add(u64, total, cost);
@@ -240,6 +246,7 @@ fn plan(arena: Allocator, t: *const core.Thread, config: Config) !Plan {
 fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config, p: Plan, range: ctx.Range) ![]const u8 {
     const ticket = t.ticket();
     const initial_phase = t.phase;
+    const initial_revision = t.config_revision;
     const baseline = t.context_state;
     const length = t.history.items.len;
     const tools = t.options.tools;
@@ -254,19 +261,38 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
     var step: usize = 0;
     for (t.history.items[0..end], 1..) |message, seq| {
         if (contains(p.pins, seq)) continue;
-        try allowed.append(arena, seq);
         if (seq <= baseline.through_seq and !contains(baseline.pins, seq)) continue;
-        try items.append(arena, try project(arena, target, seq, message));
+        try items.append(arena, try project(arena, target, t.history_ids.id(seq), message));
         if (seq == p.window.steps[step].through_seq) {
             try ends.append(arena, items.items.len);
             step += 1;
         }
     }
     if (ends.items.len != range.count) return error.InvalidWindow;
+    // A covered row can be cited only through the prior summary. Pins
+    // enter the source set when their original text is actually submitted.
+    const prior_end = t.history_ids.upper(baseline.through_seq);
+    if (previous.len != 0) {
+        const prior = try ctx.Summary.parseBounded(t.gpa, previous, prior_end);
+        defer prior.deinit();
+        inline for (@typeInfo(ctx.Summary).@"struct".field_names) |name| {
+            for (@field(prior.value, name)) |entry| for (entry.sources) |id| {
+                for (baseline.pins) |pin| if (t.history_ids.id(pin) == id) return error.InvalidSource;
+                try allowed.append(arena, id);
+            };
+        }
+        std.mem.sort(u64, allowed.items, {}, std.sort.asc(u64));
+        var unique: usize = 0;
+        for (allowed.items) |id| {
+            if (unique != 0 and allowed.items[unique - 1] == id) continue;
+            allowed.items[unique] = id;
+            unique += 1;
+        }
+        allowed.items.len = unique;
+    }
     var start: usize = 0;
     var chunk: usize = 0;
     var cursor: usize = 0;
-    var refs: usize = 0;
     while (cursor < ends.items.len) {
         if (chunk == 64) return error.TooManySummaryChunks;
         var cost = try add(u64, target.fixed, try summaryCost(target, previous));
@@ -281,8 +307,10 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
             cursor += 1;
         }
         if (stop == start) return error.SummaryStepTooLarge;
-        const through = items.items[stop - 1].seq;
-        while (refs < allowed.items.len and allowed.items[refs] <= through) refs += 1;
+        const through = @max(prior_end, items.items[stop - 1].seq);
+        for (items.items[start..stop]) |item| try allowed.append(arena, item.seq);
+        // Released pins may precede citations carried over from the parent.
+        if (items.items[start].seq <= prior_end) std.mem.sort(u64, allowed.items, {}, std.sort.asc(u64));
         const response = try config.summarize(config.userdata, arena, .{
             .ticket = ticket,
             .chunk = chunk,
@@ -291,12 +319,12 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
             .items = items.items[start..stop],
             .tokens = cost,
         });
-        if (t.phase != initial_phase or !std.meta.eql(ticket, t.ticket()) or t.history.items.len != length or
+        if (t.phase != initial_phase or t.config_revision != initial_revision or !std.meta.eql(ticket, t.ticket()) or t.history.items.len != length or
             t.context_state.through_seq != baseline.through_seq or !std.meta.eql(t.options.tools, tools) or
             live.revision != config.revision or live.model.id != config.model.id or
             (live.summary_model orelse live.model).id != target.id) return error.StaleSummary;
         if (response.calls.len != 0) return error.SummaryToolCall;
-        const parsed = try ctx.Summary.parse(t.gpa, response.text, allowed.items[0..refs], through);
+        const parsed = try ctx.Summary.parse(t.gpa, response.text, allowed.items, through);
         parsed.deinit();
         previous = try arena.dupe(u8, response.text);
         start = stop;
@@ -308,6 +336,7 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
 /// Record a manual request while a batch is still open. The next automatic
 /// preparation of this turn consumes the intent at a complete boundary.
 pub fn deferManual(t: *core.Thread) !void {
+    if (t.storage_blocked) return error.PendingCommit;
     if (t.compacting) return error.CompactionPending;
     if (t.phase == .idle or t.phase == .model_request) return error.NoPendingBatch;
     t.context_state.manual_turn = t.turn;
@@ -317,6 +346,7 @@ pub fn deferManual(t: *core.Thread) !void {
 /// reenter the host to queue steering or cancel. It must not replace the Thread.
 /// Retry an unchanged conversation using its frozen projection.
 pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *const Config, requested: ctx.Mode) !Prepared {
+    if (t.storage_blocked) return error.PendingCommit;
     const mode: ctx.Mode = if (requested == .automatic and t.context_state.manual_turn == t.turn) .manual else requested;
     if (t.compacting) return error.CompactionPending;
     if (mode == .manual and t.phase != .idle and t.phase != .model_request) return error.BatchPending;
@@ -354,6 +384,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
 
 /// Compact a completed turn without inventing a user input or a model request.
 pub fn compactIdle(arena: Allocator, journal: *Journal, t: *core.Thread, live: *const Config) !void {
+    if (t.storage_blocked) return error.PendingCommit;
     if (t.phase != .idle or t.compacting) return error.BatchPending;
     if (t.history.items.len == 0) return error.NoCompressibleSteps;
     try journal.checkIdle(t);
@@ -384,16 +415,22 @@ fn compact(arena: Allocator, t: *core.Thread, live: *const Config, config: Confi
     errdefer owned.deinit();
     const text = try owned.allocator().dupe(u8, summary);
     var pinned: std.ArrayList(usize) = .empty;
-    for (p.pins) |seq| if (seq <= chosen.through_seq) {
+    const through = @max(state.through_seq, @as(usize, @intCast(chosen.through_seq)));
+    for (state.pins) |seq| if (seq > chosen.through_seq and !contains(p.pins, seq)) {
         try pinned.append(owned.allocator(), seq);
     };
+    for (p.pins) |seq| if (seq <= through) {
+        try pinned.append(owned.allocator(), seq);
+    };
+    if (pinned.items.len > 2) return error.InvalidWindow;
+    std.mem.sort(usize, pinned.items, {}, std.sort.asc(usize));
     try t.batches.ensureUnusedCapacity(t.gpa, 1);
     const next = if (t.phase == .idle) null else try t.reissue();
     t.batches.appendAssumeCapacity(owned);
     t.context_state = .{
         .summary = text,
         .pins = pinned.items,
-        .through_seq = @intCast(chosen.through_seq),
+        .through_seq = through,
         .turn = t.turn,
         .basis = basis,
         .guard = guard,
@@ -450,7 +487,7 @@ const Harness = struct {
     thread: *core.Thread,
     journal: *Journal,
     config: *Config,
-    behavior: enum { steer, change, fail, cancel, ok, call } = .ok,
+    behavior: enum { steer, switch_model, change, fail, cancel, ok, call } = .ok,
     calls: usize = 0,
     released: bool = false,
 
@@ -465,9 +502,12 @@ const Harness = struct {
         try testing.expect(req.tokens <= req.target.limits.input.?);
         if (req.chunk != 0) try testing.expectEqualStrings(fixture, req.previous);
         switch (self.behavior) {
-            .steer => if (req.chunk == 0) {
+            .steer, .switch_model => if (req.chunk == 0) {
                 for (2..4) |id| _ = try self.journal.step(self.thread, .{ .now_ms = 10, .data = .{
                     .input = .{ .id = @fromBackingInt(id), .text = if (id == 2) "one" else "two" },
+                } }, .none);
+                if (self.behavior == .switch_model) _ = try self.journal.step(self.thread, .{ .now_ms = 11, .data = .{
+                    .configure = .{ .tools = self.thread.options.tools, .binding = .{ .provider_identity = @splat(88), .image_input = false } },
                 } }, .none);
             },
             .change => self.config.model.id += 1,
@@ -593,7 +633,7 @@ test "native checkpoint retains the summary and pinned task across reopen" {
     try testing.expectEqual(5, t.history.items.len);
     var restored = Harness{ .thread = &t, .journal = &j, .config = &config };
     config.userdata = &restored;
-    const pending = core.Effect{ .request_model = .{ .ticket = t.ticket(), .messages = t.history.items, .tools = t.options.tools } };
+    const pending = core.Effect{ .request_model = .{ .config_revision = t.retry.config_revision, .binding = core.ModelBinding.from(t.options), .ticket = t.ticket(), .messages = t.history.items, .tools = t.options.tools } };
     const ready = try prepareCommitted(arena.allocator(), &j, &t, pending, &config, .automatic);
     try testing.expectEqual(1, ready.messages.len);
     try testing.expectEqualStrings("task", ready.messages[0].user.text);
@@ -737,4 +777,166 @@ test "continuations distinguish cumulative billing from the last request's conte
     try testing.expectEqual(9000, response.usage.total.?);
     try testing.expectEqual(2100, state.measurement.?.tokens);
     try testing.expect(state.measurement.?.assistant);
+}
+
+fn cited(comptime ids: []const u8) []const u8 {
+    return "{\"Rules\":[],\"Facts\":[{\"text\":\"prior\",\"sources\":[" ++ ids ++ "]}],\"Decisions\":[],\"Progress\":[],\"Pending\":[]}";
+}
+
+fn appendTurn(j: *Journal, t: *core.Thread, id: u64) !void {
+    const request = (try j.step(t, .{ .now_ms = id, .data = .{ .input = .{ .id = @fromBackingInt(id), .text = "question" } } }, .none))[1].request_model;
+    _ = try j.step(t, .{ .now_ms = id, .data = .{ .response = .{ .ticket = request.ticket, .value = .{ .text = "answer" } } } }, .none);
+}
+
+const BranchSummary = struct {
+    expected: []const usize,
+    answers: []const []const u8,
+    calls: usize = 0,
+
+    fn generate(ptr: ?*anyopaque, _: Allocator, req: SummaryRequest) !Response {
+        const self: *BranchSummary = @ptrCast(@alignCast(ptr.?));
+        try testing.expectEqual(self.calls, req.chunk);
+        try testing.expectEqual(1, req.items.len);
+        try testing.expect(req.chunk < self.expected.len and req.chunk < self.answers.len);
+        try testing.expectEqual(self.expected[req.chunk], req.items[0].seq);
+        if (req.chunk > 0) try testing.expectEqualStrings(self.answers[req.chunk - 1], req.previous);
+        self.calls += 1;
+        return .{ .text = self.answers[req.chunk] };
+    }
+
+    fn config(self: *BranchSummary) Config {
+        return .{
+            .revision = 1,
+            .model = .{ .id = 1, .limits = .{ .input = 100 }, .fixed = 2, .count = countTest },
+            .summary_model = .{ .id = 2, .limits = .{ .input = 15 }, .fixed = 0, .count = countTest },
+            .summary_reserve = 5,
+            .keep_turns = 0,
+            .userdata = self,
+            .summarize = generate,
+        };
+    }
+};
+
+test "forked pins and citations keep global IDs across chunked compaction and a second fork" {
+    const gpa = testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var parent = core.Thread.init(gpa, @fromBackingInt(100));
+    defer parent.deinit();
+    var j = Journal.init(parent.id);
+    defer j.deinit(gpa);
+    try appendTurn(&j, &parent, 1);
+    try appendTurn(&j, &parent, 2);
+    try appendTurn(&j, &parent, 3);
+    parent.context_state = .{ .through_seq = 4, .pins = &.{3}, .summary = cited("4,4") };
+    try j.saveIdle(&parent);
+
+    var dest = Journal.init(@fromBackingInt(101));
+    defer dest.deinit(gpa);
+    var child = try j.forkInto(&parent, &dest, .{});
+    defer child.deinit();
+    try testing.expectEqual(3, child.history.items.len);
+    try testing.expectEqual(5, child.history_ids.id(2));
+    var fake = BranchSummary{ .expected = &.{ 3, 6 }, .answers = &.{} };
+    const cfg = fake.config();
+    // Neither a still-pinned parent input nor an uncovered suffix can
+    // already be a source of the inherited summary.
+    const inherited = child.context_state.summary;
+    for ([_][]const u8{ cited("3"), cited("5") }) |invalid| {
+        child.context_state.summary = invalid;
+        try testing.expectError(error.InvalidSource, compactIdle(a, &dest, &child, &cfg));
+        try testing.expectEqual(0, fake.calls);
+    }
+    child.context_state.summary = inherited;
+    // Reject local aliases, an uncited parent row, the active pin, a later
+    // chunk and a future ID. No failed candidate may advance the window.
+    for ([_][]const u8{ cited("1"), cited("2"), cited("5"), cited("6"), cited("7") }) |invalid| {
+        fake.calls = 0;
+        fake.answers = &.{invalid};
+        try testing.expectError(error.InvalidSource, compactIdle(a, &dest, &child, &cfg));
+        try testing.expectEqual(1, child.context_state.through_seq);
+        try testing.expectEqualStrings(cited("4,4"), child.context_state.summary);
+    }
+    fake.calls = 0;
+    fake.answers = &.{ cited("3,4"), cited("3,4,6") };
+    try compactIdle(a, &dest, &child, &cfg);
+    try testing.expectEqual(2, fake.calls);
+    try testing.expectEqual(3, child.context_state.through_seq);
+    try testing.expectEqualSlices(usize, &.{2}, child.context_state.pins);
+    var next = Journal.init(@fromBackingInt(102));
+    defer next.deinit(gpa);
+    var grandchild = try dest.forkInto(&child, &next, .{});
+    defer grandchild.deinit();
+    try testing.expectEqual(6, grandchild.history_ids.boundary);
+    try testing.expectEqual(5, grandchild.history_ids.id(1));
+    try testing.expectEqualStrings(cited("3,4,6"), grandchild.context_state.summary);
+    try appendTurn(&next, &grandchild, 4);
+    try testing.expectEqual(7, grandchild.history_ids.id(2));
+    try testing.expectError(error.NotFound, @import("history.zig").readWithIds(grandchild.history_ids, a, grandchild.history.items, "history://c4"));
+    fake = .{ .expected = &.{ 5, 8 }, .answers = &.{ cited("3,4,5,6"), cited("4,5,6,8") } };
+    try compactIdle(a, &next, &grandchild, &cfg);
+    try testing.expectEqualStrings(cited("4,5,6,8"), grandchild.context_state.summary);
+}
+
+test "empty and summary-only windows charge fixed cost and summary exactly once" {
+    const gpa = testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    var parent = core.Thread.init(gpa, @fromBackingInt(201));
+    defer parent.deinit();
+    var j = Journal.init(parent.id);
+    defer j.deinit(gpa);
+    var fake = BranchSummary{ .expected = &.{4}, .answers = &.{cited("2,4")} };
+    var cfg = fake.config();
+    try testing.expectEqual(2, (try estimate(a, &parent, cfg)).total);
+    try appendTurn(&j, &parent, 1);
+    parent.context_state = .{ .through_seq = 2, .summary = cited("2") };
+    try j.saveIdle(&parent);
+    var dest = Journal.init(@fromBackingInt(202));
+    defer dest.deinit(gpa);
+    var child = try j.forkInto(&parent, &dest, .{});
+    defer child.deinit();
+    try testing.expectEqual(0, child.history.items.len);
+    try testing.expectEqual(Estimate{ .total = 7, .estimated = 7, .measured = 0 }, try estimate(a, &child, cfg));
+    try testing.expectError(error.NoCompressibleSteps, compactIdle(a, &dest, &child, &cfg));
+    try testing.expectEqual(0, fake.calls);
+    cfg.model.fixed = std.math.maxInt(u64);
+    try testing.expectError(error.Overflow, estimate(a, &child, cfg));
+    cfg.model.fixed = 2;
+    try appendTurn(&dest, &child, 2);
+    try testing.expectEqual(27, (try estimate(a, &child, cfg)).total);
+    try compactIdle(a, &dest, &child, &cfg);
+    try testing.expectEqualStrings(cited("2,4"), child.context_state.summary);
+    try testing.expectEqual(17, (try estimate(a, &child, cfg)).total);
+}
+
+test "model selection and steering during compaction invalidate the draft and preserve both inputs" {
+    const gpa = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var t = core.Thread.init(gpa, @fromBackingInt(1));
+    defer t.deinit();
+    var j = Journal.init(t.id);
+    defer j.deinit(gpa);
+    var config: Config = undefined;
+    var h = Harness{ .thread = &t, .journal = &j, .config = &config, .behavior = .switch_model };
+    const request = try h.start();
+    try testing.expectError(error.StaleSummary, prepare(arena.allocator(), &t, request, &config, .automatic));
+    try testing.expectEqual(1, h.calls);
+    try testing.expectEqual(0, t.context_state.summary.len);
+    try testing.expectEqual(1, t.consumed);
+    const next = (try j.reissue(&t, try t.replaceModelRequest(), .none))[0];
+    try testing.expectEqual(88, next.request_model.binding.provider_identity[0]);
+    h.behavior = .ok;
+    config.model.limits.input = 56;
+    config.model.id = 88;
+    config.model.binding = next.request_model.binding.provider_identity;
+    const ready = try prepareCommitted(arena.allocator(), &j, &t, next, &config, .automatic);
+    try testing.expectEqual(88, ready.target.id);
+    try testing.expectEqual(3, t.consumed);
+    try testing.expectEqual(3, ready.messages.len);
+    for (ready.messages, [_][]const u8{ "task", "one", "two" }) |msg, text|
+        try testing.expectEqualStrings(text, msg.user.text);
 }

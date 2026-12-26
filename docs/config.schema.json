@@ -6,6 +6,7 @@
   "properties": {
     "model": { "$ref": "#/$defs/model" },
     "reasoning": { "type": ["string", "null"] },
+    "shellLogRetentionDays": { "type": ["integer", "null"], "minimum": 1, "maximum": 36500, "description": "User-level only. Retain logs indefinitely when omitted." },
     "providers": {
       "type": "object",
       "propertyNames": { "minLength": 1, "pattern": "^[^/]+$" },

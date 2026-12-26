@@ -3,9 +3,13 @@ const std = @import("std");
 const api = @import("octoii");
 const Io = std.Io;
 const id: api.thread.ThreadId = @fromBackingInt(7);
-const options: api.thread.Options = .{ .seed = 43, .before_tool_call = .mutations };
 
 pub fn main(init: std.process.Init) !void {
+    var options: api.thread.Options = .{
+        .seed = 43,
+        .before_tool_call = .mutations,
+        .after_tool_call = if (init.environ_map.contains("OCTOII_TEST_AFTER")) .all else .none,
+    };
     const io = init.io;
     const gpa = init.gpa;
     const cwd = Io.Dir.cwd();
@@ -40,7 +44,9 @@ pub fn main(init: std.process.Init) !void {
                 break :blk payload.event;
             };
             const effects = try journal.step(&t, event, .none);
-            const batch: api.embedding.Batch = .{ .status = t.status(), .turn = t.turn, .effects = effects, .reconcile = if (t.phase == .uncertain or t.phase == .resolving_mutation) t.pending() else null };
+            options.provider_identity = t.options.provider_identity;
+            options.image_input = t.options.image_input;
+            const batch: api.embedding.Batch = .{ .status = t.status(), .turn = t.turn, .effects = try api.embedding.projectEffects(arena, effects), .reconcile = if (t.phase == .uncertain or t.phase == .resolving_mutation) t.pending() else null };
             const ws: api.native.Workspace = .{ .arena = arena, .io = io, .root = cwd };
             var results: [api.thread.max_effects]api.thread.Result = undefined;
             var count: usize = 0;

@@ -15,6 +15,8 @@ zig build -Doptimize=ReleaseSafe
 ./zig-out/bin/octoii --version
 ```
 
+For a separate Linux machine, build the [portable test bundle](docs/LINUX.md) with `zig build test-bins`. The target runs both test executables without a local Zig installation.
+
 ## Run one task
 
 The [configuration schema](docs/config.schema.json) supports editor validation. Associate it with the file in your editor settings. The parser rejects unknown keys, including an inline `$schema` property. Runtime checks also enforce byte limits, duplicate key rejection, endpoint trust and the selected model's context window. A failed `/reload` reports the source layer and schema location and leaves the previous configuration active.
@@ -39,7 +41,7 @@ git diff | ./zig-out/bin/octoii -p --json "Review these changes"
 
 The native CLI runs with the current process's filesystem access. Both interactive and `-p` modes can read and change files **without prompting**, including files outside the current directory. Absolute paths, parent components and explicit symlinks follow operating system rules. The working directory anchors relative paths and Thread selection. The selected provider receives the prompt, pipe input, instructions, skill metadata and requested tool results. Choose a trusted provider and use an isolated host when you need a smaller access scope.
 
-The CLI provides `read`, `glob`, `grep`, `execute`, `write` and `edit`. Shell execution is unavailable in the CLI. Set `tools.disabled` to omit specific tools. Directory searches skip hidden entries unless `hidden` is true and do not recurse through symlinks. Skills list their actual SKILL.md path for on-demand reads.
+The CLI provides `read`, `glob`, `grep`, `execute`, `write` and `edit`. On macOS and Linux, `--shell` additionally enables shell commands for that invocation. Set `tools.disabled` to omit specific tools. Directory searches skip hidden entries unless `hidden` is true and do not recurse through symlinks. Skills list their actual SKILL.md path for on-demand reads.
 
 Set `contextWindow` to the model's full context capacity in tokens. The core reserves up to 4,096 tokens for output and 256 for safety, capped at one quarter and one sixty-fourth of the window respectively. Enter the full window without subtracting either reserve.
 
@@ -50,6 +52,14 @@ The CLI requests streaming by default. Set `stream` to false for providers that 
 Plain mode writes the final answer to stdout. In JSON mode require the final `result` event and inspect its status. Run `python3 probes/provider.py` after building to test both protocols, tool replay and interrupted responses using a temporary directory and loopback server. No account is needed.
 
 For an opt-in live test, run `python3 probes/live.py` with a configured provider. It incurs provider usage and creates a Thread in the normal store. It checks edits and file creation in a temporary working directory, then starts another process to verify recall. The process retains normal filesystem access.
+
+## Stateless model requests
+
+Each call carries its complete projected input. The Thread owns history, summaries, tool results and continuation data. The Responses adapter sets `store: false` and never sends `previous_response_id` or a conversation handle. The Chat Completions adapter and registered providers consume the same logical request. This describes application state management. Provider logging and retention depend on the chosen service.
+
+For OpenRouter, set the provider protocol to `responses` and its base URL to `https://openrouter.ai/api/v1`. A tested model selector is `openrouter/deepseek/deepseek-v4.1-flash-1214` with `contextWindow` of 1048576. Keep the API key in the user credential file.
+
+A Zig host can import the `octoii_cli` build module and call `runWithProviders(init, registrations)`. Each registration supplies a versioned `provider.Binding`, context window and image capability. Its name is the provider prefix in `-m name/model`. Callbacks and contexts live in the host. They must remain valid until the driver returns. Registering the same name in JSON and code fails. See [registered.zig](probes/registered.zig) and run `zig build registered-probe && python3 probes/registered.py`.
 
 ## Model attempts and context
 
@@ -63,7 +73,9 @@ Responses output preserves ordered blocks, visible refusals, reasoning summaries
 
 The CLI stores journals under `~/.octoii/threads/<workspace-hash>/<thread-id>`. They include input, pipe data, model output and tool results. Keep this directory private. From the same working directory, run `octoii -c` for the latest committed Thread, `octoii -r` for the picker or `octoii -r THREAD_ID` for an exact match. An unfinished request requires its original provider binding, model and tool policy. A completed Thread can start a new turn with `-m provider/model`.
 
-Use `/fork` at an idle prompt to continue from the last committed turn in a new Thread. The new journal has independent input receipts and copies the source history, summary and image dependencies before publication. It records the original Thread and turn for inherited messages. It does not copy pending calls, replay tools or change workspace files.
+Use `/fork` at an idle prompt to continue from the last committed turn in a new Thread. The child receives only the latest committed context, consisting of the current summary, pinned inputs and messages after the summary boundary. Before the first compaction this includes all conversation messages. The child gets independent receipts and copies only the images and logs needed by that window. It records the original Thread and turn for inherited messages. It does not copy pending calls, replay tools or change workspace files.
+
+In print mode, a completed turn exits with 0. A failed request exits with 2. A confirmed cancellation exits with 130 and emits a single terminal `cancelled` result in JSON mode. A killed process can leave an incomplete stream. Treat EOF without a final result as an interruption and inspect the Thread before retrying.
 
 A durable Thread awaiting reconciliation returns exit code 3 and a `waiting` result in JSON mode. Edits check the original file version again under lock. After an interrupted write, a matching content digest can establish the observed result without repeating the operation. A mismatch remains pending for reconciliation.
 
@@ -75,7 +87,13 @@ Use Enter to submit a task or add guidance to a running turn. The CLI commits gu
 
 Ctrl+O toggles tool details and displays the most recent tool output preview. Use `--verbose` to start expanded. Bracketed paste is treated as literal input, even when it begins with a slash. Run `python3 probes/terminal.py` for the interactive loopback tests.
 
-Interactive commands include `/new`, `/fork`, `/resume THREAD_ID`, `/context`, `/compact`, `/model [provider/model]`, `/login`, `/reload`, `/help` and `/exit`. Run `python3 probes/recovery.py` for cross-process editing, conflict, instruction change and configuration reload checks with a pseudo-terminal.
+When cancellation or failure leaves queued guidance unused, the terminal shows a preview and keeps it out of later requests. Run `/unprocessed` to list the latest ten entries, `/unprocessed before ID` to page back or `/unprocessed ID` to view one prompt. Piped data stays hidden. Submit a new message to use the guidance again. In print mode the JSONL result includes `unprocessed` as an array of decimal input IDs when any remain.
+
+The CLI reads user and project `AGENTS.md` files at startup. Before a write or edit it checks the target directory and its ancestors. If new or changed rules apply, the call fails before dispatch and the next model request includes the refreshed instructions. Subdirectory rules override conflicting parent rules only inside their own subtree. The workspace checks again before applying the mutation.
+
+Interactive commands include `/new`, `/fork`, `/resume THREAD_ID`, `/context`, `/compact`, `/model [provider/model]`, `/login`, `/reload`, `/help` and `/exit`. During a turn, type `/model provider/model` to select the next model without starting a turn. In-flight requests and their retries keep the original model. The new configuration must expose the same tools. Use `/reload` while idle for other changes. When resuming interrupted work without `-m`, the CLI resolves the recorded model name locally and verifies the binding before sending anything. Run `python3 probes/model_switch.py` to exercise both sides of activation.
+
+Run `python3 probes/recovery.py` for cross-process editing, conflict, instruction change and configuration reload checks with a pseudo-terminal.
 
 The native filesystem adapter uses exclusive creation and advisory locks for conditional replacements. Concurrent writers must cooperate with file locking. Replacement writes are in place and may be partial after interruption. Reconcile `OutcomeUnknown` before any retry.
 
@@ -99,13 +117,27 @@ The in-memory `write` action requires `path`, `content` and `version`. Version z
 
 ### Trusted shell host
 
-Shell is disabled by default. To enable it, set `tools.shell` on the Thread and route an authorized shell invocation to `octoii.shell.run` on macOS or Linux. The host supplies an open working directory and environment map. The in-memory executor never launches processes. Keep the returned output alive through `thread.step`, then call `deinit`.
+Shell is disabled by default. Use `octoii --shell` or `octoii --shell -p "Run the project tests"` only in a trusted environment. Commands have the process environment and filesystem access, can modify files, and run without prompting. Host commands may print sensitive material. Shell logs are plaintext and the provider receives the preview.
+
+For embedding, set `tools.shell` on the Thread and route each shell invocation to `octoii.shell.run` on macOS or Linux. The host supplies an open working directory and environment map. The in-memory executor never launches processes. Keep the returned output alive through `thread.step`, then call `deinit`.
 
 For trusted commands, `run` invokes `/bin/sh -c`. Use `runWithPolicy` to deny execution or supply an absolute isolation launcher and its arguments. The launcher must enforce the desired OS restrictions before starting the shell. A failed launcher never falls back to trusted execution.
 
-The deadline covers capture and process exit, even after both pipes close. The default is 120 seconds and the maximum is 600 seconds via `timeoutMs`. Capture is capped at 1 MiB per stream. Previews keep the last 16 KiB of each stream. Run in an `std.Io` concurrent task to support cancellation. Cancellation and timeout kill the process group. Descendants that create another session require host containment. Reconcile possible side effects before retrying.
+The deadline covers capture and process exit, even after both pipes close. The default is 120 seconds and the maximum is 600 seconds via `timeoutMs`. Run in an `std.Io` concurrent task to support cancellation. Cancellation and timeout kill the process group. Descendants that create another session require host containment. Reconcile possible side effects before retrying.
+
+### Shell logs
+
+See [tool descriptions and saved output](docs/TOOL-OUTPUT.md) for the design references and recovery tests.
+
+The native CLI streams stdout and stderr to an exclusive `0600` file below the current Thread's `shell/` directory. The combined file follows observed chunk order. Separate pipes cannot establish exact ordering between writes. SDK hosts can pass a directory to `runLogged`. The simpler `run` and `runWithPolicy` helpers use `.octoii/shell/` under the supplied working directory.
+
+Short text is returned inline. Longer output keeps up to 2,000 trailing lines or 50 KiB, with a UTF-8 safe suffix for a single oversized line. Use `output_path` to search the log with `grep` or page by line with `read`. Code Mode exposes `structuredContent.outputPath` on success or `error.outputPath` on nonzero exit. The full file is limited to 64 MiB. When saving fails or reaches that limit, the preview reports the incomplete capture and omits the full-log reference. The shell exit status is independent of capture. Timeout or cancellation can leave a partial log.
+
+The host owns the log files. Releasing the output frees the returned buffers and leaves the files in place. By default logs have no time limit. Set `shellLogRetentionDays` in your user configuration to a positive integer up to 36500 to set a deadline on future logs. At an idle boundary, the host can retire unpinned logs covered by a committed summary. A durable expiration record precedes deletion. Existing readers can finish. Project configuration cannot set the lifetime. Large explicit files use bounded line buffers for `grep` above 8 MiB and `read` above 20 MiB. These reads are unversioned and unsuitable as an edit baseline. A grep line over 1 MiB or a read line over 64 KiB can exceed the line budget.
 
 ## Code Mode
+
+A complete response with a schema error receives a paired `invalid_arguments` result for the affected call. Version numbers are JSON integers. Use zero only when creating a missing file with `write`. Scripts can catch a validation error and correct the arguments. Malformed JSON, truncation and missing stream terminals prevent the entire batch from running.
 
 The seventh tool, `execute`, accepts a JavaScript async function body. The core evaluates the script in QuickJS-ng. Hooks apply independently to each child. Each child has a separate ticket and a parent operation ID.
 
@@ -116,15 +148,17 @@ return JSON.parse(file.structuredContent.text).model
 
 Register external tools in `Options.bindings`. Keep the bindings immutable for the lifetime of the Thread. Each has a name, nonzero version, description and JSON object schema. The supported subset includes typed properties, required fields, nested arrays, string enums and boolean `additionalProperties`. Unsupported constraints fail admission. `Options.external` is a name-only shorthand for version 1. Only mark read-only, retry-safe bindings as `parallel`. The host enforces permissions and provides MCP connections.
 
-Use `tools.search()`, `tools.describe("repo.lookup")` and `tools["repo.lookup"]({ q: 3 })` for discovery and invocation. Call `image((await tools.read({path:"photo.jpg"})).structuredContent)` to return one selected attachment. A script may issue up to 32 calls. Compatible reads run together. Direct results enter history in declaration order. Script promises settle in delivery order, preserved by replay in a fresh VM with the original clock and seed. QuickJS has a 16 MiB heap limit, a 256 KiB stack limit, an interrupt budget and a pending-job limit.
+Use `tools.search(query)` for up to 32 matching names and descriptions, `tools.describe("repo.lookup")` and `tools["repo.lookup"]({ q: 3 })` for discovery and invocation. Call `image((await tools.read({path:"photo.jpg"})).structuredContent)` to return one selected attachment. A script may issue up to 32 calls. Compatible reads run together. Direct results enter history in declaration order. Script promises settle in delivery order, preserved by replay in a fresh VM with the original clock and seed. QuickJS has a 16 MiB heap limit, a 256 KiB stack limit, an interrupt budget and a limit of 1,024 pending jobs per script. The CLI handles script continuations automatically. Embedded hosts [acknowledge each 128-job slice](docs/EMBEDDING.md#script-scheduling) on their next event loop iteration.
 
 A before hook can supply replacement JSON in `hook_resolved.arguments` with `proceed`. The core validates the arguments and invokes the hook again with a new attempt. It ignores late responses for the previous attempt.
 
-Select `.after_tool_call = .all` to receive `run_after` for completed host actions. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
+Select `.after_tool_call = .all` to receive `run_after` for completed host actions, internal history lookups and the parent script. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
 
 ## Recovery and request planning
 
-Use `journal.Journal.init` in memory or `Journal.open` with a dedicated native directory per Thread. Drive the Thread exclusively through `Journal.step`. It holds dependent effects until commit succeeds. On a lost acknowledgement, retry `publish` on the same instance without resubmitting the event. The single-writer journal stores a CBOR checkpoint, segmented JSONL history and content-addressed attachments. Use `collect` to reclaim unreachable blobs.
+Use `journal.Journal.init` in memory or `Journal.open` with a dedicated native directory per Thread. For synchronous storage, drive the Thread exclusively through `Journal.step`. It holds dependent effects until commit succeeds. On a lost acknowledgement, retry `publish` on the same instance without resubmitting the event. The single-writer journal stores a CBOR checkpoint, segmented JSONL history and content-addressed attachments. Use `collect` to reclaim unreachable blobs.
+
+An asynchronous Zig host can use the [Journal storage exchange](docs/STORAGE-AUDIT.md#asynchronous-zig-hosts) with an in-memory mirror. Submit application events through `begin`, answer `load` and `commit` through `storageReply`, and execute only the released actions. Configuration, compaction and terminal rows have independent sequence numbers in JSONL history.
 
 After reopening, call `restore` with matching options for full history or `restoreWindow` for the pinned messages and recent context. Window recovery keeps placeholders for covered positions, so memory usage still grows with the number of messages. Call `hydrate` before accessing older messages directly. Journal-backed history tools load them automatically. Scripts can use `tools.history.search(query, offset, limit)` and read a returned `history://` reference. An image result includes a `blob://cN` link to that attachment in the current Thread. Paging uses the same JavaScript-safe numeric cursor on native and Wasm.
 

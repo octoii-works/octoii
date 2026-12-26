@@ -51,14 +51,71 @@ const Block = struct {
         self.done = true;
     }
 };
+// Some Responses streams carry private reasoning alongside the summary.
+// Verify byte agreement without retaining or publishing the private text.
+const PrivateText = struct {
+    hash: std.crypto.hash.Blake3 = std.crypto.hash.Blake3.init(.{}),
+    len: usize = 0,
+    done: bool = false,
+    closed: bool = false,
+
+    fn append(self: *PrivateText, text: []const u8) !void {
+        if (self.done or self.closed) return error.ClosedPart;
+        if (text.len > model.Builder.max_bytes - self.len) return error.ResponseTooLarge;
+        self.hash.update(text);
+        self.len += text.len;
+    }
+
+    fn verify(self: *PrivateText, text: []const u8) !void {
+        if (text.len > model.Builder.max_bytes) return error.ResponseTooLarge;
+        if (text.len < self.len or (self.done and text.len != self.len)) return error.SnapshotMismatch;
+        var actual: [32]u8 = undefined;
+        var expected: [32]u8 = undefined;
+        self.hash.final(&actual);
+        std.crypto.hash.Blake3.hash(text[0..self.len], &expected, .{});
+        if (!std.mem.eql(u8, &actual, &expected)) return error.SnapshotMismatch;
+        if (!self.done) try self.append(text[self.len..]);
+        self.done = true;
+    }
+
+    fn partText(part: V) ![]const u8 {
+        if (!eq(try string(part, "type"), "reasoning_text")) return error.InvalidEvent;
+        return string(part, "text");
+    }
+};
+
 const Item = struct {
     kind: []const u8,
     id: ?[]const u8,
     call_id: ?[]const u8,
     name: []const u8,
     parts: [max_parts]?Block = @splat(null),
+    private: [max_parts]?*PrivateText = @splat(null),
     ended: bool = false,
     encrypted: ?[]const u8 = null,
+
+    fn beginPrivate(self: *Item, a: Allocator, n: usize, part: V) !void {
+        if (self.private[n] != null) return error.DuplicatePart;
+        const block = try a.create(PrivateText);
+        block.* = .{};
+        try block.append(try PrivateText.partText(part));
+        self.private[n] = block;
+    }
+
+    fn privateEvent(self: *Item, a: Allocator, event: V, ty: []const u8) !void {
+        const n = try index(event, "content_index", max_parts);
+        if (eq(ty, "response.content_part.added")) return self.beginPrivate(a, n, try field(event, "part"));
+        const block = self.private[n] orelse return error.UnknownPart;
+        if (block.closed) return error.ClosedPart;
+        if (eq(ty, "response.reasoning_text.delta")) return block.append(try string(event, "delta"));
+        if (eq(ty, "response.reasoning_text.done")) {
+            if (block.done) return error.ClosedPart;
+            return block.verify(try string(event, "text"));
+        }
+        if (!eq(ty, "response.content_part.done")) return error.InvalidEvent;
+        try block.verify(try PrivateText.partText(try field(event, "part")));
+        block.closed = true;
+    }
 
     fn verify(self: *Item, a: Allocator, v: V) !void {
         if (!eq(self.kind, try string(v, "type")) or !sameId(self.id, try wire.optionalString(v, "id"))) return error.SnapshotMismatch;
@@ -71,6 +128,12 @@ const Item = struct {
         } else {
             const reasoning = eq(self.kind, "reasoning");
             if (reasoning) {
+                const private: []const V = if (v.object.contains("content")) try list(v, "content") else &.{};
+                if (private.len > max_parts) return error.InvalidPosition;
+                for (self.private, 0..) |slot, i| {
+                    if ((slot != null) != (i < private.len)) return error.SnapshotMismatch;
+                    if (slot) |block| try block.verify(try PrivateText.partText(private[i]));
+                }
                 const token = try wire.optionalString(v, "encrypted_content");
                 if (self.ended or self.encrypted != null) {
                     if (!sameId(self.encrypted, token)) return error.SnapshotMismatch;
@@ -278,6 +341,11 @@ pub const Decoder = struct {
                     for (initial, 0..) |part, n| it.parts[n] = try beginPart(a, part, reasoning);
                 }
                 if (reasoning) {
+                    if (obj.object.contains("content")) {
+                        const private = try list(obj, "content");
+                        if (private.len > max_parts) return error.InvalidPosition;
+                        for (private, 0..) |part, n| try it.beginPrivate(a, n, part);
+                    }
                     if (try wire.optionalString(obj, "encrypted_content")) |value| {
                         if (value.len > model.Builder.max_bytes) return error.ResponseTooLarge;
                         it.encrypted = try a.dupe(u8, value);
@@ -309,6 +377,7 @@ pub const Decoder = struct {
             return error.InvalidEvent;
         }
         const reasoning = eq(it.kind, "reasoning");
+        if (reasoning and event.object.contains("content_index")) return it.privateEvent(a, event, ty);
         const n = try index(event, if (reasoning) "summary_index" else "content_index", max_parts);
         if (eq(ty, if (reasoning) "response.reasoning_summary_part.added" else "response.content_part.added")) {
             if (it.parts[n] != null) return error.DuplicatePart;
@@ -679,4 +748,50 @@ test "a terminal usage frame may repeat the finish reason but cannot add output"
         try bad.push(testing.allocator, initial);
         try testing.expectError(error.InvalidResponse, bad.push(testing.allocator, invalid));
     }
+}
+
+test "private reasoning is checked separately from summaries and never emitted" {
+    const events = [_][]const u8{
+        \\{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","summary":[]}}
+        ,
+        \\{"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":""}}
+        ,
+        \\{"type":"response.reasoning_text.delta","output_index":0,"content_index":0,"delta":"private-fixture"}
+        ,
+        \\{"type":"response.reasoning_summary_part.added","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"visible"}}
+        ,
+        \\{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"private-fixture"}
+        ,
+        \\{"type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"reasoning_text","text":"private-fixture"}}
+        ,
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","content":[{"type":"reasoning_text","text":"private-fixture"}],"summary":[{"type":"summary_text","text":"visible"}]}}
+        ,
+        \\{"type":"response.output_item.added","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}
+        ,
+        \\{"type":"response.output_item.done","output_index":1,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}
+        ,
+        \\{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","content":[{"type":"reasoning_text","text":"private-fixture"}],"summary":[{"type":"summary_text","text":"visible"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]}}
+        ,
+    };
+    var state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    const Sink = struct {
+        fn observe(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedProgress;
+        }
+    };
+    var decoder: Decoder = .{ .arena = a, .protocol = .responses, .observer = .{ .context = &state, .text = Sink.observe } };
+    for (events) |event| try decoder.pushEvent(testing.allocator, event);
+    const result = try decoder.finish();
+    try testing.expectEqualStrings("ok", result.text);
+    try testing.expectEqualStrings("visible", result.items[0].parts[0].text);
+    const serialized = try std.json.Stringify.valueAlloc(a, result, .{});
+    try testing.expect(std.mem.indexOf(u8, serialized, "private-fixture") == null);
+    var conflict: Decoder = .{ .arena = a, .protocol = .responses };
+    for (events[0..3]) |event| try conflict.pushEvent(testing.allocator, event);
+    try testing.expectError(error.SnapshotMismatch, conflict.pushEvent(testing.allocator,
+        \\{"type":"response.reasoning_text.done","output_index":0,"content_index":0,"text":"conflict"}
+    ));
+    try testing.expectError(error.Interrupted, conflict.finish());
 }

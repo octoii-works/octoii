@@ -23,6 +23,7 @@ pub const Provider = struct {
 pub const Settings = struct {
     model: ?[]const u8 = null,
     reasoning: ?[]const u8 = null,
+    shellLogRetentionDays: ?u32 = null,
     providers: Value = .{ .object = .empty },
     tools: struct { disabled: []const Tool = &.{} } = .{},
     compaction: struct { threshold: u8 = 80, keepTurns: u16 = 4, model: ?[]const u8 = null } = .{},
@@ -116,6 +117,8 @@ fn validate(arena: Allocator, value: Value, diag: *Diagnostic) !Settings {
     try checkFields(Settings, "", value, diag);
     diag.field = "$";
     const settings = try std.json.parseFromValueLeaky(Settings, arena, value, .{});
+    diag.field = "shellLogRetentionDays";
+    if (settings.shellLogRetentionDays) |days| if (days == 0 or days > 36500) return error.InvalidRetention;
     diag.field = "compaction.threshold";
     if (settings.compaction.threshold == 0 or settings.compaction.threshold > 100) return error.InvalidThreshold;
     diag.field = "model";
@@ -177,6 +180,10 @@ pub const Config = struct {
                 diag.* = .{ .layer = name };
                 var layer = try parse(arena, bytes);
                 if (comptime std.mem.eql(u8, name, "project")) {
+                    if (layer.object.contains("shellLogRetentionDays")) {
+                        diag.field = "shellLogRetentionDays";
+                        return error.UntrustedRetention;
+                    }
                     for ([_][]const u8{ "providers", "mcp" }) |field| {
                         if (layer.object.fetchSwapRemove(field)) |item|
                             try candidates.object.put(arena, field, item.value);
@@ -280,4 +287,16 @@ test "configuration errors identify the layer and schema field without retaining
     }, .{}, &diag);
     try testing.expectEqualStrings("", diag.layer);
     try testing.expectEqual(2, current.revision);
+}
+
+test "only an explicit trusted lifetime can expire native shell logs" {
+    var config: Config = .{};
+    defer config.deinit();
+    try config.reload(testing.allocator, .{}, .{});
+    try testing.expectEqual(null, config.settings.shellLogRetentionDays);
+    const setting = "{\"shellLogRetentionDays\":7}";
+    try testing.expectError(error.UntrustedRetention, config.reload(testing.allocator, .{ .project = setting }, .{}));
+    try testing.expectError(error.InvalidRetention, config.reload(testing.allocator, .{ .user = "{\"shellLogRetentionDays\":0}" }, .{}));
+    try config.reload(testing.allocator, .{ .user = setting }, .{});
+    try testing.expectEqual(7, config.settings.shellLogRetentionDays.?);
 }

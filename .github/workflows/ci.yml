@@ -20,7 +20,7 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig fmt --check build.zig build.zig.zon src probes/native.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/native.zig probes/registered.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - run: zig build test -Doptimize=ReleaseSafe --summary all
@@ -31,12 +31,16 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/schema"
           "$RUNNER_TEMP/schema/bin/pip" install jsonschema==4.25.1
           "$RUNNER_TEMP/schema/bin/python" probes/config.py
+      - run: zig build registered-probe -Doptimize=ReleaseSafe
+      - run: python3 probes/registered.py
       - run: python3 probes/provider.py
       - run: python3 probes/projection.py
       - run: python3 probes/retry.py
+      - run: python3 probes/model_switch.py
       - run: python3 probes/recovery.py
       - run: python3 probes/login.py
       - run: python3 probes/terminal.py
+      - run: python3 probes/shell.py
       - run: python3 probes/compaction.py
       - run: python3 probes/stream.py
       - uses: actions/setup-node@v4
@@ -52,6 +56,15 @@ jobs:
         run: |
           zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
           node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/embed-host zig-out/bin/octoii-reactor.wasm
+      - name: Restore a QuickJS edit in a fresh Chrome WebAssembly instance
+        if: runner.os == 'Linux'
+        run: python3 probes/browser.py
       - name: Run the Zig test binaries under WASI
         if: runner.os == 'Linux'
         run: zig build test -Dtarget=wasm32-wasi --summary all
+      - name: Run checked Linux musl binaries
+        if: runner.os == 'Linux'
+        run: |
+          zig build test-bins -Dtarget=x86_64-linux-musl --prefix "$RUNNER_TEMP/musl"
+          "$RUNNER_TEMP/musl/bin/octoii-test-core"
+          "$RUNNER_TEMP/musl/bin/octoii-test-cli"

@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Octoii WebAssembly host test</title>
+<pre id="result">Running</pre>
+<script type="module">
+const result = document.querySelector("#result");
+function check(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+const wire = 6;
+const encode = value => new TextEncoder().encode(JSON.stringify(value));
+const decoder = new TextDecoder("utf-8", {fatal:true});
+
+async function open(module) {
+  // No preopened directories, real clock, entropy, network or process capabilities.
+  const imports = {};
+  for (const {module:ns, name, kind} of WebAssembly.Module.imports(module)) {
+    check(ns === "wasi_snapshot_preview1" && kind === "function", "Unexpected import");
+    imports[name] = () => {
+      if (name === "proc_exit") throw new Error("Unexpected process exit");
+      return name.startsWith("fd_") ? 8 : 76;
+    };
+  }
+  // QuickJS-ng samples the clock while creating its performance object.
+  // The fixture supplies logical time without consulting the browser clock.
+  const time = (ptr, ns) => {
+    const memory = new DataView(api.memory.buffer);
+    if ((ptr >>> 0) > memory.byteLength - 8) return 21;
+    memory.setBigUint64(ptr >>> 0, ns, true);
+    return 0;
+  };
+  imports.clock_time_get = (_clock, _precision, ptr) => time(ptr, 0n);
+  imports.clock_res_get = (_clock, ptr) => time(ptr, 1000000n);
+  const {exports:api} = await WebAssembly.instantiate(module, {wasi_snapshot_preview1:imports});
+  api._initialize();
+  check(api.octoii_abi_version() === 1 && api.octoii_wire_version() === wire, "Version mismatch");
+  function input(bytes, callback) {
+    const p = api.octoii_alloc(bytes.length);
+    check(p, "Allocation failed");
+    try {
+      new Uint8Array(api.memory.buffer, p, bytes.length).set(bytes);
+      const status = callback(p, bytes.length);
+      check(status === 0, "ABI status " + status);
+    } finally {
+      api.octoii_free(p, bytes.length);
+    }
+  }
+  let handle;
+  const setup = {v:wire,id:7,options:{seed:43,before_tool_call:"mutations",tools:{shell:false}}};
+  input(new Uint8Array(4), out => {
+    input(encode(setup), (p,n) => api.octoii_create(1,p,n,out));
+    handle = new DataView(api.memory.buffer).getUint32(out,true);
+    check(handle, "No handle");
+    return 0;
+  });
+  function copy(kind) {
+    const p = api.octoii_data(handle,kind);
+    const n = api.octoii_size(handle,kind);
+    check(p && n, "Missing output");
+    return new Uint8Array(api.memory.buffer,p,n).slice();
+  }
+  return {
+    async send(data, now_ms) {
+      if (data instanceof Uint8Array) {
+        input(data, (p,n) => api.octoii_restore(handle,wire,1,p,n));
+      } else {
+        input(encode({v:wire,event:{now_ms,data}}), (p,n) => api.octoii_step(handle,wire,1,p,n));
+      }
+      const batch = copy(1);
+      const snapshot = copy(2);
+      api.memory.grow(1);
+      await new Promise(resolve => setTimeout(resolve,0));
+      return {...JSON.parse(decoder.decode(batch)),snapshot};
+    },
+    close() { api.octoii_destroy(handle); },
+  };
+}
+
+async function run() {
+  const module = await WebAssembly.compileStreaming(fetch("/reactor.wasm"));
+  let host = await open(module);
+  let now = 0;
+  const step = data => host.send(data,++now);
+  const respond = (ticket,value) => step({response:{ticket,value}});
+  const reply = (ticket,value) => step({tool_result:{ticket,value:{outcome:"ok",...value}}});
+  try {
+    const req = (await step({input:{id:1,text:"Fix config"}})).effects[1].request_model;
+    check(!req.tools.shell, "Unexpected shell");
+    const code = `const r = await tools.read({path:"config"});
+      await tools.edit({path:"config",version:r.structuredContent.version,old:"colur",new:"colour"});
+      return "saved";`;
+    const call = {name:"execute",arguments:JSON.stringify({code})};
+    const read = (await respond(req.ticket,{calls:[call]})).effects[0].invoke_tool;
+    check(read.action.read.path === "config", "Wrong read");
+    let file = "colur";
+    const pending = await reply(read.ticket,{version:1,text:file});
+    const hook = pending.effects[0].run_hook;
+    host.close();
+    host = null;
+    host = await open(module);
+    const restored = await step(pending.snapshot);
+    check(JSON.stringify(restored.effects) === JSON.stringify([ {run_hook:hook} ]), "Hook changed");
+    const edit = (await step({hook_resolved:{ticket:hook.ticket,outcome:"proceed"}})).effects[0].invoke_tool;
+    const change = edit.action.edit;
+    check(change.path === "config" && change.version === 1 && change.old === file, "Wrong baseline");
+    file = file.replace(change.old,change.new);
+    const next = (await reply(edit.ticket,{version:2})).effects[0].request_model;
+    const end = await respond(next.ticket,{text:file});
+    check(end.status === "idle" && end.effects[0].finished.text === "colour", "Wrong outcome");
+  } finally {
+    host?.close();
+  }
+}
+try {
+  await run();
+  result.textContent = "Browser reactor OK";
+} catch (error) {
+  result.textContent = error.stack || String(error);
+}
+</script>
