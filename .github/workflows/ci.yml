@@ -1,55 +1,27 @@
-name: Zig 0.17.1 CI
+name: Zig CI
 
 on:
   push:
-    branches: [main, refactor/zig]
+    branches: [main]
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-test:
-    runs-on: macos-15
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout octoii
-        uses: actions/checkout@v4
-
-      - name: Checkout octoii-tunnel
-        uses: actions/checkout@v4
-        with:
-          repository: octoii-works/octoii-tunnel
-          path: ../octoii-tunnel
-
-      - name: Checkout siphon
-        uses: actions/checkout@v4
-        with:
-          repository: devxiyang/siphon
-          path: ../siphon
-          token: ${{ secrets.SIPHON_READ_TOKEN || github.token }}
-
-      - name: Setup Zig 0.17.1
-        uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-
-      - name: Build external FFI dependencies
-        run: |
-          cargo build --release --manifest-path ../octoii-tunnel/Cargo.toml -p octoii-tunnel-ffi
-          cargo build --release --manifest-path ../siphon/Cargo.toml -p siphon-ffi
-
-      - name: Check formatting
-        run: zig fmt --check build.zig src
-
-      - name: Run Debug test suite
-        run: zig build test --summary all
-
-      - name: Build and test ReleaseSafe
-        run: |
-          zig build -Doptimize=ReleaseSafe
-          zig build test -Doptimize=ReleaseSafe --summary all
-
-      - name: Verify 51 exported C ABI symbols and CLI smoke
-        run: |
-          SYM_COUNT=$(nm -gU zig-out/lib/liboctoii.a | grep ' _octoii_' | sort -u | wc -l | tr -d ' ')
-          echo "Exported _octoii_* symbols: $SYM_COUNT"
-          test "$SYM_COUNT" -eq 51
-          ./zig-out/bin/octoii doctor --json
+      - run: zig fmt --check build.zig build.zig.zon src
+      - run: zig build test --summary all
+      - run: zig build -Doptimize=ReleaseSafe
+      - run: zig build test -Doptimize=ReleaseSafe --summary all
+      - run: ./zig-out/bin/octoii --version

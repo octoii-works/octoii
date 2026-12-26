@@ -1,70 +1,44 @@
-//! Octoii CLI & daemon entrypoint (Zig 0.17.1).
-
-const builtin = @import("builtin");
 const std = @import("std");
-const octoii = @import("octoii");
+const version = @import("build_options").version;
 
-pub fn main(init: std.process.Init) !u8 {
-    if (builtin.os.tag != .windows) {
-        const sa_ign: std.posix.Sigaction = .{
-            .handler = .{ .handler = std.posix.SIG.IGN },
-            .mask = std.posix.sigemptyset(),
-            .flags = 0,
-        };
-        std.posix.sigaction(std.posix.SIG.PIPE, &sa_ign, null);
-    }
+const help =
+    \\Octoii — portable coding agent (development build)
+    \\
+    \\Usage: octoii [--help | --version]
+    \\
+    \\This build provides the project scaffold. Agent execution is not yet available.
+    \\
+;
 
-    const arena = init.arena.allocator();
+const Command = enum { usage, version_info, invalid };
 
-    var arg_it = try init.minimal.args.iterateAllocator(arena);
-    defer arg_it.deinit();
-
-    // Skip argv[0]
-    _ = arg_it.next();
-    var argv: std.ArrayList([]const u8) = .empty;
-    while (arg_it.next()) |arg| {
-        try argv.append(arena, arg);
-    }
-
-    // Frozen v1 `terminal-holder` self-bootstrap entry must run before CLI parsing.
-    if (argv.items.len >= 1 and std.mem.eql(u8, argv.items[0], octoii.daemon.holder.HOLDER_ENTRY)) {
-        return octoii.daemon.holder.runHolderEntry(init.io, init.gpa, argv.items[1..]);
-    }
-
-    const stdin_file = std.Io.File.stdin();
-    const stdout_file = std.Io.File.stdout();
-    const stderr_file = std.Io.File.stderr();
-
-    var in_buf: [8192]u8 = undefined;
-    var out_buf: [8192]u8 = undefined;
-    var err_buf: [4096]u8 = undefined;
-
-    var in_reader = stdin_file.readerStreaming(init.io, &in_buf);
-    var out_writer = stdout_file.writerStreaming(init.io, &out_buf);
-    var err_writer = stderr_file.writerStreaming(init.io, &err_buf);
-
-    const stdout_is_tty = stdout_file.isTty(init.io) catch false;
-    const stderr_is_tty = stderr_file.isTty(init.io) catch false;
-
-    const code = octoii.cli.run(.{
-        .io = init.io,
-        .gpa = init.gpa,
-        .arena = arena,
-        .args = argv.items,
-        .env = init.environ_map,
-        .stdin = &in_reader.interface,
-        .stdout = &out_writer.interface,
-        .stderr = &err_writer.interface,
-        .stdout_is_tty = stdout_is_tty,
-        .stderr_is_tty = stderr_is_tty,
-    });
-
-    out_writer.interface.flush() catch {};
-    err_writer.interface.flush() catch {};
-    return code;
+fn parse(arg: ?[]const u8) Command {
+    const value = arg orelse return .usage;
+    if (std.mem.eql(u8, value, "--help")) return .usage;
+    if (std.mem.eql(u8, value, "--version")) return .version_info;
+    return .invalid;
 }
 
-test "main exports CLI entrypoint" {
-    try std.testing.expectEqual(@as(u32, 1), octoii.cli.SCHEMA_VERSION);
-    try std.testing.expectEqualStrings("0.1.0", octoii.version);
+pub fn main(init: std.process.Init) !u8 {
+    var args = try init.minimal.args.iterateAllocator(init.arena.allocator());
+    defer args.deinit();
+    _ = args.next();
+    const arg = args.next();
+    const command = parse(arg);
+    if (command == .invalid or (arg != null and args.next() != null)) {
+        try std.Io.File.stderr().writeStreamingAll(init.io, "Unsupported arguments. See octoii --help.\n");
+        return 2;
+    }
+    try std.Io.File.stdout().writeStreamingAll(init.io, switch (command) {
+        .usage => help,
+        .version_info => "octoii " ++ version ++ "\n",
+        .invalid => unreachable,
+    });
+    return 0;
+}
+
+test "unsupported tasks cannot be reported as successful runs" {
+    try std.testing.expectEqual(Command.invalid, parse("-p"));
+    try std.testing.expectEqual(Command.usage, parse(null));
+    try std.testing.expectEqual(Command.version_info, parse("--version"));
 }

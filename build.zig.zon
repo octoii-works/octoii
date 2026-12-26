@@ -1,40 +1,8 @@
 .{
-    // This is the default name used by packages depending on this one. For
-    // example, when a user runs `zig fetch --save <url>`, this field is used
-    // as the key in the `dependencies` table. Although the user can choose a
-    // different name, most users will stick with this provided value.
-    //
-    // It is redundant to include "zig" in this name because it is already
-    // within the Zig package namespace.
     .name = .octoii,
-    .version = "0.1.0",
-    .fingerprint = 0xb175a375a52e8148, // Changing this has security and trust implications.
+    .version = "0.1.0-dev",
+    .fingerprint = 0xb175a375a52e8148,
     .minimum_zig_version = "0.17.1",
-    // This field is optional.
-    // Each dependency must either provide a `url` and `hash`, or a `path`.
-    // `zig build --fetch` can be used to fetch all dependencies of a package, recursively.
-    // Once all dependencies are fetched, `zig build` no longer requires
-    // internet connectivity.
-    .dependencies = .{
-        .ghostty = .{
-            .url = "https://release.files.ghostty.org/libghostty-vt/1.0.2/libghostty-vt-1.0.2.tar.gz",
-            .hash = "ghostty-1.4.1-dev-5UdBC6tzVAFCKYXjQM8Fnu5pDcW8PHI126veUy4iuVhQ",
-        },
-        .lz4 = .{
-            .url = "https://github.com/lz4/lz4/archive/refs/tags/v1.10.0.tar.gz",
-            .hash = "N-V-__8AAPaNGQD6bmfRjArvYAnsL8DYxbXiNxVE_B6HRpUx",
-        },
-        .quickjs_ng = .{
-            .url = "https://github.com/quickjs-ng/quickjs/archive/refs/tags/v0.18.0.tar.gz",
-            .hash = "N-V-__8AAEonRQDLGmzE5rsLWtgt8tvcL5ZUZSQFr0vq4ree",
-        },
-    },
-    .paths = .{
-        "build.zig",
-        "build.zig.zon",
-        "src",
-        // For example...
-        //"LICENSE",
-        //"README.md",
-    },
+    .dependencies = .{},
+    .paths = .{ "build.zig", "build.zig.zon", "src", "LICENSE", "README.md" },
 }
