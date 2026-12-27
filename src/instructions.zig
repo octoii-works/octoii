@@ -3,6 +3,7 @@
 const std = @import("std");
 const mem = std.mem;
 const Workspace = @import("workspace.zig").Workspace;
+const FileVersion = @import("ids.zig").FileVersion;
 
 pub const Roots = struct {
     project: *const Workspace,
@@ -20,12 +21,12 @@ pub const Root = enum { user, project };
 pub const Source = struct {
     root: Root,
     path: []const u8,
-    version: u64,
+    version: FileVersion,
 
     pub fn seen(self: Source, previous: []const Instruction) bool {
         for (previous) |item| {
             const old = item.source;
-            if (old.root == self.root and old.version == self.version and mem.eql(u8, old.path, self.path)) return true;
+            if (old.root == self.root and old.version.eql(self.version) and mem.eql(u8, old.path, self.path)) return true;
         }
         return false;
     }
@@ -118,7 +119,7 @@ pub const Skill = struct {
     pub fn read(self: Skill, roots: Roots, relative: []const u8) ![]const u8 {
         const ws = try roots.workspace(self.source.root);
         const file = try ws.read(self.source.path);
-        if (file.version != self.source.version) return error.StaleSkill;
+        if (!file.version.eql(self.source.version)) return error.StaleSkill;
         if (relative.len == 0) return file.text;
         try validatePath(relative);
         var parts = mem.splitScalar(u8, relative, '/');
@@ -405,8 +406,15 @@ const NativeReader = struct {
         if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.FileChanged;
         const after = try file.stat(self.io);
         if (after.size != stat.size or after.mtime.nanoseconds != stat.mtime.nanoseconds) return error.FileChanged;
-        const seed = std.hash.Wyhash.hash(stat.size, mem.asBytes(&stat.mtime.nanoseconds));
-        return .{ .text = bytes, .version = std.hash.Wyhash.hash(seed, bytes[0..@min(bytes.len, 8193)]) };
+        var h = std.crypto.hash.Blake3.init(.{});
+        var meta: [24]u8 = undefined;
+        mem.writeInt(u64, meta[0..8], stat.size, .big);
+        mem.writeInt(i128, meta[8..24], stat.mtime.nanoseconds, .big);
+        h.update(&meta);
+        h.update(bytes[0..@min(bytes.len, 8193)]);
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return .{ .text = bytes, .version = .{ .bytes = out[0..16].* } };
     }
 };
 
@@ -470,7 +478,7 @@ pub const NativeRoots = struct {
         if (!(mem.startsWith(u8, path, ".octoii/skills/") or mem.startsWith(u8, path, ".agents/skills/")) or
             !mem.endsWith(u8, path, "/SKILL.md")) return error.InvalidPath;
         const current = try reader.load(path, if (relative.len == 0) 1024 * 1024 else 8193, relative.len != 0);
-        if (current.version != skill.source.version) return error.StaleSkill;
+        if (!current.version.eql(skill.source.version)) return error.StaleSkill;
         if (relative.len == 0) return current.text;
         try validatePath(relative);
         const prefix = path[0 .. path.len - "SKILL.md".len];

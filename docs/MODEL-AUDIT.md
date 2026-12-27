@@ -13,9 +13,9 @@ Scope covers Responses and Chat Completions snapshots, SSE, registered in-proces
 | Registration | Exactly one callback per binding. Duplicate names, reserved names, version mismatches and events following completion fail. Registered positional events pass through the same decoder as HTTP. | Registration and mixed-stream tests |
 | Isolation | Summary text, opaque reasoning and supplier IDs stay out of incompatible requests. Returning to the original binding restores the compatible continuation. | `probes/projection.py` |
 
-On 2026-12-27 the Debug and ReleaseSafe suites each passed 215 tests. The native reference, C and WASI acceptance driver passed 50 host runs. WASI passed 173 tests and skipped 42. All eleven native CLI probe suites passed, including registration, Shell capture and cross-process recovery. The configuration probe checked 25 schema cases in both layers, including rejection of project-level log retention overrides. These suites overlap in coverage.
+Before the JSONL refactor, the Debug and ReleaseSafe suites each passed 215 tests. The native reference, C and WASI acceptance driver passed 50 host runs. WASI passed 173 tests and skipped 42. All eleven native CLI probe suites passed, including registration, Shell capture and cross-process recovery. The configuration probe checked 25 schema cases in both layers, including rejection of project-level log retention overrides. These suites overlap in coverage.
 
-## Live verification
+## Historical live verification
 
 An OpenRouter Chat Completions stream for `deepseek/deepseek-v4.1-flash-1214` repeated the finish reason in an empty final choice carrying usage. The decoder accepts one matching usage trailer, rejects additional payload or a conflicting reason, and still requires the stream terminator. The live CLI read and corrected a temporary file, created a matching copy and recalled its identifier after process restart. These checks use the user configuration outside the repository. The opt-in reproduction is `python3 probes/live.py`.
 

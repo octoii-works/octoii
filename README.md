@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent under development. The design puts one Zig core behind a native CLI, an embedded library and a WebAssembly host. Each host supplies its own workspace and model access.
 
-**Current status** — The native CLI supports interactive and non-interactive tasks against Responses and Chat Completions endpoints. The library includes QuickJS-ng Code Mode, a recoverable Thread, disk journals, structured compaction and scoped instructions and skills. The CLI persists Threads and reconciles interrupted file edits. It accepts complete JSON responses or incremental SSE streams. The [embedding guide](docs/EMBEDDING.md) covers C ABI v1 and the WASI reactor.
+**Current status** — The native CLI supports interactive and non-interactive tasks against Responses and Chat Completions endpoints. The library provides a single `Thread` runtime entity driven by unified `Command`/`Result` -> `Effect` transitions and a single pure `apply(PersistedEvent)`, `Model` carrying its own `ProviderBinding`, optional independent `Workspace` and `Store`, JSONL authoritative journals with rebuildable `checkpoint.json` caches, QuickJS-ng Code Mode, structured compaction, latest-window `/fork`, and scoped instructions and skills. The [embedding guide](docs/EMBEDDING.md) covers JSON-only C ABI v2 and the WASI reactor.
 
 ## Build
 
@@ -99,9 +99,9 @@ The native filesystem adapter uses exclusive creation and advisory locks for con
 
 ## In-memory tool calls
 
-Select `.none` (default), `.mutations` or `.all` independently for `before_tool_call` and `after_tool_call`. The host owns policy and user interaction. A `run_hook` effect carries an invocation. Respond with `hook_resolved` on the original ticket and an `outcome` of `proceed`, `skip` or `failed`. Only `invoke_tool` requests execution. The native CLI uses a pre-mutation hook to record the expected content digest for recovery.
+Select `.none` (default), `.mutations` or `.all` independently for `before_tool_call` and `after_tool_call`. The host owns policy and user interaction. A `hook` effect carries an invocation and `stage` (`before` or `after`). Respond with `hook_resolved` on the original ticket (`{ thread, operation, attempt }`) and an `outcome` of `proceed`, `skip` or `failed`. Only `tool` effects request execution (with `reconcile: true` when an uncertain mutation requires outcome verification). The native CLI uses a pre-mutation hook to record the expected content digest for recovery.
 
-The in-memory `write` action requires `path`, `content` and `version`. Version zero requires a new file. To replace a file, supply the positive version returned by `read`. A stale version fails without changing the file.
+The `write` action requires `path`, `content` and an explicit `condition`: `"missing"` (create only if absent), `"any"` (unconditional replace/create), or `"version"` with the 32-character lowercase hex `FileVersion` returned by `read`. A stale version or missing-file conflict fails without changing the file. Without a `Workspace` (`workspace: null`), `Thread` runs pure chat with only a `Model` and hides workspace tools.
 
 ### File and search conventions
 
@@ -137,7 +137,7 @@ The host owns the log files. Releasing the output frees the returned buffers and
 
 ## Code Mode
 
-A complete response with a schema error receives a paired `invalid_arguments` result for the affected call. Version numbers are JSON integers. Use zero only when creating a missing file with `write`. Scripts can catch a validation error and correct the arguments. Malformed JSON, truncation and missing stream terminals prevent the entire batch from running.
+A complete response with a schema error receives a paired `invalid_arguments` result for the affected call. `FileVersion` values are opaque 32-character lowercase hex strings; use `condition: "missing"` on `write` when creating a new file. Scripts can catch a validation error and correct the arguments. Malformed JSON, truncation and missing stream terminals prevent the entire batch from running.
 
 The seventh tool, `execute`, accepts a JavaScript async function body. The core evaluates the script in QuickJS-ng. Hooks apply independently to each child. Each child has a separate ticket and a parent operation ID.
 
@@ -152,17 +152,31 @@ Use `tools.search(query)` for up to 32 matching names and descriptions, `tools.d
 
 A before hook can supply replacement JSON in `hook_resolved.arguments` with `proceed`. The core validates the arguments and invokes the hook again with a new attempt. It ignores late responses for the previous attempt.
 
-Select `.after_tool_call = .all` to receive `run_after` for completed host actions, internal history lookups and the parent script. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
+Select `.after_tool_call = .all` to receive `hook` effects (`stage: .after`) for completed host actions, internal history lookups and the parent script. Reply with `transformed` using the same ticket. The hook can replace displayed text without changing execution status.
+
+## Zig application interface
+
+Use [octoii.Thread](src/api.zig) for a single conversation. The application supplies a Model descriptor, a provider with planning and submission callbacks, and a dispatcher for timers, cancellation, external bindings and hooks. A Workspace is optional. Omit the Store for a private memory journal. Pass a borrowed Journal to persist or reopen a Thread.
+
+```zig
+var agent = try octoii.Thread.init(gpa, id, options);
+defer agent.deinit();
+const receipt = try agent.prompt(now_ms, .{
+    .id = octoii.ids.InputId.fromU64(1),
+    .text = "Read the project instructions",
+});
+return receipt;
+```
+
+The receipt identifies the accepted input and turn. Another prompt while running joins that turn. Copy callback arguments before scheduling asynchronous work. Return the result through `agent.resolve` on a later tick. Subscribe through `options.observer`. Use `cancel`, `configure`, `compact` and `fork` on the same instance. The application driver owns its private memory journal. Keep any supplied Store and callback contexts alive until deinit. The low-level `octoii.thread.Thread.step` interface is available to hosts that need asynchronous storage.
 
 ## Recovery and request planning
 
-Use `journal.Journal.init` in memory or `Journal.open` with a dedicated native directory per Thread. For synchronous storage, drive the Thread exclusively through `Journal.step`. It holds dependent effects until commit succeeds. On a lost acknowledgement, retry `publish` on the same instance without resubmitting the event. The single-writer journal stores a CBOR checkpoint, segmented JSONL history and content-addressed attachments. Use `collect` to reclaim unreachable blobs.
+Use `journal.Journal.init` in memory or `Journal.open` with a dedicated native directory per Thread (`writer.lock`, `journal/000001.jsonl`, optional rebuildable `checkpoint.json`, `blobs/<64-hex>`, `shell/`). A `Thread` can also run without any `Store` (`durable: false`), confirming transitions immediately in memory.
 
-An asynchronous Zig host can use the [Journal storage exchange](docs/STORAGE-AUDIT.md#asynchronous-zig-hosts) with an in-memory mirror. Submit application events through `begin`, answer `load` and `commit` through `storageReply`, and execute only the released actions. Configuration, compaction and terminal rows have independent sequence numbers in JSONL history.
+In durable mode, `Thread.step` emits incremental `commit` and `load` effects; `Journal.step` executes them synchronously against the Store. Replayable read-only calls may execute uncommitted in memory and replay on crash, while side-effecting tools and recoverable hooks always commit dependencies, script delivery prefixes, and `tool_intent`/`hook_requested` before dispatch. On an unknown commit outcome, `Thread` probes authoritative `head` before deciding whether to confirm or retry. Only sweep blobs with a complete set of live roots.
 
-After reopening, call `restore` with matching options for full history or `restoreWindow` for the pinned messages and recent context. Window recovery keeps placeholders for covered positions, so memory usage still grows with the number of messages. Call `hydrate` before accessing older messages directly. Journal-backed history tools load them automatically. Scripts can use `tools.history.search(query, offset, limit)` and read a returned `history://` reference. An image result includes a `blob://cN` link to that attachment in the current Thread. Paging uses the same JavaScript-safe numeric cursor on native and Wasm.
-
-Send `resume_pending` once after restore to re-present hooks and retry outstanding model requests and eligible reads. The attempt number changes on retries. Inspect `pending()` for unresolved mutations and supply their reconciled result on the original ticket. The core never automatically repeats an uncertain write, shell command or ordinary external call.
+Use `Journal.restoreWindow` for a compacted window, or call `Journal.restore` for full history. Both try to load a valid `checkpoint.json` plus any tail batches or fall back to folding `journal/*.jsonl` from Seq 1 through the exact same `Thread.apply(PersistedEvent)`. Then call `Journal.resumePending` (or `Thread.resumePending`) once to re-present hooks, retry eligible reads and model requests (on a new attempt), and emit `tool` effects with `reconcile: true` on the original ticket for uncertain mutations. Scripts can use `tools.history.search(query, offset, limit)` and read a returned `history://<seq>` reference. An image result includes a `blob://<seq>` link to that attachment in the current Thread.
 
 Use `preparation.Material.discoverNative` with directory handles for scoped instructions and a skill index. Skill metadata currently supports single-line fields. Check `changedNative` before writes and reload changed material. Pass a request effect, token counter and summary callback to `compaction.prepareCommitted` to obtain the model conversation. It selects complete batches, validates the structured summary and commits the new projection before release.
 

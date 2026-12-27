@@ -7,6 +7,7 @@ const core = @import("thread.zig");
 const memory = @import("memory.zig");
 const search = @import("search.zig");
 const File = @import("workspace.zig").File;
+const FileVersion = @import("ids.zig").FileVersion;
 const mem = std.mem;
 const max_bytes = @import("image.zig").Image.max_source_bytes;
 
@@ -15,11 +16,8 @@ fn check(path: []const u8) !void {
         !std.unicode.utf8ValidateSlice(path)) return error.InvalidPath;
 }
 
-// Retain exact integer round trips through JavaScript.
-fn version(bytes: []const u8) u64 {
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
-    return (mem.readInt(u64, digest[0..8], .little) >> 12) + 1;
+fn version(bytes: []const u8) FileVersion {
+    return FileVersion.fromContent(bytes);
 }
 
 pub const Workspace = struct {
@@ -159,23 +157,26 @@ pub const Workspace = struct {
         const dir = try self.open(std.fs.path.dirnamePosix(path) orelse ".", false);
         defer dir.close(self.io);
         const leaf = std.fs.path.basenamePosix(path);
-        const create = action == .write and action.write.version == 0;
+        const create = action == .write and action.write.condition == .missing;
+        const unconditional = action == .write and action.write.condition == .any;
         if (action == .write and action.write.content.len > max_bytes) return error.FileTooLarge;
         const file = if (create)
             dir.createFile(self.io, leaf, .{ .exclusive = true, .lock = .exclusive, .lock_nonblocking = true }) catch |err| switch (err) {
                 error.PathAlreadyExists => return error.VersionConflict,
                 else => return err,
             }
+        else if (unconditional)
+            dir.createFile(self.io, leaf, .{ .truncate = false, .read = true, .lock = .exclusive, .lock_nonblocking = true }) catch |err| return err
         else blk: {
             const stat = try dir.statFile(self.io, leaf, .{ .follow_symlinks = true });
             if (stat.kind != .file) return error.UnsafeTarget;
             break :blk try dir.openFile(self.io, leaf, .{ .mode = .read_write, .follow_symlinks = true, .lock = .exclusive, .lock_nonblocking = true, .allow_directory = false });
         };
         defer file.close(self.io);
-        const bytes = if (create) action.write.content else blk: {
+        const bytes = if (create or unconditional) action.write.content else blk: {
             const current = try self.snapshot(file);
-            const baseline = if (action == .write) action.write.version else action.edit.version;
-            if (current.version != baseline) return error.VersionConflict;
+            const baseline = if (action == .write) (action.write.version orelse return error.InvalidVersion) else action.edit.version;
+            if (!current.version.eql(baseline)) return error.VersionConflict;
             const opened = try file.stat(self.io);
             const named = try dir.statFile(self.io, leaf, .{ .follow_symlinks = true });
             if (named.inode != opened.inode or named.kind != .file) return error.VersionConflict;
@@ -243,7 +244,7 @@ test "directory reads and search share versions and honor hidden file selection"
     try dir.dir.writeFile(t.io, .{ .sub_path = ".env", .data = "two" });
     const result = try ws.execute(.{ .read = .{ .path = "demo.txt", .offset = 2 } });
     try t.expectEqualStrings("two\n", result.text);
-    try t.expectEqual(version("one\ntwo\n"), result.version.?);
+    try t.expect(version("one\ntwo\n").eql(result.version.?));
     const hits = try ws.execute(.{ .grep = .{ .pattern = "two", .hidden = true } });
     try t.expect(mem.indexOf(u8, hits.text, "demo.txt") != null);
     try t.expect(mem.indexOf(u8, hits.text, ".env") != null);
@@ -260,14 +261,17 @@ test "conditional mutations reject stale content" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const ws: Workspace = .{ .root = dir.dir, .io = t.io, .arena = arena.allocator() };
-    const create: core.Action = .{ .write = .{ .path = "note", .version = 0, .content = "before" } };
+    const create: core.Action = .{ .write = .{ .path = "note", .condition = .missing, .content = "before" } };
     const initial = try ws.mutate(create);
     try t.expectError(error.VersionConflict, ws.mutate(create));
     const edit: core.Action = .{ .edit = .{ .path = "note", .version = initial.version.?, .old = "before", .new = "now" } };
     const changed = try ws.mutate(edit);
-    try t.expectEqual(changed.version.?, (try ws.read("note")).version);
+    try t.expect(changed.version.?.eql((try ws.read("note")).version));
     try t.expectError(error.VersionConflict, ws.mutate(edit));
     try t.expectEqualStrings("now", (try ws.read("note")).text);
+    const overwrite = try ws.mutate(.{ .write = .{ .path = "note", .condition = .any, .content = "replaced" } });
+    try t.expect(overwrite.version.?.eql((try ws.read("note")).version));
+    try t.expectEqualStrings("replaced", (try ws.read("note")).text);
 }
 
 test "native paths use process access for absolute, parent and symlink targets" {
@@ -285,12 +289,12 @@ test "native paths use process access for absolute, parent and symlink targets" 
     const ws: Workspace = .{ .root = project, .io = t.io, .arena = a };
     const dir = try tmp.dir.realPathFileAlloc(t.io, ".octoii/skills/test", a);
     const absolute = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
-    const created = try ws.mutate(.{ .write = .{ .path = absolute, .version = 0, .content = "initial" } });
+    const created = try ws.mutate(.{ .write = .{ .path = absolute, .condition = .missing, .content = "initial" } });
     const relative = "../.octoii/skills/test/SKILL.md";
     try t.expectEqualStrings("initial", (try ws.read(relative)).text);
     try project.symLink(t.io, relative, "link", .{});
     const edited = try ws.mutate(.{ .edit = .{ .path = "link", .version = created.version.?, .old = "initial", .new = "edited" } });
-    try t.expectEqual(edited.version.?, (try ws.read(absolute)).version);
+    try t.expect(edited.version.?.eql((try ws.read(absolute)).version));
     try t.expectEqualStrings("edited", (try ws.read("link")).text);
     const hits = try ws.execute(.{ .grep = .{ .path = dir, .pattern = "edited" } });
     try t.expect(mem.indexOf(u8, hits.text, absolute) != null);

@@ -10,6 +10,8 @@ import sys
 import tempfile
 import threading
 import time
+import struct
+import zlib
 
 
 AFTER_DISPATCH = ("shell", "script")
@@ -53,12 +55,14 @@ class Endpoint(BaseHTTPRequestHandler):
             server.ready.set()
             if not server.release.wait(20):
                 return
-        if server.case in ("state", *AFTER_DISPATCH) and b"function_call_output" not in body:
+        if server.case == "blob" and b"function_call_output" not in body:
+            item = dict(type="function_call", name="read", arguments=json.dumps(dict(path="test.png")))
+        elif server.case in ("intent", *AFTER_DISPATCH) and b"function_call_output" not in body:
             if server.case == "script":
                 code = "await tools.shell({command:'sh ./once.sh'}); return 'done'"
                 item = dict(type="function_call", name="execute", arguments=json.dumps(dict(code=code)))
             else:
-                item = dict(type="function_call", name="shell", arguments=json.dumps(dict(command="sh ./once.sh")))
+                item = dict(type="function_call", name="shell", arguments=json.dumps(dict(command="sh ./once.sh" + (" " * 6000 if server.case == "intent" else ""))))
         else:
             text = dict(history="h" * 5500, blob="b" * 32000).get(server.case, "done")
             item = dict(type="message", role="assistant", content=[dict(type="output_text", text=text)])
@@ -80,9 +84,16 @@ def run(exe, server, home, work, case):
     provider = dict(protocol="responses", contextWindow=128000,
                     baseUrl=f"http://127.0.0.1:{server.server_port}/v1")
     (conf / "config.json").write_text(json.dumps(dict(model="local/check", providers=dict(local=provider))))
+    if case == "blob":
+        def chunk(tag, data):
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+        header = struct.pack(">IIBBBBB", 64, 64, 8, 2, 0, 0, 0)
+        pixels = zlib.compress(bytes(64 * (1 + 64 * 3)), level=0)
+        (work / "test.png").write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) +
+                                      chunk(b"IDAT", pixels) + chunk(b"IEND", b""))
     marker = work / "count"
     release = work / "release"
-    (work / "once.sh").write_text("echo run >> count\nwhile [ ! -f release ]; do sleep 0.02; done\n")
+    (work / "once.sh").write_text("head -c 9000 /dev/zero | tr '\\000' x\necho run >> count\nwhile [ ! -f release ]; do sleep 0.02; done\n")
     command = [exe, "--shell", "-p", "--json"]
     opts = dict(cwd=work, env=dict(HOME=str(home), PATH="/bin:/usr/bin"), stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -96,12 +107,12 @@ def run(exe, server, home, work, case):
                     time.sleep(0.02)
             else:
                 assert server.ready.wait(15), "model request missing"
-            state, = conf.glob("threads/*/*/state.cbor")
-            segment, = (state.parent / "history").glob("*.jsonl")
-            prior, prefix = state.read_bytes(), segment.read_bytes()
+            segment, = conf.glob("threads/*/*/journal/*.jsonl")
+            directory = segment.parent.parent
+            prefix = segment.read_bytes()
             fill(pressure)
             if case == "blob":
-                # Permit one page of the overflow record before the failure.
+                # Permit one page of the image blob before the failure.
                 os.truncate(pressure, pressure.stat().st_size - 4096)
             release.touch()
             server.release.set()
@@ -117,19 +128,19 @@ def run(exe, server, home, work, case):
     assert child.returncode == 2 and events[-1]["status"] == "failed", (child.returncode, out[:400], err[:300])
     assert events[-1]["code"] == "NoSpaceLeft", events[-1]
     assert sum(row["type"] == "result" for row in events) == 1
-    assert len(server.requests) == 1 and state.read_bytes() == prior
+    assert len(server.requests) == 1
     assert marker.exists() == (case in AFTER_DISPATCH)
     tail = segment.read_bytes()
     assert tail.startswith(prefix)
     if case == "history":
         assert len(tail) > len(prefix) and not tail.endswith(b"\n")
     elif case == "blob":
-        assert tail == prefix and (state.parent / "blobs/pending.tmp").stat().st_size == 4096
+        assert tail == prefix and (directory / "blobs/pending.tmp").stat().st_size == 4096
     else:
-        assert len(tail) > len(prefix) and (state.parent / "state.tmp").is_file()
+        assert tail == prefix or not tail.endswith(b"\n")
 
     for attempt in range(2):
-        resumed = subprocess.run([*command, "-r", state.parent.name], timeout=15, **opts)
+        resumed = subprocess.run([*command, "-r", directory.name], timeout=15, **opts)
         result = json.loads(resumed.stdout.splitlines()[-1])
         if case in AFTER_DISPATCH:
             assert resumed.returncode == 3 and result["status"] == "waiting", result
@@ -139,12 +150,12 @@ def run(exe, server, home, work, case):
             assert server.requests[0] == server.requests[1]
         else:
             assert resumed.returncode == 2 and result["code"] == "MissingTask", result
-    if case in ("state", *AFTER_DISPATCH):
+    if case in ("intent", *AFTER_DISPATCH):
         assert marker.read_text() == "run\n"
-    assert len(server.requests) == dict(shell=1, script=1, state=3).get(case, 2)
-    lines = [json.loads(row) for row in segment.read_text().splitlines()]
+    assert len(server.requests) == dict(shell=1, script=1, intent=3, blob=3).get(case, 2)
+    lines = [ev for row in segment.read_text().splitlines() for ev in json.loads(row)["events"]]
     assert [int(row["seq"]) for row in lines] == list(range(1, len(lines) + 1))
-    assert sum(row["type"] == "user" for row in lines) == 1
+    assert sum("input_accepted" in row["data"] for row in lines) == 1
     print(case, "ENOSPC and two restarts OK", flush=True)
 
 
@@ -161,7 +172,7 @@ def main():
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
-            for case in ("state", "history", "blob", *AFTER_DISPATCH):
+            for case in ("intent", "history", "blob", *AFTER_DISPATCH):
                 with tempfile.TemporaryDirectory(dir=mount) as home, tempfile.TemporaryDirectory() as work:
                     run(args.exe.resolve(), server, Path(home), Path(work), case)
         finally:

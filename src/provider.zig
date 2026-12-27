@@ -234,6 +234,7 @@ pub fn encode(arena: Allocator, proto: Protocol, req: Request) ![]const u8 {
                 var value = result.value;
                 const attachment = value.image;
                 value.image = null;
+                value.image_ref = null;
                 const output = try json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false });
                 if (responses) try j.write(.{ .type = "function_call_output", .call_id = id, .output = output }) else try j.write(.{ .role = "tool", .tool_call_id = id, .content = output });
                 if (attachment) |img| {

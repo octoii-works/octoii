@@ -12,8 +12,8 @@ The model has to make three decisions at different times. [Tool definitions](../
 
 | Operation | Description and parameter cues | Follow-up |
 | --- | --- | --- |
-| read | One-based lines. Omit ranges for images. | Continue at `next_offset`. Reuse the version for edits. |
-| write | Complete replacement. Use version zero only when creating. | Re-read after a conflict. |
+| read | One-based lines. Omit ranges for images. | Continue at `next_offset`. Reuse the 32-hex `FileVersion` for edits. |
+| write | Complete replacement with explicit `condition` (`missing`, `any`, `version`). | Re-read after a conflict. |
 | edit | Exactly one verbatim occurrence, including indentation. | Expand surrounding context on ambiguity. |
 | glob | Match names and path segments. | Pass `nextOffset` as the next zero-based offset. |
 | grep | Match text lines. Distinguish literal text, regex and filename filter. | Search one log by path, then read surrounding lines. |

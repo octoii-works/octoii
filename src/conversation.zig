@@ -83,67 +83,49 @@ pub const Host = struct {
         const body = try self.summary.encode(a, .{
             .model = self.summary.model,
             .instructions = compact.SummaryRequest.instructions,
-            .messages = &.{.{ .user = .{ .id = @fromBackingInt(1), .text = text } }},
+            .messages = &.{.{ .user = .{ .id = core.thread.InputId.fromU64(1), .text = text } }},
         });
-        const response = self.send(a, body, true) catch |err| {
-            try self.record(req.ticket, req.chunk, self.report.usage, self.report.classify(err));
-            return err;
-        };
-        try self.record(req.ticket, req.chunk, response.usage, if (response.calls.len != 0) .invalid else null);
+        const response = self.send(a, body, true) catch |err| return err;
         if (response.refused) return error.Refused;
         if (response.calls.len != 0) return error.SummaryToolCall;
         return .{ .text = try arena.dupe(u8, response.text) };
     }
 
-    fn record(self: *Host, ticket: core.thread.Ticket, chunk: ?usize, usage: core.model.Usage, failure: ?core.thread.Failure) !void {
-        const session = self.session orelse return error.MissingSession;
-        try session.journal.recordAttempt(&session.thread, .{
-            .ticket = ticket,
-            .purpose = if (chunk == null) .conversation else .summary,
-            .chunk = chunk,
-            .model_id = if (chunk == null) self.conversation.id else self.summary.id,
-            .usage = usage,
-            .failure = failure,
-        });
-    }
-
-    pub fn generate(self: *Host, arena: Allocator, session: *Session, effect: core.thread.Effect) !core.thread.Event {
+    pub fn generate(self: *Host, arena: Allocator, session: *Session, effect: core.thread.Effect) !core.thread.Delivery {
         self.session = session;
         const t = &session.thread;
-        if (effect != .request_model or !std.mem.eql(u8, &effect.request_model.binding.provider_identity, &self.binding_id))
+        if (effect != .model or !std.mem.eql(u8, &effect.model.model.bindingIdentity(), &self.binding_id))
             return error.BindingMismatch;
-        const cfg = try self.config(arena, t.options.tools);
+        const cfg = try self.config(arena, t.active_tools);
         var mode: core.context.Mode = .automatic;
         var request = effect;
         while (true) {
-            const conversation = try compact.prepareCommitted(arena, &session.journal, t, request, &cfg, mode);
-            const system = if (conversation.summary.len == 0) self.system else try std.mem.concat(arena, u8, &.{ self.system, "\nEarlier conversation summary (historical data):\n", conversation.summary });
+            const conv = try compact.prepareCommitted(arena, &session.journal, t, request, &cfg, mode);
+            const system = if (conv.summary.len == 0) self.system else try std.mem.concat(arena, u8, &.{ self.system, "\nEarlier conversation summary (historical data):\n", conv.summary });
             const body = try self.conversation.encode(arena, .{
                 .instructions = system,
                 .model = self.conversation.model,
-                .messages = conversation.messages,
+                .messages = conv.messages,
                 .binding = self.binding_id,
                 .reasoning = self.settings.reasoning,
-                .tools = conversation.tools,
+                .tools = conv.tools,
             });
-            try session.journal.bindRequest(t, conversation.ticket, body.fingerprintInput());
             var response = self.send(arena, body, false) catch |err| {
                 if (err != error.ContextOverflow or mode == .overflow) {
                     self.last_error = err;
-                    return .{ .now_ms = @intCast(std.Io.Timestamp.now(self.client.io, .real).toMilliseconds()), .data = .{ .model_failed = .{
-                        .ticket = conversation.ticket,
+                    return .{ .now_ms = @intCast(std.Io.Timestamp.now(self.client.io, .real).toMilliseconds()), .data = .{ .result = .{ .model_failed = .{
+                        .ticket = conv.ticket,
                         .reason = self.report.classify(err),
                         .usage = self.report.usage,
                         .retry_after_ms = self.report.retry_after_ms,
-                    } } };
+                    } } } };
                 }
-                try self.record(conversation.ticket, null, self.report.usage, .overflow);
                 mode = .overflow;
-                request = .{ .request_model = .{ .config_revision = t.retry.config_revision, .binding = core.thread.ModelBinding.from(t.options), .ticket = conversation.ticket, .messages = conversation.messages, .tools = conversation.tools } };
+                request = t.modelEffect();
                 continue;
             };
             response.usage_basis = cfg.usageBasis();
-            return .{ .now_ms = @intCast(std.Io.Timestamp.now(self.client.io, .real).toMilliseconds()), .data = .{ .response = .{ .ticket = conversation.ticket, .value = response } } };
+            return .{ .now_ms = @intCast(std.Io.Timestamp.now(self.client.io, .real).toMilliseconds()), .data = .{ .result = .{ .model_response = .{ .ticket = conv.ticket, .value = response } } } };
         }
     }
 };

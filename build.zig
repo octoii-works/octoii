@@ -50,14 +50,23 @@ pub fn build(b: *std.Build) void {
         reactor.entry = .disabled;
         reactor.wasi_exec_model = .reactor;
         abi.export_symbol_names = &.{
-            "octoii_abi_version", "octoii_wire_version", "octoii_create", "octoii_step",
-            "octoii_restore",     "octoii_data",         "octoii_size",   "octoii_status",
-            "octoii_turn",        "octoii_destroy",      "octoii_alloc",  "octoii_free",
+            "octoii_abi_version", "octoii_wire_version", "octoii_journal_version", "octoii_create",
+            "octoii_step",        "octoii_restore",      "octoii_checkpoint",      "octoii_data",
+            "octoii_size",        "octoii_put_blob",     "octoii_blob_count",      "octoii_blob_data",
+            "octoii_blob_size",   "octoii_blob_digest",  "octoii_status",          "octoii_turn",
+            "octoii_seq",         "octoii_destroy",      "octoii_alloc",           "octoii_free",
         };
         reactor.stack_size = 4 * 1024 * 1024;
         const install = b.addInstallArtifact(reactor, .{});
         embed.dependOn(&install.step);
     } else {
+        const scale = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("probes/scale.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "octoii", .module = core }},
+        }) });
+        b.step("test-scale", "Check window restore over 100,000 journal events").dependOn(&b.addRunArtifact(scale).step);
         const reference = b.addExecutable(.{ .name = "octoii-native-probe", .root_module = b.createModule(.{
             .root_source_file = b.path("probes/native.zig"),
             .target = target,

@@ -171,13 +171,30 @@ class Fixture:
             raise RuntimeError(final.get("code", "Incomplete"))
         self.thread = final["threadId"]
         self.journal, = (self.conf / "threads").glob("*/" + self.thread)
-        self.rows = [json.loads(line) for f in sorted(self.journal.rglob("*.jsonl"))
-                     for line in f.read_text().splitlines()]
-        self.messages = [row["message"] for row in self.rows if row.get("message")]
+        self.rows = journal_events(self.journal)
+        self.messages = []
+        self.attempts = []
+        for event in self.rows:
+            if "model_attempt" in event:
+                self.attempts.append(event["model_attempt"])
+            if "model_response" in event:
+                response = event["model_response"]
+                self.attempts.append(response)
+                self.messages.extend({"call": c} for c in response["calls"])
+            result = event.get("tool_finished")
+            if result and result.get("parent") is None:
+                self.messages.append({"result": {"id": result["operation"], "value": result["result"]}})
         self.calls = [next(iter(m["call"]["action"])) for m in self.messages if "call" in m]
-        self.attempts = [a for row in self.rows for a in row.get("attempts", [])]
         assert all(self.key.encode() not in p.read_bytes() for p in self.journal.rglob("*") if p.is_file())
         return final["text"]
+
+
+def journal_events(directory):
+    files = sorted((directory / "journal").glob("*.jsonl"), key=lambda p: int(p.stem))
+    events = [event for path in files for line in path.read_text().splitlines()
+              for event in json.loads(line)["events"]]
+    assert [int(event["seq"]) for event in events] == list(range(1, len(events) + 1))
+    return [event["data"] for event in events]
 
 
 def solid_png():
@@ -307,11 +324,6 @@ def scenario(f):
                 output, = [m["result"]["value"] for m in f.messages if "result" in m]
                 assert output["outcome"] == "ok" and json.loads(output["text"]) == "colour", "unexpected script result"
             actions = [m["call"]["action"] for m in f.messages if "call" in m]
-            # Journal stores u64 fields as decimal strings. The tool schema
-            # requires a JSON integer in the normalized model call.
-            for action in actions:
-                if "edit" in action:
-                    action["edit"]["version"] = int(action["edit"]["version"])
             traces[mode] = [{"calls": [{"name": name, "arguments": json.dumps(args)}]}
                             for action in actions for name, args in action.items()]
         path = work.parent / "calls.json"
@@ -345,14 +357,14 @@ def scenario(f):
                     if b"Compacted" not in compacted:
                         reason = re.search(rb"(?:failed|unchanged|could not compact): ([a-zA-Z]+)", compacted, re.I)
                         raise AssertionError("compaction " + (reason[1].decode() if reason else "failed"))
-                    match = re.search(rb"Forked (th[0-9a-f]{16}) from (th[0-9a-f]{16})", prompt("/fork"))
+                    match = re.search(rb"Forked ([0-9a-f]{32}) from ([0-9a-f]{32})", prompt("/fork"))
                     assert match and match[2].decode() == parent, "fork not published"
                     branch = match[1].decode()
                     fork_dir, = (f.conf / "threads").glob("*/" + branch)
-                    rows = [json.loads(line) for path in fork_dir.rglob("*.jsonl") for line in path.read_text().splitlines()]
-                    inherited = [r for r in rows if r["type"] not in ("configuration", "compaction")]
-                    assert len(inherited) == 1 and inherited[0]["type"] == "user" and "source" in inherited[0], "fork copied hidden turns"
-                    assert sum(r["type"] == "compaction" for r in rows) == 1, "missing fork boundary"
+                    fork, *tail = journal_events(fork_dir)
+                    inherited, = [e["inherited"] for e in tail if "inherited" in e]
+                    assert "user" in inherited["message"] and inherited["source"]["thread"] == parent
+                    assert fork["forked"]["summary"], "missing fork summary"
                     assert token.encode() in prompt("Return only the project identifier."), "fork recall failed"
                     prompt("/new")
                     assert parent.encode() in prompt("/resume " + parent), "resume failed"
@@ -381,7 +393,7 @@ def scenario(f):
     elif f.case == "image":
         (work / "swatch.png").write_bytes(solid_png())
         answer = f.ask("Use read on swatch.png. Which color fills the image? Reply in English with the color name.")
-        assert "blue" in answer.lower() and any(row.get("image") for row in f.rows), f.calls
+        assert "blue" in answer.lower() and any(m.get("result", {}).get("value", {}).get("image_ref") for m in f.messages), f.calls
     elif f.case == "correction":
         f.provider.update(protocol="responses", stream=False)
         f.settings["tools"] = dict(disabled=["write", "edit", "execute", "glob", "grep"])
@@ -438,7 +450,7 @@ def scenario(f):
         f.settings["compaction"] = dict(threshold=15, keepTurns=0)
         f.ask("Remember the permanent project code " + token + ". Reply OK.\n" + "Filler line.\n" * 1100)
         answer = f.ask("What is the permanent project code?", "-c")
-        assert any(a["purpose"] == "summary" for a in f.attempts) and token in answer, "summary absent or lost fact"
+        assert any("compacted" in event for event in f.rows) and token in answer, "summary absent or lost fact"
     else:
         raise ValueError(f.case)
 

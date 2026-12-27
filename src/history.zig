@@ -1,48 +1,18 @@
-//! BM25 over an authorized append-only message prefix. IDs are one-based.
+//! BM25 over an authorized append-only message prefix (RFC-0005). IDs are one-based.
 const std = @import("std");
-const Message = @import("thread.zig").Message;
+const ev = @import("events.zig");
+const Message = ev.Message;
 const Allocator = std.mem.Allocator;
 const mem = std.mem;
 const testing = std.testing;
+
 // A 53-bit cursor has the same representation on wasm32 and native:
 // 17 query bits, 18 bits for the prefix length and 18 for the next hit.
 const bits = 18;
 const mask = (1 << bits) - 1;
 const max_terms = 16;
 
-/// A fork stores a dense window but retains the original message IDs.
-/// At most two pinned user inputs precede the contiguous unsummarized tail.
-pub const Ids = struct {
-    boundary: usize = 0,
-    first: usize = 0,
-    second: usize = 0,
-
-    pub fn count(self: Ids) usize {
-        return if (self.second != 0) 2 else if (self.first != 0) 1 else 0;
-    }
-
-    pub fn validate(self: Ids, len: usize) !void {
-        if (self.boundary > std.math.maxInt(usize) - 262143 or self.first > self.boundary or self.second > self.boundary or
-            (self.second != 0 and (self.first == 0 or self.first >= self.second)) or self.count() > len) return error.InvalidWindow;
-    }
-
-    pub fn id(self: Ids, pos: usize) usize {
-        if (pos == 1 and self.first != 0) return self.first;
-        if (pos == 2 and self.second != 0) return self.second;
-        return self.boundary + (pos - self.count());
-    }
-
-    pub fn upper(self: Ids, len: usize) usize {
-        return self.boundary + (len - self.count());
-    }
-
-    fn position(self: Ids, seq: usize, len: usize) !usize {
-        if (seq == self.first and self.first != 0) return 1;
-        if (seq == self.second and self.second != 0) return 2;
-        if (seq <= self.boundary or seq > self.upper(len)) return error.NotFound;
-        return self.count() + (seq - self.boundary);
-    }
-};
+pub const Ids = ev.HistoryIds;
 
 fn content(arena: Allocator, m: Message) ![]const u8 {
     return switch (m) {
@@ -55,7 +25,7 @@ fn content(arena: Allocator, m: Message) ![]const u8 {
 }
 
 pub fn internal(path: []const u8) bool {
-    return mem.startsWith(u8, path, "history://") or mem.startsWith(u8, path, "blob://");
+    return ev.isInternalUri(path);
 }
 
 fn reference(ids: Ids, messages: []const Message, uri: []const u8, prefix: []const u8) !usize {
@@ -75,7 +45,7 @@ pub fn attachment(messages: []const Message, uri: []const u8) !@import("model.zi
 }
 
 pub fn attachmentWithIds(ids: Ids, messages: []const Message, uri: []const u8) !@import("model.zig").Image {
-    const seq = try reference(ids, messages, uri, "blob://c");
+    const seq = try reference(ids, messages, uri, "blob://");
     const message = messages[seq - 1];
     if (message != .result) return error.NotFound;
     return message.result.value.image orelse error.NotFound;
@@ -86,14 +56,14 @@ pub fn read(arena: Allocator, messages: []const Message, uri: []const u8) ![]con
 }
 
 pub fn readWithIds(ids: Ids, arena: Allocator, messages: []const Message, uri: []const u8) ![]const u8 {
-    const seq = try reference(ids, messages, uri, "history://c");
+    const seq = try reference(ids, messages, uri, "history://");
     const message = messages[seq - 1];
     const bytes = try content(arena, message);
     if (bytes.len > 1024 * 1024) return error.RecordTooLarge;
     if (message == .result and (message.result.value.output_expired orelse false))
         return std.fmt.allocPrint(arena, "[Full output expired. Retained preview follows.]\n{s}", .{bytes});
     if (message == .result and message.result.value.image != null)
-        return std.fmt.allocPrint(arena, "{s}\n[blob://c{d}]", .{ bytes, ids.id(seq) });
+        return std.fmt.allocPrint(arena, "{s}\n[blob://{d}]", .{ bytes, ids.id(seq) });
     return bytes;
 }
 
@@ -153,7 +123,7 @@ pub fn searchWithIds(ids: Ids, arena: Allocator, messages: []const Message, quer
     const through: usize = if (offset == 0) messages.len else @intCast((offset >> bits) & mask);
     const start: usize = @intCast(offset & mask);
     if (through > mask) return error.HistoryTooLarge;
-    if (through < ids.count() or through > messages.len or (offset != 0 and (offset >> (2 * bits) != tag or start == 0))) return error.InvalidCursor;
+    if (through > messages.len or (offset != 0 and (offset >> (2 * bits) != tag or start == 0))) return error.InvalidCursor;
     var terms: [max_terms][]const u8 = undefined;
     var count: usize = 0;
     var words = Words{ .rest = query };
@@ -210,7 +180,7 @@ pub fn searchWithIds(ids: Ids, arena: Allocator, messages: []const Message, quer
         .seq = doc.seq,
         .score = doc.score,
         .snippet = doc.snippet,
-        .uri = try std.fmt.allocPrint(arena, "history://c{d}", .{doc.seq}),
+        .uri = try std.fmt.allocPrint(arena, "history://{d}", .{doc.seq}),
     };
     const next: ?u64 = if (end == docs.items.len) null else (tag << (2 * bits)) | (@as(u64, through) << bits) | end;
     return std.json.Stringify.valueAlloc(arena, .{ .items = hits, .next_offset = next, .through = ids.upper(through) }, .{});
@@ -231,8 +201,8 @@ test "BM25 ranks repeated matches and pins pages across appends" {
     try testing.expectEqualStrings("ABC", try read(a, &messages, second.items[1].uri));
     try testing.expect(second.next_offset == null);
     try testing.expectError(error.InvalidCursor, search(a, &messages, "other", cursor, 2));
-    try testing.expectError(error.NotFound, read(a, &messages, "history://c5"));
-    try testing.expectError(error.InvalidReference, read(a, &messages, "history://c-1"));
+    try testing.expectError(error.NotFound, read(a, &messages, "history://5"));
+    try testing.expectError(error.InvalidReference, read(a, &messages, "history://-1"));
 }
 
 test "long history pagination fits JavaScript and preserves the prefix on wasm32" {

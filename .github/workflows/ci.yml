@@ -20,11 +20,14 @@ jobs:
       - uses: mlugg/setup-zig@v2
         with:
           version: 0.17.1
-      - run: zig fmt --check build.zig build.zig.zon src probes/native.zig probes/registered.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/native.zig probes/registered.zig probes/scale.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - run: ./zig-out/bin/octoii --version
+      - name: Check window recovery over 100000 events
+        if: runner.os == 'Linux'
+        run: zig build test-scale -Doptimize=ReleaseSafe
       - name: Compare configuration schema and parser
         if: runner.os == 'Linux'
         run: |

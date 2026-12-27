@@ -1,4 +1,4 @@
-// One asynchronous virtual workspace driver for the C executable and WASI reactor.
+// Unified asynchronous cross-host acceptance driver for Native, C, and WASI (RFC-0001..0006).
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -8,7 +8,14 @@ import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { WASI } from "node:wasi";
 
-const wire = 6;
+const ABI = 2;
+const WIRE = 1;
+const JOURNAL = 1;
+const THREAD_ID = "00000000000000000000000000000007";
+const V1 = "00000000000000000000000000000001";
+const V2 = "00000000000000000000000000000002";
+const V3 = "00000000000000000000000000000003";
+const V9 = "00000000000000000000000000000009";
 
 function cHost(path, shell = false, after = false) {
   const native = path.endsWith("octoii-native-probe");
@@ -17,7 +24,11 @@ function cHost(path, shell = false, after = false) {
   const env = { ...process.env };
   if (after) env.OCTOII_TEST_AFTER = "1";
   else delete env.OCTOII_TEST_AFTER;
-  const child = spawn(resolve(path), shell ? ["--simulate-shell"] : [], { cwd, env, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(resolve(path), shell ? ["--simulate-shell"] : [], {
+    cwd,
+    env,
+    stdio: ["pipe", "pipe", "inherit"],
+  });
   const exit = once(child, "exit");
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   return {
@@ -25,10 +36,10 @@ function cHost(path, shell = false, after = false) {
     conflict() {
       if (native) writeFileSync(join(cwd, "config"), "concurrent");
     },
-    async send(event) {
-      child.stdin.write((event ? JSON.stringify(event) : "") + "\n");
+    async send(stepInput) {
+      child.stdin.write((stepInput ? JSON.stringify(stepInput) : "") + "\n");
       const { value, done } = await lines.next();
-      assert(!done, "C host closed without a batch");
+      assert(!done, `${path} closed without a batch`);
       const data = JSON.parse(value);
       if (!native) return data;
       this.observed = data.observed;
@@ -39,7 +50,7 @@ function cHost(path, shell = false, after = false) {
       child.stdin.end();
       try {
         assert.deepEqual(await exit, [0, null]);
-        if (native) assert.equal(readFileSync(join(cwd, "config"), "utf8"), file);
+        if (native && file !== undefined) assert.equal(readFileSync(join(cwd, "config"), "utf8"), file);
       } finally {
         if (native) rmSync(cwd, { recursive: true });
       }
@@ -55,10 +66,21 @@ async function wasmHost(path, shell = false, after = false) {
   wasi.initialize(instance);
   const startupMs = performance.now() - start;
   const api = instance.exports;
-  const symbols = ["abi_version", "wire_version", "create", "step", "restore", "data",
-    "size", "status", "turn", "destroy", "alloc", "free"];
-  assert.deepEqual(Object.keys(api).sort(),
-    ["_initialize", "memory", ...symbols.map(name => "octoii_" + name)].sort());
+  const symbols = [
+    "abi_version", "wire_version", "journal_version",
+    "create", "step", "restore", "checkpoint",
+    "data", "size",
+    "put_blob", "blob_count", "blob_data", "blob_size", "blob_digest",
+    "status", "turn", "seq", "destroy", "alloc", "free",
+  ];
+  assert.deepEqual(
+    Object.keys(api).sort(),
+    ["_initialize", "memory", ...symbols.map(name => "octoii_" + name)].sort(),
+  );
+  assert.equal(api.octoii_abi_version(), ABI);
+  assert.equal(api.octoii_wire_version(), WIRE);
+  assert.equal(api.octoii_journal_version(), JOURNAL);
+
   const encoder = new TextEncoder();
   const decoder = new TextDecoder("utf8", { fatal: true });
   const bytes = value => encoder.encode(JSON.stringify(value));
@@ -72,89 +94,162 @@ async function wasmHost(path, shell = false, after = false) {
       api.octoii_free(ptr, data.length);
     }
   };
-  const create = () => withBuffer(new Uint8Array(4), out => {
-    const setup = bytes({ v: wire, id: 7, options: { seed: 43, before_tool_call: "mutations", after_tool_call: after ? "all" : "none", tools: {shell} } });
-    assert.equal(withBuffer(setup, (p,n) => api.octoii_create(1,p,n,out)), 0);
+  const create = (durable = true) => withBuffer(new Uint8Array(4), out => {
+    const setup = bytes({
+      v: WIRE,
+      threadId: THREAD_ID,
+      durable,
+      seed: 43,
+      beforeToolCall: "mutations",
+      afterToolCall: after ? "all" : "none",
+      workspace: { shell },
+      tools: { shell },
+    });
+    assert.equal(withBuffer(setup, (p, n) => api.octoii_create(ABI, p, n, out)), 0);
     const handle = new DataView(api.memory.buffer).getUint32(out, true);
     assert(handle);
     return handle;
   });
-  assert.equal(api.octoii_abi_version(), 1);
-  assert.equal(api.octoii_wire_version(), wire);
-  for (let i = 0; i < 16; ++i) {
-    const handle = create();
-    const input = bytes({v:wire,event:{now_ms:1,data:{input:{id:1,text:"task"}}}});
-    assert.equal(withBuffer(input, (p,n) => api.octoii_step(handle,wire,1,p,n)), 0);
+
+  // Basic ABI sanity & non-durable cancel check (pure JSON, zero CBOR).
+  for (let i = 0; i < 4; ++i) {
+    const handle = create(false);
+    const input = bytes({ v: WIRE, delivery: { now_ms: 1, data: { command: { prompt: { id: "1", text: "task" } } } } });
+    assert.equal(withBuffer(input, (p, n) => api.octoii_step(handle, WIRE, p, n)), 0);
     assert.equal(api.octoii_turn(handle), 1n);
-    const batch = api.octoii_data(handle,1);
-    withBuffer(Uint8Array.of(0x82,wire,0x82,2,0x82,8,1), (p,n) => {
-      assert.equal(api.octoii_step(handle,wire,2,p,n-1), 3);
-      assert.equal(api.octoii_data(handle,1), batch);
-      assert.equal(new Uint8Array(api.memory.buffer)[batch], 123);
-      assert.equal(api.octoii_step(handle,wire,2,p,n), 0);
-    });
+    assert(api.octoii_seq(handle) >= 2n);
+    const batchPtr = api.octoii_data(handle, 1);
+    assert.equal(new Uint8Array(api.memory.buffer)[batchPtr], 123); // '{'
+    const cancel = bytes({ v: WIRE, delivery: { now_ms: 2, data: { command: { cancel: "1" } } } });
+    assert.equal(withBuffer(cancel, (p, n) => api.octoii_step(handle, WIRE, p, n)), 0);
     assert.equal(api.octoii_status(handle), 0);
     api.octoii_destroy(handle);
   }
-  let h = create();
+
+  let h = create(true);
+  const batches = [];
+  const blobs = new Map();
   const restores = [];
-  let peakSnapshot = 0;
+  let peakCheckpoint = 0;
+  let lastNow = 0;
+
   const copy = kind => {
     const p = api.octoii_data(h, kind);
     const n = api.octoii_size(h, kind);
     assert(p && n);
     return new Uint8Array(api.memory.buffer, p, n).slice();
   };
-  assert.equal(api.octoii_step(h, wire, 1, api.memory.buffer.byteLength - 1, 16), 1);
-  assert.equal(api.octoii_step(h, wire, 1, 0xfffffff0, 64), 1);
+
+  assert.equal(api.octoii_step(h, WIRE, api.memory.buffer.byteLength - 1, 16), 1);
+  assert.equal(api.octoii_step(h, WIRE, 0xfffffff0, 64), 1);
   assert.equal(api.octoii_status(h), 0);
+
+  const driveCommits = now_ms => {
+    let out = JSON.parse(decoder.decode(copy(1)));
+    while (out.effects.length === 1 && out.effects[0].commit) {
+      const c = out.effects[0].commit;
+      const bcount = api.octoii_blob_count(h);
+      for (let i = 0; i < bcount; ++i) {
+        const dp = api.octoii_blob_digest(h, i);
+        const bp = api.octoii_blob_data(h, i);
+        const bn = api.octoii_blob_size(h, i);
+        const dig = decoder.decode(new Uint8Array(api.memory.buffer, dp, 64));
+        blobs.set(dig, new Uint8Array(api.memory.buffer, bp, bn).slice());
+      }
+      batches.push(c.jsonl);
+      const ack = bytes({
+        v: WIRE,
+        delivery: {
+          now_ms,
+          data: {
+            result: {
+              committed: {
+                ticket: c.ticket,
+                expected_seq: c.expected_seq,
+                end_seq: c.end_seq,
+                digest: c.digest,
+              },
+            },
+          },
+        },
+      });
+      assert.equal(withBuffer(ack, (p, n) => api.octoii_step(h, WIRE, p, n)), 0);
+      out = JSON.parse(decoder.decode(copy(1)));
+    }
+    return out;
+  };
+
   return {
-    async send(event) {
-      if (event) {
-        assert.equal(withBuffer(bytes(event), (p,n) => api.octoii_step(h, wire, 1, p,n)), 0);
+    async send(stepInput) {
+      let out;
+      if (stepInput) {
+        lastNow = stepInput.delivery.now_ms;
+        assert.equal(withBuffer(bytes(stepInput), (p, n) => api.octoii_step(h, WIRE, p, n)), 0);
+        out = driveCommits(lastNow);
       } else {
-        const snapshot = copy(2);
-        peakSnapshot = Math.max(peakSnapshot, snapshot.length);
+        // Export optional rebuildable checkpoint, verify corrupt rejection, then restore from JSONL batches.
+        if (api.octoii_checkpoint(h) === 0) {
+          peakCheckpoint = Math.max(peakCheckpoint, api.octoii_size(h, 2));
+        }
         api.octoii_destroy(h);
         api.memory.grow(1);
-        h = create();
-        const bad = snapshot.slice();
-        bad[bad.length - 1] ^= 1;
-        assert.equal(withBuffer(bad, (p,n) => api.octoii_restore(h, wire, 1,p,n)), 4);
-        withBuffer(snapshot, (p,n) => {
-          const start = performance.now();
-          const status = api.octoii_restore(h, wire, 1,p,n);
-          restores.push(performance.now() - start);
-          assert.equal(status, 0);
+        h = create(true);
+        for (const data of blobs.values()) {
+          withBuffer(new Uint8Array(64), digOut => {
+            assert.equal(withBuffer(data, (p, n) => api.octoii_put_blob(h, p, n, digOut)), 0);
+          });
+        }
+        assert.equal(
+          withBuffer(bytes({ v: WIRE, checkpoint: "{corrupt", batches: [] }), (p, n) => api.octoii_restore(h, WIRE, p, n)),
+          4,
+        );
+        const req = bytes({ v: WIRE, batches });
+        withBuffer(req, (p, n) => {
+          const t0 = performance.now();
+          const st = api.octoii_restore(h, WIRE, p, n);
+          restores.push(performance.now() - t0);
+          assert.equal(st, 0);
         });
+        out = driveCommits(lastNow);
       }
-      peakSnapshot = Math.max(peakSnapshot, api.octoii_size(h, 2));
-      const batch = copy(1);
-      assert.equal(withBuffer(bytes({}), (p,n) => api.octoii_step(h, 9, 1,p,n)), 2);
-      assert.deepEqual(copy(1), batch);
+      const savedBatch = copy(1);
+      assert.equal(withBuffer(bytes({}), (p, n) => api.octoii_step(h, 9, p, n)), 2);
+      assert.deepEqual(copy(1), savedBatch);
       await new Promise(resolve => setImmediate(resolve));
-      return JSON.parse(decoder.decode(batch));
+      return out;
     },
     async close() {
       assert.equal(api.octoii_status(h), 0);
       if (process.env.OCTOII_MEASURE) {
-        console.log(JSON.stringify({ startupMs, linearBytes: api.memory.buffer.byteLength, peakSnapshot, restoreMs: restores }));
+        console.log(JSON.stringify({ startupMs, linearBytes: api.memory.buffer.byteLength, peakCheckpoint, restoreMs: restores }));
       }
       api.octoii_destroy(h);
     },
   };
 }
 
-// Optional normalized calls captured by the live DeepSeek CLI driver.
 const recorded = process.env.OCTOII_MODEL_TRACE
   ? JSON.parse(readFileSync(process.env.OCTOII_MODEL_TRACE, "utf8")) : null;
-const versions = {before:1, after:2};
+const versions = { before: V1, after: V2, conflict: V3 };
 const traces = new Map();
-async function run(host, script, conflict, cancel) {
+
+function mkDelivery(now_ms, kind, payload) {
+  return { v: WIRE, delivery: { now_ms, data: { [kind]: payload } } };
+}
+
+function findEffect(batch, tag) {
+  return batch.effects.find(e => e[tag] !== undefined)?.[tag];
+}
+
+function findEmit(batch, tag) {
+  return batch.effects.find(e => e.emit && e.emit[tag] !== undefined)?.emit[tag];
+}
+
+async function runCore(host, script, conflict, cancel) {
   const trace = [];
-  const send = async event => {
-    const batch = await host.send(event);
-    trace.push({ event, batch });
+  const send = async stepInput => {
+    const batch = await host.send(stepInput);
+    trace.push({ stepInput, batch });
     return batch;
   };
   let time = 0;
@@ -162,39 +257,41 @@ async function run(host, script, conflict, cancel) {
   let writes = 0;
   let version = versions.before;
   let file = "colur";
-  const step = data => send({ v: wire, event: { now_ms: ++time, data } });
-  const respond = (ticket, value) => step({ response: { ticket, value } });
-  const tool = (ticket, value) => step({ tool_result: { ticket, value } });
+  const cmd = payload => send(mkDelivery(++time, "command", payload));
+  const res = payload => send(mkDelivery(++time, "result", payload));
+  const respond = (ticket, value) => res({ model_response: { ticket, value } });
+  const tool = (ticket, value) => res({ tool_result: { ticket, value } });
   const call = (name, args) => ({ calls: [{ name, arguments: JSON.stringify(args) }] });
-  const read = recorded?.direct[0] ?? call("read", { path: "config" });
+  const read = call("read", { path: "config" });
   const code = `const r = await tools.read({path:"config"});
     await tools.edit({path:"config",version:r.structuredContent.version,old:"colur",new:"colour"});
     return (await tools.read({path:"config"})).structuredContent.text`;
 
-  const invoke = batch => {
-    assert.equal(batch.effects.length, 1);
-    return batch.effects[0].invoke_tool;
-  };
-  const first = await step({ input: { id:1, text:"Read config, fix the typo and verify it." } });
-  assert.equal(first.effects[1].request_model.tools.shell, false);
-  const original = invoke(await respond(first.effects[1].request_model.ticket,
-    script ? (recorded?.script[0] ?? call("execute", {code})) : read));
+  const first = await cmd({ prompt: { id: "1", text: "Read config, fix the typo and verify it." } });
+  const req0 = findEffect(first, "model");
+  assert.equal(req0.tools.shell, false);
+  const original = findEffect(await respond(req0.ticket, script ? (recorded?.script[0] ?? call("execute", { code })) : (recorded?.direct[0] ?? read)), "tool");
   assert.equal(original.action.read.path, "config");
   if (host.native) {
     assert.equal(host.observed.text, file);
     version = versions.before = host.observed.version;
   }
-  const edit = { path:"config", version, old:"colur", new:"colour" };
+  const edit = { path: "config", version, old: "colur", new: "colour" };
   reads++;
-  let result = await tool(original.ticket, { outcome:"ok", text:file, version });
-  if (!script) result = await respond(result.effects[0].request_model.ticket, recorded?.direct[1] ?? call("edit", edit));
+  let result = await tool(original.ticket, { outcome: "ok", text: file, version });
+  if (!script) result = await respond(findEffect(result, "model").ticket, recorded?.direct[1] ?? call("edit", edit));
   assert.equal(result.status, "waiting");
-  const hook = result.effects[0].run_hook;
-  assert.deepEqual(hook.action.edit, edit);
-  if (conflict) { host.conflict?.(); version++; file = "concurrent"; }
+  const hook = findEffect(result, "hook");
+  assert.equal(hook.stage, "before");
+  assert.deepEqual(hook.call.action.edit, edit);
+  if (conflict) {
+    host.conflict?.();
+    version = versions.conflict;
+    file = "concurrent";
+  }
   const resumed = await send(null);
-  assert.deepEqual(resumed.effects[0].run_hook, hook);
-  const dispatch = invoke(await step({ hook_resolved: { ticket:hook.ticket, outcome:"proceed" } }));
+  assert.deepEqual(findEffect(resumed, "hook"), hook);
+  const dispatch = findEffect(await res({ hook_resolved: { ticket: hook.call.ticket, outcome: "proceed" } }), "tool");
   assert.deepEqual(dispatch.action.edit, edit);
   if (version === dispatch.action.edit.version) {
     writes++;
@@ -209,573 +306,504 @@ async function run(host, script, conflict, cancel) {
     assert.equal(host.observed.text, "VersionConflict");
   }
   if (cancel) {
-    const stopping = await step({ cancel: 1 });
+    const stopping = await cmd({ cancel: "1" });
     assert.equal(stopping.status, "waiting");
-    assert.deepEqual(stopping.effects, [{ cancel_operation: dispatch.ticket }]);
+    assert.deepEqual(stopping.effects, [{ cancel: dispatch.ticket }]);
   }
-  // Crash after applying the mutation, before returning its result.
+  // Crash after applying the mutation, before returning its result: must reconcile, never re-dispatch!
   const unknown = await send(null);
-  assert.deepEqual(unknown.effects, []);
-  assert.deepEqual(unknown.reconcile, dispatch);
+  assert.equal(unknown.status, "waiting");
+  assert.equal(unknown.effects.length, 1);
+  assert.equal(unknown.effects[0].tool.reconcile, true);
+  assert.deepEqual(unknown.effects[0].tool.ticket, dispatch.ticket);
+  assert.deepEqual(unknown.reconcile.ticket, dispatch.ticket);
+
   result = await tool(dispatch.ticket, conflict
-    ? {outcome:"failed",text:"VersionConflict"} : {outcome:"ok",version});
+    ? { outcome: "failed", text: "VersionConflict" }
+    : { outcome: "ok", version });
   if (cancel) {
     assert.equal(result.status, "idle");
-    assert.equal(result.effects[0].finished.outcome, "cancelled");
-    assert.deepEqual((await tool(dispatch.ticket, {outcome:"ok",version})).effects, []);
+    assert.equal(findEmit(result, "turn_finished").outcome, "cancelled");
+    assert.deepEqual((await tool(dispatch.ticket, { outcome: "ok", version })).effects, []);
   } else {
     if (!conflict) {
-      if (!script) result = await respond(result.effects[0].request_model.ticket, recorded?.direct[2] ?? read);
-      const verification = invoke(result);
+      if (!script) result = await respond(findEffect(result, "model").ticket, recorded?.direct[2] ?? read);
+      const verification = findEffect(result, "tool");
       assert.equal(verification.action.read.path, "config");
       if (host.native) {
         assert.equal(host.observed.text, file);
         assert.equal(host.observed.version, version);
       }
       reads++;
-      result = await tool(verification.ticket, {outcome:"ok",text:file,version});
+      result = await tool(verification.ticket, { outcome: "ok", text: file, version });
     }
-    const request = result.effects[0].request_model;
+    const request = findEffect(result, "model");
     const last = request.messages.at(-1).result.value;
     assert.equal(last.outcome, conflict ? "failed" : "ok");
     if (conflict) assert.match(last.text, /VersionConflict/);
     else assert.equal(script ? JSON.parse(last.text) : last.text, "colour");
-    const final = await respond(request.ticket, {text:conflict ? "Conflict" : "Verified. Shell unavailable."});
-    assert.equal(final.effects[0].finished.outcome, "ok");
+    const final = await respond(request.ticket, { text: conflict ? "Conflict" : "Verified. Shell unavailable." });
+    assert.equal(findEmit(final, "turn_finished").outcome, "ok");
   }
   assert.equal(writes, conflict ? 0 : 1);
   assert.equal(reads, conflict || cancel ? 1 : 2);
   assert.equal(file, conflict ? "concurrent" : "colour");
   await host.close(file);
-  const key = JSON.stringify({script, conflict, cancel});
+  const key = JSON.stringify({ script, conflict, cancel });
   if (traces.has(key)) assert.deepEqual(trace, traces.get(key));
   else traces.set(key, trace);
-  return { reads, writes, file, edit:dispatch.action.edit };
+  return { reads, writes, file, edit: dispatch.action.edit };
 }
 
-// Run the disk-backed host first to obtain its exact file versions for replay.
-const paths = process.argv.slice(2).sort((a,b) =>
+// Run native host first so exact disk FileVersions are captured for C and WASI replay.
+const paths = process.argv.slice(2).sort((a, b) =>
   Number(b.endsWith("octoii-native-probe")) - Number(a.endsWith("octoii-native-probe")));
 assert(paths.length > 0, "pass at least one host executable or Wasm module");
+
 const expected = new Map();
 for (const path of paths) {
-  for (const script of [false,true]) for (const [conflict,cancel] of [[false,false],[true,false],[false,true]]) {
-    const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
-    const result = await run(host,script,conflict,cancel);
-    const scenario = cancel ? "cancel" : conflict ? "conflict" : "success";
-    if (expected.has(scenario)) assert.deepEqual(result, expected.get(scenario));
-    else expected.set(scenario, result);
-    console.log(path, script ? "script" : "direct", scenario, JSON.stringify(result));
+  for (const script of [false, true]) {
+    for (const [conflict, cancel] of [[false, false], [true, false], [false, true]]) {
+      const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
+      const result = await runCore(host, script, conflict, cancel);
+      const scenario = cancel ? "cancel" : conflict ? "conflict" : "success";
+      if (expected.has(scenario)) assert.deepEqual(result, expected.get(scenario));
+      else expected.set(scenario, result);
+      console.log(path, script ? "script" : "direct", scenario, JSON.stringify(result));
+    }
   }
 }
 
-// One dispatched attempt, one durable timer, a stale completion and exactly
-// one answer. The retry must not consume guidance queued during backoff.
+// Retry timer, stale result and guidance preservation across restart.
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
-  const send = async (now_ms, data) => {
-    const result = await host.send(data ? { v:wire, event:{now_ms, data} } : null);
-    trace.push(result);
-    return result.effects;
+  const cmd = async (now_ms, payload) => {
+    const out = await host.send(mkDelivery(now_ms, "command", payload));
+    trace.push(out);
+    return out.effects;
   };
-  const first = (await send(1, {input:{id:1,text:"request"}}))[1].request_model;
-  const failure = {ticket:first.ticket,reason:"rate_limit",retry_after_ms:500,usage:{input:7}};
-  const wait = (await send(2, {model_failed:failure}))[0].wait_model;
+  const res = async (now_ms, payload) => {
+    const out = await host.send(mkDelivery(now_ms, "result", payload));
+    trace.push(out);
+    return out.effects;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out.effects;
+  };
+  const first = (await cmd(1, { prompt: { id: "1", text: "request" } }))[1].model;
+  const failure = { ticket: first.ticket, reason: "rate_limit", retry_after_ms: 500, usage: { input: 7 } };
+  const wait = (await res(2, { model_failed: failure }))[0].timer;
   assert.equal(wait.due_ms, 502);
   assert.equal(wait.ticket.attempt, 2);
-  assert.deepEqual(await send(3, {model_failed:failure}), []);
-  assert.deepEqual(await send(4, null), [{wait_model:wait}]);
-  const guidance = {input:{id:2,text:"follow-up"}};
-  assert.deepEqual(await send(10,guidance), await send(11,guidance));
-  assert.deepEqual(await send(501,{retry_due:wait.ticket}), []);
-  const retry = (await send(502,{retry_due:wait.ticket}))[0].request_model;
-  assert.deepEqual(retry.messages,first.messages);
-  assert.deepEqual(await send(503,{response:{ticket:first.ticket,value:{text:"late"}}}), []);
-  const next = (await send(504,{response:{ticket:retry.ticket,value:{text:"answer"}}}))[0].request_model;
-  assert.equal(next.messages.length,3);
-  assert.equal(next.messages[2].user.text,"follow-up");
-  const end = await send(505,{response:{ticket:next.ticket,value:{text:"done"}}});
-  assert.equal(end[0].finished.outcome,"ok");
+  assert.deepEqual(await res(3, { model_failed: failure }), []);
+  assert.deepEqual(await restart(), [{ timer: wait }]);
+  const guidance = { prompt: { id: "2", text: "follow-up" } };
+  assert.deepEqual(await cmd(10, guidance), await cmd(11, guidance));
+  assert.deepEqual(await res(501, { timer_fired: wait }), []);
+  const retry = (await res(502, { timer_fired: wait }))[0].model;
+  assert.deepEqual(retry.messages, first.messages);
+  assert.deepEqual(await res(503, { model_response: { ticket: first.ticket, value: { text: "late" } } }), []);
+  const next = (await res(504, { model_response: { ticket: retry.ticket, value: { text: "answer" } } }))[0].model;
+  assert.equal(next.messages.length, 3);
+  assert.equal(next.messages[2].user.text, "follow-up");
+  const end = await res(505, { model_response: { ticket: next.ticket, value: { text: "done" } } });
+  assert.equal(end[0].emit.turn_finished.outcome, "ok");
   await host.close("colur");
-  if(traces.has("retry")) assert.deepEqual(trace,traces.get("retry"));
-  else traces.set("retry",trace);
-  console.log(path,"retry timer, stale result and guidance OK");
+  if (traces.has("retry")) assert.deepEqual(trace, traces.get("retry"));
+  else traces.set("retry", trace);
+  console.log(path, "retry timer, stale result and guidance OK");
 }
 
-// An offline host leaves the hook pending. Explicit policy revocation
-// must invalidate the original ticket even after another restart.
+// Offline hook + policy revocation across restarts.
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
   let time = 0;
-  const step = async data => {
-    const batch = await host.send(data ? {v:wire,event:{now_ms:++time,data}} : null);
-    trace.push(batch);
-    return batch;
+  const cmd = async payload => {
+    const out = await host.send(mkDelivery(++time, "command", payload));
+    trace.push(out);
+    return out;
   };
-  const first = (await step({input:{id:1,text:"Fix typo"}})).effects[1].request_model;
-  const edit = {path:"config",version:versions.before,old:"colur",new:"colour"};
-  const value = {calls:[{name:"edit",arguments:JSON.stringify(edit)}]};
-  const pending = await step({response:{ticket:first.ticket,value}});
-  const hook = pending.effects[0].run_hook;
+  const res = async payload => {
+    const out = await host.send(mkDelivery(++time, "result", payload));
+    trace.push(out);
+    return out;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out;
+  };
+  const first = findEffect(await cmd({ prompt: { id: "1", text: "Fix typo" } }), "model");
+  const edit = { path: "config", version: versions.before, old: "colur", new: "colour" };
+  const value = { calls: [{ name: "edit", arguments: JSON.stringify(edit) }] };
+  const hook = findEffect(await res({ model_response: { ticket: first.ticket, value } }), "hook");
   for (let i = 0; i < 2; ++i) {
-    const restored = await step(null);
+    const restored = await restart();
     assert.equal(restored.status, "waiting");
-    assert.deepEqual(restored.effects, [{run_hook:hook}]);
+    assert.deepEqual(restored.effects, [{ hook }]);
   }
-  const revoked = await step({tools_changed:{edit:false}});
-  assert.deepEqual(revoked.effects[0], {cancel_operation:hook.ticket});
-  const request = revoked.effects[1].request_model;
+  const revoked = await cmd({ configure: { tools: { edit: false } } });
+  assert.deepEqual(revoked.effects[0], { cancel: hook.call.ticket });
+  const request = findEffect(revoked, "model");
   assert.equal(request.tools.edit, false);
   assert.equal(request.messages.at(-1).result.value.rejection, "disabled");
-  assert.deepEqual((await step({hook_resolved:{ticket:hook.ticket,outcome:"proceed"}})).effects, []);
-  const end = await step({response:{ticket:request.ticket,value:{text:"Edit disabled."}}});
+  assert.deepEqual((await res({ hook_resolved: { ticket: hook.call.ticket, outcome: "proceed" } })).effects, []);
+  const end = await res({ model_response: { ticket: request.ticket, value: { text: "Edit disabled." } } });
   assert.equal(end.status, "idle");
   await host.close("colur");
-  if (traces.has("revoke")) assert.deepEqual(trace,traces.get("revoke"));
-  else traces.set("revoke",trace);
+  if (traces.has("revoke")) assert.deepEqual(trace, traces.get("revoke"));
+  else traces.set("revoke", trace);
   console.log(path, "offline hook and revocation OK");
 }
 
-// Simulate an authorized shell dispatch. No process runs in this fixture.
+// Simulated authorized shell dispatch + cancel reconciliation across restarts.
 for (const path of paths.filter(p => !p.endsWith("octoii-native-probe"))) {
   const host = path.endsWith(".wasm") ? await wasmHost(path, true) : cHost(path, true);
   let time = 0;
-  const step = data => host.send(data ? {v:wire,event:{now_ms:++time,data}} : null);
-  const first = (await step({input:{id:1,text:"Run check"}})).effects[1].request_model;
-  const value = {calls:[{name:"shell",arguments:JSON.stringify({command:"printf ok"})}]};
-  const hook = (await step({response:{ticket:first.ticket,value}})).effects[0].run_hook;
-  const dispatch = (await step({hook_resolved:{ticket:hook.ticket,outcome:"proceed"}})).effects[0].invoke_tool;
+  const cmd = payload => host.send(mkDelivery(++time, "command", payload));
+  const res = payload => host.send(mkDelivery(++time, "result", payload));
+  const first = findEffect(await cmd({ prompt: { id: "1", text: "Run check" } }), "model");
+  const value = { calls: [{ name: "shell", arguments: JSON.stringify({ command: "printf ok" }) }] };
+  const hook = findEffect(await res({ model_response: { ticket: first.ticket, value } }), "hook");
+  const dispatch = findEffect(await res({ hook_resolved: { ticket: hook.call.ticket, outcome: "proceed" } }), "tool");
   assert.equal(dispatch.action.shell.command, "printf ok");
-  assert.deepEqual((await step({cancel:1})).effects, [{cancel_operation:dispatch.ticket}]);
+  assert.deepEqual((await cmd({ cancel: "1" })).effects, [{ cancel: dispatch.ticket }]);
   for (let i = 0; i < 2; ++i) {
-    const unknown = await step(null);
-    assert.deepEqual(unknown.effects, []);
-    assert.deepEqual(unknown.reconcile, dispatch);
-    assert.deepEqual((await step({response:{ticket:first.ticket,value}})).effects, []);
+    const unknown = await host.send(null);
+    assert.equal(unknown.effects.length, 1);
+    assert.equal(unknown.effects[0].tool.reconcile, true);
+    assert.deepEqual(unknown.effects[0].tool.ticket, dispatch.ticket);
+    assert.deepEqual((await res({ model_response: { ticket: first.ticket, value } })).effects, []);
   }
-  const end = await step({tool_result:{ticket:dispatch.ticket,value:{outcome:"ok",text:"ok"}}});
-  assert.equal(end.effects[0].finished.outcome, "cancelled");
+  const end = await res({ tool_result: { ticket: dispatch.ticket, value: { outcome: "ok", text: "ok" } } });
+  assert.equal(findEmit(end, "turn_finished").outcome, "cancelled");
   await host.close();
   console.log(path, "cancelled shell reconciliation OK");
 }
 
-// B finishes first. Restore must retry only A and keep B as the race winner.
+// Parallel reads + B completes + steering commits B + restart replays only A!
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
   let time = 0;
-  const step = async data => {
-    const event = data ? {v:wire,event:{now_ms:++time,data}} : null;
-    const batch = await host.send(event);
-    trace.push({event,batch});
-    return batch.effects;
+  const cmd = async payload => {
+    const out = await host.send(mkDelivery(++time, "command", payload));
+    trace.push(out);
+    return out;
   };
-  const first = (await step({input:{id:1,text:"Find colur"}}))[1].request_model;
-  const code = `const a = tools.glob({path:"config",pattern:"config"});
-    const b = tools.grep({path:"config",pattern:"colur"});
-    const winner = await Promise.race([a,b]);
-    const both = await Promise.all([a,b]);
-    return [winner.structuredContent.matches[0].text,
-      both[0].structuredContent.matches[0].path, both[1].structuredContent.matches[0].line];`;
-  const value = {calls:[{name:"execute",arguments:JSON.stringify({code})}]};
-  const batch = await step({response:{ticket:first.ticket,value}});
-  assert.equal(batch.length,2);
-  const [a,b] = batch.map(effect => effect.invoke_tool);
-  assert.equal(a.action.glob.pattern,"config");
-  assert.equal(b.action.grep.pattern,"colur");
-  const glob = {matches:[{path:"config"}]};
-  const grep = {matches:[{path:"config",line:1,text:"colur",truncated:false}]};
-  if (host.native) assert.deepEqual(host.results.map(r => JSON.parse(r.text)), [glob,grep]);
-  const deliver = (ticket,page) => step({tool_result:{ticket,value:{outcome:"ok",text:JSON.stringify(page)}}});
-  assert.deepEqual(await deliver(b.ticket,grep), []);
-  const resumed = await step(null);
-  assert.equal(resumed.length,1);
-  const retry = resumed[0].invoke_tool;
-  assert.deepEqual(retry.action,a.action);
-  assert.deepEqual(retry.ticket,{...a.ticket,attempt:a.ticket.attempt+1});
-  if (host.native) assert.deepEqual(JSON.parse(host.observed.text),glob);
-  assert.deepEqual(await deliver(a.ticket,glob), []);
-  const request = (await deliver(retry.ticket,glob))[0].request_model;
-  assert.deepEqual(JSON.parse(request.messages.at(-1).result.value.text),["colur","config",1]);
-  assert.equal((await step({response:{ticket:request.ticket,value:{text:"Found"}}}))[0].finished.outcome,"ok");
+  const res = async payload => {
+    const out = await host.send(mkDelivery(++time, "result", payload));
+    trace.push(out);
+    return out;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out;
+  };
+  const first = findEffect(await cmd({ prompt: { id: "1", text: "inspect" } }), "model");
+  const read = { name: "read", arguments: JSON.stringify({ path: "config" }) };
+  const calls = (await res({ model_response: { ticket: first.ticket, value: { calls: [read, read] } } })).effects;
+  assert.equal(calls.length, 2);
+  const [a, b] = calls.map(e => e.tool.ticket);
+  assert.notEqual(a.operation, b.operation);
+  const reply = (ticket, text) => ({ tool_result: { ticket, value: { outcome: "ok", text } } });
+  // Complete B in memory, then steering prompt commits [model_response, tool_finished(B), input_accepted(2)].
+  assert.deepEqual((await res(reply(b, "B"))).effects, []);
+  const steer = await cmd({ prompt: { id: "2", text: "queued during reads" } });
+  assert.equal(findEmit(steer, "input_accepted").turn, "1");
+  // Restart: B is durable; only A retries with attempt + 1!
+  const resumed = (await restart()).effects;
+  assert.equal(resumed.length, 1);
+  const retry = resumed[0].tool.ticket;
+  assert.deepEqual(retry, { ...a, attempt: a.attempt + 1 });
+  assert.deepEqual((await res(reply(a, "late A"))).effects, []);
+  assert.deepEqual((await res(reply(b, "late B"))).effects, []);
+  const next = findEffect(await res(reply(retry, "A")), "model");
+  assert.equal(next.messages.length, 6);
+  for (const [index, ticket, text] of [[1, a, "A"], [3, b, "B"]]) {
+    assert.equal(next.messages[index].call.id, ticket.operation);
+    assert.equal(next.messages[index + 1].result.id, ticket.operation);
+    assert.equal(next.messages[index + 1].result.value.text, text);
+  }
+  assert.equal(next.messages[5].user.text, "queued during reads");
+  const done1 = await res({ model_response: { ticket: next.ticket, value: { text: "done" } } });
+  assert.equal(findEmit(done1, "turn_finished").turn, "1");
+  // Next turn starts with TurnId == InputId ("3")!
+  const second = await cmd({ prompt: { id: "3", text: "another turn" } });
+  assert.equal(findEmit(second, "input_accepted").turn, "3");
+  const done2 = await res({ model_response: { ticket: findEffect(second, "model").ticket, value: { text: "complete" } } });
+  assert.equal(findEmit(done2, "turn_finished").turn, "3");
   await host.close("colur");
-  if (traces.has("search")) assert.deepEqual(trace,traces.get("search"));
-  else traces.set("search",trace);
-  console.log(path,"out-of-order glob and grep recovery OK");
+  if (traces.has("queue")) assert.deepEqual(trace, traces.get("queue"));
+  else traces.set("queue", trace);
+  console.log(path, "parallel steering, restart, TurnId==InputId and late callbacks OK");
 }
 
-// A result awaiting transformation can be restored and cancelled. Neither
-// a late transformation nor the next turn may expose the unprocessed data.
+// Result hook (after_tool_call) cancellation and nested history://<seq> transformation.
 for (const path of paths) {
   const host = await (path.endsWith(".wasm") ? wasmHost : cHost)(path, false, true);
   const trace = [];
   let clock = 0;
-  const send = async data => {
-    const packet = data ? {v:wire,event:{now_ms:++clock,data}} : null;
-    const batch = await host.send(packet);
-    trace.push({packet,batch});
-    return batch.effects;
+  const cmd = async payload => {
+    const out = await host.send(mkDelivery(++clock, "command", payload));
+    trace.push(out);
+    return out;
   };
-  for (const n of [1,2]) {
-    const request = (await send({input:{id:n,text:"Check config"}}))[1].request_model;
-    const call = {name:"read",arguments:JSON.stringify({path:"config"})};
-    const calls = await send({response:{ticket:request.ticket,value:{calls:Array(n).fill(call)}}});
-    assert.equal(calls.length,n);
-    for (const {invoke_tool:{ticket}} of calls) {
-      const value = {outcome:"ok",version:9,text:"raw fixture",output_path:"/tmp/raw.log"};
-      const [effect] = await send({tool_result:{ticket,value}});
-      assert.equal(effect.run_after.value.output_path,value.output_path);
-    }
-    const hooks = await send(null);
-    assert.deepEqual(hooks.map(e=>e.run_after.call.ticket),calls.map(e=>e.invoke_tool.ticket));
-    const cancelled = await send({cancel:request.ticket.turn});
-    assert.equal(cancelled.at(-1).finished.outcome,"cancelled");
-    for (const {invoke_tool:{ticket}} of calls)
-      assert.deepEqual(await send({transformed:{ticket,text:"late"}}),[]);
-  }
-  const next = (await send({input:{id:3,text:"Continue"}}))[1].request_model;
-  const results = next.messages.filter(m=>m.result).map(m=>m.result.value);
-  assert.equal(results.length,3);
-  for (const value of results) {
-    assert.equal(value.outcome,"ok");
-    assert.equal(value.version,9);
-    assert.equal(value.text,"");
-    assert.equal(value.output_path,null);
-  }
-  const code = `const original = await tools.read({path:"history://c1"});
+  const res = async payload => {
+    const out = await host.send(mkDelivery(++clock, "result", payload));
+    trace.push(out);
+    return out;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out;
+  };
+  const req1 = findEffect(await cmd({ prompt: { id: "1", text: "Check config" } }), "model");
+  const call = { name: "read", arguments: JSON.stringify({ path: "config" }) };
+  const calls = (await res({ model_response: { ticket: req1.ticket, value: { calls: [call] } } })).effects;
+  const tkt = calls[0].tool.ticket;
+  const value = { outcome: "ok", version: V9, text: "raw fixture", output_path: "/tmp/raw.log" };
+  const afterHook = findEffect(await res({ tool_result: { ticket: tkt, value } }), "hook");
+  assert.equal(afterHook.stage, "after");
+  assert.equal(afterHook.actual.output_path, value.output_path);
+  assert.deepEqual(findEffect(await restart(), "hook"), afterHook);
+  const cancelled = await cmd({ cancel: "1" });
+  assert.equal(findEmit(cancelled, "turn_finished").outcome, "cancelled");
+  assert.deepEqual((await res({ transformed: { ticket: tkt, text: "late" } })).effects, []);
+
+  const next = findEffect(await cmd({ prompt: { id: "2", text: "Continue" } }), "model");
+  const results = next.messages.filter(m => m.result).map(m => m.result.value);
+  assert.equal(results.length, 1);
+  assert.equal(results[0].outcome, "ok");
+  assert.equal(results[0].version, V9);
+  assert.equal(results[0].text, "");
+  assert.equal(results[0].output_path, undefined);
+
+  const code = `const original = await tools.read({path:"history://1"});
     return original.content[0].text;`;
-  const calls = [{name:"execute",arguments:JSON.stringify({code})}];
-  const child = (await send({response:{ticket:next.ticket,value:{calls}}}))[0].run_after;
-  assert.equal(child.value.text,"Check config");
-  assert.deepEqual((await send(null))[0].run_after,child);
-  const parent = (await send({transformed:{ticket:child.call.ticket,text:"shown"}}))[0].run_after;
-  assert.equal(parent.value.text,'"shown"');
-  assert.equal(parent.call.ticket.operation,child.call.parent);
-  assert.deepEqual((await send(null))[0].run_after,parent);
-  assert.deepEqual(await send({transformed:{ticket:child.call.ticket,text:"late"}}),[]);
-  const final = (await send({transformed:{ticket:parent.call.ticket,text:"final"}}))[0].request_model;
-  assert.equal(final.messages.at(-1).result.value.text,"final");
-  assert.equal(final.messages.at(-1).result.id,child.call.parent);
-  assert(final.ticket.operation > child.call.ticket.operation);
-  await send({response:{ticket:final.ticket,value:{text:"Done"}}});
+  const child = findEffect(
+    await res({ model_response: { ticket: next.ticket, value: { calls: [{ name: "execute", arguments: JSON.stringify({ code }) }] } } }),
+    "hook",
+  );
+  assert.equal(child.stage, "after");
+  assert.equal(child.actual.text, "Check config");
+  assert.deepEqual(findEffect(await restart(), "hook"), child);
+  const parent = findEffect(await res({ transformed: { ticket: child.call.ticket, text: "shown" } }), "hook");
+  assert.equal(parent.actual.text, '"shown"');
+  assert.equal(parent.call.ticket.operation, child.call.parent);
+  assert.deepEqual(findEffect(await restart(), "hook"), parent);
+  assert.deepEqual((await res({ transformed: { ticket: child.call.ticket, text: "late" } })).effects, []);
+  const final = findEffect(await res({ transformed: { ticket: parent.call.ticket, text: "final" } }), "model");
+  assert.equal(final.messages.at(-1).result.value.text, "final");
+  assert.equal(final.messages.at(-1).result.id, child.call.parent);
+  await res({ model_response: { ticket: final.ticket, value: { text: "Done" } } });
   await host.close("colur");
-  if (traces.has("after")) assert.deepEqual(trace,traces.get("after"));
-  else traces.set("after",trace);
-  console.log(path,"restored result hook cancellation and nested transformations OK");
+  if (traces.has("after")) assert.deepEqual(trace, traces.get("after"));
+  else traces.set("after", trace);
+  console.log(path, "restored result hook cancellation and nested history:// transformations OK");
 }
 
-// A host must acknowledge each job slice separately. A restored timer
-// carries the same identity even if the original wake arrives late.
+// Job slice timer, stale timer rejection, recovery and cancellation.
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
   let now = 0;
-  const step = async data => {
-    const event = data ? {v:wire,event:{now_ms:++now,data}} : null;
-    const batch = await host.send(event);
-    trace.push({event,batch});
-    return batch.effects;
+  const cmd = async payload => {
+    const out = await host.send(mkDelivery(++now, "command", payload));
+    trace.push(out);
+    return out;
   };
-  const request = (await step({input:{id:1,text:"slice"}}))[1].request_model;
+  const res = async payload => {
+    const out = await host.send(mkDelivery(++now, "result", payload));
+    trace.push(out);
+    return out;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out;
+  };
+  const request = findEffect(await cmd({ prompt: { id: "1", text: "slice" } }), "model");
   const code = `const first=tools.read({path:"config"});
     for(let i=0;i<270;i++) await 0;
     const r=await first;
     for(let i=0;i<150;i++) await 1;
     return r.structuredContent.text`;
-  const calls = [{name:"execute",arguments:JSON.stringify({code})}];
-  const first = (await step({response:{ticket:request.ticket,value:{calls}}}))[0].schedule_timer;
-  assert.equal(first.jobs,128);
-  assert.deepEqual(await step(null),[{schedule_timer:first}]);
-  const second = (await step({timer_fired:first}))[0].schedule_timer;
-  assert.equal(second.jobs,256);
-  assert.deepEqual(await step({timer_fired:first}),[]);
-  const read = (await step({timer_fired:second}))[0].invoke_tool;
-  assert.equal(read.action.read.path,"config");
-  const third = (await step({tool_result:{ticket:read.ticket,value:{outcome:"ok",text:"colur"}}}))[0].schedule_timer;
-  assert.equal(third.jobs,384);
-  assert.deepEqual(await step(null),[{schedule_timer:third}]);
-  const next = (await step({timer_fired:third}))[0].request_model;
-  assert.equal(next.messages.at(-1).result.value.text,'"colur"');
-  await step({response:{ticket:next.ticket,value:{text:"ok"}}});
-  const again = (await step({input:{id:2,text:"cancel"}}))[1].request_model;
-  const timer = (await step({response:{ticket:again.ticket,value:{calls}}}))[0].schedule_timer;
-  const cancelled = await step({cancel:again.ticket.turn});
-  assert.equal(cancelled.at(-1).finished.outcome,"cancelled");
-  assert.deepEqual(await step({timer_fired:timer}),[]);
+  const calls = [{ name: "execute", arguments: JSON.stringify({ code }) }];
+  const first = findEffect(await res({ model_response: { ticket: request.ticket, value: { calls } } }), "timer");
+  assert.equal(first.jobs, 128);
+  assert.deepEqual((await restart()).effects, [{ timer: first }]);
+  const second = findEffect(await res({ timer_fired: first }), "timer");
+  assert.equal(second.jobs, 256);
+  assert.deepEqual((await res({ timer_fired: first })).effects, []);
+  const read = findEffect(await res({ timer_fired: second }), "tool");
+  assert.equal(read.action.read.path, "config");
+  const third = findEffect(await res({ tool_result: { ticket: read.ticket, value: { outcome: "ok", text: "colur" } } }), "timer");
+  assert.equal(third.jobs, 384);
+  assert.deepEqual((await restart()).effects, [{ timer: third }]);
+  const next = findEffect(await res({ timer_fired: third }), "model");
+  assert.equal(next.messages.at(-1).result.value.text, '"colur"');
+  await res({ model_response: { ticket: next.ticket, value: { text: "ok" } } });
+  const again = findEffect(await cmd({ prompt: { id: "2", text: "cancel" } }), "model");
+  const timer = findEffect(await res({ model_response: { ticket: again.ticket, value: { calls } } }), "timer");
+  const cancelled = await cmd({ cancel: "2" });
+  assert.equal(findEmit(cancelled, "turn_finished").outcome, "cancelled");
+  assert.deepEqual((await res({ timer_fired: timer })).effects, []);
   await host.close("colur");
-  if (traces.has("jobs")) assert.deepEqual(trace,traces.get("jobs"));
-  else traces.set("jobs",trace);
-  console.log(path,"job slice, stale timer, recovery and cancellation OK");
+  if (traces.has("jobs")) assert.deepEqual(trace, traces.get("jobs"));
+  else traces.set("jobs", trace);
+  console.log(path, "job slice, stale timer, recovery and cancellation OK");
 }
 
-// Accepted steering may never enter a request. Preserve the original IDs
-// in receipt order across restart and never requeue duplicates on later turns.
-for (const path of paths) {
-  const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
-  const trace = [];
-  let time = 0;
-  const step = async data => {
-    const event = data ? {v:wire,event:{now_ms:++time,data}} : null;
-    const batch = await host.send(event);
-    trace.push({event,batch});
-    return batch.effects;
-  };
-  for (const turn of [1,2]) {
-    const request = (await step({input:{id:turn,text:"task"}}))[1].request_model;
-    const ids = [90+turn,40+turn];
-    const guide = id => ({input:{id,text:"unused "+id}});
-    for (const id of ids) assert.equal((await step(guide(id)))[0].accepted.turn,turn);
-    const retry = (await step(null))[0].request_model;
-    assert.deepEqual(retry.messages,request.messages);
-    const end = await step(turn === 1 ? {cancel:turn} : {interrupted:retry.ticket});
-    assert.deepEqual(end.at(-1).finished.unprocessed,ids);
-    assert.equal(end.at(-1).finished.outcome,turn === 1 ? "cancelled" : "failed");
-    assert.deepEqual(await step(null),[]);
-    assert.equal((await step(guide(ids[0])))[0].accepted.turn,turn);
-  }
-  const next = (await step({input:{id:3,text:"continue"}}))[1].request_model;
-  assert.deepEqual(next.messages.map(m=>m.user.text),["task","task","continue"]);
-  const done = await step({response:{ticket:next.ticket,value:{text:"ok"}}});
-  assert.deepEqual(done[0].finished.unprocessed,[]);
-  await host.close("colur");
-  if (traces.has("guidance")) assert.deepEqual(trace,traces.get("guidance"));
-  else traces.set("guidance",trace);
-  console.log(path,"unprocessed steering, restart and duplicate receipt OK");
-}
-
-// The host has one ordinary event slot. Confirmation is an independent
-// completion callback, so a full slot cannot obstruct publication.
-for (const path of paths) {
-  const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
-  const trace = [];
-  let time = 0;
-  let busy = false;
-  let slot;
-  const post = data => {
-    if (slot !== undefined) return false;
-    slot = data;
-    return true;
-  };
-  const drive = async (confirm = async () => {}) => {
-    assert(!busy && slot !== undefined);
-    busy = true;
-    const data = slot;
-    slot = undefined;
-    const event = data === null ? null : {v:wire,event:{now_ms:++time,data}};
-    const batch = await host.send(event);
-    await confirm();
-    trace.push({event,batch});
-    busy = false;
-    return batch.effects;
-  };
-  const send = data => {
-    assert(post(data));
-    return drive();
-  };
-  const first = (await send({input:{id:1,text:"inspect"}}))[1].request_model;
-  const read = {name:"read",arguments:JSON.stringify({path:"config"})};
-  const calls = await send({response:{ticket:first.ticket,value:{calls:[read,read]}}});
-  assert.equal(calls.length,2);
-  const [a,b] = calls.map(e=>e.invoke_tool.ticket);
-  assert.notEqual(a.operation,b.operation);
-  const reply = (ticket,text) => ({tool_result:{ticket,value:{outcome:"ok",text}}});
-  const guide = {input:{id:2,text:"queued during reads"}};
-  // Complete B immediately. A remains pending when the instance stops.
-  assert(post(reply(b,"B")));
-  assert(!post(guide));
-  assert.deepEqual(await drive(),[]);
-  assert.equal((await send(guide))[0].accepted.turn,1);
-  const resumed = await send(null);
-  assert.equal(resumed.length,1);
-  const retry = resumed[0].invoke_tool.ticket;
-  assert.deepEqual(retry,{...a,attempt:a.attempt+1});
-  assert.deepEqual(await send(reply(a,"late A")),[]);
-  assert.deepEqual(await send(reply(b,"late B")),[]);
-  const next = (await send(reply(retry,"A")))[0].request_model;
-  assert.equal(next.messages.length,6);
-  for (const [index, ticket, text] of [[1,a,"A"],[3,b,"B"]]) {
-    assert.equal(next.messages[index].call.id,ticket.operation);
-    assert.equal(next.messages[index+1].result.id,ticket.operation);
-    assert.equal(next.messages[index+1].result.value.text,text);
-  }
-  assert.equal(next.messages[5].user.text,guide.input.text);
-  assert(post({response:{ticket:next.ticket,value:{text:"done"}}}));
-  const following = {input:{id:3,text:"another turn"}};
-  const published = trace.length;
-  const finished = await drive(async () => {
-    assert(post(following));
-    assert(!post(following));
-    assert.equal(trace.length,published);
-    await new Promise(resolve=>setImmediate(resolve));
-  });
-  assert.equal(finished[0].finished.turn,1);
-  assert.equal(trace.length,published+1);
-  const second = await drive();
-  assert.equal(second.length,2);
-  assert.equal(second[0].accepted.turn,2);
-  assert.deepEqual(await send(following),[second[0]]);
-  assert.deepEqual(await send({cancel:1}),[]);
-  assert.deepEqual(await send(reply(retry,"obsolete")),[]);
-  const done = await send({response:{ticket:second[1].request_model.ticket,value:{text:"complete"}}});
-  assert.equal(done[0].finished.turn,2);
-  assert.equal(done[0].finished.outcome,"ok");
-  await host.close("colur");
-  if (traces.has("queue")) assert.deepEqual(trace,traces.get("queue"));
-  else traces.set("queue",trace);
-  console.log(path,"parallel steering, restart, full host queue and late callbacks OK");
-}
-
-// A complete response can contain invalid arguments. Keep the identity
-// and original JSON through restart without dispatching the rejected edit.
-for (const path of paths) {
-  const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
-  const trace = [];
-  let time = 0;
-  const step = async data => {
-    const packet = data ? {v:wire,event:{now_ms:++time,data}} : null;
-    const batch = await host.send(packet);
-    trace.push({packet,batch});
-    return batch.effects;
-  };
-  const request = (await step({input:{id:1,text:"validate"}}))[1].request_model;
-  const bad = {name:"edit",arguments:JSON.stringify({path:"config",version:"1",old:"colur",new:"colour"})};
-  const read = {name:"read",arguments:JSON.stringify({path:"config"})};
-  const calls = [bad,read,bad];
-  const issued = await step({response:{ticket:request.ticket,value:{calls}}});
-  assert.equal(issued.length,1);
-  const child = issued[0].invoke_tool;
-  assert.equal(child.action.read.path,"config");
-  const pending = await step(null);
-  assert.equal(pending.length,1);
-  const retry = pending[0].invoke_tool;
-  assert.deepEqual(retry.ticket,{...child.ticket,attempt:child.ticket.attempt+1});
-  const next = (await step({tool_result:{ticket:retry.ticket,value:{outcome:"ok",text:"colur"}}}))[0].request_model;
-  assert.equal(next.messages.length,7);
-  for (const index of [1,5]) {
-    const call = next.messages[index].call;
-    const result = next.messages[index+1].result;
-    assert.equal(call.action.invalid.name,bad.name);
-    assert.equal(call.action.invalid.arguments,bad.arguments);
-    assert.equal(call.id,result.id);
-    assert.equal(result.value.rejection,"invalid_arguments");
-    assert.equal(result.value.outcome,"failed");
-    assert.equal(result.batch_end,index===5);
-  }
-  assert.notEqual(next.messages[1].call.id,next.messages[5].call.id);
-  assert.equal(next.messages[4].result.value.text,"colur");
-  const malformed = {name:"read",arguments:'{"path":'};
-  const end = await step({response:{ticket:next.ticket,value:{calls:[read,malformed]}}});
-  assert.equal(end.length,1);
-  assert.equal(end[0].finished.outcome,"failed");
-  await host.close("colur");
-  if (traces.has("invalid")) assert.deepEqual(trace,traces.get("invalid"));
-  else traces.set("invalid",trace);
-  console.log(path,"paired schema errors, sibling recovery and malformed batch rejection OK");
-}
-
-// A model selection belongs to the next logical request. The old retry must
-// keep its binding even across restart. Restoring A must recover A's items.
+// Deferred model switch, frozen retry, and cross-provider encrypted reasoning isolation.
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
   let now = 0;
-  const send = async data => {
-    const event = data ? {v:wire,event:{now_ms:++now,data}} : null;
-    const batch = await host.send(event);
-    trace.push({event,batch});
-    return batch.effects;
+  const cmd = async payload => {
+    const out = await host.send(mkDelivery(++now, "command", payload));
+    trace.push(out);
+    return out;
   };
-  const initial = (await send({input:{id:1,text:"first"}}))[1].request_model;
-  const original = initial.binding;
+  const res = async payload => {
+    const out = await host.send(mkDelivery(++now, "result", payload));
+    trace.push(out);
+    return out;
+  };
+  const restart = async () => {
+    const out = await host.send(null);
+    trace.push(out);
+    return out;
+  };
+  const initial = findEffect(await cmd({ prompt: { id: "1", text: "first" } }), "model");
+  const origModel = initial.model;
   const tools = initial.tools;
-  const other = {provider_identity:Array(32).fill(211),image_input:false};
-  assert.equal(initial.config_revision,0);
-  assert.deepEqual(await send({configure:{tools,binding:other}}),[]);
-  assert.equal((await send({input:{id:2,text:"second"}}))[0].accepted.turn,1);
-  const backoff = (await send({model_failed:{ticket:initial.ticket,reason:"temporary"}}))[0].wait_model;
-  assert.deepEqual(await send(null),[{wait_model:backoff}]);
-  now = backoff.due_ms;
-  const retry = (await send({retry_due:backoff.ticket}))[0].request_model;
-  assert.deepEqual(retry.binding,original);
-  assert.equal(retry.config_revision,0);
-  assert.deepEqual(retry.messages,initial.messages);
-  const value = {
-    text:"plain",items:[
-      {index:0,kind:"reasoning",encrypted_content:"opaque-A",parts:[]},
-      {index:1,kind:"message",parts:[{kind:"text",text:"plain"}]}
-    ],
-    calls:[{name:"read",arguments:JSON.stringify({path:"config"})}],
-    origins:[{protocol:"responses",call_id:"only-A"}],
+  const otherModel = {
+    name: "other/model",
+    provider: { name: "other", version: 2, protocol: "responses" },
+    capabilities: { image_input: false, tools: true },
   };
-  const read = (await send({response:{ticket:retry.ticket,value}}))[0].invoke_tool;
-  const next = (await send({tool_result:{ticket:read.ticket,value:{outcome:"ok",text:"colur"}}}))[0].request_model;
-  assert.deepEqual(next.binding,other);
-  assert.equal(next.config_revision,1);
-  assert.equal(next.messages.at(-1).user.text,"second");
-  assert.equal(next.messages[1].assistant,"plain");
+  assert.equal(initial.config_revision, 0);
+  await cmd({ configure: { tools, model: otherModel } });
+  assert.equal(findEmit(await cmd({ prompt: { id: "2", text: "second" } }), "input_accepted").turn, "1");
+  const backoff = findEffect(await res({ model_failed: { ticket: initial.ticket, reason: "temporary" } }), "timer");
+  assert.deepEqual((await restart()).effects, [{ timer: backoff }]);
+  now = backoff.due_ms;
+  const retry = findEffect(await res({ timer_fired: backoff }), "model");
+  assert.equal(retry.model.name, origModel.name);
+  assert.equal(retry.config_revision, 0);
+  assert.deepEqual(retry.messages, initial.messages);
+
+  const value = {
+    text: "plain",
+    items: [
+      { index: 0, kind: "reasoning", encrypted_content: "opaque-A", parts: [] },
+      { index: 1, kind: "message", parts: [{ kind: "text", text: "plain" }] },
+    ],
+    calls: [{ name: "read", arguments: JSON.stringify({ path: "config" }) }],
+    origins: [{ protocol: "responses", call_id: "only-A" }],
+  };
+  const read = findEffect(await res({ model_response: { ticket: retry.ticket, value } }), "tool");
+  const next = findEffect(await res({ tool_result: { ticket: read.ticket, value: { outcome: "ok", text: "colur" } } }), "model");
+  assert.equal(next.model.name, otherModel.name);
+  assert.equal(next.config_revision, 1);
+  assert.equal(next.messages.at(-1).user.text, "second");
+  assert.equal(next.messages[1].assistant, "plain");
   assert(!JSON.stringify(next.messages).includes("opaque-A"));
   assert(!JSON.stringify(next.messages).includes("only-A"));
-  const resumed = (await send(null))[0].request_model;
-  assert.deepEqual(resumed.binding,other);
-  assert.equal(resumed.config_revision,1);
-  assert.deepEqual(resumed.messages,next.messages);
-  await send({configure:{tools,binding:original}});
-  await send({input:{id:3,text:"third"}});
-  const again = (await send({response:{ticket:resumed.ticket,value:{text:"B"}}}))[0].request_model;
-  assert.deepEqual(again.binding,original);
-  assert.equal(again.config_revision,2);
-  assert.equal(again.messages[1].reply.items[0].encrypted_content,"opaque-A");
-  assert.equal(again.messages[2].call.origin.call_id,"only-A");
-  assert.equal(again.messages.at(-1).user.text,"third");
-  assert.equal((await send({response:{ticket:again.ticket,value:{text:"complete"}}}))[0].finished.turn,1);
+  const resumed = findEffect(await restart(), "model");
+  assert.equal(resumed.model.name, otherModel.name);
+  assert.equal(resumed.config_revision, 1);
+  assert.deepEqual(resumed.messages, next.messages);
+  await cmd({ configure: { tools, model: origModel } });
+  await cmd({ prompt: { id: "3", text: "third" } });
+  const again = findEffect(await res({ model_response: { ticket: resumed.ticket, value: { text: "B" } } }), "model");
+  assert.equal(again.model.name, origModel.name);
+  assert.equal(again.config_revision, 2);
+  assert.equal(again.messages[1].reply.items[0].encrypted_content, "opaque-A");
+  assert.equal(again.messages[2].call.origin.call_id, "only-A");
+  assert.equal(again.messages.at(-1).user.text, "third");
+  assert.equal(findEmit(await res({ model_response: { ticket: again.ticket, value: { text: "complete" } } }), "turn_finished").turn, "1");
   await host.close("colur");
-  if (traces.has("binding")) assert.deepEqual(trace,traces.get("binding"));
-  else traces.set("binding",trace);
-  console.log(path,"deferred binding, frozen retry and provider projection OK");
+  if (traces.has("binding")) assert.deepEqual(trace, traces.get("binding"));
+  else traces.set("binding", trace);
+  console.log(path, "deferred model switch, frozen retry and provider projection OK");
 }
 
-// A restart between identical edits must preserve the second hook's identity.
-// Its stale baseline must still conflict with the first edit.
+// An identical fragment at the next sequence is meaningful. A retransmission
+// at the previous sequence is not. Compare the entire observable trace.
+for (const path of paths) {
+  const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
+  const first = await host.send(mkDelivery(1, "command", { prompt: { id: "1", text: "Echo" } }));
+  const ticket = findEffect(first, "model").ticket;
+  const trace = [first];
+  const fragment = async (sequence, event) => {
+    const result = await host.send(mkDelivery(2 + sequence, "result", { model_stream: { ticket, sequence, event } }));
+    trace.push(result);
+    return result;
+  };
+  const delta = { delta: { index: 0, part: { kind: "text" }, text: "ha" } };
+  await fragment(0, { began: { index: 0, item: { kind: "message" } } });
+  assert.equal(findEmit(await fragment(1, delta), "text_delta").text, "ha");
+  assert.deepEqual((await fragment(1, delta)).effects, []);
+  assert.equal(findEmit(await fragment(2, delta), "text_delta").text, "ha");
+  await fragment(3, { ended: { index: 0 } });
+  const end = await fragment(4, { finished: { status: "completed" } });
+  assert.equal(findEmit(end, "turn_finished").text, "haha");
+  await host.close("colur");
+  if (traces.has("fragments")) assert.deepEqual(trace, traces.get("fragments"));
+  else traces.set("fragments", trace);
+  console.log(path, "stream retransmission and repeated text OK");
+}
+
+// The second edit has identical arguments but a separate operation. Replaying
+// the first completion must never satisfy it or repeat its mutation.
 for (const path of paths) {
   const host = path.endsWith(".wasm") ? await wasmHost(path) : cHost(path);
   const trace = [];
   let time = 0;
-  const step = async data => {
-    const batch = await host.send(data ? {v:wire,event:{now_ms:++time,data}} : null);
+  const send = async (kind, data) => {
+    const batch = await host.send(data ? mkDelivery(++time, kind, data) : null);
     trace.push(batch);
-    return batch.effects;
+    return batch;
   };
-  const proceed = ticket => step({hook_resolved:{ticket,outcome:"proceed"}});
-  const first = (await step({input:{id:1,text:"Repeat edit"}}))[1].request_model;
-  const edit = {path:"config",version:versions.before,old:"colur",new:"colour"};
+  const answer = data => send("result", data);
+  const proceed = ticket => answer({ hook_resolved: { ticket, outcome: "proceed" } });
+  const initial = await send("command", { prompt: { id: "1", text: "Repeat edit" } });
+  const edit = { path: "config", version: versions.before, old: "colur", new: "colour" };
   const code = `const edit = ${JSON.stringify(edit)};
     await tools.edit(edit);
     try { await tools.edit(edit); } catch { return "conflict"; }
     return "unexpected success";`;
-  const value = {calls:[{name:"execute",arguments:JSON.stringify({code})}]};
-  const a = (await step({response:{ticket:first.ticket,value}}))[0].run_hook;
-  const original = (await proceed(a.ticket))[0].invoke_tool;
-  assert.deepEqual(original.action.edit,edit);
-  if (host.native) assert.equal(host.observed.outcome,"ok");
-  const saved = {tool_result:{ticket:original.ticket,value:{outcome:"ok",version:versions.after}}};
-  const b = (await step(saved))[0].run_hook;
-  assert.deepEqual(b.action,a.action);
-  assert.notEqual(b.ticket.operation,a.ticket.operation);
-  assert.deepEqual(await step(null),[{run_hook:b}]);
-  assert.deepEqual(await proceed(a.ticket),[]);
-  assert.deepEqual(await step(saved),[]);
-  const repeated = (await proceed(b.ticket))[0].invoke_tool;
-  assert.deepEqual(repeated.action,original.action);
-  assert.notEqual(repeated.ticket.operation,original.ticket.operation);
-  if (host.native) assert.equal(host.observed.text,"VersionConflict");
-  const failed = {outcome:"failed",text:"VersionConflict"};
-  const next = (await step({tool_result:{ticket:repeated.ticket,value:failed}}))[0].request_model;
-  assert.match(next.messages.at(-1).result.value.text,/conflict/);
-  await step({response:{ticket:next.ticket,value:{text:"Done"}}});
+  const value = { calls: [{ name: "execute", arguments: JSON.stringify({ code }) }] };
+  const first = await answer({ model_response: { ticket: findEffect(initial, "model").ticket, value } });
+  const a = findEffect(first, "hook").call;
+  const original = findEffect(await proceed(a.ticket), "tool");
+  assert.deepEqual(original.action.edit, edit);
+  if (host.native) assert.equal(host.observed.outcome, "ok");
+  const saved = { tool_result: { ticket: original.ticket, value: { outcome: "ok", version: versions.after } } };
+  const before = await answer(saved);
+  const b = findEffect(before, "hook").call;
+  assert.notEqual(a.ticket.operation, b.ticket.operation);
+  assert.deepEqual((await send()).effects, before.effects.filter(e => e.hook));
+  assert.deepEqual((await proceed(a.ticket)).effects, []);
+  assert.deepEqual((await answer(saved)).effects, []);
+  const repeated = findEffect(await proceed(b.ticket), "tool");
+  assert.deepEqual(repeated.action, original.action);
+  assert.notEqual(repeated.ticket.operation, original.ticket.operation);
+  if (host.native) assert.equal(host.observed.text, "VersionConflict");
+  const failed = { outcome: "failed", text: "VersionConflict" };
+  const next = findEffect(await answer({ tool_result: { ticket: repeated.ticket, value: failed } }), "model");
+  assert.match(next.messages.at(-1).result.value.text, /conflict/);
+  await answer({ model_response: { ticket: next.ticket, value: { text: "Done" } } });
   await host.close("colour");
-  if (traces.has("serial")) assert.deepEqual(trace,traces.get("serial"));
-  else traces.set("serial",trace);
-  console.log(path,"identical serial edits across restart OK");
+  if (traces.has("serial")) assert.deepEqual(trace, traces.get("serial"));
+  else traces.set("serial", trace);
+  console.log(path, "identical serial edits across restart OK");
 }

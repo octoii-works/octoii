@@ -1,21 +1,22 @@
 //! Single-owner, per-Thread blob storage. The host serializes access and
 //! expires a reference only after publishing its removal from retained state.
 const std = @import("std");
+const ids = @import("ids.zig");
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const max_bytes = 8 * 1024 * 1024;
-pub const Digest = [32]u8;
+pub const Digest = ids.Digest;
 pub const Ref = struct {
     id: enum(u64) { _ },
     digest: Digest,
 };
 
-/// Per-revision projection of committed reference and expiration records.
+/// Per-seq projection of committed reference and expiration records.
 /// Rebuild from the authoritative view. Never infer expiry from missing bytes.
 pub const ReferenceIndex = struct {
-    thread: @import("storage.zig").ThreadId,
-    revision: u64,
+    thread: ids.ThreadId,
+    seq: u64,
     entries: std.AutoHashMapUnmanaged(u64, Reference) = .empty,
 
     pub fn deinit(self: *ReferenceIndex, gpa: Allocator) void {

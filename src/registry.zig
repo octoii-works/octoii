@@ -8,10 +8,17 @@ pub const Binding = struct {
     version: u32,
     description: []const u8 = "",
     input_schema: []const u8 = "{\"type\":\"object\"}",
+    output_schema: ?[]const u8 = null,
+    read_only: bool = false,
     parallel: bool = false,
 
     pub fn validate(self: Binding, arena: Allocator, args: ?[]const u8) !void {
         if (self.version == 0 or self.description.len > 2048 or self.input_schema.len > 16384) return error.InvalidBinding;
+        if (self.output_schema) |out_schema| {
+            if (out_schema.len > 16384) return error.InvalidBinding;
+            const parsed_out = try parse(arena, out_schema);
+            try check(parsed_out, null, 0);
+        }
         const schema = try parse(arena, self.input_schema);
         if (schema != .object or schema.object.get("type") == null or !stringIs(schema.object.get("type").?, "object")) return error.InvalidSchema;
         try check(schema, if (args) |data| try parse(arena, data) else null, 0);

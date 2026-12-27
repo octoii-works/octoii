@@ -1,12 +1,13 @@
-//! A frozen tool catalogue and an ordered, replayable delivery journal.
+//! A frozen tool catalogue and an ordered, replayable delivery journal (RFC-0003).
 const std = @import("std");
+const ev = @import("events.zig");
 const core = @import("thread.zig");
 const js = @import("codemode.zig");
 const Image = @import("model.zig").Image;
 const Allocator = std.mem.Allocator;
 
 pub const Script = struct {
-    parent: core.Ticket,
+    parent: ev.Ticket,
     input: js.Input,
     entries: std.ArrayList(js.Entry) = .empty,
     images: []const Image = &.{},
@@ -14,8 +15,8 @@ pub const Script = struct {
     bytes: usize = 0,
     cursor: u16 = 0,
 
-    pub const Pending = struct { id: u32, action: core.Action, name: []const u8, args: []const u8 };
-    pub const Progress = union(enum) { yielded, child: core.Action, batch: []const Pending, end: core.Result };
+    pub const Pending = ev.ScriptPending;
+    pub const Progress = union(enum) { yielded, child: ev.Action, batch: []const Pending, end: ev.Result };
 
     fn register(arena: Allocator, names: *std.ArrayList([]const u8), name: []const u8) !void {
         if (name.len == 0 or name.len > 128 or !std.unicode.utf8ValidateSlice(name) or
@@ -26,17 +27,17 @@ pub const Script = struct {
         try names.append(arena, try arena.dupe(u8, name));
     }
 
-    pub fn start(arena: Allocator, parent: core.Ticket, options: core.Options, code: []const u8, now: u64) !*Script {
+    pub fn start(arena: Allocator, parent: ev.Ticket, tools: ev.ToolSet, seed: u32, ext_bindings: []const @import("registry.zig").Binding, ext_names: []const []const u8, code: []const u8, now: u64) !*Script {
         var names: std.ArrayList([]const u8) = .empty;
-        inline for (@typeInfo(core.ToolSet).@"struct".field_names) |field| {
+        inline for (@typeInfo(ev.ToolSet).@"struct".field_names) |field| {
             if (comptime !std.mem.eql(u8, field, "execute")) {
-                if (@field(options.tools, field)) try names.append(arena, field);
+                if (@field(tools, field)) try names.append(arena, field);
             }
         }
-        if (options.bindings.len > 128 or options.external.len > 128 - options.bindings.len) return error.TooManyBindings;
-        for (options.external) |name| try register(arena, &names, name);
+        if (ext_bindings.len > 128 or ext_names.len > 128 - ext_bindings.len) return error.TooManyBindings;
+        for (ext_names) |name| try register(arena, &names, name);
         var bytes: usize = 0;
-        for (options.bindings) |binding| {
+        for (ext_bindings) |binding| {
             try register(arena, &names, binding.name);
             try binding.validate(arena, null);
             bytes += binding.input_schema.len + binding.description.len;
@@ -44,10 +45,10 @@ pub const Script = struct {
         }
         const specs = @import("tool_spec.zig");
         var bindings: std.ArrayList(@import("registry.zig").Binding) = .empty;
-        try bindings.appendSlice(arena, options.bindings);
-        inline for (@typeInfo(core.Action).@"union".field_names, @typeInfo(core.Action).@"union".field_types) |name, Args| {
-            if (comptime !@hasField(core.ToolSet, name) or std.mem.eql(u8, name, "execute")) continue;
-            if (@field(options.tools, name)) try bindings.append(arena, .{
+        try bindings.appendSlice(arena, ext_bindings);
+        inline for (@typeInfo(ev.Action).@"union".field_names, @typeInfo(ev.Action).@"union".field_types) |name, Args| {
+            if (comptime !@hasField(ev.ToolSet, name) or std.mem.eql(u8, name, "execute")) continue;
+            if (@field(tools, name)) try bindings.append(arena, .{
                 .name = name,
                 .version = 1,
                 .description = specs.description(name, true),
@@ -55,16 +56,25 @@ pub const Script = struct {
             });
         }
         const script = try arena.create(Script);
-        script.* = .{ .parent = parent, .input = .{ .code = code, .names = names.items, .bindings = bindings.items, .now = now, .seed = options.seed ^ @as(u32, @truncate(@backingInt(parent.operation))) } };
+        script.* = .{
+            .parent = parent,
+            .input = .{
+                .code = code,
+                .names = names.items,
+                .bindings = bindings.items,
+                .now = now,
+                .seed = seed ^ @as(u32, @truncate(parent.operation.toU64())),
+            },
+        };
         return script;
     }
 
-    pub fn settle(self: *Script, arena: Allocator, result: core.Result, display: ?[]const u8) !void {
+    pub fn settle(self: *Script, arena: Allocator, result: ev.Result, display: ?[]const u8) !void {
         try self.deliver(arena, self.pending orelse return error.NoPendingCall, result, display);
         self.pending = null;
     }
 
-    pub fn deliver(self: *Script, arena: Allocator, call: Pending, result: core.Result, display: ?[]const u8) !void {
+    pub fn deliver(self: *Script, arena: Allocator, call: Pending, result: ev.Result, display: ?[]const u8) !void {
         if (result.text.len > js.max_output) return error.OutputLimit;
         const reason: ?[]const u8 = if (result.rejection == .invalid_arguments) result.text else if (result.rejection) |r| @tagName(r) else if (result.outcome != .ok)
             (if (result.text.len > 0) result.text else @tagName(result.outcome))
@@ -105,11 +115,11 @@ pub const Script = struct {
         if (call.id >= js.max_calls or call.args.len > js.max_output) return error.ScriptLimit;
         const args = try arena.dupe(u8, call.args);
         if (std.mem.eql(u8, call.name, "history.search")) {
-            return .{ .id = call.id, .name = "history.search", .args = args, .action = .{ .external = .{ .name = "history.search", .arguments = args } } };
+            return .{ .id = call.id, .name = "history.search", .args = args, .action = .{ .external = .{ .name = "history.search", .arguments = args, .read_only = true } } };
         }
         for (self.input.names) |name| {
             if (!std.mem.eql(u8, name, call.name)) continue;
-            var action: core.Action = if (@import("root.zig").BuiltinTool.fromName(name) != null)
+            var action: ev.Action = if (@import("root.zig").BuiltinTool.fromName(name) != null)
                 try core.admitCall(arena, .{ .name = name, .arguments = args })
             else
                 .{ .external = .{ .name = name, .arguments = args } };
@@ -120,6 +130,7 @@ pub const Script = struct {
                     break;
                 };
                 action.external.version = b.version;
+                action.external.read_only = b.read_only;
                 action.external.parallel = b.parallel;
                 break;
             };

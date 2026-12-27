@@ -72,8 +72,12 @@
     };
     tools.describe = name => {
       const binding = bindings.find(v => v.name === name);
-      if (binding) return { name, version: binding.version, description: binding.description,
-        inputSchema: parse(binding.input_schema) };
+      if (binding) {
+        const desc = { name, version: binding.version, description: binding.description,
+          inputSchema: parse(binding.input_schema), readOnly: !!binding.read_only, parallel: !!binding.parallel };
+        if (binding.output_schema) desc.outputSchema = parse(binding.output_schema);
+        return desc;
+      }
       return catalog.includes(name) ? { name } : null;
     };
     if (tools.read) tools.history = Object.freeze({

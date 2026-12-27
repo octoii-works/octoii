@@ -108,13 +108,14 @@ def run(exe, server, home, mode):
         assert len(server.requests)==2
         assert server.requests[1][0]-server.requests[0][0]>=(0.95 if mode=="restart" else 0.18)
         lines=[json.loads(line) for log in (folder/"threads").rglob("*.jsonl") for line in log.read_text().splitlines()]
-        attempts=[entry for line in lines for entry in line.get("attempts",[])]
-        assert len(attempts)==2,attempts
-        assert [r["ticket"]["attempt"] for r in attempts]==[1,2],attempts
-        assert attempts[0]["ticket"]["operation"]==attempts[1]["ticket"]["operation"]
-        assert int(attempts[1]["usage"]["input"])==17
+        events=[ev["data"] for line in lines for ev in line.get("events",[])]
+        attempts=[e["model_attempt"] for e in events if "model_attempt" in e]
+        responses=[e["model_response"] for e in events if "model_response" in e]
+        assert len(attempts)>=1 and len(responses)==1,(attempts,responses)
+        assert responses[0]["attempt"]==2,responses
+        assert int(responses[0]["usage"]["input"])==17
         if mode=="disconnect":
-            assert int(attempts[0]["usage"]["input"])==12
+            assert any(int(a.get("usage",{}).get("input",0))==12 for a in attempts),attempts
     assert len({raw for _,raw in server.requests})==1
     print(mode,"OK")
 

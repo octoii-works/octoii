@@ -59,9 +59,13 @@ mount -t tmpfs -o size=512k,mode=0700,uid=1000 tmpfs /quota
 
 As the regular user, run `python3 probes/disk_full.py /quota` in the bundle. The probe rejects root execution, ordinary directories, nonempty mounts, other filesystem types and unexpected capacity. It writes at most 129 blocks to a temporary file inside the dedicated mount. Closing the guest discards the mount.
 
-The fixture uses a local provider and one fixed Shell command. It verifies the original State bytes, the physical partial append or failed temporary file and the outcome after two separate CLI restarts. Direct and scripted commands run exactly once. The two unknown outcomes remain in reconciliation. A failed commit before dispatch cannot create the marker until the next process has recovered and committed the action.
+The fixture uses a local provider and one fixed Shell command. It verifies the committed journal prefix, the physical partial append or failed image Blob and the outcome after two separate CLI restarts. Direct and scripted commands run exactly once. The two unknown outcomes remain in reconciliation. A failed commit before dispatch cannot create the marker until the next process has recovered and committed the action.
 
-## Local execution record
+## JSONL verification
+
+The updated Debug build ran on aarch64-linux-musl under UID 1000 in the isolated Linux VM described below. All 157 core tests, six CLI tests, twelve Python suites and 44 native, C and Wasm host scenarios passed. Each storage pressure case passed two restarts. The five boundaries cover a pending intent, a partial journal line, an image Blob, a dispatched Shell command and a script awaiting its Shell result. The host sees one command execution across both restarts in each post-dispatch case.
+
+## Earlier execution record before the JSONL refactor
 
 On 2026-12-27 a Linux 6.12.123 virtual machine ran the checks under UID 1000 on an Apple Silicon Mac. The guest used Alpine 3.22 packages, musl 1.2.5, Python 3.12.16, jsonschema 4.23.0 and Node 22.24.0. It had a RAM-backed filesystem, a serial console, PTYs and a loopback interface. No host directories or external network adapter were attached.
 

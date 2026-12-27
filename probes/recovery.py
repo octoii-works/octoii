@@ -25,19 +25,21 @@ class Endpoint(BaseHTTPRequestHandler):
             target = json.dumps(self.server.target)
             if self.server.mode == "rules":
                 (self.server.workspace / "AGENTS.md").write_text("No file changes.")
-            version = {"invalid": "0", "conflict": "(r.structuredContent.version === 1 ? 2 : 1)"}.get(
-                self.server.mode, "r.structuredContent.version")
+            version = {
+                "invalid": '"0"',
+                "conflict": '(r.structuredContent.version === "00000000000000000000000000000001" ? "00000000000000000000000000000002" : "00000000000000000000000000000001")',
+            }.get(self.server.mode, "r.structuredContent.version")
             code = f"""const path = {target};
                 const r = await tools.read({{path}});
                 await tools.edit({{path,version:{version},old:'before',new:'after'}});
                 return r.structuredContent.text;"""
             if self.server.mode == "subtree":
-                code = """await tools.write({path:"child/nested/first.txt",version:0,content:"forbidden"})"""
+                code = """await tools.write({path:"child/nested/first.txt",condition:"missing",content:"forbidden"})"""
             item = dict(type="function_call", name="execute", call_id="external",
                         arguments=json.dumps(dict(code=code)))
         elif self.server.mode == "subtree" and len(self.server.requests) == 2:
             item = dict(type="function_call", name="write", call_id="sibling",
-                        arguments=json.dumps(dict(path="sibling/out.txt", version=0, content="allowed")))
+                        arguments=json.dumps(dict(path="sibling/out.txt", condition="missing", content="allowed")))
         else:
             item = dict(type="message", role="assistant",
                         content=[dict(type="output_text", text="done")])
@@ -139,7 +141,7 @@ def scenario(server, exe, home, mode):
         if mode == "rules":
             assert "No file changes." in server.requests[-1][0]["content"]
         elif mode == "invalid":
-            assert "InvalidVersion" in output["text"], output
+            assert any(tok in output["text"] for tok in ("InvalidVersion", "UnexpectedToken")), output
         else:
             assert "VersionConflict" in output["text"], output
         print(mode, "precondition OK")
@@ -154,19 +156,19 @@ def scenario(server, exe, home, mode):
         (settings / "config.json").write_text(json.dumps(dict(
             providers=dict(local=provider), model="local/demo")))
 
-    assert run("-r", "th0000000000000000", status=2)["status"] == "failed"
+    assert run("-r", "00000000000000000000000000000000", status=2)["status"] == "failed"
     other = workspace / "other"
     other.mkdir()
     assert run("-c", status=2, cwd=other)["code"] == "NoThreads"
     result = run("-c", "next")
-    assert result["threadId"] == tid and result["turnId"] == "t2", result
+    assert result["threadId"] == tid and result["turnId"] == "2", result
     users = [m["content"] for m in server.requests[-1] if m.get("role") == "user"]
     assert [p["text"] for p in users[0]] == ["change note", "context"]
     assert users[1] == "next"
     image_input(False)
-    assert run("-r", tid, "-m", "local/other", "switched")["turnId"] == "t3"
+    assert run("-r", tid, "-m", "local/other", "switched")["turnId"] == "3"
     image_input(True)
-    assert run("-c", "again")["turnId"] == "t4"
+    assert run("-c", "again")["turnId"] == "4"
     print("restart", mode, "OK")
     if mode == "edit":
         branch = interactive(exe, home, tid)
@@ -220,7 +222,7 @@ def interactive(exe, home, tid):
                 assert b"done" in expect(b" > ")
                 os.write(master, b"/fork\n")
                 fork = expect(b" > ")
-                match = re.search(rb"Forked (th[0-9a-f]{16}) from (th[0-9a-f]{16})", fork)
+                match = re.search(rb"Forked ([0-9a-f]{32}) from ([0-9a-f]{32})", fork)
                 assert match and match[2].decode() == tid and match[1] != match[2], fork
                 branch = match[1].decode()
                 os.write(master, b"branch only\n")

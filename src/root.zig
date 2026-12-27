@@ -26,6 +26,8 @@ test "only the seven reserved names identify built-in tools" {
     try std.testing.expect(BuiltinTool.fromName("Read") == null);
 }
 
+pub const ids = @import("ids.zig");
+pub const events = @import("events.zig");
 pub const native = @import("native.zig");
 pub const stream = @import("stream.zig");
 pub const provider = @import("provider.zig");
@@ -40,14 +42,20 @@ pub const history = @import("history.zig");
 pub const registry = @import("registry.zig");
 pub const context = @import("context.zig");
 pub const storage = @import("storage.zig");
+pub const disk = @import("disk.zig");
 pub const codemode = @import("codemode.zig");
 pub const model = @import("model.zig");
 pub const thread = @import("thread.zig");
-pub const Thread = thread.Thread;
+pub const api = @import("api.zig");
+pub const Thread = api.Thread;
 pub const shell = @import("shell.zig");
 pub const memory = @import("memory.zig");
+pub const workspace = @import("workspace.zig");
 
 test {
+    _ = ids;
+    _ = events;
+    _ = api;
     _ = model;
     _ = codemode;
     _ = preparation;
@@ -61,6 +69,7 @@ test {
     _ = config;
     _ = embedding;
     _ = journal;
+    _ = disk;
     _ = @import("recovery.zig");
     _ = instructions;
     _ = blobs;
@@ -68,4 +77,5 @@ test {
     _ = thread;
     _ = memory;
     _ = shell;
+    _ = workspace;
 }

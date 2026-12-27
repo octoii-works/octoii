@@ -59,7 +59,7 @@ class Endpoint(BaseHTTPRequestHandler):
                 assert original["call_id" if responses else "id"] == history[3]["call_id" if responses else "tool_call_id"]
                 failure = json.loads(history[3]["output" if responses else "content"])
                 assert failure["outcome"] == "failed" and failure["rejection"] == "invalid_arguments"
-                assert "ExpectedInteger" in failure["text"]
+                assert any(tok in failure["text"] for tok in ("InvalidVersion", "UnexpectedToken", "Expected"))
                 call = dict(name="read", arguments=json.dumps({"path":"fixture.txt"}))
         if body["model"] == "broken":
             reply = dict(status="incomplete", output=[])

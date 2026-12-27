@@ -65,7 +65,7 @@ def run(exe, home, server):
                 os.write(master, b"/fork\n/exit\n")
                 assert process.wait(timeout=12) == 0
                 assert select.select([master], [], [], 1)[0]
-                match = re.search(rb"Forked (th[0-9a-f]{16}) from", os.read(master, 8192))
+                match = re.search(rb"Forked ([0-9a-f]{32}) from", os.read(master, 8192))
                 assert match
                 child = match.group(1).decode()
             finally:

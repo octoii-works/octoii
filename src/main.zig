@@ -74,8 +74,7 @@ fn parse(args: []const []const u8) !Options {
     if (opts.resume_id) |id| {
         if (opts.latest) return error.ConflictingResume;
         if (opts.print and id.len == 0) return error.MissingThreadId;
-        if (id.len > 128) return error.InvalidThreadId;
-        for (id) |c| if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return error.InvalidThreadId;
+        if (id.len != 0) _ = try core.thread.ThreadId.parseHex(id);
     }
     return opts;
 }
@@ -136,7 +135,12 @@ const Output = struct {
     }
     fn line(self: Output, init: std.process.Init, value: anytype) !void {
         const arena = init.arena.allocator();
-        const text = if (self.json) try std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false }) else if (try std.Io.File.stdout().isTty(init.io)) try safeText(arena, value.text) else value.text;
+        const text = if (self.json)
+            try std.json.Stringify.valueAlloc(arena, value, .{ .emit_null_optional_fields = false })
+        else if (comptime @hasField(@TypeOf(value), "text"))
+            if (try std.Io.File.stdout().isTty(init.io)) try safeText(arena, value.text) else value.text
+        else
+            "";
         try std.Io.File.stdout().writeStreamingAll(init.io, try std.mem.concat(arena, u8, &.{ text, "\n" }));
     }
 };
@@ -150,7 +154,7 @@ fn showGuidance(init: std.process.Init, session: *sessions.Session, file: std.Io
     while (first > start) {
         const i = first - 1;
         const r = t.receipts.items[i];
-        if (before) |limit| if (@backingInt(r.input.id) >= limit) {
+        if (before) |limit| if (r.input.id.toU64() >= limit) {
             end = i;
             first = i;
             continue;
@@ -165,19 +169,18 @@ fn showGuidance(init: std.process.Init, session: *sessions.Session, file: std.Io
     var oldest: u64 = 0;
     for (t.receipts.items[first..end], first..) |r, i| {
         if (!t.isUnprocessed(i)) continue;
-        if (selected) |id| if (@backingInt(r.input.id) != id) continue;
+        if (selected) |id| if (r.input.id.toU64() != id) continue;
         found += 1;
-        if (found == 1) oldest = @backingInt(r.input.id);
+        if (found == 1) oldest = r.input.id.toU64();
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
         defer scratch.deinit();
         const a = scratch.allocator();
-        const receipt = try session.journal.receiptAt(t, i);
-        const prompt = receipt.input.text[0 .. receipt.input.pipe_offset orelse receipt.input.text.len];
+        const prompt = r.input.text[0 .. r.input.pipe_offset orelse r.input.text.len];
         var len = if (selected != null) prompt.len else @min(prompt.len, 240);
         while (len != 0 and len < prompt.len and prompt[len] & 0xc0 == 0x80) len -= 1;
         const preview = try safeText(a, prompt[0..len]);
         try file.writeStreamingAll(init.io, try std.fmt.allocPrint(a, "Unprocessed input {d} (turn {d})  {s}{s}{s}\n", .{
-            @backingInt(r.input.id), @backingInt(r.turn), preview, if (len < prompt.len) "..." else "", if (receipt.input.pipe_offset != null) " [pipe omitted]" else "",
+            r.input.id.toU64(), r.turn.toU64(), preview, if (len < prompt.len) "..." else "", if (r.input.pipe_offset != null) " [pipe omitted]" else "",
         }));
     }
     if (found == 0) try file.writeStreamingAll(init.io, "No matching unprocessed input.\n");
@@ -211,7 +214,6 @@ const Instructions = struct {
             .edit => |edit| edit.path,
             else => unreachable,
         };
-        // Reload all ancestors together even if the first change was at the root.
         const scoped = try core.preparation.Material.instructionPath(scratch, init.io, roots, path);
         const arena = init.arena.allocator();
         const previous = dirs.items.len;
@@ -261,8 +263,16 @@ const Runtime = struct {
     endpoint: conversation.Endpoint,
     summary: conversation.Endpoint,
     options: core.thread.Options,
+
     fn host(self: *const Runtime, client: *std.http.Client, system: []const u8) conversation.Host {
-        return .{ .client = client, .conversation = self.endpoint, .summary = self.summary, .settings = self.config_state.settings, .system = system, .binding_id = self.options.provider_identity };
+        return .{
+            .client = client,
+            .conversation = self.endpoint,
+            .summary = self.summary,
+            .settings = self.config_state.settings,
+            .system = system,
+            .binding_id = self.options.model.bindingIdentity(),
+        };
     }
 
     fn create(init: std.process.Init, opts: Options, diag: *config.Diagnostic, providers: []const Registration) !Runtime {
@@ -271,19 +281,59 @@ const Runtime = struct {
         try load(init, opts, &current, diag);
         const arena = current.arena.?.allocator();
         const name = current.settings.model orelse return error.ModelRequired;
+        const target = try config.splitModel(name);
         const credentials = if (init.environ_map.get("HOME")) |home| blk: {
             const path = try std.fs.path.join(arena, &.{ home, ".octoii", "auth.json" });
             break :blk try optionalFile(init.io, arena, path);
         } else null;
         const endpoint = try conversation.Endpoint.init(arena, current.settings, name, credentials, providers);
         const summary = if (current.settings.compaction.model) |model| try conversation.Endpoint.init(arena, current.settings, model, credentials, providers) else endpoint;
-        const identity = try core.blobs.digest(try std.json.Stringify.valueAlloc(arena, .{ .binding = endpoint.id, .model = name, .reasoning = current.settings.reasoning, .summary = summary.id, .compaction = current.settings.compaction }, .{}));
-        return .{ .config_state = current, .endpoint = endpoint, .summary = summary, .options = .{ .image_input = endpoint.images, .tools = current.tools, .before_tool_call = .mutations, .provider_identity = identity } };
+        const identity = try core.blobs.digest(try std.json.Stringify.valueAlloc(arena, .{
+            .binding = endpoint.id,
+            .model = name,
+            .reasoning = current.settings.reasoning,
+            .summary = summary.id,
+            .compaction = current.settings.compaction,
+        }, .{}));
+        const proto: core.model.Protocol = switch (endpoint.source) {
+            .network => |n| if (n.protocol == .responses) .responses else .completions,
+            .registered => .external,
+        };
+        const prov_version: u32 = switch (endpoint.source) {
+            .network => 1,
+            .registered => |b| b.version,
+        };
+        const model_desc: core.model.Model = .{
+            .name = name,
+            .provider = .{
+                .name = target.provider,
+                .version = prov_version,
+                .protocol = proto,
+                .identity = identity,
+            },
+            .capabilities = .{
+                .context_window = endpoint.window,
+                .image_input = endpoint.images,
+                .tools = true,
+                .reasoning = current.settings.reasoning != null,
+            },
+            .reasoning = current.settings.reasoning,
+        };
+        return .{
+            .config_state = current,
+            .endpoint = endpoint,
+            .summary = summary,
+            .options = .{
+                .model = model_desc,
+                .workspace = .{ .shell = opts.shell },
+                .durable = true,
+                .tools = current.tools,
+                .before_tool_call = .mutations,
+            },
+        };
     }
 };
 
-// Keep a validated runtime alive while the original transport owns its
-// request. Only the name and identity cross the durability boundary.
 const ModelSelection = struct {
     init: std.process.Init,
     opts: *Options,
@@ -311,23 +361,15 @@ const ModelSelection = struct {
             else => return false,
         };
         errdefer candidate.config_state.deinit();
-        // Changing the tool catalog would invalidate a frozen retry.
-        if (!std.meta.eql(candidate.options.tools, session.thread.options.tools)) {
+        if (!std.meta.eql(candidate.options.effectiveTools(), session.thread.active_tools)) {
             candidate.config_state.deinit();
             return false;
         }
-        const evidence = &session.journal.evidence;
-        const previous = evidence.next_model;
-        evidence.next_model = try self.init.arena.allocator().dupe(u8, name);
-        errdefer if (!session.journal.blocked) {
-            evidence.next_model = previous;
-        };
         const patch: core.thread.Configuration = .{
-            .tools = session.thread.options.tools,
-            .binding = core.thread.ModelBinding.from(candidate.options),
+            .tools = session.thread.active_tools,
+            .model = candidate.options.model,
         };
-        const effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(self.init.io, .real).toMilliseconds()), .data = .{ .configure = patch } });
-        if (effects.len != 0) return error.UnexpectedEffect;
+        _ = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(self.init.io, .real).toMilliseconds()), .data = .{ .command = .{ .configure = patch } } });
         self.deinit();
         self.staged = candidate;
         return true;
@@ -335,15 +377,15 @@ const ModelSelection = struct {
 
     fn activate(self: *ModelSelection, session: *sessions.Session) !void {
         const t = &session.thread;
-        if (t.next_binding != null) return;
-        const binding = core.thread.ModelBinding.from(t.options);
-        if (self.staged == null and std.meta.eql(binding, core.thread.ModelBinding.from(self.live.options))) return;
-        const name = session.journal.evidence.active_model orelse return error.BindingMismatch;
+        if (t.next_model != null) return;
+        const binding = t.active_model.bindingIdentity();
+        if (self.staged == null and std.mem.eql(u8, &binding, &self.live.options.model.bindingIdentity())) return;
+        const name = t.active_model.name;
         var candidate = self.staged orelse try self.candidateFor(name);
         self.staged = null;
         errdefer candidate.config_state.deinit();
-        if (!std.meta.eql(binding, core.thread.ModelBinding.from(candidate.options)) or
-            !std.meta.eql(t.options.tools, candidate.options.tools)) return error.BindingMismatch;
+        if (!std.mem.eql(u8, &binding, &candidate.options.model.bindingIdentity()) or
+            !std.meta.eql(t.active_tools, candidate.options.effectiveTools())) return error.BindingMismatch;
         self.opts.model = try self.init.arena.allocator().dupe(u8, name);
         candidate.config_state.revision = t.config_revision;
         self.live.config_state.deinit();
@@ -354,22 +396,32 @@ const ModelSelection = struct {
         const arena = self.init.arena.allocator();
         const io = self.init.io;
         const gpa = self.init.gpa;
-        return sessions.Session.open(gpa, arena, io, parent, selected, self.live.options) catch |err| {
-            if (err != error.BindingMismatch or selected == null or self.opts.model != null) return err;
-            // Re-resolve the saved name from local configuration. Session.open
-            // verifies the pinned identity under the writer lock before use.
-            const id = try sessions.parseId(selected.?);
-            const dir = try parent.openDir(io, selected.?, .{ .follow_symlinks = false });
-            defer dir.close(io);
-            const name = try core.journal.Journal.activeModel(arena, io, dir, @fromBackingInt(id)) orelse return err;
+        var session = try sessions.Session.open(gpa, arena, io, parent, selected, self.live.options);
+        errdefer session.deinit();
+        if (selected != null and session.thread.phase != .idle and !std.mem.eql(u8, &session.thread.active_model.bindingIdentity(), &self.live.options.model.bindingIdentity())) {
+            if (self.opts.model != null) return error.BindingMismatch;
+            const name = session.thread.active_model.name;
             var candidate = try self.candidateFor(name);
             errdefer candidate.config_state.deinit();
-            const session = try sessions.Session.open(gpa, arena, io, parent, selected, candidate.options);
-            self.opts.model = name;
+            if (!std.mem.eql(u8, &session.thread.active_model.bindingIdentity(), &candidate.options.model.bindingIdentity()))
+                return error.BindingMismatch;
+            self.opts.model = try arena.dupe(u8, name);
             self.live.config_state.deinit();
             self.live.* = candidate;
-            return session;
-        };
+        }
+        if (selected != null and session.thread.phase == .idle) {
+            const want_model = self.live.options.model;
+            const want_tools = self.live.options.effectiveTools();
+            if (!std.mem.eql(u8, &session.thread.active_model.bindingIdentity(), &want_model.bindingIdentity()) or
+                !std.meta.eql(session.thread.active_tools, want_tools))
+            {
+                _ = try session.step(.{
+                    .now_ms = @intCast(std.Io.Timestamp.now(io, .real).toMilliseconds()),
+                    .data = .{ .command = .{ .configure = .{ .tools = want_tools, .model = want_model } } },
+                });
+            }
+        }
+        return session;
     }
 };
 
@@ -448,6 +500,7 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
     var session = try models.open(parent, selected);
     defer session.deinit();
     const stdout = std.Io.File.stdout();
+
     turns: while (true) {
         if (editor.exit_after_turn) return 0;
         const name = session.name;
@@ -455,7 +508,7 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
         try session.maintainOutputs(@intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()));
         if (!opts.print and t.phase == .idle and prompt.len == 0) {
             var label: [48]u8 = undefined;
-            const typed = (try editor.readLine(try std.fmt.bufPrint(&label, "{s} > ", .{name}))) orelse return 0;
+            const typed = (try editor.readLine(try std.fmt.bufPrint(&label, "{s} > ", .{name[0..8]}))) orelse return 0;
             if (typed.text.len == 0) continue;
             const line = if (typed.pasted) "" else typed.text;
             if (eq(line, "/exit")) return 0;
@@ -503,10 +556,10 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                     continue;
                 }
                 const change: core.thread.Configuration = .{
-                    .tools = candidate.options.tools,
-                    .binding = .{ .provider_identity = candidate.options.provider_identity, .image_input = candidate.options.image_input },
+                    .tools = candidate.options.effectiveTools(),
+                    .model = candidate.options.model,
                 };
-                _ = session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .configure = change } }) catch |err| {
+                _ = session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .command = .{ .configure = change } } }) catch |err| {
                     candidate.config_state.deinit();
                     return err;
                 };
@@ -523,10 +576,10 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                 defer scratch.deinit();
                 var host = live.host(&client, system.text);
                 host.session = &session;
-                const cfg = try host.config(scratch.allocator(), t.options.tools);
+                const cfg = try host.config(scratch.allocator(), t.active_tools);
                 host.active = .{ .editor = &editor, .session = &session };
                 core.compaction.compactIdle(scratch.allocator(), &session.journal, t, &cfg) catch |err| {
-                    if (session.journal.blocked) return err;
+                    if (t.pending_commit != null) return err;
                     try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(arena, "Could not compact: {s}\n", .{@errorName(err)}));
                     continue;
                 };
@@ -549,10 +602,10 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                 const a = scratch.allocator();
                 var host = live.host(&client, system.text);
                 host.session = &session;
-                const cfg = try host.config(a, t.options.tools);
+                const cfg = try host.config(a, t.active_tools);
                 const size = try core.compaction.estimate(a, t, cfg);
                 const budget = try cfg.model.limits.budget(cfg.model.fixed);
-                try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(a, "{s} | {d} messages | {d} turns | revision {d}\n{d}/{d} tokens ({d} measured + {d} estimated)\n", .{ name, t.history.items.len, t.turn, session.journal.revision(), size.total, budget.usable, size.measured, size.estimated }));
+                try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(a, "{s} | {d} messages | turn {d} | seq {d}\n{d}/{d} tokens ({d} measured + {d} estimated)\n", .{ name, t.history.items.len, t.turn, session.journal.headSeq(), size.total, budget.usable, size.measured, size.estimated }));
                 continue;
             }
             if (eq(line, "/fork")) {
@@ -585,167 +638,34 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
         }
         const now: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
         const active = t.phase != .idle;
-        if (!active) session.journal.evidence.active_model = try arena.dupe(u8, live.config_state.settings.model.?);
         var effects: []const core.thread.Effect = &.{};
         if (prompt.len + pipe.len != 0) {
             const text = if (pipe.len != 0) try std.mem.concat(arena, u8, &.{ prompt, "\n", pipe }) else prompt;
-            const input: core.thread.Input = .{ .id = @fromBackingInt(t.receipts.items.len + 1), .text = text, .pipe_offset = if (pipe.len != 0) @intCast(prompt.len) else null };
-            effects = try session.step(.{ .now_ms = now, .data = .{ .input = input } });
+            const input: core.thread.Input = .{ .id = core.thread.InputId.fromU64(try std.math.add(u64, t.max_input_id, 1)), .text = text, .pipe_offset = if (pipe.len != 0) @intCast(prompt.len) else null };
+            effects = try session.step(.{ .now_ms = now, .data = .{ .command = .{ .prompt = input } } });
         } else if (!active) return error.MissingTask;
-        if (active) effects = try session.step(.{ .now_ms = now, .data = .resume_pending });
-        out.id = name;
-        out.turn = try std.fmt.allocPrint(arena, "t{d}", .{t.turn});
-        if (opts.json) try out.line(init, .{ .v = 1, .seq = try out.next(arena), .type = "started", .threadId = name, .turnId = out.turn, .text = "" });
-        if (effects.len == 0) {
-            const pending = t.pending() orelse return error.MissingEffect;
-            const evidence = session.journal.evidence.expected_file orelse return error.ReconciliationRequired;
-            if (!std.meta.eql(evidence.ticket, pending.ticket)) return error.ReconciliationRequired;
-            const ws: core.native.Workspace = .{ .root = .cwd(), .io = init.io, .arena = arena };
-            const observed = ws.reconcile(pending.action, evidence.digest) catch return error.ReconciliationRequired;
-            session.journal.evidence.expected_file = null;
-            effects = try session.step(.{ .now_ms = now, .data = .{ .tool_result = .{ .ticket = pending.ticket, .value = observed } } });
+        if (active) {
+            effects = try session.journal.resumePending(t, now);
         }
+        out.id = name;
+        out.turn = try std.fmt.allocPrint(arena, "{d}", .{t.turn});
+        if (opts.json) try out.line(init, .{ .v = 1, .seq = try out.next(arena), .type = "started", .threadId = name, .turnId = out.turn });
+
         var turn_error: ?anyerror = null;
         for (0..256) |_| {
             if (effects.len == 0) return error.MissingEffect;
-            const effect = effects[effects.len - 1];
             try models.activate(&session);
-            switch (effect) {
-                .request_model => {
-                    try editor.flushTools();
-                    var scratch = std.heap.ArenaAllocator.init(init.gpa);
-                    defer scratch.deinit();
-                    session.journal.evidence.instructions = try core.blobs.digest(system.text);
-                    var host = live.host(&client, system.text);
-                    var progress: Progress = .{ .init = init, .out = out };
-                    if (opts.json) host.observer = .{ .context = &progress, .text = Progress.delta };
-                    if (!opts.print) host.active = .{ .editor = &editor, .session = &session };
-                    const incoming = host.generate(scratch.allocator(), &session, effect) catch |err| switch (err) {
-                        error.StaleSummary => {
-                            if (t.next_binding == null) return err;
-                            effects = try session.journal.reissue(t, try t.replaceModelRequest(), .none);
-                            continue;
-                        },
-                        error.UserCancelled => core.thread.Event{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .cancel = @fromBackingInt(t.turn) } },
-                        else => return err,
-                    };
-                    effects = try session.step(incoming);
-                    if (host.last_error) |failure_reason| {
-                        if (effects.len == 1 and effects[0] == .finished and effects[0].finished.outcome == .failed) turn_error = failure_reason;
-                    }
-                },
-                .schedule_timer => |timer| {
-                    if (!opts.print) {
-                        const active_ui = terminal.Active{ .editor = &editor, .session = &session };
-                        active_ui.wait(@as(u64, @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds())) +| 1, "Executing") catch |err| {
-                            if (err != error.UserCancelled) return err;
-                            effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .cancel = timer.ticket.turn } });
-                            continue;
-                        };
-                    }
-                    effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .timer_fired = timer } });
-                },
-                .wait_model => |wait| {
-                    const retry_ui = terminal.Active{ .editor = &editor, .session = &session };
-                    const clock: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
-                    const delay = wait.due_ms -| clock;
-                    if (delay > core.thread.Retry.max_wait_ms) return error.InvalidClock;
-                    if (opts.print) {
-                        try init.io.sleep(.{ .nanoseconds = @as(i96, @intCast(delay)) * std.time.ns_per_ms }, .awake);
-                    } else retry_ui.wait(wait.due_ms, "Retrying") catch |err| {
-                        if (err != error.UserCancelled) return err;
-                        effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .cancel = wait.ticket.turn } });
-                        continue;
-                    };
-                    const at: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
-                    if (at < wait.due_ms) continue;
-                    effects = try session.step(.{ .now_ms = at, .data = .{ .retry_due = wait.ticket } });
-                },
-                .run_hook => |call| {
-                    const shown = session.journal.evidence.instructions orelse return error.MissingInstructionRevision;
-                    if (!std.mem.eql(u8, &shown, &try core.blobs.digest(system.text))) {
-                        effects = try session.step(.{ .now_ms = now, .data = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .failed } } });
-                        continue;
-                    }
-                    var preview = std.heap.ArenaAllocator.init(init.gpa);
-                    defer preview.deinit();
-                    session.journal.evidence.expected_file = null;
-                    if (system.refreshForWrite(init, preview.allocator(), roots, &dirs, call.action) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => true,
-                    }) {
-                        effects = try session.step(.{ .now_ms = now, .data = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .failed } } });
-                        continue;
-                    }
-                    const workspace: core.native.Workspace = .{ .root = .cwd(), .io = init.io, .arena = preview.allocator() };
-                    // Capture recovery evidence before publishing the write intent.
-                    if (workspace.expected(call.action)) |hash| {
-                        session.journal.evidence.expected_file = .{ .ticket = call.ticket, .digest = hash };
-                    } else |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => {}, // The locked mutation reports the actual precondition failure.
-                    }
-                    effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .proceed } } });
-                },
-                .invoke_tool => {
-                    var calls: [core.thread.max_effects]core.thread.Invocation = undefined;
-                    const count = effects.len;
-                    for (effects, 0..) |item, i| {
-                        if (item != .invoke_tool) return error.MixedBatch;
-                        calls[i] = item.invoke_tool;
-                    }
-                    for (calls[0..count], 0..) |call, i| {
-                        var scratch = std.heap.ArenaAllocator.init(init.gpa);
-                        defer scratch.deinit();
-                        const ws: core.native.Workspace = .{ .root = .cwd(), .io = init.io, .arena = scratch.allocator() };
-                        const start = std.Io.Timestamp.now(init.io, .awake);
-                        const result: core.thread.Result = result: {
-                            if (system.refreshForWrite(init, scratch.allocator(), roots, &dirs, call.action) catch |err| break :result .{ .outcome = .failed, .text = @errorName(err) }) {
-                                break :result .{ .outcome = .failed, .text = "Instructions changed. Review the updated rules before retrying." };
-                            }
-                            try session.journal.checkWriter();
-                            if (call.action == .shell) {
-                                const root = session.journal.disk.?.dir;
-                                const logs = try root.createDirPathOpen(init.io, "shell", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
-                                defer logs.close(init.io);
-                                const active_ui = terminal.Active{ .editor = &editor, .session = &session };
-                                const output = (if (opts.print)
-                                    core.shell.runLogged(scratch.allocator(), init.io, .cwd(), init.environ_map, call.action.shell, .trusted, logs)
-                                else
-                                    active_ui.shell(scratch.allocator(), logs, init.environ_map, call)) catch |err| {
-                                    if (err == error.OutOfMemory) return err;
-                                    break :result .{ .outcome = if (err == error.Canceled) .cancelled else .failed, .text = @errorName(err) };
-                                };
-                                const deadline: ?u64 = if (live.config_state.settings.shellLogRetentionDays) |days|
-                                    @as(u64, @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds())) +| @as(u64, days) * std.time.ms_per_day
-                                else
-                                    null;
-                                try session.journal.recordShell(t, call.ticket, output, deadline);
-                                break :result output.result();
-                            }
-                            switch (call.action) {
-                                inline .read, .grep, .glob => |args| session.journal.checkOutput(scratch.allocator(), args.path) catch |err|
-                                    break :result .{ .outcome = .failed, .text = @errorName(err) },
-                                else => {},
-                            }
-                            break :result try ws.execute(call.action);
-                        };
-                        session.journal.evidence.expected_file = null;
-                        effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .tool_result = .{ .ticket = call.ticket, .value = result } } });
-                        if (!opts.print or editor.verbose) {
-                            const elapsed = std.Io.Timestamp.now(init.io, .awake).toMilliseconds() - start.toMilliseconds();
-                            try reportTool(&editor, scratch.allocator(), call, result, elapsed);
-                        }
-                        if (i + 1 < count and effects.len != 0) return error.UnexpectedEffect;
-                    }
-                },
-                .finished => |end| {
+
+            // Check if batch contains turn_finished!
+            for (effects) |eff| {
+                if (eff == .emit and eff.emit == .turn_finished) {
+                    const end = eff.emit.turn_finished;
                     try editor.flushTools();
                     if (end.unprocessed.len != 0) {
                         if (opts.json) {
-                            const ids = try arena.alloc([]const u8, end.unprocessed.len);
-                            for (ids, end.unprocessed) |*dst, id| dst.* = try std.fmt.allocPrint(arena, "{d}", .{@backingInt(id)});
-                            out.unprocessed = ids;
+                            const ids_arr = try arena.alloc([]const u8, end.unprocessed.len);
+                            for (ids_arr, end.unprocessed) |*dst, id| dst.* = try std.fmt.allocPrint(arena, "{d}", .{id.toU64()});
+                            out.unprocessed = ids_arr;
                         } else {
                             try showGuidance(init, &session, std.Io.File.stderr(), t.consumed - end.unprocessed.len, null, null);
                         }
@@ -766,6 +686,165 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                     if (opts.print) return 0;
                     prompt = "";
                     continue :turns;
+                }
+            }
+
+            // Find the actionable operational Effect(s) (skipping emit notifications).
+            var action_start: usize = 0;
+            while (action_start < effects.len and effects[action_start] == .emit) : (action_start += 1) {}
+            if (action_start >= effects.len) return error.MissingEffect;
+            const actionable = effects[action_start..];
+            const effect = actionable[0];
+
+            switch (effect) {
+                .model => {
+                    try editor.flushTools();
+                    var scratch = std.heap.ArenaAllocator.init(init.gpa);
+                    defer scratch.deinit();
+                    session.journal.evidence.instructions = try core.blobs.digest(system.text);
+                    var host = live.host(&client, system.text);
+                    var progress: Progress = .{ .init = init, .out = out };
+                    if (opts.json) host.observer = .{ .context = &progress, .text = Progress.delta };
+                    if (!opts.print) host.active = .{ .editor = &editor, .session = &session };
+                    const incoming = host.generate(scratch.allocator(), &session, effect) catch |err| switch (err) {
+                        error.StaleSummary => {
+                            if (t.next_model == null) return err;
+                            var repl = try t.replaceModelRequest();
+                            while (repl.len == 1 and repl[0] == .commit) {
+                                const c = repl[0].commit;
+                                try session.journal.disk.?.commit(c.expected_seq, c.end_seq, c.digest, c.jsonl, c.blobs, .none);
+                                repl = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .committed = .{
+                                    .ticket = c.ticket,
+                                    .expected_seq = c.expected_seq,
+                                    .end_seq = c.end_seq,
+                                    .digest = c.digest,
+                                } } } });
+                            }
+                            effects = repl;
+                            continue;
+                        },
+                        error.UserCancelled => core.thread.Delivery{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .command = .{ .cancel = core.thread.TurnId.fromU64(t.turn) } } },
+                        else => return err,
+                    };
+                    effects = try session.step(incoming);
+                    if (host.last_error) |failure_reason| {
+                        for (effects) |e| if (e == .emit and e.emit == .turn_finished and e.emit.turn_finished.outcome == .failed) {
+                            turn_error = failure_reason;
+                        };
+                    }
+                },
+                .timer => |timer| {
+                    if (timer.kind == .script) {
+                        if (!opts.print) {
+                            const active_ui = terminal.Active{ .editor = &editor, .session = &session };
+                            active_ui.wait(@as(u64, @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds())) +| 1, "Executing") catch |err| {
+                                if (err != error.UserCancelled) return err;
+                                effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .command = .{ .cancel = core.thread.TurnId.fromU64(t.turn) } } });
+                                continue;
+                            };
+                        }
+                        effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .timer_fired = timer } } });
+                    } else {
+                        const retry_ui = terminal.Active{ .editor = &editor, .session = &session };
+                        const clock: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
+                        const delay = timer.due_ms -| clock;
+                        if (delay > core.thread.Retry.max_wait_ms) return error.InvalidClock;
+                        if (opts.print) {
+                            try init.io.sleep(.{ .nanoseconds = @as(i96, @intCast(delay)) * std.time.ns_per_ms }, .awake);
+                        } else retry_ui.wait(timer.due_ms, "Retrying") catch |err| {
+                            if (err != error.UserCancelled) return err;
+                            effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .command = .{ .cancel = core.thread.TurnId.fromU64(t.turn) } } });
+                            continue;
+                        };
+                        const at: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
+                        if (at < timer.due_ms) continue;
+                        effects = try session.step(.{ .now_ms = at, .data = .{ .result = .{ .timer_fired = timer } } });
+                    }
+                },
+                .hook => |h| {
+                    if (h.stage != .before) return error.UnavailableCapability;
+                    const call = h.call;
+                    const shown = session.journal.evidence.instructions orelse try core.blobs.digest(system.text);
+                    if (!std.mem.eql(u8, &shown, &try core.blobs.digest(system.text))) {
+                        effects = try session.step(.{ .now_ms = now, .data = .{ .result = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .failed } } } });
+                        continue;
+                    }
+                    var preview = std.heap.ArenaAllocator.init(init.gpa);
+                    defer preview.deinit();
+                    t.expected_file_digest = null;
+                    if (system.refreshForWrite(init, preview.allocator(), roots, &dirs, call.action) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => true,
+                    }) {
+                        effects = try session.step(.{ .now_ms = now, .data = .{ .result = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .failed } } } });
+                        continue;
+                    }
+                    const workspace: core.native.Workspace = .{ .root = .cwd(), .io = init.io, .arena = preview.allocator() };
+                    if (workspace.expected(call.action)) |hash| {
+                        t.expected_file_digest = hash;
+                    } else |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => {},
+                    }
+                    effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .hook_resolved = .{ .ticket = call.ticket, .outcome = .proceed } } } });
+                },
+                .tool => {
+                    var calls: [core.thread.max_effects]core.thread.Invocation = undefined;
+                    const count = actionable.len;
+                    for (actionable, 0..) |item, i| {
+                        if (item != .tool) return error.MixedBatch;
+                        calls[i] = item.tool;
+                    }
+                    for (calls[0..count], 0..) |call, i| {
+                        var scratch = std.heap.ArenaAllocator.init(init.gpa);
+                        defer scratch.deinit();
+                        const ws: core.native.Workspace = .{ .root = .cwd(), .io = init.io, .arena = scratch.allocator() };
+                        if (call.reconcile) {
+                            const wanted = t.expected_file_digest orelse return error.ReconciliationRequired;
+                            const observed = ws.reconcile(call.action, wanted) catch return error.ReconciliationRequired;
+                            effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .tool_result = .{ .ticket = call.ticket, .value = observed } } } });
+                            break;
+                        }
+                        var shell_log: ?core.thread.ShellLogRecord = null;
+                        const start = std.Io.Timestamp.now(init.io, .awake);
+                        const result: core.thread.Result = result: {
+                            if (system.refreshForWrite(init, scratch.allocator(), roots, &dirs, call.action) catch |err| break :result .{ .outcome = .failed, .text = @errorName(err) }) {
+                                break :result .{ .outcome = .failed, .text = "Instructions changed. Review the updated rules before retrying." };
+                            }
+                            try session.journal.checkWriter();
+                            if (call.action == .shell) {
+                                const root = session.journal.disk.?.dir;
+                                const log_dir = try root.createDirPathOpen(init.io, "shell", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
+                                defer log_dir.close(init.io);
+                                const active_ui = terminal.Active{ .editor = &editor, .session = &session };
+                                const output = (if (opts.print)
+                                    core.shell.runLogged(scratch.allocator(), init.io, .cwd(), init.environ_map, call.action.shell, .trusted, log_dir)
+                                else
+                                    active_ui.shell(scratch.allocator(), log_dir, init.environ_map, call)) catch |err| {
+                                    if (err == error.OutOfMemory) return err;
+                                    break :result .{ .outcome = if (err == error.Canceled) .cancelled else .failed, .text = @errorName(err) };
+                                };
+                                const deadline: ?u64 = if (live.config_state.settings.shellLogRetentionDays) |days|
+                                    @as(u64, @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds())) +| @as(u64, days) * std.time.ms_per_day
+                                else
+                                    null;
+                                shell_log = try session.journal.recordShell(t, output, deadline);
+                                break :result output.result();
+                            }
+                            switch (call.action) {
+                                inline .read, .grep, .glob => |args| session.journal.checkOutput(t, args.path) catch |err|
+                                    break :result .{ .outcome = .failed, .text = @errorName(err) },
+                                else => {},
+                            }
+                            break :result try ws.execute(call.action);
+                        };
+                        effects = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .tool_result = .{ .ticket = call.ticket, .value = result, .shell_log = shell_log } } } });
+                        if (!opts.print or editor.verbose) {
+                            const elapsed = std.Io.Timestamp.now(init.io, .awake).toMilliseconds() - start.toMilliseconds();
+                            try reportTool(&editor, scratch.allocator(), call, result, elapsed);
+                        }
+                        if (i + 1 < count and effects.len != 0) return error.UnexpectedEffect;
+                    }
                 },
                 else => return error.UnavailableCapability,
             }
@@ -804,7 +883,6 @@ pub fn main(init: std.process.Init) !u8 {
     return runWithProviders(init, &.{});
 }
 
-/// Registrations and their callback contexts must outlive the driver.
 pub fn runWithProviders(init: std.process.Init, providers: []const Registration) !u8 {
     const arena = init.arena.allocator();
     var it = try init.minimal.args.iterateAllocator(arena);
@@ -829,11 +907,13 @@ pub fn runWithProviders(init: std.process.Init, providers: []const Registration)
 
 test "request selection validates conflicts before creating a Thread" {
     const t = std.testing;
-    try t.expectError(error.ConflictingResume, parse(&.{ "-c", "-r", "th1" }));
+    const hex = "00000000000000000000000000000001";
+    try t.expectError(error.ConflictingResume, parse(&.{ "-c", "-r", hex }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));
     try t.expectError(error.MissingThreadId, parse(&.{ "-p", "-r" }));
     try t.expectError(error.InvalidThreadId, parse(&.{ "-r", "../other" }));
-    const opts = try parse(&.{ "-p", "--json", "-m", "local/org/model", "-r", "th1", "--", "-literal" });
+    try t.expectError(error.InvalidThreadId, parse(&.{ "-r", "th1" }));
+    const opts = try parse(&.{ "-p", "--json", "-m", "local/org/model", "-r", hex, "--", "-literal" });
     try t.expectEqualStrings("-literal", opts.prompt.?);
     try t.expectEqualStrings("local/org/model", opts.model.?);
     try t.expect(opts.json and opts.print);

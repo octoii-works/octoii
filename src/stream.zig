@@ -546,14 +546,14 @@ test "missing supplier identifiers do not prevent independent call pairing" {
     ;
     const result = try wire.decode(a, .responses, raw);
     const core = @import("thread.zig");
-    var t = core.Thread.init(testing.allocator, @fromBackingInt(1));
+    var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(1));
     defer t.deinit();
-    const ticket = (try t.send(1, .{ .id = @fromBackingInt(1), .text = "run" }))[1].request_model.ticket;
-    const batch = try t.step(.{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = result } } });
-    const first = batch[0].invoke_tool.ticket;
-    const second = batch[1].invoke_tool.ticket;
+    const ticket = (try t.prompt(1, .{ .id = @fromBackingInt(1), .text = "run" }))[1].model.ticket;
+    const batch = try t.step(.{ .now_ms = 2, .data = .{ .result = .{ .model_response = .{ .ticket = ticket, .value = result } } } });
+    const first = batch[0].tool.ticket;
+    const second = batch[1].tool.ticket;
     for ([_]core.Ticket{ second, first }) |id| {
-        _ = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = id, .value = .{ .outcome = .ok } } } });
+        _ = try t.step(.{ .now_ms = 3, .data = .{ .result = .{ .tool_result = .{ .ticket = id, .value = .{ .outcome = .ok } } } } });
     }
     const encoded = try wire.encode(a, .completions, .{ .model = "another", .messages = t.history.items });
     const messages = try list(try wire.parseObject(a, encoded), "messages");
@@ -642,14 +642,14 @@ test "one-byte SSE, snapshot and registered events preserve mixed positions thro
     }
     try testing.expectEqual(.external, external.origins[0].protocol);
     const core = @import("thread.zig");
-    var t = core.Thread.init(testing.allocator, @fromBackingInt(10));
+    var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(10));
     defer t.deinit();
-    const ticket = (try t.send(1, .{ .id = @fromBackingInt(1), .text = "check" }))[1].request_model.ticket;
-    const effects = try t.step(.{ .now_ms = 2, .data = .{ .response = .{ .ticket = ticket, .value = response } } });
-    for ([_]core.Ticket{ effects[1].invoke_tool.ticket, effects[0].invoke_tool.ticket }) |key| {
-        _ = try t.step(.{ .now_ms = 3, .data = .{ .tool_result = .{ .ticket = key, .value = .{ .outcome = .ok } } } });
+    const ticket = (try t.prompt(1, .{ .id = @fromBackingInt(1), .text = "check" }))[1].model.ticket;
+    const effects = try t.step(.{ .now_ms = 2, .data = .{ .result = .{ .model_response = .{ .ticket = ticket, .value = response } } } });
+    for ([_]core.Ticket{ effects[1].tool.ticket, effects[0].tool.ticket }) |key| {
+        _ = try t.step(.{ .now_ms = 3, .data = .{ .result = .{ .tool_result = .{ .ticket = key, .value = .{ .outcome = .ok } } } } });
     }
-    const encoded = try wire.encode(a, .responses, .{ .model = "fixture", .binding = t.options.provider_identity, .messages = t.history.items });
+    const encoded = try wire.encode(a, .responses, .{ .model = "fixture", .binding = t.active_model.bindingIdentity(), .messages = t.history.items });
     const input = try list(try wire.parseObject(a, encoded), "input");
     try testing.expectEqualStrings("function_call", try string(input[1], "type"));
     try testing.expectEqualStrings("assistant", try string(input[2], "role"));

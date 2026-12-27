@@ -419,7 +419,7 @@ pub const Active = struct {
         defer _ = future.cancel(io) catch {};
         self.pump("Shell | Esc cancels  ", null, &job.finished, null) catch |err| {
             if (err != error.UserCancelled) return err;
-            _ = try self.session.step(.{ .now_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), .data = .{ .cancel = call.ticket.turn } });
+            _ = try self.session.step(.{ .now_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), .data = .{ .command = .{ .cancel = core.thread.TurnId.fromU64(self.session.thread.turn) } } });
             return future.cancel(io);
         };
         return future.await(io);
@@ -477,9 +477,9 @@ pub const Active = struct {
                     } else if (self.session.thread.phase == .idle or (!line.pasted and line.text[0] == '/')) {
                         try stdout().writeStreamingAll(io, "\r\x1b[2KWait for this operation to finish before entering commands.\n");
                     } else {
-                        const id = try std.math.add(u64, self.session.thread.receipts.items.len, 1);
-                        const effects = try self.session.step(.{ .now_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), .data = .{ .input = .{ .id = @fromBackingInt(id), .text = line.text } } });
-                        if (effects.len != 1 or effects[0] != .accepted) return error.UnexpectedEffect;
+                        const id = try std.math.add(u64, self.session.thread.max_input_id, 1);
+                        const effects = try self.session.step(.{ .now_ms = @intCast(Io.Timestamp.now(io, .real).toMilliseconds()), .data = .{ .command = .{ .prompt = .{ .id = core.thread.InputId.fromU64(id), .text = line.text } } } });
+                        if (effects.len == 0 or effects[0] != .emit or effects[0].emit != .input_accepted) return error.UnexpectedEffect;
                         try stdout().writeStreamingAll(io, "\r\x1b[2KGuidance queued.\n");
                     }
                 },
