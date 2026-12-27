@@ -31,12 +31,6 @@ pub const Workspace = struct {
         self.* = .{};
     }
 
-    fn allocVersion(self: *Workspace) !FileVersion {
-        const next = try std.math.add(u128, self.next_version, 1);
-        self.next_version = next;
-        return FileVersion.fromU128(next);
-    }
-
     pub fn put(self: *Workspace, gpa: Allocator, path: []const u8, text: []const u8) !void {
         if (path.len == 0) return error.InvalidPath;
         if (self.files.getPtr(path)) |file| {

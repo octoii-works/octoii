@@ -235,14 +235,7 @@ pub const Effect = union(enum) {
 
 pub const max_effects = 256;
 
-pub const Slot = struct {
-    result_seq: DecimalU64 = .{ .value = 0 },
-    ticket: Ticket,
-    action: Action,
-    stage: enum { hook, tool, after, done },
-    result: ?Result = null,
-    pending: ?Script.Pending = null,
-};
+pub const Slot = ev.ScriptSlotRecord;
 
 const PendingCommit = struct {
     ticket: Ticket,
@@ -701,7 +694,7 @@ pub const Thread = struct {
                     slot.action = try owned.copyAction(self.batchArena(), h.action);
                     slot.stage = if (h.stage == .before) .hook else .after;
                     if (h.actual) |act_res| {
-                        slot.result = try self.saveSlotResult(act_res);
+                        slot.result = try owned.copySlotResult(self, self.batchArena(), act_res);
                     }
                 } else {
                     if (h.parent == null) {
@@ -770,7 +763,7 @@ pub const Thread = struct {
                         try script.deliver(self.batchArena(), slot.pending.?, tf.result, tf.display_text);
                         slot.result = null;
                     } else {
-                        var saved = try self.saveSlotResult(tf.result);
+                        var saved = try owned.copySlotResult(self, self.batchArena(), tf.result);
                         if (tf.display_text) |txt| saved.text = try self.batchArena().dupe(u8, txt);
                         slot.result = saved;
                     }
@@ -837,61 +830,9 @@ pub const Thread = struct {
                     try self.ensureCallInHistory(sc.parent.operation, self.actions[self.next]);
                 }
                 const a = self.batchArena();
-                const script = try a.create(Script);
-                script.* = .{
-                    .parent = sc.parent,
-                    .input = try owned.copyScriptInput(a, sc.input),
-                    .cursor = sc.cursor,
-                };
-                for (sc.entries) |entry| {
-                    try script.entries.append(a, .{
-                        .id = entry.id,
-                        .name = try a.dupe(u8, entry.name),
-                        .args = try a.dupe(u8, entry.args),
-                        .settlement = try a.dupe(u8, entry.settlement),
-                    });
-                    script.bytes += entry.settlement.len;
-                }
-                if (sc.pending) |p| {
-                    script.pending = .{
-                        .id = p.id,
-                        .name = try a.dupe(u8, p.name),
-                        .args = try a.dupe(u8, p.args),
-                        .action = try owned.copyAction(a, p.action),
-                    };
-                }
-                if (sc.images.len > 0) {
-                    const imgs = try a.alloc(model_mod.Image, sc.images.len);
-                    for (sc.images, imgs) |iref, *dst| {
-                        const blob = self.blob_store.blobs.get(iref.digest.bytes) orelse return error.Corrupt;
-                        dst.* = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = try a.dupe(u8, blob.bytes) };
-                    }
-                    script.images = imgs;
-                }
-                self.script = script;
+                self.script = try owned.restoreScript(self, a, sc);
                 if (sc.slots.len > 0) {
-                    const slots = try a.alloc(Slot, sc.slots.len);
-                    for (sc.slots, slots) |src, *dst| {
-                        self.operation = @max(self.operation, src.ticket.operation.toU64());
-                        dst.* = .{
-                            .ticket = src.ticket,
-                            .action = try owned.copyAction(a, src.action),
-                            .stage = switch (src.stage) {
-                                .hook => .hook,
-                                .tool => .tool,
-                                .after => .after,
-                                .done => .done,
-                            },
-                            .result = if (src.result) |r| try self.saveSlotResult(r) else null,
-                            .pending = if (src.pending) |p| .{
-                                .id = p.id,
-                                .name = try a.dupe(u8, p.name),
-                                .args = try a.dupe(u8, p.args),
-                                .action = try owned.copyAction(a, p.action),
-                            } else null,
-                        };
-                    }
-                    self.parallel = slots;
+                    self.parallel = try owned.copySlots(a, sc.slots, self);
                     self.phase = .parallel;
                 } else if (sc.yielded) {
                     self.phase = .timer;
@@ -1059,11 +1000,11 @@ pub const Thread = struct {
     /// Build a rebuildable JSON Checkpoint representing committed state at `committed_seq`.
     pub fn exportCheckpoint(self: *const Thread, gpa: Allocator) ![]u8 {
         if (self.history_ids.cut != 0) return error.HistoryRequired;
-        return checkpoint.encode(self, gpa, 0);
+        return checkpoint.encode(self, gpa, 0, null);
     }
 
     pub fn windowCheckpoint(self: *const Thread, gpa: Allocator) ![]u8 {
-        return checkpoint.encode(self, gpa, self.context_state.through_seq);
+        return checkpoint.encode(self, gpa, self.context_state.through_seq, null);
     }
 
     pub fn loadCheckpoint(self: *Thread, cp: Checkpoint) !void {
@@ -2369,7 +2310,7 @@ pub const Thread = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
 
-        while (self.script != null or self.next < self.actions.len) {
+        execution: while (self.script != null or self.next < self.actions.len) {
             var parent: ?OperationId = null;
             var action: Action = undefined;
             var op_id: OperationId = undefined;
@@ -2401,14 +2342,15 @@ pub const Thread = struct {
                         continue;
                     },
                     .batch => |children| {
-                        const slots = try sa.alloc(ev.ScriptSlotRecord, children.len);
+                        for (children) |child| {
+                            if (self.active_tools.contains(child.action)) continue;
+                            if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = "ToolDisabled" })) |eff|
+                                return eff;
+                            continue :execution;
+                        }
+                        const slots = try sa.alloc(Slot, children.len);
                         var any_hook = false;
                         for (children, slots) |pending_call, *slot| {
-                            if (!self.active_tools.contains(pending_call.action)) {
-                                if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = "ToolDisabled" })) |eff|
-                                    return eff;
-                                continue;
-                            }
                             self.operation += 1;
                             const need_hook = self.options.before_tool_call.matches(pending_call.action);
                             if (need_hook) any_hook = true;
@@ -2659,12 +2601,7 @@ pub const Thread = struct {
         const irefs = try sa.alloc(ev.ImageRef, script.images.len);
         for (script.images, irefs) |img, *dst| {
             const ref = try self.blob_store.put(self.gpa, img.data);
-            dst.* = .{
-                .format = img.format,
-                .width = img.width,
-                .height = img.height,
-                .digest = .{ .bytes = ref.digest },
-            };
+            dst.* = ev.ImageRef.init(img, ref.digest);
         }
         return .{
             .seq = .{ .value = self.applied_seq + 1 },
@@ -2785,11 +2722,11 @@ pub const Thread = struct {
         var blob_entries: std.ArrayList(ev.BlobEntry) = .empty;
 
         for (self.staged.items, 0..) |st, i| {
-            all_wire[i] = try self.externalizeEventBlobs(ea, ba, st.event, &blob_digests, &blob_entries);
+            all_wire[i] = try self.externalizeEventBlobs(ba, st.event, &blob_digests, &blob_entries);
         }
         for (new_events, 0..) |ne, i| {
             pending_clone[i] = try owned.cloneEvent(ea, ne);
-            all_wire[self.staged.items.len + i] = try self.externalizeEventBlobs(ea, ba, pending_clone[i], &blob_digests, &blob_entries);
+            all_wire[self.staged.items.len + i] = try self.externalizeEventBlobs(ba, pending_clone[i], &blob_digests, &blob_entries);
         }
 
         const encoded = try ev.encodeBatch(self.gpa, self.prefix_digest, self.committed_seq, all_wire, blob_digests.items);
@@ -2954,56 +2891,31 @@ pub const Thread = struct {
 
     fn externalizeEventBlobs(
         self: *Thread,
-        ea: Allocator,
         ba: Allocator,
         event: PersistedEvent,
         digests: *std.ArrayList(HexDigest),
         entries: *std.ArrayList(ev.BlobEntry),
     ) !PersistedEvent {
         var out = event;
-        switch (out.data) {
-            .tool_finished => |*tf| {
-                if (tf.result.image) |img| {
-                    const ref = try self.blob_store.put(self.gpa, img.data);
-                    const copy = try ba.dupe(u8, img.data);
-                    try digests.append(ba, .{ .bytes = ref.digest });
-                    try entries.append(ba, .{ .digest = ref.digest, .bytes = copy });
-                    tf.result.image_ref = .{
-                        .format = img.format,
-                        .width = img.width,
-                        .height = img.height,
-                        .digest = .{ .bytes = ref.digest },
-                    };
-                    tf.result.image = null;
-                }
-            },
-            .hook_requested => |*hr| {
-                if (hr.actual) |*act| if (act.image) |img| {
-                    const ref = try self.blob_store.put(self.gpa, img.data);
-                    const copy = try ba.dupe(u8, img.data);
-                    try digests.append(ba, .{ .bytes = ref.digest });
-                    try entries.append(ba, .{ .digest = ref.digest, .bytes = copy });
-                    act.image_ref = .{
-                        .format = img.format,
-                        .width = img.width,
-                        .height = img.height,
-                        .digest = .{ .bytes = ref.digest },
-                    };
-                    act.image = null;
-                };
-            },
+        const result: ?*Result = switch (out.data) {
+            .tool_finished => |*tf| &tf.result,
+            .hook_requested => |*hr| if (hr.actual) |*actual| actual else null,
             .script_checkpoint => |sc| {
-                for (sc.images) |iref| {
-                    if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-                        const copy = try ba.dupe(u8, blob.bytes);
-                        try digests.append(ba, iref.digest);
-                        try entries.append(ba, .{ .digest = iref.digest.bytes, .bytes = copy });
-                    }
+                for (sc.images) |ref| {
+                    const blob = self.blob_store.blobs.get(ref.digest.bytes) orelse return error.Corrupt;
+                    try digests.append(ba, ref.digest);
+                    try entries.append(ba, .{ .digest = ref.digest.bytes, .bytes = try ba.dupe(u8, blob.bytes) });
                 }
+                return out;
             },
-            else => {},
-        }
-        _ = ea;
+            else => null,
+        };
+        if (result) |r| if (r.image) |img| {
+            const ref = try self.blob_store.put(self.gpa, img.data);
+            r.detachImage(ref.digest);
+            try digests.append(ba, .{ .bytes = ref.digest });
+            try entries.append(ba, .{ .digest = ref.digest, .bytes = try ba.dupe(u8, img.data) });
+        };
         return out;
     }
 
@@ -3017,25 +2929,6 @@ pub const Thread = struct {
                 return error.InvalidImage;
         }
         return value;
-    }
-
-    fn saveSlotResult(self: *Thread, value: Result) !Result {
-        if (value.text.len > 1024 * 1024) return error.OutputLimit;
-        var result = value;
-        if (result.image == null) if (result.image_ref) |iref| {
-            if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-                result.image = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = blob.bytes };
-            }
-        };
-        if (result.image) |image| {
-            if (!self.active_model.capabilities.image_input) return .{ .outcome = .failed, .rejection = .disabled };
-            const checked = try model_mod.Image.inspect(image.data) orelse return error.InvalidImage;
-            result.image = checked;
-            result.image.?.data = try self.batchArena().dupe(u8, image.data);
-        }
-        if (result.output_path) |p| result.output_path = try owned.copyOutputPath(self.batchArena(), p);
-        result.text = try self.batchArena().dupe(u8, result.text);
-        return result;
     }
 
     fn isHistory(action: Action) bool {

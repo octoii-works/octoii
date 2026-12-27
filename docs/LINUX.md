@@ -63,7 +63,7 @@ The fixture uses a local provider and one fixed Shell command. It verifies the c
 
 ## JSONL verification
 
-The updated Debug build ran on aarch64-linux-musl under UID 1000 in the isolated Linux VM described below. All 161 core tests, six CLI tests, twelve Python suites and 44 native, C and Wasm host scenarios passed. Each storage pressure case passed two restarts. The five boundaries cover a pending intent, a partial journal line, an image Blob, a dispatched Shell command and a script awaiting its Shell result. The host sees one command execution across both restarts in each post-dispatch case.
+The updated Debug build ran on aarch64-linux-musl under UID 1000 in the isolated Linux VM described below. All 164 core tests, six CLI tests, twelve Python suites and 44 native, C and Wasm host scenarios passed. Each storage pressure case passed two restarts. The five boundaries cover a pending intent, a partial journal line, an image Blob, a dispatched Shell command and a script awaiting its Shell result. The host sees one command execution across both restarts in each post-dispatch case.
 
 ## Earlier execution record before the JSONL refactor
 

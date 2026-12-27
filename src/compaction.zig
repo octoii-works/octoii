@@ -923,12 +923,7 @@ test "model selection and steering during compaction invalidate the draft and pr
     try testing.expectEqual(1, h.calls);
     try testing.expectEqual(0, t.context_state.summary.len);
     try testing.expectEqual(1, t.consumed);
-    var repl = try t.replaceModelRequest();
-    while (repl.len == 1 and repl[0] == .commit) {
-        const c = repl[0].commit;
-        const reply = try j.store.handleEffect(gpa, arena.allocator(), .{ .commit = c }, .none);
-        repl = try t.step(.{ .now_ms = t.now_ms, .data = .{ .result = reply } });
-    }
+    const repl = try j.driveStorage(&t, try t.replaceModelRequest(), t.now_ms, .none);
     const next = repl[0];
     try testing.expectEqual(88, next.model.model.bindingIdentity()[0]);
     h.behavior = .ok;

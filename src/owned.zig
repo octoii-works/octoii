@@ -1,6 +1,7 @@
 //! Deep copies for transitions, event replay and checkpoint restoration.
 //! The caller owns the supplied arena. Stored result buffers use the Thread GPA.
 const std = @import("std");
+const Script = @import("script.zig").Script;
 const Thread = @import("thread.zig").Thread;
 const ev = @import("events.zig");
 const model_mod = @import("model.zig");
@@ -15,7 +16,7 @@ const PublicEvent = ev.PublicEvent;
 const PersistedEvent = ev.PersistedEvent;
 const ShellLogRecord = ev.ShellLogRecord;
 
-pub fn copyOutputPath(a: Allocator, path: []const u8) ![]const u8 {
+fn copyOutputPath(a: Allocator, path: []const u8) ![]const u8 {
     if (path.len == 0 or path.len > 4096 or std.mem.findScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path))
         return error.InvalidPath;
     return a.dupe(u8, path);
@@ -35,7 +36,7 @@ pub fn copyAction(a: Allocator, act: Action) !Action {
     };
 }
 
-pub fn copyScriptInput(a: Allocator, input: codemode.Input) !codemode.Input {
+fn copyScriptInput(a: Allocator, input: codemode.Input) !codemode.Input {
     const names = try a.alloc([]const u8, input.names.len);
     for (input.names, names) |n, *dst| dst.* = try a.dupe(u8, n);
     const bindings = try a.alloc(registry.Binding, input.bindings.len);
@@ -59,7 +60,7 @@ pub fn copyScriptInput(a: Allocator, input: codemode.Input) !codemode.Input {
     };
 }
 
-pub fn cloneResult(a: Allocator, r: Result) !Result {
+fn cloneResult(a: Allocator, r: Result) !Result {
     var out = r;
     out.text = try a.dupe(u8, r.text);
     if (r.output_path) |p| out.output_path = try a.dupe(u8, p);
@@ -112,35 +113,10 @@ pub fn cloneEvent(a: Allocator, event: PersistedEvent) !PersistedEvent {
         },
         .script_checkpoint => |*x| {
             x.input = try copyScriptInput(a, x.input);
-            const entries = try a.alloc(codemode.Entry, x.entries.len);
-            for (x.entries, entries) |en, *dst| dst.* = .{
-                .id = en.id,
-                .name = try a.dupe(u8, en.name),
-                .args = try a.dupe(u8, en.args),
-                .settlement = try a.dupe(u8, en.settlement),
-            };
-            x.entries = entries;
-            if (x.pending) |p| x.pending = .{
-                .id = p.id,
-                .name = try a.dupe(u8, p.name),
-                .args = try a.dupe(u8, p.args),
-                .action = try copyAction(a, p.action),
-            };
+            x.entries = try copyEntries(a, x.entries);
+            x.pending = try copyPending(a, x.pending);
             x.images = try a.dupe(ev.ImageRef, x.images);
-            const slots = try a.alloc(ev.ScriptSlotRecord, x.slots.len);
-            for (x.slots, slots) |s, *dst| dst.* = .{
-                .ticket = s.ticket,
-                .action = try copyAction(a, s.action),
-                .stage = s.stage,
-                .result = if (s.result) |r| try cloneResult(a, r) else null,
-                .pending = if (s.pending) |p| .{
-                    .id = p.id,
-                    .name = try a.dupe(u8, p.name),
-                    .args = try a.dupe(u8, p.args),
-                    .action = try copyAction(a, p.action),
-                } else null,
-            };
-            x.slots = slots;
+            x.slots = try copySlots(a, x.slots, null);
         },
         .configured => |*x| {
             if (x.model) |m| x.model = try m.copy(a);
@@ -185,37 +161,88 @@ pub fn clonePublicEvent(a: Allocator, pe: PublicEvent) !PublicEvent {
     };
 }
 
-/// Only a finalized, syntactically valid call can become a paired rejection.
-pub fn copyStoredResult(self: *Thread, value: Result) !Result {
-    var result = value;
-    if (result.image == null) if (result.image_ref) |iref| {
-        if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-            result.image = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = blob.bytes };
-        }
-    };
-    if (result.image) |supplied| {
-        const image = try model_mod.Image.inspect(supplied.data) orelse return error.InvalidImage;
-        if (image.format != supplied.format or image.width != supplied.width or image.height != supplied.height)
-            return error.InvalidImage;
+fn copyPending(a: Allocator, pending: ?ev.ScriptPending) !?ev.ScriptPending {
+    var p = pending orelse return null;
+    p.name = try a.dupe(u8, p.name);
+    p.args = try a.dupe(u8, p.args);
+    p.action = try copyAction(a, p.action);
+    return p;
+}
+
+fn copyEntries(a: Allocator, entries: []const codemode.Entry) ![]codemode.Entry {
+    const out = try a.dupe(codemode.Entry, entries);
+    for (out) |*entry| {
+        entry.name = try a.dupe(u8, entry.name);
+        entry.args = try a.dupe(u8, entry.args);
+        entry.settlement = try a.dupe(u8, entry.settlement);
     }
-    if (result.output_path) |path| result.output_path = try copyOutputPath(self.gpa, path);
-    errdefer if (result.output_path) |p| self.gpa.free(p);
-    result.text = try self.gpa.dupe(u8, result.text);
-    errdefer self.gpa.free(result.text);
-    if (result.image) |*image| image.data = try self.gpa.dupe(u8, image.data);
+    return out;
+}
+
+/// Event replay and checkpoint restore share the same script fields.
+pub fn restoreScript(self: *const Thread, a: Allocator, sc: anytype) !*Script {
+    const script = try a.create(Script);
+    const entries = try copyEntries(a, sc.entries);
+    const images = try a.alloc(model_mod.Image, sc.images.len);
+    for (sc.images, images) |ref, *img| {
+        const blob = self.blob_store.blobs.get(ref.digest.bytes) orelse return error.Corrupt;
+        img.* = ref.withBytes(try a.dupe(u8, blob.bytes));
+    }
+    script.* = .{
+        .parent = sc.parent,
+        .input = try copyScriptInput(a, sc.input),
+        .cursor = sc.cursor,
+        .pending = try copyPending(a, sc.pending),
+        .images = images,
+        .entries = .fromOwnedSlice(entries),
+    };
+    for (entries) |entry| script.bytes += entry.settlement.len;
+    return script;
+}
+
+/// Staged events keep references. Live slots resolve available attachments.
+pub fn copySlots(a: Allocator, slots: []const ev.ScriptSlotRecord, live: ?*const Thread) ![]ev.ScriptSlotRecord {
+    const out = try a.dupe(ev.ScriptSlotRecord, slots);
+    for (out) |*slot| {
+        slot.action = try copyAction(a, slot.action);
+        slot.pending = try copyPending(a, slot.pending);
+        if (slot.result) |r| slot.result = if (live) |t| try copySlotResult(t, a, r) else try cloneResult(a, r);
+    }
+    return out;
+}
+
+fn resolveImage(self: *const Thread, value: Result) Result {
+    var result = value;
+    if (result.image == null) if (result.image_ref) |ref| {
+        if (self.blob_store.blobs.get(ref.digest.bytes)) |blob| result.image = ref.withBytes(blob.bytes);
+    };
     return result;
 }
 
-pub fn hydrateSlotResult(self: *Thread, a: Allocator, value: Result) !Result {
-    var res = value;
-    if (res.image == null) if (res.image_ref) |iref| {
-        if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-            res.image = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = try a.dupe(u8, blob.bytes) };
-        }
-    };
-    res.text = try a.dupe(u8, res.text);
-    if (res.output_path) |p| res.output_path = try copyOutputPath(a, p);
-    return res;
+pub fn copySlotResult(self: *const Thread, a: Allocator, value: Result) !Result {
+    if (value.text.len > 1024 * 1024) return error.OutputLimit;
+    const result = resolveImage(self, value);
+    if (result.image != null and !self.active_model.capabilities.image_input) return .{ .outcome = .failed, .rejection = .disabled };
+    return copyCheckedResult(a, result);
+}
+
+pub fn copyStoredResult(self: *const Thread, value: Result) !Result {
+    return copyCheckedResult(self.gpa, resolveImage(self, value));
+}
+
+fn copyCheckedResult(a: Allocator, value: Result) !Result {
+    var result = value;
+    if (result.image) |supplied| {
+        const img = try model_mod.Image.inspect(supplied.data) orelse return error.InvalidImage;
+        if (img.format != supplied.format or img.width != supplied.width or img.height != supplied.height)
+            return error.InvalidImage;
+    }
+    if (result.output_path) |path| result.output_path = try copyOutputPath(a, path);
+    errdefer if (result.output_path) |p| a.free(p);
+    result.text = try a.dupe(u8, result.text);
+    errdefer a.free(result.text);
+    if (result.image) |*img| img.data = try a.dupe(u8, img.data);
+    return result;
 }
 
 pub fn cloneMessage(self: *Thread, a: Allocator, msg: Message) !Message {
@@ -234,4 +261,21 @@ pub fn cloneMessage(self: *Thread, a: Allocator, msg: Message) !Message {
         } },
         .reply => |rep| .{ .reply = try model_mod.Reply.copy(a, rep.binding, try a.dupe(u8, rep.text), rep.items) },
     };
+}
+
+test "script slot copies retain the result sequence and own their buffers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const ticket = ev.Ticket{ .thread = ev.ThreadId.fromU128(1), .operation = ev.OperationId.fromU64(2) };
+    var text = "saved".*;
+    const event = PersistedEvent{ .seq = .{ .value = 8 }, .data = .{ .script_checkpoint = .{
+        .parent = ticket,
+        .input = .{ .code = "", .names = &.{}, .now = 1, .seed = 1 },
+        .slots = &.{.{ .ticket = ticket, .stage = .done, .action = .{ .read = .{ .path = "file" } }, .result = .{ .outcome = .ok, .text = &text }, .result_seq = .{ .value = 7 } }},
+    } } };
+    const copy = try cloneEvent(arena.allocator(), event);
+    text[0] = 'X';
+    const slot = copy.data.script_checkpoint.slots[0];
+    try std.testing.expectEqual(7, slot.result_seq.value);
+    try std.testing.expectEqualStrings("saved", slot.result.?.text);
 }

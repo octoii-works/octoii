@@ -629,3 +629,17 @@ test "out of order direct results enter history in declaration order" {
     try testing.expectEqualStrings("A", out.messages[2].result.value.text);
     try testing.expectEqualStrings("B", out.messages[4].result.value.text);
 }
+
+test "a disabled child stops a script before any parallel calls are issued" {
+    var t = try core.Thread.initWithOptions(testing.allocator, core.ThreadId.fromU128(1), .{});
+    defer t.deinit();
+    const first = (try scriptCall(&t,
+        \\await tools.read({path:"first"});
+        \\return await Promise.all([tools.read({path:"second"}),tools.read({path:"third"})]);
+    ))[0].tool;
+    t.active_tools.read = false;
+    const next = try t.step(.{ .now_ms = 12, .data = .{ .result = .{ .tool_result = .{ .ticket = first.ticket, .value = .{ .outcome = .ok } } } } });
+    const messages = firstModel(next).messages;
+    try testing.expectEqualStrings("ToolDisabled", messages[messages.len - 1].result.value.text);
+    try testing.expectEqual(0, t.parallel.len);
+}

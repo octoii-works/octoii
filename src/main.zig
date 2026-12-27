@@ -709,18 +709,9 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                     const incoming = host.generate(scratch.allocator(), &session, effect) catch |err| switch (err) {
                         error.StaleSummary => {
                             if (t.next_model == null) return err;
-                            var repl = try t.replaceModelRequest();
-                            while (repl.len == 1 and repl[0] == .commit) {
-                                const c = repl[0].commit;
-                                try session.journal.disk.?.commit(c.expected_seq, c.end_seq, c.digest, c.jsonl, c.blobs, .none);
-                                repl = try session.step(.{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .result = .{ .committed = .{
-                                    .ticket = c.ticket,
-                                    .expected_seq = c.expected_seq,
-                                    .end_seq = c.end_seq,
-                                    .digest = c.digest,
-                                } } } });
-                            }
-                            effects = repl;
+                            try session.journal.checkWriter();
+                            const replacement_ms: u64 = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds());
+                            effects = try session.journal.driveStorage(t, try t.replaceModelRequest(), replacement_ms, .none);
                             continue;
                         },
                         error.UserCancelled => core.thread.Delivery{ .now_ms = @intCast(std.Io.Timestamp.now(init.io, .real).toMilliseconds()), .data = .{ .command = .{ .cancel = core.thread.TurnId.fromU64(t.turn) } } },

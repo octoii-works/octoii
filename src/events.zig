@@ -205,6 +205,18 @@ pub const ImageRef = struct {
     width: u32,
     height: u32,
     digest: HexDigest,
+
+    pub fn init(img: model.Image, key: Digest) ImageRef {
+        return .{ .format = img.format, .width = img.width, .height = img.height, .digest = .{ .bytes = key } };
+    }
+
+    pub fn fromImage(img: model.Image) !ImageRef {
+        return init(img, try @import("blobs.zig").digest(img.data));
+    }
+
+    pub fn withBytes(self: ImageRef, bytes: []const u8) model.Image {
+        return .{ .format = self.format, .width = self.width, .height = self.height, .data = bytes };
+    }
 };
 
 pub const Result = struct {
@@ -219,6 +231,11 @@ pub const Result = struct {
     output_path: ?[]const u8 = null,
     output_expired: ?bool = null,
     truncated: bool = false,
+
+    pub fn detachImage(self: *Result, key: Digest) void {
+        self.image_ref = ImageRef.init(self.image.?, key);
+        self.image = null;
+    }
 };
 
 pub const Message = union(enum) {
@@ -729,6 +746,8 @@ pub const Checkpoint = struct {
     consumed: usize = 0,
     /// Nonzero for native caches that omit summarized messages.
     omittedThrough: usize = 0,
+    archive: ?[]const ArchivePoint = null,
+
     /// Pinned messages in position order, followed by the retained suffix.
     messages: []const Message = &.{},
     inherited: []const InheritedEntry = &.{},
@@ -749,6 +768,13 @@ pub const Checkpoint = struct {
     } = null,
     shellLogs: []const ShellLogRecord = &.{},
     expectedFileDigest: ?HexDigest = null,
+
+    pub const ArchivePoint = struct {
+        position: usize = 0,
+        seq: DecimalU64 = .{ .value = 0 },
+        prefix: HexDigest = .{ .bytes = @splat(0) },
+        tools: ToolSet = .{},
+    };
 
     pub const InheritedEntry = struct { seq: usize, source: Source };
     pub const MeasurementRecord = struct {

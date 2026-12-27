@@ -61,48 +61,23 @@ pub const Journal = struct {
         return gpa.dupe(u8, bytes);
     }
 
-    fn hydrateBatchBlobs(self: *const Journal, t: *core.Thread, batch: ev.BatchLine) !void {
-        for (batch.blobs) |ref| {
-            if (t.blob_store.blobs.contains(ref.bytes)) continue;
-            const bytes = try self.readBlobBytes(t.gpa, ref.bytes);
-            defer t.gpa.free(bytes);
-            _ = try t.blob_store.put(t.gpa, bytes);
-        }
+    fn hydrateBlob(self: *const Journal, t: *core.Thread, key: ids.Digest) !void {
+        if (t.blob_store.blobs.contains(key)) return;
+        const bytes = try self.readBlobBytes(t.gpa, key);
+        defer t.gpa.free(bytes);
+        _ = try t.blob_store.put(t.gpa, bytes);
+    }
+
+    fn hydrateResult(self: *const Journal, t: *core.Thread, result: ?ev.Result) !void {
+        const r = result orelse return;
+        if (r.image_ref) |ref| try self.hydrateBlob(t, ref.digest.bytes);
     }
 
     fn hydrateCheckpointBlobs(self: *const Journal, t: *core.Thread, cp: ev.Checkpoint) !void {
-        for (cp.messages) |m| {
-            if (m == .result) if (m.result.value.image_ref) |iref| {
-                if (!t.blob_store.blobs.contains(iref.digest.bytes)) {
-                    const bytes = try self.readBlobBytes(t.gpa, iref.digest.bytes);
-                    defer t.gpa.free(bytes);
-                    _ = try t.blob_store.put(t.gpa, bytes);
-                }
-            };
-        }
-        if (cp.actual) |r| if (r.image_ref) |iref| {
-            if (!t.blob_store.blobs.contains(iref.digest.bytes)) {
-                const bytes = try self.readBlobBytes(t.gpa, iref.digest.bytes);
-                defer t.gpa.free(bytes);
-                _ = try t.blob_store.put(t.gpa, bytes);
-            }
-        };
-        for (cp.parallel) |slot| if (slot.result) |r| if (r.image_ref) |iref| {
-            if (!t.blob_store.blobs.contains(iref.digest.bytes)) {
-                const bytes = try self.readBlobBytes(t.gpa, iref.digest.bytes);
-                defer t.gpa.free(bytes);
-                _ = try t.blob_store.put(t.gpa, bytes);
-            }
-        };
-        if (cp.script) |sc| {
-            for (sc.images) |iref| {
-                if (!t.blob_store.blobs.contains(iref.digest.bytes)) {
-                    const bytes = try self.readBlobBytes(t.gpa, iref.digest.bytes);
-                    defer t.gpa.free(bytes);
-                    _ = try t.blob_store.put(t.gpa, bytes);
-                }
-            }
-        }
+        for (cp.messages) |m| if (m == .result) try self.hydrateResult(t, m.result.value);
+        try self.hydrateResult(t, cp.actual);
+        for (cp.parallel) |slot| try self.hydrateResult(t, slot.result);
+        if (cp.script) |sc| for (sc.images) |ref| try self.hydrateBlob(t, ref.digest.bytes);
     }
 
     /// Restore a Thread from authoritative `journal/*.jsonl`, accelerating with
@@ -169,6 +144,7 @@ pub const Journal = struct {
     fn tryRestoreFromCheckpoint(self: *Journal, t: *core.Thread, cp: ev.Checkpoint, head_seq: u64) !void {
         try self.hydrateCheckpointBlobs(t, cp);
         try t.loadCheckpoint(cp);
+        const checkpoint_len = t.history_ids.end(t.history.items.len);
         if (cp.endSeq.value < head_seq) {
             try self.foldRange(t, cp.endSeq.value + 1, head_seq, null);
         }
@@ -176,6 +152,7 @@ pub const Journal = struct {
         if (!std.mem.eql(u8, &t.prefix_digest, &authoritative)) {
             return error.CheckpointMismatch;
         }
+        if (self.disk) |d| try self.archive_index.restore(d.gpa, cp, checkpoint_len);
     }
 
     fn foldRange(self: *Journal, t: *core.Thread, from_seq: u64, up_to_seq: u64, scan: ?*Scan) !void {
@@ -207,7 +184,7 @@ pub const Journal = struct {
             const batch = try ev.decodeBatch(scratch.allocator(), line);
             if (batch.endSeq.value <= t.applied_seq) continue;
             if (batch.expectedSeq.value != t.applied_seq or !std.mem.eql(u8, &batch.previous.bytes, &t.prefix_digest)) return error.Corrupt;
-            if (scan == null) try self.hydrateBatchBlobs(t, batch);
+            if (scan == null) for (batch.blobs) |ref| try self.hydrateBlob(t, ref.bytes);
             for (batch.events) |event| {
                 if (scan) |reader| {
                     // Expiry comes from the live log index. Compaction changes
@@ -217,7 +194,10 @@ pub const Journal = struct {
                         continue;
                     }
                 }
-                try t.apply(event);
+                // History projection never resumes a script or inspects its attachments.
+                var projected = event;
+                if (scan != null and projected.data == .script_checkpoint) projected.data.script_checkpoint.images = &.{};
+                try t.apply(projected);
                 if (scan) |reader| if (event.data == .turn_finished) {
                     reader.completed += t.history.items.len;
                     try reader.visit(self, t.history.items);
@@ -227,7 +207,7 @@ pub const Journal = struct {
             t.committed_seq = batch.endSeq.value;
             t.prefix_digest = ev.advancePrefixDigest(t.prefix_digest, batch.digest.bytes);
             if (scan) |reader| if (reader.build) |index| {
-                if (batch.events[batch.events.len - 1].data == .turn_finished and reader.completed > index.last.position) {
+                if (batch.events[batch.events.len - 1].data == .turn_finished and reader.completed > index.end()) {
                     try index.record(self.disk.?.gpa, t, reader.completed);
                 }
             };
@@ -260,33 +240,52 @@ pub const Journal = struct {
         arena: std.heap.ArenaAllocator,
     };
 
-    // These boundaries are valid only for this open, append-only journal.
-    // Both endpoints must come from a fold verified against the live head.
+    // Stable points are at least one stride apart. The final point tracks
+    // the latest completed turn until it too becomes stable.
     const ArchiveIndex = struct {
-        const Point = struct {
-            position: usize = 0,
-            seq: u64 = 0,
-            prefix: ids.Digest = @splat(0),
-            tools: ev.ToolSet = .{},
-        };
+        const Point = ev.Checkpoint.ArchivePoint;
+        const stride = 512;
         points: std.ArrayList(Point) = .empty,
-        last: Point = .{},
-        through: usize = 0,
+
+        fn end(self: *const ArchiveIndex) usize {
+            return if (self.points.items.len == 0) 0 else self.points.getLast().position;
+        }
 
         fn record(self: *ArchiveIndex, gpa: Allocator, reader: *const core.Thread, position: usize) !void {
-            self.last = .{ .position = position, .seq = reader.committed_seq, .prefix = reader.prefix_digest, .tools = reader.active_tools };
-            if (position - self.points.getLast().position >= 512) try self.points.append(gpa, self.last);
+            if (position <= self.end() or position > 262143) return;
+            if (self.points.items.len == 0) try self.points.append(gpa, .{ .tools = reader.options.effectiveTools() });
+            const point = Point{ .position = position, .seq = .{ .value = reader.committed_seq }, .prefix = .{ .bytes = reader.prefix_digest }, .tools = reader.active_tools };
+            const n = self.points.items.len;
+            if (n > 1 and self.end() - self.points.items[n - 2].position < stride) {
+                self.points.items[n - 1] = point;
+            } else try self.points.append(gpa, point);
+        }
+
+        // Ignore a malformed optional index without losing the window.
+        fn restore(self: *ArchiveIndex, gpa: Allocator, cp: ev.Checkpoint, len: usize) !void {
+            const points = cp.archive orelse return;
+            if (points.len < 2 or points.len > 2 + 262143 / stride) return;
+            if (points[0].position != 0 or points[0].seq.value != 0 or !std.mem.allEqual(u8, &points[0].prefix.bytes, 0)) return;
+            for (points[1..], 0..) |point, i| {
+                const prev = points[i];
+                if (point.position <= prev.position or point.position > len or point.seq.value <= prev.seq.value or point.seq.value > cp.endSeq.value) return;
+                if (i + 2 < points.len and point.position - prev.position < stride) return;
+            }
+            if (points[points.len - 1].position <= self.end()) return;
+            try self.points.ensureTotalCapacity(gpa, points.len);
+            self.points.clearRetainingCapacity();
+            self.points.appendSliceAssumeCapacity(points);
         }
 
         fn locate(self: *const ArchiveIndex, target: usize) ?struct { start: Point, end: Point } {
-            if (target == 0 or target > self.last.position) return null;
+            if (target == 0 or target > self.end()) return null;
             var lo: usize = 0;
-            var hi = self.points.items.len;
+            var hi = self.points.items.len - 1;
             while (lo + 1 < hi) {
                 const mid = lo + (hi - lo) / 2;
                 if (self.points.items[mid].position < target) lo = mid else hi = mid;
             }
-            return .{ .start = self.points.items[lo], .end = if (hi < self.points.items.len) self.points.items[hi] else self.last };
+            return .{ .start = self.points.items[lo], .end = self.points.items[hi] };
         }
     };
 
@@ -304,7 +303,7 @@ pub const Journal = struct {
 
         fn done(self: *const Scan) bool {
             // Finish the batch that crosses the cut before recording its digest.
-            if (self.build) |index| return index.last.position >= self.live.history_ids.cut;
+            if (self.build) |index| return index.end() >= self.live.history_ids.cut;
             return self.seen >= self.target;
         }
 
@@ -387,24 +386,20 @@ pub const Journal = struct {
         }
         const range = if (scan.search == null) self.archive_index.locate(scan.target) else null;
         if (range) |span| {
-            reader.applied_seq = span.start.seq;
-            reader.committed_seq = span.start.seq;
-            reader.prefix_digest = span.start.prefix;
+            reader.applied_seq = span.start.seq.value;
+            reader.committed_seq = span.start.seq.value;
+            reader.prefix_digest = span.start.prefix.bytes;
             reader.active_tools = span.start.tools;
             scan.seen = span.start.position;
-            try self.foldRange(&reader, span.start.seq + 1, span.end.seq, &scan);
-            if (!std.mem.eql(u8, &reader.prefix_digest, &span.end.prefix)) return error.Corrupt;
+            try self.foldRange(&reader, span.start.seq.value + 1, span.end.seq.value, &scan);
+            if (!std.mem.eql(u8, &reader.prefix_digest, &span.end.prefix.bytes)) return error.Corrupt;
         } else {
             var candidate: ArchiveIndex = .{};
             defer if (disk) |d| candidate.points.deinit(d.gpa);
-            if (disk) |d| if (self.archive_index.through < map.cut) {
-                candidate.through = map.cut;
-                try candidate.points.append(d.gpa, .{ .tools = reader.active_tools });
-                scan.build = &candidate;
-            };
+            if (disk != null and self.archive_index.end() < map.cut) scan.build = &candidate;
             try self.foldRange(&reader, 1, t.committed_seq, &scan);
             if (!std.mem.eql(u8, &reader.prefix_digest, &t.prefix_digest)) return error.Corrupt;
-            if (scan.build != null) {
+            if (candidate.end() > self.archive_index.end()) {
                 scan.build = null;
                 std.mem.swap(ArchiveIndex, &candidate, &self.archive_index);
             }
@@ -452,6 +447,10 @@ pub const Journal = struct {
                 active_fault = .none;
                 effects = try t.step(.{ .now_ms = now_ms, .data = .{ .result = reply } });
                 if (reply == .committed) {
+                    if (self.disk) |d| if (t.phase == .idle and t.staged.items.len == 0) {
+                        const position = t.history_ids.end(t.history.items.len);
+                        self.archive_index.record(d.gpa, t, position) catch {};
+                    };
                     self.commits_since_checkpoint += 1;
                     if (self.checkpoint_interval > 0 and self.commits_since_checkpoint >= self.checkpoint_interval) {
                         self.saveCheckpoint(t) catch {};
@@ -546,7 +545,15 @@ pub const Journal = struct {
     /// Write optional rebuildable `checkpoint.json` cache at current committed Seq.
     pub fn saveCheckpoint(self: *Journal, t: *const core.Thread) !void {
         if (t.pending_commit != null or t.staged.items.len != 0) return;
-        const json_bytes = if (self.disk != null) try t.windowCheckpoint(t.gpa) else try t.exportCheckpoint(t.gpa);
+        const json_bytes = if (self.disk == null)
+            try t.exportCheckpoint(t.gpa)
+        else if (self.archive_index.end() == 0)
+            try t.windowCheckpoint(t.gpa)
+        else
+            @import("checkpoint.zig").encode(t, t.gpa, t.context_state.through_seq, self.archive_index.points.items) catch |err| switch (err) {
+                error.CheckpointTooLarge => try t.windowCheckpoint(t.gpa),
+                else => return err,
+            };
         defer t.gpa.free(json_bytes);
         if (self.disk) |*d| {
             try d.writeCheckpoint(json_bytes);
@@ -659,13 +666,7 @@ pub const Journal = struct {
                     const dig = try blobs_mod.digest(img.data);
                     try blob_digests.append(a, .{ .bytes = dig });
                     try blob_entries.append(a, .{ .digest = dig, .bytes = img.data });
-                    msg_copy.result.value.image_ref = .{
-                        .format = img.format,
-                        .width = img.width,
-                        .height = img.height,
-                        .digest = .{ .bytes = dig },
-                    };
-                    msg_copy.result.value.image = null;
+                    msg_copy.result.value.detachImage(dig);
                 }
                 // Copy live shell logs belonging to this window message.
                 for (t.shell_logs.items) |entry| {

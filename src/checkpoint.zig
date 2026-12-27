@@ -9,12 +9,14 @@ const Action = ev.Action;
 const Message = ev.Message;
 const owned = @import("owned.zig");
 const blobs_mod = @import("blobs.zig");
-const Script = @import("script.zig").Script;
-const Slot = @import("thread.zig").Slot;
 const Checkpoint = ev.Checkpoint;
 const Receipt = ev.Receipt;
 
-pub fn encode(self: *const Thread, gpa: Allocator, cut: usize) ![]u8 {
+fn stripImage(result: *ev.Result) !void {
+    if (result.image) |img| result.detachImage(try blobs_mod.digest(img.data));
+}
+
+pub fn encode(self: *const Thread, gpa: Allocator, cut: usize, archive: ?[]const Checkpoint.ArchivePoint) ![]u8 {
     if (self.pending_commit != null) return error.PendingCommit;
     if (self.staged.items.len != 0) return error.UncommittedState;
     if (cut > self.history.items.len or cut < self.history_ids.count) return error.InvalidWindow;
@@ -40,65 +42,24 @@ pub fn encode(self: *const Thread, gpa: Allocator, cut: usize) ![]u8 {
     try retained.appendSlice(a, self.receipts.items[self.consumed..]);
     const pins = if (cut == 0) &.{} else self.context_state.pins;
     const suffix = self.history.items[cut..];
-    var win_msgs: std.ArrayList(Message) = .empty;
-    const locations = try a.alloc(ev.Location, pins.len + suffix.len);
-    for (0..pins.len + suffix.len) |i| {
-        locations[i] = self.locations.items[if (i < pins.len) pins[i] - 1 else cut + i - pins.len];
-        const m = if (i < pins.len) self.history.items[pins[i] - 1] else suffix[i - pins.len];
-        var stripped = m;
-        if (stripped == .result and stripped.result.value.image != null) {
-            const img = stripped.result.value.image.?;
-            stripped.result.value.image_ref = .{
-                .format = img.format,
-                .width = img.width,
-                .height = img.height,
-                .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-            };
-            stripped.result.value.image = null;
-        }
-        try win_msgs.append(a, stripped);
+    const win_msgs = try a.alloc(Message, pins.len + suffix.len);
+    const locations = try a.alloc(ev.Location, win_msgs.len);
+    for (win_msgs, locations, 0..) |*message, *location, i| {
+        const pos = if (i < pins.len) pins[i] - 1 else cut + (i - pins.len);
+        location.* = self.locations.items[pos];
+        message.* = self.history.items[pos];
+        if (message.* == .result) try stripImage(&message.result.value);
     }
-    var parallel_list: std.ArrayList(ev.ScriptSlotRecord) = .empty;
-    for (self.parallel) |slot| {
-        var res = slot.result;
-        if (res) |*r| if (r.image) |img| {
-            r.image_ref = .{
-                .format = img.format,
-                .width = img.width,
-                .height = img.height,
-                .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-            };
-            r.image = null;
-        };
-        try parallel_list.append(a, .{
-            .result_seq = slot.result_seq,
-            .ticket = slot.ticket,
-            .action = slot.action,
-            .stage = switch (slot.stage) {
-                .hook => .hook,
-                .tool => .tool,
-                .after => .after,
-                .done => .done,
-            },
-            .result = res,
-            .pending = slot.pending,
-        });
-    }
-    var actual_stripped = self.actual;
-    if (actual_stripped) |*r| if (r.image) |img| {
-        r.image_ref = .{
-            .format = img.format,
-            .width = img.width,
-            .height = img.height,
-            .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-        };
-        r.image = null;
-    };
+    const parallel = try a.dupe(ev.ScriptSlotRecord, self.parallel);
+    for (parallel) |*slot| if (slot.result) |*r| try stripImage(r);
+    var actual = self.actual;
+    if (actual) |*r| try stripImage(r);
 
     const saved_pins = try a.alloc(usize, self.context_state.pins.len);
     for (self.context_state.pins, saved_pins) |pin, *dest| dest.* = self.history_ids.absolute(pin);
     var cp: Checkpoint = .{
         .threadId = self.id,
+        .archive = archive,
         .endSeq = .{ .value = self.committed_seq },
         .prefixDigest = .{ .bytes = self.prefix_digest },
         .nowMs = .{ .value = self.now_ms },
@@ -131,28 +92,21 @@ pub fn encode(self: *const Thread, gpa: Allocator, cut: usize) ![]u8 {
         } else null,
         .consumed = consumed,
         .omittedThrough = self.history_ids.end(cut),
-        .messages = win_msgs.items,
+        .messages = win_msgs,
         .inherited = inherited_list.items,
         .receipts = retained.items,
         .queuedIds = self.queued_ids.items,
         .actions = self.actions,
         .origins = self.origins,
         .nextAction = self.next,
-        .parallel = parallel_list.items,
-        .actual = actual_stripped,
+        .parallel = parallel,
+        .actual = actual,
         .shellLogs = self.shell_logs.items,
         .expectedFileDigest = if (self.expected_file_digest) |d| .{ .bytes = d } else null,
     };
     if (self.script) |s| {
         const irefs = try a.alloc(ev.ImageRef, s.images.len);
-        for (s.images, irefs) |img, *dst| {
-            dst.* = .{
-                .format = img.format,
-                .width = img.width,
-                .height = img.height,
-                .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-            };
-        }
+        for (s.images, irefs) |img, *dst| dst.* = try ev.ImageRef.fromImage(img);
         cp.script = .{
             .parent = s.parent,
             .input = s.input,
@@ -235,67 +189,9 @@ pub fn load(self: *Thread, cp: Checkpoint) !void {
     for (cp.origins, origins) |src, *dst| dst.* = try src.copy(a);
     self.origins = origins;
     self.next = cp.nextAction;
-    if (cp.parallel.len > 0) {
-        const slots = try a.alloc(Slot, cp.parallel.len);
-        for (cp.parallel, slots) |src, *dst| {
-            dst.* = .{
-                .ticket = src.ticket,
-                .result_seq = src.result_seq,
-                .action = try owned.copyAction(a, src.action),
-                .stage = switch (src.stage) {
-                    .hook => .hook,
-                    .tool => .tool,
-                    .after => .after,
-                    .done => .done,
-                },
-                .result = if (src.result) |r| try owned.hydrateSlotResult(self, a, r) else null,
-                .pending = if (src.pending) |p| .{
-                    .id = p.id,
-                    .name = try a.dupe(u8, p.name),
-                    .args = try a.dupe(u8, p.args),
-                    .action = try owned.copyAction(a, p.action),
-                } else null,
-            };
-        }
-        self.parallel = slots;
-    }
-    if (cp.actual) |r| {
-        self.actual = try owned.copyStoredResult(self, r);
-    }
-    if (cp.script) |sc| {
-        const script = try a.create(Script);
-        script.* = .{
-            .parent = sc.parent,
-            .input = try owned.copyScriptInput(a, sc.input),
-            .cursor = sc.cursor,
-        };
-        for (sc.entries) |entry| {
-            try script.entries.append(a, .{
-                .id = entry.id,
-                .name = try a.dupe(u8, entry.name),
-                .args = try a.dupe(u8, entry.args),
-                .settlement = try a.dupe(u8, entry.settlement),
-            });
-            script.bytes += entry.settlement.len;
-        }
-        if (sc.pending) |p| {
-            script.pending = .{
-                .id = p.id,
-                .name = try a.dupe(u8, p.name),
-                .args = try a.dupe(u8, p.args),
-                .action = try owned.copyAction(a, p.action),
-            };
-        }
-        if (sc.images.len > 0) {
-            const imgs = try a.alloc(model_mod.Image, sc.images.len);
-            for (sc.images, imgs) |iref, *dst| {
-                const blob = self.blob_store.blobs.get(iref.digest.bytes) orelse return error.Corrupt;
-                dst.* = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = try a.dupe(u8, blob.bytes) };
-            }
-            script.images = imgs;
-        }
-        self.script = script;
-    }
+    self.parallel = try owned.copySlots(a, cp.parallel, self);
+    if (cp.actual) |r| self.actual = try owned.copyStoredResult(self, r);
+    if (cp.script) |sc| self.script = try owned.restoreScript(self, a, sc);
     for (cp.shellLogs) |sl| try self.shell_logs.append(self.gpa, sl);
     try self.batches.append(self.gpa, arena);
 }

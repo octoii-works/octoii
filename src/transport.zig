@@ -12,14 +12,7 @@ pub const Registration = struct {
 
 pub const Prepared = union(enum) {
     network: struct { config: core.config.Provider, token: ?[]const u8, body: []const u8 },
-    registered: struct { binding: core.provider.Binding, request: core.provider.Request, digest: [32]u8 },
-
-    pub fn fingerprintInput(self: *const Prepared) []const u8 {
-        return switch (self.*) {
-            .network => |n| n.body,
-            .registered => |*r| &r.digest,
-        };
-    }
+    registered: struct { binding: core.provider.Binding, request: core.provider.Request },
 
     pub fn send(self: Prepared, client: *std.http.Client, arena: Allocator, observer: ?core.stream.Observer, report: *http.Report) !core.model.Response {
         switch (self) {
@@ -74,13 +67,7 @@ pub const Endpoint = struct {
             },
             .registered => |b| {
                 projected.stream = b.events != null;
-                var buf: [2048]u8 = undefined;
-                var hash = std.Io.Writer.Hashing(std.crypto.hash.Blake3).init(&buf);
-                try std.json.Stringify.value(projected, .{ .emit_strings_as_arrays = true }, &hash.writer);
-                try hash.writer.flush();
-                var digest: [32]u8 = undefined;
-                hash.hasher.final(&digest);
-                return .{ .registered = .{ .request = projected, .binding = b, .digest = digest } };
+                return .{ .registered = .{ .request = projected, .binding = b } };
             },
         }
     }

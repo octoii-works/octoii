@@ -240,6 +240,13 @@ test "script read + mutation survives restart with replay prefix and image blob 
     try testing.expectEqual(ext_ticket, resumed[0].tool.ticket);
     const out = try j2.step(&restored, toolResult(ext_ticket, "labeled"), .none);
     try testing.expectEqualSlices(u8, bytes, out[0].model.messages[2].result.value.image.?.data);
+    _ = try j2.step(&restored, .{ .now_ms = 6, .data = .{ .result = .{ .model_response = .{ .ticket = out[0].model.ticket, .value = .{ .text = "done" } } } } }, .none);
+    try completeTurn(&j2, &restored, 2, "recent");
+    try j2.commitCompaction(&restored, 8, 4, &.{}, "summary", .{}, 1);
+    var window = try j2.restoreWindow(gpa, opts);
+    defer window.deinit();
+    try runWindowScript(&j2, &window, 3, "return (await tools.read({path:'history://3'})).structuredContent.text.includes('blob://3')", "true");
+    try testing.expectEqual(0, window.blob_store.blobs.count());
 }
 
 fn completeTurn(j: *Journal, t: *core.Thread, n: u64, text: []const u8) !void {
@@ -300,6 +307,9 @@ test "native window omits compacted input bodies, preserves pins and resolves ol
     defer j.deinit(gpa);
     var t = try j.restoreWindow(gpa, opts);
     defer t.deinit();
+    // The live driver recorded the turn boundaries without an archive scan.
+    try testing.expectEqual(2, j.archive_index.points.items.len);
+    try testing.expectEqual(6, j.archive_index.points.getLast().position);
     try testing.expectEqual(4, t.history_ids.cut);
     try testing.expectEqualStrings("pin", t.history.items[0].user.text);
     try testing.expectEqualStrings("suffix", t.history.items[1].user.text);
@@ -393,11 +403,10 @@ test "dense windows preserve references through two cuts and consult the archive
     try testing.expectEqual(10, full.context_state.through_seq);
     try testing.expectEqualSlices(usize, &.{5}, full.context_state.pins);
 
-    // The first archive lookup built the index. Later appends did not move
-    // its verified boundaries. No result may escape a mismatched range.
-    try testing.expect(j.archive_index.last.position >= w.history_ids.cut);
+    // No result may escape a mismatched range after later appends.
+    try testing.expect(j.archive_index.points.getLast().position >= w.history_ids.cut);
     try runWindowScript(&j, &w, 8, "return (await tools.read({path:'history://3'})).structuredContent.text", "\"archived\"");
-    j.archive_index.last.prefix[0] ^= 1;
+    j.archive_index.points.items[j.archive_index.points.items.len - 1].prefix.bytes[0] ^= 1;
     try testing.expectError(error.Corrupt, runWindowScript(&j, &w, 9, "return (await tools.read({path:'history://3'})).structuredContent.text", "\"archived\""));
 }
 
@@ -459,4 +468,31 @@ test "archived images retain text links and load only on blob reads" {
     const next = try j.step(&w, .{ .now_ms = 41, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
     const msgs = next[0].model.messages;
     try testing.expectEqualSlices(u8, bytes, msgs[msgs.len - 1].result.value.image.?.data);
+}
+
+test "invalid sparse points are discarded without losing the compacted window" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const opts: core.Options = .{ .durable = true };
+    {
+        var j = try Journal.open(gpa, testing.io, tmp.dir, id);
+        defer j.deinit(gpa);
+        var t = try core.Thread.initWithOptions(gpa, id, opts);
+        defer t.deinit();
+        try completeTurn(&j, &t, 1, "past");
+        try completeTurn(&j, &t, 2, "recent");
+        try j.commitCompaction(&t, 5, 2, &.{}, "summary", .{}, 1);
+        // A valid checksum must not make a future boundary usable.
+        j.archive_index.points.items[1].seq.value = t.committed_seq + 1;
+        try j.saveCheckpoint(&t);
+    }
+    var j = try Journal.open(gpa, testing.io, tmp.dir, id);
+    defer j.deinit(gpa);
+    var t = try j.restoreWindow(gpa, opts);
+    defer t.deinit();
+    try testing.expectEqual(2, t.history.items.len);
+    try testing.expectEqual(0, j.archive_index.points.items.len);
+    try runWindowScript(&j, &t, 3, "return (await tools.read({path:'history://1'})).structuredContent.text", "\"past\"");
+    try testing.expect(j.archive_index.points.items.len >= 2);
 }

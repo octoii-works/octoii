@@ -6,7 +6,7 @@ This record tracks the seven [approved RFCs](rfcs/0000-architecture.md). Numbers
 
 The current [JSONL storage audit](STORAGE-AUDIT.md) covers the authoritative log, incremental host protocol, cache validation, fork provenance and limits. The [application interface](../src/api.zig) tests input acceptance, steering, cancellation, fork and restore. The [model audit](MODEL-AUDIT.md) includes historical paid measurements from the previous storage format. These do not establish live-provider acceptance for this revision.
 
-Debug and ReleaseSafe each passed 167 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 167 tests. WASI passed 139 and skipped 28 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
+Debug and ReleaseSafe each passed 170 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 170 tests. WASI passed 141 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
 
 ## Cross-module behavior
 
@@ -49,7 +49,7 @@ Debug and ReleaseSafe each passed 167 tests on macOS arm64. The [Linux ARM64](LI
 
 ## Scale result
 
-On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. After another prompt, four indexed reads of positions 599, 600, 25,001 and 49,989 accessed four segments in total. The measurement excludes the initial scan that built the index. The probe does not isolate peak memory during search.
+On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. The probe saves the extra turn and 85 index points in a 20,915-byte checkpoint and reopens the Journal again. The first four reads after that restart, at positions 599, 600, 25,001 and 49,989, accessed four segments in total. The measurement excludes the earlier scan that built the index. The probe does not isolate peak memory during search.
 
 ## Reproduction
 

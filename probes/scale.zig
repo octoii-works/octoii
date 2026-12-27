@@ -46,39 +46,53 @@ test "reopen a committed window after 100000 events" {
         }
         try j.commitCompaction(&thread, 1, 49990, &.{}, "earlier", .{}, 1);
     }
+    {
+        var j = try api.journal.Journal.open(gpa, t.io, dir.dir, tid);
+        defer j.deinit(gpa);
+        var restored = try j.restoreWindow(gpa, opts);
+        defer restored.deinit();
+        try t.expectEqual(100001, restored.committed_seq);
+        try t.expectEqual(49990, restored.history_ids.cut);
+        try t.expectEqual(10, restored.history.items.len);
+        try t.expectEqual(10, restored.locations.items.len);
+        try t.expectEqual(49991, restored.history_ids.id(1));
+        try t.expectEqual(5, restored.receipts.items.len);
+        try t.expectEqualStrings("reply", restored.history.getLast().assistant);
+        const disk = &j.disk.?;
+        const cache = try dir.dir.statFile(t.io, "checkpoint.json", .{});
+        try t.expect(cache.size < 16384);
+        try t.expect(disk.segments.items.len > 2);
+        try t.expectEqual(1, disk.history_reads.segments);
+        std.debug.print("segments={d} read={d} bytes={d} checkpoint={d}\n", .{ disk.segments.items.len, disk.history_reads.segments, disk.history_reads.bytes, cache.size });
+
+        const req = (try j.step(&restored, .{ .now_ms = 2, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(25001), .text = "search" } } } }, .none))[1].model;
+        const code =
+            \\const first=(await tools.history.search("input",0,1)).structuredContent;
+            \\const second=(await tools.history.search("input",first.next_offset,1)).structuredContent;
+            \\const hit=second.items[0];
+            \\return [first.items[0].seq,hit.seq,first.through===second.through,(await tools.read({path:hit.uri})).structuredContent.text]
+        ;
+        const args = try std.json.Stringify.valueAlloc(gpa, .{ .code = code }, .{});
+        defer gpa.free(args);
+        const next = try j.step(&restored, .{ .now_ms = 3, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
+        const messages = next[0].model.messages;
+        try t.expectEqualStrings("[1,3,true,\"input\"]", messages[messages.len - 1].result.value.text);
+        try t.expectEqual(13, restored.history.items.len);
+
+        _ = try j.step(&restored, .{ .now_ms = 4, .data = .{ .result = .{ .model_response = .{ .ticket = next[0].model.ticket, .value = .{ .text = "done" } } } } }, .none);
+        try j.saveCheckpoint(&restored);
+    }
+    // The first read after reopening must use the restored index, without
+    // relying on the preceding search or its short-lived text cache.
     var j = try api.journal.Journal.open(gpa, t.io, dir.dir, tid);
     defer j.deinit(gpa);
     var restored = try j.restoreWindow(gpa, opts);
     defer restored.deinit();
-    try t.expectEqual(100001, restored.committed_seq);
-    try t.expectEqual(49990, restored.history_ids.cut);
-    try t.expectEqual(10, restored.history.items.len);
-    try t.expectEqual(10, restored.locations.items.len);
-    try t.expectEqual(49991, restored.history_ids.id(1));
-    try t.expectEqual(5, restored.receipts.items.len);
-    try t.expectEqualStrings("reply", restored.history.getLast().assistant);
     const disk = &j.disk.?;
-    const cache = try dir.dir.statFile(t.io, "checkpoint.json", .{});
-    try t.expect(cache.size < 16384);
-    try t.expect(disk.segments.items.len > 2);
     try t.expectEqual(1, disk.history_reads.segments);
-    std.debug.print("segments={d} read={d} bytes={d} checkpoint={d}\n", .{ disk.segments.items.len, disk.history_reads.segments, disk.history_reads.bytes, cache.size });
-
-    const req = (try j.step(&restored, .{ .now_ms = 2, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(25001), .text = "search" } } } }, .none))[1].model;
-    const code =
-        \\const first=(await tools.history.search("input",0,1)).structuredContent;
-        \\const second=(await tools.history.search("input",first.next_offset,1)).structuredContent;
-        \\const hit=second.items[0];
-        \\return [first.items[0].seq,hit.seq,first.through===second.through,(await tools.read({path:hit.uri})).structuredContent.text]
-    ;
-    const args = try std.json.Stringify.valueAlloc(gpa, .{ .code = code }, .{});
-    defer gpa.free(args);
-    const next = try j.step(&restored, .{ .now_ms = 3, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
-    const messages = next[0].model.messages;
-    try t.expectEqualStrings("[1,3,true,\"input\"]", messages[messages.len - 1].result.value.text);
-    try t.expectEqual(13, restored.history.items.len);
-
-    _ = try j.step(&restored, .{ .now_ms = 4, .data = .{ .result = .{ .model_response = .{ .ticket = next[0].model.ticket, .value = .{ .text = "done" } } } } }, .none);
+    const indexed = try dir.dir.statFile(t.io, "checkpoint.json", .{});
+    try t.expect(indexed.size < 32768);
+    std.debug.print("reopened points={d} checkpoint={d}\n", .{ j.archive_index.points.items.len, indexed.size });
     const prompt = (try j.step(&restored, .{ .now_ms = 5, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(25002), .text = "read" } } } }, .none))[1].model;
     const reads = disk.history_reads.segments;
     const random =
