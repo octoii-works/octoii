@@ -1,5 +1,7 @@
 # Embedding Octoii
 
+> This guide describes the existing ABI v2 at `0d31a773`. The [host RFC](rfcs/0006-host.md) describes the target behavior. Its new wire format is pending.
+
 The native static library (`liboctoii.a`) and the WASI Preview 1 reactor (`octoii-reactor.wasm`) share the exact same [C interface](../include/octoii.h). **ABI v2** exposes 20 exported C functions (plus Wasm `_initialize` and `memory`), using **UTF-8 JSON** for all structured control/event/batch exchange and dedicated bounded byte buffers for binary attachments (no CBOR).
 
 - `octoii_abi_version()` -> `OCTOII_ABI` (`2`)

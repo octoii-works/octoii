@@ -4,6 +4,8 @@ Octoii is a portable coding agent under development. The design puts one Zig cor
 
 **Current status** — The native CLI supports interactive and non-interactive tasks against Responses and Chat Completions endpoints. The library provides a single `Thread` runtime entity driven by unified `Command`/`Result` -> `Effect` transitions and a single pure `apply(PersistedEvent)`, `Model` carrying its own `ProviderBinding`, optional independent `Workspace` and `Store`, JSONL authoritative journals with rebuildable `checkpoint.json` caches, QuickJS-ng Code Mode, structured compaction, latest-window `/fork`, and scoped instructions and skills. The [embedding guide](docs/EMBEDDING.md) covers JSON-only C ABI v2 and the WASI reactor.
 
+The [approved architecture](docs/rfcs/0000-architecture.md) describes the next storage and message model. The commands, file paths and SDK examples below describe the current implementation at `0d31a773`. See the [roadmap](docs/ROADMAP.md) for the transition to Active Segments.
+
 ## Build
 
 Use Zig 0.17.1. Zig fetches pinned QuickJS-ng, stb, stb_image_resize and libwebp sources. The resulting library needs no external image commands.
@@ -63,7 +65,7 @@ A Zig host can import the `octoii_cli` build module and call `runWithProviders(i
 
 ## Model attempts and context
 
-A conversation turn can retry temporary service errors, rate limits and transport failures twice, with a cumulative wait budget of 10 seconds. The first delay is 200 ms and the second is 400 ms. A longer numeric `Retry-After` is honored if the budget permits. An unreadable minimum, an excessive wait, invalid credentials, exhausted quota, explicit truncation or a protocol error ends the attempt without a blind retry. Retried requests may incur provider charges.
+The baseline at `0d31a773` allows two retries with a cumulative wait budget of 10 seconds. The [approved retry policy](docs/rfcs/0002-model.md#modelerror-与-retrypolicy) allows five retries after the initial request for temporary service errors, rate limits and transport failures. Delays are 2, 4, 8, 16 and 32 seconds. The policy honors a longer numeric `Retry-After` up to 60 seconds per wait. An unreadable minimum, an excessive wait, invalid credentials, exhausted quota, explicit truncation or a protocol error ends the attempt without a blind retry. Retried requests may incur provider charges.
 
 The journal commits the request fingerprint, attempt ticket, retry budget and deadline. Restarting during a wait keeps that deadline. If the encoded request has changed, the CLI refuses to reuse the attempt. New guidance waits for the next logical request. Failed attempts can have usage too. Reports stay in the checkpoint until the next committed message archives them in JSONL. Summary attempts carry their own purpose and chunk number. Cached and reasoning counts are breakdowns of reported totals.
 

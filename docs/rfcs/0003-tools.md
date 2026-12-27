@@ -1,4 +1,4 @@
-# RFC-0003 · 七个工具、Code Mode 与调用拦截
+# RFC-0003 · 六个内置工具、Code Mode 与调用拦截
 
 **Approved · 2026-12-27 · [系列索引](0000-architecture.md)**
 
@@ -10,53 +10,292 @@ Thread 负责工具描述、参数校验、调度、Hooks、可见结果和脚�
 
 | 模型可直接调用 | 内核行为 | 宿主能力 |
 |---|---|---|
-| read | 分页读取文件或已授权历史资源 | 读取、查询 |
-| write | 写入完整内容，声明创建或覆盖 | 有条件写入 |
-| edit | 核对基线与目标文本，缺失或歧义时报冲突 | 读取、有条件写入 |
+| read | 分页读取文件或加载图片 | 读取、查询 |
+| write | 创建文件或整体覆盖 | 写入 |
+| edit | 基于执行时的原文校验全部替换，一次写入 | 读取、写入 |
 | grep | 在限定范围内搜索内容，限制扫描量和输出 | 遍历、读取 |
 | glob | 匹配工作区路径，稳定排序并分页 | 遍历 |
 | shell | 指定工作目录，限制输出，报告退出状态 | 进程 |
 | execute | 在独立 QuickJS-ng 环境运行异步 JavaScript 函数体 | 按子调用决定 |
 
-grep、glob 不调用外部命令。宿主声明实际可用的能力。history:// 与 blob:// 只解析当前 Thread 内的引用，不传给文件系统。路径范围、访问控制和隔离由宿主实现。原生 CLI 默认使用进程的文件系统权限。
+grep、glob 不调用外部命令。六个内置工具统一使用宿主文件系统路径。历史目录由宿主按需暴露，读取规则见 [0005](0005-context.md)。Blob 引用只在内部解析。路径范围和隔离由宿主实现。原生 CLI 默认使用进程的文件系统权限。
 
-前六项也向脚本开放。禁止递归 execute。外部工具只能由宿主注册，或由宿主的 MCP 客户端适配后注册，统一通过 Code Mode 使用。保留内置名称，外部命名空间冲突时拒绝注册。目录仅显示当前允许发现的工具。tools.search、tools.describe 和 tools.history.search 是脚本接口，不扩充顶层工具列表。
+前六项也向脚本开放。禁止递归 execute。外部工具只能由宿主注册，或由宿主的 MCP 客户端适配后注册，统一通过 Code Mode 使用。保留内置名称，外部命名空间冲突时拒绝注册。目录仅显示当前允许发现的工具。脚本通过全局 search() 查询目录，不扩充顶层工具列表。
 
-## 执行语义与文件版本
+## ToolDefinition
+
+内置工具、execute 和外部工具共用一份可序列化的工具定义。同一活动目录内以 name 唯一标识工具。模型声明、工具目录、参数校验、程序返回值、调度和恢复都从它派生。宿主执行函数、连接和凭据留在宿主，内核无需另一份注册或绑定描述。
+
+```zig
+pub const ToolDefinition = struct {
+    name: []const u8,
+    description: []const u8,
+    guidelines: []const []const u8 = &.{},
+    input_schema: JsonSchema,
+    output_schema: ?JsonSchema = null,
+    replay: Replay = .unsafe,
+    execution: ExecutionMode = .sequential,
+    callers: Callers = .script,
+    limits: OutputLimits = .{},
+};
+
+pub const Replay = enum { safe, unsafe };
+pub const ExecutionMode = enum { sequential, parallel };
+pub const Callers = enum { model, script, both };
+pub const OutputLimits = struct {
+    max_bytes: usize = 50 * 1024,
+    max_lines: usize = 2000,
+    retain: enum { head, tail, head_tail } = .head,
+};
+```
+
+description 说明工具用途和调用契约。可选 guidelines 只写影响选择或组合工具的简短建议，示例见下方工具文案。无需重复参数说明或增加 promptSnippet。guidelines 不作为额外字段发送给 Provider。
+
+内核只收集本次可直接调用的工具的建议，按[系统提示词](0005-context.md#系统提示词)规则合并。execute 可声明 Code Mode 使用建议。仅供脚本调用的外部工具及 MCP 工具的建议留在按需发现的目录中，不提升为系统指令。
+
+| 工具 | callers | replay | execution | retain |
+|---|---|---|---|---|
+| read、grep、glob | both | safe | parallel | head |
+| write、edit | both | unsafe | sequential | head |
+| shell | both | unsafe | sequential | tail |
+| execute | model | safe | sequential | head_tail |
+| 外部工具（含 MCP） | script | unsafe | sequential | head |
+
+表中为默认值。callers 是入口约束，外部定义若声明 model 或 both，注册时拒绝。六个内置工具还须经过当前宿主能力和配置过滤。execute 由内核运行，safe 仅指按已提交前缀重放脚本，每个子调用仍单独核实。
+
+replay 决定中断后是否可自动重放，execution 决定能否并发，二者独立。允许并行的 unsafe 工具仍须在派发前提交意图。直接调用和脚本子调用遵循同一调度规则。
+
+limits 限制工具输出预览，实际字节和行上限分别取工具、宿主及内核限制中的最小值。默认保留头部，shell 保留尾部，execute 保留首尾。结构化结果超限时按契约分页、外置或明确失败，不能截断成无效 JSON。
+
+## 文件读写
 
 - read、grep、glob 属于可重放读取。未提交的读取可重新执行，数据可能变化。已提交结果始终复用。
-- write、edit、shell 和默认的外部工具属于 mutation。外部绑定只有显式声明无副作用且可安全重放时才按读取处理。并发能力单独声明。execute 的持久化边界取决于子调用。
-- FileVersion 是 16 字节不透明值，JSON 使用 32 位小写十六进制字符串。Workspace 为可编辑内容返回版本。写入显式区分 any、missing 和匹配指定 version。创建要求 missing，edit 必须匹配读取基线和唯一非空片段，覆盖按声明的条件执行。检查与写入必须由 Workspace 作为一个条件操作保证。发生冲突应重新读取，不得静默降级为无条件覆盖。
+- 恢复时按 name 查找工具，核对原调用契约与当前能力。只有原定义与当前定义都明确为 safe 时，才可自动重放。
+- read 返回文件内容和必要的分页信息。模型和脚本无需传递文件版本，Thread 不缓存读取基线。只要掌握准确的目标文本，就可以直接调用 edit。
+- write 仅接收 path 和 content。文件不存在则创建，存在则替换全部内容。整体覆盖可能丢失其他修改，局部变更优先用 edit。
+- Workspace 按实际目标文件串行处理同一宿主内的修改。edit 从读取当前内容到写回均在同一临界区内。此协调不保证阻止外部程序同时写入。
+
+### 单文件批量编辑
+
+直接调用和 Code Mode 共用一种 edit 输入。仅接收 path 和非空 edits 数组，两者均必填。仅修改一处也传数组，不接受顶层 old 或 new。
+
+```json
+{
+  "path": "src/main.zig",
+  "edits": [
+    { "old": "const foo = 1;", "new": "const foo = 2;" },
+    { "old": "const bar = 3;", "new": "const bar = 4;" }
+  ]
+}
+```
+
+1. 每项必须提供字符串 old 和 new。old 非空，new 为空字符串表示删除。分配前检查条目数、输入字节和结果大小上限，长度计算检查溢出。
+2. 以执行时读取的完整文件为原文。每个 old 在下述匹配视图中必须恰好出现一次。将命中位置映射回原文件字节区间后再检查重叠。所有匹配区间互不重叠，允许相邻。替换产生的文本不能成为其他项的匹配来源，交换数组顺序不改变结果。
+3. 全部校验通过后按原文位置组装完整结果，保留匹配范围外的全部内容，由 Workspace 一次写回。任一项缺失、歧义或重叠时整批拒绝，并按原数组下标定位问题。
+4. 整批共用一个调用身份、一组调用前后钩子和一个 ToolResult。成功返回整批变更摘要。
+
+#### 文本匹配与换行
+
+- 匹配时跳过文件开头的 UTF-8 BOM，写回时原样保留。原文正文与 old 均将 CRLF 视为 LF。除此之外逐字节精确匹配，包括缩进、行尾空白、单独的 CR 和标点。禁止模糊替换。
+- 写回时只处理 new 中的换行。优先沿用被替换片段内首个换行的风格；片段不含换行时取所在行的结束符，末行无结束符时沿用前一行，文件原本无换行时默认 LF。未匹配区域按原字节复制，不自动补末尾换行。
+- 匹配失败时报告 edits 的零基下标和原因。未找到时提示重新读取并核对空白，多处命中时报告匹配数并建议增加上下文，重叠时指出冲突的两项。诊断不能改变匹配结果。
 
 ## 工具描述和大输出
 
-模型根据工具描述决定何时使用它。参数说明给出单位、默认值、起始位置及版本来源。读文件从第 1 行开始，检索的 offset 从 0 开始。写入版本冲突后重新读取，不得猜测版本。内置工具的参数声明由模型适配器和 Code Mode 共用，脚本说明额外标明结构化结果和错误字段。禁用的工具不出现在可用目录里。
+| 工具 | description | guidelines（每句一项） |
+|---|---|---|
+| read | Read a text file or image. Text reads support pagination. | Read relevant code before modifying it. |
+| write | Create a file or replace its entire contents. | Use write for new files and complete rewrites. |
+| edit | Replace one or more unique, non-overlapping passages. Match whitespace exactly except for LF and CRLF differences. | Prefer edit for targeted changes. Batch independent changes to the same file in one call. |
+| grep | Search file contents using a regular expression or literal text. Returns matching lines with paths and line numbers. | 无 |
+| glob | Find files by path pattern. Use `**` for recursive matching. | 无 |
+| shell | Run a shell command in the specified or current working directory. Returns the exit code and combined output. Large results show the tail and a full log path when available. | Prefer dedicated file tools over shell commands when available. Inspect saved output instead of rerunning commands. |
 
-原生 Shell 从第一块数据开始向宿主指定的文件持续写入，按实际接收顺序合并 stdout 和 stderr。模型只接收有界尾部预览、行范围和退出状态。预览以末尾 2,000 行和 50 KiB 中先达到的限制为准，超长单行保留 UTF-8 边界完整的尾部。截断后用 output_path 指向完整日志，优先使用 grep 定位和 read 分页，不能仅为获取旧输出而重跑命令。
+模型根据工具描述决定何时使用它。参数说明给出单位、默认值、起始位置。读文件从第 1 行开始，检索的 offset 从 0 开始。内置工具的参数声明由模型适配器和 Code Mode 共用，脚本说明额外标明结构化结果和错误字段。禁用的工具不出现在可用目录里。
 
-文件保存失败或超过 64 MiB 时明确报告输出不完整，不提供虚假的完整日志路径。退出码与保存结果独立。文件属于宿主，不在检查点里复制原始字节。脚本恢复只重放已提交的结果，不能重启原命令。原生 CLI 默认不暴露 Shell，--shell 显式选择当前进程环境。
+### 无状态分页
+
+直接调用与 Code Mode 使用相同的 offset、limit 和可选 nextOffset。单页默认最多 50 KiB，条目数和字节数先到者生效。模型看到格式化内容和必要的继续提示，脚本获得下表中的字段。仅在仍有后续内容时返回严格递增的 nextOffset，下一次原样传给 offset，末页省略。无需计算总数。
+
+| 工具 | offset 含义及默认值 | limit 默认值 / 上限 | 程序值 |
+|---|---|---|---|
+| read 文本 | 从第 1 行开始 | 2000 / 2000 行 | text、可选 nextOffset |
+| grep | 跳过 0 个匹配行 | 100 / 200 条 | matches、可选 nextOffset |
+| glob | 跳过 0 条路径 | 100 / 200 条 | paths 字符串数组、可选 nextOffset |
+
+- read 只返回完整行。剩余空间不足时将下一行留到下页。若单行本身超过单页字节上限，单独返回空 text 和明确诊断，注明行号与大小，跳过该行并指向下一行（如有）。不得将提示混入文件正文。图片不接受分页参数，使用独立的图片限制。
+- grep 按路径和行号稳定排序，每个命中行只计一次。每项含 path、从 1 开始的 line 和 text。超长行截取匹配位置附近最多 512 字节的 UTF-8 完整片段，并标记 truncated 为 true。该标记仅表示行内省略。
+- glob 按路径稳定排序。搜索分页保留完整条目，按实际交付数量推进。若首项无法容纳则明确报错，不能返回无法推进的空页。扫描预算耗尽时报告搜索不完整。
+- 查询不创建会话、游标或结果缓存。文件系统发生变化时，跨页可能出现重复或遗漏。
+
+### Shell 执行与输出
+
+直接调用和 Code Mode 共用三个输入字段。
+
+| 字段 | 语义 |
+|---|---|
+| command | 必填的非空命令字符串 |
+| cwd | 可选工作目录。相对路径基于宿主当前工作目录解析，省略时沿用该目录，仅对本次调用生效 |
+| timeout | 可选的正整数毫秒数。省略时工具不设置超时，0 无效。显式指定时限制整次执行，不因输出活动而续期 |
+
+每次调用启动独立的前台 Shell，关闭标准输入，环境由宿主提供。命令内的 cd 和 export 不影响下一次调用。内核不管理后台任务或持久 Shell 会话。
+
+即使调用未指定 timeout，宿主仍可施加独立执行限制，用户随时可以取消。命令超时、宿主时限和取消以最先触发者为准。宿主终止所管理的进程树并回收进程。超时报告 failed 并说明原因，确认取消后报告 cancelled。没有实际退出码时 exitCode 为 null。超时不转后台，不自动重试。重启不恢复进程或重跑命令，未确认的副作用按 [RFC-0004](0004-storage.md) 核实。
+
+原生 Shell 从第一块数据开始向宿主指定的文件持续写入，按实际接收顺序合并 stdout 和 stderr。模型只接收有界尾部预览、行范围和退出状态。预览以末尾 2,000 行和 50 KiB 中先达到的限制为准，超长单行保留 UTF-8 边界完整的尾部。截断后用 fullOutputPath 指向完整日志，优先使用 grep 定位和 read 分页，不能仅为获取旧输出而重跑命令。
+
+文件保存失败或超过 64 MiB 时明确报告输出不完整，不提供虚假的完整日志路径。退出码与保存结果独立。文件属于宿主，不在 Execution 里复制原始字节。脚本恢复只重放已提交的结果，不能重启原命令。原生 CLI 默认不暴露 Shell，--shell 显式选择当前进程环境。
+
+## ToolResult 与结果投影
+
+工具返回一份 ToolResult。宿主用 Ticket 关联调用，内核按消费者选择字段。工具专属字段由各工具定义，通用结果无需为每一种工具扩展。
+
+| 字段 | 语义 |
+|---|---|
+| output | 面向模型的有序文本或图片块，作为 ToolResultMessage.content 的来源 |
+| structuredOutput | 程序值，按工具声明的 outputSchema 校验。只在声明 Schema 时提供 |
+| details | 可选的 UI 数据，例如 Diff、Patch 和变更行。默认不发送给模型或脚本 |
+| diagnostics | 有序诊断，每项含 severity（info、warn、error）、可选 code 和 message。截断、翻页提示和退出原因独立于原始内容 |
+| outcome | completed、failed、cancelled 或 interrupted。只记录真实结局，不能用 interrupted 代替待核实的副作用 |
+| usage | 工具自身产生的可选用量。与调用它的模型请求分别计量 |
+
+对顶层调用，内核结合 output 和必要诊断生成模型投影。保留结构化诊断，投影时只渲染一次。after_tool_call 可转换展示内容，不能改写实际 outcome。对嵌套调用，脚本直接获得程序值，不接收整份 ToolResult。内核不从工具结果推导终止、移交或修改工具集的命令。
+
+| 内置工具 | 模型可见摘要 | 程序值 | UI 可选详情 |
+|---|---|---|---|
+| read | 文本、图片或分页提示 | text 与可选 nextOffset，或图片 | 路径、尺寸 |
+| write | 写入状态 | 写入字节数 | 路径、写入字节数 |
+| edit | 修改摘要 | 替换数量 | Diff、Patch、变更行 |
+| shell | 有界输出尾部及必要诊断 | output、exitCode、truncated、可选 fullOutputPath | 耗时 |
+| grep | 格式化命中项 | matches 与分页信息 | 匹配数 |
+| glob | 路径列表 | paths 与可选 nextOffset | 文件数 |
+| execute | 显式图文输出、独立日志区块与必要诊断 | 不允许嵌套调用 | 耗时、子调用进度 |
+
+有 Schema 的工具成功时必须提供合规值。失败时如有合规值，Promise 仍以该值完成，实际状态仍是 failed。例如 shell 退出码为 1 时脚本能检查 exitCode。缺失值与 Schema 允许的 JSON null 须区分。未声明 Schema 的工具成功时返回有界文本，失败时拒绝 Promise。诊断不得混入程序值。输出校验失败不能触发对已执行操作的自动重试。
+
+```js
+const { output, exitCode, fullOutputPath } = await tools.shell({ command: "zig build test" })
+return { passed: exitCode === 0, output, fullOutputPath }
+```
+
+```js
+const { matches } = await tools.grep({ pattern: "TODO" })
+return matches.map(match => match.path)
+```
+
+## 工具进度与最终结果
+
+宿主可发送零到多次 `tool_progress`，完成后独立提交 `tool_result`。两者使用同一尝试的 Ticket。以下类型描述投递语义。
+
+```zig
+pub const ToolProgress = struct {
+    ticket: Ticket,
+    update: ToolUpdate,
+};
+
+pub const ToolUpdate = union(enum) {
+    output: []const u8,
+    details: Json,
+    diagnostic: Diagnostic,
+};
+```
+
+| 更新 | UI 处理 |
+|---|---|
+| output | 按到达顺序追加文本片段 |
+| details | 用新值替换当前展示详情 |
+| diagnostic | 追加一条临时诊断 |
+
+Thread 校验 Ticket 和当前阶段后，仅向观察者发布 tool_update。进度不能驱动工具调度、完成脚本 Promise 或改变模型窗口。structuredOutput、outcome 和最终用量只取自 ToolResult。需要保留的输出、详情及诊断必须由工具在最终结果中提供。省略或显式返回空内容都不会触发内核从进度补全。UI 用最终结果收尾，不能把最终预览再次拼到流式文本后面。
+
+例如 shell 可以在运行中展示全部构建进度，结束后只返回有界尾部、退出码和可选的 fullOutputPath。工具独立维护输出文件和预览，关闭实时展示不会改变两者。未收到结果就中断时，已有输出不能证明命令成功或未执行。
+
+## Schema 契约
+
+JSON Schema 是工具的统一契约。内核用 `std.json.Value` 表示 JsonSchema，由工具目录持有不可变数据，不另建 Schema 类型树。外部和 MCP 工具在注册时解析、检查并保存 Schema，调用时只验证实际数据。内置工具以普通 Zig 类型为源，comptime 反射字段、默认值和类型，生成 JSON 或构建函数。用可选的 `pub const fields` 补充描述和约束，字段拼写及约束类型在编译期检查。
+
+```zig
+pub const Input = struct {
+    path: []const u8,
+    offset: u32 = 1,
+    limit: u32 = 2000,
+
+    pub const fields = .{
+        .path = .{ .description = "Absolute or relative file path." },
+        .offset = .{ .description = "First line, starting at 1.", .minimum = 1 },
+        .limit = .{ .minimum = 1, .maximum = 2000 },
+    };
+};
+```
+
+- struct 对应 object，内置入参拒绝未知字段。bool、整数和浮点分别映射 boolean、integer、number。字符串枚举映射 enum，UTF-8 字符切片映射 string，其他列表映射 array。跨语言的大整数身份和偏移按 [0004](0004-storage.md) 编码，禁止静默丢失精度。
+- 字段是否必填取决于有无默认值；是否接受显式 null 取决于类型。无默认值的 `?T` 必填且可空，有默认值的 `T` 可省略但不可空。JSON Schema 的 default 只作声明，实际默认值由内核或工具应用。
+- 首版支持 type（含 null）、title、description、default、properties、required、additionalProperties、items、minItems、maxItems、minLength、maxLength、minimum、maximum、enum、const 和 anyOf。输入根为对象。解码和验证须限制字节、深度、元素和分支开销。
+- 不支持远程引用、递归、patternProperties、条件或依赖约束、自定义格式校验器。超出支持范围的约束在注册时明确报错。是否支持本地 $defs 与 $ref 待 MCP 兼容性验证。
+- `schema.zig` 统一提供 of、validate、typescript、project。Provider 可以把声明转换为其支持的形式，真实调用始终按原始契约校验。编辑目标唯一性、区间重叠等业务规则由工具检查。TypeScript 声明仅供模型阅读，无需额外编译器。
 
 ## 注册与发现
 
-宿主按稳定工具名注册版本、参数 Schema、可选结果 Schema、并发声明和执行绑定。执行函数与凭据留在宿主。版本必须覆盖行为或 Schema 的变化。同名冲突拒绝注册，不能靠加载次序覆盖内置项。MCP 与普通注册工具走同一条路径。
+宿主提交 ToolDefinition，按 name 定位实现。拒绝同一目录中的重名注册；显式更新在新目录生效。工具不要求版本号或定义摘要。MCP 经宿主适配后与普通外部工具走同一路径。
 
-- 每次 execute 开始时固定可见目录的版本和名称映射。tools.search 返回有界的名称与描述，tools.describe 按名称返回声明。新增绑定在下一次 execute 可见。撤销和权限收紧立即约束未派发的调用。
-- tools.history.search 读取的历史会变化，必须记录查询及实际交给脚本的结果或稳定引用。目录查询可以从固定版本重建。发现接口不提供执行授权。
+内置工具由 Zig 输入输出类型生成 Schema，外部工具提供受支持的 JSON Schema。参数说明和操作指导保留在定义中。inputSchema 同时用于模型参数声明和运行时入参校验；outputSchema 仅约束程序值 structuredOutput，缺省时 Code Mode 返回有界文本。两份 Schema 共同生成供模型阅读的 TypeScript 签名，QuickJS-ng 仍执行 JavaScript。
+
+### JavaScript 工具命名空间
+
+六个内置工具直接挂在 tools 下。外部工具必须以 `namespace.localName` 注册，按第一个点分隔为两个非空部分。命名空间由宿主指定，可由多个工具共享。MCP 适配器可以使用服务名作为命名空间，保留工具原名中的点和连字符。命名空间不得占用内置工具或 execute 的名称，即使对应工具暂时停用。
+
+| ToolDefinition.name | JavaScript 调用 |
+|---|---|
+| `read` | `await tools.read({ path: "README.md" })` |
+| `github.get_issue` | `await tools.github.get_issue({ number: 42 })` |
+| `my-server.issue.get` | `await tools["my-server"]["issue.get"]({ number: 42 })` |
+
+动态调用使用 `await tools[namespace][localName]({ number: 42 })`。保留原始大小写和标点，不生成别名或扁平入口。tools 和各命名空间均为冻结的无原型对象。只有叶节点可调用。隐藏不可用的工具及没有可见工具的命名空间。
+
+映射只发生在 JavaScript 绑定层。注册、发现、钩子、调度、持久化及重放均使用完整注册名。默认只注入有界的外部命名空间和工具名目录，不内联全部外部 Schema。生成签名时展示对应的 JavaScript 访问路径，例如 `tools.github.get_issue(args: { number: number }): Promise<{ title: string }>`。
+
+### 工具发现
+
+全局同步函数 `search()` 是唯一的目录查询接口。它在本次 execute 冻结的目录中查询脚本可调用的工具，无需 await、宿主 I/O 或子调用。查询结果可在重放时从同一目录重建。新增绑定在下一次 execute 可见。撤销和权限收紧立即约束未派发的调用，搜索命中不保证后续调用成功。
+
+```js
+return search("github.get_issue")
+```
+
+```json
+{
+  "matches": [
+    {
+      "name": "github.get_issue",
+      "path": "tools.github.get_issue",
+      "description": "Get a GitHub issue by number.",
+      "signature": "(args: { number: number }) => Promise<{ title: string }>"
+    }
+  ]
+}
+```
+
+- `search("github issue")` 是 `search({ query: "github issue" })` 的简写。省略查询时列出可见工具。可用 `search({ namespace: "github", query: "issue", offset: 0, limit: 10 })` 精确限定命名空间。所有选项可省略。
+- query 按空白分词，各词均须在完整名称或描述中出现，忽略 ASCII 大小写。完整注册名精确命中优先，其余按注册名稳定排序。按完整名称查询即可获得声明，无需第二次查询。
+- 每项返回完整注册名 name、可直接阅读的 JavaScript 访问路径 path、工具描述 description 和由输入输出 Schema 生成的 TypeScript 函数类型 signature。path 采用正确转义的点号或方括号表示法，仅作展示。动态调用按原名取属性，不执行返回的字符串。
+- 沿用无状态分页。offset 从 0 开始，limit 默认 10。按条目数和字节预算返回完整声明，有后续结果时提供 nextOffset，末页省略。无匹配时 matches 为空数组。单条声明无法容纳时报告明确错误，不返回残缺签名。
 - 外部工具不进入模型的顶层工具列表。即使模型猜中注册名，直接发出的 function_call 仍按不可用处理。脚本不能伪造父调用身份。
 
-恢复时区分绑定暂缺与工具停用。复用已完成调用的结果。原绑定暂缺时保留待处理操作并报告缺失项。停用工具会使相应的未决钩子失效。已经派发且结果未知时，先按 [RFC-0004](0004-storage.md) 核实。
+恢复已完成调用时复用原结果，不依赖当前实现。需要继续执行时，根据冻结的定义核对同名工具的输入输出 Schema、调用入口、重放与调度策略。契约不兼容时停止并报告，不能仅凭同名自动重跑。内核无法识别声明不变的实现行为变化，宿主应确保语义连续，或为不兼容实现使用新名称。
+
+恢复时区分绑定暂缺与工具停用。原绑定暂缺时保留待处理操作并报告缺失项。停用工具会使相应的未决钩子失效。已经派发且结果未知时，先按 [RFC-0004](0004-storage.md) 核实。
 
 ## 统一调用路径
 
-[模型响应](0002-model.md) 完整且成功后，内核才处理顶层工具。每个脚本子调用由内核分配独立 OperationId，并关联父 OperationId 和父调用内的递增序号。相同参数的两次调用是两个独立操作。
+[模型响应](0002-model.md) 完整且成功后，内核才处理顶层工具。每个脚本子调用由内核分配独立 CallId，并关联父 CallId 和父调用内的递增序号。相同参数的两次调用是两个独立操作。
 
-1. **校验**。检查调用入口、可用能力、绑定版本、参数及资源额度。直接调用和脚本调用遵循相同规则。无效请求不进入执行阶段。完整响应里，JSON 语法正确但未通过 Schema 的内置调用按原 ID 生成 invalid_arguments 结果，其他合法调用仍按声明顺序处理。脚本可捕获子调用的校验错误。参数 JSON 损坏、响应截断或缺失终态时，整批不派发。
+1. **校验**。检查调用入口、可用能力、已绑定工具的契约、参数及资源额度。直接调用和脚本调用遵循相同规则。无效请求不进入执行阶段。完整响应里，JSON 语法正确但未通过 Schema 的内置调用按原 ID 生成 invalid_arguments 结果，其他合法调用仍按声明顺序处理。脚本可捕获子调用的校验错误。参数 JSON 损坏、响应截断或缺失终态时，整批不派发。
 2. **前置钩子**。宿主可为 before_tool_call 和 after_tool_call 分别选择 none、mutations 或 all，默认均为 none。匹配的前置钩子产生 hook Effect，派发需要恢复的钩子前提交其身份和依赖。宿主自行选择记录、改参或阻止调用的机制。每次直接调用与脚本子调用分别匹配，父 execute 的处理结果不传递给子调用。
 3. **钩子回执**。宿主异步发送 hook_resolved，携带原 ticket 和 outcome。proceed 继续调用，skip 生成 skipped 结果，failed 报告钩子故障。仅 proceed 可以携带替换参数 arguments。改参后重新校验，增加 attempt 并重新调用钩子。过期、重复或取消后的回执不能触发执行。宿主可以延迟回送，内核不解释普通输入或实现交互流程。
-4. **派发**。按 [RFC-0004](0004-storage.md) 在副作用派发前提交 tool_intent、尝试身份及依赖，普通只读调用无需逐项提交。宿主实际执行前再次检查权限、目标版本及隔离条件。文件基线检查与更新必须由宿主的条件写入保证，不能靠先读取再无条件覆盖。停用、冲突和绑定失效都必须有明确结果。
-5. **收尾**。需要结果转换时先提交真实结果，再由可选 after_tool_call 处理展示与模型可见内容。此钩子只做可重复的结果转换，不派发业务副作用，不改变实际执行状态。转换完成后才向模型投影结果。没有钩子时可在下一提交边界一并保存 tool_finished。处理失败时返回受限诊断，不重新执行原工具。校验失败、拒绝和取消也要形成可追踪的结束记录。
+4. **派发**。按 [RFC-0004](0004-storage.md) 在副作用派发前提交 running 状态、尝试身份及依赖，普通只读调用无需逐项提交。宿主实际执行前再次检查当前能力和目标绑定。停用、冲突和绑定失效都必须有明确结果。
+5. **收尾**。需要结果转换时先提交真实结果，再由可选 after_tool_call 处理展示与模型可见内容。此钩子只做可重复的结果转换，不派发业务副作用，不改变实际执行状态。转换完成后才向模型投影结果。顶层结果用一条 tool_result 消息表示。只读结果可以暂存；不可安全重放的结果一旦返回就必须提交。处理失败时返回受限诊断，不重新执行原工具。校验失败、拒绝和取消也要形成可追踪的结束记录。
 
-启用全部结果钩子时，内核处理的历史读取、附件读取、脚本历史搜索和父 execute 各自触发结果钩子。父调用沿用原 ticket，子调用的迟到回执不能完成父调用。恢复已完成执行的父调用时只重新发出待处理的结果钩子。
+启用全部结果钩子时，普通文件工具和父 execute 分别触发结果钩子。内部 Blob 加载不构成工具调用。父调用沿用原 ticket，子调用的迟到回执不能完成父调用。恢复已完成执行的父调用时只重新发出待处理的结果钩子。
 
 每个顶层调用只对应一个 function_call_output。内部调用的结果和实际状态由父 execute 关联保存，不向模型插入没有对应 function_call 的子结果。结束通知以调用 ID 去重。若只提交了真实结果，恢复时只补做未完成的转换。已提交可交付结果的步骤不重复触发钩子。
 
@@ -70,7 +309,7 @@ read、grep、glob 可并发。write、edit、shell、execute 默认串行。外
 | 实际完成顺序 | 及时保存结果，通知观察者 | B 先完成，A 后完成 |
 | 脚本交付顺序 | 决定 Promise 的可观察行为 | 先交付 B 并运行微任务，再交付 A |
 
-顶层结果按 [RFC-0001](0001-thread.md) 的声明顺序投影。脚本交付不等待前序结果写入 History。若 B 先交付，Promise.race 可以先得到 B，Promise.all 仍按输入顺序返回数组。恢复必须重现已提交前缀的交付顺序和微任务边界。
+顶层结果按 [RFC-0001](0001-thread.md) 的声明顺序投影。脚本交付不等待前序结果写入 History。若 B 先交付，Promise.race 可以先得到 B，Promise.all 仍按输入顺序返回数组。恢复必须重现已提交前缀的结果交付顺序。每次交付产生的微任务在下一次交付前处理完毕。
 
 ## 脚本契约
 
@@ -78,62 +317,162 @@ read、grep、glob 可并发。write、edit、shell、execute 默认串行。外
 
 ```js
 const result = await tools.read({ path: "config.json" })
-const data = JSON.parse(result.structuredContent.text)
+const data = JSON.parse(result.text)
 return { model: data.model }
 ```
 
-成功调用解析为 ToolResult。content 面向模型，structuredContent 给程序，metadata 给界面。脚本只显式交付返回值、选中的资源和受限日志。上例只返回 model。undefined 不追加返回内容，null 保留为 JSON null。不可序列化的返回值报告输出错误，不重跑脚本。外部内容始终作为数据处理，不得提升为系统指令。
+### Code Mode Store
 
-子调用遭拒或执行失败时拒绝对应 Promise，脚本可以通过 try/catch 处理。无论异常是否被捕获，内部记录保留真实状态。无法确定副作用时先暂停核实，不能先抛出普通错误诱使脚本重试。取消、资源强制终止和重放冲突由内核收尾，脚本不能捕获后绕过限制。
+同一 Thread 的 execute 可以通过三个同步全局函数共享小型 JSON 数据。脚本之间仍使用独立的 QuickJS-ng 实例。调用这些函数不产生 Effect 或子工具调用。
+
+| 函数 | 行为 |
+|---|---|
+| `store(key, value)` | 写入值的 JSON 副本。同名覆盖，显式传入 undefined 删除，null 是有效值。返回 undefined |
+| `load(key)` | 返回独立副本，键不存在时返回 undefined。修改副本不影响存储 |
+| `keys()` | 按键的 UTF-8 字节序返回当前可见键名数组，空时返回空数组 |
+
+每次 execute 以启动时已确认的值为基线。脚本内立即可见本次写入和删除。键按字符串精确匹配，不解释为路径。键最长 256 字节，单值最多 256 KiB，Thread 合计最多 1 MiB。按键的 UTF-8 字节和紧凑 JSON 值的 UTF-8 字节计量，覆盖时扣除旧值。函数、Promise、循环引用、内部图片句柄等非 JSON 数据不能保存。类型或容量错误抛出可捕获异常，失败的操作不改变当前值。
+
+成功时将最终变更与父 execute 的真实结果放入[同一 Commit](0004-storage.md#code-mode-store)，确认后其他调用才可见。脚本失败、取消或被终止时丢弃本次变更，不回滚已完成的工具操作。恢复未结束的脚本时从原基线重建局部变更，不二次应用已提交的写入。
+
+键名和值不自动进入模型上下文、摘要或公开事件。脚本可以在压缩后显式返回 keys()，也可以只输出选中的数据。例如以下两次独立调用共享一个检索位置。
+
+```js
+const page = await tools.glob({ pattern: "**/*.zig" })
+store("zig.offset", page.nextOffset)
+return page.paths.length
+```
+
+```js
+const offset = load("zig.offset")
+if (offset === undefined) return []
+const page = await tools.glob({ pattern: "**/*.zig", offset })
+store("zig.offset", page.nextOffset)
+return page.paths
+```
+
+### 脚本输出
+
+参考 [Pi Code Mode](https://github.com/earendil-works/pi/blob/295ba95efc37a1096fe9aea1f6ee518447968008/packages/coding-agent/docs/codemode.md)。脚本直接获得子工具的程序值。中间结果默认留在脚本内，上例只输出 model。每次 execute 最终交付一个 ToolResult。
+
+| 接口 | 模型可见内容 |
+|---|---|
+| `text(value)` | 在调用时追加文本块。字符串原样保留，其他 JSON 值序列化。undefined 不追加，null 输出 JSON null |
+| `image(value)` | 在当前位置追加一张图片，支持多次调用。可传入 read 或外部工具返回的图片资源、内联图片块或 Base64 图片 data URL。校验大小和格式，复用图片处理与 Blob 引用，不下载远程 URL |
+| `return value` | 等价于最后一次 text(value) 后结束。未显式返回时不输出最后一个表达式 |
+| `console.log(...args)` | 每次记录一行，参数以空格分隔。info、warn、error、debug 使用相同规则。非空日志在全部图文之后合并为一个模型可见的 `<console_output>` 区块 |
+
+```js
+text("Before")
+image(await tools.read({ path: "before.png" }))
+console.log("Loaded first image")
+text("After")
+image(await tools.read({ path: "after.png" }))
+return { compared: 2 }
+```
+
+图文按显式调用顺序排列，日志保持自身调用顺序。日志可同时通过 ToolUpdate 供宿主实时展示。关闭进度不改变最终内容，恢复时不重复发布旧进度或累计同一份输出。日志和外部内容均按数据处理。
+
+脚本抛出未捕获异常或返回不可序列化的值时，保留此前成功产生的图文和日志，随后给出受限错误诊断并标记 failed。已经完成的操作不回滚，不因输出失败重新执行脚本。
+
+text、返回值和日志共享 2000 行、50 KiB 的默认文本预览预算。超限时保留首尾，按 UTF-8 边界截取并明确标记省略位置。截断只影响展示，不能把片段作为完整 JSON 交付。图片单独计量，保留顺序，不裁切编码数据。完整文本可按 [RFC-0004](0004-storage.md) 外置，保存成功时附路径。无文件能力、超过 64 MiB 或保存失败时明确说明，不能提供无效路径。
+
+调用未获准、参数非法、结构化结果校验失败或执行失败且没有可用的结构化值时，拒绝对应 Promise。脚本可通过 try/catch 处理。失败但返回有效结构化值的工具按下述契约交付。无论异常是否被捕获，内部记录保留真实状态。无法确定副作用时先暂停核实，不能先抛出普通错误诱使脚本重试。取消、资源强制终止和重放冲突由内核收尾，脚本不能捕获后绕过限制。
 
 ### 执行与让出
 
-1. 内核运行脚本并在预算内处理 QuickJS-ng 待运行任务。工具绑定只创建请求和 Promise，不直接执行 I/O。宿主通过 [Thread.step](0001-thread.md) 送回结果，不能重入正在运行的 JS。
-2. 微任务耗尽且主 Promise 尚未结束时，若有待决调用则保存进度并让出控制权，等待工具结果或钩子回执，不轮询。若没有待决调用或其他唤醒来源，报告脚本无法继续，禁止空转。
-3. 每次交付一项就绪结果，再处理由它触发的微任务。若仍有微任务但本次驱动额度耗尽，在任务边界让出，保留当前运行时，通过一次 timer 请求宿主在下一轮回送 timer_fired。此时不派发尚未形成完整批次的调用。单个任务内的无限循环由引擎中断检查终止，不假定能从任意 JS 指令处恢复。
-4. 建议首版禁止脱离父脚本的后台调用。主 Promise 返回或抛错后停止派发新操作，撤销未派发项；已派发项按取消与核实规则收尾。存在尚未结束的调用时返回明确诊断，不能静默遗留写入。父调用只有在子项均有已知结果后才能提交终态。
+1. 每次 execute 创建独立的 QuickJS-ng Runtime 和 Context。工具绑定只创建请求和 Promise，不直接执行 I/O。宿主通过 [Thread.step](0001-thread.md) 送回结果，不能重入正在运行的 JS。
+2. 持续运行 JavaScript 和就绪微任务，直到主 Promise 结束、需要等待工具，或被取消或资源限制终止。仅等待本地已解决的 Promise 不让出控制权。微任务耗尽且主 Promise 仍待决时，先处理就绪的工具结果。若没有待决调用或任何可推进的工作，报告脚本无法继续，禁止空转。
+3. 在工具边界按调度规则处理待决调用。需要外部结果、钩子或相关提交回执时让出控制权，不轮询。每次只交付一项结果，再运行由它触发的微任务。脚本不请求定时唤醒，不记录微任务游标。
+4. 禁止脱离父脚本的后台调用。主 Promise 返回或抛错后停止派发新操作，撤销未派发项，已派发项按取消与核实规则收尾。存在尚未结束的调用时给出诊断。收尾后释放 Runtime 和 Context，不保留跨调用解释器。
 
 ## 重放协议
 
-持久化目标是恢复可观察行为。Journal 保存脚本及交付前缀，检查点可缓存引用，不能保存 JS 堆、原生指针或 Promise 句柄。内存模式遵循相同顺序。
+脚本状态属于 Execution.tools 中父 execute 的 running 状态。保存脚本来源、确定性输入和已交付前缀，不能保存 JS 堆、原生指针或 Promise 句柄。每个子调用按父 CallId 和脚本内稳定序号定位，重放时核对名称、参数和绑定，复用原 CallId。内存模式遵循相同顺序。
 
 | 采集时机 | 必需内容 |
 |---|---|
-| 首次派发前 | 代码引用、引擎和执行契约版本、绑定目录版本、初始时间、随机种子、预算 |
-| 子调用准入和派发时 | 父 ID、序号、工具名与版本、原始及实际参数摘要、钩子和操作身份 |
+| 首次派发前 | 代码引用、引擎和执行契约版本、可见工具定义快照或其稳定引用、Store 初始快照或重建依据、初始时间、随机种子、预算 |
+| 子调用准入和派发时 | 父 ID、序号、工具名与原定义引用、原始及实际参数摘要、钩子和操作身份 |
 | 结果交给脚本前 | 调用 ID、成功或拒绝、完整脚本可见值或 Blob 引用、交付次序和该步时间 |
 | 暂停及结束时 | 已交付进度、待决集合、累计消耗、已发布输出位置和父调用状态 |
 
-采集与持久化分开。脚本可以在内存中连续读取和处理 Promise。挂起可恢复钩子或派发 mutation 前，必须把所依赖的脚本输入、读取结果、实际交付顺序、微任务边界和剩余预算与对应意图一起提交。父调用完成时提交剩余记录。未提交的只读后缀允许重新计算，不得越过任何已提交副作用。
+脚本可在内存连续运行只读调用和微任务。首次跨持久化边界时连同父调用保存所需的完整交付前缀。不可安全重放的结果必须在交还脚本或启动后续动作前确认；若脚本已结束，可以与顶层结果一起发布。重放只重新计算未提交的安全后缀。大型参数和结果按 [0004](0004-storage.md) 引用 Blob。
 
 采用固定的参数编码规则计算摘要。对象键按约定排序，保留数组顺序，拒绝重复键、非有限数和不可表示值。原参数与钩子修改后的参数分别记录。Date.now 使用已记录的逻辑时间，Math.random 使用固定种子和可复现算法。不能用重启时的时钟或新种子替换。依赖的 Blob 在重放结束前不可回收。
 
 恢复步骤如下。
 
-1. 校验版本和可用记录，重建独立运行时，从头运行代码。先匹配已记录的调用序号、工具身份和原始参数摘要。已提交的步骤直接注入保存值，不能再次访问工作区、调用外部服务或发布旧日志。
+1. 校验引擎、脚本契约和可用记录，重建独立运行时，从头运行代码。先匹配已记录的调用序号、工具身份和原始参数摘要。已提交的步骤直接注入保存值，不能再次访问工作区、调用外部服务或发布旧日志。
 2. 按交付序列恢复 Promise。对于并行批次，未完成的 A 不阻止恢复已交付的 B。已保存但尚未安排交付的结果只能安排一次。未匹配完已记录前缀时禁止派发新副作用。
 3. 对未决钩子核对请求身份和当前绑定。对已派发但结果未知的操作按 RFC-0004 核实。仅在重新确认可执行后释放新的动作。若 Thread 正在取消，只做收尾。
 4. 调用身份、参数、交付顺序或结束位置不符时报告重放冲突。引擎不兼容、依赖缺失时停止并报告原因。禁止静默改用新工具或从头重新执行副作用。
 
 ## 资源边界
 
-宿主可收紧内核上限。至少限制脚本源码、参数、JS 堆、栈、执行步数、待运行任务、调用总数、并发数、结果解码和输出字节。桥接层持有的数据也计入预算。大结果可按 [存储契约](0004-storage.md) 转 Blob，但读取和解码仍受限。日志和返回值共享输出预算，截断时显式标记。
+以下为首版默认上限，SDK 宿主可以收紧。普通用户配置不增加脚本资源参数。
 
-恢复不得重置已用调用次数或已发布输出额度。匹配旧调用不重复计数。重放本身也要限制 CPU 和内存。单次让出与总预算耗尽必须区分，后者终止脚本并释放引擎资源。每次处理至多 128 个待运行任务，同一脚本累计最多 1,024 个。让出时使用父调用 ticket 和已完成的任务数标识本次唤醒。重启后按原顺序重建至该位置，重复或过期唤醒不推进脚本。
+| 资源 | 默认上限 |
+|---|---|
+| 单次 execute 的源码、JS 堆、JS 栈 | 分别为 64 KiB、64 MiB、512 KiB |
+| 单次 execute 的子工具调用 | 128 次，含排队项。同步目录查询和 Store 操作不占调用次数 |
+| 同一 Thread 同时执行的子工具 | 8 个。超出并发槽的调用排队，串行工具仍遵循声明顺序 |
+| 总执行时间 | 默认无截止时间。宿主可独立限制整体耗时，子工具保留各自超时规则 |
+
+计算预算在一次 execute 内累计。QuickJS-ng 中断回调检查同步计算，微任务之间也检查剩余预算与取消信号，覆盖无限 Promise 链。等待工具不消耗 JS 计算预算，恢复和让出不重置已用额度。预算耗尽时终止并收尾。微任务数量不作为固定分片或脚本终止条件。单线程宿主应将一次连续计算的最长阻塞时间纳入预算校准。
+
+参数、结果解码、待决队列和桥接层内存均须有界。沿用[脚本输出](#脚本输出)和 [Code Mode Store](#code-mode-store) 的独立限制。大结果可按[存储契约](0004-storage.md) 转 Blob，读取和解码仍受限。恢复时匹配旧调用不重复扣减调用或输出额度，重放本身也要限制 CPU 和内存。
 
 ## 验收
 
 | 场景 | 预期行为 |
 |---|---|
+| read 遇到超限单行后还有正文 | 报告省略行，下一页从后续行继续；超限行在末尾时无 nextOffset |
+| grep、glob 提前达到字节上限 | 文件不变时按 nextOffset 翻页无遗漏或重复，末页无继续提示 |
+| grep 返回超长匹配行且无后续结果 | 片段包含匹配位置，最多 512 字节且 UTF-8 完整，truncated 为 true，无 nextOffset |
+| 直接和脚本 edit 以不同顺序替换两处相邻原文 | 相同结果，各自只写回一次 |
+| UTF-8 BOM 与 CRLF 文件用 LF 匹配首段 | 保留 BOM，新增行使用 CRLF，未触及的末行不补换行 |
+| 同一批次分别编辑混合换行文件中的 LF 行和 CRLF 行 | 各自沿用局部风格，未涉及的字节不变 |
+| 两处候选仅换行风格不同，或 old 的缩进不符 | 前者报告歧义，后者报告未找到，均定位失败项且不写入 |
+| 空数组、顶层 old/new、重复或重叠匹配、仅在替换后才能匹配 | 整批失败，原文件不变 |
+| 仅通过 grep 获取唯一目标片段，执行 edit 前其他行被修改 | 无需先调用 read，替换成功且保留其他行的修改 |
+| write 使用相同路径先后写入两次 | 首次创建，第二次完全替换 |
+| 按完整名称查询，另有同名片段出现在其他描述中 | 精确命中排首位，一次返回路径、描述和签名，不产生工具调用 |
+| 按命名空间分页后重放，宿主已增加新工具 | 原目录的顺序及分页结果不变，新工具在下次 execute 可见 |
+| 两个命名空间注册同名工具 | 点号与动态属性访问到达各自绑定，钩子与重放记录完整名称 |
+| 命名空间含连字符，工具原名含点 | 方括号按原名调用，不生成多级对象或扁平别名 |
+| 外部名称缺少命名空间或与内置入口冲突 | 注册失败，不覆盖已有工具 |
 | 顶层直接调用外部工具或脚本递归 execute | 拒绝，未触发外部执行 |
 | 父 execute 已启动，子写入的前置钩子尚未返回，此时停用工具 | 迟到回执不能触发写入 |
 | 钩子改变路径或参数 | 重新校验参数，新 attempt 使用新 ticket，原回执失效 |
-| 读取 A 后等待写 B，重启期间 A、B 均改变 | 脚本读到原 A，条件写 B 报冲突 |
+| 读取 A 后等待编辑 B 的前置钩子，重启期间 A 改变且 B 的目标片段消失 | 脚本复用原 A，编辑 B 匹配失败 |
 | 参数相同的两次调用，第二次执行前重启 | 身份独立，第一次不重复执行 |
 | 并行读取 B 已交付并提交，A 待决时重启 | race 的结果仍为 B，all 的数组仍按 A、B 排列 |
 | 脚本捕获一次拒绝，随后正常返回 | 子项记录拒绝，父项只提交一次显式输出 |
+| 图文交替、日志穿插并显式返回 | 图文和返回值依次出现，日志集中在末尾一次，关闭进度时结果相同 |
+| 输出文本和图片后抛错 | 保留已有内容，附错误诊断，不重复执行已完成的工具 |
+| 文本超限且完整文件保存失败 | 预览保留首尾，报告省略和保存失败，不提供路径 |
+| 同一脚本覆盖、删除、保存 null 并修改读取副本 | keys() 顺序稳定，删除与 null 可区分，修改副本不改变值 |
+| 超出容量后捕获错误，或脚本写入后未捕获异常 | 前者保留原值，后者丢弃整次脚本变更 |
 | 脚本返回 null、undefined 或循环引用 | 分别得到 JSON null、无返回内容、输出错误 |
+| 直接与脚本调用省略 timeout，模拟运行超过 10 分钟 | 无宿主限制时仍可运行和取消，未设置工具截止时间 |
+| 指定 timeout，命令持续输出或提前关闭管道 | 到期后终止并回收进程，报告超时，不转后台 |
+| 指定 cwd 后再省略 cwd | 后一次命令使用原工作目录，不继承前一次环境变更 |
 | shell 已派发，结果提交前终止实例 | 保持待核实，不因脚本重放再次执行 |
-| 目录版本不兼容、参数漂移或重放 Blob 缺失 | 停止并报告原因，无新副作用 |
+| 同名工具契约不兼容、参数漂移或重放 Blob 缺失 | 停止并报告原因，无新副作用 |
 | 脚本提前返回或等待永远无法完成的 Promise | 无后台遗留调用，无空转，给出诊断 |
+| 计算预算充足时连续等待 2000 个已解决的 Promise | 同一次驱动完成，不产生 timer 或额外持久化游标 |
+| 主 Promise 永远待决且没有子调用 | 返回无法推进的诊断，释放运行时 |
+| 100 个独立 read 并行提交 | 同时执行不超过 8 个，其余排队，Promise.all 结果按输入顺序排列 |
+| 长时间等待子调用后恢复 | 等待不消耗 JS 计算预算，已用额度不重置 |
 | 无限循环、微任务持续增长、内存耗尽或日志过量 | 按对应预算中断或截断，释放资源，不重复输出 |
+| shell 非零退出且返回合规结构化值 | 脚本可读取 exitCode，实际结果仍为 failed，诊断不混入输出 |
+| 外部定义要求 model 或 both，或与内置工具重名 | 注册失败，模型和脚本都看不到冲突项 |
+| 同一工具经直接调用与脚本调用 | 参数校验、调度和重放判断一致，返回类型与声明一致 |
+| 并发工具声明 unsafe，恢复时改为 safe | 仍须核实原操作，不能因并发能力或单方策略变化而自动重放 |
+| 默认值、必填可空值、越界整数和未知字段 | 内置与外部校验一致，区分缺失与显式 null，生成的 TypeScript 声明保持可选与可空语义 |
+| Provider 简化了可见 Schema | 仍按原始约束检查，非法参数不派发 |
+| 外部工具的输出违反 Schema | 拒绝程序交付并报告诊断，不再次执行副作用 |
+| 进度显示过文本，最终 output 为空 | 模型不收到临时文本，脚本不从进度推断返回值 |
+| 进度中断后恢复已派发的外部调用 | 按原 Ticket 核实结果，不根据进度重跑或宣告完成 |
+| 结果同时携带 Diff 和摘要 | UI 可显示 Diff，模型只看到摘要与必要诊断 |

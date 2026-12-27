@@ -1,6 +1,6 @@
 # Octoii acceptance audit
 
-This record tracks the seven [approved RFCs](rfcs/0000-architecture.md). Numbers refer to the acceptance rows or bullets in document order, excluding table headers. Each entry names the test or fixture to inspect. Partial evidence and open implementation work are called out explicitly. A passing build alone does not close an open item.
+These measurements and row numbers refer to the RFCs and implementation at [0d31a773](https://github.com/octoii-works/octoii/tree/0d31a773/docs/rfcs). The revised [RFC series](rfcs/0000-architecture.md) requires a new acceptance pass. The [roadmap](ROADMAP.md) tracks the outstanding cases.
 
 ## Verification record
 

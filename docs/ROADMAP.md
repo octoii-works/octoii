@@ -2,6 +2,50 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处只记录实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
+## 目标架构与实施差距
+
+**基线为 `0d31a773`。** 下方 0–3 的勾选项和验收数字记录该提交及此前实现。当前代码使用持久事件批次、按大小分段的 Journal 和可重建检查点。新版设计已经确定，以下工作尚未实施。新旧存储格式不混读，不提供兼容层。
+
+| 工作 | 规范 | 最小验收 |
+|---|---|---|
+| [ ] 统一身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | UUIDv7、共享 nextId、可选 RequestId、四种角色和两类内容块往返，跨段去重与分叉引用正确 |
+| [ ] 实现 Active Segment | [0004](rfcs/0004-storage.md) | 一行一个 Commit，Position 与原字节核实，换段故障注入，恢复无需读取封存段 |
+| [ ] 用最新 Execution 恢复 | [0001](rfcs/0001-thread.md)、[0003](rfcs/0003-tools.md) | model 与 tools 两个分支，逆序结果、重试、取消及嵌套脚本恢复不重复副作用 |
+| [ ] 统一上下文投影 | [0005](rfcs/0005-context.md) | SystemMessage 基线和差量、ContextEdit、配对及 cutoff 在 Native、Zig、C 和 Wasm 一致 |
+| [ ] 统一模型定义与 HTTP 传输 | [0002](rfcs/0002-model.md)、[0006](rfcs/0006-host.md) | 模型由配置或宿主提供，支持逐模型协议覆盖，验证默认 HTTP、外部注册、端点变化和原样重试 |
+| [ ] 统一 Usage 与 Cost | [0002](rfcs/0002-model.md#usage-与-cost)、[0004](rfcs/0004-storage.md) | 验证缓存拆分、推理去重、实报优先、缺价和零费用、重试及摘要计量、换段恢复与分叉清零 |
+| [ ] 统一模型重试 | [0002](rfcs/0002-model.md#modelerror-与-retrypolicy)、[0004](rfcs/0004-storage.md) | 验证默认退避和 SDK 覆盖、限流与配额分类、断流、退避重启、取消后迟到唤醒、溢出恢复不重置预算 |
+| [ ] 实现 ModelOptions | [0002](rfcs/0002-model.md#modeloptions)、[0005](rfcs/0005-context.md#预算与触发) | 验证推理等级映射、缺省与 off 的区别、SDK 输出上限与预算一致、重试和恢复沿用原选项 |
+| [ ] 对齐 Pi 的 Provider 预设 | [0006](rfcs/0006-host.md) | 对照 RFC-0006 锁定的 44 个 Provider ID 逐项核验端点、协议与认证。验证离线加载，无内置模型列表或自动联网刷新 |
+| [ ] 宿主管理 Provider 认证 | [0006](rfcs/0006-host.md#provider-认证与凭据) | 验证默认 auth.json 与替换存储、来源优先级、端点绑定、OAuth 并发刷新、退出与敏感信息隔离 |
+| [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
+| [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证默认无超时、显式毫秒时限、宿主取消、进程回收及中断不重跑 |
+| [ ] 统一读取和搜索分页 | [0003](rfcs/0003-tools.md#无状态分页) | 验证双重上限、超长单行、UTF-8 片段、稳定排序、nextOffset 推进与末页省略 |
+| [ ] 简化文件读写与批量 edit | [0003](rfcs/0003-tools.md#单文件批量编辑) | 移除文件版本及写入条件。验证 write 创建与覆盖、edit 无需预读、同文件串行、唯一匹配、拒绝重叠、保留 BOM 和局部换行、严格空白匹配与失败诊断 |
+| [ ] 简化 Code Mode 执行 | [0003](rfcs/0003-tools.md#执行与让出) | 移除脚本定时唤醒、微任务游标和固定任务数上限，验证计算预算、取消、并发排队、工具边界重放和资源释放 |
+| [ ] Code Mode Store | [0003](rfcs/0003-tools.md#code-mode-store)、[0004](rfcs/0004-storage.md#code-mode-store) | 验证 store、load、keys、容量限制、成功原子提交、失败丢弃、重放、换段及分叉隔离 |
+| [ ] Code Mode 输出 | [0003](rfcs/0003-tools.md#脚本输出) | 验证显式多图文顺序、模型可见日志、失败保留部分输出、文本首尾预览、外置及重放去重 |
+| [ ] Code Mode 工具发现 | [0003](rfcs/0003-tools.md#工具发现) | 仅提供同步 search()，验证完整名称优先、命名空间过滤、路径与签名、分页及冻结目录重放 |
+| [ ] Code Mode 工具命名空间 | [0003](rfcs/0003-tools.md#javascript-工具命名空间) | 验证内置入口、外部两层访问、特殊字符、重名拒绝、签名与重放使用同一绑定 |
+| [ ] 统一工具定义 | [0003](rfcs/0003-tools.md#tooldefinition) | 以 ToolDefinition 生成模型声明和脚本类型，按名称定位实现，验证入口限制、重放和并发策略 |
+| [ ] 统一 Schema | [0003](rfcs/0003-tools.md#schema-契约) | 原生 Zig 类型加 fields 元数据生成 JSON Schema，复用校验器生成 TypeScript 和 Provider 投影，覆盖缺省、可空和不支持的约束 |
+| [ ] 统一工具结果 | [0003](rfcs/0003-tools.md) | 分离模型输出、程序值和 UI 详情，校验嵌套调用返回值、诊断隔离及重放 |
+| [ ] 分离工具进度与最终结果 | [0003](rfcs/0003-tools.md)、[0006](rfcs/0006-host.md) | 全量、合并或省略进度不改变最终结果，验证迟到进度、背压与恢复 |
+| [ ] 精简历史访问 | [0003](rfcs/0003-tools.md)、[0004](rfcs/0004-storage.md) | 复用普通文件工具，去掉专用历史协议、BM25、稀疏索引与历史占位映射 |
+| [ ] 统一 step 输出 | [0001](rfcs/0001-thread.md)、[0006](rfcs/0006-host.md) | Batch 分离 15 种 Event 和 7 种 Effect，移除内核 Observer 与 Effect.emit，验证 SDK 订阅、确认去重和跨宿主顺序 |
+| [ ] 复测已知差异 | [0006](rfcs/0006-host.md) | 撤销串行或脚本钩子后继续推进，恢复时按当前宿主裁减能力，嵌入端遵守预算，工具轮次无用量遗漏 |
+
+### 待讨论
+
+- [Code Mode 重放协议](rfcs/0003-tools.md#重放协议)目前按子调用交付顺序恢复脚本。复审这一粒度的存储成本，以及仅恢复到 execute 边界时如何报告已完成和结果未知的操作。
+- 细化各事件的 wire 载荷，以及重复 RequestId 只返回原回执时的 SDK 与 ABI 表达。重复提交不产生新 committed。
+- 时间戳是否只放在 Entry，终态、非消息用量和过期处置元数据如何编码。
+- 新版 JSON、C ABI 与存储版本号，以及最终字段和资源上限。先确定语义，再生成固定向量和跨宿主验收样例。
+
+---
+
+以下为以往实施记录。
+
 ## 0 · 工程基线
 
 - [x] 用 Git 标签 `archive/terminal-runtime-v1` 保留旧实现和旧规范。

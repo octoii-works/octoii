@@ -1,5 +1,7 @@
 # RFC-0004 storage audit
 
+> This audit covers the event journal at `0d31a773`. The [Active Segment design](rfcs/0004-storage.md) has separate recovery and publication criteria.
+
 ## Publication
 
 The authoritative store is the sequence of LF-terminated JSON batches in `journal/` and referenced Blob bytes. The optional `checkpoint.json` is a cache. Only the current format is accepted. No migration is performed.

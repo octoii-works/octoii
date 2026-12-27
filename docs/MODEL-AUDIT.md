@@ -1,5 +1,7 @@
 # RFC-0002 model adapter audit
 
+> This audit covers the adapter implementation through `0d31a773`. The [revised message model](rfcs/0002-model.md) requires new projection tests.
+
 Scope covers Responses and Chat Completions snapshots, SSE, registered in-process providers, request projection and native HTTP accounting. The deterministic checks use local fixtures without credentials. Live model checks run separately using temporary workspaces.
 
 ## Results
