@@ -156,7 +156,7 @@ pub const Journal = struct {
         var t = try core.Thread.initWithOptions(gpa, self.store.thread, opts);
         errdefer t.deinit();
         if (head_seq > 0) {
-            try self.foldRange(&t, 1, head_seq);
+            try self.foldRange(&t, 1, head_seq, null);
         }
         try t.markRestored();
         return t;
@@ -166,7 +166,7 @@ pub const Journal = struct {
         try self.hydrateCheckpointBlobs(t, cp);
         try t.loadCheckpoint(cp);
         if (cp.endSeq.value < head_seq) {
-            try self.foldRange(t, cp.endSeq.value + 1, head_seq);
+            try self.foldRange(t, cp.endSeq.value + 1, head_seq, null);
         }
         const authoritative = if (self.disk) |d| d.prefix_digest else self.store.prefix_digest;
         if (!std.mem.eql(u8, &t.prefix_digest, &authoritative)) {
@@ -174,7 +174,7 @@ pub const Journal = struct {
         }
     }
 
-    fn foldRange(self: *Journal, t: *core.Thread, from_seq: u64, up_to_seq: u64) !void {
+    fn foldRange(self: *Journal, t: *core.Thread, from_seq: u64, up_to_seq: u64, scan: ?*Scan) !void {
         // Keep transient decoding bounded to one segment and one event batch.
         if (self.disk) |*d| {
             for (d.segments.items, 0..) |seg, i| {
@@ -184,26 +184,40 @@ pub const Journal = struct {
                 var page = std.heap.ArenaAllocator.init(t.gpa);
                 defer page.deinit();
                 const lines = try d.readBatches(page.allocator(), @max(from_seq, seg.start_seq), @min(up_to_seq, last));
-                try self.foldLines(t, lines);
+                try self.foldLines(t, lines, scan);
             }
         } else {
-            var page = std.heap.ArenaAllocator.init(t.gpa);
-            defer page.deinit();
-            try self.foldLines(t, try self.store.loadBatches(page.allocator(), from_seq, up_to_seq));
+            for (self.store.batches.items) |batch| {
+                if (batch.end_seq < from_seq) continue;
+                if (batch.expected_seq >= up_to_seq) break;
+                try self.foldLines(t, &.{batch.jsonl}, scan);
+            }
         }
         if (t.applied_seq != up_to_seq) return error.Corrupt;
     }
 
-    fn foldLines(self: *Journal, t: *core.Thread, lines: []const []const u8) !void {
+    fn foldLines(self: *Journal, t: *core.Thread, lines: []const []const u8, scan: ?*Scan) !void {
         for (lines) |line| {
             var scratch = std.heap.ArenaAllocator.init(t.gpa);
             defer scratch.deinit();
             const batch = try ev.decodeBatch(scratch.allocator(), line);
             if (batch.endSeq.value <= t.applied_seq) continue;
             if (batch.expectedSeq.value != t.applied_seq or !std.mem.eql(u8, &batch.previous.bytes, &t.prefix_digest)) return error.Corrupt;
-            try self.hydrateBatchBlobs(t, batch);
+            if (scan == null) try self.hydrateBatchBlobs(t, batch);
             for (batch.events) |event| {
+                if (scan) |reader| {
+                    // Expiry comes from the live log index. Compaction changes
+                    // the projection only. Keep validating the entire digest chain.
+                    if (reader.seen >= reader.target or event.data == .compacted or event.data == .output_expired) {
+                        t.applied_seq = event.seq.value;
+                        continue;
+                    }
+                }
                 try t.apply(event);
+                if (scan) |reader| if (event.data == .turn_finished) {
+                    try reader.visit(self, t.history.items);
+                    t.discardScannedTurn();
+                };
             }
             t.committed_seq = batch.endSeq.value;
             t.prefix_digest = ev.advancePrefixDigest(t.prefix_digest, batch.digest.bytes);
@@ -226,18 +240,117 @@ pub const Journal = struct {
         t.* = full;
     }
 
-    fn resolveHistory(t: *core.Thread, full: *const core.Thread, call: core.Invocation, now_ms: u64) ![]const core.Effect {
+    const history = @import("history.zig");
+
+    // A script often reads a search hit immediately. Keep only a bounded set
+    // of small rendered records, scoped to the current host delivery.
+    const Cache = struct {
+        entries: [16]struct { id: usize, text: []const u8 } = undefined,
+        count: usize = 0,
+        arena: std.heap.ArenaAllocator,
+    };
+
+    const Scan = struct {
+        live: *const core.Thread,
+        cache: *Cache,
+        arena: Allocator,
+        action: core.Action,
+        search: ?history.Search = null,
+        target: usize,
+        seen: usize = 0,
+        result: ?core.Result = null,
+
+        fn visit(self: *Scan, j: *Journal, messages: []const core.Message) !void {
+            const map = self.live.history_ids;
+            var scratch = std.heap.ArenaAllocator.init(self.live.gpa);
+            defer scratch.deinit();
+            for (messages) |message| {
+                if (self.seen >= self.target) break;
+                self.seen += 1;
+                const id = map.boundary + self.seen;
+                if (self.search) |*search| {
+                    _ = scratch.reset(.retain_capacity);
+                    if (!try search.add(scratch.allocator(), id, message)) continue;
+                    if (self.cache.count == self.cache.entries.len or self.seen > map.cut) continue;
+                } else if (self.seen != self.target) continue;
+
+                var m = message;
+                if (m == .result) {
+                    for (self.live.shell_logs.items) |entry| {
+                        if (entry.message == self.seen and entry.expired_seq != 0) m.result.value.output_expired = true;
+                    }
+                }
+                if (self.search != null) {
+                    const text = history.render(scratch.allocator(), m, id) catch |err| switch (err) {
+                        error.RecordTooLarge => continue,
+                        else => return err,
+                    };
+                    if (text.len <= 4096) {
+                        self.cache.entries[self.cache.count] = .{ .id = id, .text = try self.cache.arena.allocator().dupe(u8, text) };
+                        self.cache.count += 1;
+                    }
+                } else if (std.mem.startsWith(u8, self.action.read.path, "blob://")) {
+                    if (!self.live.active_model.capabilities.image_input) return error.ImageInputUnsupported;
+                    if (self.action.read.offset != 1 or self.action.read.limit != 2000) return error.ImageRangeUnsupported;
+                    if (m != .result) return error.NotFound;
+                    const ref = m.result.value.image_ref orelse return error.NotFound;
+                    const bytes = try j.readBlobBytes(self.arena, ref.digest.bytes);
+                    const img = try @import("model.zig").Image.inspect(bytes) orelse return error.InvalidImage;
+                    if (img.width != ref.width or img.height != ref.height or img.format != ref.format) return error.InvalidImage;
+                    self.result = .{ .outcome = .ok, .image = img };
+                } else {
+                    const text = try history.render(scratch.allocator(), m, id);
+                    self.result = .{ .outcome = .ok, .text = try self.arena.dupe(u8, text) };
+                }
+            }
+        }
+    };
+
+    fn queryArchive(self: *Journal, t: *core.Thread, cache: *Cache, arena: Allocator, action: core.Action) !core.Result {
         const map = t.history_ids;
-        if (full.history.items.len < map.cut or t.history.items.len <= map.count or !std.mem.eql(u8, &full.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+        if (t.history.items.len <= map.count) return error.Corrupt;
+        const suffix = t.history.items[map.count .. t.history.items.len - 1];
+        var scan = Scan{ .live = t, .cache = cache, .arena = arena, .action = action, .target = map.cut };
+        defer if (scan.search) |*search| search.docs.deinit(t.gpa);
+        if (action == .external) {
+            const query = std.json.parseFromSliceLeaky(history.Query, arena, action.external.arguments, .{}) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return .{ .outcome = .failed, .text = @errorName(err) },
+            };
+            scan.search = try history.Search.init(arena, .{ .boundary = map.boundary }, map.cut + suffix.len, query.query, query.offset, query.limit);
+            // Growing the hit list in the request arena would retain every
+            // previous capacity alongside the snippets until the query ends.
+            scan.search.?.doc_allocator = t.gpa;
+            scan.target = @min(map.cut, scan.search.?.through);
+        } else {
+            const path = action.read.path;
+            const blob = std.mem.startsWith(u8, path, "blob://");
+            const id = try history.parseReference(path, if (blob) "blob://" else "history://");
+            if (!blob) for (cache.entries[0..cache.count]) |entry| {
+                if (entry.id == id) return .{ .outcome = .ok, .text = entry.text };
+            };
+            scan.target = id - map.boundary;
+        }
+        var reader = try core.Thread.initWithOptions(t.gpa, t.id, t.options);
+        defer reader.deinit();
+        try self.foldRange(&reader, 1, t.committed_seq, &scan);
+        if (!std.mem.eql(u8, &reader.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+        try scan.visit(self, reader.history.items);
+        if (scan.seen != scan.target) return error.Corrupt;
+        if (scan.search) |*search| {
+            scan.target = search.through;
+            try scan.visit(self, suffix);
+            return .{ .outcome = .ok, .text = try search.finish() };
+        }
+        return scan.result orelse error.NotFound;
+    }
+
+    fn resolveHistory(self: *Journal, t: *core.Thread, cache: *Cache, call: core.Invocation, now_ms: u64) ![]const core.Effect {
         var scratch = std.heap.ArenaAllocator.init(t.gpa);
         defer scratch.deinit();
-        const a = scratch.allocator();
-        // Include the live suffix up to (but excluding) the current call.
-        const suffix = t.history.items[map.count .. t.history.items.len - 1];
-        const view = try std.mem.concat(a, core.Message, &.{ full.history.items[0..map.cut], suffix });
-        const value = t.lookupView(a, call.action, full.history_ids, view) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => core.Result{ .outcome = .failed, .text = @errorName(err) },
+        const value = self.queryArchive(t, cache, scratch.allocator(), call.action) catch |err| switch (err) {
+            error.InvalidQuery, error.InvalidCursor, error.HistoryTooLarge, error.NotFound, error.ImageInputUnsupported, error.ImageRangeUnsupported, error.RecordTooLarge => core.Result{ .outcome = .failed, .text = @errorName(err) },
+            else => return err,
         };
         return t.step(.{ .now_ms = now_ms, .data = .{ .result = .{ .tool_result = .{ .ticket = call.ticket, .value = value } } } });
     }
@@ -250,28 +363,13 @@ pub const Journal = struct {
     }
 
     pub fn driveStorage(self: *Journal, t: *core.Thread, initial: []const core.Effect, now_ms: u64, fault: storage.Fault) ![]const core.Effect {
-        // A search and its follow-up reads can share one fold until the
-        // host boundary. Never retain an archive on the active Thread.
-        var archive: ?*core.Thread = null;
-        defer if (archive) |full| {
-            full.deinit();
-            t.gpa.destroy(full);
-        };
+        var cache = Cache{ .arena = std.heap.ArenaAllocator.init(t.gpa) };
+        defer cache.arena.deinit();
         var effects = initial;
         var active_fault = fault;
         while (effects.len > 0) {
             if (effects.len == 1 and effects[0] == .tool and t.needsArchive(effects[0].tool.action)) {
-                if (archive == null) {
-                    const full = try t.gpa.create(core.Thread);
-                    full.* = core.Thread.initWithOptions(t.gpa, t.id, t.options) catch |err| {
-                        t.gpa.destroy(full);
-                        return err;
-                    };
-                    archive = full;
-                }
-                const full = archive.?;
-                if (full.committed_seq < t.committed_seq) try self.foldRange(full, full.committed_seq + 1, t.committed_seq);
-                effects = try resolveHistory(t, full, effects[0].tool, now_ms);
+                effects = try self.resolveHistory(t, &cache, effects[0].tool, now_ms);
                 continue;
             }
             if (effects.len == 1 and effects[0] == .commit) {

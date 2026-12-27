@@ -29,13 +29,17 @@ pub fn internal(path: []const u8) bool {
 }
 
 fn reference(ids: Ids, messages: []const Message, uri: []const u8, prefix: []const u8) !usize {
+    const seq = try parseReference(uri, prefix);
+    try ids.validate(messages.len);
+    return ids.position(seq, messages.len);
+}
+
+pub fn parseReference(uri: []const u8, prefix: []const u8) !usize {
     if (!mem.startsWith(u8, uri, prefix) or uri.len > prefix.len + 20) return error.InvalidReference;
     const digits = uri[prefix.len..];
     if (digits.len == 0 or digits[0] == '0') return error.InvalidReference;
     for (digits) |c| if (!std.ascii.isDigit(c)) return error.InvalidReference;
-    const seq = std.fmt.parseInt(usize, digits, 10) catch return error.InvalidReference;
-    try ids.validate(messages.len);
-    return ids.position(seq, messages.len);
+    return std.fmt.parseInt(usize, digits, 10) catch error.InvalidReference;
 }
 
 /// Resolve through the active history. A digest or storage key alone grants
@@ -58,12 +62,16 @@ pub fn read(arena: Allocator, messages: []const Message, uri: []const u8) ![]con
 pub fn readWithIds(ids: Ids, arena: Allocator, messages: []const Message, uri: []const u8) ![]const u8 {
     const seq = try reference(ids, messages, uri, "history://");
     const message = messages[seq - 1];
+    return render(arena, message, ids.id(seq));
+}
+
+pub fn render(arena: Allocator, message: Message, id: usize) ![]const u8 {
     const bytes = try content(arena, message);
     if (bytes.len > 1024 * 1024) return error.RecordTooLarge;
     if (message == .result and (message.result.value.output_expired orelse false))
         return std.fmt.allocPrint(arena, "[Full output expired. Retained preview follows.]\n{s}", .{bytes});
-    if (message == .result and message.result.value.image != null)
-        return std.fmt.allocPrint(arena, "{s}\n[blob://{d}]", .{ bytes, ids.id(seq) });
+    if (message == .result and (message.result.value.image != null or message.result.value.image_ref != null))
+        return std.fmt.allocPrint(arena, "{s}\n[blob://{d}]", .{ bytes, id });
     return bytes;
 }
 
@@ -117,39 +125,64 @@ pub fn search(arena: Allocator, messages: []const Message, query: []const u8, of
 }
 
 pub fn searchWithIds(ids: Ids, arena: Allocator, messages: []const Message, query: []const u8, offset: u64, limit: usize) ![]const u8 {
-    try ids.validate(messages.len);
-    if (limit == 0 or limit > 100 or query.len > 512 or !std.unicode.utf8ValidateSlice(query)) return error.InvalidQuery;
-    const tag = std.hash.Wyhash.hash(0, query) & 0x1ffff;
-    const through: usize = if (offset == 0) messages.len else @intCast((offset >> bits) & mask);
-    const start: usize = @intCast(offset & mask);
-    if (through > mask) return error.HistoryTooLarge;
-    if (through > messages.len or (offset != 0 and (offset >> (2 * bits) != tag or start == 0))) return error.InvalidCursor;
-    var terms: [max_terms][]const u8 = undefined;
-    var count: usize = 0;
-    var words = Words{ .rest = query };
-    outer: while (words.next()) |word| {
-        for (terms[0..count]) |term| if (std.ascii.eqlIgnoreCase(term, word)) continue :outer;
-        if (count == max_terms) return error.InvalidQuery;
-        terms[count] = word;
-        count += 1;
+    var searcher = try Search.init(arena, ids, messages.len, query, offset, limit);
+    for (messages[0..searcher.through], 1..) |m, seq| _ = try searcher.add(arena, ids.id(seq), m);
+    return searcher.finish();
+}
+
+pub const Query = struct { query: []const u8, offset: u64 = 0, limit: usize = 10 };
+
+/// Retain scoring statistics and owned snippets only. The input message and
+/// serialization scratch can be released immediately after add returns.
+pub const Search = struct {
+    arena: Allocator,
+    ids: Ids,
+    through: usize,
+    start: usize,
+    limit: usize,
+    tag: u64,
+    terms: [max_terms][]const u8,
+    count: usize,
+    docs: std.ArrayList(Doc) = .empty,
+    doc_allocator: Allocator,
+    df: [max_terms]usize = @splat(0),
+    total: usize = 0,
+    remaining: usize = 32 * 1024 * 1024,
+
+    pub fn init(arena: Allocator, ids: Ids, len: usize, query: []const u8, offset: u64, limit: usize) !Search {
+        try ids.validate(len);
+        if (limit == 0 or limit > 100 or query.len > 512 or !std.unicode.utf8ValidateSlice(query)) return error.InvalidQuery;
+        const tag = std.hash.Wyhash.hash(0, query) & 0x1ffff;
+        const through: usize = if (offset == 0) len else @intCast((offset >> bits) & mask);
+        const start: usize = @intCast(offset & mask);
+        if (through > mask) return error.HistoryTooLarge;
+        if (through > len or (offset != 0 and (offset >> (2 * bits) != tag or start == 0))) return error.InvalidCursor;
+        var terms: [max_terms][]const u8 = undefined;
+        var count: usize = 0;
+        var words = Words{ .rest = query };
+        outer: while (words.next()) |word| {
+            for (terms[0..count]) |term| if (std.ascii.eqlIgnoreCase(term, word)) continue :outer;
+            if (count == max_terms) return error.InvalidQuery;
+            terms[count] = word;
+            count += 1;
+        }
+        if (count == 0) return error.InvalidQuery;
+
+        return .{ .arena = arena, .doc_allocator = arena, .ids = ids, .through = through, .start = start, .limit = limit, .tag = tag, .terms = terms, .count = count };
     }
-    if (count == 0) return error.InvalidQuery;
-    var docs: std.ArrayList(Doc) = .empty;
-    var df: [max_terms]usize = @splat(0);
-    var total: usize = 0;
-    var remaining: usize = 32 * 1024 * 1024;
-    for (messages[0..through], 1..) |m, seq| {
-        const text = try content(arena, m);
-        if (text.len > remaining) return error.HistoryTooLarge;
-        remaining -= text.len;
-        if (!std.unicode.utf8ValidateSlice(text)) continue;
-        var doc = Doc{ .seq = ids.id(seq) };
-        words = .{ .rest = text };
+
+    pub fn add(self: *Search, scratch: Allocator, seq: usize, m: Message) !bool {
+        const text = try content(scratch, m);
+        if (text.len > self.remaining) return error.HistoryTooLarge;
+        self.remaining -= text.len;
+        if (!std.unicode.utf8ValidateSlice(text)) return false;
+        var doc = Doc{ .seq = seq };
+        var words = Words{ .rest = text };
         while (words.next()) |word| {
             doc.len += 1;
-            for (terms[0..count], 0..) |term, i| {
+            for (self.terms[0..self.count], 0..) |term, i| {
                 if (!std.ascii.eqlIgnoreCase(term, word)) continue;
-                if (doc.freq[i] == 0) df[i] += 1;
+                if (doc.freq[i] == 0) self.df[i] += 1;
                 doc.freq[i] += 1;
                 if (doc.snippet.len == 0) {
                     var lo = (text.len - words.rest.len - word.len) -| 64;
@@ -161,30 +194,40 @@ pub fn searchWithIds(ids: Ids, arena: Allocator, messages: []const Message, quer
                 break;
             }
         }
-        total += doc.len;
-        if (doc.snippet.len != 0) try docs.append(arena, doc);
+        self.total += doc.len;
+        if (doc.snippet.len == 0) return false;
+        doc.snippet = try self.arena.dupe(u8, doc.snippet);
+        try self.docs.append(self.doc_allocator, doc);
+        return true;
     }
-    if (offset != 0 and start >= docs.items.len) return error.InvalidCursor;
-    for (docs.items) |*doc| {
-        const norm = 1.2 * (0.25 + 0.75 * number(doc.len) * number(through) / number(total));
-        for (doc.freq[0..count], df[0..count]) |freq, n| {
-            if (freq == 0) continue;
-            const idf = @log((number(through) + 1) / (number(n) + 0.5));
-            doc.score += idf * number(freq) * 2.2 / (number(freq) + norm);
+
+    pub fn finish(self: *Search) ![]const u8 {
+        const arena = self.arena;
+        const through = self.through;
+        const start = self.start;
+        const docs = self.docs.items;
+        if (start != 0 and start >= docs.len) return error.InvalidCursor;
+        for (docs) |*doc| {
+            const norm = 1.2 * (0.25 + 0.75 * number(doc.len) * number(through) / number(self.total));
+            for (doc.freq[0..self.count], self.df[0..self.count]) |freq, n| {
+                if (freq == 0) continue;
+                const idf = @log((number(through) + 1) / (number(n) + 0.5));
+                doc.score += idf * number(freq) * 2.2 / (number(freq) + norm);
+            }
         }
+        mem.sort(Doc, docs, {}, Doc.better);
+        const end = @min(start + self.limit, docs.len);
+        const hits = try arena.alloc(Hit, end - start);
+        for (hits, docs[start..end]) |*hit, doc| hit.* = .{
+            .seq = doc.seq,
+            .score = doc.score,
+            .snippet = doc.snippet,
+            .uri = try std.fmt.allocPrint(arena, "history://{d}", .{doc.seq}),
+        };
+        const next: ?u64 = if (end == docs.len) null else (self.tag << (2 * bits)) | (@as(u64, through) << bits) | end;
+        return std.json.Stringify.valueAlloc(arena, .{ .items = hits, .next_offset = next, .through = self.ids.upper(through) }, .{});
     }
-    mem.sort(Doc, docs.items, {}, Doc.better);
-    const end = @min(start + limit, docs.items.len);
-    const hits = try arena.alloc(Hit, end - start);
-    for (hits, docs.items[start..end]) |*hit, doc| hit.* = .{
-        .seq = doc.seq,
-        .score = doc.score,
-        .snippet = doc.snippet,
-        .uri = try std.fmt.allocPrint(arena, "history://{d}", .{doc.seq}),
-    };
-    const next: ?u64 = if (end == docs.items.len) null else (tag << (2 * bits)) | (@as(u64, through) << bits) | end;
-    return std.json.Stringify.valueAlloc(arena, .{ .items = hits, .next_offset = next, .through = ids.upper(through) }, .{});
-}
+};
 
 test "BM25 ranks repeated matches and pins pages across appends" {
     var scratch = std.heap.ArenaAllocator.init(testing.allocator);

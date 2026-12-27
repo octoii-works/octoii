@@ -394,12 +394,7 @@ pub const Thread = struct {
         for (self.staged.items) |*s| s.arena.deinit();
         self.staged.deinit(self.gpa);
         if (self.actual) |value| self.freeResult(value);
-        for (self.receipts.items) |r| self.gpa.free(r.input.text);
-        for (self.history.items) |m| switch (m) {
-            .result => |r| self.freeResult(r.value),
-            else => {},
-        };
-        for (self.batches.items) |batch| batch.deinit();
+        self.releaseMessages();
         self.batches.deinit(self.gpa);
         self.history.deinit(self.gpa);
         self.locations.deinit(self.gpa);
@@ -411,6 +406,27 @@ pub const Thread = struct {
         self.blob_store.deinit(self.gpa);
         self.model_arena.deinit();
         self.effect_arena.deinit();
+    }
+
+    fn releaseMessages(self: *Thread) void {
+        for (self.receipts.items) |r| self.gpa.free(r.input.text);
+        for (self.history.items) |m| if (m == .result) self.freeResult(m.result.value);
+        for (self.batches.items) |batch| batch.deinit();
+    }
+
+    /// Only for the journal's throwaway reader after a turn_finished event.
+    pub fn discardScannedTurn(self: *Thread) void {
+        std.debug.assert(self.phase == .idle);
+        self.releaseMessages();
+        self.batches.clearRetainingCapacity();
+        self.history.clearRetainingCapacity();
+        self.locations.clearRetainingCapacity();
+        self.receipts.clearRetainingCapacity();
+        self.inherited.clearRetainingCapacity();
+        self.shell_logs.clearRetainingCapacity();
+        self.attempts.clearRetainingCapacity();
+        self.consumed = 0;
+        self.context_state = .{};
     }
 
     fn dropMachine(self: *Thread) void {
@@ -3035,10 +3051,7 @@ pub const Thread = struct {
         if (action == .external) return true;
         const path = action.read.path;
         const prefix: []const u8 = if (std.mem.startsWith(u8, path, "blob://")) "blob://" else "history://";
-        const digits = path[prefix.len..];
-        if (digits.len == 0 or digits[0] == '0' or digits.len > 20) return false;
-        for (digits) |digit| if (!std.ascii.isDigit(digit)) return false;
-        const ref = std.fmt.parseInt(usize, digits, 10) catch return false;
+        const ref = history_mod.parseReference(path, prefix) catch return false;
         if (ref <= map.boundary or ref - map.boundary > map.cut) return false;
         _ = map.local(ref - map.boundary) catch return true;
         return false;
@@ -3046,10 +3059,7 @@ pub const Thread = struct {
 
     fn lookupHistory(self: *Thread, arena: Allocator, action: Action) !Result {
         const messages = if (self.history.items.len > 0) self.history.items[0 .. self.history.items.len - 1] else &.{};
-        return self.lookupView(arena, action, self.history_ids, messages);
-    }
-
-    pub fn lookupView(self: *const Thread, arena: Allocator, action: Action, map: ev.HistoryIds, messages: []const Message) !Result {
+        const map = self.history_ids;
         if (action == .read) {
             const r = action.read;
             if (std.mem.startsWith(u8, r.path, "blob://")) {
@@ -3059,7 +3069,7 @@ pub const Thread = struct {
             }
             return .{ .outcome = .ok, .text = try history_mod.readWithIds(map, arena, messages, r.path) };
         }
-        const query = try std.json.parseFromSliceLeaky(struct { query: []const u8, offset: u64 = 0, limit: usize = 10 }, arena, action.external.arguments, .{});
+        const query = try std.json.parseFromSliceLeaky(history_mod.Query, arena, action.external.arguments, .{});
         return .{ .outcome = .ok, .text = try history_mod.searchWithIds(map, arena, messages, query.query, query.offset, query.limit) };
     }
 

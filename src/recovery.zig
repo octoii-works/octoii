@@ -421,3 +421,35 @@ test "a dense checkpoint can be decoded and re-encoded under allocation failure"
     defer gpa.free(bytes);
     try testing.checkAllAllocationFailures(gpa, restoreCacheUnderPressure, .{bytes});
 }
+
+test "archived images retain text links and load only on blob reads" {
+    const opts: core.Options = .{ .durable = true };
+    var j = Journal.init(id);
+    defer j.deinit(gpa);
+    const bytes = @embedFile("codec/fixtures/red.png");
+    {
+        var t = try core.Thread.initWithOptions(gpa, id, opts);
+        defer t.deinit();
+        const call = (try script(&j, &t, "image((await tools.read({path:'p'})).structuredContent)"))[0].tool;
+        var delivery = toolResult(call.ticket, "");
+        delivery.data.result.tool_result.value.image = (try @import("model.zig").Image.inspect(bytes)).?;
+        const req = (try j.step(&t, delivery, .none))[0].model;
+        _ = try j.step(&t, .{ .now_ms = 6, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .text = "done" } } } } }, .none);
+        try completeTurn(&j, &t, 2, "recent");
+        try j.commitCompaction(&t, 8, 4, &.{}, "summary", .{}, 1);
+        const window = try t.windowCheckpoint(gpa);
+        defer gpa.free(window);
+        try j.store.saveCheckpoint(gpa, window);
+    }
+    var w = try j.restoreWindow(gpa, opts);
+    defer w.deinit();
+    try testing.expectEqual(2, w.history.items.len);
+    try runWindowScript(&j, &w, 3, "return (await tools.read({path:'history://3'})).structuredContent.text.includes('blob://3')", "true");
+    try testing.expectEqual(0, w.blob_store.blobs.count());
+    const req = (try j.step(&w, .{ .now_ms = 40, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(4), .text = "read image" } } } }, .none))[1].model;
+    const args = try std.json.Stringify.valueAlloc(gpa, .{ .code = "image((await tools.read({path:'blob://3'})).structuredContent)" }, .{});
+    defer gpa.free(args);
+    const next = try j.step(&w, .{ .now_ms = 41, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
+    const msgs = next[0].model.messages;
+    try testing.expectEqualSlices(u8, bytes, msgs[msgs.len - 1].result.value.image.?.data);
+}

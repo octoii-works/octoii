@@ -58,4 +58,18 @@ test "reopen a committed window after 100000 events" {
     try t.expect(disk.segments.items.len > 2);
     try t.expectEqual(1, disk.history_reads.segments);
     std.debug.print("segments={d} read={d} bytes={d} checkpoint={d}\n", .{ disk.segments.items.len, disk.history_reads.segments, disk.history_reads.bytes, cache.size });
+
+    const req = (try j.step(&restored, .{ .now_ms = 2, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(25001), .text = "search" } } } }, .none))[1].model;
+    const code =
+        \\const first=(await tools.history.search("input",0,1)).structuredContent;
+        \\const second=(await tools.history.search("input",first.next_offset,1)).structuredContent;
+        \\const hit=second.items[0];
+        \\return [first.items[0].seq,hit.seq,first.through===second.through,(await tools.read({path:hit.uri})).structuredContent.text]
+    ;
+    const args = try std.json.Stringify.valueAlloc(gpa, .{ .code = code }, .{});
+    defer gpa.free(args);
+    const next = try j.step(&restored, .{ .now_ms = 3, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
+    const messages = next[0].model.messages;
+    try t.expectEqualStrings("[1,3,true,\"input\"]", messages[messages.len - 1].result.value.text);
+    try t.expectEqual(13, restored.history.items.len);
 }
