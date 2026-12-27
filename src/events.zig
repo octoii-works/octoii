@@ -431,12 +431,7 @@ pub const EventData = union(enum) {
     cancel_requested: struct {
         turn: TurnId,
     },
-    turn_finished: struct {
-        turn: TurnId,
-        outcome: Outcome,
-        text: []const u8 = "",
-        unprocessed: []const InputId = &.{},
-    },
+    turn_finished: TurnFinished,
     forked: struct {
         source_thread: ThreadId,
         turn: TurnId = TurnId.fromU64(0),
@@ -453,6 +448,13 @@ pub const EventData = union(enum) {
         reference: [16]u8,
         digest: HexDigest,
     },
+};
+
+pub const TurnFinished = struct {
+    turn: TurnId,
+    outcome: Outcome,
+    text: []const u8 = "",
+    unprocessed: []const InputId = &.{},
 };
 
 pub const PersistedEvent = struct {
@@ -473,7 +475,7 @@ pub const PublicEvent = union(enum) {
     usage: struct { ticket: Ticket, usage: model.Usage },
     configured: struct { revision: u64 },
     compacted: struct { through_seq: usize },
-    turn_finished: struct { turn: TurnId, outcome: Outcome, text: []const u8 = "", unprocessed: []const InputId = &.{} },
+    turn_finished: TurnFinished,
 };
 
 pub const BlobEntry = struct {

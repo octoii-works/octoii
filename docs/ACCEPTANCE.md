@@ -6,7 +6,7 @@ This record tracks the seven [approved RFCs](rfcs/0000-architecture.md). Numbers
 
 The current [JSONL storage audit](STORAGE-AUDIT.md) covers the authoritative log, incremental host protocol, cache validation, fork provenance and limits. The [application interface](../src/api.zig) tests input acceptance, steering, cancellation, fork and restore. The [model audit](MODEL-AUDIT.md) includes historical paid measurements from the previous storage format. These do not establish live-provider acceptance for this revision.
 
-Debug and ReleaseSafe each passed 173 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 173 tests. WASI passed 144 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
+Debug and ReleaseSafe each passed 176 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 176 tests. WASI passed 147 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
 
 ## Cross-module behavior
 
@@ -23,9 +23,9 @@ Debug and ReleaseSafe each passed 173 tests on macOS arm64. The [Linux ARM64](LI
 
 | RFC and rows | Executable evidence | Scope |
 | --- | --- | --- |
-| 0001, 1–4 | [Memory](../src/memory.zig), [terminal](../probes/terminal.py), [shared host driver](../probes/embed.mjs) | Deterministic turn IDs, steering, late packets and hook revocation. The terminal fixture flushes response.completed, withholds EOF, queues a final input and verifies one follow-up request with one copy of the input. |
+| 0001, 1–4 | [Memory](../src/memory.zig), [terminal](../probes/terminal.py), [shared host driver](../probes/embed.mjs) | Deterministic turn IDs, steering, late packets, partial parallel cancellation and hook revocation. The terminal fixture flushes response.completed, withholds EOF, queues a final input and verifies one follow-up request with one copy of the input. |
 | 0001, 5–7 | [Journal](../src/journal.zig), [compaction](../src/compaction.zig), [retry](../probes/retry.py) | Receipt identity, uncertain publication, blocked input, compaction steering and frozen retries. |
-| 0001, 8–10 | [Recovery](../src/recovery.zig), [embedding](../src/embedding.zig), [memory](../src/memory.zig), [Code Mode](../src/codemode.zig) | Reverse completion, mutation reconciliation, output serialization failure and borrowed output. See [failure coverage](STORAGE-AUDIT.md#failure-coverage) for limits. |
+| 0001, 8–10 | [Recovery](../src/recovery.zig), [embedding](../src/embedding.zig), [memory](../src/memory.zig), [Code Mode](../src/codemode.zig) | Reverse completion, cancellation before and after checkpoint restoration, mutation reconciliation, output serialization failure and borrowed output. See [failure coverage](STORAGE-AUDIT.md#failure-coverage) for limits. |
 | 0002, 1–5 | [Stream](../src/stream.zig), [HTTP fixture](../probes/stream.py) | Bytewise UTF-8, mixed blocks, missing IDs, malformed and incomplete attempts. |
 | 0002, tool dispatch boundary | [Provider correction](../probes/provider.py), [shared driver](../probes/embed.mjs), [memory](../src/memory.zig) | A complete but schema-invalid call yields an error under its own ID. Valid siblings proceed. An invalid JSON fragment still invalidates the response. The provider probes inspect both outbound protocols before correcting the call. |
 | 0002, 6–9 | [Retry](../probes/retry.py), [projection](../probes/projection.py), [journal](../src/journal.zig) | Duplicate and stale responses, durable calls, model-specific data and request identity. [Active switching](../probes/model_switch.py) checks retry bytes, restart on each side of activation and refusal of mismatched endpoints. |

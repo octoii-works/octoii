@@ -702,3 +702,43 @@ test "a direct history read passes its local result through both hooks" {
     const next = firstModel(try t.step(.{ .now_ms = 20, .data = .{ .result = .{ .transformed = .{ .ticket = after.call.ticket, .text = "redacted" } } } }));
     try testing.expectEqualStrings("redacted", next.messages[2].result.value.text);
 }
+
+test "parallel cancellation retains completed siblings and rejects late results" {
+    var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(1));
+    defer t.deinit();
+    const req = firstModel(try t.prompt(0, input));
+    const batch = try deliver(&t, 1, req.ticket, &.{ read, read, .completed });
+    const first = batch[0].tool.ticket;
+    const second = batch[1].tool.ticket;
+    _ = try t.step(.{ .now_ms = 2, .data = .{ .result = .{ .tool_result = .{ .ticket = second, .value = .{ .outcome = .ok, .text = "done" } } } } });
+    _ = try t.prompt(3, .{ .id = core.InputId.fromU64(2), .text = "pending" });
+    const out = try t.cancel(4, core.TurnId.fromU64(1));
+    try testing.expectEqual(2, out.len);
+    try testing.expectEqual(first, out[0].cancel);
+    const finished = firstFinished(out);
+    try testing.expectEqual(.cancelled, finished.outcome);
+    try testing.expectEqualSlices(core.InputId, &.{core.InputId.fromU64(2)}, finished.unprocessed);
+    try testing.expectEqual(.cancelled, t.history.items[2].result.value.outcome);
+    try testing.expectEqualStrings("done", t.history.items[4].result.value.text);
+    try testing.expect(t.locations.items[4].seq.value < t.locations.items[2].seq.value);
+    const late = try t.step(.{ .now_ms = 5, .data = .{ .result = .{ .tool_result = .{ .ticket = first, .value = .{ .outcome = .ok } } } } });
+    try testing.expectEqual(0, late.len);
+    try testing.expectEqual(.idle, t.status());
+}
+
+test "revoking the last parallel hooks continues the model request exactly once" {
+    var t = try core.Thread.initWithOptions(testing.allocator, core.ThreadId.fromU128(1), .{ .before_tool_call = .all });
+    defer t.deinit();
+    const req = firstModel(try t.prompt(0, input));
+    const batch = try deliver(&t, 1, req.ticket, &.{ read, read, .completed });
+    const first = batch[0].hook.call.ticket;
+    const second = batch[1].hook.call.ticket;
+    const out = try t.configure(2, .{ .tools = .{ .read = false } });
+    try testing.expectEqual(4, out.len);
+    try testing.expectEqual(first, out[0].cancel);
+    try testing.expectEqual(second, out[1].cancel);
+    const next = firstModel(out);
+    try testing.expectEqual(.disabled, next.messages[2].result.value.rejection.?);
+    try testing.expectEqual(.disabled, next.messages[4].result.value.rejection.?);
+    try testing.expectEqual(0, (try resolveHook(&t, second, .proceed)).len);
+}

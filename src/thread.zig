@@ -316,7 +316,6 @@ pub const Thread = struct {
     operation: u64 = 0,
     phase: Phase = .idle,
     now_ms: u64 = 0,
-    dispatched_mutation: bool = false,
     expected_file_digest: ?Digest = null,
 
     // Context & History
@@ -597,7 +596,6 @@ pub const Thread = struct {
                     self.retry.tools = req.tools;
                     self.retry.due_ms = null;
                     self.retry.fingerprint = null;
-                    self.dispatched_mutation = false;
                     self.expected_file_digest = null;
                 }
             },
@@ -702,8 +700,9 @@ pub const Thread = struct {
                     self.attempt = h.attempt;
                     self.phase = if (h.stage == .before) .hook else .after;
                     if (h.stage == .after) {
+                        const replacement = if (h.actual) |v| try owned.copyStoredResult(self, v) else return error.Corrupt;
                         if (self.actual) |old| self.freeResult(old);
-                        self.actual = if (h.actual) |v| try owned.copyStoredResult(self, v) else null;
+                        self.actual = replacement;
                     }
                 }
             },
@@ -740,87 +739,10 @@ pub const Thread = struct {
                     }
                     self.attempt = ti.attempt;
                     self.phase = .tool;
-                    self.dispatched_mutation = ti.action.mayMutate();
                     self.expected_file_digest = if (ti.expected_digest) |d| d.bytes else null;
                 }
             },
-            .tool_finished => |tf| {
-                if (self.actual) |old| {
-                    self.freeResult(old);
-                    self.actual = null;
-                }
-                self.dispatched_mutation = false;
-                self.expected_file_digest = null;
-                if (tf.shell_log) |log_rec| {
-                    try self.shell_logs.append(self.gpa, log_rec);
-                }
-                if (tf.slot_index) |si| {
-                    if (si >= self.parallel.len) return error.Corrupt;
-                    const slot = &self.parallel[si];
-                    if (self.script) |script| {
-                        try script.deliver(self.batchArena(), slot.pending.?, tf.result, tf.display_text);
-                        slot.result = null;
-                    } else {
-                        var saved = try owned.copySlotResult(self, self.batchArena(), tf.result);
-                        if (tf.display_text) |txt| saved.text = try self.batchArena().dupe(u8, txt);
-                        slot.result = saved;
-                    }
-                    slot.stage = .done;
-                    slot.result_seq = event.seq;
-                    const all_done = for (self.parallel) |s| {
-                        if (s.stage != .done) break false;
-                    } else true;
-                    if (all_done) {
-                        if (self.script == null) {
-                            try self.history.ensureUnusedCapacity(self.gpa, self.parallel.len * 2);
-                            for (self.parallel, 0..) |s, idx| {
-                                const res = try owned.copyStoredResult(self, s.result orelse Result{ .outcome = .cancelled });
-                                self.history.appendAssumeCapacity(.{ .call = .{
-                                    .id = s.ticket.operation,
-                                    .action = s.action,
-                                    .origin = if (idx < self.origins.len) self.origins[idx] else null,
-                                } });
-                                self.history.appendAssumeCapacity(.{ .result = .{
-                                    .id = s.ticket.operation,
-                                    .value = res,
-                                    .batch_end = idx + 1 == self.parallel.len,
-                                } });
-                            }
-                        }
-                        self.parallel = &.{};
-                    }
-                } else if (tf.parent != null) {
-                    if (self.script) |script| {
-                        if (script.pending != null) {
-                            try script.settle(self.batchArena(), tf.result, tf.display_text);
-                        }
-                    }
-                } else {
-                    self.operation = @max(self.operation, tf.operation.toU64());
-                    if (self.history.items.len == 0 or self.history.getLast() != .call or self.history.getLast().call.id != tf.operation) {
-                        if (self.next < self.actions.len) {
-                            const act = self.actions[self.next];
-                            self.next += 1;
-                            try self.history.append(self.gpa, .{ .call = .{
-                                .id = tf.operation,
-                                .action = act,
-                                .origin = if (self.origins.len >= self.next) self.origins[self.next - 1] else null,
-                            } });
-                        }
-                    }
-                    var display = tf.result;
-                    if (tf.display_text) |txt| display.text = txt;
-                    const saved_result = try owned.copyStoredResult(self, display);
-                    errdefer self.freeResult(saved_result);
-                    try self.history.append(self.gpa, .{ .result = .{
-                        .id = tf.operation,
-                        .value = saved_result,
-                        .batch_end = tf.batch_end,
-                    } });
-                    self.script = null;
-                    if (self.phase == .hook or self.phase == .after) self.phase = .tool;
-                }
-            },
+            .tool_finished => |tf| try self.applyToolFinished(event.seq, tf),
             .script_checkpoint => |sc| {
                 self.operation = @max(self.operation, sc.parent.operation.toU64());
                 for (sc.slots) |sl| self.operation = @max(self.operation, sl.ticket.operation.toU64());
@@ -873,7 +795,7 @@ pub const Thread = struct {
             },
             .cancel_requested => {
                 self.cancelling = true;
-                if ((self.phase == .tool or self.phase == .uncertain) and self.dispatched_mutation) {
+                if (self.awaitingMutation()) {
                     self.phase = .resolving_mutation;
                 }
             },
@@ -890,7 +812,6 @@ pub const Thread = struct {
                 self.origins = &.{};
                 self.next = 0;
                 self.cancelling = false;
-                self.dispatched_mutation = false;
                 self.expected_file_digest = null;
                 self.retry.due_ms = null;
                 self.queued_ids.clearRetainingCapacity();
@@ -960,6 +881,68 @@ pub const Thread = struct {
             self.locations.appendAssumeCapacity(.{ .seq = .{ .value = origin }, .turn = turn });
         }
         self.applied_seq = expected;
+    }
+
+    const ToolFinished = @FieldType(EventData, "tool_finished");
+
+    fn applyToolFinished(self: *Thread, seq: DecimalU64, tf: ToolFinished) !void {
+        if (self.actual) |old| self.freeResult(old);
+        self.actual = null;
+        self.expected_file_digest = null;
+        if (tf.shell_log) |log| try self.shell_logs.append(self.gpa, log);
+        if (tf.slot_index) |index| return self.applySlotFinished(index, seq, tf);
+        if (tf.parent != null) {
+            // Replayable child reads can precede the first durable script checkpoint.
+            const script = self.script orelse return;
+            if (script.pending != null) try script.settle(self.batchArena(), tf.result, tf.display_text);
+            return;
+        }
+
+        self.operation = @max(self.operation, tf.operation.toU64());
+        // Cancelled calls can finish without ever having an intent.
+        if (self.next < self.actions.len) try self.ensureCallInHistory(tf.operation, self.actions[self.next]);
+        var display = tf.result;
+        if (tf.display_text) |text| display.text = text;
+        try self.appendResult(tf.operation, display, tf.batch_end);
+        self.script = null;
+        if (self.phase == .hook or self.phase == .after) self.phase = .tool;
+    }
+
+    fn appendResult(self: *Thread, op: OperationId, value: Result, last: bool) !void {
+        try self.history.ensureUnusedCapacity(self.gpa, 1);
+        const saved = try owned.copyStoredResult(self, value);
+        self.history.appendAssumeCapacity(.{ .result = .{ .id = op, .value = saved, .batch_end = last } });
+    }
+
+    fn applySlotFinished(self: *Thread, index: usize, seq: DecimalU64, tf: ToolFinished) !void {
+        if (index >= self.parallel.len) return error.Corrupt;
+        const slot = &self.parallel[index];
+        if (slot.stage == .done or slot.ticket.operation != tf.operation) return error.Corrupt;
+        if (self.script) |script| {
+            try script.deliver(self.batchArena(), slot.pending orelse return error.Corrupt, tf.result, tf.display_text);
+            slot.result = null;
+        } else {
+            var display = tf.result;
+            if (tf.display_text) |text| display.text = text;
+            slot.result = try owned.copySlotResult(self, self.batchArena(), display);
+        }
+        slot.stage = .done;
+        slot.result_seq = seq;
+        for (self.parallel) |s| if (s.stage != .done) return;
+
+        // Scripts observe completion order. Direct calls enter history in declaration order.
+        if (self.script == null) {
+            try self.history.ensureUnusedCapacity(self.gpa, self.parallel.len * 2);
+            for (self.parallel, 0..) |s, i| {
+                self.history.appendAssumeCapacity(.{ .call = .{
+                    .id = s.ticket.operation,
+                    .action = s.action,
+                    .origin = if (i < self.origins.len) self.origins[i] else null,
+                } });
+                try self.appendResult(s.ticket.operation, s.result orelse return error.Corrupt, i + 1 == self.parallel.len);
+            }
+        }
+        self.parallel = &.{};
     }
 
     fn ensureCallInHistory(self: *Thread, op: OperationId, action: Action) !void {
@@ -1411,75 +1394,37 @@ pub const Thread = struct {
                 }
                 const eff_model = patch.model orelse self.active_model;
                 if (!eff_model.capabilities.tools) next_tools = ToolSet.none;
-                const deferred = self.phase != .idle;
-
-                var ev_list: std.ArrayList(PersistedEvent) = .empty;
                 var scratch = std.heap.ArenaAllocator.init(self.gpa);
                 defer scratch.deinit();
-                const sa = scratch.allocator();
-                var seq = self.applied_seq + 1;
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .configured = .{
-                        .revision = next_rev,
-                        .tools = next_tools,
-                        .model = patch.model,
-                        .deferred = deferred,
-                    } },
-                });
-                seq += 1;
+                var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
+                try batch.append(.{ .configured = .{
+                    .revision = next_rev,
+                    .tools = next_tools,
+                    .model = patch.model,
+                    .deferred = self.phase != .idle,
+                } });
 
-                var pub_list: std.ArrayList(PublicEvent) = .empty;
-                try pub_list.append(sa, .{ .configured = .{ .revision = next_rev } });
-
-                // If a tool currently suspended at a before-hook was disabled, invalidate it immediately!
-                var cancelled_tickets: std.ArrayList(Ticket) = .empty;
-                if (self.phase == .hook and (!next_tools.contains(self.currentAction()) or (self.script != null and !next_tools.execute))) {
-                    try cancelled_tickets.append(sa, self.ticket());
-                    const res: Result = .{ .outcome = .failed, .rejection = .disabled };
-                    try ev_list.append(sa, .{
-                        .seq = .{ .value = seq },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .tool_finished = .{
-                            .operation = self.ticket().operation,
-                            .attempt = self.ticket().attempt,
-                            .parent = if (self.script) |s| s.parent.operation else null,
-                            .result = res,
-                            .batch_end = self.script == null and self.next == self.actions.len,
-                        } },
-                    });
-                    seq += 1;
-                    if (self.script == null and self.next == self.actions.len) {
-                        var request = try self.continuation(sa, seq);
-                        request.data.request_prepared.config_revision = next_rev;
-                        request.data.request_prepared.tools = next_tools;
-                        try ev_list.append(sa, request);
-                        seq += 1;
-                    }
+                // Revoke only before-hooks that no longer have an enabled tool.
+                const disabled_script = self.script != null and !next_tools.execute;
+                var waiting = false;
+                if (self.phase == .hook and (disabled_script or !next_tools.contains(self.currentAction()))) {
+                    try batch.revoke(self.ticket(), null);
                 } else if (self.phase == .parallel) {
-                    for (self.parallel, 0..) |slot, si| {
-                        if (slot.stage != .hook) continue;
-                        if (next_tools.contains(slot.action) and (self.script == null or next_tools.execute)) continue;
-                        try cancelled_tickets.append(sa, slot.ticket);
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .tool_finished = .{
-                                .operation = slot.ticket.operation,
-                                .attempt = slot.ticket.attempt,
-                                .parent = if (self.script) |s| s.parent.operation else null,
-                                .result = .{ .outcome = .failed, .rejection = .disabled },
-                                .slot_index = @intCast(si),
-                            } },
-                        });
-                        seq += 1;
+                    for (self.parallel, 0..) |slot, i| {
+                        if (slot.stage == .done) continue;
+                        if (slot.stage == .hook and (disabled_script or !next_tools.contains(slot.action))) {
+                            try batch.revoke(slot.ticket, @intCast(i));
+                        } else waiting = true;
                     }
                 }
-
-                // Commit configuration + any hook invalidations; emit cancel effects for invalidated hooks.
-                const effects = try self.commitEventsWithCancels(ev_list.items, pub_list.items, cancelled_tickets.items);
-                return effects;
+                if (batch.cancels.items.len != 0 and !waiting and self.script == null and self.next == self.actions.len) {
+                    var request = try self.continuation(batch.arena, try std.math.add(u64, self.applied_seq, batch.events.items.len + 1));
+                    request.data.request_prepared.config_revision = next_rev;
+                    request.data.request_prepared.tools = next_tools;
+                    request.data.request_prepared.model = patch.model orelse self.next_model orelse self.active_model;
+                    try batch.events.append(batch.arena, request);
+                }
+                return self.commitEventsWithCancels(batch.events.items, &.{.{ .configured = .{ .revision = next_rev } }}, batch.cancels.items);
             },
             .compact => {
                 if (self.phase != .idle) {
@@ -1487,127 +1432,7 @@ pub const Thread = struct {
                 }
                 return &.{};
             },
-            .cancel => |turn_id| {
-                if (self.phase == .idle or self.cancelling or self.phase == .resolving_mutation or turn_id.toU64() != self.turn)
-                    return &.{};
-                var scratch = std.heap.ArenaAllocator.init(self.gpa);
-                defer scratch.deinit();
-                const sa = scratch.allocator();
-                var ev_list: std.ArrayList(PersistedEvent) = .empty;
-                var cancels: std.ArrayList(Ticket) = .empty;
-                var seq = self.applied_seq + 1;
-
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .cancel_requested = .{ .turn = turn_id } },
-                });
-                seq += 1;
-
-                if (self.phase == .parallel) {
-                    for (self.parallel, 0..) |slot, si| {
-                        if (slot.stage == .done) continue;
-                        try cancels.append(sa, slot.ticket);
-                        const val: Result = if (slot.stage == .after) cancelledDisplay(slot.result.?) else .{ .outcome = .cancelled };
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .tool_finished = .{
-                                .operation = slot.ticket.operation,
-                                .attempt = slot.ticket.attempt,
-                                .parent = if (self.script) |s| s.parent.operation else null,
-                                .result = val,
-                                .slot_index = @intCast(si),
-                            } },
-                        });
-                        seq += 1;
-                    }
-                    if (self.script) |s| {
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .tool_finished = .{
-                                .operation = s.parent.operation,
-                                .attempt = s.parent.attempt,
-                                .result = .{ .outcome = .cancelled },
-                                .batch_end = self.next == self.actions.len,
-                            } },
-                        });
-                        seq += 1;
-                    }
-                    try self.appendCancelRemaining(sa, &ev_list, &seq);
-                    return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, cancels.items, .cancelled, "");
-                }
-
-                // Single in-flight phase
-                if (self.phase == .timer) {
-                    try cancels.append(sa, self.script.?.parent);
-                    try ev_list.append(sa, .{
-                        .seq = .{ .value = seq },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .tool_finished = .{
-                            .operation = self.script.?.parent.operation,
-                            .attempt = self.script.?.parent.attempt,
-                            .result = .{ .outcome = .cancelled },
-                            .batch_end = self.next == self.actions.len,
-                        } },
-                    });
-                    seq += 1;
-                    try self.appendCancelRemaining(sa, &ev_list, &seq);
-                    return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, cancels.items, .cancelled, "");
-                }
-
-                if ((self.phase == .tool or self.phase == .uncertain) and self.currentAction().mayMutate()) {
-                    // RFC-0001 / RFC-0004: Wait for reconciliation on unknown mutation outcome!
-                    return self.commitEventsWithCancels(ev_list.items, &.{}, &.{});
-                }
-                try cancels.append(sa, self.ticket());
-
-                if (self.phase == .after) {
-                    const val = cancelledDisplay(self.actual.?);
-                    if (self.script) |s| {
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .tool_finished = .{
-                                .operation = s.parent.operation,
-                                .attempt = s.parent.attempt,
-                                .result = .{ .outcome = .cancelled },
-                                .batch_end = self.next == self.actions.len,
-                            } },
-                        });
-                    } else {
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .tool_finished = .{
-                                .operation = self.ticket().operation,
-                                .attempt = self.ticket().attempt,
-                                .result = val,
-                                .batch_end = self.next == self.actions.len,
-                            } },
-                        });
-                    }
-                    seq += 1;
-                    try self.appendCancelRemaining(sa, &ev_list, &seq);
-                } else if (self.phase == .hook or self.phase == .tool or self.phase == .uncertain) {
-                    const op = if (self.script) |s| s.parent.operation else self.ticket().operation;
-                    const att = if (self.script) |s| s.parent.attempt else self.ticket().attempt;
-                    try ev_list.append(sa, .{
-                        .seq = .{ .value = seq },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .tool_finished = .{
-                            .operation = op,
-                            .attempt = att,
-                            .result = .{ .outcome = .cancelled },
-                            .batch_end = self.next == self.actions.len,
-                        } },
-                    });
-                    seq += 1;
-                    try self.appendCancelRemaining(sa, &ev_list, &seq);
-                }
-                return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, cancels.items, .cancelled, "");
-            },
+            .cancel => |turn_id| return self.cancelTurn(turn_id),
         }
     }
 
@@ -1713,82 +1538,32 @@ pub const Thread = struct {
         self.dropAssembler();
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const sa = scratch.allocator();
-        var ev_list: std.ArrayList(PersistedEvent) = .empty;
-        var seq = self.applied_seq + 1;
-
-        switch (failure.reason) {
-            .transport, .rate_limit, .temporary => {
-                if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.active_tools)) {
-                    try ev_list.append(sa, .{
-                        .seq = .{ .value = seq },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .model_attempt = .{
-                            .operation = failure.ticket.operation,
-                            .attempt = failure.ticket.attempt,
-                            .failure = failure.reason,
-                            .usage = failure.usage,
-                            .retry_count = self.retry.count,
-                            .spent_ms = self.retry.spent_ms,
-                        } },
-                    });
-                    seq += 1;
-                    return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .failed, "RetryUnavailable");
-                }
+        var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
+        var attempt = EventData{ .model_attempt = .{
+            .operation = failure.ticket.operation,
+            .attempt = failure.ticket.attempt,
+            .failure = failure.reason,
+            .usage = failure.usage,
+            .retry_count = self.retry.count,
+            .spent_ms = self.retry.spent_ms,
+        } };
+        const reason: []const u8 = switch (failure.reason) {
+            .cancelled => return batch.finish(.cancelled, ""),
+            .transport, .rate_limit, .temporary => retry: {
+                if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.active_tools))
+                    break :retry "RetryUnavailable";
                 const delay = @max(failure.retry_after_ms, @as(u64, 200) << @intCast(self.retry.count));
-                if (delay > Retry.max_wait_ms - self.retry.spent_ms) {
-                    try ev_list.append(sa, .{
-                        .seq = .{ .value = seq },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .model_attempt = .{
-                            .operation = failure.ticket.operation,
-                            .attempt = failure.ticket.attempt,
-                            .failure = failure.reason,
-                            .usage = failure.usage,
-                            .retry_count = self.retry.count,
-                            .spent_ms = self.retry.spent_ms,
-                        } },
-                    });
-                    seq += 1;
-                    return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .failed, "RetryBudgetExceeded");
-                }
-                const due = try std.math.add(u64, self.now_ms, delay);
-                const next_attempt = try std.math.add(u32, self.attempt, 1);
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .model_attempt = .{
-                        .operation = failure.ticket.operation,
-                        .attempt = next_attempt,
-                        .failure = failure.reason,
-                        .usage = failure.usage,
-                        .retry_due_ms = due,
-                        .retry_count = self.retry.count + 1,
-                        .spent_ms = self.retry.spent_ms + delay,
-                    } },
-                });
-                return self.commitEvents(ev_list.items, &.{});
+                if (delay > Retry.max_wait_ms - self.retry.spent_ms) break :retry "RetryBudgetExceeded";
+                attempt.model_attempt.attempt = try std.math.add(u32, self.attempt, 1);
+                attempt.model_attempt.retry_due_ms = try std.math.add(u64, self.now_ms, delay);
+                attempt.model_attempt.retry_count += 1;
+                attempt.model_attempt.spent_ms += delay;
+                return self.commitEvents(&.{try self.eventAt(1, attempt)}, &.{});
             },
-            .cancelled => {
-                return self.commitTurnFinished(.cancelled, "");
-            },
-            else => {
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .model_attempt = .{
-                        .operation = failure.ticket.operation,
-                        .attempt = failure.ticket.attempt,
-                        .failure = failure.reason,
-                        .usage = failure.usage,
-                        .retry_count = self.retry.count,
-                        .spent_ms = self.retry.spent_ms,
-                    } },
-                });
-                seq += 1;
-                return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .failed, @tagName(failure.reason));
-            },
-        }
+            else => @tagName(failure.reason),
+        };
+        try batch.append(attempt);
+        return batch.finish(.failed, reason);
     }
 
     fn handleModelResponse(self: *Thread, tkt: Ticket, response: model_mod.Response) ![]const Effect {
@@ -1859,20 +1634,9 @@ pub const Thread = struct {
                 const request = try self.continuation(sa, try std.math.add(u64, self.applied_seq, 2));
                 return self.commitEvents(&.{ resp_event, request }, pub_evs[0..pub_count]);
             }
-            const fin_ev: PersistedEvent = .{
-                .seq = .{ .value = self.applied_seq + 2 },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .turn_finished = .{
-                    .turn = TurnId.fromU64(self.turn),
-                    .outcome = .ok,
-                    .text = response.text,
-                } },
-            };
-            pub_evs[pub_count] = .{ .turn_finished = .{
-                .turn = TurnId.fromU64(self.turn),
-                .outcome = .ok,
-                .text = response.text,
-            } };
+            const terminal = ev.TurnFinished{ .turn = TurnId.fromU64(self.turn), .outcome = .ok, .text = response.text };
+            const fin_ev = try self.eventAt(2, .{ .turn_finished = terminal });
+            pub_evs[pub_count] = .{ .turn_finished = terminal };
             pub_count += 1;
             return self.commitEvents(&.{ resp_event, fin_ev }, pub_evs[0..pub_count]);
         }
@@ -2112,25 +1876,16 @@ pub const Thread = struct {
         if (self.phase == .resolving_mutation) {
             var scratch = std.heap.ArenaAllocator.init(self.gpa);
             defer scratch.deinit();
-            const sa = scratch.allocator();
-            var ev_list: std.ArrayList(PersistedEvent) = .empty;
-            try ev_list.append(sa, try self.eventAt(1, .{ .tool_finished = .{
+            var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
+            try batch.append(.{ .tool_finished = .{
                 .operation = tkt.operation,
                 .attempt = tkt.attempt,
                 .parent = parent,
                 .result = checked,
                 .shell_log = log,
                 .batch_end = parent == null and self.next == self.actions.len,
-            } }));
-            if (self.script) |script| try ev_list.append(sa, try self.eventAt(2, .{ .tool_finished = .{
-                .operation = script.parent.operation,
-                .attempt = script.parent.attempt,
-                .result = .{ .outcome = .cancelled },
-                .batch_end = self.next == self.actions.len,
-            } }));
-            var seq = try std.math.add(u64, self.applied_seq, ev_list.items.len + 1);
-            try self.appendCancelRemaining(sa, &ev_list, &seq);
-            return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .cancelled, "");
+            } });
+            return batch.finishCancellation();
         }
         if (self.options.after_tool_call.matches(action)) {
             const hook = try self.eventAt(1, .{ .hook_requested = .{
@@ -2393,62 +2148,113 @@ pub const Thread = struct {
         self.staged.appendAssumeCapacity(.{ .arena = arena, .event = cloned });
     }
 
+    // Event sequences are relative to the same committed or staged prefix.
+    // No cancellation or terminal notification escapes before acknowledgement.
+    const TurnBatch = struct {
+        thread: *Thread,
+        arena: Allocator,
+        events: std.ArrayList(PersistedEvent) = .empty,
+        cancels: std.ArrayList(Ticket) = .empty,
+
+        fn append(self: *TurnBatch, data: EventData) !void {
+            try self.events.append(self.arena, try self.thread.eventAt(self.events.items.len + 1, data));
+        }
+
+        fn cancelTicket(self: *TurnBatch, tkt: Ticket) !void {
+            try self.cancels.append(self.arena, tkt);
+        }
+
+        fn revoke(self: *TurnBatch, tkt: Ticket, slot: ?u16) !void {
+            const t = self.thread;
+            try self.cancelTicket(tkt);
+            try self.append(.{ .tool_finished = .{
+                .operation = tkt.operation,
+                .attempt = tkt.attempt,
+                .parent = if (t.script) |script| script.parent.operation else null,
+                .result = .{ .outcome = .failed, .rejection = .disabled },
+                .slot_index = slot,
+                .batch_end = slot == null and t.script == null and t.next == t.actions.len,
+            } });
+        }
+
+        fn finish(self: *TurnBatch, outcome: Outcome, text: []const u8) ![]const Effect {
+            const t = self.thread;
+            const terminal = ev.TurnFinished{
+                .turn = TurnId.fromU64(t.turn),
+                .outcome = outcome,
+                .text = text,
+                .unprocessed = t.queued_ids.items,
+            };
+            try self.append(.{ .turn_finished = terminal });
+            return t.commitEventsWithCancels(self.events.items, &.{.{ .turn_finished = terminal }}, self.cancels.items);
+        }
+
+        fn cancelCall(self: *TurnBatch, tkt: Ticket, result: Result, last: bool) !void {
+            try self.append(.{ .tool_finished = .{
+                .operation = tkt.operation,
+                .attempt = tkt.attempt,
+                .result = result,
+                .batch_end = last,
+            } });
+        }
+
+        fn finishCancellation(self: *TurnBatch) ![]const Effect {
+            const t = self.thread;
+            if (t.script) |script| try self.cancelCall(script.parent, .{ .outcome = .cancelled }, t.next == t.actions.len);
+            for (t.next..t.actions.len) |idx| {
+                const op = try std.math.add(u64, t.operation, idx - t.next + 1);
+                try self.cancelCall(.{ .thread = t.id, .operation = OperationId.fromU64(op) }, .{ .outcome = .cancelled }, idx + 1 == t.actions.len);
+            }
+            return self.finish(.cancelled, "");
+        }
+    };
+
     fn commitTurnFinished(self: *Thread, outcome: Outcome, text: []const u8) ![]const Effect {
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const sa = scratch.allocator();
-        var ev_list: std.ArrayList(PersistedEvent) = .empty;
-        var seq = self.applied_seq + 1;
-        return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, outcome, text);
+        var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
+        return batch.finish(outcome, text);
     }
 
-    fn appendCancelRemaining(self: *const Thread, sa: Allocator, ev_list: *std.ArrayList(PersistedEvent), seq: *u64) !void {
-        var idx = self.next;
-        var op = self.operation;
-        while (idx < self.actions.len) : (idx += 1) {
-            op += 1;
-            try ev_list.append(sa, .{
-                .seq = .{ .value = seq.* },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .tool_finished = .{
-                    .operation = OperationId.fromU64(op),
-                    .attempt = 1,
-                    .result = .{ .outcome = .cancelled },
-                    .batch_end = idx + 1 == self.actions.len,
-                } },
-            });
-            seq.* += 1;
+    fn awaitingMutation(self: *const Thread) bool {
+        if (self.phase != .tool and self.phase != .uncertain) return false;
+        if (self.script) |script| return if (script.pending) |p| p.action.mayMutate() else false;
+        return self.next > 0 and self.next <= self.actions.len and self.actions[self.next - 1].mayMutate();
+    }
+
+    fn cancelTurn(self: *Thread, turn_id: TurnId) ![]const Effect {
+        if (self.phase == .idle or self.cancelling or self.phase == .resolving_mutation or turn_id.toU64() != self.turn) return &.{};
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
+        try batch.append(.{ .cancel_requested = .{ .turn = turn_id } });
+        // A dispatched mutation retains its original ticket until reconciliation.
+        if (self.awaitingMutation()) return self.commitEvents(batch.events.items, &.{});
+        switch (self.phase) {
+            .idle, .resolving_mutation => unreachable,
+            .model_request => try batch.cancelTicket(self.ticket()),
+            .timer => try batch.cancelTicket((self.script orelse return error.Corrupt).parent),
+            .parallel => for (self.parallel, 0..) |slot, i| {
+                if (slot.stage == .done) continue;
+                try batch.cancelTicket(slot.ticket);
+                try batch.append(.{ .tool_finished = .{
+                    .operation = slot.ticket.operation,
+                    .attempt = slot.ticket.attempt,
+                    .parent = if (self.script) |script| script.parent.operation else null,
+                    .result = if (slot.stage == .after) cancelledDisplay(slot.result orelse return error.Corrupt) else .{ .outcome = .cancelled },
+                    .slot_index = @intCast(i),
+                } });
+            },
+            .hook, .tool, .uncertain, .after => {
+                const active = self.ticket();
+                try batch.cancelTicket(active);
+                if (self.script == null) {
+                    const value: Result = if (self.phase == .after) cancelledDisplay(self.actual orelse return error.Corrupt) else .{ .outcome = .cancelled };
+                    try batch.cancelCall(active, value, self.next == self.actions.len);
+                }
+            },
         }
-    }
-
-    fn appendAndCommitTurnFinish(
-        self: *Thread,
-        sa: Allocator,
-        ev_list: *std.ArrayList(PersistedEvent),
-        seq: *u64,
-        cancels: []const Ticket,
-        outcome: Outcome,
-        text: []const u8,
-    ) ![]const Effect {
-        const unprocessed = try sa.dupe(InputId, self.queued_ids.items);
-        try ev_list.append(sa, .{
-            .seq = .{ .value = seq.* },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .turn_finished = .{
-                .turn = TurnId.fromU64(self.turn),
-                .outcome = outcome,
-                .text = text,
-                .unprocessed = unprocessed,
-            } },
-        });
-        seq.* += 1;
-        const pub_fin: PublicEvent = .{ .turn_finished = .{
-            .turn = TurnId.fromU64(self.turn),
-            .outcome = outcome,
-            .text = text,
-            .unprocessed = unprocessed,
-        } };
-        return self.commitEventsWithCancels(ev_list.items, &.{pub_fin}, cancels);
+        return batch.finishCancellation();
     }
 
     fn commitEvents(self: *Thread, new_events: []const PersistedEvent, pub_events: []const PublicEvent) ![]const Effect {

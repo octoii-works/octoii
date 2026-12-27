@@ -496,3 +496,36 @@ test "invalid sparse points are discarded without losing the compacted window" {
     try runWindowScript(&j, &t, 3, "return (await tools.read({path:'history://1'})).structuredContent.text", "\"past\"");
     try testing.expect(j.archive_index.points.items.len >= 2);
 }
+
+test "cancelling a mutation restored from a checkpoint waits for its original ticket" {
+    var j = Journal.init(id);
+    defer j.deinit(gpa);
+    const opts: core.Options = .{ .durable = true };
+    var ticket: core.Ticket = undefined;
+    {
+        var t = try core.Thread.initWithOptions(gpa, id, opts);
+        defer t.deinit();
+        ticket = (try script(&j, &t, "await tools.write({path:'a',condition:'missing',content:'once'})"))[0].tool.ticket;
+        try j.saveCheckpoint(&t);
+    }
+    {
+        var t = try j.restoreWindow(gpa, opts);
+        defer t.deinit();
+        const reconcile = (try j.resumePending(&t, 3))[0].tool;
+        try testing.expect(reconcile.reconcile);
+        try testing.expectEqual(ticket, reconcile.ticket);
+        const cancelled = try j.step(&t, .{ .now_ms = 4, .data = .{ .command = .{ .cancel = core.TurnId.fromU64(1) } } }, .none);
+        try testing.expectEqual(1, cancelled.len);
+        try testing.expectEqual(ticket, cancelled[0].cancel);
+        try testing.expectEqual(.resolving_mutation, t.phase);
+    }
+    var restored = try j.restoreWindow(gpa, opts);
+    defer restored.deinit();
+    try testing.expectEqual(.resolving_mutation, restored.phase);
+    const next = (try j.resumePending(&restored, 5))[0].tool;
+    try testing.expect(next.reconcile);
+    try testing.expectEqual(ticket, next.ticket);
+    const done = try j.step(&restored, toolResult(ticket, "verified"), .none);
+    try testing.expectEqual(.cancelled, done[0].emit.turn_finished.outcome);
+    try testing.expectEqual(.idle, restored.status());
+}
