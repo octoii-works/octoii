@@ -6,7 +6,7 @@ This record tracks the seven [approved RFCs](rfcs/0000-architecture.md). Numbers
 
 The current [JSONL storage audit](STORAGE-AUDIT.md) covers the authoritative log, incremental host protocol, cache validation, fork provenance and limits. The [application interface](../src/api.zig) tests input acceptance, steering, cancellation, fork and restore. The [model audit](MODEL-AUDIT.md) includes historical paid measurements from the previous storage format. These do not establish live-provider acceptance for this revision.
 
-Debug and ReleaseSafe each passed 176 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 176 tests. WASI passed 147 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
+Debug and ReleaseSafe each passed 179 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 179 tests. WASI passed 150 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
 
 ## Cross-module behavior
 
@@ -24,7 +24,7 @@ Debug and ReleaseSafe each passed 176 tests on macOS arm64. The [Linux ARM64](LI
 | RFC and rows | Executable evidence | Scope |
 | --- | --- | --- |
 | 0001, 1–4 | [Memory](../src/memory.zig), [terminal](../probes/terminal.py), [shared host driver](../probes/embed.mjs) | Deterministic turn IDs, steering, late packets, partial parallel cancellation and hook revocation. The terminal fixture flushes response.completed, withholds EOF, queues a final input and verifies one follow-up request with one copy of the input. |
-| 0001, 5–7 | [Journal](../src/journal.zig), [compaction](../src/compaction.zig), [retry](../probes/retry.py) | Receipt identity, uncertain publication, blocked input, compaction steering and frozen retries. |
+| 0001, 5–7 | [Journal](../src/journal.zig), [compaction](../src/compaction.zig), [retry](../probes/retry.py) | Receipt lookup across a moving head, duplicate failure notifications during publication checks, blocked model reissue, compaction steering and frozen retries. |
 | 0001, 8–10 | [Recovery](../src/recovery.zig), [embedding](../src/embedding.zig), [memory](../src/memory.zig), [Code Mode](../src/codemode.zig) | Reverse completion, cancellation before and after checkpoint restoration, mutation reconciliation, output serialization failure and borrowed output. See [failure coverage](STORAGE-AUDIT.md#failure-coverage) for limits. |
 | 0002, 1–5 | [Stream](../src/stream.zig), [HTTP fixture](../probes/stream.py) | Bytewise UTF-8, mixed blocks, missing IDs, malformed and incomplete attempts. |
 | 0002, tool dispatch boundary | [Provider correction](../probes/provider.py), [shared driver](../probes/embed.mjs), [memory](../src/memory.zig) | A complete but schema-invalid call yields an error under its own ID. Valid siblings proceed. An invalid JSON fragment still invalidates the response. The provider probes inspect both outbound protocols before correcting the call. |
@@ -49,7 +49,7 @@ Debug and ReleaseSafe each passed 176 tests on macOS arm64. The [Linux ARM64](LI
 
 ## Scale result
 
-On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. The probe saves the extra turn and 85 index points in a 20,915-byte checkpoint and reopens the Journal again. The first four reads after that restart, at positions 599, 600, 25,001 and 49,989, accessed four segments in total. The measurement excludes the earlier scan that built the index. The probe does not isolate peak memory during search.
+On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,381-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. The probe saves the extra turn and 85 index points in a 20,896-byte checkpoint and reopens the Journal again. The first four reads after that restart, at positions 599, 600, 25,001 and 49,989, accessed four segments in total. The measurement excludes the earlier scan that built the index. The probe does not isolate peak memory during search.
 
 ## Reproduction
 

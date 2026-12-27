@@ -339,7 +339,7 @@ fn stage(arena: Allocator, t: *core.Thread, live: *const Config, config: Config,
 /// Record a manual request while a batch is still open. The next automatic
 /// preparation of this turn consumes the intent at a complete boundary.
 pub fn deferManual(t: *core.Thread) !void {
-    if (t.pending_commit != null) return error.PendingCommit;
+    try t.requireStorageReady();
     if (t.compacting) return error.CompactionPending;
     if (t.phase == .idle or t.phase == .model_request) return error.NoPendingBatch;
     t.context_state.manual_turn = t.turn;
@@ -359,7 +359,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
     conversation: Conversation,
     compacted: StagedCompaction,
 } {
-    if (t.pending_commit != null) return error.PendingCommit;
+    try t.requireStorageReady();
     const mode: ctx.Mode = if (requested == .automatic and t.context_state.manual_turn == t.turn) .manual else requested;
     if (t.compacting) return error.CompactionPending;
     if (mode == .manual and t.phase != .idle and t.phase != .model_request) return error.BatchPending;
@@ -397,7 +397,7 @@ pub fn prepare(arena: Allocator, t: *core.Thread, effect: core.Effect, live: *co
 
 /// Compact a completed turn without inventing a user input or a model request.
 pub fn compactIdle(arena: Allocator, journal: *Journal, t: *core.Thread, live: *const Config) !void {
-    if (t.pending_commit != null) return error.PendingCommit;
+    try t.requireStorageReady();
     if (t.phase != .idle or t.compacting) return error.BatchPending;
     if (t.history.items.len == 0) return error.NoCompressibleSteps;
     try journal.checkIdle(t);
@@ -450,7 +450,7 @@ fn computeCompaction(arena: Allocator, t: *core.Thread, live: *const Config, con
 pub fn prepareCommitted(arena: Allocator, journal: *Journal, t: *core.Thread, effect: core.Effect, live: *const Config, mode: ctx.Mode) !Conversation {
     try journal.checkWriter();
     if (journal.store.thread != t.id) return error.WrongThread;
-    if (t.pending_commit != null) return error.PendingCommit;
+    try t.requireStorageReady();
     const result = try prepare(arena, t, effect, live, mode);
     if (result == .conversation) return result.conversation;
     const staged = result.compacted;

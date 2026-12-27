@@ -544,7 +544,8 @@ pub const Journal = struct {
 
     /// Write optional rebuildable `checkpoint.json` cache at current committed Seq.
     pub fn saveCheckpoint(self: *Journal, t: *const core.Thread) !void {
-        if (t.pending_commit != null or t.staged.items.len != 0) return;
+        t.requireStorageReady() catch return;
+        if (t.staged.items.len != 0) return;
         const json_bytes = if (self.disk == null)
             try t.exportCheckpoint(t.gpa)
         else if (self.archive_index.end() == 0)
@@ -574,7 +575,8 @@ pub const Journal = struct {
         instruction_revision: u64,
     ) !void {
         try self.checkWriter();
-        if (t.pending_commit != null or t.staged.items.len != 0) return error.PendingCommit;
+        try t.requireStorageReady();
+        if (t.staged.items.len != 0) return error.PendingCommit;
         const absolute_pins = try t.gpa.alloc(usize, pins.len);
         defer t.gpa.free(absolute_pins);
         for (pins, absolute_pins) |pin, *out| {
@@ -617,7 +619,8 @@ pub const Journal = struct {
 
     pub fn checkIdle(self: *const Journal, t: *const core.Thread) !void {
         try self.checkWriter();
-        if (t.pending_commit != null or t.staged.items.len != 0) return error.PendingCommit;
+        try t.requireStorageReady();
+        if (t.staged.items.len != 0) return error.PendingCommit;
         if (t.phase != .idle or t.compacting) return error.TurnActive;
         if (self.store.thread != t.id or self.headSeq() != t.committed_seq) return error.StaleWriter;
     }

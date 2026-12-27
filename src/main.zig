@@ -579,7 +579,7 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                 const cfg = try host.config(scratch.allocator(), t.active_tools);
                 host.active = .{ .editor = &editor, .session = &session };
                 core.compaction.compactIdle(scratch.allocator(), &session.journal, t, &cfg) catch |err| {
-                    if (t.pending_commit != null) return err;
+                    t.requireStorageReady() catch return err;
                     try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(arena, "Could not compact: {s}\n", .{@errorName(err)}));
                     continue;
                 };

@@ -529,3 +529,60 @@ test "cancelling a mutation restored from a checkpoint waits for its original ti
     try testing.expectEqual(.cancelled, done[0].emit.turn_finished.outcome);
     try testing.expectEqual(.idle, restored.status());
 }
+
+test "an uncertain commit ignores duplicate failures until the original head probe resolves" {
+    var t = try core.Thread.initWithOptions(gpa, id, .{ .durable = true });
+    defer t.deinit();
+    const commit = (try t.prompt(1, .{ .id = core.InputId.fromU64(1), .text = "once" }))[0].commit;
+    const probe = (try t.step(.{ .now_ms = 2, .data = .{ .result = .{ .commit_failed = .{ .ticket = commit.ticket, .outcome = .unknown } } } }))[0].load.ticket;
+    for ([_]@FieldType(core.CommitFailure, "outcome"){ .unknown, .unpublished }) |outcome| {
+        const stale = try t.step(.{ .now_ms = 3, .data = .{ .result = .{ .commit_failed = .{ .ticket = commit.ticket, .outcome = outcome } } } });
+        try testing.expectEqual(0, stale.len);
+        try testing.expectEqual(.waiting, t.status());
+    }
+    const retry = (try t.step(.{ .now_ms = 4, .data = .{ .result = .{ .loaded = .{ .ticket = probe, .result = .{ .head = .{ .seq = 0 } } } } } }))[0].commit;
+    try testing.expectEqual(commit.ticket.attempt + 1, retry.ticket.attempt);
+    try testing.expectEqualStrings(commit.jsonl, retry.jsonl);
+    const ack = try t.step(.{ .now_ms = 5, .data = .{ .result = .{ .committed = .{ .ticket = retry.ticket, .expected_seq = retry.expected_seq, .end_seq = retry.end_seq, .digest = retry.digest } } } });
+    try testing.expectEqual(2, ack.len);
+    try testing.expect(ack[1] == .model);
+}
+
+test "an outstanding receipt lookup owns its input and excludes model reissue and resume" {
+    var j = Journal.init(id);
+    defer j.deinit(gpa);
+    const opts: core.Options = .{ .durable = true };
+    var original = try core.Thread.initWithOptions(gpa, id, opts);
+    defer original.deinit();
+    try completeTurn(&j, &original, 1, "old");
+    _ = try j.step(&original, .{ .now_ms = 4, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(2), .text = "new" } } } }, .none);
+    var t = try j.restore(gpa, opts);
+    defer t.deinit();
+    const removed = t.receipts.orderedRemove(0);
+    gpa.free(removed.input.text);
+    t.consumed -= 1;
+    var text = "old".*;
+    const first = (try t.prompt(5, .{ .id = core.InputId.fromU64(1), .text = &text }))[0].load;
+    text[0] = 'X';
+    try testing.expectError(error.Busy, t.reissue());
+    try testing.expectError(error.Busy, t.resumePending());
+    try testing.expectError(error.Busy, t.exportCheckpoint(gpa));
+    const new_head = t.committed_seq + 1;
+    const second = (try t.step(.{ .now_ms = 6, .data = .{ .result = .{ .loaded = .{ .ticket = first.ticket, .result = .{ .receipt = .{ .head_seq = new_head, .entry = null } } } } } }))[0].load;
+    try testing.expectEqual(new_head, second.target.receipt.up_to_seq);
+    try testing.expect(!std.meta.eql(first.ticket, second.ticket));
+    const entry = core.LoadedReceipt{ .input = core.InputId.fromU64(1), .turn = core.TurnId.fromU64(1), .text = "old", .seq = 1 };
+    const found = try t.step(.{ .now_ms = 7, .data = .{ .result = .{ .loaded = .{ .ticket = second.ticket, .result = .{ .receipt = .{ .head_seq = new_head, .entry = entry } } } } } });
+    try testing.expectEqual(entry.turn, found[0].emit.input_accepted.turn);
+    const resumed = try j.resumePending(&t, 8);
+    try testing.expectEqual(2, resumed[0].model.ticket.attempt);
+    try testing.expectEqual(0, (try t.resumePending()).len);
+}
+
+test "checkpoint phases require their corresponding pending state" {
+    for ([_]core.Phase{ .timer, .hook, .tool, .after, .uncertain, .resolving_mutation, .parallel }) |phase| {
+        var t = try core.Thread.initWithOptions(gpa, id, .{ .durable = true });
+        defer t.deinit();
+        try testing.expectError(error.Corrupt, t.loadCheckpoint(.{ .threadId = id, .endSeq = .{ .value = 1 }, .prefixDigest = .{ .bytes = @splat(0) }, .phase = phase }));
+    }
+}

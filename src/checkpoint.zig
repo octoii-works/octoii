@@ -17,7 +17,7 @@ fn stripImage(result: *ev.Result) !void {
 }
 
 pub fn encode(self: *const Thread, gpa: Allocator, cut: usize, archive: ?[]const Checkpoint.ArchivePoint) ![]u8 {
-    if (self.pending_commit != null) return error.PendingCommit;
+    try self.requireStorageReady();
     if (self.staged.items.len != 0) return error.UncommittedState;
     if (cut > self.history.items.len or cut < self.history_ids.count) return error.InvalidWindow;
     var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -69,7 +69,6 @@ pub fn encode(self: *const Thread, gpa: Allocator, cut: usize, archive: ?[]const
         .attempt = self.attempt,
         .configRevision = .{ .value = self.config_revision },
         .phase = self.phase,
-        .cancelling = self.cancelling,
         .model = self.active_model,
         .nextModel = self.next_model,
         .tools = self.active_tools,
@@ -137,7 +136,6 @@ pub fn load(self: *Thread, cp: Checkpoint) !void {
     self.attempt = cp.attempt;
     self.config_revision = cp.configRevision.value;
     self.phase = cp.phase;
-    self.cancelling = cp.cancelling;
     self.active_model = try cp.model.copy(self.model_arena.allocator());
     self.next_model = if (cp.nextModel) |m| try m.copy(self.model_arena.allocator()) else null;
     self.active_tools = cp.tools;

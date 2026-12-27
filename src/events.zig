@@ -730,7 +730,6 @@ pub const Checkpoint = struct {
     attempt: u32 = 1,
     configRevision: DecimalU64 = .{ .value = 0 },
     phase: Phase = .idle,
-    cancelling: bool = false,
     model: model.Model = .{},
     nextModel: ?model.Model = null,
     tools: ToolSet = .{},

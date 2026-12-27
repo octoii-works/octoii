@@ -252,11 +252,7 @@ const PendingCommit = struct {
     public_events: []const PublicEvent,
     /// Cancellations to emit once committed.
     cancels: []const Ticket = &.{},
-    /// Count of already-applied uncommitted read-only events included at the start of this batch.
-    staged_prefix_count: usize,
-    /// Last committed status before this commit started.
-    committed_status: Status,
-    storage_blocked: bool = false,
+    /// Set while publication is uncertain and the store head must be checked.
     probe_ticket: ?Ticket = null,
 
     fn deinit(self: *PendingCommit, gpa: Allocator) void {
@@ -269,11 +265,28 @@ const PendingCommit = struct {
 const PendingLookup = struct {
     ticket: Ticket,
     input: Input,
-    text_copy: []u8,
     up_to_seq: u64,
 
     fn deinit(self: *PendingLookup, gpa: Allocator) void {
-        gpa.free(self.text_copy);
+        gpa.free(self.input.text);
+    }
+};
+
+// Only one storage exchange may own the next delivery. A failed fold
+// fences this instance until the host replaces it with a restored Thread.
+const StorageGate = union(enum) {
+    ready,
+    lookup: PendingLookup,
+    commit: PendingCommit,
+    restore_required,
+
+    fn clear(self: *StorageGate, gpa: Allocator) void {
+        switch (self.*) {
+            .lookup => |*pl| pl.deinit(gpa),
+            .commit => |*pc| pc.deinit(gpa),
+            .ready, .restore_required => {},
+        }
+        self.* = .ready;
     }
 };
 
@@ -296,8 +309,7 @@ pub const Thread = struct {
     committed_seq: u64 = 0,
     applied_seq: u64 = 0,
     prefix_digest: Digest = @splat(0),
-    pending_commit: ?PendingCommit = null,
-    pending_lookup: ?PendingLookup = null,
+    storage: StorageGate = .ready,
     /// Staged uncommitted read-only events already applied to working state.
     staged: std.ArrayList(StagedEvent) = .empty,
     /// In-memory blob cache for binary attachments referenced by current events.
@@ -305,10 +317,9 @@ pub const Thread = struct {
 
     // Execution state
     compacting: bool = false,
-    restored: bool = false,
-    restore_required: bool = false,
+    // A host may submit steering before resuming a restored turn.
+    resume_needed: bool = false,
     driving: bool = false,
-    cancelling: bool = false,
     retry: Retry = .{},
     attempt: u32 = 1,
     max_input_id: u64 = 0,
@@ -381,8 +392,7 @@ pub const Thread = struct {
     pub fn deinit(self: *Thread) void {
         self.dropMachine();
         self.dropAssembler();
-        if (self.pending_commit) |*pc| pc.deinit(self.gpa);
-        if (self.pending_lookup) |*pl| pl.deinit(self.gpa);
+        self.storage.clear(self.gpa);
         for (self.staged.items) |*s| s.arena.deinit();
         self.staged.deinit(self.gpa);
         if (self.actual) |value| self.freeResult(value);
@@ -442,15 +452,22 @@ pub const Thread = struct {
     }
 
     /// Public Thread status: idle, running, or waiting (RFC-0001).
-    pub fn status(self: *const Thread) Status {
-        if (self.restore_required) return .waiting;
-        if (self.pending_commit) |pc| {
-            if (pc.storage_blocked) return .waiting;
-            return pc.committed_status;
+    pub fn requireStorageReady(self: *const Thread) !void {
+        switch (self.storage) {
+            .ready => {},
+            .commit => return error.PendingCommit,
+            .lookup => return error.Busy,
+            .restore_required => return error.RestoreRequired,
         }
-        if (self.pending_lookup != null) return .running;
-        if (self.compacting) return .running;
-        return self.liveStatus();
+    }
+
+    pub fn status(self: *const Thread) Status {
+        return switch (self.storage) {
+            .ready => if (self.compacting) .running else self.liveStatus(),
+            .restore_required => .waiting,
+            .commit => |*pc| if (pc.probe_ticket != null) .waiting else self.liveStatus(),
+            .lookup => .running,
+        };
     }
 
     fn liveStatus(self: *const Thread) Status {
@@ -557,7 +574,6 @@ pub const Thread = struct {
                 if (acc.started_turn) {
                     self.turn = acc.turn.toU64();
                     self.retry = .{};
-                    self.cancelling = false;
                 } else {
                     self.queued_ids.appendAssumeCapacity(acc.input);
                 }
@@ -794,12 +810,12 @@ pub const Thread = struct {
                 self.context_state.manual_turn = null;
             },
             .cancel_requested => {
-                self.cancelling = true;
                 if (self.awaitingMutation()) {
                     self.phase = .resolving_mutation;
                 }
             },
             .turn_finished => {
+                self.resume_needed = false;
                 self.dropMachine();
                 self.dropAssembler();
                 if (self.actual) |v| {
@@ -811,7 +827,6 @@ pub const Thread = struct {
                 self.actions = &.{};
                 self.origins = &.{};
                 self.next = 0;
-                self.cancelling = false;
                 self.expected_file_digest = null;
                 self.retry.due_ms = null;
                 self.queued_ids.clearRetainingCapacity();
@@ -962,12 +977,28 @@ pub const Thread = struct {
         self.active_model = next_m;
     }
 
+    fn validatePhase(self: *const Thread) !void {
+        if (self.next > self.actions.len) return error.Corrupt;
+        switch (self.phase) {
+            .timer => if (self.script == null) return error.Corrupt,
+            .hook, .after, .tool, .uncertain, .resolving_mutation => {
+                if (self.phase == .after and self.actual == null) return error.Corrupt;
+                if (self.script) |script| {
+                    if (script.pending == null) return error.Corrupt;
+                } else if (self.next == 0) return error.Corrupt;
+            },
+            .parallel => if (self.parallel.len == 0 or self.parallel.len > model_mod.Builder.max_calls) return error.Corrupt,
+            .idle, .model_request => {},
+        }
+    }
+
     /// Call after folding committed Journal batches on restart.
     /// Marks any in-flight mutation as `.uncertain` so recovery reconciles
     /// instead of re-executing, and validates QuickJS replay prefixes.
     pub fn markRestored(self: *Thread) !void {
+        try self.requireStorageReady();
+        try self.validatePhase();
         self.committed_seq = self.applied_seq;
-        self.restored = true;
         if (self.phase == .tool) {
             self.phase = .uncertain;
         }
@@ -976,6 +1007,7 @@ pub const Thread = struct {
                 try script.verifyResume(self.gpa, self.parallel);
             }
         }
+        self.resume_needed = self.phase != .idle;
     }
 
     /// Build a rebuildable JSON Checkpoint representing committed state at `committed_seq`.
@@ -989,31 +1021,34 @@ pub const Thread = struct {
     }
 
     pub fn loadCheckpoint(self: *Thread, cp: Checkpoint) !void {
-        return checkpoint.load(self, cp);
+        try self.requireStorageReady();
+        try checkpoint.load(self, cp);
+        try self.validatePhase();
     }
 
     /// After restore, schedule any resumable Effects (model retry, hooks,
     /// replayable reads, script timer, or reconciliation for uncertain mutations).
     pub fn resumePending(self: *Thread) ![]const Effect {
+        if (self.driving) return error.Busy;
+        if (!self.resume_needed) return &.{};
+        try self.requireStorageReady();
+        self.driving = true;
+        defer self.driving = false;
         self.resetEffects();
-        if (!self.restored) return &.{};
+        const effects = try self.resumePhase();
+        self.resume_needed = false;
+        return effects;
+    }
+
+    fn resumePhase(self: *Thread) ![]const Effect {
         switch (self.phase) {
-            .idle => {
-                self.restored = false;
-                return &.{};
-            },
+            .idle, .tool => return &.{},
             .timer => {
-                self.restored = false;
-                try self.pushEffect(.{ .timer = .{
-                    .ticket = self.script.?.parent,
-                    .kind = .script,
-                    .jobs = self.script.?.cursor,
-                } });
-                return self.emittedEffects();
+                const script = self.script orelse return error.Corrupt;
+                try self.pushEffect(.{ .timer = .{ .ticket = script.parent, .kind = .script, .jobs = script.cursor } });
             },
             .model_request => {
                 if (self.retry.due_ms) |due| {
-                    self.restored = false;
                     try self.pushEffect(.{ .timer = .{
                         .ticket = self.ticket(),
                         .kind = .retry,
@@ -1022,65 +1057,36 @@ pub const Thread = struct {
                     return self.emittedEffects();
                 }
                 if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.active_tools)) {
-                    self.restored = false;
                     return self.commitTurnFinished(.failed, "RetryUnavailable");
                 }
                 const next_attempt = try std.math.add(u32, self.attempt, 1);
-                self.restored = false;
-                const evs = [_]PersistedEvent{.{
-                    .seq = .{ .value = self.applied_seq + 1 },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .model_attempt = .{
-                        .operation = OperationId.fromU64(self.operation),
-                        .attempt = next_attempt,
-                        .retry_count = self.retry.count + 1,
-                        .spent_ms = self.retry.spent_ms,
-                    } },
-                }};
-                return self.commitEvents(&evs, &.{});
-            },
-            .hook => {
-                self.restored = false;
-                try self.pushEffect(.{ .hook = .{
-                    .call = self.invocation(self.currentAction(), false),
-                    .stage = .before,
+                const retry = try self.eventAt(1, .{ .model_attempt = .{
+                    .operation = OperationId.fromU64(self.operation),
+                    .attempt = next_attempt,
+                    .retry_count = self.retry.count + 1,
+                    .spent_ms = self.retry.spent_ms,
                 } });
-                return self.emittedEffects();
+                return self.commitEvents(&.{retry}, &.{});
             },
-            .after => {
-                self.restored = false;
-                try self.pushEffect(.{ .hook = .{
-                    .call = self.invocation(self.currentAction(), false),
-                    .stage = .after,
-                    .actual = self.actual,
-                } });
-                return self.emittedEffects();
-            },
-            .uncertain => {
+            .hook, .after => try self.pushEffect(.{ .hook = .{
+                .call = self.invocation(self.currentAction(), false),
+                .stage = if (self.phase == .hook) .before else .after,
+                .actual = if (self.phase == .after) self.actual else null,
+            } }),
+            .uncertain, .resolving_mutation => {
                 const action = self.currentAction();
-                self.restored = false;
-                if (action.isReplayableRead() and self.active_tools.contains(action) and (self.script == null or self.active_tools.execute) and !self.cancelling) {
-                    const next_attempt = try std.math.add(u32, self.attempt, 1);
-                    self.attempt = next_attempt;
+                const replay = self.phase == .uncertain and action.isReplayableRead() and self.active_tools.contains(action) and (self.script == null or self.active_tools.execute);
+                // Reconciliation retains the original attempt. Publish a new
+                // read ticket before advancing the in-memory state.
+                var call = self.invocation(action, !replay);
+                if (replay) call.ticket.attempt = try std.math.add(u32, self.attempt, 1);
+                try self.pushEffect(.{ .tool = call });
+                if (replay) {
+                    self.attempt = call.ticket.attempt;
                     self.phase = .tool;
-                    try self.pushEffect(.{ .tool = self.invocation(action, false) });
-                    return self.emittedEffects();
                 }
-                // Uncertain mutation: emit reconciliation request on ORIGINAL ticket!
-                try self.pushEffect(.{ .tool = self.invocation(action, true) });
-                return self.emittedEffects();
-            },
-            .resolving_mutation => {
-                self.restored = false;
-                try self.pushEffect(.{ .tool = self.invocation(self.currentAction(), true) });
-                return self.emittedEffects();
-            },
-            .tool => {
-                self.restored = false;
-                return &.{};
             },
             .parallel => {
-                if (self.parallel.len == 0 or self.parallel.len > model_mod.Builder.max_calls) return error.Corrupt;
                 for (self.parallel) |slot| {
                     if (!slot.action.parallelSafe() or (slot.stage == .after and slot.result == null)) return error.Corrupt;
                     if (slot.stage == .tool) {
@@ -1088,14 +1094,14 @@ pub const Thread = struct {
                         if (!self.active_tools.contains(slot.action) or (self.script != null and !self.active_tools.execute)) return error.Disabled;
                     }
                 }
+                try self.effects.ensureUnusedCapacity(self.effect_arena.allocator(), self.parallel.len);
                 for (self.parallel) |*slot| if (slot.stage == .tool) {
                     slot.ticket.attempt += 1;
                 };
                 try self.emitParallel();
-                self.restored = false;
-                return self.emittedEffects();
             },
         }
+        return self.emittedEffects();
     }
 
     // -------------------------------------------------------------------------
@@ -1103,22 +1109,17 @@ pub const Thread = struct {
     // -------------------------------------------------------------------------
 
     pub fn step(self: *Thread, delivery: Delivery) ![]const Effect {
-        if (self.restore_required) return error.RestoreRequired;
         if (self.driving) return error.Busy;
         self.driving = true;
         defer self.driving = false;
         self.resetEffects();
 
-        // 1. Handle in-flight durable commit gate first.
-        if (self.pending_commit != null) {
-            return self.handleCommitGate(delivery);
+        switch (self.storage) {
+            .ready => {},
+            .commit => |*pc| return self.handleCommitGate(pc, delivery),
+            .lookup => |*pl| return self.handleLookupGate(pl, delivery),
+            .restore_required => return error.RestoreRequired,
         }
-
-        // 2. Handle in-flight receipt lookup gate.
-        if (self.pending_lookup != null) {
-            return self.handleLookupGate(delivery);
-        }
-
         self.now_ms = delivery.now_ms;
         return switch (delivery.data) {
             .command => |cmd| self.handleCommand(cmd),
@@ -1126,8 +1127,27 @@ pub const Thread = struct {
         };
     }
 
-    fn handleCommitGate(self: *Thread, delivery: Delivery) ![]const Effect {
-        const pc = &self.pending_commit.?;
+    fn emitCommit(self: *Thread, pc: *const PendingCommit) ![]const Effect {
+        try self.pushEffect(.{ .commit = .{
+            .ticket = pc.ticket,
+            .expected_seq = pc.expected_seq,
+            .end_seq = pc.end_seq,
+            .digest = pc.digest,
+            .jsonl = pc.jsonl,
+            .blobs = pc.blobs,
+        } });
+        return self.emittedEffects();
+    }
+
+    fn retryCommit(self: *Thread, pc: *PendingCommit) ![]const Effect {
+        const attempt = try std.math.add(u32, pc.ticket.attempt, 1);
+        try self.effects.ensureUnusedCapacity(self.effect_arena.allocator(), 1);
+        pc.ticket.attempt = attempt;
+        pc.probe_ticket = null;
+        return self.emitCommit(pc);
+    }
+
+    fn handleCommitGate(self: *Thread, pc: *PendingCommit, delivery: Delivery) ![]const Effect {
         if (delivery.data != .result) return error.Busy;
         switch (delivery.data.result) {
             .committed => |ack| {
@@ -1137,34 +1157,18 @@ pub const Thread = struct {
                 return self.finalizeCommit();
             },
             .commit_failed => |cf| {
-                if (!std.meta.eql(cf.ticket, pc.ticket)) return &.{};
-                switch (cf.outcome) {
-                    .unpublished => {
-                        pc.ticket.attempt = try std.math.add(u32, pc.ticket.attempt, 1);
-                        pc.storage_blocked = false;
-                        try self.pushEffect(.{ .commit = .{
-                            .ticket = pc.ticket,
-                            .expected_seq = pc.expected_seq,
-                            .end_seq = pc.end_seq,
-                            .digest = pc.digest,
-                            .jsonl = pc.jsonl,
-                            .blobs = pc.blobs,
-                        } });
-                        return self.emittedEffects();
-                    },
-                    .unknown => {
-                        pc.storage_blocked = true;
-                        const probe = try self.nextInternalTicket();
-                        pc.probe_ticket = probe;
-                        try self.pushEffect(.{ .load = .{ .ticket = probe, .target = .head } });
-                        return self.emittedEffects();
-                    },
-                }
+                // Once publication is uncertain, only the probe or a matching
+                // positive acknowledgement can authorize progress.
+                if (!std.meta.eql(cf.ticket, pc.ticket) or pc.probe_ticket != null) return &.{};
+                if (cf.outcome == .unpublished) return self.retryCommit(pc);
+                const probe = try self.nextInternalTicket();
+                try self.pushEffect(.{ .load = .{ .ticket = probe, .target = .head } });
+                pc.probe_ticket = probe;
+                return self.emittedEffects();
             },
             .loaded => |ld| {
-                if (!pc.storage_blocked or pc.probe_ticket == null or !std.meta.eql(ld.ticket, pc.probe_ticket.?))
-                    return error.Busy;
-
+                const probe = pc.probe_ticket orelse return error.Busy;
+                if (!std.meta.eql(ld.ticket, probe)) return &.{};
                 switch (ld.result) {
                     .head => |head| {
                         if (head.seq == pc.end_seq) {
@@ -1174,18 +1178,7 @@ pub const Thread = struct {
                         }
                         if (head.seq == pc.expected_seq) {
                             if (!std.mem.eql(u8, &head.prefix_digest, &self.prefix_digest)) return error.CommitConflict;
-                            pc.probe_ticket = null;
-                            pc.storage_blocked = false;
-                            pc.ticket.attempt = try std.math.add(u32, pc.ticket.attempt, 1);
-                            try self.pushEffect(.{ .commit = .{
-                                .ticket = pc.ticket,
-                                .expected_seq = pc.expected_seq,
-                                .end_seq = pc.end_seq,
-                                .digest = pc.digest,
-                                .jsonl = pc.jsonl,
-                                .blobs = pc.blobs,
-                            } });
-                            return self.emittedEffects();
+                            return self.retryCommit(pc);
                         }
                         return error.CommitConflict;
                     },
@@ -1197,7 +1190,7 @@ pub const Thread = struct {
     }
 
     fn finalizeCommit(self: *Thread) ![]const Effect {
-        const pc = &self.pending_commit.?;
+        const pc = &self.storage.commit;
         // Reserve publication buffers before folding. An allocation failure here
         // leaves the acknowledgement retryable and observers see no partial batch.
         const a = self.effect_arena.allocator();
@@ -1206,71 +1199,61 @@ pub const Thread = struct {
         for (pc.public_events) |event| try self.pushEffect(.{ .emit = try owned.clonePublicEvent(a, event) });
         // A failure within apply may leave mutable tool state partially changed.
         // Fence this instance until the authoritative log is restored.
-        errdefer self.restore_required = true;
+        errdefer {
+            self.storage.clear(self.gpa);
+            self.storage = .restore_required;
+        }
         for (pc.pending_events) |event| try self.apply(event);
         try self.schedulePostCommitEffects(pc.pending_events);
-        for (self.staged.items[0..pc.staged_prefix_count]) |*st| st.arena.deinit();
-        self.staged.replaceRangeAssumeCapacity(0, pc.staged_prefix_count, &.{});
+        // The gate excludes all other deliveries while this prefix is in flight.
+        for (self.staged.items) |*st| st.arena.deinit();
+        self.staged.clearRetainingCapacity();
         self.committed_seq = pc.end_seq;
         self.prefix_digest = ev.advancePrefixDigest(self.prefix_digest, pc.digest);
-        pc.deinit(self.gpa);
-        self.pending_commit = null;
+        self.storage.clear(self.gpa);
         for (self.effects.items) |effect| if (effect == .emit) self.notifyObserver(effect.emit);
         return self.emittedEffects();
     }
 
-    fn handleLookupGate(self: *Thread, delivery: Delivery) ![]const Effect {
-        const pl = &self.pending_lookup.?;
+    fn lookupReceipt(self: *Thread, input: Input, through: u64) ![]const Effect {
+        const tkt = try self.nextInternalTicket();
+        try self.effects.ensureUnusedCapacity(self.effect_arena.allocator(), 1);
+        if (self.storage == .lookup) {
+            self.storage.lookup.ticket = tkt;
+            self.storage.lookup.up_to_seq = through;
+        } else {
+            var saved = input;
+            saved.text = try self.gpa.dupe(u8, input.text);
+            self.storage = .{ .lookup = .{ .ticket = tkt, .input = saved, .up_to_seq = through } };
+        }
+        try self.pushEffect(.{ .load = .{ .ticket = tkt, .target = .{ .receipt = .{ .input = input.id, .up_to_seq = through } } } });
+        return self.emittedEffects();
+    }
+
+    fn emitReceipt(self: *Thread, id: InputId, turn: TurnId) ![]const Effect {
+        const event = PublicEvent{ .input_accepted = .{ .input = id, .turn = turn, .started_turn = turn.toU64() == id.toU64() } };
+        try self.pushEffect(.{ .emit = event });
+        self.notifyObserver(event);
+        return self.emittedEffects();
+    }
+
+    fn handleLookupGate(self: *Thread, pl: *const PendingLookup, delivery: Delivery) ![]const Effect {
         if (delivery.data == .command and delivery.data.command == .prompt) {
             const incoming = delivery.data.command.prompt;
-            if (incoming.id == pl.input.id) {
-                if (incoming.pipe_offset != pl.input.pipe_offset or !std.mem.eql(u8, incoming.text, pl.text_copy))
-                    return error.InputConflict;
-                return error.Busy;
-            }
-            return error.Busy;
+            if (incoming.id == pl.input.id and (incoming.pipe_offset != pl.input.pipe_offset or !std.mem.eql(u8, incoming.text, pl.input.text))) return error.InputConflict;
         }
         if (delivery.data != .result or delivery.data.result != .loaded) return error.Busy;
         const ld = delivery.data.result.loaded;
         if (!std.meta.eql(ld.ticket, pl.ticket)) return &.{};
-        switch (ld.result) {
-            .receipt => |found| {
-                if (found.head_seq > pl.up_to_seq and found.entry == null) {
-                    // Commit head moved during lookup; re-query the updated range!
-                    pl.up_to_seq = found.head_seq;
-                    pl.ticket = try self.nextInternalTicket();
-                    try self.pushEffect(.{ .load = .{
-                        .ticket = pl.ticket,
-                        .target = .{ .receipt = .{ .input = pl.input.id, .up_to_seq = pl.up_to_seq } },
-                    } });
-                    return self.emittedEffects();
-                }
-                var saved = self.pending_lookup.?;
-                self.pending_lookup = null;
-                defer saved.deinit(self.gpa);
-                if (found.entry) |entry| {
-                    if (entry.pipe_offset != saved.input.pipe_offset or !std.mem.eql(u8, entry.text, saved.text_copy))
-                        return error.InputConflict;
-                    // Looking up an old receipt cannot enqueue it as fresh guidance.
-                    if (entry.input != saved.input.id or entry.seq == 0 or entry.seq > saved.up_to_seq) return error.Corrupt;
-                    const pub_ev: PublicEvent = .{ .input_accepted = .{
-                        .input = entry.input,
-                        .turn = entry.turn,
-                        .started_turn = entry.turn.toU64() == entry.input.toU64(),
-                    } };
-                    self.notifyObserver(pub_ev);
-                    try self.pushEffect(.{ .emit = pub_ev });
-                    return self.emittedEffects();
-                }
-                return error.InputNotFound;
-            },
-            else => {
-                var saved = self.pending_lookup.?;
-                self.pending_lookup = null;
-                saved.deinit(self.gpa);
-                return error.StorageFailed;
-            },
-        }
+        if (ld.result == .receipt and ld.result.receipt.entry == null and ld.result.receipt.head_seq > pl.up_to_seq)
+            return self.lookupReceipt(pl.input, ld.result.receipt.head_seq);
+        errdefer self.storage.clear(self.gpa);
+        if (ld.result != .receipt) return error.StorageFailed;
+        const entry = ld.result.receipt.entry orelse return error.InputNotFound;
+        if (entry.input != pl.input.id or entry.seq == 0 or entry.seq > pl.up_to_seq) return error.Corrupt;
+        if (entry.pipe_offset != pl.input.pipe_offset or !std.mem.eql(u8, entry.text, pl.input.text)) return error.InputConflict;
+        self.storage.clear(self.gpa);
+        return self.emitReceipt(entry.input, entry.turn);
     }
 
     // -------------------------------------------------------------------------
@@ -1289,35 +1272,13 @@ pub const Thread = struct {
                         if (r.input.id == input.id) {
                             if (r.input.pipe_offset != input.pipe_offset or !std.mem.eql(u8, r.input.text, input.text))
                                 return error.InputConflict;
-                            const pub_ev: PublicEvent = .{ .input_accepted = .{
-                                .input = r.input.id,
-                                .turn = r.turn,
-                                .started_turn = r.turn.toU64() == r.input.id.toU64(),
-                            } };
-                            self.notifyObserver(pub_ev);
-                            try self.pushEffect(.{ .emit = pub_ev });
-                            return self.emittedEffects();
+                            return self.emitReceipt(r.input.id, r.turn);
                         }
                     }
-                }
-                // InputId <= max_input_id is NOT a new input; must check committed log.
-                if (input.id.toU64() <= self.max_input_id) {
                     if (!self.options.durable) return error.InputNotFound;
-                    const tkt = try self.nextInternalTicket();
-                    const copy = try self.gpa.dupe(u8, input.text);
-                    self.pending_lookup = .{
-                        .ticket = tkt,
-                        .input = input,
-                        .text_copy = copy,
-                        .up_to_seq = self.committed_seq,
-                    };
-                    try self.pushEffect(.{ .load = .{
-                        .ticket = tkt,
-                        .target = .{ .receipt = .{ .input = input.id, .up_to_seq = self.committed_seq } },
-                    } });
-                    return self.emittedEffects();
+                    return self.lookupReceipt(input, self.committed_seq);
                 }
-                if (self.cancelling or self.phase == .resolving_mutation) return error.Cancelling;
+                if (self.phase == .resolving_mutation) return error.Cancelling;
                 const start_turn = self.phase == .idle;
                 // RFC-0001: TurnId equals the InputId that created the Turn!
                 const turn_id = if (start_turn) TurnId.fromInput(input.id) else TurnId.fromU64(self.turn);
@@ -2223,7 +2184,7 @@ pub const Thread = struct {
     }
 
     fn cancelTurn(self: *Thread, turn_id: TurnId) ![]const Effect {
-        if (self.phase == .idle or self.cancelling or self.phase == .resolving_mutation or turn_id.toU64() != self.turn) return &.{};
+        if (self.phase == .idle or self.phase == .resolving_mutation or turn_id.toU64() != self.turn) return &.{};
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
         var batch = TurnBatch{ .thread = self, .arena = scratch.allocator() };
@@ -2267,6 +2228,7 @@ pub const Thread = struct {
         pub_events: []const PublicEvent,
         cancels: []const Ticket,
     ) ![]const Effect {
+        try self.requireStorageReady();
         // Combine any uncommitted staged prefix + new_events into one atomic batch.
         const total = self.staged.items.len + new_events.len;
         if (total == 0) {
@@ -2310,7 +2272,7 @@ pub const Thread = struct {
         if (self.effects.items.len >= max_effects) return error.BatchTooLarge;
         const commit_ticket = try self.nextInternalTicket();
         transfer_owned = true;
-        self.pending_commit = .{
+        self.storage = .{ .commit = .{
             .ticket = commit_ticket,
             .expected_seq = encoded.expected_seq,
             .end_seq = encoded.end_seq,
@@ -2322,26 +2284,12 @@ pub const Thread = struct {
             .pending_events = pending_clone,
             .public_events = pub_clone,
             .cancels = cancel_clone,
-            .staged_prefix_count = self.staged.items.len,
-            .committed_status = self.liveStatus(),
-        };
+        } };
         if (!self.options.durable) {
-            errdefer if (!self.restore_required) {
-                self.pending_commit.?.deinit(self.gpa);
-                self.pending_commit = null;
-            };
+            errdefer if (self.storage == .commit) self.storage.clear(self.gpa);
             return self.finalizeCommit();
         }
-        const pc = &self.pending_commit.?;
-        try self.pushEffect(.{ .commit = .{
-            .ticket = pc.ticket,
-            .expected_seq = pc.expected_seq,
-            .end_seq = pc.end_seq,
-            .digest = pc.digest,
-            .jsonl = pc.jsonl,
-            .blobs = pc.blobs,
-        } });
-        return self.emittedEffects();
+        return self.emitCommit(&self.storage.commit);
     }
 
     fn schedulePostCommitEffects(self: *Thread, committed_events: []const PersistedEvent) !void {
@@ -2565,7 +2513,7 @@ pub const Thread = struct {
     }
 
     pub fn pending(self: *const Thread) ?Invocation {
-        if (self.pending_commit != null and self.pending_commit.?.storage_blocked) return null;
+        if (self.storage != .ready) return null;
         return switch (self.phase) {
             .hook => self.invocation(self.currentAction(), false),
             .uncertain, .resolving_mutation => self.invocation(self.currentAction(), true),
@@ -2586,7 +2534,7 @@ pub const Thread = struct {
 
     /// Reissue a logical model request after compaction or projection rebuild.
     pub fn reissue(self: *Thread) ![]const Effect {
-        if (self.pending_commit != null) return error.PendingCommit;
+        try self.requireStorageReady();
         if (self.phase != .model_request) return error.NoModelRequest;
         if (self.operation == std.math.maxInt(u64)) return error.Overflow;
         self.resetEffects();
@@ -2613,7 +2561,7 @@ pub const Thread = struct {
 
     /// Replace an undispatched model request when a staged model switch invalidated its summary.
     pub fn replaceModelRequest(self: *Thread) ![]const Effect {
-        if (self.pending_commit != null) return error.PendingCommit;
+        try self.requireStorageReady();
         if (self.phase != .model_request or self.next_model == null or self.compacting or self.retry.due_ms != null)
             return error.NoModelRequest;
         if (self.operation == std.math.maxInt(u64)) return error.Overflow;
