@@ -213,52 +213,67 @@ pub const Journal = struct {
     /// Resume any pending work after `restore()`, driving any commit/load Effects.
     pub fn resumePending(self: *Journal, t: *core.Thread, now_ms: u64) ![]const core.Effect {
         try self.checkWriter();
-        if (t.phase != .idle and t.phase != .model_request) try self.hydrate(t);
         return self.driveStorage(t, try t.resumePending(), now_ms, .none);
     }
 
+    /// Materialize full history only on an explicit request at a committed
+    /// idle boundary. Ordinary history tools use a temporary view instead.
     pub fn hydrate(self: *Journal, t: *core.Thread) !void {
-        if (t.omitted_through == 0) return;
-        try self.checkWriter();
-        var full = try core.Thread.initWithOptions(t.gpa, t.id, t.options);
-        defer full.deinit();
-        try self.foldRange(&full, 1, t.committed_seq);
-        try t.hydratePrefix(&full);
+        if (t.history_ids.cut == 0) return;
+        try self.checkIdle(t);
+        const full = try self.restore(t.gpa, t.options);
+        t.deinit();
+        t.* = full;
     }
 
-    fn needsHistory(gpa: Allocator, delivery: core.Delivery) !bool {
-        if (delivery.data != .result) return false;
-        return switch (delivery.data.result) {
-            .model_response => |r| for (r.value.calls) |call| {
-                if (std.mem.eql(u8, call.name, "execute")) break true;
-                if (std.mem.eql(u8, call.name, "read")) {
-                    var scratch = std.heap.ArenaAllocator.init(gpa);
-                    defer scratch.deinit();
-                    const action = core.admitCall(scratch.allocator(), call) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => continue,
-                    };
-                    if (action == .read and ev.isInternalUri(action.read.path)) break true;
-                }
-            } else false,
-            .model_stream => |s| s.event == .finished,
-            .hook_resolved => |h| h.arguments != null,
-            else => false,
+    fn resolveHistory(t: *core.Thread, full: *const core.Thread, call: core.Invocation, now_ms: u64) ![]const core.Effect {
+        const map = t.history_ids;
+        if (full.history.items.len < map.cut or t.history.items.len <= map.count or !std.mem.eql(u8, &full.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+        var scratch = std.heap.ArenaAllocator.init(t.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        // Include the live suffix up to (but excluding) the current call.
+        const suffix = t.history.items[map.count .. t.history.items.len - 1];
+        const view = try std.mem.concat(a, core.Message, &.{ full.history.items[0..map.cut], suffix });
+        const value = t.lookupView(a, call.action, full.history_ids, view) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => core.Result{ .outcome = .failed, .text = @errorName(err) },
         };
+        return t.step(.{ .now_ms = now_ms, .data = .{ .result = .{ .tool_result = .{ .ticket = call.ticket, .value = value } } } });
     }
 
     /// Drive one delivery through `Thread.step`, synchronously executing any
     /// emitted `commit` and `load` Effects against the backing Store.
     pub fn step(self: *Journal, t: *core.Thread, delivery: core.Delivery, fault: storage.Fault) ![]const core.Effect {
         try self.checkWriter();
-        if (t.omitted_through != 0 and try needsHistory(t.gpa, delivery)) try self.hydrate(t);
         return self.driveStorage(t, try t.step(delivery), delivery.now_ms, fault);
     }
 
     pub fn driveStorage(self: *Journal, t: *core.Thread, initial: []const core.Effect, now_ms: u64, fault: storage.Fault) ![]const core.Effect {
+        // A search and its follow-up reads can share one fold until the
+        // host boundary. Never retain an archive on the active Thread.
+        var archive: ?*core.Thread = null;
+        defer if (archive) |full| {
+            full.deinit();
+            t.gpa.destroy(full);
+        };
         var effects = initial;
         var active_fault = fault;
         while (effects.len > 0) {
+            if (effects.len == 1 and effects[0] == .tool and t.needsArchive(effects[0].tool.action)) {
+                if (archive == null) {
+                    const full = try t.gpa.create(core.Thread);
+                    full.* = core.Thread.initWithOptions(t.gpa, t.id, t.options) catch |err| {
+                        t.gpa.destroy(full);
+                        return err;
+                    };
+                    archive = full;
+                }
+                const full = archive.?;
+                if (full.committed_seq < t.committed_seq) try self.foldRange(full, full.committed_seq + 1, t.committed_seq);
+                effects = try resolveHistory(t, full, effects[0].tool, now_ms);
+                continue;
+            }
             if (effects.len == 1 and effects[0] == .commit) {
                 const c = effects[0].commit;
                 const reply = try self.executeCommit(t.gpa, c, active_fault);
@@ -381,6 +396,12 @@ pub const Journal = struct {
     ) !void {
         try self.checkWriter();
         if (t.pending_commit != null or t.staged.items.len != 0) return error.PendingCommit;
+        const absolute_pins = try t.gpa.alloc(usize, pins.len);
+        defer t.gpa.free(absolute_pins);
+        for (pins, absolute_pins) |pin, *out| {
+            if (pin == 0 or pin > through_seq) return error.InvalidWindow;
+            out.* = t.history_ids.absolute(pin);
+        }
         const previous = t.context_state.through_seq;
         if (through_seq < previous or through_seq > t.locations.items.len) return error.InvalidWindow;
         if (through_seq != 0 and through_seq < t.history.items.len and
@@ -394,9 +415,9 @@ pub const Journal = struct {
             .seq = .{ .value = seq },
             .now_ms = .{ .value = now_ms },
             .data = .{ .compacted = .{
-                .through_position = through_seq,
+                .through_position = t.history_ids.end(through_seq),
                 .through_seq = .{ .value = covered },
-                .pins = pins,
+                .pins = absolute_pins,
                 .summary = summary,
                 .guard = guard,
                 .instruction_revision = instruction_revision,
@@ -476,7 +497,7 @@ pub const Journal = struct {
                 }
                 // Copy live shell logs belonging to this window message.
                 for (t.shell_logs.items) |entry| {
-                    if (entry.message != seq) continue;
+                    if (entry.message != t.history_ids.absolute(seq)) continue;
                     if (entry.expired_seq != 0) {
                         msg_copy.result.value.output_expired = true;
                         msg_copy.result.value.output_path = null;
@@ -541,7 +562,7 @@ pub const Journal = struct {
             .id = output.id,
             .digest = .{ .bytes = output.digest },
             .size = output.total_bytes,
-            .message = t.history.items.len + 1,
+            .message = t.history_ids.end(t.history.items.len) + 1,
             .record_seq = try std.math.add(u64, t.applied_seq, 1),
             .deadline = deadline,
         };
@@ -577,8 +598,10 @@ pub const Journal = struct {
             const dl = entry.deadline orelse continue;
             if (now_ms < dl) continue;
             // Only expire logs already covered by compaction and not pinned!
-            if (entry.message > t.context_state.through_seq) continue;
-            if (std.mem.findScalar(usize, t.context_state.pins, entry.message) != null) continue;
+            if (entry.message > t.history_ids.end(t.context_state.through_seq)) continue;
+            if (for (t.context_state.pins) |pin| {
+                if (t.history_ids.absolute(pin) == entry.message) break true;
+            } else false) continue;
             seq += 1;
             try ev_list.append(a, .{
                 .seq = .{ .value = seq },

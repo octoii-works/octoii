@@ -46,7 +46,10 @@ test "reopen a committed window after 100000 events" {
     var restored = try j.restoreWindow(gpa, opts);
     defer restored.deinit();
     try t.expectEqual(100001, restored.committed_seq);
-    try t.expectEqual(49990, restored.omitted_through);
+    try t.expectEqual(49990, restored.history_ids.cut);
+    try t.expectEqual(10, restored.history.items.len);
+    try t.expectEqual(10, restored.locations.items.len);
+    try t.expectEqual(49991, restored.history_ids.id(1));
     try t.expectEqual(5, restored.receipts.items.len);
     try t.expectEqualStrings("reply", restored.history.getLast().assistant);
     const disk = &j.disk.?;

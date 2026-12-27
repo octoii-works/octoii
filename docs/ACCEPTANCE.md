@@ -6,7 +6,7 @@ This record tracks the seven [approved RFCs](rfcs/0000-architecture.md). Numbers
 
 The current [JSONL storage audit](STORAGE-AUDIT.md) covers the authoritative log, incremental host protocol, cache validation, fork provenance and limits. The [application interface](../src/api.zig) tests input acceptance, steering, cancellation, fork and restore. The [model audit](MODEL-AUDIT.md) includes historical paid measurements from the previous storage format. These do not establish live-provider acceptance for this revision.
 
-Debug and ReleaseSafe each passed 163 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 163 tests. WASI passed 136 and skipped 27 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
+Debug and ReleaseSafe each passed 166 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 166 tests. WASI passed 138 and skipped 28 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
 
 ## Cross-module behavior
 
@@ -49,7 +49,7 @@ Debug and ReleaseSafe each passed 163 tests on macOS arm64. The [Linux ARM64](LI
 
 ## Scale result
 
-On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,408-byte cache with one segment read (1,043,526 bytes) out of seven. These counters measure journal reads only. Placeholder memory still grows with the number of messages.
+On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,526 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe does not measure peak memory during archive searches.
 
 ## Reproduction
 

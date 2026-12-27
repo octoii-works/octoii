@@ -605,7 +605,7 @@ fn run(init: std.process.Init, opts: Options, out: *Output, providers: []const R
                 const cfg = try host.config(a, t.active_tools);
                 const size = try core.compaction.estimate(a, t, cfg);
                 const budget = try cfg.model.limits.budget(cfg.model.fixed);
-                try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(a, "{s} | {d} messages | turn {d} | seq {d}\n{d}/{d} tokens ({d} measured + {d} estimated)\n", .{ name, t.history.items.len, t.turn, session.journal.headSeq(), size.total, budget.usable, size.measured, size.estimated }));
+                try stdout.writeStreamingAll(init.io, try std.fmt.allocPrint(a, "{s} | {d} messages | turn {d} | seq {d}\n{d}/{d} tokens ({d} measured + {d} estimated)\n", .{ name, t.history_ids.end(t.history.items.len), t.turn, session.journal.headSeq(), size.total, budget.usable, size.measured, size.estimated }));
                 continue;
             }
             if (eq(line, "/fork")) {

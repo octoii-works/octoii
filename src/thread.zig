@@ -2,6 +2,8 @@
 //! One state machine driven by `step(Delivery)` and high-level operations.
 //! Normal execution and recovery share the same pure `apply(PersistedEvent)`.
 const std = @import("std");
+const checkpoint = @import("checkpoint.zig");
+const owned = @import("owned.zig");
 const ids = @import("ids.zig");
 const ev = @import("events.zig");
 const model_mod = @import("model.zig");
@@ -298,7 +300,6 @@ pub const Thread = struct {
     config_revision: u64 = 0,
 
     // Sequence & durability tracking
-    omitted_through: usize = 0,
     committed_seq: u64 = 0,
     applied_seq: u64 = 0,
     prefix_digest: Digest = @splat(0),
@@ -618,7 +619,7 @@ pub const Thread = struct {
                 const origins = try a.alloc(model_mod.Origin, resp.calls.len);
                 var has_origins = false;
                 for (resp.calls, actions, origins) |call, *dst_act, *dst_orig| {
-                    dst_act.* = try copyAction(a, call.action);
+                    dst_act.* = try owned.copyAction(a, call.action);
                     if (call.origin) |orig| {
                         dst_orig.* = try orig.copy(a);
                         has_origins = true;
@@ -681,7 +682,7 @@ pub const Thread = struct {
                     if (si >= self.parallel.len) return error.Corrupt;
                     const slot = &self.parallel[si];
                     slot.ticket = .{ .thread = self.id, .operation = h.operation, .attempt = h.attempt };
-                    slot.action = try copyAction(self.batchArena(), h.action);
+                    slot.action = try owned.copyAction(self.batchArena(), h.action);
                     slot.stage = if (h.stage == .before) .hook else .after;
                     if (h.actual) |act_res| {
                         slot.result = try self.saveSlotResult(act_res);
@@ -695,13 +696,13 @@ pub const Thread = struct {
                     self.phase = if (h.stage == .before) .hook else .after;
                     if (h.stage == .after) {
                         if (self.actual) |old| self.freeResult(old);
-                        self.actual = if (h.actual) |v| try self.copyStoredResult(v) else null;
+                        self.actual = if (h.actual) |v| try owned.copyStoredResult(self, v) else null;
                     }
                 }
             },
             .hook_settled => |hs| {
                 if (hs.rewritten_action) |new_action| {
-                    const dup = try copyAction(self.batchArena(), new_action);
+                    const dup = try owned.copyAction(self.batchArena(), new_action);
                     if (hs.slot_index) |si| {
                         if (si >= self.parallel.len) return error.Corrupt;
                         self.parallel[si].action = dup;
@@ -723,7 +724,7 @@ pub const Thread = struct {
                 if (ti.slot_index) |si| {
                     if (si >= self.parallel.len) return error.Corrupt;
                     self.parallel[si].ticket = .{ .thread = self.id, .operation = ti.operation, .attempt = ti.attempt };
-                    self.parallel[si].action = try copyAction(self.batchArena(), ti.action);
+                    self.parallel[si].action = try owned.copyAction(self.batchArena(), ti.action);
                     self.parallel[si].stage = .tool;
                 } else {
                     if (ti.parent == null) {
@@ -766,7 +767,7 @@ pub const Thread = struct {
                         if (self.script == null) {
                             try self.history.ensureUnusedCapacity(self.gpa, self.parallel.len * 2);
                             for (self.parallel, 0..) |s, idx| {
-                                const res = try self.copyStoredResult(s.result orelse Result{ .outcome = .cancelled });
+                                const res = try owned.copyStoredResult(self, s.result orelse Result{ .outcome = .cancelled });
                                 self.history.appendAssumeCapacity(.{ .call = .{
                                     .id = s.ticket.operation,
                                     .action = s.action,
@@ -802,11 +803,11 @@ pub const Thread = struct {
                     }
                     var display = tf.result;
                     if (tf.display_text) |txt| display.text = txt;
-                    const owned = try self.copyStoredResult(display);
-                    errdefer self.freeResult(owned);
+                    const saved_result = try owned.copyStoredResult(self, display);
+                    errdefer self.freeResult(saved_result);
                     try self.history.append(self.gpa, .{ .result = .{
                         .id = tf.operation,
-                        .value = owned,
+                        .value = saved_result,
                         .batch_end = tf.batch_end,
                     } });
                     self.script = null;
@@ -823,7 +824,7 @@ pub const Thread = struct {
                 const script = try a.create(Script);
                 script.* = .{
                     .parent = sc.parent,
-                    .input = try copyScriptInput(a, sc.input),
+                    .input = try owned.copyScriptInput(a, sc.input),
                     .cursor = sc.cursor,
                 };
                 for (sc.entries) |entry| {
@@ -840,7 +841,7 @@ pub const Thread = struct {
                         .id = p.id,
                         .name = try a.dupe(u8, p.name),
                         .args = try a.dupe(u8, p.args),
-                        .action = try copyAction(a, p.action),
+                        .action = try owned.copyAction(a, p.action),
                     };
                 }
                 if (sc.images.len > 0) {
@@ -858,7 +859,7 @@ pub const Thread = struct {
                         self.operation = @max(self.operation, src.ticket.operation.toU64());
                         dst.* = .{
                             .ticket = src.ticket,
-                            .action = try copyAction(a, src.action),
+                            .action = try owned.copyAction(a, src.action),
                             .stage = switch (src.stage) {
                                 .hook => .hook,
                                 .tool => .tool,
@@ -870,7 +871,7 @@ pub const Thread = struct {
                                 .id = p.id,
                                 .name = try a.dupe(u8, p.name),
                                 .args = try a.dupe(u8, p.args),
-                                .action = try copyAction(a, p.action),
+                                .action = try owned.copyAction(a, p.action),
                             } else null,
                         };
                     }
@@ -901,11 +902,13 @@ pub const Thread = struct {
                 errdefer arena.deinit();
                 const a = arena.allocator();
                 const summary = try a.dupe(u8, cmp.summary);
-                const pins = try a.dupe(usize, cmp.pins);
+                const through = self.history_ids.localEnd(cmp.through_position) catch return error.Corrupt;
+                if (through > self.history.items.len or cmp.through_seq.value >= event.seq.value or cmp.pins.len > 2) return error.Corrupt;
+                const pins = try a.alloc(usize, cmp.pins.len);
+                for (cmp.pins, pins) |pin, *local| local.* = self.history_ids.local(pin) catch return error.Corrupt;
                 try self.batches.append(self.gpa, arena);
-                if (cmp.through_position > self.history.items.len or cmp.through_seq.value >= event.seq.value) return error.Corrupt;
                 self.covered_event = cmp.through_seq.value;
-                self.context_state.through_seq = cmp.through_position;
+                self.context_state.through_seq = through;
                 self.context_state.pins = pins;
                 self.context_state.summary = summary;
                 self.context_state.guard = cmp.guard;
@@ -961,7 +964,7 @@ pub const Thread = struct {
                 if (self.history_ids.boundary == 0 or event.seq.value != self.history_ids.id(old_len + 1) or item.source.thread == self.id) return error.Corrupt;
                 try self.inherited.ensureUnusedCapacity(self.gpa, 1);
                 try self.history.ensureUnusedCapacity(self.gpa, 1);
-                const msg = try self.cloneMessage(self.batchArena(), item.message);
+                const msg = try owned.cloneMessage(self, self.batchArena(), item.message);
                 self.history.appendAssumeCapacity(msg);
                 self.inherited.putAssumeCapacity(old_len + 1, item.source);
                 switch (msg) {
@@ -974,8 +977,9 @@ pub const Thread = struct {
                 for (self.shell_logs.items) |*log_rec| {
                     if (std.mem.eql(u8, &log_rec.id, &exp.reference) and std.mem.eql(u8, &log_rec.digest.bytes, &exp.digest.bytes)) {
                         log_rec.expired_seq = event.seq.value;
-                        if (log_rec.message > 0 and log_rec.message <= self.history.items.len) {
-                            const msg = &self.history.items[log_rec.message - 1];
+                        const pos = self.history_ids.local(log_rec.message) catch continue;
+                        if (pos > 0 and pos <= self.history.items.len) {
+                            const msg = &self.history.items[pos - 1];
                             if (msg.* == .result) {
                                 msg.result.value.output_expired = true;
                                 if (msg.result.value.output_path) |p| {
@@ -1003,32 +1007,9 @@ pub const Thread = struct {
         self.applied_seq = expected;
     }
 
-    /// Fill only holes. Existing receipts, pins and in-flight tool state remain owned here.
-    pub fn hydratePrefix(self: *Thread, full: *const Thread) !void {
-        if (full.id != self.id or full.committed_seq != self.committed_seq or full.history.items.len < self.omitted_through or
-            !std.mem.eql(u8, &full.prefix_digest, &self.prefix_digest)) return error.Corrupt;
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        errdefer arena.deinit();
-        try self.batches.ensureUnusedCapacity(self.gpa, 1);
-        const copies = try self.gpa.alloc(Message, self.omitted_through);
-        defer self.gpa.free(copies);
-        var n: usize = 0;
-        errdefer for (copies[0..n]) |m| {
-            if (m == .result) self.freeResult(m.result.value);
-        };
-        for (copies, full.history.items[0..copies.len]) |*dst, src| {
-            dst.* = try self.cloneMessage(arena.allocator(), src);
-            n += 1;
-        }
-        @memcpy(self.history.items[0..copies.len], copies);
-        @memcpy(self.locations.items[0..copies.len], full.locations.items[0..copies.len]);
-        self.batches.appendAssumeCapacity(arena);
-        self.omitted_through = 0;
-    }
-
     fn ensureCallInHistory(self: *Thread, op: OperationId, action: Action) !void {
         if (self.history.items.len > 0 and self.history.getLast() == .call and self.history.getLast().call.id == op) return;
-        const dup = try copyAction(self.batchArena(), action);
+        const dup = try owned.copyAction(self.batchArena(), action);
         const orig = if (self.next < self.origins.len) self.origins[self.next] else null;
         if (self.next < self.actions.len) self.next += 1;
         try self.history.append(self.gpa, .{ .call = .{ .id = op, .action = dup, .origin = orig } });
@@ -1061,304 +1042,16 @@ pub const Thread = struct {
 
     /// Build a rebuildable JSON Checkpoint representing committed state at `committed_seq`.
     pub fn exportCheckpoint(self: *const Thread, gpa: Allocator) ![]u8 {
-        if (self.omitted_through != 0) return error.HistoryRequired;
-        return self.encodeCheckpoint(gpa, 0);
+        if (self.history_ids.cut != 0) return error.HistoryRequired;
+        return checkpoint.encode(self, gpa, 0);
     }
 
     pub fn windowCheckpoint(self: *const Thread, gpa: Allocator) ![]u8 {
-        return self.encodeCheckpoint(gpa, self.context_state.through_seq);
+        return checkpoint.encode(self, gpa, self.context_state.through_seq);
     }
 
-    fn encodeCheckpoint(self: *const Thread, gpa: Allocator, cut: usize) ![]u8 {
-        if (self.pending_commit != null) return error.PendingCommit;
-        if (self.staged.items.len != 0) return error.UncommittedState;
-        if (cut > self.history.items.len or cut < self.omitted_through) return error.InvalidWindow;
-        var scratch = std.heap.ArenaAllocator.init(gpa);
-        defer scratch.deinit();
-        const a = scratch.allocator();
-        if (self.locations.items.len != self.history.items.len) return error.UncommittedState;
-
-        var inherited_list: std.ArrayList(ev.Checkpoint.InheritedEntry) = .empty;
-        var it = self.inherited.iterator();
-        while (it.next()) |kv| {
-            if (kv.key_ptr.* <= cut and std.mem.findScalar(usize, self.context_state.pins, kv.key_ptr.*) == null) continue;
-            try inherited_list.append(a, .{ .seq = kv.key_ptr.*, .source = kv.value_ptr.* });
-        }
-        var retained: std.ArrayList(Receipt) = .empty;
-        for (self.receipts.items[0..self.consumed]) |r| {
-            if (r.position != 0 and r.position <= cut and std.mem.findScalar(usize, self.context_state.pins, r.position) == null) continue;
-            try retained.append(a, r);
-        }
-        const consumed = retained.items.len;
-        try retained.appendSlice(a, self.receipts.items[self.consumed..]);
-        const pins = if (cut == 0) &.{} else self.context_state.pins;
-        const suffix = self.history.items[cut..];
-        var win_msgs: std.ArrayList(Message) = .empty;
-        const locations = try a.alloc(ev.Location, pins.len + suffix.len);
-        for (0..pins.len + suffix.len) |i| {
-            locations[i] = self.locations.items[if (i < pins.len) pins[i] - 1 else cut + i - pins.len];
-            const m = if (i < pins.len) self.history.items[pins[i] - 1] else suffix[i - pins.len];
-            var stripped = m;
-            if (stripped == .result and stripped.result.value.image != null) {
-                const img = stripped.result.value.image.?;
-                stripped.result.value.image_ref = .{
-                    .format = img.format,
-                    .width = img.width,
-                    .height = img.height,
-                    .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-                };
-                stripped.result.value.image = null;
-            }
-            try win_msgs.append(a, stripped);
-        }
-        var parallel_list: std.ArrayList(ev.ScriptSlotRecord) = .empty;
-        for (self.parallel) |slot| {
-            var res = slot.result;
-            if (res) |*r| if (r.image) |img| {
-                r.image_ref = .{
-                    .format = img.format,
-                    .width = img.width,
-                    .height = img.height,
-                    .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-                };
-                r.image = null;
-            };
-            try parallel_list.append(a, .{
-                .result_seq = slot.result_seq,
-                .ticket = slot.ticket,
-                .action = slot.action,
-                .stage = switch (slot.stage) {
-                    .hook => .hook,
-                    .tool => .tool,
-                    .after => .after,
-                    .done => .done,
-                },
-                .result = res,
-                .pending = slot.pending,
-            });
-        }
-        var actual_stripped = self.actual;
-        if (actual_stripped) |*r| if (r.image) |img| {
-            r.image_ref = .{
-                .format = img.format,
-                .width = img.width,
-                .height = img.height,
-                .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-            };
-            r.image = null;
-        };
-
-        var cp: Checkpoint = .{
-            .threadId = self.id,
-            .endSeq = .{ .value = self.committed_seq },
-            .prefixDigest = .{ .bytes = self.prefix_digest },
-            .nowMs = .{ .value = self.now_ms },
-            .maxInputId = .{ .value = self.max_input_id },
-            .turn = .{ .value = self.turn },
-            .operation = .{ .value = self.operation },
-            .attempt = self.attempt,
-            .configRevision = .{ .value = self.config_revision },
-            .phase = self.phase,
-            .cancelling = self.cancelling,
-            .model = self.active_model,
-            .nextModel = self.next_model,
-            .tools = self.active_tools,
-            .retry = self.retry,
-            .historyIds = self.history_ids,
-            .throughSeq = .{ .value = self.covered_event },
-            .throughPosition = self.context_state.through_seq,
-            .locations = locations,
-            .responseSeq = .{ .value = self.response_seq },
-            .pins = self.context_state.pins,
-            .summary = self.context_state.summary,
-            .guard = self.context_state.guard,
-            .instructionRevision = self.context_state.instruction_revision,
-            .measurement = if (self.context_state.measurement) |m| .{
-                .basis = .{ .value = m.basis },
-                .inputEnd = m.input_end,
-                .tokens = m.tokens,
-                .assistant = m.assistant,
-                .calls = m.calls,
-            } else null,
-            .consumed = consumed,
-            .omittedThrough = cut,
-            .messages = win_msgs.items,
-            .inherited = inherited_list.items,
-            .receipts = retained.items,
-            .queuedIds = self.queued_ids.items,
-            .actions = self.actions,
-            .origins = self.origins,
-            .nextAction = self.next,
-            .parallel = parallel_list.items,
-            .actual = actual_stripped,
-            .shellLogs = self.shell_logs.items,
-            .expectedFileDigest = if (self.expected_file_digest) |d| .{ .bytes = d } else null,
-        };
-        if (self.script) |s| {
-            const irefs = try a.alloc(ev.ImageRef, s.images.len);
-            for (s.images, irefs) |img, *dst| {
-                dst.* = .{
-                    .format = img.format,
-                    .width = img.width,
-                    .height = img.height,
-                    .digest = .{ .bytes = try blobs_mod.digest(img.data) },
-                };
-            }
-            cp.script = .{
-                .parent = s.parent,
-                .input = s.input,
-                .entries = s.entries.items,
-                .cursor = s.cursor,
-                .pending = s.pending,
-                .images = irefs,
-            };
-        }
-        return cp.encode(gpa);
-    }
-
-    /// Load a validated JSON Checkpoint cache before folding any remaining tail batches.
     pub fn loadCheckpoint(self: *Thread, cp: Checkpoint) !void {
-        if (self.applied_seq != 0) return error.AlreadyStarted;
-        if (cp.threadId != self.id) return error.WrongThread;
-        var arena = std.heap.ArenaAllocator.init(self.gpa);
-        errdefer arena.deinit();
-        const a = arena.allocator();
-
-        self.committed_seq = cp.endSeq.value;
-        self.applied_seq = cp.endSeq.value;
-        self.prefix_digest = cp.prefixDigest.bytes;
-        self.now_ms = cp.nowMs.value;
-        self.max_input_id = cp.maxInputId.value;
-        self.turn = cp.turn.value;
-        self.operation = cp.operation.value;
-        self.attempt = cp.attempt;
-        self.config_revision = cp.configRevision.value;
-        self.phase = cp.phase;
-        self.cancelling = cp.cancelling;
-        self.active_model = try cp.model.copy(self.model_arena.allocator());
-        self.next_model = if (cp.nextModel) |m| try m.copy(self.model_arena.allocator()) else null;
-        self.active_tools = cp.tools;
-        self.retry = cp.retry;
-        self.history_ids = cp.historyIds;
-        self.context_state.through_seq = cp.throughPosition;
-        self.covered_event = cp.throughSeq.value;
-        self.response_seq = cp.responseSeq.value;
-        self.context_state.pins = try a.dupe(usize, cp.pins);
-        self.context_state.summary = try a.dupe(u8, cp.summary);
-        self.context_state.guard = cp.guard;
-        self.context_state.instruction_revision = cp.instructionRevision;
-        self.context_state.measurement = if (cp.measurement) |m| .{
-            .basis = m.basis.value,
-            .input_end = m.inputEnd,
-            .tokens = m.tokens,
-            .assistant = m.assistant,
-            .calls = m.calls,
-        } else null;
-        self.consumed = cp.consumed;
-        self.expected_file_digest = if (cp.expectedFileDigest) |d| d.bytes else null;
-
-        for (cp.receipts) |r| {
-            const txt = try self.gpa.dupe(u8, r.input.text);
-            try self.receipts.append(self.gpa, .{
-                .input = .{ .id = r.input.id, .text = txt, .pipe_offset = r.input.pipe_offset },
-                .turn = r.turn,
-                .seq = r.seq,
-                .position = r.position,
-            });
-        }
-        for (cp.queuedIds) |qid| try self.queued_ids.append(self.gpa, qid);
-        if (cp.consumed > cp.receipts.len or cp.throughPosition > 262143) return error.Corrupt;
-        const cut = cp.omittedThrough;
-        const pins = if (cut == 0) &.{} else cp.pins;
-        if (cut != 0 and cut != cp.throughPosition) return error.Corrupt;
-        if (pins.len > 2 or cp.messages.len < pins.len or cp.messages.len - pins.len > 262143 - cut) return error.Corrupt;
-        var previous: usize = 0;
-        for (pins) |pin| {
-            if (pin <= previous or pin > cut) return error.Corrupt;
-            previous = pin;
-        }
-        self.omitted_through = cut;
-        try self.history.resize(self.gpa, cut + cp.messages.len - pins.len);
-        @memset(self.history.items, .{ .assistant = "" });
-        if (cp.locations.len != cp.messages.len) return error.Corrupt;
-        try self.locations.resize(self.gpa, self.history.items.len);
-        @memset(self.locations.items, .{ .turn = TurnId.fromU64(0), .seq = .{ .value = 0 } });
-        for (cp.messages, 0..) |m, i| {
-            const pos = if (i < pins.len) pins[i] - 1 else cut + i - pins.len;
-            self.history.items[pos] = try self.cloneMessage(a, m);
-            self.locations.items[pos] = cp.locations[i];
-        }
-        for (cp.inherited) |ih| try self.inherited.put(self.gpa, ih.seq, ih.source);
-        const actions = try a.alloc(Action, cp.actions.len);
-        for (cp.actions, actions) |src, *dst| dst.* = try copyAction(a, src);
-        self.actions = actions;
-        const origins = try a.alloc(model_mod.Origin, cp.origins.len);
-        for (cp.origins, origins) |src, *dst| dst.* = try src.copy(a);
-        self.origins = origins;
-        self.next = cp.nextAction;
-        if (cp.parallel.len > 0) {
-            const slots = try a.alloc(Slot, cp.parallel.len);
-            for (cp.parallel, slots) |src, *dst| {
-                dst.* = .{
-                    .ticket = src.ticket,
-                    .result_seq = src.result_seq,
-                    .action = try copyAction(a, src.action),
-                    .stage = switch (src.stage) {
-                        .hook => .hook,
-                        .tool => .tool,
-                        .after => .after,
-                        .done => .done,
-                    },
-                    .result = if (src.result) |r| try self.hydrateSlotResult(a, r) else null,
-                    .pending = if (src.pending) |p| .{
-                        .id = p.id,
-                        .name = try a.dupe(u8, p.name),
-                        .args = try a.dupe(u8, p.args),
-                        .action = try copyAction(a, p.action),
-                    } else null,
-                };
-            }
-            self.parallel = slots;
-        }
-        if (cp.actual) |r| {
-            self.actual = try self.hydrateOwnedResult(r);
-        }
-        if (cp.script) |sc| {
-            const script = try a.create(Script);
-            script.* = .{
-                .parent = sc.parent,
-                .input = try copyScriptInput(a, sc.input),
-                .cursor = sc.cursor,
-            };
-            for (sc.entries) |entry| {
-                try script.entries.append(a, .{
-                    .id = entry.id,
-                    .name = try a.dupe(u8, entry.name),
-                    .args = try a.dupe(u8, entry.args),
-                    .settlement = try a.dupe(u8, entry.settlement),
-                });
-                script.bytes += entry.settlement.len;
-            }
-            if (sc.pending) |p| {
-                script.pending = .{
-                    .id = p.id,
-                    .name = try a.dupe(u8, p.name),
-                    .args = try a.dupe(u8, p.args),
-                    .action = try copyAction(a, p.action),
-                };
-            }
-            if (sc.images.len > 0) {
-                const imgs = try a.alloc(model_mod.Image, sc.images.len);
-                for (sc.images, imgs) |iref, *dst| {
-                    const blob = self.blob_store.blobs.get(iref.digest.bytes) orelse return error.Corrupt;
-                    dst.* = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = try a.dupe(u8, blob.bytes) };
-                }
-                script.images = imgs;
-            }
-            self.script = script;
-        }
-        for (cp.shellLogs) |sl| try self.shell_logs.append(self.gpa, sl);
-        try self.batches.append(self.gpa, arena);
+        return checkpoint.load(self, cp);
     }
 
     /// After restore, schedule any resumable Effects (model retry, hooks,
@@ -1579,7 +1272,7 @@ pub const Thread = struct {
         const a = self.effect_arena.allocator();
         try self.effects.ensureTotalCapacity(a, pc.cancels.len + pc.public_events.len + 1);
         for (pc.cancels) |c| try self.pushEffect(.{ .cancel = c });
-        for (pc.public_events) |event| try self.pushEffect(.{ .emit = try clonePublicEvent(a, event) });
+        for (pc.public_events) |event| try self.pushEffect(.{ .emit = try owned.clonePublicEvent(a, event) });
         // A failure within apply may leave mutable tool state partially changed.
         // Fence this instance until the authoritative log is restored.
         errdefer self.restore_required = true;
@@ -2529,7 +2222,7 @@ pub const Thread = struct {
         const action = self.currentAction();
 
         if (log) |entry| {
-            if (action != .shell or entry.message != self.history.items.len + 1 or entry.record_seq != self.applied_seq + 1 or entry.expired_seq != 0)
+            if (action != .shell or entry.message != self.history_ids.end(self.history.items.len) + 1 or entry.record_seq != self.applied_seq + 1 or entry.expired_seq != 0)
                 return error.InvalidShellLog;
         }
         if (self.phase == .resolving_mutation) {
@@ -2815,9 +2508,7 @@ pub const Thread = struct {
 
     fn dispatchAction(self: *Thread, sa: Allocator, tkt: Ticket, parent: ?OperationId, action: Action) ![]const Effect {
         // Internal history:// / blob:// reads and history.search execute in-core.
-        if ((action == .read and history_mod.internal(action.read.path)) or
-            (action == .external and std.mem.eql(u8, action.external.name, "history.search")))
-        {
+        if (isHistory(action) and !self.needsArchive(action)) {
             const value = self.lookupHistory(sa, action) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 break :blk Result{ .outcome = .failed, .text = @errorName(err) };
@@ -2982,7 +2673,7 @@ pub const Thread = struct {
     fn stageAndApply(self: *Thread, event: PersistedEvent) !void {
         var arena = std.heap.ArenaAllocator.init(self.gpa);
         errdefer arena.deinit();
-        const cloned = try cloneEvent(arena.allocator(), event);
+        const cloned = try owned.cloneEvent(arena.allocator(), event);
         try self.staged.ensureUnusedCapacity(self.gpa, 1);
         try self.apply(cloned);
         self.staged.appendAssumeCapacity(.{ .arena = arena, .event = cloned });
@@ -3081,7 +2772,7 @@ pub const Thread = struct {
             all_wire[i] = try self.externalizeEventBlobs(ea, ba, st.event, &blob_digests, &blob_entries);
         }
         for (new_events, 0..) |ne, i| {
-            pending_clone[i] = try cloneEvent(ea, ne);
+            pending_clone[i] = try owned.cloneEvent(ea, ne);
             all_wire[self.staged.items.len + i] = try self.externalizeEventBlobs(ea, ba, pending_clone[i], &blob_digests, &blob_entries);
         }
 
@@ -3090,7 +2781,7 @@ pub const Thread = struct {
 
         // Clone public events into events_arena so they survive across durable ack.
         const pub_clone = try ea.alloc(PublicEvent, pub_events.len);
-        for (pub_events, pub_clone) |pe, *dst| dst.* = try clonePublicEvent(ea, pe);
+        for (pub_events, pub_clone) |pe, *dst| dst.* = try owned.clonePublicEvent(ea, pe);
 
         // Both storage modes share the publication path. An in-memory
         // transition acknowledges its candidate without crossing the host ABI.
@@ -3312,42 +3003,6 @@ pub const Thread = struct {
         return value;
     }
 
-    pub fn copyStoredResult(self: *Thread, value: Result) !Result {
-        var result = value;
-        if (result.image == null) if (result.image_ref) |iref| {
-            if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-                result.image = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = blob.bytes };
-            }
-        };
-        if (result.image) |supplied| {
-            const image = try model_mod.Image.inspect(supplied.data) orelse return error.InvalidImage;
-            if (image.format != supplied.format or image.width != supplied.width or image.height != supplied.height)
-                return error.InvalidImage;
-        }
-        if (result.output_path) |path| result.output_path = try copyOutputPath(self.gpa, path);
-        errdefer if (result.output_path) |p| self.gpa.free(p);
-        result.text = try self.gpa.dupe(u8, result.text);
-        errdefer self.gpa.free(result.text);
-        if (result.image) |*image| image.data = try self.gpa.dupe(u8, image.data);
-        return result;
-    }
-
-    fn hydrateOwnedResult(self: *Thread, value: Result) !Result {
-        return self.copyStoredResult(value);
-    }
-
-    fn hydrateSlotResult(self: *Thread, a: Allocator, value: Result) !Result {
-        var res = value;
-        if (res.image == null) if (res.image_ref) |iref| {
-            if (self.blob_store.blobs.get(iref.digest.bytes)) |blob| {
-                res.image = .{ .format = iref.format, .width = iref.width, .height = iref.height, .data = try a.dupe(u8, blob.bytes) };
-            }
-        };
-        res.text = try a.dupe(u8, res.text);
-        if (res.output_path) |p| res.output_path = try copyOutputPath(a, p);
-        return res;
-    }
-
     fn saveSlotResult(self: *Thread, value: Result) !Result {
         if (value.text.len > 1024 * 1024) return error.OutputLimit;
         var result = value;
@@ -3362,42 +3017,50 @@ pub const Thread = struct {
             result.image = checked;
             result.image.?.data = try self.batchArena().dupe(u8, image.data);
         }
-        if (result.output_path) |p| result.output_path = try copyOutputPath(self.batchArena(), p);
+        if (result.output_path) |p| result.output_path = try owned.copyOutputPath(self.batchArena(), p);
         result.text = try self.batchArena().dupe(u8, result.text);
         return result;
     }
 
-    fn cloneMessage(self: *Thread, a: Allocator, msg: Message) !Message {
-        return switch (msg) {
-            .user => |u| .{ .user = .{ .id = u.id, .text = try a.dupe(u8, u.text), .pipe_offset = u.pipe_offset } },
-            .assistant => |t| .{ .assistant = try a.dupe(u8, t) },
-            .call => |c| .{ .call = .{
-                .id = c.id,
-                .action = try copyAction(a, c.action),
-                .origin = if (c.origin) |o| try o.copy(a) else null,
-            } },
-            .result => |r| .{ .result = .{
-                .id = r.id,
-                .value = try self.copyStoredResult(r.value),
-                .batch_end = r.batch_end,
-            } },
-            .reply => |rep| .{ .reply = try model_mod.Reply.copy(a, rep.binding, try a.dupe(u8, rep.text), rep.items) },
-        };
+    fn isHistory(action: Action) bool {
+        return (action == .read and history_mod.internal(action.read.path)) or
+            (action == .external and std.mem.eql(u8, action.external.name, "history.search"));
+    }
+
+    /// Only the native window driver has omitted rows. Keep ordinary scripts,
+    /// visible references and malformed URIs on the in-memory path.
+    pub fn needsArchive(self: *const Thread, action: Action) bool {
+        const map = self.history_ids;
+        if (map.cut == map.count or !isHistory(action)) return false;
+        if (action == .external) return true;
+        const path = action.read.path;
+        const prefix: []const u8 = if (std.mem.startsWith(u8, path, "blob://")) "blob://" else "history://";
+        const digits = path[prefix.len..];
+        if (digits.len == 0 or digits[0] == '0' or digits.len > 20) return false;
+        for (digits) |digit| if (!std.ascii.isDigit(digit)) return false;
+        const ref = std.fmt.parseInt(usize, digits, 10) catch return false;
+        if (ref <= map.boundary or ref - map.boundary > map.cut) return false;
+        _ = map.local(ref - map.boundary) catch return true;
+        return false;
     }
 
     fn lookupHistory(self: *Thread, arena: Allocator, action: Action) !Result {
         const messages = if (self.history.items.len > 0) self.history.items[0 .. self.history.items.len - 1] else &.{};
+        return self.lookupView(arena, action, self.history_ids, messages);
+    }
+
+    pub fn lookupView(self: *const Thread, arena: Allocator, action: Action, map: ev.HistoryIds, messages: []const Message) !Result {
         if (action == .read) {
             const r = action.read;
             if (std.mem.startsWith(u8, r.path, "blob://")) {
                 if (!self.active_model.capabilities.image_input) return error.ImageInputUnsupported;
                 if (r.offset != 1 or r.limit != 2000) return error.ImageRangeUnsupported;
-                return .{ .outcome = .ok, .image = try history_mod.attachmentWithIds(self.history_ids, messages, r.path) };
+                return .{ .outcome = .ok, .image = try history_mod.attachmentWithIds(map, messages, r.path) };
             }
-            return .{ .outcome = .ok, .text = try history_mod.readWithIds(self.history_ids, arena, messages, r.path) };
+            return .{ .outcome = .ok, .text = try history_mod.readWithIds(map, arena, messages, r.path) };
         }
         const query = try std.json.parseFromSliceLeaky(struct { query: []const u8, offset: u64 = 0, limit: usize = 10 }, arena, action.external.arguments, .{});
-        return .{ .outcome = .ok, .text = try history_mod.searchWithIds(self.history_ids, arena, messages, query.query, query.offset, query.limit) };
+        return .{ .outcome = .ok, .text = try history_mod.searchWithIds(map, arena, messages, query.query, query.offset, query.limit) };
     }
 
     fn rewritten(self: *Thread, arena: Allocator, action: Action, args: []const u8) !Action {
@@ -3552,177 +3215,6 @@ fn cancelledDisplay(value: Result) Result {
     };
 }
 
-fn copyOutputPath(a: Allocator, path: []const u8) ![]const u8 {
-    if (path.len == 0 or path.len > 4096 or std.mem.findScalar(u8, path, 0) != null or !std.unicode.utf8ValidateSlice(path))
-        return error.InvalidPath;
-    return a.dupe(u8, path);
-}
-
-fn copyAction(a: Allocator, act: Action) !Action {
-    return switch (act) {
-        .read => |r| .{ .read = .{ .path = try a.dupe(u8, r.path), .offset = r.offset, .limit = r.limit } },
-        .write => |w| .{ .write = .{ .path = try a.dupe(u8, w.path), .condition = w.condition, .version = w.version, .content = try a.dupe(u8, w.content) } },
-        .edit => |e| .{ .edit = .{ .path = try a.dupe(u8, e.path), .version = e.version, .old = try a.dupe(u8, e.old), .new = try a.dupe(u8, e.new) } },
-        .grep => |g| .{ .grep = .{ .pattern = try a.dupe(u8, g.pattern), .path = try a.dupe(u8, g.path), .include = try a.dupe(u8, g.include), .literal = g.literal, .ignoreCase = g.ignoreCase, .hidden = g.hidden, .offset = g.offset, .limit = g.limit } },
-        .glob => |g| .{ .glob = .{ .pattern = try a.dupe(u8, g.pattern), .path = try a.dupe(u8, g.path), .hidden = g.hidden, .offset = g.offset, .limit = g.limit } },
-        .shell => |s| .{ .shell = .{ .command = try a.dupe(u8, s.command), .timeoutMs = s.timeoutMs } },
-        .execute => |x| .{ .execute = .{ .code = try a.dupe(u8, x.code) } },
-        .external => |e| .{ .external = .{ .name = try a.dupe(u8, e.name), .arguments = try a.dupe(u8, e.arguments), .version = e.version, .read_only = e.read_only, .parallel = e.parallel } },
-        .invalid => |inv| .{ .invalid = .{ .name = try a.dupe(u8, inv.name), .arguments = try a.dupe(u8, inv.arguments), .reason = try a.dupe(u8, inv.reason) } },
-    };
-}
-
-fn copyScriptInput(a: Allocator, input: codemode.Input) !codemode.Input {
-    const names = try a.alloc([]const u8, input.names.len);
-    for (input.names, names) |n, *dst| dst.* = try a.dupe(u8, n);
-    const bindings = try a.alloc(registry.Binding, input.bindings.len);
-    for (input.bindings, bindings) |b, *dst| dst.* = .{
-        .name = try a.dupe(u8, b.name),
-        .version = b.version,
-        .description = try a.dupe(u8, b.description),
-        .input_schema = try a.dupe(u8, b.input_schema),
-        .output_schema = if (b.output_schema) |o| try a.dupe(u8, o) else null,
-        .read_only = b.read_only,
-        .parallel = b.parallel,
-    };
-    return .{
-        .code = try a.dupe(u8, input.code),
-        .now = input.now,
-        .seed = input.seed,
-        .names = names,
-        .maxCalls = input.maxCalls,
-        .bindings = bindings,
-        .engine_version = try a.dupe(u8, input.engine_version),
-    };
-}
-
-fn cloneResult(a: Allocator, r: Result) !Result {
-    var out = r;
-    out.text = try a.dupe(u8, r.text);
-    if (r.output_path) |p| out.output_path = try a.dupe(u8, p);
-    if (r.image) |img| out.image = .{ .format = img.format, .width = img.width, .height = img.height, .data = try a.dupe(u8, img.data) };
-    return out;
-}
-
-fn cloneEvent(a: Allocator, event: PersistedEvent) !PersistedEvent {
-    var out = event;
-    switch (out.data) {
-        .input_accepted => |*x| x.text = try a.dupe(u8, x.text),
-        .request_prepared => |*x| {
-            x.inputs = try a.dupe(InputId, x.inputs);
-            x.model = try x.model.copy(a);
-        },
-        .model_attempt => {},
-        .model_response => |*x| {
-            x.text = try a.dupe(u8, x.text);
-            const calls = try a.alloc(ev.CallRecord, x.calls.len);
-            for (x.calls, calls) |c, *dst| dst.* = .{
-                .id = c.id,
-                .action = try copyAction(a, c.action),
-                .origin = if (c.origin) |o| try o.copy(a) else null,
-            };
-            x.calls = calls;
-            if (x.items.len > 0) {
-                const items = try a.alloc(model_mod.Item, x.items.len);
-                for (x.items, items) |it, *dst| {
-                    dst.* = it;
-                    if (it.id) |id| dst.id = try a.dupe(u8, id);
-                    if (it.encrypted_content) |ec| dst.encrypted_content = try a.dupe(u8, ec);
-                    const parts = try a.alloc(model_mod.Part, it.parts.len);
-                    for (it.parts, parts) |p, *pdst| pdst.* = .{ .kind = p.kind, .text = try a.dupe(u8, p.text) };
-                    dst.parts = parts;
-                }
-                x.items = items;
-            }
-        },
-        .hook_requested => |*x| {
-            x.action = try copyAction(a, x.action);
-            if (x.actual) |r| x.actual = try cloneResult(a, r);
-        },
-        .hook_settled => |*x| {
-            if (x.rewritten_action) |act| x.rewritten_action = try copyAction(a, act);
-        },
-        .tool_intent => |*x| x.action = try copyAction(a, x.action),
-        .tool_finished => |*x| {
-            x.result = try cloneResult(a, x.result);
-            if (x.display_text) |t| x.display_text = try a.dupe(u8, t);
-        },
-        .script_checkpoint => |*x| {
-            x.input = try copyScriptInput(a, x.input);
-            const entries = try a.alloc(codemode.Entry, x.entries.len);
-            for (x.entries, entries) |en, *dst| dst.* = .{
-                .id = en.id,
-                .name = try a.dupe(u8, en.name),
-                .args = try a.dupe(u8, en.args),
-                .settlement = try a.dupe(u8, en.settlement),
-            };
-            x.entries = entries;
-            if (x.pending) |p| x.pending = .{
-                .id = p.id,
-                .name = try a.dupe(u8, p.name),
-                .args = try a.dupe(u8, p.args),
-                .action = try copyAction(a, p.action),
-            };
-            x.images = try a.dupe(ev.ImageRef, x.images);
-            const slots = try a.alloc(ev.ScriptSlotRecord, x.slots.len);
-            for (x.slots, slots) |s, *dst| dst.* = .{
-                .ticket = s.ticket,
-                .action = try copyAction(a, s.action),
-                .stage = s.stage,
-                .result = if (s.result) |r| try cloneResult(a, r) else null,
-                .pending = if (s.pending) |p| .{
-                    .id = p.id,
-                    .name = try a.dupe(u8, p.name),
-                    .args = try a.dupe(u8, p.args),
-                    .action = try copyAction(a, p.action),
-                } else null,
-            };
-            x.slots = slots;
-        },
-        .configured => |*x| {
-            if (x.model) |m| x.model = try m.copy(a);
-        },
-        .compacted => |*x| {
-            x.pins = try a.dupe(usize, x.pins);
-            x.summary = try a.dupe(u8, x.summary);
-        },
-        .cancel_requested => {},
-        .turn_finished => |*x| {
-            x.text = try a.dupe(u8, x.text);
-            x.unprocessed = try a.dupe(InputId, x.unprocessed);
-        },
-        .forked => |*x| {
-            x.summary = try a.dupe(u8, x.summary);
-            x.pins = try a.dupe(usize, x.pins);
-            x.shell_logs = try a.dupe(ShellLogRecord, x.shell_logs);
-        },
-        .citation => {},
-        .inherited => |*fm| {
-            fm.message = switch (fm.message) {
-                .user => |u| .{ .user = .{ .id = u.id, .text = try a.dupe(u8, u.text), .pipe_offset = u.pipe_offset } },
-                .assistant => |t| .{ .assistant = try a.dupe(u8, t) },
-                .call => |c| .{ .call = .{ .id = c.id, .action = try copyAction(a, c.action), .origin = if (c.origin) |o| try o.copy(a) else null } },
-                .result => |r| .{ .result = .{ .id = r.id, .value = try cloneResult(a, r.value), .batch_end = r.batch_end } },
-                .reply => |rep| .{ .reply = try model_mod.Reply.copy(a, rep.binding, try a.dupe(u8, rep.text), rep.items) },
-            };
-        },
-        .output_expired => {},
-    }
-    return out;
-}
-
-fn clonePublicEvent(a: Allocator, pe: PublicEvent) !PublicEvent {
-    return switch (pe) {
-        .text_delta => |d| .{ .text_delta = .{ .turn = d.turn, .text = try a.dupe(u8, d.text) } },
-        .reasoning_delta => |d| .{ .reasoning_delta = .{ .turn = d.turn, .text = try a.dupe(u8, d.text) } },
-        .tool_progress => |p| .{ .tool_progress = .{ .ticket = p.ticket, .text = try a.dupe(u8, p.text) } },
-        .tool_started => |s| .{ .tool_started = .{ .ticket = s.ticket, .name = try a.dupe(u8, s.name), .parent = s.parent } },
-        .turn_finished => |f| .{ .turn_finished = .{ .turn = f.turn, .outcome = f.outcome, .text = try a.dupe(u8, f.text), .unprocessed = try a.dupe(InputId, f.unprocessed) } },
-        else => pe,
-    };
-}
-
-/// Only a finalized, syntactically valid call can become a paired rejection.
 pub fn admitCall(arena: Allocator, call: model_mod.Call) !Action {
     return decodeAction(arena, call) catch |err| {
         if (err == error.OutOfMemory or err == error.UnsupportedTool) return err;

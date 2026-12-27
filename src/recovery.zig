@@ -300,9 +300,9 @@ test "native window omits compacted input bodies, preserves pins and resolves ol
     defer j.deinit(gpa);
     var t = try j.restoreWindow(gpa, opts);
     defer t.deinit();
-    try testing.expectEqual(4, t.omitted_through);
+    try testing.expectEqual(4, t.history_ids.cut);
     try testing.expectEqualStrings("pin", t.history.items[0].user.text);
-    try testing.expectEqualStrings("suffix", t.history.items[4].user.text);
+    try testing.expectEqualStrings("suffix", t.history.items[1].user.text);
     const dup = try j.step(&t, .{ .now_ms = 10, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(2), .text = "covered" } } } }, .none);
     try testing.expectEqual(2, dup[0].emit.input_accepted.turn.toU64());
     try testing.expectEqual(t.consumed, t.receipts.items.len);
@@ -329,4 +329,95 @@ test "script checkpoint includes a source location for the parent call before a 
     var full = try j.restore(gpa, opts);
     defer full.deinit();
     try testing.expectEqualSlices(@import("events.zig").Location, full.locations.items, cached.locations.items);
+}
+
+fn runWindowScript(j: *Journal, t: *core.Thread, n: u64, code: []const u8, expected: []const u8) !void {
+    const req = (try j.step(t, .{ .now_ms = n * 10, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(n), .text = "script" } } } }, .none))[1].model;
+    const args = try std.json.Stringify.valueAlloc(gpa, .{ .code = code }, .{});
+    defer gpa.free(args);
+    const next = try j.step(t, .{ .now_ms = n * 10 + 1, .data = .{ .result = .{ .model_response = .{ .ticket = req.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = args }} } } } } }, .none);
+    try testing.expectEqual(1, next.len);
+    try testing.expect(next[0] == .model);
+    const msgs = next[0].model.messages;
+    const result = msgs[msgs.len - 1].result.value;
+    try testing.expectEqualStrings(expected, result.text);
+    _ = try j.step(t, .{ .now_ms = n * 10 + 2, .data = .{ .result = .{ .model_response = .{ .ticket = next[0].model.ticket, .value = .{ .text = "ok" } } } } }, .none);
+}
+
+test "dense windows preserve references through two cuts and consult the archive only on demand" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var j = try Journal.open(gpa, testing.io, tmp.dir, id);
+    defer j.deinit(gpa);
+    const opts: core.Options = .{ .durable = true };
+    {
+        var t = try core.Thread.initWithOptions(gpa, id, opts);
+        defer t.deinit();
+        try completeTurn(&j, &t, 1, "anchor");
+        try completeTurn(&j, &t, 2, "archived");
+        try completeTurn(&j, &t, 3, "recent");
+        try j.commitCompaction(&t, 8, 4, &.{1}, "summary", .{}, 1);
+    }
+    {
+        var w = try j.restoreWindow(gpa, opts);
+        defer w.deinit();
+        try testing.expectEqual(3, w.history.items.len);
+        const reads = j.disk.?.history_reads.segments;
+        try runWindowScript(&j, &w, 4, "return 42", "42");
+        try runWindowScript(&j, &w, 5, "return (await tools.read({path:'history://5'})).structuredContent.text", "\"recent\"");
+        try testing.expectEqual(reads, j.disk.?.history_reads.segments);
+        try j.commitCompaction(&w, 53, 7, &.{2}, "next", .{}, 2);
+    }
+    var w = try j.restoreWindow(gpa, opts);
+    defer w.deinit();
+    try testing.expectEqual(10, w.history_ids.cut);
+    try testing.expectEqual(5, w.history.items.len);
+    try testing.expectEqual(5, w.history_ids.id(1));
+    try testing.expectEqual(11, w.history_ids.id(2));
+    const reads = j.disk.?.history_reads.segments;
+    try runWindowScript(&j, &w, 6, "return (await tools.read({path:'history://3'})).structuredContent.text", "\"archived\"");
+    try testing.expect(j.disk.?.history_reads.segments > reads);
+    try testing.expectEqual(9, w.history.items.len);
+    const before_search = j.disk.?.history_reads.segments;
+    try runWindowScript(&j, &w, 7,
+        \\const hits=await tools.history.search("archived");
+        \\const uri=hits.structuredContent.items[0].uri;
+        \\return [uri,(await tools.read({path:uri})).structuredContent.text]
+    , "[\"history://3\",\"archived\"]");
+    try testing.expectEqual(before_search + 1, j.disk.?.history_reads.segments);
+    try testing.expectEqual(13, w.history.items.len);
+    var full = try j.restore(gpa, opts);
+    defer full.deinit();
+    try testing.expectEqual(22, full.history.items.len);
+    try testing.expectEqual(10, full.context_state.through_seq);
+    try testing.expectEqualSlices(usize, &.{5}, full.context_state.pins);
+}
+
+fn restoreCacheUnderPressure(allocator: std.mem.Allocator, bytes: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const cp = try core.Checkpoint.decode(arena.allocator(), bytes, id);
+    var candidate = try core.Thread.initWithOptions(allocator, id, .{ .durable = true });
+    defer candidate.deinit();
+    try candidate.loadCheckpoint(cp);
+    try testing.expectEqual(3, candidate.history.items.len);
+    try testing.expectEqual(5, candidate.history_ids.id(2));
+    const encoded = try candidate.windowCheckpoint(allocator);
+    defer allocator.free(encoded);
+    try testing.expectEqualStrings(bytes, encoded);
+}
+
+test "a dense checkpoint can be decoded and re-encoded under allocation failure" {
+    var j = Journal.init(id);
+    defer j.deinit(gpa);
+    var t = try core.Thread.initWithOptions(gpa, id, .{ .durable = true });
+    defer t.deinit();
+    try completeTurn(&j, &t, 1, "anchor");
+    try completeTurn(&j, &t, 2, "earlier");
+    try completeTurn(&j, &t, 3, "current");
+    try j.commitCompaction(&t, 7, 4, &.{1}, "summary", .{}, 1);
+    const bytes = try t.windowCheckpoint(gpa);
+    defer gpa.free(bytes);
+    try testing.checkAllAllocationFailures(gpa, restoreCacheUnderPressure, .{bytes});
 }

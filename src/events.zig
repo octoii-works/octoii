@@ -270,28 +270,7 @@ pub const Retry = struct {
     tools: ToolSet = .{},
 };
 
-/// A fork reserves a header and provenance-only citations before its first
-/// local message. References below that boundary never expose parent data.
-pub const HistoryIds = struct {
-    boundary: usize = 0,
-
-    pub fn validate(self: HistoryIds, len: usize) !void {
-        if (len > 262143 or self.boundary > std.math.maxInt(usize) - 262143) return error.InvalidWindow;
-    }
-
-    pub fn id(self: HistoryIds, pos: usize) usize {
-        return self.boundary + pos;
-    }
-
-    pub fn upper(self: HistoryIds, len: usize) usize {
-        return self.id(len);
-    }
-
-    pub fn position(self: HistoryIds, seq: usize, len: usize) !usize {
-        if (seq <= self.boundary or seq > self.upper(len)) return error.NotFound;
-        return seq - self.boundary;
-    }
-};
+pub const HistoryIds = @import("window.zig").Map;
 
 pub const Location = struct { turn: TurnId, seq: DecimalU64 };
 
@@ -737,7 +716,7 @@ pub const Checkpoint = struct {
     nextModel: ?model.Model = null,
     tools: ToolSet = .{},
     retry: Retry = .{},
-    historyIds: HistoryIds = .{},
+    historyBoundary: usize = 0,
     throughSeq: DecimalU64 = .{ .value = 0 },
     throughPosition: usize = 0,
     locations: []const Location = &.{},
