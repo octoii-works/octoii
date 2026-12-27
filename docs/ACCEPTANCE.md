@@ -49,7 +49,7 @@ Debug and ReleaseSafe each passed 167 tests on macOS arm64. The [Linux ARM64](LI
 
 ## Scale result
 
-On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,526 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 25,000 messages, follows the pagination cursor and reads the second hit. It does not isolate peak memory during search.
+On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,400-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. After another prompt, four indexed reads of positions 599, 600, 25,001 and 49,989 accessed four segments in total. The measurement excludes the initial scan that built the index. The probe does not isolate peak memory during search.
 
 ## Reproduction
 

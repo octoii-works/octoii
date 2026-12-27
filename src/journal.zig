@@ -24,6 +24,7 @@ pub const Evidence = struct {
 pub const Journal = struct {
     store: storage.Store,
     disk: ?Disk = null,
+    archive_index: ArchiveIndex = .{},
     evidence: Evidence = .{},
     checkpoint_interval: u64 = 32,
     commits_since_checkpoint: u64 = 0,
@@ -39,7 +40,10 @@ pub const Journal = struct {
     }
 
     pub fn deinit(self: *Journal, gpa: Allocator) void {
-        if (self.disk) |*d| d.deinit();
+        if (self.disk) |*d| {
+            self.archive_index.points.deinit(d.gpa);
+            d.deinit();
+        }
         self.store.deinit(gpa);
     }
 
@@ -207,20 +211,26 @@ pub const Journal = struct {
             for (batch.events) |event| {
                 if (scan) |reader| {
                     // Expiry comes from the live log index. Compaction changes
-                    // the projection only. Keep validating the entire digest chain.
-                    if (reader.seen >= reader.target or event.data == .compacted or event.data == .output_expired) {
+                    // the projection only. Always verify the entire selected range.
+                    if (reader.done() or event.data == .compacted or event.data == .output_expired) {
                         t.applied_seq = event.seq.value;
                         continue;
                     }
                 }
                 try t.apply(event);
                 if (scan) |reader| if (event.data == .turn_finished) {
+                    reader.completed += t.history.items.len;
                     try reader.visit(self, t.history.items);
                     t.discardScannedTurn();
                 };
             }
             t.committed_seq = batch.endSeq.value;
             t.prefix_digest = ev.advancePrefixDigest(t.prefix_digest, batch.digest.bytes);
+            if (scan) |reader| if (reader.build) |index| {
+                if (batch.events[batch.events.len - 1].data == .turn_finished and reader.completed > index.last.position) {
+                    try index.record(self.disk.?.gpa, t, reader.completed);
+                }
+            };
         }
     }
 
@@ -250,6 +260,36 @@ pub const Journal = struct {
         arena: std.heap.ArenaAllocator,
     };
 
+    // These boundaries are valid only for this open, append-only journal.
+    // Both endpoints must come from a fold verified against the live head.
+    const ArchiveIndex = struct {
+        const Point = struct {
+            position: usize = 0,
+            seq: u64 = 0,
+            prefix: ids.Digest = @splat(0),
+            tools: ev.ToolSet = .{},
+        };
+        points: std.ArrayList(Point) = .empty,
+        last: Point = .{},
+        through: usize = 0,
+
+        fn record(self: *ArchiveIndex, gpa: Allocator, reader: *const core.Thread, position: usize) !void {
+            self.last = .{ .position = position, .seq = reader.committed_seq, .prefix = reader.prefix_digest, .tools = reader.active_tools };
+            if (position - self.points.getLast().position >= 512) try self.points.append(gpa, self.last);
+        }
+
+        fn locate(self: *const ArchiveIndex, target: usize) ?struct { start: Point, end: Point } {
+            if (target == 0 or target > self.last.position) return null;
+            var lo: usize = 0;
+            var hi = self.points.items.len;
+            while (lo + 1 < hi) {
+                const mid = lo + (hi - lo) / 2;
+                if (self.points.items[mid].position < target) lo = mid else hi = mid;
+            }
+            return .{ .start = self.points.items[lo], .end = if (hi < self.points.items.len) self.points.items[hi] else self.last };
+        }
+    };
+
     const Scan = struct {
         live: *const core.Thread,
         cache: *Cache,
@@ -259,6 +299,14 @@ pub const Journal = struct {
         target: usize,
         seen: usize = 0,
         result: ?core.Result = null,
+        completed: usize = 0,
+        build: ?*ArchiveIndex = null,
+
+        fn done(self: *const Scan) bool {
+            // Finish the batch that crosses the cut before recording its digest.
+            if (self.build) |index| return index.last.position >= self.live.history_ids.cut;
+            return self.seen >= self.target;
+        }
 
         fn visit(self: *Scan, j: *Journal, messages: []const core.Message) !void {
             const map = self.live.history_ids;
@@ -333,8 +381,34 @@ pub const Journal = struct {
         }
         var reader = try core.Thread.initWithOptions(t.gpa, t.id, t.options);
         defer reader.deinit();
-        try self.foldRange(&reader, 1, t.committed_seq, &scan);
-        if (!std.mem.eql(u8, &reader.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+        const disk = if (self.disk) |*d| d else null;
+        if (disk) |d| {
+            if (d.head_seq != t.committed_seq or !std.mem.eql(u8, &d.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+        }
+        const range = if (scan.search == null) self.archive_index.locate(scan.target) else null;
+        if (range) |span| {
+            reader.applied_seq = span.start.seq;
+            reader.committed_seq = span.start.seq;
+            reader.prefix_digest = span.start.prefix;
+            reader.active_tools = span.start.tools;
+            scan.seen = span.start.position;
+            try self.foldRange(&reader, span.start.seq + 1, span.end.seq, &scan);
+            if (!std.mem.eql(u8, &reader.prefix_digest, &span.end.prefix)) return error.Corrupt;
+        } else {
+            var candidate: ArchiveIndex = .{};
+            defer if (disk) |d| candidate.points.deinit(d.gpa);
+            if (disk) |d| if (self.archive_index.through < map.cut) {
+                candidate.through = map.cut;
+                try candidate.points.append(d.gpa, .{ .tools = reader.active_tools });
+                scan.build = &candidate;
+            };
+            try self.foldRange(&reader, 1, t.committed_seq, &scan);
+            if (!std.mem.eql(u8, &reader.prefix_digest, &t.prefix_digest)) return error.Corrupt;
+            if (scan.build != null) {
+                scan.build = null;
+                std.mem.swap(ArchiveIndex, &candidate, &self.archive_index);
+            }
+        }
         try scan.visit(self, reader.history.items);
         if (scan.seen != scan.target) return error.Corrupt;
         if (scan.search) |*search| {

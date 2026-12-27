@@ -392,6 +392,13 @@ test "dense windows preserve references through two cuts and consult the archive
     try testing.expectEqual(22, full.history.items.len);
     try testing.expectEqual(10, full.context_state.through_seq);
     try testing.expectEqualSlices(usize, &.{5}, full.context_state.pins);
+
+    // The first archive lookup built the index. Later appends did not move
+    // its verified boundaries. No result may escape a mismatched range.
+    try testing.expect(j.archive_index.last.position >= w.history_ids.cut);
+    try runWindowScript(&j, &w, 8, "return (await tools.read({path:'history://3'})).structuredContent.text", "\"archived\"");
+    j.archive_index.last.prefix[0] ^= 1;
+    try testing.expectError(error.Corrupt, runWindowScript(&j, &w, 9, "return (await tools.read({path:'history://3'})).structuredContent.text", "\"archived\""));
 }
 
 fn restoreCacheUnderPressure(allocator: std.mem.Allocator, bytes: []const u8) !void {

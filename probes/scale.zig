@@ -27,7 +27,12 @@ test "reopen a committed window after 100000 events" {
                 const turn = core.TurnId.fromU64(n);
                 const op = core.OperationId.fromU64(n);
                 const seq = (n - 1) * 4;
-                events[i * 4 + 0] = .{ .seq = .{ .value = seq + 1 }, .data = .{ .input_accepted = .{ .input = id.*, .turn = turn, .text = "input", .started_turn = true } } };
+                events[i * 4 + 0] = .{ .seq = .{ .value = seq + 1 }, .data = .{ .input_accepted = .{ .input = id.*, .turn = turn, .text = switch (n) {
+                    300 => "boundary",
+                    12501 => "middle",
+                    24995 => "last",
+                    else => "input",
+                }, .started_turn = true } } };
                 events[i * 4 + 1] = .{ .seq = .{ .value = seq + 2 }, .data = .{ .request_prepared = .{ .operation = op, .turn = turn, .inputs = inputs[i .. i + 1] } } };
                 events[i * 4 + 2] = .{ .seq = .{ .value = seq + 3 }, .data = .{ .model_response = .{ .operation = op, .attempt = 1, .text = "reply" } } };
                 events[i * 4 + 3] = .{ .seq = .{ .value = seq + 4 }, .data = .{ .turn_finished = .{ .turn = turn, .outcome = .ok } } };
@@ -72,4 +77,20 @@ test "reopen a committed window after 100000 events" {
     const messages = next[0].model.messages;
     try t.expectEqualStrings("[1,3,true,\"input\"]", messages[messages.len - 1].result.value.text);
     try t.expectEqual(13, restored.history.items.len);
+
+    _ = try j.step(&restored, .{ .now_ms = 4, .data = .{ .result = .{ .model_response = .{ .ticket = next[0].model.ticket, .value = .{ .text = "done" } } } } }, .none);
+    const prompt = (try j.step(&restored, .{ .now_ms = 5, .data = .{ .command = .{ .prompt = .{ .id = core.InputId.fromU64(25002), .text = "read" } } } }, .none))[1].model;
+    const reads = disk.history_reads.segments;
+    const random =
+        \\const read=async n=>(await tools.read({path:"history://"+n})).structuredContent.text;
+        \\return [await read(599),await read(600),await read(25001),await read(49989)]
+    ;
+    const lookup = try std.json.Stringify.valueAlloc(gpa, .{ .code = random }, .{});
+    defer gpa.free(lookup);
+    const follow = try j.step(&restored, .{ .now_ms = 6, .data = .{ .result = .{ .model_response = .{ .ticket = prompt.ticket, .value = .{ .calls = &.{.{ .name = "execute", .arguments = lookup }} } } } } }, .none);
+    const replies = follow[0].model.messages;
+    try t.expectEqualStrings("[\"boundary\",\"reply\",\"middle\",\"last\"]", replies[replies.len - 1].result.value.text);
+    const count = disk.history_reads.segments - reads;
+    std.debug.print("four indexed reads: {d} segments\n", .{count});
+    try t.expect(count >= 4 and count <= 8);
 }
