@@ -643,3 +643,62 @@ test "a disabled child stops a script before any parallel calls are issued" {
     try testing.expectEqualStrings("ToolDisabled", messages[messages.len - 1].result.value.text);
     try testing.expectEqual(0, t.parallel.len);
 }
+
+test "direct history reads settle locally even beside host reads" {
+    const history_read = model.Event{ .call = .{ .name = "read", .arguments =
+        \\{"path":"history://1"}
+    } };
+    for ([_]bool{ false, true }) |mixed| {
+        var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(1));
+        defer t.deinit();
+        const first = firstModel(try t.prompt(0, input)).ticket;
+        var effects = try deliver(&t, 1, first, if (mixed) &.{ history_read, read, history_read, .completed } else &.{ history_read, .completed });
+        if (mixed) {
+            try testing.expectEqual(1, effects.len);
+            try testing.expect(effects[0] == .tool);
+            try testing.expectEqualStrings("config", effects[0].tool.action.read.path);
+            effects = try t.step(.{ .now_ms = 2, .data = .{ .result = .{ .tool_result = .{ .ticket = effects[0].tool.ticket, .value = .{ .outcome = .ok, .text = "file" } } } } });
+        }
+        try testing.expectEqual(1, effects.len);
+        try testing.expect(effects[0] == .model);
+        const messages = effects[0].model.messages;
+        try testing.expectEqual(@as(usize, if (mixed) 7 else 3), messages.len);
+        for (1..messages.len / 2 + 1) |i| {
+            const call = messages[2 * i - 1].call;
+            const result = messages[2 * i].result;
+            try testing.expectEqual(call.id, result.id);
+            try testing.expectEqualStrings(if (i == 2) "file" else input.text, result.value.text);
+            try testing.expectEqual(2 * i + 1 == messages.len, result.batch_end);
+        }
+    }
+}
+
+test "Code Mode drains a full sequence of local reads in one step" {
+    var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(1));
+    defer t.deinit();
+    const effects = try scriptCall(&t,
+        \\let text;
+        \\for(let i=0;i<32;i++) text=(await tools.read({path:"history://1"})).structuredContent.text;
+        \\return text;
+    );
+    try testing.expectEqual(1, effects.len);
+    try testing.expect(effects[0] == .model);
+    try testing.expectEqualStrings("\"Fix the typo\"", effects[0].model.messages[2].result.value.text);
+}
+
+test "a direct history read passes its local result through both hooks" {
+    var t = try core.Thread.initWithOptions(testing.allocator, core.ThreadId.fromU128(1), .{ .before_tool_call = .all, .after_tool_call = .all });
+    defer t.deinit();
+    const req = firstModel(try t.prompt(0, input));
+    const before = (try deliver(&t, 1, req.ticket, &.{
+        .{ .call = .{ .name = "read", .arguments = "{\"path\":\"history://1\"}" } },
+        .completed,
+    }))[0].hook;
+    try testing.expectEqual(.before, before.stage);
+    const after = (try resolveHook(&t, before.call.ticket, .proceed))[0].hook;
+    try testing.expectEqual(.after, after.stage);
+    try testing.expectEqual(before.call.ticket, after.call.ticket);
+    try testing.expectEqualStrings(input.text, after.actual.?.text);
+    const next = firstModel(try t.step(.{ .now_ms = 20, .data = .{ .result = .{ .transformed = .{ .ticket = after.call.ticket, .text = "redacted" } } } }));
+    try testing.expectEqualStrings("redacted", next.messages[2].result.value.text);
+}

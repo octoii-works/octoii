@@ -637,9 +637,7 @@ pub const Thread = struct {
                     }
                 }
                 const reply = if (resp.items.len == 0) null else try model_mod.Reply.copy(a, self.active_model.bindingIdentity(), text, resp.items);
-                const concurrent = actions.len > 1 and for (actions) |act| {
-                    if (!act.parallelSafe() or !self.active_tools.contains(act)) break false;
-                } else true;
+                const concurrent = self.canRunParallel(resp.calls);
                 const slots = try a.alloc(Slot, if (concurrent) actions.len else 0);
                 try self.history.ensureUnusedCapacity(self.gpa, 1);
                 try self.batches.append(self.gpa, arena);
@@ -1107,17 +1105,10 @@ pub const Thread = struct {
                         if (!self.active_tools.contains(slot.action) or (self.script != null and !self.active_tools.execute)) return error.Disabled;
                     }
                 }
-                for (self.parallel) |*slot| {
-                    if (slot.stage == .done) continue;
-                    if (slot.stage == .tool) slot.ticket.attempt += 1;
-                    const call = self.parallelCall(slot.*, false);
-                    switch (slot.stage) {
-                        .hook => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .before } }),
-                        .after => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .after, .actual = slot.result } }),
-                        .tool => try self.pushEffect(.{ .tool = call }),
-                        .done => unreachable,
-                    }
-                }
+                for (self.parallel) |*slot| if (slot.stage == .tool) {
+                    slot.ticket.attempt += 1;
+                };
+                try self.emitParallel();
                 self.restored = false;
                 return self.emittedEffects();
             },
@@ -1460,21 +1451,10 @@ pub const Thread = struct {
                     });
                     seq += 1;
                     if (self.script == null and self.next == self.actions.len) {
-                        var pending_ids: std.ArrayList(InputId) = .empty;
-                        for (self.receipts.items[self.consumed..]) |r| try pending_ids.append(sa, r.input.id);
-                        try ev_list.append(sa, .{
-                            .seq = .{ .value = seq },
-                            .now_ms = .{ .value = self.now_ms },
-                            .data = .{ .request_prepared = .{
-                                .operation = OperationId.fromU64(try std.math.add(u64, self.operation, 1)),
-                                .turn = TurnId.fromU64(self.turn),
-                                .purpose = .conversation,
-                                .inputs = pending_ids.items,
-                                .config_revision = next_rev,
-                                .tools = next_tools,
-                                .model = self.next_model orelse self.active_model,
-                            } },
-                        });
+                        var request = try self.continuation(sa, seq);
+                        request.data.request_prepared.config_revision = next_rev;
+                        request.data.request_prepared.tools = next_tools;
+                        try ev_list.append(sa, request);
                         seq += 1;
                     }
                 } else if (self.phase == .parallel) {
@@ -1876,27 +1856,8 @@ pub const Thread = struct {
         // No tool calls: either inject queued steering or complete Turn!
         if (calls.len == 0) {
             if (self.consumed < self.receipts.items.len) {
-                var pending_ids: std.ArrayList(InputId) = .empty;
-                for (self.receipts.items[self.consumed..]) |r| try pending_ids.append(sa, r.input.id);
-                const req_op = OperationId.fromU64(try std.math.add(u64, self.operation, 1));
-                const req_model = self.next_model orelse self.active_model;
-                const evs = [_]PersistedEvent{
-                    resp_event,
-                    .{
-                        .seq = .{ .value = self.applied_seq + 2 },
-                        .now_ms = .{ .value = self.now_ms },
-                        .data = .{ .request_prepared = .{
-                            .operation = req_op,
-                            .turn = TurnId.fromU64(self.turn),
-                            .purpose = .conversation,
-                            .inputs = pending_ids.items,
-                            .config_revision = self.config_revision,
-                            .tools = self.active_tools,
-                            .model = req_model,
-                        } },
-                    },
-                };
-                return self.commitEvents(&evs, pub_evs[0..pub_count]);
+                const request = try self.continuation(sa, try std.math.add(u64, self.applied_seq, 2));
+                return self.commitEvents(&.{ resp_event, request }, pub_evs[0..pub_count]);
             }
             const fin_ev: PersistedEvent = .{
                 .seq = .{ .value = self.applied_seq + 2 },
@@ -1916,49 +1877,35 @@ pub const Thread = struct {
             return self.commitEvents(&.{ resp_event, fin_ev }, pub_evs[0..pub_count]);
         }
 
-        // Check if this is a pure uncommitted read-only batch (RFC-0004):
-        // Replayable reads with no matching before_tool_call hook execute in memory
-        // and commit at Step end or before any dependent mutation/hook!
-        const all_uncommitted_reads = for (calls) |c| {
-            if (!c.action.isReplayableRead() or !self.active_tools.contains(c.action) or
-                self.options.before_tool_call.matches(c.action)) break false;
-        } else true;
-
-        if (all_uncommitted_reads) {
+        // Hooked parallel calls need a durable response before any slot is published.
+        if (self.canRunParallel(calls)) {
+            for (calls) |call| if (self.options.before_tool_call.matches(call.action))
+                return self.commitEvents(&.{resp_event}, pub_evs[0..pub_count]);
             try self.stageAndApply(resp_event);
-            if (calls.len > 1 and self.phase == .parallel) {
-                for (self.parallel) |slot| {
-                    try self.pushEffect(.{ .tool = self.parallelCall(slot, false) });
-                }
-                return self.emittedEffects();
-            }
-            // Single replayable read
-            const first = calls[0];
-            try self.stageAndApply(.{
-                .seq = .{ .value = self.applied_seq + 1 },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .tool_intent = .{
-                    .operation = first.id,
-                    .attempt = 1,
-                    .action = first.action,
-                } },
-            });
-            try self.pushEffect(.{ .tool = self.invocation(self.currentAction(), false) });
+            try self.emitParallel();
             return self.emittedEffects();
         }
-
-        // Parallel reads where before_tool_call matched: commit model_response before emitting hooks!
-        const concurrent_reads = calls.len > 1 and for (calls) |c| {
-            if (!c.action.parallelSafe() or !self.active_tools.contains(c.action)) break false;
-        } else true;
-        if (concurrent_reads) {
-            return self.commitEvents(&.{resp_event}, pub_evs[0..pub_count]);
-        }
-
-        // Batch includes mutation, execute, hook, disabled, or invalid call:
-        // Stage model_response in memory first (or commit together with first boundary).
         try self.stageAndApply(resp_event);
         return self.advanceExecution();
+    }
+
+    fn canRunParallel(self: *const Thread, calls: []const ev.CallRecord) bool {
+        if (calls.len < 2) return false;
+        for (calls) |call| if (!call.action.parallelSafe() or !self.active_tools.contains(call.action)) return false;
+        return true;
+    }
+
+    fn emitParallel(self: *Thread) !void {
+        for (self.parallel) |slot| {
+            if (slot.stage == .done) continue;
+            const call = self.parallelCall(slot, false);
+            switch (slot.stage) {
+                .hook => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .before } }),
+                .after => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .after, .actual = slot.result } }),
+                .tool => try self.pushEffect(.{ .tool = call }),
+                .done => unreachable,
+            }
+        }
     }
 
     fn handleHookResolved(self: *Thread, tkt: Ticket, outcome: HookOutcome, arguments: ?[]const u8) ![]const Effect {
@@ -2069,24 +2016,15 @@ pub const Thread = struct {
                 };
                 return self.commitEvents(&evs, &.{});
             }
-            return self.dispatchAction(sa, tkt, parent, action);
+            if (try self.dispatchAction(sa, tkt, parent, action)) |effects| return effects;
+            return self.advanceExecution();
         }
         const rej: Rejection = switch (outcome) {
             .skip => .skipped,
             .failed => .hook_failed,
             .proceed => .disabled,
         };
-        try self.stageAndApply(.{
-            .seq = .{ .value = seq },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .tool_finished = .{
-                .operation = tkt.operation,
-                .attempt = tkt.attempt,
-                .parent = parent,
-                .result = .{ .outcome = .failed, .rejection = rej },
-                .batch_end = parent == null and self.next == self.actions.len,
-            } },
-        });
+        try self.stageResult(tkt, parent, .{ .outcome = .failed, .rejection = rej }, null, null);
         return self.advanceExecution();
     }
 
@@ -2117,18 +2055,7 @@ pub const Thread = struct {
 
         if (self.phase != .after or !std.meta.eql(self.ticket(), tkt)) return &.{};
         const parent = if (self.script) |s| s.parent.operation else null;
-        try self.stageAndApply(.{
-            .seq = .{ .value = self.applied_seq + 1 },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .tool_finished = .{
-                .operation = tkt.operation,
-                .attempt = tkt.attempt,
-                .parent = parent,
-                .result = self.actual.?,
-                .display_text = text,
-                .batch_end = parent == null and self.next == self.actions.len,
-            } },
-        });
+        try self.stageResult(tkt, parent, self.actual.?, text, null);
         return self.advanceExecution();
     }
 
@@ -2187,79 +2114,38 @@ pub const Thread = struct {
             defer scratch.deinit();
             const sa = scratch.allocator();
             var ev_list: std.ArrayList(PersistedEvent) = .empty;
-            var seq = self.applied_seq + 1;
-            if (self.script) |s| {
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .tool_finished = .{
-                        .operation = tkt.operation,
-                        .attempt = tkt.attempt,
-                        .parent = s.parent.operation,
-                        .result = checked,
-                        .shell_log = log,
-                    } },
-                });
-                seq += 1;
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .tool_finished = .{
-                        .operation = s.parent.operation,
-                        .attempt = s.parent.attempt,
-                        .result = .{ .outcome = .cancelled },
-                        .batch_end = self.next == self.actions.len,
-                    } },
-                });
-                seq += 1;
-            } else {
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .tool_finished = .{
-                        .operation = tkt.operation,
-                        .attempt = tkt.attempt,
-                        .result = checked,
-                        .shell_log = log,
-                        .batch_end = self.next == self.actions.len,
-                    } },
-                });
-                seq += 1;
-            }
-            try self.appendCancelRemaining(sa, &ev_list, &seq);
-            return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .cancelled, "");
-        }
-
-        if (self.options.after_tool_call.matches(action)) {
-            // RFC-0003: Commit actual result BEFORE emitting after_tool_call hook!
-            const evs = [_]PersistedEvent{.{
-                .seq = .{ .value = self.applied_seq + 1 },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .hook_requested = .{
-                    .operation = tkt.operation,
-                    .attempt = tkt.attempt,
-                    .parent = parent,
-                    .stage = .after,
-                    .action = action,
-                    .actual = checked,
-                    .shell_log = log,
-                } },
-            }};
-            return self.commitEvents(&evs, &.{});
-        }
-
-        try self.stageAndApply(.{
-            .seq = .{ .value = self.applied_seq + 1 },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .tool_finished = .{
+            try ev_list.append(sa, try self.eventAt(1, .{ .tool_finished = .{
                 .operation = tkt.operation,
                 .attempt = tkt.attempt,
                 .parent = parent,
                 .result = checked,
                 .shell_log = log,
                 .batch_end = parent == null and self.next == self.actions.len,
-            } },
-        });
+            } }));
+            if (self.script) |script| try ev_list.append(sa, try self.eventAt(2, .{ .tool_finished = .{
+                .operation = script.parent.operation,
+                .attempt = script.parent.attempt,
+                .result = .{ .outcome = .cancelled },
+                .batch_end = self.next == self.actions.len,
+            } }));
+            var seq = try std.math.add(u64, self.applied_seq, ev_list.items.len + 1);
+            try self.appendCancelRemaining(sa, &ev_list, &seq);
+            return self.appendAndCommitTurnFinish(sa, &ev_list, &seq, &.{}, .cancelled, "");
+        }
+        if (self.options.after_tool_call.matches(action)) {
+            const hook = try self.eventAt(1, .{ .hook_requested = .{
+                .operation = tkt.operation,
+                .attempt = tkt.attempt,
+                .parent = parent,
+                .stage = .after,
+                .action = action,
+                .actual = checked,
+                .shell_log = log,
+            } });
+            return self.commitEvents(&.{hook}, &.{});
+        }
+
+        try self.stageResult(tkt, parent, checked, null, log);
         return self.advanceExecution();
     }
 
@@ -2267,247 +2153,162 @@ pub const Thread = struct {
     // Core execution loop (advances script / tool batch -> commit or read)
     // -------------------------------------------------------------------------
 
-    const ExecError = error{
-        OutOfMemory,
-        Corrupt,
-        InvalidState,
-        InvalidSequence,
-        UnsupportedVersion,
-        TooLarge,
-        InvalidPath,
-        InvalidImage,
-        ImageTooLarge,
-        InvalidArguments,
-        RewriteLimit,
-        UnsupportedRewrite,
-        DuplicateInput,
-        UnknownTicket,
-        StorageBlocked,
-        WriteFailed,
-        Overflow,
-        InvalidModel,
-        InvalidBinding,
-        InvalidModelLimit,
-        InvalidReasoning,
-        BatchTooLarge,
-        EmptyBatch,
-        InvalidIdentifier,
-        TooManyItems,
-        InvalidPosition,
-        InvalidContinuation,
-        InvalidPart,
-        SnapshotMismatch,
-        OutputLimit,
-        ImageLimit,
-        JournalLimit,
-        NoPendingCall,
-        BlobTooLarge,
-        ReferenceLimit,
-    };
-
-    fn advanceExecution(self: *Thread) ExecError![]const Effect {
-        var scratch = std.heap.ArenaAllocator.init(self.gpa);
-        defer scratch.deinit();
-        const sa = scratch.allocator();
-
-        execution: while (self.script != null or self.next < self.actions.len) {
-            var parent: ?OperationId = null;
-            var action: Action = undefined;
-            var op_id: OperationId = undefined;
-
-            if (self.script) |script| {
-                parent = script.parent.operation;
-                if (!self.active_tools.execute) {
-                    self.dropMachine();
-                    if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = "ScriptDisabled" })) |eff|
-                        return eff;
-                    continue;
-                }
-                const suspended = self.phase == .timer;
-                if (suspended) self.phase = .tool;
-                const progress = script.next(self.gpa, self.batchArena(), suspended, &self.machine) catch |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = @errorName(err) })) |eff|
-                        return eff;
-                    continue;
-                };
-                switch (progress) {
-                    .yielded => {
-                        const sc_ev = try self.makeScriptCheckpointEvent(sa, script, true, &.{});
-                        return self.commitEvents(&.{sc_ev}, &.{});
-                    },
-                    .end => |owned_res| {
-                        defer self.freeResult(owned_res);
-                        if (try self.finishScriptStage(owned_res)) |eff| return eff;
-                        continue;
-                    },
-                    .batch => |children| {
-                        for (children) |child| {
-                            if (self.active_tools.contains(child.action)) continue;
-                            if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = "ToolDisabled" })) |eff|
-                                return eff;
-                            continue :execution;
-                        }
-                        const slots = try sa.alloc(Slot, children.len);
-                        var any_hook = false;
-                        for (children, slots) |pending_call, *slot| {
-                            self.operation += 1;
-                            const need_hook = self.options.before_tool_call.matches(pending_call.action);
-                            if (need_hook) any_hook = true;
-                            slot.* = .{
-                                .ticket = .{ .thread = self.id, .operation = OperationId.fromU64(self.operation), .attempt = 1 },
-                                .action = pending_call.action,
-                                .stage = if (need_hook) .hook else .tool,
-                                .pending = pending_call,
-                            };
-                        }
-                        const sc_ev = try self.makeScriptCheckpointEvent(sa, script, false, slots);
-                        if (any_hook) {
-                            return self.commitEvents(&.{sc_ev}, &.{});
-                        }
-                        // Uncommitted parallel reads inside script!
-                        try self.stageAndApply(sc_ev);
-                        for (self.parallel) |slot| {
-                            try self.pushEffect(.{ .tool = self.parallelCall(slot, false) });
-                        }
-                        return self.emittedEffects();
-                    },
-                    .child => |child_action| {
-                        self.operation += 1;
-                        self.attempt = 1;
-                        op_id = OperationId.fromU64(self.operation);
-                        action = child_action;
-                    },
-                }
-            } else {
-                action = self.actions[self.next];
-                self.operation += 1;
-                self.attempt = 1;
-                op_id = OperationId.fromU64(self.operation);
-                // Record the direct call in history via next event.
-                try self.ensureCallInHistory(op_id, action);
-            }
-
-            if (action == .invalid) {
-                try self.stageAndApply(.{
-                    .seq = .{ .value = self.applied_seq + 1 },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .tool_finished = .{
-                        .operation = op_id,
-                        .attempt = 1,
-                        .parent = parent,
-                        .result = .{ .outcome = .failed, .rejection = .invalid_arguments, .text = action.invalid.reason },
-                        .batch_end = parent == null and self.next == self.actions.len,
-                    } },
-                });
-                continue;
-            }
-            if (!self.active_tools.contains(action)) {
-                try self.stageAndApply(.{
-                    .seq = .{ .value = self.applied_seq + 1 },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .tool_finished = .{
-                        .operation = op_id,
-                        .attempt = 1,
-                        .parent = parent,
-                        .result = .{ .outcome = .failed, .rejection = .disabled },
-                        .batch_end = parent == null and self.next == self.actions.len,
-                    } },
-                });
-                continue;
-            }
-            const tkt: Ticket = .{ .thread = self.id, .operation = op_id, .attempt = 1 };
-            if (self.options.before_tool_call.matches(action)) {
-                // RFC-0003 / RFC-0004: Commit dependencies + script delivery prefix + hook_requested before emitting hook!
-                var ev_list: std.ArrayList(PersistedEvent) = .empty;
-                var seq = self.applied_seq + 1;
-                if (self.script) |script| {
-                    var sc = try self.makeScriptCheckpointEvent(sa, script, false, &.{});
-                    sc.seq = .{ .value = seq };
-                    try ev_list.append(sa, sc);
-                    seq += 1;
-                }
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .hook_requested = .{
-                        .operation = op_id,
-                        .attempt = 1,
-                        .parent = parent,
-                        .stage = .before,
-                        .action = action,
-                    } },
-                });
-                return self.commitEvents(ev_list.items, &.{});
-            }
-            return self.dispatchAction(sa, tkt, parent, action);
-        }
-
-        // All calls in this step settled — prepare next model request and flush commit!
-        var pending_ids: std.ArrayList(InputId) = .empty;
-        for (self.receipts.items[self.consumed..]) |r| try pending_ids.append(sa, r.input.id);
-        const req_op = OperationId.fromU64(try std.math.add(u64, self.operation, 1));
-        const req_model = self.next_model orelse self.active_model;
-        const req_ev: PersistedEvent = .{
-            .seq = .{ .value = self.applied_seq + 1 },
+    fn continuation(self: *const Thread, arena: Allocator, seq: u64) !PersistedEvent {
+        const queued = self.receipts.items[self.consumed..];
+        const inputs = try arena.alloc(InputId, queued.len);
+        for (inputs, queued) |*id, receipt| id.* = receipt.input.id;
+        return .{
+            .seq = .{ .value = seq },
             .now_ms = .{ .value = self.now_ms },
             .data = .{ .request_prepared = .{
-                .operation = req_op,
+                .operation = OperationId.fromU64(try std.math.add(u64, self.operation, 1)),
                 .turn = TurnId.fromU64(self.turn),
                 .purpose = .conversation,
-                .inputs = pending_ids.items,
+                .inputs = inputs,
                 .config_revision = self.config_revision,
                 .tools = self.active_tools,
-                .model = req_model,
+                .model = self.next_model orelse self.active_model,
             } },
         };
-        return self.commitEvents(&.{req_ev}, &.{});
     }
 
-    fn dispatchAction(self: *Thread, sa: Allocator, tkt: Ticket, parent: ?OperationId, action: Action) ![]const Effect {
-        // Internal history:// / blob:// reads and history.search execute in-core.
+    fn requestNextModel(self: *Thread, arena: Allocator) ![]const Effect {
+        const request = try self.continuation(arena, try std.math.add(u64, self.applied_seq, 1));
+        return self.commitEvents(&.{request}, &.{});
+    }
+
+    // A null result means the call settled locally. Only this loop advances
+    // the next action or script job, even for long chains of internal reads.
+    fn advanceExecution(self: *Thread) ![]const Effect {
+        var scratch = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+        while (self.script != null or self.next < self.actions.len) {
+            const effects = if (self.script) |script|
+                try self.advanceScript(arena, script)
+            else
+                try self.startAction(arena, null, self.actions[self.next]);
+            if (effects) |out| return out;
+            _ = scratch.reset(.retain_capacity);
+        }
+        return self.requestNextModel(arena);
+    }
+
+    fn advanceScript(self: *Thread, arena: Allocator, script: *Script) !?[]const Effect {
+        if (!self.active_tools.execute) return self.failScript("ScriptDisabled");
+        const suspended = self.phase == .timer;
+        if (suspended) self.phase = .tool;
+        const progress = script.next(self.gpa, self.batchArena(), suspended, &self.machine) catch |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            return self.failScript(@errorName(err));
+        };
+        switch (progress) {
+            .yielded => {
+                const checkpoint_event = try self.makeScriptCheckpointEvent(arena, script, true, &.{});
+                return try self.commitEvents(&.{checkpoint_event}, &.{});
+            },
+            .end => |result| {
+                defer self.freeResult(result);
+                return self.finishScriptStage(result);
+            },
+            .child => |action| return self.startAction(arena, script.parent.operation, action),
+            .batch => |children| return self.startScriptBatch(arena, script, children),
+        }
+    }
+
+    fn failScript(self: *Thread, reason: []const u8) !?[]const Effect {
+        self.dropMachine();
+        return self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = reason });
+    }
+
+    fn startScriptBatch(self: *Thread, arena: Allocator, script: *Script, children: []const Script.Pending) !?[]const Effect {
+        for (children) |child| if (!self.active_tools.contains(child.action)) return self.failScript("ToolDisabled");
+        const slots = try arena.alloc(Slot, children.len);
+        var any_hook = false;
+        for (children, slots, 1..) |child, *slot, i| {
+            const hook = self.options.before_tool_call.matches(child.action);
+            any_hook = any_hook or hook;
+            slot.* = .{
+                .ticket = .{ .thread = self.id, .operation = OperationId.fromU64(try std.math.add(u64, self.operation, i)) },
+                .action = child.action,
+                .stage = if (hook) .hook else .tool,
+                .pending = child,
+            };
+        }
+        const checkpoint_event = try self.makeScriptCheckpointEvent(arena, script, false, slots);
+        if (any_hook) return try self.commitEvents(&.{checkpoint_event}, &.{});
+        try self.stageAndApply(checkpoint_event);
+        try self.emitParallel();
+        return self.emittedEffects();
+    }
+
+    fn startAction(self: *Thread, arena: Allocator, parent: ?OperationId, action: Action) !?[]const Effect {
+        self.operation = try std.math.add(u64, self.operation, 1);
+        self.attempt = 1;
+        const tkt = Ticket{ .thread = self.id, .operation = OperationId.fromU64(self.operation) };
+        if (parent == null) try self.ensureCallInHistory(tkt.operation, action);
+        if (action == .invalid or !self.active_tools.contains(action)) {
+            const result: Result = if (action == .invalid)
+                .{ .outcome = .failed, .rejection = .invalid_arguments, .text = action.invalid.reason }
+            else
+                .{ .outcome = .failed, .rejection = .disabled };
+            try self.stageResult(tkt, parent, result, null, null);
+            return null;
+        }
+        if (self.options.before_tool_call.matches(action)) {
+            return try self.commitDispatch(arena, .{ .hook_requested = .{
+                .operation = tkt.operation,
+                .attempt = tkt.attempt,
+                .parent = parent,
+                .stage = .before,
+                .action = action,
+            } });
+        }
+        return self.dispatchAction(arena, tkt, parent, action);
+    }
+
+    fn eventAt(self: *const Thread, offset: u64, data: EventData) !PersistedEvent {
+        return .{ .seq = .{ .value = try std.math.add(u64, self.applied_seq, offset) }, .now_ms = .{ .value = self.now_ms }, .data = data };
+    }
+
+    // Persist the exact script prefix before exposing a hook or mutation.
+    fn commitDispatch(self: *Thread, arena: Allocator, data: EventData) ![]const Effect {
+        if (self.script) |script| {
+            const prefix = try self.makeScriptCheckpointEvent(arena, script, false, &.{});
+            return self.commitEvents(&.{ prefix, try self.eventAt(2, data) }, &.{});
+        }
+        return self.commitEvents(&.{try self.eventAt(1, data)}, &.{});
+    }
+
+    fn stageResult(self: *Thread, tkt: Ticket, parent: ?OperationId, result: Result, display: ?[]const u8, log: ?ShellLogRecord) !void {
+        try self.stageAndApply(try self.eventAt(1, .{ .tool_finished = .{
+            .operation = tkt.operation,
+            .attempt = tkt.attempt,
+            .parent = parent,
+            .result = result,
+            .display_text = display,
+            .shell_log = log,
+            .batch_end = parent == null and self.next == self.actions.len,
+        } }));
+    }
+
+    fn dispatchAction(self: *Thread, arena: Allocator, tkt: Ticket, parent: ?OperationId, action: Action) !?[]const Effect {
         if (isHistory(action) and !self.needsArchive(action)) {
-            const value = self.lookupHistory(sa, action) catch |err| blk: {
+            const value = self.lookupHistory(arena, action) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 break :blk Result{ .outcome = .failed, .text = @errorName(err) };
             };
-            if (self.options.after_tool_call.matches(action)) {
-                var ev_list: std.ArrayList(PersistedEvent) = .empty;
-                var seq = self.applied_seq + 1;
-                if (self.script) |script| {
-                    var sc = try self.makeScriptCheckpointEvent(sa, script, false, &.{});
-                    sc.seq = .{ .value = seq };
-                    try ev_list.append(sa, sc);
-                    seq += 1;
-                }
-                try ev_list.append(sa, .{
-                    .seq = .{ .value = seq },
-                    .now_ms = .{ .value = self.now_ms },
-                    .data = .{ .hook_requested = .{
-                        .operation = tkt.operation,
-                        .attempt = tkt.attempt,
-                        .parent = parent,
-                        .stage = .after,
-                        .action = action,
-                        .actual = value,
-                    } },
-                });
-                return self.commitEvents(ev_list.items, &.{});
-            }
-            try self.stageAndApply(.{
-                .seq = .{ .value = self.applied_seq + 1 },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .tool_finished = .{
-                    .operation = tkt.operation,
-                    .attempt = tkt.attempt,
-                    .parent = parent,
-                    .result = value,
-                    .batch_end = parent == null and self.next == self.actions.len,
-                } },
-            });
-            return self.advanceExecution();
+            if (self.options.after_tool_call.matches(action)) return try self.commitDispatch(arena, .{ .hook_requested = .{
+                .operation = tkt.operation,
+                .attempt = tkt.attempt,
+                .parent = parent,
+                .stage = .after,
+                .action = action,
+                .actual = value,
+            } });
+            try self.stageResult(tkt, parent, value, null, null);
+            return null;
         }
-
         if (action == .execute) {
             self.script = Script.start(
                 self.batchArena(),
@@ -2520,80 +2321,40 @@ pub const Thread = struct {
                 self.now_ms,
             ) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                if (try self.finishScriptStage(.{ .outcome = .failed, .rejection = .script_failed, .text = @errorName(err) })) |eff|
-                    return eff;
-                return self.advanceExecution();
+                return self.failScript(@errorName(err));
             };
-            return self.advanceExecution();
+            return null;
         }
-
-        // Side-effecting action: MUST commit dependencies + script delivery prefix + tool_intent BEFORE dispatch!
-        if (action.mayMutate()) {
-            var ev_list: std.ArrayList(PersistedEvent) = .empty;
-            var seq = self.applied_seq + 1;
-            if (self.script) |script| {
-                var sc = try self.makeScriptCheckpointEvent(sa, script, false, &.{});
-                sc.seq = .{ .value = seq };
-                try ev_list.append(sa, sc);
-                seq += 1;
-            }
-            try ev_list.append(sa, .{
-                .seq = .{ .value = seq },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .tool_intent = .{
-                    .operation = tkt.operation,
-                    .attempt = tkt.attempt,
-                    .parent = parent,
-                    .action = action,
-                    .expected_digest = if (self.expected_file_digest) |d| .{ .bytes = d } else null,
-                } },
-            });
-            return self.commitEvents(ev_list.items, &.{});
-        }
-
-        // Replayable read-only tool: execute without waiting for a commit!
-        try self.stageAndApply(.{
-            .seq = .{ .value = self.applied_seq + 1 },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .tool_intent = .{
-                .operation = tkt.operation,
-                .attempt = tkt.attempt,
-                .parent = parent,
-                .action = action,
-            } },
-        });
+        const mutation = action.mayMutate();
+        const expected = if (mutation) self.expected_file_digest else null;
+        const intent = EventData{ .tool_intent = .{
+            .operation = tkt.operation,
+            .attempt = tkt.attempt,
+            .parent = parent,
+            .action = action,
+            .expected_digest = if (expected) |digest| .{ .bytes = digest } else null,
+        } };
+        if (mutation) return try self.commitDispatch(arena, intent);
+        try self.stageAndApply(try self.eventAt(1, intent));
         try self.pushEffect(.{ .tool = self.invocation(action, false) });
         return self.emittedEffects();
     }
 
     fn finishScriptStage(self: *Thread, result: Result) !?[]const Effect {
-        const parent = if (self.script) |s| s.parent else self.ticket();
-        const parent_action = self.actions[self.next - 1];
-        if (self.options.after_tool_call.matches(parent_action)) {
+        const parent = if (self.script) |script| script.parent else self.ticket();
+        const action = self.actions[self.next - 1];
+        if (self.options.after_tool_call.matches(action)) {
             self.script = null;
-            const evs = [_]PersistedEvent{.{
-                .seq = .{ .value = self.applied_seq + 1 },
-                .now_ms = .{ .value = self.now_ms },
-                .data = .{ .hook_requested = .{
-                    .operation = parent.operation,
-                    .attempt = parent.attempt,
-                    .stage = .after,
-                    .action = parent_action,
-                    .actual = result,
-                } },
-            }};
-            return try self.commitEvents(&evs, &.{});
-        }
-        try self.stageAndApply(.{
-            .seq = .{ .value = self.applied_seq + 1 },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .tool_finished = .{
+            const hook = try self.eventAt(1, .{ .hook_requested = .{
                 .operation = parent.operation,
                 .attempt = parent.attempt,
-                .result = result,
-                .batch_end = self.next == self.actions.len,
-            } },
-        });
+                .stage = .after,
+                .action = action,
+                .actual = result,
+            } });
+            return try self.commitEvents(&.{hook}, &.{});
+        }
+        try self.stageResult(parent, null, result, null, null);
         return null;
     }
 
@@ -2604,7 +2365,7 @@ pub const Thread = struct {
             dst.* = ev.ImageRef.init(img, ref.digest);
         }
         return .{
-            .seq = .{ .value = self.applied_seq + 1 },
+            .seq = .{ .value = try std.math.add(u64, self.applied_seq, 1) },
             .now_ms = .{ .value = self.now_ms },
             .data = .{ .script_checkpoint = .{
                 .parent = script.parent,
@@ -2855,18 +2616,7 @@ pub const Thread = struct {
             .parallel => {
                 // Emit effects for slots touched by this batch.
                 for (committed_events) |ce| switch (ce.data) {
-                    .model_response, .script_checkpoint => {
-                        for (self.parallel) |slot| {
-                            if (slot.stage == .done) continue;
-                            const call = self.parallelCall(slot, false);
-                            switch (slot.stage) {
-                                .hook => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .before } }),
-                                .tool => try self.pushEffect(.{ .tool = call }),
-                                .after => try self.pushEffect(.{ .hook = .{ .call = call, .stage = .after, .actual = slot.result } }),
-                                .done => unreachable,
-                            }
-                        }
-                    },
+                    .model_response, .script_checkpoint => try self.emitParallel(),
                     .hook_requested => |hr| if (hr.slot_index) |si| {
                         const slot = self.parallel[si];
                         try self.pushEffect(.{ .hook = .{
@@ -3064,23 +2814,7 @@ pub const Thread = struct {
         self.resetEffects();
         var scratch = std.heap.ArenaAllocator.init(self.gpa);
         defer scratch.deinit();
-        const sa = scratch.allocator();
-        var pending_ids: std.ArrayList(InputId) = .empty;
-        for (self.receipts.items[self.consumed..]) |r| try pending_ids.append(sa, r.input.id);
-        const req_ev: PersistedEvent = .{
-            .seq = .{ .value = self.applied_seq + 1 },
-            .now_ms = .{ .value = self.now_ms },
-            .data = .{ .request_prepared = .{
-                .operation = OperationId.fromU64(try std.math.add(u64, self.operation, 1)),
-                .turn = TurnId.fromU64(self.turn),
-                .purpose = .conversation,
-                .inputs = pending_ids.items,
-                .config_revision = self.config_revision,
-                .tools = self.active_tools,
-                .model = self.next_model.?,
-            } },
-        };
-        return self.commitEvents(&.{req_ev}, &.{});
+        return self.requestNextModel(scratch.allocator());
     }
 
     fn batchArena(self: *Thread) Allocator {
