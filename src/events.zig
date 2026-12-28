@@ -277,8 +277,9 @@ pub const Receipt = struct {
 };
 
 pub const Retry = struct {
-    pub const max_retries = 2;
-    pub const max_wait_ms = 10_000;
+    pub const max_retries = 5;
+    pub const base_delay_ms: u64 = 2_000;
+    pub const max_wait_ms = 60_000;
     count: u8 = 0,
     spent_ms: u64 = 0,
     due_ms: ?u64 = null,
@@ -838,7 +839,7 @@ pub const Checkpoint = struct {
         std.crypto.hash.Blake3.hash(bytes[prefix.len + 64 ..], &digest, .{});
         if (!std.mem.eql(u8, &digest, &cp.checksum.bytes)) return error.Corrupt;
         if (cp.threadId != expected_thread) return error.WrongThread;
-        if (cp.retry.count > Retry.max_retries or cp.retry.spent_ms > Retry.max_wait_ms) return error.Corrupt;
+        if (cp.retry.count > Retry.max_retries or cp.retry.spent_ms > @as(u64, cp.retry.count) * Retry.max_wait_ms) return error.Corrupt;
         return cp;
     }
 };

@@ -742,3 +742,29 @@ test "revoking the last parallel hooks continues the model request exactly once"
     try testing.expectEqual(.disabled, next.messages[4].result.value.rejection.?);
     try testing.expectEqual(0, (try resolveHook(&t, second, .proceed)).len);
 }
+
+test "model retry allows five waits and respects the per-wait server limit" {
+    for ([_]u64{ 0, 60_000, 60_001 }) |minimum| {
+        var t = try core.Thread.init(testing.allocator, core.ThreadId.fromU128(1));
+        defer t.deinit();
+        var now: u64 = 1;
+        var ticket = firstModel(try t.prompt(now, input)).ticket;
+        for ([_]u64{ 2_000, 4_000, 8_000, 16_000, 32_000, 0 }) |delay| {
+            const effects = try t.step(.{ .now_ms = now, .data = .{ .result = .{ .model_failed = .{
+                .ticket = ticket,
+                .reason = .rate_limit,
+                .retry_after_ms = minimum,
+            } } } });
+            if (delay == 0 or minimum > 60_000) {
+                try testing.expectEqual(core.Outcome.failed, firstFinished(effects).outcome);
+                break;
+            }
+            const timer = for (effects) |effect| {
+                if (effect == .timer) break effect.timer;
+            } else return error.MissingRetryTimer;
+            now += @max(delay, minimum);
+            try testing.expectEqual(now, timer.due_ms);
+            ticket = firstModel(try t.step(.{ .now_ms = now, .data = .{ .result = .{ .timer_fired = timer } } })).ticket;
+        }
+    }
+}

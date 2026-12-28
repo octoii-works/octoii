@@ -1513,8 +1513,8 @@ pub const Thread = struct {
             .transport, .rate_limit, .temporary => retry: {
                 if (self.retry.count >= Retry.max_retries or !std.meta.eql(self.retry.tools, self.active_tools))
                     break :retry "RetryUnavailable";
-                const delay = @max(failure.retry_after_ms, @as(u64, 200) << @intCast(self.retry.count));
-                if (delay > Retry.max_wait_ms - self.retry.spent_ms) break :retry "RetryBudgetExceeded";
+                const delay = @max(failure.retry_after_ms, Retry.base_delay_ms << @intCast(self.retry.count));
+                if (delay > Retry.max_wait_ms) break :retry "RetryBudgetExceeded";
                 attempt.model_attempt.attempt = try std.math.add(u32, self.attempt, 1);
                 attempt.model_attempt.retry_due_ms = try std.math.add(u64, self.now_ms, delay);
                 attempt.model_attempt.retry_count += 1;

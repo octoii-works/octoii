@@ -92,7 +92,7 @@ def run(exe, server, home, mode):
         task=["-c"]
         if mode == "failed-guide":
             task.append("unused secret guidance")
-    response=subprocess.run([exe,"-p","--json",*task],cwd=home,env=env,input="",text=True,capture_output=True,timeout=10)
+    response=subprocess.run([exe,"-p","--json",*task],cwd=home,env=env,input="",text=True,capture_output=True,timeout=90 if mode=="unavailable" else 10)
     result=json.loads(response.stdout.splitlines()[-1])
     errors=dict(unauthorized="AuthenticationFailed",quota="QuotaExceeded",long="RateLimited",
                 cancel="MissingTask",unavailable="TemporaryProviderFailure")
@@ -102,11 +102,11 @@ def run(exe, server, home, mode):
         assert len(server.requests) == 2
     elif mode in errors:
         assert response.returncode!=0 and result["code"]==errors[mode],response
-        assert len(server.requests)==(3 if mode=="unavailable" else 1)
+        assert len(server.requests)==(6 if mode=="unavailable" else 1)
     else:
         assert response.returncode==0 and result["text"]=="ok",response
         assert len(server.requests)==2
-        assert server.requests[1][0]-server.requests[0][0]>=(0.95 if mode=="restart" else 0.18)
+        assert server.requests[1][0]-server.requests[0][0]>=1.95
         lines=[json.loads(line) for log in (folder/"threads").rglob("*.jsonl") for line in log.read_text().splitlines()]
         events=[ev["data"] for line in lines for ev in line.get("events",[])]
         attempts=[e["model_attempt"] for e in events if "model_attempt" in e]
