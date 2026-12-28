@@ -1,8 +1,10 @@
 # Embedding Octoii
 
+> Historical reference for the [archived runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1). See the [roadmap](ROADMAP.md) for current coverage.
+
 > This guide describes the existing ABI v2 at `0d31a773`. The [host RFC](rfcs/0006-host.md) describes the target behavior. Its new wire format is pending.
 
-The native static library (`liboctoii.a`) and the WASI Preview 1 reactor (`octoii-reactor.wasm`) share the exact same [C interface](../include/octoii.h). **ABI v2** exposes 20 exported C functions (plus Wasm `_initialize` and `memory`), using **UTF-8 JSON** for all structured control/event/batch exchange and dedicated bounded byte buffers for binary attachments (no CBOR).
+The native static library (`liboctoii.a`) and the WASI Preview 1 reactor (`octoii-reactor.wasm`) share the exact same [C interface](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/include/octoii.h). **ABI v2** exposes 20 exported C functions (plus Wasm `_initialize` and `memory`), using **UTF-8 JSON** for all structured control/event/batch exchange and dedicated bounded byte buffers for binary attachments (no CBOR).
 
 - `octoii_abi_version()` -> `OCTOII_ABI` (`2`)
 - `octoii_wire_version()` -> `OCTOII_WIRE` (`1`)

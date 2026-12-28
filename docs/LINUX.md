@@ -1,5 +1,7 @@
 # Linux acceptance
 
+> Historical reference for the [archived runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1). See the [roadmap](ROADMAP.md) for current coverage.
+
 The Linux suites run compiled artifacts directly on the target. Zig and the dependency cache are needed only on the build machine. Run the target checks as a regular user with a writable working directory, a POSIX shell, loopback networking and a working PTY. The CLI probes use temporary homes and local model fixtures. Keep live credentials and real Thread directories out of the bundle.
 
 ## Build the bundle
@@ -79,7 +81,7 @@ The ARM64 guest executes ARM64 instructions directly. The x86_64 rows measure fu
 
 ## What the tests detect
 
-The first checked musl run stopped in QuickJS-ng while locating the header of an allocated object. Without a definition from a standard header, the bundled C utilities defined `offsetof` using a null base pointer. The C runtime checks rejected that expression. The [translation unit](../src/host/quickjs_runtime.c) includes `stddef.h` first so the compiler provides `__builtin_offsetof`. The checks remain enabled.
+The first checked musl run stopped in QuickJS-ng while locating the header of an allocated object. Without a definition from a standard header, the bundled C utilities defined `offsetof` using a null base pointer. The C runtime checks rejected that expression. The [translation unit](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/host/quickjs_runtime.c) includes `stddef.h` first so the compiler provides `__builtin_offsetof`. The checks remain enabled.
 
 The minimal userland also exposed a test dependency on `/usr/bin/false`. The shell test uses the same `/bin/sh` required by the host to simulate a launcher that exits with status 73. It checks the exact exit code and verifies that the refused command did not create its marker file.
 

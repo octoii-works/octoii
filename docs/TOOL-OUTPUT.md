@@ -1,8 +1,10 @@
 # Tool descriptions and saved output
 
+> Historical reference for the [archived runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1). See the [roadmap](ROADMAP.md) for current coverage.
+
 > The examples here describe the implementation at `0d31a773`. See [RFC-0003](rfcs/0003-tools.md) for the revised tool contract.
 
-The model has to make three decisions at different times. [Tool definitions](../src/tool_spec.zig) explain which operation fits the task. The input schema describes each argument at the point of use. A result describes the data actually returned and how to get the next piece. Keeping data-dependent instructions in the result avoids billing every request for every exceptional case.
+The model has to make three decisions at different times. [Tool definitions](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/tool_spec.zig) explain which operation fits the task. The input schema describes each argument at the point of use. A result describes the data actually returned and how to get the next piece. Keeping data-dependent instructions in the result avoids billing every request for every exceptional case.
 
 ## Design references
 

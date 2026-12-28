@@ -128,31 +128,27 @@ test "fuzz EXIF offsets, marker lengths and chunk boundaries" {
     }.check, .{});
 }
 
-test "read applies orientation once, with and without downscaling" {
-    const memory = @import("memory.zig");
+test "fit applies orientation once, with and without downscaling" {
+    const Image = @import("image.zig").Image;
     const gpa = testing.allocator;
-    var ws: memory.Workspace = .{};
-    defer ws.deinit(gpa);
-    const original = @embedFile("codec/fixtures/red.jpg");
+    const original = @embedFile("../codec/fixtures/red.jpg");
     const input = original[0..2] ++ "\xff\xe1\x00\x22" ++ prefix ++ little ++ original[2..];
-    try ws.put(gpa, "camera.jpg", input);
-    const read = @import("thread.zig").Action{ .read = .{ .path = "camera.jpg" } };
-    const result = try memory.execute(gpa, &ws, read);
-    const image = result.image.?;
+    var scratch: []const u8 = &.{};
+    defer gpa.free(scratch);
+    const image = try (try Image.inspectSource(input)).?.fit(gpa, &scratch);
     try testing.expectEqual(49, image.width);
     try testing.expectEqual(1568, image.height);
     try testing.expectEqual(1, orientation(image.data));
-    try testing.expectEqualSlices(u8, input, (try ws.read("camera.jpg")).text);
+    try testing.expectEqual(6, orientation(input));
 
     // Insert a second orientation in the new PNG, now within both size limits.
     var chunk = ("\x00\x00\x00\x1aeXIf" ++ big ++ "\x00\x00\x00\x00").*;
     mem.writeInt(u32, chunk[34..38], std.hash.Crc32.hash(chunk[4..34]), .big);
     const upright = try mem.concat(gpa, u8, &.{ image.data[0..33], &chunk, image.data[33..] });
     defer gpa.free(upright);
-    try ws.put(gpa, "camera.jpg", upright);
-    const restored = (try memory.execute(gpa, &ws, read)).image.?;
+    const restored = try (try Image.inspectSource(upright)).?.fit(gpa, &scratch);
     try testing.expectEqual(1568, restored.width);
     try testing.expectEqual(49, restored.height);
     try testing.expectEqual(1, orientation(restored.data));
-    try testing.expectEqualSlices(u8, upright, (try ws.read("camera.jpg")).text);
+    try testing.expectEqual(8, orientation(upright));
 }

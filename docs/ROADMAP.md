@@ -28,7 +28,7 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 
 | 阶段 | 首要验收目标 |
 |---|---|
-| 0 · 工程与基础类型 | 独立构建库并运行测试。验证 ThreadId、共享 ID 分配、Message 往返和分配失败时的资源释放 |
+| [x] 0 · 工程与基础类型 | 独立构建库并运行测试。验证 ThreadId、共享 ID 分配、Message 往返和分配失败时的资源释放 |
 | 1 · 内存对话 | 用固定模型响应跑通两轮对话，验证无 env、无 Store 时的受理回执、事件顺序和取消 |
 | 2 · 持久恢复 | 接入 load 和 commit，验证提交确认丢失、跨段恢复和同一 RequestId 重投不重复启动 |
 | 3 · 内置工具 | 用内存和原生环境执行读取、编辑、回读及 Shell 调用，检查钩子和未确认副作用的恢复 |
@@ -40,11 +40,12 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 
 ## 目标架构与实施差距
 
-**基线为 `0d31a773`。** 下方 0–3 的勾选项和验收数字记录该提交及此前实现。当前代码使用持久事件批次、按大小分段的 Journal 和可重建检查点。新版设计已经确定，以下工作尚未实施。新旧存储格式不混读，不提供兼容层。
+**基线为 `0d31a773`。** 下方 0–3 的勾选项和验收数字记录该提交及此前实现。旧版实现已归档至 `archive/agent-runtime-v1`。以下条目按新版验收标准独立记录。新旧存储格式不混读，不提供兼容层。
 
 | 工作 | 规范 | 最小验收 |
 |---|---|---|
-| [ ] 统一身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | UUIDv7、共享 nextId、可选 RequestId、四类 Entry 共用 id、timestamp、type，验证嵌套 Message 的四种角色、两类内容块和显式 turn 归属，跨段去重与分叉引用正确 |
+| [x] 基础身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | [共享分配器与 UUIDv7](../src/ids.zig)、[四种角色与内容块](../src/message.zig)、[独立调用方](../probes/kernel.zig)。原生 Debug、ReleaseSafe 和 WASI 均通过往返与分配失败测试 |
+| [ ] 身份与持久记录 | [0004](rfcs/0004-storage.md#entry) | 持久化 nextId、可选 RequestId、四类 Entry 的 id、timestamp、type，验证嵌套 Message、显式 turn 归属、跨段去重与分叉引用 |
 | [ ] 追加指导的持久化 | [0001](rfcs/0001-thread.md#追加指导steering)、[0004](rfcs/0004-storage.md#追加指导的持久化) | 受理时提交 execution.steering，注入时原子移入段。验证跨阶段去重、确认丢失、压缩期间追加、失败与取消收尾、恢复和分叉后的消息顺序 |
 | [ ] 最小 State 与轮次终态 | [0004](rfcs/0004-storage.md#state) | 验证十字段 State、State.config 显式偏好与版本、独立的提交版本、每轮唯一 turn_end、未处理指导跨段查询与分叉隔离 |
 | [ ] 按大小分段的 History | [0004](rfcs/0004-storage.md#物理分段) | history/ 每行一条 Entry，按 8 MiB 目标整批换段，state.json 为唯一发布点。验证跨段窗口、超大单批、两类日志尾部与确认丢失 |
@@ -165,5 +166,5 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 - [x] `/login` 支持在交互终端隐藏输入、取消与恢复终端状态，按 HTTPS 端点将凭据原子写入用户目录。
 - [x] `/fork` 从已提交的轮次末尾分叉，只继承最新已提交的摘要、固定消息和未覆盖原文。独立复制窗口所需的附件与日志，保留消息编号和出处，隔离回执。
 - [x] 提供纯 JSON 的 [C ABI v2 和 WASI 模块](EMBEDDING.md)（20 个公开 C 函数，独立二进制 Blob 边界，增量 `load`/`commit` 与可选 `checkpoint.json`），以相同的异步虚拟工作区驱动直接与脚本编辑，验证钩子、冲突和中断恢复。
-- [x] 按 [宿主规范](rfcs/0006-host.md) 验证 C 和 Wasm 的所有权、取消、释放、分配失败和错误返回。冻结 [ABI v2](../include/octoii.h)，独立管理协议与日志版本。
+- [x] 按 [宿主规范](rfcs/0006-host.md) 验证 C 和 Wasm 的所有权、取消、释放、分配失败和错误返回。冻结 [ABI v2](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/include/octoii.h)，独立管理协议与日志版本。
 - [x] [三种宿主的共同验收](EMBEDDING.md) 覆盖直接与脚本编辑、钩子恢复、并发修改冲突、派发后取消及结果核实、延迟模型切换、作业切片与结果钩子。逐次比较事件和完整 Effect 批次，记录 Wasm 启动、线性内存与恢复耗时。

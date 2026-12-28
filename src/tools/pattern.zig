@@ -211,3 +211,14 @@ pub const Pattern = struct {
         }
     }
 };
+
+test "the matcher enforces its scan budget independently of the tool host" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const p = try Pattern.compile(arena.allocator(), "^hello$", true);
+    var budget: usize = 128;
+    try std.testing.expectEqual(5, (try p.find("Hello", &budget)).?);
+    try std.testing.expect(try p.find("hello!", &budget) == null);
+    budget = 0;
+    try std.testing.expectError(error.SearchBudgetExceeded, p.find("Hello", &budget));
+}

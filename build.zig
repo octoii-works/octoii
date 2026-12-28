@@ -1,8 +1,8 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const qjs = b.dependency("quickjs_ng", .{});
     if (b.option(bool, "quickjs-probe", "Enable the Native and WASI QuickJS-ng prototype") orelse false) {
+        const qjs = b.dependency("quickjs_ng", .{});
         const probe = b.step("probe", "Verify QuickJS-ng on Native and WASI (requires Node.js)");
         addProbe(b, qjs, b.graph.host, probe);
         addProbe(b, qjs, b.resolveTargetQuery(.{ .cpu_arch = .wasm32, .os_tag = .wasi }), probe);
@@ -14,107 +14,32 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
-    if (target.result.os.tag == .macos or target.result.os.tag == .linux) {
-        const process = b.addTranslateC(.{
-            .root_source_file = b.path("src/host/process.h"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        core.addImport("process_c", process.createModule());
-        core.addCSourceFile(.{ .file = b.path("src/host/process.c") });
-    }
-    addImageCodec(b, core, target, optimize);
-    addQuickJS(b, qjs, target, core);
-    b.getInstallStep().dependOn(&b.addInstallFile(qjs.path("LICENSE"), "share/licenses/octoii/quickjs-ng.txt").step);
-    const abi = b.createModule(.{
-        .root_source_file = b.path("src/abi.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{.{ .name = "octoii", .module = core }},
-    });
-    const lib = b.addLibrary(.{
+    const library = b.addLibrary(.{
         .name = "octoii",
         .linkage = .static,
-        .root_module = abi,
+        .root_module = core,
     });
-    lib.bundle_compiler_rt = true;
-    lib.bundle_ubsan_rt = true;
-    b.installArtifact(lib);
-    const header = b.addInstallFile(b.path("include/octoii.h"), "include/octoii.h");
-    b.getInstallStep().dependOn(&header.step);
-    const embed = b.step("embed", "Build the embedding library or WASI reactor");
-    if (target.result.os.tag == .wasi) {
-        const reactor = b.addExecutable(.{ .name = "octoii-reactor", .root_module = abi });
-        reactor.entry = .disabled;
-        reactor.wasi_exec_model = .reactor;
-        abi.export_symbol_names = &.{
-            "octoii_abi_version", "octoii_wire_version", "octoii_journal_version", "octoii_create",
-            "octoii_step",        "octoii_restore",      "octoii_checkpoint",      "octoii_data",
-            "octoii_size",        "octoii_put_blob",     "octoii_blob_count",      "octoii_blob_data",
-            "octoii_blob_size",   "octoii_blob_digest",  "octoii_status",          "octoii_turn",
-            "octoii_seq",         "octoii_destroy",      "octoii_alloc",           "octoii_free",
-        };
-        reactor.stack_size = 4 * 1024 * 1024;
-        const install = b.addInstallArtifact(reactor, .{});
-        embed.dependOn(&install.step);
-    } else {
-        const scale = b.addTest(.{ .root_module = b.createModule(.{
-            .root_source_file = b.path("probes/scale.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "octoii", .module = core }},
-        }) });
-        b.step("test-scale", "Check window restore over 100,000 journal events").dependOn(&b.addRunArtifact(scale).step);
-        const reference = b.addExecutable(.{ .name = "octoii-native-probe", .root_module = b.createModule(.{
-            .root_source_file = b.path("probes/native.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "octoii", .module = core }},
-        }) });
-        const native_probe = b.step("native-probe", "Build the native disk-backed acceptance driver");
-        native_probe.dependOn(&b.addInstallArtifact(reference, .{}).step);
-        embed.dependOn(&header.step);
-        embed.dependOn(&b.addInstallArtifact(lib, .{}).step);
-    }
+    b.installArtifact(library);
 
-    const cli = b.addModule("octoii_cli", .{
-        .root_source_file = b.path("src/main.zig"),
+    const tests = b.step("test", "Run kernel and portable component tests");
+    const bins = b.step("test-bins", "Install tests for a separate target machine");
+    const components = b.createModule(.{
+        .root_source_file = b.path("src/components_test.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    addImageCodec(b, components, target, optimize);
+    const consumer = b.createModule(.{
+        .root_source_file = b.path("probes/kernel.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "octoii", .module = core }},
     });
-    const options = b.addOptions();
-    options.addOption([]const u8, "version", @import("build.zig.zon").version);
-    cli.addOptions("build_options", options);
-    const exe = b.addExecutable(.{ .name = "octoii", .root_module = cli });
-    b.installArtifact(exe);
-    const run = b.addRunArtifact(exe);
-    run.addPassthruArgs();
-    b.step("run", "Run the Octoii CLI").dependOn(&run.step);
-
-    if (target.result.os.tag != .wasi) {
-        const registered = b.addExecutable(.{
-            .name = "octoii-registered",
-            .root_module = b.createModule(.{
-                .root_source_file = b.path("probes/registered.zig"),
-                .target = target,
-                .optimize = optimize,
-                .imports = &.{
-                    .{ .name = "octoii", .module = core },
-                    .{ .name = "octoii_cli", .module = cli },
-                },
-            }),
-        });
-        b.step("registered-probe", "Build the registered provider example").dependOn(&b.addInstallArtifact(registered, .{}).step);
-    }
-
-    const tests = b.step("test", "Run library and CLI tests");
-    const test_bins = b.step("test-bins", "Install test executables for a separate target machine");
-    for ([_]*std.Build.Module{ core, cli }, [_][]const u8{ "octoii-test-core", "octoii-test-cli" }) |module, name| {
+    for ([_]*std.Build.Module{ core, components, consumer }, [_][]const u8{
+        "octoii-test-core", "octoii-test-components", "octoii-test-consumer",
+    }) |module, name| {
         const unit = b.addTest(.{ .name = name, .root_module = module });
-        test_bins.dependOn(&b.addInstallArtifact(unit, .{}).step);
+        bins.dependOn(&b.addInstallArtifact(unit, .{}).step);
         if (target.result.os.tag == .wasi) {
             unit.stack_size = 4 * 1024 * 1024;
             const wasi = b.addSystemCommand(&.{"node"});
@@ -155,7 +80,7 @@ fn addImageCodec(b: *std.Build, core: *std.Build.Module, target: std.Build.Resol
     core.addImport("image_c", header.createModule());
     core.link_libc = true;
     const webp = b.dependency("webp", .{});
-    b.getInstallStep().dependOn(&b.addInstallFile(webp.path("COPYING"), "share/licenses/octoii/libwebp.txt").step);
+
     core.addIncludePath(webp.path("."));
     core.addIncludePath(b.dependency("stb", .{}).path("."));
     core.addIncludePath(b.dependency("resize", .{}).path("."));
@@ -219,7 +144,7 @@ fn addQuickJS(b: *std.Build, dep: *std.Build.Dependency, target: std.Build.Resol
         .files = &.{ "dtoa.c", "libregexp.c", "libunicode.c" },
         .flags = flags,
     });
-    mod.addCSourceFile(.{ .file = b.path("src/host/quickjs_runtime.c"), .flags = flags });
+    mod.addCSourceFile(.{ .file = b.path("src/codemode/quickjs_runtime.c"), .flags = flags });
     if (wasi) {
         mod.addCMacro("_WASI_EMULATED_PROCESS_CLOCKS", "1");
         mod.addCMacro("_WASI_EMULATED_SIGNAL", "1");
