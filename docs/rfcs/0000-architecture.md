@@ -58,6 +58,7 @@ Octoii 用 Zig 0.17.1 实现。一个 Thread 驱动一条对话。创建时传�
 | Workspace | 实现 read、write、edit、grep、glob 和可选 shell。官方提供本地与内存实现，宿主可替换 |
 | Store | 通过 load 和 commit 读取及发布 Segment 和附件，按 Position 核对写入基线 |
 | 宿主 | 提供依赖实现、认证、时间和种子，负责外部 I/O、回调生命周期与可选访问策略 |
+| 官方 MCP Client | 可复用的协议、传输、认证流程与工具适配，见 [0006](0006-host.md#mcp-客户端与配置) |
 | 上层应用 | 管理界面、多 Thread 编排、跨线程记忆、调度与 MCP 连接 |
 
 业务 API 与底层 step 驱动同一状态机。HTTP、文件系统原语和进程管道留在适配器内。Thread 不隐式执行 I/O，不设审批系统，不管理 Subagent。CLI 复用官方实现。内核不依赖 Siphon、Beak、Rust 或 Cargo。
