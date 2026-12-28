@@ -10,6 +10,8 @@ pub const Request = struct {
     ticket: Ticket,
     binding: Text,
     query: union(enum) { initial, paths: []const Text },
+    // Recheck the retained file scopes as part of rebuilding the baseline.
+    retained_paths: []const Text = &.{},
 };
 
 pub const Instruction = struct {
@@ -67,6 +69,8 @@ const Scan = struct {
                 try s.instruction(root);
                 try s.ancestors(root, try s.canonical(s.e.cwd));
                 try s.index(root);
+                if (req.retained_paths.len > 128) return error.TooManySources;
+                for (req.retained_paths) |path| try s.pathScopes(root, path);
                 if (s.e.home) |home| try s.index(home);
                 std.mem.sort(Skill, s.skills.items, {}, struct {
                     fn less(_: void, l: Skill, r: Skill) bool {
@@ -76,13 +80,15 @@ const Scan = struct {
             },
             .paths => |paths| {
                 if (paths.len == 0 or paths.len > 32) return error.InvalidPath;
-                for (paths) |path| {
-                    const target = try s.canonical(try s.e.resolve(s.a, path));
-                    if (s.parent(target)) |dir| try s.ancestors(root, dir);
-                }
+                for (paths) |path| try s.pathScopes(root, path);
             },
         }
         return .{ .instructions = s.sources.items, .skills = s.skills.items, .diagnostics = s.issues.items };
+    }
+
+    fn pathScopes(s: *Scan, root: Text, path: Text) !void {
+        const target = try s.canonical(try s.e.resolve(s.a, path));
+        if (s.parent(target)) |dir| try s.ancestors(root, dir);
     }
 
     fn join(s: *Scan, base: Text, name: Text) !Text {

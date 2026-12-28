@@ -45,7 +45,27 @@ pub const Location = struct {
     }
 };
 
+/// An accepted turn whose next conversation request has not been issued.
+pub const Preparation = struct {
+    turn: ids.EntryId,
+    steering: []const Entry = &.{},
+};
+
+/// Bounded scheduling state for the current turn, including a frozen overflow retry.
+pub const Control = struct {
+    requested: ?u32 = null,
+    overflow: bool = false,
+    low_returns: u8 = 0,
+    pause_until: u64 = 0,
+};
+pub const Reason = enum { standalone, manual, automatic, overflow };
 pub const SummaryJob = struct {
+    start: u32 = 0,
+    end: u32,
+    previous: ?[]const u8 = null,
+    first_id: ?ids.CallId = null,
+    reason: Reason = .standalone,
+    before: u64 = 0,
     ticket: ids.Ticket,
     model: model.ModelRef,
     source: ?[]const u8,
@@ -156,6 +176,8 @@ pub const State = struct {
     execution: ?Execution,
     compaction: ?Location = null,
     summary: ?SummaryJob = null,
+    preparation: ?Preparation = null,
+    control: Control = .{},
 };
 
 /// The host must publish these exact bytes, not re-encode the candidate.

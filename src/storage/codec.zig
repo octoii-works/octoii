@@ -34,6 +34,20 @@ pub fn historyBytes(arena: Allocator, entries: []const s.Entry) ![]const u8 {
     return buf.toOwnedSlice();
 }
 
+fn writeControl(out: *json.Stringify, control: s.Control) !void {
+    try out.objectField("control");
+    try out.beginObject();
+    try wire.writeFields(out, control);
+    try out.endObject();
+}
+
+fn writeSteering(out: *json.Stringify, items: []const s.Entry) !void {
+    try out.objectField("steering");
+    try out.beginArray();
+    for (items) |item| try item.write(out);
+    try out.endArray();
+}
+
 pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
     var buf = std.Io.Writer.Allocating.init(arena);
     defer buf.deinit();
@@ -64,26 +78,46 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
     try out.objectField("codeStore");
     try out.write(null);
     try out.objectField("execution");
-    if (state.summary) |job| {
+    if (state.summary != null or state.preparation != null) {
         if (state.execution != null) return error.InvalidExecution;
         try out.beginObject();
+        if (state.preparation) |prep| {
+            try out.objectField("turn");
+            try out.write(prep.turn);
+            try writeSteering(&out, prep.steering);
+            try writeControl(&out, state.control);
+        }
         try out.objectField("summary");
-        try out.beginObject();
-        try out.objectField("from");
-        try out.write(job.from);
-        try out.objectField("count");
-        try out.write(job.count);
-        try out.objectField("ticket");
-        try out.write(job.ticket);
-        try out.objectField("model");
-        try out.write(job.model);
-        try out.objectField("source");
-        try out.write(job.source);
-        try out.objectField("options");
-        try out.beginObject();
-        try wire.writeFields(&out, job.options);
-        try out.endObject();
-        try out.endObject();
+        if (state.summary) |job| {
+            try out.beginObject();
+            try out.objectField("start");
+            try out.write(job.start);
+            try out.objectField("end");
+            try out.write(job.end);
+            try out.objectField("previous");
+            try out.write(job.previous);
+            try out.objectField("firstId");
+            try out.write(job.first_id);
+            try out.objectField("reason");
+            try out.write(job.reason);
+            try out.objectField("before");
+            try out.write(job.before);
+            try out.objectField("from");
+            try out.write(job.from);
+            try out.objectField("count");
+            try out.write(job.count);
+            try out.objectField("ticket");
+            try out.write(job.ticket);
+            try out.objectField("model");
+            try out.write(job.model);
+            try out.objectField("source");
+            try out.write(job.source);
+            try out.objectField("options");
+            try out.beginObject();
+            try wire.writeFields(&out, job.options);
+            try out.endObject();
+            try out.endObject();
+        } else try out.write(null);
         try out.endObject();
     } else if (state.execution) |e| {
         try out.beginObject();
@@ -117,10 +151,8 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
             try wire.writeFields(&out, tool);
             try out.endObject();
         } else try out.write(null);
-        try out.objectField("steering");
-        try out.beginArray();
-        for (e.steering) |item| try item.write(&out);
-        try out.endArray();
+        try writeSteering(&out, e.steering);
+        try writeControl(&out, state.control);
         try out.endObject();
     } else try out.write(null);
     try out.endObject();
@@ -228,6 +260,14 @@ pub fn decodeLine(arena: Allocator, line: []const u8) !s.Entry {
     return parseEntry(arena, try tree(arena, line, max_line, 16416));
 }
 
+fn readSteering(arena: Allocator, active: Json) ![]const s.Entry {
+    const pending = try field(active, "steering");
+    if (pending != .array or pending.array.items.len > 128) return error.Corrupt;
+    const steering = try arena.alloc(s.Entry, pending.array.items.len);
+    for (steering, pending.array.items) |*item, row| item.* = try parseEntry(arena, row);
+    return steering;
+}
+
 pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const v = try tree(arena, bytes, max_state, 1024 * 1024);
     try object(v, 10);
@@ -260,22 +300,44 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const active = try field(v, "execution");
     if (active == .null) return state;
     if (active == .object and active.object.contains("summary")) {
-        try object(active, 1);
+        const preparing = active.object.contains("turn");
+        try object(active, if (preparing) 4 else 1);
+        if (preparing) state.control = try wire.read(s.Control, arena, try field(active, "control"));
+        if (preparing) state.preparation = .{ .turn = try ids.EntryId.parse(try str(active, "turn")), .steering = try readSteering(arena, active) };
         const job = try field(active, "summary");
-        try object(job, 6);
+        if (job == .null) {
+            if (!preparing) return error.Corrupt;
+            return state;
+        }
+        try object(job, 12);
         const ticket = try field(job, "ticket");
         try object(ticket, 2);
-        state.summary = .{ .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") }, .model = try model.ModelRef.parse(try str(job, "model")), .source = try wire.read(?[]const u8, arena, try field(job, "source")), .options = try wire.read(model.ModelOptions, arena, try field(job, "options")), .count = try integer(u32, job, "count"), .from = try location(try field(job, "from")) };
+        state.summary = .{
+            .reason = try wire.read(s.Reason, arena, try field(job, "reason")),
+            .before = try integer(u64, job, "before"),
+            .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },
+            .model = try model.ModelRef.parse(try str(job, "model")),
+            .source = try wire.read(?[]const u8, arena, try field(job, "source")),
+            .options = try wire.read(model.ModelOptions, arena, try field(job, "options")),
+            .count = try integer(u32, job, "count"),
+            .from = try location(try field(job, "from")),
+            .start = try integer(u32, job, "start"),
+            .end = try integer(u32, job, "end"),
+            .previous = try wire.read(?[]const u8, arena, try field(job, "previous")),
+            .first_id = try wire.read(?ids.CallId, arena, try field(job, "firstId")),
+        };
+        const chunk = state.summary.?;
+        if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start == 0) != (chunk.first_id == null)) return error.Corrupt;
+        if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0 or @backingInt(chunk.first_id.?) >= @backingInt(chunk.ticket.id)) return error.Corrupt;
         return state;
     }
-    try object(active, 12);
+    try object(active, 13);
+    state.control = try wire.read(s.Control, arena, try field(active, "control"));
     const ticket = try field(active, "ticket");
     try object(ticket, 2);
-    const pending = try field(active, "steering");
     const cancelling = try field(active, "cancelling");
-    if (cancelling != .bool or pending != .array or pending.array.items.len > 128) return error.Corrupt;
-    const steering = try arena.alloc(s.Entry, pending.array.items.len);
-    for (steering, pending.array.items) |*item, row| item.* = try parseEntry(arena, row);
+    if (cancelling != .bool) return error.Corrupt;
+    const steering = try readSteering(arena, active);
     state.execution = .{
         .turn = try ids.EntryId.parse(try str(active, "turn")),
         .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },

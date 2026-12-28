@@ -675,3 +675,77 @@ test "unreadable instructions reject before acceptance and a stale query cannot 
     try t.expectEqual(0, (try th.step(.{ .discovered = stale })).len);
     try t.expectEqual(.idle, th.status());
 }
+
+test "tools are paired before compaction, then discovery and steering precede the next model" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env = octoii.ExecutionEnv{ .cwd = "/project", .fs = fs.interface("memory") };
+    try env.fs.write.?(env.fs.context, t.io, "/project/file", "content");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(4, 8), .model = try octoii.ModelRef.parse("example/test"), .env = env });
+    defer th.deinit();
+    const first = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+    const read = try callBlock(a, "read",
+        \\{"path":"file"}
+    );
+    var out = try sendCalls(&th, first.ticket, &.{ read, read });
+    const one = out[out.len - 1].effect.tool;
+    const manual = octoii.Input{ .compact = .{ .timestamp = 11, .keep_recent_tokens = 0 } };
+    _ = try th.step(manual);
+    try t.expectEqual(0, (try th.step(manual)).len);
+    _ = try th.step(.{ .prompt = .{ .timestamp = 12, .content = &.{.{ .text = .{ .text = "first guidance" } }} } });
+    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, one, 13) }));
+    const two = out[out.len - 1].effect.tool;
+    out = try driveDiscovery(&th, try th.step(.{ .tool_result = try octoii.executeTool(env, t.io, a, two, 14) }));
+    const summary = out[out.len - 1].effect.model;
+    try t.expectEqual(.summary, summary.purpose);
+    try t.expectEqual(4, summary.items.len);
+    try t.expectEqual(one.ticket.id, summary.items[2].tool_result.call_id);
+    try t.expectEqual(two.ticket.id, summary.items[3].tool_result.call_id);
+    try env.fs.write.?(env.fs.context, t.io, "/project/AGENTS.md", "Check changed instructions");
+    out = try sendCalls(&th, summary.ticket, &.{.{ .text = .{ .text = "paired" } }});
+    const query = out[out.len - 1].effect.discover;
+    _ = try th.step(.{ .prompt = .{ .timestamp = 16, .content = &.{.{ .text = .{ .text = "second guidance" } }} } });
+    const next = try th.step(.{ .discovered = try octoii.discover(env, t.io, a, query, 17) });
+    const req = next[next.len - 1].effect.model;
+    try t.expectEqual(.conversation, req.purpose);
+    try t.expect(std.mem.find(u8, req.instructions, "Check changed instructions") != null);
+    try t.expectEqual(3, req.items.len);
+    try t.expectEqualStrings("first guidance", req.items[1].user.content[0].text.text);
+    try t.expectEqualStrings("second guidance", req.items[2].user.content[0].text.text);
+}
+
+test "rebuilding a compacted baseline refreshes only retained file scopes on the bound filesystem" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: octoii.ExecutionEnv = .{ .cwd = "/project", .fs = fs.interface("bound") };
+    try env.fs.write.?(env.fs.context, t.io, "/project/sub/AGENTS.md", "Old scope");
+    try env.fs.write.?(env.fs.context, t.io, "/project/sub/file", "retained");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(4, 10), .model = try octoii.ModelRef.parse("example/test"), .env = env });
+    defer th.deinit();
+    const first = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+    _ = try sendCalls(&th, first.ticket, &.{.{ .text = .{ .text = "first" } }});
+    const second = (try th.step(start_input))[4].effect.model;
+    const read = try callBlock(a, "read",
+        \\{"path":"sub/file"}
+    );
+    var out = try sendCalls(&th, second.ticket, &.{read});
+    const result = try octoii.executeTool(env, t.io, a, out[out.len - 1].effect.tool, 3);
+    out = try driveDiscovery(&th, try th.step(.{ .tool_result = result }));
+    _ = try sendCalls(&th, out[out.len - 1].effect.model.ticket, &.{.{ .text = .{ .text = "second" } }});
+    const summary = (try th.step(.{ .compact = .{ .timestamp = 44 } }))[2].effect.model;
+    _ = try sendCalls(&th, summary.ticket, &.{.{ .text = .{ .text = "first done" } }});
+    try env.fs.write.?(env.fs.context, t.io, "/project/sub/AGENTS.md", "New scope");
+    const query = (try th.step(start_input))[0].effect.discover;
+    try t.expectEqualStrings("/project/sub/file", query.retained_paths[0]);
+    const req = (try th.step(.{ .discovered = try octoii.discover(env, t.io, a, query, 50) }))[4].effect.model;
+    try t.expect(std.mem.find(u8, req.instructions, "New scope") != null);
+    try t.expect(std.mem.find(u8, req.instructions, "Old scope") == null);
+}

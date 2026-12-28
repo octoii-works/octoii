@@ -6,6 +6,8 @@ const msg = @import("message.zig");
 const model = @import("model.zig");
 const stream = @import("model/stream.zig");
 const window = @import("thread/window.zig");
+const schedule = @import("thread/schedule.zig");
+const prepare = @import("thread/prepare.zig");
 const projection = @import("context.zig");
 const discovery = @import("env/discovery.zig");
 const dispatch = @import("thread/dispatch.zig");
@@ -30,6 +32,9 @@ pub const Options = struct {
     instructions: []const u8 = default_system,
     source: ?[]const u8 = null,
     model_options: model.ModelOptions = .{},
+    context_window: ?u32 = null,
+    reserve_tokens: u32 = 16384,
+    keep_recent_tokens: u32 = 20000,
     retry_policy: model.RetryPolicy = .{},
     durable: bool = false,
     env: ?@import("env.zig").ExecutionEnv = null,
@@ -76,6 +81,8 @@ pub const Thread = struct {
     instructions: []const u8,
     source: ?[]const u8,
     model_options: model.ModelOptions,
+    limits: schedule.Limits,
+    control: storage.Control = .{},
     retry_policy: model.RetryPolicy,
     durable: bool,
     hooks: tools.Hooks,
@@ -88,11 +95,14 @@ pub const Thread = struct {
     initial: ?struct { arena: Arena, ticket: Ticket, prompt: Prompt } = null,
     refresh: bool = true,
     paths: [1][]const u8 = undefined,
+    retained_paths: [128][]const u8 = undefined,
     pending: ?changes.Pending = null,
     loading: ?u64 = null,
     usage: model.UsageTotals = .{},
     compaction: ?storage.Location = null,
     summary: ?storage.SummaryJob = null,
+    preparing: ?ids.EntryId = null,
+    preparation_ticket: ?Ticket = null,
     summary_stream: stream.Stream = .{},
     baseline: bool = false,
     history_bytes: usize = 0,
@@ -105,14 +115,14 @@ pub const Thread = struct {
     steering_bytes: usize = 0,
     context: std.ArrayList(msg.Message) = .empty,
     progress: std.ArrayList(u8) = .empty,
-    outputs: [8]Output = undefined,
+    outputs: [12]Output = undefined,
 
     pub fn init(gpa: Allocator, options: Options) !Thread {
         _ = try ids.ThreadId.parse(&options.id.hex());
         if (options.instructions.len > 1024 * 1024 or !std.unicode.utf8ValidateSlice(options.instructions))
             return error.InvalidInstructions;
         _ = wire.encodedSize(msg.Message{ .system = .{ .content = options.instructions } }) catch return error.InvalidInstructions;
-        if (options.model_options.max_output_tokens == 0) return error.InvalidLimits;
+        if (options.context_window == 0 or options.model_options.max_output_tokens == 0) return error.InvalidLimits;
         if (options.source) |source| if (source.len == 0 or source.len > 256 or !std.unicode.utf8ValidateSlice(source)) return error.InvalidProviderBinding;
         const m = options.model;
         if (m.provider.len == 0 or m.id.len == 0 or m.provider.len > 1024 or m.id.len > 4096 or
@@ -125,6 +135,7 @@ pub const Thread = struct {
             .gpa = gpa,
             .source = if (options.source) |v| try a.dupe(u8, v) else null,
             .model_options = options.model_options,
+            .limits = .{ .context_window = options.context_window, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
             .retry_policy = options.retry_policy,
             .durable = options.durable,
             .env = if (options.env) |e| try e.clone(a) else null,
@@ -155,13 +166,13 @@ pub const Thread = struct {
     }
 
     pub fn status(self: *const Thread) ThreadStatus {
-        if (self.lookup != null or self.initial != null or self.pending != null or self.loading != null) return .waiting;
+        if (self.preparation_ticket != null or self.lookup != null or self.initial != null or self.pending != null or self.loading != null) return .waiting;
         if (self.active) |active| if (active.tool) |f| if (f.stage != .running) return .waiting;
         return if (self.active != null or self.summary != null) .running else .idle;
     }
 
     pub fn currentTurn(self: *const Thread) ?ids.EntryId {
-        return if (self.active) |a| a.turn else null;
+        return if (self.active) |a| a.turn else self.preparing;
     }
 
     pub fn history(self: *const Thread) []const Entry {
@@ -191,6 +202,9 @@ pub const Thread = struct {
             .durable = true,
             .source = self.source,
             .model_options = self.model_options,
+            .context_window = self.limits.context_window,
+            .reserve_tokens = self.limits.reserve_tokens,
+            .keep_recent_tokens = self.limits.keep_recent_tokens,
             .retry_policy = self.retry_policy,
             .env = self.env,
             .hooks = self.hooks,
@@ -198,13 +212,30 @@ pub const Thread = struct {
         errdefer fresh.deinit();
         const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
         const summarizing = fresh.summary != null;
+        const preparing = fresh.preparing != null;
         if (summarizing) {
             // An unpublished standalone summary is abandoned on restart.
             var arena = Arena.init(self.gpa);
             errdefer arena.deinit();
             var seq = fresh.sequence;
             const usage = try fresh.summaryUsage(&seq, timestamp, .interrupted, null);
-            _ = try fresh.submit(&arena, seq, .{ .timestamp = timestamp, .summary_end = .failed, .entries = &.{usage}, .resuming = true });
+            var change: changes.Change = .{ .timestamp = timestamp, .entries = &.{usage}, .interrupted = true };
+            var job = fresh.summary.?;
+            if (job.reason != .standalone and job.ticket.attempt <= fresh.retry_policy.max_retries) {
+                job.ticket = try job.ticket.retry();
+                // The decoded state arena retires on publication. Keep the
+                // validated binding in the Thread's long-lived configuration.
+                job.model = fresh.model;
+                job.source = fresh.source;
+                change.summary = job;
+                change.preparation = .{ .turn = fresh.preparing.?, .steering = fresh.steering.items };
+            } else {
+                change.summary_end = .failed;
+                try prepare.advance(&fresh, arena.allocator(), &seq, &change, if (job.reason == .overflow) .failed else .start);
+            }
+            _ = try fresh.submit(&arena, seq, change);
+        } else if (preparing) {
+            _ = try fresh.continuePreparation(timestamp, .start);
         } else if (active) |ex| {
             fresh.active = .{ .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
             fresh.loading = timestamp;
@@ -229,7 +260,7 @@ pub const Thread = struct {
         }
         self.deinit();
         self.* = fresh;
-        return self.outputs[0..@intFromBool(active != null or summarizing)];
+        return self.outputs[0..@intFromBool(active != null or summarizing or preparing)];
     }
 
     pub fn step(self: *Thread, input: Input) ![]const Output {
@@ -248,6 +279,24 @@ pub const Thread = struct {
             query.arena.deinit();
             self.lookup = null;
             return out;
+        }
+        if (self.preparing) |turn| {
+            switch (input) {
+                .prompt => |p| return self.prompt(p, null, false),
+                .cancel => |target| {
+                    if (target.turn != turn) return &.{};
+                    return self.continuePreparation(target.timestamp, .cancelled);
+                },
+                .discovered => |response| {
+                    if (!self.matches(response, self.preparation_ticket orelse return &.{})) return &.{};
+                    if (response.result == .failed) return self.continuePreparation(response.timestamp, .failed);
+                    return self.continuePreparation(response.timestamp, .{ .discovered = response.result.found }) catch |err| switch (err) {
+                        error.InvalidMaterials, error.MessageTooLarge => self.continuePreparation(response.timestamp, .failed),
+                        else => return err,
+                    };
+                },
+                else => if (self.summary == null) return &.{},
+            }
         }
         if (self.summary != null) return self.summaryInput(input);
         if (self.initial) |*query| {
@@ -355,12 +404,21 @@ pub const Thread = struct {
 
     fn compact(self: *Thread, timestamp: u64, keep: u32) ![]const Output {
         if (self.summary != null) return &.{};
-        if (self.active != null) return error.Busy;
+        if (self.active != null) {
+            if (self.control.requested != null) return &.{};
+            if (self.active.?.tool) |frame| if (frame.cancelling) return &.{};
+            var arena = Arena.init(self.gpa);
+            errdefer arena.deinit();
+            var control = self.control;
+            control.requested = keep;
+            return self.submit(&arena, self.sequence, .{ .timestamp = timestamp, .queue_compact = true, .control = control });
+        }
         const count = try projection.cut(self.context.items, self.compaction != null, keep);
         var seq = self.sequence;
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
-        const job: storage.SummaryJob = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .model = self.model, .source = self.source, .options = self.model_options, .from = try window.start(self, count), .count = std.math.cast(u32, count) orelse return error.HistoryLimit };
+        const chunk_end = try schedule.chunkEnd(self, self.context.items[0..count], 0, null) orelse return error.SummaryStepTooLarge;
+        const job: storage.SummaryJob = .{ .end = chunk_end, .ticket = .{ .id = try seq.take(ids.CallId) }, .model = self.model, .source = self.source, .options = self.model_options, .from = try window.start(self, count), .count = std.math.cast(u32, count) orelse return error.HistoryLimit };
         return self.submit(&arena, seq, .{ .timestamp = timestamp, .summary = job });
     }
 
@@ -368,7 +426,7 @@ pub const Thread = struct {
         const job = self.summary.?;
         switch (input) {
             .compact => return &.{},
-            .cancel_compaction => |target| return if (target.id == job.ticket.id) self.endSummary(target.timestamp, .cancelled, null) else &.{},
+            .cancel_compaction => |target| return if (job.reason == .standalone and target.id == (job.first_id orelse job.ticket.id)) self.endSummary(target.timestamp, .cancelled, null) else &.{},
             .model_event => |event_| {
                 if (!std.meta.eql(event_.ticket, job.ticket)) return &.{};
                 switch (event_.data) {
@@ -385,14 +443,27 @@ pub const Thread = struct {
                     .finished => |response| return self.endSummary(event_.timestamp, if (response.status == .completed and response.failure == null and !response.refused) .completed else .failed, response),
                 }
             },
-            .prompt => return error.Busy,
+            .prompt => |p| return self.prompt(p, null, false),
             else => {},
         }
         return &.{};
     }
 
+    fn continuePreparation(self: *Thread, timestamp: u64, action: prepare.Action) ![]const Output {
+        var arena = Arena.init(self.gpa);
+        errdefer arena.deinit();
+        var seq = self.sequence;
+        var change: changes.Change = .{ .timestamp = timestamp };
+        if (action == .cancelled and self.summary != null) {
+            change.summary_end = .cancelled;
+            change.entries = try arena.allocator().dupe(Entry, &.{try self.summaryUsage(&seq, timestamp, .cancelled, null)});
+        }
+        try prepare.advance(self, arena.allocator(), &seq, &change, action);
+        return self.submit(&arena, seq, change);
+    }
+
     fn summaryUsage(self: *Thread, seq: *ids.IdSequence, timestamp: u64, status_: storage.AttemptStatus, response: ?stream.Finished) !Entry {
-        return .{ .id = try seq.take(ids.EntryId), .turn = null, .timestamp = timestamp, .data = .{ .usage = .{
+        return .{ .id = try seq.take(ids.EntryId), .turn = if (self.summary.?.reason == .standalone) null else self.preparing, .timestamp = timestamp, .data = .{ .usage = .{
             .ticket = self.summary.?.ticket,
             .model = self.summary.?.model,
             .usage = if (response) |r| r.usage orelse .{} else .{},
@@ -408,7 +479,7 @@ pub const Thread = struct {
         const a = arena.allocator();
         var seq = self.sequence;
         var rows: std.ArrayList(Entry) = .empty;
-        const text = if (status_ == .completed) blk: {
+        var text = if (status_ == .completed) blk: {
             const content = self.summary_stream.finish(a, response.?.content, &seq, false) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => break :blk null,
@@ -418,6 +489,24 @@ pub const Thread = struct {
                 else => null,
             };
         } else null;
+        if (text != null and job.end < job.count) {
+            if (try schedule.chunkEnd(self, self.context.items[0..job.count], job.end, text)) |end| {
+                const usage = try self.summaryUsage(&seq, timestamp, .completed, response);
+                var next = job;
+                next.start = job.end;
+                next.end = end;
+                next.previous = text;
+                next.first_id = job.first_id orelse job.ticket.id;
+                next.ticket = .{ .id = try seq.take(ids.CallId) };
+                return self.submit(&arena, seq, .{
+                    .timestamp = timestamp,
+                    .entries = &.{usage},
+                    .summary = next,
+                    .preparation = if (self.preparing) |turn| .{ .turn = turn, .steering = self.steering.items } else null,
+                });
+            }
+            text = null;
+        }
         const status_final = if (status_ == .completed and text == null) storage.TurnStatus.failed else status_;
         const attempt_status: storage.AttemptStatus = switch (status_final) {
             .completed => .completed,
@@ -436,6 +525,8 @@ pub const Thread = struct {
             change.items = try window.project(a, change.window.?, summary);
         }
         change.entries = rows.items;
+        try schedule.feedback(self, job, &change);
+        try prepare.advance(self, a, &seq, &change, if (job.reason == .overflow and text == null) .failed else .start);
         return self.submit(&arena, seq, change);
     }
 
@@ -479,6 +570,10 @@ pub const Thread = struct {
 
     fn matches(self: *Thread, response: discovery.Discovery, ticket: Ticket) bool {
         return std.meta.eql(response.ticket, ticket) and std.mem.eql(u8, response.binding, self.catalog.binding orelse return false);
+    }
+
+    fn initialQuery(self: *Thread, ticket: Ticket) discovery.Request {
+        return .{ .ticket = ticket, .binding = self.catalog.binding.?, .query = .initial, .retained_paths = window.paths(self.context.items, self.env.?.fs.id, &self.retained_paths) };
     }
 
     fn discoveryFailed(self: *Thread) []const Output {
@@ -543,7 +638,7 @@ pub const Thread = struct {
                 return self.one(.{ .input_accepted = .{ .entry = receipt.entry, .turn = receipt.turn } });
             }
         }
-        if (self.active != null) {
+        if (self.currentTurn() != null) {
             if (size > max_steering_bytes - self.steering_bytes) {
                 arena.deinit();
                 return self.reject(large);
@@ -552,10 +647,13 @@ pub const Thread = struct {
             return self.submit(&arena, seq, .{ .timestamp = p.timestamp, .steer = user, .steer_size = size });
         }
 
+        if (self.summary != null) {
+            return self.submit(&arena, seq, .{ .timestamp = p.timestamp, .entries = &.{user}, .items = &.{user.data.message}, .begin_turn = true, .preparation = .{ .turn = user.id } });
+        }
         if (self.env != null and self.refresh and found == null) {
             const query: Ticket = .{ .id = try self.sequence.take(ids.CallId) };
             self.initial = .{ .arena = arena, .ticket = query, .prompt = .{ .content = owned, .timestamp = p.timestamp, .request_id = user.request_id } };
-            self.outputs[0] = .{ .effect = .{ .discover = .{ .ticket = query, .binding = self.catalog.binding.?, .query = .initial } } };
+            self.outputs[0] = .{ .effect = .{ .discover = self.initialQuery(query) } };
             return self.outputs[0..1];
         }
 
@@ -577,7 +675,13 @@ pub const Thread = struct {
             .entries = entries[0..if (first or sections.len != 0) @as(usize, 2) else 1],
             .items = &.{user.data.message},
             .next = ticket,
-        });
+        }) catch |err| switch (err) {
+            error.ContextOverflow => {
+                arena.deinit();
+                return self.reject(.{ .kind = .input_too_large, .message = "Required input exceeds the model context window." });
+            },
+            else => return err,
+        };
     }
 
     /// Prepare capacity and candidate bytes before exposing any dependent event.
@@ -586,10 +690,23 @@ pub const Thread = struct {
         if (change.system) |*system| {
             if (system.rendered == null or !projection.same(system.instructions, self.system.instructions)) try system.render(owner.allocator(), self.instructions);
         }
+        var seq = sequence;
+        if (change.next != null or (change.end != null and self.control.requested != null)) {
+            var preview = Arena.init(self.gpa);
+            defer preview.deinit();
+            const check = if (self.preparing != null) schedule.verifyContinuation(self, preview.allocator(), change) else schedule.plan(self, preview.allocator(), &seq, &change);
+            check catch |err| switch (err) {
+                error.ContextOverflow => {
+                    if (self.currentTurn() == null) return err;
+                    try schedule.failTurn(self, owner.allocator(), &seq, &change);
+                },
+                else => return err,
+            };
+        }
+        if (change.summary) |job| change.chunk_items = try schedule.chunkItems(self, owner.allocator(), job);
         try self.entries.ensureUnusedCapacity(self.gpa, change.entries.len);
         try self.context.ensureUnusedCapacity(self.gpa, change.items.len);
         try self.owners.ensureUnusedCapacity(self.gpa, 1);
-        var seq = sequence;
         var base = self.position;
         var scratch = Arena.init(self.gpa);
         defer if (!self.durable) scratch.deinit();
@@ -620,7 +737,9 @@ pub const Thread = struct {
             .next_id = seq.next,
             .usage = if (change.fork) .{} else try changes.accumulate(self.usage, change.entries),
             .compaction = self.compaction,
-            .summary = change.summary,
+            .summary = change.summary orelse if (change.preparation != null and change.summary_end == null) self.summary else null,
+            .preparation = change.preparation,
+            .control = change.control orelse self.control,
             .execution = null,
         };
         if (change.entries.len != 0) {
@@ -646,13 +765,20 @@ pub const Thread = struct {
 
         const store_ticket: Ticket = .{ .id = try seq.take(ids.CallId) };
         state.next_id = seq.next;
-        if (change.steer) |user| {
-            var execution = self.activeSnapshot();
+        if (change.queue_compact) {
+            state.execution = self.activeSnapshot();
+        } else if (change.steer) |user| {
             const pending = try a.alloc(Entry, self.steering.items.len + 1);
             @memcpy(pending[0..self.steering.items.len], self.steering.items);
             pending[pending.len - 1] = user;
-            execution.steering = pending;
-            state.execution = execution;
+            if (self.preparing) |turn| {
+                state.summary = self.summary;
+                state.preparation = .{ .turn = turn, .steering = pending };
+            } else {
+                var execution = self.activeSnapshot();
+                execution.steering = pending;
+                state.execution = execution;
+            }
         } else if (change.tool) |f| {
             var ex = self.activeSnapshot();
             if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
@@ -660,7 +786,7 @@ pub const Thread = struct {
             ex.cancelling = f.cancelling;
             state.execution = ex;
         } else if (change.next) |ticket| {
-            const cutoff = if (change.resuming) self.requestCutoff() else change.entries[change.entries.len - 1].id;
+            const cutoff = if (change.resuming) self.requestCutoff() else prepare.cutoff(change.entries) orelse self.requestCutoff();
             state.execution = .{
                 .ticket = ticket,
                 .turn = self.currentTurn() orelse change.entries[0].id,
@@ -687,12 +813,7 @@ pub const Thread = struct {
     }
 
     fn requestCutoff(self: *const Thread) ids.EntryId {
-        var i = self.entries.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (self.entries.items[i].data == .message) return self.entries.items[i].id;
-        }
-        unreachable;
+        return prepare.cutoff(self.entries.items).?;
     }
 
     fn activeSnapshot(self: *const Thread) storage.Execution {
@@ -741,7 +862,7 @@ pub const Thread = struct {
                 if (pending.verifying or !std.meta.eql(failure.ticket, candidate.ticket)) return &.{};
                 if (failure.kind == .unpublished) {
                     if (failure.retry) return self.retryCommit();
-                    if (self.summary != null or pending.change.summary != null or pending.change.fork or (self.active != null and pending.change.steer == null)) return error.StorageUnavailable;
+                    if (!pending.change.begin_turn and pending.change.steer == null and (self.summary != null or self.currentTurn() != null or pending.change.summary != null or pending.change.fork)) return error.StorageUnavailable;
                     // A delayed acknowledgement must never match a new prompt.
                     self.sequence.next = pending.state.next_id;
                     pending.deinit();
@@ -779,6 +900,7 @@ pub const Thread = struct {
             self.history_bytes = 0;
             for (retained) |row| self.history_bytes += @intCast(row.lineSize() catch unreachable);
         }
+        self.control = if (change.end != null) .{} else state.control;
         self.compaction = state.compaction;
         self.owners.appendAssumeCapacity(payload);
         const start = self.entries.items.len;
@@ -803,11 +925,30 @@ pub const Thread = struct {
         }
         self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = self.entries.items[start..] } } };
         i += 1;
-        if (change.fork) return self.outputs[0..i];
+        if (change.fork or change.queue_compact) return self.outputs[0..i];
         if (change.summary) |job| {
+            if (self.active) |*active| {
+                active.response.deinit(self.gpa);
+                self.active = null;
+            }
+            if (change.end) |end| {
+                self.outputs[i] = .{ .event = .{ .turn_end = end } };
+                i += 1;
+            }
+            if (change.preparation) |prep| {
+                self.preparing = prep.turn;
+                if (change.begin_turn) {
+                    self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = prep.turn, .turn = prep.turn } } };
+                    self.outputs[i + 1] = .{ .event = .{ .turn_start = prep.turn } };
+                    i += 2;
+                }
+            }
+            self.summary_stream.deinit(self.gpa);
             self.summary = job;
-            self.outputs[i] = .{ .event = .{ .compaction_start = job.ticket } };
-            i += 1;
+            if (!change.interrupted and job.start == 0) {
+                self.outputs[i] = .{ .event = .{ .compaction_start = job.ticket } };
+                i += 1;
+            }
             self.outputs[i] = .{ .effect = .{ .model = .{
                 .purpose = .summary,
                 .ticket = job.ticket,
@@ -815,8 +956,8 @@ pub const Thread = struct {
                 .source = self.source,
                 .options = job.options,
                 .instructions = @embedFile("thread/summary.txt"),
-                .items = self.context.items[0..job.count],
-                .cutoff = self.requestCutoff(),
+                .items = if (job.start == 0) self.context.items[0..job.end] else change.chunk_items,
+                .cutoff = window.lastSelected(self, job.end),
             } } };
             return self.outputs[0 .. i + 1];
         }
@@ -827,14 +968,28 @@ pub const Thread = struct {
             }
             self.summary = null;
             self.summary_stream.deinit(self.gpa);
-            if (change.resuming) return self.outputs[0..i];
-            self.outputs[i] = .{ .event = .{ .compaction_end = result } };
-            return self.outputs[0 .. i + 1];
+            if (!change.interrupted) {
+                self.outputs[i] = .{ .event = .{ .compaction_end = result } };
+                i += 1;
+            }
+            if (self.preparing == null) return self.outputs[0..i];
         }
         if (change.steer) |user| {
             self.steering.appendAssumeCapacity(user);
             self.steering_bytes += change.steer_size;
             self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = user.id, .turn = user.turn.? } } };
+            return self.outputs[0 .. i + 1];
+        }
+        if (change.preparation) |prep| {
+            self.preparing = prep.turn;
+            if (change.begin_turn) {
+                self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = prep.turn, .turn = prep.turn } } };
+                self.outputs[i + 1] = .{ .event = .{ .turn_start = prep.turn } };
+                return self.outputs[0 .. i + 2];
+            }
+            if (change.window != null) @memcpy(self.steering.items, prep.steering);
+            self.preparation_ticket = change.discover.?;
+            self.outputs[i] = .{ .effect = .{ .discover = self.initialQuery(change.discover.?) } };
             return self.outputs[0 .. i + 1];
         }
         if (change.tool) |f| {
@@ -855,7 +1010,16 @@ pub const Thread = struct {
         const turn = self.currentTurn() orelse change.entries[0].id;
         const policy = if (change.resuming) self.active.?.policy else self.retry_policy;
         const options = if (change.resuming) self.active.?.options else self.model_options;
-        if (self.active) |*active| {
+        if (self.preparing != null) {
+            self.preparing = null;
+            if (change.end != null and change.end.?.status == .cancelled and self.preparation_ticket != null) {
+                self.outputs[i] = .{ .effect = .{ .cancel = self.preparation_ticket.? } };
+                i += 1;
+            }
+            self.preparation_ticket = null;
+            self.steering.clearRetainingCapacity();
+            self.steering_bytes = 0;
+        } else if (self.active) |*active| {
             active.response.deinit(self.gpa);
             self.active = null;
             if (!change.resuming) {
@@ -879,7 +1043,7 @@ pub const Thread = struct {
         return self.outputs[0 .. i + 1];
     }
 
-    fn measuredAfter(self: *const Thread) ?usize {
+    pub fn measuredAfter(self: *const Thread) ?usize {
         var n = self.entries.items.len;
         var index = self.context.items.len;
         while (n > 0) {
@@ -936,6 +1100,7 @@ pub const Thread = struct {
             },
             .finished => |response| {
                 if (response.failure) |failure| {
+                    if (failure.kind == .context_overflow and !self.control.overflow) return self.overflow(e.timestamp, response.usage);
                     if (active.policy.delay(active.ticket.attempt, failure)) |delay| {
                         var arena = Arena.init(self.gpa);
                         errdefer arena.deinit();
@@ -960,6 +1125,24 @@ pub const Thread = struct {
                 return self.finish(e.timestamp, if (response.failure == null and response.status == .completed) .completed else .failed, response, response.usage);
             },
         }
+    }
+
+    fn overflow(self: *Thread, timestamp: u64, usage: ?model.Usage) ![]const Output {
+        const active = self.active.?;
+        const count = projection.cut(self.context.items, self.compaction != null, 0) catch |err| switch (err) {
+            error.NothingToCompact => return self.finish(timestamp, .failed, null, usage),
+            else => return err,
+        };
+        const chunk_end = try schedule.chunkEnd(self, self.context.items[0..count], 0, null) orelse return self.finish(timestamp, .failed, null, usage);
+        var arena = Arena.init(self.gpa);
+        errdefer arena.deinit();
+        var seq = self.sequence;
+        const rows = &[_]Entry{.{ .id = try seq.take(ids.EntryId), .timestamp = timestamp, .turn = active.turn, .data = .{ .usage = .{ .model = self.model, .ticket = active.ticket, .usage = usage orelse .{} } } }};
+        var control = self.control;
+        control.overflow = true;
+        control.requested = null;
+        const job: storage.SummaryJob = .{ .end = chunk_end, .reason = .overflow, .ticket = .{ .id = try seq.take(ids.CallId) }, .model = self.model, .options = self.model_options, .source = self.source, .before = try schedule.estimate(self, self.system, self.context.items, null), .from = try schedule.boundary(self, rows, count, self.context.items.len), .count = @intCast(count) };
+        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows, .control = control, .summary = job, .preparation = .{ .turn = active.turn, .steering = self.steering.items }, .notices = &.{.{ .step_end = .{ .ticket = active.ticket, .status = .failed } }} });
     }
 
     fn finish(self: *Thread, timestamp: u64, status_: storage.TurnStatus, response: ?stream.Finished, usage: ?model.Usage) ![]const Output {

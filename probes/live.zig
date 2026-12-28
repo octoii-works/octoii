@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
     const env: oct.ExecutionEnv = .{ .fs = fs.interface("fixture"), .cwd = "/project" };
     try env.fs.write.?(env.fs.context, io, "/project/example.txt", "colour=bleu\ncode=kestrel-921\n");
     if (compact) try env.fs.write.?(env.fs.context, io, "/project/AGENTS.md", "Preserve the exact code value in any task handoff.");
-    var th = try oct.Thread.init(init.gpa, .{ .model = ref, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = env, .id = oct.ThreadId.init(42, 1) });
+    var th = try oct.Thread.init(init.gpa, .{ .model = ref, .context_window = window, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = env, .id = oct.ThreadId.init(42, 1) });
     defer th.deinit();
     const provider = adapter.interface();
     var count: Counter = .{};
@@ -65,13 +65,29 @@ pub fn main(init: std.process.Init) !void {
         if (chat) "Use glob to find *.txt files in the current directory. Use grep to locate the code= line in those files. Use write to create result.txt containing the exact code alone. Reply only with that code." else "Use read to open example.txt. Then use edit to change only bleu to blue. Use read again to verify. Reply with only the code from the file.",
         "What was the code from the previous task? Answer with the exact code only, without calling tools.",
     }, 0..) |task, turn| {
-        var outputs = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = task } }} } });
+        const input: oct.Input = .{ .prompt = .{ .timestamp = turn * 60 + 1, .content = &.{.{ .text = .{ .text = task } }} } };
+        var outputs: []const oct.Output = if (turn == 1 and compact) blk: {
+            const summary = (try th.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[2].effect.model;
+            if (summary.tools.len != 0 or summary.purpose != .summary) return error.InvalidSummaryRequest;
+            const response = try provider.generate(a, summary, null);
+            if (response.failure) |fault| std.debug.print("summary failed {s}, HTTP {?d}, {s}\n", .{ @tagName(fault.kind), fault.status, fault.message });
+            // Deliver two inputs while the summary response is still in flight.
+            const ticket = summary.ticket;
+            const receipt = (try th.step(input))[1].event.input_accepted;
+            const guide = try th.step(.{ .prompt = .{ .timestamp = 62, .content = &.{.{ .text = .{ .text = "Use the handoff only. Do not open files." } }} } });
+            if (guide[1].event.input_accepted.turn != receipt.turn) return error.WrongTurn;
+            const end = try th.step(.{ .model_event = .{ .ticket = ticket, .timestamp = 63, .data = .{ .finished = response } } });
+            if (end[1].event.compaction_end != .completed or th.context.items.len != 2) return error.SummaryFailed;
+            std.debug.print("summary published, total tokens {?d}\n", .{if (response.usage) |u| u.total else null});
+            break :blk end;
+        } else try th.step(input);
         var finished = false;
         for (0..40) |n| {
             var next: ?oct.Input = null;
             for (outputs) |item| switch (item) {
                 .effect => |effect| switch (effect) {
                     .model => |req| {
+                        if (compact and turn == 1 and (req.items.len != 3 or req.items[0] != .user or !std.mem.startsWith(u8, req.items[0].user.content[0].text.text, "<summary>"))) return error.InvalidProjection;
                         if (requests >= 10) return error.RequestLimit;
                         requests += 1;
                         const result = try provider.generate(a, req, .{ .context = &count, .text = Counter.observe });
@@ -83,6 +99,7 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .discover => |request| next = .{ .discovered = try oct.discover(env, io, a, request, 10 + n) },
                     .tool => |call| {
+                        if (compact and turn == 1) return error.UnexpectedTool;
                         const result = try oct.executeTool(env, io, a, call, 10 + n);
                         if (result.status == .completed) {
                             if (std.mem.eql(u8, call.name, "read")) reads += 1;
@@ -116,16 +133,6 @@ pub fn main(init: std.process.Init) !void {
             outputs = try th.step(next orelse return error.MissingAction);
         }
         if (!finished) return error.MissingTurnEnd;
-        if (turn == 0 and compact) {
-            const summary = (try th.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[2].effect.model;
-            if (summary.tools.len != 0 or summary.purpose != .summary) return error.InvalidSummaryRequest;
-            const response = try provider.generate(a, summary, null);
-            std.debug.print("summary status {s}, {d} blocks, total tokens {?d}\n", .{ @tagName(response.status), if (response.content) |blocks| blocks.len else 0, if (response.usage) |u| u.total else null });
-            if (response.failure) |fault| std.debug.print("summary failed {s}, HTTP {?d}, {s}\n", .{ @tagName(fault.kind), fault.status, fault.message });
-            const end = try th.step(.{ .model_event = .{ .ticket = summary.ticket, .timestamp = 61, .data = .{ .finished = response } } });
-            if (end[end.len - 1].event.compaction_end != .completed or th.context.items.len != 1) return error.SummaryFailed;
-            std.debug.print("summary published, total tokens {?d}\n", .{if (response.usage) |u| u.total else null});
-        }
         if (turn == 0 and chat) {
             if (!found or !matched or !wrote) return error.MissingTools;
             const bytes = try env.fs.readAll(io, a, "/project/result.txt", 1024);

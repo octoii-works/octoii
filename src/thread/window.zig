@@ -46,10 +46,33 @@ pub fn visible(rows: []const store.Entry, i: usize) bool {
 }
 
 pub fn validCut(th: anytype, job: store.SummaryJob) !bool {
+    const items = th.context.items;
+    for ([_]usize{ job.start, job.end }) |boundary| {
+        if (boundary == 0) continue;
+        if (items[boundary - 1] != .assistant and items[boundary - 1] != .tool_result) return false;
+        if (boundary < items.len and items[boundary] == .tool_result) return false;
+    }
     const last = th.context.items[job.count - 1];
     if (last != .assistant and last != .tool_result) return false;
     if (job.count < th.context.items.len and th.context.items[job.count] == .tool_result) return false;
-    return std.meta.eql(job.from, try start(th, job.count));
+    const actual = try start(th, job.count);
+    if (std.meta.eql(job.from, actual)) return true;
+    if ((job.ticket.attempt > 1 or job.start != 0) and job.from.before(actual)) {
+        var matched = false;
+        for (th.history()) |row| {
+            if (row.location.before(job.from)) continue;
+            if (!row.location.before(actual)) break;
+            if (row.data != .usage or !row.data.usage.summary) return false;
+            matched = true;
+        }
+        if (matched) return true;
+    }
+    // A user entry may roll the segment after the old end was frozen.
+    if (actual.offset != 0 or actual.segment - 1 != job.from.segment or job.count == th.context.items.len) return false;
+    for (th.history()) |row| {
+        if (row.location.segment == job.from.segment and row.location.offset + try row.lineSize() == job.from.offset) return true;
+    }
+    return false;
 }
 
 pub fn start(th: anytype, count: usize) !store.Location {
@@ -104,4 +127,40 @@ pub fn text(a: Allocator, content: []const msg.AssistantContent) ![]const u8 {
     const trimmed = std.mem.trim(u8, output.items, " \r\n\t");
     if (trimmed.len == 0 or (try std.json.Stringify.valueAlloc(a, trimmed, .{})).len > 1024 * 1024) return error.InvalidStream;
     return trimmed;
+}
+
+pub fn lastSelected(th: anytype, count: usize) ids.EntryId {
+    var n: usize = @intFromBool(th.compaction != null);
+    for (th.history(), 0..) |row, i| {
+        if (!visible(th.history(), i)) continue;
+        n += 1;
+        if (n == count) return row.id;
+    }
+    unreachable;
+}
+
+/// Only use confirmed target paths from the current filesystem. The assistant
+/// arguments may describe a different path after a before-tool hook.
+pub fn paths(items: []const msg.Message, fs_id: []const u8, buffer: [][]const u8) []const []const u8 {
+    var n: usize = 0;
+    var i = items.len;
+    while (i > 0 and n < buffer.len) {
+        i -= 1;
+        if (items[i] != .tool_result) continue;
+        const result = items[i].tool_result;
+        if (result.status != .completed or (!std.mem.eql(u8, result.name, "read") and !std.mem.eql(u8, result.name, "write") and !std.mem.eql(u8, result.name, "edit"))) continue;
+        const details = result.details orelse continue;
+        if (details != .object) continue;
+        const bound = details.object.get("fsId") orelse continue;
+        if (bound != .string or !std.mem.eql(u8, bound.string, fs_id)) continue;
+        const target = details.object.get("path") orelse continue;
+        if (target != .string or target.string.len == 0 or target.string.len > 4096) continue;
+        for (buffer[0..n]) |prior| {
+            if (std.mem.eql(u8, prior, target.string)) break;
+        } else {
+            buffer[n] = target.string;
+            n += 1;
+        }
+    }
+    return buffer[0..n];
 }

@@ -129,6 +129,7 @@ fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResu
         .read => |input| {
             const path = try e.resolve(a, input.path);
             const data = try @import("tools/read.zig").run(e, io, a, path, input.offset, input.limit);
+            r.details = try structured(a, .{ .path = path, .fsId = e.fs.id });
             if (data == .image) {
                 const image = data.image;
                 var digest: [32]u8 = undefined;
@@ -167,6 +168,7 @@ fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResu
             const n = if (args == .write) bytes.len else args.edit.edits.len;
             r.output = try content(a, if (args == .write) try std.fmt.allocPrint(a, "Wrote {d} bytes.", .{n}) else try std.fmt.allocPrint(a, "Applied {d} edits.", .{n}));
             r.structured_output = .{ .integer = @intCast(n) };
+            r.details = try structured(a, .{ .path = path, .fsId = e.fs.id });
             try e.fs.write.?(e.fs.context, io, path, bytes);
         },
         .grep, .glob => {

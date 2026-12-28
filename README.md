@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-Phase 5 adds instruction discovery, skill indexing, manual compaction, windowed recovery and context forks. Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+Phase 5 adds instruction discovery, skill indexing, synchronous compaction, windowed recovery and context forks. Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -55,7 +55,7 @@ OCTOII_LIVE_CASE=snapshot zig build live-deepseek
 OCTOII_LIVE_CASE=compact zig build live-deepseek
 ```
 
-The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case checks recall after replacing every conversation step with one Markdown summary. CI only compiles the probe.
+The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case submits a new task and guidance before delivering the summary. The second turn must recover the code from the summary without reading files again. CI only compiles the probe.
 
 ## Execution environment
 
@@ -67,7 +67,7 @@ Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an 
 - Enable either hook independently using ThreadOptions.hooks. Answer a pre-call hook with hook_resolved and a post-call hook with transformed. Only the former can change arguments. The latter can change the delivered output while preserving status and usage. The current driver processes a batch in declaration order, including reads.
 - On recovery, an unconfirmed write, edit or shell call produces an interrupted result. A read, grep or glob can run again with a new attempt on the same target. An already recorded result waiting for transformation returns to the post-call hook. The [consumer tests](probes/kernel.zig) cover these boundaries, including a real Shell command and a reopened DiskStore.
 
-The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. When the Thread emits `discover`, call `octoii.discover(env, io, arena, request, timestamp)` and submit its result as `discovered`. Initial discovery loads user and project AGENTS.md files, ancestors of the working directory and bounded SKILL.md metadata. Skill bodies are read with the ordinary read tool. The scanner recognizes single-line name and description fields. Inspect the returned diagnostics for skipped or shadowed skills.
+The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. When the Thread emits `discover`, call `octoii.discover(env, io, arena, request, timestamp)` and submit its result as `discovered`. Initial discovery loads user and project AGENTS.md files, ancestors of the working directory and bounded SKILL.md metadata. Skill bodies are read with the ordinary read tool. The scanner recognizes single-line name and description fields. Inspect the returned diagnostics for skipped or shadowed skills. Initial discovery also refreshes the scopes of up to 128 distinct retained file paths on the same filesystem, using the final paths recorded in built-in tool results.
 
 Successful reads can add scoped instructions to the next request. Write and edit check the final path after any hook. New instructions yield a failed tool result before dispatch so the model can review them and issue a new call. Discovery uses the target filesystem and grants no additional capabilities.
 
@@ -84,11 +84,15 @@ The [native store](src/native/store.zig) appends whole commits to numbered JSONL
 
 ## Context and forks
 
-Submit `.compact = .{ .timestamp = now_ms, .keep_recent_tokens = 20000 }` on an idle Thread. A summary model request contains the previous summary and a prefix of complete steps. It has no business tools. Return a model event as usual. Empty, refused, incomplete and tool-bearing replies cannot replace the window. To cancel, submit `cancel_compaction` with the ID from `compaction_start` and a timestamp. Restart abandons an unpublished standalone request and records its interrupted attempt. A committed summary is projected once before the retained conversation.
+Pass the model's context window to `ThreadOptions.context_window` to enable automatic planning before conversation requests. The portable Thread has no provider registry to consult. Without that value, manual compaction and provider overflow handling are still available. The default `reserve_tokens` is 16,384, capped at a quarter of the window. The default `keep_recent_tokens` is 20,000. The [scheduler](src/thread/schedule.zig) aligns the cut to complete steps, counts queued guidance and checks the hard input limit again after compaction.
+
+Submit `.compact = .{ .timestamp = now_ms, .keep_recent_tokens = 20000 }` to request a summary. Idle requests start immediately. During a turn, repeated requests coalesce at the next complete step boundary. Return model events for each summary request as usual. Each chunk receives complete steps and the previous candidate. Only the final Markdown summary moves the window. Empty, refused, incomplete and tool-bearing replies cannot replace it. A single step that cannot fit is never split.
+
+Keep accepting prompts between commits. The first prompt during a standalone summary starts a turn. Further guidance stays in execution state until the next conversation request. To stop only the standalone summary, send `cancel_compaction` with the original ID from `compaction_start` and a timestamp. Cancelling the turn stops both. On restart an unpublished standalone summary is abandoned, while accepted work resumes. An in-turn summary retries the interrupted chunk with a new attempt. A provider input overflow permits one forced compaction and resend per turn.
 
 Call `child.forkFrom(&parent, now_ms)` with a fresh child and an idle parent. Initialize the child with the desired execution environment and model. Drive the returned commit for a durable child. The copied conversation retains entry and call IDs. Only the latest summary and visible messages are copied. Receipts, system declarations, terminal rows and cumulative usage stay with the parent. The host must make referenced attachments available to the child. A durable fork currently has to fit in one commit.
 
-The current implementation runs one standalone summary at a time. Queue new prompts until it ends. Automatic triggering, in-turn scheduling, summary chunking and provider overflow recovery remain open.
+The current storage codec requires the new execution fields for active threads. There is no migration for snapshots of earlier in-flight requests. Idle snapshots keep their existing format.
 
 The [window probe](probes/window.zig) seeds 320 synthetic turns in a fresh temporary directory. Measure startup in a separate process on macOS.
 

@@ -573,3 +573,214 @@ test "summary JSONL golden vector" {
     const row = try s.codec.decodeLine(arena.allocator(), line);
     try t.expectEqualStrings(line ++ "\n", try s.codec.historyBytes(arena.allocator(), &.{row}));
 }
+
+test "restart on both sides of publication resumes accepted work once and refreshes instructions" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const Mem = @import("../env/memory.zig").MemoryFS;
+    const Env = @import("../env.zig").ExecutionEnv;
+    const discover = @import("../env/discovery.zig").discover;
+    for ([_]bool{ false, true }) |published| {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        var disk = try Disk.open(io, tmp.dir, id);
+        defer disk.deinit();
+        var fs: Mem = .{ .gpa = t.allocator };
+        defer fs.deinit();
+        const env: Env = .{ .cwd = "/app", .fs = fs.interface("fixture") };
+        const opts = @import("../thread.zig").Options{ .id = id, .model = .{ .provider = "example", .id = "model" }, .durable = true, .env = env };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var turn: ids.EntryId = undefined;
+        var guide: ids.EntryId = undefined;
+        var old: ids.Ticket = undefined;
+        {
+            var th = try Thread.init(t.allocator, opts);
+            defer th.deinit();
+            const init_query = (try prompt(&th, null, "origin"))[0].effect.discover;
+            const c = (try th.step(.{ .discovered = try discover(env, io, a, init_query, 1) }))[0].effect.commit;
+            const req = (try ack(&disk, &th, c))[4].effect.model;
+            _ = try ack(&disk, &th, try answer(&th, req.ticket, "answer"));
+            const summary = (try ack(&disk, &th, (try th.step(.{ .compact = .{ .timestamp = 44, .keep_recent_tokens = 0 } }))[0].effect.commit))[2].effect.model;
+            old = summary.ticket;
+            const intent = (try prompt(&th, "A", "task"))[0].effect.commit;
+            try t.expectEqual(null, th.currentTurn());
+            const start = try ack(&disk, &th, intent);
+            turn = start[2].event.turn_start;
+            const pending = (try prompt(&th, "B", "guide"))[0].effect.commit;
+            try t.expectEqual(0, pending.history.len);
+            guide = (try ack(&disk, &th, pending))[1].event.input_accepted.entry;
+            const candidate = try answer(&th, old, "handoff");
+            if (published) _ = try disk.commit(a, candidate);
+        }
+        var previous: ids.Ticket = undefined;
+        {
+            var th = try Thread.init(t.allocator, opts);
+            defer th.deinit();
+            const cleanup = (try restore(&disk, &th))[0].effect.commit;
+            const actions = try ack(&disk, &th, cleanup);
+            try t.expectEqual(2, actions.len);
+            try t.expectEqual(published, th.compaction != null);
+            try t.expectEqual(turn, th.currentTurn().?);
+            try t.expectEqual(guide, th.steering.items[0].id);
+            try t.expectEqual(if (published) @as(usize, 0) else 1, actions[0].event.committed.entries.len);
+            if (!published) try t.expectEqual(.interrupted, actions[0].event.committed.entries[0].data.usage.status);
+            previous = actions[1].effect.discover.ticket;
+            const extra = (try prompt(&th, null, "more"))[0].effect.commit;
+            _ = try ack(&disk, &th, extra);
+        }
+        try env.fs.write.?(env.fs.context, io, "/app/AGENTS.md", "New instructions");
+        var th = try Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const query = (try ack(&disk, &th, (try restore(&disk, &th))[0].effect.commit))[1].effect.discover;
+        try t.expect(previous.id != query.ticket.id);
+        var reply = try discover(env, io, a, query, 81);
+        reply.ticket = previous;
+        try t.expectEqual(0, (try th.step(.{ .discovered = reply })).len);
+        reply.ticket = query.ticket;
+        const request = try ack(&disk, &th, (try th.step(.{ .discovered = reply }))[0].effect.commit);
+        try t.expectEqual(3, request.len);
+        const req = request[2].effect.model;
+        try t.expectEqual(.conversation, req.purpose);
+        try t.expectEqual(1, req.ticket.attempt);
+        try t.expect(std.mem.find(u8, req.instructions, "New instructions") != null);
+        try t.expectEqual(if (published) @as(usize, 4) else 5, req.items.len);
+        for ([_][]const u8{ "task", "guide", "more" }, req.items[req.items.len - 3 ..]) |text, m| try t.expectEqualStrings(text, m.user.content[0].text.text);
+        try t.expectEqual(0, (try th.step(.{ .model_event = .{ .ticket = old, .timestamp = 90, .data = .{ .finished = .{} } } })).len);
+        try t.expectEqual(guide, (try prompt(&th, "B", "guide"))[0].event.input_accepted.entry);
+        _ = try ack(&disk, &th, try answer(&th, req.ticket, "done"));
+        var final = try Thread.init(t.allocator, opts);
+        defer final.deinit();
+        try t.expectEqual(0, (try restore(&disk, &final)).len);
+        try t.expectEqual(turn, (try prompt(&final, "A", "task"))[0].event.input_accepted.turn);
+    }
+}
+
+fn overflowReply(th: *Thread, ticket: ids.Ticket) !s.Commit {
+    return (try th.step(.{ .model_event = .{ .ticket = ticket, .timestamp = 60, .data = .{ .finished = .{ .status = .failed, .failure = .{ .kind = .context_overflow, .message = "Input too long" } } } } }))[0].effect.commit;
+}
+
+test "input overflow rebuilds once across both summary and conversation restarts" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    const first = (try ack(&disk, &th, (try prompt(&th, null, "old"))[0].effect.commit))[4].effect.model;
+    _ = try ack(&disk, &th, try answer(&th, first.ticket, "done"));
+    const next = (try ack(&disk, &th, (try prompt(&th, null, "current"))[0].effect.commit))[4].effect.model;
+    const turn = th.currentTurn().?;
+    const outputs = try ack(&disk, &th, try overflowReply(&th, next.ticket));
+    const job = outputs[outputs.len - 1].effect.model;
+    try t.expectEqual(.summary, job.purpose);
+    try t.expectEqual(2, job.items.len);
+    _ = try ack(&disk, &th, (try prompt(&th, null, "guidance"))[0].effect.commit);
+    var fresh = try init();
+    defer fresh.deinit();
+    const retry = try ack(&disk, &fresh, (try restore(&disk, &fresh))[0].effect.commit);
+    try t.expectEqual(2, retry.len);
+    try t.expectEqual(.interrupted, retry[0].event.committed.entries[0].data.usage.status);
+    try t.expectEqual(turn, retry[0].event.committed.entries[0].turn.?);
+    const second = retry[1].effect.model;
+    try t.expectEqual(try job.ticket.retry(), second.ticket);
+    const done = try ack(&disk, &fresh, try answer(&fresh, second.ticket, "handoff"));
+    const req = done[done.len - 1].effect.model;
+    try t.expectEqual(.conversation, req.purpose);
+    try t.expectEqual(3, req.items.len);
+    try t.expectEqualStrings("current", req.items[1].user.content[0].text.text);
+    try t.expectEqualStrings("guidance", req.items[2].user.content[0].text.text);
+    var again = try init();
+    defer again.deinit();
+    const replay = try ack(&disk, &again, (try restore(&disk, &again))[0].effect.commit);
+    const conversation = replay[replay.len - 1].effect.model;
+    try t.expectEqual(try req.ticket.retry(), conversation.ticket);
+    const failure = try ack(&disk, &again, try overflowReply(&again, conversation.ticket));
+    try t.expectEqual(.failed, failure[failure.len - 1].event.turn_end.status);
+    try t.expectEqual(.idle, again.status());
+    try t.expect(!again.control.overflow);
+}
+
+test "a queued compact survives restart, drops an entire completed step and preserves the turn" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    _ = try ack(&disk, &th, (try prompt(&th, null, "task"))[0].effect.commit);
+    const turn = th.currentTurn().?;
+    _ = try ack(&disk, &th, (try prompt(&th, null, "guide"))[0].effect.commit);
+    _ = try ack(&disk, &th, (try th.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[0].effect.commit);
+    var fresh = try init();
+    defer fresh.deinit();
+    const resumed = try ack(&disk, &fresh, (try restore(&disk, &fresh))[0].effect.commit);
+    const replies = try ack(&disk, &fresh, try answer(&fresh, resumed[resumed.len - 1].effect.model.ticket, "done"));
+    const summary = replies[replies.len - 1].effect.model;
+    try t.expectEqual(.summary, summary.purpose);
+    try t.expectEqual(2, summary.items.len);
+    const done = try ack(&disk, &fresh, try answer(&fresh, summary.ticket, "handoff"));
+    try t.expectEqual(2, done[done.len - 1].effect.model.items.len);
+    var again = try init();
+    defer again.deinit();
+    const after = try ack(&disk, &again, (try restore(&disk, &again))[0].effect.commit);
+    const req = after[after.len - 1].effect.model;
+    try t.expectEqualStrings("guide", req.items[1].user.content[0].text.text);
+    try t.expectEqual(turn, again.currentTurn().?);
+    _ = try ack(&disk, &again, try answer(&again, req.ticket, "final"));
+    var idle = try init();
+    defer idle.deinit();
+    _ = try restore(&disk, &idle);
+    try t.expectEqual(.idle, idle.status());
+}
+
+test "a recovered summary chunk retries only its frozen step and publishes one current summary" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    const body: [1100]u8 = @splat('x');
+    for (0..3) |_| {
+        const req = (try ack(&disk, &th, (try prompt(&th, null, &body))[0].effect.commit))[4].effect.model;
+        _ = try ack(&disk, &th, try answer(&th, req.ticket, "ok"));
+    }
+    const opts = @import("../thread.zig").Options{ .id = id, .model = th.model, .durable = true, .context_window = 900, .keep_recent_tokens = 0 };
+    var fresh = try Thread.init(t.allocator, opts);
+    defer fresh.deinit();
+    _ = try restore(&disk, &fresh);
+    const task = try ack(&disk, &fresh, (try prompt(&fresh, null, "current"))[0].effect.commit);
+    const first = task[task.len - 1].effect.model;
+    try t.expectEqual(.summary, first.purpose);
+    try t.expectEqual(2, first.items.len);
+    const part = try ack(&disk, &fresh, try answer(&fresh, first.ticket, "candidate 1"));
+    const second = part[1].effect.model;
+    try t.expectEqual(null, fresh.compaction);
+    var resumed = try Thread.init(t.allocator, opts);
+    defer resumed.deinit();
+    const replay = try ack(&disk, &resumed, (try restore(&disk, &resumed))[0].effect.commit);
+    const retry = replay[1].effect.model;
+    try t.expectEqual(try second.ticket.retry(), retry.ticket);
+    try t.expectEqual(second.cutoff, retry.cutoff);
+    try t.expectEqualStrings("<summary>\ncandidate 1\n</summary>", retry.items[0].user.content[0].text.text);
+    const third = (try ack(&disk, &resumed, try answer(&resumed, retry.ticket, "candidate 2")))[1].effect.model;
+    const published = try ack(&disk, &resumed, try answer(&resumed, third.ticket, "only final"));
+    const next = published[published.len - 1].effect.model;
+    try t.expectEqual(.conversation, next.purpose);
+    try t.expectEqual(2, next.items.len);
+    try t.expectEqualStrings("<summary>\nonly final\n</summary>", next.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("current", next.items[1].user.content[0].text.text);
+    var check = std.heap.ArenaAllocator.init(t.allocator);
+    defer check.deinit();
+    const history = try s.codec.historyBytes(check.allocator(), resumed.history());
+    try t.expect(std.mem.find(u8, history, "candidate") == null);
+    _ = try ack(&disk, &resumed, try answer(&resumed, next.ticket, "done"));
+    var done = try Thread.init(t.allocator, opts);
+    defer done.deinit();
+    _ = try restore(&disk, &done);
+    try t.expectEqual(3, done.context.items.len);
+}
