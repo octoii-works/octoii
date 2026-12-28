@@ -1,0 +1,179 @@
+const std = @import("std");
+const oct = @import("octoii");
+const Text = []const u8;
+const A = std.mem.Allocator;
+const Io = std.Io;
+const eq = std.mem.eql;
+pub const help =
+    \\Octoii — coding agent
+    \\
+    \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [prompt]
+    \\       octoii --help | --version
+    \\
+    \\  -p           Run one task and print the final answer. Accepts piped input.
+    \\  --json       Emit JSONL with -p.
+    \\  -m MODEL     Select a configured model for this invocation.
+    \\  -c           Continue the latest thread in this working directory.
+    \\  -r [ID]      Resume an exact thread or select one interactively.
+    \\  --shell      Allow shell commands with your environment and permissions.
+    \\  --verbose    Show tool activity on stderr.
+    \\
+    \\File tools can read and modify files with your user permissions.
+    \\Configure a model in ~/.octoii/config.json and credentials in ~/.octoii/auth.json.
+    \\
+;
+
+pub const Options = struct {
+    print: bool = false,
+    json: bool = false,
+    verbose: bool = false,
+    shell: bool = false,
+    latest: bool = false,
+    pick: bool = false,
+    id: ?oct.ThreadId = null,
+    model: ?Text = null,
+    task: ?Text = null,
+};
+pub fn parse(args: []const Text) !Options {
+    var opts: Options = .{};
+    var literal = false;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (literal or !std.mem.startsWith(u8, arg, "-")) {
+            if (opts.task != null) return error.MultiplePrompts;
+            opts.task = arg;
+        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
+            if (opts.pick or opts.id != null) return error.ConflictingResume;
+            if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
+                i += 1;
+                opts.id = try oct.ThreadId.parse(args[i]);
+            } else opts.pick = true;
+        } else if (eq(u8, arg, "-m")) {
+            i += 1;
+            if (i == args.len or opts.model != null) return error.InvalidModelRef;
+            _ = try oct.ModelRef.parse(args[i]);
+            opts.model = args[i];
+        } else return error.UnknownArgument;
+    }
+    if (opts.json and !opts.print) return error.JsonRequiresPrint;
+    if (opts.latest and (opts.pick or opts.id != null)) return error.ConflictingResume;
+    if (opts.print and opts.pick) return error.MissingThreadId;
+    return opts;
+}
+
+pub fn safe(a: A, bytes: Text) !Text {
+    var text: std.ArrayList(u8) = .empty;
+    for (bytes) |byte| if ((byte >= 32 and byte != 127) or byte == '\n' or byte == '\t') {
+        try text.append(a, byte);
+    };
+    return text.items;
+}
+pub fn write(io: Io, bytes: Text) !void {
+    try Io.File.stdout().writeStreamingAll(io, bytes);
+}
+
+pub const Reporter = struct {
+    io: Io,
+    gpa: A,
+    json: bool = false,
+    verbose: bool = false,
+    interactive: bool = false,
+    thread: ?oct.ThreadId = null,
+    turn: ?oct.EntryId = null,
+    seq: u64 = 0,
+    terminal: bool = false,
+    unprocessed: [128]oct.EntryId = undefined,
+    unprocessed_count: usize = 0,
+
+    fn line(self: *Reporter, kind: Text, status: ?Text, code: ?Text, body: ?Text) !void {
+        if (self.terminal) return error.AlreadyFinished;
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        self.seq = try std.math.add(u64, self.seq, 1);
+        const raw = try std.json.Stringify.valueAlloc(a, .{ .v = @as(u8, 1), .seq = try std.fmt.allocPrint(a, "{d}", .{self.seq}), .type = kind, .threadId = self.thread, .turnId = self.turn, .status = status, .code = code, .text = body, .unprocessed = if (status != null and self.unprocessed_count != 0) self.unprocessed[0..self.unprocessed_count] else null }, .{ .emit_null_optional_fields = false });
+        if (status != null) self.terminal = true;
+        try write(self.io, try std.mem.concat(a, u8, &.{ raw, "\n" }));
+    }
+    pub fn start(self: *Reporter, turn: oct.EntryId) !void {
+        if (self.turn == turn) return;
+        self.turn = turn;
+        if (self.json) try self.line("started", null, null, null);
+    }
+    pub fn event(ctx: *anyopaque, e: oct.Event) !void {
+        const self: *Reporter = @ptrCast(@alignCast(ctx));
+        switch (e) {
+            .turn_start => |turn| try self.start(turn),
+            .turn_end => |end| {
+                try self.start(end.turn);
+                self.unprocessed_count = end.unprocessed.len;
+                @memcpy(self.unprocessed[0..end.unprocessed.len], end.unprocessed);
+            },
+            .committed => |batch| {
+                for (batch.entries) |row| if (row.turn) |id| {
+                    if (self.turn == null) try self.start(id);
+                };
+            },
+            .tool_start, .retry_start, .compaction_start => {
+                const label: Text = switch (e) {
+                    .tool_start => "Running tool",
+                    .retry_start => "Retrying model",
+                    else => "Summarizing history",
+                };
+                if (self.json and self.turn != null) try self.line("progress", null, null, label) else if (self.verbose or self.interactive) {
+                    try Io.File.stderr().writeStreamingAll(self.io, label);
+                    try Io.File.stderr().writeStreamingAll(self.io, "\n");
+                }
+            },
+            else => {},
+        }
+    }
+    pub fn answer(self: *Reporter, th: *oct.Thread) !void {
+        var arena = std.heap.ArenaAllocator.init(self.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const last = th.context.getLastOrNull() orelse return error.MissingAnswer;
+        if (last != .assistant) return error.MissingAnswer;
+        var reply: std.ArrayList(u8) = .empty;
+        for (last.assistant.content) |part| if (part == .text) {
+            try reply.appendSlice(a, part.text.text);
+        };
+        if (reply.items.len == 0) return error.MissingAnswer;
+        if (self.json) return self.line("result", "completed", null, reply.items);
+        const text = if (try Io.File.stdout().isTty(self.io)) try safe(a, reply.items) else reply.items;
+        try write(self.io, text);
+        if (!std.mem.endsWith(u8, text, "\n")) try write(self.io, "\n");
+    }
+    pub fn fail(self: *Reporter, err: anyerror) !u8 {
+        const message: Text = switch (err) {
+            error.InteractiveTerminalRequired => "Interactive mode requires a terminal. Use -p for a single task.",
+            error.ModelRequired, error.UnknownModel => "Configure model and providers.<provider>.models.<id>.contextWindow in ~/.octoii/config.json.",
+            error.MissingCredentials => "Set an API key for the selected provider in ~/.octoii/auth.json or its preset environment variable.",
+            error.MissingTask => "Supply a task or pipe input to octoii -p.",
+            error.NoThreads => "No saved threads in this working directory.",
+            error.ThreadNotFound => "No matching thread in this working directory.",
+            error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
+            error.TurnFailed => "The model did not complete this turn.",
+            error.InsecureAuthFile => "Restrict ~/.octoii/auth.json to its owner.",
+            else => "Octoii could not complete the request.",
+        };
+        const cancelled = err == error.TurnCancelled;
+        if (self.json) {
+            if (!self.terminal) try self.line("result", if (cancelled) "cancelled" else "failed", @errorName(err), message);
+        } else {
+            const text = try std.fmt.allocPrint(self.gpa, "{s}: {s}\n", .{ @errorName(err), message });
+            defer self.gpa.free(text);
+            try Io.File.stderr().writeStreamingAll(self.io, text);
+        }
+        return if (cancelled) 130 else 2;
+    }
+};
+
+test "argument conflicts, literal prompts and scoped overrides" {
+    const t = std.testing;
+    try t.expectError(error.ConflictingResume, parse(&.{ "-r", "-c" }));
+    try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
+    try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));
+    try t.expectEqualStrings("-p", (try parse(&.{ "-m", "demo/a/b", "--", "-p" })).task.?);
+}

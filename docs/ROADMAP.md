@@ -35,7 +35,7 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 | [x] 4 · 模型接入 | [HTTP 与 SSE](../src/native/http.zig)、[协议测试](../src/model/tests.zig)、[退避恢复](../src/storage/tests.zig)和 [DeepSeek 实测](../probes/live.zig) |
 | [x] 5 · 长对话 | [指令与技能](../probes/kernel.zig)、[独立压缩、恢复与分叉](../src/storage/tests.zig)、[长历史启动测量](../probes/window.zig)和 [DeepSeek 摘要回忆](../probes/live.zig) |
 | [x] 6 · Code Mode | [QuickJS-ng](../src/codemode.zig)、[子调用调度](../src/thread/script.zig)、[执行日志](../src/codemode/log.zig)及[外部注册、乱序交付、恢复和原子提交验收](../probes/kernel.zig) |
-| 7 · 默认宿主 | 用 CLI 交互及非交互模式验证配置、认证、MCP 和完整编码任务 |
+| [x] 7 · 默认宿主 | [CLI 与默认驱动](../src/main.zig)、[离线终端和 MCP 测试](../probes/cli.py)、OpenRouter 实测编辑与恢复 |
 | 8 · 跨宿主验收 | 在 Native、C ABI 和 Wasm 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对工具派发次数、恢复结果和最终文件 |
 
 [Thread](../src/thread.zig) 支持内存与持久化两种对话路径。启用 durable 后由宿主在 step 外执行 [Store](../src/storage.zig) 的 load 和 commit，原生宿主可使用 [DiskStore](../src/native/store.zig)。提交前保留候选字节，确认丢失后核实原字节。只有确认成功才交付受理、模型派发及终态。恢复时核对已发布的原始系统说明和在途模型，未完成的对话请求在重新提交后以新 attempt 继续，最多重试五次。
@@ -57,6 +57,10 @@ Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Nativ
 同一次 execute 在子调用之间复用 QuickJS-ng 实例。重启或 VM 丢弃后从已确认前缀重建。replaceExternalTools 原子替换宿主的完整就绪目录，当前脚本与重放使用启动时的发现快照。新派发和中断恢复重新核对当前工具契约。命名空间未变时不追加重复系统声明。旧版运行中脚本缺少目录快照，无法恢复。
 
 [脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。崩溃遗留文件清理、输出过期策略和跨宿主附件复制仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
+
+Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、临时模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
+
+[MCP Client](../src/mcp.zig) 支持用户级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。当前按两秒启动窗口接入就绪服务。尚未支持项目 MCP 声明、后台重连、动态列表通知、OAuth、资源与 Elicitation。默认驱动同步处理任务和子调用，运行中追加指导与取消快捷键、持久化模型偏好、登录命令和终端编辑体验仍待完善。上表勾选仅表示首要场景通过。
 
 ## 目标架构与实施差距
 

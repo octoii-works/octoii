@@ -23,7 +23,22 @@ pub fn build(b: *std.Build) void {
         core.addImport("process_c", process.createModule());
         core.addCSourceFile(.{ .file = b.path("src/native/process.c") });
     }
+    const tests = b.step("test", "Run kernel and portable component tests");
     if (target.result.os.tag != .wasi) {
+        if (target.result.os.tag == .linux or target.result.os.tag == .macos) {
+            const cli = b.addExecutable(.{ .name = "octoii", .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "octoii", .module = core }},
+            }) });
+            b.installArtifact(cli);
+            const cli_test = b.addTest(.{ .name = "octoii-test-cli", .root_module = cli.root_module });
+            tests.dependOn(&b.addRunArtifact(cli_test).step);
+            const run = b.addRunArtifact(cli);
+            run.addPassthruArgs();
+            b.step("run", "Run the native CLI").dependOn(&run.step);
+        }
         const window = b.addExecutable(.{ .name = "octoii-window", .root_module = b.createModule(.{
             .root_source_file = b.path("probes/window.zig"),
             .target = target,
@@ -47,7 +62,6 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(library);
 
-    const tests = b.step("test", "Run kernel and portable component tests");
     const bins = b.step("test-bins", "Install tests for a separate target machine");
     const consumer = b.createModule(.{
         .root_source_file = b.path("probes/kernel.zig"),

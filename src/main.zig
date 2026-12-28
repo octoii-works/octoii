@@ -1,0 +1,392 @@
+//! Native CLI. The kernel owns ordering, recovery and tool admission.
+const std = @import("std");
+const oct = @import("octoii");
+const cli = @import("host/cli.zig");
+const cfg = oct.native_config;
+const now = oct.native_driver.now;
+const Io = std.Io;
+const Dir = Io.Dir;
+const A = std.mem.Allocator;
+const Text = []const u8;
+const eq = std.mem.eql;
+const limit = 1024 * 1024;
+
+fn newId(io: Io) oct.ThreadId {
+    var bytes: [10]u8 = undefined;
+    io.random(&bytes);
+    return oct.ThreadId.init(@intCast(now(io)), @truncate(std.mem.readInt(u80, &bytes, .little)));
+}
+
+const Saved = struct {
+    id: oct.ThreadId,
+    updated: u64,
+    fn newer(_: void, l: Saved, r: Saved) bool {
+        return if (l.updated == r.updated) @backingInt(l.id) > @backingInt(r.id) else l.updated > r.updated;
+    }
+};
+fn saved(io: Io, a: A, dir: Dir, id: oct.ThreadId, cwd: Text) !Saved {
+    const folder = try dir.openDir(io, &id.hex(), .{ .follow_symlinks = false });
+    defer folder.close(io);
+    const workspace = try cfg.readOptional(a, io, folder, "workspace");
+    if (!eq(u8, workspace, cwd)) return error.ThreadNotFound;
+    const data = try folder.readFileAlloc(io, "state.json", a, .limited(6 * 1024 * 1024));
+    const state = try oct.decodeState(a, data);
+    if (state.id != id) return error.WrongThread;
+    return .{ .id = id, .updated = state.updated_at };
+}
+fn choose(init: std.process.Init, threads: Dir, cwd: Text, reader: *Io.Reader, pick: bool) !oct.ThreadId {
+    var iter = threads.iterate();
+    var ids: std.ArrayList(Saved) = .empty;
+    defer ids.deinit(init.gpa);
+    while (try iter.next(init.io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const id = oct.ThreadId.parse(entry.name) catch continue;
+        var arena = std.heap.ArenaAllocator.init(init.gpa);
+        defer arena.deinit();
+        const item = saved(init.io, arena.allocator(), threads, id, cwd) catch |err| switch (err) {
+            error.ThreadNotFound, error.FileNotFound => continue,
+            else => return err,
+        };
+        try ids.append(init.gpa, item);
+    }
+    if (ids.items.len == 0) return error.NoThreads;
+    std.mem.sort(Saved, ids.items, {}, Saved.newer);
+    if (!pick) return ids.items[0].id;
+    var buf: [128]u8 = undefined;
+    for (ids.items, 1..) |item, i| try cli.write(init.io, try std.fmt.bufPrint(&buf, "{d}. {s}\n", .{ i, &item.id.hex() }));
+    try cli.write(init.io, "Thread number: ");
+    const index = try std.fmt.parseInt(usize, (try reader.takeDelimiter('\n')) orelse return error.NoSelection, 10);
+    if (index == 0 or index > ids.items.len) return error.NoSelection;
+    return ids.items[index - 1].id;
+}
+
+const App = struct {
+    init: std.process.Init,
+    cwd: Text,
+    home: Text,
+    root: Text,
+    user: Dir,
+    threads: Dir,
+    client: *std.http.Client,
+    fs: *oct.NativeFS,
+    reporter: *cli.Reporter,
+    options: cli.Options,
+};
+
+const Session = struct {
+    app: *App,
+    arena: std.heap.ArenaAllocator,
+    images: std.heap.ArenaAllocator,
+    disk: *oct.DiskStore,
+    log_dir: Dir,
+    shell: oct.NativeShell = undefined,
+    adapter: oct.HttpProvider,
+    thread: oct.Thread,
+    driver: oct.NativeDriver,
+    config: cfg.Config,
+    mcp: oct.McpClient,
+
+    fn loadImage(ctx: *anyopaque, hex: Text) !Text {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return self.disk.readAttachment(self.images.allocator(), .image, hex);
+    }
+
+    fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*oct.DiskStore) !void {
+        const io = app.init.io;
+        const gpa = app.init.gpa;
+        self.app = app;
+        self.arena = .init(gpa);
+        errdefer self.arena.deinit();
+        self.images = .init(gpa);
+        errdefer self.images.deinit();
+        const a = self.arena.allocator();
+        const project = try Dir.openDirAbsolute(io, app.root, .{});
+        defer project.close(io);
+        const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), try cfg.readOptional(a, io, project, ".octoii/config.json"));
+        const choice = try config.select(app.options.model);
+        self.config = config;
+        self.adapter = .{ .client = app.client, .definition = choice.provider, .streaming = choice.streaming, .credentials = try cfg.credentials(a, io, app.user, app.init.environ_map, choice), .images = .{ .context = self, .load = loadImage } };
+        if (resuming) _ = saved(io, a, app.threads, id, app.cwd) catch |err| switch (err) {
+            error.FileNotFound => return error.ThreadNotFound,
+            else => return err,
+        };
+        if (existing) |disk| self.disk = disk else {
+            self.disk = try gpa.create(oct.DiskStore);
+            errdefer gpa.destroy(self.disk);
+            self.disk.* = try oct.DiskStore.open(io, app.threads, id);
+        }
+        errdefer if (existing == null) {
+            self.disk.deinit();
+            gpa.destroy(self.disk);
+        };
+        if (!resuming and existing == null) {
+            const marker = try self.disk.dir.createFile(io, "workspace", .{ .exclusive = true, .permissions = .fromMode(0o600) });
+            defer marker.close(io);
+            try marker.writePositionalAll(io, app.cwd, 0);
+            try marker.sync(io);
+        }
+        const outputs = try self.disk.outputDirectory(a);
+        self.log_dir = try self.disk.dir.openDir(io, "outputs", .{ .follow_symlinks = false });
+        errdefer self.log_dir.close(io);
+        var env: oct.ExecutionEnv = .{ .fs = app.fs.interface("local"), .cwd = app.cwd, .root = app.root, .home = app.home, .platform = @tagName(@import("builtin").os.tag) };
+        if (app.options.shell and config.enabled("shell") and choice.def.tools) {
+            self.shell = try oct.NativeShell.init(io, app.init.environ_map, self.log_dir, "local", null);
+            self.shell.binding = self.shell.interpreter;
+            env.shell = self.shell.interface();
+        }
+        const use_mcp = choice.def.tools and config.enabled("execute");
+        self.mcp = try oct.McpClient.init(a, gpa, io, if (use_mcp) try cfg.readOptional(a, io, app.user, "mcp.json") else "{}");
+        errdefer self.mcp.deinit();
+        if (use_mcp) try self.mcp.connect(a, io, app.init.environ_map);
+        var visible: std.ArrayList(oct.ToolDefinition) = .empty;
+        for (self.mcp.definitions) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
+        self.thread = try oct.Thread.init(gpa, .{
+            .id = id,
+            .model = choice.ref,
+            .context_window = choice.def.context_window,
+            .model_options = .{ .reasoning = config.reasoning },
+            .source = try self.adapter.source(a, choice.ref),
+            .env = env,
+            .durable = true,
+            .output_directory = outputs,
+            .reserve_tokens = config.reserve,
+            .keep_recent_tokens = config.keep,
+            .code_mode = choice.def.tools,
+            .external_tools = visible.items,
+            .disabled_tools = if (choice.def.tools) config.disabled else &.{ "read", "write", "edit", "grep", "glob", "shell", "execute" },
+        });
+        self.driver = .{ .external = .{ .context = &self.mcp, .call = oct.McpClient.call }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .model = self.adapter.interface(), .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        app.reporter.thread = id;
+    }
+
+    fn close(self: *Session, release: bool) void {
+        self.thread.deinit();
+        self.mcp.deinit();
+        self.log_dir.close(self.app.init.io);
+        if (release) {
+            self.disk.deinit();
+            self.app.init.gpa.destroy(self.disk);
+        }
+        self.images.deinit();
+        self.arena.deinit();
+    }
+
+    fn run(self: *Session, restore: bool, prompt: ?oct.Prompt) !void {
+        const report = self.app.reporter;
+        report.turn = null;
+        report.unprocessed_count = 0;
+        defer _ = self.images.reset(.free_all);
+        const initial = if (restore) try self.thread.restore(now(self.app.init.io)) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
+        self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
+            if (err == error.TurnFailed) if (self.driver.last_failure) |failure| return switch (failure.kind) {
+                .quota => error.QuotaExceeded,
+                .authentication => error.AuthenticationFailed,
+                .network => error.NetworkFailure,
+                .protocol => error.ProtocolError,
+                .rate_limit => error.RateLimited,
+                .context_overflow => error.ContextOverflow,
+                else => err,
+            };
+            return err;
+        };
+        if (report.turn != null) try report.answer(&self.thread) else if (self.app.options.print) return error.MissingTask;
+    }
+};
+
+fn changeSession(slot: **Session, line: Text, reader: *Io.Reader, override: *?Text) !void {
+    const old = slot.*;
+    if (old.thread.status() != .idle) return error.Busy;
+    const app = old.app;
+    const init = app.init;
+    const gpa = init.gpa;
+    const fork = eq(u8, line, "/fork");
+    const reload = eq(u8, line, "/reload") or std.mem.startsWith(u8, line, "/model ");
+    const id = if (reload) old.thread.id else if (fork or eq(u8, line, "/new")) newId(init.io) else if (eq(u8, line, "/resume")) try choose(init, app.threads, app.cwd, reader, true) else try oct.ThreadId.parse(std.mem.trim(u8, line[8..], " "));
+    if (!reload and id == old.thread.id) return;
+    const selected = if (std.mem.startsWith(u8, line, "/model ")) try gpa.dupe(u8, std.mem.trim(u8, line[7..], " ")) else null;
+    errdefer if (selected) |text| gpa.free(text);
+    const prior = app.options.model;
+    if (selected) |text| app.options.model = text;
+    errdefer {
+        app.options.model = prior;
+        app.reporter.thread = old.thread.id;
+    }
+    const next = try gpa.create(Session);
+    errdefer gpa.destroy(next);
+    const restoring = if (reload) old.thread.position.revision != 0 else !fork and !eq(u8, line, "/new");
+    try next.open(app, id, restoring, if (reload) old.disk else null);
+    errdefer next.close(!reload);
+    if (fork) {
+        for (old.thread.context.items) |item| {
+            const content: []const oct.Content = switch (item) {
+                .user => |m| m.content,
+                .tool_result => |m| m.content,
+                else => continue,
+            };
+            for (content) |block| if (block == .image) {
+                var scratch = std.heap.ArenaAllocator.init(gpa);
+                defer scratch.deinit();
+                const a = scratch.allocator();
+                try next.disk.saveImage(a, try old.disk.readAttachment(a, .image, block.image.blob));
+            };
+        }
+        try next.driver.drive(&next.thread, try next.thread.forkFrom(&old.thread, now(init.io)), null);
+    } else if (restoring) try next.run(true, null);
+    if (selected) |text| {
+        if (override.*) |prior_text| gpa.free(prior_text);
+        override.* = text;
+    }
+    old.close(!reload);
+    gpa.destroy(old);
+    slot.* = next;
+}
+
+fn rootPath(io: Io, cwd: Text, home: Text, a: A) !Text {
+    var dir = cwd;
+    while (!eq(u8, dir, home)) {
+        const git = try std.fs.path.join(a, &.{ dir, ".git" });
+        if (Dir.accessAbsolute(io, git, .{})) |_| return dir else |err| if (err != error.FileNotFound) return err;
+        dir = std.fs.path.dirname(dir) orelse break;
+    }
+    return cwd;
+}
+
+fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    if (args.len == 1 and (eq(u8, args[0], "--help") or eq(u8, args[0], "--version"))) return cli.write(io, if (eq(u8, args[0], "--help")) cli.help else "octoii 0.1.0-dev\n");
+    const opts = try cli.parse(args);
+    report.verbose = opts.verbose;
+    report.interactive = !opts.print;
+    const tty = try Io.File.stdin().isTty(io);
+    if (!opts.print and (!tty or !try Io.File.stdout().isTty(io))) return error.InteractiveTerminalRequired;
+    const buffer = try a.alloc(u8, limit + 1);
+    var input = Io.File.stdin().readerStreaming(io, buffer);
+    const task = opts.task orelse "";
+    if (task.len > limit) return error.InputTooLarge;
+    const pipe = if (!tty) try input.interface.allocRemaining(a, .limited(limit - task.len)) else "";
+    var blocks: [2]oct.Content = undefined;
+    var count: usize = 0;
+    for ([_]Text{ task, pipe }) |text| if (text.len != 0) {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidInput;
+        blocks[count] = .{ .text = .{ .text = text } };
+        count += 1;
+    };
+    const resume_existing = opts.latest or opts.id != null or opts.pick;
+    if (opts.print and count == 0 and !resume_existing) return error.MissingTask;
+    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
+    if (!std.fs.path.isAbsolute(home)) return error.InvalidHome;
+    const cwd = try Dir.cwd().realPathFileAlloc(io, ".", a);
+    const home_dir = try Dir.openDirAbsolute(io, home, .{});
+    defer home_dir.close(io);
+    const user = try home_dir.createDirPathOpen(io, ".octoii", .{ .permissions = .fromMode(0o700), .open_options = .{ .follow_symlinks = false } });
+    defer user.close(io);
+    if ((try user.stat(io)).permissions.toMode() & 0o077 != 0) return error.InsecureHome;
+    const threads = try user.createDirPathOpen(io, "threads", .{ .permissions = .fromMode(0o700), .open_options = .{ .iterate = true, .follow_symlinks = false } });
+    defer threads.close(io);
+    var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
+    defer client.deinit();
+    var fs: oct.NativeFS = .{};
+    var app = App{ .init = init, .cwd = cwd, .home = home, .root = try rootPath(io, cwd, home, a), .user = user, .threads = threads, .fs = &fs, .reporter = report, .client = &client, .options = opts };
+    const id = opts.id orelse if (resume_existing) try choose(init, threads, cwd, &input.interface, opts.pick) else newId(io);
+    var session = try init.gpa.create(Session);
+    {
+        errdefer init.gpa.destroy(session);
+        try session.open(&app, id, resume_existing, null);
+    }
+    defer {
+        session.close(true);
+        init.gpa.destroy(session);
+    }
+    var model_override: ?Text = null;
+    defer if (model_override) |text| init.gpa.free(text);
+    const p: ?oct.Prompt = if (count == 0) null else .{ .timestamp = now(io), .content = blocks[0..count] };
+    try session.run(resume_existing, p);
+    if (opts.print) return;
+    try cli.write(io, "Octoii   /help for commands\n");
+    while (true) {
+        try cli.write(io, "> ");
+        const line = std.mem.trim(u8, (try input.interface.takeDelimiter('\n')) orelse break, " \t\r");
+        if (line.len == 0) continue;
+        if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
+        if (eq(u8, line, "/help")) {
+            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model]  /mcp  /reload  /unprocessed  /exit\n");
+            continue;
+        }
+        var scratch = std.heap.ArenaAllocator.init(init.gpa);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        if (eq(u8, line, "/mcp")) {
+            if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
+            for (session.mcp.servers) |s| try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools\n", .{ try cli.safe(temp, s.name), if (!s.spec.enabled) "disabled" else if (s.connected) "connected" else "disconnected", if (s.connected) s.defs.len else 0 }));
+            continue;
+        }
+        if (eq(u8, line, "/unprocessed")) {
+            var found = false;
+            for (session.thread.history()) |row| if (row.data == .turn_end) {
+                for (row.data.turn_end.unprocessed) |key| {
+                    found = true;
+                    try cli.write(io, try std.fmt.allocPrint(temp, "Entry {d}\n", .{@backingInt(key)}));
+                }
+            };
+            if (!found) try cli.write(io, "No unprocessed guidance in this window.\n");
+            continue;
+        }
+        if (eq(u8, line, "/model")) {
+            for (session.config.choices) |choice| try cli.write(io, try cli.safe(temp, try std.fmt.allocPrint(temp, "{s}/{s}  {d} tokens\n", .{ choice.ref.provider, choice.ref.id, choice.def.context_window })));
+            continue;
+        }
+        if (eq(u8, line, "/new") or eq(u8, line, "/fork") or eq(u8, line, "/reload") or std.mem.startsWith(u8, line, "/model ") or eq(u8, line, "/resume") or std.mem.startsWith(u8, line, "/resume ")) {
+            changeSession(&session, line, &input.interface, &model_override) catch |err| {
+                _ = try report.fail(err);
+                continue;
+            };
+            try cli.write(io, try std.fmt.allocPrint(temp, "Thread {s}\n", .{&session.thread.id.hex()}));
+            continue;
+        }
+        if (eq(u8, line, "/compact")) {
+            const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.config.keep } }) catch |err| switch (err) {
+                error.NothingToCompact => {
+                    try cli.write(io, "No completed steps to summarize.\n");
+                    continue;
+                },
+                else => return err,
+            };
+            try session.driver.drive(&session.thread, out, null);
+            try cli.write(io, "History summarized.\n");
+            continue;
+        }
+        if (eq(u8, line, "/context")) {
+            var buf: [6200]u8 = undefined;
+            const th = &session.thread;
+            try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "{s}  {s}/{s}  {d} messages  {d} token window  {?d} reported tokens\n", .{ &th.id.hex(), th.model.provider, th.model.id, th.context.items.len, th.limits.context_window.?, th.usage.total })));
+            continue;
+        }
+        if (line[0] == '/') {
+            try cli.write(io, "Unknown command. Use /help.\n");
+            continue;
+        }
+        try session.run(false, .{ .timestamp = now(io), .content = &.{.{ .text = .{ .text = line } }} });
+    }
+}
+
+pub fn main(init: std.process.Init) !u8 {
+    const a = init.arena.allocator();
+    var it = try init.minimal.args.iterateAllocator(a);
+    defer it.deinit();
+    _ = it.next();
+    var args: std.ArrayList(Text) = .empty;
+    var report: cli.Reporter = .{ .io = init.io, .gpa = init.gpa };
+    var literal = false;
+    while (it.next()) |arg| {
+        if (eq(u8, arg, "--")) literal = true;
+        if (!literal and eq(u8, arg, "--json")) report.json = true;
+        try args.append(a, arg);
+    }
+    run(init, args.items, &report) catch |err| return report.fail(err);
+    return 0;
+}
+
+test {
+    _ = cli;
+}

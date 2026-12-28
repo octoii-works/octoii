@@ -40,6 +40,7 @@ pub const Options = struct {
     env: ?@import("env.zig").ExecutionEnv = null,
     hooks: tools.Hooks = .{},
     code_mode: bool = false,
+    disabled_tools: []const []const u8 = &.{},
     output_directory: ?[]const u8 = null,
     external_tools: []const tools.ToolDefinition = &.{},
 };
@@ -90,6 +91,7 @@ pub const Thread = struct {
     durable: bool,
     hooks: tools.Hooks,
     catalog: tools.Catalog,
+    disabled_tools: []const []const u8,
     attachment_arena: Arena,
     output_directory: ?[]const u8,
     code_store: []const u8 = "{}",
@@ -143,7 +145,14 @@ pub const Thread = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         if (options.output_directory) |dir| if (!options.durable or dir.len == 0 or dir.len > 4096 or !std.unicode.utf8ValidateSlice(dir) or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidPath;
+        if (options.disabled_tools.len > 1024) return error.InvalidTools;
+        const disabled_names = try a.alloc([]const u8, options.disabled_tools.len);
+        for (options.disabled_tools, disabled_names) |name, *dest| {
+            if (name.len == 0 or name.len > 256 or !std.unicode.utf8ValidateSlice(name)) return error.InvalidTools;
+            dest.* = try a.dupe(u8, name);
+        }
         var self: Thread = .{
+            .disabled_tools = disabled_names,
             .attachment_arena = Arena.init(gpa),
             .output_directory = if (options.output_directory) |dir| try a.dupe(u8, dir) else null,
             .gpa = gpa,
@@ -159,12 +168,30 @@ pub const Thread = struct {
             .model = .{ .provider = try a.dupe(u8, m.provider), .id = try a.dupe(u8, m.id) },
             .instructions = try a.dupe(u8, options.instructions),
         };
-        if (options.code_mode or options.external_tools.len != 0) {
+        if (disabled_names.len != 0) {
+            var filtered: std.ArrayList(tools.ToolDefinition) = .empty;
+            for (self.catalog.definitions) |def| if (!self.disabled(def.name)) try filtered.append(a, def);
+            self.catalog.definitions = filtered.items;
+            if (self.catalog.binding) |binding| {
+                var hash = std.crypto.hash.Blake3.init(.{});
+                hash.update(binding);
+                for (filtered.items) |def| hash.update(def.name);
+                var digest: [32]u8 = undefined;
+                hash.final(&digest);
+                self.catalog.binding = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+            }
+        }
+        if (!self.disabled("execute") and (options.code_mode or options.external_tools.len != 0)) {
             try @import("codemode/catalog.zig").enable(&self.catalog, a, options.external_tools);
             self.system.codemode = self.catalog.code_prompt;
         }
         try self.owners.append(gpa, arena);
         return self;
+    }
+
+    fn disabled(self: *const Thread, name: []const u8) bool {
+        for (self.disabled_tools) |s| if (std.mem.eql(u8, s, name)) return true;
+        return false;
     }
 
     pub fn deinit(self: *Thread) void {
@@ -247,6 +274,7 @@ pub const Thread = struct {
             .env = self.env,
             .hooks = self.hooks,
             .output_directory = self.output_directory,
+            .disabled_tools = self.disabled_tools,
             .code_mode = self.catalog.code_prompt != null,
             .external_tools = self.catalog.external,
         });

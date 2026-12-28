@@ -212,6 +212,11 @@ pub const DiskStore = struct {
         return bytes;
     }
 
+    pub fn saveImage(self: *DiskStore, a: Allocator, data: []const u8) !void {
+        try self.checkWriter();
+        try self.attachments(a, &.{storage.Attachment.init(.image, data)}, true);
+    }
+
     fn attachments(self: *DiskStore, a: Allocator, items: []const storage.Attachment, write: bool) !void {
         var left: usize = 16 * 1024 * 1024;
         for (items) |item| {

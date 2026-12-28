@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-Phase 6 connects QuickJS-ng Code Mode to the Thread, including script-only external tools, child calls and durable script storage. The CLI and C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+Phase 7 adds the native CLI, a reusable driver and MCP tool connections. The C ABI is scheduled for a later phase. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -18,6 +18,56 @@ zig build probe -Dquickjs-probe=true
 ```
 
 The [public consumer test](probes/kernel.zig) imports `octoii` through the build module. The core tests include [image handling](src/env/image.zig) and [pattern matching](src/tools/pattern.zig). The [QuickJS-ng probe](probes/quickjs.zig) checks fixed scripts on native and WASI. Other probes that depend on the previous runtime remain as migration fixtures.
+
+## Native CLI
+
+Build on macOS or Linux with `zig build -Doptimize=ReleaseSafe`. The executable is `zig-out/bin/octoii`. For development, `zig build run -- --help` forwards arguments to the same entry point.
+
+Create a private `~/.octoii` directory with mode 0700. Put a model selection and the model's documented window in `~/.octoii/config.json`. Replace the example model ID and window below with your actual deployment.
+
+```json
+{
+  "model": "openrouter/example/model",
+  "providers": {
+    "openrouter": {
+      "models": {
+        "example/model": { "contextWindow": 128000 }
+      }
+    }
+  }
+}
+```
+
+For the OpenRouter preset, supply `OPENROUTER_API_KEY` through your environment or use a private `~/.octoii/auth.json` file with mode 0600. Each provider entry in that file has `baseUrl` and `apiKey`. A file entry must match the exact HTTPS endpoint. Preset environment keys are used only when that entry is missing and the endpoint matches the preset. Custom endpoints accept `protocol`, `baseUrl`, `stream` and `auth`. Use `"auth": "none"` for an unauthenticated local endpoint. The CLI reads project settings from the Git root or the current directory. A project can add model definitions, but cannot override provider endpoints or remove user tool exclusions.
+
+```sh
+zig-out/bin/octoii
+zig-out/bin/octoii -p "Read README.md and summarize the build steps."
+git diff | zig-out/bin/octoii -p --json "Review these changes."
+zig-out/bin/octoii -c
+zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
+```
+
+File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
+
+The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/model [provider/model]`, `/mcp`, `/reload`, `/unprocessed`, `/help` and `/exit`. Model overrides are local to the running CLI. The [synchronous driver](src/native/driver.zig) consumes queued tool calls serially and waits for the current task before reading another line. Interactive steering, keyboard cancellation, persistent model preferences and login commands remain open.
+
+### MCP tools
+
+The native host starts enabled servers from the user file `~/.octoii/mcp.json` when Code Mode is available. Register only trusted commands and endpoints. Project MCP declarations are currently ignored. Example entries for the two transports follow.
+
+```json
+{
+  "mcpServers": {
+    "local": { "command": "/path/to/server", "args": ["--stdio"] },
+    "docs": { "url": "https://example.com/mcp" }
+  }
+}
+```
+
+The [MCP client](src/mcp.zig) initializes servers concurrently and uses a shared two-second startup window. It lists tools with pagination, preserves namespaces, and delivers text and structured results through Code Mode. The HTTP transport accepts JSON and SSE responses to POST requests. Calls time out after 30 seconds and uncertain results are reported as interrupted. Use `/reload` to reconnect. Automatic reconnect, OAuth, resources, server-initiated interactions, tool-list notifications and MCP image content remain open.
+
+Run `python3 probes/cli.py` after building to exercise the terminal, durable resume, file tools and both MCP transports against local fixtures. The test uses an isolated home directory and requires no provider credentials.
 
 ## In-memory Thread
 

@@ -120,6 +120,9 @@ pub const HttpProvider = struct {
                 };
                 try decoder.push(self.client.allocator, chunk);
                 reader.toss(chunk.len);
+                // A complete protocol terminal is sufficient on a non-reused
+                // connection. Some gateways keep the SSE socket open.
+                if (decoder.result != null and decoder.line.items.len == 0 and decoder.data.items.len == 0) break;
             }
             return decoder.finish();
         }

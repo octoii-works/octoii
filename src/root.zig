@@ -21,6 +21,8 @@ pub const Usage = @import("model.zig").Usage;
 test {
     _ = @import("model/tests.zig");
     _ = @import("codemode.zig");
+    _ = @import("host/config.zig");
+    if (@import("builtin").os.tag != .wasi) _ = @import("mcp.zig");
     _ = ids;
     _ = message;
     _ = thread;
@@ -114,3 +116,8 @@ pub const discover = discovery.discover;
 
 pub const ContextBudget = @import("context.zig").Budget;
 pub const Location = @import("storage.zig").Location;
+pub const native_driver = @import("native/driver.zig");
+pub const McpClient = @import("mcp.zig").Client;
+pub const NativeDriver = native_driver.Driver;
+pub const native_config = @import("host/config.zig");
+pub const decodeState = @import("storage.zig").codec.decodeState;
