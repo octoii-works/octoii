@@ -2,11 +2,90 @@
 
 **Approved · 2026-12-27 · [系列索引](0000-architecture.md)**
 
-## Workspace 与工具面
+## ExecutionEnv 与工具面
 
-Thread 负责工具描述、调用准入、内置参数解码、调度、Hooks、可见结果和脚本语义。Workspace 直接提供六种工作环境操作。官方 Native 和 Memory 实现复用文件、图片及搜索逻辑。自定义 Workspace 可接入 IDE、浏览器或远端工作区。宿主按实际提供的操作暴露能力。无 Workspace 时隐藏依赖它的工具，纯对话不需要文件系统。
+Thread 负责工具描述、调用准入、内置参数解码、调度、Hooks、可见结果和脚本语义。可选的 `env: ?ExecutionEnv` 描述目标文件系统、可选 Shell 和目录环境，资源由[宿主管理](0006-host.md#executionenv-驱动)。Octoii 官方库统一实现六个内置工具、图片处理、文件修改协调和[指令与技能发现](0005-context.md#发现协议)。宿主可以使用 Native、Memory 或自行提供 IDE、浏览器、远端文件系统适配器。
 
-内核用 tool Effect 表达一次工具调用。目录遍历、字节分页、路径解析、进程和管道由实现处理，不逐个往返 Thread。execute 在内核运行，只有需要外部执行的子调用交给宿主。
+Thread 通过 Effect.tool 请求一次工具执行，通过 Effect.discover 请求一次只读发现。驱动者在 step 外调用 ExecutionEnv。目录遍历、字节分页和进程管道在该操作内完成，不逐个往返 Thread。execute 在内核运行，只有需要外部执行的子调用交给宿主。
+
+```zig
+pub const ExecutionEnv = struct {
+    fs: FileSystem,
+    shell: ?Shell = null,
+    cwd: []const u8,
+    root: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+    platform: ?[]const u8 = null,
+};
+
+pub const PathStyle = enum { posix, windows };
+
+pub const FileSystem = struct {
+    id: []const u8,
+    path_style: PathStyle = .posix,
+    open_file: OpenFileFn,
+    open_dir: OpenDirFn,
+    write: ?WriteFn = null,
+    stat: StatFn,
+    realpath: RealpathFn,
+};
+
+pub const Shell = struct {
+    name: []const u8,
+    exec: ExecFn,
+};
+```
+
+### 文件系统与目录
+
+cwd 是目标环境的绝对工作目录，root 指定项目指令的发现范围，省略时取 cwd。home 用于用户级发现及路径展开。root 不限制文件访问。可选的 platform 是供[系统提示词](0005-context.md#系统提示词)展示的目标平台名。工具能力由实际接口决定，路径格式取自 fs.path_style，解释器由 Shell 提供。三者均不从 platform 推断。
+
+官方库的 Path 模块按 posix 或 windows 规则处理 isAbsolute、join、resolve、dirname、basename、relative 和 isWithin。纯路径运算不访问宿主，不随编译目标变化。作用域按卷和路径分量判断，不能把 `/repo2` 当作 `/repo` 的子目录。真实访问保留可能跨符号链接的 `..`，不能先用词法归一化改变目标。
+
+- 内置工具的文件路径、Shell 的 cwd 和发现查询使用同一规则。相对路径基于 env.cwd，绝对路径保持目标语义。Windows 支持盘符绝对路径和 UNC。Shell 命令正文、argv 参数和搜索表达式不做路径改写。
+- 仅展开独立的 `~`、开头的 `~/` 和 Windows 的 `~\`。显式展开时缺少 home 则报错，缺少 home 的自动发现跳过用户级来源。`~user`、`$HOME`、`${PROJECT_ROOT}` 和 `%USERPROFILE%` 按字面处理。文件工具不接受 `file://`，宿主可在调用前转换。
+
+五个操作都显式接收 std.Io。表中使用 Zig 调用方的方法名，openFile 和 openDir 分别委托给 open_file 和 open_dir。模型与脚本仍使用原有工具名。
+
+| FileSystem 操作 | 宿主契约 |
+|---|---|
+| openFile(io, path) | 跟随符号链接，打开普通文件并返回 FileReader。目标为目录时报 IsDirectory |
+| openDir(io, path) | 跟随符号链接，打开单个目录并返回 DirReader。目标不是目录时报 NotDirectory |
+| write(io, path, data) | 可选。按需创建缺失的父目录，创建或整体覆盖文件。成功表示全部字节已写入 |
+| stat(io, path) | 返回 FileInfo。末级为符号链接时报告链接自身，保留悬空链接与路径不存在的区别 |
+| realpath(io, path, buffer) | 将解析后的实际路径写入调用方缓冲区，返回有效字节数。空间不足时报 NameTooLong。无符号链接的虚拟文件系统返回规范化路径 |
+
+FileSystem.id 标识共享文件的命名空间。同一文件系统的不同 cwd 共用身份。ExecutionEnv 没有独立 id，恢复时另行核对[执行环境绑定](0004-storage.md#执行环境绑定)。新建目标尚不存在时，从最近存在的父目录解析实际路径并拼接剩余部分。不能将权限错误或解析失败当作路径不存在。
+
+### Reader 契约
+
+```zig
+pub const FileKind = enum { file, directory, symlink, other };
+pub const FileInfo = struct { kind: FileKind, size: u64 };
+pub const DirEntry = struct { name: []const u8, kind: FileKind };
+
+pub const Error = error{
+    NotFound, AccessDenied, NotDirectory, IsDirectory, InvalidPath,
+    NameTooLong, SymlinkLoop, NoSpaceLeft, ReadOnly, Unsupported,
+    InputOutput, Canceled, OutOfMemory,
+};
+```
+
+| Reader 方法 | 返回值 | 语义 |
+|---|---|---|
+| FileReader.read(io, offset: u64, buffer: []u8) | Error!usize | 从零基字节偏移读取，只有 buffer[0..n] 有效。连续调用可指定不同偏移 |
+| DirReader.next(io) | Error!?DirEntry | 按文件系统枚举顺序逐项返回名称和类型，耗尽后返回 null |
+| 两者的 close(io) | void | 释放本次打开的资源，包括句柄、缓冲区及远端迭代状态 |
+
+- **文件读取。** 同一 Reader 始终读取打开时的对象。原路径改名或被替换后不能改读新文件。该保证不覆盖原文件被原地修改的情况。读取前检查偏移与长度运算。非空缓冲区应读满或到达文件末尾，底层短读时继续读取。到达或越过末尾返回 0。空缓冲区返回 0，不能据此判断文件结束。读取错误和取消必须显式返回。
+- **目录遍历。** name 只含单个名称，排除 `.` 和 `..`。kind 描述目录项自身，符号链接保留 symlink 类型。name 借用至下一次 next 或 close，跨迭代保留时必须复制。适配器可分批获取条目，不能要求先收集整个目录。扫描预算耗尽时报告不完整，不能伪装成正常结束。
+- **生命周期。** 一次工具执行或发现操作拥有它打开的 Reader。打开成功后立即安排 `defer reader.close(io)`，正常结束、提前退出、失败或取消均释放一次。关闭后不得使用。Reader 不进入 Thread、执行快照、历史、脚本或 ABI 载荷。
+
+ExecutionEnv 负责跨块 UTF-8 解码、行号、图片识别与缩放，以及搜索结果的排序和[无状态分页](#无状态分页)。FileInfo.size 是字节数，读取和分配仍受实际字节预算约束。底层读取大小独立于模型的输出预览限制。
+
+### 工具能力
+
+无 ExecutionEnv 时隐藏六个工作区工具并跳过文件发现。未提供 fs.write 时，直接调用和脚本入口都隐藏 write、edit。Shell 能力单独判断，缺少 shell 时不暴露命令执行。宿主通过 Shell.exec 支持[命令执行与输出](#shell-执行与输出)，包括工作目录、超时、取消、流式输出和日志文件。Store 保持独立。
 
 | 模型可直接调用 | 内核行为 | 宿主能力 |
 |---|---|---|
@@ -66,7 +145,8 @@ executionMode 决定是否允许并发，replay 决定中断后是否可自动�
 - 恢复时按 name 查找工具，核对原调用契约与当前能力。只有原定义与当前定义都明确为 safe 时，才可自动重放。
 - read 返回文件内容和必要的分页信息。模型和脚本无需传递文件版本，Thread 不缓存读取基线。只要掌握准确的目标文本，就可以直接调用 edit。
 - write 仅接收 path 和 content。文件不存在则创建，存在则替换全部内容。整体覆盖可能丢失其他修改，局部变更优先用 edit。
-- Workspace 按实际目标文件串行处理同一宿主内的修改。edit 从读取当前内容到写回均在同一临界区内。此协调不保证阻止外部程序同时写入。
+- 同一宿主内共享 FileSystem.id 的所有 ExecutionEnv 使用同一套写入协调。已有目标由 realpath 尽可能返回一致的实际名称，按文件系统身份和实际路径串行处理 write、edit。保留原始大小写，不从平台猜测大小写规则，不统一转小写。
+- 新建目标或无法可靠区分别名时扩大协调范围，必要时独占该 FileSystem 的写入。范围锁必须与覆盖范围内的普通写入互斥。取得锁后重新核对目标，edit 从读取到写回保持同一临界区。宿主外部进程或 Shell 的直接写入不受这套协调约束。
 
 ### 单文件批量编辑
 
@@ -84,7 +164,7 @@ executionMode 决定是否允许并发，replay 决定中断后是否可自动�
 
 1. 每项必须提供字符串 old 和 new。old 非空，new 为空字符串表示删除。分配前检查条目数、输入字节和结果大小上限，长度计算检查溢出。
 2. 以执行时读取的完整文件为原文。每个 old 在下述匹配视图中必须恰好出现一次。将命中位置映射回原文件字节区间后再检查重叠。所有匹配区间互不重叠，允许相邻。替换产生的文本不能成为其他项的匹配来源，交换数组顺序不改变结果。
-3. 全部校验通过后按原文位置组装完整结果，保留匹配范围外的全部内容，由 Workspace 一次写回。任一项缺失、歧义或重叠时整批拒绝，并按原数组下标定位问题。
+3. 全部校验通过后按原文位置组装完整结果，保留匹配范围外的全部内容，由 ExecutionEnv 一次写回。任一项缺失、歧义或重叠时整批拒绝，并按原数组下标定位问题。
 4. 整批共用一个调用身份、一组调用前后钩子和一个 ToolResult。成功返回整批变更摘要。
 
 #### 文本匹配与换行
@@ -119,7 +199,7 @@ executionMode 决定是否允许并发，replay 决定中断后是否可自动�
 - read 只返回完整行。剩余空间不足时将下一行留到下页。若单行本身超过单页字节上限，单独返回空 text 和明确诊断，注明行号与大小，跳过该行并指向下一行（如有）。不得将提示混入文件正文。图片不接受分页参数，使用独立的图片限制。
 - grep 按路径和行号稳定排序，每个命中行只计一次。每项含 path、从 1 开始的 line 和 text。超长行截取匹配位置附近最多 512 字节的 UTF-8 完整片段，并标记 truncated 为 true。该标记仅表示行内省略。
 - glob 按路径稳定排序。搜索分页保留完整条目，按实际交付数量推进。若首项无法容纳则明确报错，不能返回无法推进的空页。扫描预算耗尽时报告搜索不完整。
-- 查询不创建会话、游标或结果缓存。文件系统发生变化时，跨页可能出现重复或遗漏。
+- Reader 的迭代状态只在单次工具调用内有效。下一页使用 offset 重新查询，不保留跨调用游标或结果缓存。文件系统发生变化时，跨页可能出现重复或遗漏。
 
 ### Shell 执行与输出
 
@@ -128,16 +208,60 @@ executionMode 决定是否允许并发，replay 决定中断后是否可自动�
 | 字段 | 语义 |
 |---|---|
 | command | 必填的非空命令字符串 |
-| cwd | 可选工作目录。相对路径基于宿主当前工作目录解析，省略时沿用该目录，仅对本次调用生效 |
+| cwd | 可选工作目录。相对路径基于 env.cwd 解析，省略时使用 env.cwd，仅对本次调用生效 |
 | timeout | 可选的正整数毫秒数。省略时工具不设置超时，0 无效。显式指定时限制整次执行，不因输出活动而续期 |
 
-每次调用启动独立的前台 Shell，关闭标准输入，环境由宿主提供。命令内的 cd 和 export 不影响下一次调用。内核不管理后台任务或持久 Shell 会话。
+模型及 Code Mode 只使用上述三个字段，command 映射为 `Command.shell`。`ExecOptions.env` 只表示本次进程的环境变量变更，与驱动层的 `env: ?ExecutionEnv` 分属不同接口。SDK 可直接调用 `shell.exec(io, arena, command, options, progress)`，进度回调可省略。以下为宿主接口，返回的字符串由调用方提供的 arena 持有。
 
-即使调用未指定 timeout，宿主仍可施加独立执行限制，用户随时可以取消。命令超时、宿主时限和取消以最先触发者为准。宿主终止所管理的进程树并回收进程。超时报告 failed 并说明原因，确认取消后报告 cancelled。没有实际退出码时 exitCode 为 null。超时不转后台，不自动重试。重启不恢复进程或重跑命令，仅有执行意图而无已提交结果时按 [RFC-0004](0004-storage.md#哪些操作可以继续) 返回 interrupted。
+```zig
+pub const Command = union(enum) {
+    shell: []const u8,
+    argv: []const []const u8,
+};
 
-原生 Shell 从第一块数据开始向宿主指定的文件持续写入，按实际接收顺序合并 stdout 和 stderr。模型只接收有界尾部预览、行范围和退出状态。预览以末尾 2,000 行和 50 KiB 中先达到的限制为准，超长单行保留 UTF-8 边界完整的尾部。截断后用 fullOutputPath 指向完整日志，优先使用 grep 定位和 read 分页，不能仅为获取旧输出而重跑命令。
+pub const EnvEntry = struct {
+    name: []const u8,
+    value: ?[]const u8,
+};
 
-文件保存失败或超过 64 MiB 时明确报告输出不完整，不提供虚假的完整日志路径。退出码与保存结果独立。文件属于宿主，不在 Execution 里复制原始字节。脚本恢复只重放已提交的结果，不能重启原命令。原生 CLI 默认不暴露 Shell，--shell 显式选择当前进程环境。
+pub const ExecOptions = struct {
+    cwd: []const u8,
+    env: []const EnvEntry = &.{},
+    inherit_env: bool = true,
+    timeout_ms: ?u64 = null,
+    max_output_bytes: usize = 50 * 1024,
+    max_output_lines: usize = 2000,
+    max_file_bytes: u64 = 64 * 1024 * 1024,
+};
+
+pub const Termination = enum { exited, signaled, timed_out, cancelled };
+
+pub const ExecResult = struct {
+    termination: Termination,
+    exit_code: ?u32 = null,
+    signal: ?[]const u8 = null,
+    output: []const u8,
+    truncated: bool = false,
+    full_output_path: ?[]const u8 = null,
+    output_error: ?[]const u8 = null,
+    total_bytes: u64,
+    total_lines: u64,
+    duration_ms: u64,
+};
+```
+
+- **启动。** 每次调用启动独立的前台进程，关闭标准输入，cwd 使用解析后的目标目录。shell 交给[宿主选定的解释器](0006-host.md#原生-shell)，argv 直接启动首个元素指定的程序，其余参数逐项传递。空数组、空程序名或无法启动时返回错误，不合成进程退出码。cd 和 export 不影响后续调用。内核不管理后台任务或持久 Shell 会话。
+- **环境。** inherit_env 默认开启。按目标进程的基础环境、原生非交互默认值、宿主覆盖、本次 ExecOptions.env 的顺序合并，后者优先。关闭继承时只用本次 env。null 删除变量，空字符串保留空值。合并仅影响本次启动。远程执行不自动传送驱动机器的环境。环境表不进入 Thread、日志、请求或持久化快照。命令自行输出的内容仍按普通输出处理。
+- **取消与超时。** 即使调用无 timeout，宿主仍可施加独立时限。宿主按 Ticket 处理 Effect.cancel，原生执行通过 std.Io 传递取消。命令时限、宿主时限和取消取最先触发者。已退出的进程保留原结果。先请求受管理的进程树退出，原生默认宽限 3 秒，再强制终止仍在运行的进程并回收。管道排空另有有限等待时间，后代持有管道不能导致永久等待。输出收尾后只交付一次最终结果。
+- **结果。** 正常退出码 0 对应 completed，非零退出、信号终止和超时对应 failed，确认取消后才报告 cancelled。保留已捕获的输出、实际退出码和信号，没有退出码时 exitCode 为 null。超时不转后台，不自动重试。无法确定执行结果时按 [RFC-0004](0004-storage.md#哪些操作可以继续) 交付 interrupted，不伪造 ExecResult。重启不接管进程或重跑命令。
+
+### 输出捕获
+
+官方库提供可复用的 OutputCapture。原生执行从第一块数据开始，按接收顺序合并 stdout 和 stderr，持续写入宿主提供的文件，增量统计字节数和行数。独立维护尾部预览，默认取末尾 2,000 行和 50 KiB 中先达到的限制，跨块解码并保留完整 UTF-8 边界。实时进度可以合并或丢弃，不能阻塞管道或影响日志及最终结果。
+
+预览省略内容时 truncated 为 true。完整文件写入并关闭成功且可通过同一 env 的 read、grep 访问时，才可提供 fullOutputPath。远端可就地捕获，只回送进度、尾部、统计、状态和可用路径。模型看到尾部、行范围、退出状态和必要诊断，应检索已保存的输出，不能仅为取回旧输出而重跑命令。
+
+文件写入失败或超过文件上限时停止保存，继续消费管道并维护预览。排空不完整或保存失败时通过 output_error 报告原因，省略完整路径。保存状态独立于进程退出状态。文件由[宿主管理](0004-storage.md#blob-与工具输出)，Execution 不复制原始字节。脚本恢复只重放已提交结果。
 
 ## ToolResult 与结果投影
 
@@ -159,7 +283,7 @@ executionMode 决定是否允许并发，replay 决定中断后是否可自动�
 | read | 文本、图片或分页提示 | text 与可选 nextOffset，或图片 | 路径、尺寸 |
 | write | 写入状态 | 写入字节数 | 路径、写入字节数 |
 | edit | 修改摘要 | 替换数量 | Diff、Patch、变更行 |
-| shell | 有界输出尾部及必要诊断 | output、exitCode、truncated、可选 fullOutputPath | 耗时 |
+| shell | 有界输出尾部及必要诊断 | output、exitCode、truncated、可选 fullOutputPath | 终止原因、信号、耗时及输出统计 |
 | grep | 格式化命中项 | matches 与分页信息 | 匹配数 |
 | glob | 路径列表 | paths 与可选 nextOffset | 文件数 |
 | execute | 显式图文输出、独立日志区块与必要诊断 | 不允许嵌套调用 | 耗时、子调用进度 |
@@ -348,7 +472,7 @@ return search("github.get_issue")
 
 ### Hooks
 
-宿主在创建或恢复 Thread 时分别启用两个全局工具钩子，默认均关闭。直接调用、父 execute 和每个脚本子调用（含 MCP）独立经过同一流程。内部 Blob 读取、目录查询和脚本 Store 操作不触发钩子。
+宿主在创建或恢复 Thread 时分别启用两个全局工具钩子，默认均关闭。直接调用、父 execute 和每个脚本子调用（含 MCP）独立经过同一流程。Effect.discover、内部 Blob 读取、同步 search() 和脚本 Store 操作不触发钩子。
 
 ```zig
 pub const Hooks = struct {
@@ -376,7 +500,7 @@ pub const ToolResultPatch = struct {
 
 1. **基础检查。** 先解析工具名，核对入口、绑定和当前能力，检查参数是可表示的 JSON 对象，并限制字节数、深度和元素数。工具不存在、调用入口不匹配或参数封装无效时不触发钩子。单项拒绝按原调用身份收尾，不影响同批其他合法调用。
 2. **before_tool_call** 在基础检查后、Zig 类型解码和业务校验前接收原始参数。按[提交边界](0004-storage.md#提交边界)保存待决请求。重启时可能重新呈现决定尚未提交的请求，宿主应按同一调用身份幂等处理。Input.hook_resolved 携带原 Ticket 和 action。proceed 未提供替换对象时沿用原参数，提供时整体替换 arguments。skip 和 failed 均不执行工具，保留原因，status 为 failed，诊断码分别为 skipped 和 hook_failed。
-3. **最终检查。** 对替换对象重新执行基础检查。等待回执后即使未改参也须复核入口、绑定和能力。按[工具来源](#schema-契约)检查最终参数。内置工具此时才做 Zig 解码和业务校验，外部工具由实现方在执行前完成语义检查。最终参数无效时按原 CallId 返回 invalid_arguments。write、edit 按最终路径检查[目录指令](0005-context.md#在工具批次中发现新要求)，关闭钩子也必须执行这些检查。
+3. **最终检查。** 对替换对象重新执行基础检查。等待回执后即使未改参也须复核入口、绑定和能力。按[工具来源](#schema-契约)检查最终参数。内置工具此时才做 Zig 解码和业务校验，外部工具由实现方在执行前完成语义检查。最终参数无效时按原 CallId 返回 invalid_arguments。write、edit 以最终路径发起 [Effect.discover](0005-context.md#在工具批次中发现新要求)，收到有效结果前不得提交 running 或派发写入。关闭钩子也必须执行这些检查。
 4. **派发。** 前置钩子只允许替换参数。工具名、调用入口、父子关系、CallId 和 Ticket 均不变。改参不增加 attempt，不再次触发前置钩子。原始调用留在 AssistantMessage 或脚本声明记录中，执行意图保存最终参数。按 [RFC-0004](0004-storage.md#提交边界) 确认必要依赖后派发，宿主实际执行前再核对能力与绑定。
 
 例如 read 收到 `{"path":"README.md","limit":"100"}` 时，宿主可以显式替换为 `{"path":"README.md","limit":100}`。若钩子关闭或沿用原值，Zig 解码仍拒绝字符串。内核不会隐式转换类型。
@@ -532,6 +656,17 @@ text、返回值和日志共享 2000 行、50 KiB 的默认文本预览预算。
 
 | 场景 | 预期行为 |
 |---|---|
+| 只读 FileSystem，无 Shell | read、grep、glob 和发现可用，模型与脚本均无 write、edit、shell |
+| 文件打开后改名，在原路径创建另一个文件 | 已打开的 FileReader 继续读取原对象，重新打开才读到新文件 |
+| 底层多次短读、跨块 UTF-8、末尾与越界偏移 | 读满或遇到文件末尾，解码无损，越过末尾返回 0，偏移计算不回绕 |
+| 空目录、大目录、重复使用名称缓冲区 | 空目录立即返回 null。稳定目录逐项枚举无遗漏，已复制的名称不随 next 改变 |
+| 符号链接指向文件、目录或缺失目标 | stat 和目录项报告 symlink，打开时跟随链接，缺失目标返回 NotFound |
+| 文件与目录读取中取消、发生错误或提前达到预算 | 每个已打开的 Reader 释放一次，错误和取消不被当作正常结束 |
+| POSIX 宿主操作 Windows 目标，Windows 宿主操作 POSIX 目标 | 盘符、UNC、分隔符、相对路径和目录边界均按目标规则处理 |
+| 路径含 `~`、`$HOME` 或符号链接后的 `..` | 仅按约定展开 home，不改写变量和实际目标。显式展开缺失的 home 报错 |
+| 并发创建大小写别名，同时有普通 edit | 无法确定身份时扩大互斥范围，已有路径写入也受约束 |
+| 两个 ExecutionEnv 使用同一文件系统的不同 cwd，经别名修改同一文件 | 按同一实际路径协调。相同路径但 FileSystem.id 不同的文件互不阻塞 |
+| 新文件位于缺失的多级目录 | 以已存在的祖先解析目标，write 按需创建父目录，无需独立 mkdir |
 | read 遇到超限单行后还有正文 | 报告省略行，下一页从后续行继续；超限行在末尾时无 nextOffset |
 | grep、glob 提前达到字节上限 | 文件不变时按 nextOffset 翻页无遗漏或重复，末页无继续提示 |
 | grep 返回超长匹配行且无后续结果 | 片段包含匹配位置，最多 512 字节且 UTF-8 完整，truncated 为 true，无 nextOffset |
@@ -579,6 +714,11 @@ text、返回值和日志共享 2000 行、50 KiB 的默认文本预览预算。
 | 脚本返回 null、undefined 或循环引用 | 分别得到 JSON null、无返回内容、输出错误 |
 | 直接与脚本调用省略 timeout，模拟运行超过 10 分钟 | 无宿主限制时仍可运行和取消，未设置工具截止时间 |
 | 指定 timeout，命令持续输出或提前关闭管道 | 到期后终止并回收进程，报告超时，不转后台 |
+| argv 参数包含空格和通配符 | 原样交付目标程序，未启动解释器 |
+| 覆盖、删除、设空和关闭继承 | 区分 null 和空字符串。关闭继承时不混入宿主覆盖和非交互默认值 |
+| 远端超量输出，进度消费者阻塞 | 继续消费管道并保留尾部，只有目标文件完整可读时才返回完整路径 |
+| 日志写满或后代持有输出管道 | 明确说明输出不完整，保留已知退出码，收尾有界 |
+| 自然退出和取消竞争 | 已退出进程不被改报取消，只有一次最终回送 |
 | 指定 cwd 后再省略 cwd | 后一次命令使用原工作目录，不继承前一次环境变更 |
 | shell 已派发，结果提交前终止实例 | 返回 interrupted 和可能已执行的诊断，不重发命令，不合成退出码 |
 | 同名工具契约不兼容、参数漂移或重放 Blob 缺失 | 停止并报告原因，无新副作用 |

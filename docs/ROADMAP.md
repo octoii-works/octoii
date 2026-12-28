@@ -26,8 +26,14 @@
 | [ ] 原生 Anthropic Messages | [0002](rfcs/0002-model.md#anthropic-messages-适配器)、[0006](rfcs/0006-host.md#provider-预设与模型来源) | 验证 API Key 与版本头、system 和图文内容、工具配对、流式与非流式终态、缓存用量、max_tokens 预算及中断重试 |
 | [ ] 主流 Provider 预设 | [0006](rfcs/0006-host.md) | 逐项核验端点、认证、流式响应和工具调用往返。验证离线加载及自定义连接，不内置模型列表或自动联网刷新 |
 | [ ] 宿主管理 Provider 认证 | [0006](rfcs/0006-host.md#provider-认证与凭据) | 验证默认 auth.json 与替换存储、来源优先级、端点绑定、OAuth 并发刷新、退出与敏感信息隔离 |
+| [ ] ExecutionEnv 与 FileSystem | [0003](rfcs/0003-tools.md#文件系统与目录) | 共享六个内置工具实现，验证 openFile、openDir、可选 write、stat、realpath、可选 Shell 与跨 Thread 修改协调 |
+| [ ] 执行环境生命周期 | [0004](rfcs/0004-storage.md#执行环境绑定)、[0006](rfcs/0006-host.md#替换执行环境) | 验证共享实现、独立目录、空闲替换、失败回滚、分叉与恢复。共享文件系统不能代替 Shell 目标验证 |
+| [ ] 目标路径规则 | [0003](rfcs/0003-tools.md#文件系统与目录) | 覆盖 POSIX 和 Windows 跨平台路径、home 展开、符号链接、大小写别名及新建文件协调 |
+| [ ] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
+| [ ] 指令与技能发现 | [0005](rfcs/0005-context.md#发现协议)、[0006](rfcs/0006-host.md#executionenv-驱动) | 通过 discover 和 discovered 验证初始加载、最终路径检查、重启、压缩后重新发现、过期回执和原子重载 |
 | [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
-| [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证默认无超时、显式毫秒时限、宿主取消、进程回收及中断不重跑 |
+| [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
+| [ ] Shell 输出捕获 | [0003](rfcs/0003-tools.md#输出捕获) | 验证本地与远端就地落盘、尾部预览、进度阻塞、日志失败、管道排空和同一环境内的路径回读 |
 | [ ] 统一读取和搜索分页 | [0003](rfcs/0003-tools.md#无状态分页) | 验证双重上限、超长单行、UTF-8 片段、稳定排序、nextOffset 推进与末页省略 |
 | [ ] 简化文件读写与批量 edit | [0003](rfcs/0003-tools.md#单文件批量编辑) | 移除文件版本及写入条件。验证 write 创建与覆盖、edit 无需预读、同文件串行、唯一匹配、拒绝重叠、保留 BOM 和局部换行、严格空白匹配与失败诊断 |
 | [ ] Code Mode 确定性重放 | [0003](rfcs/0003-tools.md#重放协议)、[0004](rfcs/0004-storage.md) | 在脚本启动、子调用派发、结果交付、处理确认和父结果提交处注入中断，验证逆序交付、调用数核对、Store 原子性及副作用去重。验证 executions/ 增量追加和终态后回收，测量并发读取的提交次数和磁盘增量 |
@@ -46,7 +52,7 @@
 | [ ] 统一工具结果 | [0003](rfcs/0003-tools.md) | 统一终态 status 和前置钩子 action，校验嵌套调用返回值、诊断隔离及重放 |
 | [ ] 分离工具进度与最终结果 | [0003](rfcs/0003-tools.md)、[0006](rfcs/0006-host.md) | 全量、合并或省略进度不改变最终结果，验证迟到进度、背压与恢复 |
 | [ ] 精简历史访问 | [0003](rfcs/0003-tools.md)、[0004](rfcs/0004-storage.md) | 复用普通文件工具，去掉专用历史协议、BM25、稀疏索引与历史占位映射 |
-| [ ] 统一 step 输入输出 | [0001](rfcs/0001-thread.md#input-与-output)、[0006](rfcs/0006-host.md#输出消费与订阅) | 扁平 Input 和有序 Output 数组，17 种 Event、7 种 Effect。验证整次交付、交错顺序、异步回送、订阅和跨宿主一致性 |
+| [ ] 统一 step 输入输出 | [0001](rfcs/0001-thread.md#input-与-output)、[0006](rfcs/0006-host.md#输出消费与订阅) | 14 种 Input 和有序 Output 数组，17 种 Event、8 种 Effect。验证整次交付、交错顺序、异步回送、订阅和跨宿主一致性 |
 | [ ] 统一 prompt 回执 | [0001](rfcs/0001-thread.md#prompt-回执)、[0006](rfcs/0006-host.md#输出消费与订阅) | 用 input_accepted、input_rejected 交付 Receipt 或 InputError。验证立即与异步拒绝、Busy、重复键和确认丢失，不重复启动或注入 |
 | [ ] 复测已知差异 | [0006](rfcs/0006-host.md) | 撤销串行或脚本钩子后继续推进，恢复时按当前宿主裁减能力，嵌入端遵守预算，工具轮次无用量遗漏 |
 

@@ -40,6 +40,7 @@ pub const Input = union(enum) {
     tool_result: ToolResult,
     hook_resolved: HookResolution,
     transformed: TransformedResult,
+    discovered: Discovery,
     loaded: Loaded,
     committed: CommitReceipt,
     commit_failed: CommitError,
@@ -55,7 +56,7 @@ pub fn step(self: *Thread, input: Input) ![]const Output
 ```
 
 - **Input** 直接按标签分派。model_event 承载[规范化模型流](0002-model.md#流式归一化)。所有异步输入均按[对应 Effect](0006-host.md#宿主如何处理-effect)核对 Ticket 和当前阶段。Input.cancel 指定逻辑取消目标，Effect.cancel 指定要停止的操作 Ticket。
-- **Output** 按数组顺序消费。Event 供观察，无需回执。Effect 仅有 model、tool、hook、load、commit、timer、cancel 七种。事件和动作可以交错，不按类别重排。内核不维护订阅者，也不在 step 内调用宿主。
+- **Output** 按数组顺序消费。Event 供观察，无需回执。Effect 仅有 model、tool、hook、discover、load、commit、timer、cancel 八种。discover 请求[发现指令和技能](0005-context.md#发现协议)，load 读取 Store。事件和动作可以交错，不按类别重排。内核不维护订阅者，也不在 step 内调用宿主。
 - **原子交付**要求内核在返回前准备好整个切片。构造失败时保留上一状态，不消费输入，不交付部分输出。宿主处理完当前序列后才能再次调用 step，即使动作立即完成也要排队回送。异步操作可并发完成。
 
 ### 公开 Event
@@ -91,7 +92,7 @@ pub fn step(self: *Thread, input: Input) ![]const Output
 |---|---|
 | ThreadId | 宿主生成 UUIDv7，内部 u128，跨语言沿用 32 位小写十六进制表示 |
 | EntryId | 内核给每条长期记录分配的 u64。Message 没有独立 ID |
-| CallId | 内核给逻辑模型请求、工具及脚本子调用分配的 u64。Provider 的字符串 ID 只在适配层使用 |
+| CallId | 内核给逻辑模型请求、工具、脚本子调用及独立发现请求分配的 u64。Provider 的字符串 ID 只在适配层使用 |
 | RequestId | 宿主提供的可选字符串幂等键，作用域为当前 Thread |
 | Ticket | { id: CallId, attempt: u32 }，attempt 从 1 开始，重试时递增。前置钩子改参沿用原 Ticket |
 | Position | { revision: u64, segment: u32, offset: u64 }，每次发布递增 revision，包括不追加 Entry 的提交 |
@@ -111,12 +112,12 @@ pub const Receipt = struct {
 };
 
 pub const InputError = struct {
-    kind: enum { invalid_input, input_too_large, request_conflict, cancelling, storage },
+    kind: enum { invalid_input, input_too_large, request_conflict, cancelling, discovery, storage },
     message: []const u8,
 };
 ```
 
-同一实例最多有一个等待受理结果的 prompt。宿主将后续 prompt 排队，提前投递返回 Busy。受理完成后即可继续追加指导，无需等待 Turn 结束。若 step 返回 Busy、解码或分配错误，本次 Input 仍归调用方，不产生受理事件。内核处理 prompt 后，无论立即判定还是等待存储回送，均通过 input_accepted 或 input_rejected 交付一次确定的结果。
+同一实例最多有一个等待受理结果的 prompt。宿主将后续 prompt 排队，提前投递返回 Busy。受理完成后即可继续追加指导，无需等待 Turn 结束。若 step 返回 Busy、解码或分配错误，本次 Input 仍归调用方，不产生受理事件。内核处理 prompt 后，无论立即判定还是等待发现或存储回送，均通过 input_accepted 或 input_rejected 交付一次确定的结果。
 
 | 场景 | 与受理相关的输出顺序 |
 |---|---|
@@ -124,6 +125,7 @@ pub const InputError = struct {
 | 受理追加指导 | committed → input_accepted。仅更新 State 时 committed.entries 为空。稍后指导进入 History 时不再发送 input_accepted |
 | 同一 RequestId 和相同输入 | 按需 load 后仅发送 input_accepted，携带原 Receipt，不再发布 committed、turn_start 或模型请求 |
 | 输入无效、超限、同键异内容或正在取消 Turn 时收到新任务 | input_rejected，kind 分别为 invalid_input、input_too_large、request_conflict 或 cancelling |
+| 首次受理前无法取得必需指令 | input_rejected，kind 为 discovery。标明不可读的来源，不派发模型请求 |
 | 查询回执失败，或明确未发布且停止重试 | input_rejected，kind 为 storage。查询失败只说明本次无法受理，不能推断原请求是否已生效 |
 | 受理提交结果未知 | 等待核实，不提前报告成功或拒绝。确认发布后按原顺序通知一次 |
 
@@ -131,7 +133,7 @@ pub const InputError = struct {
 
 ## 执行快照
 
-State.execution 保存完整恢复入口，可引用已提交的系统声明、临时执行日志的已提交前缀和已发布 Blob。无需读取上一份快照。null 表示空闲。execution.turn 保存当前轮的起始 EntryId。仅在独立压缩尚无活跃 Turn 时可为 null，此时 steering 为空。活跃 Turn 的身份、steering 和剩余预算由 model 与 tools 共享。即使起始消息已被[压缩](0005-context.md#选择压缩范围)，取消、追加指导和结束仍沿用原 turn，无需补入窗口之外的任务原文。steering 按受理顺序保存待注入的完整 user Entry，默认为空。阶段切换、退避和摘要请求沿用该列表。以下是语义字段，不要求在每个调用中重复存储。
+State.execution 保存完整恢复入口，可引用已提交的系统声明、临时执行日志的已提交前缀和已发布 Blob。无需读取上一份快照。null 表示没有已发布的在途执行。首次发现和待确认提交等瞬态工作仍须结合 ThreadStatus 判断。execution.turn 保存当前轮的起始 EntryId。仅在独立压缩尚无活跃 Turn 时可为 null，此时 steering 为空。活跃 Turn 的身份、steering 和剩余预算由 model 与 tools 共享。即使起始消息已被[压缩](0005-context.md#选择压缩范围)，取消、追加指导和结束仍沿用原 turn，无需补入窗口之外的任务原文。steering 按受理顺序保存待注入的完整 user Entry，默认为空。阶段切换、退避和摘要请求沿用该列表。以下是语义字段，不要求在每个调用中重复存储。
 
 | 分支 | 恢复所需信息 |
 |---|---|
@@ -151,11 +153,14 @@ State.execution 保存完整恢复入口，可引用已提交的系统声明、�
 
 ## Turn 如何推进
 
-ThreadStatus 只有 idle、running、waiting。进行中的模型请求、普通工具执行、压缩和退避都属于 running。压缩沿用 model 分支的摘要用途，结束后若有用户任务再继续对话，不启动后台压缩任务。需要等待工具钩子回执、恢复尚未执行的调用所需的绑定或核实存储提交时为 waiting。单凭外部操作结果未知不得进入 waiting。waiting 不冻结整个 Thread，仍可接收匹配的结果。若有不依赖该钩子的并行操作，它们可以结束并保存结果。提交期间遵守上一节的顺序。
+[执行环境绑定](0004-storage.md#执行环境绑定)在一次执行期间固定，model 和 tools 共享。只有在 idle 且没有待确认提交时，宿主才可[替换 env](0006-host.md#替换执行环境)。首次发现期间、等待钩子、退避和独立压缩期间都不得切换。恢复时可以重建同一目标的资源。替换环境不属于 Thread 偏好，也不新增 Input、Effect 或 Entry 类型。
+
+ThreadStatus 只有 idle、running、waiting。进行中的指令发现、模型请求、普通工具执行、压缩和退避都属于 running。压缩沿用 model 分支的摘要用途，结束后若有用户任务再继续对话，不启动后台压缩任务。需要等待工具钩子回执、恢复尚未执行的调用所需的绑定或核实存储提交时为 waiting。单凭外部操作结果未知不得进入 waiting。waiting 不冻结整个 Thread，仍可接收匹配的结果。若有不依赖该钩子的并行操作，它们可以结束并保存结果。提交期间遵守上一节的顺序。
 
 | 当前阶段 | 收到的事实 | 下一步 |
 |---|---|---|
-| 空闲 | 新输入 | 同一次提交保存 user Entry、受理归属和 model 快照 |
+| 空闲 | 新输入 | 先校验输入并核对 RequestId。若需首次发现，发出 Effect.discover 并等待匹配的 Input.discovered。材料就绪后同一次提交保存 user Entry、受理归属和 model 快照 |
+| 工具批次 | 等待写入路径的指令检查 | 保留最终参数，核对发现回执后才可提交执行意图。迟到或失配的回执不能触发写入 |
 | 独立压缩中，无活跃 Turn | 第一条新输入 | 立即提交起始消息和 execution.turn，确认后发 input_accepted、turn_start。继续原摘要，暂不派发对话请求 |
 | 准备 | 指令、预算和必要的压缩就绪 | 将指导和所需的系统基线或差量追加到历史，与新对话请求快照一起提交 |
 | 模型响应中 | 流式增量 | 只展示进度，不能执行参数片段 |
@@ -177,7 +182,7 @@ ThreadStatus 只有 idle、running、waiting。进行中的模型请求、普通
 
 ### 追加指导（Steering）
 
-启动 Turn 的 user Entry 直接进入 History。之后的 prompt 归属当前轮，取消期间拒绝新输入。等待钩子时也可追加指导，普通输入不能代替 hook_resolved 或 transformed。
+启动 Turn 的 user Entry 直接进入 History。之后的 prompt 归属当前轮，取消期间拒绝新输入。活跃轮等待发现或钩子时仍可追加指导。普通输入不能代替 discovered、hook_resolved 或 transformed。
 
 1. **受理**时分配 EntryId，固定 timestamp、turn、可选 requestId 和内容。将完整记录存入 execution.steering，按[存储契约](0004-storage.md#追加指导的持久化)确认后返回 Receipt。此时该记录尚未进入 History，不改变在途请求。
 2. **注入**发生在下一次新对话请求的提交边界。先补齐上一条回复及其工具结果，结果按调用声明顺序排列。再按受理顺序追加指导。同一 Commit 清空已注入的指导、固定新 cutoff 和请求快照，确认后才能派发。原样重试、预算预演和摘要请求均不消费指导。
@@ -197,7 +202,7 @@ CancelTarget.compaction 仅匹配仍在进行的独立压缩，使用 compaction
 
 CancelTarget.turn 按以下规则收尾。
 
-1. 取消必须指向当前轮的起始 EntryId。若该轮仍在等待独立压缩，也停止这次压缩。重复取消不重复派发。接受取消后不再发起模型请求、业务重试或新工具调用。将取消意图、失效的钩子请求与在途调用身份一起提交。确认后通知宿主停止计时器、撤销钩子并取消在途操作。
+1. 取消必须指向当前轮的起始 EntryId。若该轮仍在等待独立压缩，也停止这次压缩。重复取消不重复派发。接受取消后不再发起模型请求、业务重试或新工具调用。将取消意图、失效的钩子请求与在途调用身份一起提交。确认后通知宿主停止计时器、撤销钩子并取消在途操作，包括该轮的发现请求。
 2. 对已记入历史但未派发的调用补齐取消结果。已完成的结果保持原样。取消请求本身不能证明外部操作未生效。
 3. 宿主停止在途工作，按原 Ticket 返回已知结果。能确认取消时记录 cancelled。宿主失去结果来源或恢复时只剩可能已执行的副作用意图，按 [RFC-0004](0004-storage.md#哪些操作可以继续) 记录 interrupted。保留诊断，不将取消意图当作工具已停止的证据。
 4. 可确认无副作用的读取和模型流可在本地关闭尝试并忽略迟到结果。所有调用配对后提交取消终态。取消 Turn 期间拒绝新输入，发出 input_rejected，kind 为 cancelling。旧 Turn 的钩子回执、计时器及流式事件不能推进新 Turn。
@@ -217,6 +222,7 @@ configure 将补丁应用到 [State.config](0004-storage.md#配置快照) 中的
 - 改参沿用同一 Ticket。到达 after 阶段后，迟到的 hook_resolved 不能代替 transformed，子调用回执不能完成父调用。
 - 工具停用与前置钩子交错时，旧回执不能触发已经停用的工具。
 - 输入回执丢失并跨压缩重启，使用相同 RequestId 重发得到原 Receipt，内容变化时报冲突。
+- 首次发现尚未完成时不返回受理成功。重投已受理的相同输入直接复用回执，无需再次发现。
 - 同键异内容和回执查询失败各返回一次 input_rejected。Busy 和未知提交均不提前拒绝。核实已发布后只发一次成功回执。
 - 独立压缩退避期间受理第一条新输入，分块或重试后用首次 CallId 取消压缩。任务继续，迟到的取消不能终止该轮。
 - 结束提交尚未确认时到达新输入，确认后只创建一个新 Turn。重复提交确认不会再次派发模型请求。
