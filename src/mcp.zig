@@ -113,6 +113,9 @@ pub const Client = struct {
             const Outcome = union(enum) { reply: anyerror!tools.ToolResult, deadline: void };
             var buf: [2]Outcome = undefined;
             var select = Io.Select(Outcome).init(io, &buf);
+            // An interrupted stream may still contain a late RPC reply. Retire
+            // the transport only after the in-flight reader has stopped.
+            errdefer s.stop();
             const outcome = blk: {
                 defer select.cancelDiscard();
                 try select.concurrent(.deadline, timeout, .{ io, @as(i64, 30000) });
@@ -124,12 +127,12 @@ pub const Client = struct {
                     error.OutOfMemory => return err,
                     error.McpRpcError => failed(a, invoke, timestamp, .failed, "MCP request failed."),
                     else => blk: {
-                        s.connected = false;
+                        s.stop();
                         break :blk failed(a, invoke, timestamp, .interrupted, "MCP result unavailable. The operation may have completed.");
                     },
                 },
                 .deadline => {
-                    s.connected = false;
+                    s.stop();
                     return failed(a, invoke, timestamp, .interrupted, "MCP call timed out. The operation may have completed.");
                 },
             }

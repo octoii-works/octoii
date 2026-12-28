@@ -50,7 +50,13 @@ zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
 
 File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
 
-The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/model [provider/model]`, `/mcp`, `/reload`, `/unprocessed`, `/help` and `/exit`. Model overrides are local to the running CLI. The [synchronous driver](src/native/driver.zig) consumes queued tool calls serially and waits for the current task before reading another line. Interactive steering, keyboard cancellation, persistent model preferences and login commands remain open.
+The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/model [provider/model]`, `/mcp`, `/reload`, `/unprocessed`, `/help` and `/exit`. Model overrides are local to the running CLI. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
+
+Press Enter during a model request, retry delay or tool call to add guidance. The [native driver](src/native/driver.zig) confirms acceptance after the storage commit. The current request stays frozen and the next model step receives the guidance. During standalone compaction, the first submission starts a turn that waits for the summary. Further submissions steer that turn. Use `/compact` while busy to request compaction at a step boundary.
+
+Esc cancels the current turn or standalone compaction. Ctrl+C clears a draft first. Ctrl+D on empty input cancels active work and exits. Cancellation cannot undo external changes. Use `/unprocessed` to see the IDs of unused guidance in the current window. Interrupting an MCP call retires its connection. Use `/reload` to reconnect.
+
+The driver processes tool calls serially. Interactive mode uses worker tasks for model requests, retry delays and tools. Only the foreground driver advances the Thread. Persistent model preferences, changing models during a turn and login commands remain open.
 
 ### MCP tools
 

@@ -60,7 +60,9 @@ Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Nativ
 
 Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、临时模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
 
-[MCP Client](../src/mcp.zig) 支持用户级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。当前按两秒启动窗口接入就绪服务。尚未支持项目 MCP 声明、后台重连、动态列表通知、OAuth、资源与 Elicitation。默认驱动同步处理任务和子调用，运行中追加指导与取消快捷键、持久化模型偏好、登录命令和终端编辑体验仍待完善。上表勾选仅表示首要场景通过。
+[MCP Client](../src/mcp.zig) 支持用户级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。当前按两秒启动窗口接入就绪服务。尚未支持项目 MCP 声明、后台重连、动态列表通知、OAuth、资源与 Elicitation。
+
+[终端编辑器](../src/host/terminal.zig) 支持 UTF-8 编辑、历史、命令补全、粘贴隔离与草稿保留。模型请求、重试等待和工具执行期间可追加指导或取消，独立压缩中可受理下一轮任务。仅前台驱动推进 Thread，持久化确认后才反馈受理。工具仍按队列串行执行。取消 MCP 调用后需用 /reload 重连。DeepSeek 实测已验证运行中追加指导和取消请求。离线伪终端覆盖压缩、重试、Shell、Code Mode 子调用、MCP 取消及恢复。运行中切换模型、持久化模型偏好、登录命令和工具详情仍待完善。上表勾选仅表示首要场景通过。
 
 ## 目标架构与实施差距
 

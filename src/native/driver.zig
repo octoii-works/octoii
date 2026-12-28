@@ -1,4 +1,4 @@
-//! Synchronous reference driver. Every effect is consumed before the next step.
+//! Only the foreground driver steps the Thread. Workers own their inputs.
 //! Child invocations are copied and queued so revocation can stop unstarted work.
 const std = @import("std");
 const kernel = @import("../thread.zig");
@@ -60,7 +60,92 @@ pub const External = struct {
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
 };
 
+pub const Control = union(enum) { prompt: Text, cancel, compact };
+
+/// Wait for a command or completion. Submitted text is borrowed until the next wait.
+pub const Controls = struct {
+    context: *anyopaque,
+    wait: *const fn (*anyopaque, *const Io.Event) anyerror!?Control,
+    notice: *const fn (*anyopaque, Text) anyerror!void,
+};
+
+const Request = @import("../model/stream.zig").Request;
+const Env = @import("../env.zig").ExecutionEnv;
+
+// A steering commit may invalidate any slice in the outstanding request.
+// Copy the typed request directly, including opaque provider JSON.
+fn snapshot(a: A, value: anytype) !@TypeOf(value) {
+    const T = @TypeOf(value);
+    if (T == Text) return a.dupe(u8, value);
+    if (T == std.json.Value) return tools.cloneJson(a, value);
+    switch (@typeInfo(T)) {
+        .pointer => |ptr| {
+            const items = try a.alloc(ptr.child, value.len);
+            for (items, value) |*dest, item| dest.* = try snapshot(a, item);
+            return items;
+        },
+        .@"struct" => |info| {
+            var copy: T = undefined;
+            inline for (info.field_names) |name| @field(copy, name) = try snapshot(a, @field(value, name));
+            return copy;
+        },
+        .@"union" => switch (value) {
+            inline else => |v, tag| return @unionInit(T, @tagName(tag), try snapshot(a, v)),
+        },
+        .optional => return if (value) |v| try snapshot(a, v) else null,
+        .bool, .int, .float, .@"enum" => return value,
+        else => @compileError("Unsupported request field: " ++ @typeName(T)),
+    }
+}
+
+const Task = union(enum) {
+    model: Request,
+    timer: @FieldType(@import("../effect.zig").Effect, "timer"),
+    tool: struct { call: tools.Invocation, env: ?Env, builtin: bool },
+
+    fn run(task: Task, driver: *Driver, a: A, done: *Io.Event) anyerror!Input {
+        const io = driver.io;
+        defer done.set(io);
+        switch (task) {
+            .model => |req| {
+                const reply = try driver.generate(a, req);
+                return .{ .model_event = .{ .timestamp = now(io), .ticket = req.ticket, .data = .{ .finished = reply } } };
+            },
+            .timer => |timer| {
+                const remaining = timer.due_ms -| now(io);
+                if (remaining > 0) try io.sleep(.fromMilliseconds(@intCast(remaining)), .awake);
+                return .{ .wake = .{ .timestamp = @max(timer.due_ms, now(io)), .ticket = timer.ticket } };
+            },
+            .tool => |t| {
+                var result = if (t.builtin)
+                    try tools.execute(t.env orelse return error.MissingEnvironment, io, a, t.call, now(io))
+                else if (driver.external) |ext|
+                    try ext.call(ext.context, io, a, t.call, now(io))
+                else
+                    return error.Unavailable;
+                result.timestamp = now(io);
+                return .{ .tool_result = result };
+            },
+        }
+    }
+};
+
+fn revoke(jobs: *std.ArrayList(Job), ticket: ids.Ticket) void {
+    for (jobs.items, 0..) |*job, i| switch (job.action) {
+        .tool => |t| if (std.meta.eql(ticket, t.ticket)) {
+            job.cancelled = true;
+            return;
+        },
+        .discover => |q| if (std.meta.eql(ticket, q.ticket)) {
+            job.arena.deinit();
+            _ = jobs.orderedRemove(i);
+            return;
+        },
+    };
+}
+
 pub const Driver = struct {
+    controls: ?Controls = null,
     gpa: A,
     io: Io,
     model: provider.Provider,
@@ -97,35 +182,97 @@ pub const Driver = struct {
         } };
     }
 
-    fn steer(self: *Driver, th: *kernel.Thread, p: kernel.Prompt) !void {
+    // Resolve only storage effects here. The caller consumes the resulting
+    // events and any dependent effects exactly once.
+    fn control(self: *Driver, th: *kernel.Thread, input: Input) ![]const Output {
         var arena = Arena.init(self.gpa);
         defer arena.deinit();
-        var out = try th.step(.{ .prompt = p });
+        var out = try th.step(input);
         while (out.len == 1 and out[0] == .effect) {
             const e = out[0].effect;
-            if (e != .load and e != .commit) return error.UnexpectedEffect;
+            if (e != .load and e != .commit) break;
             out = try th.step(try self.storageInput(arena.allocator(), e));
         }
-        for (out) |item| if (item == .event and item.event == .input_accepted) return;
-        return error.InputRejected;
+        return out;
     }
 
-    fn execute(self: *Driver, th: *kernel.Thread, a: A, job: Job) !Input {
-        const env = th.env;
-        if (job.action == .discover) return .{ .discovered = try discovery.discover(env orelse return error.MissingEnvironment, self.io, a, job.action.discover, now(self.io)) };
-        const call = job.action.tool;
-        if (job.cancelled) return .{ .tool_result = .{ .ticket = call.ticket, .status = .cancelled, .timestamp = now(self.io), .output = &.{} } };
-        var result = if (th.catalog.find(call.name) != null)
-            try tools.execute(env orelse return error.MissingEnvironment, self.io, a, call, now(self.io))
-        else if (self.external) |ext|
-            try ext.call(ext.context, self.io, a, call, now(self.io))
-        else
-            return error.Unavailable;
-        if (result.image_bytes) |bytes| {
-            if (self.disk) |d| try d.saveImage(a, bytes);
+    fn submit(self: *Driver, th: *kernel.Thread, input: Input) !void {
+        const out = try self.control(th, input);
+        var accepted = input == .compact;
+        for (out) |item| {
+            if (item != .event) return error.UnexpectedEffect;
+            if (self.observer) |obs| try obs.event(obs.context, item.event);
+            if (item.event == .input_accepted) accepted = true;
         }
-        result.timestamp = now(self.io);
-        return .{ .tool_result = result };
+        if (!accepted) return error.InputRejected;
+    }
+
+    fn perform(self: *Driver, th: *kernel.Thread, a: A, task: Task, jobs: *std.ArrayList(Job)) ![]const Output {
+        var done: Io.Event = .unset;
+        const input = if (self.controls) |ui| blk: {
+            var future = try self.io.concurrent(Task.run, .{ task, self, a, &done });
+            defer _ = future.cancel(self.io) catch {};
+            while (!done.isSet()) {
+                const action = try ui.wait(ui.context, &done) orelse break;
+                const ts = now(self.io);
+                switch (action) {
+                    .prompt => |text| {
+                        const steering = th.currentTurn() != null;
+                        self.submit(th, .{ .prompt = .{ .timestamp = ts, .content = &.{.{ .text = .{ .text = text } }} } }) catch |err| switch (err) {
+                            error.InputRejected => {
+                                try ui.notice(ui.context, "Input rejected.");
+                                continue;
+                            },
+                            else => return err,
+                        };
+                        try ui.notice(ui.context, if (steering) "Guidance accepted." else "Task accepted.");
+                    },
+                    .compact => {
+                        if (th.summary != null) {
+                            try ui.notice(ui.context, "Already summarizing history.");
+                            continue;
+                        }
+                        try self.submit(th, .{ .compact = .{ .timestamp = ts, .keep_recent_tokens = th.limits.keep_recent_tokens } });
+                        try ui.notice(ui.context, "Compaction requested.");
+                    },
+                    .cancel => {
+                        const out = try self.control(th, if (th.currentTurn()) |turn|
+                            .{ .cancel = .{ .turn = turn, .timestamp = ts } }
+                        else if (th.summary) |job|
+                            .{ .cancel_compaction = .{ .id = job.first_id orelse job.ticket.id, .timestamp = ts } }
+                        else
+                            continue);
+                        if (out.len == 0) continue;
+                        if (task != .tool) return out;
+                        // A running tool still owes a result after cancellation.
+                        // Stop queued siblings before delivering that result.
+                        var revoked = false;
+                        for (out) |item| switch (item) {
+                            .event => |ev| if (self.observer) |obs| try obs.event(obs.context, ev),
+                            .effect => |e| {
+                                if (e != .cancel) return error.UnexpectedEffect;
+                                if (std.meta.eql(e.cancel, task.tool.call.ticket)) revoked = true else revoke(jobs, e.cancel);
+                            },
+                        };
+                        if (!revoked) return error.MissingAction;
+                        break :blk future.cancel(self.io) catch |err| switch (err) {
+                            error.Canceled => Input{ .tool_result = .{ .ticket = task.tool.call.ticket, .timestamp = now(self.io), .status = .interrupted, .output = &.{} } },
+                            else => return err,
+                        };
+                    },
+                }
+            }
+            break :blk try future.await(self.io);
+        } else try task.run(self, a, &done);
+        if (input == .model_event) {
+            self.last_failure = if (input.model_event.data.finished.failure) |failure| .{ .kind = failure.kind, .message = @tagName(failure.kind), .status = failure.status } else null;
+        }
+        if (input == .tool_result) {
+            if (input.tool_result.image_bytes) |bytes| {
+                if (self.disk) |d| try d.saveImage(a, bytes);
+            }
+        }
+        return th.step(input);
     }
 
     pub fn drive(self: *Driver, th: *kernel.Thread, initial: []const Output, additional: ?kernel.Prompt) !void {
@@ -137,13 +284,14 @@ pub const Driver = struct {
         try jobs.ensureTotalCapacity(self.gpa, 16);
         var out = initial;
         var extra = additional;
-        var compact_failure = false;
+        var compact_failure: ?anyerror = null;
         self.last_failure = null;
         while (true) {
             var scratch = Arena.init(self.gpa);
             defer scratch.deinit();
             const a = scratch.allocator();
             var next: ?Input = null;
+            var task: ?Task = null;
             for (out) |item| switch (item) {
                 .event => |ev| {
                     if (self.observer) |obs| try obs.event(obs.context, ev);
@@ -153,7 +301,11 @@ pub const Driver = struct {
                             .input_too_large => error.InputTooLarge,
                             else => error.InputRejected,
                         },
-                        .compaction_end => |status| compact_failure = status != .completed,
+                        .compaction_end => |status| compact_failure = switch (status) {
+                            .completed => null,
+                            .cancelled => error.CompactionCancelled,
+                            .failed => error.CompactionFailed,
+                        },
                         .turn_end => |end| switch (end.status) {
                             .completed => {},
                             .cancelled => return error.TurnCancelled,
@@ -171,51 +323,40 @@ pub const Driver = struct {
                         if (jobs.items.len >= 16) return error.QueueFull;
                         jobs.appendAssumeCapacity(try Job.init(self.gpa, e));
                     },
-                    .cancel => |ticket| {
-                        var i: usize = 0;
-                        while (i < jobs.items.len) : (i += 1) {
-                            const job = &jobs.items[i];
-                            switch (job.action) {
-                                .tool => |t| if (std.meta.eql(ticket, t.ticket)) {
-                                    job.cancelled = true;
-                                },
-                                .discover => |q| if (std.meta.eql(ticket, q.ticket)) {
-                                    job.arena.deinit();
-                                    _ = jobs.orderedRemove(i);
-                                    break;
-                                },
-                            }
-                        }
-                    },
-                    .model => |req| {
-                        if (next != null) return error.UnexpectedEffect;
-                        const reply = try self.generate(a, req);
-                        self.last_failure = if (reply.failure) |failure| .{ .kind = failure.kind, .message = @tagName(failure.kind), .status = failure.status } else null;
-                        next = .{ .model_event = .{ .timestamp = now(self.io), .ticket = req.ticket, .data = .{ .finished = reply } } };
-                    },
-                    .timer => |timer| {
-                        if (next != null) return error.UnexpectedEffect;
-                        const remaining = timer.due_ms -| now(self.io);
-                        if (remaining > 0) try self.io.sleep(.fromMilliseconds(@intCast(remaining)), .awake);
-                        next = .{ .wake = .{ .timestamp = @max(timer.due_ms, now(self.io)), .ticket = timer.ticket } };
+                    .cancel => |ticket| revoke(&jobs, ticket),
+                    .model, .timer => {
+                        if (next != null or task != null) return error.UnexpectedEffect;
+                        task = if (e == .timer) .{ .timer = e.timer } else .{ .model = if (self.controls != null or extra != null) try snapshot(a, e.model) else e.model };
                     },
                     .hook => return error.HookUnsupported,
                 },
             };
             if (th.pending == null and th.currentTurn() != null and extra != null) {
-                try self.steer(th, extra.?);
+                try self.submit(th, .{ .prompt = extra.? });
                 extra = null;
             }
-            if (next) |input| out = try th.step(input) else if (jobs.items.len > 0) {
+            if (next) |input| out = try th.step(input) else if (task) |work| out = try self.perform(th, a, work, &jobs) else if (jobs.items.len > 0) {
                 var job = jobs.orderedRemove(0);
                 defer job.arena.deinit();
-                out = try th.step(try self.execute(th, a, job));
+                switch (job.action) {
+                    .discover => |q| out = try th.step(.{ .discovered = try discovery.discover(th.env orelse return error.MissingEnvironment, self.io, a, q, now(self.io)) }),
+                    .tool => |call| {
+                        if (job.cancelled) {
+                            out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .cancelled, .timestamp = now(self.io), .output = &.{} } });
+                        } else {
+                            const env = if (th.env) |env| if (self.controls != null) try env.clone(a) else env else null;
+                            out = try self.perform(th, a, .{ .tool = .{ .call = call, .env = env, .builtin = th.catalog.find(call.name) != null } }, &jobs);
+                        }
+                    },
+                }
             } else if (extra) |p| {
                 extra = null;
                 out = try th.step(.{ .prompt = p });
             } else {
                 if (th.status() != .idle) return error.MissingAction;
-                if (compact_failure and th.history().len > 0 and th.history()[th.history().len - 1].data == .usage) return error.CompactionFailed;
+                if (compact_failure) |failure| {
+                    if (th.history().len > 0 and th.history()[th.history().len - 1].data == .usage) return failure;
+                }
                 return;
             }
         }

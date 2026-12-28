@@ -10,6 +10,8 @@ import subprocess
 import sys
 import tempfile
 import threading
+import termios
+import time
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/octoii").resolve()
 requests = []
@@ -40,10 +42,22 @@ def mcp_reply(request):
 
 if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
     for line in sys.stdin:
-        packet = mcp_reply(json.loads(line))
+        body = json.loads(line)
+        if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 99:
+            Path("mcp-running").touch()
+            time.sleep(30)
+        packet = mcp_reply(body)
         if packet:
             print(json.dumps(packet), flush=True)
     sys.exit(0)
+
+
+class Paused:
+    def __init__(self, answer):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        self.answer = answer
+        answers.append(self)
 
 
 class Provider(http.server.BaseHTTPRequestHandler):
@@ -73,14 +87,26 @@ class Provider(http.server.BaseHTTPRequestHandler):
         assert request["store"] is False
         requests.append(request)
         item = answers.pop(0)
+        if isinstance(item, Paused):
+            item.started.set()
+            assert item.release.wait(20)
+            item = item.answer
+        if item == 429:
+            self.send_response(429)
+            self.send_header("Retry-After", "10")
+            self.end_headers()
+            return
         if isinstance(item, str):
             item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": item}]}
         data = json.dumps({"status": "completed", "output": [item]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # An interrupted client may have already closed the socket.
 
 
 def call(name, **args):
@@ -144,7 +170,190 @@ def interactive():
             process.wait()
 
 
-with tempfile.TemporaryDirectory() as root, http.server.HTTPServer(("127.0.0.1", 0), Provider) as server:
+def crash_after_ack():
+    """Restart from an accepted prompt while its original model request is pending."""
+    master, slave = pty.openpty()
+    held = Paused(call("write", path="late", content="stale"))
+    process = subprocess.Popen([binary, "initial request"], env=env, cwd=workspace,
+                               stdin=slave, stdout=slave, stderr=slave)
+    try:
+        assert held.started.wait(5)
+        os.write(master, b"survive restart\n")
+        output = b""
+        while b"Guidance accepted." not in output:
+            assert select.select([master], [], [], 5)[0], output
+            output += os.read(master, 32768)
+        process.kill()
+        process.wait()
+        held.release.set()
+        before = len(requests)
+        answers.extend(["first response", "continued"])
+        assert run("-p", "-c") == "continued\n"
+        assert len(requests) == before + 2
+        assert requests[-2]["input"] == requests[-3]["input"]
+        assert str(requests[-1]["input"]).count("survive restart") == 1
+        assert not (workspace / "late").exists()
+    finally:
+        held.release.set()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(slave)
+        os.close(master)
+
+
+def live_input():
+    master, slave = pty.openpty()
+    saved = termios.tcgetattr(slave)
+    process = subprocess.Popen([binary, "--shell"], env=env, cwd=workspace,
+                               stdin=slave, stdout=slave, stderr=slave)
+    pending = bytearray()
+
+    def until(marker=b"> ", timeout=8):
+        deadline = time.monotonic() + timeout
+        while marker not in pending:
+            wait = max(0, deadline - time.monotonic())
+            assert select.select([master], [], [], wait)[0], (marker, process.poll(), pending)
+            pending.extend(os.read(master, 32768))
+        end = pending.index(marker) + len(marker)
+        result = bytes(pending[:end])
+        del pending[:end]
+        return result
+
+    def send(data):
+        os.write(master, data)
+
+    try:
+        assert b"Octoii" in until()
+        send(b"/con\t\n")
+        thread = re.search(rb"[0-9a-f]{32}", until()).group().decode()
+        folder = settings / "threads" / thread
+        held = Paused("first draft")
+        answers.append("guided answer")
+        send(b"start\n")
+        assert held.started.wait(5)
+        send(b"/new\n")
+        until(b"Busy.")
+        send(b"extra guidance\n")
+        until(b"Guidance accepted.")
+        assert "extra guidance" in (folder / "state.json").read_text()
+        assert "extra guidance" not in str(requests[-1]["input"])
+        held.release.set()
+        assert b"guided answer" in until()
+        assert str(requests[-1]["input"]).count("extra guidance") == 1
+
+        held = Paused("stale summary")
+        send(b"/compact\n")
+        assert held.started.wait(5)
+        send(b"\x1b")
+        assert b"Compaction cancelled" in until()
+        held.release.set()
+
+        held = Paused("summary")
+        answers.append("accepted during compaction")
+        send(b"/compact\n")
+        assert held.started.wait(5)
+        send(b"new task\n")
+        until(b"Task accepted.")
+        send(b"more detail\n")
+        until(b"Guidance accepted.")
+        held.release.set()
+        assert b"accepted during compaction" in until()
+        assert "new task" in str(requests[-1]["input"])
+        assert "more detail" in str(requests[-1]["input"])
+
+        held = Paused(call("write", path="late", content="stale"))
+        send(b"cancel model\n")
+        assert held.started.wait(5)
+        send(b"discard me\x03keep this\n")
+        until(b"Guidance accepted.")
+        assert "discard me" not in (folder / "state.json").read_text()
+        send(b"\x03")
+        assert b"Turn cancelled" in until()
+        held.release.set()
+        send(b"/unprocessed\n")
+        assert b"Entry " in until()
+
+        answers.append(429)
+        send(b"retry\n")
+        until(b"Retrying model")
+        send(b"\x1b")
+        assert b"Turn cancelled" in until()
+
+        answers.append(call("shell", command="touch running; sleep 30; touch late"))
+        send(b"run shell\n")
+        until(b"Running tool")
+        for _ in range(200):
+            if (workspace / "running").exists():
+                break
+            time.sleep(0.01)
+        assert (workspace / "running").exists()
+        send(b"\x1b")
+        assert b"Turn cancelled" in until()
+        assert not (workspace / "late").exists()
+        answers.append(call("execute", code="await tools.shell({command:'touch nested; sleep 30'});"
+                            "await tools.write({path:'late',content:'unexpected'})"))
+        send(b"nested shell\n")
+        until(b"Running tool")
+        for _ in range(200):
+            if (workspace / "nested").exists():
+                break
+            time.sleep(0.01)
+        assert (workspace / "nested").exists()
+        send(b"\x03")
+        assert b"Turn cancelled" in until()
+        assert not (workspace / "late").exists()
+
+        held = Paused("draft preserved")
+        send(b"partial paste\n")
+        assert held.started.wait(5)
+        send(b"\x1b[200~/exit\nline")
+        held.release.set()
+        assert b"draft preserved" in until()
+        answers.append("literal")
+        send(b"\x1b[201~\x1b[13;2uend\n")
+        assert b"literal" in until()
+        assert "/exit\nline\nend" == requests[-1]["input"][-1]["content"]
+        assert "keep this" not in str(requests[-1]["input"])
+        answers.append("history")
+        send(b"\x1b[A\n")
+        assert b"history" in until()
+        answers.append(call("execute", code="return await tools.stdio['issue.get']({id:99})"))
+        send(b"cancel MCP\n")
+        until(b"Running tool")
+        for _ in range(200):
+            if (workspace / "mcp-running").exists():
+                break
+            time.sleep(0.01)
+        assert (workspace / "mcp-running").exists()
+        send(b"\x1b")
+        assert b"Turn cancelled" in until()
+        send(b"/mcp\n")
+        assert b"stdio  disconnected" in until()
+        send(b"\x04")
+        assert process.wait(timeout=5) == 0
+        restored = termios.tcgetattr(slave)
+        # Darwin sets PENDIN itself when switching back to canonical input.
+        if sys.platform == "darwin":
+            for attrs in (saved, restored):
+                attrs[3] &= ~termios.PENDIN
+        assert restored == saved, (saved, restored)
+        before = len(requests)
+        answers.append("resumed")
+        assert run("--shell", "-p", "-r", thread, "resume after cancel") == "resumed\n"
+        assert len(requests) == before + 1
+        assert not (workspace / "late").exists()
+    finally:
+        if "held" in locals():
+            held.release.set()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(slave)
+        os.close(master)
+
+
+with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     home = Path(root) / "home"
     workspace = Path(root) / "project"
@@ -186,10 +395,12 @@ with tempfile.TemporaryDirectory() as root, http.server.HTTPServer(("127.0.0.1",
     assert "fixture" in str(requests[-1]["input"][-1])
     assert "shell" in {t["name"] for t in requests[-1]["tools"]}
     interactive()
+    crash_after_ack()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
         "stdio": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]},
         "remote": {"url": f"http://127.0.0.1:{server.server_port}/mcp"},
     }}))
+    live_input()
     for name in ["stdio", "remote"]:
         answers.extend([call("execute", code=f"return await tools.{name}['issue.get']({{id:17}})"), "received"])
         assert run("-p", "get issue") == "received\n"
@@ -198,4 +409,4 @@ with tempfile.TemporaryDirectory() as root, http.server.HTTPServer(("127.0.0.1",
         assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}, requests[-1]["input"][-1]
     assert not answers
     server.shutdown()
-    print("CLI PASS: interactive PTY, input boundaries, edit, JSONL, resume, Code Mode, opt-in shell, stdio and HTTP MCP")
+    print("CLI PASS: interactive PTY, steering, cancellation, input boundaries, edit, JSONL, resume, Code Mode, opt-in shell, stdio and HTTP MCP")

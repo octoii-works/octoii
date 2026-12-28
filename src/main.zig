@@ -2,6 +2,7 @@
 const std = @import("std");
 const oct = @import("octoii");
 const cli = @import("host/cli.zig");
+const terminal = @import("host/terminal.zig");
 const cfg = oct.native_config;
 const now = oct.native_driver.now;
 const Io = std.Io;
@@ -54,8 +55,10 @@ fn choose(init: std.process.Init, threads: Dir, cwd: Text, reader: *Io.Reader, p
     if (!pick) return ids.items[0].id;
     var buf: [128]u8 = undefined;
     for (ids.items, 1..) |item, i| try cli.write(init.io, try std.fmt.bufPrint(&buf, "{d}. {s}\n", .{ i, &item.id.hex() }));
-    try cli.write(init.io, "Thread number: ");
-    const index = try std.fmt.parseInt(usize, (try reader.takeDelimiter('\n')) orelse return error.NoSelection, 10);
+    var picker: terminal.Editor = .{ .io = init.io, .gpa = init.gpa, .reader = reader };
+    defer picker.deinit();
+    const selection = (try picker.readLine("Thread number: ")) orelse return error.NoSelection;
+    const index = try std.fmt.parseInt(usize, selection.text, 10);
     if (index == 0 or index > ids.items.len) return error.NoSelection;
     return ids.items[index - 1].id;
 }
@@ -71,6 +74,7 @@ const App = struct {
     fs: *oct.NativeFS,
     reporter: *cli.Reporter,
     options: cli.Options,
+    editor: ?*terminal.Editor,
 };
 
 const Session = struct {
@@ -155,7 +159,7 @@ const Session = struct {
             .external_tools = visible.items,
             .disabled_tools = if (choice.def.tools) config.disabled else &.{ "read", "write", "edit", "grep", "glob", "shell", "execute" },
         });
-        self.driver = .{ .external = .{ .context = &self.mcp, .call = oct.McpClient.call }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .model = self.adapter.interface(), .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = &self.mcp, .call = oct.McpClient.call }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .model = self.adapter.interface(), .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
         app.reporter.thread = id;
     }
 
@@ -178,6 +182,11 @@ const Session = struct {
         defer _ = self.images.reset(.free_all);
         const initial = if (restore) try self.thread.restore(now(self.app.init.io)) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
         self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
+            if (self.app.editor != null and self.thread.status() == .idle and err == error.TurnCancelled) {
+                try cli.write(self.app.init.io, "Turn cancelled.\n");
+                if (report.unprocessed_count != 0) try cli.write(self.app.init.io, "Unused guidance is listed in /unprocessed.\n");
+                return;
+            }
             if (err == error.TurnFailed) if (self.driver.last_failure) |failure| return switch (failure.kind) {
                 .quota => error.QuotaExceeded,
                 .authentication => error.AuthenticationFailed,
@@ -287,7 +296,11 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
     var fs: oct.NativeFS = .{};
-    var app = App{ .init = init, .cwd = cwd, .home = home, .root = try rootPath(io, cwd, home, a), .user = user, .threads = threads, .fs = &fs, .reporter = report, .client = &client, .options = opts };
+    var editor: terminal.Editor = .{ .io = io, .gpa = init.gpa, .reader = &input.interface };
+    defer editor.deinit();
+    const raw = if (!opts.print) try terminal.Raw.start(io) else null;
+    defer if (raw) |mode| mode.stop(io);
+    var app = App{ .editor = if (opts.print) null else &editor, .init = init, .cwd = cwd, .home = home, .root = try rootPath(io, cwd, home, a), .user = user, .threads = threads, .fs = &fs, .reporter = report, .client = &client, .options = opts };
     const id = opts.id orelse if (resume_existing) try choose(init, threads, cwd, &input.interface, opts.pick) else newId(io);
     var session = try init.gpa.create(Session);
     {
@@ -305,12 +318,19 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     if (opts.print) return;
     try cli.write(io, "Octoii   /help for commands\n");
     while (true) {
-        try cli.write(io, "> ");
-        const line = std.mem.trim(u8, (try input.interface.takeDelimiter('\n')) orelse break, " \t\r");
+        const entry = (try editor.readLine("> ")) orelse break;
+        const line = std.mem.trim(u8, entry.text, " \t\r");
         if (line.len == 0) continue;
+        if (entry.pasted or line[0] != '/') {
+            session.run(false, .{ .timestamp = now(io), .content = &.{.{ .text = .{ .text = line } }} }) catch |err| {
+                if (session.thread.status() != .idle) return err;
+                _ = try report.fail(err);
+            };
+            continue;
+        }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model]  /mcp  /reload  /unprocessed  /exit\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model]  /mcp  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -352,8 +372,19 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 },
                 else => return err,
             };
-            try session.driver.drive(&session.thread, out, null);
-            try cli.write(io, "History summarized.\n");
+            report.turn = null;
+            report.unprocessed_count = 0;
+            defer _ = session.images.reset(.free_all);
+            session.driver.drive(&session.thread, out, null) catch |err| {
+                if (session.thread.status() != .idle) return err;
+                switch (err) {
+                    error.CompactionCancelled => try cli.write(io, "Compaction cancelled.\n"),
+                    error.TurnCancelled => try cli.write(io, "Turn cancelled.\n"),
+                    else => _ = try report.fail(err),
+                }
+                continue;
+            };
+            if (report.turn != null) try report.answer(&session.thread) else try cli.write(io, "History summarized.\n");
             continue;
         }
         if (eq(u8, line, "/context")) {
@@ -362,11 +393,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             try cli.write(io, try cli.safe(temp, try std.fmt.bufPrint(&buf, "{s}  {s}/{s}  {d} messages  {d} token window  {?d} reported tokens\n", .{ &th.id.hex(), th.model.provider, th.model.id, th.context.items.len, th.limits.context_window.?, th.usage.total })));
             continue;
         }
-        if (line[0] == '/') {
-            try cli.write(io, "Unknown command. Use /help.\n");
-            continue;
-        }
-        try session.run(false, .{ .timestamp = now(io), .content = &.{.{ .text = .{ .text = line } }} });
+        try cli.write(io, "Unknown command. Use /help.\n");
     }
 }
 
@@ -389,4 +416,5 @@ pub fn main(init: std.process.Init) !u8 {
 
 test {
     _ = cli;
+    _ = terminal;
 }
