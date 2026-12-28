@@ -10,19 +10,21 @@ const Event = @import("../event.zig").Event;
 const Change = @import("commit.zig").Change;
 const Allocator = std.mem.Allocator;
 const Frame = tools.Frame;
+const scripts = @import("script.zig");
 const Result = msg.ToolResultMessage;
 
 pub const Action = union(enum) {
     start: storage.Entry,
-    before: tools.HookAction,
+    run_script,
+    before: tools.HookResolution,
     result: tools.ToolResult,
-    discovered: @FieldType(@import("../env/discovery.zig").Discovery, "result"),
-    after: tools.ToolResultPatch,
+    discovered: @import("../env/discovery.zig").Discovery,
+    after: tools.Transformed,
     cancel,
     recover: bool,
 };
 
-fn diagnostic(a: Allocator, f: Frame, status: tools.ToolStatus, code: []const u8, text: []const u8) !Result {
+pub fn diagnostic(a: Allocator, f: Frame, status: tools.ToolStatus, code: []const u8, text: []const u8) !Result {
     const message = if (text.len <= 4096 and std.unicode.utf8ValidateSlice(text)) try a.dupe(u8, text) else code;
     return .{ .call_id = f.ticket.id, .name = f.name, .status = status, .content = &.{}, .diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .@"error", .code = code, .message = message }}) };
 }
@@ -34,7 +36,13 @@ fn owned(a: Allocator, result: Result) !Result {
     return (try wire.tagged(msg.Message, a, json, "role")).tool_result;
 }
 
-fn valid(a: Allocator, f: Frame) !bool {
+pub fn valid(a: Allocator, f: Frame) !bool {
+    if (f.arguments != .object) return false;
+    if (std.mem.eql(u8, f.name, "execute")) {
+        const args = wire.read(@import("../codemode/catalog.zig").Execute, a, f.arguments) catch return false;
+        return args.code.len <= 65536;
+    }
+    if (std.mem.findScalar(u8, f.name, '.') != null) return true;
     _ = tools.decode(a, f.name, f.arguments) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
@@ -52,7 +60,7 @@ pub fn assistant(items: []const msg.Message) ![]const msg.AssistantContent {
     return error.Corrupt;
 }
 
-fn checkPath(f: *Frame, seq: *ids.IdSequence) !void {
+pub fn checkPath(f: *Frame, seq: *ids.IdSequence) !void {
     if (f.stage == .running and (std.mem.eql(u8, f.name, "write") or std.mem.eql(u8, f.name, "edit"))) f.stage = .checking;
     if (f.stage == .checking or f.stage == .reading) f.discovery = .{ .id = try seq.take(ids.CallId) };
 }
@@ -69,6 +77,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     var final: ?Result = null;
     var cancel = false;
     const lost = action == .recover and !action.recover;
+    var store: ?[]const u8 = null;
     var cursor: usize = 0;
     if (action == .start) {
         if (active.ticket.attempt > 1) try notices.append(a, .{ .retry_end = active.ticket });
@@ -84,88 +93,23 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         }
         if (cursor == blocks.len) return error.Corrupt;
         cursor += 1;
-        cancel = f.cancelling;
-        switch (action) {
-            .start => unreachable,
-            .before => |decision| switch (decision) {
-                .proceed => |replacement| {
-                    if (replacement) |value| {
-                        f.arguments = tools.cloneJson(a, value) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            else => .null,
-                        };
-                    }
-                    if (try valid(a, f)) f.stage = .running else final = try diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
-                },
-                .skip => |reason| final = try diagnostic(a, f, .failed, "skipped", reason),
-                .failed => |reason| final = try diagnostic(a, f, .failed, "hook_failed", reason),
-            },
-            .discovered => |result| {
-                f.discovery = null;
-                const update = if (result == .found) @import("../context.zig").merge(a, th.system.instructions, system.instructions, result.found.instructions) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => null,
-                } else null;
-                if (update) |value| system.instructions = value.content;
-                if (f.stage == .reading) {
-                    if (update == null) {
-                        var diagnostics: std.ArrayList(msg.Diagnostic) = .empty;
-                        try diagnostics.appendSlice(a, f.result.?.diagnostics);
-                        try diagnostics.append(a, .{ .severity = .warn, .code = "discovery_failed", .message = "Could not load scoped instructions." });
-                        f.result.?.diagnostics = diagnostics.items;
-                    }
-                    if (th.hooks.after_tool_call) f.stage = .after else final = f.result.?;
-                } else if (update == null) {
-                    final = try diagnostic(a, f, .failed, "discovery_failed", "Not executed. Could not check scoped instructions.");
-                } else if (update.?.unseen) |path| {
-                    final = try diagnostic(a, f, .failed, "instructions_changed", try std.fmt.allocPrint(a, "Not executed. Review new instructions in {s} before retrying.", .{path}));
-                } else f.stage = .running;
-            },
-            .result => |r| {
-                const result = owned(a, .{ .call_id = f.ticket.id, .name = f.name, .content = r.output, .status = r.status, .details = r.details, .diagnostics = r.diagnostics, .usage = r.usage }) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => try diagnostic(a, f, r.status, "invalid_output", "Invalid tool output."),
-                };
+        cancel = f.cancelling or action == .cancel;
+        if (f.stage == .script) {
+            const effect = try scripts.advance(th, a, seq, &f, action, &system, &notices);
+            store = effect.store;
+            if (effect.result) |r| {
+                f.script = null;
                 try notices.append(a, .{ .tool_end = .{ .ticket = f.ticket, .status = r.status } });
-                const read = r.status == .completed and std.mem.eql(u8, f.name, "read");
-                if ((read or th.hooks.after_tool_call) and !cancel) {
-                    f.stage = if (read) .reading else .after;
-                    f.result = result;
-                    if (r.structured_output) |json| {
-                        f.structured_output = tools.cloneJson(a, json) catch |err| switch (err) {
-                            error.OutOfMemory => return err,
-                            else => null,
-                        };
-                        if (f.structured_output == null) f.result = try diagnostic(a, f, r.status, "invalid_output", "Invalid structured tool output.");
-                    }
-                } else final = result;
-            },
-            .after => |patch| {
-                var result = f.result.?;
-                if (patch.output) |data| result.content = data;
-                if (patch.details) |data| result.details = data;
-                if (patch.diagnostics) |data| result.diagnostics = data;
-                final = owned(a, result) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => try diagnostic(a, f, result.status, "invalid_output", "Invalid hook output."),
-                };
-            },
-            .recover => {
-                if (lost) {
-                    final = try diagnostic(a, f, .interrupted, "interrupted", "Execution target changed. The operation may have taken effect.");
-                } else if (cancel or (f.stage == .running and (f.replay == .unsafe or f.ticket.attempt >= 5))) {
-                    final = try diagnostic(a, f, if (f.replay == .unsafe) .interrupted else if (cancel) .cancelled else .failed, if (f.replay == .unsafe) "interrupted" else if (cancel) "cancelled" else "restart_limit", if (f.replay == .unsafe) "Execution interrupted. The operation may have taken effect." else "Read stopped during recovery.");
-                } else if (f.stage == .running) f.ticket = try f.ticket.retry();
-            },
-            .cancel => {
-                cancel = true;
-                if (f.stage == .running) f.cancelling = true else final = f.result orelse try diagnostic(a, f, .cancelled, "cancelled", "Cancelled before dispatch.");
-            },
-        }
+                if (th.hooks.after_tool_call and !cancel and !lost) {
+                    f.stage = .after;
+                    f.result = r;
+                } else final = r;
+            } else return .{ .timestamp = timestamp, .tool = f, .notices = notices.items, .launch = effect.launch };
+        } else final = try transition(th, a, seq, &f, action, &system, &notices);
         if (final == null) {
             f.instructions = system.instructions;
-            if (action != .discovered and action != .cancel) try checkPath(&f, seq);
-            return .{ .timestamp = timestamp, .tool = f, .notices = notices.items };
+            try beginScript(a, &f, timestamp, &notices);
+            return .{ .timestamp = timestamp, .code_store = store, .tool = f, .notices = notices.items };
         }
     }
 
@@ -181,8 +125,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         if (cursor == blocks.len) break;
         const call = blocks[cursor].tool_call;
         cursor += 1;
-        const kind = th.catalog.find(call.name);
-        var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay() else .unsafe };
+        const kind = th.catalog.lookup(call.name, false);
+        var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay else .unsafe };
         if (lost) {
             final = try diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.");
         } else if (cancel) {
@@ -193,7 +137,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
             final = try diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
         } else {
             try checkPath(&f, seq);
-            return .{ .timestamp = timestamp, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
+            try beginScript(a, &f, timestamp, &notices);
+            return .{ .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
         }
     }
 
@@ -204,10 +149,103 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         for (th.steering.items, pending) |entry, *slot| slot.* = entry.id;
         const end: storage.TurnEnd = .{ .turn = active.turn, .status = if (cancel) .cancelled else .failed, .unprocessed = pending };
         try rows.append(a, .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .turn_end = end } });
-        return .{ .timestamp = timestamp, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
+        return .{ .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
     }
     for (th.steering.items) |entry| try items.append(a, entry.data.message);
     const sections = try system.delta(a, th.system, false);
     if (sections.len != 0) try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .message = .{ .system = .{ .sections = sections } } } });
-    return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
+    return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
+}
+
+fn beginScript(a: Allocator, f: *Frame, timestamp: u64, notices: *std.ArrayList(Event)) !void {
+    if (f.stage != .running or !std.mem.eql(u8, f.name, "execute")) return;
+    f.stage = .script;
+    f.script = .{ .now = timestamp, .seed = @truncate(@backingInt(f.ticket.id)) };
+    try notices.append(a, .{ .tool_start = f.ticket });
+}
+
+pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, action: Action, system: *@import("../context.zig").System, notices: *std.ArrayList(Event)) !?Result {
+    const cancel = f.cancelling;
+    var final: ?Result = null;
+    const lost = action == .recover and !action.recover;
+    switch (action) {
+        .start, .run_script => unreachable,
+        .before => |decision| switch (decision.action) {
+            .proceed => |replacement| {
+                if (replacement) |value| {
+                    f.arguments = tools.cloneJson(a, value) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => .null,
+                    };
+                }
+                if (try valid(a, f.*)) f.stage = .running else final = try diagnostic(a, f.*, .failed, "invalid_arguments", "Invalid tool arguments.");
+            },
+            .skip => |reason| final = try diagnostic(a, f.*, .failed, "skipped", reason),
+            .failed => |reason| final = try diagnostic(a, f.*, .failed, "hook_failed", reason),
+        },
+        .discovered => |response| {
+            const result = response.result;
+            f.discovery = null;
+            const update = if (result == .found) @import("../context.zig").merge(a, th.system.instructions, system.instructions, result.found.instructions) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            } else null;
+            if (update) |value| system.instructions = value.content;
+            if (f.stage == .reading) {
+                if (update == null) {
+                    var diagnostics: std.ArrayList(msg.Diagnostic) = .empty;
+                    try diagnostics.appendSlice(a, f.result.?.diagnostics);
+                    try diagnostics.append(a, .{ .severity = .warn, .code = "discovery_failed", .message = "Could not load scoped instructions." });
+                    f.result.?.diagnostics = diagnostics.items;
+                }
+                if (th.hooks.after_tool_call) f.stage = .after else final = f.result.?;
+            } else if (update == null) {
+                final = try diagnostic(a, f.*, .failed, "discovery_failed", "Not executed. Could not check scoped instructions.");
+            } else if (update.?.unseen) |path| {
+                final = try diagnostic(a, f.*, .failed, "instructions_changed", try std.fmt.allocPrint(a, "Not executed. Review new instructions in {s} before retrying.", .{path}));
+            } else f.stage = .running;
+        },
+        .result => |r| {
+            const result = owned(a, .{ .call_id = f.ticket.id, .name = f.name, .content = r.output, .status = r.status, .details = r.details, .diagnostics = r.diagnostics, .usage = r.usage }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => try diagnostic(a, f.*, r.status, "invalid_output", "Invalid tool output."),
+            };
+            try notices.append(a, .{ .tool_end = .{ .ticket = f.ticket, .status = r.status } });
+            const read = r.status == .completed and std.mem.eql(u8, f.name, "read");
+            if (r.structured_output) |json| f.structured_output = tools.cloneJson(a, json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
+            if ((read or th.hooks.after_tool_call) and !cancel) {
+                f.stage = if (read) .reading else .after;
+                f.result = result;
+                if (r.structured_output != null and f.structured_output == null) f.result = try diagnostic(a, f.*, r.status, "invalid_output", "Invalid structured tool output.");
+            } else final = result;
+        },
+        .after => |reply| {
+            const patch = reply.patch;
+            if (patch.structured_output) |v| f.structured_output = try tools.cloneJson(a, v);
+            var result = f.result.?;
+            if (patch.output) |data| result.content = data;
+            if (patch.details) |data| result.details = data;
+            if (patch.diagnostics) |data| result.diagnostics = data;
+            final = owned(a, result) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => try diagnostic(a, f.*, result.status, "invalid_output", "Invalid hook output."),
+            };
+        },
+        .recover => {
+            if (lost) {
+                final = try diagnostic(a, f.*, .interrupted, "interrupted", "Execution target changed. The operation may have taken effect.");
+            } else if (cancel or (f.stage == .running and (f.replay == .unsafe or f.ticket.attempt >= 5))) {
+                final = try diagnostic(a, f.*, if (f.replay == .unsafe) .interrupted else if (cancel) .cancelled else .failed, if (f.replay == .unsafe) "interrupted" else if (cancel) "cancelled" else "restart_limit", if (f.replay == .unsafe) "Execution interrupted. The operation may have taken effect." else "Read stopped during recovery.");
+            } else if (f.stage == .running) f.ticket = try f.ticket.retry();
+        },
+        .cancel => {
+            if (f.stage == .running) f.cancelling = true else final = f.result orelse try diagnostic(a, f.*, .cancelled, "cancelled", "Cancelled before dispatch.");
+        },
+    }
+
+    if (final == null and action != .discovered and action != .cancel) try checkPath(f, seq);
+    return final;
 }

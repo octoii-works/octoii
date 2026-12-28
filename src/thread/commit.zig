@@ -10,6 +10,8 @@ const Allocator = std.mem.Allocator;
 
 pub const Change = struct {
     timestamp: u64,
+    code_store: ?[]const u8 = null,
+    launch: []const @import("../tools.zig").Frame = &.{},
     entries: []const storage.Entry = &.{},
     items: []const msg.Message = &.{},
     tool: ?@import("../tools.zig").Frame = null,

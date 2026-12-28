@@ -73,7 +73,20 @@ pub const DiskStore = struct {
         } else |err| if (err != error.WouldBlock) return err;
     }
 
-    const Current = struct { bytes: []const u8, position: storage.Position, compaction: ?storage.Location };
+    const Cursor = struct {
+        parent: ids.CallId,
+        offset: usize,
+        fn of(state: storage.State) ?Cursor {
+            const ex = state.execution orelse return null;
+            const f = ex.tool orelse return null;
+            const script = f.script orelse return null;
+            return .{ .parent = f.ticket.id, .offset = script.offset };
+        }
+        fn filename(c: Cursor, buf: *[32]u8) []const u8 {
+            return std.fmt.bufPrint(buf, "{d}.jsonl", .{@backingInt(c.parent)}) catch unreachable;
+        }
+    };
+    const Current = struct { log: ?Cursor, code_store: ?storage.Blob, bytes: []const u8, position: storage.Position, compaction: ?storage.Location };
 
     fn current(self: *DiskStore, arena: Allocator) !?Current {
         const file = self.dir.openFile(self.io, "state.json", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -87,7 +100,7 @@ pub const DiskStore = struct {
         if (try file.readPositionalAll(self.io, bytes, 0) != len) return error.Corrupt;
         const state = try codec.decodeState(arena, bytes);
         if (state.id != self.id) return error.WrongThread;
-        return .{ .bytes = bytes, .position = state.position, .compaction = state.compaction };
+        return .{ .log = Cursor.of(state), .code_store = state.code_store, .bytes = bytes, .position = state.position, .compaction = state.compaction };
     }
 
     fn checkBase(self: *DiskStore, old: ?Current, expected: ?storage.Position) !void {
@@ -108,11 +121,86 @@ pub const DiskStore = struct {
         return file;
     }
 
+    fn readLog(self: *DiskStore, a: Allocator, cursor: Cursor) ![]const u8 {
+        if (cursor.offset == 0 or cursor.offset > @import("../codemode/log.zig").limit) return error.Corrupt;
+        const dir = try self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        var buf: [32]u8 = undefined;
+        const file = try dir.openFile(self.io, cursor.filename(&buf), .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        if (try file.length(self.io) < cursor.offset) return error.Corrupt;
+        const bytes = try a.alloc(u8, cursor.offset);
+        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len or bytes[bytes.len - 1] != '\n') return error.Corrupt;
+        return bytes;
+    }
+
+    fn appendLog(self: *DiskStore, prior: ?Cursor, next: ?Cursor, append: ?storage.Append) !void {
+        const entry = append orelse {
+            if (next != null and !std.meta.eql(prior, next)) return error.InvalidCommit;
+            return;
+        };
+        const cursor = next orelse return error.InvalidCommit;
+        const start = if (prior != null and prior.?.parent == entry.parent) prior.?.offset else 0;
+        if (entry.parent != cursor.parent or start != entry.offset or cursor.offset > @import("../codemode/log.zig").limit or
+            start >= cursor.offset or cursor.offset - start != entry.bytes.len or entry.bytes[entry.bytes.len - 1] != '\n') return error.InvalidCommit;
+        const dir = try self.dir.createDirPathOpen(self.io, "executions", .{ .open_options = .{ .follow_symlinks = false } });
+        defer dir.close(self.io);
+        var buf: [32]u8 = undefined;
+        const path = cursor.filename(&buf);
+        if (start == 0) dir.deleteFile(self.io, path) catch |err| if (err != error.FileNotFound) return err;
+        const file = if (start == 0) try dir.createFile(self.io, path, .{ .exclusive = true }) else try dir.openFile(self.io, path, .{ .mode = .read_write, .follow_symlinks = false });
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.nlink != 1 or stat.size < start) return error.Corrupt;
+        if (stat.size != start) try file.setLength(self.io, start);
+        try file.writePositionalAll(self.io, entry.bytes, start);
+        try file.sync(self.io);
+        try syncDir(dir, self.io);
+        try syncDir(self.dir, self.io);
+    }
+
+    fn retireLog(self: *DiskStore, prior: Cursor) void {
+        const dir = self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false }) catch return;
+        defer dir.close(self.io);
+        var buf: [32]u8 = undefined;
+        dir.deleteFile(self.io, prior.filename(&buf)) catch return;
+    }
+
+    fn readBlob(self: *DiskStore, a: Allocator, ref: storage.Blob) ![]const u8 {
+        const file = try self.dir.openFile(self.io, &std.fmt.bytesToHex(ref.digest, .lower), .{ .follow_symlinks = false });
+        defer file.close(self.io);
+        if (try file.length(self.io) != ref.size) return error.Corrupt;
+        const data = try a.alloc(u8, ref.size);
+        if (try file.readPositionalAll(self.io, data, 0) != data.len or !std.meta.eql(digest(data), ref.digest)) return error.Corrupt;
+        return data;
+    }
+
+    fn publishBlob(self: *DiskStore, a: Allocator, ref: storage.Blob, data: []const u8) !void {
+        if (data.len != ref.size or !std.meta.eql(digest(data), ref.digest)) return error.InvalidCommit;
+        if (self.readBlob(a, ref)) |prior| {
+            if (!std.mem.eql(u8, prior, data)) return error.Conflict;
+            return;
+        } else |err| if (err != error.FileNotFound) return err;
+        self.dir.deleteFile(self.io, "blob.tmp") catch |err| if (err != error.FileNotFound) return err;
+        const file = try self.dir.createFile(self.io, "blob.tmp", .{ .exclusive = true });
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, data, 0);
+        try file.sync(self.io);
+        try self.dir.rename("blob.tmp", self.dir, &std.fmt.bytesToHex(ref.digest, .lower), self.io);
+        try syncDir(self.dir, self.io);
+    }
+
     fn verify(self: *DiskStore, arena: Allocator, old: ?Current, c: storage.Commit) !storage.Loaded {
         if (c.id != self.id) return error.WrongThread;
         if (old) |published| {
             if (positionEqual(published.position, c.position)) {
                 if (!std.mem.eql(u8, published.bytes, c.state)) return error.Conflict;
+                if (c.execution_log) |append| {
+                    const cursor = published.log orelse return error.Conflict;
+                    const data = try self.readLog(arena, cursor);
+                    if (cursor.parent != append.parent or append.offset > data.len or !std.mem.eql(u8, data[append.offset..], append.bytes)) return error.Conflict;
+                }
+                if (published.code_store) |ref| _ = try self.readBlob(arena, ref);
                 const file = try self.segment(c.position.segment, true);
                 defer file.close(self.io);
                 if (try file.length(self.io) < c.position.offset) return error.Corrupt;
@@ -220,7 +308,7 @@ pub const DiskStore = struct {
         }
         try self.checkWriter();
         self.head = digest(published.bytes);
-        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .state = published.bytes, .segments = segments, .start = start } } };
+        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .execution_log = if (published.log) |cursor| try self.readLog(arena, cursor) else null, .code_store = if (published.code_store) |ref| try self.readBlob(arena, ref) else null, .state = published.bytes, .segments = segments, .start = start } } };
     }
 
     pub fn commit(self: *DiskStore, arena: Allocator, c: storage.Commit) !storage.Receipt {
@@ -237,6 +325,12 @@ pub const DiskStore = struct {
         if (c.position.segment != base.segment + @as(u32, @intFromBool(roll)) or
             c.position.offset != c.start() + c.history.len) return error.InvalidCommit;
 
+        const prior_log = if (old) |head| head.log else null;
+        const next_log = Cursor.of(candidate);
+        try self.appendLog(prior_log, next_log, c.execution_log);
+        if (c.code_store) |data| {
+            try self.publishBlob(arena, candidate.code_store orelse return error.InvalidCommit, data);
+        } else if (candidate.code_store != null and (old == null or !std.meta.eql(old.?.code_store, candidate.code_store))) return error.InvalidCommit;
         // A failed append can leave even a complete JSON line past the cut.
         // Trim it before appending or sealing the previous file.
         if (old != null) {
@@ -294,6 +388,7 @@ pub const DiskStore = struct {
         try syncDir(self.dir, self.io);
         try self.checkWriter();
         self.head = digest(c.state);
+        if (prior_log) |cursor| if (next_log == null or cursor.parent != next_log.?.parent) self.retireLog(cursor);
         return c.receipt();
     }
 };

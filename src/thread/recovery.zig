@@ -40,8 +40,15 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     const gpa = thread.gpa;
     var owner = std.heap.ArenaAllocator.init(gpa);
     defer owner.deinit();
-    const state = try codec.decodeState(owner.allocator(), snapshot.state);
+    var state = try codec.decodeState(owner.allocator(), snapshot.state);
+    try @import("../codemode/log.zig").restore(owner.allocator(), &state, snapshot.execution_log);
     if (state.id != thread.id) return error.WrongThread;
+    if (snapshot.code_store) |bytes| {
+        if (state.code_store == null or bytes.len != state.code_store.?.size or !std.meta.eql(storage.Blob.of(bytes), state.code_store)) return error.Corrupt;
+        try wire.checkJsonBounds(owner.allocator(), bytes, 8 * 1024 * 1024, 1024 * 1024);
+        if (bytes[0] != '{') return error.Corrupt;
+        thread.code_store = try thread.owners.items[0].allocator().dupe(u8, bytes);
+    } else if (state.code_store != null) return error.Corrupt;
     const from = try locate(owner.allocator(), snapshot, state);
     var before_summary = state.compaction != null;
     var inherited = false;
@@ -234,10 +241,30 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                 if (tool.stage == .checking and !std.mem.eql(u8, tool.name, "write") and !std.mem.eql(u8, tool.name, "edit")) return error.Corrupt;
             }
             if (tool.result) |r| if (r.call_id != tool.ticket.id or !std.mem.eql(u8, r.name, tool.name)) return error.Corrupt;
-            if (!bound and tool.stage != .running) return error.BindingMismatch;
+            if ((tool.stage == .script) != (tool.script != null)) return error.Corrupt;
+            if (tool.script) |script| {
+                if (!std.mem.eql(u8, tool.name, "execute") or !try @import("dispatch.zig").valid(owner.allocator(), tool) or script.slots.len > 8 or script.deliveries.len + script.slots.len > 128 or (!script.ready and script.slots.len == 0)) return error.Corrupt;
+                var used: [128]bool = @splat(false);
+                for (script.slots) |slot| {
+                    const f = slot.frame;
+                    if (slot.call.index >= 128 or used[slot.call.index] or !std.mem.eql(u8, slot.call.name, f.name) or f.script != null or f.stage == .script or f.ticket.attempt == 0 or @backingInt(f.ticket.id) >= state.next_id or (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(f.ticket.id)))).found_existing) return error.Corrupt;
+                    used[slot.call.index] = true;
+                    if ((f.stage == .after or f.stage == .reading) != (f.result != null) or (f.stage == .checking or f.stage == .reading) != (f.discovery != null)) return error.Corrupt;
+                    if (bound) {
+                        const d = thread.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
+                        if (d.replay != f.replay or (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f))) return error.Corrupt;
+                        if (f.discovery != null and !std.mem.eql(u8, f.name, "read") and !std.mem.eql(u8, f.name, "edit") and !std.mem.eql(u8, f.name, "write")) return error.Corrupt;
+                    }
+                }
+                for (script.deliveries) |d| {
+                    if (d.call.index >= 128 or used[d.call.index] or @backingInt(d.ticket.id) >= state.next_id or (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(d.ticket.id)))).found_existing) return error.Corrupt;
+                    used[d.call.index] = true;
+                }
+            }
+            if (!bound and tool.stage != .running and tool.stage != .script) return error.BindingMismatch;
             if (bound) {
-                const kind = thread.catalog.find(tool.name) orelse return error.BindingMismatch;
-                if (kind.replay() != tool.replay or (tool.stage == .before and !thread.hooks.before_tool_call) or
+                const kind = thread.catalog.lookup(tool.name, false) orelse return error.BindingMismatch;
+                if (kind.replay != tool.replay or (tool.stage == .before and !thread.hooks.before_tool_call) or
                     (tool.stage == .after and !thread.hooks.after_tool_call)) return error.BindingMismatch;
             }
         } else if (paired != declared or !bound) return error.BindingMismatch;

@@ -39,6 +39,8 @@ pub const Options = struct {
     durable: bool = false,
     env: ?@import("env.zig").ExecutionEnv = null,
     hooks: tools.Hooks = .{},
+    code_mode: bool = false,
+    external_tools: []const tools.ToolDefinition = &.{},
 };
 
 const input_data = @import("thread/prompt.zig");
@@ -87,6 +89,7 @@ pub const Thread = struct {
     durable: bool,
     hooks: tools.Hooks,
     catalog: tools.Catalog,
+    code_store: []const u8 = "{}",
     env: ?@import("env.zig").ExecutionEnv,
     system: projection.System = .{},
     archived: std.ArrayList(window.Receipt) = .empty,
@@ -115,7 +118,10 @@ pub const Thread = struct {
     steering_bytes: usize = 0,
     context: std.ArrayList(msg.Message) = .empty,
     progress: std.ArrayList(u8) = .empty,
-    outputs: [12]Output = undefined,
+    outputs: [32]Output = undefined,
+    child_paths: [8][1][]const u8 = undefined,
+    pump: ?u64 = null,
+    batch: std.ArrayList(Output) = .empty,
 
     pub fn init(gpa: Allocator, options: Options) !Thread {
         _ = try ids.ThreadId.parse(&options.id.hex());
@@ -145,6 +151,10 @@ pub const Thread = struct {
             .model = .{ .provider = try a.dupe(u8, m.provider), .id = try a.dupe(u8, m.id) },
             .instructions = try a.dupe(u8, options.instructions),
         };
+        if (options.code_mode or options.external_tools.len != 0) {
+            try @import("codemode/catalog.zig").enable(&self.catalog, a, options.external_tools);
+            self.system.codemode = self.catalog.code_prompt;
+        }
         try self.owners.append(gpa, arena);
         return self;
     }
@@ -159,6 +169,7 @@ pub const Thread = struct {
         for (self.owners.items) |*owner| owner.deinit();
         self.owners.deinit(self.gpa);
         self.entries.deinit(self.gpa);
+        self.batch.deinit(self.gpa);
         self.progress.deinit(self.gpa);
         self.steering.deinit(self.gpa);
         self.context.deinit(self.gpa);
@@ -208,6 +219,8 @@ pub const Thread = struct {
             .retry_policy = self.retry_policy,
             .env = self.env,
             .hooks = self.hooks,
+            .code_mode = self.catalog.code_prompt != null,
+            .external_tools = self.catalog.external,
         });
         errdefer fresh.deinit();
         const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
@@ -264,6 +277,29 @@ pub const Thread = struct {
     }
 
     pub fn step(self: *Thread, input: Input) ![]const Output {
+        if (self.catalog.code_prompt == null) return self.stepOnce(input);
+        // Reserve before accepting input. A committed script continuation may
+        // immediately produce the next commit, without a host polling effect.
+        try self.batch.ensureTotalCapacity(self.gpa, 384);
+        if (self.pump == null) {
+            const out = try self.stepOnce(input);
+            if (self.pump == null) return out;
+            self.batch.clearRetainingCapacity();
+            self.batch.appendSliceAssumeCapacity(out);
+        }
+        while (self.pump) |timestamp| {
+            self.pump = null;
+            const out = self.toolStep(timestamp, .run_script) catch |err| {
+                self.pump = timestamp;
+                return err;
+            };
+            if (out.len > self.batch.capacity - self.batch.items.len) return error.ScriptLimit;
+            self.batch.appendSliceAssumeCapacity(out);
+        }
+        return self.batch.items;
+    }
+
+    fn stepOnce(self: *Thread, input: Input) ![]const Output {
         if (self.pending != null) return self.storageInput(input);
         if (self.loading != null) return self.restoreInput(input);
         if (self.lookup) |*query| {
@@ -314,14 +350,18 @@ pub const Thread = struct {
             self.initial = null;
             return out;
         }
-        const frame = if (self.active) |active| active.tool else null;
+        const parent = if (self.active) |active| active.tool else null;
+        const frame = if (parent) |f| switch (input) {
+            inline .discovered, .tool_progress, .tool_result, .hook_resolved, .transformed => |r| @import("thread/script.zig").target(f, r.ticket),
+            else => f,
+        } else null;
         switch (input) {
             .compact => |c| return self.compact(c.timestamp, c.keep_recent_tokens),
             .cancel_compaction => return &.{},
             .discovered => |response| {
                 const f = frame orelse return &.{};
                 if (!self.matches(response, f.discovery orelse return &.{})) return &.{};
-                return self.toolStep(response.timestamp, .{ .discovered = response.result });
+                return self.toolStep(response.timestamp, .{ .discovered = response });
             },
             .wake => |wake| {
                 const active = self.active orelse return &.{};
@@ -347,12 +387,12 @@ pub const Thread = struct {
             .hook_resolved => |r| {
                 const f = frame orelse return &.{};
                 if (f.stage != .before or !std.meta.eql(f.ticket, r.ticket)) return &.{};
-                return self.toolStep(r.timestamp, .{ .before = r.action });
+                return self.toolStep(r.timestamp, .{ .before = r });
             },
             .transformed => |r| {
                 const f = frame orelse return &.{};
                 if (f.stage != .after or !std.meta.eql(f.ticket, r.ticket)) return &.{};
-                return self.toolStep(r.timestamp, .{ .after = r.patch });
+                return self.toolStep(r.timestamp, .{ .after = r });
             },
             .loaded, .committed, .commit_failed => return &.{},
             .prompt => |p| return self.prompt(p, null, false),
@@ -399,7 +439,7 @@ pub const Thread = struct {
             try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .compaction = .{ .summary = text.?, .from = .{} } } });
         }
         if (rows.items.len == 0) return error.EmptyContext;
-        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows.items, .items = try window.project(a, rows.items, text), .fork = true });
+        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows.items, .items = try window.project(a, rows.items, text), .fork = true, .code_store = try a.dupe(u8, parent.code_store) });
     }
 
     fn compact(self: *Thread, timestamp: u64, keep: u32) ![]const Output {
@@ -687,6 +727,7 @@ pub const Thread = struct {
     /// Prepare capacity and candidate bytes before exposing any dependent event.
     fn submit(self: *Thread, owner: *Arena, sequence: ids.IdSequence, proposed: changes.Change) ![]const Output {
         var change = proposed;
+        if (change.window != null and change.code_store == null) change.code_store = try owner.allocator().dupe(u8, self.code_store);
         if (change.system) |*system| {
             if (system.rendered == null or !projection.same(system.instructions, self.system.instructions)) try system.render(owner.allocator(), self.instructions);
         }
@@ -725,12 +766,14 @@ pub const Thread = struct {
                     .next_id = seq.next,
                     .updated_at = change.timestamp,
                     .usage = self.usage,
+                    .code_store = storage.Blob.of(self.code_store),
                     .compaction = self.compaction,
                     .execution = execution,
                 }, ticket, &.{});
             }
         }
         var state: storage.State = .{
+            .code_store = storage.Blob.of(change.code_store orelse self.code_store),
             .id = self.id,
             .position = try base.advance(change.entries),
             .updated_at = change.timestamp,
@@ -801,11 +844,23 @@ pub const Thread = struct {
             };
         }
 
+        var log: ?storage.Append = null;
+        if (state.execution) |*ex| if (ex.tool) |*tool| if (tool.script != null) {
+            if (change.tool != null) {
+                log = try @import("codemode/log.zig").append(a, tool, self.active.?.tool, self.catalog.binding.?, state.code_store);
+                change.tool = tool.*;
+            }
+            tool.script.?.deliveries = &.{};
+        };
         var saved = change;
 
         saved.items = try a.dupe(msg.Message, change.items);
         saved.notices = try a.dupe(event.Event, change.notices);
-        const candidate = try changes.encode(a, base, state, store_ticket, change.entries);
+        var candidate = try changes.encode(a, base, state, store_ticket, change.entries);
+        candidate.execution_log = log;
+        if (change.code_store) |bytes| if (state.code_store != null and !std.mem.eql(u8, bytes, self.code_store)) {
+            candidate.code_store = bytes;
+        };
         if (candidate.history.len > storage.codec.max_history - self.history_bytes or
             change.entries.len > storage.codec.max_rows - self.entries.items.len) return error.HistoryLimit;
         self.pending = .{ .payload = owner.*, .scratch = scratch, .change = saved, .state = state, .commit = candidate, .intent = intent };
@@ -894,16 +949,16 @@ pub const Thread = struct {
             self.entries.clearRetainingCapacity();
             self.entries.appendSliceAssumeCapacity(retained);
             self.context.clearRetainingCapacity();
-            self.system = .{};
+            self.system = .{ .codemode = self.catalog.code_prompt };
             self.baseline = false;
             self.refresh = true;
             self.history_bytes = 0;
             for (retained) |row| self.history_bytes += @intCast(row.lineSize() catch unreachable);
         }
         self.control = if (change.end != null) .{} else state.control;
+        if (change.code_store) |bytes| self.code_store = bytes;
         self.compaction = state.compaction;
         self.owners.appendAssumeCapacity(payload);
-        const start = self.entries.items.len;
         self.entries.appendSliceAssumeCapacity(change.entries);
         self.context.appendSliceAssumeCapacity(change.items);
         if (change.system) |system| {
@@ -923,7 +978,7 @@ pub const Thread = struct {
             self.outputs[i] = .{ .event = notice };
             i += 1;
         }
-        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = self.entries.items[start..] } } };
+        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.entries } } };
         i += 1;
         if (change.fork or change.queue_compact) return self.outputs[0..i];
         if (change.summary) |job| {
@@ -995,6 +1050,23 @@ pub const Thread = struct {
         if (change.tool) |f| {
             self.active.?.response.deinit(self.gpa);
             self.active.?.tool = f;
+            if (f.script) |script| {
+                if (script.ready) self.pump = change.timestamp;
+                for (change.launch, 0..) |child, n| {
+                    if (child.cancelling) {
+                        self.outputs[i] = .{ .effect = .{ .cancel = child.ticket } };
+                    } else if (child.discovery) |ticket| {
+                        self.child_paths[n][0] = child.arguments.object.get("path").?.string;
+                        self.outputs[i] = .{ .effect = .{ .discover = .{ .ticket = ticket, .binding = self.catalog.binding.?, .query = .{ .paths = &self.child_paths[n] } } } };
+                    } else if (child.stage == .running) {
+                        self.outputs[i] = .{ .event = .{ .tool_start = child.ticket } };
+                        i += 1;
+                        self.outputs[i] = .{ .effect = .{ .tool = child.invocation() } };
+                    } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = child.invocation(), .result = child.result, .structured_output = child.structured_output } } };
+                    i += 1;
+                }
+                return self.outputs[0..i];
+            }
             if (f.cancelling) {
                 self.outputs[i] = .{ .effect = .{ .cancel = f.ticket } };
             } else if (f.discovery) |ticket| {

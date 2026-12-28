@@ -76,7 +76,13 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
     try out.objectField("compaction");
     try out.write(state.compaction);
     try out.objectField("codeStore");
-    try out.write(null);
+    if (state.code_store) |ref| {
+        try out.beginObject();
+        try out.objectField("blob");
+        try out.write(&std.fmt.bytesToHex(ref.digest, .lower));
+        try decimal(&out, "size", ref.size);
+        try out.endObject();
+    } else try out.write(null);
     try out.objectField("execution");
     if (state.summary != null or state.preparation != null) {
         if (state.execution != null) return error.InvalidExecution;
@@ -276,7 +282,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     try object(pos, 3);
     const config = try field(v, "config");
     try object(config, 1);
-    if (try number(config, "revision") != 0 or try field(v, "codeStore") != .null) return error.UnsupportedState;
+    if (try number(config, "revision") != 0) return error.UnsupportedState;
     var state: s.State = .{
         .id = try ids.ThreadId.parse(try str(v, "id")),
         .position = .{
@@ -291,6 +297,17 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     };
     if (state.next_id == 0 or state.position.revision == 0 or state.position.segment == 0 or
         state.position.segment > max_rows or state.position.offset > max_segment) return error.Corrupt;
+    const code_store = try field(v, "codeStore");
+    if (code_store != .null) {
+        try object(code_store, 2);
+        var hash: [32]u8 = undefined;
+        const hex = try str(code_store, "blob");
+        if (hex.len != 64) return error.Corrupt;
+        _ = std.fmt.hexToBytes(&hash, hex) catch return error.Corrupt;
+        const size = try number(code_store, "size");
+        if (size == 0 or size > 8 * 1024 * 1024) return error.Corrupt;
+        state.code_store = .{ .digest = hash, .size = @intCast(size) };
+    }
     const marker = try field(v, "compaction");
     if (marker != .null) {
         const loc = try location(marker);

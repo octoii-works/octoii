@@ -34,7 +34,7 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 | [x] 3 · 内置工具 | [宿主验收](../probes/kernel.zig)覆盖内存与原生读写、批量编辑、回读、搜索、Shell、前后钩子和未确认副作用恢复 |
 | [x] 4 · 模型接入 | [HTTP 与 SSE](../src/native/http.zig)、[协议测试](../src/model/tests.zig)、[退避恢复](../src/storage/tests.zig)和 [DeepSeek 实测](../probes/live.zig) |
 | [x] 5 · 长对话 | [指令与技能](../probes/kernel.zig)、[独立压缩、恢复与分叉](../src/storage/tests.zig)、[长历史启动测量](../probes/window.zig)和 [DeepSeek 摘要回忆](../probes/live.zig) |
-| 6 · Code Mode | 接入外部工具，验证并发结果乱序、中断重放和脚本 Store 原子提交 |
+| [x] 6 · Code Mode | [QuickJS-ng](../src/codemode.zig)、[子调用调度](../src/thread/script.zig)、[执行日志](../src/codemode/log.zig)及[外部注册、乱序交付、恢复和原子提交验收](../probes/kernel.zig) |
 | 7 · 默认宿主 | 用 CLI 交互及非交互模式验证配置、认证、MCP 和完整编码任务 |
 | 8 · 跨宿主验收 | 在 Native、C ABI 和 Wasm 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对工具派发次数、恢复结果和最终文件 |
 
@@ -51,6 +51,10 @@ Phase 5 已接入 AGENTS.md 发现及 SKILL.md 单行元数据索引，技能正
 在本机 macOS arm64 ReleaseSafe 测量 320 轮合成任务，共 84,016,198 字节、11 段。最近窗口 262,796 字节。构建结束后以五个独立进程分别测量，从打开磁盘 Store 到恢复完成的中位耗时 1.64 ms，范围 1.24–3.12 ms，进程最大 RSS 3,194,880 字节。并发构建期间另测五次，最长 28.40 ms。以上结果包含本机文件系统缓存影响。复现命令见 [README](../README.md#context-and-forks)。
 
 宿主传入 ThreadOptions.context_window 后启用自动触发。已验证低收益保护、压缩后硬预算、输入溢出后单次强制压缩和分块中断恢复。重新发现会检查同一文件系统下最多 128 个保留文件路径。当前使用对话模型进行摘要，独立摘要模型选择、跨提交分叉和附件独立复制仍待接入。新版本不迁移旧版运行中的 execution 快照。
+
+Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Native 和 WASI 共用 QuickJS-ng。普通工具和脚本子调用共用前后钩子、参数检查与路径发现。外部工具仅在脚本目录中可见。并发槽上限为 8。执行日志按父 CallId 追加，State 发布已确认偏移。成功脚本的键值快照以不可变 JSON Blob 保存，与父结果一起发布。OpenRouter 上的 DeepSeek 两轮实测完成外部查询、写入、读取和删除。
+
+当前在工具边界重建 VM 并重放已确认前缀，长脚本存在重复计算开销。目录在 Thread 初始化时固定，执行期间不支持热更新。图片输出支持工具返回的句柄，内联图片和数据 URL、完整输出落盘、旧 Blob 回收及更细的资源预算仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
 
 ## 目标架构与实施差距
 

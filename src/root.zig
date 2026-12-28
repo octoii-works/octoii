@@ -20,6 +20,7 @@ pub const Usage = @import("model.zig").Usage;
 
 test {
     _ = @import("model/tests.zig");
+    _ = @import("codemode.zig");
     _ = ids;
     _ = message;
     _ = thread;

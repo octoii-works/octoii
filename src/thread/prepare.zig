@@ -45,7 +45,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change,
         change.end = end;
     } else {
         const first = replacing or !th.baseline;
-        const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.catalog, action.discovered) else if (first) projection.System{} else th.system;
+        const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.catalog, action.discovered) else if (first) projection.System{ .codemode = th.catalog.code_prompt } else th.system;
         const sections = try system.delta(a, th.system, first);
         if (first or sections.len != 0) {
             const declaration: msg.Message = .{ .system = .{

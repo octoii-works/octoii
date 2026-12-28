@@ -84,6 +84,8 @@ test "a host drives two turns with no filesystem or store" {
 // A single-threaded host for the public storage protocol, including WASI.
 const FixtureStore = struct {
     state: []const u8 = "",
+    log: ?[]const u8 = null,
+    blob: ?[]const u8 = null,
     segment: []const u8 = "",
     position: ?octoii.Position = null,
     owner: std.mem.Allocator,
@@ -92,6 +94,11 @@ const FixtureStore = struct {
         if (!std.meta.eql(candidate.expected, self.position) or candidate.position.segment != 1) return error.Conflict;
         const next = try self.owner.dupe(u8, candidate.state);
         self.segment = try std.mem.concat(self.owner, u8, &.{ self.segment, candidate.history });
+        if (candidate.execution_log) |log| {
+            self.log = try std.mem.concat(self.owner, u8, &.{ (self.log orelse @as([]const u8, ""))[0..log.offset], log.bytes });
+        } else if (std.mem.find(u8, next, "\"script\":") == null) self.log = null;
+        if (candidate.code_store) |data| self.blob = try self.owner.dupe(u8, data);
+        if (std.mem.find(u8, next, "\"codeStore\":null") != null) self.blob = null;
         self.state = next;
         self.position = candidate.position;
         return candidate.receipt();
@@ -104,6 +111,8 @@ const FixtureStore = struct {
         }
         return .{ .ticket = request.ticket, .result = .{ .snapshot = .{
             .state = self.state,
+            .execution_log = self.log,
+            .code_store = self.blob,
             .segments = try arena.dupe([]const u8, &.{self.segment}),
         } } };
     }
@@ -748,4 +757,339 @@ test "rebuilding a compacted baseline refreshes only retained file scopes on the
     const req = (try th.step(.{ .discovered = try octoii.discover(env, t.io, a, query, 50) }))[4].effect.model;
     try t.expect(std.mem.find(u8, req.instructions, "New scope") != null);
     try t.expect(std.mem.find(u8, req.instructions, "Old scope") == null);
+}
+
+fn scriptBlock(a: std.mem.Allocator, code: []const u8) !octoii.AssistantContent {
+    return callBlock(a, "execute", try std.json.Stringify.valueAlloc(a, .{ .code = code }, .{}));
+}
+
+const api = octoii.ToolDefinition{ .name = "my-api.issue.get", .description = "Find an issue", .input_schema = .{ .object = .empty }, .output_schema = .{ .object = .empty }, .execution_mode = .parallel, .replay = .safe };
+fn childReply(ticket: octoii.Ticket, n: i64) octoii.Input {
+    return .{ .tool_result = .{ .ticket = ticket, .timestamp = 10, .status = .completed, .output = &.{}, .structured_output = .{ .integer = n } } };
+}
+const parallel_script =
+    \\const meta=search("issue find").matches[0];
+    \\text(meta.path);
+    \\const get=tools["my-api"]["issue.get"];
+    \\const a=get({n:1}), b=get({n:2});
+    \\const first=await Promise.race([a,b]);
+    \\const both=await Promise.all([a,b]);
+    \\store("both",both);
+    \\console.log("winner",first);
+    \\return both;
+;
+test "execute hides external tools, dispatches concurrently and exposes only explicit output" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(42, 1), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api} });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    try t.expectEqual(1, req.tools.len);
+    try t.expectEqualStrings("execute", req.tools[0].name);
+    try t.expect(std.mem.find(u8, req.instructions, "my-api") != null);
+    try t.expect(std.mem.find(u8, req.instructions, api.name) == null);
+    const outputs = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, parallel_script)});
+    var tickets: [2]octoii.Ticket = undefined;
+    var n: usize = 0;
+    for (outputs) |o| if (o == .effect and o.effect == .tool) {
+        try t.expectEqualStrings(api.name, o.effect.tool.name);
+        tickets[n] = o.effect.tool.ticket;
+        n += 1;
+    };
+    try t.expectEqual(2, n);
+    const partial = try th.step(childReply(tickets[1], 2));
+    for (partial) |o| try t.expect(o != .effect);
+    try t.expectEqual(0, (try th.step(childReply(tickets[1], 22))).len);
+    const done = try th.step(childReply(tickets[0], 1));
+    const next = done[done.len - 1].effect.model;
+    try t.expectEqual(3, next.items.len);
+    const r = next.items[2].tool_result;
+    try t.expectEqual(.completed, r.status);
+    try t.expectEqualStrings("tools[\"my-api\"][\"issue.get\"]", r.content[0].text.text);
+    try t.expectEqualStrings("[1,2]", r.content[1].text.text);
+    try t.expectEqualStrings("<console_output>\nwinner 2\n</console_output>", r.content[2].text.text);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    const direct = try sendCalls(&th, next.ticket, &.{try callBlock(a, api.name, "{}")});
+    const again = direct[direct.len - 1].effect.model;
+    try t.expectEqual(.failed, again.items[4].tool_result.status);
+    const error_case = try sendCalls(&th, again.ticket, &.{try scriptBlock(a, "store('both',0); text('preview'); throw Error('stop')")});
+    const failed = error_case[error_case.len - 1].effect.model.items[6].tool_result;
+    try t.expectEqual(.failed, failed.status);
+    try t.expectEqualStrings("preview", failed.content[0].text.text);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+}
+
+fn flushScript(th: *octoii.Thread, store: octoii.Store, a: std.mem.Allocator, initial: []const octoii.Output) ![]const octoii.Output {
+    var out = initial;
+    for (0..16) |_| {
+        if (out.len == 0) return out;
+        const last = out[out.len - 1];
+        if (last != .effect or last.effect != .commit) return out;
+        out = try th.step(.{ .committed = try store.commit(a, last.effect.commit) });
+    }
+    return error.TooManyCommits;
+}
+
+test "disk restart after B replays B, retries A and verifies a lost atomic Store publication" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(56, 101), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .durable = true };
+    var first: octoii.Ticket = undefined;
+    {
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        defer disk.deinit();
+        const store = octoii.Store.init(&disk);
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const initial = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, parallel_script)});
+        try t.expectEqual(1, initial.len);
+        const begin = try th.step(.{ .committed = try store.commit(a, initial[0].effect.commit) });
+        try t.expect(begin[begin.len - 1].effect == .commit);
+        const out = try flushScript(&th, store, a, begin);
+        first = out[2].effect.tool.ticket;
+        const second = out[4].effect.tool.ticket;
+        const delivery = (try th.step(childReply(second, 2)))[0].effect.commit;
+        _ = try store.commit(a, delivery);
+    }
+    {
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        defer disk.deinit();
+        const store = octoii.Store.init(&disk);
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const actions = try recover(&th, store, a);
+        const relaunch = try th.step(.{ .committed = try store.commit(a, actions[0].effect.commit) });
+        var dispatched: usize = 0;
+        for (relaunch) |o| if (o == .effect and o.effect == .tool) {
+            try t.expectEqual(try first.retry(), o.effect.tool.ticket);
+            dispatched += 1;
+        };
+        try t.expectEqual(1, dispatched);
+        _ = try flushScript(&th, store, a, relaunch);
+        const result = (try th.step(childReply(try first.retry(), 1)))[0].effect.commit;
+        const candidate = try th.step(.{ .committed = try store.commit(a, result) });
+        const c = candidate[candidate.len - 1].effect.commit;
+        try t.expectEqualStrings("{}", th.code_store);
+        try t.expectEqualStrings("{\"both\":[1,2]}", c.code_store.?);
+        try t.expect(std.mem.find(u8, c.history, "winner 2") != null);
+        disk.interrupt = .after_rename;
+        try t.expectError(error.OutcomeUnknown, store.commit(a, c));
+        const check = (try th.step(.{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } }))[0].effect.load;
+        const done = try th.step(.{ .loaded = try store.load(a, check) });
+        try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+        const req = done[done.len - 1].effect.model;
+        _ = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{.{ .text = .{ .text = "ok" } }}));
+    }
+    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    defer disk.deinit();
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const store = octoii.Store.init(&disk);
+    try t.expectEqual(0, (try recover(&th, store, a)).len);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+    var child = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(56, 102), .model = opts.model, .code_mode = true });
+    defer child.deinit();
+    _ = try child.forkFrom(&th, 19);
+    const req = (try child.step(start_input))[4].effect.model;
+    const out = try sendCalls(&child, req.ticket, &.{try scriptBlock(a, "const v=load('both'); store('both',undefined); return v")});
+    const items = out[out.len - 1].effect.model.items;
+    try t.expectEqualStrings("[1,2]", items[items.len - 1].tool_result.content[0].text.text);
+    try t.expectEqualStrings("{}", child.code_store);
+    try t.expectEqualStrings("{\"both\":[1,2]}", th.code_store);
+}
+
+test "an uncertain unsafe child becomes a catchable interruption and is never run twice" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    var unsafe = api;
+    unsafe.replay = .unsafe;
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(88, 100), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{unsafe}, .durable = true };
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const out = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+            \\try { await tools["my-api"]["issue.get"]({}) } catch(e) { return e.code }
+        )}));
+        try t.expectEqualStrings(api.name, out[out.len - 1].effect.tool.name);
+    }
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const out = try flushScript(&th, store, a, try recover(&th, store, a));
+    const req = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("interrupted", req.items[2].tool_result.content[0].text.text);
+}
+
+test "script hooks check the rewritten write path before dispatch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("fixture"), .cwd = "/project" };
+    try env.fs.write.?(env.fs.context, t.io, "/project/sub/AGENTS.md", "Check formatting");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(17, 5), .model = try octoii.ModelRef.parse("demo/one"), .env = env, .code_mode = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } });
+    defer th.deinit();
+    const req = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+        \\try { await tools.write({path:"a",content:"ok"}); } catch(e) { return e.code; }
+    )});
+    const parent = out[out.len - 1].effect.hook.call;
+    try t.expectEqualStrings("execute", parent.name);
+    out = try th.step(.{ .hook_resolved = .{ .ticket = parent.ticket, .timestamp = 4, .action = .{ .proceed = null } } });
+    const child = out[out.len - 1].effect.hook.call;
+    try t.expectEqualStrings("write", child.name);
+    const args = try callBlock(a, "write",
+        \\{"path":"sub/b","content":"check"}
+    );
+    out = try th.step(.{ .hook_resolved = .{ .ticket = child.ticket, .timestamp = 5, .action = .{ .proceed = args.tool_call.arguments } } });
+    try t.expectEqualStrings("sub/b", out[out.len - 1].effect.discover.query.paths[0]);
+    out = try driveDiscovery(&th, out);
+    const post = out[out.len - 1].effect.hook;
+    try t.expectEqual(parent.ticket, post.call.ticket);
+    try t.expectEqualStrings("instructions_changed", post.result.?.content[0].text.text);
+    out = try th.step(.{ .transformed = .{ .ticket = parent.ticket, .timestamp = 7, .patch = .{} } });
+    try t.expect(std.mem.find(u8, out[out.len - 1].effect.model.instructions, "Check formatting") != null);
+    try t.expect(!fs.files.contains("/project/sub/b"));
+}
+
+test "a sequential child is a barrier and a detached call is cancelled before the parent settles" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var serial = api;
+    serial.name = "my-api.update";
+    serial.execution_mode = .sequential;
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(23, 1), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{ api, serial } });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+        \\const api=tools["my-api"], get=api["issue.get"];
+        \\return await Promise.all([get(),api.update(),get()]);
+    )});
+    for ([_][]const u8{ api.name, serial.name, api.name }) |name| {
+        var count: usize = 0;
+        for (out) |o| if (o == .effect) {
+            count += 1;
+        };
+        try t.expectEqual(1, count);
+        const call = out[out.len - 1].effect.tool;
+        try t.expectEqualStrings(name, call.name);
+        out = try th.step(childReply(call.ticket, 5));
+    }
+    const next = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("[5,5,5]", next.items[2].tool_result.content[0].text.text);
+    out = try sendCalls(&th, next.ticket, &.{try scriptBlock(a,
+        \\const get=tools["my-api"]["issue.get"];
+        \\store("bad",true);
+        \\return await Promise.race([get(),get()]);
+    )});
+    const first = out[out.len - 3].effect.tool.ticket;
+    const second = out[out.len - 1].effect.tool.ticket;
+    out = try th.step(childReply(first, 7));
+    try t.expectEqual(second, out[out.len - 1].effect.cancel);
+    out = try th.step(childReply(second, 8));
+    try t.expectEqual(.failed, out[out.len - 1].effect.model.items[4].tool_result.status);
+    try t.expectEqualStrings("{}", th.code_store);
+}
+
+test "registration rejects collisions and reserved namespaces" {
+    const t = std.testing;
+    var invalid = api;
+    const model = try octoii.ModelRef.parse("demo/one");
+    const id = octoii.ThreadId.init(19, 5);
+    for ([_][]const u8{ "read.file", "execute.nested", "invalid", "a.", ".no" }) |name| {
+        invalid.name = name;
+        try t.expectError(error.InvalidToolName, octoii.Thread.init(t.allocator, .{ .id = id, .model = model, .external_tools = &.{invalid} }));
+    }
+    try t.expectError(error.DuplicateTool, octoii.Thread.init(t.allocator, .{ .id = id, .model = model, .external_tools = &.{ api, api } }));
+}
+
+test "recovery compares a pending call against actual JS declarations before reissuing it" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    const opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(5, 23), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .durable = true };
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        _ = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+            \\return await tools["my-api"]["issue.get"]({value:42})
+        )}));
+    }
+    const original = fixture.log.?;
+    fixture.log = original[0 .. original.len - 1];
+    {
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        try t.expectError(error.Corrupt, recover(&th, store, a));
+    }
+    const needle =
+        \\"args":"{\"value\":42}"
+    ;
+    const replacement =
+        \\"args":"{\"value\":43}"
+    ;
+    fixture.log = try std.mem.replaceOwned(u8, a, original, needle, replacement);
+    fixture.state = try std.mem.replaceOwned(u8, a, fixture.state, needle, replacement);
+    try t.expect(!std.mem.eql(u8, fixture.log.?, original));
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const out = try flushScript(&th, store, a, try recover(&th, store, a));
+    for (out) |o| if (o == .effect) try t.expect(o.effect != .tool);
+    const result = out[out.len - 1].effect.model.items[2].tool_result;
+    try t.expectEqualStrings("replay_conflict", result.diagnostics[0].code.?);
+}
+
+test "script concurrency is capped at eight, preserves original slots and cancels the whole turn" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(5, 71), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api} });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(arena.allocator(),
+        \\store("tentative",42);
+        \\const get=tools["my-api"]["issue.get"];
+        \\return Promise.all(Array.from({length:10},(_,n)=>get({n})));
+    )});
+    var tickets: [8]octoii.Ticket = undefined;
+    var n: usize = 0;
+    for (out) |o| if (o == .effect and o.effect == .tool) {
+        try t.expect(n < 8);
+        tickets[n] = o.effect.tool.ticket;
+        n += 1;
+    };
+    try t.expectEqual(8, n);
+    out = try th.step(childReply(tickets[2], 2));
+    const ninth = out[out.len - 1].effect.tool;
+    try t.expectEqualStrings("8", ninth.arguments.object.get("n").?.number_string);
+    tickets[2] = ninth.ticket;
+    out = try th.step(.{ .cancel = .{ .timestamp = 42, .turn = th.currentTurn().? } });
+    n = 0;
+    for (out) |o| if (o == .effect and o.effect == .cancel) {
+        n += 1;
+    };
+    try t.expectEqual(8, n);
+    for (tickets) |ticket| out = try th.step(childReply(ticket, 1));
+    try t.expectEqual(.cancelled, out[out.len - 1].event.turn_end.status);
+    try t.expectEqualStrings("{}", th.code_store);
 }

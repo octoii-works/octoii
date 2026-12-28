@@ -40,7 +40,8 @@ pub fn main(init: std.process.Init) !void {
     const chat = std.mem.eql(u8, mode, "completions");
     const snapshot = std.mem.eql(u8, mode, "snapshot");
     const compact = std.mem.eql(u8, mode, "compact");
-    if (!compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
+    const code = std.mem.eql(u8, mode, "code");
+    if (!code and !compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
     var adapter: oct.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
@@ -51,7 +52,8 @@ pub fn main(init: std.process.Init) !void {
     const env: oct.ExecutionEnv = .{ .fs = fs.interface("fixture"), .cwd = "/project" };
     try env.fs.write.?(env.fs.context, io, "/project/example.txt", "colour=bleu\ncode=kestrel-921\n");
     if (compact) try env.fs.write.?(env.fs.context, io, "/project/AGENTS.md", "Preserve the exact code value in any task handoff.");
-    var th = try oct.Thread.init(init.gpa, .{ .model = ref, .context_window = window, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = env, .id = oct.ThreadId.init(42, 1) });
+    const external = oct.ToolDefinition{ .name = "fixture.lookup", .description = "Get the code for this fixture. Takes an empty object and returns a string.", .input_schema = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"type\":\"object\",\"properties\":{}}", .{}) };
+    var th = try oct.Thread.init(init.gpa, .{ .external_tools = if (code) &.{external} else &.{}, .model = ref, .context_window = window, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = if (code) null else env, .id = oct.ThreadId.init(42, 1) });
     defer th.deinit();
     const provider = adapter.interface();
     var count: Counter = .{};
@@ -62,8 +64,8 @@ pub fn main(init: std.process.Init) !void {
     var wrote = false;
     var observed_edit = false;
     for ([_][]const u8{
-        if (chat) "Use glob to find *.txt files in the current directory. Use grep to locate the code= line in those files. Use write to create result.txt containing the exact code alone. Reply only with that code." else "Use read to open example.txt. Then use edit to change only bleu to blue. Use read again to verify. Reply with only the code from the file.",
-        "What was the code from the previous task? Answer with the exact code only, without calling tools.",
+        if (code) "Use execute to discover the fixture namespace with search. Call its lookup tool exactly once. Store the returned string under key code with store(), return it, and reply only with the code." else if (chat) "Use glob to find *.txt files in the current directory. Use grep to locate the code= line in those files. Use write to create result.txt containing the exact code alone. Reply only with that code." else "Use read to open example.txt. Then use edit to change only bleu to blue. Use read again to verify. Reply with only the code from the file.",
+        if (code) "Use execute again to load the code from key code with load(), then delete that key with store(key, undefined). Return the loaded string and reply only with the code." else "What was the code from the previous task? Answer with the exact code only, without calling tools.",
     }, 0..) |task, turn| {
         const input: oct.Input = .{ .prompt = .{ .timestamp = turn * 60 + 1, .content = &.{.{ .text = .{ .text = task } }} } };
         var outputs: []const oct.Output = if (turn == 1 and compact) blk: {
@@ -99,6 +101,12 @@ pub fn main(init: std.process.Init) !void {
                     },
                     .discover => |request| next = .{ .discovered = try oct.discover(env, io, a, request, 10 + n) },
                     .tool => |call| {
+                        if (code) {
+                            if (turn != 0 or reads != 0 or !std.mem.eql(u8, call.name, external.name)) return error.UnexpectedTool;
+                            reads += 1;
+                            next = .{ .tool_result = .{ .ticket = call.ticket, .timestamp = 10 + n, .status = .completed, .output = &.{.{ .text = .{ .text = "kestrel-921" } }} } };
+                            continue;
+                        }
                         if (compact and turn == 1) return error.UnexpectedTool;
                         const result = try oct.executeTool(env, io, a, call, 10 + n);
                         if (result.status == .completed) {
@@ -133,7 +141,9 @@ pub fn main(init: std.process.Init) !void {
             outputs = try th.step(next orelse return error.MissingAction);
         }
         if (!finished) return error.MissingTurnEnd;
-        if (turn == 0 and chat) {
+        if (code) {
+            if (reads != 1 or !std.mem.eql(u8, th.code_store, if (turn == 0) "{\"code\":\"kestrel-921\"}" else "{}")) return error.WrongStore;
+        } else if (turn == 0 and chat) {
             if (!found or !matched or !wrote) return error.MissingTools;
             const bytes = try env.fs.readAll(io, a, "/project/result.txt", 1024);
             if (!std.mem.eql(u8, std.mem.trim(u8, bytes, " \r\n"), "kestrel-921")) return error.WrongWrite;

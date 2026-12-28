@@ -52,13 +52,14 @@ fn json(a: Allocator, data: anytype) !Text {
     if (bytes.len > 384 * 1024) return error.InvalidMaterials;
     return bytes;
 }
-const fields = .{ "guidelines", "environment", "instructions", "skills" };
+const fields = .{ "guidelines", "environment", "instructions", "skills", "codemode" };
 
 pub const System = struct {
     guidelines: ?Text = null,
     environment: ?Text = null,
     instructions: ?Text = null,
     skills: ?Text = null,
+    codemode: ?Text = null,
     rendered: ?Text = null,
 
     pub fn initial(a: Allocator, e: @import("env.zig").ExecutionEnv, catalog: tools.Catalog, found: discovery.Materials) !System {
@@ -85,6 +86,7 @@ pub const System = struct {
             } else try guidelines.append(a, trimmed);
         };
         return .{
+            .codemode = catalog.code_prompt,
             .guidelines = try std.mem.join(a, "\n", guidelines.items),
             .environment = try std.json.Stringify.valueAlloc(a, .{ .cwd = e.cwd, .platform = e.platform, .shell = if (e.shell) |sh| sh.name else null }, .{ .emit_null_optional_fields = false }),
             .instructions = (try merge(a, null, null, found.instructions)).content,

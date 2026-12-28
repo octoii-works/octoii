@@ -167,7 +167,19 @@ pub const Execution = struct {
     tool: ?@import("tools.zig").Frame = null,
 };
 
+pub const Blob = struct {
+    digest: [32]u8,
+    size: usize,
+    pub fn of(bytes: []const u8) ?Blob {
+        if (std.mem.eql(u8, bytes, "{}")) return null;
+        var result: Blob = .{ .digest = undefined, .size = bytes.len };
+        std.crypto.hash.Blake3.hash(bytes, &result.digest, .{});
+        return result;
+    }
+};
+
 pub const State = struct {
+    code_store: ?Blob = null,
     id: ids.ThreadId,
     position: Position,
     next_id: u64,
@@ -181,7 +193,10 @@ pub const State = struct {
 };
 
 /// The host must publish these exact bytes, not re-encode the candidate.
+pub const Append = struct { parent: ids.CallId, offset: usize, bytes: []const u8 };
 pub const Commit = struct {
+    execution_log: ?Append = null,
+    code_store: ?[]const u8 = null,
     id: ids.ThreadId,
     ticket: ids.Ticket,
     expected: ?Position,
@@ -222,6 +237,8 @@ pub const Load = struct {
 };
 
 pub const Snapshot = struct {
+    execution_log: ?[]const u8 = null,
+    code_store: ?[]const u8 = null,
     start: Location = .{},
     state: []const u8,
     segments: []const []const u8,

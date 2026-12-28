@@ -206,12 +206,13 @@ pub const ToolResultPatch = struct {
 };
 pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ToolResultPatch };
 pub const Hook = struct { call: Invocation, result: ?msg.ToolResultMessage = null, structured_output: ?Json = null };
-pub const Stage = enum { before, checking, running, reading, after };
+pub const Stage = enum { before, checking, running, reading, after, script };
 pub const Frame = struct {
     ticket: ids.Ticket,
     name: []const u8,
     arguments: Json,
     stage: Stage,
+    script: ?@import("codemode.zig").Script = null,
     discovery: ?ids.Ticket = null,
     instructions: ?[]const u8 = null,
     cancelling: bool = false,
@@ -241,9 +242,21 @@ pub fn cloneJson(a: Allocator, value: Json) !Json {
 }
 
 pub const Catalog = struct {
+    external: []const ToolDefinition = &.{},
+    directory: []const u8 = "[]",
+    code_prompt: ?[]const u8 = null,
+
     definitions: []const ToolDefinition = &.{},
     binding: ?[]const u8 = null,
 
+    pub fn lookup(self: Catalog, name: []const u8, nested: bool) ?ToolDefinition {
+        if (nested and std.mem.eql(u8, name, "execute")) return null;
+        for (self.definitions) |d| if (std.mem.eql(u8, d.name, name)) return d;
+        if (nested) for (self.external) |d| {
+            if (std.mem.eql(u8, d.name, name)) return d;
+        };
+        return null;
+    }
     pub fn find(self: Catalog, name: []const u8) ?Builtin {
         for (self.definitions) |definition| if (std.mem.eql(u8, name, definition.name)) return std.meta.stringToEnum(Builtin, name);
         return null;
@@ -283,7 +296,7 @@ pub const Catalog = struct {
     }
 };
 
-fn schema(a: Allocator, comptime T: type) !Json {
+pub fn schema(a: Allocator, comptime T: type) !Json {
     if (T == []const u8) return structured(a, .{ .type = "string" });
     return switch (@typeInfo(T)) {
         .optional => |opt| schema(a, opt.child),

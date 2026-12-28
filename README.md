@@ -2,11 +2,11 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-Phase 5 adds instruction discovery, skill indexing, synchronous compaction, windowed recovery and context forks. Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+Phase 6 connects QuickJS-ng Code Mode to the Thread, including script-only external tools, child calls and durable script storage. The CLI and C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
-Use Zig 0.17.1. The build links libc and the pinned image codecs. On Linux and macOS the library also includes a process status helper. Node.js runs the optional WASI tests and QuickJS-ng probe.
+Use Zig 0.17.1. The build links libc, QuickJS-ng and the pinned image codecs. On Linux and macOS the library also includes a process status helper. Node.js runs the optional WASI tests and QuickJS-ng probe.
 
 ```sh
 zig fmt --check build.zig src
@@ -53,9 +53,10 @@ zig build live-deepseek
 OCTOII_LIVE_CASE=completions zig build live-deepseek
 OCTOII_LIVE_CASE=snapshot zig build live-deepseek
 OCTOII_LIVE_CASE=compact zig build live-deepseek
+OCTOII_LIVE_CASE=code zig build live-deepseek
 ```
 
-The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case submits a new task and guidance before delivering the summary. The second turn must recover the code from the summary without reading files again. CI only compiles the probe.
+The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case submits a new task and guidance before delivering the summary. The second turn must recover the code from the summary without reading files again. The code case uses a synthetic external tool, saves its response, then reads and deletes it in a second script. CI only compiles the probe.
 
 ## Execution environment
 
@@ -63,13 +64,47 @@ Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an 
 
 - A read-only view exposes read, grep and glob. A writable view also exposes write and edit. Paths follow the target style, including absolute paths and parent directories. A supplied home enables tilde expansion. Native operations run with the host's permissions.
 - Add a Shell only when command execution is intended. NativeShell supports Linux and macOS and takes an explicit base environment, log directory and stable execution target binding. It supports direct argv, environment overrides, optional millisecond timeouts, bounded output tails and merged logs. Provide a nonblocking sink when observing raw progress.
-- The model effect carries the available tool definitions. Execute each tool effect once outside step using `octoii.executeTool(env, io, arena, invocation, timestamp)`. Submit the returned tool_result with its original ticket. Preserve image_bytes under the returned digest before releasing the arena. Optional tool_progress text is provisional.
+- The model effect carries the available tool definitions. Execute each built-in tool effect once outside step using `octoii.executeTool(env, io, arena, invocation, timestamp)`. Submit the returned tool_result with its original ticket. Preserve image_bytes under the returned digest before releasing the arena. Optional tool_progress text is provisional.
 - Enable either hook independently using ThreadOptions.hooks. Answer a pre-call hook with hook_resolved and a post-call hook with transformed. Only the former can change arguments. The latter can change the delivered output while preserving status and usage. The current driver processes a batch in declaration order, including reads.
 - On recovery, an unconfirmed write, edit or shell call produces an interrupted result. A read, grep or glob can run again with a new attempt on the same target. An already recorded result waiting for transformation returns to the post-call hook. The [consumer tests](probes/kernel.zig) cover these boundaries, including a real Shell command and a reopened DiskStore.
 
 The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. When the Thread emits `discover`, call `octoii.discover(env, io, arena, request, timestamp)` and submit its result as `discovered`. Initial discovery loads user and project AGENTS.md files, ancestors of the working directory and bounded SKILL.md metadata. Skill bodies are read with the ordinary read tool. The scanner recognizes single-line name and description fields. Inspect the returned diagnostics for skipped or shadowed skills. Initial discovery also refreshes the scopes of up to 128 distinct retained file paths on the same filesystem, using the final paths recorded in built-in tool results.
 
 Successful reads can add scoped instructions to the next request. Write and edit check the final path after any hook. New instructions yield a failed tool result before dispatch so the model can review them and issue a new call. Discovery uses the target filesystem and grants no additional capabilities.
+
+## Code Mode
+
+Set `ThreadOptions.code_mode = true` to expose `execute` alongside the available built-ins. Supplying `ThreadOptions.external_tools` also enables it. Initialize the Thread with the complete ready directory. The kernel copies the definitions. External names must have a namespace and a local name separated by a dot. The first dot separates the two, so `my-api.issue.get` is callable as `tools["my-api"]["issue.get"]`. The model sees namespace names and can use synchronous `search()` inside the script. It cannot invoke an external tool directly or nest another execute.
+
+```zig
+const lookup: octoii.ToolDefinition = .{
+    .name = "fixture.lookup",
+    .description = "Return a code as text.",
+    .input_schema = .{ .object = .empty },
+    .execution_mode = .parallel,
+    .replay = .safe,
+};
+var thread = try octoii.Thread.init(gpa, .{
+    .id = id,
+    .model = model,
+    .external_tools = &.{lookup},
+});
+defer thread.deinit();
+```
+
+The `code` argument is an async JavaScript function body. For example, a script can use a registered lookup and save a copy.
+
+```js
+const code = await tools.fixture.lookup({})
+store("last", code)
+return code
+```
+
+- Run every returned tool effect once. Route built-ins to `executeTool` and external names to your registered implementations. The kernel runs the parent execute. A batch can contain up to eight child invocations. Keep tickets for asynchronous work and copy borrowed inputs before the next step. The [host tests](probes/kernel.zig) exercise reverse delivery, serial barriers, cancellation and nested hooks.
+- Return text content for an external tool without an output schema. With an output schema, provide `structured_output` as a JSON value, including explicit JSON null when applicable. The host validates external argument and result semantics. File tools still check scoped instructions at their ordinary boundaries.
+- Use `text(value)`, `image(handle)` and an explicit return for visible output. Console lines follow in one log block. Image handles refer to images already returned by a tool. The host owns the image bytes. Use `load(key)` and `keys()` for stored JSON. Use `store(key, undefined)` to delete a key. Failed or cancelled scripts discard local writes.
+- Durable stores must append `Commit.execution_log` at its stated offset and persist any `Commit.code_store` bytes before publishing the associated state. Return just the referenced log prefix and Store bytes in `Snapshot`. The [native store](src/native/store.zig) implements both. A confirmed child delivery is replayed in completion order. A safe pending operation can receive a new attempt. An unsafe operation with an unknown outcome rejects its Promise with `interrupted`.
+- The current engine reconstructs QuickJS-ng from the confirmed prefix at tool boundaries. Long scripts pay repeated execution cost. The directory is fixed for the Thread lifetime and recovery requires the original binding. The current implementation accepts tool image handles only, limits text previews and does not save full script output to disk. Unreferenced Store blobs may remain on disk.
 
 ## Durable Thread
 

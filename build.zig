@@ -15,6 +15,9 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     addImageCodec(b, core, target, optimize);
+    const engine = b.dependency("quickjs_ng", .{});
+    addQuickJS(b, engine, target, core);
+    b.getInstallStep().dependOn(&b.addInstallFile(engine.path("LICENSE"), "share/licenses/octoii/quickjs-ng.txt").step);
     if (target.result.os.tag == .linux or target.result.os.tag == .macos) {
         const process = b.addTranslateC(.{ .root_source_file = b.path("src/native/process.h"), .target = target, .optimize = optimize, .link_libc = true });
         core.addImport("process_c", process.createModule());
