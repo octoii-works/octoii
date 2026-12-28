@@ -10,14 +10,15 @@ Octoii 是一个可持久恢复的 Coding Agent 内核。目标是让同一套 A
 
 ## 已确定的模型
 
-一个 Thread 拥有一个 Active Segment。模型交互按 Message 表达，运行时观察用 Event，向宿主请求动作使用 Effect。追加记录的最小原子单位是 Commit。它同时发布新增 Entry 和一份完整 Execution。重启读取当前段中的 Entry 和**最后一份** Execution，无需回放过去的调度事件。
+一个 Thread 拥有一个 Active Segment。模型交互按 Message 表达，运行时观察用 Event，向宿主请求动作使用 Effect。Commit 通过 State 一次发布新增 Entry、临时执行记录与附件。重启按 state.json 定位当前段和必要的脚本重放材料，无需回放过去的调度事件。
 
 | 对象 | 用途 | 定义 |
 |---|---|---|
 | Message | system、user、assistant、tool_result | [0002](0002-model.md) |
-| Entry | message、config、compaction、context_edit | [0004](0004-storage.md) |
+| Entry | message、config、compaction、turn_end、usage | [0004](0004-storage.md) |
 | Execution | model、tools 或空闲时的 null | [0001](0001-thread.md) |
-| Commit | nextId、entries、execution | [0004](0004-storage.md) |
+| State | version、id、position、nextId、updatedAt、usage、codeStore、execution | [0004](0004-storage.md) |
+| Commit | 预期 Position、候选 State、新增 Entry、执行记录和 Blob | [0004](0004-storage.md) |
 | Segment | 一代完整上下文，按压缩边界轮换 | [0004](0004-storage.md) |
 | Context | 从当前段投影的有效模型输入 | [0005](0005-context.md) |
 
@@ -38,14 +39,20 @@ Octoii 是一个可持久恢复的 Coding Agent 内核。目标是让同一套 A
 
 ## 跨文档约定
 
-每项行为只在一处定义。RFC-0001 定义事件顺序和取消，0002 定义模型尝试和响应终态，0003 定义工具准入及脚本交付，0004 定义提交可见性和副作用核实，0005 定义窗口与输入选择，0006 定义宿主和 CLI 的外部表现。各层使用下列不同的完成条件。
+每项行为只在一处定义。RFC-0001 定义事件顺序和取消，0002 定义模型尝试和响应终态，0003 定义工具准入及脚本交付，0004 定义提交可见性和中断恢复，0005 定义窗口与输入选择，0006 定义宿主和 CLI 的外部表现。各层使用下列不同的完成条件。
 
 | 观察到的事件 | 已经确定 | 仍不能推断 |
 |---|---|---|
 | 模型成功结束 | 本次回复完整 | 工具已执行或 Turn 已结束 |
 | 宿主确认提交 | 该次状态变更已发布 | 对应外部操作已成功 |
 | 工具执行结果已提交 | 恢复时可以复用结果 | 结果已交给脚本或已按声明顺序进入模型窗口 |
-| CLI 返回 waiting | 可按 ThreadId 找回待核实的操作 | 操作的实际结果或 Turn 终态 |
+| CLI 返回 waiting | 可按 ThreadId 找到尚待满足的宿主依赖或提交确认 | 操作的实际结果或 Turn 终态 |
+
+### 持久恢复原则
+
+采用 [Pi Durable 的工具恢复规则](https://github.com/earendil-works/pi/blob/5af5d4a76c24dbf1b3113a935a44be307083e45f/packages/durable/src/harness/tool.ts#L274-L306)。先确定本地提交边界，再复用已提交结果、继续尚未开始的调用，或按[重放策略](0004-storage.md#哪些操作可以继续)处置中断。只有记录和当前声明都允许安全重放的在途工具才有资格重跑。其余调用形成可持久化的 interrupted 结果，Thread 可以继续推进。
+
+外部操作与本地存储没有共同事务。中断结果表达执行结果未知，不能证明外部操作没有生效，也无法保证任意外部副作用恰好发生一次。内核不维护通用副作用查询流程。存储提交确认丢失仍须按 [Position 和原字节](0004-storage.md#发布与确认丢失) 核实。
 
 ## 一个内核，一个运行实体
 
@@ -56,7 +63,7 @@ Octoii 用 Zig 0.17.1 实现。一个 Thread 驱动一条对话。创建时传�
 | Thread | 接受 Command，根据 Result 决策，产生 Event 和 Effect。管理 Turn、上下文、指令、工具调度、QuickJS-ng 与恢复 |
 | Model | 描述模型、能力和 Provider 绑定。Provider 接收完整请求，返回规范化响应流 |
 | Workspace | 实现 read、write、edit、grep、glob 和可选 shell。官方提供本地与内存实现，宿主可替换 |
-| Store | 通过 load 和 commit 读取及发布 Segment 和附件，按 Position 核对写入基线 |
+| Store | 通过 load 和 commit 读取及发布 State、Segment、执行日志和附件，按 Position 核对写入基线 |
 | 宿主 | 提供依赖实现、认证、时间和种子，负责外部 I/O、回调生命周期与可选访问策略 |
 | 官方 MCP Client | 可复用的协议、传输、认证流程与工具适配，见 [0006](0006-host.md#mcp-客户端与配置) |
 | 上层应用 | 管理界面、多 Thread 编排、跨线程记忆、调度与 MCP 连接 |
@@ -96,7 +103,7 @@ Octoii 用 Zig 0.17.1 实现。一个 Thread 驱动一条对话。创建时传�
 | 工具钩子恢复后，原工具暂时离线，随后被明确停用 | 离线时保留同一请求。停用后，迟到的钩子结果不能触发执行 | 0001、0003、0006 |
 | 压缩中追加指导并切换到更小的模型 | 丢弃基线失效的候选摘要，按新模型重算。过时摘要不能消费指导或调用工具 | 0001、0002、0005 |
 | 提交确认丢失时 CLI 必须退出 | 先核对持久位置。无法确认时报告失败，不提供可安全续跑的承诺 | 0001、0004、0006 |
-| 取消前 Shell 已派发，恢复时无可靠回执 | 即使模型、脚本或 CLI 请求重试也只允许核实，不重复执行 | 0001、0003、0004、0006 |
+| 取消前 Shell 已派发，恢复时无可靠回执 | 提交 interrupted 工具结果并完成 Turn 取消，不重发 Shell，不因缺少外部回执停在 waiting | 0001、0003、0004、0006 |
 
 ## 验收范围
 
