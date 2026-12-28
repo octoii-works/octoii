@@ -1,4 +1,4 @@
-//! Ordered observations for the memory-only Thread.
+//! Ordered observations for the Thread.
 const ids = @import("ids.zig");
 const msg = @import("message.zig");
 const stream = @import("model/stream.zig");
@@ -16,6 +16,9 @@ pub const Event = union(enum) {
     committed: struct { position: storage.Position, entries: []const storage.Entry },
     turn_start: ids.EntryId,
     turn_end: storage.TurnEnd,
+    tool_update: @import("tools.zig").Progress,
+    tool_start: ids.Ticket,
+    tool_end: struct { ticket: ids.Ticket, status: @import("tools.zig").ToolStatus },
     step_start: ids.Ticket,
     step_end: struct { ticket: ids.Ticket, status: storage.TurnStatus },
     message_start: struct { id: ids.EntryId, ticket: ids.Ticket, role: @import("std").meta.Tag(msg.Message) },

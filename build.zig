@@ -14,6 +14,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    addImageCodec(b, core, target, optimize);
+    if (target.result.os.tag == .linux or target.result.os.tag == .macos) {
+        const process = b.addTranslateC(.{ .root_source_file = b.path("src/native/process.h"), .target = target, .optimize = optimize, .link_libc = true });
+        core.addImport("process_c", process.createModule());
+        core.addCSourceFile(.{ .file = b.path("src/native/process.c") });
+    }
     const library = b.addLibrary(.{
         .name = "octoii",
         .linkage = .static,
@@ -23,20 +29,14 @@ pub fn build(b: *std.Build) void {
 
     const tests = b.step("test", "Run kernel and portable component tests");
     const bins = b.step("test-bins", "Install tests for a separate target machine");
-    const components = b.createModule(.{
-        .root_source_file = b.path("src/components_test.zig"),
-        .target = target,
-        .optimize = optimize,
-    });
-    addImageCodec(b, components, target, optimize);
     const consumer = b.createModule(.{
         .root_source_file = b.path("probes/kernel.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{.{ .name = "octoii", .module = core }},
     });
-    for ([_]*std.Build.Module{ core, components, consumer }, [_][]const u8{
-        "octoii-test-core", "octoii-test-components", "octoii-test-consumer",
+    for ([_]*std.Build.Module{ core, consumer }, [_][]const u8{
+        "octoii-test-core", "octoii-test-consumer",
     }) |module, name| {
         const unit = b.addTest(.{ .name = name, .root_module = module });
         bins.dependOn(&b.addInstallArtifact(unit, .{}).step);
@@ -80,6 +80,7 @@ fn addImageCodec(b: *std.Build, core: *std.Build.Module, target: std.Build.Resol
     core.addImport("image_c", header.createModule());
     core.link_libc = true;
     const webp = b.dependency("webp", .{});
+    b.getInstallStep().dependOn(&b.addInstallFile(webp.path("COPYING"), "share/licenses/octoii/libwebp.txt").step);
 
     core.addIncludePath(webp.path("."));
     core.addIncludePath(b.dependency("stb", .{}).path("."));

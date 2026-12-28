@@ -76,6 +76,14 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.write(e.cutoff);
         try out.objectField("cancelling");
         try out.write(e.cancelling);
+        try out.objectField("binding");
+        try out.write(e.binding);
+        try out.objectField("tool");
+        if (e.tool) |tool| {
+            try out.beginObject();
+            try wire.writeFields(&out, tool);
+            try out.endObject();
+        } else try out.write(null);
         try out.objectField("steering");
         try out.beginArray();
         for (e.steering) |item| try item.write(&out);
@@ -196,7 +204,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         state.position.segment > max_rows or state.position.offset > max_segment) return error.Corrupt;
     const active = try field(v, "execution");
     if (active == .null) return state;
-    try object(active, 6);
+    try object(active, 8);
     const ticket = try field(active, "ticket");
     try object(ticket, 2);
     const pending = try field(active, "steering");
@@ -210,6 +218,8 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         .cutoff = try ids.EntryId.parse(try str(active, "cutoff")),
         .model = try model.ModelRef.parse(try str(active, "model")),
         .cancelling = cancelling.bool,
+        .binding = try wire.read(?[]const u8, arena, try field(active, "binding")),
+        .tool = try wire.read(?@import("../tools.zig").Frame, arena, try field(active, "tool")),
         .steering = steering,
     };
     return state;

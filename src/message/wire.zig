@@ -92,7 +92,9 @@ pub fn read(comptime T: type, arena: Allocator, value: Json) DecodeError!T {
         .@"union" => return tagged(T, arena, value, "type"),
         .@"struct" => return fields(T, arena, value, 0),
         .@"enum" => return std.meta.stringToEnum(T, try string(value)) orelse error.InvalidMessage,
+        .bool => return if (value == .bool) value.bool else error.InvalidMessage,
         .int => {
+            if (value == .integer) return std.math.cast(T, value.integer) orelse error.InvalidMessage;
             if (value != .number_string) return error.InvalidMessage;
             return std.fmt.parseInt(T, value.number_string, 10) catch error.InvalidMessage;
         },
@@ -142,7 +144,7 @@ fn checkText(text: []const u8) EncodeError!void {
 }
 
 // Host-supplied dynamic fields can bypass the decoder, including raw number tokens.
-fn checkJson(value: Json, depth: usize, remaining: *usize) EncodeError!void {
+pub fn checkJson(value: Json, depth: usize, remaining: *usize) EncodeError!void {
     if (depth > max_depth or remaining.* == 0) return error.MessageTooLarge;
     remaining.* -= 1;
     switch (value) {

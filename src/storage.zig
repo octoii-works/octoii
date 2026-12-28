@@ -107,6 +107,8 @@ pub const Execution = struct {
     model: model.ModelRef,
     steering: []const Entry = &.{},
     cancelling: bool = false,
+    binding: ?[]const u8 = null,
+    tool: ?@import("tools.zig").Frame = null,
 };
 
 pub const State = struct {

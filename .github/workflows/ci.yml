@@ -37,5 +37,4 @@ jobs:
         run: |
           zig build test-bins -Dtarget=x86_64-linux-musl --prefix "$RUNNER_TEMP/musl"
           "$RUNNER_TEMP/musl/bin/octoii-test-core"
-          "$RUNNER_TEMP/musl/bin/octoii-test-components"
           "$RUNNER_TEMP/musl/bin/octoii-test-consumer"

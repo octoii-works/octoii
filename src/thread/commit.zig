@@ -12,6 +12,7 @@ pub const Change = struct {
     timestamp: u64,
     entries: []const storage.Entry = &.{},
     items: []const msg.Message = &.{},
+    tool: ?@import("../tools.zig").Frame = null,
     next: ?ids.Ticket = null,
     steer: ?storage.Entry = null,
     steer_size: usize = 0,

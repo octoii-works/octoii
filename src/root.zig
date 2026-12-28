@@ -22,6 +22,7 @@ test {
     _ = ids;
     _ = message;
     _ = thread;
+    _ = @import("tools.zig");
     _ = @import("storage.zig");
 }
 
@@ -51,3 +52,30 @@ pub const Store = @import("storage.zig").Store;
 pub const CommitReceipt = @import("storage.zig").Receipt;
 pub const CommitFailure = @import("storage.zig").Failure;
 pub const Snapshot = @import("storage.zig").Snapshot;
+
+pub const ExecutionEnv = @import("env.zig").ExecutionEnv;
+pub const FileSystem = @import("env.zig").FileSystem;
+pub const FileReader = @import("env.zig").FileReader;
+pub const DirReader = @import("env.zig").DirReader;
+pub const MemoryFS = @import("env/memory.zig").MemoryFS;
+pub const NativeFS = @import("native/fs.zig").NativeFS;
+pub const Shell = @import("env/shell.zig").Shell;
+pub const Invocation = @import("tools.zig").Invocation;
+pub const ToolResult = @import("tools.zig").ToolResult;
+pub const executeTool = @import("tools.zig").execute;
+pub const Hooks = @import("tools.zig").Hooks;
+pub const HookAction = @import("tools.zig").HookAction;
+pub const ToolResultPatch = @import("tools.zig").ToolResultPatch;
+pub const NativeShell = @import("native/shell.zig").NativeShell;
+pub const Command = @import("env/shell.zig").Command;
+pub const ExecOptions = @import("env/shell.zig").ExecOptions;
+pub const ExecResult = @import("env/shell.zig").ExecResult;
+pub const ToolProgress = @import("tools.zig").Progress;
+pub const OutputCapture = @import("env/output.zig").Capture;
+
+pub const FileInfo = @import("env.zig").Info;
+pub const FileKind = @import("env.zig").Kind;
+pub const DirEntry = @import("env.zig").DirEntry;
+pub const PathStyle = @import("env.zig").PathStyle;
+pub const EnvEntry = @import("env/shell.zig").EnvEntry;
+pub const ShellProgress = @import("env/shell.zig").Progress;

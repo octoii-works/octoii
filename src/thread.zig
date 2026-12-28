@@ -5,6 +5,8 @@ const ids = @import("ids.zig");
 const msg = @import("message.zig");
 const model = @import("model.zig");
 const stream = @import("model/stream.zig");
+const dispatch = @import("thread/dispatch.zig");
+const tools = @import("tools.zig");
 const changes = @import("thread/commit.zig");
 const storage = @import("storage.zig");
 const event = @import("event.zig");
@@ -24,6 +26,8 @@ pub const Options = struct {
     model: model.ModelRef,
     instructions: []const u8 = default_system,
     durable: bool = false,
+    env: ?@import("env.zig").ExecutionEnv = null,
+    hooks: tools.Hooks = .{},
 };
 
 const input_data = @import("thread/prompt.zig");
@@ -35,6 +39,10 @@ pub const Input = union(enum) {
     commit_failed: storage.Failure,
     prompt: Prompt,
     model_event: stream.ModelEvent,
+    tool_result: tools.ToolResult,
+    tool_progress: tools.Progress,
+    hook_resolved: tools.HookResolution,
+    transformed: tools.Transformed,
     cancel: struct { turn: ids.EntryId, timestamp: u64 },
 };
 pub const Output = union(enum) { event: event.Event, effect: Effect };
@@ -43,6 +51,7 @@ pub const ThreadStatus = enum { idle, running, waiting };
 const Active = struct {
     turn: ids.EntryId,
     ticket: Ticket,
+    tool: ?tools.Frame = null,
     assistant: ?ids.EntryId = null,
     response: stream.Stream = .{},
 };
@@ -53,6 +62,9 @@ pub const Thread = struct {
     model: model.ModelRef,
     instructions: []const u8,
     durable: bool,
+    hooks: tools.Hooks,
+    catalog: tools.Catalog,
+    env: ?@import("env.zig").ExecutionEnv,
     pending: ?changes.Pending = null,
     loading: ?u64 = null,
     usage: model.Usage = .{},
@@ -65,6 +77,7 @@ pub const Thread = struct {
     steering: std.ArrayList(Entry) = .empty,
     steering_bytes: usize = 0,
     context: std.ArrayList(msg.Message) = .empty,
+    progress: std.ArrayList(u8) = .empty,
     outputs: [8]Output = undefined,
 
     pub fn init(gpa: Allocator, options: Options) !Thread {
@@ -82,6 +95,9 @@ pub const Thread = struct {
         var self: Thread = .{
             .gpa = gpa,
             .durable = options.durable,
+            .env = if (options.env) |e| try e.clone(a) else null,
+            .catalog = if (options.env) |e| try tools.Catalog.init(a, e, options.hooks) else .{},
+            .hooks = options.hooks,
             .id = options.id,
             .model = .{ .provider = try a.dupe(u8, m.provider), .id = try a.dupe(u8, m.id) },
             .instructions = try a.dupe(u8, options.instructions),
@@ -96,6 +112,7 @@ pub const Thread = struct {
         for (self.owners.items) |*owner| owner.deinit();
         self.owners.deinit(self.gpa);
         self.entries.deinit(self.gpa);
+        self.progress.deinit(self.gpa);
         self.steering.deinit(self.gpa);
         self.context.deinit(self.gpa);
         self.* = undefined;
@@ -103,6 +120,7 @@ pub const Thread = struct {
 
     pub fn status(self: *const Thread) ThreadStatus {
         if (self.pending != null or self.loading != null) return .waiting;
+        if (self.active) |active| if (active.tool) |f| if (f.stage != .running) return .waiting;
         return if (self.active != null) .running else .idle;
     }
 
@@ -135,13 +153,19 @@ pub const Thread = struct {
             .model = self.model,
             .instructions = self.instructions,
             .durable = true,
+            .env = self.env,
+            .hooks = self.hooks,
         });
         errdefer fresh.deinit();
         const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
         if (active) |ex| {
             fresh.active = .{ .turn = ex.turn, .ticket = ex.ticket };
             fresh.loading = timestamp;
-            if (ex.cancelling or ex.ticket.attempt >= 6) {
+            if (ex.tool) |f| {
+                fresh.active.?.tool = f;
+                const bound = ex.binding != null and fresh.catalog.binding != null and std.mem.eql(u8, ex.binding.?, fresh.catalog.binding.?);
+                _ = try fresh.toolStep(timestamp, .{ .recover = bound });
+            } else if (ex.cancelling or ex.ticket.attempt >= 6) {
                 _ = try fresh.finish(timestamp, if (ex.cancelling) .cancelled else .failed, null, null);
             } else {
                 var arena = Arena.init(self.gpa);
@@ -162,15 +186,44 @@ pub const Thread = struct {
     pub fn step(self: *Thread, input: Input) ![]const Output {
         if (self.pending != null) return self.storageInput(input);
         if (self.loading != null) return self.restoreInput(input);
+        const frame = if (self.active) |active| active.tool else null;
         switch (input) {
+            .tool_progress => |r| {
+                const f = frame orelse return &.{};
+                if (f.stage != .running or f.cancelling or !std.meta.eql(f.ticket, r.ticket) or r.output.len > 50 * 1024 or !std.unicode.utf8ValidateSlice(r.output)) return &.{};
+                try self.progress.ensureTotalCapacity(self.gpa, r.output.len);
+                self.progress.clearRetainingCapacity();
+                self.progress.appendSliceAssumeCapacity(r.output);
+                return self.one(.{ .tool_update = .{ .ticket = r.ticket, .output = self.progress.items } });
+            },
+            .tool_result => |r| {
+                const f = frame orelse return &.{};
+                if (f.stage != .running or !std.meta.eql(f.ticket, r.ticket)) return &.{};
+                return self.toolStep(r.timestamp, .{ .result = r });
+            },
+            .hook_resolved => |r| {
+                const f = frame orelse return &.{};
+                if (f.stage != .before or !std.meta.eql(f.ticket, r.ticket)) return &.{};
+                return self.toolStep(r.timestamp, .{ .before = r.action });
+            },
+            .transformed => |r| {
+                const f = frame orelse return &.{};
+                if (f.stage != .after or !std.meta.eql(f.ticket, r.ticket)) return &.{};
+                return self.toolStep(r.timestamp, .{ .after = r.patch });
+            },
             .loaded, .committed, .commit_failed => return &.{},
             .prompt => |p| return self.prompt(p),
             .cancel => |target| {
                 const active = self.active orelse return &.{};
                 if (target.turn != active.turn) return &.{};
+                if (frame) |f| {
+                    if (f.cancelling) return &.{};
+                    return self.toolStep(target.timestamp, .cancel);
+                }
                 return self.finish(target.timestamp, .cancelled, null, null);
             },
             .model_event => |e| {
+                if (frame != null) return &.{};
                 const active = self.active orelse return &.{};
                 if (!std.meta.eql(e.ticket, active.ticket)) return &.{};
                 return self.receive(e) catch |err| switch (err) {
@@ -180,6 +233,14 @@ pub const Thread = struct {
                 };
             },
         }
+    }
+
+    fn toolStep(self: *Thread, timestamp: u64, action: dispatch.Action) ![]const Output {
+        var arena = Arena.init(self.gpa);
+        errdefer arena.deinit();
+        var seq = self.sequence;
+        const change = try dispatch.prepare(self, arena.allocator(), &seq, timestamp, action);
+        return self.submit(&arena, seq, change);
     }
 
     fn failStream(self: *Thread, e: stream.ModelEvent) ![]const Output {
@@ -213,6 +274,7 @@ pub const Thread = struct {
     }
 
     fn prompt(self: *Thread, p: Prompt) ![]const Output {
+        if (self.active) |active| if (active.tool) |f| if (f.cancelling) return self.reject(.{ .kind = .cancelling, .message = "Turn is being cancelled." });
         const invalid: event.InputError = .{ .kind = .invalid_input, .message = "Invalid prompt." };
         const large: event.InputError = .{ .kind = .input_too_large, .message = "Prompt exceeds the input limit." };
         if (p.content.len == 0) return self.reject(invalid);
@@ -269,7 +331,7 @@ pub const Thread = struct {
             .id = try seq.take(ids.EntryId),
             .timestamp = p.timestamp,
             .turn = null,
-            .data = .{ .message = .{ .system = .{ .content = self.instructions } } },
+            .data = .{ .message = .{ .system = .{ .content = self.instructions, .tools_added = self.catalog.definitions } } },
         };
         const ticket: Ticket = .{ .id = try seq.take(ids.CallId) };
         return self.submit(&arena, seq, .{
@@ -336,11 +398,18 @@ pub const Thread = struct {
             pending[pending.len - 1] = user;
             execution.steering = pending;
             state.execution = execution;
+        } else if (change.tool) |f| {
+            var ex = self.activeSnapshot();
+            if (change.entries.len != 0) ex.cutoff = change.entries[change.entries.len - 1].id;
+            ex.tool = f;
+            ex.cancelling = f.cancelling;
+            state.execution = ex;
         } else if (change.next) |ticket| {
             const last = if (change.resuming) self.entries.getLast() else change.entries[change.entries.len - 1];
             state.execution = .{
                 .ticket = ticket,
                 .turn = self.currentTurn() orelse change.entries[0].id,
+                .binding = self.catalog.binding,
                 .cutoff = last.id,
                 .model = self.model,
                 .steering = if (change.resuming) self.steering.items else &.{},
@@ -360,7 +429,7 @@ pub const Thread = struct {
 
     fn activeSnapshot(self: *const Thread) storage.Execution {
         const active = self.active.?;
-        return .{ .ticket = active.ticket, .turn = active.turn, .model = self.model, .cutoff = self.entries.getLast().id, .steering = self.steering.items };
+        return .{ .ticket = active.ticket, .turn = active.turn, .model = self.model, .binding = self.catalog.binding, .tool = active.tool, .cutoff = self.entries.getLast().id, .steering = self.steering.items };
     }
 
     fn retryCommit(self: *Thread) ![]const Output {
@@ -452,6 +521,18 @@ pub const Thread = struct {
             self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = user.id, .turn = user.turn.? } } };
             return self.outputs[0 .. i + 1];
         }
+        if (change.tool) |f| {
+            self.active.?.response.deinit(self.gpa);
+            self.active.?.tool = f;
+            if (f.cancelling) {
+                self.outputs[i] = .{ .effect = .{ .cancel = f.ticket } };
+            } else if (f.stage == .running) {
+                self.outputs[i] = .{ .event = .{ .tool_start = f.ticket } };
+                i += 1;
+                self.outputs[i] = .{ .effect = .{ .tool = f.invocation() } };
+            } else self.outputs[i] = .{ .effect = .{ .hook = .{ .call = f.invocation(), .result = f.result, .structured_output = f.structured_output } } };
+            return self.outputs[0 .. i + 1];
+        }
         const turn = self.currentTurn() orelse change.entries[0].id;
         if (self.active) |*active| {
             active.response.deinit(self.gpa);
@@ -478,6 +559,7 @@ pub const Thread = struct {
             .model = self.model,
             .instructions = self.instructions,
             .items = self.context.items,
+            .tools = self.catalog.definitions,
             .cutoff = self.entries.items[self.entries.items.len - 1].id,
         } } };
         return self.outputs[0 .. index + 2];
@@ -524,15 +606,24 @@ pub const Thread = struct {
         var before = std.ArrayList(event.Event).initBuffer(&notifications);
 
         if (status_ == .completed) {
-            const content = try active.response.finish(a, response.?.content);
             const id = active.assistant orelse try seq.take(ids.EntryId);
+            const content = try active.response.finish(a, response.?.content, &seq, self.catalog.definitions.len != 0);
+            var calls: usize = 0;
+            for (content) |block| if (block == .tool_call) {
+                calls += 1;
+            };
+            if (calls > 32) return error.InvalidStream;
             const assistant: msg.Message = .{ .assistant = .{
                 .model = self.model,
                 .content = content,
-                .stop_reason = .stop,
+                .stop_reason = if (calls != 0) .tool_calls else .stop,
                 .usage = usage,
             } };
             _ = try wire.encodedSize(assistant);
+            if (calls != 0) {
+                const change = try dispatch.prepare(self, a, &seq, timestamp, .{ .start = .{ .turn = active.turn, .id = id, .timestamp = timestamp, .data = .{ .message = assistant } } });
+                return self.submit(&arena, seq, change);
+            }
             if (active.assistant == null) before.appendAssumeCapacity(.{ .message_start = .{
                 .id = id,
                 .ticket = active.ticket,

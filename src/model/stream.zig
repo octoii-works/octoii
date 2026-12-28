@@ -11,6 +11,7 @@ pub const Request = struct {
     instructions: []const u8,
     items: []const msg.Message,
     cutoff: ids.EntryId,
+    tools: []const @import("../tools.zig").ToolDefinition = &.{},
 };
 
 pub const Part = enum { text, reasoning };
@@ -86,18 +87,30 @@ pub const Stream = struct {
         return item.bytes.items[old_len..];
     }
 
-    /// This stage advertises no tools. Never accept an unexpected call or
-    /// promote a partial answer. Provider continuation data stays private.
-    pub fn finish(self: *const Stream, arena: Allocator, snapshot: ?[]const msg.AssistantContent) ![]const msg.AssistantContent {
+    /// Calls are accepted only from a complete, normalized snapshot.
+    pub fn finish(self: *const Stream, arena: Allocator, snapshot: ?[]const msg.AssistantContent, sequence: *ids.IdSequence, allow_tools: bool) ![]const msg.AssistantContent {
         const n = if (snapshot) |s| s.len else self.items.items.len;
         if (n == 0 or n > max_items) return error.InvalidStream;
         const streamed = self.items.items.len != 0;
         if (streamed and n != self.items.items.len) return error.InvalidStream;
         const result = try arena.alloc(msg.AssistantContent, n);
         var total: usize = 0;
+        var call_count: usize = 0;
         for (result, 0..) |*dest, i| {
             const item = if (streamed) self.items.items[i] orelse return error.InvalidStream else null;
             if (item) |v| if (!v.ended) return error.InvalidStream;
+            if (snapshot) |s| if (s[i] == .tool_call) {
+                const call = s[i].tool_call;
+                if (streamed or !allow_tools or call.name.len == 0 or call.name.len > 128 or !std.unicode.utf8ValidateSlice(call.name)) return error.InvalidStream;
+                call_count += 1;
+                if (call_count > 32) return error.InvalidStream;
+                const size = try @import("../tools.zig").jsonSize(call.arguments);
+                if (size > max_bytes - total) return error.InvalidStream;
+                total += size;
+                const arguments = try @import("../tools.zig").cloneJson(arena, call.arguments);
+                dest.* = .{ .tool_call = .{ .id = try sequence.take(ids.CallId), .name = try arena.dupe(u8, call.name), .arguments = arguments } };
+                continue;
+            };
             const part: Part = if (snapshot) |s| switch (s[i]) {
                 .text => .text,
                 .reasoning => .reasoning,

@@ -1,0 +1,166 @@
+//! POSIX host. The caller supplies the environment and output directory.
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+const sh = @import("../env/shell.zig");
+const Capture = @import("../env/output.zig").Capture;
+const os = @import("builtin").os.tag;
+
+pub const NativeShell = struct {
+    base: *const std.process.Environ.Map,
+    log_dir: Io.Dir,
+    interpreter: []const u8,
+    binding: []const u8,
+
+    pub fn init(io: Io, base: *const std.process.Environ.Map, log_dir: Io.Dir, binding: []const u8, explicit: ?[]const u8) !NativeShell {
+        if (os != .linux and os != .macos) return error.UnsupportedPlatform;
+        const interpreter = if (explicit) |path| blk: {
+            if (!std.fs.path.isAbsolute(path)) return error.InvalidPath;
+            try Io.Dir.accessAbsolute(io, path, .{ .execute = true });
+            break :blk path;
+        } else try select(io, base);
+        return .{ .base = base, .log_dir = log_dir, .binding = binding, .interpreter = interpreter };
+    }
+
+    fn select(io: Io, base: *const std.process.Environ.Map) ![]const u8 {
+        if (base.get("SHELL")) |path| {
+            if (std.fs.path.isAbsolute(path)) for ([_][]const u8{ "sh", "bash", "zsh", "dash", "ksh" }) |candidate| {
+                if (!std.mem.eql(u8, std.fs.path.basename(path), candidate)) continue;
+                Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch continue;
+                return path;
+            };
+        }
+        for ([_][]const u8{ if (os == .macos) "/bin/zsh" else "/bin/bash", "/bin/bash", "/bin/sh" }) |path| {
+            Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch continue;
+            return path;
+        }
+        return error.ShellUnavailable;
+    }
+    pub fn interface(self: *NativeShell) sh.Shell {
+        return .{ .context = self, .name = std.fs.path.basename(self.interpreter), .binding = self.binding, .exec_fn = run };
+    }
+
+    fn run(ctx: *anyopaque, io: Io, a: Allocator, command: sh.Command, options: sh.ExecOptions, progress: ?sh.Progress) !sh.ExecResult {
+        if (os != .linux and os != .macos) return error.UnsupportedPlatform;
+        const self: *NativeShell = @ptrCast(@alignCast(ctx));
+        if (options.timeout_ms == 0 or options.max_output_bytes == 0 or options.max_output_lines == 0) return error.InvalidOptions;
+        var env = if (options.inherit_env) try self.base.clone(a) else std.process.Environ.Map.init(a);
+        defer env.deinit();
+        if (options.inherit_env) {
+            try env.put("TERM", "dumb");
+            try env.put("NO_COLOR", "1");
+            try env.put("PAGER", "cat");
+            try env.put("GIT_PAGER", "cat");
+            try env.put("GIT_TERMINAL_PROMPT", "0");
+            try env.put("GIT_EDITOR", "false");
+            try env.put("GIT_SEQUENCE_EDITOR", "false");
+        }
+        for (options.env) |entry| {
+            if (!std.process.Environ.Map.validateKeyForPut(entry.name)) return error.InvalidEnvironment;
+            if (entry.value) |v| {
+                if (std.mem.findScalar(u8, v, 0) != null) return error.InvalidEnvironment;
+                try env.put(entry.name, v);
+            } else _ = env.swapRemove(entry.name);
+        }
+        const argv: []const []const u8 = switch (command) {
+            .shell => |text| if (text.len == 0) return error.InvalidCommand else &.{ self.interpreter, "-c", text },
+            .argv => |args| args,
+        };
+        if (argv.len == 0 or argv[0].len == 0) return error.InvalidCommand;
+        for (argv) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidCommand;
+        var capture = try Capture.init(a, io, self.log_dir, options.max_file_bytes);
+        defer capture.deinit(a, io);
+        capture.byte_limit = @min(options.max_output_bytes, 50 * 1024);
+        capture.line_limit = @min(options.max_output_lines, 2000);
+        const start = Io.Clock.Timestamp.now(io, .awake);
+        var child = try std.process.spawn(io, .{ .argv = argv, .environ_map = &env, .cwd = .{ .path = options.cwd }, .pgid = 0, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe });
+        const pid = child.id.?;
+        defer child.kill(io);
+        var buffers: Io.File.MultiReader.Buffer(2) = undefined;
+        var reader: Io.File.MultiReader = undefined;
+        reader.init(a, io, buffers.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer reader.deinit();
+        errdefer if (child.id != null) {
+            _ = std.c.kill(-pid, .KILL);
+        };
+        var timed_out = false;
+        var cancelled = false;
+        var stopping: ?u64 = null;
+        var drain: ?u64 = null;
+        var eof = false;
+        var protection: ?Io.CancelProtection = null;
+        defer if (protection) |p| {
+            _ = io.swapCancelProtection(p);
+        };
+        while (true) {
+            const elapsed = elapsedMs(io, start);
+            const exited = @import("process_c").octoii_process_exited(pid);
+            if (exited < 0) return error.ProcessStatus;
+            if (exited == 1 and drain == null) drain = elapsed;
+            if (drain) |since| {
+                if (eof) break;
+                if (elapsed - since >= 500) {
+                    capture.failure = error.IncompleteDrain;
+                    break;
+                }
+            } else if (stopping) |since| {
+                if (elapsed - since >= 3000) _ = std.c.kill(-pid, .KILL);
+            } else if (cancelled or elapsed >= options.timeout_ms orelse std.math.maxInt(u64)) {
+                timed_out = !cancelled;
+                stopping = elapsed;
+                _ = std.c.kill(-pid, .TERM);
+            }
+            if (eof) {
+                io.sleep(.{ .nanoseconds = 2 * std.time.ns_per_ms }, .awake) catch {
+                    cancelled = true;
+                    protection = io.swapCancelProtection(.blocked);
+                };
+                continue;
+            }
+            reader.fill(4096, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(10) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => {
+                    cancelled = true;
+                    protection = io.swapCancelProtection(.blocked);
+                    continue;
+                },
+                error.EndOfStream => {
+                    eof = true;
+                    reader.checkAnyError() catch |e| {
+                        capture.failure = e;
+                    };
+                    continue;
+                },
+                else => return err,
+            };
+            for (0..2) |i| {
+                const pipe = reader.reader(i);
+                const bytes = pipe.buffered();
+                try capture.push(io, bytes);
+                if (progress) |sink| if (bytes.len > 0) sink.emit(sink.context, bytes);
+                pipe.tossBuffered();
+            }
+        }
+        // The unreaped leader keeps its process group ID reserved.
+        _ = std.c.kill(-pid, .KILL);
+        const term = try child.wait(io);
+        const code = if (term == .exited) term.exited else null;
+        const saved = try capture.finish(a, io, code);
+        return .{
+            .termination = if (timed_out) .timed_out else if (cancelled and stopping != null) .cancelled else if (code != null) .exited else .signaled,
+            .signal = if (term == .signal) try std.fmt.allocPrint(a, "{t}", .{term.signal}) else null,
+            .exit_code = if (code) |n| n else null,
+            .output = saved.text,
+            .truncated = saved.truncated,
+            .full_output_path = if (saved.truncated) saved.path else null,
+            .output_error = if (saved.save_error) |e| @errorName(e) else null,
+            .total_bytes = saved.total_bytes,
+            .total_lines = saved.total_lines,
+            .duration_ms = elapsedMs(io, start),
+        };
+    }
+
+    fn elapsedMs(io: Io, start: Io.Clock.Timestamp) u64 {
+        return @intCast(@max(0, start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds()));
+    }
+};
