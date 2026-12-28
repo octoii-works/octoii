@@ -46,7 +46,7 @@ ModelDefinition.reasoning 描述模型能力，ModelOptions.reasoning 选择本�
 | assistant | 来源 ModelRef、一次响应按原序排列的 AssistantContent、stopReason、可选 usage |
 | tool_result | callId、工具名、Content、可选 details、diagnostics 和 usage、status（completed、failed、cancelled、interrupted） |
 
-User 和 ToolResult 共用 Content = text 或 image。AssistantContent = text、reasoning 或 tool_call。保留同类块重复出现和交错顺序。推理仅使用提供方允许展示的内容或摘要。ToolCall 使用内部 CallId、名称和结构化 JSON 参数。图片以 Blob 引用、MIME 和尺寸表达。ToolResultMessage 由 [ToolResult](0003-tools.md) 投影而来。content 表达模型可见内容，details 用于展示，diagnostics 保存诊断，usage 记录工具自身用量。默认不复制 structuredOutput 到长期消息，模型适配器不发送 UI 详情。
+User 和 ToolResult 共用 Content = text 或 image。AssistantContent = text、reasoning 或 tool_call。保留同类块重复出现和交错顺序。推理仅使用提供方允许展示的内容或摘要。ToolCall 使用内部 CallId、名称和模型声明的原始 JSON 参数。前置钩子替换的实际参数保存在执行记录中，不改写 AssistantMessage。图片以 Blob 引用、MIME 和尺寸表达。ToolResultMessage 按[最终交付内容](0003-tools.md#结果交付与后置钩子)投影，status 和 usage 沿用真实结果。content 表达模型可见内容，details 用于展示，diagnostics 保存诊断，usage 记录工具自身用量。默认不复制 structuredOutput 到长期消息，模型适配器不发送 UI 详情。
 
 ### SystemMessage
 
@@ -156,9 +156,9 @@ Provider 将下列 ModelEvent 通过 Input.model_event 逐项送回。Thread 可
 
 Provider 仅为当前启用的 read、write、edit、grep、glob、shell 和 execute 编码原生工具声明。各协议编码器直接使用 [Zig 类型生成的声明](0003-tools.md#内置工具)，必要的字段适配限定在本次请求内。MCP 和宿主注册工具通过 Code Mode 发现，不经过 Provider 的工具声明编码器。
 
-只有对话请求的成功终态和完整的调用批次才能进入 [工具管线](0003-tools.md)。顶层只读结果可在 Step 结束时与 AssistantMessage 一起提交。持久 execute 必须在首次启动脚本前确认完整响应与启动输入。按 [RFC-0004](0004-storage.md) 在可恢复的钩子挂起或副作用派发前提交完整响应、调用身份与必要依赖。若崩溃前已提交完整响应，恢复从该批次继续，不能再次请求模型生成同一批调用。
+只有对话请求的成功终态和完整的调用批次才能进入 [工具管线](0003-tools.md)。无需钩子交互的顶层只读结果可在 Step 结束时与 AssistantMessage 一起提交。持久 execute 必须在首次启动脚本前确认完整响应与启动输入。按 [RFC-0004](0004-storage.md) 在可恢复的钩子挂起或副作用派发前提交完整响应、调用身份与必要依赖。若崩溃前已提交完整响应，恢复从该批次继续，不能再次请求模型生成同一批调用。
 
-截断、取消或失败时，即使某个调用的参数已经构成合法 JSON，整个尝试都不执行工具。对已进入历史的调用补齐未执行结果。完整响应中单个内置调用的参数无法解码为 Zig 类型或未通过工具参数检查时，按原调用 ID 返回 invalid_arguments，不交给宿主执行。模型正常拒答属于消息内容，不能按网络失败自动重试。
+截断、取消或失败时，即使某个调用的参数已经构成合法 JSON，整个尝试都不执行工具。对已进入历史的调用补齐未执行结果。完整响应中的参数对象先经过[基础检查与可选的前置钩子](0003-tools.md#参数检查与前置钩子)。Provider 不提前按内置工具类型拒绝可修复的字段。最终参数无法解码为 Zig 类型或未通过工具参数检查时，按原调用 ID 返回 invalid_arguments，不交给宿主执行。模型正常拒答属于消息内容，不能按网络失败自动重试。
 
 顶层工具的 interrupted 结果或带 restart_limit 诊断的失败结果按原调用配对为 tool_result，保留结果未知或恢复次数耗尽的诊断。若 Turn 未取消且没有其他终止原因，批次收尾后将结果交给模型继续规划。工具恢复不触发模型请求重试，也不消耗 maxRetries。
 
@@ -216,7 +216,7 @@ ModelDefinition.pricing 可分别声明四项单价，单位为每百万 Token �
 | 逐字节切分包含中文的响应，再将多个事件合并投递 | 最终 Item 与一次性解码相同 |
 | 同一消息的两个文本块与另一位置的参数增量交错 | 块边界与调用位置均保留，不重复追加结束快照 |
 | 两次调用缺失或共用供应商 ID，后一个先完成 | 独立内部 ID，按声明顺序配对；无法表示时明确失败 |
-| 已收到参数完成和 Item 完成，随后断流或报告截断 | 零工具执行，响应未完成 |
+| 已收到参数完成和 Item 完成，随后断流或报告截断 | 零钩子请求、零工具执行，响应未完成 |
 | 未开始的增量、冲突快照或超限位置 | 有界失败，无工具派发 |
 | 第一次尝试断流，重试中收到旧终态；新终态重复投递 | 不混合两次输出，最多派发一批工具 |
 | 响应已提交，首个工具尚未执行时重启 | 恢复原调用身份，不再次请求模型 |

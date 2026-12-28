@@ -41,7 +41,8 @@
 | [ ] Code Mode 工具发现 | [0003](rfcs/0003-tools.md#工具发现) | 仅提供同步 search()，验证完整名称优先、命名空间过滤、路径与签名、分页及冻结目录重放 |
 | [ ] Code Mode 工具命名空间 | [0003](rfcs/0003-tools.md#javascript-工具命名空间) | 验证内置入口、外部两层访问、特殊字符、重名拒绝、签名与重放使用同一绑定 |
 | [ ] 统一工具定义 | [0003](rfcs/0003-tools.md#tooldefinition) | 验证七字段 ToolDefinition、来源决定的入口、executionMode 与 replay 独立生效、统一输出预算 |
-| [ ] 统一 Schema | [0003](rfcs/0003-tools.md#schema-契约) | 仅保留 schema.of 和 schema.typescript。验证内置 Zig 解码与声明一致、外部参数原样交付、本地引用有界渲染、复杂类型回退和无效输出不重跑 |
+| [ ] 统一 Schema | [0003](rfcs/0003-tools.md#schema-契约) | 仅保留 schema.of 和 schema.typescript。验证内置 Zig 解码与声明一致、外部最终参数原样交付、本地引用有界渲染、复杂类型回退和无效输出不重跑 |
+| [ ] 工具钩子 | [0003](rfcs/0003-tools.md#hooks)、[0004](rfcs/0004-storage.md#提交边界)、[0006](rfcs/0006-host.md#工具钩子) | 两个全局钩子默认关闭。验证业务校验前一次改参、最终路径指令检查、真实结果先提交、补丁契约、显式 null、脚本交付与中断重放 |
 | [ ] 统一工具结果 | [0003](rfcs/0003-tools.md) | 统一终态 status 和前置钩子 action，校验嵌套调用返回值、诊断隔离及重放 |
 | [ ] 分离工具进度与最终结果 | [0003](rfcs/0003-tools.md)、[0006](rfcs/0006-host.md) | 全量、合并或省略进度不改变最终结果，验证迟到进度、背压与恢复 |
 | [ ] 精简历史访问 | [0003](rfcs/0003-tools.md)、[0004](rfcs/0004-storage.md) | 复用普通文件工具，去掉专用历史协议、BM25、稀疏索引与历史占位映射 |

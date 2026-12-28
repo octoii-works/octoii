@@ -93,7 +93,7 @@ pub fn step(self: *Thread, input: Input) ![]const Output
 | EntryId | 内核给每条长期记录分配的 u64。Message 没有独立 ID |
 | CallId | 内核给逻辑模型请求、工具及脚本子调用分配的 u64。Provider 的字符串 ID 只在适配层使用 |
 | RequestId | 宿主提供的可选字符串幂等键，作用域为当前 Thread |
-| Ticket | { id: CallId, attempt: u32 }，attempt 从 1 开始，重试或改参产生新尝试 |
+| Ticket | { id: CallId, attempt: u32 }，attempt 从 1 开始，重试时递增。前置钩子改参沿用原 Ticket |
 | Position | { revision: u64, segment: u32, offset: u64 }，每次发布递增 revision，包括不追加 Entry 的提交 |
 
 每个 Thread 共用一个从 1 开始的递增分配器，EntryId 和 CallId 在 Zig 中类型不同。允许跳号，禁止回绕。每次 Commit 在 State 中保存 nextId，压缩和分叉继承上界。新 ID 不复用已提交身份。提交时分配的身份也必须计入上界。物理顺序由段号和段内偏移决定，不能按 ID 排序重建上下文。
@@ -138,7 +138,7 @@ State.execution 保存完整恢复入口，可引用已提交的系统声明、�
 | model | 准备阶段保存待处理的任务及预算。请求确定后保存 CallId、请求用途、模型与绑定、cutoff（EntryId）、配置版本、系统指令和工具声明快照、生成选项、输入消费边界、attempt、[重试策略](0002-model.md#modelerror-与-retrypolicy)、剩余普通重试次数、溢出恢复标记与可选 retryAt。重启按[模型请求恢复规则](0004-storage.md#独立压缩的恢复)区分独立摘要和轮内请求 |
 | tools | Assistant EntryId、按 CallId 记录的调用状态、取消意图。并行度、Hook、Code Mode 和连续中断计数均隶属该批次 |
 
-声明中既没有对应状态也没有已交付结果的调用为隐式 pending。before 保存待决 Hook 和改参尝试，running 保存执行意图、实际参数、绑定、重放策略及恢复进度，after 保存真实结果和待决转换，completed 保存已完成但尚不能按序交付的结果。结果已作为 tool_result 消息提交后不再复制。脚本状态依 [0003](0003-tools.md) 保留在父调用内。
+声明中既没有对应状态也没有已交付结果的调用为隐式 pending。before 保存待决前置钩子的身份和原始参数，running 保存执行意图、最终参数、绑定、重放策略及恢复进度，after 保存实际参数、真实结果和待决转换，completed 保存已确认但尚不能按序交付的最终值或拒绝。结果已作为 tool_result 消息提交后不再复制。脚本状态依 [0003](0003-tools.md) 保留在父调用内。
 
 ## 提交与事件顺序
 
@@ -151,7 +151,7 @@ State.execution 保存完整恢复入口，可引用已提交的系统声明、�
 
 ## Turn 如何推进
 
-ThreadStatus 只有 idle、running、waiting。进行中的模型请求、普通工具执行、压缩和退避都属于 running。压缩沿用 model 分支的摘要用途，结束后若有用户任务再继续对话，不启动后台压缩任务。需要等待前置钩子、恢复尚未执行的调用所需的绑定或核实存储提交时为 waiting。单凭外部操作结果未知不得进入 waiting。waiting 不冻结整个 Thread，仍可接收匹配的结果。若有不依赖该钩子的并行操作，它们可以结束并保存结果。提交期间遵守上一节的顺序。
+ThreadStatus 只有 idle、running、waiting。进行中的模型请求、普通工具执行、压缩和退避都属于 running。压缩沿用 model 分支的摘要用途，结束后若有用户任务再继续对话，不启动后台压缩任务。需要等待工具钩子回执、恢复尚未执行的调用所需的绑定或核实存储提交时为 waiting。单凭外部操作结果未知不得进入 waiting。waiting 不冻结整个 Thread，仍可接收匹配的结果。若有不依赖该钩子的并行操作，它们可以结束并保存结果。提交期间遵守上一节的顺序。
 
 | 当前阶段 | 收到的事实 | 下一步 |
 |---|---|---|
@@ -177,7 +177,7 @@ ThreadStatus 只有 idle、running、waiting。进行中的模型请求、普通
 
 ### 追加指导（Steering）
 
-启动 Turn 的 user Entry 直接进入 History。之后的 prompt 归属当前轮，取消期间拒绝新输入。等待钩子时也可追加指导，普通输入不能代替 hook_resolved。
+启动 Turn 的 user Entry 直接进入 History。之后的 prompt 归属当前轮，取消期间拒绝新输入。等待钩子时也可追加指导，普通输入不能代替 hook_resolved 或 transformed。
 
 1. **受理**时分配 EntryId，固定 timestamp、turn、可选 requestId 和内容。将完整记录存入 execution.steering，按[存储契约](0004-storage.md#追加指导的持久化)确认后返回 Receipt。此时该记录尚未进入 History，不改变在途请求。
 2. **注入**发生在下一次新对话请求的提交边界。先补齐上一条回复及其工具结果，结果按调用声明顺序排列。再按受理顺序追加指导。同一 Commit 清空已注入的指导、固定新 cutoff 和请求快照，确认后才能派发。原样重试、预算预演和摘要请求均不消费指导。
@@ -214,6 +214,7 @@ configure 将补丁应用到 [State.config](0004-storage.md#配置快照) 中的
 - 流式输出最后一个分片之后、结束判定之前追加输入，仍在本 Turn 处理一次。
 - 同一事件序列在内存宿主下两次运行，得到同序的 CallId、参数及终态。
 - 取消 A 后启动 B，再收到 A 的结果或取消请求，B 保持不变。
+- 改参沿用同一 Ticket。到达 after 阶段后，迟到的 hook_resolved 不能代替 transformed，子调用回执不能完成父调用。
 - 工具停用与前置钩子交错时，旧回执不能触发已经停用的工具。
 - 输入回执丢失并跨压缩重启，使用相同 RequestId 重发得到原 Receipt，内容变化时报冲突。
 - 同键异内容和回执查询失败各返回一次 input_rejected。Busy 和未知提交均不提前拒绝。核实已发布后只发一次成功回执。
