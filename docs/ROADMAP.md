@@ -1,6 +1,42 @@
 # Octoii Coding Agent 实施路线图
 
-[七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处只记录实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
+[七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
+
+## 新版代码组织
+
+保留一个 Zig Package 和一个公共库。使用者通过 `@import("octoii")` 访问 `src/root.zig` 选定的公共 API。每个模块以 `src/<name>.zig` 为入口，子实现按需放入 `src/<name>/`。例如 `model.zig` 定义模型接口，`model/responses.zig` 实现协议适配。小模块只需一个文件。
+
+| 入口 | 职责 |
+|---|---|
+| `thread.zig` | 唯一的 Thread 状态机。轮次推进、调用调度与恢复共用状态转换规则 |
+| `model.zig` | Model、Provider、协议编解码、流式归一化与用量 |
+| `context.zig` | 系统提示词、窗口投影、预算与压缩计划 |
+| `tools.zig` | 工具定义、Schema、注册、Hooks 与六个内置工具的行为 |
+| `codemode.zig` | QuickJS-ng、工具目录、脚本值交付和确定性重放 |
+| `env.zig` | ExecutionEnv、FileSystem、Path、Shell、输出捕获及指令与技能发现 |
+| `storage.zig` | State、Entry、History、Commit、Blob 与 Store 契约 |
+| `native.zig` | 基于 std.Io 的文件、进程、HTTP、磁盘存储和凭据实现 |
+| `mcp.zig` | 宿主使用的 MCP 客户端、连接管理与工具适配 |
+
+共享身份与消息分别定义在 `ids.zig` 和 `message.zig`。模块直接导入所用定义，避免通过 root.zig 或 Thread 转发内部类型。模型、工具、上下文和存储模块只接收所需数据，不持有 Thread。工具负责解读模型参数，环境负责执行，例如 `tools/shell.zig` 调用 `env/shell.zig` 提供的接口。
+
+CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过同一个 [Thread.step](rfcs/0001-thread.md#input-与-output) 推进。网络、文件和进程 I/O 在 step 外执行。模块单测随实现放置，跨宿主场景复用 probes 中的驱动和固定样例。
+
+## 新版实施顺序
+
+先按新版契约重建核心，再逐项迁入已有实现和测试。保留已验证的 QuickJS-ng 和图像编解码构建，按新接口复用进程管理、输出捕获与 HTTP/SSE 处理。旧的持久事件、Journal 和检查点不进入新版依赖链。以下阶段按可运行行为验收，后文的历史记录不计入新版进度。
+
+| 阶段 | 首要验收目标 |
+|---|---|
+| 0 · 工程与基础类型 | 独立构建库并运行测试。验证 ThreadId、共享 ID 分配、Message 往返和分配失败时的资源释放 |
+| 1 · 内存对话 | 用固定模型响应跑通两轮对话，验证无 env、无 Store 时的受理回执、事件顺序和取消 |
+| 2 · 持久恢复 | 接入 load 和 commit，验证提交确认丢失、跨段恢复和同一 RequestId 重投不重复启动 |
+| 3 · 内置工具 | 用内存和原生环境执行读取、编辑、回读及 Shell 调用，检查钩子和未确认副作用的恢复 |
+| 4 · 模型接入 | 验证 HTTP 流式响应、断流和重试，开始用 DeepSeek 复测对话和工具场景 |
+| 5 · 长对话 | 验证指令发现、技能加载、压缩、恢复和分叉，测量长历史的启动时间与峰值内存 |
+| 6 · Code Mode | 接入外部工具，验证并发结果乱序、中断重放和脚本 Store 原子提交 |
+| 7 · 默认宿主 | 用 CLI 交互及非交互模式验证配置、认证、MCP 和完整编码任务 |
+| 8 · 跨宿主验收 | 在 Native、C ABI 和 Wasm 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对工具派发次数、恢复结果和最终文件 |
 
 ## 目标架构与实施差距
 
