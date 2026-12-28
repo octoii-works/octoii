@@ -7,7 +7,7 @@ const stdin = Io.File.stdin;
 const stdout = Io.File.stdout;
 const native = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux;
 const limit = 1024 * 1024;
-const commands = [_][]const u8{ "/new", "/resume", "/fork", "/model", "/compact", "/context", "/unprocessed", "/mcp", "/reload", "/help", "/exit" };
+const commands = [_][]const u8{ "/new", "/resume", "/fork", "/model", "/compact", "/context", "/unprocessed", "/mcp", "/login", "/logout", "/reload", "/help", "/exit" };
 pub const Raw = struct {
     saved: if (native) std.posix.termios else void,
     pub fn start(io: Io) !Raw {
@@ -266,6 +266,63 @@ pub const Editor = struct {
         try stdout().writeStreamingAll(self.io, buf.items);
     }
 
+    fn secretByte(self: *Editor) !u8 {
+        const byte = try self.reader.peekByte();
+        self.reader.buffer[self.reader.seek] = 0;
+        self.reader.toss(1);
+        return byte;
+    }
+
+    /// Raw mode already disables echo. Keep credentials out of editing history,
+    /// including on an aborted or invalid paste.
+    pub fn secret(self: *Editor, buf: *[4096]u8) !?[]const u8 {
+        defer stdout().writeStreamingAll(self.io, "\n") catch {};
+        var len: usize = 0;
+        var pasted = false;
+        var invalid = false;
+        var marker_index: ?usize = null;
+        while (true) {
+            const c = try self.secretByte();
+            if (marker_index) |i| {
+                const marker = if (pasted) "[201~" else "[200~";
+                if (marker[i] == c) {
+                    if (i + 1 == marker.len) {
+                        pasted = !pasted;
+                        marker_index = null;
+                    } else marker_index = i + 1;
+                    continue;
+                }
+                // Drain invalid input in hidden mode, including the rest of a
+                // malformed paste. Never return its suffix to the editor.
+                invalid = true;
+                marker_index = null;
+            }
+            if (c == 27) {
+                if (!pasted and !try ready(self.reader, 40)) return null;
+                marker_index = 0;
+                continue;
+            }
+            if (!pasted) switch (c) {
+                3, 4 => return null,
+                8, 127 => {
+                    len -|= 1;
+                    continue;
+                },
+                10, 13 => {
+                    if (invalid) return error.InvalidCredentials;
+                    return if (len == 0) null else buf[0..len];
+                },
+                else => {},
+            };
+            if (c <= 32 or c >= 127 or len == buf.len) {
+                invalid = true;
+                continue;
+            }
+            buf[len] = c;
+            len += 1;
+        }
+    }
+
     pub fn controls(self: *Editor) core.native_driver.Controls {
         return .{ .context = self, .wait = wait, .notice = notice };
     }
@@ -288,6 +345,7 @@ pub const Editor = struct {
                     const text = std.mem.trim(u8, line.text, " \t\r");
                     if (text.len == 0) continue;
                     if (!line.pasted and text[0] == '/') {
+                        if (std.mem.startsWith(u8, text, "/model ")) return .{ .model = std.mem.trim(u8, text[7..], " ") };
                         if (std.mem.eql(u8, text, "/compact")) return .compact;
                         try notice(ctx, "Busy. Enter adds guidance, /compact requests a summary, Esc cancels.");
                         continue;

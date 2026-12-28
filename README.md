@@ -50,13 +50,22 @@ zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
 
 File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
 
-The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/model [provider/model]`, `/mcp`, `/reload`, `/unprocessed`, `/help` and `/exit`. Model overrides are local to the running CLI. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
+The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/unprocessed`, `/reload`, `/help` and `/exit`. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
 
 Press Enter during a model request, retry delay or tool call to add guidance. The [native driver](src/native/driver.zig) confirms acceptance after the storage commit. The current request stays frozen and the next model step receives the guidance. During standalone compaction, the first submission starts a turn that waits for the summary. Further submissions steer that turn. Use `/compact` while busy to request compaction at a step boundary.
 
-Esc cancels the current turn or standalone compaction. Ctrl+C clears a draft first. Ctrl+D on empty input cancels active work and exits. Cancellation cannot undo external changes. Use `/unprocessed` to see the IDs of unused guidance in the current window. Interrupting an MCP call retires its connection. Use `/reload` to reconnect.
+Esc cancels the current turn or standalone compaction. Ctrl+C clears a draft first. Ctrl+D on empty input cancels active work and exits. Cancellation cannot undo external changes. Use `/unprocessed` to see the IDs of unused guidance in the current window. Interrupting an MCP call retires its connection.
 
-The driver processes tool calls serially. Interactive mode uses worker tasks for model requests, retry delays and tools. Only the foreground driver advances the Thread. Persistent model preferences, changing models during a turn and login commands remain open.
+The driver processes tool calls serially. Interactive mode uses worker tasks for model requests, retry delays and tools. Only the foreground driver advances the Thread.
+
+### Models and credentials
+
+- `/model` lists configured models. `/model provider/model` saves a Thread preference even during a turn. The current request and its retries keep their original binding. The next logical request uses the selected model. Switches require matching tool capabilities.
+- `/model default` clears the preference and uses the configured default. `-m` temporarily overrides the preference. A model selection commits the new config revision without adding messages to history. `/context` shows the effective selection.
+- `/login [provider]` prompts for a hidden API key and shows its HTTPS destination. Omitting the provider targets the current selection. Keys are stored in plaintext in the private user file `~/.octoii/auth.json` (0600). Login validates the format and binding locally. The provider verifies the key on the next request.
+- `/logout [provider]` removes the stored entry. An existing environment key may still apply. Updates take a cross-process lock and atomically replace the file. Neither command runs in print mode.
+
+SDK hosts can pass `Input.select_model` with a resolved `ModelBinding`. Set `inherit` to clear the stored preference and supply the resolved default. On restart, read `State.config` under the writer lock and resolve the next binding. If a request is pending, initialize the Thread with its verified original binding and use `restoreWithNext` to supply the next one. Hosts using multiple providers can set `NativeDriver.models` to resolve each request by model reference.
 
 ### MCP tools
 
@@ -71,7 +80,7 @@ The native host starts enabled servers from the user file `~/.octoii/mcp.json` w
 }
 ```
 
-The [MCP client](src/mcp.zig) initializes servers concurrently and uses a shared two-second startup window. It lists tools with pagination, preserves namespaces, and delivers text and structured results through Code Mode. The HTTP transport accepts JSON and SSE responses to POST requests. Calls time out after 30 seconds and uncertain results are reported as interrupted. Use `/reload` to reconnect. Automatic reconnect, OAuth, resources, server-initiated interactions, tool-list notifications and MCP image content remain open.
+The [MCP client](src/mcp.zig) initializes servers concurrently and uses a shared two-second startup window. It lists tools with pagination, preserves namespaces, and delivers text and structured results through Code Mode. The HTTP transport accepts JSON and SSE responses to POST requests. Calls time out after 30 seconds and uncertain results are reported as interrupted. Use `/mcp` to inspect the connection status. The host removes disconnected tools from the ready directory and attempts to reconnect unavailable servers at the next task or on `/mcp reconnect`. Healthy servers stay connected. Reconnection never resubmits an interrupted call. OAuth, resources, server-initiated interactions, tool-list notifications and MCP image content remain open.
 
 Run `python3 probes/cli.py` after building to exercise the terminal, durable resume, file tools and both MCP transports against local fixtures. The test uses an isolated home directory and requires no provider credentials.
 

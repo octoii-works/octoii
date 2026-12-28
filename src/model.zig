@@ -5,6 +5,15 @@ pub const ModelRef = struct {
     provider: []const u8,
     id: []const u8,
 
+    pub fn clone(self: ModelRef, a: std.mem.Allocator) !ModelRef {
+        if (self.provider.len == 0 or self.provider.len > 1024 or self.id.len == 0 or self.id.len > 4096 or
+            std.mem.findScalar(u8, self.provider, '/') != null or !std.unicode.utf8ValidateSlice(self.provider) or
+            !std.unicode.utf8ValidateSlice(self.id)) return error.InvalidModelRef;
+        const provider = try a.dupe(u8, self.provider);
+        errdefer a.free(provider);
+        return .{ .provider = provider, .id = try a.dupe(u8, self.id) };
+    }
+
     pub fn parse(text: []const u8) error{InvalidModelRef}!ModelRef {
         const slash = std.mem.findScalar(u8, text, '/') orelse return error.InvalidModelRef;
         if (slash == 0 or slash + 1 == text.len) return error.InvalidModelRef;
@@ -19,6 +28,25 @@ pub const ModelRef = struct {
         try std.json.Stringify.encodeJsonStringChars(self.id, out.options, out.writer);
         try out.writer.writeByte('"');
         out.endWriteRaw();
+    }
+};
+
+/// Resolved by the host. Only an explicit model preference enters State.config.
+pub const Binding = struct {
+    ref: ModelRef,
+    source: ?[]const u8 = null,
+    context_window: ?u32 = null,
+    options: ModelOptions = .{},
+
+    pub fn clone(self: Binding, arena: std.mem.Allocator) !Binding {
+        if (self.context_window == 0 or self.options.max_output_tokens == 0) return error.InvalidLimits;
+        var binding = self;
+        if (self.source) |source| {
+            if (source.len == 0 or source.len > 256 or !std.unicode.utf8ValidateSlice(source)) return error.InvalidProviderBinding;
+            binding.source = try arena.dupe(u8, source);
+        }
+        binding.ref = try self.ref.clone(arena);
+        return binding;
     }
 };
 

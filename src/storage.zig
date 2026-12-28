@@ -178,7 +178,13 @@ pub const Blob = struct {
     }
 };
 
+pub const ThreadConfig = struct {
+    revision: u64 = 0,
+    model: ?model.ModelRef = null,
+};
+
 pub const State = struct {
+    config: ThreadConfig = .{},
     code_store: ?Blob = null,
     id: ids.ThreadId,
     position: Position,

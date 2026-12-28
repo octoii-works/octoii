@@ -56,11 +56,18 @@ pub const Observer = struct {
 };
 
 pub const External = struct {
+    refresh: ?*const fn (*anyopaque) anyerror!void = null,
     context: *anyopaque,
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
 };
 
-pub const Control = union(enum) { prompt: Text, cancel, compact };
+pub const Control = union(enum) { prompt: Text, cancel, compact, model: Text };
+
+pub const Models = struct {
+    context: *anyopaque,
+    resolve: *const fn (*anyopaque, A, @import("../model.zig").ModelRef) anyerror!provider.Provider,
+    select: *const fn (*anyopaque, Text) anyerror!void,
+};
 
 /// Wait for a command or completion. Submitted text is borrowed until the next wait.
 pub const Controls = struct {
@@ -148,7 +155,8 @@ pub const Driver = struct {
     controls: ?Controls = null,
     gpa: A,
     io: Io,
-    model: provider.Provider,
+    model: ?provider.Provider = null,
+    models: ?Models = null,
     store: storage.Store,
     observer: ?Observer = null,
     external: ?External = null,
@@ -166,7 +174,8 @@ pub const Driver = struct {
         var select = Io.Select(Outcome).init(self.io, &buffer);
         defer select.cancelDiscard();
         try select.concurrent(.deadline, timeout, .{ self.io, self.request_timeout_ms });
-        try select.concurrent(.result, provider.Provider.generate, .{ self.model, a, request, null });
+        const target = if (self.models) |models| try models.resolve(models.context, a, request.model) else self.model orelse return error.MissingProvider;
+        try select.concurrent(.result, provider.Provider.generate, .{ target, a, request, null });
         return switch (try select.await()) {
             .result => |reply| reply,
             .deadline => .{ .status = .failed, .failure = .{ .kind = .timeout, .message = "Model request timed out." } },
@@ -196,9 +205,13 @@ pub const Driver = struct {
         return out;
     }
 
+    pub fn selectModel(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "select_model")) !void {
+        return self.submit(th, .{ .select_model = selection });
+    }
+
     fn submit(self: *Driver, th: *kernel.Thread, input: Input) !void {
         const out = try self.control(th, input);
-        var accepted = input == .compact;
+        var accepted = input == .compact or input == .select_model;
         for (out) |item| {
             if (item != .event) return error.UnexpectedEffect;
             if (self.observer) |obs| try obs.event(obs.context, item.event);
@@ -216,6 +229,15 @@ pub const Driver = struct {
                 const action = try ui.wait(ui.context, &done) orelse break;
                 const ts = now(self.io);
                 switch (action) {
+                    .model => |name| {
+                        const models = self.models orelse return error.MissingProvider;
+                        models.select(models.context, name) catch |err| {
+                            if (th.pending != null or err == error.OutOfMemory) return err;
+                            try ui.notice(ui.context, @errorName(err));
+                            continue;
+                        };
+                        try ui.notice(ui.context, "Model selected for the next request.");
+                    },
                     .prompt => |text| {
                         const steering = th.currentTurn() != null;
                         self.submit(th, .{ .prompt = .{ .timestamp = ts, .content = &.{.{ .text = .{ .text = text } }} } }) catch |err| switch (err) {
@@ -268,6 +290,9 @@ pub const Driver = struct {
             self.last_failure = if (input.model_event.data.finished.failure) |failure| .{ .kind = failure.kind, .message = @tagName(failure.kind), .status = failure.status } else null;
         }
         if (input == .tool_result) {
+            if (!task.tool.builtin) {
+                if (self.external.?.refresh) |refresh| try refresh(self.external.?.context);
+            }
             if (input.tool_result.image_bytes) |bytes| {
                 if (self.disk) |d| try d.saveImage(a, bytes);
             }

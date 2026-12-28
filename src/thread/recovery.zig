@@ -43,6 +43,8 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     var state = try codec.decodeState(owner.allocator(), snapshot.state);
     try @import("../codemode/log.zig").restore(owner.allocator(), &state, snapshot.execution_log);
     if (state.id != thread.id) return error.WrongThread;
+    thread.config = state.config;
+    if (state.config.model) |ref| thread.config.model = try ref.clone(thread.owners.items[0].allocator());
     if (snapshot.code_store) |bytes| {
         if (state.code_store == null or bytes.len != state.code_store.?.size or !std.meta.eql(storage.Blob.of(bytes), state.code_store)) return error.Corrupt;
         try wire.checkJsonBounds(owner.allocator(), bytes, 8 * 1024 * 1024, 1024 * 1024);
@@ -50,6 +52,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         thread.code_store = try thread.owners.items[0].allocator().dupe(u8, bytes);
     } else if (state.code_store != null) return error.Corrupt;
     const from = try locate(owner.allocator(), snapshot, state);
+    const empty = state.position.segment == 1 and state.position.offset == 0 and state.config.revision != 0;
     var before_summary = state.compaction != null;
     var inherited = false;
     var first_owned: usize = 0;
@@ -74,6 +77,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         const segment = raw[skip..];
         if (number == state.position.segment and segment.len + offset != state.position.offset) return error.Corrupt;
         if (segment.len == 0) {
+            if (empty) continue;
             if (number != from.segment or number == state.position.segment or offset == 0) return error.Corrupt;
             continue;
         }
@@ -172,7 +176,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         }
         try thread.owners.append(gpa, arena);
     }
-    if (before_summary or (state.compaction == null and !baseline and !inherited)) return error.Corrupt;
+    if (before_summary or (state.compaction == null and !baseline and !inherited and !empty)) return error.Corrupt;
     if (inherited and !baseline) {
         if (state.preparation == null) open = null;
         first_owned = thread.entries.items.len;

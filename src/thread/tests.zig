@@ -508,3 +508,37 @@ test "a low-return summary suppresses soft triggering while the hard limit remai
     try t.expectEqual(.failed, stop[stop.len - 1].event.turn_end.status);
     try t.expectEqual(1, stop[stop.len - 1].event.turn_end.unprocessed.len);
 }
+
+test "model selection during backoff preserves the frozen retry and attributes both replies" {
+    var th = try init(t.allocator);
+    defer th.deinit();
+    const first = (try prompt(&th, null, "start"))[4].effect.model.ticket;
+    const retry = try send(&th, first, .{ .finished = .{
+        .failure = .{ .kind = .rate_limit, .message = "busy", .retry_after_ms = 10000 },
+        .status = .failed,
+    } });
+    const timer = retry[retry.len - 1].effect.timer;
+    _ = try th.step(.{ .select_model = .{
+        .timestamp = 44,
+        .binding = .{ .ref = .{ .provider = "new", .id = "other" }, .source = "next", .options = .{ .max_output_tokens = 500 } },
+    } });
+    _ = try prompt(&th, null, "continue");
+    const request = (try th.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } }))[2].effect.model;
+    try t.expectEqualStrings("test", request.model.id);
+    try t.expect(request.source == null and request.options.max_output_tokens == null);
+    const out = try answer(&th, request.ticket, "first");
+    const second = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("test", second.items[1].assistant.model.id);
+    try t.expectEqualStrings("other", second.model.id);
+    try t.expectEqualStrings("next", second.source.?);
+    try t.expectEqual(500, second.options.max_output_tokens.?);
+    try t.expectEqual(null, second.measured_after);
+    _ = try answer(&th, second.ticket, "second");
+    try t.expectEqualStrings("other", th.context.items[3].assistant.model.id);
+    const compact = (try th.step(.{ .compact = .{ .timestamp = 55, .keep_recent_tokens = 0 } }))[2].effect.model;
+    _ = try answer(&th, compact.ticket, "summary");
+    try t.expectEqualStrings("other", th.config.model.?.id);
+    try t.expectEqualStrings("other", th.model.id);
+    try t.expectEqualStrings("next", th.source.?);
+    try t.expectEqualStrings("other", th.history()[0].data.usage.model.id);
+}

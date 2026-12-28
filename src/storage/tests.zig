@@ -784,3 +784,45 @@ test "a recovered summary chunk retries only its frozen step and publishes one c
     _ = try restore(&disk, &done);
     try t.expectEqual(3, done.context.items.len);
 }
+
+test "model preferences publish only on confirmation and survive a lost first receipt" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    var name = "selected".*;
+    const first = (try th.step(.{ .select_model = .{
+        .binding = .{ .ref = .{ .provider = "example", .id = &name }, .source = "resolved", .context_window = 64000 },
+        .timestamp = 44,
+    } }))[0].effect.commit;
+    @memset(&name, 'x');
+    try t.expectEqualStrings("model", th.model.id);
+    try t.expectEqual(0, th.config.revision);
+    try t.expectEqual(0, first.history.len);
+    try t.expect(std.mem.find(u8, first.state, "\"config\":{\"revision\":\"1\",\"model\":\"example/selected\"}") != null);
+    try t.expect(std.mem.find(u8, first.state, "resolved") == null);
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, ack(&disk, &th, first));
+    const out = try load(&disk, &th, try uncertain(&th, first));
+    try t.expectEqual(1, out.len);
+    try t.expectEqual(0, out[0].event.committed.entries.len);
+    try t.expectEqual(1, th.config.revision);
+    try t.expectEqualStrings("selected", th.model.id);
+    var fresh = try init();
+    defer fresh.deinit();
+    try t.expectEqual(0, (try restore(&disk, &fresh)).len);
+    try t.expectEqualStrings("selected", fresh.config.model.?.id);
+    try t.expectEqual(0, fresh.history().len);
+    const next = (try fresh.step(.{ .select_model = .{
+        .timestamp = 45,
+        .inherit = true,
+        .binding = .{ .ref = fresh.model },
+    } }))[0].effect.commit;
+    _ = try ack(&disk, &fresh, next);
+    try t.expectEqual(2, fresh.config.revision);
+    try t.expectEqual(null, fresh.config.model);
+    try t.expectEqual(0, fresh.position.offset);
+}

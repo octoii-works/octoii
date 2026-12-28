@@ -84,15 +84,94 @@ const Session = struct {
     disk: *oct.DiskStore,
     log_dir: Dir,
     shell: oct.NativeShell = undefined,
-    adapter: oct.HttpProvider,
+    next_binding: oct.ModelBinding,
+    tools_enabled: bool,
     thread: oct.Thread,
     driver: oct.NativeDriver,
     config: cfg.Config,
     mcp: oct.McpClient,
+    attempted: bool,
 
     fn loadImage(ctx: *anyopaque, hex: Text) !Text {
         const self: *Session = @ptrCast(@alignCast(ctx));
         return self.disk.readAttachment(self.images.allocator(), .image, hex);
+    }
+
+    fn adapter(self: *Session, choice: cfg.Choice) oct.HttpProvider {
+        return .{ .client = self.app.client, .definition = choice.provider, .streaming = choice.streaming, .images = .{ .context = self, .load = loadImage } };
+    }
+
+    fn binding(self: *Session, a: A, choice: cfg.Choice) !oct.ModelBinding {
+        const http = self.adapter(choice);
+        return .{ .ref = choice.ref, .source = try http.source(a, choice.ref), .context_window = choice.def.context_window, .options = .{ .reasoning = self.config.reasoning } };
+    }
+
+    fn resolve(ctx: *anyopaque, a: A, ref: oct.ModelRef) !oct.Provider {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const choice = try self.config.find(ref);
+        const http = try a.create(oct.HttpProvider);
+        http.* = self.adapter(choice);
+        http.credentials = try cfg.credentials(a, self.app.init.io, self.app.user, self.app.init.environ_map, choice);
+        return http.interface();
+    }
+
+    fn selectModel(ctx: *anyopaque, name: Text) !void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        const inherit = eq(u8, name, "default");
+        const choice = try self.config.select(if (inherit) null else name);
+        if (choice.def.tools != self.tools_enabled) return error.ToolSetMismatch;
+        var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        _ = try resolve(self, a, choice.ref);
+        try self.driver.selectModel(&self.thread, .{
+            .timestamp = now(self.app.init.io),
+            .binding = try self.binding(a, choice),
+            .inherit = inherit,
+        });
+        self.app.options.model = null;
+    }
+
+    fn auth(self: *Session, a: A, login: bool, name: Text) !void {
+        const app = self.app;
+        const io = app.init.io;
+        const id = if (name.len == 0) self.thread.model.provider else name;
+        const choice = for (self.config.choices) |item| {
+            if (eq(u8, item.provider.id, id)) break item;
+        } else return error.UnknownProvider;
+        if (!login) {
+            try cfg.updateCredentials(a, io, app.user, choice, null);
+            const inherited = !choice.anonymous and choice.env_key != null and app.init.environ_map.get(choice.env_key.?) != null;
+            return cli.write(io, if (inherited) "Local key removed. Environment credentials remain available.\n" else "Local key removed.\n");
+        }
+        if (choice.anonymous) return error.AuthenticationDisabled;
+        if (!std.mem.startsWith(u8, choice.provider.base_url, "https://")) return error.InsecureEndpoint;
+        try cli.write(io, try cli.safe(a, try std.fmt.allocPrint(a, "API key for {s} ({s}), hidden: ", .{ id, choice.provider.base_url })));
+        var key: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &key);
+        const secret = (try app.editor.?.secret(&key)) orelse return cli.write(io, "Login cancelled.\n");
+        try cfg.updateCredentials(a, io, app.user, choice, secret);
+        try cli.write(io, "API key saved.\n");
+    }
+
+    fn external(ctx: *anyopaque, io: Io, a: A, call: oct.Invocation, timestamp: u64) !oct.ToolResult {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        return oct.McpClient.call(&self.mcp, io, a, call, timestamp);
+    }
+
+    fn refreshTools(ctx: *anyopaque) !void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        if (!self.mcp.changed) return;
+        var visible: std.ArrayList(oct.ToolDefinition) = .empty;
+        defer visible.deinit(self.app.init.gpa);
+        for (self.mcp.definitions) |tool| if (self.config.enabled(tool.name)) try visible.append(self.app.init.gpa, tool);
+        try self.thread.replaceExternalTools(visible.items);
+        self.mcp.changed = false;
+    }
+
+    fn reconnect(self: *Session) !void {
+        try self.mcp.connect(self.app.init.io, self.app.init.environ_map);
+        try refreshTools(self);
     }
 
     fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*oct.DiskStore) !void {
@@ -107,13 +186,14 @@ const Session = struct {
         const project = try Dir.openDirAbsolute(io, app.root, .{});
         defer project.close(io);
         const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), try cfg.readOptional(a, io, project, ".octoii/config.json"));
-        const choice = try config.select(app.options.model);
         self.config = config;
-        self.adapter = .{ .client = app.client, .definition = choice.provider, .streaming = choice.streaming, .credentials = try cfg.credentials(a, io, app.user, app.init.environ_map, choice), .images = .{ .context = self, .load = loadImage } };
-        if (resuming) _ = saved(io, a, app.threads, id, app.cwd) catch |err| switch (err) {
-            error.FileNotFound => return error.ThreadNotFound,
-            else => return err,
-        };
+        if (resuming and existing == null) {
+            const dir = app.threads.openDir(io, &id.hex(), .{ .follow_symlinks = false }) catch |err| switch (err) {
+                error.FileNotFound => return error.ThreadNotFound,
+                else => return err,
+            };
+            dir.close(io);
+        }
         if (existing) |disk| self.disk = disk else {
             self.disk = try gpa.create(oct.DiskStore);
             errdefer gpa.destroy(self.disk);
@@ -123,6 +203,30 @@ const Session = struct {
             self.disk.deinit();
             gpa.destroy(self.disk);
         };
+        var preference: ?oct.ModelRef = null;
+        var frozen: ?oct.ModelRef = null;
+        if (resuming) {
+            const marker = try cfg.readOptional(a, io, self.disk.dir, "workspace");
+            if (!eq(u8, marker, app.cwd)) return error.ThreadNotFound;
+            const state = try oct.decodeState(a, try self.disk.dir.readFileAlloc(io, "state.json", a, .limited(6 * 1024 * 1024)));
+            if (state.id != id) return error.WrongThread;
+            preference = state.config.model;
+            if (state.execution) |ex| {
+                if (!ex.cancelling) frozen = ex.model;
+            } else if (state.summary) |job| {
+                if (job.reason != .standalone) frozen = job.model;
+            }
+        }
+        const selected = if (app.options.model == null and preference != null) try config.find(preference.?) else try config.select(app.options.model);
+        self.next_binding = try self.binding(a, selected);
+        const choice = if (frozen) |ref| try config.find(ref) else selected;
+        if (choice.def.tools != selected.def.tools) return error.ToolSetMismatch;
+        self.tools_enabled = choice.def.tools;
+        if (frozen != null or app.options.print) {
+            var scratch = std.heap.ArenaAllocator.init(gpa);
+            defer scratch.deinit();
+            _ = try resolve(self, scratch.allocator(), choice.ref);
+        }
         if (!resuming and existing == null) {
             const marker = try self.disk.dir.createFile(io, "workspace", .{ .exclusive = true, .permissions = .fromMode(0o600) });
             defer marker.close(io);
@@ -141,7 +245,9 @@ const Session = struct {
         const use_mcp = choice.def.tools and config.enabled("execute");
         self.mcp = try oct.McpClient.init(a, gpa, io, if (use_mcp) try cfg.readOptional(a, io, app.user, "mcp.json") else "{}");
         errdefer self.mcp.deinit();
-        if (use_mcp) try self.mcp.connect(a, io, app.init.environ_map);
+        if (use_mcp) try self.mcp.connect(io, app.init.environ_map);
+        self.attempted = false;
+        self.mcp.changed = false;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         for (self.mcp.definitions) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
         self.thread = try oct.Thread.init(gpa, .{
@@ -149,7 +255,7 @@ const Session = struct {
             .model = choice.ref,
             .context_window = choice.def.context_window,
             .model_options = .{ .reasoning = config.reasoning },
-            .source = try self.adapter.source(a, choice.ref),
+            .source = (try self.binding(a, choice)).source,
             .env = env,
             .durable = true,
             .output_directory = outputs,
@@ -159,7 +265,7 @@ const Session = struct {
             .external_tools = visible.items,
             .disabled_tools = if (choice.def.tools) config.disabled else &.{ "read", "write", "edit", "grep", "glob", "shell", "execute" },
         });
-        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = &self.mcp, .call = oct.McpClient.call }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .model = self.adapter.interface(), .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
         app.reporter.thread = id;
     }
 
@@ -180,7 +286,14 @@ const Session = struct {
         report.turn = null;
         report.unprocessed_count = 0;
         defer _ = self.images.reset(.free_all);
-        const initial = if (restore) try self.thread.restore(now(self.app.init.io)) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
+        if (!restore and prompt != null) {
+            var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
+            defer scratch.deinit();
+            _ = try resolve(self, scratch.allocator(), self.thread.model);
+        }
+        if (self.attempted and !restore) try self.reconnect();
+        self.attempted = true;
+        const initial = if (restore) try self.thread.restoreWithNext(now(self.app.init.io), self.next_binding) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
         self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
             if (self.app.editor != null and self.thread.status() == .idle and err == error.TurnCancelled) {
                 try cli.write(self.app.init.io, "Turn cancelled.\n");
@@ -202,24 +315,17 @@ const Session = struct {
     }
 };
 
-fn changeSession(slot: **Session, line: Text, reader: *Io.Reader, override: *?Text) !void {
+fn changeSession(slot: **Session, line: Text, reader: *Io.Reader) !void {
     const old = slot.*;
     if (old.thread.status() != .idle) return error.Busy;
     const app = old.app;
     const init = app.init;
     const gpa = init.gpa;
     const fork = eq(u8, line, "/fork");
-    const reload = eq(u8, line, "/reload") or std.mem.startsWith(u8, line, "/model ");
+    const reload = eq(u8, line, "/reload");
     const id = if (reload) old.thread.id else if (fork or eq(u8, line, "/new")) newId(init.io) else if (eq(u8, line, "/resume")) try choose(init, app.threads, app.cwd, reader, true) else try oct.ThreadId.parse(std.mem.trim(u8, line[8..], " "));
     if (!reload and id == old.thread.id) return;
-    const selected = if (std.mem.startsWith(u8, line, "/model ")) try gpa.dupe(u8, std.mem.trim(u8, line[7..], " ")) else null;
-    errdefer if (selected) |text| gpa.free(text);
-    const prior = app.options.model;
-    if (selected) |text| app.options.model = text;
-    errdefer {
-        app.options.model = prior;
-        app.reporter.thread = old.thread.id;
-    }
+    errdefer app.reporter.thread = old.thread.id;
     const next = try gpa.create(Session);
     errdefer gpa.destroy(next);
     const restoring = if (reload) old.thread.position.revision != 0 else !fork and !eq(u8, line, "/new");
@@ -241,10 +347,6 @@ fn changeSession(slot: **Session, line: Text, reader: *Io.Reader, override: *?Te
         }
         try next.driver.drive(&next.thread, try next.thread.forkFrom(&old.thread, now(init.io)), null);
     } else if (restoring) try next.run(true, null);
-    if (selected) |text| {
-        if (override.*) |prior_text| gpa.free(prior_text);
-        override.* = text;
-    }
     old.close(!reload);
     gpa.destroy(old);
     slot.* = next;
@@ -311,8 +413,6 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         session.close(true);
         init.gpa.destroy(session);
     }
-    var model_override: ?Text = null;
-    defer if (model_override) |text| init.gpa.free(text);
     const p: ?oct.Prompt = if (count == 0) null else .{ .timestamp = now(io), .content = blocks[0..count] };
     try session.run(resume_existing, p);
     if (opts.print) return;
@@ -330,13 +430,21 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model]  /mcp  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
         defer scratch.deinit();
         const temp = scratch.allocator();
-        if (eq(u8, line, "/mcp")) {
+        const login = eq(u8, line, "/login") or std.mem.startsWith(u8, line, "/login ");
+        if (login or eq(u8, line, "/logout") or std.mem.startsWith(u8, line, "/logout ")) {
+            session.auth(temp, login, std.mem.trim(u8, line[if (login) @as(usize, 6) else 7..], " ")) catch |err| {
+                _ = try report.fail(err);
+            };
+            continue;
+        }
+        if (eq(u8, line, "/mcp") or eq(u8, line, "/mcp reconnect")) {
+            if (eq(u8, line, "/mcp reconnect")) try session.reconnect();
             if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
             for (session.mcp.servers) |s| try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools\n", .{ try cli.safe(temp, s.name), if (!s.spec.enabled) "disabled" else if (s.connected) "connected" else "disconnected", if (s.connected) s.defs.len else 0 }));
             continue;
@@ -352,12 +460,21 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             if (!found) try cli.write(io, "No unprocessed guidance in this window.\n");
             continue;
         }
+        if (std.mem.startsWith(u8, line, "/model ")) {
+            Session.selectModel(session, std.mem.trim(u8, line[7..], " ")) catch |err| {
+                if (session.thread.status() != .idle) return err;
+                _ = try report.fail(err);
+                continue;
+            };
+            try cli.write(io, "Model selected for the next request.\n");
+            continue;
+        }
         if (eq(u8, line, "/model")) {
             for (session.config.choices) |choice| try cli.write(io, try cli.safe(temp, try std.fmt.allocPrint(temp, "{s}/{s}  {d} tokens\n", .{ choice.ref.provider, choice.ref.id, choice.def.context_window })));
             continue;
         }
-        if (eq(u8, line, "/new") or eq(u8, line, "/fork") or eq(u8, line, "/reload") or std.mem.startsWith(u8, line, "/model ") or eq(u8, line, "/resume") or std.mem.startsWith(u8, line, "/resume ")) {
-            changeSession(&session, line, &input.interface, &model_override) catch |err| {
+        if (eq(u8, line, "/new") or eq(u8, line, "/fork") or eq(u8, line, "/reload") or eq(u8, line, "/resume") or std.mem.startsWith(u8, line, "/resume ")) {
+            changeSession(&session, line, &input.interface) catch |err| {
                 _ = try report.fail(err);
                 continue;
             };
@@ -365,6 +482,10 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             continue;
         }
         if (eq(u8, line, "/compact")) {
+            _ = Session.resolve(session, temp, session.thread.model) catch |err| {
+                _ = try report.fail(err);
+                continue;
+            };
             const out = session.thread.step(.{ .compact = .{ .timestamp = now(io), .keep_recent_tokens = session.config.keep } }) catch |err| switch (err) {
                 error.NothingToCompact => {
                     try cli.write(io, "No completed steps to summarize.\n");

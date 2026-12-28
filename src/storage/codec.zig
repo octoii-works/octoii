@@ -68,7 +68,13 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
     try out.objectField("updatedAt");
     try out.write(state.updated_at);
     try out.objectField("config");
-    try out.write(.{ .revision = "0" });
+    try out.beginObject();
+    try decimal(&out, "revision", state.config.revision);
+    if (state.config.model) |ref| {
+        try out.objectField("model");
+        try out.write(ref);
+    }
+    try out.endObject();
     try out.objectField("usage");
     try out.beginObject();
     try wire.writeFields(&out, state.usage);
@@ -281,9 +287,12 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const pos = try field(v, "position");
     try object(pos, 3);
     const config = try field(v, "config");
-    try object(config, 1);
-    if (try number(config, "revision") != 0) return error.UnsupportedState;
+    const revision = try number(config, "revision");
+    const preferred = if (config.object.contains("model")) try model.ModelRef.parse(try str(config, "model")) else null;
+    try object(config, if (preferred == null) 1 else 2);
+    if (preferred) |ref| if (revision == 0 or ref.provider.len > 1024 or ref.id.len > 4096) return error.Corrupt;
     var state: s.State = .{
+        .config = .{ .revision = revision, .model = preferred },
         .id = try ids.ThreadId.parse(try str(v, "id")),
         .position = .{
             .revision = try number(pos, "revision"),
@@ -295,7 +304,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         .usage = try wire.read(model.UsageTotals, arena, try field(v, "usage")),
         .execution = null,
     };
-    if (state.next_id == 0 or state.position.revision == 0 or state.position.segment == 0 or
+    if (revision > state.position.revision or state.next_id == 0 or state.position.revision == 0 or state.position.segment == 0 or
         state.position.segment > max_rows or state.position.offset > max_segment) return error.Corrupt;
     const code_store = try field(v, "codeStore");
     if (code_store != .null) {

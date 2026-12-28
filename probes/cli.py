@@ -152,6 +152,11 @@ def interactive():
         assert "terminal reply" in prompt("hello")
         original = re.search(r"[0-9a-f]{32}", prompt("/context")).group()
         assert "UnknownModel" in prompt("/model local/no-such-model")
+        assert "ToolSetMismatch" in prompt("/model local/plain")
+        assert "Model selected" in prompt("/model local/alternate")
+        assert "49152" in prompt("/context")
+        assert "Model selected" in prompt("/model default")
+        assert "32768" in prompt("/context")
         assert original in prompt("/reload")
         fork = re.search(r"[0-9a-f]{32}", prompt("/fork")).group()
         assert fork != original
@@ -178,7 +183,7 @@ def crash_after_ack():
                                stdin=slave, stdout=slave, stderr=slave)
     try:
         assert held.started.wait(5)
-        os.write(master, b"survive restart\n")
+        os.write(master, b"/model local/alternate\nsurvive restart\n")
         output = b""
         while b"Guidance accepted." not in output:
             assert select.select([master], [], [], 5)[0], output
@@ -191,6 +196,11 @@ def crash_after_ack():
         assert run("-p", "-c") == "continued\n"
         assert len(requests) == before + 2
         assert requests[-2]["input"] == requests[-3]["input"]
+        assert [req["model"] for req in requests[-3:]] == ["fixture", "fixture", "alternate"]
+        answers.extend(["temporary", "preferred"])
+        assert run("-p", "-c", "-m", "local/fixture", "override") == "temporary\n"
+        assert run("-p", "-c", "check") == "preferred\n"
+        assert [req["model"] for req in requests[-2:]] == ["fixture", "alternate"]
         assert str(requests[-1]["input"]).count("survive restart") == 1
         assert not (workspace / "late").exists()
     finally:
@@ -228,6 +238,40 @@ def live_input():
         send(b"/con\t\n")
         thread = re.search(rb"[0-9a-f]{32}", until()).group().decode()
         folder = settings / "threads" / thread
+        auth = settings / "auth.json"
+        other = {"baseUrl": "https://other.invalid", "apiKey": "untouched"}
+        auth.write_text(json.dumps({"other": other}))
+        auth.chmod(0o600)
+        send(b"/login secure\n")
+        assert b"example.invalid" in until(b"hidden: ")
+        send(b"never-written\x03")
+        assert b"Login cancelled" in until()
+        assert json.loads(auth.read_text()) == {"other": other}
+        send(b"/login secure\n")
+        until(b"hidden: ")
+        send(b"\x1b[Dnever-echoed\n")
+        invalid = until()
+        assert b"InvalidCredentials" in invalid and b"never-echoed" not in invalid
+        send(b"/login secure\n")
+        until(b"hidden: ")
+        send(b"\x1b[200~example-secret\x1b[201~\n")
+        confirmation = until()
+        assert b"API key saved" in confirmation and b"example-secret" not in confirmation, confirmation
+        assert auth.stat().st_mode & 0o777 == 0o600
+        assert json.loads(auth.read_text()) == {"other": other, "secure": {
+            "apiKey": "example-secret", "baseUrl": "https://example.invalid/v1"}}
+        send(b"\x1b[A\x03/logout secure\n")
+        reply = until()
+        assert b"Local key removed" in reply and b"example-secret" not in reply
+        assert json.loads(auth.read_text()) == {"other": other}
+        send(b"/model secure/test\n")
+        assert b"MissingCredentials" in until()
+        send(b"/model local/alternate\n")
+        assert b"Model selected" in until()
+        assert json.loads((folder / "state.json").read_text())["config"] == {"revision": "1", "model": "local/alternate"}
+        assert not (folder / "history" / "000001.jsonl").read_bytes()
+        send(b"/reload\n")
+        assert b"Thread " in until()
         held = Paused("first draft")
         answers.append("guided answer")
         send(b"start\n")
@@ -236,11 +280,17 @@ def live_input():
         until(b"Busy.")
         send(b"extra guidance\n")
         until(b"Guidance accepted.")
-        assert "extra guidance" in (folder / "state.json").read_text()
+        send(b"/model default\n")
+        until(b"Model selected")
+        state = json.loads((folder / "state.json").read_text())
+        assert state["config"] == {"revision": "2"}
+        assert state["execution"]["model"] == "local/alternate"
+        assert "extra guidance" in str(state)
         assert "extra guidance" not in str(requests[-1]["input"])
         held.release.set()
         assert b"guided answer" in until()
         assert str(requests[-1]["input"]).count("extra guidance") == 1
+        assert [req["model"] for req in requests[-2:]] == ["alternate", "fixture"]
 
         held = Paused("stale summary")
         send(b"/compact\n")
@@ -330,6 +380,12 @@ def live_input():
         assert b"Turn cancelled" in until()
         send(b"/mcp\n")
         assert b"stdio  disconnected" in until()
+        answers.extend([call("execute", code="return await tools.stdio['issue.get']({id:17})"), "reconnected"])
+        send(b"resume tools\n")
+        assert b"reconnected" in until()
+        assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
+        send(b"/mcp reconnect\n")
+        assert b"stdio  connected" in until()
         send(b"\x04")
         assert process.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)
@@ -338,6 +394,9 @@ def live_input():
             for attrs in (saved, restored):
                 attrs[3] &= ~termios.PENDIN
         assert restored == saved, (saved, restored)
+        for path in folder.rglob("*"):
+            if path.is_file():
+                assert b"example-secret" not in path.read_bytes()
         before = len(requests)
         answers.append("resumed")
         assert run("--shell", "-p", "-r", thread, "resume after cancel") == "resumed\n"
@@ -365,7 +424,11 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         "model": "local/fixture",
         "providers": {"local": {"baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
                                 "protocol": "responses", "auth": "none", "stream": False,
-                                "models": {"fixture": {"contextWindow": 32768}}}}
+                                "models": {"fixture": {"contextWindow": 32768},
+                                           "alternate": {"contextWindow": 49152},
+                                           "plain": {"contextWindow": 32768, "tools": False}}},
+                      "secure": {"baseUrl": "https://example.invalid/v1", "protocol": "responses",
+                                 "models": {"test": {"contextWindow": 32768}}}}
     }))
     assert run("-p", "--json", "-r", "-c", status=2)["code"] == "ConflictingResume"
     assert run("-p", "--json", status=2)["code"] == "MissingTask"

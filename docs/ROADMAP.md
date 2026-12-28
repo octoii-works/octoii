@@ -58,11 +58,15 @@ Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Nativ
 
 [脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。崩溃遗留文件清理、输出过期策略和跨宿主附件复制仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
 
-Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、临时模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
+Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
 
-[MCP Client](../src/mcp.zig) 支持用户级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。当前按两秒启动窗口接入就绪服务。尚未支持项目 MCP 声明、后台重连、动态列表通知、OAuth、资源与 Elicitation。
+[MCP Client](../src/mcp.zig) 支持用户级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。当前按两秒启动窗口接入就绪服务。断线或取消后撤下失效工具，下一轮任务或 /mcp reconnect 只重连不可用的服务，不重发结果未知的调用。尚未支持项目 MCP 声明、后台重连、动态列表通知、OAuth、资源与 Elicitation。
 
-[终端编辑器](../src/host/terminal.zig) 支持 UTF-8 编辑、历史、命令补全、粘贴隔离与草稿保留。模型请求、重试等待和工具执行期间可追加指导或取消，独立压缩中可受理下一轮任务。仅前台驱动推进 Thread，持久化确认后才反馈受理。工具仍按队列串行执行。取消 MCP 调用后需用 /reload 重连。DeepSeek 实测已验证运行中追加指导和取消请求。离线伪终端覆盖压缩、重试、Shell、Code Mode 子调用、MCP 取消及恢复。运行中切换模型、持久化模型偏好、登录命令和工具详情仍待完善。上表勾选仅表示首要场景通过。
+[终端编辑器](../src/host/terminal.zig) 支持 UTF-8 编辑、历史、命令补全、粘贴隔离与草稿保留。模型请求、重试等待和工具执行期间可追加指导或取消，独立压缩中可受理下一轮任务。仅前台驱动推进 Thread，持久化确认后才反馈受理。工具仍按队列串行执行。DeepSeek 实测已验证运行中追加指导和取消请求。离线伪终端覆盖压缩、重试、Shell、Code Mode 子调用、MCP 取消及恢复。工具详情仍待完善。
+
+模型选择通过 [Thread.step](../src/thread.zig) 提交，State.config 只保存 revision 和显式模型引用。/model default 恢复继承，-m 临时覆盖。运行中切换要求模型的工具能力一致。恢复按原模型和来源验证在途请求，后续逻辑请求采用新选择。已验证首次提交只写配置、确认丢失、退避中切换、进程中断恢复、清除偏好和压缩后的配置保留。
+
+/login 与 /logout 支持按 Provider 管理 HTTPS 端点绑定的 API Key，隐藏输入，共享跨进程写锁，原子替换权限为 0600 的用户凭据文件。OAuth 尚未接入。上表勾选仅表示首要场景通过。
 
 ## 目标架构与实施差距
 

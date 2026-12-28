@@ -379,7 +379,7 @@ pub const DiskStore = struct {
             const length = try file.length(self.io);
             const end = if (n == pos.segment) pos.offset else length;
             const offset: u64 = if (n == start.segment) start.offset else 0;
-            if (end == 0 or end > length or end > codec.max_segment or offset > end) return error.Corrupt;
+            if ((end == 0 and n != 1) or end > length or end > codec.max_segment or offset > end) return error.Corrupt;
             try self.checkBoundary(file, offset);
             const bytes = end - offset;
             if (bytes > remaining) return error.HistoryLimit;
@@ -400,7 +400,7 @@ pub const DiskStore = struct {
         try self.checkBase(old, c.expected);
         const candidate = try codec.decodeState(arena, c.state);
         const base = c.expected orelse storage.Position{};
-        if ((old == null and c.history.len == 0) or candidate.id != self.id or !positionEqual(candidate.position, c.position) or
+        if ((old == null and c.history.len == 0 and candidate.config.revision == 0) or candidate.id != self.id or !positionEqual(candidate.position, c.position) or
             try std.math.add(u64, base.revision, 1) != c.position.revision or
             c.history.len > codec.max_segment or (c.history.len != 0 and c.history[c.history.len - 1] != '\n')) return error.InvalidCommit;
         const roll = base.offset != 0 and base.offset + c.history.len > codec.max_segment;
@@ -426,10 +426,13 @@ pub const DiskStore = struct {
                 try prior.sync(self.io);
             }
         }
-        if (c.history.len != 0) {
+        if (c.history.len != 0 or old == null) {
             var buf: [32]u8 = undefined;
             const target = name(&buf, c.position.segment);
-            if (c.start() == 0) {
+            // A preference-only first commit already created an empty segment.
+            // Keep that published file in place while appending the first prompt.
+            const create = old == null or roll;
+            if (create) {
                 if (old == null) {
                     if (self.first_write) |prior| {
                         if (!std.meta.eql(prior, digest(c.history))) return error.Conflict;
@@ -443,7 +446,7 @@ pub const DiskStore = struct {
                 if (old != null or self.first_write != null)
                     self.history.deleteFile(self.io, target) catch |err| if (err != error.FileNotFound) return err;
             }
-            const file = if (c.start() == 0)
+            const file = if (create)
                 try self.history.createFile(self.io, target, .{ .exclusive = true })
             else
                 try self.segment(c.position.segment, true);

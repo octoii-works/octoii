@@ -73,6 +73,10 @@ pub const Config = struct {
 
     pub fn select(self: Config, override: ?Text) !Choice {
         const ref = try model.ModelRef.parse(override orelse self.selected orelse return error.ModelRequired);
+        return self.find(ref);
+    }
+
+    pub fn find(self: Config, ref: model.ModelRef) !Choice {
         for (self.choices) |item| if (eql(u8, ref.provider, item.ref.provider) and eql(u8, ref.id, item.ref.id)) {
             if (self.reasoning != null and !item.def.reasoning) return error.UnsupportedReasoning;
             return item;
@@ -206,4 +210,38 @@ test "fuzz bounded configuration" {
             _ = parse(arena.allocator(), buf[0..smith.slice(&buf)], "{}") catch {};
         }
     }.check, .{});
+}
+
+/// Serialize read-modify-replace across CLI processes. Never lock the file
+/// that will be replaced, since a waiter could then edit a stale inode.
+pub fn updateCredentials(a: A, io: std.Io, dir: std.Io.Dir, choice: Choice, key: ?Text) !void {
+    const base = choice.provider.base_url;
+    if (key) |secret| {
+        if (choice.anonymous) return error.AuthenticationDisabled;
+        const candidate: http.Credentials = .{ .base_url = base, .api_key = secret };
+        try candidate.validate(base);
+    }
+    const lock = dir.createFile(io, "auth.lock", .{ .exclusive = true, .lock = .exclusive, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
+        error.PathAlreadyExists => try dir.openFile(io, "auth.lock", .{ .mode = .read_write, .lock = .exclusive, .follow_symlinks = false }),
+        else => return err,
+    };
+    defer lock.close(io);
+    var root = try object(a, try readOptional(a, io, dir, "auth.json"));
+    if (key) |secret| {
+        var record: Value = .{ .object = .empty };
+        try record.object.put(a, "baseUrl", .{ .string = base });
+        try record.object.put(a, "apiKey", .{ .string = secret });
+        try root.object.put(a, choice.provider.id, record);
+    } else if (!root.object.orderedRemove(choice.provider.id)) return;
+    const data = try std.json.Stringify.valueAlloc(a, root, .{});
+    try wire.checkJsonBounds(a, data, 256 * 1024, 8192);
+    var tmp = try dir.createFileAtomic(io, "auth.json", .{ .permissions = .fromMode(0o600), .replace = true });
+    defer tmp.deinit(io);
+    try tmp.file.writePositionalAll(io, data, 0);
+    try tmp.file.sync(io);
+    try tmp.replace(io);
+    const handle = try dir.openDir(io, ".", .{ .iterate = true });
+    defer handle.close(io);
+    const directory: std.Io.File = .{ .handle = handle.handle, .flags = .{ .nonblocking = false } };
+    try directory.sync(io);
 }

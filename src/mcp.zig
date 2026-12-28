@@ -61,6 +61,8 @@ const Spec = struct {
 pub const Client = struct {
     servers: []Server,
     definitions: []const tools.ToolDefinition = &.{},
+    directory: std.ArrayList(tools.ToolDefinition) = .empty,
+    changed: bool = false,
 
     pub fn init(a: A, gpa: A, io: Io, bytes: Text) !Client {
         const root = try parse(a, bytes);
@@ -79,31 +81,59 @@ pub const Client = struct {
         return .{ .servers = servers };
     }
     pub fn deinit(self: *Client) void {
+        if (self.servers.len != 0) self.directory.deinit(self.servers[0].http.allocator);
         for (self.servers) |*server| server.close();
     }
-    pub fn connect(self: *Client, a: A, io: Io, base: *const std.process.Environ.Map) !void {
-        if (self.servers.len == 0) return;
+    pub fn disconnected(self: *const Client) bool {
+        for (self.servers) |s| if (s.spec.enabled and !s.connected) return true;
+        return false;
+    }
+
+    fn publish(self: *Client) void {
+        self.directory.clearRetainingCapacity();
+        for (self.servers) |s| if (s.connected) {
+            self.directory.appendSliceAssumeCapacity(s.defs);
+        };
+        self.definitions = self.directory.items;
+        self.changed = true;
+    }
+
+    /// Reconnect only unavailable servers. The caller serializes calls and
+    /// directory updates. Never replay an interrupted RPC on a new session.
+    pub fn connect(self: *Client, io: Io, base: *const std.process.Environ.Map) !void {
+        if (!self.disconnected()) return;
         const Outcome = union(enum) { ready: ?*Server, deadline: void };
         var buf: [17]Outcome = undefined;
         var select = Io.Select(Outcome).init(io, &buf);
-        var count: usize = 0;
+        var connecting: [16]*Server = undefined;
+        var started: usize = 0;
+        errdefer for (connecting[0..started]) |s| s.stop();
         {
             defer select.cancelDiscard();
             try select.concurrent(.deadline, timeout, .{ io, @as(i64, 2000) });
-            for (self.servers) |*s| if (s.spec.enabled) {
+            for (self.servers) |*s| if (s.spec.enabled and !s.connected) {
+                s.stop();
+                _ = s.arena.reset(.free_all);
+                s.defs = &.{};
+                s.session = null;
+                s.protocol = version;
+                s.seq = 0;
                 try select.concurrent(.ready, Server.start, .{ s, base });
-                count += 1;
+                connecting[started] = s;
+                started += 1;
             };
+            var count = started;
             while (count != 0) : (count -= 1) switch (try select.await()) {
                 .deadline => break,
                 .ready => {},
             };
         }
-        var defs: std.ArrayList(tools.ToolDefinition) = .empty;
+        var total: usize = 0;
         for (self.servers) |*s| {
-            if (s.connected) try defs.appendSlice(a, s.defs) else s.stop();
+            if (s.connected) total += s.defs.len else s.stop();
         }
-        self.definitions = defs.items;
+        try self.directory.ensureTotalCapacity(self.servers[0].http.allocator, total);
+        self.publish();
     }
 
     pub fn call(ctx: *anyopaque, io: Io, a: A, invoke: tools.Invocation, timestamp: u64) !tools.ToolResult {
@@ -115,6 +145,9 @@ pub const Client = struct {
             var select = Io.Select(Outcome).init(io, &buf);
             // An interrupted stream may still contain a late RPC reply. Retire
             // the transport only after the in-flight reader has stopped.
+            defer if (!s.connected) {
+                self.publish();
+            };
             errdefer s.stop();
             const outcome = blk: {
                 defer select.cancelDiscard();
