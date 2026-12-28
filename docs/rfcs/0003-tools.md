@@ -180,7 +180,7 @@ return matches.map(match => match.path)
 
 ## 工具进度与最终结果
 
-宿主可发送零到多次 `tool_progress`，完成后独立提交 `tool_result`。两者使用同一尝试的 Ticket。以下类型描述投递语义。
+宿主可发送零到多次 `Input.tool_progress`，完成后通过 `Input.tool_result` 回送最终结果。两者使用同一尝试的 Ticket。以下类型描述投递语义。
 
 ```zig
 pub const ToolProgress = struct {
@@ -221,7 +221,7 @@ JSON Schema 描述接口。工具目录以不可变的 `std.json.Value` 保存 J
 六个工作区工具与 execute 以 Zig 类型为准。通过 comptime 反射生成声明，用可选的 `pub const fields` 补充描述和约束，字段拼写及约束类型在编译期检查。
 
 ```zig
-pub const Input = struct {
+pub const ReadInput = struct {
     path: []const u8,
     offset: u32 = 1,
     limit: u32 = 2000,
@@ -253,7 +253,7 @@ pub const Input = struct {
 
 ## 注册与发现
 
-宿主提交 ToolDefinition，按 name 定位实现。拒绝同一目录中的重名注册；显式更新在新目录生效。工具不要求版本号或定义摘要。[MCP 客户端](0006-host.md#mcp-客户端与配置)将 tools/list 结果映射为命名空间下的 ToolDefinition。仅开放脚本入口，默认串行且不可自动重放。工具注解只作提示。Thread 通过普通 tool Effect 派发，宿主转发 tools/call，不增加 MCP 专属 Effect、Result 或 Entry。
+宿主提交 ToolDefinition，按 name 定位实现。拒绝同一目录中的重名注册；显式更新在新目录生效。工具不要求版本号或定义摘要。[MCP 客户端](0006-host.md#mcp-客户端与配置)将 tools/list 结果映射为命名空间下的 ToolDefinition。仅开放脚本入口，默认串行且不可自动重放。工具注解只作提示。Thread 通过普通 tool Effect 派发，宿主转发 tools/call，不增加 MCP 专属 Input、Effect 或 Entry。
 
 宿主把 content 映射为模型可用的内容块，按工具输出契约处理 structuredContent，将 isError 映射为失败结果，进度通知按调用身份转为 ToolUpdate。取消时将请求传递给客户端，发出取消通知本身不能证明服务端已停止。目录刷新沿用脚本快照和绑定核对规则。
 
@@ -309,7 +309,7 @@ Namespaces:
 
 目录沿用系统提示词的资源边界，不提供单独的注入预算、固定展示工具或延迟暴露选项。若命名空间列表超限，按完整行保留稳定前缀并提示可用 search() 查询其余工具。提示不含动态计数。省略展示不影响搜索范围。
 
-提示词按最终渲染内容去重。非空命名空间内部的工具增删、Schema 更新或重连若不改变渲染内容，不追加 system 消息。每次 execute 仍固定当时完整的可见定义，重放使用原快照，不能从提示词摘要重建目录。
+同一份[系统基线](0002-model.md#systemmessage)内，提示词按最终渲染内容去重。非空命名空间内部的工具增删、Schema 更新或重连若不改变渲染内容，不追加 system 消息。每次 execute 仍固定当时完整的可见定义，重放使用原快照，不能从提示词摘要重建目录。
 
 ### 工具发现
 
@@ -348,9 +348,9 @@ return search("github.get_issue")
 
 1. **校验**。检查调用入口、能力、绑定、参数对象及资源额度，按[工具来源](#schema-契约)分别执行输入检查。完整响应里，JSON 语法正确但未通过 Zig 解码或内置参数检查的调用按原 ID 生成 invalid_arguments 结果，其他合法调用仍按声明顺序处理。脚本可捕获子调用的校验错误。参数 JSON 损坏、响应截断或缺失终态时，整批不派发。
 2. **前置钩子**。宿主可为 before_tool_call 和 after_tool_call 分别选择 none、mutations 或 all，默认均为 none。匹配的前置钩子产生 hook Effect，派发需要恢复的钩子前提交其身份和依赖。宿主自行选择记录、改参或阻止调用的机制。每次直接调用与脚本子调用分别匹配，父 execute 的处理结果不传递给子调用。
-3. **钩子回执**。宿主异步发送 hook_resolved，携带原 ticket 和 action。proceed 继续调用，skip 跳过调用，failed 报告钩子故障。后两种均不派发工具，工具 status 为 failed，诊断码分别为 skipped 和 hook_failed。仅 proceed 可以携带替换参数 arguments。改参后按同一入口和来源重新检查，增加 attempt 并重新调用钩子。外部实现收到的是最终参数。过期、重复或取消后的回执不能触发执行。宿主可以延迟回送，内核不解释普通输入或实现交互流程。
+3. **钩子回执**。宿主异步发送 Input.hook_resolved，携带原 ticket 和 action。proceed 继续调用，skip 跳过调用，failed 报告钩子故障。后两种均不派发工具，工具 status 为 failed，诊断码分别为 skipped 和 hook_failed。仅 proceed 可以携带替换参数 arguments。改参后按同一入口和来源重新检查，增加 attempt 并重新调用钩子。外部实现收到的是最终参数。过期、重复或取消后的回执不能触发执行。宿主可以延迟回送，内核不解释普通输入或实现交互流程。
 4. **派发**。按 [RFC-0004](0004-storage.md) 在副作用派发前提交 running 状态、尝试身份及依赖，顶层只读调用无需逐项提交。脚本子调用另遵循[重放协议](#重放协议)。宿主实际执行前再次检查当前能力和目标绑定。停用、冲突和绑定失效都必须有明确结果。
-5. **收尾**。需要结果转换时先提交真实结果，再由可选 after_tool_call 处理展示与模型可见内容。此钩子只做可重复的结果转换，不派发业务副作用，不改变实际执行状态。转换完成后才向模型投影结果。顶层结果用一条 tool_result 消息表示。只读结果可以暂存；不可安全重放的结果一旦返回就必须提交。处理失败时返回受限诊断，不重新执行原工具。校验失败、拒绝和取消也要形成可追踪的结束记录。
+5. **收尾**。需要结果转换时先提交真实结果，再由可选 after_tool_call 处理展示与模型可见内容，通过 Input.transformed 回送。此钩子只做可重复的结果转换，不派发业务副作用，不改变实际执行状态。转换完成后才向模型投影结果。顶层结果用一条 tool_result 消息表示。只读结果可以暂存；不可安全重放的结果一旦返回就必须提交。处理失败时返回受限诊断，不重新执行原工具。校验失败、拒绝和取消也要形成可追踪的结束记录。
 
 启用全部结果钩子时，普通文件工具和父 execute 分别触发结果钩子。内部 Blob 加载不构成工具调用。父调用沿用原 ticket，子调用的迟到回执不能完成父调用。恢复已完成执行的父调用时只重新发出待处理的结果钩子。
 
@@ -501,7 +501,7 @@ text、返回值和日志共享 2000 行、50 KiB 的默认文本预览预算。
 | 空数组、顶层 old/new、重复或重叠匹配、仅在替换后才能匹配 | 整批失败，原文件不变 |
 | 仅通过 grep 获取唯一目标片段，执行 edit 前其他行被修改 | 无需先调用 read，替换成功且保留其他行的修改 |
 | write 使用相同路径先后写入两次 | 首次创建，第二次完全替换 |
-| 同一非空命名空间增加工具、改变 Schema 或调整注册顺序 | codemode 字节不变，不追加 system 消息。下一次 execute 可搜索新定义，旧脚本重放仍见原目录 |
+| 基线不变，同一非空命名空间增加工具、改变 Schema 或调整注册顺序 | codemode 字节不变，不追加 system 消息。下一次 execute 可搜索新定义，旧脚本重放仍见原目录 |
 | 新增命名空间、修改其描述或移除最后一个可见工具 | 下一次对话请求仅替换变化的 codemode 区块，不暴露外部工具声明 |
 | 禁用 execute 或构造摘要请求 | 不注入 codemode 区块 |
 | 按完整名称查询，另有同名片段出现在其他描述中 | 精确命中排首位，一次返回路径、描述和签名，不产生工具调用 |

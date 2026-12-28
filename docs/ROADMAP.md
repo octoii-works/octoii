@@ -8,12 +8,15 @@
 
 | 工作 | 规范 | 最小验收 |
 |---|---|---|
-| [ ] 统一身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | UUIDv7、共享 nextId、可选 RequestId、五类 Entry 共用 id、timestamp、type，验证嵌套 Message 的四种角色、两类内容块和显式 turn 归属，跨段去重与分叉引用正确 |
-| [ ] 最小 State 与轮次终态 | [0004](rfcs/0004-storage.md#state) | 验证八字段 State、配置恢复、每轮唯一 turn_end、未处理指导跨段查询与分叉隔离 |
-| [ ] 实现 Active Segment | [0004](rfcs/0004-storage.md) | 每行一条 Entry，state.json 为唯一发布点。核实 revision、原字节和两类日志边界，验证纯状态提交、切段及确认丢失 |
+| [ ] 统一身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | UUIDv7、共享 nextId、可选 RequestId、四类 Entry 共用 id、timestamp、type，验证嵌套 Message 的四种角色、两类内容块和显式 turn 归属，跨段去重与分叉引用正确 |
+| [ ] 追加指导的持久化 | [0001](rfcs/0001-thread.md#追加指导steering)、[0004](rfcs/0004-storage.md#追加指导的持久化) | 受理时提交 execution.steering，注入时原子移入段。验证跨阶段去重、确认丢失、压缩期间追加、失败与取消收尾、恢复和分叉后的消息顺序 |
+| [ ] 最小 State 与轮次终态 | [0004](rfcs/0004-storage.md#state) | 验证十字段 State、State.config 显式偏好与版本、独立的提交版本、每轮唯一 turn_end、未处理指导跨段查询与分叉隔离 |
+| [ ] 按大小分段的 History | [0004](rfcs/0004-storage.md#物理分段) | history/ 每行一条 Entry，按 8 MiB 目标整批换段，state.json 为唯一发布点。验证跨段窗口、超大单批、两类日志尾部与确认丢失 |
+| [ ] 摘要与系统基线 | [0004](rfcs/0004-storage.md#窗口定位)、[0002](rfcs/0002-model.md#systemmessage) | State.compaction 定位摘要，from 定位连续后缀。压缩不复制消息，首次对话请求建立完整基线，验证旧差量过滤、跨段重试和分叉位置重建 |
 | [ ] 工具中断恢复 | [0004](rfcs/0004-storage.md#哪些操作可以继续)、[0003](rfcs/0003-tools.md#重放协议) | 移除通用外部副作用核实流程，保留 Store 提交核实。验证双重 safe、interrupted、第五次连续中断停止、取消收尾和脚本拒绝重放 |
 | [ ] 用最新 Execution 恢复 | [0001](rfcs/0001-thread.md)、[0003](rfcs/0003-tools.md) | model 与 tools 两个分支，逆序结果、重试、取消及嵌套脚本恢复不重复副作用 |
-| [ ] 同步上下文压缩 | [0005](rfcs/0005-context.md#预算与触发)、[0006](rfcs/0006-host.md#配置) | 用 reserveTokens 和 keepRecentTokens 替换百分比与轮数配置。验证小窗口、整步保留、SDK 输出预算、取消和重启，不启动后台摘要 |
+| [ ] 同步上下文压缩 | [0005](rfcs/0005-context.md#预算与触发)、[0006](rfcs/0006-host.md#配置) | 用 reserveTokens 和 keepRecentTokens 替换百分比与轮数配置。验证单一切点、连续后缀、长轮次起始任务进入摘要、未获回复的输入、小窗口与 SDK 输出预算，不启动后台摘要 |
+| [ ] 独立压缩与任务受理 | [0001](rfcs/0001-thread.md#独立压缩期间的输入)、[0004](rfcs/0004-storage.md#独立压缩的恢复)、[0005](rfcs/0005-context.md#压缩调度) | 验证手动请求合并、压缩优先于指导注入、首条输入启动 Turn、独立取消、摘要发布和崩溃后继续用户任务且不重发独立摘要 |
 | [ ] Markdown 压缩摘要 | [0005](rfcs/0005-context.md#生成与发布摘要)、[0004](rfcs/0004-storage.md#压缩与分叉) | 用文本替换固定字段解析和逐条来源校验。验证无标题文本、分块失败、增量替换、JSONL 往返及恢复后单次投影 |
 | [ ] 统一上下文投影 | [0005](rfcs/0005-context.md) | Native、Zig、C 和 Wasm 按相同的 cutoff 重建 SystemMessage、配对工具调用与结果，验证请求裁剪不会改写历史或分叉继承的消息 |
 | [ ] 统一模型定义与 HTTP 传输 | [0002](rfcs/0002-model.md)、[0006](rfcs/0006-host.md) | 模型由配置或宿主提供，支持逐模型协议覆盖，验证默认 HTTP、外部注册、端点变化和原样重试 |
@@ -42,13 +45,14 @@
 | [ ] 统一工具结果 | [0003](rfcs/0003-tools.md) | 统一终态 status 和前置钩子 action，校验嵌套调用返回值、诊断隔离及重放 |
 | [ ] 分离工具进度与最终结果 | [0003](rfcs/0003-tools.md)、[0006](rfcs/0006-host.md) | 全量、合并或省略进度不改变最终结果，验证迟到进度、背压与恢复 |
 | [ ] 精简历史访问 | [0003](rfcs/0003-tools.md)、[0004](rfcs/0004-storage.md) | 复用普通文件工具，去掉专用历史协议、BM25、稀疏索引与历史占位映射 |
-| [ ] 统一 step 输出 | [0001](rfcs/0001-thread.md)、[0006](rfcs/0006-host.md) | Batch 分离 15 种 Event 和 7 种 Effect，移除内核 Observer 与 Effect.emit，验证 SDK 订阅、确认去重和跨宿主顺序 |
+| [ ] 统一 step 输入输出 | [0001](rfcs/0001-thread.md#input-与-output)、[0006](rfcs/0006-host.md#输出消费与订阅) | 扁平 Input 和有序 Output 数组，17 种 Event、7 种 Effect。验证整次交付、交错顺序、异步回送、订阅和跨宿主一致性 |
+| [ ] 统一 prompt 回执 | [0001](rfcs/0001-thread.md#prompt-回执)、[0006](rfcs/0006-host.md#输出消费与订阅) | 用 input_accepted、input_rejected 交付 Receipt 或 InputError。验证立即与异步拒绝、Busy、重复键和确认丢失，不重复启动或注入 |
 | [ ] 复测已知差异 | [0006](rfcs/0006-host.md) | 撤销串行或脚本钩子后继续推进，恢复时按当前宿主裁减能力，嵌入端遵守预算，工具轮次无用量遗漏 |
 
 ### 待讨论
 
 - 单条 Entry 超出 read 的行限制或正文外置时，如何让普通文件工具读取完整历史文本。
-- 细化各事件的 wire 载荷，以及重复 RequestId 只返回原回执时的 SDK 与 ABI 表达。重复提交不产生新 committed。
+- 细化 Input 与 Output 的 wire 载荷，以及 SDK 和 ABI 的错误编码。
 - Shell 和 Code Mode 输出的过期处置元数据如何编码。
 - 新版 JSON、C ABI 与存储版本号，以及最终字段和资源上限。先确定语义，再生成固定向量和跨宿主验收样例。
 

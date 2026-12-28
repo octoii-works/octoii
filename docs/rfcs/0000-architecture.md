@@ -10,19 +10,20 @@ Octoii 是一个可持久恢复的 Coding Agent 内核。目标是让同一套 A
 
 ## 已确定的模型
 
-一个 Thread 拥有一个 Active Segment。模型交互按 Message 表达，运行时观察用 Event，向宿主请求动作使用 Effect。Commit 通过 State 一次发布新增 Entry、临时执行记录与附件。重启按 state.json 定位当前段和必要的脚本重放材料，无需回放过去的调度事件。
+每个 Thread 拥有一份 State 和一条只追加的 History。模型交互按 Message 表达，运行时观察用 Event，向宿主请求动作使用 Effect。Commit 通过 State 一次发布新增 Entry、临时执行记录与附件。重启按 state.json 读取显式偏好，定位当前摘要、连续对话后缀和必要的脚本重放材料，无需回放过去的调度事件。
 
 | 对象 | 用途 | 定义 |
 |---|---|---|
 | Message | system、user、assistant、tool_result | [0002](0002-model.md) |
-| Entry | message、config、compaction、turn_end、usage | [0004](0004-storage.md) |
-| Execution | model、tools 或空闲时的 null | [0001](0001-thread.md) |
-| State | version、id、position、nextId、updatedAt、usage、codeStore、execution | [0004](0004-storage.md) |
+| Entry | message、compaction、turn_end、usage | [0004](0004-storage.md) |
+| Execution | model 和 tools 共用待注入指导列表，空闲时为 null | [0001](0001-thread.md) |
+| State | version、id、position、nextId、updatedAt、config、usage、compaction、codeStore、execution | [0004](0004-storage.md) |
 | Commit | 预期 Position、候选 State、新增 Entry、执行记录和 Blob | [0004](0004-storage.md) |
-| Segment | 一代完整上下文，按压缩边界轮换 | [0004](0004-storage.md) |
-| Context | 从当前段投影的有效模型输入 | [0005](0005-context.md) |
+| Segment | History 的物理文件，默认按 8 MiB 目标在 Commit 边界轮换 | [0004](0004-storage.md#物理分段) |
+| Location | 段号与字节偏移，分别定位摘要记录与对话后缀起点 | [0004](0004-storage.md#窗口定位) |
+| Context | 按当前系统声明、可选摘要和连续的近期对话构建模型输入 | [0005](0005-context.md) |
 
-当前代码与目标规范的差异见[实施路线图](../ROADMAP.md)。本文档中的类型描述语义，示例不冻结下一版字节布局。内核通过 [step → Batch](0001-thread.md) 统一输出 15 种 Event 和 7 种 Effect。高级 SDK 在批次之上提供订阅，具体 ABI 编码见[宿主契约](0006-host.md)及后续版本定义。
+当前代码与目标规范的差异见[实施路线图](../ROADMAP.md)。本文档中的类型描述语义，示例不冻结下一版字节布局。[Thread.step](0001-thread.md#input-与-output) 接收一个 Input，原子返回有序的 Output 数组。每项为 Event（17 种）或 Effect（7 种）。高级 SDK 按输出顺序分发事件，具体 ABI 编码见[宿主契约](0006-host.md)及后续版本定义。
 
 ## 阅读顺序
 
@@ -60,7 +61,7 @@ Octoii 用 Zig 0.17.1 实现。一个 Thread 驱动一条对话。创建时传�
 
 | 边界 | 责任 |
 |---|---|
-| Thread | 接受 Command，根据 Result 决策，产生 Event 和 Effect。管理 Turn、上下文、指令、工具调度、QuickJS-ng 与恢复 |
+| Thread | 处理用户操作与宿主回送的 Input，按因果顺序输出 Event 和 Effect。管理 Turn、上下文、指令、工具调度、QuickJS-ng 与恢复 |
 | Model | 描述模型、能力和 Provider 绑定。Provider 接收完整请求，返回规范化响应流 |
 | Workspace | 实现 read、write、edit、grep、glob 和可选 shell。官方提供本地与内存实现，宿主可替换 |
 | Store | 通过 load 和 commit 读取及发布 State、Segment、执行日志和附件，按 Position 核对写入基线 |
@@ -97,10 +98,12 @@ Octoii 用 Zig 0.17.1 实现。一个 Thread 驱动一条对话。创建时传�
 
 | 场景 | 预期结果 | 对照 RFC |
 |---|---|---|
-| 输入回执不在内存，查询期间收到相同 RequestId | 查询已提交记录，原输入至多创建一个 Turn。查找失败不创建任务 | 0001、0004、0006 |
-| 工具批次 A、B 执行时收到指导，B 的结果先提交后重启 | 只补齐 A，模型先看到 A、B 的配对结果，再看到一次指导 | 0001、0003、0004、0005 |
+| 输入回执不在内存，查询期间收到相同 RequestId | 串行处理两次 prompt。命中相同输入时分别以 input_accepted 返回同一回执，不重复提交或启动 Turn。查找失败不创建任务 | 0001、0004、0006 |
+| 工具批次 A、B 执行时收到指导，B 的结果先提交后重启 | 从 Execution 恢复指导，只补齐 A。History 依次追加 A、B 的配对结果和一次指导 | 0001、0003、0004、0005 |
 | 工具真实结果落盘后、输出转换前退出 | 只恢复结果转换。工具执行一次，顶层结果一条 | 0001、0003、0004 |
 | 工具钩子恢复后，原工具暂时离线，随后被明确停用 | 离线时保留同一请求。停用后，迟到的钩子结果不能触发执行 | 0001、0003、0006 |
+| 独立压缩期间提交 A、B，A 的回执丢失后重启 | A 启动一轮，B 是同轮指导。重投 A 取回原回执。未发布的独立摘要不重发，正常请求依次看到 A、B 各一次 | 0001、0004、0005、0006 |
+| 压缩后修改配置、重启、发起首次对话请求 | 从 State 恢复显式偏好。按当前绑定建立一次完整系统基线，与请求快照一起提交。重试复用该基线 | 0001、0002、0004、0005、0006 |
 | 压缩中追加指导并切换到更小的模型 | 丢弃基线失效的候选摘要，按新模型重算。过时摘要不能消费指导或调用工具 | 0001、0002、0005 |
 | 提交确认丢失时 CLI 必须退出 | 先核对持久位置。无法确认时报告失败，不提供可安全续跑的承诺 | 0001、0004、0006 |
 | 取消前 Shell 已派发，恢复时无可靠回执 | 提交 interrupted 工具结果并完成 Turn 取消，不重发 Shell，不因缺少外部回执停在 waiting | 0001、0003、0004、0006 |

@@ -1,15 +1,15 @@
-# RFC-0004 · Active Segment、原子提交与故障恢复
+# RFC-0004 · 历史分段、原子提交与故障恢复
 
 **Approved · 2026-12-27 · [系列索引](0000-architecture.md)**
 
-每个 Thread 以 State 为唯一提交点。Segment 按行保存长期 Entry，运行中的 execute 使用临时增量日志。Commit 是一次逻辑存储请求，不作为历史记录落盘。没有 Store 时在内存中按相同边界确认，关闭后不保证恢复。
+每个 Thread 以 State 为唯一提交点。History 按行追加长期 Entry，按大小拆分为 Segment，运行中的 execute 使用临时增量日志。Commit 是一次逻辑存储请求，不作为历史记录落盘。没有 Store 时在内存中按相同边界确认，关闭后不保证恢复。
 
 ## 原生布局
 
 ```text
 threads/<thread-id>/
 ├── state.json
-├── segments/
+├── history/
 │   ├── 000001.jsonl
 │   ├── 000002.jsonl
 │   └── 000003.jsonl
@@ -19,7 +19,14 @@ threads/<thread-id>/
 └── outputs/
 ```
 
-state.json 指定唯一的 Active Segment 及其已提交字节边界。仅当前段允许追加。先前已发布的段只读封存，编号更大的文件不能证明切换成功。每次成功压缩创建下一代，段号递增且检查溢出。正常恢复只加载 State、当前段已提交前缀、仍被引用的执行日志前缀和必要附件。查旧回执、[历史检索](0005-context.md#历史检索)和离线回收可以读取封存段。
+state.json 的 position 指定历史已发布到哪个文件的哪个字节。段号从 1 开始，文件名按十进制至少补齐六位。按段号和段内字节位置读取，不能从目录中最大的文件名推断发布进度。
+
+### 物理分段
+
+- 最后一段允许追加，之前的段已封存，只读至各自文件末尾。空历史的起点为第 1 段、偏移 0。每行一条完整的 UTF-8 JSON Entry，以 LF 结束。
+- 默认目标为 8 MiB。按本次 Commit 所有新增历史行的实际编码字节数（含 LF）计算。若非空末段追加后超过目标，将整批写入下一段，段号递增并检查溢出。等于目标仍可写入原段。单批超过目标时可独占一段，仍须满足 Commit 的资源硬上限。
+- 一次 Commit 的历史行不跨文件拆分。无新增 Entry 时不换段。轮换只改变追加位置，不移动上下文起点、不触发摘要，也不复制消息。工具调用与结果可以位于不同文件。
+- 物理分段不限制整个窗口的字节数。恢复按[窗口范围](#窗口定位)顺序读取，旧回执、终态和[历史检索](0005-context.md#历史检索)按需访问更早的记录。
 
 ## Commit 与 Entry
 
@@ -32,6 +39,11 @@ pub const Commit = struct {
     blobs: []const Blob,
 };
 
+pub const Location = struct {
+    segment: u32,
+    offset: u64,
+};
+
 pub const Position = struct {
     revision: u64,
     segment: u32,
@@ -39,11 +51,13 @@ pub const Position = struct {
 };
 ```
 
+Location 在当前 Thread 内定位某行开头或行间边界，offset 从文件起点按 UTF-8 字节计算。Position 在历史末端位置之外还包含提交版本。物理位置按 (segment, offset) 比较，范围起点包含、终点排除。跨语言 u64 使用十进制字符串。
+
 首次创建时 expected 为 null，要求目标尚未发布。首份 State 的 revision 为 1。之后每次发布都在同一 Thread 内加一，检查溢出。纯状态更新也递增 revision，重试同一候选不重复递增。revision 与配置版本、EntryId 和 CallId 相互独立。
 
 ### State
 
-state.json 仅包含以下八个顶层字段。所有字段均需写出。
+state.json 仅包含以下十个顶层字段。所有字段均需写出。
 
 | 字段 | 语义 |
 |---|---|
@@ -52,50 +66,83 @@ state.json 仅包含以下八个顶层字段。所有字段均需写出。
 | position | revision、segment、offset，标识当前已发布边界 |
 | nextId | [共享分配器](0001-thread.md)下一可用值，高于所有已分配身份 |
 | updatedAt | 宿主注入的 Unix 毫秒时间，供最近活动排序。构造候选时固定，重试沿用，不参与裁决提交顺序 |
+| config | ThreadConfig，含配置版本和当前显式偏好。详见[配置快照](#配置快照) |
 | usage | Thread 累计用量，含费用和完整性标记。当前上下文用量单独估算 |
+| compaction | 最近一次成功发布的 compaction Entry 的 Location，指向行首。尚无摘要时写 null |
 | codeStore | 不可变 JSON Blob 引用，空集合写 null |
-| execution | 当前执行的恢复入口，可引用当前段 Entry、Blob 和执行日志。空闲写 null |
+| execution | 当前执行的恢复入口，可引用已提交历史、Blob 和执行日志。空闲写 null |
+
+### 配置快照
+
+State.config 只保存当前 Thread 的显式选择和 revision（u64，递增前检查溢出）。未设置的字段省略，初始值为 `{"revision":"0"}`。不保存合并后的用户或项目配置、临时覆盖、Provider 目录、凭据和宿主绑定。模型实际使用的系统声明按 [RFC-0002](0002-model.md#systemmessage) 写入消息。
+
+下面是已发布的 State 示例。最新摘要位于第 3 段的字节 16384，该段已确认至字节 65536。
+
+```json
+{
+  "version": 1,
+  "id": "019b8a12000070008000000000000001",
+  "position": { "revision": "128", "segment": 3, "offset": "65536" },
+  "nextId": "201",
+  "updatedAt": 1798421293007,
+  "config": { "revision": "3", "model": "example/model", "reasoning": "high" },
+  "usage": {},
+  "compaction": { "segment": 3, "offset": "16384" },
+  "codeStore": null,
+  "execution": null
+}
+```
+
+仅配置变化时，用一次 Commit 原子替换 State.config 和受影响的执行状态。position.revision 和 config.revision 各递增一次，历史末端和摘要位置不变，committed.entries 为空。普通提交只推进提交版本。重投同一候选不重复计数。配置没有独立的变更日志，无法按历史位置查询旧偏好。在途请求从已冻结的 Execution 恢复，不能用新偏好重建旧尝试。
 
 ### Entry
 
-entries 可以为空。原生格式每行一条完整的 UTF-8 JSON Entry，包含结尾 LF。一次 Commit 可发布多行。五种 Entry 共用 id、timestamp 和 type。具体类型的字段直接置于外层，不增加 data 包装。
+entries 可以为空，一次 Commit 可发布多行。四种 Entry 共用 id、timestamp 和 type。具体类型的字段直接置于外层，不增加 data 包装。
 
-- id 为稳定的 EntryId。timestamp 为宿主注入的 Unix 毫秒时间，按 JSON 整数表示，在创建记录时固定。重试同一提交、恢复、压缩或分叉复制既有记录时保留原 id 和 timestamp。新生成的摘要和配置基线使用新身份和时间。时间相同或时钟回拨不改变记录顺序与去重依据。State.updatedAt 单独表示 Thread 最近活动时间。
+- id 为稳定的 EntryId。timestamp 为宿主注入的 Unix 毫秒时间，按 JSON 整数表示，在创建记录时固定。重试同一提交、恢复或分叉复制既有消息时保留原 id 和 timestamp。新生成的摘要和系统基线使用新身份和时间。时间相同或时钟回拨不改变记录顺序与去重依据。State.updatedAt 单独表示 Thread 最近活动时间。
 - type 为 message 时，完整对话对象嵌套在 message 中。role、content 以及该角色的模型、调用或用量字段属于内层。id、timestamp、turn、requestId 均为记录元数据，不在 Message 中重复保存。
 - user、assistant 和 tool_result 的外层均须有 turn，值为本轮起始 user EntryId。起始消息的 turn 等于自身 id，追加指导沿用原 turn。工具结果的 message.callId 仍用于配对具体工具调用。只有 user 可以携带可选 requestId。
-- system 消息、config 和 compaction 不携带 turn。turn_end 必须指明 turn，usage 仅在归属某轮时携带。保留的记录沿用原归属，即使起始消息在封存段中，也不依据相邻记录推断或改写 turn。
+- system 消息和 compaction 不携带 turn。turn_end 必须指明 turn，usage 仅在归属某轮时携带。保留的记录沿用原归属，即使起始消息在窗口之外，也不依据相邻记录推断或改写 turn。
 
 | Entry 类型 | 长期事实 |
 |---|---|
 | message | 嵌套一条完整的 [Message](0002-model.md)，按角色保存上述外层元数据 |
-| config | configRevision 与 Thread 显式偏好差量。按物理顺序恢复，新段保存完整偏好基线和当前配置版本，不复制宿主配置文件 |
-| compaction | 新段起始的 Markdown 摘要及内核记录的来源和继承信息。retained 表示沿用的消息数 |
+| compaction | Markdown 摘要 summary 和连续对话后缀起点 from（Location） |
 | turn_end | 每轮的最终处置，独立于模型消息和运行时事件 |
 | usage | 一次未产生 AssistantMessage 的模型尝试的用量与费用 |
 
+### 追加指导的持久化
+
+[Steering](0001-thread.md#追加指导steering) 复用 user Entry 的完整格式。同一条指导不能同时出现在已发布的 execution.steering 和 History 的已确认前缀中。写入历史时沿用受理时的身份、时间、内容和附件引用，不重新分配 ID。
+
+- 仅受理指导时提交更新后的 State 和新增 Blob，推进 nextId 和 revision，segment 和 offset 不变。限制待注入条数和编码字节，按 [Blob 规则](#blob-与工具输出)外置大型内容。受理时为后续注入或终态提交预留必要的编码额度，超限时拒绝新输入，已有指导不丢弃。
+- 写入历史时以同一次 State 发布确认新增行、移除对应的 steering 项和更新请求快照或轮次终态。确认丢失按[原字节核实](#发布与确认丢失)。恢复到旧 State 时只认原列表，忽略未发布的段尾。恢复到新 State 时只认已发布的段记录，不能再次追加。
+- 压缩时保留最新的 execution.steering 及其 Blob，不消费待注入项。已注入的指导按普通对话消息处理。
+
 ### Turn 终态
 
-每个已受理的 Turn 恰好追加一条 turn_end，与最后的消息或处置及 execution=null 一起发布。turn 引用启动用户消息的 EntryId，终态记录另分配自己的 EntryId。status 为 completed、failed 或 cancelled。按受理顺序将未处理用户 EntryId 写入 unprocessed，空时可省略。失败时可附脱敏的 errorMessage。waiting、单次请求失败、工具结束、压缩和追加指导都不单独结束 Turn。
+每个已受理的 Turn 恰好追加一条 turn_end，与最后的消息或处置及 execution=null 一起发布。turn 引用启动用户消息的 EntryId，终态记录另分配自己的 EntryId。status 为 completed、failed 或 cancelled。失败或取消时，在 turn_end 前追加尚未注入的指导，按受理顺序将这些用户 EntryId 写入 unprocessed，空时可省略。失败时可附脱敏的 errorMessage。waiting、单次请求失败、工具结束、压缩和追加指导都不单独结束 Turn。
 
-最新的本线程 turn_end 给出最近终态。execution=null 只表达空闲，不能据此推断成功。正在执行的输入归属保存在 Execution，结束后按 turn_end 查找。turn_end 不汇总额外用量。
+按需从历史末端向前查询本线程的 turn_end，最近终态和未处理输入的查询可越过摘要切点。execution=null 只表达空闲，不能据此推断成功。正在执行的输入归属保存在 Execution，结束后按 turn_end 查找。turn_end 不汇总额外用量。
 
-示例省略版本和非关键字段。用户 Entry 为 1，模型调用为 2，助手 Entry 为 3，终态 Entry 为 4。跨语言 u64 使用十进制字符串。
+示例省略非关键字段。首次提交写入用户消息 1、完整系统基线 2 并冻结模型请求 3。第二次提交写入助手消息 4 和终态 5。
 
 ```jsonl
 {"id":"1","timestamp":1798421292987,"type":"message","turn":"1","requestId":"client-7","message":{"role":"user","content":[{"type":"text","text":"Hello"}]}}
-{"id":"3","timestamp":1798421293007,"type":"message","turn":"1","message":{"role":"assistant","content":[{"type":"text","text":"Hi"}],"stopReason":"stop"}}
-{"id":"4","timestamp":1798421293017,"type":"turn_end","turn":"1","status":"completed"}
+{"id":"2","timestamp":1798421292997,"type":"message","message":{"role":"system","content":"You are Octoii."}}
+{"id":"4","timestamp":1798421293007,"type":"message","turn":"1","message":{"role":"assistant","model":"example/model","content":[{"type":"text","text":"Hi"}],"stopReason":"stop"}}
+{"id":"5","timestamp":1798421293017,"type":"turn_end","turn":"1","status":"completed"}
 ```
 
-对应两次提交后 state.json 的节选如下，offset 包括三行的 LF。
+两次提交后 state.json 的节选如下，offset 包括四行的 LF。
 
 ```json
-{"position":{"revision":"2","segment":1,"offset":"400"},"nextId":"5","execution":null}
+{"position":{"revision":"2","segment":1,"offset":"534"},"nextId":"6","config":{"revision":"0"},"compaction":null,"execution":null}
 ```
 
 ### 非消息用量
 
-usage Entry 按模型尝试记账，包含自身 id、模型请求的 callId、从 1 开始的 attempt、model、purpose（conversation 或 summary）、status 和 [usage](0002-model.md#usage-与-cost)。若属于某轮则附 turn。独立手动压缩省略 turn，无需创建虚假轮次。status 取 completed、failed、cancelled 或 interrupted，描述该次请求的结果，不代表整个 Turn 或压缩是否成功。
+usage Entry 按模型尝试记账，包含自身 id、模型请求的 callId、从 1 开始的 attempt、model、purpose（conversation 或 summary）、status 和 [usage](0002-model.md#usage-与-cost)。若属于某轮则附 turn。独立手动压缩的所有分块和尝试均省略 turn，即使后来受理了新任务也不改变计费归属。status 取 completed、failed、cancelled 或 interrupted，描述该次请求的结果，不代表整个 Turn 或压缩是否成功。
 
 以下示例为独立摘要调用失败，服务仅报告输入量和费用。
 
@@ -104,21 +151,21 @@ usage Entry 按模型尝试记账，包含自身 id、模型请求的 callId、�
 ```
 
 - 在尝试收尾时写入一次，与累计 State.usage 及重试安排、结束处置或压缩进度原子发布。按 ThreadId、CallId 和 attempt 去重。累计快照、流式增量、迟到终态与确认重投不得产生重复记录。未派发的请求不计量。已派发但没有任何用量数据时 usage 为空对象，标记累计值不完整，不补零。
-- 分块摘要每次尝试独立记账，即使候选最终丢弃也保留已发生的消耗。若最后一次用量与切段同时提交，记录只追加到新段的 compaction 之后。此前已确认的明细留在原段，不随窗口迁移或分叉复制。
+- 分块摘要每次尝试独立记账，即使候选最终丢弃也保留已发生的消耗。最后一次用量可与 compaction 同批发布。此前已确认的明细留在原处，压缩和分叉均不复制。
 - 工具自身用量仍归 ToolResultMessage。usage Entry 不参与模型投影、摘要输入或当前上下文用量校准。恢复从 State.usage 读取累计值，不再累加已提交明细。
 
 ## Store 契约
 
 Store 提供 load 和 commit。内核负责构造内容、解释状态与决定恢复动作，宿主负责实际 I/O、独占写权和持久发布。
 
-| Effect | Result | 契约 |
+| Effect | 回送的 Input | 契约 |
 |---|---|---|
 | load | loaded | 按 Thread 和 Ticket 请求最新 State、段或执行日志的固定范围字节、附件或 RequestId 回执。区分缺失、过期、不可读和损坏 |
-| commit | committed 或 commit_failed | 提供预期 Position、候选 State、追加或切段的 Entry、执行记录及新增 Blob。原子比较并发布。确认返回匹配的 Ticket、基线和结束 Position。失败区分明确未发布与结果未知 |
+| commit | committed 或 commit_failed | 提供预期 Position、候选 State、待追加的 Entry、执行记录及新增 Blob。原子比较并发布。确认返回匹配的 Ticket、基线和结束 Position。失败区分明确未发布与结果未知 |
 
-offset 是从段首到已确认边界的 UTF-8 字节数，包含末尾 LF。段内追加后位置增加整行字节数；切段后位置指向新段首批末尾。Position 不重复写入每一行。每个 Thread 同时只有一个写者和一个存储交换。失去写权立即停止修改、截断和派发，即使看到相同内容也不能代替新实例确认。
+Position.offset 包含末尾 LF。换段后偏移从新文件起点计算。Position 不重复写入每一行。每个 Thread 同时只有一个写者和一个存储交换。失去写权立即停止修改、截断和派发，即使看到相同内容也不能代替新实例确认。
 
-每次确认只产生一条 [committed 通知](0001-thread.md)，以本次结束 Position 标识发布边界。通知只携带公开 Entry，无法单独用于重建 Execution。存储恢复从 State 开始。
+每次发布确认只产生一条 [Event.committed](0001-thread.md#committed-的确认边界)，以本次结束 Position 标识发布边界。通知只携带公开 Entry，无法单独用于重建 Execution。存储恢复从 State 开始。
 
 ## 提交边界
 
@@ -126,29 +173,32 @@ offset 是从段首到已确认边界的 UTF-8 字节数，包含末尾 LF。段
 
 | 边界 | 同批必须可恢复的内容 |
 |---|---|
-| 接收输入、配置变化 | 用户 Entry 或配置、回执归属、未注入的指导、受影响的钩子和当前快照 |
-| 模型请求发出前 | model 快照，含请求边界、指令、绑定、输入消费、尝试与退避预算 |
+| 接收输入 | 起始消息写入 History，追加指导写入 execution.steering。两者都保存回执归属和当前快照 |
+| 配置变化 | State.config、受影响的钩子和当前执行状态，保留待注入指导及已冻结的请求 |
+| 模型请求发出前 | model 快照，含请求边界、配置版本、指令、绑定、输入消费、尝试与退避预算。对话请求所需的完整 system 基线或差量与快照同批确认 |
 | 顶层只读调用与脚本纯计算 | 可不逐项提交。若完整模型回复也尚未提交，崩溃后从已确认的模型尝试恢复，计入重试预算 |
 | 持久 execute 启动、子调用派发与结果交付 | 依次确认[脚本启动输入、累计声明数和有序交付记录](0003-tools.md#重放协议)。子调用的只读结果同样先确认再交付。记录追加到父调用的临时执行日志，Execution 只引用其已提交边界 |
 | 可恢复 Hook 挂起或副作用派发前 | 完整声明、实际参数、绑定与重放策略、依赖的读取结果、脚本交付前缀和 before 或 running 状态 |
 | 不可安全重放的调用返回 | 先提交真实结果，才能交还脚本、启动后续动作或执行 after 转换。可与终态或下一请求合并 |
 | 工具批次完成 | 按声明顺序配对的结果与下一份 model 快照。已有结果不得同时长期保存在执行槽中 |
-| 取消或完成 | 取消时先保存取消意图和在途调用身份。全部收尾后原子提交最终消息或处置、turn_end 和 execution=null |
-| 压缩 | 一次发布下一代完整窗口及最新快照 |
+| Turn 取消或完成 | 取消时先保存取消意图和在途调用身份。全部收尾后原子提交最终消息或处置、turn_end 和 execution=null |
+| 手动压缩等待完整步骤 | 在当前 Execution 中保留一次压缩请求，重复请求合并。启动时与首份摘要快照一起清除等待标记 |
+| 压缩开始 | model 分支保存摘要快照、首个 CallId 和启动时的轮次归属。独立压缩期间首次受理任务时保留该快照，同时写入起始消息和 execution.turn |
+| 压缩结束 | 成功时追加 compaction 并更新 State.compaction。其他情况保留原摘要位置。原子结算用量并保存最新 Turn 的恢复入口，无活跃任务时清空 Execution |
 
-模型退避复用 model Execution，不增加 Entry 类型。决定重试时提交下一次 attempt、已扣减的剩余次数和 retryAt（宿主注入时间计算的 Unix 毫秒时间戳）。提交确认后才发布 retry_start 和 timer。恢复时有 retryAt 表示仍在等待，只等剩余时间，到期直接继续，不重复扣减。唤醒后先提交清除 retryAt 的请求快照，再派发 model。迟到、重复或取消后的唤醒不得触发请求。
+模型退避复用 model Execution，不增加 Entry 类型。决定重试时提交下一次 attempt、已扣减的剩余次数和 retryAt（宿主注入时间计算的 Unix 毫秒时间戳）。提交确认后才发布 retry_start 和 timer。对话与轮内摘要恢复时有 retryAt 表示仍在等待，只等剩余时间，到期直接继续，不重复扣减。收到匹配的 Input.wake 后先提交清除 retryAt 的请求快照，再派发 model。迟到、重复或取消后的唤醒不得触发请求。
 
-已确认待派发或在途的请求在重启时按中断处理，消耗该次尝试，不能复用旧 Ticket。若完整响应已提交则继续后续处理，不重发。溢出恢复标记必须在强制压缩开始前随提交保存，切段或重建请求时沿用。
+对话请求与轮内摘要请求在确认派发意图后中断，重启时按原尝试收尾，消耗该次尝试，不能复用旧 Ticket。若完整响应已提交则继续后续处理，不重发。溢出恢复标记必须在强制压缩开始前随提交保存，发布摘要或重建请求时沿用。
 
 ToolUpdate 不进入 Entry 或 Execution，不触发 Commit，恢复时不回放。按上述边界保存 ToolResult 的必要投影和交付依据。模型流式分片和仅可重算的中间状态无需单独提交。例如一次普通对话只需两次提交；一次模型回复请求三个顶层并行安全读取，随后模型给出最终回答，若无中途指导、Hook 或重试，合计三次提交。
 
 ## 发布与确认丢失
 
 1. 在独占写权下核对完整 expected Position。创建时先持久化 Thread 目录。候选 State、各追加范围和附件须有编码、长度和数量上限。保留候选原字节直到确认。
-2. 发布新增不可变 Blob，追加 Segment 的 Entry 和各执行日志记录，或创建不覆盖现有文件的新段。同步变更文件及新增目录项。所有候选引用必须先可恢复。
+2. 发布新增不可变 Blob，追加各执行日志记录。按[物理分段](#物理分段)规则将历史行追加到末段或独占创建下一段。封存旧段前必须确认文件长度恰好等于旧 offset，不能把未发布尾部带入已确认历史。同步变更文件及新增目录项。所有候选引用必须先可恢复。
 3. 在同一目录完整写入临时 State 并同步，原子替换 state.json，再同步父目录。确认后才发布 committed、释放依赖动作和回收旧资源。数据库等宿主可以用等价事务实现。读者按一次获取的 State 限定读取范围。
 4. 确认丢失时先核实，禁止盲目追加。若仍是原基线，排除未决写入并清理未发布尾部后才可重试。若是目标 Position，逐字节核对候选 State 和新增范围、验证附件并确认持久性。相同长度或 revision 不能代替内容核实。其他状态或失去写权时停止。重复确认只生效一次。
-5. 重启按有效 state.json 恢复。持有独占写权并排除未决写入后，仅可截断越过已确认 offset 的尾部，即使尾部是完整 JSON 行。未发布的新段和孤立日志不得进入历史。缺失或损坏的 State、未知版本、已确认区解析失败、文件短于声明位置、边界不在行尾或缺失必需附件时停止并保留现场，不按文件编号猜测。未完成首次发布的目录不可当作已创建的 Thread。
+5. 重启按有效 state.json 恢复。持有独占写权并排除未决写入后，仅可截断越过已确认 offset 的尾部，即使尾部是完整 JSON 行。未发布的新段和孤立日志不得进入历史。若未发布文件占用了下一段编号，须在同样的独占条件下确认其未被引用并移出写入路径，不能追加到孤立文件。缺失或损坏的 State、未知版本、已确认区解析失败、文件短于声明位置、边界不在行尾或缺失必需附件时停止并保留现场，不按文件编号猜测。未完成首次发布的目录不可当作已创建的 Thread。
 
 ## 临时执行日志
 
@@ -166,31 +216,47 @@ ToolUpdate 不进入 Entry 或 Execution，不触发 Commit，恢复时不回放
 
 仅成功且有效键值变化的 execute 生成新快照。相同内容复用已有 Blob。未修改、失败或取消时沿用旧引用，删除最后一个键时置 null。JSON null 作为值保留。启动日志固定脚本开始时的引用，恢复时复用该基线重建局部变更。结果与引用通过同一次 State 替换生效，确认丢失不单独补写。后置钩子不修改 Store。
 
-恢复直接读取并验证引用，不扫描历史键值变更。切段沿用引用。分叉将当前快照作为必要附件独立发布，之后父子各自更新。旧 Blob 仅在所有已发布依赖、活跃读者和提交候选均解除引用后可回收。
+恢复直接读取并验证引用，不扫描历史键值变更。物理轮换和压缩都沿用引用。分叉将当前快照作为必要附件独立发布，之后父子各自更新。旧 Blob 仅在所有已发布依赖、活跃读者和提交候选均解除引用后可回收。
 
 ## 压缩与分叉
 
-compaction.summary 为一份完整的 UTF-8 Markdown 字符串。外层仍使用 JSONL，换行按 JSON 字符串转义。以下示例省略来源和继承范围元数据。
+压缩只在[完整步骤边界](0005-context.md#选择压缩范围)进行。以下记录位于前述 State 示例的第 3 段、字节 16384。它引用的近期对话从第 2 段、字节 32768 开始。
 
 ```jsonl
-{"id":"128","timestamp":1798421293007,"type":"compaction","summary":"## Goal\nFix the build.\n\n## Progress\nThe patch is uncommitted.\n\n## Next Steps\nRun `zig build test`.","retained":24}
+{"id":"128","timestamp":1798421293007,"type":"compaction","summary":"## Goal\nFix the build.\n\n## Progress\nThe patch is uncommitted.\n\n## Next Steps\nRun `zig build test`.","from":{"segment":2,"offset":"32768"}}
 ```
 
-只保存摘要正文。请求投影中的包装、模型生成的逐条引用和独立 Markdown 文件均不需要。大型正文可沿用 [Blob 机制](#blob-与工具输出)，读取后仍按同一字符串处理。State 不重复保存正文。当前摘要由已发布的活动段确定，旧段的摘要只供历史查阅。
+summary 是完整的 UTF-8 Markdown 字符串，换行按 JSON 转义。大型正文可沿用 [Blob 机制](#blob-与工具输出)。请求包装只在投影时生成。State.compaction 指向这行记录，记录中的 from 指向第一个保留步骤的起点。若只余尚未获回复的输入，from 指向首条这样的输入。后缀完全为空时，from 取选定范围的原始结束边界。此后追加的用户输入仍在新窗口内。
 
-压缩只在完整上下文边界进行。构建临时新段，第一条 Entry 是 compaction，随后写入 config 基线、完整 SystemMessage 和保留的消息。保留最近一条本线程 turn_end 及仍需查询未处理输入的终态和对应原文。沿用原 ID 去重，不重复通知或计费。较早终态的 turn 可引用封存段的起始消息。必要的 Execution 留在候选 State 中。
+发布前按最新 Position 核对压缩基线。成功时一次 Commit 追加 compaction 及尚未结算的 usage，更新 State.compaction、累计用量和执行状态。保留最新 State.config 与未消费的指导。不复制历史消息，不写系统基线，也不强制换段。新指针与目标行必须同时可见。失败或取消只结算实际消耗，不改变已发布的摘要。
 
-压缩和分叉都将系统声明的差量折叠为完整基线，不再复制已折叠的差量。保留的 user、assistant 和 tool_result 从已提交记录复制，沿用原文、EntryId、timestamp 和适用的 CallId。不得将[请求投影](0005-context.md#消息投影边界)写回新段。新生成的摘要和基线获得新 ID。nextId 不回退，cutoff 指向新段可重建的请求边界。物理记录顺序优先于 ID 大小。
+### 窗口定位
 
-发布前重新核对旧 Position 和压缩基线。并发指导只注入一次，影响候选的变化使其失效。新段同步完成后通过 state.json 切换，确认前保留旧段。中断后仅认 State 指向的段。历史按来源和 EntryId 去除继承副本。
+1. 从同一份已确认 State 取得 position 和 compaction。指针为 null 时从历史起点读起。否则定点读取指针所指的摘要记录，核对类型、字节边界以及 from 不晚于摘要行首。指针越界、所需文件缺失或切点拆开工具步骤时停止并报告，不能猜测其他摘要。
+2. 按物理顺序跨段读取 `[from, position)`。中间段读至文件末尾，最后一段只读到已确认 offset。from 位于旧段末尾时自然从下一段继续。只投影指针指定的摘要一次，忽略范围内其他摘要标记。按终态排除未处理指导，usage 和 turn_end 不进入对话。
+3. 对话后缀从 from 开始，系统声明只使用最新摘要记录之后的 system 消息。若没有摘要，则使用历史起点之后的声明。按[系统基线规则](0002-model.md#systemmessage)构建下一次对话请求。重试仍遵守冻结的 cutoff 和请求快照。
 
-State 持有 [Thread 累计用量](0002-model.md#usage-与-cost)，区分实报、估算和不完整标记。摘要尝试只计一次，切段和恢复不重复累计继承消息。分叉从零累计。
+压缩前的原文保留在 History。恢复当前窗口无需扫描 from 之前的历史正文。长期没有压缩时，窗口可以跨越许多文件，恢复成本仍取决于实际读取范围。
 
-仅允许从空闲且已确认的最新完整上下文分叉。子 Thread 以新 UUIDv7 发布自己的第一段，带入当前摘要、配置、系统基线、有效消息、必要附件及分配器上界。继承消息保留原 ID，不读取旧段，不继承父写权、运行中任务、输入幂等命名空间或用量基线。继承的 RequestId 不参与子 Thread 去重。子端继承显式偏好，不把父端终态或未处理指导当作自己的任务。仅有摘要也允许分叉。分叉不回滚工作区。
+### 分叉
+
+仅允许从空闲且已确认的最新完整上下文分叉。子 Thread 使用新 UUIDv7，独立发布本地历史和 State。继承当前显式偏好、必要附件、Code Mode Store 和分配器上界。子端累计用量从零开始，不继承父写权、执行、输入去重键或终态。分叉不回滚工作区。
+
+- 仅复制有效对话后缀中的 user、assistant、tool_result，保留原文、id、timestamp、turn 和适用的 CallId。即使起始消息已在窗口之外，也不额外复制。继承的 requestId 不参与子端去重。不得写入针对某个 Provider 裁剪后的请求内容。
+- 若有当前摘要，先复制后缀，再在子端追加本地 compaction 记录。沿用摘要正文，from 指向子端历史起点，State.compaction 指向子端摘要行首。只有摘要时也允许分叉，此时两个位置均为第 1 段偏移 0。没有摘要时指针为 null。子端不能引用父端的文件位置。
+- 子端在首次对话请求前按自身能力和适用指令建立完整系统基线，不继承父端的系统差量或运行时覆盖。发布前确认全部依赖可独立读取。
 
 ## 恢复与副作用
 
-先读取 State 中的 nextId 和 execution，再按 Position 加载当前段的已确认 Entry，恢复配置偏好、最近终态和未处理输入。按 [0005](0005-context.md) 建立窗口。只恢复必要的脚本交付前缀，不通过历史调度事件重建执行栈。校验当前工具、模型和宿主绑定。已提交的系统声明不能扩大宿主能力。尚未开始的操作缺少必要绑定时可等待恢复或明确报告。已提交执行意图的调用按下表收尾。
+读取 State 中的 nextId、config 和 execution，按[窗口定位](#窗口定位)读取必要的历史和附件。按需查询终态与未处理输入。只恢复必要的脚本交付前缀，不通过历史调度事件重建执行栈。校验当前工具、模型和宿主绑定。已提交的系统声明不能扩大宿主能力。尚未开始的操作缺少必要绑定时可等待恢复或明确报告。已提交执行意图的调用按下表收尾。
+
+### 独立压缩的恢复
+
+先按[发布规则](#发布与确认丢失)核实摘要是否发布。以摘要启动时的轮次归属判断是否为独立压缩，不能仅检查当前 execution.turn。尚未启动的手动压缩请求在恢复后仍等到完整步骤边界处理。
+
+- 摘要已发布时直接使用已确认的窗口及其恢复入口，不能重复发布、计费或重播旧事件。
+- 独立压缩已经启动但未发布时，保留最新已提交历史和原摘要指针，丢弃候选。即使处于退避或分块之间，也不恢复该压缩的计时器或重发摘要请求。已完成的尝试沿用原账目，尚未结算的在途尝试按 interrupted 收尾，未派发的下一次重试不计费。
+- 收尾提交同时保存任务去向。无活跃 Turn 时写 execution=null。有活跃 Turn 时保留起始消息、原 turn、steering 和预算，回到 model 分支的对话准备阶段。准备阶段尚未派发对话请求，再次重启不扣尝试次数。已有取消意图时优先按取消规则收尾。
 
 ### 哪些操作可以继续
 
@@ -200,7 +266,8 @@ State 持有 [Thread 累计用量](0002-model.md#usage-与-cost)，区分实报�
 |---|---|
 | 前置钩子尚未返回 | 重新呈现同一请求，核对绑定和尝试身份。不能用旧回执执行改写后的参数 |
 | 已提交带工具调用的完整对话回复 | 恢复原调用批次。不得再次请求模型生成该批调用 |
-| 流式请求中断 | 不执行残缺的调用。按 [RFC-0002](0002-model.md) 的尝试身份、配置和剩余预算恢复 |
+| 独立摘要请求中断 | 按[独立压缩的恢复](#独立压缩的恢复)收尾，不重发 |
+| 对话或轮内摘要流式请求中断 | 不执行残缺的调用。按 [RFC-0002](0002-model.md) 的尝试身份、配置和剩余预算恢复 |
 | 已提交实际结果，尚未完成结果转换 | 按 RFC-0003 仅恢复结果处理，绝不重跑工具 |
 | 已可交付但尚未按序写入历史 | 从结果槽复用。待前序项结束后，一次提交连续结果、写入位置和槽位释放 |
 | 脚本子调用的交付记录已保存 | 按 [RFC-0003](0003-tools.md) 的交付顺序重放。未写入顶层历史不代表子调用未执行 |
@@ -233,11 +300,16 @@ interrupted 是该次工具调用的终态。诊断码为 interrupted，说明�
 | 场景 | 预期行为 |
 |---|---|
 | 成功、失败、取消后分别模拟终态确认丢失 | 每轮仅一条 turn_end，与空闲状态同时可见；重新打开不重播终态事件 |
+| 仅受理带附件的指导后重启并重投相同 RequestId | offset 未变，指导和附件可恢复，返回同一 Receipt，不重复提交 |
+| 指导已追加到文件，在 State 替换前后分别中断 | 旧状态仍待注入，新状态已写入历史。再次恢复只出现一份原记录，原样重试不重复注入 |
 | 取消后又完成一轮并压缩 | 最近终态为 completed，前轮未处理指导仍可按原 ID 查询，不自动注入 |
+| 独立压缩中受理 A、B，摘要发布前后分别崩溃 | 两种情况下均保留一次 A，B 若尚未注入则仍在 steering。恢复继续同一 Turn，不重发独立摘要 |
+| 独立压缩退避时重启两次 | 不唤醒原尝试，不为未派发的重试记账，不重放旧受理事件 |
 | 空闲时手动压缩失败且有用量 | 仅写 usage 明细并更新累计值，不产生用户消息或 turn_end |
 | 摘要含换行、引号和代码片段 | JSONL 始终一行一条 Entry，内联或 Blob 往返后正文一致，恢复不解析 Markdown |
-| 分块摘要成功后切段确认丢失 | 每次尝试只计一次，重启不重复累计，分叉用量从零开始 |
-| 同一轮追加指导后工具返回，随后压缩或分叉 | 非 system 消息保留原 turn、id 和 timestamp，按 callId 配对，requestId 只出现在用户记录上 |
+| 分块摘要成功后发布确认丢失 | 每次尝试只计一次，重启不重复累计，分叉用量从零开始 |
+| 同一轮追加指导后工具返回，随后压缩或分叉 | 后缀内的非 system 消息保留原 turn、id 和 timestamp，按 callId 配对，requestId 只出现在用户记录上 |
+| 长轮次的起始消息已进入摘要，随后恢复并追加指导 | 按原 turn 受理、取消或结束。无需为构建窗口读取切点之前的历史正文，按 RequestId 查回执仍可按需读取 |
 | 时间戳相同或回拨 | 按物理顺序读取，不按时间去重或改排 |
 | 连续两次纯状态提交 | segment 和 offset 相同，revision 递增，旧确认不能完成新提交 |
 | 两类日志均已追加但 State 未发布 | 恢复仅接受旧边界，不执行未发布记录 |
@@ -254,8 +326,13 @@ interrupted 是该次工具调用的终态。诊断码为 interrupted，说明�
 | 同一 safe 调用在相同进度连续中断五次 | 前四次各提交一次新尝试，第五次提交 restart_limit，重复确认不增加计数 |
 | 取消未决 Shell 后重启两次 | 仅一条 interrupted 工具结果和一次 cancelled 终态，无重跑或永久等待 |
 | 工具成功结果的 Store 确认丢失 | 先核实发布位置及字节；确认已发布后复用成功结果，不能改判 interrupted |
-| 轮换时追加输入、切段确认丢失 | 指导不丢失、不重复注入，旧段不可变 |
-| 十万条历史记录分布于旧段 | 正常恢复不读取旧段正文，记录当前段字节数及峰值内存 |
-| 脚本成功后确认丢失，随后压缩、分叉并在子端删键 | 结果与变更同时恢复，重放不重复写入，父端保留该键，无需读取封存段 |
+| 物理换段时追加输入、确认丢失 | 指导不丢失、不重复注入，旧段不可变 |
+| 十万条历史记录位于 from 之前 | 恢复窗口只读摘要和连续后缀，记录读取字节数及峰值内存 |
+| 末段恰好达到 8 MiB，随后仅改配置，再提交两行 | 仅改配置不创建文件。两行一起写入下一段，窗口和系统基线不重置 |
+| 压缩发布未换段，随后普通追加触发换段 | 同一份摘要只投影一次，无复制的近期消息，工具配对可跨文件 |
+| from 在旧段末尾，压缩期间又受理新任务 | 从下一段继续读取，新任务出现一次，不跳到摘要行之后 |
+| 摘要指针指向其他类型、行中间或未提交区域 | 拒绝恢复并保留现场，不从文件尾猜测摘要 |
+| 仅更新显式偏好后重启，重复确认同一提交 | 只推进一次配置版本和提交版本，历史字节不变，恢复新偏好 |
+| 脚本成功后确认丢失，随后压缩、分叉并在子端删键 | 结果与变更同时恢复，重放不重复写入，父端保留该键，无需扫描历史键值 |
 | 分叉后删除父 Thread | 子端独立恢复，不继承未决执行、父端去重键或无关历史 |
 | 复用大型结果和图片 | Blob 无重复字节，缺失或被替换时不返回虚假成功 |
