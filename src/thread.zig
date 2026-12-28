@@ -40,6 +40,7 @@ pub const Options = struct {
     env: ?@import("env.zig").ExecutionEnv = null,
     hooks: tools.Hooks = .{},
     code_mode: bool = false,
+    output_directory: ?[]const u8 = null,
     external_tools: []const tools.ToolDefinition = &.{},
 };
 
@@ -89,6 +90,8 @@ pub const Thread = struct {
     durable: bool,
     hooks: tools.Hooks,
     catalog: tools.Catalog,
+    attachment_arena: Arena,
+    output_directory: ?[]const u8,
     code_store: []const u8 = "{}",
     env: ?@import("env.zig").ExecutionEnv,
     system: projection.System = .{},
@@ -121,6 +124,8 @@ pub const Thread = struct {
     outputs: [32]Output = undefined,
     child_paths: [8][1][]const u8 = undefined,
     pump: ?u64 = null,
+    registry: ?Arena = null,
+    vm: @import("codemode.zig").Session = .{},
     batch: std.ArrayList(Output) = .empty,
 
     pub fn init(gpa: Allocator, options: Options) !Thread {
@@ -137,7 +142,10 @@ pub const Thread = struct {
         var arena = Arena.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        if (options.output_directory) |dir| if (!options.durable or dir.len == 0 or dir.len > 4096 or !std.unicode.utf8ValidateSlice(dir) or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidPath;
         var self: Thread = .{
+            .attachment_arena = Arena.init(gpa),
+            .output_directory = if (options.output_directory) |dir| try a.dupe(u8, dir) else null,
             .gpa = gpa,
             .source = if (options.source) |v| try a.dupe(u8, v) else null,
             .model_options = options.model_options,
@@ -161,6 +169,9 @@ pub const Thread = struct {
 
     pub fn deinit(self: *Thread) void {
         if (self.lookup) |*query| query.arena.deinit();
+        self.vm.reset(self.gpa);
+        if (self.registry) |*owner| owner.deinit();
+        self.attachment_arena.deinit();
         self.archived.deinit(self.gpa);
         self.summary_stream.deinit(self.gpa);
         if (self.initial) |*initial| initial.arena.deinit();
@@ -174,6 +185,22 @@ pub const Thread = struct {
         self.steering.deinit(self.gpa);
         self.context.deinit(self.gpa);
         self.* = undefined;
+    }
+
+    /// Atomically replace the host's ready external directory. Existing
+    /// executions keep their own discovery snapshot. No host I/O runs here.
+    pub fn replaceExternalTools(self: *Thread, defs: []const tools.ToolDefinition) !void {
+        if (self.catalog.code_prompt == null) return error.CodeModeDisabled;
+        if (self.pending != null or self.loading != null or self.pump != null) return error.Busy;
+        var arena = Arena.init(self.gpa);
+        errdefer arena.deinit();
+        var next: tools.Catalog = .{ .definitions = self.catalog.definitions[0 .. self.catalog.definitions.len - 1] };
+        try @import("codemode/catalog.zig").enable(&next, arena.allocator(), defs);
+        if (self.registry) |*owner| owner.deinit();
+        self.registry = arena;
+        self.catalog.directory = next.directory;
+        self.catalog.external = next.external;
+        self.catalog.code_prompt = next.code_prompt;
     }
 
     pub fn status(self: *const Thread) ThreadStatus {
@@ -219,6 +246,7 @@ pub const Thread = struct {
             .retry_policy = self.retry_policy,
             .env = self.env,
             .hooks = self.hooks,
+            .output_directory = self.output_directory,
             .code_mode = self.catalog.code_prompt != null,
             .external_tools = self.catalog.external,
         });
@@ -278,6 +306,7 @@ pub const Thread = struct {
 
     pub fn step(self: *Thread, input: Input) ![]const Output {
         if (self.catalog.code_prompt == null) return self.stepOnce(input);
+        if (self.pending == null and self.pump == null) _ = self.attachment_arena.reset(.free_all);
         // Reserve before accepting input. A committed script continuation may
         // immediately produce the next commit, without a host polling effect.
         try self.batch.ensureTotalCapacity(self.gpa, 384);
@@ -290,6 +319,7 @@ pub const Thread = struct {
         while (self.pump) |timestamp| {
             self.pump = null;
             const out = self.toolStep(timestamp, .run_script) catch |err| {
+                self.vm.reset(self.gpa);
                 self.pump = timestamp;
                 return err;
             };
@@ -727,11 +757,14 @@ pub const Thread = struct {
     /// Prepare capacity and candidate bytes before exposing any dependent event.
     fn submit(self: *Thread, owner: *Arena, sequence: ids.IdSequence, proposed: changes.Change) ![]const Output {
         var change = proposed;
+        var seq = sequence;
+        if (change.next != null and !change.resuming and self.catalog.code_prompt != null) {
+            try @import("thread/prepare.zig").refreshDirectory(self, owner.allocator(), &seq, &change);
+        }
         if (change.window != null and change.code_store == null) change.code_store = try owner.allocator().dupe(u8, self.code_store);
         if (change.system) |*system| {
             if (system.rendered == null or !projection.same(system.instructions, self.system.instructions)) try system.render(owner.allocator(), self.instructions);
         }
-        var seq = sequence;
         if (change.next != null or (change.end != null and self.control.requested != null)) {
             var preview = Arena.init(self.gpa);
             defer preview.deinit();
@@ -850,6 +883,7 @@ pub const Thread = struct {
                 log = try @import("codemode/log.zig").append(a, tool, self.active.?.tool, self.catalog.binding.?, state.code_store);
                 change.tool = tool.*;
             }
+            tool.script.?.directory = null;
             tool.script.?.deliveries = &.{};
         };
         var saved = change;
@@ -858,6 +892,7 @@ pub const Thread = struct {
         saved.notices = try a.dupe(event.Event, change.notices);
         var candidate = try changes.encode(a, base, state, store_ticket, change.entries);
         candidate.execution_log = log;
+        candidate.attachments = change.attachments;
         if (change.code_store) |bytes| if (state.code_store != null and !std.mem.eql(u8, bytes, self.code_store)) {
             candidate.code_store = bytes;
         };
@@ -941,6 +976,9 @@ pub const Thread = struct {
     }
 
     fn apply(self: *Thread, payload: Arena, state: storage.State, change: changes.Change) []const Output {
+        if (self.vm.machine) |m| {
+            if (change.end != null or change.next != null or (change.tool != null and (change.tool.?.script == null or change.tool.?.ticket.id != m.parent or change.tool.?.cancelling or change.tool.?.script.?.stopping))) self.vm.reset(self.gpa);
+        }
         if (change.window) |retained| {
             self.archived.appendSliceAssumeCapacity(change.receipts);
             self.window_start = self.summary.?.from;
@@ -949,7 +987,7 @@ pub const Thread = struct {
             self.entries.clearRetainingCapacity();
             self.entries.appendSliceAssumeCapacity(retained);
             self.context.clearRetainingCapacity();
-            self.system = .{ .codemode = self.catalog.code_prompt };
+            self.system = .{};
             self.baseline = false;
             self.refresh = true;
             self.history_bytes = 0;
@@ -978,7 +1016,7 @@ pub const Thread = struct {
             self.outputs[i] = .{ .event = notice };
             i += 1;
         }
-        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.entries } } };
+        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.entries, .attachments = change.attachments } } };
         i += 1;
         if (change.fork or change.queue_compact) return self.outputs[0..i];
         if (change.summary) |job| {

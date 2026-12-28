@@ -102,9 +102,23 @@ return code
 
 - Run every returned tool effect once. Route built-ins to `executeTool` and external names to your registered implementations. The kernel runs the parent execute. A batch can contain up to eight child invocations. Keep tickets for asynchronous work and copy borrowed inputs before the next step. The [host tests](probes/kernel.zig) exercise reverse delivery, serial barriers, cancellation and nested hooks.
 - Return text content for an external tool without an output schema. With an output schema, provide `structured_output` as a JSON value, including explicit JSON null when applicable. The host validates external argument and result semantics. File tools still check scoped instructions at their ordinary boundaries.
-- Use `text(value)`, `image(handle)` and an explicit return for visible output. Console lines follow in one log block. Image handles refer to images already returned by a tool. The host owns the image bytes. Use `load(key)` and `keys()` for stored JSON. Use `store(key, undefined)` to delete a key. Failed or cancelled scripts discard local writes.
+- Use `text(value)`, `image(handle)` and an explicit return for visible output. Console lines follow in one log block. In addition to tool image handles, `image()` accepts a Base64 image data URL or an object with `type: "image"`, `mimeType` and Base64 `data`. Inline images use the same inspection, orientation and resizing logic as read. Remote URLs are unsupported. Use `load(key)` and `keys()` for stored JSON. Use `store(key, undefined)` to delete a key. Failed or cancelled scripts discard local writes.
 - Durable stores must append `Commit.execution_log` at its stated offset and persist any `Commit.code_store` bytes before publishing the associated state. Return just the referenced log prefix and Store bytes in `Snapshot`. The [native store](src/native/store.zig) implements both. A confirmed child delivery is replayed in completion order. A safe pending operation can receive a new attempt. An unsafe operation with an unknown outcome rejects its Promise with `interrupted`.
-- The current engine reconstructs QuickJS-ng from the confirmed prefix at tool boundaries. Long scripts pay repeated execution cost. The directory is fixed for the Thread lifetime and recovery requires the original binding. The current implementation accepts tool image handles only, limits text previews and does not save full script output to disk. Unreferenced Store blobs may remain on disk.
+- One QuickJS-ng runtime stays alive across tool calls within each execute. A restart or a discarded VM reconstructs the script from its frozen directory and confirmed delivery prefix. The execution log and state now include a directory snapshot and its digest. Earlier in-flight scripts cannot be resumed.
+
+### Refreshing tools
+
+With Code Mode enabled, call `try thread.replaceExternalTools(ready)` between driver steps with the entire ready list. A validation failure leaves the current list intact. During a pending commit, restore or unfinished script transition the call returns `Busy`. Passing an empty slice withdraws all external tools. The built-in capabilities and the execute entry remain unchanged.
+
+Each script searches the directory frozen at startup, even after a restart. An already dispatched call retains its original result contract. The kernel checks for removal and schema or policy changes before new dispatch, after a pending pre-call hook and before reissuing interrupted work. A withdrawn tool rejects a new call with `unavailable`. An incompatible in-flight operation is reported as `interrupted` on recovery. A changed namespace list produces a system delta on the next new conversation request. Changes within the same namespaces affect the next execute without rewriting the prompt.
+
+### Script attachments
+
+The kernel keeps the beginning and end of text over 50 KiB or 2,000 lines. A full copy and any inline images appear in `Commit.attachments` for durable hosts and in `committed.attachments` for consumers. Save the bytes before releasing the borrowed output. Custom stores must verify each BLAKE3 digest and publish the bytes before state. The aggregate attachment limit is 16 MiB per script result. The runtime also limits text and console output to 1,048,576 JavaScript string units.
+
+DiskStore writes content-addressed files under `images/` and `outputs/`. Use `disk.readAttachment(arena, kind, hex_digest)` to verify and retrieve one. If the execution environment can read the native store directory, set `ThreadOptions.output_directory` to `try disk.outputDirectory(arena)`. This enables a verified absolute `fullOutputPath`. Without this option the preview carries no path. The host still supplies the provider's image resolver and owns attachments received from external tools.
+
+After confirming a new state, DiskStore checks and retires the superseded script Store blob. Cleanup is best effort. A crash before verification can leave orphan files. There is no directory-wide garbage collection or automatic expiry of output files.
 
 ## Durable Thread
 

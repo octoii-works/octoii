@@ -62,8 +62,21 @@
     content.push({text: str});
   }
   function image(value) {
-    if (!images.has(value) || content.length >= 1023) throw Error("Expected an image returned by a tool");
-    content.push({image: images.get(value)});
+    if (content.length >= 1023) throw Error("Output limit exceeded");
+    if (images.has(value)) return void content.push({image: images.get(value)});
+    let mime, data;
+    if (typeof value === "string") {
+      const pos = value.indexOf(";base64,");
+      if (!value.startsWith("data:image/") || pos < 0) throw Error("Expected an image data URL");
+      mime = value.slice(5, pos);
+      data = value.slice(pos + 8);
+    } else if (value?.type === "image") {
+      mime = value.mimeType;
+      data = value.data;
+    }
+    if (typeof data !== "string" || typeof mime !== "string" || !mime.startsWith("image/") ||
+        data.length === 0 || data.length > 12 * 1024 * 1024) throw Error("Invalid inline image");
+    content.push({data, mime});
   }
   function log(...args) {
     const line = args.map(display).join(" ");

@@ -46,6 +46,7 @@ pub const Position = @import("storage.zig").Position;
 pub const TurnStatus = @import("storage.zig").TurnStatus;
 
 pub const State = @import("storage.zig").State;
+pub const Attachment = @import("storage.zig").Attachment;
 pub const Commit = @import("storage.zig").Commit;
 pub const Load = @import("storage.zig").Load;
 pub const Loaded = @import("storage.zig").Loaded;

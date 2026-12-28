@@ -74,3 +74,29 @@ pub fn cutoff(rows: []const Entry) ?ids.EntryId {
     }
     return null;
 }
+
+/// Keep committed section bytes independent of the replaceable catalog arena.
+/// Reuse the last declaration when the namespace list did not change.
+pub fn refreshDirectory(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change) !void {
+    const prompt = th.catalog.code_prompt.?;
+    const first = change.window != null or !th.baseline;
+    const changed = first or !projection.same(prompt, th.system.codemode);
+    if (!changed and change.system == null) return;
+    var system = change.system orelse th.system;
+    system.codemode = if (changed) try a.dupe(u8, prompt) else th.system.codemode;
+    if (changed) system.rendered = null;
+    const sections = try system.delta(a, th.system, first);
+    if (!first and sections.len == 0) {
+        change.system = system;
+        return;
+    }
+    const n = change.entries.len;
+    const declared = n > 0 and change.entries[n - 1].data == .message and change.entries[n - 1].data.message == .system;
+    const rows = try a.alloc(Entry, n + @as(usize, @intFromBool(!declared)));
+    @memcpy(rows[0..n], change.entries);
+    if (!declared) rows[n] = .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = .{ .system = .{} } } };
+    rows[rows.len - 1].data.message.system.sections = sections;
+    _ = try wire.encodedSize(rows[rows.len - 1].data.message);
+    change.entries = rows;
+    change.system = system;
+}

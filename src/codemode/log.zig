@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const Text = []const u8;
 pub const limit = 64 * 1024 * 1024;
 const Record = union(enum) {
-    start: struct { parent: ids.CallId, source: Text, now: u64, seed: u32, binding: Text, baseline: Text },
+    start: struct { directory: Text, parent: ids.CallId, source: Text, now: u64, seed: u32, binding: Text, baseline: Text },
     declare: struct { call: cm.Call, id: ids.CallId },
     delivery: cm.Delivery,
 };
@@ -31,7 +31,7 @@ pub fn append(a: Allocator, frame: *tools.Frame, previous: ?tools.Frame, binding
     var buf = std.Io.Writer.Allocating.init(a);
     const start = if (old) |prev| prev.offset else 0;
     if (old == null) {
-        try line(&buf, .{ .start = .{ .parent = frame.ticket.id, .source = frame.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .binding = binding, .baseline = if (baseline) |b| &std.fmt.bytesToHex(b.digest, .lower) else "" } });
+        try line(&buf, .{ .start = .{ .directory = script.directory.?, .parent = frame.ticket.id, .source = frame.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .binding = binding, .baseline = if (baseline) |b| &std.fmt.bytesToHex(b.digest, .lower) else "" } });
     }
     for (script.slots) |slot| {
         if (old != null and has(old.?, slot.call.index)) continue;
@@ -70,7 +70,12 @@ pub fn restore(a: Allocator, state: *storage.State, bytes: ?Text) !void {
         first = false;
         switch (record) {
             .start => |start| {
-                if (frame.arguments != .object) return error.Corrupt;
+                if (frame.arguments != .object or script.directory != null or start.directory.len > 1024 * 1024) return error.Corrupt;
+                try wire.checkJsonBounds(a, start.directory, 1024 * 1024, 512 * 1024);
+                var hash: [32]u8 = undefined;
+                std.crypto.hash.Blake3.hash(start.directory, &hash, .{});
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(hash, .lower), script.directory_hash)) return error.Corrupt;
+                script.directory = start.directory;
                 const code = frame.arguments.object.get("code") orelse return error.Corrupt;
                 const baseline: Text = if (state.code_store) |b| &std.fmt.bytesToHex(b.digest, .lower) else "";
                 if (code != .string or !std.mem.eql(u8, start.source, code.string) or start.parent != frame.ticket.id or start.now != script.now or start.seed != script.seed or

@@ -194,7 +194,25 @@ pub const State = struct {
 
 /// The host must publish these exact bytes, not re-encode the candidate.
 pub const Append = struct { parent: ids.CallId, offset: usize, bytes: []const u8 };
+pub const Attachment = struct {
+    pub const Kind = enum { image, output };
+    kind: Kind,
+    digest: [32]u8,
+    bytes: []const u8,
+    path: ?[]const u8 = null,
+
+    pub fn init(kind: Kind, bytes: []const u8) Attachment {
+        var hash: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &hash, .{});
+        return .{ .kind = kind, .digest = hash, .bytes = bytes };
+    }
+    pub fn directory(kind: Kind) []const u8 {
+        return if (kind == .image) "images" else "outputs";
+    }
+};
+
 pub const Commit = struct {
+    attachments: []const Attachment = &.{},
     execution_log: ?Append = null,
     code_store: ?[]const u8 = null,
     id: ids.ThreadId,

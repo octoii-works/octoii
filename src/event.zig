@@ -15,7 +15,7 @@ pub const Event = union(enum) {
     compaction_end: storage.TurnStatus,
     input_accepted: Receipt,
     input_rejected: InputError,
-    committed: struct { position: storage.Position, entries: []const storage.Entry },
+    committed: struct { position: storage.Position, entries: []const storage.Entry, attachments: []const storage.Attachment = &.{} },
     turn_start: ids.EntryId,
     turn_end: storage.TurnEnd,
     tool_update: @import("tools.zig").Progress,

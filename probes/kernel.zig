@@ -1093,3 +1093,224 @@ test "script concurrency is capped at eight, preserves original slots and cancel
     try t.expectEqual(.cancelled, out[out.len - 1].event.turn_end.status);
     try t.expectEqualStrings("{}", th.code_store);
 }
+
+test "live VM consumes each delivery once and directory updates only affect the next script" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(91, 7), .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+    defer th.deinit();
+    try th.replaceExternalTools(&.{api});
+    const req = (try th.step(start_input))[4].effect.model;
+    try t.expect(std.mem.find(u8, req.instructions, "my-api") != null);
+    const src =
+        \\const get=tools["my-api"]["issue.get"];
+        \\const first=await get({n:1});
+        \\const second=await get({n:2});
+        \\return [first,second,search().matches.length]
+    ;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(a, src)});
+    const first = out[out.len - 1].effect.tool;
+    const vm = th.vm.machine.?;
+    try t.expectEqual(0, vm.consumed);
+    var extra = api;
+    extra.name = "my-api.another";
+    try t.expectError(error.DuplicateTool, th.replaceExternalTools(&.{ extra, extra }));
+    try th.replaceExternalTools(&.{ extra, api });
+    const n = th.history().len;
+    out = try th.step(childReply(first.ticket, 4));
+    const second = out[out.len - 1].effect.tool;
+    try t.expect(th.vm.machine.? == vm);
+    try t.expectEqual(1, vm.consumed);
+    out = try th.step(childReply(second.ticket, 5));
+    try t.expect(th.vm.machine == null);
+    const next = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("[4,5,1]", next.items[2].tool_result.content[0].text.text);
+    try t.expectEqual(n + 1, th.history().len);
+    out = try sendCalls(&th, next.ticket, &.{try scriptBlock(a, "return search().matches.length")});
+    const again = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("2", again.items[4].tool_result.content[0].text.text);
+    extra.name = "other.lookup";
+    try th.replaceExternalTools(&.{extra});
+    out = try sendCalls(&th, again.ticket, &.{try scriptBlock(a, "return search().matches[0].name")});
+    const final = out[out.len - 1].effect.model;
+    try t.expect(std.mem.find(u8, final.instructions, "other") != null);
+    try t.expect(std.mem.find(u8, final.instructions, "my-api") == null);
+    try t.expectEqualStrings("other.lookup", final.items[6].tool_result.content[0].text.text);
+    const delta = th.history()[th.history().len - 1].data.message.system;
+    try t.expectEqual(1, delta.sections.len);
+    try t.expectEqualStrings("codemode", delta.sections[0].name);
+}
+
+test "withdrawal during a child hook rejects the promise without dispatch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(91, 8), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .hooks = .{ .before_tool_call = true } });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(arena.allocator(),
+        \\try { await tools["my-api"]["issue.get"]({}) } catch(e) { return e.code }
+    )});
+    const parent = out[out.len - 1].effect.hook.call.ticket;
+    out = try th.step(.{ .hook_resolved = .{ .ticket = parent, .timestamp = 4, .action = .{ .proceed = null } } });
+    const child = out[out.len - 1].effect.hook.call.ticket;
+    try th.replaceExternalTools(&.{});
+    out = try th.step(.{ .hook_resolved = .{ .ticket = child, .timestamp = 5, .action = .{ .proceed = null } } });
+    for (out) |o| if (o == .effect) try t.expect(o.effect == .model);
+    try t.expectEqualStrings("unavailable", out[out.len - 1].effect.model.items[2].tool_result.content[0].text.text);
+}
+
+test "restart uses frozen search results and refuses a changed pending contract" {
+    const t = std.testing;
+    for ([_]bool{ false, true }) |changed| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var fixture: FixtureStore = .{ .owner = a };
+        const store = octoii.Store.init(&fixture);
+        var opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(92, 1), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .durable = true };
+        {
+            var th = try octoii.Thread.init(t.allocator, opts);
+            defer th.deinit();
+            const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+            const out = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+                \\try {
+                \\  const n=await tools["my-api"]["issue.get"]({});
+                \\  return [n,search().matches.length];
+                \\} catch(e) {return e.code}
+            )}));
+            try t.expect(out[out.len - 1].effect == .tool);
+        }
+        var extra = api;
+        extra.name = "extra.lookup";
+        var current = api;
+        if (changed) current.replay = .unsafe;
+        opts.external_tools = &.{ current, extra };
+        var restored = try octoii.Thread.init(t.allocator, opts);
+        defer restored.deinit();
+        var out = try flushScript(&restored, store, a, try recover(&restored, store, a));
+        if (!changed) {
+            const retry = out[out.len - 1].effect.tool.ticket;
+            try t.expectEqual(2, retry.attempt);
+            out = try flushScript(&restored, store, a, try restored.step(childReply(retry, 9)));
+        }
+        const next = out[out.len - 1].effect.model;
+        try t.expectEqualStrings(if (changed) "interrupted" else "[9,1]", next.items[2].tool_result.content[0].text.text);
+        try t.expect(std.mem.find(u8, next.instructions, "extra") != null);
+    }
+}
+
+const tiny_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+test "inline image blocks and data URLs share a content reference and preserve order" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(92, 2), .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    var out = try sendCalls(&th, req.ticket, &.{try scriptBlock(arena.allocator(), "const png='" ++ tiny_png ++ "'; text('first');image('data:image/png;base64,'+png);text('second');image({type:'image',mimeType:'image/png',data:png});console.log('end')")});
+    const next = out[out.len - 1].effect.model;
+    const result = next.items[2].tool_result;
+    try t.expectEqual(.completed, result.status);
+    try t.expectEqual(5, result.content.len);
+    try t.expectEqualStrings("first", result.content[0].text.text);
+    try t.expectEqual(1, result.content[1].image.width);
+    try t.expectEqualStrings("second", result.content[2].text.text);
+    try t.expectEqualStrings(result.content[1].image.blob, result.content[3].image.blob);
+    try t.expectEqualStrings("<console_output>\nend\n</console_output>", result.content[4].text.text);
+    var total: usize = 0;
+    for (out) |o| if (o == .event and o.event == .committed) {
+        for (o.event.committed.attachments) |file| {
+            try t.expectEqual(.image, file.kind);
+            try t.expectEqual(68, file.bytes.len);
+            try t.expectEqualStrings(result.content[1].image.blob, &std.fmt.bytesToHex(file.digest, .lower));
+            total += 1;
+        }
+    };
+    try t.expectEqual(1, total);
+    out = try sendCalls(&th, next.ticket, &.{try scriptBlock(arena.allocator(), "store('bad',1); text('before');image('data:image/jpeg;base64," ++ tiny_png ++ "')")});
+    const bad = out[out.len - 1].effect.model.items[4].tool_result;
+    try t.expectEqual(.failed, bad.status);
+    try t.expectEqualStrings("before", bad.content[0].text.text);
+    try t.expectEqualStrings("{}", th.code_store);
+}
+
+test "disk publishes full text and images before state and retires the superseded store after verification" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = octoii.ThreadId.init(93, 1);
+    var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+    defer disk.deinit();
+    const store = octoii.Store.init(&disk);
+    const opts: octoii.ThreadOptions = .{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true, .output_directory = try disk.outputDirectory(a) };
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+    const before = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a, "store('a',1);return 1")}));
+    const next = before[before.len - 1].effect.model;
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(th.code_store, &hash, .{});
+    const filename = std.fmt.bytesToHex(hash, .lower);
+    const begin = try sendCalls(&th, next.ticket, &.{try scriptBlock(a, "store('a',2); image('data:image/png;base64," ++ tiny_png ++ "'); text('head'+'x'.repeat(80000)+'tail')")});
+    const parent = try th.step(.{ .committed = try store.commit(a, begin[0].effect.commit) });
+    const c = parent[parent.len - 1].effect.commit;
+    try t.expectEqual(2, c.attachments.len);
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, store.commit(a, c));
+    try t.expectEqualStrings("{\"a\":1}", th.code_store);
+    _ = try disk.dir.statFile(t.io, &filename, .{});
+    const query = (try th.step(.{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } }))[0].effect.load;
+    const done = try th.step(.{ .loaded = try store.load(a, query) });
+    try t.expectEqualStrings("{\"a\":2}", th.code_store);
+    try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, &filename, .{}));
+    const result = done[done.len - 1].effect.model.items[4].tool_result;
+    const path = result.details.?.object.get("fullOutputPath").?.string;
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(t.io, path, a, .limited(100000));
+    try t.expectEqual(80008, bytes.len);
+    try t.expectEqualStrings("head", bytes[0..4]);
+    try t.expectEqualStrings("tail", bytes[bytes.len - 4 ..]);
+    try t.expectEqual(68, (try disk.readAttachment(a, .image, result.content[0].image.blob)).len);
+    try t.expect(std.mem.startsWith(u8, result.content[1].text.text, "head"));
+    try t.expect(std.mem.find(u8, result.content[2].text.text, path) != null);
+    try t.expect(std.mem.endsWith(u8, result.content[3].text.text, "tail"));
+    try t.expect(std.mem.find(u8, c.history, bytes) == null);
+}
+
+test "long multiline script output keeps the last line and the host receives the complete bytes" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(97, 1), .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+    defer th.deinit();
+    const req = (try th.step(start_input))[4].effect.model;
+    const out = try sendCalls(&th, req.ticket, &.{try scriptBlock(arena.allocator(),
+        \\text("start"); text("中\n".repeat(3000)); console.log("end");
+    )});
+    const result = out[out.len - 1].effect.model.items[2].tool_result;
+    try t.expectEqual(.completed, result.status);
+    var lines: usize = 0;
+    for (result.content) |part| {
+        try t.expect(std.unicode.utf8ValidateSlice(part.text.text));
+        lines += std.mem.countScalar(u8, part.text.text, '\n');
+    }
+    try t.expect(lines < 2000);
+    try t.expectEqualStrings("start", result.content[0].text.text);
+    try t.expectEqualStrings("<console_output>\nend\n</console_output>", result.content[result.content.len - 1].text.text);
+    var found = false;
+    for (out) |o| if (o == .event and o.event == .committed) {
+        for (o.event.committed.attachments) |file| {
+            try t.expectEqual(3000, std.mem.count(u8, file.bytes, "中"));
+            try t.expect(file.path == null);
+            found = true;
+        }
+    };
+    try t.expect(found);
+}

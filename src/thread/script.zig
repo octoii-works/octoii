@@ -4,6 +4,7 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const tools = @import("../tools.zig");
 const msg = @import("../message.zig");
+const compatible = @import("../codemode/catalog.zig").compatible;
 const cm = @import("../codemode.zig");
 const dispatch = @import("dispatch.zig");
 const Event = @import("../event.zig").Event;
@@ -12,7 +13,7 @@ const Allocator = std.mem.Allocator;
 const Frame = tools.Frame;
 const Text = []const u8;
 const Result = msg.ToolResultMessage;
-const Update = struct { result: ?Result = null, store: ?Text = null, launch: []const Frame = &.{} };
+const Update = struct { attachments: []const @import("../storage.zig").Attachment = &.{}, result: ?Result = null, store: ?Text = null, launch: []const Frame = &.{} };
 const eql = std.mem.eql;
 
 pub fn target(parent: Frame, ticket: ids.Ticket) ?Frame {
@@ -28,10 +29,9 @@ fn rejected(a: Allocator, slot: cm.Slot, r: Result, code: Text, reason: Text) !c
     return .{ .call = slot.call, .ticket = slot.frame.ticket, .status = r.status, .failure = try a.dupe(u8, code), .message = try a.dupe(u8, reason) };
 }
 
-fn deliver(th: anytype, a: Allocator, slot: cm.Slot, r: Result) !cm.Delivery {
+fn deliver(a: Allocator, slot: cm.Slot, r: Result) !cm.Delivery {
     const f = slot.frame;
-    const def = th.catalog.lookup(f.name, true) orelse return error.Corrupt;
-    const structured = def.output_schema != null or th.catalog.find(f.name) != null;
+    const structured = slot.structured;
     if (r.status == .interrupted or r.status == .cancelled or (r.status == .failed and (!structured or f.structured_output == null))) {
         if (r.diagnostics.len != 0) {
             const d = r.diagnostics[0];
@@ -58,49 +58,14 @@ fn deliver(th: anytype, a: Allocator, slot: cm.Slot, r: Result) !cm.Delivery {
     return result;
 }
 
-fn finish(a: Allocator, parent: Frame, out: cm.Result) !Update {
-    const script = parent.script.?;
-    var content: std.ArrayList(msg.Content) = .empty;
-    var remaining: usize = 50 * 1024;
-    var lines: usize = 2000;
-    for (out.content) |block| {
-        if (block.image) |index| {
-            for (script.deliveries) |d| {
-                if (d.call.index == index and d.image != null) {
-                    try content.append(a, .{ .image = d.image.? });
-                    break;
-                }
-            } else return error.InvalidOutput;
-        } else if (block.text) |text| {
-            if (remaining == 0) continue;
-            var end: usize = 0;
-            while (end < @min(text.len, remaining)) : (end += 1) {
-                if (text[end] == '\n') {
-                    if (lines <= 1) break;
-                    lines -= 1;
-                }
-            }
-            if (end == text.len) {
-                try content.append(a, .{ .text = .{ .text = try a.dupe(u8, text) } });
-                remaining -= end;
-            } else {
-                const marker = " ...[output omitted]... ";
-                var head = end -| marker.len;
-                head /= 2;
-                while (head > 0 and !std.unicode.utf8ValidateSlice(text[0..head])) head -= 1;
-                var tail = text.len - head;
-                if (end < remaining) tail = text.len;
-                while (tail < text.len and !std.unicode.utf8ValidateSlice(text[tail..])) tail += 1;
-                try content.append(a, .{ .text = .{ .text = try std.mem.concat(a, u8, &.{ text[0..head], marker, text[tail..] }) } });
-                remaining = 0;
-            }
-        } else return error.InvalidOutput;
-    }
-    var r: Result = if (out.failure) |reason| try dispatch.diagnostic(a, parent, .failed, "script_failed", reason) else .{ .call_id = parent.ticket.id, .name = parent.name, .status = .completed, .content = &.{} };
-    r.content = content.items;
-    if (out.failure == null and out.store == null) return error.InvalidOutput;
+fn finish(th: anytype, a: Allocator, parent: Frame, out: cm.Result) !Update {
+    const projection = try @import("../codemode/output.zig").project(th, a, parent.script.?, out);
+    var r: Result = if (projection.failure) |reason| try dispatch.diagnostic(a, parent, .failed, "script_failed", reason) else .{ .call_id = parent.ticket.id, .name = parent.name, .status = .completed, .content = &.{} };
+    r.content = projection.content;
+    r.details = projection.details;
+    if (projection.failure == null and out.store == null) return error.InvalidOutput;
     _ = try @import("../message/wire.zig").encodedSize(msg.Message{ .tool_result = r });
-    return .{ .result = r, .store = if (out.failure == null) try a.dupe(u8, out.store.?) else null };
+    return .{ .attachments = projection.attachments, .result = r, .store = if (projection.failure == null) try a.dupe(u8, out.store.?) else null };
 }
 
 fn same(l: cm.Call, r: cm.Call) bool {
@@ -112,8 +77,8 @@ fn matchesReplay(th: anytype, parent: Frame) !bool {
     var scratch = std.heap.ArenaAllocator.init(th.gpa);
     defer scratch.deinit();
     const a = scratch.allocator();
-    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .directory = th.catalog.directory, .store = th.code_store };
-    const out = cm.run(a, input, script.deliveries) catch |err| switch (err) {
+    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = script.now, .seed = script.seed, .directory = script.directory.?, .store = th.code_store };
+    const out = th.vm.advance(th.gpa, a, parent.ticket.id, input, script.deliveries) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
     };
@@ -134,13 +99,13 @@ fn matchesReplay(th: anytype, parent: Frame) !bool {
 
 fn launch(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame) !Update {
     const state = &parent.script.?;
-    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = state.now, .seed = state.seed, .directory = th.catalog.directory, .store = th.code_store };
+    const input: cm.Input = .{ .code = parent.arguments.object.get("code").?.string, .now = state.now, .seed = state.seed, .directory = state.directory.?, .store = th.code_store };
     var scratch = std.heap.ArenaAllocator.init(th.gpa);
     defer scratch.deinit();
-    const out = try cm.run(scratch.allocator(), input, state.deliveries);
+    const out = try th.vm.advance(th.gpa, scratch.allocator(), parent.ticket.id, input, state.deliveries);
     if (out.calls.len == 0) {
         if (state.slots.len != 0) return stopChildren(a, parent);
-        return finish(a, parent.*, out);
+        return finish(th, a, parent.*, out);
     }
     var slots: std.ArrayList(cm.Slot) = .empty;
     var actions: std.ArrayList(Frame) = .empty;
@@ -154,28 +119,32 @@ fn launch(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame) !Upda
     outer: for (out.calls) |borrowed| {
         if (borrowed.index >= 128) return error.ReplayConflict;
         const call = borrowed;
-        const def = th.catalog.lookup(call.name, true) orelse return error.ReplayConflict;
-        const serial = def.execution_mode == .sequential;
+
         for (slots.items) |s| {
             if (same(s.call, call)) {
-                if (serial) break :outer;
+                if (s.serial) break :outer;
                 continue :outer;
             }
         }
-        if (slots.items.len >= 8 or (serial and slots.items.len != 0)) break;
-        const owned: cm.Call = .{ .name = def.name, .index = call.index, .args = try a.dupe(u8, call.args) };
+        if (slots.items.len >= 8) break;
+        const permitted = try compatible(th.gpa, th.catalog, state.directory.?, call.name);
+        const def = if (permitted) th.catalog.lookup(call.name, true) else null;
+        const serial = if (def) |d| d.execution_mode == .sequential else true;
+        if (serial and slots.items.len != 0) break;
+        const owned: cm.Call = .{ .name = try a.dupe(u8, call.name), .index = call.index, .args = try a.dupe(u8, call.args) };
         try @import("../message/wire.zig").checkJsonBounds(a, owned.args, 1024 * 1024, 16384);
         const args = try std.json.parseFromSliceLeaky(std.json.Value, a, owned.args, .{ .parse_numbers = false });
-        var f: Frame = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .name = owned.name, .arguments = args, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = def.replay };
-        if (f.arguments != .object or (f.stage == .running and !try dispatch.valid(a, f))) {
-            const r = try dispatch.diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
-            const d = try deliver(th, a, .{ .call = owned, .frame = f }, r);
+        var f: Frame = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .name = owned.name, .arguments = args, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (def) |d| d.replay else .unsafe };
+        const structured = if (def) |d| d.output_schema != null or th.catalog.find(d.name) != null else false;
+        if (!permitted or f.arguments != .object or (f.stage == .running and !try dispatch.valid(a, f))) {
+            const r = if (permitted) try dispatch.diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.") else try dispatch.diagnostic(a, f, .failed, "unavailable", "Tool removed or changed.");
+            const d = try deliver(a, .{ .call = owned, .frame = f, .serial = serial, .structured = structured }, r);
             state.deliveries = try std.mem.concat(a, cm.Delivery, &.{ state.deliveries, &.{d} });
             state.ready = true;
             break;
         }
         try dispatch.checkPath(&f, seq);
-        try slots.append(a, .{ .call = owned, .frame = f });
+        try slots.append(a, .{ .call = owned, .frame = f, .serial = serial, .structured = structured });
         try actions.append(a, f);
         if (serial) break;
     }
@@ -191,7 +160,7 @@ fn stopChildren(a: Allocator, parent: *Frame) !Update {
         if (slot.frame.stage != .running) continue;
         var f = slot.frame;
         f.cancelling = true;
-        try pending.append(a, .{ .call = slot.call, .frame = f });
+        try pending.append(a, .{ .call = slot.call, .frame = f, .serial = slot.serial, .structured = slot.structured });
         try actions.append(a, f);
     }
     if (pending.items.len == 0) return .{ .result = try dispatch.diagnostic(a, parent.*, .failed, "script_failed", "Script stopped with pending tools.") };
@@ -229,10 +198,14 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
                 continue;
             }
         }
-        const result = try dispatch.transition(th, a, seq, &f, action, system, notices);
-        const updated: cm.Slot = .{ .call = slot.call, .frame = f };
+        const recheck = action == .before or (action == .recover and (f.stage == .before or f.stage == .running));
+        const result = if (recheck and !try compatible(th.gpa, th.catalog, state.directory.?, f.name))
+            try dispatch.diagnostic(a, f, if (f.stage == .running) .interrupted else .failed, if (f.stage == .running) "interrupted" else "unavailable", "Tool removed or changed.")
+        else
+            try dispatch.transition(th, a, seq, &f, action, system, notices);
+        const updated: cm.Slot = .{ .call = slot.call, .frame = f, .serial = slot.serial, .structured = slot.structured };
         if (result) |r| {
-            if (!parent.cancelling and !state.stopping) try delivered.append(a, try deliver(th, a, updated, r));
+            if (!parent.cancelling and !state.stopping) try delivered.append(a, try deliver(a, updated, r));
         } else {
             try slots.append(a, updated);
             try launch_list.append(a, f);

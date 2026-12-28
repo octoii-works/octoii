@@ -9,7 +9,7 @@ const tools = @import("tools.zig");
 const msg = @import("message.zig");
 const Text = []const u8;
 pub const Call = struct { index: u8, name: Text, args: Text };
-pub const Slot = struct { call: Call, frame: tools.Frame };
+pub const Slot = struct { call: Call, frame: tools.Frame, structured: bool, serial: bool };
 pub const Delivery = struct {
     call: Call,
     ticket: ids.Ticket,
@@ -20,6 +20,8 @@ pub const Delivery = struct {
     message: ?Text = null,
 };
 pub const Script = struct {
+    directory: ?Text = null,
+    directory_hash: Text,
     now: u64,
     seed: u32,
     ready: bool = true,
@@ -30,23 +32,77 @@ pub const Script = struct {
 };
 pub const Result = struct {
     calls: []const Call = &.{},
-    content: []const struct { text: ?Text = null, image: ?u8 = null } = &.{},
+    content: []const struct { text: ?Text = null, image: ?u8 = null, data: ?Text = null, mime: ?Text = null } = &.{},
     failure: ?Text = null,
     store: ?Text = null,
 };
 pub const Input = struct { code: Text, now: u64, seed: u32, directory: Text, store: Text };
 
-pub fn run(a: Allocator, input: Input, deliveries: []const Delivery) !Result {
-    if (input.code.len > 65536 or deliveries.len > 128) return error.ScriptLimit;
-    var budget: Budget = .{};
-    const engine = try Engine.init(&budget);
-    defer engine.deinit();
-    engine.send(try std.json.Stringify.valueAlloc(a, input, .{})) catch |err| return if (budget.ticks >= budget_limit) error.ScriptLimit else err;
-    try engine.drain(&budget);
-    for (deliveries) |delivery| {
-        engine.send(try std.json.Stringify.valueAlloc(a, delivery, .{})) catch |err| return if (budget.ticks >= budget_limit) error.ScriptLimit else err;
-        try engine.drain(&budget);
+/// The C callbacks retain pointers to the budget and allocator, so the VM
+/// lives at a stable address independent of a move of the owning Thread.
+pub const Machine = struct {
+    engine: Engine,
+    budget: Budget = .{},
+    parent: ids.CallId,
+    consumed: usize = 0,
+
+    fn create(gpa: Allocator, parent: ids.CallId) !*Machine {
+        const machine = try gpa.create(Machine);
+        errdefer gpa.destroy(machine);
+        machine.* = .{ .engine = undefined, .parent = parent };
+        machine.engine = try Engine.init(&machine.budget);
+        return machine;
     }
+
+    fn send(self: *Machine, a: Allocator, payload: anytype) !void {
+        self.engine.send(try std.json.Stringify.valueAlloc(a, payload, .{})) catch |err| return if (self.budget.ticks >= budget_limit) error.ScriptLimit else err;
+        try self.engine.drain(&self.budget);
+    }
+
+    fn destroy(self: *Machine, gpa: Allocator) void {
+        js.JS_UpdateStackTop(self.engine.runtime);
+        self.engine.deinit();
+        gpa.destroy(self);
+    }
+};
+
+pub const Session = struct {
+    machine: ?*Machine = null,
+
+    pub fn reset(self: *Session, gpa: Allocator) void {
+        if (self.machine) |m| m.destroy(gpa);
+        self.machine = null;
+    }
+
+    /// Only confirmed deliveries are passed here. A failed transition can
+    /// discard the cache and reconstruct the same prefix on the next step.
+    pub fn advance(self: *Session, gpa: Allocator, a: Allocator, parent: ids.CallId, input: Input, deliveries: []const Delivery) !Result {
+        if (input.code.len > 65536 or deliveries.len > 128) return error.ScriptLimit;
+        errdefer self.reset(gpa);
+        if (self.machine) |m| if (m.parent != parent or m.consumed > deliveries.len) self.reset(gpa);
+        if (self.machine == null) {
+            self.machine = try Machine.create(gpa, parent);
+            try self.machine.?.send(a, input);
+        }
+        const machine = self.machine.?;
+        js.JS_UpdateStackTop(machine.engine.runtime);
+        for (deliveries[machine.consumed..]) |delivery| {
+            try machine.send(a, delivery);
+            machine.consumed += 1;
+        }
+        const result = try poll(machine.engine, a, deliveries.len);
+        if (result.calls.len == 0) self.reset(gpa);
+        return result;
+    }
+};
+
+pub fn run(a: Allocator, input: Input, deliveries: []const Delivery) !Result {
+    var session: Session = .{};
+    defer session.reset(a);
+    return session.advance(a, a, @fromBackingInt(1), input, deliveries);
+}
+
+fn poll(engine: Engine, a: Allocator, delivered: usize) !Result {
     const value = js.JS_Call(engine.ctx, engine.driver, engine.driver, 0, null);
     defer js.JS_FreeValue(engine.ctx, value);
     try engine.heap.check();
@@ -54,9 +110,9 @@ pub fn run(a: Allocator, input: Input, deliveries: []const Delivery) !Result {
     var len: usize = 0;
     const ptr = js.JS_ToCStringLen2(engine.ctx, &len, value, false) orelse return error.EngineMemory;
     defer js.JS_FreeCString(engine.ctx, ptr);
-    if (len > 4 * 1024 * 1024) return error.ScriptLimit;
+    if (len > 16 * 1024 * 1024) return error.ScriptLimit;
     const result = try std.json.parseFromSliceLeaky(Result, a, ptr[0..len], .{ .allocate = .alloc_always });
-    if (result.calls.len + deliveries.len > 128 or result.content.len > 1024) return error.ScriptLimit;
+    if (result.calls.len + delivered > 128 or result.content.len > 1024) return error.ScriptLimit;
     return result;
 }
 
@@ -284,4 +340,31 @@ test "script replay has deterministic clock and random input without native serv
     const first = (try run(a, input, &.{})).content[0].text.?;
     try t.expect(std.mem.startsWith(u8, first, "[404,404,\"undefined\",\"undefined\",0."));
     try t.expectEqualStrings(first, (try run(a, input, &.{})).content[0].text.?);
+}
+
+test "a failed delivery discards the live heap and replays the committed prefix once" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var session: Session = .{};
+    defer session.reset(t.allocator);
+    const id: ids.CallId = @fromBackingInt(42);
+    const input: Input = .{
+        .directory = "[{\"name\":\"test.next\"}]",
+        .store = "{}",
+        .now = 13,
+        .seed = 11,
+        .code = "const a = await tools.test.next(); const b = await tools.test.next(); return [a,b];",
+    };
+    const first = (try session.advance(t.allocator, a, id, input, &.{})).calls[0];
+    const prior = Delivery{ .call = first, .ticket = .{ .id = @fromBackingInt(43) }, .status = .completed, .value = "4" };
+    const second = (try session.advance(t.allocator, a, id, input, &.{prior})).calls[0];
+    const final = Delivery{ .call = second, .ticket = .{ .id = @fromBackingInt(44) }, .status = .completed, .value = "5" };
+    var failing = t.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, session.advance(t.allocator, failing.allocator(), id, input, &.{ prior, final }));
+    try t.expect(session.machine == null);
+    const result = try session.advance(t.allocator, a, id, input, &.{ prior, final });
+    try t.expectEqualStrings("[4,5]", result.content[0].text.?);
+    try t.expect(session.machine == null);
 }

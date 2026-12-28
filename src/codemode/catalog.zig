@@ -67,14 +67,15 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         try prompt.appendSlice(a, names.items);
     }
     c.code_prompt = prompt.items;
-    const Item = struct { name: Text, description: Text, input_schema: std.json.Value, output_schema: ?std.json.Value, builtinResult: ?Text };
+    const Item = struct { contract: Text, name: Text, description: Text, input_schema: std.json.Value, output_schema: ?std.json.Value, builtinResult: ?Text };
     const entries = try a.alloc(Item, all.len);
-    for (entries, all) |*entry, d| entry.* = .{ .name = d.name, .description = d.description, .input_schema = d.input_schema, .output_schema = d.output_schema, .builtinResult = if (c.find(d.name) != null) resultType(d.name) else null };
+    for (entries, all) |*entry, d| entry.* = .{ .contract = try fingerprint(a, d), .name = d.name, .description = d.description, .input_schema = d.input_schema, .output_schema = d.output_schema, .builtinResult = if (c.find(d.name) != null) resultType(d.name) else null };
     c.directory = try std.json.Stringify.valueAlloc(a, entries, .{ .emit_null_optional_fields = false });
+    if (c.directory.len > 1024 * 1024) return error.DirectoryLimit;
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("octoii.quickjs-ng.0.18.0.v1");
     hash.update(c.binding orelse "");
-    hash.update(try std.json.Stringify.valueAlloc(a, all, .{}));
+    hash.update(try std.json.Stringify.valueAlloc(a, c.definitions, .{}));
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     c.binding = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
@@ -84,4 +85,24 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         .input_schema = try tools.schema(a, Execute),
         .replay = .safe,
     }} });
+}
+
+fn fingerprint(a: Allocator, d: tools.ToolDefinition) !Text {
+    const bytes = try std.json.Stringify.valueAlloc(a, .{ d.name, d.input_schema, d.output_schema, d.execution_mode, d.replay }, .{});
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+}
+
+// A changed description affects discovery in the next script only. Dispatch
+// still requires the original input/output contract and execution policy.
+pub fn compatible(gpa: Allocator, c: tools.Catalog, directory: Text, name: Text) !bool {
+    const d = c.lookup(name, true) orelse return false;
+    if (eql(u8, c.directory, directory)) return true;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const metadata = try std.json.parseFromSliceLeaky([]const struct { name: Text, contract: Text }, a, directory, .{ .ignore_unknown_fields = true });
+    for (metadata) |item| if (eql(u8, item.name, name)) return eql(u8, item.contract, try fingerprint(a, d));
+    return false;
 }

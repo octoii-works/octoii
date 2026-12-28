@@ -54,7 +54,9 @@ Phase 5 已接入 AGENTS.md 发现及 SKILL.md 单行元数据索引，技能正
 
 Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Native 和 WASI 共用 QuickJS-ng。普通工具和脚本子调用共用前后钩子、参数检查与路径发现。外部工具仅在脚本目录中可见。并发槽上限为 8。执行日志按父 CallId 追加，State 发布已确认偏移。成功脚本的键值快照以不可变 JSON Blob 保存，与父结果一起发布。OpenRouter 上的 DeepSeek 两轮实测完成外部查询、写入、读取和删除。
 
-当前在工具边界重建 VM 并重放已确认前缀，长脚本存在重复计算开销。目录在 Thread 初始化时固定，执行期间不支持热更新。图片输出支持工具返回的句柄，内联图片和数据 URL、完整输出落盘、旧 Blob 回收及更细的资源预算仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
+同一次 execute 在子调用之间复用 QuickJS-ng 实例。重启或 VM 丢弃后从已确认前缀重建。replaceExternalTools 原子替换宿主的完整就绪目录，当前脚本与重放使用启动时的发现快照。新派发和中断恢复重新核对当前工具契约。命名空间未变时不追加重复系统声明。旧版运行中脚本缺少目录快照，无法恢复。
+
+[脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。崩溃遗留文件清理、输出过期策略和跨宿主附件复制仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
 
 ## 目标架构与实施差距
 

@@ -77,6 +77,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     var final: ?Result = null;
     var cancel = false;
     const lost = action == .recover and !action.recover;
+    var attachments: []const storage.Attachment = &.{};
     var store: ?[]const u8 = null;
     var cursor: usize = 0;
     if (action == .start) {
@@ -96,6 +97,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         cancel = f.cancelling or action == .cancel;
         if (f.stage == .script) {
             const effect = try scripts.advance(th, a, seq, &f, action, &system, &notices);
+            attachments = effect.attachments;
             store = effect.store;
             if (effect.result) |r| {
                 f.script = null;
@@ -108,8 +110,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         } else final = try transition(th, a, seq, &f, action, &system, &notices);
         if (final == null) {
             f.instructions = system.instructions;
-            try beginScript(a, &f, timestamp, &notices);
-            return .{ .timestamp = timestamp, .code_store = store, .tool = f, .notices = notices.items };
+            try beginScript(th.catalog.directory, a, &f, timestamp, &notices);
+            return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .tool = f, .notices = notices.items };
         }
     }
 
@@ -137,8 +139,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
             final = try diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
         } else {
             try checkPath(&f, seq);
-            try beginScript(a, &f, timestamp, &notices);
-            return .{ .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
+            try beginScript(th.catalog.directory, a, &f, timestamp, &notices);
+            return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
         }
     }
 
@@ -149,18 +151,20 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         for (th.steering.items, pending) |entry, *slot| slot.* = entry.id;
         const end: storage.TurnEnd = .{ .turn = active.turn, .status = if (cancel) .cancelled else .failed, .unprocessed = pending };
         try rows.append(a, .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .turn_end = end } });
-        return .{ .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
+        return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
     }
     for (th.steering.items) |entry| try items.append(a, entry.data.message);
     const sections = try system.delta(a, th.system, false);
     if (sections.len != 0) try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .message = .{ .system = .{ .sections = sections } } } });
-    return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .code_store = store, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
+    return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
 }
 
-fn beginScript(a: Allocator, f: *Frame, timestamp: u64, notices: *std.ArrayList(Event)) !void {
+fn beginScript(directory: []const u8, a: Allocator, f: *Frame, timestamp: u64, notices: *std.ArrayList(Event)) !void {
     if (f.stage != .running or !std.mem.eql(u8, f.name, "execute")) return;
     f.stage = .script;
-    f.script = .{ .now = timestamp, .seed = @truncate(@backingInt(f.ticket.id)) };
+    var hash: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(directory, &hash, .{});
+    f.script = .{ .directory_hash = try a.dupe(u8, &std.fmt.bytesToHex(hash, .lower)), .directory = try a.dupe(u8, directory), .now = timestamp, .seed = @truncate(@backingInt(f.ticket.id)) };
     try notices.append(a, .{ .tool_start = f.ticket });
 }
 

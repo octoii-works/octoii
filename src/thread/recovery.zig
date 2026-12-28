@@ -251,8 +251,11 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     used[slot.call.index] = true;
                     if ((f.stage == .after or f.stage == .reading) != (f.result != null) or (f.stage == .checking or f.stage == .reading) != (f.discovery != null)) return error.Corrupt;
                     if (bound) {
-                        const d = thread.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
-                        if (d.replay != f.replay or (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f))) return error.Corrupt;
+                        if (try @import("../codemode/catalog.zig").compatible(gpa, thread.catalog, script.directory.?, f.name)) {
+                            const d = thread.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
+                            if (d.replay != f.replay or slot.serial != (d.execution_mode == .sequential) or slot.structured != (d.output_schema != null or thread.catalog.find(d.name) != null)) return error.Corrupt;
+                        }
+                        if (f.stage != .before and !try @import("dispatch.zig").valid(owner.allocator(), f)) return error.Corrupt;
                         if (f.discovery != null and !std.mem.eql(u8, f.name, "read") and !std.mem.eql(u8, f.name, "edit") and !std.mem.eql(u8, f.name, "write")) return error.Corrupt;
                     }
                 }
