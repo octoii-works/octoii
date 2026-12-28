@@ -16,6 +16,7 @@ pub const Action = union(enum) {
     start: storage.Entry,
     before: tools.HookAction,
     result: tools.ToolResult,
+    discovered: @FieldType(@import("../env/discovery.zig").Discovery, "result"),
     after: tools.ToolResultPatch,
     cancel,
     recover: bool,
@@ -51,6 +52,11 @@ pub fn assistant(items: []const msg.Message) ![]const msg.AssistantContent {
     return error.Corrupt;
 }
 
+fn checkPath(f: *Frame, seq: *ids.IdSequence) !void {
+    if (f.stage == .running and (std.mem.eql(u8, f.name, "write") or std.mem.eql(u8, f.name, "edit"))) f.stage = .checking;
+    if (f.stage == .checking or f.stage == .reading) f.discovery = .{ .id = try seq.take(ids.CallId) };
+}
+
 pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, action: Action) !Change {
     const active = th.active.?;
     var rows: std.ArrayList(storage.Entry) = .empty;
@@ -58,6 +64,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     var notices: std.ArrayList(Event) = .empty;
     const blocks = if (action == .start) action.start.data.message.assistant.content else try assistant(th.context.items);
     const frame = active.tool;
+    var system = th.system;
+    if (frame) |f| system.instructions = f.instructions;
     var final: ?Result = null;
     var cancel = false;
     const lost = action == .recover and !action.recover;
@@ -92,14 +100,36 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
                 .skip => |reason| final = try diagnostic(a, f, .failed, "skipped", reason),
                 .failed => |reason| final = try diagnostic(a, f, .failed, "hook_failed", reason),
             },
+            .discovered => |result| {
+                f.discovery = null;
+                const update = if (result == .found) @import("../context.zig").merge(a, th.system.instructions, system.instructions, result.found.instructions) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                } else null;
+                if (update) |value| system.instructions = value.content;
+                if (f.stage == .reading) {
+                    if (update == null) {
+                        var diagnostics: std.ArrayList(msg.Diagnostic) = .empty;
+                        try diagnostics.appendSlice(a, f.result.?.diagnostics);
+                        try diagnostics.append(a, .{ .severity = .warn, .code = "discovery_failed", .message = "Could not load scoped instructions." });
+                        f.result.?.diagnostics = diagnostics.items;
+                    }
+                    if (th.hooks.after_tool_call) f.stage = .after else final = f.result.?;
+                } else if (update == null) {
+                    final = try diagnostic(a, f, .failed, "discovery_failed", "Not executed. Could not check scoped instructions.");
+                } else if (update.?.unseen) |path| {
+                    final = try diagnostic(a, f, .failed, "instructions_changed", try std.fmt.allocPrint(a, "Not executed. Review new instructions in {s} before retrying.", .{path}));
+                } else f.stage = .running;
+            },
             .result => |r| {
                 const result = owned(a, .{ .call_id = f.ticket.id, .name = f.name, .content = r.output, .status = r.status, .details = r.details, .diagnostics = r.diagnostics, .usage = r.usage }) catch |err| switch (err) {
                     error.OutOfMemory => return err,
                     else => try diagnostic(a, f, r.status, "invalid_output", "Invalid tool output."),
                 };
                 try notices.append(a, .{ .tool_end = .{ .ticket = f.ticket, .status = r.status } });
-                if (th.hooks.after_tool_call and !cancel) {
-                    f.stage = .after;
+                const read = r.status == .completed and std.mem.eql(u8, f.name, "read");
+                if ((read or th.hooks.after_tool_call) and !cancel) {
+                    f.stage = if (read) .reading else .after;
                     f.result = result;
                     if (r.structured_output) |json| {
                         f.structured_output = tools.cloneJson(a, json) catch |err| switch (err) {
@@ -132,7 +162,11 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
                 if (f.stage == .running) f.cancelling = true else final = f.result orelse try diagnostic(a, f, .cancelled, "cancelled", "Cancelled before dispatch.");
             },
         }
-        if (final == null) return .{ .timestamp = timestamp, .tool = f, .notices = notices.items };
+        if (final == null) {
+            f.instructions = system.instructions;
+            if (action != .discovered and action != .cancel) try checkPath(&f, seq);
+            return .{ .timestamp = timestamp, .tool = f, .notices = notices.items };
+        }
     }
 
     while (true) {
@@ -148,7 +182,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         const call = blocks[cursor].tool_call;
         cursor += 1;
         const kind = th.catalog.find(call.name);
-        const f: Frame = .{ .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay() else .unsafe };
+        var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay() else .unsafe };
         if (lost) {
             final = try diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.");
         } else if (cancel) {
@@ -158,6 +192,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         } else if (f.arguments != .object or (f.stage == .running and !try valid(a, f))) {
             final = try diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
         } else {
+            try checkPath(&f, seq);
             return .{ .timestamp = timestamp, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
         }
     }
@@ -172,5 +207,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         return .{ .timestamp = timestamp, .entries = rows.items, .items = items.items, .end = end, .notices = notices.items };
     }
     for (th.steering.items) |entry| try items.append(a, entry.data.message);
-    return .{ .timestamp = timestamp, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
+    const sections = try system.delta(a, th.system, false);
+    if (sections.len != 0) try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .message = .{ .system = .{ .sections = sections } } } });
+    return .{ .system = if (sections.len != 0) system else null, .timestamp = timestamp, .entries = rows.items, .items = items.items, .next = .{ .id = try seq.take(ids.CallId) }, .notices = notices.items };
 }

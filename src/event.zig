@@ -11,6 +11,8 @@ pub const InputError = struct {
 };
 
 pub const Event = union(enum) {
+    compaction_start: ids.Ticket,
+    compaction_end: storage.TurnStatus,
     input_accepted: Receipt,
     input_rejected: InputError,
     committed: struct { position: storage.Position, entries: []const storage.Entry },

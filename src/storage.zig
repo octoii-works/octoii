@@ -24,6 +24,7 @@ pub const Position = struct {
     }
 };
 
+pub const AttemptStatus = enum { completed, failed, cancelled, interrupted };
 pub const TurnStatus = enum { completed, failed, cancelled };
 pub const TurnEnd = struct {
     turn: ids.EntryId,
@@ -31,7 +32,31 @@ pub const TurnEnd = struct {
     unprocessed: []const ids.EntryId = &.{},
 };
 
+pub const Location = struct {
+    segment: u32 = 1,
+    offset: u64 = 0,
+
+    pub fn before(self: Location, other: Location) bool {
+        return self.segment < other.segment or (self.segment == other.segment and self.offset < other.offset);
+    }
+    pub fn jsonStringify(self: Location, out: *std.json.Stringify) std.json.Stringify.Error!void {
+        var buf: [20]u8 = undefined;
+        try out.write(.{ .segment = self.segment, .offset = std.fmt.bufPrint(&buf, "{d}", .{self.offset}) catch unreachable });
+    }
+};
+
+pub const SummaryJob = struct {
+    ticket: ids.Ticket,
+    model: model.ModelRef,
+    source: ?[]const u8,
+    options: model.ModelOptions,
+    count: u32,
+    from: Location,
+};
+
 pub const Entry = struct {
+    // Derived from the physical line, never written into the record.
+    location: Location = .{},
     id: ids.EntryId,
     timestamp: u64,
     turn: ?ids.EntryId,
@@ -39,10 +64,11 @@ pub const Entry = struct {
     data: union(enum) {
         message: msg.Message,
         turn_end: TurnEnd,
-        usage: struct { ticket: ids.Ticket, model: model.ModelRef, usage: model.Usage },
+        compaction: struct { summary: []const u8, from: Location },
+        usage: struct { summary: bool = false, status: AttemptStatus = .failed, ticket: ids.Ticket, model: model.ModelRef, usage: model.Usage },
     },
 
-    fn lineSize(self: Entry) !u64 {
+    pub fn lineSize(self: Entry) !u64 {
         var scratch: [256]u8 = undefined;
         var counter = std.Io.Writer.Discarding.init(&scratch);
         var out: std.json.Stringify = .{ .writer = &counter.writer };
@@ -79,6 +105,12 @@ pub const Entry = struct {
                     try out.write(end.unprocessed);
                 }
             },
+            .compaction => |c| {
+                try out.objectField("summary");
+                try out.write(c.summary);
+                try out.objectField("from");
+                try out.write(c.from);
+            },
             .usage => |attempt| {
                 try out.objectField("callId");
                 try out.write(attempt.ticket.id);
@@ -87,9 +119,9 @@ pub const Entry = struct {
                 try out.objectField("model");
                 try out.write(attempt.model);
                 try out.objectField("purpose");
-                try out.write("conversation");
+                try out.write(if (attempt.summary) "summary" else "conversation");
                 try out.objectField("status");
-                try out.write("failed");
+                try out.write(@tagName(attempt.status));
                 try out.objectField("usage");
                 try out.beginObject();
                 try wire.writeFields(out, attempt.usage);
@@ -122,6 +154,8 @@ pub const State = struct {
     updated_at: u64,
     usage: model.UsageTotals,
     execution: ?Execution,
+    compaction: ?Location = null,
+    summary: ?SummaryJob = null,
 };
 
 /// The host must publish these exact bytes, not re-encode the candidate.
@@ -157,13 +191,16 @@ pub const Failure = struct {
     retry: bool = true,
 };
 
+pub const Lookup = struct { key: []const u8, before: Location, position: Position };
 pub const Load = struct {
+    lookup: ?Lookup = null,
     id: ids.ThreadId,
     ticket: ids.Ticket,
     verify: ?Commit = null,
 };
 
 pub const Snapshot = struct {
+    start: Location = .{},
     state: []const u8,
     segments: []const []const u8,
 };
@@ -171,6 +208,7 @@ pub const Snapshot = struct {
 pub const Loaded = struct {
     ticket: ids.Ticket,
     result: union(enum) {
+        lookup: ?[]const u8,
         snapshot: Snapshot,
         verified: Receipt,
         unpublished,

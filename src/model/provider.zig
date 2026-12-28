@@ -167,7 +167,18 @@ pub fn encodeWithImages(a: Allocator, def: model.ModelDefinition, protocol: Prot
     var expected: std.ArrayList(ids.CallId) = .empty;
     var cursor: usize = 0;
     var anthropic_group = false;
-    for (req.items) |item| {
+    const context = @import("../context.zig");
+    var base_tokens: u64 = 0;
+    var base_bytes: usize = 0;
+    var base_media: usize = 0;
+    for (req.items, 0..) |item, i| {
+        if (req.measured_after == i and i > 0 and req.items[i - 1] == .assistant) {
+            if (context.measured(req.items[i - 1].assistant.usage orelse .{})) |measured| {
+                base_tokens = measured;
+                base_bytes = buf.written().len - media.bytes;
+                base_media = media.tokens;
+            }
+        }
         if (buf.written().len > 16 * 1024 * 1024) return error.RequestTooLarge;
         if (item != .tool_result and cursor != expected.items.len) return error.UnpairedCall;
         if (item == .assistant and anthropic_group) {
@@ -241,18 +252,22 @@ pub fn encodeWithImages(a: Allocator, def: model.ModelDefinition, protocol: Prot
             },
         }
     }
+    if (req.purpose == .summary) {
+        // A transcript ending in an assistant reply can be treated as a prefill.
+        // This instruction exists only on the wire and never enters history.
+        if (req.tools.len != 0) return error.InvalidRequest;
+        const task = "Summarize the preceding history now. Return only the Markdown handoff.";
+        if (anthropic_group) try w.write(.{ .type = "text", .text = task }) else try w.write(.{ .role = "user", .content = task });
+    }
     if (anthropic_group) {
         try w.endArray();
         try w.endObject();
     }
     if (cursor != expected.items.len) return error.UnpairedCall;
     try w.endArray();
-    const estimated = (buf.written().len - media.bytes + 3) / 4 + media.tokens;
-    const available = def.context_window -| @min(256, def.context_window / 64) -| estimated;
-    if (available == 0) return error.ContextOverflow;
-    const limit = @min(available, def.max_output_tokens orelse def.context_window);
-    const cap = req.options.max_output_tokens orelse if (def.max_output_tokens != null) limit else if (protocol == .messages) @min(4096, def.context_window / 4, limit) else 0;
-    if (cap > limit or (protocol == .messages and cap == 0)) return error.InvalidLimits;
+    const estimated = base_tokens +| ((buf.written().len - media.bytes - base_bytes + 3) / 4 + (media.tokens - base_media));
+    const budget: context.Budget = .{ .window = def.context_window, .maximum = def.max_output_tokens, .explicit = req.options.max_output_tokens };
+    const cap = try budget.output(estimated, protocol);
     if (cap != 0) {
         try w.objectField(switch (protocol) {
             .responses => "max_output_tokens",
@@ -418,5 +433,5 @@ pub fn decodeValue(a: Allocator, proto: Protocol, root: V) !stream.Finished {
         .messages => return @import("messages.zig").decode(a, root),
     }
     if (blocks.items.len == 0 or blocks.items.len > 128 or calls > max_calls or (refused and calls != 0)) return error.InvalidResponse;
-    return .{ .content = blocks.items, .usage = try usage(root, proto) };
+    return .{ .content = blocks.items, .refused = refused, .usage = try usage(root, proto) };
 }

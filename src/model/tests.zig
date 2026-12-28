@@ -304,3 +304,29 @@ test "public response decoder always returns arena-owned content" {
     try t.expectEqualStrings("ok", result.content.?[0].text.text);
     try t.expectEqualStrings("test", try wire.string(result.content.?[1].tool_call.arguments, "path"));
 }
+
+test "a summary has an explicit final instruction on every protocol and no tool declarations" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ref = try model.ModelRef.parse("demo/fixture");
+    const req: stream.Request = .{
+        .purpose = .summary,
+        .ticket = .{ .id = @fromBackingInt(1) },
+        .model = ref,
+        .instructions = "Summarize",
+        .cutoff = @fromBackingInt(2),
+        .items = &.{
+            .{ .user = .{ .content = &.{.{ .text = .{ .text = "Question" } }} } },
+            .{ .assistant = .{ .model = ref, .content = &.{.{ .text = .{ .text = "Answer" } }}, .stop_reason = .stop } },
+        },
+    };
+    for (std.meta.tags(model.Protocol)) |proto| {
+        const root = try wire.parseEnvelope(a, try wire.encode(a, .{ .id = ref.id, .context_window = 4000 }, proto, req, true));
+        try t.expect(!root.object.contains("tools"));
+        const list = try wire.list(root, if (proto == .responses) "input" else "messages");
+        const last = list[list.len - 1];
+        try t.expectEqualStrings("user", try wire.string(last, "role"));
+        try t.expect(std.mem.startsWith(u8, try wire.string(last, "content"), "Summarize"));
+    }
+}

@@ -13,7 +13,13 @@ pub const Change = struct {
     entries: []const storage.Entry = &.{},
     items: []const msg.Message = &.{},
     tool: ?@import("../tools.zig").Frame = null,
+    system: ?@import("../context.zig").System = null,
     next: ?ids.Ticket = null,
+    summary: ?storage.SummaryJob = null,
+    summary_end: ?storage.TurnStatus = null,
+    fork: bool = false,
+    receipts: []const @import("window.zig").Receipt = &.{},
+    window: ?[]const storage.Entry = null,
     steer: ?storage.Entry = null,
     steer_size: usize = 0,
     end: ?storage.TurnEnd = null,
@@ -68,7 +74,7 @@ pub fn accumulate(prior: model.UsageTotals, entries: []const storage.Entry) !mod
     for (entries) |entry| switch (entry.data) {
         .message => |m| if (m == .assistant) try total.add(m.assistant.usage),
         .usage => |attempt| try total.add(attempt.usage),
-        .turn_end => {},
+        .turn_end, .compaction => {},
     };
     return total;
 }

@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-Phase 4 connects the Thread to native HTTP and host-provided models. Both memory and durable hosts can run built-in tools. Instruction discovery, Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+Phase 5 adds instruction discovery, skill indexing, manual compaction, windowed recovery and context forks. Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -23,13 +23,13 @@ The [public consumer test](probes/kernel.zig) imports `octoii` through the build
 
 The [consumer test](probes/kernel.zig) shows a complete two-turn driver. Create a Thread with a host-generated UUIDv7 and a ModelRef, then call `step` with one input at a time.
 
-1. Submit a `prompt` with a timestamp in milliseconds, content blocks and an optional request ID. A fresh turn emits `committed`, `input_accepted`, `turn_start`, `step_start` and a model effect in that order.
+1. Submit a `prompt` with a timestamp in milliseconds, content blocks and an optional request ID. After any required discovery or request ID lookup, a fresh turn emits `committed`, `input_accepted`, `turn_start`, `step_start` and a model effect in that order.
 2. Consume the entire output slice before calling `step` again. A model effect carries the ticket, instructions and ordered conversation items. Copy any output needed across calls. The slice and its nested data are borrowed until the next step or deinitialization.
 3. Return `model_event` inputs with the same ticket. Send either a complete snapshot in `finished` or indexed `began`, `delta` and `ended` events followed by `finished`. Only a complete successful response enters history. For calls, supply a complete assistant snapshot with tool_call blocks. The kernel assigns fresh CallIds regardless of provider identifiers.
 4. A prompt during generation adds guidance to the current turn. The next request consumes it after the complete response. An identical request ID and input returns the original receipt. A conflicting input is rejected.
 5. Cancel by the turn's initial entry ID. Dispatch the cancellation effect for the matching model ticket. The kernel closes the stream locally and ignores late events. Unprocessed guidance remains in history and is excluded from subsequent requests.
 
-In-memory commits track a logical JSONL position. They do not survive process exit. The host owns the model operation and should stop it when disposing the Thread. The Thread owns its history until `deinit()`. A failed allocation leaves the input retryable.
+In-memory commits track a logical JSONL position. They do not survive process exit. The host owns the model operation and should stop it when disposing the Thread. The Thread owns the current history window. Compaction replaces that window. A failed allocation leaves the input retryable.
 
 Current in-memory limits are 1,024 content blocks per prompt, 1,024 bytes per request ID, 128 queued guidance messages totaling at most 4 MiB of encoded messages, and 128 output items per response. The message codec limits below also apply.
 
@@ -42,7 +42,7 @@ The host can implement [Provider.generate](src/model/provider.zig) directly or u
 3. Treat timer effects as absolute Unix millisecond deadlines. Send wake with the matching ticket at or after the deadline. The default policy retries transient failures up to five times with delays of 2, 4, 8, 16 and 32 seconds. Server minimum waits above 60 seconds stop the attempt. Restarting during backoff preserves the deadline, cutoff, attempt and options.
 4. Set image_input and provide an ImageResolver for multimodal input. The adapter checks the digest, MIME type and dimensions before encoding. Chat Completions tool results currently require text. Unsupported projections fail before the HTTP request.
 
-The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots, tool pairing, image validation and incomplete streams. Model usage separates ordinary input from cache reads and writes. Reported and estimated dollar totals remain separate. The current input estimate uses encoded text bytes plus image tiles. Automatic context compaction is scheduled for Phase 5.
+The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots, tool pairing, image validation and incomplete streams. Model usage separates ordinary input from cache reads and writes. Reported and estimated dollar totals remain separate. The adapter uses the previous compatible model measurement plus estimated new text and image tiles. It estimates the complete projection when the baseline changes or measurements are missing. `ContextBudget` calculates reserve thresholds and protocol output limits.
 
 ### Opt-in live check
 
@@ -52,9 +52,10 @@ The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots,
 zig build live-deepseek
 OCTOII_LIVE_CASE=completions zig build live-deepseek
 OCTOII_LIVE_CASE=snapshot zig build live-deepseek
+OCTOII_LIVE_CASE=compact zig build live-deepseek
 ```
 
-The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. CI only compiles the probe.
+The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case checks recall after replacing every conversation step with one Markdown summary. CI only compiles the probe.
 
 ## Execution environment
 
@@ -66,7 +67,9 @@ Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an 
 - Enable either hook independently using ThreadOptions.hooks. Answer a pre-call hook with hook_resolved and a post-call hook with transformed. Only the former can change arguments. The latter can change the delivered output while preserving status and usage. The current driver processes a batch in declaration order, including reads.
 - On recovery, an unconfirmed write, edit or shell call produces an interrupted result. A read, grep or glob can run again with a new attempt on the same target. An already recorded result waiting for transformation returns to the post-call hook. The [consumer tests](probes/kernel.zig) cover these boundaries, including a real Shell command and a reopened DiskStore.
 
-The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. Automatic project instruction checks before writes are scheduled with instruction discovery in Phase 5.
+The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. When the Thread emits `discover`, call `octoii.discover(env, io, arena, request, timestamp)` and submit its result as `discovered`. Initial discovery loads user and project AGENTS.md files, ancestors of the working directory and bounded SKILL.md metadata. Skill bodies are read with the ordinary read tool. The scanner recognizes single-line name and description fields. Inspect the returned diagnostics for skipped or shadowed skills.
+
+Successful reads can add scoped instructions to the next request. Write and edit check the final path after any hook. New instructions yield a failed tool result before dispatch so the model can review them and issue a new call. Discovery uses the target filesystem and grants no additional capabilities.
 
 ## Durable Thread
 
@@ -77,7 +80,24 @@ Set `ThreadOptions.durable = true` to drive the [Store protocol](src/storage.zig
 - When publication is uncertain, return `commit_failed` with the matching ticket and `kind = .unknown`. Dispatch the resulting verification load. The native store checks the exact state and appended history bytes. Stop on a conflict or lost writer lock. Only report `.unpublished` when the old state is certain and the writer has stopped. Use `retry = false` to reject a definitively unpublished prompt.
 - Recovery of an interrupted model request commits a new attempt before dispatch. The logical call ID stays fixed for up to five retries. A published cancellation only needs terminal cleanup. Restoring an idle Thread emits no old events. Retrying an accepted prompt with the same request ID returns the original receipt.
 
-The [native store](src/native/store.zig) appends whole commits to numbered JSONL segments with an 8 MiB target and atomically publishes `state.json`. Recovery reads the published prefix of all segments and ignores unpublished tails. The current implementation bounds recovery to 64 MiB of history and 100,000 entries, reserving space for completing the active turn. The system instructions and any active model binding must match on restore. This phase persists conversation records and image references only. Hosts still own the referenced image bytes. Compaction, nested script execution logs and Code Mode storage belong to later phases.
+The [native store](src/native/store.zig) appends whole commits to numbered JSONL segments with an 8 MiB target and atomically publishes `state.json`. Recovery follows the last confirmed compaction marker to its retained suffix. The 64 MiB and 100,000 row bounds apply to the loaded window. A request ID absent from the window may trigger a `load.lookup` for its original JSONL row. Custom stores must answer that query with the row or an explicit miss. Image and output attachments remain host-owned.
+
+## Context and forks
+
+Submit `.compact = .{ .timestamp = now_ms, .keep_recent_tokens = 20000 }` on an idle Thread. A summary model request contains the previous summary and a prefix of complete steps. It has no business tools. Return a model event as usual. Empty, refused, incomplete and tool-bearing replies cannot replace the window. To cancel, submit `cancel_compaction` with the ID from `compaction_start` and a timestamp. Restart abandons an unpublished standalone request and records its interrupted attempt. A committed summary is projected once before the retained conversation.
+
+Call `child.forkFrom(&parent, now_ms)` with a fresh child and an idle parent. Initialize the child with the desired execution environment and model. Drive the returned commit for a durable child. The copied conversation retains entry and call IDs. Only the latest summary and visible messages are copied. Receipts, system declarations, terminal rows and cumulative usage stay with the parent. The host must make referenced attachments available to the child. A durable fork currently has to fit in one commit.
+
+The current implementation runs one standalone summary at a time. Queue new prompts until it ends. Automatic triggering, in-turn scheduling, summary chunking and provider overflow recovery remain open.
+
+The [window probe](probes/window.zig) seeds 320 synthetic turns in a fresh temporary directory. Measure startup in a separate process on macOS.
+
+```sh
+zig build window-bin -Doptimize=ReleaseSafe
+export OCTOII_WINDOW_DIR="$(mktemp -d)"
+OCTOII_WINDOW_MODE=seed zig-out/bin/octoii-window
+/usr/bin/time -l zig-out/bin/octoii-window
+```
 
 ## Message ownership
 

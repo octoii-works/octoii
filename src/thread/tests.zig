@@ -299,3 +299,57 @@ test "cancel stops a retry timer and a late wake cannot start another attempt" {
     try t.expectEqual(.cancelled, out[out.len - 1].event.turn_end.status);
     try t.expectEqual(0, (try th.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } })).len);
 }
+
+test "a cancelled or invalid summary cannot move the window or execute tools" {
+    var th = try init(t.allocator);
+    defer th.deinit();
+    const start = try prompt(&th, "first", "Original");
+    const receipt = start[1].event.input_accepted;
+    _ = try answer(&th, start[4].effect.model.ticket, "Reply");
+    const compact: kernel.Input = .{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 0 } };
+    const cancelled = (try th.step(compact))[2].effect.model.ticket;
+    try t.expectEqual(0, (try th.step(compact)).len);
+    const stop = try th.step(.{ .cancel_compaction = .{ .id = cancelled.id, .timestamp = 51 } });
+    try t.expectEqual(cancelled, stop[1].effect.cancel);
+    try t.expectEqual(.cancelled, stop[2].event.compaction_end);
+    try t.expectEqual(0, (try answer(&th, cancelled, "late")).len);
+    const Content = @import("../message.zig").AssistantContent;
+    for ([_]Content{
+        .{ .text = .{ .text = " \t " } },
+        .{ .reasoning = .{ .text = "not visible" } },
+        .{ .tool_call = .{ .id = @fromBackingInt(7), .name = "write", .arguments = .null } },
+    }) |part| {
+        const ticket = (try th.step(compact))[2].effect.model.ticket;
+        const end = try send(&th, ticket, .{ .finished = .{ .content = &.{part} } });
+        try t.expectEqual(.failed, end[end.len - 1].event.compaction_end);
+        try t.expectEqual(null, th.compaction);
+        try t.expectEqual(2, th.context.items.len);
+    }
+    const ticket = (try th.step(compact))[2].effect.model.ticket;
+    _ = try answer(&th, ticket, "No mandatory headings");
+    try t.expectEqual(1, th.context.items.len);
+    try t.expectEqual(receipt, (try prompt(&th, "first", "Original"))[0].event.input_accepted);
+    try t.expectEqual(.request_conflict, (try prompt(&th, "first", "Other"))[0].event.input_rejected.kind);
+    const next = try prompt(&th, null, "Next");
+    try t.expectEqual(2, next[4].effect.model.items.len);
+    try t.expectEqual(null, next[4].effect.model.measured_after);
+}
+
+fn compactAndFork(gpa: Allocator) !void {
+    var parent = try init(gpa);
+    defer parent.deinit();
+    for ([_][]const u8{ "old", "new" }) |key| {
+        const input = try prompt(&parent, key, key);
+        _ = try answer(&parent, input[4].effect.model.ticket, "done");
+    }
+    const summary = try parent.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = 1 } });
+    _ = try answer(&parent, summary[2].effect.model.ticket, "completed old");
+    var child = try Thread.init(gpa, .{ .id = ids.ThreadId.init(0, 2), .model = parent.model });
+    defer child.deinit();
+    _ = try child.forkFrom(&parent, 52);
+    try t.expectEqual(3, child.context.items.len);
+}
+
+test "allocation failure drops the unpublished window and all fork copies" {
+    try t.checkAllAllocationFailures(t.allocator, compactAndFork, .{});
+}

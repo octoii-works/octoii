@@ -73,7 +73,7 @@ pub const DiskStore = struct {
         } else |err| if (err != error.WouldBlock) return err;
     }
 
-    const Current = struct { bytes: []const u8, position: storage.Position };
+    const Current = struct { bytes: []const u8, position: storage.Position, compaction: ?storage.Location };
 
     fn current(self: *DiskStore, arena: Allocator) !?Current {
         const file = self.dir.openFile(self.io, "state.json", .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -87,7 +87,7 @@ pub const DiskStore = struct {
         if (try file.readPositionalAll(self.io, bytes, 0) != len) return error.Corrupt;
         const state = try codec.decodeState(arena, bytes);
         if (state.id != self.id) return error.WrongThread;
-        return .{ .bytes = bytes, .position = state.position };
+        return .{ .bytes = bytes, .position = state.position, .compaction = state.compaction };
     }
 
     fn checkBase(self: *DiskStore, old: ?Current, expected: ?storage.Position) !void {
@@ -133,6 +133,58 @@ pub const DiskStore = struct {
 
     /// Returned bytes belong to the caller's arena. Never inspect an
     /// unreferenced segment or a line beyond the published offset.
+    fn windowStart(self: *DiskStore, arena: Allocator, published: Current) !storage.Location {
+        const pointer = published.compaction orelse return .{};
+        const file = try self.segment(pointer.segment, false);
+        defer file.close(self.io);
+        const length = if (pointer.segment == published.position.segment) published.position.offset else try file.length(self.io);
+        if (pointer.offset >= length or length > codec.max_segment) return error.Corrupt;
+        try self.checkBoundary(file, pointer.offset);
+        const data = try arena.alloc(u8, @intCast(@min(codec.max_line, length - pointer.offset)));
+        var used: usize = 0;
+        while (used < data.len) {
+            const chunk = data[used..][0..@min(4096, data.len - used)];
+            if (try file.readPositionalAll(self.io, chunk, pointer.offset + used) != chunk.len) return error.Corrupt;
+            if (std.mem.findScalar(u8, chunk, '\n')) |end| {
+                const row = try codec.decodeLine(arena, data[0 .. used + end]);
+                if (row.data != .compaction or pointer.before(row.data.compaction.from)) return error.Corrupt;
+                return row.data.compaction.from;
+            }
+            used += chunk.len;
+        }
+        return error.Corrupt;
+    }
+
+    fn checkBoundary(self: *DiskStore, file: Io.File, offset: u64) !void {
+        var prev: [1]u8 = undefined;
+        if (offset != 0 and (try file.readPositionalAll(self.io, &prev, offset - 1) != 1 or prev[0] != '\n')) return error.Corrupt;
+    }
+
+    // Request IDs are rare. Scan only on a cache miss, never at startup.
+    fn lookup(self: *DiskStore, a: Allocator, q: storage.Lookup) !?[]const u8 {
+        if (q.before.segment == 0 or q.before.segment > q.position.segment or q.before.offset > codec.max_segment or
+            q.key.len == 0 or q.key.len > 1024) return error.InvalidLookup;
+        const escaped = try std.json.Stringify.valueAlloc(a, q.key, .{});
+        const needle = try std.mem.concat(a, u8, &.{ "\"requestId\":", escaped });
+        const buf = try a.alloc(u8, codec.max_segment);
+        defer a.free(buf);
+        for (1..@as(usize, q.before.segment) + 1) |n| {
+            const file = try self.segment(@intCast(n), false);
+            defer file.close(self.io);
+            const limit = if (n == q.before.segment) q.before.offset else try file.length(self.io);
+            if (limit > buf.len) return error.Corrupt;
+            const data = buf[0..@intCast(limit)];
+            if (try file.readPositionalAll(self.io, data, 0) != limit or (limit > 0 and data[data.len - 1] != '\n')) return error.Corrupt;
+            var lines = std.mem.splitScalar(u8, data, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.find(u8, line, needle) == null) continue;
+                const row = try codec.decodeLine(a, line);
+                if (row.request_id) |key| if (std.mem.eql(u8, key, q.key)) return try a.dupe(u8, line);
+            }
+        }
+        return null;
+    }
+
     pub fn load(self: *DiskStore, arena: Allocator, request: storage.Load) !storage.Loaded {
         if (request.id != self.id) return error.WrongThread;
         try self.checkWriter();
@@ -142,24 +194,33 @@ pub const DiskStore = struct {
             return self.verify(arena, old, c);
         }
         const published = old orelse return error.NotFound;
+        if (request.lookup) |q| {
+            try self.checkBase(old, q.position);
+            if (published.compaction == null or published.compaction.?.before(q.before)) return error.InvalidLookup;
+            return .{ .ticket = request.ticket, .result = .{ .lookup = try self.lookup(arena, q) } };
+        }
         const pos = published.position;
-        const segments = try arena.alloc([]const u8, pos.segment);
+        const start = try self.windowStart(arena, published);
+        const segments = try arena.alloc([]const u8, pos.segment - start.segment + 1);
         var remaining: usize = codec.max_history;
-        for (segments, 1..) |*dest, n| {
+        for (segments, start.segment..) |*dest, n| {
             const file = try self.segment(@intCast(n), false);
             defer file.close(self.io);
             const length = try file.length(self.io);
-            const bytes = if (n == pos.segment) pos.offset else length;
-            if (bytes == 0 or bytes > length or bytes > codec.max_segment) return error.Corrupt;
+            const end = if (n == pos.segment) pos.offset else length;
+            const offset: u64 = if (n == start.segment) start.offset else 0;
+            if (end == 0 or end > length or end > codec.max_segment or offset > end) return error.Corrupt;
+            try self.checkBoundary(file, offset);
+            const bytes = end - offset;
             if (bytes > remaining) return error.HistoryLimit;
             remaining -= @intCast(bytes);
             const data = try arena.alloc(u8, @intCast(bytes));
-            if (try file.readPositionalAll(self.io, data, 0) != bytes or data[data.len - 1] != '\n') return error.Corrupt;
+            if (bytes != 0 and (try file.readPositionalAll(self.io, data, offset) != bytes or data[data.len - 1] != '\n')) return error.Corrupt;
             dest.* = data;
         }
         try self.checkWriter();
         self.head = digest(published.bytes);
-        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .state = published.bytes, .segments = segments } } };
+        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .state = published.bytes, .segments = segments, .start = start } } };
     }
 
     pub fn commit(self: *DiskStore, arena: Allocator, c: storage.Commit) !storage.Receipt {

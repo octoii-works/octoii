@@ -488,7 +488,7 @@ pub const Decoder = struct {
             count += 1;
         };
         if (tools != (count > 0) or blocks.items.len == 0) return error.InvalidResponse;
-        self.result = .{ .content = blocks.items, .usage = self.usage };
+        self.result = .{ .content = blocks.items, .refused = self.message.kind == .refusal, .usage = self.usage };
     }
 
     pub fn finish(self: *Decoder) !@import("stream.zig").Finished {

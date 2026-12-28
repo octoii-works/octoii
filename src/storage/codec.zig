@@ -59,12 +59,33 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
     try out.beginObject();
     try wire.writeFields(&out, state.usage);
     try out.endObject();
-    inline for (.{ "compaction", "codeStore" }) |name| {
-        try out.objectField(name);
-        try out.write(null);
-    }
+    try out.objectField("compaction");
+    try out.write(state.compaction);
+    try out.objectField("codeStore");
+    try out.write(null);
     try out.objectField("execution");
-    if (state.execution) |e| {
+    if (state.summary) |job| {
+        if (state.execution != null) return error.InvalidExecution;
+        try out.beginObject();
+        try out.objectField("summary");
+        try out.beginObject();
+        try out.objectField("from");
+        try out.write(job.from);
+        try out.objectField("count");
+        try out.write(job.count);
+        try out.objectField("ticket");
+        try out.write(job.ticket);
+        try out.objectField("model");
+        try out.write(job.model);
+        try out.objectField("source");
+        try out.write(job.source);
+        try out.objectField("options");
+        try out.beginObject();
+        try wire.writeFields(&out, job.options);
+        try out.endObject();
+        try out.endObject();
+        try out.endObject();
+    } else if (state.execution) |e| {
         try out.beginObject();
         try out.objectField("turn");
         try out.write(e.turn);
@@ -139,6 +160,13 @@ fn tree(arena: Allocator, bytes: []const u8, limit: usize, tokens: usize) !Json 
     return json.parseFromSliceLeaky(Json, arena, bytes, .{ .parse_numbers = false, .allocate = .alloc_always });
 }
 
+fn location(v: Json) !s.Location {
+    try object(v, 2);
+    const loc: s.Location = .{ .segment = try integer(u32, v, "segment"), .offset = try number(v, "offset") };
+    if (loc.segment == 0 or loc.offset > max_segment) return error.Corrupt;
+    return loc;
+}
+
 fn parseEntry(arena: Allocator, v: Json) !s.Entry {
     const name = try str(v, "type");
     const id = try ids.EntryId.parse(try str(v, "id"));
@@ -173,11 +201,21 @@ fn parseEntry(arena: Allocator, v: Json) !s.Entry {
         }
         try object(v, if (v.object.contains("unprocessed")) 6 else 5);
         entry.data = .{ .turn_end = end };
+    } else if (std.mem.eql(u8, name, "compaction")) {
+        try object(v, 5);
+        const text = try str(v, "summary");
+        if (turn != null or text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0) return error.Corrupt;
+        entry.data = .{ .compaction = .{ .summary = text, .from = try location(try field(v, "from")) } };
     } else if (std.mem.eql(u8, name, "usage")) {
-        try object(v, 10);
-        if (turn == null or !std.mem.eql(u8, try str(v, "purpose"), "conversation") or
-            !std.mem.eql(u8, try str(v, "status"), "failed")) return error.Corrupt;
+        try object(v, if (turn == null) 9 else 10);
+        const purpose = try str(v, "purpose");
+        const status = try str(v, "status");
+        const summary = std.mem.eql(u8, purpose, "summary");
+        const outcome = std.meta.stringToEnum(s.AttemptStatus, status) orelse return error.Corrupt;
+        if (!summary and (turn == null or !std.mem.eql(u8, purpose, "conversation") or outcome == .completed)) return error.Corrupt;
         entry.data = .{ .usage = .{
+            .summary = summary,
+            .status = outcome,
             .ticket = .{ .id = try ids.CallId.parse(try str(v, "callId")), .attempt = try integer(u32, v, "attempt") },
             .model = try model.ModelRef.parse(try str(v, "model")),
             .usage = try wire.read(model.Usage, arena, try field(v, "usage")),
@@ -198,8 +236,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     try object(pos, 3);
     const config = try field(v, "config");
     try object(config, 1);
-    if (try number(config, "revision") != 0 or try field(v, "codeStore") != .null or
-        try field(v, "compaction") != .null) return error.UnsupportedState;
+    if (try number(config, "revision") != 0 or try field(v, "codeStore") != .null) return error.UnsupportedState;
     var state: s.State = .{
         .id = try ids.ThreadId.parse(try str(v, "id")),
         .position = .{
@@ -214,8 +251,23 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     };
     if (state.next_id == 0 or state.position.revision == 0 or state.position.segment == 0 or
         state.position.segment > max_rows or state.position.offset > max_segment) return error.Corrupt;
+    const marker = try field(v, "compaction");
+    if (marker != .null) {
+        const loc = try location(marker);
+        if (!loc.before(.{ .segment = state.position.segment, .offset = state.position.offset })) return error.Corrupt;
+        state.compaction = loc;
+    }
     const active = try field(v, "execution");
     if (active == .null) return state;
+    if (active == .object and active.object.contains("summary")) {
+        try object(active, 1);
+        const job = try field(active, "summary");
+        try object(job, 6);
+        const ticket = try field(job, "ticket");
+        try object(ticket, 2);
+        state.summary = .{ .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") }, .model = try model.ModelRef.parse(try str(job, "model")), .source = try wire.read(?[]const u8, arena, try field(job, "source")), .options = try wire.read(model.ModelOptions, arena, try field(job, "options")), .count = try integer(u32, job, "count"), .from = try location(try field(job, "from")) };
+        return state;
+    }
     try object(active, 12);
     const ticket = try field(active, "ticket");
     try object(ticket, 2);

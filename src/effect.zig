@@ -1,5 +1,6 @@
 //! Host actions. The kernel never calls the host while stepping.
 pub const Effect = union(enum) {
+    discover: @import("env/discovery.zig").Request,
     load: @import("storage.zig").Load,
     commit: @import("storage.zig").Commit,
     tool: @import("tools.zig").Invocation,

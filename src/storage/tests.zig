@@ -486,3 +486,90 @@ test "a persisted retry restores its deadline and frozen options before the next
     const wrong_load = (try wrong.restore(99))[0].effect.load;
     try t.expectError(error.BindingMismatch, wrong.step(.{ .loaded = .{ .ticket = wrong_load.ticket, .result = .{ .snapshot = snapshot } } }));
 }
+
+test "summary marker is atomic, restart reads the suffix and fork owns local coordinates" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    for ([_][]const u8{ "first", "second", "third" }) |text| {
+        const start = try ack(&disk, &th, (try prompt(&th, text, text))[0].effect.commit);
+        _ = try ack(&disk, &th, try answer(&th, start[4].effect.model.ticket, text));
+    }
+    const begin = (try th.step(.{ .compact = .{ .timestamp = 51, .keep_recent_tokens = 1 } }))[0].effect.commit;
+    const launch = try ack(&disk, &th, begin);
+    try t.expectEqual(.summary, launch[2].effect.model.purpose);
+    try t.expectEqual(4, launch[2].effect.model.items.len);
+    try t.expectEqual(0, launch[2].effect.model.tools.len);
+    var resumed = try init();
+    defer resumed.deinit();
+    const interrupted = try ack(&disk, &resumed, (try restore(&disk, &resumed))[0].effect.commit);
+    try t.expectEqual(1, interrupted.len);
+    try t.expectEqual(.interrupted, interrupted[0].event.committed.entries[0].data.usage.status);
+    try t.expectEqual(.idle, resumed.status());
+    try t.expectEqual(6, resumed.context.items.len);
+    const manual = try ack(&disk, &resumed, (try resumed.step(.{ .compact = .{ .timestamp = 52, .keep_recent_tokens = 1 } }))[0].effect.commit);
+    const req = manual[2].effect.model;
+    try t.expect(req.ticket.id != launch[2].effect.model.ticket.id);
+    const publish = try answer(&resumed, req.ticket, "  ## Progress\nBoth done.  ");
+    try t.expect(resumed.compaction == null);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    _ = try disk.commit(arena.allocator(), publish);
+    const done = try load(&disk, &resumed, try uncertain(&resumed, publish));
+    try t.expectEqual(.completed, done[1].event.compaction_end);
+    try t.expectEqual(8, resumed.usage.input.?);
+    try t.expectEqual(3, resumed.context.items.len);
+    var fresh = try init();
+    defer fresh.deinit();
+    const loaded = try disk.load(arena.allocator(), (try fresh.restore(52))[0].effect.load);
+    try t.expect(loaded.result.snapshot.start.offset > 0);
+    try t.expectEqual(0, (try fresh.step(.{ .loaded = loaded })).len);
+    try t.expectEqualStrings("<summary>\n## Progress\nBoth done.\n</summary>", fresh.context.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("third", fresh.context.items[1].user.content[0].text.text);
+    const old = try load(&disk, &fresh, (try prompt(&fresh, "first", "first"))[0].effect.load);
+    try t.expectEqual(1, @backingInt(old[0].event.input_accepted.entry));
+    const changed = try load(&disk, &fresh, (try prompt(&fresh, "first", "changed"))[0].effect.load);
+    try t.expectEqual(.request_conflict, changed[0].event.input_rejected.kind);
+    const child_id = ids.ThreadId.init(100, 7);
+    const opts = @import("../thread.zig").Options{ .id = child_id, .model = fresh.model, .durable = true };
+    var child_disk = try Disk.open(io, tmp.dir, child_id);
+    defer child_disk.deinit();
+    var child = try Thread.init(t.allocator, opts);
+    defer child.deinit();
+    const copy = (try child.forkFrom(&fresh, 55))[0].effect.commit;
+    try t.expectEqual(1, (try ack(&child_disk, &child, copy)).len);
+    try t.expectEqual(3, child.history().len);
+    try t.expect(child.history()[0].request_id == null);
+    try t.expectEqual(0, child.history()[2].data.compaction.from.offset);
+    try t.expectEqual(null, child.usage.input);
+    var reopened = try Thread.init(t.allocator, opts);
+    defer reopened.deinit();
+    try t.expectEqual(0, (try restore(&child_disk, &reopened)).len);
+    const next = try ack(&child_disk, &reopened, (try prompt(&reopened, "third", "new"))[0].effect.commit);
+    try t.expectEqual(4, next[4].effect.model.items.len);
+    try t.expectEqualStrings("new", next[4].effect.model.items[3].user.content[0].text.text);
+    try t.expectEqual(3, fresh.context.items.len);
+    const again = try ack(&disk, &fresh, (try fresh.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[0].effect.commit);
+    const final = try answer(&fresh, again[2].effect.model.ticket, "New summary");
+    _ = try ack(&disk, &fresh, final);
+    var empty = try init();
+    defer empty.deinit();
+    _ = try restore(&disk, &empty);
+    try t.expectEqual(1, empty.context.items.len);
+    try t.expectEqualStrings("<summary>\nNew summary\n</summary>", empty.context.items[0].user.content[0].text.text);
+    try t.expectError(error.NothingToCompact, empty.step(.{ .compact = .{ .timestamp = 61 } }));
+}
+
+test "summary JSONL golden vector" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const line =
+        \\{"id":"128","timestamp":42,"type":"compaction","summary":"## Goal\nTest","from":{"segment":2,"offset":"32768"}}
+    ;
+    const row = try s.codec.decodeLine(arena.allocator(), line);
+    try t.expectEqualStrings(line ++ "\n", try s.codec.historyBytes(arena.allocator(), &.{row}));
+}

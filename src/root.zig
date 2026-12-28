@@ -101,3 +101,14 @@ pub const UsageTotals = @import("model.zig").UsageTotals;
 pub const ImageResolver = @import("model/images.zig").Resolver;
 pub const encodeRequestWithImages = @import("model/provider.zig").encodeWithImages;
 pub const provider_presets = @import("model.zig").presets;
+
+const discovery = @import("env/discovery.zig");
+pub const DiscoverRequest = discovery.Request;
+pub const Discovery = discovery.Discovery;
+pub const Materials = discovery.Materials;
+pub const Instruction = discovery.Instruction;
+pub const Skill = discovery.Skill;
+pub const discover = discovery.discover;
+
+pub const ContextBudget = @import("context.zig").Budget;
+pub const Location = @import("storage.zig").Location;

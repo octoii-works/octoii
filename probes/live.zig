@@ -39,7 +39,8 @@ pub fn main(init: std.process.Init) !void {
     const mode = init.environ_map.get("OCTOII_LIVE_CASE") orelse "responses";
     const chat = std.mem.eql(u8, mode, "completions");
     const snapshot = std.mem.eql(u8, mode, "snapshot");
-    if (!chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
+    const compact = std.mem.eql(u8, mode, "compact");
+    if (!compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
     var adapter: oct.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
@@ -49,6 +50,7 @@ pub fn main(init: std.process.Init) !void {
     defer fs.deinit();
     const env: oct.ExecutionEnv = .{ .fs = fs.interface("fixture"), .cwd = "/project" };
     try env.fs.write.?(env.fs.context, io, "/project/example.txt", "colour=bleu\ncode=kestrel-921\n");
+    if (compact) try env.fs.write.?(env.fs.context, io, "/project/AGENTS.md", "Preserve the exact code value in any task handoff.");
     var th = try oct.Thread.init(init.gpa, .{ .model = ref, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = env, .id = oct.ThreadId.init(42, 1) });
     defer th.deinit();
     const provider = adapter.interface();
@@ -65,7 +67,7 @@ pub fn main(init: std.process.Init) !void {
     }, 0..) |task, turn| {
         var outputs = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = task } }} } });
         var finished = false;
-        for (0..20) |n| {
+        for (0..40) |n| {
             var next: ?oct.Input = null;
             for (outputs) |item| switch (item) {
                 .effect => |effect| switch (effect) {
@@ -79,6 +81,7 @@ pub fn main(init: std.process.Init) !void {
                         std.debug.print("request {d}: {s}, total tokens {?d}\n", .{ requests, @tagName(result.status), if (result.usage) |u| u.total else null });
                         next = .{ .model_event = .{ .ticket = req.ticket, .timestamp = 10 + n, .data = .{ .finished = result } } };
                     },
+                    .discover => |request| next = .{ .discovered = try oct.discover(env, io, a, request, 10 + n) },
                     .tool => |call| {
                         const result = try oct.executeTool(env, io, a, call, 10 + n);
                         if (result.status == .completed) {
@@ -113,6 +116,16 @@ pub fn main(init: std.process.Init) !void {
             outputs = try th.step(next orelse return error.MissingAction);
         }
         if (!finished) return error.MissingTurnEnd;
+        if (turn == 0 and compact) {
+            const summary = (try th.step(.{ .compact = .{ .timestamp = 60, .keep_recent_tokens = 0 } }))[2].effect.model;
+            if (summary.tools.len != 0 or summary.purpose != .summary) return error.InvalidSummaryRequest;
+            const response = try provider.generate(a, summary, null);
+            std.debug.print("summary status {s}, {d} blocks, total tokens {?d}\n", .{ @tagName(response.status), if (response.content) |blocks| blocks.len else 0, if (response.usage) |u| u.total else null });
+            if (response.failure) |fault| std.debug.print("summary failed {s}, HTTP {?d}, {s}\n", .{ @tagName(fault.kind), fault.status, fault.message });
+            const end = try th.step(.{ .model_event = .{ .ticket = summary.ticket, .timestamp = 61, .data = .{ .finished = response } } });
+            if (end[end.len - 1].event.compaction_end != .completed or th.context.items.len != 1) return error.SummaryFailed;
+            std.debug.print("summary published, total tokens {?d}\n", .{if (response.usage) |u| u.total else null});
+        }
         if (turn == 0 and chat) {
             if (!found or !matched or !wrote) return error.MissingTools;
             const bytes = try env.fs.readAll(io, a, "/project/result.txt", 1024);

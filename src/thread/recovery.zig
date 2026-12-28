@@ -17,13 +17,35 @@ const Index = struct {
     }
 };
 
+fn locate(a: std.mem.Allocator, snapshot: storage.Snapshot, state: storage.State) !storage.Location {
+    const base = snapshot.start;
+    if (base.segment == 0 or base.segment > state.position.segment or base.offset > codec.max_segment or snapshot.segments.len != state.position.segment - base.segment + 1) return error.Corrupt;
+    const pointer = state.compaction orelse {
+        if (!std.meta.eql(base, storage.Location{})) return error.Corrupt;
+        return .{};
+    };
+    if (pointer.before(base)) return error.Corrupt;
+    const segment = snapshot.segments[pointer.segment - base.segment];
+    const i: usize = @intCast(pointer.offset - if (pointer.segment == base.segment) base.offset else 0);
+    if (i >= segment.len or (i != 0 and segment[i - 1] != '\n')) return error.Corrupt;
+    const end = std.mem.findScalar(u8, segment[i..], '\n') orelse return error.Corrupt;
+    const row = try codec.decodeLine(a, segment[i..][0..end]);
+    if (row.data != .compaction) return error.Corrupt;
+    const from = row.data.compaction.from;
+    if (from.before(base) or pointer.before(from)) return error.Corrupt;
+    return from;
+}
+
 pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     const gpa = thread.gpa;
     var owner = std.heap.ArenaAllocator.init(gpa);
     defer owner.deinit();
     const state = try codec.decodeState(owner.allocator(), snapshot.state);
     if (state.id != thread.id) return error.WrongThread;
-    if (snapshot.segments.len != state.position.segment) return error.Corrupt;
+    const from = try locate(owner.allocator(), snapshot, state);
+    var before_summary = state.compaction != null;
+    var inherited = false;
+    var first_owned: usize = 0;
     var index: Index = .{ .limit = state.next_id };
     defer index.seen.deinit(gpa);
     defer index.keys.deinit(gpa);
@@ -34,9 +56,18 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     var declared: usize = 0;
     var paired: usize = 0;
     var total: usize = 0;
-    for (snapshot.segments, 1..) |segment, number| {
-        if (segment.len > codec.max_segment or segment.len == 0 or segment[segment.len - 1] != '\n') return error.Corrupt;
-        if (number == state.position.segment and segment.len != state.position.offset) return error.Corrupt;
+    for (snapshot.segments[from.segment - snapshot.start.segment ..], from.segment..) |raw, number| {
+        const initial: u64 = if (number == snapshot.start.segment) snapshot.start.offset else 0;
+        var offset: u64 = if (number == from.segment) from.offset else 0;
+        const skip: usize = @intCast(offset - initial);
+        if (raw.len > codec.max_segment - initial or skip > raw.len or (skip != 0 and raw[skip - 1] != '\n')) return error.Corrupt;
+        const segment = raw[skip..];
+        if (number == state.position.segment and segment.len + offset != state.position.offset) return error.Corrupt;
+        if (segment.len == 0) {
+            if (number != from.segment or number == state.position.segment or offset == 0) return error.Corrupt;
+            continue;
+        }
+        if (segment[segment.len - 1] != '\n') return error.Corrupt;
         if (segment.len > codec.max_history - total) return error.HistoryLimit;
         total += segment.len;
         var arena = std.heap.ArenaAllocator.init(gpa);
@@ -44,23 +75,40 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         var lines = std.mem.splitScalar(u8, segment[0 .. segment.len - 1], '\n');
         while (lines.next()) |line| {
             if (line.len == 0) return error.Corrupt;
-            const row = try codec.decodeLine(arena.allocator(), line);
+            var row = try codec.decodeLine(arena.allocator(), line);
+            row.location = .{ .segment = @intCast(number), .offset = offset };
+            offset += line.len + 1;
             try index.check(gpa, row);
             switch (row.data) {
+                .compaction => |c| {
+                    if (!before_summary or paired != declared or row.location.before(c.from)) return error.Corrupt;
+                    if (std.meta.eql(row.location, state.compaction.?)) {
+                        before_summary = false;
+                        try thread.context.insert(gpa, 0, try @import("../context.zig").wrap(arena.allocator(), c.summary));
+                        open = null;
+                    }
+                },
                 .message => |m| {
                     if (m == .system) {
-                        if (baseline or open == null) return error.Corrupt;
-                        const instructions = m.system.content orelse return error.Corrupt;
-                        if (!std.mem.eql(u8, instructions, thread.instructions)) return error.BindingMismatch;
+                        if (before_summary) {
+                            try thread.entries.append(gpa, row);
+                            continue;
+                        }
+                        if (open == null or declared != paired or baseline == (m.system.content != null)) return error.Corrupt;
+                        if (!baseline and inherited) first_owned = thread.entries.items.len;
+                        if (m.system.content) |instructions| if (!std.mem.eql(u8, instructions, thread.instructions)) return error.BindingMismatch;
+                        try thread.system.restore(arena.allocator(), thread.instructions, m.system.sections);
                         baseline = true;
                     } else {
-                        if (open == null) {
+                        if (!baseline and (before_summary or inherited or m == .assistant)) {
+                            if (!before_summary) inherited = true;
+                            open = row.turn;
+                        } else if (open == null) {
                             if (m != .user or row.turn != row.id) return error.Corrupt;
                             open = row.id;
                         }
                         if (row.turn != open or (declared != paired and m != .tool_result)) return error.Corrupt;
                         if (m == .assistant) {
-                            if (!baseline) return error.Corrupt;
                             declared = 0;
                             paired = 0;
                             for (m.assistant.content) |part| if (part == .tool_call) {
@@ -80,7 +128,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     }
                 },
                 .turn_end => |end| {
-                    if (paired != declared or open != end.turn or !baseline or end.unprocessed.len > thread.context.items.len or
+                    if (paired != declared or open != end.turn or (!baseline and !before_summary) or end.unprocessed.len > thread.context.items.len or
                         end.unprocessed.len > thread.entries.items.len) return error.Corrupt;
                     const tail = thread.entries.items[thread.entries.items.len - end.unprocessed.len ..];
                     for (end.unprocessed, tail) |id, pending| {
@@ -90,21 +138,39 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     thread.context.items.len -= end.unprocessed.len;
                     open = null;
                 },
-                .usage => |u| if (open == null or row.turn != open or u.ticket.attempt == 0 or
+                .usage => |u| if ((!u.summary and (open == null or row.turn != open)) or u.ticket.attempt == 0 or
                     @backingInt(u.ticket.id) >= state.next_id) return error.Corrupt,
             }
             try thread.entries.append(gpa, row);
         }
         try thread.owners.append(gpa, arena);
     }
-    if (!baseline) return error.Corrupt;
+    if (before_summary or (state.compaction == null and !baseline and !inherited)) return error.Corrupt;
+    if (inherited and !baseline) {
+        open = null;
+        first_owned = thread.entries.items.len;
+    }
+    thread.baseline = baseline;
+    thread.compaction = state.compaction;
+    thread.window_start = from;
     thread.history_bytes = total;
     thread.position = state.position;
     thread.sequence.next = state.next_id;
-    const totals = try @import("commit.zig").accumulate(.{}, thread.entries.items);
-    if (!std.meta.eql(totals, state.usage)) return error.Corrupt;
+    if (state.compaction == null) {
+        const totals = try @import("commit.zig").accumulate(.{}, thread.entries.items[first_owned..]);
+        if (!std.meta.eql(totals, state.usage)) return error.Corrupt;
+    }
     thread.usage = state.usage;
+    if (state.summary) |job| {
+        if (open != null or paired != declared or job.count <= @as(usize, @intFromBool(state.compaction != null)) or job.count > thread.context.items.len or
+            job.ticket.attempt == 0 or @backingInt(job.ticket.id) >= state.next_id or index.seen.contains(@fromBackingInt(@backingInt(job.ticket.id))) or
+            !try @import("window.zig").validCut(thread, job)) return error.Corrupt;
+        thread.summary = job;
+        try thread.owners.append(gpa, owner);
+        owner = std.heap.ArenaAllocator.init(gpa);
+    }
     if (state.execution) |ex| {
+        if (!baseline) return error.Corrupt;
         var last = thread.entries.items.len;
         while (last > 0 and thread.entries.items[last - 1].data == .usage) last -= 1;
         if (last == 0 or ex.turn != open or ex.cutoff != thread.entries.items[last - 1].id or
@@ -115,7 +181,13 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
         const bound = if (ex.binding) |binding| thread.catalog.binding != null and std.mem.eql(u8, binding, thread.catalog.binding.?) else thread.catalog.binding == null;
         if (ex.tool) |tool| {
             if (paired >= declared or tool.ticket.attempt == 0 or tool.ticket.id != calls[paired].id or
-                !std.mem.eql(u8, tool.name, calls[paired].name) or (tool.stage == .after) != (tool.result != null) or tool.cancelling != ex.cancelling) return error.Corrupt;
+                !std.mem.eql(u8, tool.name, calls[paired].name) or (tool.stage == .after or tool.stage == .reading) != (tool.result != null) or tool.cancelling != ex.cancelling) return error.Corrupt;
+            if ((tool.stage == .checking or tool.stage == .reading) != (tool.discovery != null)) return error.Corrupt;
+            if (tool.discovery != null) {
+                _ = try @import("../tools.zig").decode(owner.allocator(), tool.name, tool.arguments);
+                if (tool.stage == .reading and !std.mem.eql(u8, tool.name, "read")) return error.Corrupt;
+                if (tool.stage == .checking and !std.mem.eql(u8, tool.name, "write") and !std.mem.eql(u8, tool.name, "edit")) return error.Corrupt;
+            }
             if (tool.result) |r| if (r.call_id != tool.ticket.id or !std.mem.eql(u8, r.name, tool.name)) return error.Corrupt;
             if (!bound and tool.stage != .running) return error.BindingMismatch;
             if (bound) {

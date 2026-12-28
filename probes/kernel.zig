@@ -221,7 +221,7 @@ test "a completed snapshot drives native read edit and verification through one 
     try tmp.dir.writeFile(t.io, .{ .sub_path = "file", .data = "teh" });
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(1, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
-    const request = (try th.step(start_input))[4].effect.model;
+    const request = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
     try t.expectEqual(5, request.tools.len);
     const read = try callBlock(a, "read",
         \\{"path":"file"}
@@ -235,7 +235,7 @@ test "a completed snapshot drives native read edit and verification through one 
         try t.expect(@backingInt(invoke.ticket.id) != 1000);
         const result = try octoii.executeTool(env, t.io, a, invoke, 10 + i);
         try t.expectEqual(.completed, result.status);
-        outputs = try th.step(.{ .tool_result = result });
+        outputs = try driveDiscovery(&th, try th.step(.{ .tool_result = result }));
     }
     const next = outputs[outputs.len - 1].effect.model;
     try t.expectEqual(5, next.items.len);
@@ -255,14 +255,14 @@ test "hooks replace invalid arguments once and transform only the final projecti
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("memory"), .cwd = "/project" };
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(2, 2), .model = try octoii.ModelRef.parse("demo/one"), .env = env, .hooks = .{ .before_tool_call = true, .after_tool_call = true } });
     defer th.deinit();
-    const request = (try th.step(start_input))[4].effect.model;
+    const request = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
     const outputs = try sendCalls(&th, request.ticket, &.{try callBlock(a, "write", "{}")});
     const hook = outputs[outputs.len - 1].effect.hook;
     const replacement = try callBlock(a, "write",
         \\{"path":"file","content":"hi"}
     );
     const before: octoii.Input = .{ .hook_resolved = .{ .ticket = hook.call.ticket, .timestamp = 3, .action = .{ .proceed = replacement.tool_call.arguments } } };
-    const invoke = (try th.step(before))[2].effect.tool;
+    const invoke = (try driveDiscovery(&th, try th.step(before)))[2].effect.tool;
     try t.expectEqual(hook.call.ticket, invoke.ticket);
     try t.expectEqual(0, (try th.step(before)).len);
     const result = try octoii.executeTool(env, t.io, a, invoke, 4);
@@ -274,10 +274,24 @@ test "hooks replace invalid arguments once and transform only the final projecti
     try t.expectEqual(0, next.items[1].assistant.content[0].tool_call.arguments.object.count());
 }
 
+fn driveDiscovery(th: *octoii.Thread, batch: []const octoii.Output) ![]const octoii.Output {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var out = batch;
+    while (out.len != 0) {
+        const last = out[out.len - 1];
+        if (last != .effect or last.effect != .discover) break;
+        out = try th.step(.{ .discovered = try octoii.discover(th.env.?, std.testing.io, arena.allocator(), last.effect.discover, 3) });
+    }
+    return out;
+}
+
 fn publish(th: *octoii.Thread, store: octoii.Store, a: std.mem.Allocator, batch: []const octoii.Output) ![]const octoii.Output {
-    try std.testing.expectEqual(1, batch.len);
-    const c = batch[0].effect.commit;
-    return th.step(.{ .committed = try store.commit(a, c) });
+    var out = batch;
+    while (out.len == 1 and out[0] == .effect and out[0].effect == .commit) {
+        out = try driveDiscovery(th, try th.step(.{ .committed = try store.commit(a, out[0].effect.commit) }));
+    }
+    return out;
 }
 
 fn recover(th: *octoii.Thread, store: octoii.Store, a: std.mem.Allocator) ![]const octoii.Output {
@@ -301,7 +315,7 @@ test "an interrupted write is never dispatched twice and a read retries with the
         {
             var th = try octoii.Thread.init(t.allocator, options);
             defer th.deinit();
-            const request = (try publish(&th, store, a, try th.step(start_input)))[4].effect.model;
+            const request = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
             const block = if (safe) try callBlock(a, "read",
                 \\{"path":"file"}
             ) else try callBlock(a, "write",
@@ -355,7 +369,7 @@ test "restart before and after a tool preserves hooks and never reissues a compl
     {
         var th = try octoii.Thread.init(t.allocator, opts);
         defer th.deinit();
-        const request = (try publish(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const request = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
         const block = try callBlock(a, "write",
             \\{"path":"file","content":"data"}
         );
@@ -418,12 +432,12 @@ test "progress is provisional and cancellation pairs remaining calls without dis
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("memory"), .cwd = "/project" };
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(2, 3), .model = try octoii.ModelRef.parse("demo/one"), .env = env });
     defer th.deinit();
-    const start = try th.step(start_input);
+    const start = try driveDiscovery(&th, try th.step(start_input));
     const turn = start[2].event.turn_start;
     const write = try callBlock(a, "write",
         \\{"path":"test","content":"only once"}
     );
-    const out = try sendCalls(&th, start[4].effect.model.ticket, &.{ write, write });
+    const out = try driveDiscovery(&th, try sendCalls(&th, start[4].effect.model.ticket, &.{ write, write }));
     const first = out[out.len - 1].effect.tool;
     const pos = th.position;
     const progress: octoii.Input = .{ .tool_progress = .{ .ticket = first.ticket, .output = "working" } };
@@ -479,7 +493,7 @@ test "a read-only execution environment advertises only safe tools" {
     view.write = null;
     var th = try octoii.Thread.init(std.testing.allocator, .{ .id = octoii.ThreadId.init(2, 4), .model = try octoii.ModelRef.parse("demo/one"), .env = .{ .fs = view, .cwd = "/" } });
     defer th.deinit();
-    const request = (try th.step(start_input))[4].effect.model;
+    const request = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
     try std.testing.expectEqual(3, request.tools.len);
     for (request.tools) |def| try std.testing.expectEqual(.safe, def.replay);
 }
@@ -504,7 +518,7 @@ test "disk-backed Shell is dispatched only after durable intent and is not reiss
         const store = octoii.Store.init(&disk);
         var th = try octoii.Thread.init(t.allocator, opts);
         defer th.deinit();
-        const req = (try publish(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const req = (try publish(&th, store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
         try t.expectEqual(6, req.tools.len);
         const command = try callBlock(a, "shell",
             \\{"command":"printf x >> marker; printf ok"}
@@ -535,7 +549,7 @@ test "pre-call rejection blocks mutation, bypasses the after hook and consumes s
     const env: octoii.ExecutionEnv = .{ .fs = fs.interface("test"), .cwd = "/" };
     var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(1, 77), .model = try octoii.ModelRef.parse("test/model"), .env = env, .hooks = .{ .before_tool_call = true, .after_tool_call = true } });
     defer th.deinit();
-    const model = (try th.step(start_input))[4].effect.model;
+    const model = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
     const one = try callBlock(arena.allocator(), "write",
         \\{"path":"test","content":"blocked"}
     );
@@ -549,4 +563,115 @@ test "pre-call rejection blocks mutation, bypasses the after hook and consumes s
     try t.expectEqual(.failed, request.items[2].tool_result.status);
     try t.expectEqualStrings("Do something else", request.items[3].user.content[0].text.text);
     try t.expectEqual(0, fs.files.count());
+}
+
+test "discovery scopes writes to the final hook path and publishes only changed sections" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const e: octoii.ExecutionEnv = .{ .fs = fs.interface("test"), .cwd = "/app/src", .root = "/app", .home = "/home/dev" };
+    const put = e.fs.write.?;
+    try put(e.fs.context, t.io, "/home/dev/.octoii/AGENTS.md", "Global style");
+    try put(e.fs.context, t.io, "/app/AGENTS.md", "Root rules");
+    try put(e.fs.context, t.io, "/app/src/AGENTS.md", "Local rules");
+    try put(e.fs.context, t.io, "/app/src/lib/AGENTS.md", "Rule A");
+    try put(e.fs.context, t.io, "/app/.octoii/skills/build/SKILL.md", "---\nname: build\ndescription: Project build\n---\nUse make.");
+    try put(e.fs.context, t.io, "/home/dev/.agents/skills/build/SKILL.md", "---\nname: build\ndescription: Global build\n---\nUse npm.");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(99, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = e, .hooks = .{ .before_tool_call = true } });
+    defer th.deinit();
+    const initial = (try th.step(start_input))[0].effect.discover;
+    const reply = try octoii.discover(e, t.io, a, initial, 2);
+    try t.expectEqual(1, reply.result.found.diagnostics.len);
+    const first = (try th.step(.{ .discovered = reply }))[4].effect.model;
+    const at = std.mem.find(u8, first.instructions, "Root rules").?;
+    try t.expect(std.mem.find(u8, first.instructions, "Global style").? < at and at < std.mem.find(u8, first.instructions, "Local rules").?);
+    try t.expect(std.mem.find(u8, first.instructions, "Project build") != null);
+    for ([_][]const u8{ "Use make.", "Global build", "Rule A" }) |text| try t.expect(std.mem.find(u8, first.instructions, text) == null);
+    const write = try callBlock(a, "write",
+        \\{"path":"normal","content":"x"}
+    );
+    const replacement = try callBlock(a, "write",
+        \\{"path":"lib/file","content":"x"}
+    );
+    var model = first;
+    for ([_][]const u8{ "Rule A", "Rule B" }) |rule| {
+        try put(e.fs.context, t.io, "/app/src/lib/AGENTS.md", rule);
+        const hooks = try sendCalls(&th, model.ticket, &.{write});
+        const hook = hooks[hooks.len - 1].effect.hook;
+        const check = try th.step(.{ .hook_resolved = .{ .ticket = hook.call.ticket, .timestamp = 4, .action = .{ .proceed = replacement.tool_call.arguments } } });
+        const query = check[check.len - 1].effect.discover;
+        try t.expectEqualStrings("lib/file", query.query.paths[0]);
+        const found = try octoii.discover(e, t.io, a, query, 5);
+        const out = try th.step(.{ .discovered = found });
+        model = out[out.len - 1].effect.model;
+        try t.expectEqualStrings("instructions_changed", model.items[model.items.len - 1].tool_result.diagnostics[0].code.?);
+        try t.expect(std.mem.find(u8, model.instructions, rule) != null);
+        try t.expectEqual(1, th.history()[th.history().len - 1].data.message.system.sections.len);
+        try t.expectEqual(0, (try th.step(.{ .discovered = found })).len);
+    }
+    try t.expect(!fs.files.contains("/app/src/lib/file"));
+    const skill = try tool(a, e, "read",
+        \\{"path":"/app/.octoii/skills/build/SKILL.md"}
+    );
+    try t.expect(std.mem.find(u8, skill.output[0].text.text, "Use make.") != null);
+}
+
+test "successful reads defer newly found rules until the next request, including within a batch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const e: octoii.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/src" };
+    try e.fs.write.?(e.fs.context, t.io, "/src/dir/AGENTS.md", "Check formatting.");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(99, 2), .model = try octoii.ModelRef.parse("demo/one"), .env = e });
+    defer th.deinit();
+    const req = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+    const read = try callBlock(a, "read",
+        \\{"path":"dir/AGENTS.md"}
+    );
+    const write = try callBlock(a, "write",
+        \\{"path":"dir/a","content":"test"}
+    );
+    const batch = try sendCalls(&th, req.ticket, &.{ read, write });
+    const result = try octoii.executeTool(e, t.io, a, batch[batch.len - 1].effect.tool, 3);
+    const out = try driveDiscovery(&th, try th.step(.{ .tool_result = result }));
+    const next = out[out.len - 1].effect.model;
+    try t.expectEqual(.completed, next.items[2].tool_result.status);
+    try t.expectEqual(.failed, next.items[3].tool_result.status);
+    try t.expect(std.mem.find(u8, next.instructions, "Check formatting.") != null);
+    const retry = try driveDiscovery(&th, try sendCalls(&th, next.ticket, &.{write}));
+    try t.expectEqualStrings("write", retry[retry.len - 1].effect.tool.name);
+}
+
+test "unreadable instructions reject before acceptance and a stale query cannot release a write" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const e: octoii.ExecutionEnv = .{ .fs = fs.interface("mem"), .cwd = "/src" };
+    try e.fs.write.?(e.fs.context, t.io, "/src/AGENTS.md", "\xff");
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(99, 3), .model = try octoii.ModelRef.parse("demo/one"), .env = e });
+    defer th.deinit();
+    try t.expectEqual(.discovery, (try driveDiscovery(&th, try th.step(start_input)))[0].event.input_rejected.kind);
+    try t.expectEqual(0, th.history().len);
+    try e.fs.write.?(e.fs.context, t.io, "/src/AGENTS.md", "Valid");
+    const req = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+    const write = try callBlock(a, "write",
+        \\{"path":"a","content":"x"}
+    );
+    const out = try sendCalls(&th, req.ticket, &.{write});
+    var stale = try octoii.discover(e, t.io, a, out[out.len - 1].effect.discover, 4);
+    stale.binding = "other";
+    try t.expectEqual(0, (try th.step(.{ .discovered = stale })).len);
+    stale.binding = th.catalog.binding.?;
+    _ = try th.step(.{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 4 } });
+    try t.expectEqual(0, (try th.step(.{ .discovered = stale })).len);
+    try t.expectEqual(.idle, th.status());
 }

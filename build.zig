@@ -21,6 +21,13 @@ pub fn build(b: *std.Build) void {
         core.addCSourceFile(.{ .file = b.path("src/native/process.c") });
     }
     if (target.result.os.tag != .wasi) {
+        const window = b.addExecutable(.{ .name = "octoii-window", .root_module = b.createModule(.{
+            .root_source_file = b.path("probes/window.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "octoii", .module = core }},
+        }) });
+        b.step("window-bin", "Build the long-history recovery probe").dependOn(&b.addInstallArtifact(window, .{}).step);
         const live = b.addExecutable(.{ .name = "octoii-live", .root_module = b.createModule(.{
             .root_source_file = b.path("probes/live.zig"),
             .target = target,

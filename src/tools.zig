@@ -204,12 +204,14 @@ pub const ToolResultPatch = struct {
 };
 pub const Transformed = struct { ticket: ids.Ticket, timestamp: u64, patch: ToolResultPatch };
 pub const Hook = struct { call: Invocation, result: ?msg.ToolResultMessage = null, structured_output: ?Json = null };
-pub const Stage = enum { before, running, after };
+pub const Stage = enum { before, checking, running, reading, after };
 pub const Frame = struct {
     ticket: ids.Ticket,
     name: []const u8,
     arguments: Json,
     stage: Stage,
+    discovery: ?ids.Ticket = null,
+    instructions: ?[]const u8 = null,
     cancelling: bool = false,
     replay: Replay,
     result: ?msg.ToolResultMessage = null,

@@ -33,18 +33,24 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 | [x] 2 · 持久恢复 | [存储测试](../src/storage/tests.zig)验证 load、commit、确认丢失、8 MiB 换段、指导恢复、取消收尾和同一 RequestId 重投。[嵌入宿主](../probes/kernel.zig)覆盖无磁盘恢复 |
 | [x] 3 · 内置工具 | [宿主验收](../probes/kernel.zig)覆盖内存与原生读写、批量编辑、回读、搜索、Shell、前后钩子和未确认副作用恢复 |
 | [x] 4 · 模型接入 | [HTTP 与 SSE](../src/native/http.zig)、[协议测试](../src/model/tests.zig)、[退避恢复](../src/storage/tests.zig)和 [DeepSeek 实测](../probes/live.zig) |
-| 5 · 长对话 | 验证指令发现、技能加载、压缩、恢复和分叉，测量长历史的启动时间与峰值内存 |
+| [x] 5 · 长对话 | [指令与技能](../probes/kernel.zig)、[独立压缩、恢复与分叉](../src/storage/tests.zig)、[长历史启动测量](../probes/window.zig)和 [DeepSeek 摘要回忆](../probes/live.zig) |
 | 6 · Code Mode | 接入外部工具，验证并发结果乱序、中断重放和脚本 Store 原子提交 |
 | 7 · 默认宿主 | 用 CLI 交互及非交互模式验证配置、认证、MCP 和完整编码任务 |
 | 8 · 跨宿主验收 | 在 Native、C ABI 和 Wasm 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对工具派发次数、恢复结果和最终文件 |
 
-[Thread](../src/thread.zig) 支持内存与持久化两种对话路径。启用 durable 后由宿主在 step 外执行 [Store](../src/storage.zig) 的 load 和 commit，原生宿主可使用 [DiskStore](../src/native/store.zig)。提交前保留候选字节，确认丢失后核实原字节。只有确认成功才交付受理、模型派发及终态。恢复时核对已发布的原始系统说明和在途模型，未完成请求在重新提交后以新 attempt 继续，最多重试五次。
+[Thread](../src/thread.zig) 支持内存与持久化两种对话路径。启用 durable 后由宿主在 step 外执行 [Store](../src/storage.zig) 的 load 和 commit，原生宿主可使用 [DiskStore](../src/native/store.zig)。提交前保留候选字节，确认丢失后核实原字节。只有确认成功才交付受理、模型派发及终态。恢复时核对已发布的原始系统说明和在途模型，未完成的对话请求在重新提交后以新 attempt 继续，最多重试五次。
 
-当前恢复读取所有已发布段，暂限 64 MiB 和十万条记录，预留终态提交空间。尚未实现按压缩切点加载窗口。图片正文由宿主管理，持久化消息保留引用。压缩和脚本重放按后续阶段接入。下方涉及多个阶段的条目在全部验收后勾选。
+持久化恢复按 State.compaction 和 from 读取当前窗口，64 MiB 和十万条记录的上限仅适用于加载范围。旧 RequestId 在窗口未命中时按需查找。图片和输出附件由宿主管理。上表仅标记各阶段的首要验收目标，下方详细条目在全部验收后勾选。
 
-[ExecutionEnv](../src/env.zig) 已接入六个内置工具。原生 Shell 支持 macOS 和 Linux。当前通过完整模型快照声明调用，每批至多 32 次，按声明顺序逐项派发。HTTP 适配器在成功终态前组装流式参数。读操作的并行调度、自动发现指令和写入前的作用域检查仍待实现。写入协调使用共享文件系统实例的一把互斥锁。Phase 3 的勾选仅代表上表的验收任务，详细条目按完整 RFC 要求跟踪。
+[ExecutionEnv](../src/env.zig) 已接入六个内置工具。原生 Shell 支持 macOS 和 Linux。当前通过完整模型快照声明调用，每批至多 32 次，按声明顺序逐项派发。HTTP 适配器在成功终态前组装流式参数。成功读取后补充目录指令，写入和编辑在前置钩子后按最终路径检查。读操作的并行调度仍待实现。写入协调使用共享文件系统实例的一把互斥锁。Phase 3 的勾选仅代表上表的验收任务，详细条目按完整 RFC 要求跟踪。
 
-Phase 4 已通过 OpenRouter 上的 DeepSeek V4.1 Flash 1214 验证 Responses 流式、非流式和 Chat Completions 流式调用。三组各两轮，共 15 次请求，覆盖 read、edit、glob、grep、write 和跨轮回忆。测试使用合成数据，不向模型提供 Shell。Anthropic Messages、图像投影、快照冲突、断流、限流与退避恢复由本地样例覆盖。直连各厂商的端点尚未实测。当前只在传输层交付临时文本，完整响应才提交给 Thread。上下文溢出后的压缩与重新投影留到 Phase 5。
+Phase 4 已通过 OpenRouter 上的 DeepSeek V4.1 Flash 1214 验证 Responses 流式、非流式和 Chat Completions 流式调用。三组各两轮，共 15 次请求，覆盖 read、edit、glob、grep、write 和跨轮回忆。测试使用合成数据，不向模型提供 Shell。Anthropic Messages、图像投影、快照冲突、断流、限流与退避恢复由本地样例覆盖。直连各厂商的端点尚未实测。当前只在传输层交付临时文本，完整响应才提交给 Thread。
+
+Phase 5 已接入 AGENTS.md 发现及 SKILL.md 单行元数据索引，技能正文由 read 按需读取。空闲时可请求一次同步 Markdown 摘要，按完整步骤保留连续后缀。确认丢失时核对原字节，恢复时未发布的独立摘要按中断收尾。分叉仅继承最新摘要和有效对话。OpenRouter 的 DeepSeek 实测覆盖读取、编辑、回读、全量压缩和仅凭摘要跨轮回忆。
+
+在本机 macOS arm64 ReleaseSafe 测量 320 轮合成任务，共 84,016,198 字节、11 段。最近窗口 262,796 字节。构建结束后以五个独立进程分别测量，从打开磁盘 Store 到恢复完成的中位耗时 1.64 ms，范围 1.24–3.12 ms，进程最大 RSS 3,194,880 字节。并发构建期间另测五次，最长 28.40 ms。以上结果包含本机文件系统缓存影响。复现命令见 [README](../README.md#context-and-forks)。
+
+尚未完成自动触发、轮内压缩、压缩中受理输入、分块摘要、低收益保护及供应商溢出恢复。当前分叉需在单次提交内完成，附件独立复制和压缩后按保留路径重新发现仍待接入。
 
 ## 目标架构与实施差距
 

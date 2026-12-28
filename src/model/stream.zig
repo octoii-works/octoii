@@ -6,6 +6,8 @@ const model = @import("../model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Request = struct {
+    purpose: enum { conversation, summary } = .conversation,
+    measured_after: ?usize = null,
     ticket: ids.Ticket,
     model: model.ModelRef,
     instructions: []const u8,
@@ -22,6 +24,7 @@ pub const Delta = struct { index: u32, part: Part, text: []const u8 };
 pub const End = struct { index: u32, part: Part, snapshot: ?[]const u8 = null };
 
 pub const Finished = struct {
+    refused: bool = false,
     status: enum { completed, failed, incomplete } = .completed,
     /// A snapshot-only provider can omit all stream events.
     content: ?[]const msg.AssistantContent = null,
