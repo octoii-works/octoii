@@ -161,6 +161,7 @@ const Session = struct {
 
     fn refreshTools(ctx: *anyopaque) !void {
         const self: *Session = @ptrCast(@alignCast(ctx));
+        try self.mcp.poll();
         if (!self.mcp.changed) return;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         defer visible.deinit(self.app.init.gpa);
@@ -245,6 +246,10 @@ const Session = struct {
         const use_mcp = choice.def.tools and config.enabled("execute");
         self.mcp = try oct.McpClient.init(a, gpa, io, if (use_mcp) try cfg.readOptional(a, io, app.user, "mcp.json") else "{}");
         errdefer self.mcp.deinit();
+        if (app.editor) |editor| {
+            self.mcp.handler = editor.inbox.handler(io);
+            self.mcp.progress = .{ .context = editor, .emit = terminal.Editor.emitProgress };
+        }
         if (use_mcp) try self.mcp.connect(io, app.init.environ_map);
         self.attempted = false;
         self.mcp.changed = false;
@@ -266,6 +271,7 @@ const Session = struct {
             .disabled_tools = if (choice.def.tools) config.disabled else &.{ "read", "write", "edit", "grep", "glob", "shell", "execute" },
         });
         self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        if (app.editor) |editor| editor.update = null;
         app.reporter.thread = id;
     }
 
@@ -291,7 +297,7 @@ const Session = struct {
             defer scratch.deinit();
             _ = try resolve(self, scratch.allocator(), self.thread.model);
         }
-        if (self.attempted and !restore) try self.reconnect();
+        if (self.attempted and !restore) try self.reconnect() else if (!restore) try refreshTools(self);
         self.attempted = true;
         const initial = if (restore) try self.thread.restoreWithNext(now(self.app.init.io), self.next_binding) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
         self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
@@ -398,7 +404,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
     var fs: oct.NativeFS = .{};
-    var editor: terminal.Editor = .{ .io = io, .gpa = init.gpa, .reader = &input.interface };
+    var editor: terminal.Editor = .{ .reporter = report, .io = io, .gpa = init.gpa, .reader = &input.interface };
     defer editor.deinit();
     const raw = if (!opts.print) try terminal.Raw.start(io) else null;
     defer if (raw) |mode| mode.stop(io);
@@ -430,7 +436,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -443,10 +449,29 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             };
             continue;
         }
-        if (eq(u8, line, "/mcp") or eq(u8, line, "/mcp reconnect")) {
-            if (eq(u8, line, "/mcp reconnect")) try session.reconnect();
+        if (eq(u8, line, "/mcp") or std.mem.startsWith(u8, line, "/mcp ")) {
+            const enable = std.mem.startsWith(u8, line, "/mcp enable ");
+            if (enable or std.mem.startsWith(u8, line, "/mcp disable ")) {
+                const name = std.mem.trim(u8, line[if (enable) @as(usize, 12) else 13..], " ");
+                session.mcp.setEnabled(name, enable, io, init.environ_map) catch |err| {
+                    _ = try report.fail(err);
+                    continue;
+                };
+            } else if (eq(u8, line, "/mcp reconnect")) {
+                try session.reconnect();
+            } else if (!eq(u8, line, "/mcp")) {
+                try cli.write(io, "Use /mcp, /mcp reconnect, /mcp enable NAME or /mcp disable NAME.\n");
+                continue;
+            }
+            try Session.refreshTools(session);
             if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
-            for (session.mcp.servers) |s| try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools\n", .{ try cli.safe(temp, s.name), if (!s.spec.enabled) "disabled" else if (s.connected) "connected" else "disconnected", if (s.connected) s.defs.len else 0 }));
+            for (session.mcp.servers) |*s| {
+                const status: Text = if (!s.spec.enabled) "disabled" else if (s.pending != null) "connecting" else if (s.connected) "connected" else if (s.failure != null) "failed" else "disconnected";
+                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}\n", .{
+                    try cli.safe(temp, s.name),                                     status,                                                                                 if (s.connected) s.defs.len else 0,
+                    if (s.connected and s.resources_enabled) "  resources" else "", if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
+                }));
+            }
             continue;
         }
         if (eq(u8, line, "/unprocessed")) {
@@ -525,6 +550,7 @@ pub fn main(init: std.process.Init) !u8 {
     _ = it.next();
     var args: std.ArrayList(Text) = .empty;
     var report: cli.Reporter = .{ .io = init.io, .gpa = init.gpa };
+    defer report.deinit();
     var literal = false;
     while (it.next()) |arg| {
         if (eq(u8, arg, "--")) literal = true;

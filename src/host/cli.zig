@@ -1,5 +1,6 @@
 const std = @import("std");
 const oct = @import("octoii");
+const Display = @import("tool_report.zig").Display;
 const Text = []const u8;
 const A = std.mem.Allocator;
 const Io = std.Io;
@@ -16,7 +17,7 @@ pub const help =
     \\  -c           Continue the latest thread in this working directory.
     \\  -r [ID]      Resume an exact thread or select one interactively.
     \\  --shell      Allow shell commands with your environment and permissions.
-    \\  --verbose    Show tool activity on stderr.
+    \\  --verbose    Expand tool details on stderr. Toggle with Ctrl+O in the terminal.
     \\
     \\File tools can read and modify files with your user permissions.
     \\Configure a model in ~/.octoii/config.json and credentials in ~/.octoii/auth.json.
@@ -85,6 +86,33 @@ pub const Reporter = struct {
     terminal: bool = false,
     unprocessed: [128]oct.EntryId = undefined,
     unprocessed_count: usize = 0,
+    tools: ?*Display = null,
+
+    pub fn deinit(self: *Reporter) void {
+        if (self.tools) |tools| self.gpa.destroy(tools);
+        self.tools = null;
+    }
+
+    fn display(self: *Reporter) !*Display {
+        if (self.tools) |tools| {
+            if (tools.thread != self.thread) tools.* = .{ .thread = self.thread };
+            return tools;
+        }
+        const tools = try self.gpa.create(Display);
+        tools.* = .{ .thread = self.thread };
+        self.tools = tools;
+        return tools;
+    }
+
+    pub fn toggle(self: *Reporter) !void {
+        if (self.json or !self.interactive) return;
+        self.verbose = !self.verbose;
+        var buf: [2048]u8 = undefined;
+        var out = Io.File.stderr().writerStreaming(self.io, &buf);
+        try out.interface.writeAll(if (self.verbose) "Tool details on.\n" else "Tool details off.\n");
+        if (self.verbose) try (try self.display()).details(&out.interface);
+        try out.interface.flush();
+    }
 
     fn line(self: *Reporter, kind: Text, status: ?Text, code: ?Text, body: ?Text) !void {
         if (self.terminal) return error.AlreadyFinished;
@@ -103,6 +131,16 @@ pub const Reporter = struct {
     }
     pub fn event(ctx: *anyopaque, e: oct.Event) !void {
         const self: *Reporter = @ptrCast(@alignCast(ctx));
+        if (!self.json and (self.verbose or self.interactive)) switch (e) {
+            .turn_start, .turn_end, .message_end, .committed, .tool_start, .tool_end => {
+                var buf: [2048]u8 = undefined;
+                var out = Io.File.stderr().writerStreaming(self.io, &buf);
+                const now: u64 = @intCast(@max(0, Io.Clock.awake.now(self.io).toMilliseconds()));
+                try (try self.display()).event(e, now, &out.interface, self.verbose);
+                try out.interface.flush();
+            },
+            else => {},
+        };
         switch (e) {
             .turn_start => |turn| try self.start(turn),
             .turn_end => |end| {
@@ -115,12 +153,9 @@ pub const Reporter = struct {
                     if (self.turn == null) try self.start(id);
                 };
             },
-            .tool_start, .retry_start, .compaction_start => {
-                const label: Text = switch (e) {
-                    .tool_start => "Running tool",
-                    .retry_start => "Retrying model",
-                    else => "Summarizing history",
-                };
+            .tool_start => if (self.json and self.turn != null) try self.line("progress", null, null, "Running tool"),
+            .retry_start, .compaction_start => {
+                const label: Text = if (e == .retry_start) "Retrying model" else "Summarizing history";
                 if (self.json and self.turn != null) try self.line("progress", null, null, label) else if (self.verbose or self.interactive) {
                     try Io.File.stderr().writeStreamingAll(self.io, label);
                     try Io.File.stderr().writeStreamingAll(self.io, "\n");
@@ -179,4 +214,22 @@ test "argument conflicts, literal prompts and scoped overrides" {
     try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));
     try t.expectEqualStrings("-p", (try parse(&.{ "-m", "demo/a/b", "--", "-p" })).task.?);
+}
+
+test "tool details are scoped to one thread and disabled for quiet and JSON output" {
+    var report: Reporter = .{ .io = std.testing.io, .gpa = std.testing.allocator };
+    defer report.deinit();
+    const end: oct.Event = .{ .tool_end = .{ .ticket = .{ .id = @fromBackingInt(2) }, .status = .completed } };
+    try Reporter.event(&report, end);
+    report.json = true;
+    report.verbose = true;
+    try Reporter.event(&report, end);
+    try std.testing.expect(report.tools == null);
+    report.json = false;
+    report.thread = .init(1, 1);
+    try Reporter.event(&report, end);
+    report.tools.?.kept = 1;
+    report.thread = .init(1, 2);
+    try Reporter.event(&report, end);
+    try std.testing.expectEqual(0, report.tools.?.kept);
 }

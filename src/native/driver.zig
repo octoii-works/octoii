@@ -61,7 +61,7 @@ pub const External = struct {
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
 };
 
-pub const Control = union(enum) { prompt: Text, cancel, compact, model: Text };
+pub const Control = union(enum) { prompt: Text, cancel, compact, model: Text, progress: tools.Progress };
 
 pub const Models = struct {
     context: *anyopaque,
@@ -229,6 +229,14 @@ pub const Driver = struct {
                 const action = try ui.wait(ui.context, &done) orelse break;
                 const ts = now(self.io);
                 switch (action) {
+                    .progress => |update| {
+                        if (task != .tool or !std.meta.eql(task.tool.call.ticket, update.ticket)) continue;
+                        for (try th.step(.{ .tool_progress = update })) |item| {
+                            if (item != .event or item.event != .tool_update) return error.UnexpectedEffect;
+                            if (self.observer) |obs| try obs.event(obs.context, item.event);
+                            try ui.notice(ui.context, item.event.tool_update.output);
+                        }
+                    },
                     .model => |name| {
                         const models = self.models orelse return error.MissingProvider;
                         models.select(models.context, name) catch |err| {
@@ -289,10 +297,10 @@ pub const Driver = struct {
         if (input == .model_event) {
             self.last_failure = if (input.model_event.data.finished.failure) |failure| .{ .kind = failure.kind, .message = @tagName(failure.kind), .status = failure.status } else null;
         }
+        // Consume completed host discoveries at a serial boundary. Published
+        // script snapshots and the current model attempt stay unchanged.
+        if (self.external) |ext| if (ext.refresh) |refresh| try refresh(ext.context);
         if (input == .tool_result) {
-            if (!task.tool.builtin) {
-                if (self.external.?.refresh) |refresh| try refresh(self.external.?.context);
-            }
             if (input.tool_result.image_bytes) |bytes| {
                 if (self.disk) |d| try d.saveImage(a, bytes);
             }

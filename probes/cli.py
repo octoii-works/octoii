@@ -16,25 +16,70 @@ import time
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/octoii").resolve()
 requests = []
 answers = []
+http_reply = threading.Event()
+cancelled = threading.Event()
+waiting = []
+capabilities = []
+changed = False
+png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
 
-def mcp_reply(request):
+def question(mode):
+    params = {"message": "Choose a label", "mode": mode}
+    if mode == "form":
+        params["requestedSchema"] = {"type": "object", "properties": {
+            "label": {"type": "string", "minLength": 3}}, "required": ["label"]}
+    else:
+        params.update(url="https://service.invalid/start?token=opaque-value", elicitationId="opaque-id")
+    return {"id": "input", "jsonrpc": "2.0", "method": "elicitation/create", "params": params}
+
+
+
+def mcp_reply(request, transport="stdio"):
     method = request["method"]
+    if request.get("params", {}).get("_meta"):
+        assert request["params"].pop("_meta")["progressToken"] == request["id"]
     if method == "notifications/initialized":
         return None
     if method == "initialize":
-        assert request["params"]["capabilities"] == {}
-        value = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+        caps = request["params"]["capabilities"]
+        assert not caps or caps["elicitation"]["form"] == {}
+        capabilities.append(caps)
+        value = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}, "resources": {}},
                  "serverInfo": {"name": "fixture", "version": "1"}}
+    elif method in ("resources/list", "resources/templates/list"):
+        templates = method == "resources/templates/list"
+        field = "resourceTemplates" if templates else "resources"
+        key = "uriTemplate" if templates else "uri"
+        cursor = transport + " " + field + "/?opaque="
+        if request["params"] == {}:
+            value = {field: [], "nextCursor": cursor}
+        else:
+            assert request["params"] == {"cursor": cursor}
+            value = {field: [{"name": "fixture", key: "fixture://{name}" if templates else "fixture://item"}]}
+    elif method == "resources/read":
+        if request["params"] == {"uri": "fixture://image"}:
+            value = {"contents": [{"uri": "fixture://image", "mimeType": "image/png", "blob": png}]}
+        else:
+            assert request["params"] == {"uri": "fixture://item"}
+            value = {"contents": [{"uri": "fixture://item", "text": transport},
+                                  {"uri": "fixture://binary", "mimeType": "application/octet-stream", "blob": "YQ=="}]}
     elif method == "tools/list":
         if not request["params"].get("cursor"):
             value = {"tools": [], "nextCursor": "next"}
         else:
             value = {"tools": [{"name": "issue.get", "description": "Get fixture issue",
                                 "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"}}]}
+            if changed:
+                value["tools"].append({"name": "issue.new", "inputSchema": {"type": "object"}})
     elif method == "tools/call":
-        assert request["params"] == {"name": "issue.get", "arguments": {"id": 17}}
-        value = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"id": 17}}
+        if request["params"] == {"name": "issue.get", "arguments": {"id": 25}}:
+            value = {"content": [{"type": "image", "mimeType": "image/png", "data": png}]}
+        elif changed and request["params"] == {"name": "issue.new", "arguments": {}}:
+            value = {"content": [{"type": "text", "text": "new tool"}]}
+        else:
+            assert request["params"] == {"name": "issue.get", "arguments": {"id": 17}}
+            value = {"content": [{"type": "text", "text": "ok"}], "structuredContent": {"id": 17}}
     else:
         raise AssertionError(method)
     return {"jsonrpc": "2.0", "id": request["id"], "result": value}
@@ -43,9 +88,27 @@ def mcp_reply(request):
 if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
     for line in sys.stdin:
         body = json.loads(line)
+        if "--slow" in sys.argv and body["method"] == "initialize":
+            while not Path("ready").exists():
+                time.sleep(0.02)
+        if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 24:
+            changed = True
+            print(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}), flush=True)
+            body["params"]["arguments"]["id"] = 17
         if body["method"] == "tools/call" and body["params"]["arguments"].get("id") == 99:
             Path("mcp-running").touch()
             time.sleep(30)
+        if body["method"] == "tools/call" and body["params"]["arguments"].get("id") in (20, 21, 22, 23):
+            kind = body["params"]["arguments"]["id"]
+            print(json.dumps(question("url" if kind == 21 else "form")), flush=True)
+            line = sys.stdin.readline()
+            if not line:
+                break
+            reply = json.loads(line)
+            expected = {20: {"action": "accept", "content": {"label": "private-choice"}},
+                        21: {"action": "decline"}, 22: {"action": "cancel"}, 23: {"action": "decline"}}
+            assert reply == {"jsonrpc": "2.0", "id": "input", "result": expected[kind]}
+            body["params"]["arguments"]["id"] = 17
         packet = mcp_reply(body)
         if packet:
             print(json.dumps(packet), flush=True)
@@ -67,10 +130,47 @@ class Provider(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path == "/mcp":
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            if payload["method"] != "initialize":
+            if payload.get("method") != "initialize":
                 assert self.headers["Mcp-Session-Id"] == "fixture-session"
                 assert self.headers["MCP-Protocol-Version"] == "2025-11-25"
-            packet = mcp_reply(payload)
+            if payload.get("method") == "notifications/cancelled":
+                assert waiting == [payload["params"]["requestId"]]
+                self.send_response(202)
+                self.end_headers()
+                cancelled.set()
+                return
+            if payload.get("params", {}).get("arguments", {}).get("id") == 30:
+                token = payload["params"]["_meta"]["progressToken"]
+                waiting.append(payload["id"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                for ref, n in ((token + 1, 100), (token, 42), (token, 2)):
+                    progress = {"jsonrpc":"2.0", "method":"notifications/progress",
+                                "params":{"progressToken":ref, "progress":n, "total":100,
+                                          "message":"do-not-display"}}
+                    self.wfile.write(b"data: " + json.dumps(progress).encode() + b"\n\n")
+                assert cancelled.wait(10)
+                return
+            if payload.get("id") == "input":
+                assert payload["result"] == {"action": "accept", "content": {"label": "private-choice"}}
+                self.send_response(202)
+                self.end_headers()
+                http_reply.set()
+                return
+            if payload["method"] == "resources/read" and payload["params"]["uri"] == "fixture://ask":
+                http_reply.clear()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b": comment\r\n\r\n")
+                self.wfile.write(b"data: " + json.dumps(question("form")).encode() + b"\r\n\r\n")
+                assert http_reply.wait(10)
+                result = {"contents": [{"uri": "fixture://ask", "text": "answered" + "x" * 10000}]}
+                final = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
+                self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\n")
+                return
+            packet = mcp_reply(payload, "remote")
             self.send_response(200 if packet else 202)
             if payload["method"] == "initialize":
                 self.send_header("Mcp-Session-Id", "fixture-session")
@@ -205,6 +305,42 @@ def crash_after_ack():
         assert not (workspace / "late").exists()
     finally:
         held.release.set()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(slave)
+        os.close(master)
+
+
+def slow_startup():
+    master, slave = pty.openpty()
+    process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+
+    def prompt(command=None):
+        if command:
+            os.write(master, command + b"\n")
+        output = b""
+        while not output.endswith(b"> "):
+            assert select.select([master], [], [], 7)[0], output
+            output += os.read(master, 32768)
+        return output
+
+    try:
+        assert b"Octoii" in prompt()
+        assert b"slow  connecting" in prompt(b"/mcp")
+        (workspace / "ready").touch()
+        for _ in range(100):
+            if b"slow  connected" in prompt(b"/mcp"):
+                break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("Late server did not publish")
+        answers.extend([call("execute", code="return await tools.slow['issue.get']({id:17})"), "late server"])
+        assert b"late server" in prompt(b"use late server")
+        assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
+        os.write(master, b"/exit\n")
+        assert process.wait(timeout=5) == 0
+    finally:
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -386,6 +522,57 @@ def live_input():
         assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
         send(b"/mcp reconnect\n")
         assert b"stdio  connected" in until()
+        send(b"/mcp disable stdio\n")
+        assert b"stdio  disabled" in until()
+        send(b"/mcp enable stdio\n")
+        assert b"stdio  connected" in until()
+        answers.extend([call("execute", code="return await tools.stdio['issue.get']({id:24})"),
+                        call("execute", code="return await tools.stdio['issue.new']({})"), "refreshed"])
+        send(b"refresh directory\n")
+        assert b"refreshed" in until()
+        assert requests[-1]["input"][-1]["output"] == "new tool"
+        send(b"\x0f")
+        assert b"Tool details on" in until()
+        send(b"\x0f")
+        assert b"Tool details off" in until()
+        answers.append(call("execute", code="return await tools.remote['issue.get']({id:30})"))
+        send(b"progress then cancel\n")
+        progress = until(b"MCP progress 42/100")
+        assert b"do-not-display" not in progress and b"MCP progress 100/100" not in progress
+        send(b"\x1b")
+        stopped = until()
+        assert b"Turn cancelled" in stopped and b"MCP progress 2/100" not in stopped
+        assert cancelled.wait(3)
+        assert "elicitation" in capabilities[-1]
+        cases = [20, 22, 23, "http"]
+        if "url" in capabilities[-1]["elicitation"]:
+            cases.append(21)
+        for kind in cases:
+            code = (f"return await tools.stdio['issue.get']({{id:{kind}}})" if kind != "http" else
+                    "return (await tools.mcp.read_resource({server:'remote',uri:'fixture://ask'})).contents[0].text.slice(0,8)")
+            answers.extend([call("execute", code=code), "handled input"])
+            send(b"invoke MCP\n")
+            if kind == 21:
+                display = until(b"MCP choice: ")
+                assert b"service.invalid" in display and b"opaque-value" not in display
+                send(b"decline\n")
+            else:
+                display = until(b"MCP form: ")
+                assert (b"remote" if kind == "http" else b"stdio") in display
+                if kind == 22:
+                    send(b"\x1b")
+                elif kind == 23:
+                    send(b"decline\n")
+                else:
+                    send(b'{"label":"a"}\n')
+                    assert b"Invalid form" in until(b"MCP form: ")
+                    send(b'{"label":"private-choice"}\n')
+                    until(b"MCP send / edit / decline: ")
+                    send(b"send\n")
+            assert b"handled input" in until()
+            output = requests[-1]["input"][-1]["output"]
+            assert output == "answered" if kind == "http" else json.loads(output) == {"id": 17}
+            assert "private-choice" not in str(requests[-1])
         send(b"\x04")
         assert process.wait(timeout=5) == 0
         restored = termios.tcgetattr(slave)
@@ -396,7 +583,8 @@ def live_input():
         assert restored == saved, (saved, restored)
         for path in folder.rglob("*"):
             if path.is_file():
-                assert b"example-secret" not in path.read_bytes()
+                data = path.read_bytes()
+                assert all(term not in data for term in (b"example-secret", b"private-choice", b"opaque-value"))
         before = len(requests)
         answers.append("resumed")
         assert run("--shell", "-p", "-r", thread, "resume after cancel") == "resumed\n"
@@ -424,7 +612,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         "model": "local/fixture",
         "providers": {"local": {"baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
                                 "protocol": "responses", "auth": "none", "stream": False,
-                                "models": {"fixture": {"contextWindow": 32768},
+                                "models": {"fixture": {"contextWindow": 32768, "input": ["text", "image"]},
                                            "alternate": {"contextWindow": 49152},
                                            "plain": {"contextWindow": 32768, "tools": False}}},
                       "secure": {"baseUrl": "https://example.invalid/v1", "protocol": "responses",
@@ -470,6 +658,34 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         assert name in requests[-1]["instructions"]
         assert "issue.get" not in {t["name"] for t in requests[-1]["tools"]}
         assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}, requests[-1]["input"][-1]
+        code = """
+        const server = %s;
+        const m = tools.mcp;
+        const first = await m.list_resources({server});
+        const page = await m.list_resources({server, cursor:first.nextCursor});
+        const templates = await m.list_resource_templates({server});
+        const last = await m.list_resource_templates({server, cursor:templates.nextCursor});
+        const result = await m.read_resource({server, uri:page.resources[0].uri});
+        return [result.server, result.contents[0].text, result.contents[1].blob, last.resourceTemplates[0].uriTemplate];
+        """ % json.dumps(name)
+        answers.extend([call("execute", code=code), "resource read"])
+        assert run("-p", "get a resource") == "resource read\n"
+        assert not any(t["name"].startswith("mcp.") for t in requests[-1]["tools"])
+        assert json.loads(requests[-1]["input"][-1]["output"]) == [name, name, "YQ==", "fixture://{name}"]
+    answers.extend([call("execute", code="try { await tools.stdio['issue.get']({id:20}) } catch (e) { return e.message }"), "no interaction"])
+    assert run("-p", "headless MCP") == "no interaction\n"
+    assert capabilities[-1] == {}
+    assert "requires interactive input" in requests[-1]["input"][-1]["output"]
+    for code in ["image(await tools.stdio['issue.get']({id:25}))",
+                 "const x=(await tools.mcp.read_resource({server:'remote',uri:'fixture://image'})).contents[0];"
+                 "image({type:'image',mimeType:x.mimeType,data:x.blob})"]:
+        answers.extend([call("execute", code=code), "image received"])
+        assert run("-p", "read fixture image") == "image received\n"
+        assert "data:image/png;base64," + png in str(requests[-1]["input"])
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "slow": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp", "--slow"]},
+    }}))
+    slow_startup()
     assert not answers
     server.shutdown()
-    print("CLI PASS: interactive PTY, steering, cancellation, input boundaries, edit, JSONL, resume, Code Mode, opt-in shell, stdio and HTTP MCP")
+    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, resources, images and elicitation")

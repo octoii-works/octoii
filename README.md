@@ -56,7 +56,7 @@ Press Enter during a model request, retry delay or tool call to add guidance. Th
 
 Esc cancels the current turn or standalone compaction. Ctrl+C clears a draft first. Ctrl+D on empty input cancels active work and exits. Cancellation cannot undo external changes. Use `/unprocessed` to see the IDs of unused guidance in the current window. Interrupting an MCP call retires its connection.
 
-The driver processes tool calls serially. Interactive mode uses worker tasks for model requests, retry delays and tools. Only the foreground driver advances the Thread.
+The driver processes tool calls serially. Interactive mode uses worker tasks for model requests, retry delays and tools. Only the foreground driver advances the Thread. Tool reports show a bounded argument preview, status, duration, a short edit preview and child counts for `execute`. Press Ctrl+O to toggle details and expand up to four recent results. Use `--verbose` to start with details visible.
 
 ### Models and credentials
 
@@ -80,7 +80,31 @@ The native host starts enabled servers from the user file `~/.octoii/mcp.json` w
 }
 ```
 
-The [MCP client](src/mcp.zig) initializes servers concurrently and uses a shared two-second startup window. It lists tools with pagination, preserves namespaces, and delivers text and structured results through Code Mode. The HTTP transport accepts JSON and SSE responses to POST requests. Calls time out after 30 seconds and uncertain results are reported as interrupted. Use `/mcp` to inspect the connection status. The host removes disconnected tools from the ready directory and attempts to reconnect unavailable servers at the next task or on `/mcp reconnect`. Healthy servers stay connected. Reconnection never resubmits an interrupted call. OAuth, resources, server-initiated interactions, tool-list notifications and MCP image content remain open.
+The [MCP client](src/mcp.zig) starts connections concurrently. The CLI waits up to two seconds for the group. Slower connections continue in the background with a 30-second deadline. The host publishes ready directories at driver boundaries. A tool-list change notification received during an RPC triggers a paginated refresh. HTTP accepts JSON and SSE responses to POST requests.
+
+Use `/mcp` for status, `/mcp disable NAME` or `/mcp enable NAME` to change the current session, and `/mcp reconnect` to retry disconnected servers. The next task also retries unavailable servers. Healthy connections stay open. Each call has a 30-second deadline including user interaction. The CLI displays numeric progress when available. Cancellation sends a best-effort notification for a dispatched request and retires its connection. The host never retries an uncertain operation automatically.
+
+The adapter reserves the `mcp` namespace. When a connected server advertises resources, scripts can discover three helpers using `search({namespace: "mcp"})`. Each list call returns a single page. Pass its opaque `nextCursor` to the same method and server. The host forwards a resource URI to the named server without opening it locally.
+
+```js
+const page = await tools.mcp.list_resources({server: "docs"});
+const templates = await tools.mcp.list_resource_templates({server: "docs"});
+if (page.resources.length) {
+  const result = await tools.mcp.read_resource({server: "docs", uri: page.resources[0].uri});
+  for (const item of result.contents) {
+    if (item.text !== undefined) text(item.text);
+    if (item.blob && item.mimeType?.startsWith("image/")) {
+      image({type: "image", mimeType: item.mimeType, data: item.blob});
+    }
+  }
+}
+```
+
+A tool can return text, a structured value, or a single image handle for `image(handle)`. Mixed image and text, multiple images or images combined with structured results are rejected. Resource pages and reads share the 512 KiB script delivery limit.
+
+The interactive terminal supports [session-based MCP elicitation](https://modelcontextprotocol.io/specification/2025-11-25/client/elicitation) on tool calls and resource requests. A form accepts a flat JSON object with supported primitive fields and enumerated choices. Review it and type `send`, `edit` or `decline`. Esc cancels the question. Unsupported constraints are rejected. Sensitive-field detection is heuristic. Never enter secrets or payment details. When a system URL opener is available, the CLI shows the requesting server and HTTPS destination host. Type `open` to navigate. The URL query and raw answers stay outside Thread and script history.
+
+SDK hosts can supply `McpClient.handler` before connecting. A callback runs on the operation worker and receives the original ticket, server identity, RPC ID, question and cancellable I/O. Use `poll()` to publish completed handshakes and refresh dirty directories on the serial caller. Without a handler, including in `-p`, the client advertises no elicitation capability. An unexpected input request fails with `input_required`. OAuth, stateless input resumption and idle notification streams remain open.
 
 Run `python3 probes/cli.py` after building to exercise the terminal, durable resume, file tools and both MCP transports against local fixtures. The test uses an isolated home directory and requires no provider credentials.
 

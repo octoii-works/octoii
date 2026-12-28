@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const interaction = @import("interaction.zig");
 const core = @import("octoii");
 const stdin = Io.File.stdin;
 const stdout = Io.File.stdout;
@@ -62,13 +63,22 @@ fn width(bytes: []const u8) usize {
         else => 1,
     };
 }
-const Action = enum { edit, submit, cancel, exit };
+const Action = enum { edit, submit, cancel, exit, progress };
 pub const Line = struct { text: []const u8, pasted: bool = false };
 pub const Editor = struct {
     gpa: Allocator,
     io: Io,
     reader: *Io.Reader,
 
+    inbox: interaction.Inbox = .{},
+    update: ?core.Ticket = null,
+    status: [128]u8 = undefined,
+    status_len: usize = 0,
+    shown: [128]u8 = undefined,
+    progress: ?core.ToolProgress = null,
+
+    reporter: ?*@import("cli.zig").Reporter = null,
+    responding: bool = false,
     exiting: bool = false,
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -77,6 +87,26 @@ pub const Editor = struct {
     history: std.ArrayList(Line) = .empty,
     position: usize = 0,
     draft: ?Line = null,
+    pub fn emitProgress(ctx: *anyopaque, io: Io, event: core.ToolProgress) void {
+        const self: *Editor = @ptrCast(@alignCast(ctx));
+        if (event.output.len > self.status.len) return;
+        self.inbox.mutex.lockUncancelable(io);
+        defer self.inbox.mutex.unlock(io);
+        self.update = event.ticket;
+        @memcpy(self.status[0..event.output.len], event.output);
+        self.status_len = event.output.len;
+    }
+
+    fn takeProgress(self: *Editor) bool {
+        self.inbox.mutex.lockUncancelable(self.io);
+        defer self.inbox.mutex.unlock(self.io);
+        const ticket = self.update orelse return false;
+        self.update = null;
+        @memcpy(self.shown[0..self.status_len], self.status[0..self.status_len]);
+        self.progress = .{ .ticket = ticket, .output = self.shown[0..self.status_len] };
+        return true;
+    }
+
     pub fn deinit(self: *Editor) void {
         if (self.paste) |*bytes| bytes.deinit(self.gpa);
         self.text.deinit(self.gpa);
@@ -340,6 +370,7 @@ pub const Editor = struct {
             switch (action) {
                 .exit, .cancel => return .cancel,
                 .edit => return null,
+                .progress => return .{ .progress = self.progress.? },
                 .submit => {
                     const line = try self.take();
                     const text = std.mem.trim(u8, line.text, " \t\r");
@@ -366,6 +397,20 @@ pub const Editor = struct {
         };
     }
 
+    pub fn response(self: *Editor, prefix: []const u8, stop: *const Io.Event) !?[]const u8 {
+        self.reset();
+        if (stop.isSet()) return null;
+        if (try self.read(prefix, stop) != .submit or stop.isSet()) return null;
+        return std.mem.trim(u8, self.text.items, " \t\r");
+    }
+
+    fn interact(self: *Editor, pending: *interaction.Pending) anyerror!void {
+        defer self.inbox.release(self.io);
+        var form = Editor{ .io = self.io, .reader = self.reader, .gpa = self.gpa, .responding = true };
+        defer form.deinit();
+        pending.answer = try interaction.present(&form, pending);
+    }
+
     fn read(self: *Editor, prefix: []const u8, done: ?*const Io.Event) !Action {
         try self.draw(prefix);
         var cols = columns();
@@ -374,6 +419,17 @@ pub const Editor = struct {
                 try stdout().writeStreamingAll(self.io, "\r\x1b[2K");
                 return .edit;
             };
+            if (done != null and !self.responding and self.paste == null) {
+                if (self.takeProgress()) {
+                    try stdout().writeStreamingAll(self.io, "\r\x1b[2K");
+                    return .progress;
+                }
+                if (self.inbox.claim(self.io)) |pending| {
+                    try self.interact(pending);
+                    try self.draw(prefix);
+                    continue;
+                }
+            }
             if (!try ready(self.reader, if (done != null) 20 else 150)) {
                 const resized = columns();
                 if (resized != cols) {
@@ -381,6 +437,15 @@ pub const Editor = struct {
                     try self.draw(prefix);
                 }
                 continue;
+            }
+            if (self.reporter) |reporter| {
+                if (self.paste == null and (self.reader.peekByte() catch 0) == 15) {
+                    self.reader.toss(1);
+                    try stdout().writeStreamingAll(self.io, "\r\x1b[2K");
+                    try reporter.toggle();
+                    try self.draw(prefix);
+                    continue;
+                }
             }
             switch (try self.key()) {
                 .submit => {
@@ -400,7 +465,7 @@ pub const Editor = struct {
                     }
                     self.reset();
                 },
-                .edit => {},
+                .edit, .progress => {},
             }
             if (self.reader.bufferedLen() == 0) try self.redraw(prefix, false);
         }

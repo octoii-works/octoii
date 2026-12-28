@@ -118,6 +118,7 @@ pub const discover = discovery.discover;
 pub const ContextBudget = @import("context.zig").Budget;
 pub const Location = @import("storage.zig").Location;
 pub const native_driver = @import("native/driver.zig");
+pub const McpElicitation = @import("mcp/elicitation.zig");
 pub const McpClient = @import("mcp.zig").Client;
 pub const NativeDriver = native_driver.Driver;
 pub const native_config = @import("host/config.zig");
