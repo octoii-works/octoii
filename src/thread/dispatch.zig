@@ -63,6 +63,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     const lost = action == .recover and !action.recover;
     var cursor: usize = 0;
     if (action == .start) {
+        if (active.ticket.attempt > 1) try notices.append(a, .{ .retry_end = active.ticket });
         const entry = action.start;
         try rows.append(a, entry);
         try items.append(a, entry.data.message);

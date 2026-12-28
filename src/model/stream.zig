@@ -11,6 +11,8 @@ pub const Request = struct {
     instructions: []const u8,
     items: []const msg.Message,
     cutoff: ids.EntryId,
+    options: model.ModelOptions = .{},
+    source: ?[]const u8 = null,
     tools: []const @import("../tools.zig").ToolDefinition = &.{},
 };
 
@@ -24,6 +26,7 @@ pub const Finished = struct {
     /// A snapshot-only provider can omit all stream events.
     content: ?[]const msg.AssistantContent = null,
     usage: ?model.Usage = null,
+    failure: ?model.ModelError = null,
 };
 
 pub const ModelEvent = struct {

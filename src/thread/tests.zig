@@ -253,3 +253,49 @@ test "fuzz stream ordering and terminal delivery" {
         }
     }.check, .{});
 }
+
+test "backoff keeps one frozen request, charges attempts and does not consume steering" {
+    var th = try init(t.allocator);
+    defer th.deinit();
+    const first = (try prompt(&th, null, "original"))[4].effect.model;
+    const retry = try send(&th, first.ticket, .{ .finished = .{
+        .failure = .{ .kind = .rate_limit, .message = "busy", .retry_after_ms = 10000 },
+        .status = .failed,
+        .usage = .{ .input = 5, .total = 5, .cost = .{ .source = .provider, .total = 0.01 } },
+    } });
+    try t.expectEqual(3, retry.len);
+    try t.expect(retry[0].event.committed.entries[0].data == .usage);
+    const timer = retry[2].effect.timer;
+    try t.expectEqual(10043, timer.due_ms);
+    try t.expectEqual(try first.ticket.retry(), timer.ticket);
+    try t.expectEqual(0, (try answer(&th, first.ticket, "stale")).len);
+    try t.expectEqual(0, (try answer(&th, timer.ticket, "early")).len);
+    _ = try prompt(&th, null, "guidance");
+    try t.expectEqual(0, (try th.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = 10042 } })).len);
+    const wake: kernel.Input = .{ .wake = .{ .ticket = timer.ticket, .timestamp = 10043 } };
+    const next = (try th.step(wake))[2].effect.model;
+    try t.expectEqual(first.cutoff, next.cutoff);
+    try t.expectEqual(1, next.items.len);
+    try t.expectEqual(0, (try th.step(wake)).len);
+    const out = try send(&th, next.ticket, .{ .finished = .{
+        .content = &.{.{ .text = .{ .text = "reply" } }},
+        .usage = .{ .input = 5, .output = 1, .total = 6, .cost = .{ .source = .estimated, .total = 0.02 } },
+    } });
+    try t.expectEqual(next.ticket, out[0].event.retry_end);
+    const follow = out[out.len - 1].effect.model;
+    try t.expectEqualStrings("guidance", follow.items[2].user.content[0].text.text);
+    try t.expectEqual(11, th.usage.total.?);
+    try t.expectEqual(0.01, th.usage.provider_usd.?);
+    try t.expectEqual(0.02, th.usage.estimated_usd.?);
+}
+
+test "cancel stops a retry timer and a late wake cannot start another attempt" {
+    var th = try init(t.allocator);
+    defer th.deinit();
+    const ticket = (try prompt(&th, null, "hello"))[4].effect.model.ticket;
+    const timer = (try send(&th, ticket, .{ .finished = .{ .failure = .{ .kind = .network, .message = "lost" } } }))[2].effect.timer;
+    const out = try th.step(.{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 60 } });
+    try t.expectEqual(timer.ticket, out[1].effect.cancel);
+    try t.expectEqual(.cancelled, out[out.len - 1].event.turn_end.status);
+    try t.expectEqual(0, (try th.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } })).len);
+}

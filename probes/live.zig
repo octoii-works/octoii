@@ -1,0 +1,127 @@
+//! Paid, opt-in OpenRouter probe. No user files, shell or credentials in model input.
+const std = @import("std");
+const oct = @import("octoii");
+const base = "https://openrouter.ai/api/v1";
+const target = "deepseek/deepseek-v4.1-flash-1214";
+
+const Counter = struct {
+    bytes: usize = 0,
+    fn observe(ctx: *anyopaque, text: []const u8) !void {
+        const self: *Counter = @ptrCast(@alignCast(ctx));
+        self.bytes += text.len;
+    }
+};
+
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const a = init.arena.allocator();
+    const home = init.environ_map.get("HOME") orelse return error.MissingHome;
+    var dir = try std.Io.Dir.openDirAbsolute(io, home, .{});
+    defer dir.close(io);
+    const data = try dir.readFileAlloc(io, ".octoii/auth.json", a, .limited(256 * 1024));
+    const credentials = try oct.Credentials.fromJson(a, data, "openrouter");
+    try credentials.validate(base);
+    const cfg = try std.json.parseFromSliceLeaky(std.json.Value, a, try dir.readFileAlloc(io, ".octoii/config.json", a, .limited(256 * 1024)), .{});
+    if (cfg != .object) return error.InvalidConfig;
+    const model_name = cfg.object.get("model") orelse return error.MissingModel;
+    if (model_name != .string) return error.InvalidConfig;
+    const ref = try oct.ModelRef.parse(model_name.string);
+    if (!std.mem.eql(u8, ref.provider, "openrouter") or !std.mem.eql(u8, ref.id, target)) return error.UnexpectedModel;
+    const providers = cfg.object.get("providers") orelse return error.MissingProvider;
+    if (providers != .object) return error.InvalidConfig;
+    const selected = providers.object.get("openrouter") orelse return error.MissingProvider;
+    if (selected != .object) return error.InvalidConfig;
+    const endpoint = selected.object.get("baseUrl") orelse return error.MissingEndpoint;
+    if (endpoint != .string or !std.mem.eql(u8, endpoint.string, base)) return error.UnexpectedEndpoint;
+    const capacity = selected.object.get("contextWindow") orelse return error.MissingWindow;
+    if (capacity != .integer or capacity.integer <= 0) return error.InvalidConfig;
+    const window = std.math.cast(u32, capacity.integer) orelse return error.InvalidConfig;
+    const mode = init.environ_map.get("OCTOII_LIVE_CASE") orelse "responses";
+    const chat = std.mem.eql(u8, mode, "completions");
+    const snapshot = std.mem.eql(u8, mode, "snapshot");
+    if (!chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
+    var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
+    defer client.deinit();
+    var adapter: oct.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
+    if (chat) adapter.definition.protocol = .completions;
+    adapter.streaming = !snapshot;
+    var fs: oct.MemoryFS = .{ .gpa = init.gpa };
+    defer fs.deinit();
+    const env: oct.ExecutionEnv = .{ .fs = fs.interface("fixture"), .cwd = "/project" };
+    try env.fs.write.?(env.fs.context, io, "/project/example.txt", "colour=bleu\ncode=kestrel-921\n");
+    var th = try oct.Thread.init(init.gpa, .{ .model = ref, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = env, .id = oct.ThreadId.init(42, 1) });
+    defer th.deinit();
+    const provider = adapter.interface();
+    var count: Counter = .{};
+    var requests: usize = 0;
+    var reads: usize = 0;
+    var found = false;
+    var matched = false;
+    var wrote = false;
+    var observed_edit = false;
+    for ([_][]const u8{
+        if (chat) "Use glob to find *.txt files in the current directory. Use grep to locate the code= line in those files. Use write to create result.txt containing the exact code alone. Reply only with that code." else "Use read to open example.txt. Then use edit to change only bleu to blue. Use read again to verify. Reply with only the code from the file.",
+        "What was the code from the previous task? Answer with the exact code only, without calling tools.",
+    }, 0..) |task, turn| {
+        var outputs = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = task } }} } });
+        var finished = false;
+        for (0..20) |n| {
+            var next: ?oct.Input = null;
+            for (outputs) |item| switch (item) {
+                .effect => |effect| switch (effect) {
+                    .model => |req| {
+                        if (requests >= 10) return error.RequestLimit;
+                        requests += 1;
+                        const result = try provider.generate(a, req, .{ .context = &count, .text = Counter.observe });
+                        if (result.failure) |failure| {
+                            std.debug.print("attempt {d}: {s}, HTTP {?d}, {s}\n", .{ requests, @tagName(failure.kind), failure.status, failure.message });
+                        }
+                        std.debug.print("request {d}: {s}, total tokens {?d}\n", .{ requests, @tagName(result.status), if (result.usage) |u| u.total else null });
+                        next = .{ .model_event = .{ .ticket = req.ticket, .timestamp = 10 + n, .data = .{ .finished = result } } };
+                    },
+                    .tool => |call| {
+                        const result = try oct.executeTool(env, io, a, call, 10 + n);
+                        if (result.status == .completed) {
+                            if (std.mem.eql(u8, call.name, "read")) reads += 1;
+                            if (std.mem.eql(u8, call.name, "glob")) found = true;
+                            if (std.mem.eql(u8, call.name, "grep")) matched = true;
+                            if (std.mem.eql(u8, call.name, "write")) wrote = true;
+                            if (std.mem.eql(u8, call.name, "edit")) observed_edit = true;
+                        }
+                        std.debug.print("tool {s}: {s}\n", .{ call.name, @tagName(result.status) });
+                        next = .{ .tool_result = result };
+                    },
+                    .timer => |timer| {
+                        try io.sleep(.fromMilliseconds(@intCast(timer.due_ms - (9 + n))), .awake);
+                        next = .{ .wake = .{ .ticket = timer.ticket, .timestamp = timer.due_ms } };
+                    },
+                    else => return error.UnexpectedEffect,
+                },
+                .event => |event| if (event == .turn_end) {
+                    if (event.turn_end.status != .completed) return error.TurnFailed;
+                    const history = th.history();
+                    const content = history[history.len - 2].data.message.assistant.content;
+                    var match = false;
+                    for (content) |part| if (part == .text and std.mem.find(u8, part.text.text, "kestrel-921") != null) {
+                        match = true;
+                    };
+                    if (!match) return error.WrongAnswer;
+                    finished = true;
+                },
+            };
+            if (finished) break;
+            outputs = try th.step(next orelse return error.MissingAction);
+        }
+        if (!finished) return error.MissingTurnEnd;
+        if (turn == 0 and chat) {
+            if (!found or !matched or !wrote) return error.MissingTools;
+            const bytes = try env.fs.readAll(io, a, "/project/result.txt", 1024);
+            if (!std.mem.eql(u8, std.mem.trim(u8, bytes, " \r\n"), "kestrel-921")) return error.WrongWrite;
+        } else if (turn == 0) {
+            if (reads < 2 or !observed_edit) return error.MissingTools;
+            if (!std.mem.eql(u8, try env.fs.readAll(io, a, "/project/example.txt", 1024), "colour=blue\ncode=kestrel-921\n")) return error.WrongEdit;
+        }
+    }
+    if (!snapshot and count.bytes == 0) return error.MissingStream;
+    std.debug.print("PASS: {s}, two turns, verified changes, recall, {d} streamed bytes\n", .{ mode, count.bytes });
+}

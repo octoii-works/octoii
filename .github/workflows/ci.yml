@@ -23,9 +23,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/quickjs.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/quickjs.zig probes/live.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
+      - name: Compile the HTTP driver without making paid requests
+        run: zig build live-bin
       - run: zig build test -Doptimize=ReleaseSafe --summary all
       - name: Exercise QuickJS-ng on native and WASI
         run: zig build probe -Dquickjs-probe=true

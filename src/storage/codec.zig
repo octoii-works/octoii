@@ -76,6 +76,18 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.write(e.cutoff);
         try out.objectField("cancelling");
         try out.write(e.cancelling);
+        try out.objectField("source");
+        try out.write(e.source);
+        try out.objectField("retryAt");
+        try out.write(e.retry_at);
+        try out.objectField("retryPolicy");
+        try out.beginObject();
+        try wire.writeFields(&out, e.retry_policy);
+        try out.endObject();
+        try out.objectField("options");
+        try out.beginObject();
+        try wire.writeFields(&out, e.options);
+        try out.endObject();
         try out.objectField("binding");
         try out.write(e.binding);
         try out.objectField("tool");
@@ -197,14 +209,14 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         },
         .next_id = try number(v, "nextId"),
         .updated_at = try integer(u64, v, "updatedAt"),
-        .usage = try wire.read(model.Usage, arena, try field(v, "usage")),
+        .usage = try wire.read(model.UsageTotals, arena, try field(v, "usage")),
         .execution = null,
     };
     if (state.next_id == 0 or state.position.revision == 0 or state.position.segment == 0 or
         state.position.segment > max_rows or state.position.offset > max_segment) return error.Corrupt;
     const active = try field(v, "execution");
     if (active == .null) return state;
-    try object(active, 8);
+    try object(active, 12);
     const ticket = try field(active, "ticket");
     try object(ticket, 2);
     const pending = try field(active, "steering");
@@ -218,6 +230,10 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         .cutoff = try ids.EntryId.parse(try str(active, "cutoff")),
         .model = try model.ModelRef.parse(try str(active, "model")),
         .cancelling = cancelling.bool,
+        .source = try wire.read(?[]const u8, arena, try field(active, "source")),
+        .retry_at = try wire.read(?u64, arena, try field(active, "retryAt")),
+        .retry_policy = try wire.read(model.RetryPolicy, arena, try field(active, "retryPolicy")),
+        .options = try wire.read(model.ModelOptions, arena, try field(active, "options")),
         .binding = try wire.read(?[]const u8, arena, try field(active, "binding")),
         .tool = try wire.read(?@import("../tools.zig").Frame, arena, try field(active, "tool")),
         .steering = steering,

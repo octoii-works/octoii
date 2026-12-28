@@ -20,6 +20,16 @@ pub fn build(b: *std.Build) void {
         core.addImport("process_c", process.createModule());
         core.addCSourceFile(.{ .file = b.path("src/native/process.c") });
     }
+    if (target.result.os.tag != .wasi) {
+        const live = b.addExecutable(.{ .name = "octoii-live", .root_module = b.createModule(.{
+            .root_source_file = b.path("probes/live.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "octoii", .module = core }},
+        }) });
+        b.step("live-bin", "Build the opt-in DeepSeek integration probe").dependOn(&b.addInstallArtifact(live, .{}).step);
+        b.step("live-deepseek", "Run paid DeepSeek checks against an isolated fixture").dependOn(&b.addRunArtifact(live).step);
+    }
     const library = b.addLibrary(.{
         .name = "octoii",
         .linkage = .static,

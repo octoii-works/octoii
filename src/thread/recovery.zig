@@ -105,9 +105,13 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     if (!std.meta.eql(totals, state.usage)) return error.Corrupt;
     thread.usage = state.usage;
     if (state.execution) |ex| {
-        if (ex.turn != open or ex.cutoff != thread.entries.getLast().id or
-            ex.ticket.attempt == 0 or ex.ticket.attempt > 6 or @backingInt(ex.ticket.id) >= state.next_id or
+        var last = thread.entries.items.len;
+        while (last > 0 and thread.entries.items[last - 1].data == .usage) last -= 1;
+        if (last == 0 or ex.turn != open or ex.cutoff != thread.entries.items[last - 1].id or
+            ex.ticket.attempt == 0 or ex.ticket.attempt - 1 > ex.retry_policy.max_retries or @backingInt(ex.ticket.id) >= state.next_id or
             index.seen.contains(@fromBackingInt(@backingInt(ex.ticket.id)))) return error.Corrupt;
+        if (ex.retry_at != null and (ex.ticket.attempt < 2 or ex.tool != null)) return error.Corrupt;
+        if (!ex.cancelling and (if (ex.source) |source| thread.source == null or !std.mem.eql(u8, source, thread.source.?) else thread.source != null)) return error.BindingMismatch;
         const bound = if (ex.binding) |binding| thread.catalog.binding != null and std.mem.eql(u8, binding, thread.catalog.binding.?) else thread.catalog.binding == null;
         if (ex.tool) |tool| {
             if (paired >= declared or tool.ticket.attempt == 0 or tool.ticket.id != calls[paired].id or

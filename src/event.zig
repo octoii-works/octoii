@@ -19,6 +19,8 @@ pub const Event = union(enum) {
     tool_update: @import("tools.zig").Progress,
     tool_start: ids.Ticket,
     tool_end: struct { ticket: ids.Ticket, status: @import("tools.zig").ToolStatus },
+    retry_start: struct { ticket: ids.Ticket, due_ms: u64 },
+    retry_end: ids.Ticket,
     step_start: ids.Ticket,
     step_end: struct { ticket: ids.Ticket, status: storage.TurnStatus },
     message_start: struct { id: ids.EntryId, ticket: ids.Ticket, role: @import("std").meta.Tag(msg.Message) },

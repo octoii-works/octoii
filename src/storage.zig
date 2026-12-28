@@ -106,6 +106,10 @@ pub const Execution = struct {
     cutoff: ids.EntryId,
     model: model.ModelRef,
     steering: []const Entry = &.{},
+    retry_at: ?u64 = null,
+    retry_policy: model.RetryPolicy = .{},
+    options: model.ModelOptions = .{},
+    source: ?[]const u8 = null,
     cancelling: bool = false,
     binding: ?[]const u8 = null,
     tool: ?@import("tools.zig").Frame = null,
@@ -116,7 +120,7 @@ pub const State = struct {
     position: Position,
     next_id: u64,
     updated_at: u64,
-    usage: model.Usage,
+    usage: model.UsageTotals,
     execution: ?Execution,
 };
 

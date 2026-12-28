@@ -17,6 +17,7 @@ pub const Change = struct {
     steer: ?storage.Entry = null,
     steer_size: usize = 0,
     end: ?storage.TurnEnd = null,
+    retry_at: ?u64 = null,
     resuming: bool = false,
     notices: []const Event = &.{},
     cancel: ?ids.Ticket = null,
@@ -62,17 +63,12 @@ fn encodeBytes(arena: Allocator, base: storage.Position, state: storage.State, t
     return result;
 }
 
-pub fn accumulate(prior: model.Usage, entries: []const storage.Entry) !model.Usage {
+pub fn accumulate(prior: model.UsageTotals, entries: []const storage.Entry) !model.UsageTotals {
     var total = prior;
-    for (entries) |entry| {
-        const usage = switch (entry.data) {
-            .message => |m| if (m == .assistant) m.assistant.usage orelse continue else continue,
-            .usage => |attempt| attempt.usage,
-            .turn_end => continue,
-        };
-        inline for (.{ "input", "output", "cache_read", "cache_write", "reasoning", "total" }) |name| {
-            if (@field(usage, name)) |amount| @field(total, name) = try std.math.add(u64, @field(total, name) orelse 0, amount);
-        }
-    }
+    for (entries) |entry| switch (entry.data) {
+        .message => |m| if (m == .assistant) try total.add(m.assistant.usage),
+        .usage => |attempt| try total.add(attempt.usage),
+        .turn_end => {},
+    };
     return total;
 }

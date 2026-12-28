@@ -5,5 +5,6 @@ pub const Effect = union(enum) {
     tool: @import("tools.zig").Invocation,
     hook: @import("tools.zig").Hook,
     model: @import("model/stream.zig").Request,
+    timer: struct { ticket: @import("ids.zig").Ticket, due_ms: u64 },
     cancel: @import("ids.zig").Ticket,
 };

@@ -142,7 +142,9 @@ test "steering survives restart, stale attempts and abandoned complete lines" {
         const ticket = request.ticket;
         try t.expectEqual(queued, (try prompt(&th, "b", "extra"))[0].event.input_accepted.entry);
         try t.expectEqual(0, (try th.step(.{ .model_event = .{ .ticket = original, .timestamp = 0, .data = .{ .finished = .{} } } })).len);
-        const next = (try ack(&disk, &th, try answer(&th, ticket, "published")))[5].effect.model;
+        const continued = try ack(&disk, &th, try answer(&th, ticket, "published"));
+        try t.expectEqual(ticket, continued[0].event.retry_end);
+        const next = continued[continued.len - 1].effect.model;
         try t.expectEqual(queued, next.cutoff);
         try t.expectEqualStrings("extra", next.items[2].user.content[0].text.text);
         _ = try ack(&disk, &th, try answer(&th, next.ticket, "done"));
@@ -431,4 +433,56 @@ test "a definitive storage rejection cannot be acknowledged as the next prompt" 
     _ = try th.step(.{ .commit_failed = .{ .ticket = extra.ticket, .kind = .unpublished, .retry = false } });
     try t.expectEqual(turn, th.currentTurn().?);
     try t.expectEqual(0, th.steering.items.len);
+}
+
+test "a persisted retry restores its deadline and frozen options before the next dispatch" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var options = @import("../thread.zig").Options{
+        .id = id,
+        .model = .{ .provider = "demo", .id = "a" },
+        .durable = true,
+        .source = "provider-source-a",
+        .model_options = .{ .max_output_tokens = 1024 },
+        .retry_policy = .{ .max_retries = 2 },
+    };
+    var th = try Thread.init(t.allocator, options);
+    defer th.deinit();
+    const start = (try prompt(&th, "id", "hello"))[0].effect.commit;
+    const initial = try a.dupe(u8, start.history);
+    const first = (try th.step(.{ .committed = start.receipt() }))[4].effect.model;
+    const scheduled = try th.step(.{ .model_event = .{ .ticket = first.ticket, .timestamp = 100, .data = .{ .finished = .{
+        .failure = .{ .kind = .overloaded, .message = "busy" },
+        .status = .failed,
+        .usage = .{ .input = 1, .cost = .{ .source = .provider, .total = 0.01 } },
+    } } } });
+    try t.expectEqual(1, scheduled.len);
+    const wait = scheduled[0].effect.commit;
+    const snapshot: s.Snapshot = .{ .state = try a.dupe(u8, wait.state), .segments = &.{try std.mem.concat(a, u8, &.{ initial, wait.history })} };
+    const timer = (try th.step(.{ .committed = wait.receipt() }))[2].effect.timer;
+    options.model_options.max_output_tokens = 12;
+    options.retry_policy.max_retries = 0;
+    var fresh = try Thread.init(t.allocator, options);
+    defer fresh.deinit();
+    const request = (try fresh.restore(2000))[0].effect.load;
+    const restored = try fresh.step(.{ .loaded = .{ .ticket = request.ticket, .result = .{ .snapshot = snapshot } } });
+    try t.expectEqual(timer, restored[0].effect.timer);
+    const wake = (try fresh.step(.{ .wake = .{ .ticket = timer.ticket, .timestamp = 2100 } }))[0].effect.commit;
+    const retried = (try fresh.step(.{ .committed = wake.receipt() }))[2].effect.model;
+    try t.expectEqual(first.cutoff, retried.cutoff);
+    try t.expectEqual(1024, retried.options.max_output_tokens.?);
+    try t.expectEqual(2, fresh.active.?.policy.max_retries);
+    try t.expectEqual(0.01, fresh.usage.provider_usd.?);
+    const complete = try answer(&fresh, retried.ticket, "done");
+    _ = try fresh.step(.{ .committed = complete.receipt() });
+    const another = (try prompt(&fresh, null, "new"))[0].effect.commit;
+    const next = (try fresh.step(.{ .committed = another.receipt() }))[4].effect.model;
+    try t.expectEqual(12, next.options.max_output_tokens.?);
+    try t.expectEqual(0, fresh.active.?.policy.max_retries);
+    options.source = "provider-source-b";
+    var wrong = try Thread.init(t.allocator, options);
+    defer wrong.deinit();
+    const wrong_load = (try wrong.restore(99))[0].effect.load;
+    try t.expectError(error.BindingMismatch, wrong.step(.{ .loaded = .{ .ticket = wrong_load.ticket, .result = .{ .snapshot = snapshot } } }));
 }

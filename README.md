@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-This branch supports Phase 3 built-in tool calls in memory and with a durable Store. The host supplies timestamps, a thread identity, a model implementation and optional execution capabilities. HTTP providers, instruction discovery, Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+Phase 4 connects the Thread to native HTTP and host-provided models. Both memory and durable hosts can run built-in tools. Instruction discovery, Code Mode, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -33,6 +33,29 @@ In-memory commits track a logical JSONL position. They do not survive process ex
 
 Current in-memory limits are 1,024 content blocks per prompt, 1,024 bytes per request ID, 128 queued guidance messages totaling at most 4 MiB of encoded messages, and 128 output items per response. The message codec limits below also apply.
 
+## Models and HTTP
+
+The host can implement [Provider.generate](src/model/provider.zig) directly or use [HttpProvider](src/native/http.zig) with an explicit Zig HTTP client. Bind a list of ModelDefinition values to a provider, specify each model's context window and select the model with a ModelRef. A model's protocol overrides its provider default. The offline presets follow the documented endpoints for [OpenAI](https://developers.openai.com/api/docs/quickstart), [OpenRouter](https://openrouter.ai/docs/api/reference/responses/overview), [DeepSeek](https://api-docs.deepseek.com/) and [Anthropic](https://platform.claude.com/docs/en/api/overview). Presets contain no models or secrets.
+
+1. Pass the HTTP adapter's source fingerprint in ThreadOptions.source. The adapter verifies the fingerprint and the credential's exact HTTPS base URL before sending. Store credentials only in the host. Automatic redirects are disabled.
+2. For a model effect, call the provider once with the request and a per-attempt arena. Supply an optional text observer for transient display. Feed the returned ModelResponse back as one finished model event. Keep the response alive until step returns. An observer should never re-enter the Thread.
+3. Treat timer effects as absolute Unix millisecond deadlines. Send wake with the matching ticket at or after the deadline. The default policy retries transient failures up to five times with delays of 2, 4, 8, 16 and 32 seconds. Server minimum waits above 60 seconds stop the attempt. Restarting during backoff preserves the deadline, cutoff, attempt and options.
+4. Set image_input and provide an ImageResolver for multimodal input. The adapter checks the digest, MIME type and dimensions before encoding. Chat Completions tool results currently require text. Unsupported projections fail before the HTTP request.
+
+The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots, tool pairing, image validation and incomplete streams. Model usage separates ordinary input from cache reads and writes. Reported and estimated dollar totals remain separate. The current input estimate uses encoded text bytes plus image tiles. Automatic context compaction is scheduled for Phase 5.
+
+### Opt-in live check
+
+`zig build live-bin` compiles the [DeepSeek probe](probes/live.zig) without sending requests. The following commands incur provider charges. They require the configured OpenRouter endpoint, an endpoint-bound API key in the user credential file and the model selected by the probe. Each run uses only a synthetic memory filesystem, exposes no Shell and limits requests to ten.
+
+```sh
+zig build live-deepseek
+OCTOII_LIVE_CASE=completions zig build live-deepseek
+OCTOII_LIVE_CASE=snapshot zig build live-deepseek
+```
+
+The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. CI only compiles the probe.
+
 ## Execution environment
 
 Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an absolute target directory. Pass a FileSystem from MemoryFS.interface or NativeFS.interface. Reuse the same backing instance and stable file namespace ID across threads. The Thread copies descriptor strings. The host keeps the implementations, mutex and callbacks alive until all operations finish.
@@ -43,7 +66,7 @@ Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an 
 - Enable either hook independently using ThreadOptions.hooks. Answer a pre-call hook with hook_resolved and a post-call hook with transformed. Only the former can change arguments. The latter can change the delivered output while preserving status and usage. The current driver processes a batch in declaration order, including reads.
 - On recovery, an unconfirmed write, edit or shell call produces an interrupted result. A read, grep or glob can run again with a new attempt on the same target. An already recorded result waiting for transformation returns to the post-call hook. The [consumer tests](probes/kernel.zig) cover these boundaries, including a real Shell command and a reopened DiskStore.
 
-The current stage accepts up to 32 tool calls in one complete snapshot. Streaming text and reasoning remain supported separately. Automatic project instruction checks before writes are scheduled with instruction discovery in Phase 5.
+The current stage accepts up to 32 tool calls in one complete snapshot. The HTTP adapter assembles argument deltas before passing a completed snapshot to the Thread. Automatic project instruction checks before writes are scheduled with instruction discovery in Phase 5.
 
 ## Durable Thread
 
@@ -54,7 +77,7 @@ Set `ThreadOptions.durable = true` to drive the [Store protocol](src/storage.zig
 - When publication is uncertain, return `commit_failed` with the matching ticket and `kind = .unknown`. Dispatch the resulting verification load. The native store checks the exact state and appended history bytes. Stop on a conflict or lost writer lock. Only report `.unpublished` when the old state is certain and the writer has stopped. Use `retry = false` to reject a definitively unpublished prompt.
 - Recovery of an interrupted model request commits a new attempt before dispatch. The logical call ID stays fixed for up to five retries. A published cancellation only needs terminal cleanup. Restoring an idle Thread emits no old events. Retrying an accepted prompt with the same request ID returns the original receipt.
 
-The [native store](src/native/store.zig) appends whole commits to numbered JSONL segments with an 8 MiB target and atomically publishes `state.json`. Recovery reads the published prefix of all segments and ignores unpublished tails. The current implementation bounds recovery to 64 MiB of history and 100,000 entries, reserving space for completing the active turn. The system instructions and any active model binding must match on restore. This phase persists conversation records and image references only. Hosts still own the referenced image bytes. Compaction, nested script execution logs, pricing aggregation and Code Mode storage belong to later phases.
+The [native store](src/native/store.zig) appends whole commits to numbered JSONL segments with an 8 MiB target and atomically publishes `state.json`. Recovery reads the published prefix of all segments and ignores unpublished tails. The current implementation bounds recovery to 64 MiB of history and 100,000 entries, reserving space for completing the active turn. The system instructions and any active model binding must match on restore. This phase persists conversation records and image references only. Hosts still own the referenced image bytes. Compaction, nested script execution logs and Code Mode storage belong to later phases.
 
 ## Message ownership
 

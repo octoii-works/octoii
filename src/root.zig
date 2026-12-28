@@ -19,6 +19,7 @@ pub const ModelRef = @import("model.zig").ModelRef;
 pub const Usage = @import("model.zig").Usage;
 
 test {
+    _ = @import("model/tests.zig");
     _ = ids;
     _ = message;
     _ = thread;
@@ -79,3 +80,24 @@ pub const DirEntry = @import("env.zig").DirEntry;
 pub const PathStyle = @import("env.zig").PathStyle;
 pub const EnvEntry = @import("env/shell.zig").EnvEntry;
 pub const ShellProgress = @import("env/shell.zig").Progress;
+
+pub const Provider = @import("model/provider.zig").Provider;
+pub const ProviderDefinition = @import("model.zig").ProviderDefinition;
+pub const ModelDefinition = @import("model.zig").ModelDefinition;
+pub const ModelOptions = @import("model.zig").ModelOptions;
+pub const ModelError = @import("model.zig").ModelError;
+pub const RetryPolicy = @import("model.zig").RetryPolicy;
+pub const Protocol = @import("model.zig").Protocol;
+pub const Pricing = @import("model.zig").Pricing;
+pub const ModelResponse = @import("model/stream.zig").Finished;
+pub const TextObserver = @import("model/provider.zig").Observer;
+pub const HttpProvider = @import("native/http.zig").HttpProvider;
+pub const Credentials = @import("native/http.zig").Credentials;
+pub const SSEDecoder = @import("model/sse.zig").Decoder;
+pub const encodeRequest = @import("model/provider.zig").encode;
+pub const decodeResponse = @import("model/provider.zig").decode;
+
+pub const UsageTotals = @import("model.zig").UsageTotals;
+pub const ImageResolver = @import("model/images.zig").Resolver;
+pub const encodeRequestWithImages = @import("model/provider.zig").encodeWithImages;
+pub const provider_presets = @import("model.zig").presets;
