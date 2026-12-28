@@ -108,7 +108,7 @@ fn read(comptime T: type, arena: Allocator, value: Json) DecodeError!T {
     }
 }
 
-pub fn encode(gpa: Allocator, message: anytype) ![]u8 {
+pub fn encodedSize(message: anytype) !usize {
     // Measure before allocating. A host can construct a message with many
     // references to the same large slice, even when the input was tiny.
     var scratch: [512]u8 = undefined;
@@ -117,7 +117,11 @@ pub fn encode(gpa: Allocator, message: anytype) ![]u8 {
     try writeTagged(&measure, message, "role");
     if (count.fullCount() > max_bytes) return error.MessageTooLarge;
 
-    const bytes = try gpa.alloc(u8, @intCast(count.fullCount()));
+    return @intCast(count.fullCount());
+}
+
+pub fn encode(gpa: Allocator, message: anytype) ![]u8 {
+    const bytes = try gpa.alloc(u8, try encodedSize(message));
     errdefer gpa.free(bytes);
     var writer = std.Io.Writer.fixed(bytes);
     var out: json.Stringify = .{ .writer = &writer };
@@ -162,7 +166,7 @@ fn checkJson(value: Json, depth: usize, remaining: *usize) EncodeError!void {
     }
 }
 
-fn writeTagged(out: *json.Stringify, value: anytype, discriminator: []const u8) EncodeError!void {
+pub fn writeTagged(out: *json.Stringify, value: anytype, discriminator: []const u8) EncodeError!void {
     try out.beginObject();
     try out.objectField(discriminator);
     try out.write(@tagName(value));
@@ -172,7 +176,7 @@ fn writeTagged(out: *json.Stringify, value: anytype, discriminator: []const u8) 
     try out.endObject();
 }
 
-fn writeFields(out: *json.Stringify, value: anytype) EncodeError!void {
+pub fn writeFields(out: *json.Stringify, value: anytype) EncodeError!void {
     const info = @typeInfo(@TypeOf(value)).@"struct";
     inline for (info.field_names, info.field_types, info.field_attrs) |name, T, attrs| {
         const field = @field(value, name);
