@@ -22,10 +22,12 @@ test {
     _ = ids;
     _ = message;
     _ = thread;
+    _ = @import("storage.zig");
 }
 
 const thread = @import("thread.zig");
 pub const Thread = thread.Thread;
+pub const ThreadOptions = thread.Options;
 pub const ThreadStatus = thread.ThreadStatus;
 pub const Prompt = thread.Prompt;
 pub const Input = thread.Input;
@@ -39,3 +41,13 @@ pub const ModelRequest = @import("model/stream.zig").Request;
 pub const Entry = @import("storage.zig").Entry;
 pub const Position = @import("storage.zig").Position;
 pub const TurnStatus = @import("storage.zig").TurnStatus;
+
+pub const State = @import("storage.zig").State;
+pub const Commit = @import("storage.zig").Commit;
+pub const Load = @import("storage.zig").Load;
+pub const Loaded = @import("storage.zig").Loaded;
+pub const DiskStore = @import("native/store.zig").DiskStore;
+pub const Store = @import("storage.zig").Store;
+pub const CommitReceipt = @import("storage.zig").Receipt;
+pub const CommitFailure = @import("storage.zig").Failure;
+pub const Snapshot = @import("storage.zig").Snapshot;

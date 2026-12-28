@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-This branch implements Phase 1. A host can drive a multi-turn conversation in memory with fixed model responses or normalized text and reasoning streams. The host supplies timestamps, a thread identity and the model implementation. Persistent recovery, tool dispatch, HTTP providers, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+This branch implements the Phase 2 conversation path. A host can drive a multi-turn conversation in memory or with a durable Store with fixed model responses or normalized text and reasoning streams. The host supplies timestamps, a thread identity and the model implementation. Tool dispatch, HTTP providers, the CLI and the C ABI are scheduled for later phases. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -32,6 +32,17 @@ The [consumer test](probes/kernel.zig) shows a complete two-turn driver. Create 
 In-memory commits track a logical JSONL position. They do not survive process exit. The host owns the model operation and should stop it when disposing the Thread. The Thread owns its history until `deinit()`. A failed allocation leaves the input retryable.
 
 Current in-memory limits are 1,024 content blocks per prompt, 1,024 bytes per request ID, 128 queued guidance messages totaling at most 4 MiB of encoded messages, and 128 output items per response. The message codec limits below also apply.
+
+## Durable Thread
+
+Set `ThreadOptions.durable = true` to drive the [Store protocol](src/storage.zig). The [embedded example](probes/kernel.zig) supplies a test backend. For a native host, open `DiskStore.open(io, threads_dir, id)`, wrap it with `Store.init(&disk)`, and keep the disk object alive at a stable address until all storage calls finish. Close it with `disk.deinit()`. It holds an exclusive writer lock inside the thread's directory.
+
+- Start a fresh Thread with a prompt. For an existing ID, start with `thread.restore(now_ms)` and dispatch its load effect. Return `store.load(arena, request)` as `Input.loaded`. The arena can be released after the input is consumed.
+- On a commit effect, queue ordinary inputs. Return the receipt from `store.commit(arena, candidate)` as `Input.committed`. The Thread publishes dependent events and actions only after confirming the ticket, expected position and new position. A cancellation can produce a second commit.
+- When publication is uncertain, return `commit_failed` with the matching ticket and `kind = .unknown`. Dispatch the resulting verification load. The native store checks the exact state and appended history bytes. Stop on a conflict or lost writer lock. Only report `.unpublished` when the old state is certain and the writer has stopped. Use `retry = false` to reject a definitively unpublished prompt.
+- Recovery of an interrupted model request commits a new attempt before dispatch. The logical call ID stays fixed for up to five retries. A published cancellation only needs terminal cleanup. Restoring an idle Thread emits no old events. Retrying an accepted prompt with the same request ID returns the original receipt.
+
+The [native store](src/native/store.zig) appends whole commits to numbered JSONL segments with an 8 MiB target and atomically publishes `state.json`. Recovery reads the published prefix of all segments and ignores unpublished tails. The current implementation bounds recovery to 64 MiB of history and 100,000 entries, reserving space for completing the active turn. The system instructions and any active model binding must match on restore. This phase persists conversation records and image references only. Hosts still own the referenced image bytes. Compaction, tool execution logs, pricing aggregation and Code Mode storage belong to later phases.
 
 ## Message ownership
 

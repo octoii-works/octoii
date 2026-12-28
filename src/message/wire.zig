@@ -14,7 +14,11 @@ const max_tokens = 16384;
 // Check structural budgets before allocating a JSON tree. The scanner also
 // validates UTF-8 and escapes, without interpreting provider-specific fields.
 fn checkBounds(gpa: Allocator, bytes: []const u8) !void {
-    if (bytes.len > max_bytes) return error.MessageTooLarge;
+    return checkJsonBounds(gpa, bytes, max_bytes, max_tokens);
+}
+
+pub fn checkJsonBounds(gpa: Allocator, bytes: []const u8, byte_limit: usize, token_limit: usize) !void {
+    if (bytes.len > byte_limit) return error.MessageTooLarge;
     var scanner = json.Scanner.initCompleteInput(gpa, bytes);
     defer scanner.deinit();
     var count: usize = 0;
@@ -24,7 +28,7 @@ fn checkBounds(gpa: Allocator, bytes: []const u8) !void {
             .partial_string, .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4, .partial_number => continue,
             else => count += 1,
         }
-        if (scanner.stackHeight() > max_depth or count > max_tokens) return error.MessageTooLarge;
+        if (scanner.stackHeight() > max_depth or count > token_limit) return error.MessageTooLarge;
     }
 }
 
@@ -50,7 +54,7 @@ fn string(value: Json) DecodeError![]const u8 {
     return value.string;
 }
 
-fn tagged(comptime T: type, arena: Allocator, value: Json, discriminator: []const u8) DecodeError!T {
+pub fn tagged(comptime T: type, arena: Allocator, value: Json, discriminator: []const u8) DecodeError!T {
     if (value != .object) return error.InvalidMessage;
     const tag = try string(value.object.get(discriminator) orelse return error.MissingField);
     const info = @typeInfo(T).@"union";
@@ -78,7 +82,7 @@ fn fields(comptime T: type, arena: Allocator, value: Json, tag_count: usize) Dec
     return result;
 }
 
-fn read(comptime T: type, arena: Allocator, value: Json) DecodeError!T {
+pub fn read(comptime T: type, arena: Allocator, value: Json) DecodeError!T {
     if (T == Json or T == ?Json) return value;
     if (T == []const u8) return string(value);
     if (T == ModelRef) return ModelRef.parse(try string(value));

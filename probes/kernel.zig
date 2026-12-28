@@ -80,3 +80,76 @@ test "a host drives two turns with no filesystem or store" {
     }
     try std.testing.expectEqual(7, thread.history().len);
 }
+
+// A single-threaded host for the public storage protocol, including WASI.
+const FixtureStore = struct {
+    state: []const u8 = "",
+    segment: []const u8 = "",
+    position: ?octoii.Position = null,
+    owner: std.mem.Allocator,
+
+    pub fn commit(self: *@This(), _: std.mem.Allocator, candidate: octoii.Commit) !octoii.CommitReceipt {
+        if (!std.meta.eql(candidate.expected, self.position) or candidate.position.segment != 1) return error.Conflict;
+        const next = try self.owner.dupe(u8, candidate.state);
+        self.segment = try std.mem.concat(self.owner, u8, &.{ self.segment, candidate.history });
+        self.state = next;
+        self.position = candidate.position;
+        return candidate.receipt();
+    }
+
+    pub fn load(self: *@This(), arena: std.mem.Allocator, request: octoii.Load) !octoii.Loaded {
+        if (request.verify) |c| {
+            if (!std.mem.eql(u8, self.state, c.state) or !std.mem.eql(u8, self.segment[@intCast(c.start())..], c.history)) return error.Conflict;
+            return .{ .ticket = request.ticket, .result = .{ .verified = c.receipt() } };
+        }
+        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{
+            .state = self.state,
+            .segments = try arena.dupe([]const u8, &.{self.segment}),
+        } } };
+    }
+};
+
+test "embedded Store verifies a lost terminal receipt and restores without replaying events" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: FixtureStore = .{ .owner = a };
+    const store = octoii.Store.init(&fixture);
+    const options: octoii.ThreadOptions = .{
+        .id = octoii.ThreadId.init(55, 12),
+        .model = try octoii.ModelRef.parse("example/model"),
+        .durable = true,
+    };
+    const input: octoii.Input = .{ .prompt = .{
+        .timestamp = 10,
+        .request_id = "persistent-id",
+        .content = &.{.{ .text = .{ .text = "hello" } }},
+    } };
+    var receipt: octoii.Receipt = undefined;
+    {
+        var th = try octoii.Thread.init(t.allocator, options);
+        defer th.deinit();
+        const start = (try th.step(input))[0].effect.commit;
+        const result = try th.step(.{ .committed = try store.commit(a, start) });
+        receipt = result[1].event.input_accepted;
+        const last = (try th.step(.{ .model_event = .{
+            .ticket = result[4].effect.model.ticket,
+            .timestamp = 11,
+            .data = .{ .finished = .{ .content = &.{.{ .text = .{ .text = "ok" } }} } },
+        } }))[0].effect.commit;
+        _ = try store.commit(a, last);
+        const verify = (try th.step(.{ .commit_failed = .{ .ticket = last.ticket, .kind = .unknown } }))[0].effect.load;
+        const confirmed = try th.step(.{ .loaded = try store.load(a, verify) });
+        try t.expectEqual(.completed, confirmed[4].event.turn_end.status);
+    }
+    var th = try octoii.Thread.init(t.allocator, options);
+    defer th.deinit();
+    const request = (try th.restore(30))[0].effect.load;
+    try t.expectEqual(0, (try th.step(.{ .loaded = try store.load(a, request) })).len);
+    _ = arena.reset(.free_all);
+    const duplicate = try th.step(input);
+    try t.expectEqual(1, duplicate.len);
+    try t.expectEqual(receipt, duplicate[0].event.input_accepted);
+    try t.expectEqualStrings("ok", th.history()[2].data.message.assistant.content[0].text.text);
+}

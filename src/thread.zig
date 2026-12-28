@@ -5,6 +5,7 @@ const ids = @import("ids.zig");
 const msg = @import("message.zig");
 const model = @import("model.zig");
 const stream = @import("model/stream.zig");
+const changes = @import("thread/commit.zig");
 const storage = @import("storage.zig");
 const event = @import("event.zig");
 const Effect = @import("effect.zig").Effect;
@@ -22,12 +23,16 @@ pub const Options = struct {
     id: ids.ThreadId,
     model: model.ModelRef,
     instructions: []const u8 = default_system,
+    durable: bool = false,
 };
 
 const input_data = @import("thread/prompt.zig");
 pub const Prompt = input_data.Prompt;
 
 pub const Input = union(enum) {
+    loaded: storage.Loaded,
+    committed: storage.Receipt,
+    commit_failed: storage.Failure,
     prompt: Prompt,
     model_event: stream.ModelEvent,
     cancel: struct { turn: ids.EntryId, timestamp: u64 },
@@ -47,6 +52,11 @@ pub const Thread = struct {
     id: ids.ThreadId,
     model: model.ModelRef,
     instructions: []const u8,
+    durable: bool,
+    pending: ?changes.Pending = null,
+    loading: ?u64 = null,
+    usage: model.Usage = .{},
+    history_bytes: usize = 0,
     sequence: ids.IdSequence = .{},
     position: storage.Position = .{},
     active: ?Active = null,
@@ -71,6 +81,7 @@ pub const Thread = struct {
         const a = arena.allocator();
         var self: Thread = .{
             .gpa = gpa,
+            .durable = options.durable,
             .id = options.id,
             .model = .{ .provider = try a.dupe(u8, m.provider), .id = try a.dupe(u8, m.id) },
             .instructions = try a.dupe(u8, options.instructions),
@@ -80,6 +91,7 @@ pub const Thread = struct {
     }
 
     pub fn deinit(self: *Thread) void {
+        if (self.pending) |*pending| pending.deinit();
         if (self.active) |*active| active.response.deinit(self.gpa);
         for (self.owners.items) |*owner| owner.deinit();
         self.owners.deinit(self.gpa);
@@ -90,6 +102,7 @@ pub const Thread = struct {
     }
 
     pub fn status(self: *const Thread) ThreadStatus {
+        if (self.pending != null or self.loading != null) return .waiting;
         return if (self.active != null) .running else .idle;
     }
 
@@ -101,8 +114,56 @@ pub const Thread = struct {
         return self.entries.items;
     }
 
+    /// Begin a restore on a fresh durable instance. The driver must hold the
+    /// writer lease before reading state or processing any returned action.
+    pub fn restore(self: *Thread, timestamp: u64) ![]const Output {
+        if (!self.durable or self.position.revision != 0 or self.loading != null or self.pending != null) return error.Busy;
+        self.loading = timestamp;
+        self.outputs[0] = .{ .effect = .{ .load = .{ .id = self.id, .ticket = restore_ticket } } };
+        return self.outputs[0..1];
+    }
+
+    const restore_ticket: Ticket = .{ .id = @fromBackingInt(1) };
+
+    fn restoreInput(self: *Thread, input: Input) ![]const Output {
+        const timestamp = self.loading.?;
+        if (input != .loaded) return error.Busy;
+        const loaded = input.loaded;
+        if (!std.meta.eql(loaded.ticket, restore_ticket) or loaded.result != .snapshot) return &.{};
+        var fresh = try Thread.init(self.gpa, .{
+            .id = self.id,
+            .model = self.model,
+            .instructions = self.instructions,
+            .durable = true,
+        });
+        errdefer fresh.deinit();
+        const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
+        if (active) |ex| {
+            fresh.active = .{ .turn = ex.turn, .ticket = ex.ticket };
+            fresh.loading = timestamp;
+            if (ex.cancelling or ex.ticket.attempt >= 6) {
+                _ = try fresh.finish(timestamp, if (ex.cancelling) .cancelled else .failed, null, null);
+            } else {
+                var arena = Arena.init(self.gpa);
+                errdefer arena.deinit();
+                _ = try fresh.submit(&arena, fresh.sequence, .{
+                    .timestamp = timestamp,
+                    .next = try ex.ticket.retry(),
+                    .resuming = true,
+                });
+            }
+            fresh.loading = null;
+        }
+        self.deinit();
+        self.* = fresh;
+        return self.outputs[0..@intFromBool(active != null)];
+    }
+
     pub fn step(self: *Thread, input: Input) ![]const Output {
+        if (self.pending != null) return self.storageInput(input);
+        if (self.loading != null) return self.restoreInput(input);
         switch (input) {
+            .loaded, .committed, .commit_failed => return &.{},
             .prompt => |p| return self.prompt(p),
             .cancel => |target| {
                 const active = self.active orelse return &.{};
@@ -162,6 +223,10 @@ pub const Thread = struct {
             if (self.duplicate(p, key)) |output| return output;
         }
         if (self.steering.items.len >= max_steering) return self.reject(large);
+        // Until compaction can load bounded windows, reserve enough space to
+        // settle an accepted turn even with all queued guidance and a reply.
+        if (self.durable and (self.history_bytes > storage.codec.max_history - storage.codec.max_segment or
+            self.entries.items.len > storage.codec.max_rows - max_steering - 4)) return self.reject(large);
 
         var arena = Arena.init(self.gpa);
         errdefer arena.deinit();
@@ -187,18 +252,14 @@ pub const Thread = struct {
             arena.deinit();
             return self.reject(if (err == error.MessageTooLarge) large else invalid);
         };
-        const accepted: Output = .{ .event = .{ .input_accepted = .{ .entry = id, .turn = turn } } };
+
         if (self.active != null) {
             if (size > max_steering_bytes - self.steering_bytes) {
                 arena.deinit();
                 return self.reject(large);
             }
             try self.steering.ensureUnusedCapacity(self.gpa, 1);
-            try self.publish(&arena, self.position, seq, &.{}, &.{});
-            self.steering.appendAssumeCapacity(user);
-            self.steering_bytes += size;
-            self.outputs[1] = accepted;
-            return self.outputs[0..2];
+            return self.submit(&arena, seq, .{ .timestamp = p.timestamp, .steer = user, .steer_size = size });
         }
 
         var entries: [2]Entry = undefined;
@@ -211,26 +272,202 @@ pub const Thread = struct {
             .data = .{ .message = .{ .system = .{ .content = self.instructions } } },
         };
         const ticket: Ticket = .{ .id = try seq.take(ids.CallId) };
-        try self.publish(&arena, self.position, seq, entries[0..if (first) @as(usize, 2) else 1], &.{user.data.message});
-        self.outputs[1] = accepted;
-        self.outputs[2] = .{ .event = .{ .turn_start = turn } };
-        return self.request(turn, ticket, 3);
+        return self.submit(&arena, seq, .{
+            .timestamp = p.timestamp,
+            .entries = entries[0..if (first) @as(usize, 2) else 1],
+            .items = &.{user.data.message},
+            .next = ticket,
+        });
     }
 
-    /// All fallible work precedes publication. Moving an arena transfers its
-    /// buffers without retaining the allocator handle of a stack variable.
-    fn publish(self: *Thread, arena: *Arena, base: storage.Position, seq: ids.IdSequence, entries: []const Entry, items: []const msg.Message) !void {
-        const next = try base.advance(entries);
-        try self.entries.ensureUnusedCapacity(self.gpa, entries.len);
-        try self.context.ensureUnusedCapacity(self.gpa, items.len);
+    /// Prepare capacity and candidate bytes before exposing any dependent event.
+    fn submit(self: *Thread, owner: *Arena, sequence: ids.IdSequence, change: changes.Change) ![]const Output {
+        try self.entries.ensureUnusedCapacity(self.gpa, change.entries.len);
+        try self.context.ensureUnusedCapacity(self.gpa, change.items.len);
         try self.owners.ensureUnusedCapacity(self.gpa, 1);
-        self.owners.appendAssumeCapacity(arena.*);
+        var seq = sequence;
+        var base = self.position;
+        var scratch = Arena.init(self.gpa);
+        defer if (!self.durable) scratch.deinit();
+        errdefer if (self.durable) scratch.deinit();
+        const a = scratch.allocator();
+        var intent: ?storage.Commit = null;
+        if (change.cancel != null) {
+            base = try base.advance(&.{});
+            if (self.durable) {
+                const ticket = Ticket{ .id = try seq.take(ids.CallId) };
+                var execution = self.activeSnapshot();
+                execution.cancelling = true;
+                intent = try changes.encode(a, self.position, .{
+                    .id = self.id,
+                    .position = base,
+                    .next_id = seq.next,
+                    .updated_at = change.timestamp,
+                    .usage = self.usage,
+                    .execution = execution,
+                }, ticket, &.{});
+            }
+        }
+        var state: storage.State = .{
+            .id = self.id,
+            .position = try base.advance(change.entries),
+            .updated_at = change.timestamp,
+            .next_id = seq.next,
+            .usage = try changes.accumulate(self.usage, change.entries),
+            .execution = null,
+        };
+        if (!self.durable) {
+            const start = self.apply(owner.*, state, change);
+            if (change.cancel) |ticket| {
+                std.mem.copyBackwards(Output, self.outputs[2..][0..start.len], start);
+                self.outputs[0] = .{ .event = .{ .committed = .{ .position = base, .entries = &.{} } } };
+                self.outputs[1] = .{ .effect = .{ .cancel = ticket } };
+                return self.outputs[0 .. start.len + 2];
+            }
+            return start;
+        }
+
+        const store_ticket: Ticket = .{ .id = try seq.take(ids.CallId) };
+        state.next_id = seq.next;
+        if (change.steer) |user| {
+            var execution = self.activeSnapshot();
+            const pending = try a.alloc(Entry, self.steering.items.len + 1);
+            @memcpy(pending[0..self.steering.items.len], self.steering.items);
+            pending[pending.len - 1] = user;
+            execution.steering = pending;
+            state.execution = execution;
+        } else if (change.next) |ticket| {
+            const last = if (change.resuming) self.entries.getLast() else change.entries[change.entries.len - 1];
+            state.execution = .{
+                .ticket = ticket,
+                .turn = self.currentTurn() orelse change.entries[0].id,
+                .cutoff = last.id,
+                .model = self.model,
+                .steering = if (change.resuming) self.steering.items else &.{},
+            };
+        }
+
+        var saved = change;
+        saved.entries = try a.dupe(Entry, change.entries);
+        saved.items = try a.dupe(msg.Message, change.items);
+        saved.notices = try a.dupe(event.Event, change.notices);
+        const candidate = try changes.encode(a, base, state, store_ticket, change.entries);
+        if (candidate.history.len > storage.codec.max_history - self.history_bytes or
+            change.entries.len > storage.codec.max_rows - self.entries.items.len) return error.HistoryLimit;
+        self.pending = .{ .payload = owner.*, .scratch = scratch, .change = saved, .state = state, .commit = candidate, .intent = intent };
+        return self.sendCommit();
+    }
+
+    fn activeSnapshot(self: *const Thread) storage.Execution {
+        const active = self.active.?;
+        return .{ .ticket = active.ticket, .turn = active.turn, .model = self.model, .cutoff = self.entries.getLast().id, .steering = self.steering.items };
+    }
+
+    fn retryCommit(self: *Thread) ![]const Output {
+        const pending = &self.pending.?;
+        const c = if (pending.intent) |*intent| intent else &pending.commit;
+        c.ticket = try c.ticket.retry();
+        pending.verifying = false;
+        return self.sendCommit();
+    }
+
+    fn sendCommit(self: *Thread) []const Output {
+        self.outputs[0] = .{ .effect = .{ .commit = self.pending.?.current() } };
+        return self.outputs[0..1];
+    }
+
+    fn confirm(self: *Thread, receipt: storage.Receipt) []const Output {
+        const pending = &self.pending.?;
+        const candidate = pending.current();
+        if (!std.meta.eql(candidate.receipt(), receipt)) return &.{};
+        pending.verifying = false;
+        if (pending.intent != null) {
+            self.position = candidate.position;
+            pending.intent = null;
+            self.outputs[0] = .{ .event = .{ .committed = .{ .position = candidate.position, .entries = &.{} } } };
+            self.outputs[1] = .{ .effect = .{ .cancel = pending.change.cancel.? } };
+            self.outputs[2] = .{ .effect = .{ .commit = pending.commit } };
+            return self.outputs[0..3];
+        }
+        const result = self.apply(pending.payload, pending.state, pending.change);
+        pending.scratch.deinit();
+        self.pending = null;
+        return result;
+    }
+
+    fn storageInput(self: *Thread, input: Input) ![]const Output {
+        const pending = &self.pending.?;
+        const candidate = pending.current();
+        switch (input) {
+            .committed => |receipt| return if (pending.verifying) &.{} else self.confirm(receipt),
+            .commit_failed => |failure| {
+                if (pending.verifying or !std.meta.eql(failure.ticket, candidate.ticket)) return &.{};
+                if (failure.kind == .unpublished) {
+                    if (failure.retry) return self.retryCommit();
+                    if (self.active != null and pending.change.steer == null) return error.StorageUnavailable;
+                    // A delayed acknowledgement must never match a new prompt.
+                    self.sequence.next = pending.state.next_id;
+                    pending.deinit();
+                    self.pending = null;
+                    return self.reject(.{ .kind = .storage, .message = "Prompt was not published." });
+                }
+                pending.verifying = true;
+                self.outputs[0] = .{ .effect = .{ .load = .{ .ticket = candidate.ticket, .id = self.id, .verify = candidate } } };
+                return self.outputs[0..1];
+            },
+            .loaded => |loaded| {
+                if (!pending.verifying or !std.meta.eql(loaded.ticket, candidate.ticket)) return &.{};
+                switch (loaded.result) {
+                    .verified => |receipt| return self.confirm(receipt),
+                    .unpublished => return self.retryCommit(),
+                    .snapshot => return &.{},
+                }
+            },
+            else => return error.Busy,
+        }
+    }
+
+    fn apply(self: *Thread, payload: Arena, state: storage.State, change: changes.Change) []const Output {
+        self.owners.appendAssumeCapacity(payload);
         const start = self.entries.items.len;
-        self.entries.appendSliceAssumeCapacity(entries);
-        self.context.appendSliceAssumeCapacity(items);
-        self.sequence = seq;
-        self.position = next;
-        self.outputs[0] = .{ .event = .{ .committed = .{ .position = next, .entries = self.entries.items[start..] } } };
+        self.entries.appendSliceAssumeCapacity(change.entries);
+        self.context.appendSliceAssumeCapacity(change.items);
+        self.sequence.next = state.next_id;
+        self.usage = state.usage;
+        if (self.durable) {
+            const prior = if (self.position.segment == state.position.segment) self.position.offset else 0;
+            self.history_bytes += @intCast(state.position.offset - prior);
+        }
+        self.position = state.position;
+        var i: usize = 0;
+        for (change.notices) |notice| {
+            self.outputs[i] = .{ .event = notice };
+            i += 1;
+        }
+        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = self.entries.items[start..] } } };
+        i += 1;
+        if (change.steer) |user| {
+            self.steering.appendAssumeCapacity(user);
+            self.steering_bytes += change.steer_size;
+            self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = user.id, .turn = user.turn.? } } };
+            return self.outputs[0 .. i + 1];
+        }
+        const turn = self.currentTurn() orelse change.entries[0].id;
+        if (self.active) |*active| {
+            active.response.deinit(self.gpa);
+            self.active = null;
+            if (!change.resuming) {
+                self.steering.clearRetainingCapacity();
+                self.steering_bytes = 0;
+            }
+        } else {
+            self.outputs[i] = .{ .event = .{ .input_accepted = .{ .entry = turn, .turn = turn } } };
+            self.outputs[i + 1] = .{ .event = .{ .turn_start = turn } };
+            i += 2;
+        }
+        if (change.next) |ticket| return self.request(turn, ticket, i);
+        self.outputs[i] = .{ .event = .{ .turn_end = change.end.? } };
+        return self.outputs[0 .. i + 1];
     }
 
     fn request(self: *Thread, turn: ids.EntryId, ticket: Ticket, index: usize) []const Output {
@@ -283,8 +520,8 @@ pub const Thread = struct {
         defer rows.deinit(self.gpa);
         var items: std.ArrayList(msg.Message) = .empty;
         defer items.deinit(self.gpa);
-        var notifications: [3]Output = undefined;
-        var before = std.ArrayList(Output).initBuffer(&notifications);
+        var notifications: [3]event.Event = undefined;
+        var before = std.ArrayList(event.Event).initBuffer(&notifications);
 
         if (status_ == .completed) {
             const content = try active.response.finish(a, response.?.content);
@@ -296,12 +533,12 @@ pub const Thread = struct {
                 .usage = usage,
             } };
             _ = try wire.encodedSize(assistant);
-            if (active.assistant == null) before.appendAssumeCapacity(.{ .event = .{ .message_start = .{
+            if (active.assistant == null) before.appendAssumeCapacity(.{ .message_start = .{
                 .id = id,
                 .ticket = active.ticket,
                 .role = .assistant,
-            } } });
-            before.appendAssumeCapacity(.{ .event = .{ .message_end = .{ .id = id, .ticket = active.ticket, .message = assistant } } });
+            } });
+            before.appendAssumeCapacity(.{ .message_end = .{ .id = id, .ticket = active.ticket, .message = assistant } });
             try rows.append(self.gpa, .{ .id = id, .turn = active.turn, .timestamp = timestamp, .data = .{ .message = assistant } });
             try items.append(self.gpa, assistant);
         } else if (usage) |u| {
@@ -313,7 +550,7 @@ pub const Thread = struct {
             });
         }
 
-        before.appendAssumeCapacity(.{ .event = .{ .step_end = .{ .ticket = active.ticket, .status = status_ } } });
+        before.appendAssumeCapacity(.{ .step_end = .{ .ticket = active.ticket, .status = status_ } });
         try rows.appendSlice(self.gpa, pending);
         var end: storage.TurnEnd = .{ .turn = active.turn, .status = status_ };
         var next_ticket: ?Ticket = null;
@@ -328,28 +565,15 @@ pub const Thread = struct {
             }
             try rows.append(self.gpa, .{ .id = try seq.take(ids.EntryId), .turn = active.turn, .timestamp = timestamp, .data = .{ .turn_end = end } });
         }
-        const ticket = active.ticket;
-        const intent = if (status_ == .cancelled) try self.position.advance(&.{}) else null;
-        try self.publish(&arena, intent orelse self.position, seq, rows.items, items.items);
-        active.response.deinit(self.gpa);
-        self.active = null;
-        self.steering.clearRetainingCapacity();
-        self.steering_bytes = 0;
-
-        const committed = self.outputs[0];
-        var i: usize = 0;
-        if (intent) |pos| {
-            self.outputs[0] = .{ .event = .{ .committed = .{ .position = pos, .entries = &.{} } } };
-            self.outputs[1] = .{ .effect = .{ .cancel = ticket } };
-            i = 2;
-        }
-        @memcpy(self.outputs[i..][0..before.items.len], before.items);
-        i += before.items.len;
-        self.outputs[i] = committed;
-        i += 1;
-        if (next_ticket) |next| return self.request(end.turn, next, i);
-        self.outputs[i] = .{ .event = .{ .turn_end = end } };
-        return self.outputs[0 .. i + 1];
+        return self.submit(&arena, seq, .{
+            .timestamp = timestamp,
+            .entries = rows.items,
+            .items = items.items,
+            .notices = before.items,
+            .next = next_ticket,
+            .end = if (more) null else end,
+            .cancel = if (status_ == .cancelled and self.loading == null) active.ticket else null,
+        });
     }
 };
 
