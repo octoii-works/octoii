@@ -1,5 +1,14 @@
 # Octoii 验收审计
 
+## 第六轮跨进程 OAuth 与浏览器复验
+
+[第五轮 CI](https://github.com/octoii-works/octoii/actions/runs/52496815688) 已通过 Windows 嵌入验收，Ubuntu 上此前触发 BADF 的原生测试及 ReleaseSafe 构建也已通过。以下是 `afffa315` 之后新增的本地验收。
+
+- [OAuth 进程探针](../probes/oauth.zig)使用公开的 CredentialStore 和 HTTPS 传输。[本地签发服务](../probes/oauth.py)为 Provider 与 MCP 分别验证发现、授权码交换和 PKCE，MCP 另核对匿名探测及 resource。授权回调参数由测试服务返回，不打开第三方登录页面。测试 CA 仅加入探针的 HTTP 客户端，凭据和证书均放在临时目录。
+- 每种目标分别验证三个独立进程并发访问过期凭据，服务只收到一次刷新。刷新期间锁保持到场景允许服务回复。其他账户写入不会丢失，退出登录后重读仍无凭据。503 保留原文件，invalid_grant 清除失效的刷新凭据，等待进程不再次提交。覆盖按需刷新。后台刷新默认关闭，定时唤醒由原有单元测试覆盖。
+- [Chrome 宿主](../probes/browser.html)在 macOS arm64 上加载 ABI 3、Wire 2、Storage 1 的 WASI 模块。[驱动](../probes/embed.mjs)先对比 Zig、C 与 Node WASI 的 13 条执行轨迹，再由独立的浏览器实例按 C 消费程序记录的输入驱动内核。424 帧均匹配，包含 23 个 Wasm 实例和 8 次跨实例恢复。内存增长后重新读取 60,000 字节附件，单实例线性内存峰值为 6,684,672 字节。该值不包括浏览器或 JS 堆。模型、文件工具及持久存储使用固定输入，未连接真实 Provider 或 IndexedDB。
+- [CI 配置](../.github/workflows/ci.yml)在 Linux 和 macOS 运行跨进程验收，Linux 另运行无头 Chrome。两个系统独立报告失败。复现步骤见 [README](../README.md#build-and-verify) 和[浏览器宿主说明](EMBEDDING.md#browser-host)。
+
 ## 第五轮离线绑定与重连复验
 
 本轮在 `b0888d5d` 之后验证以下行为。原始矩阵保留审计时的结论。

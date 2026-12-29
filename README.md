@@ -22,6 +22,10 @@ node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/octoii-c-probe
 
 The [public consumer test](probes/kernel.zig) imports `octoii` through the build module. The core tests include [image handling](src/env/image.zig) and [pattern matching](src/tools/pattern.zig). The [QuickJS-ng probe](probes/quickjs.zig) checks fixed scripts on native and WASI. Other probes that depend on the previous runtime remain as migration fixtures.
 
+For [browser parity](docs/EMBEDDING.md#browser-host), run `python3 probes/browser.py` after both embed builds. The fixture starts Chrome in a temporary profile and compares the WASI output with native C.
+
+To exercise OAuth on macOS or Linux, run `zig build oauth-bin` and `python3 probes/oauth.py`. The probe uses Python 3, the OpenSSL command line, a loopback HTTPS issuer and a temporary credential directory. It tests Provider and MCP discovery, PKCE, concurrent refresh, logout and revoked grants. The issuer simulates the authorization redirect. The probe does not open a real login page or change system trust.
+
 ## Native CLI
 
 Build on macOS or Linux with `zig build -Doptimize=ReleaseSafe`. The executable is `zig-out/bin/octoii`. For development, `zig build run -- --help` forwards arguments to the same entry point.

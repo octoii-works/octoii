@@ -22,6 +22,7 @@ jobs:
 
   verify:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
@@ -33,7 +34,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - name: Compare native Zig, independent C and WASI hosts
@@ -43,6 +44,13 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
           node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
       - run: python3 probes/acceptance.py zig-out/bin/c-host
+      - name: Compare browser WebAssembly with the native C host
+        if: runner.os == 'Linux'
+        run: python3 probes/browser.py
+      - name: Exercise concurrent OAuth clients against a local HTTPS issuer
+        run: |
+          zig build oauth-bin
+          python3 probes/oauth.py
       - name: Check native CLI, recovery and MCP against offline fixtures
         run: python3 probes/cli.py
       - name: Compare installed schemas with offline CLI validation

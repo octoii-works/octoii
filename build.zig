@@ -26,6 +26,13 @@ pub fn build(b: *std.Build) void {
     const tests = b.step("test", "Run kernel and portable component tests");
     if (target.result.os.tag != .wasi) {
         if (target.result.os.tag == .linux or target.result.os.tag == .macos) {
+            const oauth = b.addExecutable(.{ .name = "octoii-oauth-probe", .root_module = b.createModule(.{
+                .root_source_file = b.path("probes/oauth.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "octoii", .module = core }},
+            }) });
+            b.step("oauth-bin", "Build the local OAuth process probe").dependOn(&b.addInstallArtifact(oauth, .{}).step);
             const cli = b.addExecutable(.{ .name = "octoii", .root_module = b.createModule(.{
                 .root_source_file = b.path("src/main.zig"),
                 .target = target,

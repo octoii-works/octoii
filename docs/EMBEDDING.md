@@ -15,6 +15,12 @@ node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out
 
 The native build also installs a Zig-linked C consumer named `octoii-c-probe`. The separate compiler command checks that an ordinary C project can link the installed archive. The Wasm target uses WASI Preview 1 reactor initialization. No preopened directories, credentials, model service or JSPI are needed for the fixture.
 
+## Browser host
+
+After the two embed builds, run `python3 probes/browser.py` with Chrome or Chromium installed. Optionally pass a browser executable path. The [launcher](../probes/browser.py) records the C consumer's exact requests and responses during the Node parity run, then serves the trace and reactor only on loopback. It uses a fresh headless profile and removes it at exit.
+
+The [browser fixture](../probes/browser.html) instantiates the same WASI reactor with fixed clocks and no filesystem or network imports. Each handle closure discards the entire Wasm instance. Restoring a Thread uses only the recorded snapshot and inputs. The fixture compares every output with the C consumer and reads a binary attachment again after growing linear memory. Peak linear bytes refer to one instance, excluding browser and JavaScript memory. The trace supplies simulated tools and storage. It does not exercise IndexedDB, browser permissions or a live provider.
+
 ## First turn
 
 Check `octoii_abi_version()` against `OCTOII_ABI` (3) before creating a handle. Call `octoii_create` with that version, the bytes and length of a UTF-8 JSON document and an output pointer. Every input and response identifies both the JSON wire version (2) and storage format (1). A failed creation clears the output pointer.

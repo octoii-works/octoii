@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { WASI } from "node:wasi";
 
@@ -13,7 +13,7 @@ const encode = value => JSON.stringify({ ...versions, ...value });
 const text = text => ({ type: "text", text });
 const prompt = { type: "prompt", requestId: "one", timestamp: 1, content: [text("Fix the spelling in config and verify it.")] };
 
-function subprocess(path, native) {
+function subprocess(path, native, recording) {
   const child = spawn(path, [], { stdio: ["pipe", "pipe", "inherit"] });
   const exit = once(child, "exit");
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -21,6 +21,8 @@ function subprocess(path, native) {
     child.stdin.write(line + "\n");
     const result = await lines.next();
     assert(!result.done, "host closed unexpectedly");
+    // Keep exact C output bytes for comparison in the independent browser host.
+    recording?.push([line, result.value]);
     return JSON.parse(result.value);
   }
   return {
@@ -401,8 +403,9 @@ async function bounds(host) {
   return batch;
 }
 
-const [native, c, wasm] = process.argv.slice(2);
-const hosts = [subprocess(native, true), subprocess(c, false), await reactor(wasm)];
+const [native, c, wasm, traceFile] = process.argv.slice(2);
+const recording = traceFile ? [] : undefined;
+const hosts = [subprocess(native, true), subprocess(c, false, recording), await reactor(wasm)];
 try {
   assert.deepEqual(await bounds(hosts[1]), await bounds(hosts[2]));
   assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
@@ -429,3 +432,4 @@ try {
 } finally {
   await Promise.all(hosts.map(h => h.finish()));
 }
+if (recording) writeFileSync(traceFile, JSON.stringify(recording));

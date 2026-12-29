@@ -35,6 +35,12 @@ if __name__ == "__main__":
     chrome = (sys.argv[1] if len(sys.argv) > 1 else shutil.which("google-chrome") or
               shutil.which("chromium") or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
     with tempfile.TemporaryDirectory() as profile, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        trace = Path(profile) / "frames.json"
+        binaries = root / "zig-out/bin"
+        subprocess.run(["node", root / "probes/embed.mjs", binaries / "octoii-native-probe",
+                        binaries / "octoii-c-probe", assets["/reactor.wasm"][1], trace],
+                       check=True, timeout=90)
+        assets["/frames.json"] = ("application/json", trace)
         thread = Thread(target=server.serve_forever)
         thread.start()
         try:
@@ -44,7 +50,8 @@ if __name__ == "__main__":
                                    f"http://127.0.0.1:{server.server_port}/"],
                                   check=True, capture_output=True, text=True, timeout=60)
             outcome = re.search(r'<pre id="result">(.*?)</pre>', proc.stdout, re.S)
-            assert outcome and outcome[1] == "Browser reactor OK", outcome[1][:500] if outcome else "No result"
+            if not outcome or not outcome[1].startswith("Browser reactor OK "):
+                raise RuntimeError(outcome[1][:500] if outcome else "No browser result")
             print(outcome[1])
         finally:
             server.shutdown()
