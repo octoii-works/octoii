@@ -121,13 +121,17 @@
     const lower = s => s.replace(/[A-Z]/g, c => c.toLowerCase());
     const identifier = key => /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(key);
     const access = key => identifier(key) ? "." + key : "[" + stringify(key) + "]";
-    const format = (schema, root = schema, depth = 0, budget = {left: 256}) => {
-      if (!schema || depth > 10 || --budget.left < 0) return "unknown";
-      const child = value => format(value, root, depth + 1, budget);
+    const format = (schema, root = schema, ancestors = [], budget = {left: 256}) => {
+      if (!schema || ancestors.length > 10 || ancestors.includes(schema) || --budget.left < 0) return "unknown";
+      // Track only this branch. Sibling fields may reuse the same definition.
+      const path = [...ancestors, schema];
+      const child = value => format(value, root, path, budget);
       if (typeof schema.$ref === "string") {
         if (!schema.$ref.startsWith("#/")) return "unknown";
+        let pointer;
+        try { pointer = decodeURIComponent(schema.$ref.slice(2)); } catch { return "unknown"; }
         let ref = root;
-        for (const segment of schema.$ref.slice(2).split("/")) {
+        for (const segment of pointer.split("/")) {
           const k = segment.replace(/~1/g, "/").replace(/~0/g, "~");
           if (!ref || !Object.hasOwn(ref, k)) return "unknown";
           ref = ref[k];
@@ -137,7 +141,11 @@
       if (Object.hasOwn(schema, "const")) return stringify(schema.const);
       if (Array.isArray(schema.enum)) return schema.enum.map(v => stringify(v)).join(" | ");
       for (const key of ["anyOf", "oneOf", "allOf"])
-        if (Array.isArray(schema[key])) return schema[key].map(child).join(key === "allOf" ? " & " : " | ");
+        if (Array.isArray(schema[key])) {
+          const parts = schema[key].map(child);
+          if (key !== "allOf") return parts.join(" | ");
+          return parts.map(p => p.includes(" | ") ? "(" + p + ")" : p).join(" & ");
+        }
       if (Array.isArray(schema.type)) return schema.type.map(type => child({...schema, type})).join(" | ");
       if (schema.type === "array") return "Array<" + child(schema.items) + ">";
       if (schema.type === "object" || schema.properties) {

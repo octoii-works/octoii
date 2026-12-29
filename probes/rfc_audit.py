@@ -180,9 +180,25 @@ def deterministic(program):
     assert trace() == trace()
 
 
+class ParallelReadHost(Host):
+    commits = 0
+    log_bytes = 0
+    peak_state = 0
+    deliveries = 0
+
+    def stop_after_publish(self, commit):
+        self.commits += 1
+        self.peak_state = max(self.peak_state, len(commit["state"].encode()))
+        if part := commit.get("executionLog"):
+            assert part["offset"] == self.log_bytes
+            self.log_bytes += len(part["bytes"].encode())
+            self.deliveries += sum(json.loads(line)["type"] == "delivery" for line in part["bytes"].splitlines())
+        return False
+
+
 def parallel_script(program):
     js = "return await Promise.all(Array.from({length:100},(_,i)=>tools.read({path:String(i)}).then(v=>v.text)))"
-    with closing(Host(program, env=ENV, codeMode=True)) as h:
+    with closing(ParallelReadHost(program, env=ENV, codeMode=True)) as h:
         rows = h.finish(h.start(), content=[call("execute", code=js)])
         pending, seen, peak = [], set(), 0
         for _ in range(100):
@@ -198,6 +214,9 @@ def parallel_script(program):
         result = find(rows, "model")["items"][-1]
         assert not pending and peak == 8 and result["status"] == "completed"
         assert json.loads(result["content"][0]["text"]) == list(map(str, range(100)))
+        assert h.deliveries == 100 and h.commits == int(json.loads(h.state)["position"]["revision"])
+        print(f"100 reads: {h.commits} commits, {len(h.history.encode())} history bytes, "
+              f"{h.log_bytes} log bytes, {h.peak_state} peak state bytes")
 
 
 def hook_admission(program):

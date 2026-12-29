@@ -144,12 +144,18 @@ const Detail = struct {
     status: oct.ToolStatus,
     diagnostic: Snippet(192) = .{},
     output: Snippet(768) = .{},
+    diff: Snippet(256) = .{},
 
     fn init(call: Call, result: Result) Detail {
         var d: Detail = .{ .call = call, .status = result.status };
         if (eq(u8, call.argument.text(), redacted)) {
             d.output = .init(redacted);
             return d;
+        }
+        if (result.status == .completed and eq(u8, result.name, "edit")) {
+            if (result.details) |details| d.diff = .init(string(details, "diff"));
+            // A hook may have changed the requested edit. Prefer the actual result.
+            if (d.diff.len != 0) d.call.edit = null;
         }
         for (result.diagnostics) |diag| {
             d.diagnostic = .init(diag.message);
@@ -164,6 +170,7 @@ const Detail = struct {
     }
 
     fn body(self: *const Detail, w: *Writer, expanded: bool) !void {
+        if (self.diff.len != 0) try w.print("    {s}\n", .{self.diff.text()});
         if (expanded or self.status != .completed) {
             if (self.diagnostic.len != 0) try w.print("    {s}\n", .{self.diagnostic.text()});
             if (self.output.len == 0 or eq(u8, self.output.text(), self.diagnostic.text())) return;
@@ -239,7 +246,7 @@ pub const Display = struct {
         detail.* = .init(call, result);
         self.next = (self.next + 1) % self.recent.len;
         self.kept = @min(self.kept + 1, self.recent.len);
-        try call.outcome(w, result.status);
+        try detail.call.outcome(w, result.status);
         try detail.body(w, expanded);
         if (self.find(result.call_id)) |known| {
             self.count -= 1;
@@ -374,4 +381,40 @@ test "failures without dispatch are bounded and expansion evicts old results" {
     try t.expect(std.mem.find(u8, w.buffered(), "evicted") == null);
     try t.expect(std.mem.findScalar(u8, w.buffered(), 27) == null);
     try t.expectEqual(4, std.mem.count(u8, w.buffered(), "aaa...\n"));
+}
+
+test "a committed edit diff is terminal-only across all provider protocols" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const declared = try oct.Message.decode(t.allocator,
+        \\{"role":"assistant","model":"demo/a","content":[{"type":"tool_call","id":"5","name":"edit","arguments":{"path":"file.txt","edits":[{"old":"requested","new":"replacement"}]}}],"stopReason":"tool_calls"}
+    );
+    defer declared.deinit();
+    const reply = try oct.Message.decode(t.allocator,
+        \\{"role":"tool_result","callId":"5","name":"edit","status":"completed","content":[{"type":"text","text":"Applied one edit."}],"details":{"diff":"- actual-old\n+ actual-new","other":"private-marker"},"diagnostics":[{"severity":"warn","message":"Check formatting."}]}
+    );
+    defer reply.deinit();
+    var display: Display = .{};
+    var buf: [1024]u8 = undefined;
+    var w = Writer.fixed(&buf);
+    try published(&display, declared.value, &w, false);
+    try published(&display, reply.value, &w, true);
+    try t.expectEqual(1, std.mem.count(u8, w.buffered(), "- actual-old + actual-new"));
+    try t.expect(std.mem.find(u8, w.buffered(), "requested") == null);
+    try t.expect(std.mem.find(u8, w.buffered(), "private-marker") == null);
+    const request: oct.ModelRequest = .{
+        .ticket = test_ticket,
+        .model = declared.value.assistant.model,
+        .instructions = "test",
+        .cutoff = @fromBackingInt(6),
+        .items = &.{ .{ .user = .{ .content = &.{.{ .text = .{ .text = "edit" } }} } }, declared.value, reply.value },
+    };
+    for (std.meta.tags(oct.Protocol)) |protocol| {
+        const payload = try oct.encodeRequest(a, .{ .id = "a", .context_window = 32000 }, protocol, request, false);
+        try t.expectEqual(1, std.mem.count(u8, payload, "Applied one edit."));
+        try t.expectEqual(1, std.mem.count(u8, payload, "Check formatting."));
+        for ([_]Text{ "actual-old", "actual-new", "private-marker" }) |marker|
+            try t.expect(std.mem.find(u8, payload, marker) == null);
+    }
 }

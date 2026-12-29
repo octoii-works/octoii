@@ -49,6 +49,7 @@ jobs:
       - run: python3 probes/rfc_audit.py zig-out/bin/c-host
       - run: python3 probes/hook_recovery.py zig-out/bin/c-host
       - run: python3 probes/context_window.py zig-out/bin/c-host
+      - run: python3 probes/code_mode.py zig-out/bin/c-host
       - run: python3 probes/messages_retry.py
       - name: Verify CLI behavior after losing a publication receipt
         run: |

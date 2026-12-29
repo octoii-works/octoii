@@ -3555,3 +3555,72 @@ test "grep alone supplies the unique edit target after an unrelated external cha
     try editThroughThread(env, args, false, 1);
     try fixture.expectBytes(1, "new header\ninserted\noption=new\nfooter");
 }
+
+test "provider schema simplification cannot bypass typed or semantic tool checks" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Adapter = struct {
+        requests: usize = 0,
+        fn generate(ctx: *anyopaque, a: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.requests += 1;
+            // A provider accepts only the object type and strips all other
+            // keywords in its private projection of the catalog.
+            var simplified = req;
+            const defs = try a.dupe(octoii.ToolDefinition, req.tools);
+            for (defs) |*def| {
+                try t.expect(def.input_schema.object.contains("properties"));
+                if (std.mem.eql(u8, def.name, "read")) {
+                    const limit = def.input_schema.object.get("properties").?.object.get("limit").?;
+                    try t.expectEqualStrings("2000", try std.json.Stringify.valueAlloc(a, limit.object.get("maximum").?, .{}));
+                }
+                def.input_schema = .{ .object = .empty };
+                try def.input_schema.object.put(a, "type", .{ .string = "object" });
+            }
+            simplified.tools = defs;
+            const body = try octoii.encodeRequest(a, .{ .id = req.model.id, .context_window = 32000 }, .responses, simplified, false);
+            const sent = try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{});
+            const tools = sent.object.get("tools").?.array.items;
+            try t.expectEqual(req.tools.len, tools.len);
+            for (tools) |def| try t.expectEqual(1, def.object.get("parameters").?.object.count());
+            if (self.requests == 1) {
+                const calls = try a.alloc(octoii.AssistantContent, 2);
+                calls[0] = try callBlock(a, "write",
+                    \\{"path":"should-not-exist","content":"unexpected","extra":true}
+                );
+                calls[1] = try callBlock(a, "read",
+                    \\{"path":"config","limit":2001}
+                );
+                calls[1].tool_call.id = @fromBackingInt(1001);
+                return .{ .content = calls };
+            }
+            try t.expectEqual(2, self.requests);
+            try t.expectEqual(4, req.items.len);
+            for (req.items[2..]) |item| {
+                try t.expectEqual(.failed, item.tool_result.status);
+                try t.expectEqualStrings("invalid_arguments", item.tool_result.diagnostics[0].code.?);
+            }
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+        fn observe(_: *anyopaque, ev: octoii.Event) !void {
+            if (ev == .tool_start) return error.UnexpectedDispatch;
+        }
+    };
+    var fixture: EditFixture = .{};
+    defer fixture.memory.deinit();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = .init(79, 2), .env = fixture.environment(), .model = try octoii.ModelRef.parse("demo/one") });
+    defer th.deinit();
+    var host: Adapter = .{};
+    var store: FixtureStore = .{ .owner = t.allocator };
+    var driver: octoii.NativeDriver = .{
+        .io = t.io,
+        .gpa = t.allocator,
+        .store = octoii.Store.init(&store),
+        .model = .{ .id = "demo", .context = &host, .generate_fn = Adapter.generate },
+        .observer = .{ .context = &host, .event = Adapter.observe },
+    };
+    try driver.drive(&th, try th.step(start_input), null);
+    try t.expectEqual(2, host.requests);
+    try t.expectEqual(0, fixture.writes);
+    try t.expectEqual(0, fixture.memory.files.count());
+}

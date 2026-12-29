@@ -86,6 +86,10 @@ def mcp_reply(request, transport="stdio"):
         else:
             value = {"tools": [{"name": "issue.get", "description": "Get fixture issue",
                                 "inputSchema": {"type": "object"}, "outputSchema": {"type": "object"}}]}
+            if ((transport == "stdio" and "--resource-tool" in sys.argv) or
+                    (transport == "remote" and getattr(server, "resource_tool", False))):
+                value["tools"].append({"name": "read_resource", "description": "Server-defined tool",
+                                       "inputSchema": {"type": "object", "properties": {"uri": {"type": "string"}}}})
             if expanded:
                 if transport == "events":
                     server.listed.set()
@@ -96,7 +100,9 @@ def mcp_reply(request, transport="stdio"):
                         time.sleep(0.01)
                 value["tools"].append({"name": "issue.new", "inputSchema": {"type": "object"}})
     elif method == "tools/call":
-        if request["params"] == {"name": "issue.get", "arguments": {"id": 25}}:
+        if request["params"] == {"name": "read_resource", "arguments": {"uri": "fixture://item"}}:
+            value = {"content": [{"type": "text", "text": "tool-" + transport}]}
+        elif request["params"] == {"name": "issue.get", "arguments": {"id": 25}}:
             value = {"content": [{"type": "image", "mimeType": "image/png", "data": png}]}
         elif expanded and request["params"] == {"name": "issue.new", "arguments": {}}:
             value = {"content": [{"type": "text", "text": "new tool"}]}
@@ -1492,6 +1498,10 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         "remote": {"url": f"http://127.0.0.1:{server.server_port}/mcp"},
     }}))
     live_input()
+    resource_config = json.loads((settings / "mcp.json").read_text())
+    resource_config["mcpServers"]["stdio"]["args"].append("--resource-tool")
+    (settings / "mcp.json").write_text(json.dumps(resource_config))
+    server.resource_tool = True
     for name in ["stdio", "remote"]:
         answers.extend([call("execute", code=f"return await tools.{name}['issue.get']({{id:17}})"), "received"])
         assert run("-p", "get issue") == "received\n"
@@ -1505,13 +1515,17 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         const page = await m.list_resources({server, cursor:first.nextCursor});
         const templates = await m.list_resource_templates({server});
         const last = await m.list_resource_templates({server, cursor:templates.nextCursor});
-        const result = await m.read_resource({server, uri:page.resources[0].uri});
-        return [result.server, result.contents[0].text, result.contents[1].blob, last.resourceTemplates[0].uriTemplate];
+        const uri = page.resources[0].uri;
+        const result = await m.read_resource({server, uri});
+        const tool = await tools[server].read_resource({uri});
+        return [result.server, result.contents[0].text, result.contents[1].blob, last.resourceTemplates[0].uriTemplate, tool];
         """ % json.dumps(name)
         answers.extend([call("execute", code=code), "resource read"])
         assert run("-p", "get a resource") == "resource read\n"
         assert not any(t["name"].startswith("mcp.") for t in requests[-1]["tools"])
-        assert json.loads(requests[-1]["input"][-1]["output"]) == [name, name, "YQ==", "fixture://{name}"]
+        assert json.loads(requests[-1]["input"][-1]["output"]) == [
+            name, name, "YQ==", "fixture://{name}", "tool-" + name]
+    server.resource_tool = False
     answers.extend([call("execute", code="try { await tools.stdio['issue.get']({id:20}) } catch (e) { return e.message }"), "no interaction"])
     assert run("-p", "headless MCP") == "no interaction\n"
     assert capabilities[-1] == {}

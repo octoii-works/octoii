@@ -380,7 +380,7 @@ pub fn schema(a: Allocator, comptime T: type) !Json {
             var properties: Json = .{ .object = .empty };
             var required: std.ArrayList([]const u8) = .empty;
             inline for (info.field_names, info.field_types, info.field_attrs) |field, Child, attrs| {
-                const name = if (comptime std.mem.eql(u8, field, "ignore_case")) "ignoreCase" else field;
+                const name = comptime wire.key(field);
                 var property = try schema(a, Child);
                 const hint: ?[]const u8 = if (comptime std.mem.eql(u8, field, "offset"))
                     (if (T == @FieldType(Arguments, "read")) "First line, starting at 1." else "Number of matches to skip, starting at 0.")
@@ -437,4 +437,49 @@ test "fuzz bounded argument decoding" {
             for (std.meta.tags(Builtin)) |kind| _ = decode(a, @tagName(kind), json) catch continue;
         }
     }.check, .{});
+}
+
+test "required nullable and defaulted tool parameters share wire names and exact limits" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Params = struct {
+        item_count: ?u8,
+        page_size: u8 = 17,
+        include_notes: ?bool = null,
+    };
+    const spec = (try schema(a, Params)).object;
+    try t.expect(!spec.get("additionalProperties").?.bool);
+    const required = spec.get("required").?.array.items;
+    try t.expectEqual(1, required.len);
+    try t.expectEqualStrings("itemCount", required[0].string);
+    const props = spec.get("properties").?.object;
+    try t.expectEqualStrings("integer", props.get("pageSize").?.object.get("type").?.string);
+    for ([_][]const u8{ "itemCount", "includeNotes" }, [_][]const u8{ "integer", "boolean" }) |field, kind| {
+        const types = props.get(field).?.object.get("type").?.array.items;
+        try t.expectEqual(2, types.len);
+        try t.expectEqualStrings(kind, types[0].string);
+        try t.expectEqualStrings("null", types[1].string);
+    }
+    for ([_]bool{ false, true }) |parse_numbers| {
+        const opts: std.json.ParseOptions = .{ .parse_numbers = parse_numbers };
+        const defaults = try wire.read(Params, a, try std.json.parseFromSliceLeaky(Json, a,
+            \\{"itemCount":null}
+        , opts));
+        try t.expectEqual(Params{ .item_count = null }, defaults);
+        const limits = try wire.read(Params, a, try std.json.parseFromSliceLeaky(Json, a,
+            \\{"itemCount":255,"pageSize":0,"includeNotes":false}
+        , opts));
+        try t.expectEqual(Params{ .item_count = 255, .page_size = 0, .include_notes = false }, limits);
+        const Case = struct { json: []const u8, err: anyerror };
+        for ([_]Case{
+            .{ .json = "{}", .err = error.MissingField },
+            .{ .json = "{\"itemCount\":null,\"unknown\":0}", .err = error.UnknownField },
+            .{ .json = "{\"itemCount\":null,\"pageSize\":null}", .err = error.InvalidMessage },
+            .{ .json = "{\"itemCount\":256}", .err = error.InvalidMessage },
+            .{ .json = "{\"itemCount\":-1}", .err = error.InvalidMessage },
+            .{ .json = "{\"itemCount\":\"42\"}", .err = error.InvalidMessage },
+        }) |case| try t.expectError(case.err, wire.read(Params, a, try std.json.parseFromSliceLeaky(Json, a, case.json, opts)));
+    }
 }

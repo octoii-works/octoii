@@ -1,10 +1,10 @@
 # Octoii 全量 RFC 验收审计
 
-2026-12-29 · 基准 [a4d48bf7](https://github.com/octoii-works/octoii/commit/a4d48bf7562ff1c6665a2007bf516ecba91f0473) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
+2026-12-29 · 基准 [8ffb87c2](https://github.com/octoii-works/octoii/commit/8ffb87c277a2529be6285a49104fe314bcd6c3bc) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
 
-**RFC-0003 本轮新增 10 项完整证据。** [逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 项，228 项已验证，31 项部分覆盖。文件工具场景仍需在 Windows 宿主实跑 POSIX 目标测试。
+**RFC-0003 本轮补齐 11 项验收证据。** [逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 项，239 项已验证，20 项部分覆盖。
 
-[上一轮报告](https://github.com/octoii-works/octoii/blob/a4d48bf7562ff1c6665a2007bf516ecba91f0473/docs/ACCEPTANCE.md)保留提交核实、内存分配失败及追加输入拒绝的验证记录。
+[上一轮报告](https://github.com/octoii-works/octoii/blob/8ffb87c277a2529be6285a49104fe314bcd6c3bc/docs/ACCEPTANCE.md)保留文件工具、分页与并发写入的验证记录。[基准提交的 Windows CI](https://github.com/octoii-works/octoii/actions/runs/52548790624/job/162585351419)已通过两种目标路径的实跑对照。
 
 ## 验收口径
 
@@ -15,43 +15,45 @@
 | [0000](ACCEPTANCE-MATRIX.md#rfc-0000) | 14 | 0 | 0 | 0 | 14 |
 | [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 19 | 0 | 0 | 0 | 19 |
 | [0002](ACCEPTANCE-MATRIX.md#rfc-0002) | 30 | 0 | 0 | 0 | 30 |
-| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 69 | 15 | 0 | 0 | 84 |
+| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 80 | 4 | 0 | 0 | 84 |
 | [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 43 | 0 | 0 | 0 | 43 |
 | [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 31 | 0 | 0 | 0 | 31 |
 | [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 22 | 16 | 0 | 0 | 38 |
-| 全部 | 228 | 31 | 0 | 0 | 259 |
+| 全部 | 239 | 20 | 0 | 0 | 259 |
 
 ## 本轮复验
 
-- **分页与资源释放。** [超长单行](../probes/readers.zig#L494)覆盖末行有无换行、LF 和 CRLF。目录测试复用同一名称缓冲区，按倒序生成 1025 项，再逐页验证顺序。另在文件和目录的第二次读取时注入错误，核对取消、出错和提前停止时的关闭次数。
-- **原子编辑。** [两种工具入口](../probes/kernel.zig#L3467)都在同一原文上正序与反序替换相邻片段。每批成功只写一次，失败不写。另测混合换行、BOM、末行无换行、缩进不符和歧义。只根据 grep 命中编辑时保留其他行的新改动。
-- **并发写入。** [别名对照](../probes/readers.zig#L669)在首次编辑读取期间暂停，让另一命名空间的同名目标完成写入。原命名空间中不同工作目录的两处修改都保留。
-- **路径长度。** [边界测试](../probes/readers.zig#L531)发现拼接过程中补入的分隔符未计入上限，导致 4097 字节路径被接受。[修复](../src/env.zig#L128)在分配前计入分隔符，保留恰好 4096 字节的合法结果。
-- **六个内置工具。** [原生消费端](../probes/builtin_tools.py)分别驱动直接调用和 Code Mode。逐一验证参数准入、并行与串行派发、结构化返回值和冷启动重放。文件操作使用内存文件系统，Shell 使用固定回调验证结果编码。独立的 CLI 测试执行实际 Shell 命令。
+- **Schema。** [类型解码和声明](../src/tools.zig#L442)共用字段名转换规则，覆盖可空与可省略的区别、默认值和整数边界。[测试 Provider](../probes/kernel.zig#L3559)仅向模型展示 object，内核仍按原定义拒绝越界读取和带未知字段的写入。外部工具的[签名测试](../probes/code_mode.py#L13)覆盖重复引用、递归、嵌套 JSON Pointer 和组合类型，检查原始目录且监测远程引用是否建立连接。
+- **图文与日志。** [同一脚本](../probes/code_mode.py#L56)在子调用结果已确认、Promise 尚未恢复时替换消费端进程。成功和抛错分别测试进度开关。两组图文顺序不变，控制台日志只在末尾出现一次。失败保留已有内容，未发布脚本 Store 变更。
+- **重放与资源。** [计算额度](../probes/code_mode.py#L104)测试在宿主时间推进 24 小时后比较原 VM 与重建 VM。短任务均成功，长任务均在后半段用尽预算。另测实际 QuickJS-ng 堆分配、同步循环、持续微任务和超量日志。每次失败后均能在同一 Thread 发起下一次脚本。输入或输出 Schema 变化后，待决调用不再派发。
+- **工具结果。** [同一条 edit 结果](../src/host/tool_report.zig#L386)的终端预览采用实际返回的 diff。Responses、Completions 和 Messages 编码都保留摘要和必要诊断，排除 UI 详情。[MCP 联合测试](../probes/cli.py#L1501)同时核对两个服务的同名工具、相同资源 URI 和按方法区分的分页游标。
+
+[100 个并行读取样本](../probes/rfc_audit.py#L183)在最多 8 个并发槽位下完成 100 次交付。从首条任务到下一次模型请求，共 303 次逻辑提交，历史 5490 字节，执行日志累计追加 28860 字节，单份 State 峰值 3058 字节。这里计量的是协议载荷，未计入文件系统开销。
 
 ## 边界和待补证据
 
-本机为 macOS arm64。路径对照覆盖两种目标风格，Windows x64 嵌入程序通过交叉编译。Windows 原生运行仍待 [CI](../.github/workflows/ci.yml) 验证。剩余 31 项分布在 RFC-0003 的工具行为（15 项）和 RFC-0006 的宿主集成（16 项）。
+长等待采用注入的逻辑时间。堆上限测试使用真实 QuickJS-ng 分配，超过上限时当前诊断为通用 ScriptError。Windows 的通过记录对应基准提交。本轮改动的原生验证平台是 macOS arm64。剩余 20 项分布在 RFC-0003 的 Shell 行为（4 项）和 RFC-0006 的宿主集成（16 项）。
 
 ## 本轮执行记录
 
 | 验证面 | 结果 |
 |---|---|
-| 原生测试 | Debug 和 ReleaseSafe 各 291 项通过，含 196 项内核、85 项消费端及 10 项 CLI 测试。ReleaseSafe 构建和 CLI 离线回归通过 |
-| WASI | 164 项通过，62 项跳过。原生 Zig、C 和 WASI 的 18 条执行轨迹一致 |
-| 嵌入接口 | 两种 C 宿主的 62 项嵌入验收、22 组 RFC 探针、16 组恢复测试和 5 组上下文测试输出一致 |
+| 原生测试 | Debug 和 ReleaseSafe 各 294 项通过，含 197 项内核、86 项消费端和 11 项 CLI 测试。ReleaseSafe 构建、CLI 和 Messages 离线回归通过 |
+| WASI | 165 项通过，63 项跳过。原生 Zig、C 和 WASI 的 18 条执行轨迹一致 |
+| 嵌入接口 | 两种 C 宿主的 62 项嵌入验收、22 组 RFC 探针、16 组恢复测试、5 组上下文和 5 组 Code Mode 测试输出一致 |
 
 ## 复现
 
-在仓库根目录运行。Windows 任务使用对应的 .exe 文件。
+在仓库根目录运行。故障与重放测试采用本地样本，无需外部账号。
 
 ```sh
-zig fmt --check build.zig src probes/kernel.zig probes/readers.zig probes/native.zig
+zig fmt --check build.zig src probes/kernel.zig
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build -Doptimize=ReleaseSafe
 zig build test -Dtarget=wasm32-wasi --summary all
 python3 probes/cli.py
+python3 probes/messages_retry.py
 zig build embed
 python3 probes/builtin_tools.py zig-out/bin/octoii-native-probe
 zig build embed -Dtarget=wasm32-wasi
@@ -62,5 +64,6 @@ for host in zig-out/bin/c-host zig-out/bin/octoii-c-probe; do
     python3 probes/rfc_audit.py "$host"
     python3 probes/hook_recovery.py "$host"
     python3 probes/context_window.py "$host"
+    python3 probes/code_mode.py "$host"
 done
 ```
