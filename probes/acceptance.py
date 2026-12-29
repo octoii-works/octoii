@@ -16,7 +16,7 @@ def call(name, **arguments):
 class Host:
     def __init__(self, program, **options):
         self.proc = subprocess.Popen([program], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        self.options = dict(id="00000000000070008000000000000001", model="demo/main", durable=True, **options)
+        self.options = dict(id="00000000000070008000000000000001", model="demo/main", durable=options.pop("durable", True), **options)
         self.clock = 0
         self.hold_discovery = False
         self.lose_receipt = False

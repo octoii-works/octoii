@@ -177,3 +177,109 @@ test "cancelling skill metadata discovery closes both readers without publishing
     try host.dir.check(2);
     try t.expectEqual(0, th.history().len);
 }
+
+fn invoke(a: A, env: oct.ExecutionEnv, name: Text, args: anytype) !oct.ToolResult {
+    const bytes = try std.json.Stringify.valueAlloc(a, args, .{});
+    return oct.executeTool(env, t.io, a, .{
+        .name = name,
+        .ticket = .{ .id = @fromBackingInt(1) },
+        .arguments = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}),
+    }, 1);
+}
+
+test "native file identity, symlink traversal and full replacement under missing parents" {
+    if (@import("builtin").os.tag == .wasi or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = t.io;
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    var native: oct.NativeFS = .{};
+    const fs = native.interface("native");
+    var env: oct.ExecutionEnv = .{ .fs = fs, .cwd = root };
+    try t.expectError(error.MissingHome, env.resolve(a, "~/x"));
+    env.home = try env.resolve(a, "nested");
+    try t.expectEqualStrings(try env.resolve(a, "nested/file"), try env.resolve(a, "~/file"));
+    try t.expectEqualStrings(try std.fs.path.join(a, &.{ root, "$HOME" }), try env.resolve(a, "$HOME"));
+    const path = "nested/deep/data";
+    for ([_]Text{ "prior", "x" }) |bytes| {
+        const result = try invoke(a, env, "write", .{ .path = path, .content = bytes });
+        try t.expectEqual(.completed, result.status);
+        try t.expectEqualStrings(bytes, try fs.readAll(io, a, try env.resolve(a, path), 32));
+    }
+    const file = try fs.openFile(io, a, try env.resolve(a, path));
+    defer file.close(io);
+    try tmp.dir.rename(path, tmp.dir, "saved", io);
+    try tmp.dir.writeFile(io, .{ .sub_path = path, .data = "new" });
+    var buffer: [8]u8 = undefined;
+    try t.expectEqualStrings("x", buffer[0..try file.read(io, 0, &buffer)]);
+    try t.expectEqual(0, try file.read(io, 3, &buffer));
+    try t.expectError(error.Overflow, file.read(io, std.math.maxInt(u64), &buffer));
+    try t.expectEqualStrings("new", try fs.readAll(io, a, try env.resolve(a, path), 32));
+    try tmp.dir.symLink(io, path, "file", .{});
+    try tmp.dir.symLink(io, "nested/deep", "dir", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "missing", "dangling", .{});
+    const dir = try fs.openDir(io, a, root);
+    defer dir.close(io);
+    var links: usize = 0;
+    while (try dir.next(io)) |entry| {
+        if (entry.kind != .symlink) continue;
+        try t.expectEqual(.symlink, (try fs.stat(fs.context, io, try env.resolve(a, entry.name))).kind);
+        links += 1;
+    }
+    try t.expectEqual(3, links);
+    try t.expectError(error.FileNotFound, fs.openFile(io, a, try env.resolve(a, "dangling")));
+    try t.expectEqualStrings("new", try fs.readAll(io, a, try env.resolve(a, "file"), 32));
+    const linked = try fs.openDir(io, a, try env.resolve(a, "dir"));
+    defer linked.close(io);
+    try t.expectEqualStrings("data", (try linked.next(io)).?.name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "nested/sibling", .data = "resolved" });
+    try t.expectEqualStrings("resolved", try fs.readAll(io, a, try env.resolve(a, "dir/../sibling"), 32));
+}
+
+test "glob and grep paginate every matching path exactly once at the byte limit" {
+    var memory: oct.MemoryFS = .{ .gpa = t.allocator };
+    defer memory.deinit();
+    const fs = memory.interface("pages");
+    const env: oct.ExecutionEnv = .{ .fs = fs, .cwd = "/pages" };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const prefix: [450]u8 = @splat('a');
+    var line: [1053]u8 = undefined;
+    for (0..350) |i| @memcpy(line[i * 3 ..][0..3], "界");
+    @memcpy(line[1050..], "hit");
+    var expected: [140]Text = undefined;
+    for (&expected, 0..) |*path, i| {
+        path.* = try std.fmt.allocPrint(a, "/pages/{s}{d:0>3}", .{ &prefix, i });
+        try fs.write.?(fs.context, t.io, path.*, &line);
+    }
+    for ([_]Text{ "glob", "grep" }) |name| {
+        const grep = std.mem.eql(u8, name, "grep");
+        var index: usize = 0;
+        var pages: usize = 0;
+        while (true) {
+            const result = try invoke(a, env, name, .{ .pattern = if (grep) "hit" else "*", .limit = 200, .offset = index });
+            try t.expectEqual(.completed, result.status);
+            const obj = result.structured_output.?.object;
+            const items = obj.get(if (grep) "matches" else "paths").?.array.items;
+            try t.expect(items.len > 0 and index + items.len <= expected.len);
+            for (items) |item| {
+                try t.expectEqualStrings(expected[index], if (grep) item.object.get("path").?.string else item.string);
+                if (grep) {
+                    const preview = item.object.get("text").?.string;
+                    try t.expect(preview.len <= 512 and std.unicode.utf8ValidateSlice(preview));
+                    try t.expect(item.object.get("truncated").?.bool);
+                }
+                index += 1;
+            }
+            pages += 1;
+            const next = obj.get("nextOffset") orelse break;
+            try t.expectEqual(@as(i64, @intCast(index)), next.integer);
+        }
+        try t.expectEqual(expected.len, index);
+        try t.expect(pages > 1);
+    }
+}

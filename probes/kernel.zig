@@ -2433,3 +2433,11 @@ test "full model feed admits one control, verifies a lost receipt and joins befo
         try t.expectEqual(.idle, fresh.status());
     }
 }
+
+test "an unpriced nonzero cache read leaves total cost unknown and a provider zero wins" {
+    const prices: octoii.Pricing = .{ .input = 2.5, .output = 10 };
+    var usage: octoii.Usage = .{ .input = 2000, .output = 1500, .cache_read = 8000, .cache_write = 0 };
+    try std.testing.expect(prices.estimate(usage) == null);
+    usage.cost = .{ .source = .provider, .total = 0 };
+    try std.testing.expectEqual(0, prices.estimate(usage).?.total.?);
+}

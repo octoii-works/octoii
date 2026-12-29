@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[审计矩阵](ACCEPTANCE-MATRIX.md) 保留 `b889bc7d` 的判定。[首轮复验](ACCEPTANCE.md#首轮修复复验) 关闭原 10 项失败断言。[第二轮宿主复验](ACCEPTANCE.md#第二轮宿主复验) 覆盖 NativeDriver 钩子、环境替换、Shell 进度背压和可选全文保存失败，离线探针增至 43 项。[第三轮复验](ACCEPTANCE.md#第三轮配置模型流与历史复验) 覆盖模型与预算偏好事务、请求配置版本、低层多块模型流、最近终态和跨段未处理指导查询，离线探针增至 49 项。[第四轮复验](ACCEPTANCE.md#第四轮工具停用与原生流复验)覆盖停用工具时撤销前置钩子、原生流事件交付及 Windows 和 Linux 交叉编译，离线探针增至 59 项。[第五轮复验](ACCEPTANCE.md#第五轮离线绑定与重连复验)覆盖离线绑定恢复、CLI waiting、共享连接重连及 Linux 目录同步修复，离线探针增至 62 项。[第六轮复验](ACCEPTANCE.md#第六轮跨进程-oauth-与浏览器复验)覆盖 Linux 目录同步、跨进程 OAuth 和 Chrome 中的 WASI 恢复。[第七轮复验](ACCEPTANCE.md#第七轮凭据来源与钩子复验)覆盖凭据来源优先级、SDK 自定义存储、重试与恢复时的端点核对，以及跨宿主钩子改参和转换。
+[本轮审计](ACCEPTANCE.md)以 `65380dba` 为基准。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，117 条已验证、131 条部分覆盖、4 条有偏差、7 条未验证。另有一项正文要求未满足。暂不签署完整验收。
 
-[第八轮复验](ACCEPTANCE.md#第八轮背压与取消复验)覆盖持续流期间的控制输入、队列满载时丢失提交确认、同步观察者重入、旧实例回调隔离、共享文件系统的独立取消和技能扫描资源释放。
+优先修复小窗口重投影、后置钩子输出限额和 grep 匹配预览，再补齐命名空间描述及输出过期判定。使用 `python3 probes/rfc_audit.py` 复现三个运行时差异。此前八轮复验保留在[历史报告](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE.md)。
 
 ## 新版代码组织
 
