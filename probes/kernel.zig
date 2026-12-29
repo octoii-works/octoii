@@ -2441,3 +2441,187 @@ test "an unpriced nonzero cache read leaves total cost unknown and a provider ze
     usage.cost = .{ .source = .provider, .total = 0 };
     try std.testing.expectEqual(0, prices.estimate(usage).?.total.?);
 }
+
+test "shell cwd and exported variables are scoped to one tool invocation" {
+    const t = std.testing;
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(t.io, "sub", .default_dir);
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.NativeFS = .{};
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const base = std.process.Environ.Map.init(a);
+    var host = try octoii.NativeShell.init(t.io, &base, tmp.dir, "local", "/bin/sh");
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("local"), .cwd = cwd, .shell = host.interface() };
+    const cases = [_][]const u8{
+        \\{"command":"export OCTOII_TEMP=changed; printf '%s:%s' \"$PWD\" \"$OCTOII_TEMP\"","cwd":"sub"}
+        ,
+        \\{"command":"printf '%s:%s' \"$PWD\" \"${OCTOII_TEMP-unset}\""}
+        ,
+    };
+    for (cases, [_][]const u8{ "/sub:changed", ":unset" }, 1..) |json, suffix, i| {
+        const call = (try callBlock(a, "shell", json)).tool_call;
+        const result = try octoii.executeTool(env, t.io, a, .{ .ticket = .{ .id = @fromBackingInt(i) }, .arguments = call.arguments, .name = call.name }, 1);
+        try t.expectEqual(.completed, result.status);
+        try t.expectEqualStrings(try std.mem.concat(a, u8, &.{ cwd, suffix }), result.structured_output.?.object.get("output").?.string);
+    }
+}
+
+test "direct and nested shell omit deadlines and accept results after ten minutes" {
+    const t = std.testing;
+    const Recorder = struct {
+        calls: usize = 0,
+
+        fn exec(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, command: octoii.Command, options: octoii.ExecOptions, _: ?octoii.ShellProgress) !octoii.ExecResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expectEqualStrings("work", command.shell);
+            try t.expectEqual(null, options.timeout_ms);
+            self.calls += 1;
+            return .{ .termination = .exited, .exit_code = 0, .output = "done", .duration_ms = 601000, .total_bytes = 4, .total_lines = 1 };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    var recorder: Recorder = .{};
+    const env: octoii.ExecutionEnv = .{ .fs = fs.interface("memory"), .cwd = "/project", .shell = .{ .context = &recorder, .name = "sh", .binding = "test", .exec_fn = Recorder.exec } };
+    for ([_]bool{ false, true }) |nested| {
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(1, 1), .env = env, .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+        defer th.deinit();
+        const first = try driveDiscovery(&th, try th.step(start_input));
+        const part = if (nested) try scriptBlock(a, "return (await tools.shell({command:'work'})).output") else try callBlock(a, "shell",
+            \\{"command":"work"}
+        );
+        const dispatch = try sendCalls(&th, first[4].effect.model.ticket, &.{part});
+        const invocation = dispatch[dispatch.len - 1].effect.tool;
+        const result = try octoii.executeTool(env, t.io, a, invocation, 601002);
+        try t.expectEqual(.completed, result.status);
+        const out = try th.step(.{ .tool_result = result });
+        const items = out[out.len - 1].effect.model.items;
+        const reply = items[items.len - 1].tool_result;
+        try t.expectEqual(.completed, reply.status);
+        try t.expect(std.mem.startsWith(u8, reply.content[0].text.text, "done"));
+        try t.expectEqual(0, (try th.step(.{ .tool_result = result })).len);
+    }
+    try t.expectEqual(2, recorder.calls);
+}
+
+test "HTTP, host transport and a typed provider share admission and billing" {
+    const t = std.testing;
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const A = std.mem.Allocator;
+    const Io = std.Io;
+    const def: octoii.ModelDefinition = .{ .id = "one", .context_window = 32768 };
+    const Fixture = struct {
+        sent: []const u8 = "",
+        const body =
+            \\{"status":"completed","output":[
+            \\{"type":"function_call","name":"write","arguments":"{}"},
+            \\{"type":"function_call","name":"read","arguments":"{\"path\":\"fixture\"}"}],
+            \\"usage":{"input_tokens":40,"output_tokens":10,"total_tokens":50,"cost":0.25,
+            \\"input_tokens_details":{"cached_tokens":6,"cache_write_tokens":4},
+            \\"output_tokens_details":{"reasoning_tokens":3}}}
+        ;
+
+        fn serve(server: *Io.net.Server) ![]u8 {
+            const stream = try server.accept(t.io);
+            defer stream.close(t.io);
+            var input: [16384]u8 = undefined;
+            var output: [2048]u8 = undefined;
+            var reader = stream.reader(t.io, &input);
+            var writer = stream.writer(t.io, &output);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var req = try http.receiveHead();
+            try t.expectEqual(.POST, req.head.method);
+            try t.expectEqualStrings("/v1/responses", req.head.target);
+            var buffer: [4096]u8 = undefined;
+            const data = try (try req.readerExpectContinue(&buffer)).allocRemaining(t.allocator, .limited(65536));
+            errdefer t.allocator.free(data);
+            try req.respond(body, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "Content-Type", .value = "application/json" }} });
+            return data;
+        }
+
+        fn transport(ctx: *anyopaque, a: A, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            const fixture: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expectEqualStrings(fixture.sent, try octoii.encodeRequest(a, def, .responses, req, false));
+            return octoii.decodeResponse(a, .responses, body);
+        }
+
+        fn typed(_: *anyopaque, a: A, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            try t.expectEqualStrings("Fix the typo", req.items[0].user.content[0].text.text);
+            return .{
+                .content = try a.dupe(octoii.AssistantContent, &.{
+                    try callBlock(a, "write", "{}"),
+                    try callBlock(a, "read",
+                        \\{"path":"fixture"}
+                    ),
+                }),
+                .usage = .{ .input = 30, .output = 10, .cache_read = 6, .cache_write = 4, .reasoning = 3, .total = 50, .cost = .{ .source = .provider, .total = 0.25 } },
+            };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(t.io, .{});
+    defer server.deinit(t.io);
+    var client: std.http.Client = .{ .io = t.io, .allocator = t.allocator };
+    defer client.deinit();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{server.socket.address.getPort()});
+    var http: octoii.HttpProvider = .{ .client = &client, .streaming = false, .definition = .{ .id = "demo", .models = &.{def}, .base_url = url } };
+    const ref = try octoii.ModelRef.parse("demo/one");
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    var fixture: Fixture = .{};
+    defer t.allocator.free(fixture.sent);
+    const providers = [_]octoii.Provider{
+        http.interface(),
+        .{ .id = "demo", .context = &fixture, .generate_fn = Fixture.transport },
+        .{ .id = "demo", .context = &fixture, .generate_fn = Fixture.typed },
+    };
+    for (providers, 0..) |provider, i| {
+        var th = try octoii.Thread.init(t.allocator, .{
+            .id = .init(1, 1),
+            .model = ref,
+            .source = try http.source(a, ref),
+            .env = .{ .fs = fs.interface("shared"), .cwd = "/work" },
+        });
+        defer th.deinit();
+        const req = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+        const ticket = req.ticket;
+        const finished = if (i == 0) blk: {
+            var worker = try t.io.concurrent(Fixture.serve, .{&server});
+            defer _ = worker.cancel(t.io) catch {};
+            const response = try provider.generate(a, req, null);
+            try t.expectEqual(.completed, response.status);
+            fixture.sent = try worker.await(t.io);
+            break :blk response;
+        } else try provider.generate(a, req, null);
+        const terminal: octoii.Input = .{ .model_event = .{ .ticket = ticket, .timestamp = 3, .data = .{ .finished = finished } } };
+        const actions = try driveDiscovery(&th, try th.step(terminal));
+        const accepted = actions[actions.len - 1].effect.tool;
+        try t.expectEqualStrings("read", accepted.name);
+        try t.expectEqualStrings("fixture", accepted.arguments.object.get("path").?.string);
+        try t.expectEqual(0, (try th.step(terminal)).len);
+        const out = try driveDiscovery(&th, try th.step(.{ .tool_result = .{ .ticket = accepted.ticket, .timestamp = 4, .status = .completed, .output = &.{} } }));
+        const items = out[out.len - 1].effect.model.items;
+        try t.expectEqual(4, items.len);
+        try t.expectEqual(.failed, items[2].tool_result.status);
+        try t.expectEqualStrings("invalid_arguments", items[2].tool_result.diagnostics[0].code.?);
+        try t.expectEqual(.completed, items[3].tool_result.status);
+        for (items[1].assistant.content, items[2..]) |call, result| try t.expectEqual(call.tool_call.id, result.tool_result.call_id);
+        try t.expectEqual(30, th.usage.input.?);
+        try t.expectEqual(10, th.usage.output.?);
+        try t.expectEqual(6, th.usage.cache_read.?);
+        try t.expectEqual(4, th.usage.cache_write.?);
+        try t.expectEqual(3, th.usage.reasoning.?);
+        try t.expectEqual(50, th.usage.total.?);
+        try t.expectEqual(0.25, th.usage.provider_usd.?);
+    }
+}

@@ -188,3 +188,40 @@ pub const NativeShell = struct {
         return @intCast(@max(0, start.durationTo(Io.Clock.Timestamp.now(io, .awake)).raw.toMilliseconds()));
     }
 };
+
+test "cancelling during pipe drain preserves the exited leader's status" {
+    const t = std.testing;
+    if (os != .macos and os != .linux) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cwd = try tmp.dir.realPathFileAlloc(t.io, ".", a);
+    const base = std.process.Environ.Map.init(a);
+    var host = try NativeShell.init(t.io, &base, tmp.dir, "test", "/bin/sh");
+    // The descendant holds the output pipe open while waitid(WNOWAIT)
+    // proves the leader already exited. Never infer exit from elapsed time.
+    for (0..4) |_| {
+        var worker = try t.io.concurrent(sh.Shell.exec, .{ host.interface(), t.io, a, sh.Command{
+            .shell = "echo $$ > leader; /bin/sleep 2 & printf done; exit 7",
+        }, sh.ExecOptions{ .cwd = cwd }, null });
+        defer _ = worker.cancel(t.io) catch {};
+        var buf: [32]u8 = undefined;
+        for (0..1000) |_| {
+            try t.io.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake);
+            const bytes = tmp.dir.readFile(t.io, "leader", &buf) catch |err| switch (err) {
+                error.FileNotFound => continue,
+                else => return err,
+            };
+            if (!std.mem.endsWith(u8, bytes, "\n")) continue;
+            const pid = try std.fmt.parseInt(c_int, bytes[0 .. bytes.len - 1], 10);
+            if (@import("process_c").octoii_process_exited(pid) == 1) break;
+        } else return error.ExitNotObserved;
+        const result = try worker.cancel(t.io);
+        try t.expectEqual(.exited, result.termination);
+        try t.expectEqual(7, result.exit_code.?);
+        try t.expectEqualStrings("done", result.output);
+        try tmp.dir.deleteFile(t.io, "leader");
+    }
+}

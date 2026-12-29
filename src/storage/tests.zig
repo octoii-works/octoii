@@ -1476,3 +1476,131 @@ test "unprocessed pages cross segments and compaction without reading unpublishe
     stale.revision -= 1;
     try t.expectError(error.InvalidCursor, disk.unprocessed(t.allocator, a, .{ .cursor = stale }));
 }
+
+test "a full segment survives a config-only commit and rolls the next two lines together" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var th = try init();
+    defer th.deinit();
+    const bytes = try t.allocator.alloc(u8, 940 * 1024);
+    defer t.allocator.free(bytes);
+    @memset(bytes, 'a');
+    for (0..8) |_| {
+        const out = try ack(&disk, &th, (try prompt(&th, null, bytes))[0].effect.commit);
+        _ = try ack(&disk, &th, try answer(&th, out[4].effect.model.ticket, "ok"));
+    }
+
+    // Fill with a real user message, including its ID, JSON envelope and LF.
+    var seq = th.sequence;
+    const turn = try seq.take(ids.EntryId);
+    const row: s.Entry = .{ .id = turn, .turn = turn, .timestamp = 42, .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "" } }} } } } };
+    const n = s.codec.max_segment - th.position.offset - try row.lineSize();
+    const req = try ack(&disk, &th, (try prompt(&th, null, bytes[0..@intCast(n)]))[0].effect.commit);
+    const ticket = req[4].effect.model.ticket;
+    try t.expectEqual(s.codec.max_segment, th.position.offset);
+    try t.expectEqual(1, th.position.segment);
+    const change = (try th.step(.{ .configure = .{ .timestamp = 43, .keep_recent_tokens = 1234 } }))[0].effect.commit;
+    try t.expectEqual(0, change.history.len);
+    _ = try ack(&disk, &th, change);
+    try t.expectEqual(1, th.position.segment);
+    try t.expectEqual(s.codec.max_segment, th.position.offset);
+    try t.expectError(error.FileNotFound, disk.history.access(io, "000002.jsonl", .{}));
+    const reply = try answer(&th, ticket, "last");
+    try t.expectEqual(2, std.mem.countScalar(u8, reply.history, '\n'));
+    const size = reply.history.len;
+    _ = try ack(&disk, &th, reply);
+    try t.expectEqual(2, th.position.segment);
+    try t.expectEqual(size, th.position.offset);
+    try t.expectEqual(s.codec.max_segment, (try disk.history.statFile(io, "000001.jsonl", .{})).size);
+    try t.expectEqual(size, (try disk.history.statFile(io, "000002.jsonl", .{})).size);
+
+    var fresh = try init();
+    defer fresh.deinit();
+    try t.expectEqual(0, (try restore(&disk, &fresh)).len);
+    try t.expectEqual(1234, fresh.limits.keep_recent_tokens);
+    try t.expectEqual(18, fresh.context.items.len);
+    try t.expectEqualStrings("last", fresh.context.items[17].assistant.content[0].text.text);
+    try t.expect(fresh.compaction == null);
+    const next = (try prompt(&fresh, null, "continue"))[0].effect.commit;
+    try t.expectEqual(1, std.mem.countScalar(u8, next.history, '\n'));
+    try t.expect(std.mem.find(u8, next.history, "system") == null);
+    const model = (try ack(&disk, &fresh, next))[4].effect.model;
+    try t.expectEqual(19, model.items.len);
+    try t.expectEqualStrings(bytes, model.items[0].user.content[0].text.text);
+}
+
+fn expectLastTen(th: *const Thread) !void {
+    const items = th.context.items;
+    try t.expectEqual(20, items.len);
+    try t.expectEqualStrings("<summary>\nTask and guidance checkpoint\n</summary>", items[0].user.content[0].text.text);
+    for (91..100) |step| {
+        const index = 1 + 2 * (step - 91);
+        const call = items[index].assistant.content[0].tool_call;
+        const result = items[index + 1].tool_result;
+        try t.expectEqual(call.id, result.call_id);
+        try t.expectEqual(.completed, result.status);
+        var buf: [16]u8 = undefined;
+        try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "{d}", .{step}), result.content[0].text.text);
+    }
+    try t.expectEqualStrings("step 100", items[19].assistant.content[0].text.text);
+    for (th.history()) |entry| if (entry.data == .message) try t.expect(entry.data.message != .user);
+}
+
+test "one hundred steps keep only the last ten and a summary on restart and fork" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var opts: @import("../thread.zig").Options = .{ .id = id, .model = .{ .provider = "example", .id = "model" }, .durable = true, .code_mode = true };
+    var th = try Thread.init(t.allocator, opts);
+    defer th.deinit();
+    var ticket = (try ack(&disk, &th, (try prompt(&th, null, "original task"))[0].effect.commit))[4].effect.model.ticket;
+    const turn = th.currentTurn().?;
+    for (1..100) |step| {
+        if (step == 79) _ = try ack(&disk, &th, (try prompt(&th, null, "guide for step 80"))[0].effect.commit);
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const code = try std.fmt.allocPrint(a, "{{\"code\":\"return {d}\"}}", .{step});
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, a, code, .{});
+        var out = try th.step(.{ .model_event = .{ .timestamp = 42, .ticket = ticket, .data = .{ .finished = .{
+            .content = &.{.{ .tool_call = .{ .name = "execute", .id = @fromBackingInt(step), .arguments = args } }},
+        } } } });
+        while (out.len != 0 and out[out.len - 1] == .effect and out[out.len - 1].effect == .commit)
+            out = try ack(&disk, &th, out[out.len - 1].effect.commit);
+        const next = out[out.len - 1].effect.model;
+        ticket = next.ticket;
+        try t.expectEqual(turn, th.currentTurn().?);
+        if (step == 79) try t.expectEqualStrings("guide for step 80", next.items[next.items.len - 1].user.content[0].text.text);
+    }
+    _ = try ack(&disk, &th, try answer(&th, ticket, "step 100"));
+    try t.expectEqual(201, th.context.items.len);
+    var keep: u32 = 0;
+    for (th.context.items[182..]) |item| keep += @intCast(try @import("../context.zig").tokens(item));
+    const begin = (try th.step(.{ .compact = .{ .timestamp = 50, .keep_recent_tokens = keep } }))[0].effect.commit;
+    const summary = (try ack(&disk, &th, begin))[2].effect.model;
+    try t.expectEqual(182, summary.items.len);
+    try t.expectEqualStrings("original task", summary.items[0].user.content[0].text.text);
+    try t.expectEqualStrings("guide for step 80", summary.items[159].user.content[0].text.text);
+    _ = try ack(&disk, &th, try answer(&th, summary.ticket, "Task and guidance checkpoint"));
+    try expectLastTen(&th);
+    var fresh = try Thread.init(t.allocator, opts);
+    defer fresh.deinit();
+    _ = try restore(&disk, &fresh);
+    try expectLastTen(&fresh);
+    opts.id = ids.ThreadId.init(123, 9);
+    var child_disk = try Disk.open(io, tmp.dir, opts.id);
+    defer child_disk.deinit();
+    var child = try Thread.init(t.allocator, opts);
+    defer child.deinit();
+    _ = try ack(&child_disk, &child, (try child.forkFrom(&fresh, 80))[0].effect.commit);
+    try expectLastTen(&child);
+    var reopened = try Thread.init(t.allocator, opts);
+    defer reopened.deinit();
+    _ = try restore(&child_disk, &reopened);
+    try expectLastTen(&reopened);
+}

@@ -1,6 +1,6 @@
 # 七份 RFC 逐项验收矩阵
 
-本轮在 [1c0a7181](https://github.com/octoii-works/octoii/commit/1c0a7181181f46bf26ab007bdd33313223846c57) 的审计基础上复验五项修复。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
+在 [29fbbf3a](https://github.com/octoii-works/octoii/commit/29fbbf3a41bdfcfdc83de031e708a8a6eeb209ee) 基础上补验最后七条缺少运行证据的场景。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
 
 ## RFC-0000
 
@@ -34,10 +34,10 @@
 | [L235](rfcs/0001-thread.md#L235) | 首次发现尚未完成时不返回受理成功 | 已验证 | [rfc_audit.py L53](../probes/rfc_audit.py#L53) | 初次发现未结束时无受理，重投只返回原回执 |
 | [L236](rfcs/0001-thread.md#L236) | 同键异内容和回执查询失败各返回一次 input_rejected | 已验证 | [acceptance.py L505](../probes/acceptance.py#L505) · [rfc_audit.py L53](../probes/rfc_audit.py#L53) · [kernel.zig L2277](../probes/kernel.zig#L2277) | 查询失败与内容冲突分别拒绝，确认丢失核实后仅一次受理 |
 | [L237](rfcs/0001-thread.md#L237) | 独立压缩退避期间受理第一条新输入，分块或重试后用首次 CallId 取消压缩 | 已验证 | [acceptance.py L537](../probes/acceptance.py#L537) | 原摘要退避中启动任务，按首个 CallId 取消，重复取消无效 |
-| [L238](rfcs/0001-thread.md#L238) | 结束提交尚未确认时到达新输入，确认后只创建一个新 Turn | 部分 | [storage/tests.zig L48](../src/storage/tests.zig#L48) · [kernel.zig L125](../probes/kernel.zig#L125) | 提交重投和重复确认已测，缺末次提交挂起时的新任务排队 |
+| [L238](rfcs/0001-thread.md#L238) | 结束提交尚未确认时到达新输入，确认后只创建一个新 Turn | 已验证 | [rfc_audit.py L436](../probes/rfc_audit.py#L436) | 结束提交待确认时收到 Busy，宿主排队重投一次。确认前后重复投递均不重复启动轮次或派发模型 |
 | [L239](rfcs/0001-thread.md#L239) | 模型请求进行中受理指导，工具结果写入历史后注入 | 部分 | [kernel.zig L556](../probes/kernel.zig#L556) · [kernel.zig L1329](../probes/kernel.zig#L1329) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 序列和分叉分别覆盖，未做一次完整跨工具重启分叉 |
 | [L240](rfcs/0001-thread.md#L240) | 压缩期间追加两条指导，下一次请求按顺序各包含一次 | 已验证 | [rfc_audit.py L67](../probes/rfc_audit.py#L67) · [acceptance.py L537](../probes/acceptance.py#L537) | 两条输入只进入对话，恢复后原样重试，历史没有重复 RequestId |
-| [L241](rfcs/0001-thread.md#L241) | 两个读取逆序完成，分别在第一个结果提交前后重启 | 部分 | [kernel.zig L1329](../probes/kernel.zig#L1329) · [kernel.zig L1390](../probes/kernel.zig#L1390) · [kernel.zig L1578](../probes/kernel.zig#L1578) | 已测完成项发布后恢复，缺发布前同一中断点 |
+| [L241](rfcs/0001-thread.md#L241) | 两个读取逆序完成，分别在第一个结果提交前后重启 | 已验证 | [rfc_audit.py L462](../probes/rfc_audit.py#L462) | 在第二个读取结果首次入状态的提交前后分别重启，未发布时只重试未提交调用，已发布时只重试第一项。过期回送无效，历史与请求按声明顺序配对 |
 | [L242](rfcs/0001-thread.md#L242) | 外部调用已生效但回执丢失时取消并重启 | 部分 | [rfc_audit.py L35](../probes/rfc_audit.py#L35) · [kernel.zig L914](../probes/kernel.zig#L914) · [acceptance.py L382](../probes/acceptance.py#L382) | Shell 取消恢复与脚本 unsafe 已测，未用真实 MCP 计数确认外部生效后再崩溃 |
 | [L243](rfcs/0001-thread.md#L243) | 在构建候选状态和 Output 切片的各分配点注入失败，验证上一状态仍可用，宿主未收到部分事件或动作 | 部分 | [thread/tests.zig L190](../src/thread/tests.zig#L190) · [thread/tests.zig L195](../src/thread/tests.zig#L195) · [storage/tests.zig L347](../src/storage/tests.zig#L347) · [embedding.zig L193](../src/embedding.zig#L193) | 正常、取消、持久化和编码路径有故障注入，未覆盖所有脚本与并行变更点 |
 | [L244](rfcs/0001-thread.md#L244) | 同一提交先报告未知、再核实成功并收到迟到确认，只有一次 committed，且先于依赖它的终态和动作 | 已验证 | [kernel.zig L125](../probes/kernel.zig#L125) · [storage/tests.zig L74](../src/storage/tests.zig#L74) | 未知结果先核实，再发布终态，重复回执不推进 |
@@ -76,7 +76,7 @@
 | [L244](rfcs/0002-model.md#L244) | 内存 Provider 与内置协议返回等价的固定响应 | 部分 | [model/tests.zig L309](../src/model/tests.zig#L309) · [kernel.zig L224](../probes/kernel.zig#L224) | 协议快照对齐，缺自定义 Provider 同输入对照 |
 | [L245](rfcs/0002-model.md#L245) | 同一 Provider 下两个模型的窗口与模态不同 | 部分 | [host/config.zig L280](../src/host/config.zig#L280) · [cli.py L617](../probes/cli.py#L617) | 独立模型能力及摘要端点有例，兄弟模型间模态隔离未完整断言 |
 | [L246](rfcs/0002-model.md#L246) | 同名服务更换端点后恢复请求 | 部分 | [credentials.zig L54](../probes/credentials.zig#L54) · [oauth.py L195](../probes/oauth.py#L195) | 服务地址变化在查询凭据前停止，原地址恢复成功。缺含私有续传数据的具体样例 |
-| [L247](rfcs/0002-model.md#L247) | 内置 HTTP、宿主替换传输和外部 Provider | 未验证 | [native/http.zig L51](../src/native/http.zig#L51) | 未跑三种传输的相同请求与用量对照 |
+| [L247](rfcs/0002-model.md#L247) | 内置 HTTP、宿主替换传输和外部 Provider | 已验证 | [kernel.zig L2514](../probes/kernel.zig#L2514) | 本机 HTTP 与宿主传输的请求字节一致。三条路径均拒绝无参数写入、派发一次读取，调用配对、缓存、推理及费用一致，重复终态无效 |
 | [L248](rfcs/0002-model.md#L248) | 同一 Provider 下只有一个模型指定 completions | 已验证 | [model/tests.zig L293](../src/model/tests.zig#L293) · [host/config.zig L280](../src/host/config.zig#L280) | 协议覆盖与缺省选择 |
 | [L249](rfcs/0002-model.md#L249) | 离线加载只有 Provider 预设的安装 | 部分 | [model/tests.zig L293](../src/model/tests.zig#L293) · [cli.py L581](../probes/cli.py#L581) | 可通过 SDK 枚举空目录预设且离线校验不联网，未验证 CLI 无模型列出预设 |
 
@@ -92,7 +92,7 @@
 | [L669](rfcs/0003-tools.md#L669) | 文件与目录读取中取消、发生错误或提前达到预算 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [readers.zig L161](../probes/readers.zig#L161) · [kernel.zig L471](../probes/kernel.zig#L471) | 普通完成、延迟取消及末尾取消均只关闭一次，缺普通错误和预算提前退出时的关闭计数 |
 | [L670](rfcs/0003-tools.md#L670) | POSIX 宿主操作 Windows 目标，Windows 宿主操作 POSIX 目标 | 部分 | [kernel.zig L2110](../probes/kernel.zig#L2110) | macOS 和 WASI 使用 Windows 目标路径，缺真实 Windows 驱动 POSIX 文件系统 |
 | [L671](rfcs/0003-tools.md#L671) | 路径含 `~`、`$HOME` 或符号链接后的 `..` | 已验证 | [readers.zig L190](../probes/readers.zig#L190) · [kernel.zig L2110](../probes/kernel.zig#L2110) | 验证 home 展开、缺少 home、变量字面量及链接后父目录的真实访问 |
-| [L672](rfcs/0003-tools.md#L672) | 并发创建大小写别名，同时有普通 edit | 未验证 | [tools.zig L170](../src/tools.zig#L170) | 写锁依赖共享 mutex，未验证大小写别名并发创建 |
+| [L672](rfcs/0003-tools.md#L672) | 并发创建大小写别名，同时有普通 edit | 已验证 | [readers.zig L288](../probes/readers.zig#L288) | 模拟不区分大小写的后端。首次创建阻塞时发起别名创建和已有文件编辑，核对共享锁、互斥回调和最终内容 |
 | [L673](rfcs/0003-tools.md#L673) | 两个 ExecutionEnv 使用同一文件系统的不同 cwd，经别名修改同一文件 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [tools.zig L167](../src/tools.zig#L167) | 不同 cwd 共享实现的并发读取通过，缺经别名同时编辑及独立命名空间写入互不阻塞 |
 | [L674](rfcs/0003-tools.md#L674) | 新文件位于缺失的多级目录 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) | 新建多级父目录并写入，再次打开逐字节核对 |
 | [L675](rfcs/0003-tools.md#L675) | read 遇到超限单行后还有正文 | 部分 | [kernel.zig L471](../probes/kernel.zig#L471) | 首行超长后能继续，未验证最后一行超长 |
@@ -140,14 +140,14 @@
 | [L717](rfcs/0003-tools.md#L717) | 同一脚本覆盖、删除、保存 null 并修改读取副本 | 已验证 | [codemode.zig L315](../src/codemode.zig#L315) | 固定键序、显式 null、删除及副本隔离 |
 | [L718](rfcs/0003-tools.md#L718) | 超出容量后捕获错误，或脚本写入后未捕获异常 | 已验证 | [codemode.zig L315](../src/codemode.zig#L315) · [kernel.zig L786](../probes/kernel.zig#L786) | 捕获超限保留旧值，未捕获失败丢弃本轮写入 |
 | [L719](rfcs/0003-tools.md#L719) | 脚本返回 null、undefined 或循环引用 | 已验证 | [acceptance.py L644](../probes/acceptance.py#L644) | null、undefined、循环对象三种返回 |
-| [L720](rfcs/0003-tools.md#L720) | 直接与脚本调用省略 timeout，模拟运行超过 10 分钟 | 未验证 | [native/shell.zig L129](../src/native/shell.zig#L129) | 未模拟无超时超过十分钟 |
+| [L720](rfcs/0003-tools.md#L720) | 直接与脚本调用省略 timeout，模拟运行超过 10 分钟 | 已验证 | [kernel.zig L2473](../probes/kernel.zig#L2473) · [long_shell.py L15](../probes/long_shell.py#L15) | 两条路径均传递空截止时间，接受模拟耗时 601 秒的结果。真实 PTY 超过十分钟仍运行，取消后各返回一次终态 |
 | [L721](rfcs/0003-tools.md#L721) | 指定 timeout，命令持续输出或提前关闭管道 | 部分 | [kernel.zig L412](../probes/kernel.zig#L412) · [native/shell.zig L123](../src/native/shell.zig#L123) | 有超时部分输出，未覆盖持续输出及提前关闭两种管道 |
 | [L722](rfcs/0003-tools.md#L722) | argv 参数包含空格和通配符 | 已验证 | [kernel.zig L412](../probes/kernel.zig#L412) | argv 原样保留空格与通配符 |
 | [L723](rfcs/0003-tools.md#L723) | 覆盖、删除、设空和关闭继承 | 部分 | [kernel.zig L412](../probes/kernel.zig#L412) · [native/shell.zig L59](../src/native/shell.zig#L59) | 已测关闭继承，缺覆盖、删除和空值组合 |
 | [L724](rfcs/0003-tools.md#L724) | 远端超量输出，进度消费者阻塞 | 部分 | [kernel.zig L1881](../probes/kernel.zig#L1881) · [kernel.zig L1654](../probes/kernel.zig#L1654) | 非阻塞进度及附件导入均有实测，缺远端完整文件可读性和阻塞消费者联合验证 |
 | [L725](rfcs/0003-tools.md#L725) | 日志写满或后代持有输出管道 | 部分 | [native/shell.zig L123](../src/native/shell.zig#L123) · [env/output.zig L78](../src/env/output.zig#L78) | 代码有文件上限和排空截止，未实测写满或后代占管道 |
-| [L726](rfcs/0003-tools.md#L726) | 自然退出和取消竞争 | 未验证 | [native/shell.zig L118](../src/native/shell.zig#L118) | 缺自然退出与取消竞争的压力测试 |
-| [L727](rfcs/0003-tools.md#L727) | 指定 cwd 后再省略 cwd | 未验证 | [native/shell.zig L83](../src/native/shell.zig#L83) | 未连续切换并省略 cwd 验证 |
+| [L726](rfcs/0003-tools.md#L726) | 自然退出和取消竞争 | 已验证 | [shell.zig L192](../src/native/shell.zig#L192) · [kernel.zig L2473](../probes/kernel.zig#L2473) | 四次在进程退出但管道仍未关闭时发起取消，按已有退出码 7 返回，保留输出。另验证重复投递工具结果无效 |
+| [L727](rfcs/0003-tools.md#L727) | 指定 cwd 后再省略 cwd | 已验证 | [kernel.zig L2445](../probes/kernel.zig#L2445) | 第一次在子目录设置并导出变量，第二次省略 cwd 后回到原目录且无遗留变量 |
 | [L728](rfcs/0003-tools.md#L728) | shell 已派发，结果提交前终止实例 | 已验证 | [kernel.zig L514](../probes/kernel.zig#L514) | 已提交 Shell 意图不重复派发，按中断配对 |
 | [L729](rfcs/0003-tools.md#L729) | 同名工具契约不兼容、参数漂移或重放 Blob 缺失 | 部分 | [kernel.zig L1027](../probes/kernel.zig#L1027) · [kernel.zig L1170](../probes/kernel.zig#L1170) · [storage/tests.zig L1139](../src/storage/tests.zig#L1139) | 参数和绑定漂移已测，附件缺失只验证了分叉 |
 | [L730](rfcs/0003-tools.md#L730) | 脚本提前返回或等待永远无法完成的 Promise | 已验证 | [kernel.zig L974](../probes/kernel.zig#L974) · [codemode.zig L302](../src/codemode.zig#L302) | 脱离调用被取消，未决 Promise 不空转 |
@@ -208,7 +208,7 @@
 | [L368](rfcs/0004-storage.md#L368) | 工具成功结果的 Store 确认丢失 | 已验证 | [embed.mjs L200](../probes/embed.mjs#L200) · [kernel.zig L1252](../probes/kernel.zig#L1252) | 工具结果提交后丢确认，核对字节并复用 |
 | [L369](rfcs/0004-storage.md#L369) | 物理换段时追加输入、确认丢失 | 部分 | [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L1168](../src/storage/tests.zig#L1168) | 物理换段与分叉分段有测试，缺普通指导跨段丢确认 |
 | [L370](rfcs/0004-storage.md#L370) | 十万条历史记录位于 from 之前 | 已验证 | [history_window.py L16](../probes/history_window.py#L16) | 十万条合成前缀，记录恢复用量和进程 RSS，移走首段复测 |
-| [L371](rfcs/0004-storage.md#L371) | 末段恰好达到 8 MiB，随后仅改配置，再提交两行 | 未验证 | [native/store.zig L820](../src/native/store.zig#L820) | 未制造恰满 8 MiB 后仅更新配置的指定边界 |
+| [L371](rfcs/0004-storage.md#L371) | 末段恰好达到 8 MiB，随后仅改配置，再提交两行 | 已验证 | [tests.zig L1480](../src/storage/tests.zig#L1480) | 实盘以完整用户消息填满首段，空历史配置提交未建第二段，回复与轮次终态一起换段，恢复后没有重复基线 |
 | [L372](rfcs/0004-storage.md#L372) | 压缩发布未换段，随后普通追加触发换段 | 部分 | [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L510](../src/storage/tests.zig#L510) · [storage/tests.zig L1168](../src/storage/tests.zig#L1168) | 跨段和压缩分别验证，缺工具调用与结果分居两段 |
 | [L373](rfcs/0004-storage.md#L373) | from 在旧段末尾，压缩期间又受理新任务 | 部分 | [history_window.py L16](../probes/history_window.py#L16) · [storage/tests.zig L597](../src/storage/tests.zig#L597) | 旧段末尾切点和压缩期间新任务分别覆盖 |
 | [L374](rfcs/0004-storage.md#L374) | 摘要指针指向其他类型、行中间或未提交区域 | 已验证 | [history_window.py L89](../probes/history_window.py#L89) | 非摘要行、行中、已发布尾后均报 Corrupt，原状态字节不变 |
@@ -231,7 +231,7 @@
 | [L234](rfcs/0005-context.md#L234) | 独立压缩中启动 Turn，摘要失败或基线失效 | 已验证 | [acceptance.py L537](../probes/acceptance.py#L537) · [thread/tests.zig L359](../src/thread/tests.zig#L359) | 基线失效或未完成摘要都保留原任务与指导，重新选择目标 |
 | [L235](rfcs/0005-context.md#L235) | 活跃 Turn 跨多个工具批次，含并行和脚本调用 | 部分 | [context.zig L226](../src/context.zig#L226) · [storage/tests.zig L772](../src/storage/tests.zig#L772) · [kernel.zig L692](../probes/kernel.zig#L692) | 有步骤与工具边界，缺并行及嵌套脚本跨多个批次 |
 | [L236](rfcs/0005-context.md#L236) | 压缩期间追加两条消息，随后重试请求 | 已验证 | [rfc_audit.py L67](../probes/rfc_audit.py#L67) · [acceptance.py L537](../probes/acceptance.py#L537) | 两条输入按受理顺序进入下一请求，原样重试无重复历史 |
-| [L237](rfcs/0005-context.md#L237) | 长轮次中仅保留第 91 至 100 步，恢复或分叉 | 未验证 | [thread.zig L737](../src/thread.zig#L737) | 未构造第 80、91 至 100 步的恢复分叉向量 |
+| [L237](rfcs/0005-context.md#L237) | 长轮次中仅保留第 91 至 100 步，恢复或分叉 | 已验证 | [tests.zig L1535](../src/storage/tests.zig#L1535) | 同一轮 99 次 execute 加最终回复。第 1 步任务和第 80 步指导只进入摘要输入，恢复、分叉和重开子端均只见摘要和末十步 |
 | [L238](rfcs/0005-context.md#L238) | keepRecentTokens 为 0，最近一次请求因上下文溢出未获回复 | 部分 | [storage/tests.zig L730](../src/storage/tests.zig#L730) · [context.zig L226](../src/context.zig#L226) | 溢出重建和未回答输入保护分测 |
 | [L239](rfcs/0005-context.md#L239) | 更换小窗口模型或指定更小的摘要模型 | 部分 | [thread/schedule.zig L352](../src/thread/schedule.zig#L352) · [thread/tests.zig L548](../src/thread/tests.zig#L548) · [thread/tests.zig L592](../src/thread/tests.zig#L592) | 独立预算和私有字段过滤已有证据，缺切换小模型并恢复 |
 | [L240](rfcs/0005-context.md#L240) | 正常返回非空文本，部分或全部标题缺失 | 已验证 | [storage/tests.zig L510](../src/storage/tests.zig#L510) · [thread/tests.zig L359](../src/thread/tests.zig#L359) | 无标题或标题不完整的结果可发布 |

@@ -283,3 +283,90 @@ test "glob and grep paginate every matching path exactly once at the byte limit"
         try t.expect(pages > 1);
     }
 }
+
+// Emulate a case-insensitive remote backend even on case-sensitive hosts.
+const AliasFS = struct {
+    memory: oct.MemoryFS = .{ .gpa = t.allocator },
+    entered: Io.Event = .unset,
+    release: Io.Event = .unset,
+    active: std.atomic.Value(u32) = .init(0),
+
+    fn env(self: *AliasFS) oct.ExecutionEnv {
+        var fs = self.memory.interface("shared");
+        fs.write = write;
+        fs.open_file = open;
+        return .{ .fs = fs, .cwd = "/work" };
+    }
+
+    fn enter(ctx: *anyopaque) !*AliasFS {
+        const memory: *oct.MemoryFS = @ptrCast(@alignCast(ctx));
+        const self: *AliasFS = @fieldParentPtr("memory", memory);
+        if (memory.mutex.tryLock()) {
+            memory.mutex.unlock(t.io);
+            return error.MissingWriteLock;
+        }
+        if (self.active.fetchAdd(1, .seq_cst) != 0) return error.ConcurrentMutation;
+        return self;
+    }
+
+    fn open(ctx: *anyopaque, io: Io, a: A, path: Text) !oct.FileReader {
+        const self = try enter(ctx);
+        defer _ = self.active.fetchSub(1, .seq_cst);
+        return self.memory.interface("shared").openFile(io, a, path);
+    }
+
+    fn write(ctx: *anyopaque, io: Io, path: Text, bytes: Text) !void {
+        const self = try enter(ctx);
+        defer _ = self.active.fetchSub(1, .seq_cst);
+        if (std.mem.eql(u8, path, "/work/New")) {
+            self.entered.set(io);
+            try self.release.waitTimeout(io, timeout);
+        }
+        const fs = self.memory.interface("shared");
+        try fs.write.?(ctx, io, if (std.ascii.eqlIgnoreCase(path, "/work/new")) "/work/new" else path, bytes);
+    }
+
+    fn invoke(self: *AliasFS, ready: ?*Io.Event, name: Text, json: Text) !void {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const args = try std.json.parseFromSliceLeaky(std.json.Value, a, json, .{});
+        if (ready) |event| event.set(t.io);
+        const result = try oct.executeTool(self.env(), t.io, a, .{ .ticket = .{ .id = @fromBackingInt(1) }, .name = name, .arguments = args }, 0);
+        try t.expectEqual(.completed, result.status);
+    }
+};
+
+test "case aliases and an edit on an existing path share one write lock" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var host: AliasFS = .{};
+    defer host.memory.deinit();
+    const fs = host.memory.interface("shared");
+    try fs.write.?(fs.context, t.io, "/work/existing", "old");
+    var first = try t.io.concurrent(AliasFS.invoke, .{
+        &host, null, "write",
+        \\{"path":"New","content":"first"}
+    });
+    defer first.cancel(t.io) catch {};
+    try host.entered.waitTimeout(t.io, timeout);
+    var ready: [2]Io.Event = @splat(.unset);
+    var alias = try t.io.concurrent(AliasFS.invoke, .{
+        &host, &ready[0], "write",
+        \\{"path":"new","content":"second"}
+    });
+    defer alias.cancel(t.io) catch {};
+    var edit = try t.io.concurrent(AliasFS.invoke, .{
+        &host, &ready[1], "edit",
+        \\{"path":"existing","edits":[{"old":"old","new":"updated"}]}
+    });
+    defer edit.cancel(t.io) catch {};
+    for (&ready) |*event| try event.waitTimeout(t.io, timeout);
+    try t.expectEqual(1, host.active.load(.seq_cst));
+    host.release.set(t.io);
+    try first.await(t.io);
+    try alias.await(t.io);
+    try edit.await(t.io);
+    try t.expectEqual(2, host.memory.files.count());
+    try t.expectEqualStrings("second", host.memory.files.get("/work/new").?);
+    try t.expectEqualStrings("updated", host.memory.files.get("/work/existing").?);
+}

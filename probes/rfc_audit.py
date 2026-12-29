@@ -433,6 +433,69 @@ def namespace_replay(program):
         assert "needle" in matches[-1]["signature"] and h.history.count('"role":"system"') == 1
 
 
+def pending_turn_end(program):
+    with closing(Host(program)) as h:
+        req = h.start()
+        old = json.loads(h.state)["execution"]["turn"]
+        reply = h.send(input=dict(type="model_event", ticket=req["ticket"], timestamp=2,
+                                  data=dict(type="finished", content=[text("done")])))
+        commit, = [r["effect"] for r in reply["outputs"] if "effect" in r]
+        assert commit["type"] == "commit" and '"type":"turn_end"' in commit["history"]
+        queued = dict(requestId="later", content=[text("queued")])
+        assert h.step("prompt", **queued) == [{"error": 4}]
+        h.history += commit["history"]
+        h.state = commit["state"]
+        receipt = dict(type="committed", ticket=commit["ticket"], expected=commit["expected"],
+                       position=commit["position"])
+        ended = h.send(input=receipt)["outputs"]
+        assert not any("effect" in r for r in ended)
+        assert sum(r["event"]["type"] == "turn_end" for r in ended) == 1
+        assert not h.send(input=receipt)["outputs"]
+        rows = h.step("prompt", **queued)
+        new = find(rows, "input_accepted")["turn"]
+        assert new != old and find(rows, "turn_start")["value"] == new
+        assert find(rows, "model")["items"][-1]["content"] == queued["content"]
+        assert not h.send(input=receipt)["outputs"]
+        assert h.step("prompt", **queued) == [find(rows, "input_accepted")]
+
+
+def reversed_reads(program):
+    for published in (False, True):
+        with closing(Host(program, env=ENV, hooks=dict(beforeToolCall=True))) as h:
+            calls = [call("read", path="first"), dict(call("read", path="second"), id="101")]
+            hooks = [r["call"] for r in h.finish(h.start(), content=calls) if r["type"] == "hook"]
+            first, second = [find(h.step("hook_resolved", ticket=r["ticket"], action=dict(type="proceed")), "tool")
+                             for r in hooks]
+            # Stop exactly at the candidate that first records the second result.
+            data = dict(type="tool_result", timestamp=5, ticket=second["ticket"],
+                        status="completed", output=[text("second")])
+            effect, = h.send(input=data)["outputs"]
+            commit = effect["effect"]
+            assert commit["type"] == "commit" and not commit["history"]
+            slot = json.loads(commit["state"])["execution"]["reads"]["slots"][1]
+            assert slot["result"]["content"] == data["output"]
+            if published:
+                h.state = commit["state"]
+            replay = h.restart()
+            retried = [r for r in replay if r["type"] == "tool"]
+            expected = [first] if published else [first, second]
+            assert [r["ticket"] for r in retried] == [dict(r["ticket"], attempt=2) for r in expected]
+            assert not h.send(input=data)["outputs"]
+            if published:
+                discover = find(replay, "discover")
+                rows = h.step("discovered", ticket=discover["ticket"], binding=discover["binding"],
+                              result=dict(type="found"))
+                assert not any(r["type"] == "tool" for r in rows)
+            for read in reversed(retried):
+                rows = h.step("tool_result", ticket=read["ticket"], status="completed",
+                              output=[text(read["arguments"]["path"])])
+            items = find(rows, "model")["items"]
+            results = [r["message"] for r in entries(h) if r.get("message", {}).get("role") == "tool_result"]
+            assert results == items[-2:]
+            assert [r["callId"] for r in results] == [first["ticket"]["id"], second["ticket"]["id"]]
+            assert [r["content"] for r in results] == [[text("first")], [text("second")]]
+
+
 if __name__ == "__main__":
     program = Path(sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/c-host").resolve()
     native = Path(sys.argv[2] if len(sys.argv) > 2 else "zig-out/bin/octoii-native-probe").resolve()
@@ -440,7 +503,7 @@ if __name__ == "__main__":
              no_retry, stale_terminal, projection, deterministic, parallel_script, hook_admission,
              lookup_queue, usage_attempts, misleading_summary, changed_provider,
              grep_preview, smaller_window, transformed_preview, namespace_delta,
-             namespace_replay)
+             namespace_replay, pending_turn_end, reversed_reads)
     failures = 0
     for case in cases:
         try:

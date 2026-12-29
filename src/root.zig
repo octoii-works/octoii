@@ -27,6 +27,7 @@ test {
     if (@import("builtin").os.tag != .wasi) {
         _ = @import("mcp.zig");
         _ = @import("native/auth.zig");
+        _ = NativeShell;
         _ = oauth;
     }
     _ = ids;
