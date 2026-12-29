@@ -16,9 +16,23 @@ pub const max_bytes = 1024 * 1024;
 pub const max_calls = 32;
 pub const max_name = 128;
 
+pub const Fragment = union(enum) {
+    began: stream.Begin,
+    delta: stream.Delta,
+    ended: stream.End,
+};
+
 pub const Observer = struct {
+    /// Providers use one delivery mode per response. The typed path carries
+    /// positions and call arguments. Only public text goes to the text sink.
+    fragment: ?*const fn (*anyopaque, Fragment) anyerror!void = null,
+
     context: *anyopaque,
     text: *const fn (*anyopaque, []const u8) anyerror!void,
+
+    pub fn emit(self: Observer, value: Fragment) !void {
+        if (self.fragment) |send| try send(self.context, value);
+    }
 };
 
 /// An external implementation supplies its own one-attempt transport.

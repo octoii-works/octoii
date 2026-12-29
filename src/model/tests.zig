@@ -8,6 +8,35 @@ const stream = @import("stream.zig");
 const msg = @import("../message.zig");
 const ids = @import("../ids.zig");
 
+// Replay transport fragments through the same stream assembler used by Thread.
+const Recorder = struct {
+    state: stream.Stream = .{},
+    sequence: ids.IdSequence = .{},
+
+    fn observer(self: *Recorder) wire.Observer {
+        return .{ .context = self, .text = unexpected, .fragment = forward };
+    }
+
+    fn unexpected(_: *anyopaque, _: []const u8) !void {
+        return error.DuplicateText;
+    }
+
+    fn forward(ptr: *anyopaque, value: wire.Fragment) !void {
+        const self: *Recorder = @ptrCast(@alignCast(ptr));
+        switch (value) {
+            .began => |v| try self.state.begin(t.allocator, v, if (v.part == .arguments) try self.sequence.take(ids.CallId) else null),
+            .delta => |v| _ = try self.state.append(t.allocator, v.index, v.block, v.part, v.text, false),
+            .ended => |v| _ = try self.state.append(t.allocator, v.index, v.block, v.part, v.snapshot, true),
+        }
+    }
+
+    fn check(self: *Recorder, a: std.mem.Allocator, result: stream.Finished) !void {
+        try t.expect(self.state.count > 0);
+        const assembled = try self.state.finish(a, result.content, &self.sequence, true);
+        try t.expectEqual(result.content.?.len, assembled.len);
+    }
+};
+
 fn bytes(decoder: *Decoder, data: []const u8) !void {
     try decoder.push(t.allocator, "data: ");
     for (data) |byte| try decoder.push(t.allocator, &.{byte});
@@ -59,9 +88,12 @@ test "all three projections use the same paired IDs and omit private values" {
 test "Responses validates positions, snapshots, fragmented UTF-8 and argument deltas" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
-    var stream1: Decoder = .{ .protocol = .responses, .arena = arena.allocator() };
+    var recorder: Recorder = .{};
+    defer recorder.state.deinit(t.allocator);
+    var stream1: Decoder = .{ .observer = recorder.observer(), .protocol = .responses, .arena = arena.allocator() };
     for (mixed) |data| try bytes(&stream1, data);
     const response = try stream1.finish();
+    try recorder.check(arena.allocator(), response);
     const blocks = response.content.?;
     try t.expectEqual(4, blocks.len);
     try t.expectEqualStrings("a", try wire.string(blocks[0].tool_call.arguments, "path"));
@@ -84,7 +116,9 @@ test "Chat Completions requires finish_reason and DONE" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     for ([_]bool{ false, true }) |done| {
-        var dec: Decoder = .{ .protocol = .completions, .arena = arena.allocator() };
+        var recorder: Recorder = .{};
+        defer recorder.state.deinit(t.allocator);
+        var dec: Decoder = .{ .observer = recorder.observer(), .protocol = .completions, .arena = arena.allocator() };
         try bytes(&dec,
             \\{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read","arguments":"{\"path\":"}}]}}]}
         );
@@ -100,6 +134,7 @@ test "Chat Completions requires finish_reason and DONE" {
         );
         try bytes(&dec, "[DONE]");
         const result = try dec.finish();
+        try recorder.check(arena.allocator(), result);
         try t.expectEqualStrings("x", try wire.string(result.content.?[0].tool_call.arguments, "path"));
         try t.expectEqual(5, result.usage.?.input.?);
     }
@@ -109,7 +144,9 @@ test "Messages tool blocks require a complete matching terminal event" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     for (0..3) |mode| {
-        var dec: Decoder = .{ .protocol = .messages, .arena = arena.allocator() };
+        var recorder: Recorder = .{};
+        defer recorder.state.deinit(t.allocator);
+        var dec: Decoder = .{ .observer = recorder.observer(), .protocol = .messages, .arena = arena.allocator() };
         try bytes(&dec,
             \\{"type":"message_start","message":{"role":"assistant","usage":{"input_tokens":7,"output_tokens":1,"cache_read_input_tokens":3}}}
         );
@@ -143,6 +180,7 @@ test "Messages tool blocks require a complete matching terminal event" {
         }
         try bytes(&dec, stop);
         const result = try dec.finish();
+        try recorder.check(arena.allocator(), result);
         try t.expectEqual(12, result.usage.?.output.?);
         try t.expectEqual(7, result.usage.?.input.?);
         try t.expectEqualStrings("read", result.content.?[0].tool_call.name);

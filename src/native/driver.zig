@@ -95,7 +95,7 @@ pub const External = struct {
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
 };
 
-pub const Control = union(enum) { prompt: Text, cancel, compact, model: Text, progress: tools.Progress };
+pub const Control = union(enum) { configure: kernel.ConfigPatch, prompt: Text, cancel, compact, model: Text, progress: tools.Progress };
 
 pub const Models = struct {
     context: *anyopaque,
@@ -161,6 +161,65 @@ const ShellUpdates = struct {
     }
 };
 
+// The transport owns its arena until joined. A bounded, cancellable queue
+// transfers copied fragments to the only caller allowed to step the Thread.
+const ModelFeed = struct {
+    io: Io,
+    arena: A,
+    queue: Io.Queue(provider.Fragment),
+    ready: Io.Event = .unset,
+    bytes: usize = 0,
+    count: usize = 0,
+    plain: bool = false,
+
+    fn push(self: *ModelFeed, fragment: provider.Fragment) !void {
+        const bytes = switch (fragment) {
+            .began => |v| v.name orelse "",
+            .delta => |v| v.text,
+            .ended => |v| v.snapshot orelse "",
+        };
+        if (self.count == 65536 or bytes.len > provider.max_response - self.bytes) return error.ResponseTooLarge;
+        self.count += 1;
+        self.bytes += bytes.len;
+        try self.queue.putOne(self.io, try snapshot(self.arena, fragment));
+        self.ready.set(self.io);
+    }
+
+    fn send(ptr: *anyopaque, value: provider.Fragment) !void {
+        const self: *ModelFeed = @ptrCast(@alignCast(ptr));
+        if (self.plain) return error.InvalidStream;
+        try self.push(value);
+    }
+
+    fn text(ptr: *anyopaque, bytes: Text) !void {
+        const self: *ModelFeed = @ptrCast(@alignCast(ptr));
+        if (bytes.len == 0) return;
+        if (!self.plain) {
+            if (self.count != 0) return error.InvalidStream;
+            self.plain = true;
+            try self.push(.{ .began = .{ .index = 0, .part = .text } });
+        }
+        try self.push(.{ .delta = .{ .index = 0, .part = .text, .text = bytes } });
+    }
+
+    fn run(self: *ModelFeed, driver: *Driver, request: Request) anyerror!Input {
+        defer {
+            self.queue.close(self.io);
+            self.ready.set(self.io);
+        }
+        const result = driver.generate(self.arena, request, .{ .context = self, .text = text, .fragment = send }) catch |err| switch (err) {
+            error.Canceled, error.OutOfMemory => return err,
+            else => if (self.count == 0) return err else @import("../model/stream.zig").Finished{ .status = .incomplete },
+        };
+        if (self.plain and result.status == .completed and result.failure == null) {
+            const blocks = result.content orelse &.{};
+            const suffix = if (blocks.len == 1 and blocks[0] == .text) blocks[0].text.text else null;
+            try self.push(.{ .ended = .{ .index = 0, .part = .text, .snapshot = suffix } });
+        }
+        return .{ .model_event = .{ .timestamp = now(self.io), .ticket = request.ticket, .data = .{ .finished = result } } };
+    }
+};
+
 const Task = union(enum) {
     model: Request,
     hook: tools.Hook,
@@ -173,7 +232,7 @@ const Task = union(enum) {
         switch (task) {
             .hook => |hook| return (driver.hooks orelse return error.MissingHookHandler).resolve(io, a, hook),
             .model => |req| {
-                const reply = try driver.generate(a, req);
+                const reply = try driver.generate(a, req, null);
                 return .{ .model_event = .{ .timestamp = now(io), .ticket = req.ticket, .data = .{ .finished = reply } } };
             },
             .timer => |timer| {
@@ -279,7 +338,7 @@ const Reads = struct {
             pool.ready.reset();
             if (try pool.completed.get(io, &result, 0) != 0) break;
             if (driver.controls) |ui| {
-                if (try driver.wait(th, ui, &pool.ready, null)) |out| return out;
+                if (try driver.wait(th, ui, &pool.ready, null, null)) |out| return out;
             } else try pool.ready.wait(io);
         }
         const w = result[0];
@@ -314,7 +373,7 @@ pub const Driver = struct {
     fn timeout(io: Io, ms: u32) void {
         io.sleep(.fromMilliseconds(ms), .awake) catch {};
     }
-    fn generate(self: *Driver, a: A, request: @import("../model/stream.zig").Request) !@import("../model/stream.zig").Finished {
+    fn generate(self: *Driver, a: A, request: Request, observer: ?provider.Observer) !@import("../model/stream.zig").Finished {
         const Outcome = union(enum) { result: anyerror!@import("../model/stream.zig").Finished, deadline: void };
         var buffer: [2]Outcome = undefined;
         var select = Io.Select(Outcome).init(self.io, &buffer);
@@ -324,7 +383,7 @@ pub const Driver = struct {
             error.MissingCredentials, error.InvalidCredentials, error.EndpointMismatch, error.InsecureAuthFile, error.OAuthLoginRequired, error.OAuthExchangeFailed, error.OAuthTimeout, error.InvalidOAuthResponse => return .{ .status = .failed, .failure = .{ .kind = .authentication, .message = "Could not resolve model credentials." } },
             else => return err,
         } else self.model orelse return error.MissingProvider;
-        try select.concurrent(.result, provider.Provider.generate, .{ target, a, request, null });
+        try select.concurrent(.result, provider.Provider.generate, .{ target, a, request, observer });
         return switch (try select.await()) {
             .result => |reply| reply,
             .deadline => .{ .status = .failed, .failure = .{ .kind = .timeout, .message = "Model request timed out." } },
@@ -372,12 +431,14 @@ pub const Driver = struct {
     }
 
     pub fn configure(self: *Driver, th: *kernel.Thread, selection: @FieldType(Input, "configure")) !void {
-        return self.submit(th, .{ .configure = selection });
+        const out = try self.control(th, .{ .configure = selection });
+        for (out) |item| if (item == .effect) return self.drive(th, out, null);
+        for (out) |item| if (self.observer) |obs| try obs.event(obs.context, item.event);
     }
 
     fn submit(self: *Driver, th: *kernel.Thread, input: Input) !void {
         const out = try self.control(th, input);
-        var accepted = input == .compact or input == .configure;
+        var accepted = input == .compact;
         for (out) |item| {
             if (item != .event) return error.UnexpectedEffect;
             if (self.observer) |obs| try obs.event(obs.context, item.event);
@@ -386,11 +447,49 @@ pub const Driver = struct {
         if (!accepted) return error.InputRejected;
     }
 
-    fn wait(self: *Driver, th: *kernel.Thread, ui: Controls, done: *const Io.Event, progress: ?ids.Ticket) !?[]const Output {
+    // While an unaffected worker is still running, consume only the
+    // revocations, storage barriers and newly freed sibling slots.
+    fn siblings(self: *Driver, th: *kernel.Thread, jobs: *std.ArrayList(Job), initial: []const Output) !void {
+        var scratch = Arena.init(self.gpa);
+        defer scratch.deinit();
+        var batch = initial;
+        while (true) {
+            var reply: ?Input = null;
+            for (batch) |item| switch (item) {
+                .event => |ev| if (self.observer) |obs| try obs.event(obs.context, ev),
+                .effect => |e| switch (e) {
+                    .cancel => |ticket| revoke(jobs, ticket),
+                    .commit, .load => reply = try self.storageInput(scratch.allocator(), e),
+                    .hook, .tool, .discover => {
+                        if (jobs.items.len >= 16) return error.QueueFull;
+                        jobs.appendAssumeCapacity(try Job.init(self.gpa, e));
+                    },
+                    else => return error.UnexpectedEffect,
+                },
+            };
+            batch = try th.step(reply orelse return);
+        }
+    }
+
+    fn wait(self: *Driver, th: *kernel.Thread, ui: Controls, done: *const Io.Event, task: ?Task, jobs: ?*std.ArrayList(Job)) !?[]const Output {
+        const progress = if (task != null and task.? == .tool) task.?.tool.call.ticket else null;
         while (!done.isSet()) {
             const action = try ui.wait(ui.context, done) orelse break;
             const ts = now(self.io);
             switch (action) {
+                .configure => |patch| {
+                    const out = try self.control(th, .{ .configure = patch });
+                    if (jobs) |pending| {
+                        if (task.? == .hook) for (out) |item| {
+                            if (item == .effect and item.effect == .cancel and
+                                std.meta.eql(item.effect.cancel, task.?.hook.call.ticket)) return out;
+                        };
+                        try self.siblings(th, pending, out);
+                    } else {
+                        for (out) |item| if (item == .effect) return out;
+                        for (out) |item| if (self.observer) |obs| try obs.event(obs.context, item.event);
+                    }
+                },
                 .progress => |update| {
                     if (progress == null or !std.meta.eql(progress.?, update.ticket)) continue;
                     for (try th.step(.{ .tool_progress = update })) |item| {
@@ -442,12 +541,43 @@ pub const Driver = struct {
         return null;
     }
 
+    fn streamModel(self: *Driver, th: *kernel.Thread, a: A, request: Request) ![]const Output {
+        var buffer: [16]provider.Fragment = undefined;
+        var feed: ModelFeed = .{ .io = self.io, .arena = a, .queue = .init(&buffer) };
+        var future = try self.io.concurrent(ModelFeed.run, .{ &feed, self, request });
+        defer _ = future.cancel(self.io) catch {};
+        while (true) {
+            feed.ready.reset();
+            var next: [1]provider.Fragment = undefined;
+            const n = feed.queue.get(self.io, &next, 0) catch |err| switch (err) {
+                error.Closed => break,
+                error.Canceled => return err,
+            };
+            if (n == 0) {
+                if (self.controls) |ui| {
+                    if (try self.wait(th, ui, &feed.ready, null, null)) |out| return out;
+                } else try feed.ready.wait(self.io);
+                continue;
+            }
+            const data: @FieldType(@import("../model/stream.zig").ModelEvent, "data") = switch (next[0]) {
+                inline else => |value, tag| @unionInit(@FieldType(@import("../model/stream.zig").ModelEvent, "data"), @tagName(tag), value),
+            };
+            const out = try th.step(.{ .model_event = .{ .ticket = request.ticket, .timestamp = now(self.io), .data = data } });
+            if (out.len == 0) continue;
+            if (out.len != 1 or out[0] != .event or (out[0].event != .message_start and out[0].event != .message_update)) return out;
+            if (self.observer) |observer| try observer.event(observer.context, out[0].event);
+        }
+        return self.deliver(th, a, try future.await(self.io));
+    }
+
     fn perform(self: *Driver, th: *kernel.Thread, a: A, task: Task, jobs: *std.ArrayList(Job)) ![]const Output {
+        if (task == .model and task.model.purpose == .conversation)
+            return self.streamModel(th, a, task.model);
         var done: Io.Event = .unset;
         const input = if (self.controls) |ui| blk: {
             var future = try self.io.concurrent(Task.run, .{ task, self, a, &done });
             defer _ = future.cancel(self.io) catch {};
-            if (try self.wait(th, ui, &done, if (task == .tool) task.tool.call.ticket else null)) |out| {
+            if (try self.wait(th, ui, &done, task, jobs)) |out| {
                 if (task != .tool) return out;
                 // A running tool still owes a result after cancellation.
                 // Stop queued siblings before delivering that result.
@@ -539,7 +669,7 @@ pub const Driver = struct {
                     .cancel => |ticket| if (!pool.cancel(self.io, ticket)) revoke(&jobs, ticket),
                     .model, .timer => {
                         if (next != null or task != null) return error.UnexpectedEffect;
-                        task = if (e == .timer) .{ .timer = e.timer } else .{ .model = if (self.controls != null or extra != null) try snapshot(a, e.model) else e.model };
+                        task = if (e == .timer) .{ .timer = e.timer } else .{ .model = if (self.controls != null or e.model.purpose == .conversation or extra != null) try snapshot(a, e.model) else e.model };
                     },
                 },
             };
@@ -565,7 +695,9 @@ pub const Driver = struct {
                     .hook => |hook| out = try self.perform(th, a, .{ .hook = hook }, &jobs),
                     .discover => |q| out = try th.step(.{ .discovered = try discovery.discover(th.env orelse return error.MissingEnvironment, self.io, a, q, now(self.io)) }),
                     .tool => |call| {
-                        if (job.cancelled) {
+                        if (!job.cancelled and th.available().lookup(call.name, true) == null) {
+                            out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .failed, .timestamp = now(self.io), .output = &.{}, .diagnostics = &.{.{ .severity = .@"error", .code = "unavailable", .message = "Disabled before execution." }} } });
+                        } else if (job.cancelled) {
                             out = try th.step(.{ .tool_result = .{ .ticket = call.ticket, .status = .cancelled, .timestamp = now(self.io), .output = &.{} } });
                         } else {
                             const env = if (th.env) |env| if (self.controls != null) try env.clone(a) else env else null;

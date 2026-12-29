@@ -31,7 +31,7 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
     const lost = action == .recover and !action.recover;
     const ticket: ?ids.Ticket = switch (action) {
         inline .before, .result, .discovered, .after => |r| r.ticket,
-        .cancel, .recover, .start => null,
+        .cancel, .recover, .start, .restrict => null,
         .run_script => unreachable,
     };
     var slots: std.ArrayList(Reads.Slot) = .empty;
@@ -44,6 +44,10 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
         for (slots.items) |*slot| {
             if (slot.* == .done) continue;
             var f = slot.open;
+            if (action == .restrict and !dispatch.withdrawn(th.config, f, false)) {
+                live += 1;
+                continue;
+            }
             if (ticket) |t| {
                 if (!std.meta.eql(f.discovery orelse f.ticket, t)) {
                     live += 1;
@@ -86,6 +90,8 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
             try dispatch.diagnostic(a, f, .cancelled, "cancelled", "Cancelled before dispatch.")
         else if (lost)
             try dispatch.diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.")
+        else if (th.config.disabled(f.name))
+            try dispatch.diagnostic(a, f, .failed, "unavailable", "Tool disabled before dispatch.")
         else if (f.arguments != .object or (f.stage == .running and !try dispatch.valid(a, f)))
             try dispatch.diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.")
         else

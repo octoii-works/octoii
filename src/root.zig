@@ -108,6 +108,7 @@ pub const RetryPolicy = @import("model.zig").RetryPolicy;
 pub const Protocol = @import("model.zig").Protocol;
 pub const Pricing = @import("model.zig").Pricing;
 pub const ModelResponse = @import("model/stream.zig").Finished;
+pub const ModelFragment = @import("model/provider.zig").Fragment;
 pub const TextObserver = @import("model/provider.zig").Observer;
 pub const HttpProvider = @import("native/http.zig").HttpProvider;
 pub const Credentials = @import("native/http.zig").Credentials;

@@ -4,6 +4,49 @@ const oct = @import("octoii");
 const base = "https://openrouter.ai/api/v1";
 const target = "deepseek/deepseek-v4.1-flash-1214";
 
+const NativeRun = struct {
+    updates: usize = 0,
+    calls: usize = 0,
+    requests: usize = 0,
+
+    pub fn commit(_: *@This(), _: std.mem.Allocator, _: oct.Commit) !oct.CommitReceipt {
+        return error.UnexpectedCommit;
+    }
+    pub fn load(_: *@This(), _: std.mem.Allocator, _: oct.Load) !oct.Loaded {
+        return error.UnexpectedLoad;
+    }
+    fn observe(ptr: *anyopaque, e: oct.Event) !void {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        switch (e) {
+            .message_update => |update| {
+                if (update.delta.part == .arguments) return error.PrivateUpdate;
+                if (update.delta.part == .text) self.updates += 1;
+            },
+            .step_start => {
+                self.requests += 1;
+                if (self.requests > 6) return error.RequestLimit;
+            },
+            .tool_start => self.calls += 1,
+            else => {},
+        }
+    }
+
+    fn run(self: *@This(), th: *oct.Thread, io: std.Io, gpa: std.mem.Allocator, provider: oct.Provider) !void {
+        var driver: oct.NativeDriver = .{ .gpa = gpa, .io = io, .model = provider, .store = oct.Store.init(self), .observer = .{ .context = self, .event = observe } };
+        const start = try th.step(.{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "Use read on example.txt, then reply with only the exact code value." } }} } });
+        try driver.drive(th, start, null);
+        if (self.calls == 0 or self.updates == 0 or th.status() != .idle) return error.MissingStream;
+        const last = th.context.items[th.context.items.len - 1];
+        for (last.assistant.content) |part| {
+            if (part == .text and std.mem.find(u8, part.text.text, "kestrel-921") != null) {
+                std.debug.print("PASS: native driver, {d} requests, {d} tools, {d} public text updates\n", .{ self.requests, self.calls, self.updates });
+                return;
+            }
+        }
+        return error.WrongAnswer;
+    }
+};
+
 const Counter = struct {
     bytes: usize = 0,
     fn observe(ctx: *anyopaque, text: []const u8) !void {
@@ -41,7 +84,8 @@ pub fn main(init: std.process.Init) !void {
     const snapshot = std.mem.eql(u8, mode, "snapshot");
     const compact = std.mem.eql(u8, mode, "compact");
     const code = std.mem.eql(u8, mode, "code");
-    if (!code and !compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
+    const native = std.mem.eql(u8, mode, "native");
+    if (!native and !code and !compact and !chat and !snapshot and !std.mem.eql(u8, mode, "responses")) return error.UnknownCase;
     var client: std.http.Client = .{ .allocator = init.gpa, .io = io };
     defer client.deinit();
     var adapter: oct.HttpProvider = .{ .client = &client, .credentials = credentials, .definition = .{ .id = "openrouter", .base_url = base, .models = &.{.{ .id = target, .context_window = window }} } };
@@ -56,6 +100,10 @@ pub fn main(init: std.process.Init) !void {
     var th = try oct.Thread.init(init.gpa, .{ .external_tools = if (code) &.{external} else &.{}, .model = ref, .context_window = window, .source = try adapter.source(a, ref), .model_options = .{ .max_output_tokens = 1024 }, .env = if (code) null else env, .id = oct.ThreadId.init(42, 1) });
     defer th.deinit();
     const provider = adapter.interface();
+    if (native) {
+        var run: NativeRun = .{};
+        return run.run(&th, io, init.gpa, provider);
+    }
     var count: Counter = .{};
     var requests: usize = 0;
     var reads: usize = 0;

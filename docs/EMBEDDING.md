@@ -60,6 +60,15 @@ Use `configure` to change several Thread preferences in one transaction. The exa
 {"type":"configure","timestamp":4,"clear":["reasoning","keepRecentTokens"]}
 ```
 
+Set `disabledTools` to a list of distinct exact tool names to restrict this Thread. An empty list or `clear: ["disabledTools"]` removes the Thread restriction. The host's disabled list remains in force.
+
+```jsonl
+{"type":"configure","timestamp":5,"disabledTools":["write","edit","demo.find"]}
+{"type":"configure","timestamp":6,"clear":["disabledTools"]}
+```
+
+Only act on cancellation after publication. A configuration receipt can release a `committed` event, several `cancel` effects and another `commit` for the affected calls. Process the entire output in order. Resolve running calls and pending after hooks normally. A model retry can still include the previous declarations. The kernel checks current availability before each new dispatch.
+
 The embedding command `select_model` was removed. Update callers to `configure`. Model effects, saved conversation executions and saved summary jobs now carry a decimal-string `configRevision`. Finish pending attempts before switching builds. Active snapshots without this field cannot be restored. Wire and storage version numbers are unchanged in this development series.
 
 For a streamed response, begin each item once. Send deltas by item `index` and content `block` (zero by default). A single `ended` closes that item and optionally checks the final snapshot of the indicated block. Use `text` and `refusal` for visible message blocks, and `reasoning` or `summary` only for material the provider permits you to display. Begin a tool item with `part: "arguments"` and its tool name. Arguments use block zero. Do not mix raw transport frames into these events.

@@ -17,6 +17,7 @@ const Result = msg.ToolResultMessage;
 pub const Action = union(enum) {
     start: storage.Entry,
     run_script,
+    restrict,
     before: tools.HookResolution,
     result: tools.ToolResult,
     discovered: @import("../env/discovery.zig").Discovery,
@@ -47,6 +48,27 @@ fn revokeWaiting(a: Allocator, frame: Frame) ![]const ids.Ticket {
             if (child.stage != .running) try tickets.append(a, child.discovery orelse child.ticket);
         }
     } else if (frame.stage != .running) try tickets.append(a, frame.discovery orelse frame.ticket);
+    return tickets.items;
+}
+
+pub fn withdrawn(config: storage.ThreadConfig, f: Frame, nested: bool) bool {
+    return (f.stage == .before or f.stage == .checking) and (config.disabled(f.name) or (nested and config.disabled("execute")));
+}
+
+pub fn revocations(th: anytype, a: Allocator, config: storage.ThreadConfig) ![]const ids.Ticket {
+    const active = th.active orelse return &.{};
+    var tickets: std.ArrayList(ids.Ticket) = .empty;
+    if (active.reads) |batch| {
+        for (batch.slots) |slot| {
+            if (slot == .open and withdrawn(config, slot.open, false)) try tickets.append(a, slot.open.ticket);
+        }
+    } else if (active.tool) |f| {
+        if (f.script) |script| {
+            for (script.slots) |slot| {
+                if (withdrawn(config, slot.frame, true)) try tickets.append(a, slot.frame.discovery orelse slot.frame.ticket);
+            }
+        } else if (withdrawn(config, f, false)) try tickets.append(a, f.discovery orelse f.ticket);
+    }
     return tickets.items;
 }
 
@@ -110,7 +132,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         if (active.assistant == null) try notices.append(a, .{ .message_start = .{ .id = entry.id, .ticket = active.ticket, .role = .assistant } });
         try notices.append(a, .{ .message_end = .{ .id = entry.id, .ticket = active.ticket, .message = entry.data.message } });
     }
-    if (active.reads != null or (action == .start and reads.eligible(th.catalog, blocks))) {
+    if (active.reads != null or (action == .start and reads.eligible(th.available(), blocks))) {
         const update = try reads.advance(th, a, seq, blocks, action, &system, &notices);
         revoke = update.revoke;
         cancel = update.batch.cancelling;
@@ -163,7 +185,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         } else final = try transition(th, a, seq, &f, action, &system, &notices);
         if (final == null) {
             f.instructions = system.instructions;
-            try beginScript(th.catalog.directory, a, &f, timestamp, &notices);
+            try beginScript(th.available().directory, a, &f, timestamp, &notices);
             return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .tool = f, .notices = notices.items };
         }
     }
@@ -181,7 +203,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         if (cursor == blocks.len) break;
         const call = blocks[cursor].tool_call;
         cursor += 1;
-        const kind = th.catalog.lookup(call.name, false);
+        const kind = th.available().lookup(call.name, false);
         var f: Frame = .{ .instructions = system.instructions, .ticket = .{ .id = call.id }, .name = call.name, .arguments = call.arguments, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (kind) |k| k.replay else .unsafe };
         if (lost) {
             final = try diagnostic(a, f, .failed, "binding_mismatch", "Original tool binding is unavailable.");
@@ -193,7 +215,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
             final = try diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.");
         } else {
             try checkPath(&f, seq);
-            try beginScript(th.catalog.directory, a, &f, timestamp, &notices);
+            try beginScript(th.available().directory, a, &f, timestamp, &notices);
             return .{ .timestamp = timestamp, .code_store = store, .attachments = attachments, .entries = rows.items, .items = items.items, .tool = f, .notices = notices.items };
         }
     }
@@ -226,8 +248,11 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
     const cancel = f.cancelling;
     var final: ?Result = null;
     const lost = action == .recover and !action.recover;
+    if (action == .restrict or (action == .recover and !lost and
+        (withdrawn(th.config, f.*, false) or (f.stage == .running and f.replay == .safe and th.config.disabled(f.name)))))
+        return try diagnostic(a, f.*, .failed, "unavailable", "Tool disabled before dispatch.");
     switch (action) {
-        .start, .run_script => unreachable,
+        .start, .run_script, .restrict => unreachable,
         .before => |decision| switch (decision.action) {
             .proceed => |replacement| {
                 if (replacement) |value| {

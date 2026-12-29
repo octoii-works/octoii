@@ -44,6 +44,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
     try @import("../codemode/log.zig").restore(owner.allocator(), &state, snapshot.execution_log);
     if (state.id != thread.id) return error.WrongThread;
     thread.config = state.config;
+    try thread.config.ownDisabled(thread.owners.items[0].allocator());
     if (state.config.model) |ref| thread.config.model = try ref.clone(thread.owners.items[0].allocator());
     if (snapshot.code_store) |bytes| {
         if (state.code_store == null or bytes.len != state.code_store.?.size or !std.meta.eql(storage.Blob.of(bytes), state.code_store)) return error.Corrupt;

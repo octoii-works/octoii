@@ -46,7 +46,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change,
         change.end = end;
     } else {
         const first = replacing or !th.baseline;
-        const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.catalog, action.discovered) else if (first) projection.System{ .codemode = th.catalog.code_prompt } else th.system;
+        const system = if (action == .discovered) try projection.System.initial(a, th.env.?, th.available(), action.discovered) else if (first) projection.System{ .codemode = th.available().code_prompt } else th.system;
         if (try environment.declaration(th, a, system, first)) |declaration| {
             _ = try wire.encodedSize(declaration);
             try entries.append(a, .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = declaration } });
@@ -73,25 +73,30 @@ pub fn cutoff(rows: []const Entry) ?ids.EntryId {
 /// Keep committed section bytes independent of the replaceable catalog arena.
 /// Reuse the last declaration when the namespace list did not change.
 pub fn refreshDirectory(th: anytype, a: Allocator, seq: *ids.IdSequence, change: *Change) !void {
-    const prompt = th.catalog.code_prompt.?;
+    const catalog = th.available();
     const first = change.window != null or !th.baseline;
-    const changed = first or !projection.same(prompt, th.system.codemode);
-    if (!changed and change.system == null) return;
+    const changed = first or !projection.same(catalog.code_prompt, th.system.codemode);
     var system = change.system orelse th.system;
-    system.codemode = if (changed) try a.dupe(u8, prompt) else th.system.codemode;
+    system.codemode = if (catalog.code_prompt) |prompt| if (changed) try a.dupe(u8, prompt) else th.system.codemode else null;
     if (changed) system.rendered = null;
-    const sections = try system.delta(a, th.system, first);
-    if (!first and sections.len == 0) {
-        change.system = system;
-        return;
+    if (th.env != null) {
+        const guidelines = try projection.System.guidance(a, catalog);
+        if (!projection.same(system.guidelines, guidelines)) {
+            system.guidelines = guidelines;
+            system.rendered = null;
+        }
     }
+    const declaration = try environment.declaration(th, a, system, first) orelse {
+        if (change.system != null) change.system = system;
+        return;
+    };
     const n = change.entries.len;
     const declared = n > 0 and change.entries[n - 1].data == .message and change.entries[n - 1].data.message == .system;
     const rows = try a.alloc(Entry, n + @as(usize, @intFromBool(!declared)));
     @memcpy(rows[0..n], change.entries);
-    if (!declared) rows[n] = .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = .{ .system = .{} } } };
-    rows[rows.len - 1].data.message.system.sections = sections;
-    _ = try wire.encodedSize(rows[rows.len - 1].data.message);
+    if (!declared) rows[n] = .{ .id = try seq.take(ids.EntryId), .timestamp = change.timestamp, .turn = null, .data = .{ .message = declaration } };
+    rows[rows.len - 1].data.message = declaration;
+    _ = try wire.encodedSize(declaration);
     change.entries = rows;
     change.system = system;
 }

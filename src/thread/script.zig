@@ -132,15 +132,15 @@ fn launch(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame) !Upda
             }
         }
         if (slots.items.len >= 8) break;
-        const permitted = try compatible(th.gpa, th.catalog, state.directory.?, call.name);
-        const def = if (permitted) th.catalog.lookup(call.name, true) else null;
+        const permitted = th.available().code_prompt != null and try compatible(th.gpa, th.available(), state.directory.?, call.name);
+        const def = if (permitted) th.available().lookup(call.name, true) else null;
         const serial = if (def) |d| d.execution_mode == .sequential else true;
         if (serial and slots.items.len != 0) break;
         const owned: cm.Call = .{ .name = try a.dupe(u8, call.name), .index = call.index, .args = try a.dupe(u8, call.args) };
         try @import("../message/wire.zig").checkJsonBounds(a, owned.args, 1024 * 1024, 16384);
         const args = try std.json.parseFromSliceLeaky(std.json.Value, a, owned.args, .{ .parse_numbers = false });
         var f: Frame = .{ .ticket = .{ .id = try seq.take(ids.CallId) }, .name = owned.name, .arguments = args, .stage = if (th.hooks.before_tool_call) .before else .running, .replay = if (def) |d| d.replay else .unsafe };
-        const structured = if (def) |d| d.output_schema != null or th.catalog.find(d.name) != null else false;
+        const structured = if (def) |d| d.output_schema != null or th.available().find(d.name) != null else false;
         if (!permitted or f.arguments != .object or (f.stage == .running and !try dispatch.valid(a, f))) {
             const r = if (permitted) try dispatch.diagnostic(a, f, .failed, "invalid_arguments", "Invalid tool arguments.") else try dispatch.diagnostic(a, f, .failed, "unavailable", "Tool removed or changed.");
             const d = try deliver(a, .{ .call = owned, .frame = f, .serial = serial, .structured = structured }, r);
@@ -187,7 +187,7 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
     }
     const ticket: ?ids.Ticket = switch (action) {
         inline .before, .result, .after, .discovered => |r| r.ticket,
-        .cancel, .recover => null,
+        .cancel, .recover, .restrict => null,
         else => unreachable,
     };
     var slots: std.ArrayList(cm.Slot) = .empty;
@@ -197,14 +197,18 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
     if (action == .cancel) parent.cancelling = true;
     for (state.slots) |slot| {
         var f = slot.frame;
+        if (action == .restrict and !dispatch.withdrawn(th.config, f, true)) {
+            try slots.append(a, slot);
+            continue;
+        }
         if (ticket) |t| {
             if (!std.meta.eql(f.ticket, t) and !(f.discovery != null and std.meta.eql(f.discovery.?, t))) {
                 try slots.append(a, slot);
                 continue;
             }
         }
-        const recheck = action == .before or (action == .recover and (f.stage == .before or f.stage == .running));
-        const result = if (recheck and !try compatible(th.gpa, th.catalog, state.directory.?, f.name))
+        const recheck = action == .before or f.stage == .checking or (action == .recover and (f.stage == .before or f.stage == .running));
+        const result = if (action != .cancel and recheck and (th.available().code_prompt == null or !try compatible(th.gpa, th.available(), state.directory.?, f.name)))
             try dispatch.diagnostic(a, f, if (f.stage == .running) .interrupted else .failed, if (f.stage == .running) "interrupted" else "unavailable", "Tool removed or changed.")
         else
             try dispatch.transition(th, a, seq, &f, action, system, notices);

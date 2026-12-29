@@ -346,6 +346,14 @@ class Provider(http.server.BaseHTTPRequestHandler):
             item.started.set()
             assert item.release.wait(20)
             item = item.answer
+        if isinstance(item, tuple):
+            body = b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in item)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if item == 429:
             self.send_response(429)
             self.send_header("Retry-After", "10")
@@ -384,6 +392,33 @@ def run(*args, stdin="", status=0):
         assert events[0]["type"] == "started"
         assert events[0]["turnId"] == events[-1]["turnId"]
     return events[-1]
+
+
+def streamed_output():
+    private = dict(type="reasoning", encrypted_content="private-marker", summary=[])
+    part = dict(type="output_text", text="hello!")
+    message = dict(type="message", role="assistant", content=[part])
+    frames = (
+        dict(type="response.output_item.added", output_index=0, item=private),
+        dict(type="response.output_item.done", output_index=0, item=private),
+        dict(type="response.output_item.added", output_index=1, item={**message, "content": []}),
+        dict(type="response.content_part.added", output_index=1, content_index=0, part={**part, "text": ""}),
+        dict(type="response.output_text.delta", output_index=1, content_index=0, delta="hello"),
+        dict(type="response.output_item.done", output_index=1, item=message),
+        dict(type="response.completed", response=dict(status="completed", output=[private, message])),
+    )
+    answers.append(frames)
+    proc = subprocess.run([binary, "-p", "--json", "stream a response"], cwd=workspace, env=env,
+                          stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20)
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    events = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert [e["type"] for e in events] == ["started", "progress", "progress", "result"], events
+    assert [e["text"] for e in events[1:]] == ["hello", "!", "hello!"]
+    assert "private-marker" not in proc.stdout + proc.stderr
+    history = settings / "threads" / events[-1]["threadId"] / "history" / "000001.jsonl"
+    assert "private-marker" not in history.read_text()
+    answers.append(frames[:-1] + (dict(type="response.incomplete"),))
+    assert run("-p", "--json", "no terminal success", status=2)["status"] == "failed"
 
 
 def interactive():
@@ -1209,6 +1244,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     answers.append("from history")
     assert run("-p", "-c", "recall") == "from history\n"
     assert "verified" in str(requests[-1]["input"])
+    streamed_output()
     answers.extend([call("execute", code="const x=await tools.read({path:'note'});store('value',x.text);return x.text"), "stored"])
     assert run("-p", "--json", "-r", result["threadId"], "remember")["text"] == "stored"
     assert "the" in str(requests[-1]["input"][-1])

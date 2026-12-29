@@ -189,8 +189,28 @@ pub const ThreadConfig = struct {
     reserve_tokens: ?u32 = null,
     keep_recent_tokens: ?u32 = null,
 
+    disabled_tools: ?[]const []const u8 = null,
+
+    pub fn disabled(self: ThreadConfig, name: []const u8) bool {
+        for (self.disabled_tools orelse return false) |item| if (std.mem.eql(u8, item, name)) return true;
+        return false;
+    }
+
+    pub fn ownDisabled(self: *ThreadConfig, a: std.mem.Allocator) !void {
+        const list = self.disabled_tools orelse return;
+        if (list.len > 1024) return error.InvalidTools;
+        const owned = try a.alloc([]const u8, list.len);
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        for (list, owned) |name, *dest| {
+            if (name.len == 0 or name.len > 256 or !std.unicode.utf8ValidateSlice(name) or
+                (try seen.getOrPut(a, name)).found_existing) return error.InvalidTools;
+            dest.* = try a.dupe(u8, name);
+        }
+        self.disabled_tools = if (list.len == 0) null else owned;
+    }
+
     pub fn empty(self: ThreadConfig) bool {
-        return self.model == null and self.reasoning == null and self.reserve_tokens == null and self.keep_recent_tokens == null;
+        return self.disabled_tools == null and self.model == null and self.reasoning == null and self.reserve_tokens == null and self.keep_recent_tokens == null;
     }
 
     pub fn options(self: ThreadConfig, base: model.ModelOptions) model.ModelOptions {

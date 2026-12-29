@@ -2006,3 +2006,161 @@ test "native script hooks pair the parent and child and deliver the patched prog
     try t.expectEqual(4, host.phases);
     try t.expectEqual(.idle, th.status());
 }
+
+test "native driver delivers live text on the foreground and never admits a conflicting terminal" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Host = struct {
+        first: std.Io.Event = .unset,
+        start: ?octoii.EntryId = null,
+        deltas: usize = 0,
+        ends: usize = 0,
+        conflict: bool,
+
+        fn generate(ctx: *anyopaque, _: std.mem.Allocator, _: octoii.ModelRequest, sink: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const observer = sink orelse return error.NoObserver;
+            var byte = "x".*;
+            try observer.text(observer.context, &byte);
+            byte[0] = 'y';
+            // The first update must arrive while this request is still open.
+            try self.first.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            for (0..64) |_| try observer.text(observer.context, "x");
+            return .{ .content = if (self.conflict)
+                &.{.{ .text = .{ .text = "not the streamed response" } }}
+            else
+                &.{.{ .text = .{ .text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx!" } }} };
+        }
+
+        fn observe(ctx: *anyopaque, ev: octoii.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .message_start => |v| {
+                    try t.expectEqual(null, self.start);
+                    self.start = v.id;
+                },
+                .message_update => |v| {
+                    try t.expectEqual(self.start.?, v.id);
+                    try t.expectEqualStrings(if (self.deltas < 65) "x" else "!", v.delta.text);
+                    self.deltas += 1;
+                    self.first.set(t.io);
+                },
+                .message_end => |v| {
+                    self.ends += 1;
+                    try t.expectEqual(self.start.?, v.id);
+                },
+                .tool_start => return error.UnexpectedTool,
+                else => {},
+            }
+        }
+    };
+    for ([_]bool{ false, true }) |conflict| {
+        var host: Host = .{ .conflict = conflict };
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var store: FixtureStore = .{ .owner = arena.allocator() };
+        var driver: octoii.NativeDriver = .{
+            .io = t.io,
+            .gpa = t.allocator,
+            .store = octoii.Store.init(&store),
+            .model = .{ .id = "demo", .context = &host, .generate_fn = Host.generate },
+            .observer = .{ .context = &host, .event = Host.observe },
+        };
+        var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(20, 3), .model = try octoii.ModelRef.parse("demo/one"), .durable = true });
+        defer th.deinit();
+        const start = try th.step(start_input);
+        if (conflict) try t.expectError(error.TurnFailed, driver.drive(&th, start, null)) else try driver.drive(&th, start, null);
+        try t.expectEqual(@as(usize, if (conflict) 65 else 66), host.deltas);
+        try t.expectEqual(@intFromBool(!conflict), host.ends);
+        try t.expectEqual(.idle, th.status());
+        try t.expectEqual(@as(usize, if (conflict) 1 else 2), th.context.items.len);
+    }
+}
+
+test "Windows path resolution uses target separators for drive, UNC and home on every host" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    var view = fs.interface("windows");
+    view.path_style = .windows;
+    const win = try (octoii.ExecutionEnv{ .fs = view, .cwd = "C:\\work", .home = "D:\\home" }).clone(a);
+    try t.expectEqualStrings("C:\\work\\a.txt", try win.resolve(a, "a.txt"));
+    try t.expectEqualStrings("D:\\home\\file", try win.resolve(a, "~\\file"));
+    try t.expectEqualStrings("D:\\home\\file", try win.resolve(a, "~/file"));
+    try t.expectEqualStrings("D:\\other", try win.resolve(a, "D:\\other"));
+    try t.expectEqualStrings("\\\\host\\share\\other", try win.resolve(a, "\\\\host\\share\\other"));
+}
+
+test "native controls revoke a waiting write hook only after configuration publication" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Host = struct {
+        entered: std.Io.Event = .unset,
+        blocked: std.Io.Event = .unset,
+        cancelled: bool = false,
+        sent: bool = false,
+        writes: usize = 0,
+
+        fn before(ctx: *anyopaque, io: std.Io, _: std.mem.Allocator, h: octoii.Hook) !octoii.HookAction {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expectEqualStrings("write", h.call.name);
+            self.entered.set(io);
+            self.blocked.waitTimeout(io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(6) } }) catch |err| {
+                self.cancelled = err == error.Canceled;
+                return err;
+            };
+            return .{ .proceed = null };
+        }
+        fn wait(ctx: *anyopaque, signal: *const std.Io.Event) !?octoii.native_driver.Control {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.sent) {
+                while (!signal.isSet()) try t.io.sleep(.fromMilliseconds(1), .awake);
+                return null;
+            }
+            try self.entered.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(4) } });
+            self.sent = true;
+            return .{ .configure = .{ .timestamp = 6, .disabled_tools = &.{"write"} } };
+        }
+        fn notice(_: *anyopaque, _: []const u8) !void {}
+        fn observe(ctx: *anyopaque, e: octoii.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (e == .tool_start) self.writes += 1;
+        }
+        fn answer(_: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            try t.expectEqual(1, req.config_revision);
+            for (req.tools) |definition| try t.expect(!std.mem.eql(u8, definition.name, "write"));
+            try t.expectEqualStrings("unavailable", req.items[2].tool_result.diagnostics[0].code.?);
+            return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs = octoii.MemoryFS{ .gpa = t.allocator };
+    defer fs.deinit();
+    var host = Host{};
+    var fixture: FixtureStore = .{ .owner = a };
+    var driver: octoii.NativeDriver = .{
+        .io = t.io,
+        .gpa = t.allocator,
+        .store = octoii.Store.init(&fixture),
+        .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer },
+        .hooks = .{ .context = &host, .before = Host.before },
+        .controls = .{ .context = &host, .wait = Host.wait, .notice = Host.notice },
+        .observer = .{ .context = &host, .event = Host.observe },
+    };
+    var th = try octoii.Thread.init(t.allocator, .{ .id = octoii.ThreadId.init(21, 3), .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .env = .{ .fs = fs.interface("memory"), .cwd = "/" }, .hooks = .{ .before_tool_call = true } });
+    defer th.deinit();
+    const req = (try publish(&th, driver.store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
+    const write = try callBlock(a, "write",
+        \\{"path":"file","content":"never"}
+    );
+    try driver.drive(&th, try sendCalls(&th, req.ticket, &.{write}), null);
+    try t.expect(host.cancelled);
+    try t.expectEqual(0, host.writes);
+    try t.expectEqual(.idle, th.status());
+    try t.expectError(error.FileNotFound, th.env.?.fs.readAll(t.io, a, "/file", 100));
+}

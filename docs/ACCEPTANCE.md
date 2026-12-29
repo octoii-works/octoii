@@ -1,5 +1,15 @@
 # Octoii 验收审计
 
+## 第四轮工具停用与原生流复验
+
+本轮在 `bcd5e866` 之后验证以下行为。原始矩阵继续保留基线判定。
+
+- [原生钩子](../probes/kernel.zig#L2097)验证等待写入时通过 Controls 更新停用列表，前置处理器收到取消，未写入目标文件。[离线探针](../probes/acceptance.py)覆盖直接调用、脚本子调用、外部工具、execute、写前发现、并行读取、恢复、重新启用和后置转换。配置已发布但确认未收到时重启，不再派发旧调用。原请求重试保留原声明，执行前按当前目录重新核对。
+- [原生流测试](../probes/kernel.zig#L2010)要求观察者在 Provider 返回前接收首段文本。连续输入超过队列容量时保持顺序，结束快照只补齐后缀，冲突时不提交助手消息。[协议测试](../src/model/tests.zig)将 Responses、Completions 与 Messages 的分片送入内核组装器核对。[CLI 回归](../probes/cli.py#L397)验证 JSONL 进度、唯一终态、截断和不公开的推理内容。
+- macOS arm64 的 Debug 和 ReleaseSafe 各通过 223 项。WASI 通过 132 项，跳过 39 项。系统 cc 与 Zig 构建的 C 消费程序均通过 59 项离线验收，输出逐字节一致。Zig、C 和 WASI 的 12 条轨迹一致。CLI、MCP 离线回归、81 项配置对照和十万行历史窗口检查通过。
+- OpenRouter 上 DeepSeek V4.1 Flash 1214 的 native、responses、snapshot、completions、code 和 compact 六组实测均通过。新增 native 场景经过两次请求、一次工具调用和一次公开文本更新。Messages 使用本地协议样例。
+- **平台边界**。Linux x86_64 musl 的内核与消费程序测试二进制、Windows x86_64 GNU 的嵌入库和两种消费程序均在 macOS 上交叉编译成功。[Windows 路径测试](../probes/kernel.zig#L2080)在 macOS 和 WASI 上验证盘符、UNC 和主目录。尚未在 Linux 或 Windows 上执行本轮产物，Windows 嵌入验收已加入 [CI](../.github/workflows/ci.yml)。Windows 原生 CLI、Shell 和浏览器宿主不属于这次运行证据。
+
 ## 第三轮配置、模型流与历史复验
 
 本轮在 `608d3213` 之后验证以下行为。原始矩阵仍保留基线判定，未对全部 259 项重新签署验收。

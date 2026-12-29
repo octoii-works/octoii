@@ -34,7 +34,7 @@ pub fn estimate(th: anytype, system: ctx.System, items: []const msg.Message, mea
         }
     }
     if (start == 0) {
-        const base: msg.Message = .{ .system = .{ .content = system.rendered orelse th.instructions, .tools_added = th.catalog.definitions } };
+        const base: msg.Message = .{ .system = .{ .content = system.rendered orelse th.instructions, .tools_added = th.available().definitions } };
         sum = try ctx.tokens(base);
     }
     for (items[start..]) |item| sum +|= try ctx.tokens(item);

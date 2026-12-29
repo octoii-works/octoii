@@ -129,6 +129,120 @@ def check(program):
         print("PASS" if ok else "GAP", label, json.dumps(detail, ensure_ascii=True))
 
     env = dict(id="fixture", cwd="/project", writable=True)
+    for mode in ("direct", "nested", "discovery", "external", "execute"):
+        h = Host(program, env=env, hooks={"beforeToolCall": True},
+                 externalTools=[dict(name="demo.find", description="Find", inputSchema={"type": "object"})])
+        try:
+            target = "demo.find" if mode == "external" else "write"
+            js = "try {await tools." + target + "({path:'x',content:'no'})} catch(e) {return e.code}"
+            nested = mode in ("nested", "external")
+            invocation = call("execute", code=js) if nested or mode == "execute" else call(target, path="x", content="no")
+            hook = find(h.finish(h.start(), content=[invocation]), "hook")
+            if nested:
+                hook = find(h.step("hook_resolved", ticket=hook["call"]["ticket"], action={"type": "proceed"}), "hook")
+            ticket = hook["call"]["ticket"]
+            if mode == "discovery":
+                h.hold_discovery = True
+                request = find(h.step("hook_resolved", ticket=ticket, action={"type": "proceed"}), "discover")
+                ticket = request["ticket"]
+            if mode == "execute":
+                target = "execute"
+            h.lose_receipt = True
+            rows = h.step("configure", disabledTools=[target])
+            assert find(rows, "cancel")["id"] == ticket["id"]
+            assert not any(r["type"] in ("tool", "hook", "discover") for r in rows)
+            assert json.loads(h.state)["config"]["disabledTools"] == [target]
+            req = find(rows, "model")
+            assert target not in [d["name"] for d in req["tools"]]
+            if mode == "discovery":
+                assert not h.step("discovered", ticket=ticket, binding=request["binding"], result={"type": "found"})
+            else:
+                assert not h.step("hook_resolved", ticket=ticket, action={"type": "proceed"})
+            assert "unavailable" in json.dumps(req["items"][-1])
+            h.step("configure", clear=["disabledTools"])
+            assert not h.step("hook_resolved", ticket=hook["call"]["ticket"], action={"type": "proceed"})
+            h.finish(req, content=[text("done")])
+            record("disable-" + mode, "write" in [d["name"] for d in h.start("again")["tools"]],
+                   [r["type"] for r in rows])
+        finally:
+            h.close()
+
+    h = Host(program, env=env, hooks={"beforeToolCall": True})
+    try:
+        calls = [call("read", path="a"), dict(call("glob", pattern="*"), id="101"), dict(call("read", path="b"), id="102")]
+        hooks = [r["call"] for r in h.finish(h.start(), content=calls) if r["type"] == "hook"]
+        rows = h.step("configure", disabledTools=["read"])
+        assert [r["id"] for r in rows if r["type"] == "cancel"] == [c["ticket"]["id"] for c in hooks if c["name"] == "read"]
+        assert not any(r["type"] in ("tool", "hook") for r in rows)
+        remaining = find(h.restart(), "hook")
+        assert remaining["call"] == hooks[1]
+        ticket = remaining["call"]["ticket"]
+        find(h.step("hook_resolved", ticket=ticket, action={"type": "proceed"}), "tool")
+        model = find(h.step("tool_result", ticket=ticket, status="completed", output=[text("one")]), "model")
+        statuses = [m["status"] for m in model["items"] if m["role"] == "tool_result"]
+        record("disable-parallel-restore", statuses == ["failed", "completed", "failed"], statuses)
+    finally:
+        h.close()
+
+    h = Host(program, env=env)
+    try:
+        model = h.start()
+        h.step("configure", disabledTools=["write"])
+        retry = find(h.restart(), "model")
+        assert retry["tools"] == model["tools"]
+        rows = h.finish(retry, content=[call("write", path="x", content="no")])
+        assert not any(r["type"] == "tool" for r in rows)
+        after = find(rows, "model")
+        record("disable-retry", "write" not in [d["name"] for d in after["tools"]], after["configRevision"])
+    finally:
+        h.close()
+
+    # Crash after the configuration reached storage but before local cancellation.
+    h = Host(program, env=env, hooks={"beforeToolCall": True})
+    try:
+        pending = find(h.finish(h.start(), content=[call("write", path="x", content="no")]), "hook")
+        action, = h.send(input=dict(type="configure", disabledTools=["write"], timestamp=9))["outputs"]
+        proposal = action["effect"]
+        assert proposal["type"] == "commit" and proposal["history"] == ""
+        h.state = proposal["state"]
+        replay = h.restart()
+        assert not any(row["type"] in ("tool", "hook", "discover") for row in replay)
+        assert not h.step("hook_resolved", ticket=pending["call"]["ticket"], action={"type": "proceed"})
+        record("disable-before-receipt", "unavailable" in json.dumps(find(replay, "model")["items"][-1]),
+               [row["type"] for row in replay])
+    finally:
+        h.close()
+
+    h = Host(program, env=env, hooks={"afterToolCall": True})
+    try:
+        tool = find(h.finish(h.start(), content=[call("read", path="data")]), "tool")
+        ticket = tool["ticket"]
+        hook = find(h.step("tool_result", ticket=ticket, status="completed", output=[text("raw")]), "hook")
+        assert hook["phase"] == "after"
+        changed = h.step("configure", disabledTools=["read"])
+        assert [r["type"] for r in changed] == ["committed"]
+        assert find(h.restart(), "hook")["phase"] == "after"
+        model = find(h.step("transformed", ticket=ticket, patch={"output": [text("filtered")]}), "model")
+        result_message = model["items"][-1]
+        record("disable-after", result_message["status"] == "completed" and
+               result_message["content"] == [text("filtered")] and "read" not in [d["name"] for d in model["tools"]],
+               result_message["status"])
+    finally:
+        h.close()
+
+    h = Host(program, env=env, codeMode=True, disabledTools=["write"])
+    try:
+        h.step("configure", disabledTools=["read", "execute"])
+        model = h.start()
+        assert not {"read", "write", "execute"}.intersection(d["name"] for d in model["tools"])
+        h.finish(model, content=[text("OK")])
+        h.step("configure", disabledTools=[])
+        model = h.start("again")
+        names = [d["name"] for d in model["tools"]]
+        record("host-disabled", "write" not in names and "read" in names and "execute" in names, names)
+    finally:
+        h.close()
+
     h = Host(program, modelOptions={"reasoning": "medium", "maxOutputTokens": 900})
     try:
         model = h.start()

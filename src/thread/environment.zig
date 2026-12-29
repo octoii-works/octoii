@@ -17,6 +17,14 @@ pub const Candidate = struct {
     ticket: ids.Ticket,
 };
 
+pub fn externalFor(th: anytype, a: A, defs: []const tools.ToolDefinition) ![]const tools.ToolDefinition {
+    if (defs.len > 1024) return error.DirectoryLimit;
+    if (th.disabled_tools.len == 0) return defs;
+    var kept: std.ArrayList(tools.ToolDefinition) = .empty;
+    for (defs) |def| if (!disabled(th, def.name)) try kept.append(a, def);
+    return kept.items;
+}
+
 pub fn catalogFor(th: anytype, a: A, env: ?Env, code: bool, external: []const tools.ToolDefinition) !tools.Catalog {
     var catalog: tools.Catalog = if (env) |e| try tools.Catalog.init(a, e, th.hooks) else .{};
     if (th.disabled_tools.len != 0) {
@@ -32,7 +40,7 @@ pub fn catalogFor(th: anytype, a: A, env: ?Env, code: bool, external: []const to
             catalog.binding = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
         }
     }
-    if (code and !disabled(th, "execute")) try @import("../codemode/catalog.zig").enable(&catalog, a, external);
+    if (code and !disabled(th, "execute")) try @import("../codemode/catalog.zig").enable(&catalog, a, try externalFor(th, a, external));
     return catalog;
 }
 
@@ -41,15 +49,36 @@ fn disabled(th: anytype, name: Text) bool {
     return false;
 }
 
+/// Thread preferences may only subtract from the current host capabilities.
+/// Keep the original execution binding for recovery and in-flight tool results.
+pub fn filter(a: A, base: tools.Catalog, config: @import("../storage.zig").ThreadConfig) !?tools.Catalog {
+    if (config.disabled_tools == null) return null;
+    var direct: std.ArrayList(tools.ToolDefinition) = .empty;
+    for (base.definitions) |def| {
+        if (!config.disabled(def.name) and !std.mem.eql(u8, def.name, "execute")) try direct.append(a, def);
+    }
+    var result: tools.Catalog = .{ .definitions = direct.items };
+    if (base.code_prompt != null and !config.disabled("execute")) {
+        var external: std.ArrayList(tools.ToolDefinition) = .empty;
+        for (base.external) |def| if (!config.disabled(def.name)) try external.append(a, def);
+        try @import("../codemode/catalog.zig").enable(&result, a, external.items);
+    }
+    result.binding = base.binding;
+    return result;
+}
+
 pub fn install(th: anytype, candidate: *Candidate, materials: discovery.Materials) !void {
     const a = candidate.arena.allocator();
-    var system = if (candidate.env) |e| try projection.System.initial(a, e, candidate.catalog, materials) else projection.System{ .codemode = candidate.catalog.code_prompt };
+    const filtered = try filter(a, candidate.catalog, th.config);
+    const visible = filtered orelse candidate.catalog;
+    var system = if (candidate.env) |e| try projection.System.initial(a, e, visible, materials) else projection.System{ .codemode = visible.code_prompt };
     try system.render(a, th.instructions);
     if (th.registry) |*old| old.deinit();
     th.registry = null;
     th.environment_arena.deinit();
     th.environment_arena = candidate.arena;
     th.catalog = candidate.catalog;
+    th.filtered = filtered;
     th.env = candidate.env;
     th.ready_system = system;
     th.refresh = false;
@@ -67,6 +96,12 @@ pub fn copySystem(a: A, source: projection.System) !projection.System {
 const names = [_]Text{ "read", "write", "edit", "grep", "glob", "shell", "execute" };
 pub const Declared = struct {
     present: [names.len]bool = @splat(false),
+    definitions: [names.len]tools.ToolDefinition = undefined,
+    len: usize = 0,
+
+    pub fn frozen(self: *const Declared) []const tools.ToolDefinition {
+        return self.definitions[0..self.len];
+    }
 
     fn index(name: Text) ?usize {
         for (names, 0..) |key, i| if (std.mem.eql(u8, key, name)) return i;
@@ -74,11 +109,21 @@ pub const Declared = struct {
     }
 
     pub fn apply(self: *Declared, system: msg.SystemMessage) void {
+        var defs: [names.len]?tools.ToolDefinition = @splat(null);
+        for (self.frozen()) |def| defs[index(def.name).?] = def;
         for (system.tools_removed) |name| {
-            if (index(name)) |i| self.present[i] = false;
+            if (index(name)) |i| defs[i] = null;
         }
         for (system.tools_added) |def| {
-            if (index(def.name)) |i| self.present[i] = true;
+            if (index(def.name)) |i| defs[i] = def;
+        }
+        self.len = 0;
+        for (defs, 0..) |def, i| {
+            self.present[i] = def != null;
+            if (def) |value| {
+                self.definitions[self.len] = value;
+                self.len += 1;
+            }
         }
     }
 };
@@ -87,7 +132,7 @@ pub fn declaration(th: anytype, a: A, system: projection.System, first: bool) !?
     const sections = try system.delta(a, th.system, first);
     var added: std.ArrayList(tools.ToolDefinition) = .empty;
     var removed: std.ArrayList(Text) = .empty;
-    for (th.catalog.definitions) |def| {
+    for (th.available().definitions) |def| {
         if (!first and th.declared.present[Declared.index(def.name).?]) continue;
         // Direct tool names and descriptions are static. Schemas belong to the catalog.
         var copy = def;
@@ -95,7 +140,7 @@ pub fn declaration(th: anytype, a: A, system: projection.System, first: bool) !?
         try added.append(a, copy);
     }
     if (!first) for (names, th.declared.present) |name, present| {
-        if (present and th.catalog.lookup(name, false) == null) try removed.append(a, name);
+        if (present and th.available().lookup(name, false) == null) try removed.append(a, name);
     };
     if (!first and sections.len == 0 and added.items.len == 0 and removed.items.len == 0) return null;
     return .{ .system = .{ .content = if (first) th.instructions else null, .sections = sections, .tools_added = added.items, .tools_removed = removed.items } };

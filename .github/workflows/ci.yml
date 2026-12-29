@@ -10,6 +10,16 @@ permissions:
   contents: read
 
 jobs:
+  windows-embedding:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build embed -Doptimize=ReleaseSafe --summary all
+      - run: python -X utf8 probes/acceptance.py zig-out/bin/octoii-c-probe.exe
+
   verify:
     strategy:
       matrix:

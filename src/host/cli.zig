@@ -157,6 +157,10 @@ pub const Reporter = struct {
                     if (self.turn == null) try self.start(id);
                 };
             },
+            .message_update => |update| {
+                if (self.json and self.turn != null and (update.delta.part == .text or update.delta.part == .refusal))
+                    try self.line("progress", null, null, update.delta.text);
+            },
             .tool_start => if (self.json and self.turn != null) try self.line("progress", null, null, "Running tool"),
             .retry_start, .compaction_start => {
                 const label: Text = if (e == .retry_start) "Retrying model" else "Summarizing history";

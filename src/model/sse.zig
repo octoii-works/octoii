@@ -32,6 +32,7 @@ fn identifier(a: Allocator, obj: V, key: []const u8) !?[]const u8 {
 }
 
 const Block = struct {
+    sent: ?usize = null,
     kind: enum { text, refusal, summary } = .text,
     part_done: bool = false,
     data: Bytes = .empty,
@@ -187,6 +188,8 @@ pub const Decoder = struct {
     frames: usize = 0,
     last_seq: ?usize = null,
     response_id: ?[]const u8 = null,
+    next_item: usize = 0,
+    public_index: u32 = 0,
     items: [max_items]?*Item = @splat(null),
     chat: [wire.max_calls]?ChatCall = @splat(null),
     message: Block = .{},
@@ -263,9 +266,48 @@ pub const Decoder = struct {
             return error.ProviderFailed;
         }
         switch (self.protocol) {
-            .responses => try self.responses(event),
+            .responses => {
+                try self.responses(event);
+                if (self.observer) |o| if (o.fragment != null) try self.flushResponses(o);
+            },
             .completions => try self.completions(event),
             .messages => try self.messages(event),
+        }
+    }
+
+    // Private-only items have no public position. Hold later output until
+    // earlier items close so indices remain dense and agree with Finished.
+    fn flushResponses(self: *Decoder, o: Observer) !void {
+        while (self.next_item < self.items.len) {
+            const item = self.items[self.next_item] orelse return;
+            const call = eq(item.kind, "function_call");
+            const pos = self.public_index;
+            for (&item.parts, 0..) |*slot, i| {
+                const block = if (slot.*) |*v| v else break;
+                const part: @import("stream.zig").Part = if (call) .arguments else switch (block.kind) {
+                    .text => .text,
+                    .refusal => .refusal,
+                    .summary => .summary,
+                };
+                const data = block.data.items;
+                if (i == 0 and block.sent == null) {
+                    try o.emit(.{ .began = .{ .index = pos, .part = part, .name = if (call) item.name else null } });
+                }
+                if (block.sent == null or block.sent.? < data.len) {
+                    try o.emit(.{ .delta = .{ .index = pos, .block = @intCast(i), .part = part, .text = data[block.sent orelse 0 ..] } });
+                    block.sent = data.len;
+                }
+            }
+            if (!item.ended) return;
+            if (item.parts[0]) |first| {
+                try o.emit(.{ .ended = .{ .index = pos, .part = if (call) .arguments else switch (first.kind) {
+                    .text => .text,
+                    .refusal => .refusal,
+                    .summary => .summary,
+                } } });
+                self.public_index += 1;
+            }
+            self.next_item += 1;
         }
     }
 
@@ -274,7 +316,15 @@ pub const Decoder = struct {
     }
 
     fn progress(self: *Decoder, text: []const u8) !void {
-        if (self.observer) |observer| if (text.len != 0) try observer.text(observer.context, text);
+        const observer = self.observer orelse return;
+        if (text.len == 0) return;
+        if (observer.fragment == null) return observer.text(observer.context, text);
+        if (self.protocol != .completions) return;
+        if (self.message.sent == null) {
+            try observer.emit(.{ .began = .{ .index = 0, .part = .text } });
+            self.message.sent = 0;
+        }
+        try observer.emit(.{ .delta = .{ .index = 0, .part = .text, .text = text } });
     }
 
     fn checkResponse(self: *Decoder, envelope: V) !void {
@@ -488,6 +538,15 @@ pub const Decoder = struct {
             count += 1;
         };
         if (tools != (count > 0) or blocks.items.len == 0) return error.InvalidResponse;
+        if (self.observer) |o| if (o.fragment != null) {
+            if (self.message.sent != null) try o.emit(.{ .ended = .{ .index = 0, .part = .text } });
+            for (blocks.items, 0..) |block, pos| {
+                if (block != .tool_call) continue;
+                const call = block.tool_call;
+                try o.emit(.{ .began = .{ .index = @intCast(pos), .part = .arguments, .name = call.name } });
+                try o.emit(.{ .ended = .{ .index = @intCast(pos), .part = .arguments, .snapshot = self.chat[pos - @as(usize, @intFromBool(self.message.sent != null))].?.args.data.items } });
+            }
+        };
         self.result = .{ .content = blocks.items, .refused = self.message.kind == .refusal, .usage = self.usage };
     }
 

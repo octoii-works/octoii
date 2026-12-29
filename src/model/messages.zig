@@ -79,6 +79,12 @@ pub const Stream = struct {
                     self.kind = .text;
                     try self.bytes.appendSlice(a, try str(block, "text"));
                 } else if (eq(kind, "thinking") or eq(kind, "redacted_thinking")) self.kind = .private else return error.UnsupportedItem;
+                if (observer) |o| if (o.fragment != null and self.kind != .private) {
+                    const pos: u32 = @intCast(self.blocks.items.len);
+                    const call = self.kind == .tool;
+                    try o.emit(.{ .began = .{ .index = pos, .part = if (call) .arguments else .text, .name = if (call) self.name else null } });
+                    if (self.bytes.items.len != 0) try o.emit(.{ .delta = .{ .index = pos, .part = .text, .text = self.bytes.items } });
+                };
             } else if (!self.open) return error.UnknownPart else if (eq(ty, "content_block_delta")) {
                 const delta = try field(v, "delta");
                 const kind = try str(delta, "type");
@@ -90,7 +96,11 @@ pub const Stream = struct {
                 const text = try str(delta, if (self.kind == .tool) "partial_json" else "text");
                 if (self.bytes.items.len + text.len > wire.max_bytes) return error.ResponseTooLarge;
                 try self.bytes.appendSlice(a, text);
-                if (self.kind == .text) if (observer) |o| try o.text(o.context, text);
+                if (observer) |o| {
+                    if (o.fragment != null) {
+                        try o.emit(.{ .delta = .{ .index = @intCast(self.blocks.items.len), .part = if (self.kind == .text) .text else .arguments, .text = text } });
+                    } else if (self.kind == .text) try o.text(o.context, text);
+                }
             } else if (eq(ty, "content_block_stop")) {
                 switch (self.kind) {
                     .text => try self.blocks.append(a, .{ .text = .{ .text = try a.dupe(u8, self.bytes.items) } }),
@@ -100,6 +110,9 @@ pub const Stream = struct {
                     },
                     .private => {},
                 }
+                if (observer) |o| if (o.fragment != null and self.kind != .private) {
+                    try o.emit(.{ .ended = .{ .index = @intCast(self.blocks.items.len - 1), .part = if (self.kind == .text) .text else .arguments, .snapshot = if (self.kind == .tool and self.bytes.items.len == 0) "{}" else null } });
+                };
                 self.index += 1;
                 self.open = false;
             } else return error.InvalidEvent;

@@ -74,7 +74,7 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.objectField("model");
         try out.write(ref);
     }
-    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens" }) |key| {
+    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens", "disabled_tools" }) |key| {
         if (@field(state.config, key)) |value| {
             try out.objectField(comptime wire.key(key));
             try out.write(value);
@@ -318,7 +318,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const preferred = if (config.object.contains("model")) try model.ModelRef.parse(try str(config, "model")) else null;
     var prefs: s.ThreadConfig = .{ .revision = revision, .model = preferred };
     var count: usize = if (preferred == null) 1 else 2;
-    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens" }) |key| {
+    inline for (.{ "reasoning", "reserve_tokens", "keep_recent_tokens", "disabled_tools" }) |key| {
         if (config.object.get(comptime wire.key(key))) |stored| {
             if (stored == .null) return error.Corrupt;
             @field(prefs, key) = try wire.read(@FieldType(s.ThreadConfig, key), arena, stored);
@@ -326,6 +326,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         }
     }
     try object(config, count);
+    try prefs.ownDisabled(arena);
     if ((revision == 0 and !prefs.empty()) or prefs.reserve_tokens == 0) return error.Corrupt;
     if (preferred) |ref| if (revision == 0 or ref.provider.len > 1024 or ref.id.len > 4096) return error.Corrupt;
     var state: s.State = .{

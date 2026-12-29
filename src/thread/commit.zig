@@ -13,6 +13,7 @@ pub const Change = struct {
     binding: ?model.Binding = null,
     inherited_options: ?model.ModelOptions = null,
     config: ?storage.ThreadConfig = null,
+    filtered: ?@import("../tools.zig").Catalog = null,
     imports: []const storage.outputs.Import = &.{},
     attachments: []const storage.Attachment = &.{},
     code_store: ?[]const u8 = null,

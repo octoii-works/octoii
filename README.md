@@ -201,6 +201,8 @@ The host can implement [Provider.generate](src/model/provider.zig) directly or u
 
 The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots, tool pairing, image validation and incomplete streams. Model usage separates ordinary input from cache reads and writes. Reported and estimated dollar totals remain separate. The adapter uses the previous compatible model measurement plus estimated new text and image tiles. It estimates the complete projection when the baseline changes or measurements are missing. `ContextBudget` calculates reserve thresholds and protocol output limits.
 
+For live replies, `NativeDriver` forwards normalized fragments to the foreground Thread over a bounded queue. A registered provider can call `observer.emit` with `ModelFragment` values when a fragment handler is installed, or use `observer.text` for a single plain text item. Use one delivery mode per attempt and return the final response from `generate`. The driver checks the streamed prefix against that response. A `message_update` is provisional. The CLI exposes visible text and refusal updates as JSONL progress with `-p --json`. Only the final result signals success.
+
 ### Opt-in live check
 
 `zig build live-bin` compiles the [DeepSeek probe](probes/live.zig) without sending requests. The following commands incur provider charges. They require the configured OpenRouter endpoint, an endpoint-bound API key in the user credential file and the model selected by the probe. Each run uses only a synthetic memory filesystem, exposes no Shell and limits requests to ten.
@@ -211,9 +213,10 @@ OCTOII_LIVE_CASE=completions zig build live-deepseek
 OCTOII_LIVE_CASE=snapshot zig build live-deepseek
 OCTOII_LIVE_CASE=compact zig build live-deepseek
 OCTOII_LIVE_CASE=code zig build live-deepseek
+OCTOII_LIVE_CASE=native zig build live-deepseek
 ```
 
-The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case submits a new task and guidance before delivering the summary. The second turn must recover the code from the summary without reading files again. The code case uses a synthetic external tool, saves its response, then reads and deletes it in a second script. CI only compiles the probe.
+The native case checks live driver updates and a tool round trip. The first and third cases check read, edit, readback and recall. The second checks glob, grep, write and recall. The compact case submits a new task and guidance before delivering the summary. The second turn must recover the code from the summary without reading files again. The code case uses a synthetic external tool, saves its response, then reads and deletes it in a second script. CI only compiles the probe.
 
 ## Execution environment
 
@@ -224,6 +227,10 @@ Provide an optional [ExecutionEnv](src/env.zig) in ThreadOptions. Set cwd to an 
 - The model effect carries the available tool definitions. Execute each built-in tool effect once outside step using `octoii.executeTool(env, io, arena, invocation, timestamp)`. Submit the returned tool_result with its original ticket. Preserve image_bytes under the returned digest before releasing the arena. Optional tool_progress text is provisional.
 - Enable either hook independently using ThreadOptions.hooks. Answer a pre-call hook with hook_resolved and a post-call hook with transformed. Only the former can change arguments. The latter can change the delivered output while preserving status and usage. The hook carries an explicit `phase` and the parent execute CallId for a nested call. Set `NativeDriver.hooks` to a context and the corresponding `before` and `after` callbacks. The driver copies pending requests before invoking handlers. Use the callback allocator for replacement arguments and output. A missing handler returns `MissingHookHandler` with the request still pending. An ordinary handler error fails that phase and withholds untransformed output. The CLI enables neither hook by default.
 - On recovery, an unconfirmed write, edit or shell call produces an interrupted result. A read, grep or glob can run again with a new attempt on the same target. An already recorded result waiting for transformation returns to the post-call hook. The [consumer tests](probes/kernel.zig) cover these boundaries, including a real Shell command and a reopened DiskStore.
+
+Pass `disabled_tools` in a Thread configuration patch to hide tools by exact name, including external names such as `demo.find`. This replaces the Thread list. Clear it with `.clear = &.{.disabledTools}`. Host restrictions still apply. Inspect `thread.available()` for current capabilities. While driving, a native controls implementation can return `.configure` from its wait callback. Never step the Thread from a tool handler or provider worker.
+
+A committed disable revokes a pending before hook or pre-write discovery. Late replies cannot execute that call, even after a later re-enable. Already running operations still owe their results. Pending after hooks still transform completed work. A retried model request keeps its original declarations, but dispatch checks the current tool set.
 
 Call `try driver.replaceEnv(&thread, next)` while idle to change directories, switch filesystems or remove the environment with `null`. The driver checks the candidate cwd and discovers its instructions and skills before installing the new capabilities. A failure leaves the original environment intact. The next conversation request records the changed sections and tool names. No turn or configuration revision is created by the switch.
 
