@@ -10,12 +10,22 @@ pub fn syncDir(dir: Dir, io: Io) !void {
     try f.sync(io);
 }
 
-pub fn checked(dir: Dir, io: Io, item: Import, sink: ?struct { file: Io.File, io: Io }, exclusive: bool) !Io.File {
+const Sink = struct { file: Io.File, io: Io };
+
+pub fn checked(dir: Dir, io: Io, item: Import, sink: ?Sink, exclusive: bool) !Io.File {
     var buf: [64]u8 = undefined;
     const name = item.filename(&buf);
+    var digest: [32]u8 = undefined;
+    const file = try inspect(dir, io, name, item.size, sink, exclusive, &digest);
+    errdefer file.close(io);
+    if (!std.meta.eql(digest, item.digest)) return error.Corrupt;
+    return file;
+}
+
+pub fn inspect(dir: Dir, io: Io, name: []const u8, size: ?u64, sink: ?Sink, exclusive: bool, sum: *[32]u8) !Io.File {
     const before = try dir.statFile(io, name, .{ .follow_symlinks = false });
-    const limit: u64 = if (item.kind == .shell) 64 * 1024 * 1024 else 16 * 1024 * 1024;
-    if (before.kind != .file or before.nlink != 1 or before.size > limit or before.size != (item.size orelse before.size)) return error.Corrupt;
+    const limit: u64 = if (name.len == 64) 16 * 1024 * 1024 else 64 * 1024 * 1024;
+    if (before.kind != .file or before.nlink != 1 or before.size > limit or before.size != (size orelse before.size)) return error.Corrupt;
     const file = try dir.openFile(io, name, .{ .follow_symlinks = false, .lock = if (exclusive) .exclusive else .shared, .lock_nonblocking = true });
     errdefer file.close(io);
     const stat = try file.stat(io);
@@ -30,9 +40,7 @@ pub fn checked(dir: Dir, io: Io, item: Import, sink: ?struct { file: Io.File, io
         if (sink) |dest| try dest.file.writePositionalAll(dest.io, part, offset);
         offset += part.len;
     }
-    var digest: [32]u8 = undefined;
-    hash.final(&digest);
-    if (!std.meta.eql(digest, item.digest)) return error.Corrupt;
+    hash.final(sum);
     const named = try dir.statFile(io, name, .{ .follow_symlinks = false });
     if (named.kind != .file or named.nlink != 1 or named.inode != stat.inode or named.size != stat.size or
         !std.meta.eql(stat.ctime, named.ctime) or !std.meta.eql(stat.mtime, named.mtime)) return error.Corrupt;

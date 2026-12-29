@@ -436,12 +436,13 @@ def interactive():
         original = re.search(r"[0-9a-f]{32}", prompt("/context")).group()
         parent = settings / "threads" / original
         answers.extend([call("shell", command="awk 'BEGIN {for(i=0;i<2100;i++)print 7}'"),
-                        call("execute", code="store('fork', 73); image('data:image/png;base64," + png +
+                        call("execute", code="await tools.shell({command:\"awk 'BEGIN {for(i=0;i<2100;i++)print 8}'\"});"
+                             "store('fork', 73); image('data:image/png;base64," + png +
                              "'); text('x\\n'.repeat(2101))"), "files ready"])
         result = prompt("make managed outputs")
         assert "files ready" in result, result[-300:]
         files = list((parent / "outputs").iterdir())
-        assert len(files) == 2, files
+        assert len(files) == 3, files
         shell = next(f for f in files if f.name.startswith("shell-"))
         data = shell.read_bytes()
         shell.write_bytes(b"!" + data[1:])
@@ -466,6 +467,9 @@ def interactive():
             details = row["message"]["details"]
             assert details["expiresAt"] == row["timestamp"] + 86_400_000
             assert Path(details["fullOutputPath"]).parent.samefile(child / "outputs")
+        nested, = managed[-1]["message"]["details"]["shellOutputs"]
+        assert nested["expiresAt"] <= managed[-1]["message"]["details"]["expiresAt"]
+        assert Path(nested["fullOutputPath"]).read_bytes() == b"8\n" * 2100
         parent.rename(settings / "offline")
         assert child_id in prompt("/reload")
         answers.extend([call("execute", code="return load('fork')"), "independent"])

@@ -119,10 +119,19 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         cursor += 1;
         cancel = f.cancelling or action == .cancel;
         if (f.stage == .script) {
-            const effect = try scripts.advance(th, a, seq, &f, action, &system, &notices);
+            const effect = try scripts.advance(th, a, seq, &f, action, timestamp, &system, &notices);
             attachments = effect.attachments;
             store = effect.store;
-            if (effect.result) |r| {
+            if (effect.result) |value| {
+                var r = value;
+                var logs = std.json.Array.init(a);
+                for (f.script.?.deliveries) |delivery| if (delivery.shell_output) |meta| {
+                    try logs.append(meta);
+                };
+                if (logs.items.len != 0) {
+                    if (r.details == null) r.details = .{ .object = .empty };
+                    try r.details.?.object.put(a, "shellOutputs", .{ .array = logs });
+                }
                 f.script = null;
                 try notices.append(a, .{ .tool_end = .{ .ticket = f.ticket, .status = r.status } });
                 if (th.hooks.after_tool_call and !cancel and !lost) {

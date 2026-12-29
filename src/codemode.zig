@@ -11,6 +11,7 @@ const Text = []const u8;
 pub const Call = struct { index: u8, name: Text, args: Text };
 pub const Slot = struct { call: Call, frame: tools.Frame, structured: bool, serial: bool };
 pub const Delivery = struct {
+    shell_output: ?std.json.Value = null,
     call: Call,
     ticket: ids.Ticket,
     status: tools.ToolStatus,

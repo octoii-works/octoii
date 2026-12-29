@@ -973,7 +973,14 @@ pub const Thread = struct {
             .control = change.control orelse self.control,
             .execution = null,
         };
-        if (change.entries.len != 0) {
+        var fork: ?changes.Fork = null;
+        if (change.fork and self.durable) {
+            const rows = try owner.allocator().dupe(Entry, change.entries);
+            fork = try changes.partition(a, self.id, &seq, rows, change.imports);
+            change.entries = rows;
+            state.position = fork.?.position;
+            if (rows[rows.len - 1].data == .compaction) state.compaction = rows[rows.len - 1].location;
+        } else if (change.entries.len != 0) {
             const rows = try owner.allocator().dupe(Entry, change.entries);
             var offset: u64 = if (state.position.segment == base.segment) base.offset else 0;
             for (rows) |*row| {
@@ -1056,7 +1063,8 @@ pub const Thread = struct {
 
         saved.items = try a.dupe(msg.Message, change.items);
         saved.notices = try a.dupe(event.Event, change.notices);
-        var candidate = try changes.encode(a, base, state, store_ticket, change.entries);
+        var candidate = try changes.encode(a, base, state, store_ticket, if (fork) |f| f.tail else change.entries);
+        if (fork) |f| candidate.fork_prefix = f.prefix;
         candidate.execution_log = log;
         candidate.imports = change.imports;
         candidate.attachments = change.attachments;
@@ -1065,7 +1073,7 @@ pub const Thread = struct {
         };
         if (candidate.history.len > storage.codec.max_history - self.history_bytes or
             change.entries.len > storage.codec.max_rows - self.entries.items.len) return error.HistoryLimit;
-        self.pending = .{ .payload = owner.*, .scratch = scratch, .change = saved, .state = state, .commit = candidate, .intent = intent };
+        self.pending = .{ .payload = owner.*, .scratch = scratch, .change = saved, .state = state, .commit = candidate, .stages = if (fork) |f| f.stages else &.{}, .intent = intent };
         return self.sendCommit();
     }
 
@@ -1080,7 +1088,7 @@ pub const Thread = struct {
 
     fn retryCommit(self: *Thread) ![]const Output {
         const pending = &self.pending.?;
-        const c = if (pending.intent) |*intent| intent else &pending.commit;
+        const c = if (pending.stages.len != 0) &pending.stages[0] else if (pending.intent) |*intent| intent else &pending.commit;
         c.ticket = try c.ticket.retry();
         pending.verifying = false;
         return self.sendCommit();
@@ -1096,6 +1104,11 @@ pub const Thread = struct {
         const candidate = pending.current();
         if (!std.meta.eql(candidate.receipt(), receipt)) return &.{};
         pending.verifying = false;
+        if (pending.stages.len != 0) {
+            pending.stages = pending.stages[1..];
+            return self.sendCommit();
+        }
+        for (candidate.fork_prefix) |part| self.history_bytes += part.size;
         if (pending.intent != null) {
             self.position = candidate.position;
             pending.intent = null;

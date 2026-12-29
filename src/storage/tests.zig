@@ -1075,3 +1075,101 @@ test "missing or damaged imports block both fork publication and lost receipt re
     try t.expectError(error.Corrupt, child.load(a, .{ .ticket = c.ticket, .id = id, .verify = c }));
     try t.expectEqualStrings(image.bytes, try parent.readAttachment(a, .image, &std.fmt.bytesToHex(image.digest, .lower)));
 }
+
+test "large forks stage whole lines invisibly and verify the sealed prefix on publication" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parent = try Thread.init(t.allocator, .{ .id = ids.ThreadId.init(80, 9), .model = .{ .provider = "example", .id = "model" } });
+    defer parent.deinit();
+    const text = try a.alloc(u8, 960 * 1024);
+    @memset(text, 'a');
+    const content = [_]@import("../message.zig").AssistantContent{.{ .text = .{ .text = text } }};
+    for (0..10) |_| {
+        const turn = try parent.sequence.take(ids.EntryId);
+        try parent.entries.append(t.allocator, .{ .id = turn, .turn = turn, .timestamp = 90, .data = .{ .message = .{ .user = .{ .content = &.{.{ .text = .{ .text = "ask" } }} } } } });
+        try parent.entries.append(t.allocator, .{ .id = try parent.sequence.take(ids.EntryId), .turn = turn, .timestamp = 91, .data = .{ .message = .{ .assistant = .{ .content = &content, .stop_reason = .stop, .model = parent.model } } } });
+    }
+    try parent.entries.append(t.allocator, .{ .id = try parent.sequence.take(ids.EntryId), .turn = null, .timestamp = 92, .data = .{ .compaction = .{ .from = .{}, .summary = "prior" } } });
+    var child = try init();
+    defer child.deinit();
+    const part = (try child.forkFrom(&parent, 100))[0].effect.commit;
+    try t.expect(part.stage and part.state.len == 0 and part.position.segment == 1);
+    disk.interrupt = .after_history;
+    try t.expectError(error.OutcomeUnknown, disk.commit(a, part));
+    try t.expectError(error.NotFound, disk.load(a, .{ .id = id, .ticket = part.ticket }));
+    const final = (try load(&disk, &child, try uncertain(&child, part)))[0].effect.commit;
+    try t.expect(!final.stage and final.position.segment == 2);
+    try t.expectEqual(0, child.history().len);
+    try t.expectEqual(0, (try child.step(.{ .committed = part.receipt() })).len);
+    const file = try disk.history.openFile(io, "000001.jsonl", .{ .mode = .read_write });
+    defer file.close(io);
+    try file.writePositionalAll(io, "!", 0);
+    try t.expectError(error.Conflict, disk.commit(a, final));
+    try file.writePositionalAll(io, part.history[0..1], 0);
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, disk.commit(a, final));
+    const check = try uncertain(&child, final);
+    try file.writePositionalAll(io, "!", 0);
+    try t.expectError(error.Conflict, disk.load(a, check));
+    try file.writePositionalAll(io, part.history[0..1], 0);
+    const events = try load(&disk, &child, check);
+    try t.expectEqual(21, events[0].event.committed.entries.len);
+    try t.expectEqual(2, child.compaction.?.segment);
+    var fresh = try init();
+    defer fresh.deinit();
+    try t.expectEqual(0, (try restore(&disk, &fresh)).len);
+    try t.expectEqual(child.history_bytes, fresh.history_bytes);
+    try t.expectEqual(21, fresh.context.items.len);
+    try t.expectEqualDeep(child.compaction, fresh.compaction);
+}
+
+test "restart completes confirmed Store retirement and leaves unknown or locked data intact" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const first = "{\"key\":1}";
+    const next = "{\"key\":2}";
+    const file = std.fmt.bytesToHex(s.Blob.of(first).?.digest, .lower);
+    const other = std.fmt.bytesToHex(s.Blob.of("unrelated").?.digest, .lower);
+    const ticket = ids.Ticket{ .id = @fromBackingInt(1) };
+    {
+        var disk = try Disk.open(io, tmp.dir, id);
+        defer disk.deinit();
+        try disk.dir.writeFile(io, .{ .sub_path = &other, .data = "unrelated" });
+        var state = s.State{ .id = id, .position = .{ .revision = 1 }, .next_id = 3, .updated_at = 90, .config = .{ .revision = 1 }, .usage = .{}, .execution = null, .code_store = s.Blob.of(first) };
+        const initial = s.Commit{ .id = id, .expected = null, .position = state.position, .state = try s.codec.stateBytes(a, state), .history = "", .code_store = first, .ticket = ticket };
+        _ = try disk.commit(a, initial);
+        state.position.revision += 1;
+        state.code_store = s.Blob.of(next);
+        const update = s.Commit{ .id = id, .expected = initial.position, .position = state.position, .state = try s.codec.stateBytes(a, state), .history = "", .code_store = next, .ticket = .{ .id = @fromBackingInt(2) } };
+        disk.interrupt = .after_rename;
+        try t.expectError(error.OutcomeUnknown, disk.commit(a, update));
+        _ = try disk.dir.statFile(io, "retire.json", .{});
+    }
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    const request = s.Load{ .id = id, .ticket = ticket };
+    {
+        const reader = try disk.dir.openFile(io, &file, .{ .lock = .shared });
+        defer reader.close(io);
+        try t.expectEqualStrings(next, (try disk.load(a, request)).result.snapshot.code_store.?);
+        _ = try disk.dir.statFile(io, &file, .{});
+    }
+    try disk.dir.writeFile(io, .{ .sub_path = &file, .data = next });
+    _ = try disk.load(a, request);
+    _ = try disk.dir.statFile(io, &file, .{});
+    try disk.dir.writeFile(io, .{ .sub_path = &file, .data = first });
+    try t.expectEqualStrings(next, (try disk.load(a, request)).result.snapshot.code_store.?);
+    try t.expectError(error.FileNotFound, disk.dir.statFile(io, &file, .{}));
+    try t.expectError(error.FileNotFound, disk.dir.statFile(io, "retire.json", .{}));
+    _ = try disk.dir.statFile(io, &other, .{});
+}

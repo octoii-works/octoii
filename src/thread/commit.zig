@@ -51,10 +51,12 @@ pub const Pending = struct {
     change: Change,
     state: storage.State,
     commit: storage.Commit,
+    stages: []storage.Commit = &.{},
     intent: ?storage.Commit = null,
     verifying: bool = false,
 
     pub fn current(self: *const Pending) storage.Commit {
+        if (self.stages.len != 0) return self.stages[0];
         return self.intent orelse self.commit;
     }
 
@@ -63,6 +65,48 @@ pub const Pending = struct {
         self.payload.deinit();
     }
 };
+
+/// An unpublished fork may span several physical segments. Only the final
+/// commit owns a state document, with digests covering every preceding part.
+pub const Fork = struct {
+    stages: []storage.Commit = &.{},
+    prefix: []const storage.Blob = &.{},
+    tail: []const storage.Entry,
+    position: storage.Position,
+};
+
+pub fn partition(a: Allocator, id: ids.ThreadId, seq: *ids.IdSequence, rows: []storage.Entry, imports: []const storage.outputs.Import) !Fork {
+    var stages: std.ArrayList(storage.Commit) = .empty;
+    var prefix: std.ArrayList(storage.Blob) = .empty;
+    var pos = storage.Position{ .revision = 1 };
+    var total: usize = 0;
+    var first: usize = 0;
+    for (rows, 0..) |*row, i| {
+        const size = try row.lineSize();
+        if (size > storage.codec.max_line or size > storage.codec.max_history - total) return error.HistoryLimit;
+        total += @intCast(size);
+        if (pos.offset + size > storage.codec.max_segment) {
+            const bytes = try storage.codec.historyBytes(a, rows[first..i]);
+            try stages.append(a, .{
+                .id = id,
+                .ticket = .{ .id = try seq.take(ids.CallId) },
+                .expected = null,
+                .position = pos,
+                .history = bytes,
+                .state = "",
+                .stage = true,
+                .imports = if (first == 0) imports else &.{},
+            });
+            try prefix.append(a, storage.Blob.of(bytes).?);
+            pos.segment += 1;
+            pos.offset = 0;
+            first = i;
+        }
+        row.location = .{ .segment = pos.segment, .offset = pos.offset };
+        pos.offset += size;
+    }
+    return .{ .stages = stages.items, .prefix = prefix.items, .tail = rows[first..], .position = pos };
+}
 
 pub fn encode(arena: Allocator, base: storage.Position, state: storage.State, ticket: ids.Ticket, entries: []const storage.Entry) !storage.Commit {
     // Both writers are memory-only. Their sole WriteFailed cause is OOM.

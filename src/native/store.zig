@@ -31,9 +31,10 @@ pub const DiskStore = struct {
     history: Dir,
     lock: Io.File,
     head: ?[32]u8 = null,
-    retiring: ?struct { head: [32]u8, blob: ?storage.Blob, log: ?Cursor } = null,
+    confirming: bool = false,
     // Only this lock holder may clean up its own interrupted first creation.
     first_write: ?[32]u8 = null,
+    staged: u32 = 0,
     /// Single-shot fault injection for tests of the two publication boundaries.
     interrupt: ?enum { after_history, after_rename } = null,
 
@@ -125,9 +126,10 @@ pub const DiskStore = struct {
         const dir = try self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false });
         defer dir.close(self.io);
         var buf: [32]u8 = undefined;
-        const file = try dir.openFile(self.io, cursor.filename(&buf), .{ .follow_symlinks = false });
+        const file = try dir.openFile(self.io, cursor.filename(&buf), .{ .follow_symlinks = false, .lock = .shared, .lock_nonblocking = true });
         defer file.close(self.io);
-        if (try file.length(self.io) < cursor.offset) return error.Corrupt;
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.nlink != 1 or stat.size < cursor.offset) return error.Corrupt;
         const bytes = try a.alloc(u8, cursor.offset);
         if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len or bytes[bytes.len - 1] != '\n') return error.Corrupt;
         return bytes;
@@ -158,17 +160,11 @@ pub const DiskStore = struct {
         try syncDir(self.dir, self.io);
     }
 
-    fn retireLog(self: *DiskStore, prior: Cursor) void {
-        const dir = self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false }) catch return;
-        defer dir.close(self.io);
-        var buf: [32]u8 = undefined;
-        dir.deleteFile(self.io, prior.filename(&buf)) catch return;
-    }
-
     fn readBlob(self: *DiskStore, a: Allocator, ref: storage.Blob) ![]const u8 {
-        const file = try self.dir.openFile(self.io, &std.fmt.bytesToHex(ref.digest, .lower), .{ .follow_symlinks = false });
+        const file = try self.dir.openFile(self.io, &std.fmt.bytesToHex(ref.digest, .lower), .{ .follow_symlinks = false, .lock = .shared, .lock_nonblocking = true });
         defer file.close(self.io);
-        if (try file.length(self.io) != ref.size) return error.Corrupt;
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.nlink != 1 or stat.size != ref.size) return error.Corrupt;
         const data = try a.alloc(u8, ref.size);
         if (try file.readPositionalAll(self.io, data, 0) != data.len or !std.meta.eql(digest(data), ref.digest)) return error.Corrupt;
         return data;
@@ -210,11 +206,25 @@ pub const DiskStore = struct {
         return bytes;
     }
 
+    fn track(candidates: *files.Candidates, gpa: Allocator, a: Allocator, scratch: Allocator, ref: storage.outputs.Managed, root: []const u8, active: bool, timestamp: u64) !void {
+        try storage.outputs.checkPath(scratch, ref, root);
+        var buf: [64]u8 = undefined;
+        const key = ref.file.filename(&buf);
+        const keep = active or ref.expires == null or ref.expires.? > timestamp;
+        if (candidates.getPtr(key)) |prior| {
+            if (!std.meta.eql(prior.file, ref.file)) return error.Corrupt;
+            prior.keep = prior.keep or keep;
+        } else {
+            if (candidates.count() >= codec.max_rows) return error.HistoryLimit;
+            try candidates.put(gpa, try a.dupe(u8, key), .{ .file = ref.file, .keep = keep });
+        }
+    }
+
     /// Explicit maintenance only. Walk committed rows, including the active
     /// suffix, before unlinking anything. Unreferenced files are not evidence.
     pub fn collectOutputs(self: *DiskStore, gpa: Allocator, position: storage.Position, timestamp: u64) !usize {
         try self.checkWriter();
-        if (self.retiring != null) return error.Busy;
+        if (self.confirming) return error.Busy;
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -250,17 +260,12 @@ pub const DiskStore = struct {
                 if (!loc.before(from)) files.pinMentions(&candidates, line);
                 const row = try codec.decodeLine(scratch, line);
                 if (row.data != .message or row.data.message != .tool_result) continue;
-                const ref = try storage.outputs.managed(row.data.message.tool_result) orelse continue;
-                try storage.outputs.checkPath(scratch, ref, root);
-                var buf: [64]u8 = undefined;
-                const key = ref.file.filename(&buf);
-                const keep = !loc.before(from) or ref.expires == null or ref.expires.? > timestamp;
-                if (candidates.getPtr(key)) |prior| {
-                    if (!std.meta.eql(prior.file, ref.file)) return error.Corrupt;
-                    prior.keep = prior.keep or keep;
-                } else {
-                    if (candidates.count() >= codec.max_rows) return error.HistoryLimit;
-                    try candidates.put(gpa, try a.dupe(u8, key), .{ .file = ref.file, .keep = keep });
+                const result = row.data.message.tool_result;
+                if (try storage.outputs.managed(result)) |ref|
+                    try track(&candidates, gpa, a, scratch, ref, root, !loc.before(from), timestamp);
+                for (try storage.outputs.nested(result)) |meta| {
+                    if (try storage.outputs.shellRef(meta)) |ref|
+                        try track(&candidates, gpa, a, scratch, ref, root, !loc.before(from), timestamp);
                 }
             }
         }
@@ -329,29 +334,138 @@ pub const DiskStore = struct {
         if (items.len != 0) try syncDir(self.dir, self.io);
     }
 
-    // Never scan arbitrary digest-like files. Only retire the exact previous
-    // Store reference after the replacement state and its directory are synced.
-    fn retireConfirmed(self: *DiskStore, a: Allocator) void {
-        const old = self.retiring orelse return;
-        if (self.head == null or !std.meta.eql(old.head, self.head.?)) return;
-        self.retiring = null;
-        if (old.log) |cursor| self.retireLog(cursor);
-        const ref = old.blob orelse return;
-        const hex = std.fmt.bytesToHex(ref.digest, .lower);
-        const file = self.dir.openFile(self.io, &hex, .{ .follow_symlinks = false }) catch return;
+    // This is a cleanup hint only. It never participates in state selection.
+    const Retirement = struct {
+        head: [32]u8,
+        blob: ?storage.Blob,
+        log: ?struct { parent: ids.CallId, bytes: storage.Blob },
+    };
+
+    fn planRetirement(self: *DiskStore, a: Allocator, prior: Current, next: storage.State, head: [32]u8) !bool {
+        var plan = Retirement{ .head = head, .blob = if (std.meta.eql(prior.code_store, next.code_store)) null else prior.code_store, .log = null };
+        if (prior.log) |cursor| {
+            const live = Cursor.of(next);
+            if (live == null or live.?.parent != cursor.parent) {
+                const dir = try self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false });
+                defer dir.close(self.io);
+                var buf: [32]u8 = undefined;
+                var sum: [32]u8 = undefined;
+                const log = try files.inspect(dir, self.io, cursor.filename(&buf), cursor.offset, null, false, &sum);
+                log.close(self.io);
+                plan.log = .{ .parent = cursor.parent, .bytes = .{ .size = cursor.offset, .digest = sum } };
+            }
+        }
+        if (plan.log == null and plan.blob == null) return false;
+        const bytes = try std.json.Stringify.valueAlloc(a, plan, .{});
+        var tmp = try self.dir.createFileAtomic(self.io, "retire.json", .{ .permissions = .fromMode(0o600), .replace = true });
+        defer tmp.deinit(self.io);
+        try tmp.file.writePositionalAll(self.io, bytes, 0);
+        try tmp.file.sync(self.io);
+        try tmp.replace(self.io);
+        try syncDir(self.dir, self.io);
+        return true;
+    }
+
+    fn removeRetired(self: *DiskStore, dir: Dir, path: []const u8, ref: storage.Blob) !void {
+        var sum: [32]u8 = undefined;
+        const file = files.inspect(dir, self.io, path, ref.size, null, true, &sum) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return err,
+        };
         defer file.close(self.io);
-        const stat = file.stat(self.io) catch return;
-        if (stat.kind != .file or stat.nlink != 1 or stat.size != ref.size) return;
-        const data = a.alloc(u8, ref.size) catch return;
-        defer a.free(data);
-        if ((file.readPositionalAll(self.io, data, 0) catch return) != data.len or !std.meta.eql(digest(data), ref.digest)) return;
-        const named = self.dir.statFile(self.io, &hex, .{ .follow_symlinks = false }) catch return;
-        if (named.kind != .file or named.inode != stat.inode or named.nlink != 1) return;
-        self.dir.deleteFile(self.io, &hex) catch return;
+        if (!std.meta.eql(sum, ref.digest)) return error.Corrupt;
+        try dir.deleteFile(self.io, path);
+        try syncDir(dir, self.io);
+    }
+
+    fn retireConfirmed(self: *DiskStore, a: Allocator, live: ?storage.Blob, cursor: ?Cursor) !void {
+        const head = self.head orelse return;
+        const file = try self.dir.openFile(self.io, "retire.json", .{ .follow_symlinks = false, .lock = .exclusive, .lock_nonblocking = true });
+        defer file.close(self.io);
+        const stat = try file.stat(self.io);
+        if (stat.kind != .file or stat.nlink != 1 or stat.size > 2048) return error.Corrupt;
+        var buf: [2048]u8 = undefined;
+        const bytes = buf[0..@intCast(stat.size)];
+        if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len) return error.Corrupt;
+        const plan = try std.json.parseFromSliceLeaky(Retirement, a, bytes, .{});
+        if (!std.meta.eql(head, plan.head)) return;
+        try self.checkWriter();
+        try syncDir(self.dir, self.io);
+        if (plan.blob) |ref| {
+            if (live != null and std.meta.eql(live.?.digest, ref.digest)) return error.Conflict;
+            try self.removeRetired(self.dir, &std.fmt.bytesToHex(ref.digest, .lower), ref);
+        }
+        if (plan.log) |old| {
+            if (cursor != null and cursor.?.parent == old.parent) return error.Conflict;
+            const dir = try self.dir.openDir(self.io, "executions", .{ .follow_symlinks = false });
+            defer dir.close(self.io);
+            var name_buf: [32]u8 = undefined;
+            const prior = Cursor{ .parent = old.parent, .offset = old.bytes.size };
+            try self.removeRetired(dir, prior.filename(&name_buf), old.bytes);
+        }
+        const named = try self.dir.statFile(self.io, "retire.json", .{ .follow_symlinks = false });
+        if (named.inode != stat.inode or named.kind != .file or named.nlink != 1) return error.Conflict;
+        try self.dir.deleteFile(self.io, "retire.json");
+    }
+
+    fn verifyPart(self: *DiskStore, segment_id: u32, part: storage.Blob) !void {
+        var buf: [32]u8 = undefined;
+        var actual: [32]u8 = undefined;
+        const file = try files.inspect(self.history, self.io, name(&buf, segment_id), part.size, null, false, &actual);
+        defer file.close(self.io);
+        if (!std.meta.eql(actual, part.digest)) return error.Conflict;
+    }
+
+    fn verifyPrefix(self: *DiskStore, c: storage.Commit) !void {
+        if (c.fork_prefix.len == 0) return;
+        if (c.expected != null or c.position.segment != c.fork_prefix.len + 1 or c.history.len > codec.max_segment) return error.InvalidCommit;
+        var remaining = codec.max_history - c.history.len;
+        for (c.fork_prefix, 1..) |part, n| {
+            if (part.size == 0 or part.size > @min(remaining, codec.max_segment)) return error.InvalidCommit;
+            remaining -= part.size;
+            try self.verifyPart(@intCast(n), part);
+        }
+    }
+
+    fn stageFork(self: *DiskStore, c: storage.Commit) !storage.Receipt {
+        const n = c.position.segment;
+        if (c.expected != null or c.position.revision != 1 or n == 0 or n > codec.max_history / (codec.max_segment - codec.max_line) or
+            c.history.len == 0 or c.history.len > codec.max_segment or c.position.offset != c.history.len or
+            c.history[c.history.len - 1] != '\n' or c.state.len != 0 or c.fork_prefix.len != 0 or
+            c.execution_log != null or c.code_store != null or c.attachments.len != 0) return error.InvalidCommit;
+        if (self.staged == n) {
+            try self.verifyPart(n, storage.Blob.of(c.history).?);
+            return c.receipt();
+        }
+        if (self.staged + 1 != n or self.first_write != null) return error.Conflict;
+        if (n == 1) {
+            var it = self.history.iterate();
+            if (try it.next(self.io) != null) return error.MissingState;
+        }
+        var buf: [32]u8 = undefined;
+        const file = try self.history.createFile(self.io, name(&buf, n), .{ .exclusive = true, .permissions = .fromMode(0o600) });
+        defer file.close(self.io);
+        try file.writePositionalAll(self.io, c.history, 0);
+        try file.sync(self.io);
+        try syncDir(self.history, self.io);
+        try self.checkWriter();
+        self.staged = n;
+        if (self.interrupt == .after_history) {
+            self.interrupt = null;
+            return error.OutcomeUnknown;
+        }
+        return c.receipt();
     }
 
     fn verify(self: *DiskStore, arena: Allocator, old: ?Current, c: storage.Commit) !storage.Loaded {
         if (c.id != self.id) return error.WrongThread;
+        if (c.stage) {
+            try self.checkBase(old, null);
+            if (self.staged < c.position.segment) return .{ .ticket = c.ticket, .result = .unpublished };
+            if (c.position.segment == 0 or c.position.segment != self.staged) return error.Conflict;
+            try self.verifyPart(self.staged, storage.Blob.of(c.history) orelse return error.InvalidCommit);
+            return .{ .ticket = c.ticket, .result = .{ .verified = c.receipt() } };
+        }
         if (old) |published| {
             if (positionEqual(published.position, c.position)) {
                 if (!std.mem.eql(u8, published.bytes, c.state)) return error.Conflict;
@@ -360,6 +474,7 @@ pub const DiskStore = struct {
                     const data = try self.readLog(arena, cursor);
                     if (cursor.parent != append.parent or append.offset > data.len or !std.mem.eql(u8, data[append.offset..], append.bytes)) return error.Conflict;
                 }
+                try self.verifyPrefix(c);
                 try files.verify(self.dir, self.io, c.imports);
                 try self.attachments(arena, c.attachments, false);
                 if (published.code_store) |ref| _ = try self.readBlob(arena, ref);
@@ -374,7 +489,8 @@ pub const DiskStore = struct {
                 try syncDir(self.dir, self.io);
                 try self.checkWriter();
                 self.head = digest(c.state);
-                self.retireConfirmed(arena);
+                self.confirming = false;
+                self.retireConfirmed(arena, published.code_store, published.log) catch {};
                 return .{ .ticket = c.ticket, .result = .{ .verified = c.receipt() } };
             }
         }
@@ -470,8 +586,11 @@ pub const DiskStore = struct {
             dest.* = data;
         }
         try self.checkWriter();
+        const log = if (published.log) |cursor| try self.readLog(arena, cursor) else null;
+        const store = if (published.code_store) |ref| try self.readBlob(arena, ref) else null;
         self.head = digest(published.bytes);
-        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .execution_log = if (published.log) |cursor| try self.readLog(arena, cursor) else null, .code_store = if (published.code_store) |ref| try self.readBlob(arena, ref) else null, .state = published.bytes, .segments = segments, .start = start } } };
+        if (!self.confirming) self.retireConfirmed(arena, published.code_store, published.log) catch {};
+        return .{ .ticket = request.ticket, .result = .{ .snapshot = .{ .execution_log = log, .code_store = store, .state = published.bytes, .segments = segments, .start = start } } };
     }
 
     pub fn commit(self: *DiskStore, arena: Allocator, c: storage.Commit) !storage.Receipt {
@@ -479,13 +598,16 @@ pub const DiskStore = struct {
         try self.checkWriter();
         const old = try self.current(arena);
         try self.checkBase(old, c.expected);
+        if (c.stage) return self.stageFork(c);
+        if (old == null and c.fork_prefix.len != self.staged) return error.Conflict;
+        try self.verifyPrefix(c);
         const candidate = try codec.decodeState(arena, c.state);
         const base = c.expected orelse storage.Position{};
         if ((old == null and c.history.len == 0 and candidate.config.revision == 0) or candidate.id != self.id or !positionEqual(candidate.position, c.position) or
             try std.math.add(u64, base.revision, 1) != c.position.revision or
             c.history.len > codec.max_segment or (c.history.len != 0 and c.history[c.history.len - 1] != '\n')) return error.InvalidCommit;
         const roll = base.offset != 0 and base.offset + c.history.len > codec.max_segment;
-        if (c.position.segment != base.segment + @as(u32, @intFromBool(roll)) or
+        if (c.position.segment != base.segment + @as(u32, @intFromBool(roll)) + c.fork_prefix.len or
             c.position.offset != c.start() + c.history.len) return error.InvalidCommit;
 
         const prior_log = if (old) |head| head.log else null;
@@ -518,7 +640,7 @@ pub const DiskStore = struct {
                 if (old == null) {
                     if (self.first_write) |prior| {
                         if (!std.meta.eql(prior, digest(c.history))) return error.Conflict;
-                    } else {
+                    } else if (self.staged == 0) {
                         // Without a published state we cannot tell abandoned
                         // data from a thread whose state was accidentally lost.
                         var it = self.history.iterate();
@@ -548,16 +670,19 @@ pub const DiskStore = struct {
         try file.writePositionalAll(self.io, c.state, 0);
         try file.sync(self.io);
         try self.checkWriter();
+        const head = digest(c.state);
+        const planned = if (old) |prior| self.planRetirement(arena, prior, candidate, head) catch false else false;
         try self.dir.rename("state.tmp", self.dir, "state.json", self.io);
-        self.retiring = .{ .head = digest(c.state), .blob = if (old != null and !std.meta.eql(old.?.code_store, candidate.code_store)) old.?.code_store else null, .log = if (prior_log != null and (next_log == null or prior_log.?.parent != next_log.?.parent)) prior_log else null };
+        self.confirming = true;
         if (self.interrupt == .after_rename) {
             self.interrupt = null;
             return error.OutcomeUnknown;
         }
         try syncDir(self.dir, self.io);
         try self.checkWriter();
-        self.head = digest(c.state);
-        self.retireConfirmed(arena);
+        self.head = head;
+        self.confirming = false;
+        if (planned) self.retireConfirmed(arena, candidate.code_store, next_log) catch {};
         return c.receipt();
     }
 };

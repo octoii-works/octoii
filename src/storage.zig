@@ -218,6 +218,9 @@ pub const Attachment = struct {
 
 pub const outputs = @import("storage/outputs.zig");
 pub const Commit = struct {
+    /// A stage is durable but invisible until the final commit publishes State.
+    stage: bool = false,
+    fork_prefix: []const Blob = &.{},
     /// Copy these dependencies from the parent before publishing a fork.
     imports: []const outputs.Import = &.{},
     attachments: []const Attachment = &.{},

@@ -170,7 +170,7 @@ fn stopChildren(a: Allocator, parent: *Frame) !Update {
     return .{ .launch = actions.items };
 }
 
-pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, action: dispatch.Action, system: *System, notices: *std.ArrayList(Event)) !Update {
+pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, action: dispatch.Action, timestamp: u64, system: *System, notices: *std.ArrayList(Event)) !Update {
     if (action == .run_script) return launch(th, a, seq, parent) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => if (parent.script.?.slots.len != 0) try stopChildren(a, parent) else .{ .result = try dispatch.diagnostic(a, parent.*, .failed, "script_failed", @errorName(err)) },
@@ -205,7 +205,15 @@ pub fn advance(th: anytype, a: Allocator, seq: *ids.IdSequence, parent: *Frame, 
             try dispatch.transition(th, a, seq, &f, action, system, notices);
         const updated: cm.Slot = .{ .call = slot.call, .frame = f, .serial = slot.serial, .structured = slot.structured };
         if (result) |r| {
-            if (!parent.cancelling and !state.stopping) try delivered.append(a, try deliver(a, updated, r));
+            if (!parent.cancelling and !state.stopping) {
+                var delivery = try deliver(a, updated, r);
+                if (eql(u8, r.name, "shell") and try @import("../storage/outputs.zig").managed(r) != null) {
+                    var saved = r;
+                    try @import("../storage/outputs.zig").stamp(a, &saved, timestamp, th.output_retention_days);
+                    delivery.shell_output = saved.details;
+                }
+                try delivered.append(a, delivery);
+            }
         } else {
             try slots.append(a, updated);
             try launch_list.append(a, f);

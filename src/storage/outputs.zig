@@ -48,7 +48,10 @@ pub const Managed = struct {
 pub fn managed(r: msg.ToolResultMessage) !?Managed {
     const shell = eq(u8, r.name, "shell");
     if (!shell and !eq(u8, r.name, "execute")) return null;
-    const d = r.details orelse return null;
+    return parseManaged(r.details orelse return null, shell);
+}
+
+fn parseManaged(d: Json, shell: bool) !?Managed {
     if (d != .object or d.object.contains("expired")) return null;
     const blob = d.object.get("blob") orelse return null;
     if (blob != .string) return error.InvalidOutput;
@@ -59,7 +62,7 @@ pub fn managed(r: msg.ToolResultMessage) !?Managed {
     var file = Import{ .kind = if (shell) .shell else .output, .digest = try hex(32, blob.string), .size = size };
     if (shell) {
         const id = d.object.get("shellId") orelse return error.InvalidOutput;
-        if (id != .string or path == null) return error.InvalidOutput;
+        if (id != .string) return error.InvalidOutput;
         file.shell_id = try hex(16, id.string);
     }
     return .{ .file = file, .path = if (path) |p| p.string else null, .expires = if (d.object.get("expiresAt")) |v| try number(v) else null };
@@ -81,6 +84,37 @@ pub fn checkPath(a: A, ref: Managed, root: ?Text) !void {
     if (!eq(u8, path, expected)) return error.InvalidPath;
 }
 
+/// Shell deliveries keep their own deadlines across script replay.
+pub fn nested(r: msg.ToolResultMessage) ![]Json {
+    if (!eq(u8, r.name, "execute")) return &.{};
+    const details = r.details orelse return &.{};
+    if (details != .object) return &.{};
+    const items = details.object.get("shellOutputs") orelse return &.{};
+    if (items != .array or items.array.items.len > 128) return error.InvalidOutput;
+    return items.array.items;
+}
+
+pub fn shellRef(details: Json) !?Managed {
+    if (details != .object) return error.InvalidOutput;
+    return parseManaged(details, true);
+}
+
+fn relocate(a: A, list: *Imports, details: *Json, ref: Managed, source: ?Text, target: ?Text, timestamp: u64) !?Text {
+    try checkPath(a, ref, source);
+    const expired = if (ref.expires) |deadline| timestamp >= deadline else false;
+    var buf: [64]u8 = undefined;
+    const path = if (!expired and target != null) try std.fs.path.join(a, &.{ target.?, ref.file.filename(&buf) }) else null;
+    if (!expired) try list.put(a, ref.file, {});
+    _ = details.object.orderedRemove("fullOutputPath");
+    if (path) |p| try details.object.put(a, "fullOutputPath", .{ .string = p });
+    if (expired) {
+        _ = details.object.orderedRemove("blob");
+        _ = details.object.orderedRemove("shellId");
+        try details.object.put(a, "expired", .{ .bool = true });
+    }
+    return path;
+}
+
 pub fn inherit(a: A, list: *Imports, m: *msg.Message, source: ?Text, target: ?Text, timestamp: u64) !void {
     const content = switch (m.*) {
         .user => |u| u.content,
@@ -92,26 +126,20 @@ pub fn inherit(a: A, list: *Imports, m: *msg.Message, source: ?Text, target: ?Te
     };
     if (m.* != .tool_result) return;
     const r = &m.tool_result;
-    const ref = try managed(r.*) orelse return;
-    try checkPath(a, ref, source);
-    const expired = if (ref.expires) |deadline| timestamp >= deadline else false;
-    var buf: [64]u8 = undefined;
-    const path = if (!expired and target != null) try std.fs.path.join(a, &.{ target.?, ref.file.filename(&buf) }) else null;
-    if (!expired) try list.put(a, ref.file, {});
-    const details = &r.details.?.object;
-    _ = details.orderedRemove("fullOutputPath");
-    if (path) |p| try details.put(a, "fullOutputPath", .{ .string = p });
-    if (expired) {
-        _ = details.orderedRemove("blob");
-        _ = details.orderedRemove("shellId");
-        try details.put(a, "expired", .{ .bool = true });
+    for (try nested(r.*)) |*meta| {
+        const shell = try shellRef(meta.*) orelse continue;
+        _ = try relocate(a, list, meta, shell, source, target, timestamp);
     }
+    const ref = try managed(r.*) orelse return;
+    const path = try relocate(a, list, &r.details.?, ref, source, target, timestamp);
+    const details = &r.details.?.object;
+    const expired = details.contains("expired");
     const blocks = try a.dupe(msg.Content, content);
     r.content = blocks;
     const unavailable = if (expired) "Output expired." else "No file path available.";
     if (ref.file.kind == .shell) {
         if (blocks.len != 1 or blocks[0] != .text) return error.InvalidOutput;
-        const suffix = try std.mem.concat(a, u8, &.{ " ", ref.path.? });
+        const suffix = try std.mem.concat(a, u8, &.{ " ", ref.path orelse "No file path available." });
         const text = blocks[0].text.text;
         if (!std.mem.endsWith(u8, text, suffix)) return error.InvalidOutput;
         blocks[0].text.text = try std.fmt.allocPrint(a, "{s} {s}", .{ text[0 .. text.len - suffix.len], path orelse unavailable });
