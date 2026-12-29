@@ -38,7 +38,7 @@ Create a private `~/.octoii` directory with mode 0700. Put a model selection and
 }
 ```
 
-For the OpenRouter preset, supply `OPENROUTER_API_KEY` through your environment or use a private `~/.octoii/auth.json` file with mode 0600. Each provider entry in that file has `baseUrl` and `apiKey`. A file entry must match the exact HTTPS endpoint. Preset environment keys are used only when that entry is missing and the endpoint matches the preset. Custom endpoints accept `protocol`, `baseUrl`, `stream` and `auth`. Use `"auth": "none"` for an unauthenticated local endpoint. The CLI reads project settings from the Git root or the current directory. A project can add model definitions, but cannot override provider endpoints or remove user tool exclusions.
+For the OpenRouter preset, supply `OPENROUTER_API_KEY` through your environment or use a private `~/.octoii/auth.json` file with mode 0600. Each API key entry in that file has `baseUrl` and `apiKey`. A file entry must match the exact HTTPS endpoint. Preset environment keys are used only when that entry is missing and the endpoint matches the preset. Custom endpoints accept `protocol`, `baseUrl`, `stream` and `auth`. Use `"auth": "none"` for an unauthenticated local endpoint. The CLI reads project settings from the Git root or the current directory. A project can add model definitions, but cannot override provider endpoints or remove user tool exclusions.
 
 ```sh
 zig-out/bin/octoii
@@ -62,10 +62,35 @@ The driver processes tool calls serially. Interactive mode uses worker tasks for
 
 - `/model` lists configured models. `/model provider/model` saves a Thread preference even during a turn. The current request and its retries keep their original binding. The next logical request uses the selected model. Switches require matching tool capabilities.
 - `/model default` clears the preference and uses the configured default. `-m` temporarily overrides the preference. A model selection commits the new config revision without adding messages to history. `/context` shows the effective selection.
-- `/login [provider]` prompts for a hidden API key and shows its HTTPS destination. Omitting the provider targets the current selection. Keys are stored in plaintext in the private user file `~/.octoii/auth.json` (0600). Login validates the format and binding locally. The provider verifies the key on the next request.
+- `/login [provider]` starts OAuth when configured. For API key providers it prompts for a hidden key and shows its HTTPS destination. Omitting the provider targets the current selection. Keys are stored in plaintext in the private user file `~/.octoii/auth.json` (0600). Login validates the format and binding locally. The provider verifies the key on the next request.
 - `/logout [provider]` removes the stored entry. An existing environment key may still apply. Updates take a cross-process lock and atomically replace the file. Neither command runs in print mode.
 
 SDK hosts can pass `Input.select_model` with a resolved `ModelBinding`. Set `inherit` to clear the stored preference and supply the resolved default. On restart, read `State.config` under the writer lock and resolve the next binding. If a request is pending, initialize the Thread with its verified original binding and use `restoreWithNext` to supply the next one. Hosts using multiple providers can set `NativeDriver.models` to resolve each request by model reference.
+
+### OAuth and background refresh
+
+For a pre-registered public client, add the following fields to a user provider in `~/.octoii/config.json`. Use the issuer and client ID assigned to your application. The Anthropic preset uses an API key.
+
+```json
+{
+  "auth": "oauth",
+  "oauth": {
+    "issuer": "https://id.example.com",
+    "clientId": "registered-native-client",
+    "scope": "read offline_access"
+  }
+}
+```
+
+Use `/login provider` and follow the printed URL in a browser on the same machine. Register a [native loopback callback](https://www.rfc-editor.org/rfc/rfc8252#section-7.3) at `http://127.0.0.1:{port}/oauth/callback` with a dynamic port. Esc cancels the wait. The client checks the state and issuer and uses [PKCE S256](https://www.rfc-editor.org/rfc/rfc7636). The issuer must advertise the code flow, S256 and same-origin HTTPS authorization and token endpoints. Token responses need Bearer and a positive integer `expires_in`. Request a refresh token using the scopes required by the issuer.
+
+Background OAuth refresh is **off by default**. Expiring credentials are still refreshed on demand before a request. To enable idle renewal for configured providers and enabled HTTP MCP servers, set `"oauthBackgroundRefresh": true` at the top level of `~/.octoii/config.json`, then run `/reload`. Project settings cannot change this option.
+
+When enabled, a host worker runs for the lifetime of the CLI session. It schedules renewal before expiry by 20% of the original lifetime, capped at 60 seconds. It checks for changes from other processes at least every 30 seconds when idle. Login and configuration reload update the schedule. Each request also checks the binding and expiry. Concurrent processes share a file lock and reuse a completed rotation. Transient background failures retry after 15 seconds. A revoked grant requires a new login. Check `/model` or `/mcp` for refresh status. Print mode can refresh existing credentials. Login requires a terminal. Closing Octoii stops the worker.
+
+For an HTTPS MCP server, add only the `oauth` object to its user `mcpServers` entry. Use `/mcp login NAME` and `/mcp logout NAME`. The client checks [protected resource metadata](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) at the well-known path or origin and includes the exact server URL as the resource. The server must advertise the configured issuer. Custom Authorization headers cannot be combined with OAuth. Dynamic registration and challenge-only metadata locations are unsupported.
+
+Provider and MCP credentials are stored in separate plaintext files, `~/.octoii/auth.json` and `~/.octoii/mcp-auth.json`, both mode 0600. Endpoint, issuer, client ID and scope must match. Logout removes the local record. Remote grants are managed by the issuer.
 
 ### MCP tools
 
@@ -113,7 +138,7 @@ The terminal handles [session-based elicitation](https://modelcontextprotocol.io
 
  A form accepts a flat JSON object with supported primitive fields and enumerated choices. Review it and type `send`, `edit` or `decline`. Esc cancels the question. Unsupported constraints are rejected. Sensitive-field detection is heuristic. Never enter secrets or payment details. When a system URL opener is available, the CLI shows the requesting server and HTTPS destination host. Type `open` to navigate. The URL query and raw answers stay outside Thread and script history.
 
-SDK hosts can supply `McpClient.handler` before connecting. A callback runs on the operation worker and receives the original ticket, server identity, RPC ID, question and cancellable I/O. Use `pollIdle()` on the serial caller to collect ready connections and start background refreshes. Before dispatch, use `poll()` to join any pending catalog refreshes, then install the updated definitions. An SDK host reloading an idle session in the same environment can call `prepareReload(&previous)` on the fresh client before `connect`. Release the failed candidate or the replaced client before dispatching through the survivor. Without a handler, including in `-p`, the client advertises no elicitation capability. An unexpected input request fails with `input_required`. OAuth remains open.
+SDK hosts can supply `McpClient.handler` before connecting. A callback runs on the operation worker and receives the original ticket, server identity, RPC ID, question and cancellable I/O. Use `pollIdle()` on the serial caller to collect ready connections and start background refreshes. Before dispatch, use `poll()` to join any pending catalog refreshes, then install the updated definitions. An SDK host reloading an idle session in the same environment can call `prepareReload(&previous)` on the fresh client before `connect`. Release the failed candidate or the replaced client before dispatching through the survivor. Without a handler, including in `-p`, the client advertises no elicitation capability. An unexpected input request fails with `input_required`. SDK hosts using OAuth can supply an open private directory in `McpClient.auth_dir` and keep it open until the client is deinitialized.
 
 Run `python3 probes/cli.py` after building to exercise the terminal, durable resume, file tools and both MCP transports against local fixtures. The [stateless fixture](probes/stateless_mcp.py) covers multi-round input, missing replies and subscription routing. The tests use an isolated home directory and require no provider credentials.
 

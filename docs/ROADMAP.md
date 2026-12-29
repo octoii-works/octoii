@@ -64,7 +64,7 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 
 [资源工具](../src/mcp/resources.zig) 通过 tools.mcp.* 按服务路由列表、模板和读取。已在两种传输上验证透明游标和二进制内容，DeepSeek 实测通过分页发现与读取。工具返回的单张图片可经 image(handle) 交付。暂不支持工具返回混合图片内容。
 
-[MCP 交互](../src/mcp/elicitation.zig) 支持受限平面表单和 HTTPS URL。原生终端在前台复核并提交，非交互模式遇到需要用户回答的问题时报告 input_required。敏感字段识别采用启发式规则。尚未支持项目 MCP 声明和 OAuth。
+[MCP 交互](../src/mcp/elicitation.zig) 支持受限平面表单和 HTTPS URL。原生终端在前台复核并提交，非交互模式遇到需要用户回答的问题时报告 input_required。敏感字段识别采用启发式规则。尚未支持项目 MCP 声明。
 
 [无状态协议](../src/mcp/modern.zig) 已接入 server/discover、逐请求元数据和 [HTTP 路由头](../src/mcp/headers.zig)。服务明确返回 input_required 时，tools/call 和 resources/read 沿用原工具调用身份，每轮使用新 RPC ID，只携带最近一轮的回答和 requestState。单次调用最多续传八轮、共八个问题，共享 30 秒时限。[离线测试](../probes/stateless_mcp.py) 覆盖两种传输、订阅确认、多个问题、状态续传、URL 拒绝、非交互失败、断流和循环上限。DeepSeek 配合本地模拟服务通过多轮表单实测，Thread 只记录最终工具结果。
 
@@ -72,7 +72,9 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 
 模型选择通过 [Thread.step](../src/thread.zig) 提交，State.config 只保存 revision 和显式模型引用。/model default 恢复继承，-m 临时覆盖。运行中切换要求模型的工具能力一致。恢复按原模型和来源验证在途请求，后续逻辑请求采用新选择。已验证首次提交只写配置、确认丢失、退避中切换、进程中断恢复、清除偏好和压缩后的配置保留。
 
-/login 与 /logout 支持按 Provider 管理 HTTPS 端点绑定的 API Key，隐藏输入，共享跨进程写锁，原子替换权限为 0600 的用户凭据文件。OAuth 尚未接入。上表勾选仅表示首要场景通过。
+/login 与 /logout 支持按 Provider 管理 HTTPS 端点绑定的 API Key，隐藏输入，共享跨进程写锁，原子替换权限为 0600 的用户凭据文件。上表勾选仅表示首要场景通过。
+
+[OAuth 登录](../src/host/login.zig) 支持预注册的公共客户端、授权码、PKCE S256 和本机回调。Provider 与 HTTP MCP 分开存储凭据。默认仅在请求前按需刷新，用户级 oauthBackgroundRefresh 开启后，[刷新任务](../src/native/auth.zig) 也在终端空闲时按有效期提前轮换，跨进程持锁复读。已用临时 HTTPS 服务验证双进程空闲刷新、轮换后请求、MCP 重连与退出登录。暂不支持动态注册和仅通过挑战头提供的元数据地址。
 
 ## 目标架构与实施差距
 

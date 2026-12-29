@@ -23,7 +23,11 @@ test {
     _ = @import("model/tests.zig");
     _ = @import("codemode.zig");
     _ = @import("host/config.zig");
-    if (@import("builtin").os.tag != .wasi) _ = @import("mcp.zig");
+    if (@import("builtin").os.tag != .wasi) {
+        _ = @import("mcp.zig");
+        _ = @import("native/auth.zig");
+        _ = oauth;
+    }
     _ = ids;
     _ = message;
     _ = thread;
@@ -121,5 +125,8 @@ pub const native_driver = @import("native/driver.zig");
 pub const McpElicitation = @import("mcp/elicitation.zig");
 pub const McpClient = @import("mcp.zig").Client;
 pub const NativeDriver = native_driver.Driver;
+pub const oauth = @import("native/oauth.zig");
+pub const CredentialRefresh = @import("native/auth.zig").Refresh;
+pub const CredentialStore = @import("native/auth.zig").Store;
 pub const native_config = @import("host/config.zig");
 pub const decodeState = @import("storage.zig").codec.decodeState;

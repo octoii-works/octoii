@@ -3,6 +3,8 @@ const std = @import("std");
 const model = @import("../model.zig");
 const wire = @import("../message/wire.zig");
 const http = @import("../native/http.zig");
+const OAuth = @import("../native/oauth.zig");
+const Store = @import("../native/auth.zig").Store;
 const A = std.mem.Allocator;
 const Text = []const u8;
 const Value = std.json.Value;
@@ -16,11 +18,13 @@ const File = struct {
     tools: struct { disabled: []const Text = &.{} } = .{},
     compaction: struct { reserveTokens: u32 = 16384, keepRecentTokens: u32 = 20000 } = .{},
     shellLogRetentionDays: ?u32 = null,
+    oauthBackgroundRefresh: bool = false,
 };
 const Provider = struct {
     baseUrl: ?Text = null,
     protocol: ?model.Protocol = null,
-    auth: ?enum { none, apiKey } = null,
+    auth: ?enum { none, apiKey, oauth } = null,
+    oauth: ?OAuth.Config = null,
     stream: bool = true,
     models: ?Value = null,
     contextWindow: ?u32 = null,
@@ -61,10 +65,16 @@ pub const Choice = struct {
     streaming: bool,
     env_key: ?Text,
     anonymous: bool,
+    oauth: ?OAuth.Config = null,
+
+    pub fn target(self: Choice) OAuth.Target {
+        return .{ .id = self.provider.id, .base = self.provider.base_url, .config = self.oauth.? };
+    }
 };
 
 pub const Config = struct {
     choices: []const Choice,
+    oauth_background_refresh: bool = false,
     selected: ?Text,
     reasoning: ?model.Reasoning,
     disabled: []const Text,
@@ -111,7 +121,7 @@ pub fn parse(a: A, user: Text, project: Text) !Config {
     var v = try object(a, user);
     const original = try std.json.parseFromValueLeaky(File, a, v, .{});
     const local = try object(a, project);
-    if (local.object.contains("shellLogRetentionDays")) return error.UserOnlySetting;
+    if (local.object.contains("shellLogRetentionDays") or local.object.contains("oauthBackgroundRefresh")) return error.UserOnlySetting;
     if (local.object.get("providers")) |providers| {
         if (providers != .object) return error.ExpectedObject;
         for (providers.object.values()) |entry| {
@@ -135,6 +145,10 @@ pub fn parse(a: A, user: Text, project: Text) !Config {
                 preset = known;
             };
             const base = spec.baseUrl orelse if (preset) |k| k.base_url else return error.MissingEndpoint;
+            if (spec.oauth) |cfg| {
+                if ((spec.auth != null and spec.auth != .oauth) or eql(u8, id, "anthropic")) return error.InvalidOAuthConfig;
+                try cfg.validate(base);
+            } else if (spec.auth == .oauth) return error.InvalidOAuthConfig;
             const protocol = spec.protocol orelse if (preset) |k| k.protocol else return error.MissingProtocol;
             const uri = try std.Uri.parse(base);
             if (uri.host == null or uri.user != null or uri.password != null or uri.query != null or uri.fragment != null or (!eql(u8, uri.scheme, "https") and !eql(u8, uri.scheme, "http"))) return error.InvalidEndpoint;
@@ -154,10 +168,10 @@ pub fn parse(a: A, user: Text, project: Text) !Config {
                 } else try defs.append(a, .{ .id = primary.?.id, .context_window = w, .image_input = spec.imageInput });
             }
             const provider: model.ProviderDefinition = .{ .id = id, .base_url = base, .protocol = protocol, .models = defs.items };
-            for (defs.items) |def| try choices.append(a, .{ .ref = .{ .provider = id, .id = def.id }, .def = def, .provider = provider, .streaming = spec.stream, .anonymous = spec.auth == .none or (spec.auth == null and preset == null and eql(u8, uri.scheme, "http")), .env_key = if (preset != null and eql(u8, base, preset.?.base_url)) preset.?.api_key_env else null });
+            for (defs.items) |def| try choices.append(a, .{ .ref = .{ .provider = id, .id = def.id }, .def = def, .provider = provider, .streaming = spec.stream, .oauth = spec.oauth, .anonymous = spec.auth == .none or (spec.auth == null and preset == null and eql(u8, uri.scheme, "http")), .env_key = if (spec.oauth == null and preset != null and eql(u8, base, preset.?.base_url)) preset.?.api_key_env else null });
         }
     }
-    return .{ .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
+    return .{ .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
 }
 
 pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {
@@ -174,12 +188,15 @@ pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {
     return buf;
 }
 
-pub fn credentials(a: A, io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, choice: Choice) !?http.Credentials {
+pub fn credentials(a: A, io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, choice: Choice, client: *std.http.Client) !?http.Credentials {
     if (choice.anonymous) return null;
-    const auth = try readOptional(a, io, dir, "auth.json");
-    const root = try object(a, auth);
+    const store: Store = .{ .dir = dir, .io = io };
     const base = choice.provider.base_url;
-    const value = if (root.object.contains(choice.provider.id)) try http.Credentials.fromJson(a, auth, choice.provider.id) else http.Credentials{ .base_url = base, .api_key = env.get(choice.env_key orelse return error.MissingCredentials) orelse return error.MissingCredentials };
+    const token = if (choice.oauth != null)
+        try store.access(a, choice.target(), client)
+    else
+        try store.apiKey(a, choice.provider.id, base) orelse env.get(choice.env_key orelse return error.MissingCredentials) orelse return error.MissingCredentials;
+    const value: http.Credentials = .{ .base_url = base, .api_key = token, .bearer = choice.oauth != null };
     try value.validate(base);
     return value;
 }
@@ -212,36 +229,45 @@ test "fuzz bounded configuration" {
     }.check, .{});
 }
 
-/// Serialize read-modify-replace across CLI processes. Never lock the file
-/// that will be replaced, since a waiter could then edit a stale inode.
 pub fn updateCredentials(a: A, io: std.Io, dir: std.Io.Dir, choice: Choice, key: ?Text) !void {
-    const base = choice.provider.base_url;
+    const store: Store = .{ .dir = dir, .io = io };
     if (key) |secret| {
-        if (choice.anonymous) return error.AuthenticationDisabled;
-        const candidate: http.Credentials = .{ .base_url = base, .api_key = secret };
-        try candidate.validate(base);
-    }
-    const lock = dir.createFile(io, "auth.lock", .{ .exclusive = true, .lock = .exclusive, .permissions = .fromMode(0o600) }) catch |err| switch (err) {
-        error.PathAlreadyExists => try dir.openFile(io, "auth.lock", .{ .mode = .read_write, .lock = .exclusive, .follow_symlinks = false }),
-        else => return err,
-    };
-    defer lock.close(io);
-    var root = try object(a, try readOptional(a, io, dir, "auth.json"));
-    if (key) |secret| {
-        var record: Value = .{ .object = .empty };
-        try record.object.put(a, "baseUrl", .{ .string = base });
-        try record.object.put(a, "apiKey", .{ .string = secret });
-        try root.object.put(a, choice.provider.id, record);
-    } else if (!root.object.orderedRemove(choice.provider.id)) return;
-    const data = try std.json.Stringify.valueAlloc(a, root, .{});
-    try wire.checkJsonBounds(a, data, 256 * 1024, 8192);
-    var tmp = try dir.createFileAtomic(io, "auth.json", .{ .permissions = .fromMode(0o600), .replace = true });
-    defer tmp.deinit(io);
-    try tmp.file.writePositionalAll(io, data, 0);
-    try tmp.file.sync(io);
-    try tmp.replace(io);
-    const handle = try dir.openDir(io, ".", .{ .iterate = true });
-    defer handle.close(io);
-    const directory: std.Io.File = .{ .handle = handle.handle, .flags = .{ .nonblocking = false } };
-    try directory.sync(io);
+        if (choice.anonymous or choice.oauth != null) return error.AuthenticationDisabled;
+        try store.saveKey(a, choice.provider.id, choice.provider.base_url, secret);
+    } else try store.logout(a, choice.provider.id, false);
+}
+
+test "only trusted provider configuration can opt into public client login" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes =
+        \\{"model":"openrouter/demo","providers":{"openrouter":{"contextWindow":8192,"auth":"oauth","oauth":{"issuer":"https://id.test","clientId":"app"}}}}
+    ;
+    const choice = try (try parse(a, bytes, "{}")).select(null);
+    try std.testing.expect(choice.env_key == null and choice.oauth != null and !choice.anonymous);
+    try std.testing.expectError(error.UntrustedProvider, parse(a, "{}", bytes));
+    try std.testing.expectError(error.InvalidOAuthConfig, parse(a,
+        \\{"providers":{"anthropic":{"oauth":{"issuer":"https://id.test","clientId":"app"}}}}
+    , "{}"));
+    try std.testing.expectError(error.InvalidOAuthConfig, parse(a,
+        \\{"providers":{"openrouter":{"auth":"oauth"}}}
+    , "{}"));
+}
+
+test "background OAuth refresh is opt-in at user scope only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const enabled =
+        \\{"oauthBackgroundRefresh":true}
+    ;
+    const disabled =
+        \\{"oauthBackgroundRefresh":false}
+    ;
+    try std.testing.expect(!(try parse(a, "{}", "{}")).oauth_background_refresh);
+    try std.testing.expect(!(try parse(a, disabled, "{}")).oauth_background_refresh);
+    try std.testing.expect((try parse(a, enabled, "{}")).oauth_background_refresh);
+    try std.testing.expectError(error.UserOnlySetting, parse(a, "{}", enabled));
+    try std.testing.expectError(error.UserOnlySetting, parse(a, enabled, disabled));
 }

@@ -3,6 +3,7 @@ const std = @import("std");
 const oct = @import("octoii");
 const cli = @import("host/cli.zig");
 const terminal = @import("host/terminal.zig");
+const oauth_login = @import("host/login.zig");
 const cfg = oct.native_config;
 const now = oct.native_driver.now;
 const Io = std.Io;
@@ -91,6 +92,7 @@ const Session = struct {
     config: cfg.Config,
     mcp: oct.McpClient,
     attempted: bool,
+    refresh: oct.CredentialRefresh,
 
     fn loadImage(ctx: *anyopaque, hex: Text) !Text {
         const self: *Session = @ptrCast(@alignCast(ctx));
@@ -111,7 +113,7 @@ const Session = struct {
         const choice = try self.config.find(ref);
         const http = try a.create(oct.HttpProvider);
         http.* = self.adapter(choice);
-        http.credentials = try cfg.credentials(a, self.app.init.io, self.app.user, self.app.init.environ_map, choice);
+        http.credentials = try cfg.credentials(a, self.app.init.io, self.app.user, self.app.init.environ_map, choice, self.app.client);
         return http.interface();
     }
 
@@ -139,11 +141,14 @@ const Session = struct {
         const choice = for (self.config.choices) |item| {
             if (eq(u8, item.provider.id, id)) break item;
         } else return error.UnknownProvider;
+        defer if (choice.oauth != null) self.refresh.wake();
         if (!login) {
             try cfg.updateCredentials(a, io, app.user, choice, null);
+            if (choice.oauth != null) return cli.write(io, "Local OAuth credentials removed.\n");
             const inherited = !choice.anonymous and choice.env_key != null and app.init.environ_map.get(choice.env_key.?) != null;
             return cli.write(io, if (inherited) "Local key removed. Environment credentials remain available.\n" else "Local key removed.\n");
         }
+        if (choice.oauth != null) return oauth_login.run(a, app.client, app.user, app.editor.?, choice.target());
         if (choice.anonymous) return error.AuthenticationDisabled;
         if (!std.mem.startsWith(u8, choice.provider.base_url, "https://")) return error.InsecureEndpoint;
         try cli.write(io, try cli.safe(a, try std.fmt.allocPrint(a, "API key for {s} ({s}), hidden: ", .{ id, choice.provider.base_url })));
@@ -152,6 +157,21 @@ const Session = struct {
         const secret = (try app.editor.?.secret(&key)) orelse return cli.write(io, "Login cancelled.\n");
         try cfg.updateCredentials(a, io, app.user, choice, secret);
         try cli.write(io, "API key saved.\n");
+    }
+
+    fn mcpAuth(self: *Session, a: A, login: bool, name: Text) !void {
+        const app = self.app;
+        const io = app.init.io;
+        const target = try self.mcp.oauthTarget(name);
+        defer self.refresh.wake();
+        if (login) {
+            try oauth_login.run(a, app.client, app.user, app.editor.?, target);
+        } else {
+            const store: oct.CredentialStore = .{ .dir = app.user, .io = io };
+            try store.logout(a, name, true);
+            try cli.write(io, "Local MCP credentials removed.\n");
+        }
+        try self.mcp.resetAuth(name, login, io, app.init.environ_map);
     }
 
     fn external(ctx: *anyopaque, io: Io, a: A, call: oct.Invocation, timestamp: u64) !oct.ToolResult {
@@ -196,7 +216,7 @@ const Session = struct {
         const a = self.arena.allocator();
         const project = try Dir.openDirAbsolute(io, app.root, .{});
         defer project.close(io);
-        const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), try cfg.readOptional(a, io, project, ".octoii/config.json"));
+        const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), if (eq(u8, app.root, app.home)) "{}" else try cfg.readOptional(a, io, project, ".octoii/config.json"));
         self.config = config;
         if (resuming and existing == null) {
             const dir = app.threads.openDir(io, &id.hex(), .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -256,6 +276,7 @@ const Session = struct {
         const use_mcp = choice.def.tools and config.enabled("execute");
         self.mcp = try oct.McpClient.init(a, gpa, io, if (use_mcp) try cfg.readOptional(a, io, app.user, "mcp.json") else "{}");
         errdefer self.mcp.deinit();
+        self.mcp.auth_dir = app.user;
         if (app.editor) |editor| {
             self.mcp.handler = editor.inbox.handler(io);
             self.mcp.progress = .{ .context = editor, .emit = terminal.Editor.emitProgress };
@@ -281,12 +302,27 @@ const Session = struct {
             .external_tools = visible.items,
             .disabled_tools = if (choice.def.tools) config.disabled else &.{ "read", "write", "edit", "grep", "glob", "shell", "execute" },
         });
+        errdefer self.thread.deinit();
+        var watches: std.ArrayList(oct.CredentialRefresh.Watch) = .empty;
+        if (config.oauth_background_refresh) {
+            for (config.choices) |item| {
+                if (item.oauth == null) continue;
+                if (watches.getLastOrNull()) |last| if (eq(u8, last.target.id, item.provider.id)) continue;
+                try watches.append(a, .{ .target = item.target() });
+            }
+            for (self.mcp.servers) |s| if (s.target()) |target| {
+                try watches.append(a, .{ .target = target, .enabled = .init(s.enabled) });
+            };
+        }
+        self.refresh = .{ .store = .{ .dir = app.user, .io = io }, .watches = watches.items };
+        try self.refresh.start(gpa);
         self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
         if (app.editor) |editor| editor.update = null;
         app.reporter.thread = id;
     }
 
     fn close(self: *Session, release: bool) void {
+        self.refresh.stop();
         self.thread.deinit();
         self.mcp.deinit();
         self.log_dir.close(self.app.init.io);
@@ -367,6 +403,14 @@ fn changeSession(slot: **Session, line: Text, reader: *Io.Reader) !void {
     old.close(!reload);
     gpa.destroy(old);
     slot.* = next;
+}
+
+fn refreshLabel(status: oct.CredentialRefresh.Status) Text {
+    return switch (status) {
+        .idle => "",
+        .needs_auth => "  needs_auth",
+        .retrying => "  OAuth refresh retry pending",
+    };
 }
 
 fn rootPath(io: Io, cwd: Text, home: Text, a: A) !Text {
@@ -451,7 +495,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -466,28 +510,38 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/mcp") or std.mem.startsWith(u8, line, "/mcp ")) {
             const enable = std.mem.startsWith(u8, line, "/mcp enable ");
-            if (enable or std.mem.startsWith(u8, line, "/mcp disable ")) {
+            const sign_in = std.mem.startsWith(u8, line, "/mcp login ");
+            if (sign_in or std.mem.startsWith(u8, line, "/mcp logout ")) {
+                const name = std.mem.trim(u8, line[if (sign_in) @as(usize, 11) else 12..], " ");
+                session.mcpAuth(temp, sign_in, name) catch |err| {
+                    _ = try report.fail(err);
+                    continue;
+                };
+            } else if (enable or std.mem.startsWith(u8, line, "/mcp disable ")) {
                 const name = std.mem.trim(u8, line[if (enable) @as(usize, 12) else 13..], " ");
                 session.mcp.setEnabled(name, enable, io, init.environ_map) catch |err| {
                     _ = try report.fail(err);
                     continue;
                 };
+                session.refresh.enableMcp(name, enable);
             } else if (eq(u8, line, "/mcp reconnect")) {
                 try session.reconnect();
             } else if (!eq(u8, line, "/mcp")) {
-                try cli.write(io, "Use /mcp, /mcp reconnect, /mcp enable NAME or /mcp disable NAME.\n");
+                try cli.write(io, "Use /mcp, /mcp reconnect, /mcp enable NAME, /mcp disable NAME, /mcp login NAME or /mcp logout NAME.\n");
                 continue;
             }
             try Session.idle(session);
             if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
             for (session.mcp.servers) |s| {
-                const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.failure != null) "failed" else "disconnected";
-                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}\n", .{
+                const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.needsAuth()) "needs_auth" else if (s.failure != null) "failed" else "disconnected";
+                const renewal = if (s.enabled and s.connected) session.refresh.status(s.name, true) else .idle;
+                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}{s}\n", .{
                     try cli.safe(temp, s.name),
                     status,
                     if (s.connected) s.defs.len else 0,
                     if (s.connected and s.resources_enabled) "  resources" else "",
                     if (s.connected and s.pending != null) "  refreshing" else "",
+                    refreshLabel(renewal),
                     if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
                 }));
             }
@@ -514,7 +568,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             continue;
         }
         if (eq(u8, line, "/model")) {
-            for (session.config.choices) |choice| try cli.write(io, try cli.safe(temp, try std.fmt.allocPrint(temp, "{s}/{s}  {d} tokens\n", .{ choice.ref.provider, choice.ref.id, choice.def.context_window })));
+            for (session.config.choices) |choice| try cli.write(io, try cli.safe(temp, try std.fmt.allocPrint(temp, "{s}/{s}  {d} tokens{s}\n", .{ choice.ref.provider, choice.ref.id, choice.def.context_window, refreshLabel(session.refresh.status(choice.ref.provider, false)) })));
             continue;
         }
         if (eq(u8, line, "/new") or eq(u8, line, "/fork") or eq(u8, line, "/reload") or eq(u8, line, "/resume") or std.mem.startsWith(u8, line, "/resume ")) {
@@ -583,4 +637,5 @@ pub fn main(init: std.process.Init) !u8 {
 test {
     _ = cli;
     _ = terminal;
+    _ = oauth_login;
 }

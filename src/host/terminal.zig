@@ -306,6 +306,17 @@ pub const Editor = struct {
 
     /// Raw mode already disables echo. Keep credentials out of editing history,
     /// including on an aborted or invalid paste.
+    pub fn waitForLogin(self: *Editor, done: *const Io.Event) !void {
+        const start = Io.Clock.Timestamp.now(self.io, .awake);
+        while (!done.isSet()) {
+            if (start.durationTo(Io.Clock.Timestamp.now(self.io, .awake)).raw.toMilliseconds() >= 180000) return error.OAuthTimeout;
+            if (try ready(self.reader, 50)) switch (try self.reader.takeByte()) {
+                3, 4, 27 => return error.LoginCancelled,
+                else => {},
+            };
+        }
+    }
+
     pub fn secret(self: *Editor, buf: *[4096]u8) !?[]const u8 {
         defer stdout().writeStreamingAll(self.io, "\n") catch {};
         var len: usize = 0;

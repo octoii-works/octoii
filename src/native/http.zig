@@ -9,6 +9,7 @@ const Allocator = std.mem.Allocator;
 pub const Credentials = struct {
     base_url: []const u8,
     api_key: []const u8,
+    bearer: bool = false,
 
     pub fn fromJson(a: Allocator, bytes: []const u8, name: []const u8) !Credentials {
         try @import("../message/wire.zig").checkJsonBounds(a, bytes, 256 * 1024, 8192);
@@ -84,12 +85,13 @@ pub const HttpProvider = struct {
             .{ .name = "anthropic-version", .value = "2023-06-01" },
             .{ .name = "x-api-key", .value = key },
         };
-        const bearer = if (key.len != 0 and proto != .messages) try std.mem.concat(a, u8, &.{ "Bearer ", key }) else null;
+        const use_key_header = proto == .messages and !(self.credentials != null and self.credentials.?.bearer);
+        const bearer = if (key.len != 0 and !use_key_header) try std.mem.concat(a, u8, &.{ "Bearer ", key }) else null;
         var req = try self.client.request(.POST, try std.Uri.parse(url), .{
             .redirect_behavior = .unhandled,
             .keep_alive = false,
             .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .{ .override = "identity" }, .authorization = if (bearer) |token| .{ .override = token } else .omit },
-            .extra_headers = if (proto == .messages) headers[0..if (key.len != 0) @as(usize, 2) else 1] else &.{},
+            .extra_headers = if (proto == .messages) headers[0..if (key.len != 0 and use_key_header) @as(usize, 2) else 1] else &.{},
         });
         defer req.deinit();
         req.transfer_encoding = .{ .content_length = bytes.len };

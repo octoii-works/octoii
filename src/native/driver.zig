@@ -174,7 +174,10 @@ pub const Driver = struct {
         var select = Io.Select(Outcome).init(self.io, &buffer);
         defer select.cancelDiscard();
         try select.concurrent(.deadline, timeout, .{ self.io, self.request_timeout_ms });
-        const target = if (self.models) |models| try models.resolve(models.context, a, request.model) else self.model orelse return error.MissingProvider;
+        const target = if (self.models) |models| models.resolve(models.context, a, request.model) catch |err| switch (err) {
+            error.MissingCredentials, error.InvalidCredentials, error.EndpointMismatch, error.InsecureAuthFile, error.OAuthLoginRequired, error.OAuthExchangeFailed, error.OAuthTimeout, error.InvalidOAuthResponse => return .{ .status = .failed, .failure = .{ .kind = .authentication, .message = "Could not resolve model credentials." } },
+            else => return err,
+        } else self.model orelse return error.MissingProvider;
         try select.concurrent(.result, provider.Provider.generate, .{ target, a, request, null });
         return switch (try select.await()) {
             .result => |reply| reply,

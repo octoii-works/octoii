@@ -28,7 +28,10 @@ fn str(v: V, key: Text) !Text {
     const value = v.object.get(key) orelse return error.InvalidMcpMessage;
     return if (value == .string) value.string else error.InvalidMcpMessage;
 }
+const OAuth = @import("native/oauth.zig");
+const Store = @import("native/auth.zig").Store;
 const Spec = struct {
+    oauth: ?OAuth.Config = null,
     command: ?Text = null,
     args: []const Text = &.{},
     cwd: ?Text = null,
@@ -50,6 +53,9 @@ const Spec = struct {
     }
 
     fn same(self: Spec, other: Spec) bool {
+        if (self.oauth) |cfg| {
+            if (!cfg.same(other.oauth orelse return false)) return false;
+        } else if (other.oauth != null) return false;
         if (self.enabled != other.enabled or self.args.len != other.args.len) return false;
         inline for (.{ "command", "cwd", "url", "description" }) |key| {
             const left = @field(self, key);
@@ -63,11 +69,12 @@ const Spec = struct {
     fn validate(self: Spec) !void {
         if ((self.command == null) == (self.url == null)) return error.InvalidMcpConfig;
         if (self.command) |command| {
-            if (command.len == 0 or self.headers != null or self.args.len > 256) return error.InvalidMcpConfig;
+            if (self.oauth != null or command.len == 0 or self.headers != null or self.args.len > 256) return error.InvalidMcpConfig;
             for (self.args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidMcpConfig;
             if (std.mem.findScalar(u8, command, 0) != null or std.mem.findScalar(u8, self.cwd orelse "", 0) != null) return error.InvalidMcpConfig;
         } else {
             if (self.args.len != 0 or self.cwd != null or self.env != null) return error.InvalidMcpConfig;
+            if (self.oauth) |cfg| try cfg.validate(self.url.?);
             const uri = try std.Uri.parse(self.url.?);
             if (uri.host == null or uri.user != null or uri.password != null or uri.fragment != null or (!eq(u8, uri.scheme, "https") and !eq(u8, uri.scheme, "http"))) return error.InvalidMcpConfig;
         }
@@ -76,6 +83,7 @@ const Spec = struct {
             for (map.object.keys(), map.object.values()) |key, value| {
                 if (value != .string or key.len == 0 or std.mem.findAny(u8, key, "=:\r\n\x00") != null or std.mem.findScalar(u8, value.string, 0) != null) return error.InvalidMcpConfig;
                 if (self.headers != null) {
+                    if (self.oauth != null and std.ascii.eqlIgnoreCase(key, "Authorization")) return error.InvalidMcpConfig;
                     for (key) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '-') return error.InvalidMcpConfig;
                     if (std.ascii.startsWithIgnoreCase(key, "Mcp-Param-")) return error.InvalidMcpConfig;
                     for ([_]Text{ "Host", "Content-Length", "Transfer-Encoding", "Connection", "Content-Type", "Accept", "Mcp-Session-Id", "MCP-Protocol-Version", "Mcp-Method", "Mcp-Name", "Last-Event-ID" }) |reserved| if (std.ascii.eqlIgnoreCase(key, reserved)) return error.InvalidMcpConfig;
@@ -93,6 +101,8 @@ pub const Progress = struct {
 };
 
 pub const Client = struct {
+    /// Borrowed until all servers and their workers have stopped.
+    auth_dir: ?Io.Dir = null,
     progress: ?Progress = null,
     servers: []*Server,
     gpa: A,
@@ -129,7 +139,7 @@ pub const Client = struct {
     /// Destroying either client transfers sole ownership to the survivor.
     pub fn prepareReload(self: *Client, previous: *Client) !void {
         if (self == previous or self.directory.capacity != 0) return error.Busy;
-        if (!std.meta.eql(self.gpa, previous.gpa) or !std.meta.eql(self.handler, previous.handler) or !std.meta.eql(self.progress, previous.progress)) return;
+        if (!std.meta.eql(self.auth_dir, previous.auth_dir) or !std.meta.eql(self.gpa, previous.gpa) or !std.meta.eql(self.handler, previous.handler) or !std.meta.eql(self.progress, previous.progress)) return;
         try self.directory.ensureTotalCapacity(self.gpa, self.helpers.len + 512 * self.servers.len);
         for (self.servers) |*slot| {
             const fresh = slot.*;
@@ -198,7 +208,7 @@ pub const Client = struct {
             if (!s.connected) continue;
             if (s.lost.isSet()) {
                 s.stop();
-                s.failure = error.McpDisconnected;
+                s.failure = if (s.auth_lost.isSet()) error.OAuthLoginRequired else error.McpDisconnected;
                 changed = true;
                 continue;
             }
@@ -221,6 +231,23 @@ pub const Client = struct {
             };
         }
         if (changed) self.publish();
+    }
+
+    pub fn oauthTarget(self: *Client, name: Text) !OAuth.Target {
+        for (self.servers) |s| if (eq(u8, s.name, name)) return s.target() orelse error.AuthenticationDisabled;
+        return error.UnknownMcpServer;
+    }
+
+    pub fn resetAuth(self: *Client, name: Text, login: bool, io: Io, base: *const std.process.Environ.Map) !void {
+        for (self.servers) |s| if (eq(u8, s.name, name)) {
+            if (s.reloading) return error.Busy;
+            s.stop();
+            s.failure = if (login) null else error.OAuthLoginRequired;
+            self.publish();
+            if (login and s.enabled) try self.launch(io, base, name);
+            return;
+        };
+        return error.UnknownMcpServer;
     }
 
     pub fn setEnabled(self: *Client, name: Text, enabled: bool, io: Io, base: *const std.process.Environ.Map) !void {
@@ -258,6 +285,8 @@ pub const Client = struct {
             s.protocol = modern.version;
             s.probe_ready.reset();
             s.session_requests.store(false, .release);
+            s.auth_dir = self.auth_dir;
+            s.auth_lost.reset();
             s.handler = self.handler;
             s.progress = self.progress;
             s.inflight = false;
@@ -319,6 +348,12 @@ pub const Client = struct {
             switch (outcome) {
                 .reply => |reply| return reply catch |err| switch (err) {
                     error.OutOfMemory => return err,
+                    error.OAuthLoginRequired, error.MissingCredentials, error.EndpointMismatch => blk: {
+                        const uncertain = s.inflight;
+                        s.stop();
+                        s.failure = err;
+                        break :blk failed(a, invoke, timestamp, if (uncertain) .interrupted else .failed, "MCP authorization required. Sign in before continuing.");
+                    },
                     error.InvalidMcpHeader => failed(a, invoke, timestamp, .failed, "Invalid MCP routing parameter. Call was not sent."),
                     error.McpInputLimit => failed(a, invoke, timestamp, .failed, "MCP continuation limit reached."),
                     error.InputRequired => blk: {
@@ -352,6 +387,8 @@ fn failed(a: A, call: tools.Invocation, ts: u64, status: tools.ToolStatus, reaso
 }
 
 const Server = struct {
+    auth_dir: ?Io.Dir = null,
+    auth_lost: Io.Event = .unset,
     name: Text,
     spec: Spec,
     config: std.heap.ArenaAllocator,
@@ -824,9 +861,27 @@ const Server = struct {
         return value;
     }
 
-    fn headersFor(s: *const Server, a: A, accept: Text, initialized: bool) !std.ArrayList(std.http.Header) {
+    pub fn target(s: *const Server) ?OAuth.Target {
+        const config = s.spec.oauth orelse return null;
+        return .{ .id = s.name, .base = s.spec.url.?, .config = config, .mcp = true };
+    }
+
+    pub fn needsAuth(s: *const Server) bool {
+        if (s.spec.oauth == null) return false;
+        return switch (s.failure orelse return false) {
+            error.OAuthLoginRequired, error.MissingCredentials, error.EndpointMismatch => true,
+            else => false,
+        };
+    }
+
+    fn headersFor(s: *const Server, client: *std.http.Client, a: A, accept: Text, initialized: bool) !std.ArrayList(std.http.Header) {
         var headers: std.ArrayList(std.http.Header) = .empty;
         try headers.append(a, .{ .name = "Accept", .value = accept });
+        if (s.target()) |binding| {
+            const store: Store = .{ .dir = s.auth_dir orelse return error.MissingCredentials, .io = s.io };
+            const token = try store.access(a, binding, client);
+            try headers.append(a, .{ .name = "Authorization", .value = try std.mem.concat(a, u8, &.{ "Bearer ", token }) });
+        }
         if (initialized) try headers.append(a, .{ .name = "MCP-Protocol-Version", .value = s.protocol });
         if (s.session) |id| try headers.append(a, .{ .name = "Mcp-Session-Id", .value = id });
         if (s.spec.headers) |map| for (map.object.keys(), map.object.values()) |k, v| try headers.append(a, .{ .name = k, .value = v.string });
@@ -845,6 +900,11 @@ const Server = struct {
             generation = std.math.add(u64, generation, 1) catch return;
             const outcome = s.subscribe(&client, &cursor, generation) catch |err| switch (err) {
                 error.Canceled => return,
+                error.OAuthLoginRequired, error.MissingCredentials, error.EndpointMismatch => {
+                    s.auth_lost.set(s.io);
+                    s.lost.set(s.io);
+                    return;
+                },
                 error.SessionExpired => {
                     s.lost.set(s.io);
                     return;
@@ -863,7 +923,7 @@ const Server = struct {
         const a = arena.allocator();
         const modern_stream = s.stateless();
         var subscription: modern.Subscription = .{ .id = try std.fmt.allocPrint(a, "octoii-tools-{d}", .{generation}) };
-        var headers = try s.headersFor(a, if (modern_stream) "application/json, text/event-stream" else "text/event-stream", true);
+        var headers = try s.headersFor(client, a, if (modern_stream) "application/json, text/event-stream" else "text/event-stream", true);
         if (modern_stream) {
             try headers.append(a, .{ .name = "Mcp-Method", .value = modern.Subscription.method });
         } else if (cursor.len != 0) try headers.append(a, .{ .name = "Last-Event-ID", .value = try a.dupe(u8, cursor.lastId()) });
@@ -876,6 +936,7 @@ const Server = struct {
         defer req.deinit();
         if (modern_stream) try sendBody(&req, try subscription.request(a, s.capabilities)) else try req.sendBodiless();
         var response = try req.receiveHead(&.{});
+        if (response.head.status == .unauthorized and s.spec.oauth != null) return error.OAuthLoginRequired;
         if (response.head.status == .not_found and s.session != null) return error.SessionExpired;
         if (response.head.status != .ok) return @backingInt(response.head.status) < 500;
         if (!std.ascii.startsWithIgnoreCase(response.head.content_type orelse "", "text/event-stream")) return true;
@@ -911,13 +972,14 @@ const Server = struct {
     fn post(s: *Server, client: *std.http.Client, a: A, body: Text, method: ?Text, extra: []const std.http.Header) !Text {
         const note = method == null;
         const initializing = !note and eq(u8, method.?, "initialize");
-        var headers = try s.headersFor(a, "application/json, text/event-stream", !initializing);
+        var headers = try s.headersFor(client, a, "application/json, text/event-stream", !initializing);
         try headers.appendSlice(a, extra);
         var req = try client.request(.POST, try std.Uri.parse(s.spec.url.?), .{ .keep_alive = false, .redirect_behavior = .unhandled, .headers = .{ .content_type = .{ .override = "application/json" }, .accept_encoding = .{ .override = "identity" } }, .extra_headers = headers.items });
         defer req.deinit();
         try sendBody(&req, body);
         if (!note) s.inflight = s.active != null;
         var response = try req.receiveHead(&.{});
+        if (response.head.status == .unauthorized and s.spec.oauth != null) return error.OAuthLoginRequired;
         if (note and response.head.status == .accepted) return "";
         if (!note and s.stateless() and response.head.status != .ok) {
             const status = @backingInt(response.head.status);
@@ -1097,4 +1159,25 @@ test "failed MCP client initialization releases independently owned servers" {
             defer client.deinit();
         }
     }.initClient, .{});
+}
+
+test "MCP OAuth is exclusive to HTTPS and cannot share an authorization header" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const config: OAuth.Config = .{ .issuer = "https://id.test", .clientId = "app" };
+    const local: Spec = .{ .command = "demo", .oauth = config };
+    try t.expectError(error.InvalidMcpConfig, local.validate());
+    var remote: Spec = .{ .url = "http://example.test", .oauth = config };
+    try t.expectError(error.InsecureEndpoint, remote.validate());
+    remote.url = "https://example.test";
+    try remote.validate();
+    var other = remote;
+    other.oauth.?.scope = "read";
+    try t.expect(!remote.same(other));
+    remote.headers = try parse(a,
+        \\{"aUthOrization":"test"}
+    );
+    try t.expectError(error.InvalidMcpConfig, remote.validate());
 }

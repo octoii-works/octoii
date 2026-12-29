@@ -590,6 +590,15 @@ def live_input():
         reply = until()
         assert b"Local key removed" in reply and b"example-secret" not in reply
         assert json.loads(auth.read_text()) == {"other": other}
+        send(b"/mcp\n")
+        assert b"private  needs_auth" in until()
+        send(b"/mcp logout private\n")
+        assert b"private  needs_auth" in until()
+        send(b"/model oauth/test\n")
+        assert b"MissingCredentials" in until()
+        send(b"/logout oauth\n")
+        assert b"Local OAuth credentials removed" in until()
+        assert json.loads(auth.read_text()) == {"other": other}
         send(b"/model secure/test\n")
         assert b"MissingCredentials" in until()
         send(b"/model local/alternate\n")
@@ -805,6 +814,9 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
                                 "models": {"fixture": {"contextWindow": 32768, "input": ["text", "image"]},
                                            "alternate": {"contextWindow": 49152},
                                            "plain": {"contextWindow": 32768, "tools": False}}},
+                      "oauth": {"baseUrl": "https://example.invalid/v1", "protocol": "responses",
+                                "auth": "oauth", "oauth": {"issuer": "https://id.invalid", "clientId": "demo"},
+                                "models": {"test": {"contextWindow": 32768}}},
                       "secure": {"baseUrl": "https://example.invalid/v1", "protocol": "responses",
                                  "models": {"test": {"contextWindow": 32768}}}}
     }))
@@ -839,6 +851,8 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     crash_after_ack()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
         "stdio": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]},
+        "private": {"url": "https://example.invalid/mcp",
+                    "oauth": {"issuer": "https://id.invalid", "clientId": "demo"}},
         "remote": {"url": f"http://127.0.0.1:{server.server_port}/mcp"},
     }}))
     live_input()

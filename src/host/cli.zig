@@ -184,6 +184,13 @@ pub const Reporter = struct {
         const message: Text = switch (err) {
             error.InteractiveTerminalRequired => "Interactive mode requires a terminal. Use -p for a single task.",
             error.ModelRequired, error.UnknownModel => "Configure model and providers.<provider>.models.<id>.contextWindow in ~/.octoii/config.json.",
+            error.OAuthLoginRequired, error.AuthenticationFailed => "Sign in again with /login or /mcp login NAME.",
+            error.LoginCancelled => "Login cancelled.",
+            error.OAuthDenied => "Authorization denied.",
+            error.OAuthTimeout => "Authorization timed out.",
+            error.EndpointMismatch => "The configured endpoint or OAuth binding does not match.",
+            error.MetadataNotFound, error.UnsupportedOAuthFlow, error.InvalidOAuthConfig => "Check OAuth issuer metadata and public client configuration.",
+            error.OAuthExchangeFailed, error.InvalidOAuthResponse => "OAuth request failed. Check your issuer and connection.",
             error.MissingCredentials => "Use /login in the terminal, ~/.octoii/auth.json or the preset environment variable.",
             error.ToolSetMismatch => "Choose a model with the same tool capabilities or start a new session with -m.",
             error.AuthenticationDisabled => "This provider is configured without authentication.",
@@ -193,7 +200,7 @@ pub const Reporter = struct {
             error.ThreadNotFound => "No matching thread in this working directory.",
             error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
             error.TurnFailed => "The model did not complete this turn.",
-            error.InsecureAuthFile => "Restrict ~/.octoii/auth.json to its owner.",
+            error.InsecureAuthFile => "Restrict the credential file to its owner.",
             else => "Octoii could not complete the request.",
         };
         const cancelled = err == error.TurnCancelled;
