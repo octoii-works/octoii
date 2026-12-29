@@ -11,6 +11,7 @@ const Text = []const u8;
 const eq = std.mem.eql;
 const elicitation = @import("mcp/elicitation.zig");
 const resources = @import("mcp/resources.zig");
+const host = @import("mcp/host.zig");
 const modern = @import("mcp/modern.zig");
 const routing = @import("mcp/headers.zig");
 const version = "2025-11-25";
@@ -31,6 +32,8 @@ fn str(v: V, key: Text) !Text {
 const OAuth = @import("native/oauth.zig");
 const Store = @import("native/auth.zig").Store;
 const Spec = struct {
+    roots: bool = false,
+    logLevel: ?host.Level = null,
     oauth: ?OAuth.Config = null,
     command: ?Text = null,
     args: []const Text = &.{},
@@ -56,7 +59,7 @@ const Spec = struct {
         if (self.oauth) |cfg| {
             if (!cfg.same(other.oauth orelse return false)) return false;
         } else if (other.oauth != null) return false;
-        if (self.enabled != other.enabled or self.args.len != other.args.len) return false;
+        if (self.roots != other.roots or self.logLevel != other.logLevel or self.enabled != other.enabled or self.args.len != other.args.len) return false;
         inline for (.{ "command", "cwd", "url", "description" }) |key| {
             const left = @field(self, key);
             const right = @field(other, key);
@@ -101,6 +104,13 @@ pub const Progress = struct {
 };
 
 pub const Client = struct {
+    pub const Log = host.Message;
+    pub const LogSink = host.Sink;
+    pub const LogLevel = host.Level;
+    /// Absolute host path, borrowed for the client's lifetime. A server
+    /// receives a file URI only when its own roots option is enabled.
+    workspace_root: ?Text = null,
+    log_sink: ?LogSink = null,
     /// Borrowed until all servers and their workers have stopped.
     auth_dir: ?Io.Dir = null,
     progress: ?Progress = null,
@@ -128,6 +138,10 @@ pub const Client = struct {
         for (list.object.keys(), list.object.values()) |name, v| {
             if (name.len == 0 or name.len > 128 or std.mem.findScalar(u8, name, '.') != null or eq(u8, name, "mcp") or eq(u8, name, "execute") or std.meta.stringToEnum(tools.Builtin, name) != null) return error.InvalidMcpConfig;
             for (name) |ch| if (ch < 33 or ch == 127) return error.InvalidMcpConfig;
+            if (v != .object) return error.InvalidMcpConfig;
+            if (v.object.get("logLevel")) |level| {
+                if (level != .string or std.meta.stringToEnum(host.Level, level.string) == null) return error.InvalidMcpConfig;
+            }
             var spec = try json.parseFromValueLeaky(Spec, a, v, .{});
             try spec.validate();
             if (project_root) |dir| {
@@ -172,12 +186,14 @@ pub const Client = struct {
     /// Destroying either client transfers sole ownership to the survivor.
     pub fn prepareReload(self: *Client, previous: *Client) !void {
         if (self == previous or self.directory.capacity != 0) return error.Busy;
+        if (!std.meta.eql(self.log_sink, previous.log_sink)) return;
         if (!std.meta.eql(self.auth_dir, previous.auth_dir) or !std.meta.eql(self.gpa, previous.gpa) or !std.meta.eql(self.handler, previous.handler) or !std.meta.eql(self.progress, previous.progress)) return;
         try self.directory.ensureTotalCapacity(self.gpa, self.helpers.len + 512 * self.servers.len);
         for (self.servers) |*slot| {
             const fresh = slot.*;
             for (previous.servers) |old| {
                 if (old.reloading or old.active != null or old.lost.isSet()) continue;
+                if (fresh.spec.roots and !eq(u8, self.workspace_root orelse "", previous.workspace_root orelse "")) continue;
                 if (fresh.project != old.project or !eq(u8, fresh.name, old.name) or !fresh.spec.same(old.spec)) continue;
                 if (!old.connected and old.pending == null and old.enabled) continue;
                 fresh.close();
@@ -326,6 +342,11 @@ pub const Client = struct {
             s.protocol = modern.version;
             s.probe_ready.reset();
             s.session_requests.store(false, .release);
+            s.logs = .{};
+            s.log_capable = false;
+            s.logging.store(false, .release);
+            s.log_sink = self.log_sink;
+            s.root_uri = if (s.spec.roots and self.workspace_root != null) try host.rootUri(s.arena.allocator(), self.workspace_root.?) else null;
             s.auth_dir = self.auth_dir;
             s.auth_lost.reset();
             s.handler = self.handler;
@@ -428,6 +449,11 @@ fn failed(a: A, call: tools.Invocation, ts: u64, status: tools.ToolStatus, reaso
 }
 
 const Server = struct {
+    root_uri: ?Text = null,
+    log_sink: ?host.Sink = null,
+    logs: host.Logs = .{},
+    log_capable: bool = false,
+    logging: std.atomic.Value(bool) = .init(false),
     project: bool,
     source: [64]u8,
     auth_dir: ?Io.Dir = null,
@@ -565,7 +591,8 @@ const Server = struct {
             s.staged = null;
         }
         // The optional stream can fail independently of ordinary POSTs.
-        if (!s.connected and s.watch_tools and s.spec.url != null) {
+        const watch_logs = !s.stateless() and s.logging.load(.acquire);
+        if (!s.connected and (s.watch_tools or watch_logs) and s.spec.url != null) {
             s.watcher = s.io.concurrent(Server.watchHttp, .{s}) catch null;
         }
         s.connected = true;
@@ -598,6 +625,7 @@ const Server = struct {
         else
             \\{"elicitation":{"form":{}}}
         ) else .{ .object = .empty };
+        if (s.root_uri != null) try s.capabilities.object.put(a, "roots", .{ .object = .empty });
         // Only discovery negotiates protocol versions. Never fall back or
         // change transports once an operation has been dispatched.
         const intro = s.request(a, modern.discover, .{}) catch |err| switch (err) {
@@ -608,6 +636,19 @@ const Server = struct {
             return error.UnsupportedMcpVersion;
         const caps = intro.object.get("capabilities") orelse return error.InvalidMcpMessage;
         if (caps != .object) return error.InvalidMcpMessage;
+        if (s.spec.logLevel) |level| {
+            if (caps.object.get("logging")) |support| {
+                if (support != .object) return error.InvalidMcpMessage;
+                s.log_capable = true;
+                if (!s.stateless()) {
+                    s.logging.store(true, .release);
+                    _ = s.exchange(a, "logging/setLevel", .{ .level = level }, &.{}) catch |err| switch (err) {
+                        error.McpRpcError => s.logging.store(false, .release),
+                        else => return err,
+                    };
+                }
+            }
+        }
         if (caps.object.get("resources")) |cap| {
             if (cap != .object) return error.InvalidMcpMessage;
             s.resources_enabled = true;
@@ -689,12 +730,27 @@ const Server = struct {
         _ = try s.post(client, a, data, null, &.{});
     }
 
-    fn ping(s: *Server, a: A, client: *std.http.Client, packet: V) !bool {
+    fn sessionControl(s: *Server, a: A, client: *std.http.Client, packet: V, associated: bool) !bool {
         const id = packet.object.get("id") orelse return false;
-        if (!packet.object.contains("method") or !eq(u8, try str(packet, "method"), "ping")) return false;
+        if (!packet.object.contains("method")) return false;
+        const method = try str(packet, "method");
+        const roots = eq(u8, method, "roots/list");
+        if (!roots and !eq(u8, method, "ping")) return false;
         if (!eq(u8, try str(packet, "jsonrpc"), "2.0") or packet.object.contains("result") or packet.object.contains("error") or
             (id != .integer and (id != .string or id.string.len > 256))) return error.InvalidMcpMessage;
-        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = V{ .object = .empty } }, .{});
+        const payload: V = if (roots) blk: {
+            if (!associated or s.root_uri == null or !host.validRootParams(packet.object.get("params"))) {
+                const unsupported = s.root_uri == null;
+                const failure = .{
+                    .code = if (unsupported) @as(i32, -32601) else -32602,
+                    .message = if (unsupported) "Roots unavailable" else "Invalid roots request",
+                };
+                try s.sendNote(a, client, try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .@"error" = failure }, .{}));
+                return true;
+            }
+            break :blk try host.roots(a, s.root_uri.?);
+        } else .{ .object = .empty };
+        const bytes = try json.Stringify.valueAlloc(a, .{ .jsonrpc = "2.0", .id = id, .result = payload }, .{});
         try s.sendNote(a, client, bytes);
         return true;
     }
@@ -728,8 +784,8 @@ const Server = struct {
                 .ignored => continue,
                 .unrelated => {},
             };
-            if (s.session_requests.load(.acquire) and (s.ping(scratch.allocator(), &s.http, packet) catch return)) continue;
             const expected = s.expected.load(.acquire);
+            if (s.session_requests.load(.acquire) and (s.sessionControl(scratch.allocator(), &s.http, packet, expected > 2) catch return)) continue;
             if (s.notification(packet, expected > 1)) continue;
             if (!packet.object.contains("method")) {
                 const id = packet.object.get("id") orelse return;
@@ -755,6 +811,12 @@ const Server = struct {
         if (packet.object.contains("result") or packet.object.contains("error")) return false;
         if (!eq(u8, str(packet, "jsonrpc") catch return false, "2.0")) return false;
         const method = str(packet, "method") catch return false;
+        if (eq(u8, method, "notifications/message")) {
+            if (s.logging.load(.acquire) and (active or s.session_requests.load(.acquire))) {
+                s.logs.receive(s.io, s.name, s.spec.logLevel.?, s.log_sink, packet.object.get("params") orelse return true);
+            }
+            return true;
+        }
         if (s.session_requests.load(.acquire) and eq(u8, method, "notifications/tools/list_changed")) s.dirty.store(true, .release);
         return !active or !eq(u8, method, "notifications/progress");
     }
@@ -781,11 +843,19 @@ const Server = struct {
             .uri = op.uri,
             .cursor = op.cursor,
         };
+        // The stdio reader also sees idle catalog traffic. Only request
+        // stateless logs while a host operation owns the response stream.
+        const log_request = s.active != null and s.log_capable;
+        if (log_request) params._meta.@"io.modelcontextprotocol/logLevel" = s.spec.logLevel;
         for (0..modern.max_rounds + 1) |round_index| {
             try s.io.checkCancel();
             if (progress) params._meta.progressToken = try std.math.add(i64, s.seq, 1);
             s.last_progress = null;
-            const reply = try s.exchange(a, method, params, headers);
+            const reply = blk: {
+                s.logging.store(log_request, .release);
+                defer s.logging.store(false, .release);
+                break :blk try s.exchange(a, method, params, headers);
+            };
             const kind = try str(reply, "resultType");
             if (eq(u8, kind, "complete")) {
                 if (reply.object.contains("inputRequests") or reply.object.contains("requestState")) return error.InvalidMcpMessage;
@@ -793,7 +863,7 @@ const Server = struct {
             }
             if (!eq(u8, kind, "input_required") or (!eq(u8, method, "tools/call") and !eq(u8, method, "resources/read"))) return error.InvalidMcpMessage;
             if (round_index == modern.max_rounds) return error.McpInputLimit;
-            const round = try modern.Round.parse(s.name, s.active orelse return error.InvalidMcpMessage, reply, modern.max_rounds - s.questions, s.handler != null and s.handler.?.url);
+            const round = try modern.Round.parse(s.name, s.active orelse return error.InvalidMcpMessage, reply, modern.max_rounds - s.questions, s.handler != null and s.handler.?.url, s.root_uri);
             s.questions += round.count;
             params.inputResponses = try round.respond(s.handler, s.io, a);
             params.requestState = round.state;
@@ -864,11 +934,11 @@ const Server = struct {
     fn handlePacket(s: *Server, a: A, packet: V) anyerror!bool {
         if (!packet.object.contains("method")) return false;
         if (s.stateless() and packet.object.contains("id")) return error.InvalidMcpMessage;
-        if (try s.ping(a, &s.http, packet)) return true;
+        if (try s.sessionControl(a, &s.http, packet, s.seq > 2)) return true;
         if (!eq(u8, try str(packet, "jsonrpc"), "2.0") or packet.object.contains("result") or packet.object.contains("error")) return error.InvalidMcpMessage;
         const method = try str(packet, "method");
         const id = packet.object.get("id") orelse {
-            if (!s.stateless() and eq(u8, method, "notifications/tools/list_changed")) s.dirty.store(true, .release);
+            if (s.notification(packet, true)) return true;
             if (eq(u8, method, "notifications/progress")) s.reportProgress(packet.object.get("params") orelse return true);
             return true;
         };
@@ -1005,7 +1075,7 @@ const Server = struct {
                     .closed => return true,
                     .unrelated, .ignored => {},
                 }
-            } else if (!try s.ping(frame.allocator(), client, packet)) _ = s.notification(packet, false);
+            } else if (!try s.sessionControl(frame.allocator(), client, packet, false)) _ = s.notification(packet, false);
         }
     }
 
@@ -1317,4 +1387,31 @@ test "frozen resource contracts distinguish targets without disclosing server co
             for (client.helpers) |helper| try t.expect(!try cm.compatible(t.allocator, catalog, old, helper.name));
         } else original = catalog.directory;
     }
+}
+
+test "reload never moves roots or logging callbacks to another workspace" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const bytes =
+        \\{"mcpServers":{"a":{"command":"test","roots":true},"b":{"command":"test","logLevel":"error"}}}
+    ;
+    var old = try Client.init(a, t.allocator, t.io, bytes);
+    defer old.deinit();
+    old.workspace_root = "/work";
+    for (old.servers) |s| s.connected = true;
+    var next = try Client.init(a, t.allocator, t.io,
+        \\{"mcpServers":{"a":{"command":"test","roots":true},"b":{"command":"test","logLevel":"info"}}}
+    );
+    defer next.deinit();
+    next.workspace_root = "/other";
+    try next.prepareReload(&old);
+    for (old.servers, next.servers) |before, after| try t.expect(before != after);
+    try t.expectError(error.InvalidMcpConfig, Client.init(a, t.allocator, t.io,
+        \\{"mcpServers":{"a":{"command":"test","logLevel":3}}}
+    ));
+    try t.expectError(error.InvalidMcpConfig, Client.init(a, t.allocator, t.io,
+        \\{"mcpServers":{"a":{"command":"test","logLevel":"trace"}}}
+    ));
 }

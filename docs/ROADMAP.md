@@ -62,6 +62,8 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 
 [MCP Client](../src/mcp.zig) 支持用户级和显式启用的项目级 stdio 和 HTTP 工具服务、分页发现、HTTP 会话标识和 JSON 或 SSE 响应。并发启动共享两秒等待窗口，慢服务后台继续连接，单次建连超时 30 秒。stdio 和 HTTP 在调用中与终端空闲时都能接收工具列表变更，后台分页完成后一次发布。会话式 HTTP 服务声明 tools.listChanged 时使用独立 SSE 流，重连时携带已确认的事件 ID。会话式传输响应 ping。2026-07-28 服务使用 subscriptions/listen，按订阅 ID 和确认的过滤条件处理通知。/reload 在同一会话内复用配置未改变的服务，候选配置无效时保留原连接。断线或取消后撤下失效工具，下一轮任务或 /mcp reconnect 只重连不可用的服务，不重发结果未知的调用。/mcp enable 和 disable 仅影响当前会话。已验证按调用身份投递数值进度与发送取消通知。DeepSeek 实测在终端空闲期间发现新增工具，重载后沿用原进程，通过 Code Mode 成功调用。
 
+[MCP 工作区和日志](../src/mcp/host.zig) 按服务显式开启。已接入会话式 roots/list、logging/setLevel、无状态目录与表单混合续传、请求级日志筛选。CLI 仅显示统计信息，SDK 可注册有界结构化日志回调。DeepSeek 配合本地模拟服务已验证目录应答、表单交互、日志统计及历史隔离。
+
 项目服务通过 --project-mcp 按本次启动时读取的 .octoii/mcp.json 启用，同名声明整项替换。已验证默认忽略、子目录启动、用户配置重载、项目变更保留旧会话和合并上限。[脚本目录](../src/codemode/catalog.zig) 在恢复时核对外部工具来源，避免将旧调用派发给变更后的同名服务。DeepSeek 实测通过项目级 MCP 完成多轮交互。
 
 [资源工具](../src/mcp/resources.zig) 通过 tools.mcp.* 按服务路由列表、模板和读取。已在两种传输上验证透明游标和二进制内容，DeepSeek 实测通过分页发现与读取。工具返回的单张图片可经 image(handle) 交付。暂不支持工具返回混合图片内容。

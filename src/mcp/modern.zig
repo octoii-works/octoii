@@ -1,6 +1,7 @@
 //! Stateless MCP request metadata and bounded multi-round-trip input.
 //! Only the current invocation owns the continuation and its answers.
 const std = @import("std");
+const host = @import("host.zig");
 const elicitation = @import("elicitation.zig");
 const tools = @import("../tools.zig");
 const Ticket = @import("../ids.zig").Ticket;
@@ -18,6 +19,7 @@ pub const Metadata = struct {
     @"io.modelcontextprotocol/clientInfo": struct { name: Text = "octoii", version: Text = "0.1.0-dev" } = .{},
     @"io.modelcontextprotocol/clientCapabilities": V,
     progressToken: ?i64 = null,
+    @"io.modelcontextprotocol/logLevel": ?host.Level = null,
 };
 
 pub const Params = struct {
@@ -56,18 +58,20 @@ pub fn versionError(code: i64) bool {
 }
 
 pub const Round = struct {
+    const Input = union(enum) { question: elicitation.Question, roots: Text };
     state: ?Text = null,
-    questions: [max_rounds]elicitation.Question = undefined,
+    inputs: [max_rounds]Input = undefined,
+    root_uri: ?Text = null,
     count: usize = 0,
 
-    pub fn parse(server: Text, ticket: Ticket, v: V, remaining: usize, allow_url: bool) !Round {
+    pub fn parse(server: Text, ticket: Ticket, v: V, remaining: usize, allow_url: bool, root_uri: ?Text) !Round {
         if (v != .object) return error.InvalidMcpMessage;
         const kind = v.object.get("resultType") orelse return error.InvalidMcpMessage;
         if (kind != .string or !eq(u8, kind.string, "input_required")) return error.InvalidMcpMessage;
         for (v.object.keys()) |key| {
             if (!eq(u8, key, "resultType") and !eq(u8, key, "inputRequests") and !eq(u8, key, "requestState") and !eq(u8, key, "_meta")) return error.InvalidMcpMessage;
         }
-        var result: Round = .{};
+        var result: Round = .{ .root_uri = root_uri };
         if (v.object.get("requestState")) |state| {
             if (state != .string or state.string.len > 64 * 1024) return error.InvalidMcpMessage;
             result.state = state.string;
@@ -80,14 +84,24 @@ pub const Round = struct {
         if (requests.object.count() > @min(max_rounds, remaining)) return error.McpInputLimit;
         // Validate the entire batch before prompting or launching a URL.
         for (requests.object.keys(), requests.object.values()) |key, req| {
-            if (key.len == 0 or key.len > 256 or req != .object or req.object.count() != 2) return error.InvalidMcpMessage;
+            if (key.len == 0 or key.len > 256 or req != .object) return error.InvalidMcpMessage;
             const method = req.object.get("method") orelse return error.InvalidMcpMessage;
-            if (method != .string or !eq(u8, method.string, "elicitation/create")) return error.InputRequired;
+            if (method != .string) return error.InvalidMcpMessage;
+            if (eq(u8, method.string, "roots/list")) {
+                if (root_uri == null) return error.InputRequired;
+                const params = req.object.get("params");
+                if (req.object.count() != 1 + @as(usize, @intFromBool(params != null)) or !host.validRootParams(params)) return error.InvalidMcpMessage;
+                result.inputs[result.count] = .{ .roots = key };
+                result.count += 1;
+                continue;
+            }
+            if (!eq(u8, method.string, "elicitation/create")) return error.InputRequired;
+            if (req.object.count() != 2) return error.InvalidMcpMessage;
             const params = req.object.get("params") orelse return error.InvalidMcpMessage;
             if (try tools.jsonSize(params) > 32768) return error.InputRequired;
             const q = elicitation.Question.parseInput(server, ticket, key, params) catch return error.InputRequired;
             if (q.mode == .url and !allow_url) return error.InputRequired;
-            result.questions[result.count] = q;
+            result.inputs[result.count] = .{ .question = q };
             result.count += 1;
         }
         return result;
@@ -95,11 +109,11 @@ pub const Round = struct {
 
     pub fn respond(self: *const Round, handler: ?elicitation.Handler, io: std.Io, a: A) !?V {
         if (self.count == 0) return null;
-        const callback = handler orelse return error.InputRequired;
         var responses: V = .{ .object = .empty };
-        for (self.questions[0..self.count]) |q| {
-            try responses.object.put(a, q.id.string, try elicitation.ask(callback, io, a, q));
-        }
+        for (self.inputs[0..self.count]) |input| switch (input) {
+            .roots => |key| try responses.object.put(a, key, try host.roots(a, self.root_uri.?)),
+            .question => |q| try responses.object.put(a, q.id.string, try elicitation.ask(handler orelse return error.InputRequired, io, a, q)),
+        };
         return responses;
     }
 };
@@ -113,12 +127,12 @@ test "stateless input validates a whole batch and binds URL requests by key" {
     const v = try std.json.parseFromSliceLeaky(V, a,
         \\{"resultType":"input_required","requestState":" opaque +/== ","inputRequests":{"go":{"method":"elicitation/create","params":{"mode":"url","message":"Open","url":"https://example.invalid/"}}}}
     , .{});
-    const round = try Round.parse("docs", ticket, v, 1, true);
+    const round = try Round.parse("docs", ticket, v, 1, true, null);
     try t.expectEqualStrings(" opaque +/== ", round.state.?);
-    try t.expectEqualStrings("go", round.questions[0].mode.url.elicitation_id);
+    try t.expectEqualStrings("go", round.inputs[0].question.mode.url.elicitation_id);
     try t.expectError(error.InputRequired, round.respond(null, t.io, a));
-    try t.expectError(error.InputRequired, Round.parse("docs", ticket, v, 1, false));
-    try t.expectError(error.McpInputLimit, Round.parse("docs", ticket, v, 0, true));
+    try t.expectError(error.InputRequired, Round.parse("docs", ticket, v, 1, false, null));
+    try t.expectError(error.McpInputLimit, Round.parse("docs", ticket, v, 0, true, null));
 }
 
 test "stateless input rejects ambiguous results before any retry" {
@@ -134,7 +148,7 @@ test "stateless input rejects ambiguous results before any retry" {
         ,
         \\{"resultType":"input_required","requestState":"a","content":[]}
         ,
-    }) |raw| try std.testing.expectError(error.InvalidMcpMessage, Round.parse("docs", .{ .id = @fromBackingInt(1) }, try std.json.parseFromSliceLeaky(V, a, raw, .{}), 8, true));
+    }) |raw| try std.testing.expectError(error.InvalidMcpMessage, Round.parse("docs", .{ .id = @fromBackingInt(1) }, try std.json.parseFromSliceLeaky(V, a, raw, .{}), 8, true, null));
 }
 
 /// Each stream owns its acknowledgment and identifier. An unassociated
@@ -222,8 +236,29 @@ test "fuzz bounded stateless input and subscription frames" {
             const frame = std.json.parseFromSliceLeaky(V, a, raw, .{}) catch return;
             var sub: Subscription = .{ .id = "test" };
             _ = sub.receive(frame);
-            _ = Round.parse("fixture", .{ .id = @fromBackingInt(1) }, frame, max_rounds, true) catch {};
+            _ = Round.parse("fixture", .{ .id = @fromBackingInt(1) }, frame, max_rounds, true, "file:///fixture") catch {};
             _ = @import("headers.zig").valid(a, frame);
         }
     }.check, .{});
+}
+
+test "stateless roots require a bound URI and never substitute for user input" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ticket: Ticket = .{ .id = @fromBackingInt(1) };
+    const request = try std.json.parseFromSliceLeaky(V, a,
+        \\{"resultType":"input_required","inputRequests":{"folder":{"method":"roots/list"}}}
+    , .{});
+    try t.expectError(error.InputRequired, Round.parse("a", ticket, request, 1, false, null));
+    const round = try Round.parse("a", ticket, request, 1, false, "file:///private/work");
+    try t.expectEqualStrings(
+        \\{"folder":{"roots":[{"uri":"file:///private/work"}]}}
+    , try std.json.Stringify.valueAlloc(a, (try round.respond(null, t.io, a)).?, .{}));
+    try t.expectError(error.McpInputLimit, Round.parse("a", ticket, request, 0, false, "file:///work"));
+    const invalid = try std.json.parseFromSliceLeaky(V, a,
+        \\{"resultType":"input_required","inputRequests":{"folder":{"method":"roots/list","params":{"path":"/"}}}}
+    , .{});
+    try t.expectError(error.InvalidMcpMessage, Round.parse("a", ticket, invalid, 1, false, "file:///work"));
 }

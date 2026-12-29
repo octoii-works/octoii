@@ -49,12 +49,20 @@ def mcp_reply(request, transport="stdio"):
         return None
     if method == "initialize":
         caps = request["params"]["capabilities"]
-        assert not caps or caps["elicitation"]["form"] == {}
+        if "elicitation" in caps:
+            assert caps["elicitation"]["form"] == {}
+        if "roots" in caps:
+            assert caps["roots"] == {}
         capabilities.append(caps)
         value = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}, "resources": {}},
                  "serverInfo": {"name": "fixture", "version": "1"}}
+        if "roots" in caps:
+            value["capabilities"]["logging"] = {}
         if transport in ("events", "post-only") or "--notify" in sys.argv:
             value["capabilities"]["tools"]["listChanged"] = True
+    elif method == "logging/setLevel":
+        assert request["params"] == {"level": "warning"}
+        value = {}
     elif method in ("resources/list", "resources/templates/list"):
         templates = method == "resources/templates/list"
         field = "resourceTemplates" if templates else "resources"
@@ -125,6 +133,17 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
         threading.Thread(target=notify, daemon=True).start()
     for line in sys.stdin:
         body = json.loads(line)
+        if "--project-test" in sys.argv:
+            if body.get("method") == "initialize":
+                assert body["params"]["capabilities"]["roots"] == {}
+            if body.get("method") == "logging/setLevel":
+                print(json.dumps(stateless_mcp.log("debug")), flush=True)
+                print(json.dumps(stateless_mcp.log("error")), flush=True)
+            if body.get("method") == "tools/list" and not body["params"].get("cursor"):
+                print(json.dumps({"jsonrpc": "2.0", "id": "root", "method": "roots/list"}), flush=True)
+                response = json.loads(sys.stdin.readline())
+                assert response == {"jsonrpc": "2.0", "id": "root",
+                                    "result": {"roots": [{"uri": Path.cwd().as_uri()}]}}
         if body.get("id") == "idle-ping":
             assert body == {"jsonrpc": "2.0", "id": "idle-ping", "result": {}}
             Path("stdio-pong").touch()
@@ -174,7 +193,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        assert self.path in ("/events", "/post-only")
+        assert self.path in ("/events", "/post-only", "/project-mcp")
         assert self.headers["Accept"] == "text/event-stream"
         assert self.headers["MCP-Protocol-Version"] == "2025-11-25"
         assert self.headers["Mcp-Session-Id"] == "fixture-session"
@@ -186,6 +205,13 @@ class Provider(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
+        if self.path == "/project-mcp":
+            if not self.server.test_idle_logs.is_set():
+                return
+            for packet in [stateless_mcp.log("alert"), {"jsonrpc": "2.0", "method": "roots/list", "id": "unrelated"}]:
+                self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
+            self.server.close_idle.wait(10)
+            return
         if "Last-Event-ID" not in self.headers:
             self.wfile.write(b"id: before-change\nretry: 250\ndata:\n\n")
             return
@@ -213,7 +239,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 data = json.dumps(packet).encode()
                 self.wfile.write(b"data: " + data + b"\n\n" if stream else data)
             return
-        if self.path in ("/mcp", "/events", "/post-only"):
+        if self.path in ("/mcp", "/events", "/post-only", "/project-mcp"):
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if payload.get("method") == "server/discover":
                 assert self.headers["Mcp-Method"] == "server/discover"
@@ -224,6 +250,35 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if payload.get("method") != "initialize":
                 assert self.headers["Mcp-Session-Id"] == "fixture-session"
                 assert self.headers["MCP-Protocol-Version"] == "2025-11-25"
+            if self.path == "/project-mcp":
+                if payload.get("method") == "initialize":
+                    assert payload["params"]["capabilities"]["roots"] == {}
+                if payload.get("id") == "unrelated":
+                    assert "result" not in payload and payload["error"]["code"] == -32602
+                    self.send_response(202)
+                    self.end_headers()
+                    self.server.root_refused.set()
+                    return
+                if payload.get("id") == "project-root":
+                    assert payload == {"jsonrpc": "2.0", "id": "project-root",
+                                       "result": {"roots": [{"uri": workspace.resolve().as_uri()}]}}
+                    self.send_response(202)
+                    self.end_headers()
+                    self.server.got_root.set()
+                    return
+                if payload.get("method") == "logging/setLevel":
+                    assert payload["params"] == {"level": "warning"}
+                    self.server.got_root.clear()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for packet in [stateless_mcp.log("notice"), stateless_mcp.log("critical"),
+                                   {"jsonrpc": "2.0", "id": "project-root", "method": "roots/list", "params": {}}]:
+                        self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
+                    assert self.server.got_root.wait(4)
+                    packet = {"jsonrpc": "2.0", "id": payload["id"], "result": {}}
+                    self.wfile.write(b"data: " + json.dumps(packet).encode() + b"\n\n")
+                    return
             if payload.get("id") == 77 and "result" in payload:
                 assert payload == {"jsonrpc": "2.0", "id": 77, "result": {}}
                 self.send_response(202)
@@ -267,7 +322,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                 final = {"jsonrpc": "2.0", "id": payload["id"], "result": result}
                 self.wfile.write(b"data: " + json.dumps(final).encode() + b"\n\n")
                 return
-            transport = {"/events": "events", "/post-only": "post-only", "/mcp": "remote"}[self.path]
+            transport = {"/project-mcp": "remote", "/events": "events", "/post-only": "post-only", "/mcp": "remote"}[self.path]
             if transport == "post-only" and payload.get("method") == "tools/call":
                 assert self.server.refused.wait(3)
             packet = mcp_reply(payload, transport)
@@ -521,8 +576,14 @@ def project_mcp():
     user.write_text(json.dumps(user_config))
     config = {"mcpServers": {"docs": {"command": sys.executable,
                                       "args": [script, "--mcp", "--project-test"],
+                                      "roots": True, "logLevel": "warning",
                                       "env": {"OCTOII_SOURCE": "project"}}}}
-    config["mcpServers"]["web"] = {"url": f"http://127.0.0.1:{server.server_port}/mcp"}
+    server.got_root = threading.Event()
+    server.root_refused = threading.Event()
+    server.test_idle_logs = threading.Event()
+    server.close_idle = threading.Event()
+    config["mcpServers"]["web"] = {"url": f"http://127.0.0.1:{server.server_port}/project-mcp",
+                                   "roots": True, "logLevel": "warning"}
     local.write_text(json.dumps(config))
     before = len(capabilities)
     launches = workspace / "project-launches"
@@ -538,6 +599,7 @@ def project_mcp():
     assert len(launches.read_text().splitlines()) == 1
     assert "user-only-mcp-value" not in str(requests[-1])
 
+    server.test_idle_logs.set()
     master, slave = pty.openpty()
     process = subprocess.Popen([binary, "--project-mcp"], env=env, cwd=subdir,
                                stdin=slave, stdout=slave, stderr=slave)
@@ -553,9 +615,12 @@ def project_mcp():
 
     try:
         assert b"Octoii" in prompt()
+        assert server.root_refused.wait(5)
         status = prompt(b"/mcp")
         assert b"docs  connected" in status and b"web  connected" in status, status
         assert status.count(b"  project") == 2, status
+        assert b"logs 1 (highest error)" in status and b"logs 2 (highest alert)" in status, status
+        assert stateless_mcp.LOG_DATA.encode() not in status
         startup = launches.read_text()
         assert len(startup.splitlines()) == 2
         user_config["mcpServers"]["extra"] = {"command": "ignored", "enabled": False}
@@ -573,6 +638,7 @@ def project_mcp():
         os.write(master, b"/exit\n")
         assert process.wait(timeout=5) == 0
     finally:
+        server.close_idle.set()
         if process.poll() is None:
             process.kill()
             process.wait()
@@ -583,6 +649,10 @@ def project_mcp():
     answers.append("user only")
     assert run("-p", "ignore invalid project") == "user only\n"
     assert launches.read_text() == startup
+    assert stateless_mcp.LOG_DATA not in str(requests)
+    for path in (settings / "threads").rglob("*"):
+        if path.is_file():
+            assert stateless_mcp.LOG_DATA.encode() not in path.read_bytes()
 
 
 def slow_startup():

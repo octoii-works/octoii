@@ -295,6 +295,7 @@ const Session = struct {
             try oct.McpClient.init(a, gpa, io, "{}");
         errdefer self.mcp.deinit();
         self.mcp.auth_dir = app.user;
+        self.mcp.workspace_root = app.root;
         if (app.editor) |editor| {
             self.mcp.handler = editor.inbox.handler(io);
             self.mcp.progress = .{ .context = editor, .emit = terminal.Editor.emitProgress };
@@ -552,8 +553,9 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             if (session.mcp.servers.len == 0) try cli.write(io, "No MCP servers configured.\n");
             for (session.mcp.servers) |s| {
                 const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.needsAuth()) "needs_auth" else if (s.failure != null) "failed" else "disconnected";
+                const logs = s.logs.summary(io);
                 const renewal = if (s.enabled and s.connected) session.refresh.status(s.name, true) else .idle;
-                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}{s}{s}\n", .{
+                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}{s}{s}{s}\n", .{
                     try cli.safe(temp, s.name),
                     status,
                     if (s.connected) s.defs.len else 0,
@@ -561,6 +563,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                     if (s.connected and s.pending != null) "  refreshing" else "",
                     if (s.project) "  project" else "",
                     refreshLabel(renewal),
+                    if (logs.count > 0) try std.fmt.allocPrint(temp, "  logs {d} (highest {s})", .{ logs.count, @tagName(logs.highest) }) else "",
                     if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
                 }));
             }

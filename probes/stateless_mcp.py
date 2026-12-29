@@ -20,6 +20,14 @@ def encoded(value):
     return "=?base64?" + base64.b64encode(value.encode()).decode() + "?="
 
 
+LOG_DATA = "private-mcp-log-text"
+
+
+def log(level):
+    return {"jsonrpc": "2.0", "method": "notifications/message",
+            "params": {"level": level, "logger": "private-logger", "data": {"secret": LOG_DATA}}}
+
+
 def form(message):
     return {"method": "elicitation/create", "params": {
         "message": message,
@@ -50,6 +58,15 @@ class Fixture:
         if method == "server/discover":
             self.interactive = "elicitation" in caps
         assert ("elicitation" in caps) == self.interactive
+        has_roots = "roots" in caps
+        if has_roots:
+            assert caps["roots"] == {}
+            if method in ("tools/call", "resources/read"):
+                assert meta["io.modelcontextprotocol/logLevel"] == "warning"
+            else:
+                assert "io.modelcontextprotocol/logLevel" not in meta
+        else:
+            assert "io.modelcontextprotocol/logLevel" not in meta
         if headers is not None:
             assert headers["Mcp-Method"] == method
             assert headers["MCP-Protocol-Version"] == VERSION
@@ -71,12 +88,13 @@ class Fixture:
                     "code": -32022, "message": "Unsupported protocol version",
                     "data": {"supported": ["2099-01-01"], "requested": VERSION}}}
             result.update(supportedVersions=[VERSION], capabilities={
-                "tools": {"listChanged": self.scenario == "normal"}, "resources": {}})
+                "tools": {"listChanged": self.scenario == "normal"}, "resources": {}, "logging": {}})
         elif method == "subscriptions/listen":
             assert params == {"notifications": {"toolsListChanged": True}}
             sid = request["id"]
             meta = {"io.modelcontextprotocol/subscriptionId": sid}
             return [
+                log("emergency"),
                 {"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
                  "params": {"_meta": meta, "notifications": params["notifications"]}},
                 {"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"_meta": meta}},
@@ -103,7 +121,14 @@ class Fixture:
             answers = params.pop("inputResponses", None)
             if method == "tools/call":
                 assert params == {"name": "pick", "arguments": {"area": {"region": " a "}, "count": 17}}
-                if self.scenario in ("drop", "loop"):
+                if self.scenario == "roots":
+                    assert has_roots and not self.interactive
+                    if answers is None:
+                        result = {"resultType": "input_required", "inputRequests": {"dir": {"method": "roots/list"}}}
+                    else:
+                        assert answers == {"dir": {"roots": [{"uri": self.expected_root}]}}
+                        result["content"] = [{"type": "text", "text": "checked root"}]
+                elif self.scenario in ("drop", "loop"):
                     assert answers is None and state == (None if len(self.calls) == 1 else STATE)
                     if len(self.calls) > 1 and self.scenario == "drop":
                         self.completed += 1
@@ -114,7 +139,12 @@ class Fixture:
                 elif state is None and answers is None:
                     result = {"resultType": "input_required", "requestState": STATE,
                               "inputRequests": {"first": form("First input"), "second": form("Optional input")}}
+                    if has_roots:
+                        result["inputRequests"]["dir"] = {"method": "roots/list", "params": {}}
                 elif state == STATE:
+                    if has_roots:
+                        root = self.expected_root if headers is not None else Path.cwd().as_uri()
+                        assert answers.pop("dir") == {"roots": [{"uri": root}]}
                     assert answers == {"first": {"action": "accept", "content": {"label": LABEL}},
                                        "second": {"action": "decline"}}
                     result = {"resultType": "input_required", "requestState": ""}
@@ -138,14 +168,19 @@ class Fixture:
                     assert state == STATE and answers == {"resource": {"action": "decline"}}
                     self.completed += 1
                     result["contents"] = [{"uri": URI, "text": "resource result"}]
-        return {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        response = {"jsonrpc": "2.0", "id": request["id"], "result": result}
+        if has_roots and method == "tools/call":
+            return [log("info"), log("error"), response]
+        return response
 
 
 def exercise(binary, settings, workspace, env, server, answers, requests, call, run):
     server.modern = Fixture()
+    server.modern.expected_root = workspace.resolve().as_uri()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
-        "pipe": {"command": sys.executable, "args": [str(Path(__file__).resolve())]},
-        "web": {"url": f"http://127.0.0.1:{server.server_port}/modern"},
+        "pipe": {"command": sys.executable, "args": [str(Path(__file__).resolve())],
+                 "roots": True, "logLevel": "warning"},
+        "web": {"url": f"http://127.0.0.1:{server.server_port}/modern", "roots": True, "logLevel": "warning"},
     }}))
     master, slave = pty.openpty()
     process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
@@ -196,6 +231,10 @@ def exercise(binary, settings, workspace, env, server, answers, requests, call, 
             assert requests[-1]["input"][-1]["output"] == "resource result"
         assert server.modern.calls == ["tools/call"] * 4 + ["resources/read"] * 2
         assert server.modern.completed == 2
+        os.write(master, b"/mcp\n")
+        status = until(b"> ")
+        assert status.count(b"logs 4 (highest error)") == 2, status
+        assert LOG_DATA.encode() not in status and b"private-logger" not in status
         os.write(master, b"/exit\n")
         assert process.wait(timeout=5) == 0
     finally:
@@ -204,7 +243,13 @@ def exercise(binary, settings, workspace, env, server, answers, requests, call, 
             process.wait()
         os.close(slave)
         os.close(master)
+    server.modern = Fixture("roots")
+    server.modern.expected_root = workspace.resolve().as_uri()
+    answers.extend([call("execute", code="return await tools.web.pick({area:{region:' a '},count:17})"), "root"])
+    assert run("-p", "headless root") == "root\n"
+    assert requests[-1]["input"][-1]["output"] == "checked root"
     server.modern = Fixture()
+    server.modern.expected_root = workspace.resolve().as_uri()
     answers.extend([call("execute", code="try { await tools.web.pick({area:{region:' a '},count:17}) } catch(e) {return e.code}"), "headless"])
     assert run("-p", "no answers") == "headless\n"
     assert requests[-1]["input"][-1]["output"] == "input_required"
@@ -226,7 +271,7 @@ def exercise(binary, settings, workspace, env, server, answers, requests, call, 
     answers.append("unsupported")
     assert run("-p", "check protocol") == "unsupported\n"
     assert server.modern.methods == ["server/discover"]
-    for marker in (LABEL, "opaque-state-42", "private-url-value"):
+    for marker in (LABEL, "opaque-state-42", "private-url-value", LOG_DATA, "private-logger", workspace.resolve().as_uri()):
         assert marker not in str(requests)
         for path in (settings / "threads").rglob("*"):
             if path.is_file():
