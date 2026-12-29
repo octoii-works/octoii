@@ -70,6 +70,8 @@ zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
 
 File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. If a tool is temporarily offline before dispatch, print mode can exit with status 3 and a resumable Thread ID. JSONL reports `status: waiting`, `code: ToolBindingUnavailable`, the tool name in `text`, `threadId` and `turnId`. Run `octoii -p -r <id>` after restoring the connection. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
 
+If a commit receipt is lost, the native driver checks the published bytes before releasing dependent actions. If verification fails, the CLI reports `CommitUnconfirmed` and exits with status 2. Inspect the thread and any external changes before retrying. Run `zig build publication-bin` followed by `python3 probes/publication.py` to exercise both outcomes in an isolated test process.
+
 The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/gc`, `/context`, `/compact`, `/unprocessed`, `/reload`, `/help` and `/exit`. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
 
 Press Enter during a model request, retry delay or tool call to add guidance. The [native driver](src/native/driver.zig) confirms acceptance after the storage commit. The current request stays frozen and the next model step receives the guidance. During standalone compaction, the first submission starts a turn that waits for the summary. Further submissions steer that turn. Use `/compact` while busy to request compaction at a step boundary.
@@ -194,7 +196,7 @@ The [consumer test](probes/kernel.zig) shows a complete two-turn driver. Create 
 4. A prompt during generation adds guidance to the current turn. The next request consumes it after the complete response. An identical request ID and input returns the original receipt. A conflicting input is rejected.
 5. Cancel by the turn's initial entry ID. Dispatch the cancellation effect for the matching model ticket. The kernel closes the stream locally and ignores late events. Unprocessed guidance remains in history and is excluded from subsequent requests.
 
-In-memory commits track a logical JSONL position. They do not survive process exit. The host owns the model operation and should stop it when disposing the Thread. The Thread owns the current history window. Compaction replaces that window. A failed allocation leaves the input retryable.
+In-memory commits track a logical JSONL position. They do not survive process exit. The host owns the model operation and should stop it when disposing the Thread. The Thread owns the current history window. Compaction replaces that window. If `Thread.step` returns `OutOfMemory`, retry the same input before sending another one. A confirmed script prefix stays committed while its continuation is retried. The embedding API uses `OutputPending` for an already consumed input whose output still needs encoding. Call `Session.retry` in that case.
 
 Current in-memory limits are 1,024 content blocks per prompt, 1,024 bytes per request ID, 128 queued guidance messages totaling at most 4 MiB of encoded messages, and 128 output items per response. The message codec limits below also apply.
 
@@ -233,6 +235,8 @@ For live replies, `NativeDriver` forwards normalized fragments to the foreground
 The [native driver](src/native/driver.zig) uses 16 slots for model fragments. The producer waits for space. Storage confirmations and reconciliation go directly through the foreground driver. They never need a free fragment slot.
 
 To accept input during a stream, supply `Controls.wait` and optionally `Controls.poll`. The CLI uses both. The driver calls `wait` when no fragment is ready. It calls `poll` after each full buffer and after the final partial buffer, before accepting the terminal snapshot. Return one queued command or null immediately from `poll`. Keep its payload alive until the next control callback. Both callbacks should draw from the same host queue.
+
+If the additional prompt passed to `NativeDriver.drive` is rejected during an active turn, the observer receives one `input_rejected` event. The driver continues the original task and returns `InputRejected` once it finishes successfully. A failure of the original task takes precedence.
 
 An observer can enqueue a command for those callbacks. Calling `drive`, `configure` or `replaceEnv` on the same driver from its observer returns `error.Busy`. Do not call `Thread.step` or release the Thread inside a callback. The driver joins its own workers before returning. A provider must stop using its observer before returning from `generate`.
 

@@ -235,3 +235,33 @@ test "fuzz bounded host frames and input discriminators" {
         }
     }.check, .{});
 }
+
+test "neither output allocation exposes a partial event frame or attachment table" {
+    const t = std.testing;
+    const attachments = [_]storage.Attachment{
+        storage.Attachment.init(.output, "complete text"),
+        storage.Attachment.init(.image, "image fixture"),
+    };
+    const out = [_]kernel.Output{
+        .{ .event = .{ .committed = .{ .position = .{ .revision = 8 }, .entries = &.{}, .attachments = &attachments } } },
+        .{ .event = .{ .step_start = .{ .id = @fromBackingInt(3) } } },
+    };
+    const expected = try encode.frame(t.allocator, &out);
+    defer t.allocator.free(expected.files);
+    defer t.allocator.free(expected.data);
+    for (0..2) |index| {
+        var allocator = t.FailingAllocator.init(t.allocator, .{});
+        const session = try Session.create(allocator.allocator(), fixture);
+        defer session.destroy();
+        allocator.fail_index = allocator.alloc_index + index;
+        try t.expectError(error.OutputPending, session.accept(&out));
+        try t.expectEqual(0, session.bytes.len);
+        try t.expectEqual(0, session.files.len);
+        try t.expectError(error.OutputPending, session.step("{}"));
+        allocator.fail_index = std.math.maxInt(usize);
+        try session.retry();
+        try t.expectEqualStrings(expected.data, session.bytes);
+        try t.expectEqualDeep(expected.files, session.files);
+        try t.expectError(error.NoPendingOutput, session.retry());
+    }
+}

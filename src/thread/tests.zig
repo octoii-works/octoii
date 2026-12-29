@@ -780,3 +780,7 @@ test "three low-return summaries stop automatic compaction but never waive the h
     try t.expectEqual(1, stop[stop.len - 1].event.turn_end.unprocessed.len);
     try t.expectEqual(.idle, th.status());
 }
+
+test {
+    _ = @import("allocation_tests.zig");
+}

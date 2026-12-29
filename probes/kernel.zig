@@ -3263,3 +3263,138 @@ test "an image held only by a pending script delivery must exist before replay" 
     try t.expectEqual(.completed, restored.status);
     try t.expectEqualStrings(&blob, restored.content[0].image.blob);
 }
+
+test "a synchronous store cannot release a pending turn with an inconclusive verification" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Failure = enum { failed, wrong_ticket, wrong_receipt, conflict };
+    const Host = struct {
+        failure: Failure,
+        commits: usize = 0,
+        checks: usize = 0,
+
+        pub fn commit(self: *@This(), _: std.mem.Allocator, _: octoii.Commit) !octoii.CommitReceipt {
+            self.commits += 1;
+            return error.OutcomeUnknown;
+        }
+
+        pub fn load(self: *@This(), _: std.mem.Allocator, q: octoii.Load) !octoii.Loaded {
+            self.checks += 1;
+            const candidate = q.verify orelse return error.UnexpectedLoad;
+            var receipt = candidate.receipt();
+            switch (self.failure) {
+                .failed => return .{ .ticket = q.ticket, .result = .failed },
+                .wrong_ticket => return .{ .ticket = try q.ticket.retry(), .result = .unpublished },
+                .wrong_receipt => receipt.position.revision += 1,
+                .conflict => return error.Conflict,
+            }
+            return .{ .ticket = q.ticket, .result = .{ .verified = receipt } };
+        }
+    };
+    for (std.enums.values(Failure)) |failure| {
+        var host = Host{ .failure = failure };
+        var driver = octoii.NativeDriver{ .gpa = t.allocator, .io = t.io, .store = octoii.Store.init(&host) };
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(4, 2), .model = try octoii.ModelRef.parse("demo/one"), .durable = true });
+        defer th.deinit();
+        const pending = try th.step(start_input);
+        const late = pending[0].effect.commit.receipt();
+        try t.expectError(error.CommitUnconfirmed, driver.drive(&th, pending, null));
+        try t.expectEqual(1, host.commits);
+        try t.expectEqual(1, host.checks);
+        try t.expectEqual(0, th.history().len);
+        try t.expectEqual(.waiting, th.status());
+        try t.expectEqual(0, (try th.step(.{ .committed = late })).len);
+    }
+}
+
+test "a rejected additional prompt does not strand the model task already in flight" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Kind = @FieldType(octoii.InputError, "kind");
+    const Host = struct {
+        fixture: FixtureStore,
+        checks: usize = 0,
+        rejected: ?Kind = null,
+        accepted: usize = 0,
+        answers: usize = 0,
+        ends: usize = 0,
+
+        pub fn commit(self: *@This(), a: std.mem.Allocator, c: octoii.Commit) !octoii.CommitReceipt {
+            return self.fixture.commit(a, c);
+        }
+
+        pub fn load(self: *@This(), _: std.mem.Allocator, request: octoii.Load) !octoii.Loaded {
+            const lookup = request.lookup orelse return error.UnexpectedLoad;
+            try t.expectEqualStrings("old", lookup.key);
+            self.checks += 1;
+            return error.InputOutput;
+        }
+
+        fn observe(ctx: *anyopaque, ev: octoii.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .input_rejected => |failure| {
+                    try t.expect(self.rejected == null);
+                    self.rejected = failure.kind;
+                },
+                .input_accepted => self.accepted += 1,
+                .turn_end => |end| {
+                    try t.expectEqual(.completed, end.status);
+                    self.ends += 1;
+                },
+                else => {},
+            }
+        }
+
+        fn answer(ctx: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try t.expect(self.rejected != null);
+            try t.expectEqualStrings("current", req.items[req.items.len - 1].user.content[0].text.text);
+            self.answers += 1;
+            return .{ .content = &.{.{ .text = .{ .text = "finished original" } }} };
+        }
+    };
+    for ([_]Kind{ .storage, .input_too_large }) |kind| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var host = Host{ .fixture = .{ .owner = a } };
+        const store = octoii.Store.init(&host);
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(77, 3), .model = try octoii.ModelRef.parse("demo/one"), .durable = true });
+        defer th.deinit();
+        const old = try publish(&th, store, a, try th.step(.{ .prompt = .{
+            .timestamp = 1,
+            .request_id = "old",
+            .content = &.{.{ .text = .{ .text = "prior" } }},
+        } }));
+        _ = try publish(&th, store, a, try sendCalls(&th, old[old.len - 1].effect.model.ticket, &.{.{ .text = .{ .text = "answer" } }}));
+        const summary = try publish(&th, store, a, try th.step(.{ .compact = .{ .timestamp = 3, .keep_recent_tokens = 0 } }));
+        _ = try publish(&th, store, a, try sendCalls(&th, summary[summary.len - 1].effect.model.ticket, &.{.{ .text = .{ .text = "recap" } }}));
+        const current = try publish(&th, store, a, try th.step(.{ .prompt = .{
+            .timestamp = 4,
+            .content = &.{.{ .text = .{ .text = "current" } }},
+        } }));
+        const bytes = try a.alloc(u8, 200000);
+        @memset(bytes, 0);
+        const extra: octoii.Prompt = .{
+            .timestamp = 5,
+            .request_id = if (kind == .storage) "old" else null,
+            .content = &.{.{ .text = .{ .text = if (kind == .storage) "prior" else bytes } }},
+        };
+        var driver = octoii.NativeDriver{
+            .gpa = t.allocator,
+            .io = t.io,
+            .store = store,
+            .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer },
+            .observer = .{ .context = &host, .event = Host.observe },
+        };
+        try t.expectError(error.InputRejected, driver.drive(&th, current, extra));
+        try t.expectEqual(kind, host.rejected.?);
+        try t.expectEqual(1, host.accepted);
+        try t.expectEqual(@intFromBool(kind == .storage), host.checks);
+        try t.expectEqual(1, host.answers);
+        try t.expectEqual(1, host.ends);
+        try t.expectEqual(.idle, th.status());
+        try t.expectEqual(1, std.mem.count(u8, host.fixture.segment, "finished original"));
+    }
+}

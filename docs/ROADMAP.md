@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 RFC-0004 剩余 6 条、RFC-0005 剩余 12 条显式验收场景，以及 RFC-0006 的跨宿主多步恢复。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，215 条已验证、44 条部分覆盖。
+[本轮审计](ACCEPTANCE.md)补齐 RFC-0000 和 RFC-0001 的剩余场景，并验证 RFC-0006 的追加输入拒绝行为。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，218 条已验证、41 条部分覆盖。
 
-下一轮优先验证 CLI 核实提交失败后的退出行为，以及脚本与并行变更遇到内存分配失败时的回滚。[持久化测试](../src/storage/faults.zig)覆盖写满、同步失败与损坏边界。[上下文探针](../probes/context_window.py)覆盖摘要失败和冷启动，[三端对照](../probes/embed.mjs#L414)验证仅加载后缀的跨步骤恢复。真实十分钟 Shell 测试单独执行 python3 probes/long_shell.py。
+下一轮优先验证 RFC-0003 的文件工具，包括超长行分页、相邻编辑、混合换行和并发修改。[CLI 核实测试](../probes/publication.py)与[逐分配点重试测试](../src/thread/allocation_tests.zig)在 CI 中运行。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
 
 ## 新版代码组织
 

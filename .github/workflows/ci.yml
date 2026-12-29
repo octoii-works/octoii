@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/readers.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/publication.zig probes/readers.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - name: Compare native Zig, independent C and WASI hosts
@@ -48,6 +48,10 @@ jobs:
       - run: python3 probes/hook_recovery.py zig-out/bin/c-host
       - run: python3 probes/context_window.py zig-out/bin/c-host
       - run: python3 probes/messages_retry.py
+      - name: Verify CLI behavior after losing a publication receipt
+        run: |
+          zig build publication-bin
+          python3 probes/publication.py
       - name: Compare browser WebAssembly with the native C host
         if: runner.os == 'Linux'
         run: python3 probes/browser.py

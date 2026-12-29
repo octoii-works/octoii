@@ -16,8 +16,13 @@ const Record = union(enum) {
 
 fn line(buf: *std.Io.Writer.Allocating, record: Record) !void {
     var out: std.json.Stringify = .{ .writer = &buf.writer };
-    try wire.writeTagged(&out, record, "type");
-    try buf.writer.writeByte('\n');
+    // The log is still in memory. A writer failure here means allocation
+    // failed before the host received a candidate to persist.
+    wire.writeTagged(&out, record, "type") catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        else => return err,
+    };
+    buf.writer.writeByte('\n') catch return error.OutOfMemory;
 }
 
 fn has(script: cm.Script, index: u8) bool {

@@ -40,6 +40,13 @@ pub fn build(b: *std.Build) void {
                 .imports = &.{.{ .name = "octoii", .module = core }},
             }) });
             b.installArtifact(cli);
+            const fault_cli = b.addExecutable(.{ .name = "octoii-publication-probe", .root_module = b.createModule(.{
+                .root_source_file = b.path("probes/publication.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "cli", .module = cli.root_module }},
+            }) });
+            b.step("publication-bin", "Build the CLI publication failure probe").dependOn(&b.addInstallArtifact(fault_cli, .{}).step);
             for ([_][]const u8{ "config", "project-config", "mcp", "project-mcp" }) |name| {
                 const file = b.fmt("{s}.schema.json", .{name});
                 b.getInstallStep().dependOn(&b.addInstallFile(b.path(b.fmt("docs/{s}", .{file})), b.fmt("share/octoii/{s}", .{file})).step);

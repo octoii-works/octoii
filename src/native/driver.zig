@@ -404,10 +404,25 @@ pub const Driver = struct {
     }
 
     fn storageInput(self: *Driver, a: A, e: @import("../effect.zig").Effect) !Input {
-        if (e == .load) return .{ .loaded = self.store.load(a, e.load) catch |err| switch (err) {
-            error.Canceled, error.OutOfMemory => return err,
-            else => if (e.load.lookup != null) .{ .ticket = e.load.ticket, .result = .failed } else return err,
-        } };
+        if (e == .load) {
+            const loaded = self.store.load(a, e.load) catch |err| {
+                if (err == error.Canceled or err == error.OutOfMemory) return err;
+                if (e.load.verify != null) return error.CommitUnconfirmed;
+                if (e.load.lookup != null) return .{ .loaded = .{ .ticket = e.load.ticket, .result = .failed } };
+                return err;
+            };
+            // A synchronous store has no later reply to a failed or mismatched
+            // verification. Stop before the driver can consume another job.
+            if (e.load.verify) |candidate| {
+                if (!std.meta.eql(loaded.ticket, e.load.ticket)) return error.CommitUnconfirmed;
+                switch (loaded.result) {
+                    .verified => |receipt| if (!std.meta.eql(receipt, candidate.receipt())) return error.CommitUnconfirmed,
+                    .unpublished => {},
+                    else => return error.CommitUnconfirmed,
+                }
+            }
+            return .{ .loaded = loaded };
+        }
         const c = e.commit;
         return .{ .committed = self.store.commit(a, c) catch |err| switch (err) {
             error.OutputUnavailable => return .{ .commit_failed = .{ .ticket = c.ticket, .kind = .output_unavailable } },
@@ -668,6 +683,7 @@ pub const Driver = struct {
         try jobs.ensureTotalCapacity(self.gpa, 16);
         var out = initial;
         var extra = additional;
+        var extra_rejected = false;
         var retried_binding = false;
         var compact_failure: ?anyerror = null;
         self.last_failure = null;
@@ -716,7 +732,12 @@ pub const Driver = struct {
                 },
             };
             if (th.pending == null and th.currentTurn() != null and extra != null) {
-                try self.submit(th, .{ .prompt = extra.? });
+                // The rejection belongs to the additional prompt. Finish the
+                // current turn's outstanding effects before returning it.
+                self.submit(th, .{ .prompt = extra.? }) catch |err| switch (err) {
+                    error.InputRejected => extra_rejected = true,
+                    else => return err,
+                };
                 extra = null;
             }
             if (next) |input| {
@@ -762,6 +783,7 @@ pub const Driver = struct {
                     continue;
                 }
                 if (th.status() != .idle) return error.MissingAction;
+                if (extra_rejected) return error.InputRejected;
                 if (compact_failure) |failure| {
                     if (th.history().len > 0 and th.history()[th.history().len - 1].data == .usage) return failure;
                 }

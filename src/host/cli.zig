@@ -239,6 +239,7 @@ pub const Reporter = struct {
             error.InvalidMcpConfig => "Check mcp.json server names, transports and the 16-server limit.",
             error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
             error.ToolBindingUnavailable => self.waiting[0..self.waiting_len],
+            error.CommitUnconfirmed => "Could not confirm the saved state. Check the thread and any external changes before retrying.",
             error.TurnFailed => "The model did not complete this turn.",
             error.InsecureAuthFile => "Restrict the credential file to its owner.",
             else => "Octoii could not complete the request.",
