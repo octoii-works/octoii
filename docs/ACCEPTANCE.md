@@ -1,5 +1,16 @@
 # Octoii 验收审计
 
+## 第七轮凭据来源与钩子复验
+
+本轮记录 `558e81f5` 之后的本地验收。原始矩阵仍保留审计时的结论。
+
+- [凭据选择](../src/host/config.zig)按运行时注入、宿主存储、预设环境变量的顺序解析。匿名配置跳过所有来源。覆盖无记录、读取失败、格式错误、空密钥、端点不匹配、自定义端点和退出登录后重新解析。
+- [独立 SDK 宿主](../probes/credentials.zig)将待发送请求提交到磁盘，进程退出后先尝试更换端点，再恢复原目标。端点变化在读取凭据前即被拒绝。原目标返回 503 后再次查询宿主存储，第二次请求携带新值。401 不切换账号。测试刻意让默认 auth.json 无法解析，SDK 仍可恢复，文件保留原样。
+- [本地 HTTPS 服务](../probes/oauth.py)核对 Responses 的 Bearer、Messages 的 x-api-key 与版本头、匿名请求无认证头。服务错误包含合成标记，测试检查请求正文、公开事件、持久化文件和进程输出均不含该标记。此处只覆盖合成错误和固定模型响应。
+- [跨宿主测试](../probes/embed.mjs)增加直接调用和嵌套调用的结果替换、转换失败共四组场景。提交读取结果后重启，确认改参和 Ticket 延续，迟到的前置决定无效，工具不重复执行。Zig、C、Node WASI 共 17 条轨迹一致。Chrome 完成 596 帧、31 个实例、12 次恢复。[NativeDriver](../probes/kernel.zig)另测缺少钩子处理器后恢复，直接调用收到模型文本，脚本收到结构化值，转换失败不暴露原文。
+- macOS arm64 的 Debug 与 ReleaseSafe 各通过 228 项，WASI 通过 134 项、跳过 40 项。系统 cc 构建的 C 消费程序通过 62 项，CLI 和 81 项 Schema 对照通过。DeepSeek 的 native、responses、snapshot、completions、code、compact 六组实测通过，均使用新的文件凭据解析路径。匿名、401、503 和 Messages 使用本地服务验证。
+- 复现方式见 [SDK 凭据示例](../README.md#host-credential-sources) 和[嵌入验收](EMBEDDING.md#acceptance-scope)。命令沿用第六轮流程。
+
 ## 第六轮跨进程 OAuth 与浏览器复验
 
 [第五轮 CI](https://github.com/octoii-works/octoii/actions/runs/52496815688) 已通过 Windows 嵌入验收，Ubuntu 上此前触发 BADF 的原生测试及 ReleaseSafe 构建也已通过。以下是 `afffa315` 之后新增的本地验收。

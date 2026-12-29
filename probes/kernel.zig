@@ -1720,36 +1720,59 @@ test "native hooks repair arguments and transform or withhold a recovered read" 
     const t = std.testing;
     const Host = struct {
         fail: bool,
+        nested: bool,
+        parent: ?octoii.CallId = null,
+        child: ?octoii.Ticket = null,
         before_count: usize = 0,
         after_count: usize = 0,
         fn before(ctx: *anyopaque, _: std.Io, a: std.mem.Allocator, h: octoii.Hook) !octoii.HookAction {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (h.phase != .before or h.result != null) return error.WrongHook;
+            if (std.mem.eql(u8, h.call.name, "execute")) {
+                if (!self.nested or h.parent != null or self.parent != null) return error.WrongParent;
+                self.parent = h.call.ticket.id;
+                return .{ .proceed = null };
+            }
+            if (h.parent != self.parent or self.nested != (h.parent != null)) return error.WrongParent;
+            self.child = h.call.ticket;
             self.before_count += 1;
-            if (h.phase != .before or h.parent != null or h.result != null) return error.WrongHook;
             return .{ .proceed = try std.json.parseFromSliceLeaky(std.json.Value, a,
                 \\{"path":"actual"}
             , .{}) };
         }
-        fn after(ctx: *anyopaque, _: std.Io, _: std.mem.Allocator, h: octoii.Hook) !octoii.ToolResultPatch {
+        fn after(ctx: *anyopaque, _: std.Io, a: std.mem.Allocator, h: octoii.Hook) !octoii.ToolResultPatch {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (h.phase != .after or h.result == null) return error.WrongHook;
+            if (std.mem.eql(u8, h.call.name, "execute")) {
+                if (self.parent != h.call.ticket.id or h.parent != null) return error.WrongParent;
+                return .{};
+            }
+            if (h.parent != self.parent or h.structured_output == null or !std.meta.eql(self.child.?, h.call.ticket)) return error.WrongHook;
+            if (!std.mem.eql(u8, h.call.arguments.object.get("path").?.string, "actual")) return error.WrongArguments;
             self.after_count += 1;
-            if (h.phase != .after or h.parent != null or h.result == null or h.structured_output == null) return error.WrongHook;
             if (!std.mem.eql(u8, h.result.?.content[0].text.text, "original")) return error.WrongContent;
             if (self.fail) return error.TransformFailed;
-            return .{ .output = &.{.{ .text = .{ .text = "edited" } }} };
+            return .{
+                .output = &.{.{ .text = .{ .text = "model-view" } }},
+                .structured_output = try std.json.parseFromSliceLeaky(std.json.Value, a,
+                    \\{"text":"script-view"}
+                , .{}),
+            };
         }
         fn answer(ctx: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             const result = req.items[2].tool_result;
             try t.expectEqual(.completed, result.status);
-            if (self.fail) {
+            if (self.nested) {
+                try t.expectEqualStrings(if (self.fail) "hook_failed" else "script-view", result.content[0].text.text);
+            } else if (self.fail) {
                 try t.expectEqual(0, result.content.len);
                 try t.expectEqualStrings("hook_failed", result.diagnostics[0].code.?);
-            } else try t.expectEqualStrings("edited", result.content[0].text.text);
+            } else try t.expectEqualStrings("model-view", result.content[0].text.text);
             return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
         }
     };
-    for ([_]bool{ false, true }) |fail| {
+    for ([_]bool{ false, true }) |nested| for ([_]bool{ false, true }) |fail| {
         var owner = std.heap.ArenaAllocator.init(t.allocator);
         defer owner.deinit();
         const a = owner.allocator();
@@ -1758,14 +1781,17 @@ test "native hooks repair arguments and transform or withhold a recovered read" 
         const env = octoii.ExecutionEnv{ .fs = fs.interface("test"), .cwd = "/" };
         try env.fs.write.?(env.fs.context, t.io, "/actual", "original");
         var fixture: FixtureStore = .{ .owner = a };
-        var host: Host = .{ .fail = fail };
+        var host: Host = .{ .fail = fail, .nested = nested };
         var driver: octoii.NativeDriver = .{ .io = t.io, .gpa = t.allocator, .store = octoii.Store.init(&fixture), .model = .{ .id = "demo", .context = &host, .generate_fn = Host.answer } };
-        const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 41), .model = try octoii.ModelRef.parse("demo/test"), .env = env, .durable = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } };
+        const options = octoii.ThreadOptions{ .id = octoii.ThreadId.init(1, 41), .model = try octoii.ModelRef.parse("demo/test"), .code_mode = nested, .env = env, .durable = true, .hooks = .{ .before_tool_call = true, .after_tool_call = true } };
         {
             var th = try octoii.Thread.init(t.allocator, options);
             defer th.deinit();
             const req = (try publish(&th, driver.store, a, try driveDiscovery(&th, try th.step(start_input))))[4].effect.model;
-            const out = try sendCalls(&th, req.ticket, &.{try callBlock(a, "read", "{}")});
+            const call = if (nested) try scriptBlock(a,
+                \\try {return (await tools.read({})).text} catch(e) {return e.code}
+            ) else try callBlock(a, "read", "{}");
+            const out = try sendCalls(&th, req.ticket, &.{call});
             try t.expectError(error.MissingHookHandler, driver.drive(&th, out, null));
             try t.expectEqual(.waiting, th.status());
         }
@@ -1776,7 +1802,7 @@ test "native hooks repair arguments and transform or withhold a recovered read" 
         try t.expectEqual(.idle, fresh.status());
         try t.expectEqual(1, host.before_count);
         try t.expectEqual(1, host.after_count);
-    }
+    };
 }
 
 test "environment replacement validates before swapping and publishes only the next declaration" {

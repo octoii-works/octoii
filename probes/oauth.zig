@@ -15,7 +15,7 @@ pub fn main(init: std.process.Init) !void {
     const kind = args.next() orelse return error.MissingKind;
     const op = args.next() orelse return error.MissingAction;
     const mcp = eq(u8, kind, "mcp");
-    if (!mcp and !eq(u8, kind, "provider")) return error.InvalidKind;
+    if (!mcp and !eq(u8, kind, "provider") and !eq(u8, kind, "sdk")) return error.InvalidKind;
     const root = try std.fmt.allocPrint(a, "https://127.0.0.1:{d}", .{port});
     const target: oct.oauth.Target = .{
         .id = "fixture",
@@ -23,13 +23,14 @@ pub fn main(init: std.process.Init) !void {
         .config = .{ .issuer = root, .clientId = "local-test" },
         .mcp = mcp,
     };
-    const dir = try Io.Dir.cwd().openDir(io, "store", .{ .follow_symlinks = false });
-    defer dir.close(io);
-    const store: oct.CredentialStore = .{ .dir = dir, .io = io };
     const now = Io.Clock.real.now(io);
     var client: std.http.Client = .{ .io = io, .allocator = init.gpa, .now = now };
     defer client.deinit();
     try client.ca_bundle.addCertsFromFilePath(init.gpa, io, now, .cwd(), "ca.pem");
+    if (eq(u8, kind, "sdk")) return @import("credentials.zig").exercise(init, &client, root, op);
+    const dir = try Io.Dir.cwd().openDir(io, "store", .{ .follow_symlinks = false });
+    defer dir.close(io);
+    const store: oct.CredentialStore = .{ .dir = dir, .io = io };
     if (eq(u8, op, "login")) {
         const http: oct.oauth.Transport = .{ .client = &client };
         const endpoints = try oct.oauth.discover(a, http, target);

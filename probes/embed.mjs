@@ -132,7 +132,8 @@ const script = { name: "execute", arguments: { code: [
   "const original = await tools.read({path:'config'});",
   "if (!original.text.includes('colur')) throw Error('unexpected input');",
   "try { await tools.edit(" + JSON.stringify(edit.arguments) + "); } catch (e) { text(e.code); }",
-  "const result = await tools.read({path:'config'}); store('checked',result.text); return result.text;",
+  "let value; try {value=(await tools.read({path:'config'})).text} catch(e) {value=e.code}",
+  "store('checked',value); return value;",
 ].join("\n") } };
 const call = ({ name, arguments: args }, i) => ({ type: "tool_call", id: String(100 + i), name, arguments: args });
 const original = "colur=blue\n";
@@ -141,9 +142,12 @@ const cases = [
   ["size=3\n" + original, "size=3\ncolour=blue\n"],
   ["shade=blue\n", "shade=blue\n"],
   [original.repeat(2), original.repeat(2)],
+  [original, "colour=blue\n", "replace"],
+  [original, "colour=blue\n", "withhold"],
 ];
 
-async function run(host, mode, durable, change, expected) {
+async function run(host, mode, durable, change, expected, transform) {
+  const scriptValue = !transform ? expected : transform === "replace" ? "script-view" : "hook_failed";
   const chat = mode === "chat";
   const options = { id, model: "demo/one", durable, codeMode: !chat };
   if (!chat) Object.assign(options, { env: { id: "mem", cwd: "/project", writable: true },
@@ -223,7 +227,17 @@ async function run(host, mode, durable, change, expected) {
         const first = model++ === 0;
         const content = first && !chat ? (mode === "script" ? [script] : [read, edit, read]).map(call)
           : [text(chat ? "Hello." : "Checked the file. Shell tests unavailable.")];
-        if (!first) assert(JSON.stringify(action.items).includes(expected.trim().split("\n").at(-1)));
+        if (!first && transform) {
+          const last = action.items.at(-1);
+          assert.equal(last.status, "completed");
+          assert(!JSON.stringify(action.items).includes(expected.trim()));
+          if (mode === "script") assert.deepEqual(last.content, [text(scriptValue)]);
+          else if (transform === "replace") assert.deepEqual(last.content, [text("model-view")]);
+          else {
+            assert.deepEqual(last.content, []);
+            assert.equal(last.diagnostics[0].code, "hook_failed");
+          }
+        } else if (!first) assert(JSON.stringify(action.items).includes(expected.trim().split("\n").at(-1)));
         request = { type: "model_event", ticket, timestamp, data: { type: "finished", content } };
         break;
       }
@@ -235,28 +249,44 @@ async function run(host, mode, durable, change, expected) {
           assert.equal(parent, t.id);
         }
         assert.equal(action.parent, mode === "script" && name !== "execute" ? parent : undefined);
-        if (action.result) {
-          request = { type: "transformed", ticket: t, timestamp, patch: {} };
-          break;
-        }
-        if (name === "edit" && durable && !recovered) {
-          assert.deepEqual(calls, ["read"]);
+        const finalRead = name === "read" && calls.length === 3 && action.result;
+        const restart = transform ? finalRead : name === "edit" && !action.result;
+        if (restart && durable && !recovered) {
+          assert.deepEqual(calls, transform ? ["read", "edit", "read"] : ["read"]);
           assert(state);
           recovered = t;
-          file = change;
+          if (!transform) file = change;
           await host.send("");
           restoring = performance.now();
           await start();
           request = { type: "restore", timestamp };
           break;
         }
-        if (name === "edit" && durable) assert.deepEqual(t, recovered);
+        if (restart && durable) assert.deepEqual(t, recovered);
+        if (action.result) {
+          let patch = {};
+          if (transform && finalRead) {
+            assert.equal(action.call.arguments.limit, 42);
+            assert.deepEqual(action.result.content, [text(expected)]);
+            assert.equal(action.structuredOutput.text, expected);
+            const stale = await host.send(encode({ input: { type: "hook_resolved", ticket: t,
+              timestamp, action: { type: "proceed" } } }));
+            assert.deepEqual(stale.outputs, []);
+            patch = transform === "replace"
+              ? { output: [text("model-view")], structuredOutput: { text: "script-view" } } : null;
+          }
+          request = { type: "transformed", ticket: t, timestamp, patch };
+          break;
+        }
         if (name === "read") hooks++;
-        request = { type: "hook_resolved", ticket: t, timestamp, action: { type: "proceed" } };
+        const decision = { type: "proceed" };
+        if (transform && name === "read" && hooks === 2) decision.value = { path: "config", limit: 42 };
+        request = { type: "hook_resolved", ticket: t, timestamp, action: decision };
         break;
       }
       case "tool": {
         calls.push(action.name);
+        if (transform && calls.length === 3) assert.deepEqual(action.arguments, { path: "config", limit: 42 });
         const { type, ...invocation } = action;
         const { file: updated, output, ...result } = await host.tool(file, invocation);
         file = updated;
@@ -276,7 +306,7 @@ async function run(host, mode, durable, change, expected) {
   if (durable) {
     assert(recovered && Number.isFinite(restoreMs));
     assert.equal(JSON.parse(state).execution, null);
-    if (mode === "script") assert.equal(JSON.parse(store).checked, expected);
+    if (mode === "script") assert.equal(JSON.parse(store).checked, scriptValue);
   }
   await host.send("");
   return { trace, file, calls, restoreMs };

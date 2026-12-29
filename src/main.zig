@@ -142,7 +142,8 @@ const Session = struct {
         const choice = try self.config.lookup(ref);
         const http = try a.create(oct.HttpProvider);
         http.* = self.adapter(choice);
-        http.credentials = try cfg.credentials(a, self.app.init.io, self.app.user, self.app.init.environ_map, choice, self.app.client);
+        const file: cfg.FileCredentials = .{ .store = .{ .io = self.app.init.io, .dir = self.app.user }, .client = self.app.client };
+        http.credentials = try choice.resolveCredentials(a, null, file, self.app.init.environ_map);
         return http.interface();
     }
 
@@ -195,7 +196,7 @@ const Session = struct {
         if (!login) {
             try cfg.updateCredentials(a, io, app.user, choice, null);
             if (choice.oauth != null) return cli.write(io, "Local OAuth credentials removed.\n");
-            const inherited = !choice.anonymous and choice.env_key != null and app.init.environ_map.get(choice.env_key.?) != null;
+            const inherited = if (choice.environmentKey()) |key| app.init.environ_map.get(key) != null else false;
             return cli.write(io, if (inherited) "Local key removed. Environment credentials remain available.\n" else "Local key removed.\n");
         }
         if (choice.oauth != null) return oauth_login.run(a, app.client, app.user, app.editor.?, choice.target());

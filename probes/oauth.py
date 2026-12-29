@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import select
 import ssl
@@ -69,6 +70,21 @@ class Issuer(BaseHTTPRequestHandler):
     def do_POST(self):
         server = self.server
         body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path in ("/v1/responses", "/v1/messages"):
+            server.requests.append((self.path, self.headers.get("Authorization"), self.headers.get("x-api-key"),
+                                    self.headers.get("anthropic-version")))
+            if b"probe-" in body:
+                return self.send_error(400)
+            if server.mode == "denied":
+                return self.reply(401, {"error": {"message": "probe-runtime", "code": "probe-private-error"}})
+            if server.mode == "restore" and len(server.requests) == 1:
+                return self.reply(503, {"error": {"message": "probe-vault-first"}})
+            if self.path == "/v1/messages":
+                return self.reply(200, dict(role="assistant", stop_reason="end_turn",
+                                            content=[dict(type="text", text="ok")],
+                                            usage=dict(input_tokens=2, output_tokens=1)))
+            message = dict(type="message", role="assistant", content=[dict(type="output_text", text="ok")])
+            return self.reply(200, dict(status="completed", output=[message]))
         if self.path == "/mcp":
             if "Authorization" in self.headers or json.loads(body)["method"] != "server/discover":
                 return self.send_error(400)
@@ -103,7 +119,7 @@ def exercise(root, server, binary):
         return [binary, str(server.server_port), kind, op]
 
     def run(kind, op):
-        result = subprocess.run(command(kind, op), cwd=root, capture_output=True, timeout=20)
+        result = subprocess.run(command(kind, op), cwd=root, env={**os.environ, "HOME": str(root)}, capture_output=True, timeout=20)
         assert result.returncode == 0, (kind, op, result.stderr[:300])
         assert result.stdout in (b"", b"ready\n") and not result.stderr
 
@@ -172,6 +188,36 @@ def exercise(root, server, binary):
         run(kind, "logout")
         assert json.loads((store / "auth.json").read_text())["other"]["apiKey"] == "unrelated"
         print(kind, "PASS: discovery, PKCE, transient failure, one rotation, logout, invalid grant and independent records")
+
+    # The SDK fixture has no native credential directory. Deliberately make
+    # the default CLI file unusable and verify that it remains untouched.
+    threads = root / "threads"
+    threads.mkdir()
+    settings = root / ".octoii"
+    settings.mkdir(mode=0o700)
+    sentinel = settings / "auth.json"
+    sentinel.write_text("not JSON")
+    sentinel.chmod(0o600)
+    before = sentinel.stat()
+    server.requests = []
+    for mode in ("prepare", "drift", "restore", "stale", "denied", "anonymous", "messages"):
+        server.mode = mode
+        run("sdk", mode)
+        if mode in ("prepare", "drift"):
+            assert not server.requests
+    assert server.requests == [
+        ("/v1/responses", "Bearer probe-vault-first", None, None),
+        ("/v1/responses", "Bearer probe-vault-next", None, None),
+        ("/v1/responses", "Bearer probe-runtime", None, None),
+        ("/v1/responses", None, None, None),
+        ("/v1/messages", None, "probe-vault-first", "2023-06-01"),
+    ]
+    assert list(settings.iterdir()) == [sentinel]
+    assert sentinel.stat().st_ino == before.st_ino and sentinel.read_text() == "not JSON"
+    for path in threads.rglob("*"):
+        if path.is_file():
+            assert b"probe-" not in path.read_bytes(), path
+    print("SDK PASS: custom store, restore, endpoint changes, retry, 401, anonymous and Messages")
 
 
 if __name__ == "__main__":

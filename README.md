@@ -205,6 +205,19 @@ The host can implement [Provider.generate](src/model/provider.zig) directly or u
 3. Treat timer effects as absolute Unix millisecond deadlines. Send wake with the matching ticket at or after the deadline. The default policy retries transient failures up to five times with delays of 2, 4, 8, 16 and 32 seconds. Server minimum waits above 60 seconds stop the attempt. Restarting during backoff preserves the deadline, cutoff, attempt and options.
 4. Set image_input and provide an ImageResolver for multimodal input. The adapter checks the digest, MIME type and dimensions before encoding. Chat Completions tool results currently require text. Unsupported projections fail before the HTTP request.
 
+### Host credential sources
+
+With the native SDK, resolve credentials in the model resolver for every attempt, including retries and recovery. Use the [parsed provider choice](src/host/config.zig) and the same endpoint that produced the request fingerprint.
+
+```zig
+const choice = try config.lookup(ref);
+adapter.credentials = try choice.resolveCredentials(arena, runtime, &vault, env);
+```
+
+Pass `null` for an unused source. The order is an explicit `?oct.Credentials`, the host store and the preset environment key. The store implements `pub fn lookup(self: *Vault, arena: std.mem.Allocator, choice: oct.native_config.Choice) !?oct.Credentials`. Keep returned bytes alive through the attempt. For OAuth, the host store owns grant binding and renewal. The CLI explicitly passes `oct.native_config.FileCredentials`. Supplying your own store requires no access to the CLI files. See the [working host](probes/credentials.zig).
+
+Only a missing value permits another lookup. A read error, empty key, wrong endpoint or rejected request ends the attempt without switching credentials. Only exact preset endpoints can inherit an environment key. OAuth never falls back to a preset key. With `auth: "none"` the resolver skips all sources and returns null.
+
 The [protocol tests](src/model/tests.zig) cover fragmented SSE, final snapshots, tool pairing, image validation and incomplete streams. Model usage separates ordinary input from cache reads and writes. Reported and estimated dollar totals remain separate. The adapter uses the previous compatible model measurement plus estimated new text and image tiles. It estimates the complete projection when the baseline changes or measurements are missing. `ContextBudget` calculates reserve thresholds and protocol output limits.
 
 For live replies, `NativeDriver` forwards normalized fragments to the foreground Thread over a bounded queue. A registered provider can call `observer.emit` with `ModelFragment` values when a fragment handler is installed, or use `observer.text` for a single plain text item. Use one delivery mode per attempt and return the final response from `generate`. The driver checks the streamed prefix against that response. A `message_update` is provisional. The CLI exposes visible text and refusal updates as JSONL progress with `-p --json`. Only the final result signals success.

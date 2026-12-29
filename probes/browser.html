@@ -107,7 +107,7 @@ async function run() {
       peak = Math.max(peak, host.memoryBytes);
       if (line.includes('"type":"restore"')) restores++;
     }
-    check(!host && attachment && restores === 8, "Incomplete browser coverage");
+    check(!host && attachment && restores === 12, "Incomplete browser coverage");
     result.textContent = "Browser reactor OK " + frames.length + " frames, " +
       instances + " instances, " + restores + " restores, " + peak + " peak linear bytes";
   } finally {

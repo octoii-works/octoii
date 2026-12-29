@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - name: Compare native Zig, independent C and WASI hosts
@@ -47,7 +47,7 @@ jobs:
       - name: Compare browser WebAssembly with the native C host
         if: runner.os == 'Linux'
         run: python3 probes/browser.py
-      - name: Exercise concurrent OAuth clients against a local HTTPS issuer
+      - name: Verify OAuth rotation and SDK credential sources over loopback HTTPS
         run: |
           zig build oauth-bin
           python3 probes/oauth.py

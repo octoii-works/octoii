@@ -63,9 +63,33 @@ pub const Choice = struct {
     provider: model.ProviderDefinition,
     def: model.ModelDefinition,
     streaming: bool,
-    env_key: ?Text,
     anonymous: bool,
     oauth: ?OAuth.Config = null,
+
+    pub fn environmentKey(self: Choice) ?Text {
+        if (self.anonymous or self.oauth != null) return null;
+        for (model.presets) |preset| {
+            if (eql(u8, self.provider.id, preset.id) and eql(u8, self.provider.base_url, preset.base_url)) return preset.api_key_env;
+        }
+        return null;
+    }
+
+    /// Resolve on each attempt. A host store implements lookup(arena, choice)
+    /// returning !?Credentials. Only null permits the next source. Pass null
+    /// for any unused source. Returned bytes live through the current attempt.
+    pub fn resolveCredentials(self: Choice, a: A, runtime: ?http.Credentials, store: anytype, env: ?*const std.process.Environ.Map) !?http.Credentials {
+        if (self.anonymous) return null;
+        const base = self.provider.base_url;
+        var found = runtime;
+        if (@TypeOf(store) != @TypeOf(null) and found == null) found = try store.lookup(a, self);
+        const selected = found orelse blk: {
+            const key = self.environmentKey() orelse return error.MissingCredentials;
+            const map = env orelse return error.MissingCredentials;
+            break :blk http.Credentials{ .base_url = base, .api_key = map.get(key) orelse return error.MissingCredentials };
+        };
+        try selected.validate(base);
+        return selected;
+    }
 
     pub fn target(self: Choice) OAuth.Target {
         return .{ .id = self.provider.id, .base = self.provider.base_url, .config = self.oauth.? };
@@ -217,7 +241,7 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
                 } else try defs.append(a, .{ .id = primary.?.id, .context_window = w, .image_input = spec.imageInput });
             }
             const provider: model.ProviderDefinition = .{ .id = id, .base_url = base, .protocol = protocol, .models = defs.items };
-            for (defs.items) |def| try choices.append(a, .{ .ref = .{ .provider = id, .id = def.id }, .def = def, .provider = provider, .streaming = spec.stream, .oauth = spec.oauth, .anonymous = spec.auth == .none or (spec.auth == null and preset == null and eql(u8, uri.scheme, "http")), .env_key = if (spec.oauth == null and preset != null and eql(u8, base, preset.?.base_url)) preset.?.api_key_env else null });
+            for (defs.items) |def| try choices.append(a, .{ .ref = .{ .provider = id, .id = def.id }, .def = def, .provider = provider, .streaming = spec.stream, .oauth = spec.oauth, .anonymous = spec.auth == .none or (spec.auth == null and preset == null and eql(u8, uri.scheme, "http")) });
         }
     }
     path.* = "";
@@ -238,18 +262,20 @@ pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {
     return buf;
 }
 
-pub fn credentials(a: A, io: std.Io, dir: std.Io.Dir, env: *const std.process.Environ.Map, choice: Choice, client: *std.http.Client) !?http.Credentials {
-    if (choice.anonymous) return null;
-    const store: Store = .{ .dir = dir, .io = io };
-    const base = choice.provider.base_url;
-    const token = if (choice.oauth != null)
-        try store.access(a, choice.target(), client)
-    else
-        try store.apiKey(a, choice.provider.id, base) orelse env.get(choice.env_key orelse return error.MissingCredentials) orelse return error.MissingCredentials;
-    const value: http.Credentials = .{ .base_url = base, .api_key = token, .bearer = choice.oauth != null };
-    try value.validate(base);
-    return value;
-}
+/// The native CLI opts into the file store. Embedded hosts can omit it.
+pub const FileCredentials = struct {
+    store: Store,
+    client: *std.http.Client,
+
+    pub fn lookup(self: FileCredentials, a: A, choice: Choice) !?http.Credentials {
+        const base = choice.provider.base_url;
+        const token = if (choice.oauth != null)
+            try self.store.access(a, choice.target(), self.client)
+        else
+            try self.store.apiKey(a, choice.provider.id, base) orelse return null;
+        return .{ .base_url = base, .api_key = token, .bearer = choice.oauth != null };
+    }
+};
 
 test "configuration scopes provider defaults, preserves user exclusions and rejects endpoint overrides" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -295,7 +321,7 @@ test "only trusted provider configuration can opt into public client login" {
         \\{"model":"openrouter/demo","providers":{"openrouter":{"contextWindow":8192,"auth":"oauth","oauth":{"issuer":"https://id.test","clientId":"app"}}}}
     ;
     const choice = try (try parse(a, bytes, "{}")).select(null);
-    try std.testing.expect(choice.env_key == null and choice.oauth != null and !choice.anonymous);
+    try std.testing.expect(choice.environmentKey() == null and choice.oauth != null and !choice.anonymous);
     try std.testing.expectError(error.UntrustedProvider, parse(a, "{}", bytes));
     try std.testing.expectError(error.InvalidOAuthConfig, parse(a,
         \\{"providers":{"anthropic":{"oauth":{"issuer":"https://id.test","clientId":"app"}}}}
@@ -320,4 +346,86 @@ test "background OAuth refresh is opt-in at user scope only" {
     try std.testing.expect((try parse(a, enabled, "{}")).oauth_background_refresh);
     try std.testing.expectError(error.UserOnlySetting, parse(a, "{}", enabled));
     try std.testing.expectError(error.UserOnlySetting, parse(a, enabled, disabled));
+}
+
+test "only absent credentials fall through and only exact presets inherit an environment key" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Vault = struct {
+        value: ?http.Credentials = null,
+        unavailable: bool = false,
+        reads: usize = 0,
+
+        pub fn lookup(self: *@This(), _: A, _: Choice) !?http.Credentials {
+            self.reads += 1;
+            if (self.unavailable) return error.StoreUnavailable;
+            return self.value;
+        }
+    };
+    var env = std.process.Environ.Map.init(a);
+    const choice = try (try parse(a,
+        \\{"model":"openai/demo","providers":{"openai":{"contextWindow":32768}}}
+    , "{}")).select(null);
+    const base = choice.provider.base_url;
+    const runtime: http.Credentials = .{ .base_url = base, .api_key = "runtime" };
+    var vault: Vault = .{ .value = .{ .base_url = base, .api_key = "vault" } };
+    try env.put("OPENAI_API_KEY", "environment");
+    try t.expectEqualStrings("runtime", (try choice.resolveCredentials(a, runtime, &vault, &env)).?.api_key);
+    var invalid = runtime;
+    invalid.api_key = "";
+    try t.expectError(error.InvalidCredentials, choice.resolveCredentials(a, invalid, &vault, &env));
+    invalid.base_url = "https://different.test";
+    try t.expectError(error.EndpointMismatch, choice.resolveCredentials(a, invalid, &vault, &env));
+    try t.expectEqual(0, vault.reads);
+    try t.expectEqualStrings("vault", (try choice.resolveCredentials(a, null, &vault, &env)).?.api_key);
+    vault.value.?.api_key = "bad key";
+    try t.expectError(error.InvalidCredentials, choice.resolveCredentials(a, null, &vault, &env));
+    vault.value = invalid;
+    try t.expectError(error.EndpointMismatch, choice.resolveCredentials(a, null, &vault, &env));
+    vault.unavailable = true;
+    try t.expectError(error.StoreUnavailable, choice.resolveCredentials(a, null, &vault, &env));
+    const anonymous = try (try parse(a,
+        \\{"model":"openai/demo","providers":{"openai":{"auth":"none","contextWindow":32768}}}
+    , "{}")).select(null);
+    const count = vault.reads;
+    try t.expect(try anonymous.resolveCredentials(a, invalid, &vault, &env) == null);
+    try t.expectEqual(count, vault.reads);
+    vault = .{};
+    try t.expectEqualStrings("environment", (try choice.resolveCredentials(a, null, &vault, &env)).?.api_key);
+    try t.expectError(error.MissingCredentials, choice.resolveCredentials(a, null, null, null));
+    var changed = choice;
+    changed.provider.base_url = "https://different.test";
+    try t.expectError(error.MissingCredentials, changed.resolveCredentials(a, null, null, &env));
+    try env.put("OPENAI_API_KEY", "");
+    try t.expectError(error.InvalidCredentials, choice.resolveCredentials(a, null, null, &env));
+}
+
+test "the native file store takes precedence until logout and never masks a bad binding" {
+    if (@import("builtin").os.tag == .wasi or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var client: std.http.Client = .{ .allocator = t.allocator, .io = t.io };
+    defer client.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const choice = try (try parse(a,
+        \\{"model":"anthropic/demo","providers":{"anthropic":{"contextWindow":32768}}}
+    , "{}")).select(null);
+    var env = std.process.Environ.Map.init(a);
+    try env.put("ANTHROPIC_API_KEY", "environment");
+    const file: FileCredentials = .{ .store = .{ .io = t.io, .dir = tmp.dir }, .client = &client };
+    try updateCredentials(a, t.io, tmp.dir, choice, "stored");
+    try t.expectEqualStrings("stored", (try choice.resolveCredentials(a, null, file, &env)).?.api_key);
+    try file.store.saveKey(a, "anthropic", "https://other.invalid", "wrong-target");
+    try t.expectError(error.EndpointMismatch, choice.resolveCredentials(a, null, file, &env));
+    try updateCredentials(a, t.io, tmp.dir, choice, null);
+    try t.expectEqualStrings("environment", (try choice.resolveCredentials(a, null, file, &env)).?.api_key);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "auth.json", .data = "[]" });
+    try t.expectError(error.ExpectedObject, choice.resolveCredentials(a, null, file, &env));
+    const injected: http.Credentials = .{ .base_url = choice.provider.base_url, .api_key = "injected" };
+    try t.expectEqualStrings("injected", (try choice.resolveCredentials(a, injected, file, &env)).?.api_key);
 }
