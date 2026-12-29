@@ -1162,9 +1162,11 @@ test "withdrawal during a child hook rejects the promise without dispatch" {
     try t.expectEqualStrings("unavailable", out[out.len - 1].effect.model.items[2].tool_result.content[0].text.text);
 }
 
-test "restart uses frozen search results and refuses a changed pending contract" {
+test "restart uses frozen search results and refuses a changed pending contract or source" {
     const t = std.testing;
-    for ([_]bool{ false, true }) |changed| {
+    const Change = enum { none, policy, source };
+    for (std.meta.tags(Change)) |change| {
+        const changed = change != .none;
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const a = arena.allocator();
@@ -1186,7 +1188,11 @@ test "restart uses frozen search results and refuses a changed pending contract"
         var extra = api;
         extra.name = "extra.lookup";
         var current = api;
-        if (changed) current.replay = .unsafe;
+        switch (change) {
+            .none => {},
+            .policy => current.replay = .unsafe,
+            .source => current.source = "different-host",
+        }
         opts.external_tools = &.{ current, extra };
         var restored = try octoii.Thread.init(t.allocator, opts);
         defer restored.deinit();

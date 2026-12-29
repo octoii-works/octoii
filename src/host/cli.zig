@@ -8,7 +8,7 @@ const eq = std.mem.eql;
 pub const help =
     \\Octoii — coding agent
     \\
-    \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [prompt]
+    \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [prompt]
     \\       octoii --help | --version
     \\
     \\  -p           Run one task and print the final answer. Accepts piped input.
@@ -17,6 +17,7 @@ pub const help =
     \\  -c           Continue the latest thread in this working directory.
     \\  -r [ID]      Resume an exact thread or select one interactively.
     \\  --shell      Allow shell commands with your environment and permissions.
+    \\  --project-mcp  Use the current project's trusted .octoii/mcp.json for this run.
     \\  --verbose    Expand tool details on stderr. Toggle with Ctrl+O in the terminal.
     \\
     \\File tools can read and modify files with your user permissions.
@@ -29,6 +30,7 @@ pub const Options = struct {
     json: bool = false,
     verbose: bool = false,
     shell: bool = false,
+    project_mcp: bool = false,
     latest: bool = false,
     pick: bool = false,
     id: ?oct.ThreadId = null,
@@ -44,7 +46,7 @@ pub fn parse(args: []const Text) !Options {
         if (literal or !std.mem.startsWith(u8, arg, "-")) {
             if (opts.task != null) return error.MultiplePrompts;
             opts.task = arg;
-        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
+        } else if (eq(u8, arg, "--")) literal = true else if (eq(u8, arg, "-p")) opts.print = true else if (eq(u8, arg, "--json")) opts.json = true else if (eq(u8, arg, "--verbose")) opts.verbose = true else if (eq(u8, arg, "--project-mcp")) opts.project_mcp = true else if (eq(u8, arg, "--shell")) opts.shell = true else if (eq(u8, arg, "-c")) opts.latest = true else if (eq(u8, arg, "-r")) {
             if (opts.pick or opts.id != null) return error.ConflictingResume;
             if (i + 1 < args.len and !std.mem.startsWith(u8, args[i + 1], "-")) {
                 i += 1;
@@ -198,6 +200,9 @@ pub const Reporter = struct {
             error.MissingTask => "Supply a task or pipe input to octoii -p.",
             error.NoThreads => "No saved threads in this working directory.",
             error.ThreadNotFound => "No matching thread in this working directory.",
+            error.ProjectMcpChanged => "Project MCP configuration changed. Review .octoii/mcp.json and restart with --project-mcp to load it.",
+            error.ProjectMcpOAuth => "Configure OAuth servers in ~/.octoii/mcp.json only.",
+            error.InvalidMcpConfig => "Check mcp.json server names, transports and the 16-server limit.",
             error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
             error.TurnFailed => "The model did not complete this turn.",
             error.InsecureAuthFile => "Restrict the credential file to its owner.",
@@ -217,6 +222,9 @@ pub const Reporter = struct {
 
 test "argument conflicts, literal prompts and scoped overrides" {
     const t = std.testing;
+    try t.expect(!(try parse(&.{})).project_mcp);
+    try t.expect((try parse(&.{ "--project-mcp", "-p", "task" })).project_mcp);
+    try t.expect(!(try parse(&.{ "--", "--project-mcp" })).project_mcp);
     try t.expectError(error.ConflictingResume, parse(&.{ "-r", "-c" }));
     try t.expectError(error.MissingThreadId, parse(&.{ "-r", "-p" }));
     try t.expectError(error.JsonRequiresPrint, parse(&.{"--json"}));

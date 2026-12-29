@@ -13,6 +13,8 @@ pub const ToolDefinition = struct {
     output_schema: ?Json = null,
     execution_mode: ExecutionMode = .sequential,
     replay: Replay = .unsafe,
+    /// Opaque host identity for external dispatch. Excluded from discovery.
+    source: ?[]const u8 = null,
 };
 
 const std = @import("std");

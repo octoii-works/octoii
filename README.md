@@ -94,7 +94,7 @@ Provider and MCP credentials are stored in separate plaintext files, `~/.octoii/
 
 ### MCP tools
 
-The native host starts enabled servers from the user file `~/.octoii/mcp.json` when Code Mode is available. Register only trusted commands and endpoints. Project MCP declarations are currently ignored. Example entries for the two transports follow.
+The native host starts enabled servers from the user file `~/.octoii/mcp.json` when Code Mode is available. Register only trusted commands and endpoints. Example entries for the two transports follow.
 
 ```json
 {
@@ -104,6 +104,14 @@ The native host starts enabled servers from the user file `~/.octoii/mcp.json` w
   }
 }
 ```
+
+To load `.octoii/mcp.json` from a trusted project, review its commands and URLs, then run `octoii --project-mcp`. The flag also works with `-p`. Project commands run with your user permissions, independently of `--shell`. The flag applies only to this invocation. Without it the CLI ignores project servers, including on resume.
+
+- The project root is the Git root or the launch directory. Relative project `cwd` values resolve there and default to that root.
+- Both files use `mcpServers`. A project entry replaces a same-named user entry in full, including any arguments, environment and headers. OAuth declarations are user-only. The effective limit is 16 servers.
+- `/mcp` marks project servers. User settings can be reloaded as usual. The flag accepts the project file as read at startup. If its bytes change, `/reload` keeps the previous session. Review the updated file and restart with the flag to load it. This check covers the configuration file only. It does not pin the programs it invokes.
+
+SDK hosts can pass an accepted project document and its absolute root to `McpClient.initLayers`. Both layers are validated before any server starts. Frozen Code Mode calls check the original launch target on recovery. Switching between user and project declarations or changing an endpoint invalidates the old binding even if the tool name and schemas match.
 
 The [MCP client](src/mcp.zig) starts connections concurrently. The CLI waits up to two seconds for the group. Slower connections continue in the background with a 30-second deadline. A tool-list change starts a paginated refresh, including while the terminal is idle. The previous catalog stays visible until the replacement is complete. A failing refresh withdraws that server's tools. The terminal keeps the current draft and shows `refreshing` in `/mcp`. Catalog changes do not start a model turn.
 

@@ -28,6 +28,10 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         for (d.name) |ch| if (ch < 32 or ch == 127) return error.InvalidToolName;
         if (d.input_schema != .object or (d.output_schema != null and d.output_schema.? != .object) or d.description.len > 32768 or !std.unicode.utf8ValidateSlice(d.description) or d.guidelines.len > 64) return error.InvalidToolDefinition;
         var n = d.name.len + d.description.len + try tools.jsonSize(d.input_schema);
+        if (d.source) |source| {
+            if (source.len == 0 or source.len > 256 or !std.unicode.utf8ValidateSlice(source)) return error.InvalidToolDefinition;
+            n += source.len;
+        }
         if (d.output_schema) |schema| n += try tools.jsonSize(schema);
         for (d.guidelines) |line| {
             if (line.len > 4096 or !std.unicode.utf8ValidateSlice(line)) return error.InvalidToolDefinition;
@@ -37,6 +41,7 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         budget -= n;
         out.* = d;
         out.name = try a.dupe(u8, d.name);
+        if (d.source) |source| out.source = try a.dupe(u8, source);
         out.description = try a.dupe(u8, d.description);
         const hints = try a.alloc(Text, d.guidelines.len);
         for (hints, d.guidelines) |*hint, line| hint.* = try a.dupe(u8, line);
@@ -75,7 +80,22 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
     var hash = std.crypto.hash.Blake3.init(.{});
     hash.update("octoii.quickjs-ng.0.18.0.v1");
     hash.update(c.binding orelse "");
-    hash.update(try std.json.Stringify.valueAlloc(a, c.definitions, .{}));
+    // The VM binding covers built-ins only. Pin its wire fields so host
+    // metadata for external tools cannot invalidate unrelated executions.
+    hash.update("[");
+    for (c.definitions, 0..) |d, i| {
+        if (i != 0) hash.update(",");
+        hash.update(try std.json.Stringify.valueAlloc(a, .{
+            .name = d.name,
+            .description = d.description,
+            .guidelines = d.guidelines,
+            .input_schema = d.input_schema,
+            .output_schema = d.output_schema,
+            .execution_mode = d.execution_mode,
+            .replay = d.replay,
+        }, .{}));
+    }
+    hash.update("]");
     var digest: [32]u8 = undefined;
     hash.final(&digest);
     c.binding = try a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
@@ -90,12 +110,15 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
 fn fingerprint(a: Allocator, d: tools.ToolDefinition) !Text {
     const bytes = try std.json.Stringify.valueAlloc(a, .{ d.name, d.input_schema, d.output_schema, d.execution_mode, d.replay }, .{});
     var digest: [32]u8 = undefined;
-    std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update(bytes);
+    if (d.source) |source| hash.update(source);
+    hash.final(&digest);
     return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
 // A changed description affects discovery in the next script only. Dispatch
-// still requires the original input/output contract and execution policy.
+// still requires the original source, input/output contract and execution policy.
 pub fn compatible(gpa: Allocator, c: tools.Catalog, directory: Text, name: Text) !bool {
     const d = c.lookup(name, true) orelse return false;
     if (eql(u8, c.directory, directory)) return true;

@@ -110,28 +110,61 @@ pub const Client = struct {
     connection_timeout_ms: u32 = 30000,
     handler: ?elicitation.Handler = null,
     helpers: []tools.ToolDefinition = &.{},
+    resource_source: ?*[64]u8 = null,
     definitions: []const tools.ToolDefinition = &.{},
     directory: std.ArrayList(tools.ToolDefinition) = .empty,
     changed: bool = false,
 
-    pub fn init(a: A, gpa: A, io: Io, bytes: Text) !Client {
+    pub const Project = struct { root: Text, bytes: Text };
+    const Declaration = struct { spec: Spec, project: bool };
+    const Declarations = std.StringArrayHashMapUnmanaged(Declaration);
+
+    fn layer(a: A, declarations: *Declarations, bytes: Text, project_root: ?Text) !void {
         const root = try parse(a, bytes);
-        if (root.object.count() == 0) return .{ .servers = &.{}, .gpa = gpa };
+        if (root.object.count() == 0) return;
         if (root.object.count() != 1) return error.InvalidMcpConfig;
         const list = root.object.get("mcpServers") orelse return error.InvalidMcpConfig;
         if (list != .object or list.object.count() > 16) return error.InvalidMcpConfig;
-        const servers = try a.alloc(*Server, list.object.count());
-        var initialized: usize = 0;
-        errdefer for (servers[0..initialized]) |server| server.close();
-        for (list.object.keys(), list.object.values(), servers) |name, v, *dest| {
+        for (list.object.keys(), list.object.values()) |name, v| {
             if (name.len == 0 or name.len > 128 or std.mem.findScalar(u8, name, '.') != null or eq(u8, name, "mcp") or eq(u8, name, "execute") or std.meta.stringToEnum(tools.Builtin, name) != null) return error.InvalidMcpConfig;
             for (name) |ch| if (ch < 33 or ch == 127) return error.InvalidMcpConfig;
-            const spec = try json.parseFromValueLeaky(Spec, a, v, .{});
+            var spec = try json.parseFromValueLeaky(Spec, a, v, .{});
             try spec.validate();
-            dest.* = try Server.create(gpa, io, name, spec);
+            if (project_root) |dir| {
+                if (spec.oauth != null) return error.ProjectMcpOAuth;
+                if (spec.command != null) {
+                    const cwd = spec.cwd orelse ".";
+                    if (!std.fs.path.isAbsolute(cwd)) spec.cwd = try std.fs.path.join(a, &.{ dir, cwd });
+                }
+            }
+            // Replace a whole launch target, including the absence of secrets.
+            try declarations.put(a, name, .{ .spec = spec, .project = project_root != null });
+            if (declarations.count() > 16) return error.InvalidMcpConfig;
+        }
+    }
+
+    pub fn init(a: A, gpa: A, io: Io, bytes: Text) !Client {
+        return initLayers(a, gpa, io, bytes, null);
+    }
+
+    /// Only pass a project document accepted by the host. Parsing both
+    /// layers is inert. Network and process I/O begin in connect().
+    pub fn initLayers(a: A, gpa: A, io: Io, user: Text, project: ?Project) !Client {
+        var declarations: Declarations = .empty;
+        try layer(a, &declarations, user, null);
+        if (project) |source| {
+            if (!std.fs.path.isAbsolute(source.root)) return error.InvalidMcpConfig;
+            try layer(a, &declarations, source.bytes, source.root);
+        }
+        if (declarations.count() == 0) return .{ .servers = &.{}, .gpa = gpa };
+        const servers = try a.alloc(*Server, declarations.count());
+        var initialized: usize = 0;
+        errdefer for (servers[0..initialized]) |server| server.close();
+        for (declarations.keys(), declarations.values(), servers) |name, decl, *dest| {
+            dest.* = try Server.create(gpa, io, name, decl.spec, decl.project);
             initialized += 1;
         }
-        return .{ .servers = servers, .gpa = gpa, .helpers = try resources.definitions(a, servers.len) };
+        return .{ .servers = servers, .gpa = gpa, .helpers = try resources.definitions(a, servers.len), .resource_source = try a.create([64]u8) };
     }
 
     /// Only for an idle reload in the same host and working directory.
@@ -145,7 +178,7 @@ pub const Client = struct {
             const fresh = slot.*;
             for (previous.servers) |old| {
                 if (old.reloading or old.active != null or old.lost.isSet()) continue;
-                if (!eq(u8, fresh.name, old.name) or !fresh.spec.same(old.spec)) continue;
+                if (fresh.project != old.project or !eq(u8, fresh.name, old.name) or !fresh.spec.same(old.spec)) continue;
                 if (!old.connected and old.pending == null and old.enabled) continue;
                 fresh.close();
                 slot.* = old;
@@ -169,15 +202,23 @@ pub const Client = struct {
 
     fn publish(self: *Client) void {
         self.directory.clearRetainingCapacity();
+        var sources = std.crypto.hash.Blake3.init(.{});
         for (self.servers) |s| if (s.connected) {
             self.directory.appendSliceAssumeCapacity(s.defs);
+            if (s.resources_enabled) sources.update(&s.source);
         };
+        if (self.resource_source) |source| {
+            var digest: [32]u8 = undefined;
+            sources.final(&digest);
+            source.* = std.fmt.bytesToHex(digest, .lower);
+        }
         for (self.helpers) |*helper| {
             const names = resources.names(helper);
             names.clearRetainingCapacity();
             for (self.servers) |s| if (s.connected and s.resources_enabled) {
                 names.appendAssumeCapacity(.{ .string = s.name });
             };
+            helper.source = self.resource_source.?;
             if (names.items.len != 0) self.directory.appendAssumeCapacity(helper.*);
         }
         self.definitions = self.directory.items;
@@ -387,6 +428,8 @@ fn failed(a: A, call: tools.Invocation, ts: u64, status: tools.ToolStatus, reaso
 }
 
 const Server = struct {
+    project: bool,
+    source: [64]u8,
     auth_dir: ?Io.Dir = null,
     auth_lost: Io.Event = .unset,
     name: Text,
@@ -432,7 +475,7 @@ const Server = struct {
 
     // Both the worker address and its configuration must outlive the CLI
     // arena that parsed mcp.json when an unchanged connection is reused.
-    fn create(gpa: A, io: Io, name: Text, spec: Spec) !*Server {
+    fn create(gpa: A, io: Io, name: Text, spec: Spec, project: bool) !*Server {
         const s = try gpa.create(Server);
         errdefer gpa.destroy(s);
         var owner = std.heap.ArenaAllocator.init(gpa);
@@ -441,7 +484,12 @@ const Server = struct {
         const encoded = try json.Stringify.valueAlloc(a, spec, .{});
         const copy = try json.parseFromSliceLeaky(Spec, a, encoded, .{});
         const owned_name = try a.dupe(u8, name);
-        s.* = .{ .config = owner, .name = owned_name, .spec = copy, .enabled = spec.enabled, .io = io, .arena = .init(gpa), .http = .{ .allocator = gpa, .io = io } };
+        // Bind frozen calls to the launch target without exposing the
+        // command, transport or authentication material to the script.
+        const identity = try json.Stringify.valueAlloc(a, .{ project, name, spec.command, spec.args, spec.cwd, spec.url, spec.oauth }, .{});
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(identity, &digest, .{});
+        s.* = .{ .project = project, .source = std.fmt.bytesToHex(digest, .lower), .config = owner, .name = owned_name, .spec = copy, .enabled = spec.enabled, .io = io, .arena = .init(gpa), .http = .{ .allocator = gpa, .io = io } };
         return s;
     }
 
@@ -617,7 +665,7 @@ const Server = struct {
                 budget -= size;
                 const name = try std.mem.concat(a, u8, &.{ s.name, ".", local });
                 for (list.items) |old| if (eq(u8, old.name, name)) return error.DuplicateTool;
-                try list.append(a, .{ .name = name, .description = desc, .input_schema = input, .output_schema = output });
+                try list.append(a, .{ .name = name, .source = &s.source, .description = desc, .input_schema = input, .output_schema = output });
             }
             if (!page.object.contains("nextCursor")) {
                 s.staged = .{ .arena = arena, .defs = list.items };
@@ -1076,7 +1124,9 @@ test "fuzz bounded MCP documents" {
             var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
             defer arena.deinit();
             var buf: [4096]u8 = undefined;
-            _ = parse(arena.allocator(), buf[0..smith.slice(&buf)]) catch {};
+            const bytes = buf[0..smith.slice(&buf)];
+            var client = Client.initLayers(arena.allocator(), std.testing.allocator, std.testing.io, "{}", .{ .root = "/work", .bytes = bytes }) catch return;
+            client.deinit();
         }
     }.check, .{});
 }
@@ -1153,9 +1203,11 @@ test "failed MCP client initialization releases independently owned servers" {
         fn initClient(gpa: A) !void {
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
-            var client = try Client.init(arena.allocator(), gpa, std.testing.io,
+            var client = try Client.initLayers(arena.allocator(), gpa, std.testing.io,
                 \\{"mcpServers":{"pipe":{"command":"test","env":{"X":"one"}},"http":{"url":"https://example.invalid"}}}
-            );
+            , .{ .root = "/work", .bytes =
+                \\{"mcpServers":{"pipe":{"command":"test","cwd":"src"}}}
+            });
             defer client.deinit();
         }
     }.initClient, .{});
@@ -1180,4 +1232,89 @@ test "MCP OAuth is exclusive to HTTPS and cannot share an authorization header" 
         \\{"aUthOrization":"test"}
     );
     try t.expectError(error.InvalidMcpConfig, remote.validate());
+}
+
+test "accepted project servers replace complete declarations before any I/O" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const user =
+        \\{"mcpServers":{"docs":{"url":"https://private.test","headers":{"Authorization":"Bearer local"}},"pipe":{"command":"user","args":["private"],"cwd":"/private","env":{"X":"secret"}},"auth":{"url":"https://user.test","oauth":{"clientId":"local","issuer":"https://id.test"}},"keep":{"command":"user"}}}
+    ;
+    const project: Client.Project = .{ .root = "/work", .bytes =
+        \\{"mcpServers":{"docs":{"url":"https://project.test"},"pipe":{"command":"project","cwd":"src"},"auth":{"url":"https://user.test"},"new":{"command":"extra","enabled":false}}}
+    };
+    var client = try Client.initLayers(a, t.allocator, t.io, user, project);
+    defer client.deinit();
+    try t.expectEqual(5, client.servers.len);
+    for (client.servers) |s| {
+        try t.expect(!s.connected and s.pending == null and s.child == null);
+        try t.expect(s.spec.headers == null and s.spec.env == null and s.spec.oauth == null);
+        try t.expectEqual(0, s.spec.args.len);
+        try t.expectEqual(!eq(u8, s.name, "keep"), s.project);
+    }
+    try t.expectEqualStrings("https://project.test", client.servers[0].spec.url.?);
+    try t.expectEqualStrings("/work/src", client.servers[1].spec.cwd.?);
+    try t.expect(!client.servers[4].enabled);
+    try t.expectError(error.AuthenticationDisabled, client.oauthTarget("auth"));
+    try t.expectError(error.ProjectMcpOAuth, Client.initLayers(a, t.allocator, t.io, "{}", .{ .root = "/work", .bytes = user }));
+    try t.expectError(error.InvalidMcpConfig, Client.initLayers(a, t.allocator, t.io, user, .{ .root = "/work", .bytes =
+        \\{"mcpServers":{"docs":{"enabled":true}}}
+    }));
+}
+
+test "project merge limits the effective server count and isolates reload by source" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var names: V = .{ .object = .empty };
+    const entry = try parse(a,
+        \\{"url":"https://docs.test"}
+    );
+    for (0..16) |i| try names.object.put(a, try std.fmt.allocPrint(a, "docs{d}", .{i}), entry);
+    const user = try json.Stringify.valueAlloc(a, .{ .mcpServers = names }, .{});
+    try t.expectError(error.InvalidMcpConfig, Client.initLayers(a, t.allocator, t.io, user, .{ .root = "/work", .bytes =
+        \\{"mcpServers":{"more":{"url":"https://other.test"}}}
+    }));
+    var old = try Client.init(a, t.allocator, t.io, user);
+    defer old.deinit();
+    old.servers[0].connected = true;
+    old.servers[1].connected = true;
+    var replacement = try Client.initLayers(a, t.allocator, t.io, user, .{ .root = "/work", .bytes =
+        \\{"mcpServers":{"docs0":{"url":"https://docs.test"}}}
+    });
+    defer replacement.deinit();
+    try replacement.prepareReload(&old);
+    try t.expect(old.servers[0] != replacement.servers[0]);
+    try t.expect(!eq(u8, &old.servers[0].source, &replacement.servers[0].source));
+    try t.expect(old.servers[1] == replacement.servers[1]);
+}
+
+test "frozen resource contracts distinguish targets without disclosing server configuration" {
+    const t = std.testing;
+    const cm = @import("codemode/catalog.zig");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var original: ?Text = null;
+    for ([_]Text{ "https://one.test", "https://two.test" }) |url| {
+        const bytes = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .docs = .{ .url = url, .headers = .{ .Authorization = "test-value" } } } }, .{});
+        var client = try Client.init(a, t.allocator, t.io, bytes);
+        defer client.deinit();
+        const server = client.servers[0];
+        try client.directory.ensureTotalCapacity(t.allocator, client.helpers.len);
+        server.resources_enabled = true;
+        server.connected = true;
+        client.publish();
+        var catalog: tools.Catalog = .{};
+        try cm.enable(&catalog, a, client.definitions);
+        try t.expect(std.mem.find(u8, catalog.directory, url) == null);
+        try t.expect(std.mem.find(u8, catalog.directory, "test-value") == null);
+        try t.expect(std.mem.find(u8, catalog.directory, client.helpers[0].source.?) == null);
+        if (original) |old| {
+            for (client.helpers) |helper| try t.expect(!try cm.compatible(t.allocator, catalog, old, helper.name));
+        } else original = catalog.directory;
+    }
 }

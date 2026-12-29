@@ -76,6 +76,20 @@ const App = struct {
     reporter: *cli.Reporter,
     options: cli.Options,
     editor: ?*terminal.Editor,
+    project_digest: ?[32]u8 = null,
+
+    // The CLI flag accepts only the document present at startup. A tool
+    // editing it cannot implicitly launch new commands on reload or resume.
+    fn projectMcp(self: *App, a: A, dir: Dir) !?oct.McpClient.Project {
+        if (!self.options.project_mcp or eq(u8, self.root, self.home)) return null;
+        const bytes = try cfg.readOptional(a, self.init.io, dir, ".octoii/mcp.json");
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        if (self.project_digest) |accepted| {
+            if (!eq(u8, &accepted, &digest)) return error.ProjectMcpChanged;
+        } else self.project_digest = digest;
+        return .{ .root = self.root, .bytes = bytes };
+    }
 };
 
 const Session = struct {
@@ -217,6 +231,7 @@ const Session = struct {
         const project = try Dir.openDirAbsolute(io, app.root, .{});
         defer project.close(io);
         const config = try cfg.parse(a, try cfg.readOptional(a, io, app.user, "config.json"), if (eq(u8, app.root, app.home)) "{}" else try cfg.readOptional(a, io, project, ".octoii/config.json"));
+        const project_mcp = try app.projectMcp(a, project);
         self.config = config;
         if (resuming and existing == null) {
             const dir = app.threads.openDir(io, &id.hex(), .{ .follow_symlinks = false }) catch |err| switch (err) {
@@ -274,7 +289,10 @@ const Session = struct {
             env.shell = self.shell.interface();
         }
         const use_mcp = choice.def.tools and config.enabled("execute");
-        self.mcp = try oct.McpClient.init(a, gpa, io, if (use_mcp) try cfg.readOptional(a, io, app.user, "mcp.json") else "{}");
+        self.mcp = if (use_mcp)
+            try oct.McpClient.initLayers(a, gpa, io, try cfg.readOptional(a, io, app.user, "mcp.json"), project_mcp)
+        else
+            try oct.McpClient.init(a, gpa, io, "{}");
         errdefer self.mcp.deinit();
         self.mcp.auth_dir = app.user;
         if (app.editor) |editor| {
@@ -531,16 +549,17 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 continue;
             }
             try Session.idle(session);
-            if (session.mcp.servers.len == 0) try cli.write(io, "No user MCP servers configured.\n");
+            if (session.mcp.servers.len == 0) try cli.write(io, "No MCP servers configured.\n");
             for (session.mcp.servers) |s| {
                 const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.needsAuth()) "needs_auth" else if (s.failure != null) "failed" else "disconnected";
                 const renewal = if (s.enabled and s.connected) session.refresh.status(s.name, true) else .idle;
-                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}{s}\n", .{
+                try cli.write(io, try std.fmt.allocPrint(temp, "{s}  {s}  {d} tools{s}{s}{s}{s}{s}\n", .{
                     try cli.safe(temp, s.name),
                     status,
                     if (s.connected) s.defs.len else 0,
                     if (s.connected and s.resources_enabled) "  resources" else "",
                     if (s.connected and s.pending != null) "  refreshing" else "",
+                    if (s.project) "  project" else "",
                     refreshLabel(renewal),
                     if (s.failure) |err| try std.fmt.allocPrint(temp, "  {s}", .{@errorName(err)}) else "",
                 }));

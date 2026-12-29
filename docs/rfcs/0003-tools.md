@@ -114,13 +114,16 @@ pub const ToolDefinition = struct {
     output_schema: ?JsonSchema = null,
     execution_mode: ExecutionMode = .sequential,
     replay: Replay = .unsafe,
+    source: ?[]const u8 = null,
 };
 
 pub const ExecutionMode = enum { sequential, parallel };
 pub const Replay = enum { safe, unsafe };
 ```
 
-JSON 字段为 name、description、guidelines、inputSchema、outputSchema、executionMode 和 replay。Zig 的 execution_mode 对应 JSON 的 executionMode。未指定调度模式时串行执行，重放策略默认为 unsafe。
+JSON 字段为 name、description、guidelines、inputSchema、outputSchema、executionMode、replay 和可选的 source。Zig 的 execution_mode 对应 JSON 的 executionMode。未指定调度模式时串行执行，重放策略默认为 unsafe。
+
+外部工具可由宿主提供不含凭据的 source，标识调用目标。内核仅将其纳入脚本的契约校验，不将其展示在提示词、search() 或模型请求中。原生 MCP 适配器使用声明层级、服务名、启动命令及参数、工作目录、端点和 OAuth 配置计算来源。资源工具按可路由服务集合共同核对。环境变量、请求头、令牌和可执行文件内容不参与计算，宿主仍负责确认实现语义与账号连续性。
 
 description 说明工具用途和调用契约。可选 guidelines 只写影响选择或组合工具的简短建议，示例见下方工具文案。无需重复参数说明或增加 promptSnippet。guidelines 不作为额外字段发送给 Provider。
 

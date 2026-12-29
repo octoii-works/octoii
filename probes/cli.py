@@ -101,6 +101,11 @@ def mcp_reply(request, transport="stdio"):
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
+    if "--project-test" in sys.argv:
+        assert os.environ.get("OCTOII_SOURCE") == "project"
+        assert "OCTOII_USER_ONLY" not in os.environ
+        with Path("project-launches").open("a") as log:
+            print(os.getpid(), file=log)
     if "--track" in sys.argv:
         with Path("launches").open("a") as log:
             print(os.getpid(), file=log)
@@ -502,6 +507,84 @@ def idle_notifications():
         os.close(master)
 
 
+def project_mcp():
+    project = workspace / ".octoii"
+    project.mkdir(exist_ok=True)
+    (workspace / ".git").mkdir(exist_ok=True)
+    subdir = workspace / "mcp-nested"
+    subdir.mkdir()
+    local = project / "mcp.json"
+    user = settings / "mcp.json"
+    script = str(Path(__file__).resolve())
+    user_config = {"mcpServers": {"docs": {"command": sys.executable, "enabled": False,
+                                            "env": {"OCTOII_USER_ONLY": "user-only-mcp-value"}}}}
+    user.write_text(json.dumps(user_config))
+    config = {"mcpServers": {"docs": {"command": sys.executable,
+                                      "args": [script, "--mcp", "--project-test"],
+                                      "env": {"OCTOII_SOURCE": "project"}}}}
+    config["mcpServers"]["web"] = {"url": f"http://127.0.0.1:{server.server_port}/mcp"}
+    local.write_text(json.dumps(config))
+    before = len(capabilities)
+    launches = workspace / "project-launches"
+    answers.append("ignored")
+    assert run("-p", "ignore project") == "ignored\n"
+    assert not launches.exists() and len(capabilities) == before
+    assert "- docs" not in requests[-1]["instructions"]
+    answers.extend([call("execute", code="return [await tools.docs['issue.get']({id:17}),"
+                                         "await tools.web['issue.get']({id:17})]"), "project"])
+    assert run("--project-mcp", "-p", "project") == "project\n"
+    assert len(capabilities) == before + 1
+    assert json.loads(requests[-1]["input"][-1]["output"]) == [{"id": 17}, {"id": 17}]
+    assert len(launches.read_text().splitlines()) == 1
+    assert "user-only-mcp-value" not in str(requests[-1])
+
+    master, slave = pty.openpty()
+    process = subprocess.Popen([binary, "--project-mcp"], env=env, cwd=subdir,
+                               stdin=slave, stdout=slave, stderr=slave)
+
+    def prompt(line=None):
+        if line:
+            os.write(master, line + b"\n")
+        reply = b""
+        while not reply.endswith(b"> "):
+            assert select.select([master], [], [], 8)[0], (reply, process.poll())
+            reply += os.read(master, 32768)
+        return reply
+
+    try:
+        assert b"Octoii" in prompt()
+        status = prompt(b"/mcp")
+        assert b"docs  connected" in status and b"web  connected" in status, status
+        assert status.count(b"  project") == 2, status
+        startup = launches.read_text()
+        assert len(startup.splitlines()) == 2
+        user_config["mcpServers"]["extra"] = {"command": "ignored", "enabled": False}
+        user.write_text(json.dumps(user_config))
+        assert b"Thread " in prompt(b"/reload")
+        assert b"extra  disabled" in prompt(b"/mcp")
+        assert launches.read_text() == startup
+        config["mcpServers"]["docs"]["cwd"] = "mcp-nested"
+        local.write_text(json.dumps(config))
+        for command in (b"/reload", b"/new"):
+            assert b"ProjectMcpChanged" in prompt(command)
+            assert b"docs  connected" in prompt(b"/mcp")
+        assert launches.read_text() == startup
+        assert not (subdir / "project-launches").exists()
+        os.write(master, b"/exit\n")
+        assert process.wait(timeout=5) == 0
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        os.close(master)
+        os.close(slave)
+    local.write_text('{"mcpServers":{"docs":{"enabled":true}}}')
+    assert run("--project-mcp", "-p", "--json", "invalid", status=2)["code"] == "InvalidMcpConfig"
+    answers.append("user only")
+    assert run("-p", "ignore invalid project") == "user only\n"
+    assert launches.read_text() == startup
+
+
 def slow_startup():
     master, slave = pty.openpty()
     process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
@@ -900,6 +983,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     assert server.refused.is_set()
     assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
     stateless_mcp.exercise(binary, settings, workspace, env, server, answers, requests, call, run)
+    project_mcp()
     assert not answers
     server.shutdown()
-    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation")
+    print("CLI PASS: terminal, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")
