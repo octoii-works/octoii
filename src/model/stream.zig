@@ -164,7 +164,7 @@ pub const Stream = struct {
         return value.bytes.items[old_len..];
     }
 
-    pub fn finish(self: *const Stream, arena: Allocator, snapshot: ?[]const msg.AssistantContent, sequence: *ids.IdSequence, allow_tools: bool) ![]const msg.AssistantContent {
+    pub fn finish(self: *const Stream, arena: Allocator, snapshot: ?[]const msg.AssistantContent, sequence: *ids.IdSequence, allow_tools: bool) ![]msg.AssistantContent {
         const n = if (snapshot) |s| s.len else self.count;
         if (n == 0 or n > max_items or (self.count != 0 and self.count != n)) return error.InvalidStream;
         const result = try arena.alloc(msg.AssistantContent, n);

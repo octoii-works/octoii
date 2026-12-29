@@ -66,6 +66,10 @@ pub const Choice = struct {
     anonymous: bool,
     oauth: ?OAuth.Config = null,
 
+    pub fn supportsReasoning(self: Choice) bool {
+        return self.def.supportsReasoning(self.def.protocol orelse self.provider.protocol);
+    }
+
     pub fn environmentKey(self: Choice) ?Text {
         if (self.anonymous or self.oauth != null) return null;
         for (model.presets) |preset| {
@@ -114,7 +118,7 @@ pub const Config = struct {
 
     pub fn find(self: Config, ref: model.ModelRef) !Choice {
         const item = try self.lookup(ref);
-        if (self.reasoning != null and !item.def.reasoning) return error.UnsupportedReasoning;
+        if (self.reasoning != null and !item.supportsReasoning()) return error.UnsupportedReasoning;
         return item;
     }
 

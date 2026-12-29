@@ -38,11 +38,17 @@ pub const Binding = struct {
     ref: ModelRef,
     source: ?[]const u8 = null,
     context_window: ?u32 = null,
+    /// Model capacity, independent of the per-request limit in options.
+    max_output_tokens: ?u32 = null,
     options: ModelOptions = .{},
     images: ImageInput = .all,
 
     pub fn clone(self: Binding, arena: std.mem.Allocator) !Binding {
-        if (self.context_window == 0 or self.options.max_output_tokens == 0) return error.InvalidLimits;
+        if (self.context_window == 0 or self.max_output_tokens == 0 or self.options.max_output_tokens == 0) return error.InvalidLimits;
+        if (self.options.max_output_tokens) |cap| {
+            if (self.max_output_tokens) |maximum| if (cap > maximum) return error.InvalidLimits;
+            if (self.context_window) |size| if (cap >= size) return error.InvalidLimits;
+        }
         var binding = self;
         if (self.source) |source| {
             if (source.len == 0 or source.len > 256 or !std.unicode.utf8ValidateSlice(source)) return error.InvalidProviderBinding;
@@ -119,6 +125,10 @@ pub const ModelDefinition = struct {
     image_input: bool = false,
     reasoning: bool = false,
     pricing: ?Pricing = null,
+
+    pub fn supportsReasoning(self: ModelDefinition, protocol: Protocol) bool {
+        return self.reasoning and protocol != .messages;
+    }
 };
 
 pub const ProviderDefinition = struct {

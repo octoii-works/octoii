@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 28 条工具钩子、外部调用及恢复场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，182 条已验证、77 条部分覆盖。完整验收仍待补证。
+[本轮审计](ACCEPTANCE.md)补齐 RFC-0002 剩余 14 条显式验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，196 条已验证、63 条部分覆盖。完整验收仍待补证。
 
-下一轮优先验证 Provider 流式解码、跨协议工具调用、用量与重试时的请求快照。钩子及外部调用冷启动测试见 [hook_recovery.py](../probes/hook_recovery.py)。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
+下一轮优先验证上下文压缩的混合工具批次、摘要中断和小窗口边界。Provider 断流和重启对照见 [messages_retry.py](../probes/messages_retry.py)。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
 
 ## 新版代码组织
 

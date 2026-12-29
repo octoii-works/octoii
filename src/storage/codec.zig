@@ -141,6 +141,10 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
             try out.write(job.binding.source);
             try out.objectField("contextWindow");
             try out.write(job.binding.context_window);
+            if (job.binding.max_output_tokens) |maximum| {
+                try out.objectField("maxOutputTokens");
+                try out.write(maximum);
+            }
             try out.objectField("images");
             try out.write(job.binding.images);
             try out.objectField("options");
@@ -377,7 +381,10 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
             if (!preparing) return error.Corrupt;
             return state;
         }
-        try object(job, 18);
+        if (job != .object) return error.Corrupt;
+        const maximum = if (job.object.contains("maxOutputTokens")) try integer(u32, job, "maxOutputTokens") else null;
+        try object(job, if (maximum == null) 18 else 19);
+        if (maximum == 0) return error.Corrupt;
         const ticket = try field(job, "ticket");
         try object(ticket, 2);
         state.summary = .{
@@ -393,6 +400,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
                 .source = try wire.read(?[]const u8, arena, try field(job, "source")),
                 .options = try wire.read(model.ModelOptions, arena, try field(job, "options")),
                 .context_window = try wire.read(?u32, arena, try field(job, "contextWindow")),
+                .max_output_tokens = maximum,
                 .images = try wire.read(model.ImageInput, arena, try field(job, "images")),
             },
             .count = try integer(u32, job, "count"),
@@ -406,6 +414,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
         if (chunk.config_revision > revision or chunk.ticket.attempt == 0 or chunk.ticket.attempt - 1 > chunk.retry_policy.max_retries or
             (chunk.retry_at != null and chunk.ticket.attempt < 2)) return error.Corrupt;
         if (chunk.binding.context_window == 0 or chunk.binding.options.max_output_tokens == 0) return error.Corrupt;
+        if (maximum) |cap| if ((chunk.binding.options.max_output_tokens orelse 0) > cap) return error.Corrupt;
         if (chunk.start >= chunk.end or chunk.end > chunk.count or (chunk.start == 0) != (chunk.previous == null) or (chunk.start != 0 and chunk.first_id == null)) return error.Corrupt;
         if (chunk.previous) |text| if (text.len > 256 * 1024 or std.mem.trim(u8, text, " \r\n\t").len == 0) return error.Corrupt;
         if (chunk.first_id) |first| if (@backingInt(first) >= @backingInt(chunk.ticket.id)) return error.Corrupt;

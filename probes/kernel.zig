@@ -2826,3 +2826,199 @@ test "native driver and explicit step agree on an external call through both hoo
     try t.expectEqualSlices(u64, hosts[0].commits.items, hosts[1].commits.items);
     for (hosts[0].inputs.items, hosts[1].inputs.items) |l, r| try t.expectEqualStrings(l, r);
 }
+
+test "known output capacity rejects excess SDK requests before a model effect" {
+    const t = std.testing;
+    const ref = try octoii.ModelRef.parse("demo/one");
+    var opts: octoii.ThreadOptions = .{ .id = .init(42, 8), .model = ref, .context_window = 8192, .max_output_tokens = 1024, .model_options = .{ .max_output_tokens = 1025 } };
+    try t.expectError(error.InvalidLimits, octoii.Thread.init(t.allocator, opts));
+    opts.model_options.max_output_tokens = 1024;
+    var th = try octoii.Thread.init(t.allocator, opts);
+    defer th.deinit();
+    const initial = th.position;
+    try t.expectError(error.InvalidLimits, th.step(.{ .configure = .{
+        .timestamp = 1,
+        .binding = .{ .ref = try octoii.ModelRef.parse("demo/other"), .context_window = 64000, .max_output_tokens = 512, .options = opts.model_options },
+    } }));
+    try t.expectEqual(initial, th.position);
+    try t.expectEqual(.idle, th.status());
+    const req = (try th.step(start_input))[4].effect.model;
+    try t.expectEqualStrings("one", req.model.id);
+    try t.expectEqual(1024, req.options.max_output_tokens.?);
+}
+
+test "two tool calls keep declaration order across providers, reverse delivery and steering" {
+    const t = std.testing;
+    const A = std.mem.Allocator;
+    const Host = struct {
+        fn answer(_: *anyopaque, a: A, _: octoii.ModelRequest, _: ?octoii.TextObserver) !octoii.ModelResponse {
+            return .{ .content = try a.dupe(octoii.AssistantContent, &.{
+                try callBlock(a, "read", "{\"path\":\"a\"}"),
+                try callBlock(a, "read", "{\"path\":\"b\"}"),
+            }) };
+        }
+    };
+    const snapshots = [_][]const u8{
+        \\{"status":"completed","output":[{"type":"function_call","name":"read","call_id":"dup","arguments":"{\"path\":\"a\"}"},{"type":"function_call","name":"read","call_id":"dup","arguments":"{\"path\":\"b\"}"}]}
+        ,
+        \\{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{"id":"dup","type":"function","function":{"name":"read","arguments":"{\"path\":\"a\"}"}},{"id":"dup","type":"function","function":{"name":"read","arguments":"{\"path\":\"b\"}"}}]}}]}
+        ,
+        \\{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"dup","name":"read","input":{"path":"a"}},{"type":"tool_use","id":"dup","name":"read","input":{"path":"b"}}]}
+        ,
+    };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+    defer fs.deinit();
+    const provider: octoii.Provider = .{ .id = "demo", .context = &fs, .generate_fn = Host.answer };
+    var reference: ?[]const u8 = null;
+    for (0..7) |i| {
+        var th = try octoii.Thread.init(t.allocator, .{ .id = .init(7, 9), .model = try octoii.ModelRef.parse("demo/test"), .env = .{ .cwd = "/work", .fs = fs.interface("mem") } });
+        defer th.deinit();
+        const req = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model;
+        const response = if (i == 0) try provider.generate(a, req, null) else blk: {
+            const index = (i - 1) % 3;
+            const id_field = if (index == 0) "\"call_id\":\"dup\"," else "\"id\":\"dup\",";
+            const data = if (i <= 3) snapshots[index] else try std.mem.replaceOwned(u8, a, snapshots[index], id_field, "");
+            break :blk try octoii.decodeResponse(a, std.meta.tags(octoii.Protocol)[index], data);
+        };
+        const out = try th.step(.{ .model_event = .{ .ticket = req.ticket, .timestamp = 2, .data = .{ .finished = response } } });
+        var tickets: [2]octoii.Ticket = undefined;
+        var n: usize = 0;
+        for (out) |row| if (row == .effect) {
+            try t.expectEqualStrings("read", row.effect.tool.name);
+            try t.expectEqualStrings(if (n == 0) "a" else "b", row.effect.tool.arguments.object.get("path").?.string);
+            tickets[n] = row.effect.tool.ticket;
+            n += 1;
+        };
+        try t.expectEqual(2, n);
+        try t.expect(tickets[0].id != tickets[1].id);
+        _ = try th.step(.{ .prompt = .{ .timestamp = 3, .content = &.{.{ .text = .{ .text = "continue" } }} } });
+        var next: ?octoii.ModelRequest = null;
+        for ([_]usize{ 1, 0 }) |pos| {
+            const batch = try driveDiscovery(&th, try th.step(.{ .tool_result = .{
+                .ticket = tickets[pos],
+                .timestamp = 4,
+                .status = .completed,
+                .output = &.{.{ .text = .{ .text = if (pos == 0) "A" else "B" } }},
+            } }));
+            for (batch) |row| if (row == .effect) {
+                try t.expect(pos == 0 and next == null);
+                next = row.effect.model;
+            };
+        }
+        const request = next.?;
+        try t.expectEqual(5, request.items.len);
+        for (tickets, 0..) |ticket, k| {
+            try t.expectEqual(ticket.id, request.items[1].assistant.content[k].tool_call.id);
+            try t.expectEqual(ticket.id, request.items[k + 2].tool_result.call_id);
+        }
+        const data = try octoii.encodeRequest(a, .{ .id = "test", .context_window = 8192 }, .messages, request, false);
+        if (reference) |expected| try t.expectEqualStrings(expected, data) else reference = data;
+        const json = try std.json.parseFromSliceLeaky(std.json.Value, a, data, .{});
+        const messages = json.object.get("messages").?.array.items;
+        try t.expectEqual(3, messages.len);
+        const calls = messages[1].object.get("content").?.array.items;
+        const results = messages[2].object.get("content").?.array.items;
+        try t.expectEqual(3, results.len);
+        for (calls, results[0..2], 0..) |c, r, k| {
+            try t.expectEqualStrings(c.object.get("id").?.string, r.object.get("tool_use_id").?.string);
+            try t.expectEqualStrings(if (k == 0) "A" else "B", r.object.get("content").?.string);
+        }
+        try t.expectEqualStrings("continue", results[2].object.get("text").?.string);
+        var users: usize = 0;
+        for (th.history()) |row| {
+            if (row.data == .message and row.data.message == .user) users += 1;
+        }
+        try t.expectEqual(2, users);
+    }
+}
+
+test "Messages closed tool blocks never reach hooks until a successful message_stop" {
+    const t = std.testing;
+    const Sink = struct {
+        th: *octoii.Thread,
+        ticket: octoii.Ticket,
+
+        fn text(_: *anyopaque, _: []const u8) !void {
+            return error.UnexpectedText;
+        }
+        fn fragment(ptr: *anyopaque, part: octoii.ModelFragment) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const rows = try self.th.step(.{ .model_event = .{
+                .ticket = self.ticket,
+                .timestamp = 2,
+                .data = switch (part) {
+                    inline else => |value, tag| @unionInit(@FieldType(octoii.ModelEvent, "data"), @tagName(tag), value),
+                },
+            } });
+            for (rows) |row| try t.expect(row == .event);
+        }
+    };
+    const Mode = enum { disconnect, failed, truncated, success };
+    for (std.meta.tags(Mode)) |mode| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var fs: octoii.MemoryFS = .{ .gpa = t.allocator };
+        defer fs.deinit();
+        var th = try octoii.Thread.init(t.allocator, .{
+            .id = .init(7, 19),
+            .model = try octoii.ModelRef.parse("demo/test"),
+            .env = .{ .cwd = "/work", .fs = fs.interface("mem") },
+            .hooks = .{ .before_tool_call = true },
+        });
+        defer th.deinit();
+        var sink = Sink{ .th = &th, .ticket = (try driveDiscovery(&th, try th.step(start_input)))[4].effect.model.ticket };
+        var decoder: octoii.SSEDecoder = .{ .arena = arena.allocator(), .protocol = .messages, .observer = .{ .context = &sink, .text = Sink.text, .fragment = Sink.fragment } };
+        const block =
+            \\data: {"type":"message_start","message":{"role":"assistant"}}
+            \\
+            \\data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","name":"read","input":{}}}
+            \\
+            \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}
+            \\
+            \\data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"file\"}"}}
+            \\
+            \\data: {"type":"content_block_stop","index":0}
+            \\
+            \\
+        ;
+        try decoder.push(t.allocator, block);
+        const stop =
+            \\{"type":"message_stop"}
+        ;
+        var response: octoii.ModelResponse = .{ .status = .incomplete };
+        switch (mode) {
+            .disconnect => try t.expectError(error.Interrupted, decoder.finish()),
+            .failed => try t.expectError(error.ProviderFailed, decoder.pushEvent(t.allocator,
+                \\{"type":"error","error":{"type":"api_error"}}
+            )),
+            .truncated => {
+                try decoder.pushEvent(t.allocator,
+                    \\{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}
+                );
+                try t.expectError(error.Truncated, decoder.pushEvent(t.allocator, stop));
+            },
+            .success => {
+                try decoder.pushEvent(t.allocator,
+                    \\{"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+                );
+                try decoder.pushEvent(t.allocator, stop);
+                response = try decoder.finish();
+            },
+        }
+        const terminal: octoii.Input = .{ .model_event = .{ .ticket = sink.ticket, .timestamp = 3, .data = .{ .finished = response } } };
+        const rows = try th.step(terminal);
+        if (mode != .success) {
+            for (rows) |item| try t.expect(item == .event);
+            try t.expectEqual(.failed, rows[rows.len - 1].event.turn_end.status);
+        } else {
+            const hook = rows[rows.len - 1].effect.hook;
+            for (rows[0 .. rows.len - 1]) |item| try t.expect(item == .event);
+            const invoked = try th.step(.{ .hook_resolved = .{ .ticket = hook.call.ticket, .timestamp = 4, .action = .{ .proceed = null } } });
+            try t.expectEqualStrings("read", invoked[invoked.len - 1].effect.tool.name);
+        }
+        try t.expectEqual(0, (try th.step(terminal)).len);
+    }
+}

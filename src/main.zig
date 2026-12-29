@@ -126,6 +126,7 @@ const Session = struct {
             .ref = choice.ref,
             .source = try http.source(a, choice.ref),
             .context_window = choice.def.context_window,
+            .max_output_tokens = choice.def.max_output_tokens,
             .options = .{ .reasoning = self.config.reasoning },
             .images = if (!choice.def.image_input) .none else if (protocol == .completions) .user else .all,
         };
@@ -147,21 +148,17 @@ const Session = struct {
         return http.interface();
     }
 
-    fn supportsReasoning(choice: cfg.Choice) bool {
-        return choice.def.reasoning and (choice.def.protocol orelse choice.provider.protocol) != .messages;
-    }
-
     fn reasoning(self: *Session, a: A, arg: Text) !void {
         const io = self.app.init.io;
         const choice = try self.config.lookup(self.thread.model);
         if (arg.len == 0) {
-            if (!supportsReasoning(choice)) return cli.write(io, "This model does not support reasoning selection.\n");
+            if (!choice.supportsReasoning()) return cli.write(io, "This model does not support reasoning selection.\n");
             const level = if (self.thread.model_options.reasoning) |value| @tagName(value) else "model default";
             const inherited = self.thread.config.reasoning == null;
             return cli.write(io, try std.fmt.allocPrint(a, "Reasoning {s}{s}\nLevels  off minimal low medium high xhigh max default\n", .{ level, if (inherited) " (inherited)" else "" }));
         }
         const clear = eq(u8, arg, "default");
-        if (!clear and !supportsReasoning(choice)) return error.UnsupportedReasoning;
+        if (!clear and !choice.supportsReasoning()) return error.UnsupportedReasoning;
         const level = if (clear) null else std.meta.stringToEnum(oct.Reasoning, arg) orelse return error.InvalidReasoning;
         try self.driver.configure(&self.thread, .{ .timestamp = now(io), .reasoning = level, .clear = if (clear) &.{.reasoning} else &.{} });
         try cli.write(io, if (clear) "Reasoning preference cleared.\n" else "Reasoning preference saved.\n");
@@ -171,7 +168,7 @@ const Session = struct {
         const self: *Session = @ptrCast(@alignCast(ctx));
         const inherit = eq(u8, name, "default");
         const choice = try self.config.select(if (inherit) null else name);
-        if (self.thread.config.reasoning != null and !supportsReasoning(choice)) return error.UnsupportedReasoning;
+        if (self.thread.config.reasoning != null and !choice.supportsReasoning()) return error.UnsupportedReasoning;
         if (choice.def.tools != self.tools_enabled) return error.ToolSetMismatch;
         var scratch = std.heap.ArenaAllocator.init(self.app.init.gpa);
         defer scratch.deinit();
@@ -297,6 +294,7 @@ const Session = struct {
         var preference: ?oct.ModelRef = inherited;
         var preferred_reasoning: ?oct.Reasoning = null;
         var frozen: ?oct.ModelRef = null;
+        var frozen_source: ?Text = null;
         var frozen_summary: ?oct.ModelBinding = null;
         if (resuming) {
             const marker = try cfg.readOptional(a, io, self.disk.dir, "workspace");
@@ -306,7 +304,10 @@ const Session = struct {
             preference = state.config.model;
             preferred_reasoning = state.config.reasoning;
             if (state.execution) |ex| {
-                if (!ex.cancelling) frozen = ex.model;
+                if (!ex.cancelling) {
+                    frozen = ex.model;
+                    frozen_source = ex.source;
+                }
             } else if (state.summary) |job| {
                 if (job.reason != .standalone and !job.invalidated) {
                     const target = config.lookup(job.binding.ref) catch return error.UnknownCompactionModel;
@@ -315,11 +316,13 @@ const Session = struct {
             }
         }
         const selected = if (app.options.model == null and preference != null) try config.find(preference.?) else try config.select(app.options.model);
-        if (preferred_reasoning != null and !supportsReasoning(selected)) return error.UnsupportedReasoning;
+        if (preferred_reasoning != null and !selected.supportsReasoning()) return error.UnsupportedReasoning;
         self.next_binding = try self.binding(a, selected);
         const choice = if (frozen) |ref| try config.lookup(ref) else selected;
         if (choice.def.tools != selected.def.tools) return error.ToolSetMismatch;
         const conversation = try self.binding(a, choice);
+        if (frozen != null and !eq(u8, frozen_source orelse return error.BindingMismatch, conversation.source.?))
+            return error.BindingMismatch;
         self.tools_enabled = choice.def.tools;
         if (frozen != null or app.options.print) {
             var scratch = std.heap.ArenaAllocator.init(gpa);
@@ -365,6 +368,7 @@ const Session = struct {
             .id = id,
             .model = choice.ref,
             .context_window = choice.def.context_window,
+            .max_output_tokens = choice.def.max_output_tokens,
             .model_options = .{ .reasoning = config.reasoning },
             .source = conversation.source,
             .images = conversation.images,
@@ -590,6 +594,12 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     const io = init.io;
     const a = init.arena.allocator();
     if (args.len == 1 and (eq(u8, args[0], "--help") or eq(u8, args[0], "--version"))) return cli.write(io, if (eq(u8, args[0], "--help")) cli.help else "octoii 0.1.0-dev\n");
+    if (args.len == 1 and eq(u8, args[0], "--list-providers")) {
+        inline for (oct.provider_presets) |preset| {
+            try cli.write(io, preset.id ++ "\t" ++ @tagName(preset.protocol) ++ "\t" ++ preset.base_url ++ "\n");
+        }
+        return;
+    }
     if (args.len == 1 and eq(u8, args[0], "--check-config")) return checkConfig(init);
     const opts = try cli.parse(args);
     report.verbose = opts.verbose;

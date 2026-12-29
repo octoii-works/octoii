@@ -59,6 +59,12 @@ For an after hook, send `transformed` with the original ticket, a timestamp and 
 
 ## Configuration and streaming
 
+Use `maxOutputTokens` on the initial options or resolved binding for the model capacity. The requested output limit belongs in `modelOptions.maxOutputTokens` at creation or `binding.options.maxOutputTokens` on a switch. When both are present the request must fit the model capacity. For example, this changes the model and requests at most 2,048 tokens.
+
+```json
+{"type":"configure","timestamp":2,"binding":{"ref":"demo/one","contextWindow":32768,"maxOutputTokens":8192,"options":{"maxOutputTokens":2048}}}
+```
+
 Use `configure` to change several Thread preferences in one transaction. The examples below show the inner input objects. An omitted field keeps its preference. To remove an override list it in `clear`. To clear the model, send its resolved inherited binding with `inherit: true`. Credentials must stay on the host.
 
 ```jsonl
@@ -76,6 +82,8 @@ Set `disabledTools` to a list of distinct exact tool names to restrict this Thre
 Only act on cancellation after publication. A configuration receipt can release a `committed` event, several `cancel` effects and another `commit` for the affected calls. Process the entire output in order. Resolve running calls and pending after hooks normally. A model retry can still include the previous declarations. The kernel checks current availability before each new dispatch.
 
 The embedding command `select_model` was removed. Update callers to `configure`. Model effects, saved conversation executions and saved summary jobs now carry a decimal-string `configRevision`. Finish pending attempts before switching builds. Active snapshots without this field cannot be restored. Wire and storage version numbers are unchanged in this development series.
+
+Supply a non-secret `source` on the initial Thread and each new binding to retain optional `providerData` on reasoning and tool-call blocks of a finished response. Only the same provider, model ID and source receive those fields in subsequent conversation requests. Reuse the original binding on restore. The storage host receives raw history bytes, including those fields. Ordinary events and summary requests do not include them. Never put credentials into continuation data.
 
 For a streamed response, begin each item once. Send deltas by item `index` and content `block` (zero by default). A single `ended` closes that item and optionally checks the final snapshot of the indicated block. Use `text` and `refusal` for visible message blocks, and `reasoning` or `summary` only for material the provider permits you to display. Begin a tool item with `part: "arguments"` and its tool name. Arguments use block zero. Do not mix raw transport frames into these events.
 

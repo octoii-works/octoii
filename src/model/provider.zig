@@ -155,7 +155,7 @@ pub fn encodeWithImages(a: Allocator, def: model.ModelDefinition, protocol: Prot
         },
     }
     if (req.options.reasoning) |effort| {
-        if (!def.reasoning or protocol == .messages) return error.UnsupportedReasoning;
+        if (!def.supportsReasoning(protocol)) return error.UnsupportedReasoning;
         const name: []const u8 = if (effort == .off) "none" else @tagName(effort);
         if (protocol == .responses) {
             try w.objectField("reasoning");

@@ -8,6 +8,7 @@ const stream = @import("model/stream.zig");
 const environment = @import("thread/environment.zig");
 const Env = @import("env.zig").ExecutionEnv;
 const window = @import("thread/window.zig");
+const continuation = @import("thread/continuation.zig");
 const schedule = @import("thread/schedule.zig");
 const prepare = @import("thread/prepare.zig");
 const projection = @import("context.zig");
@@ -37,6 +38,7 @@ pub const Options = struct {
     images: model.ImageInput = .all,
     compaction_model: ?model.Binding = null,
     context_window: ?u32 = null,
+    max_output_tokens: ?u32 = null,
     reserve_tokens: u32 = 16384,
     keep_recent_tokens: u32 = 20000,
     retry_policy: model.RetryPolicy = .{},
@@ -211,7 +213,7 @@ pub const Thread = struct {
     }
 
     fn conversationBinding(self: *const Thread) model.Binding {
-        return .{ .ref = self.model, .source = self.source, .context_window = self.limits.context_window, .options = self.model_options, .images = self.images };
+        return .{ .ref = self.model, .source = self.source, .context_window = self.limits.context_window, .max_output_tokens = self.limits.max_output_tokens, .options = self.model_options, .images = self.images };
     }
 
     fn cloneCompaction(a: Allocator, binding: ?model.Binding) !?model.Binding {
@@ -228,7 +230,7 @@ pub const Thread = struct {
         var arena = Arena.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
-        const requested: model.Binding = .{ .ref = options.model, .options = options.model_options, .source = options.source, .context_window = options.context_window };
+        const requested: model.Binding = .{ .ref = options.model, .options = options.model_options, .source = options.source, .context_window = options.context_window, .max_output_tokens = options.max_output_tokens };
         const bound = try requested.clone(a);
         if (options.output_retention_days) |days| if (days == 0 or days > 36500) return error.InvalidLimits;
         if (options.output_directory) |dir| if (!options.durable or dir.len == 0 or dir.len > 4096 or !std.unicode.utf8ValidateSlice(dir) or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidPath;
@@ -254,7 +256,7 @@ pub const Thread = struct {
             .inherited_keep = options.keep_recent_tokens,
             .images = options.images,
             .compaction_model = try cloneCompaction(a, options.compaction_model),
-            .limits = .{ .context_window = options.context_window, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
+            .limits = .{ .context_window = options.context_window, .max_output_tokens = options.max_output_tokens, .reserve_tokens = options.reserve_tokens, .keep_recent_tokens = options.keep_recent_tokens },
             .retry_policy = options.retry_policy,
             .durable = options.durable,
             .env = if (options.env) |e| try e.clone(env_arena.allocator()) else null,
@@ -432,6 +434,7 @@ pub const Thread = struct {
         self.model = next.ref;
         self.source = next.source;
         self.limits.context_window = next.context_window;
+        self.limits.max_output_tokens = next.max_output_tokens;
         self.model_options = next.options;
         self.images = next.images;
     }
@@ -459,6 +462,7 @@ pub const Thread = struct {
             .images = self.images,
             .compaction_model = self.compaction_model,
             .context_window = self.limits.context_window,
+            .max_output_tokens = self.limits.max_output_tokens,
             .reserve_tokens = self.limits.reserve_tokens,
             .keep_recent_tokens = self.limits.keep_recent_tokens,
             .retry_policy = self.retry_policy,
@@ -612,9 +616,6 @@ pub const Thread = struct {
             if (selection.binding != null) config.model = if (selection.inherit) null else binding.ref;
             const defaults = if (selection.binding) |target| target.options else self.inherited_options;
             binding.options = config.options(defaults);
-            if (binding.options.max_output_tokens) |cap| {
-                if (binding.context_window) |size| if (cap >= size) return error.InvalidLimits;
-            }
             try config.ownDisabled(arena.allocator());
             const revoke = try dispatch.revocations(self, arena.allocator(), config);
             return self.submit(&arena, self.sequence, .{ .timestamp = selection.timestamp, .binding = binding, .inherited_options = defaults, .config = config, .revoke = revoke });
@@ -1130,6 +1131,7 @@ pub const Thread = struct {
             if (change.next != null) {
                 _ = self.request_arena.reset(.free_all);
                 if (change.resuming) try schedule.replay(self, &change);
+                try continuation.prepare(self, &change);
             }
             const check = if (self.preparing != null) schedule.verifyContinuation(self, preview.allocator(), &change) else schedule.plan(self, preview.allocator(), &seq, &change);
             check catch |err| switch (err) {
@@ -1206,6 +1208,7 @@ pub const Thread = struct {
             }
             change.entries = rows;
         }
+        change.public_entries = try continuation.publicEntries(owner.allocator(), change.entries);
         if (change.config != null and change.window == null) {
             state.summary = self.summary;
             if (state.summary) |*job| {
@@ -1214,7 +1217,7 @@ pub const Thread = struct {
                     const new = change.binding.?;
                     if (!projection.same(old.ref.provider, new.ref.provider) or !projection.same(old.ref.id, new.ref.id) or
                         !projection.same(old.source, new.source) or old.images != new.images or
-                        old.context_window != new.context_window or !std.meta.eql(old.options, new.options)) job.invalidated = true;
+                        old.context_window != new.context_window or old.max_output_tokens != new.max_output_tokens or !std.meta.eql(old.options, new.options)) job.invalidated = true;
                 }
             }
             if (self.active != null) state.execution = self.activeSnapshot();
@@ -1471,7 +1474,7 @@ pub const Thread = struct {
             self.outputs[i] = .{ .event = notice };
             i += 1;
         }
-        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.entries, .attachments = change.attachments } } };
+        self.outputs[i] = .{ .event = .{ .committed = .{ .position = state.position, .entries = change.public_entries, .attachments = change.attachments } } };
         i += 1;
         for (change.revoke) |ticket| {
             self.outputs[i] = .{ .effect = .{ .cancel = ticket } };
@@ -1755,6 +1758,7 @@ pub const Thread = struct {
             if (calls > 32 or ((response.?.refused or active.response.refused) and calls != 0)) return error.InvalidStream;
             const assistant: msg.Message = .{ .assistant = .{
                 .model = active.model,
+                .source = try continuation.retain(a, content, response.?.content, active.source),
                 .content = content,
                 .stop_reason = if (calls != 0) .tool_calls else if (response.?.refused or active.response.refused) .refusal else .stop,
                 .usage = usage,
@@ -1769,7 +1773,7 @@ pub const Thread = struct {
                 .ticket = active.ticket,
                 .role = .assistant,
             } });
-            before.appendAssumeCapacity(.{ .message_end = .{ .id = id, .ticket = active.ticket, .message = assistant } });
+            before.appendAssumeCapacity(.{ .message_end = .{ .id = id, .ticket = active.ticket, .message = try continuation.publicMessage(a, assistant) } });
             try rows.append(self.gpa, .{ .id = id, .turn = active.turn, .timestamp = timestamp, .data = .{ .message = assistant } });
             try items.append(self.gpa, assistant);
         } else if (active.retry_at == null) {

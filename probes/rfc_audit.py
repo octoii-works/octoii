@@ -115,12 +115,21 @@ def no_retry(program):
 def stale_terminal(program):
     with closing(Host(program, env=ENV)) as h:
         req = h.start()
-        timer = find(h.finish(req, **NETWORK), "timer")
+        for data in (dict(type="began", index=0, part="arguments", name="write"),
+                     dict(type="delta", index=0, part="arguments", text='{"path":"stale","content":"discard"}'),
+                     dict(type="ended", index=0, part="arguments")):
+            pieces = h.step("model_event", ticket=req["ticket"], data=data)
+            assert not any(r["type"] in ("tool", "hook") for r in pieces)
+        interrupted = h.finish(req, **NETWORK)
+        assert not any(r["type"] in ("tool", "hook") for r in interrupted)
+        timer = find(interrupted, "timer")
         h.clock = timer["dueMs"]
         retry = find(h.step("wake", ticket=timer["ticket"]), "model")
         content = [call("write", path="x", content="ok")]
         assert not h.finish(req, content=content)
-        ticket = find(h.finish(retry, content=content), "tool")["ticket"]
+        tool = find(h.finish(retry, content=content), "tool")
+        assert tool["arguments"] == {"path": "x", "content": "ok"} and "discard" not in h.history
+        ticket = tool["ticket"]
         assert not h.finish(retry, content=content)
         rows = h.step("tool_result", ticket=ticket, status="completed", output=[text("ok")])
         assert sum(m["role"] == "tool_result" for m in find(rows, "model")["items"]) == 1
@@ -312,22 +321,57 @@ def misleading_summary(program):
 
 
 def changed_provider(program):
-    with closing(Host(program, env=ENV, source="first")) as h:
-        marker = "private-test-only"
-        req = h.start()
-        content = [dict(call("read", path="test"), providerData=dict(signature=marker))]
-        ticket = find(h.finish(req, content=content), "tool")["ticket"]
-        before = h.history
-        h.step("configure", binding=dict(ref="other/two", source="second", contextWindow=32768))
-        req = find(h.step("tool_result", ticket=ticket, status="completed", output=[text("ok")]), "model")
-        assert req["model"] == "other/two" and marker not in json.dumps(req)
-        h.step("configure", binding=dict(ref="demo/main", source="first", contextWindow=32768))
-        h.finish(req, content=[text("ok")])
-        again = h.start("back")
-        assert h.history.startswith(before) and again["model"] == "demo/main"
-        for model in (req, again):
-            assert model["items"][1]["content"][0]["id"] == model["items"][2]["callId"] == ticket["id"]
-        print("INFO signature retained in initial history:", marker in before)
+    marker = "private-test-only"
+    private = dict(signature=marker, nested=[1, None], opaque="z" * 24000)
+    for streaming in (False, True):
+        with closing(Host(program, env=ENV, source="first")) as h:
+            req = h.start()
+            if streaming:
+                for i, (part, value) in enumerate([("summary", "visible"), ("arguments", '{"path":"test"}')]):
+                    begin = dict(type="began", index=i, part=part)
+                    if i == 1:
+                        begin["name"] = "read"
+                    for data in (begin, dict(type="delta", index=i, part=part, text=value),
+                                 dict(type="ended", index=i, part=part)):
+                        h.step("model_event", ticket=req["ticket"], data=data)
+            content = [dict(type="reasoning", text="visible", providerData=private),
+                       dict(call("read", path="test"), providerData=private)]
+            initial = h.finish(req, content=content)
+            ticket = find(initial, "tool")["ticket"]
+            assert marker not in json.dumps(initial)
+            h.step("configure", binding=dict(ref="other/two", source="second", contextWindow=4096))
+            payload = "HEAD" + ("x" * 49000 if streaming else "ok") + "TAIL"
+            rows = h.step("tool_result", ticket=ticket, status="completed", output=[text(payload)])
+            assert marker not in json.dumps(rows) and h.history.count(marker) == 2
+            original = h.history
+            req = find(rows, "model")
+            assert req["purpose"] == "conversation" and req["model"] == "other/two"
+            h.step("configure", binding=dict(ref="demo/main", source="first", contextWindow=200000))
+            h.finish(req, content=[text("ok")])
+            again = h.start("back")
+            for model in (req, again):
+                assert model["items"][1]["content"][1]["id"] == model["items"][2]["callId"] == ticket["id"]
+            assert again["model"] == "demo/main"
+            assert again["items"][2]["content"] == [text(payload)]
+            if streaming:
+                assert payload not in json.dumps(req) and "TAIL" in json.dumps(req)
+            assert [b["providerData"] for b in again["items"][1]["content"]] == [private, private]
+            # The same provider and model on another endpoint cannot take over an active request.
+            h.send()
+            h.send(options=dict(h.options, source="replacement"))
+            load = find(h.step("restore"), "load")
+            failed = h.step("loaded", ticket=load["ticket"],
+                            result=dict(type="snapshot", state=h.state, segments=[h.history]))
+            assert failed == [{"error": 3}], failed
+            replay = find(h.restart(), "model")
+            assert replay["items"] == again["items"]
+            h.step("configure", binding=dict(ref="demo/main", source="replacement", contextWindow=32768))
+            h.finish(replay, content=[text("done")])
+            replacement = h.start("moved")
+            assert marker not in json.dumps(replacement)
+            h.finish(replacement, content=[text("done")])
+            summary = find(h.step("compact", keepRecentTokens=0), "model")
+            assert marker not in json.dumps(summary) and h.history.startswith(original)
 
 
 def transformed_preview(program):

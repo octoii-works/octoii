@@ -368,3 +368,122 @@ test "a summary has an explicit final instruction on every protocol and no tool 
         try t.expect(std.mem.startsWith(u8, try wire.string(last, "content"), "Summarize"));
     }
 }
+
+test "bytewise, merged and uneven Responses frames agree with the terminal snapshot" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const envelope = try wire.parseEnvelope(a, mixed[mixed.len - 1]);
+    const snapshot = try wire.decodeValue(a, .responses, try wire.field(envelope, "response"));
+    var body: std.ArrayList(u8) = .empty;
+    for (mixed) |line| try body.print(a, "data: {s}\r\n\r\n", .{line});
+    for ([_]usize{ 1, 17, 263, body.items.len }) |size| {
+        var recorder: Recorder = .{};
+        defer recorder.state.deinit(t.allocator);
+        var decoder: Decoder = .{ .observer = recorder.observer(), .protocol = .responses, .arena = a };
+        var cursor: usize = 0;
+        while (cursor < body.items.len) {
+            const end = @min(cursor + size, body.items.len);
+            try decoder.push(t.allocator, body.items[cursor..end]);
+            cursor = end;
+        }
+        const response = try decoder.finish();
+        try recorder.check(a, response);
+        try t.expectEqualDeep(snapshot.usage, response.usage);
+        try t.expectEqualStrings(try std.json.Stringify.valueAlloc(a, snapshot.content, .{}), try std.json.Stringify.valueAlloc(a, response.content, .{}));
+    }
+}
+
+test "cumulative usage updates are replacements and unknown fields stay absent" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var decoder: Decoder = .{ .protocol = .responses, .arena = a };
+    try bytes(&decoder,
+        \\{"type":"response.created","response":{"usage":{"input_tokens":10}}}
+    );
+    try t.expectEqual(10, decoder.usage.input.?);
+    try bytes(&decoder,
+        \\{"type":"response.in_progress","response":{"usage":{"input_tokens":20}}}
+    );
+    try t.expectEqual(20, decoder.usage.input.?);
+    try bytes(&decoder,
+        \\{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":""}]}}
+    );
+    try bytes(&decoder,
+        \\{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}
+    );
+    try bytes(&decoder,
+        \\{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}],"usage":{"input_tokens":20}}}
+    );
+    const result = try decoder.finish();
+    try t.expectEqualDeep(model.Usage{ .input = 20 }, result.usage.?);
+    var totals: model.UsageTotals = .{};
+    try totals.add(result.usage);
+    try t.expectEqual(20, totals.input.?);
+    try t.expectEqual(null, totals.output);
+    try t.expectEqual(null, totals.total);
+}
+
+test "reasoning omission, explicit off and unsupported selections on every protocol" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ref = try model.ModelRef.parse("demo/fixture");
+    var req: stream.Request = .{ .model = ref, .ticket = .{ .id = @fromBackingInt(2) }, .cutoff = @fromBackingInt(1), .instructions = "test", .items = &.{} };
+    for (std.meta.tags(model.Protocol)) |protocol| {
+        var def: model.ModelDefinition = .{ .id = ref.id, .context_window = 8192 };
+        req.options = .{};
+        const plain = try wire.encode(a, def, protocol, req, false);
+        try t.expect(std.mem.find(u8, plain, "reasoning") == null);
+        for (std.meta.tags(model.Reasoning)) |effort| {
+            req.options.reasoning = effort;
+            try t.expectError(error.UnsupportedReasoning, wire.encode(a, def, protocol, req, false));
+            var supported = def;
+            supported.reasoning = true;
+            if (protocol == .messages) {
+                try t.expectError(error.UnsupportedReasoning, wire.encode(a, supported, protocol, req, false));
+                continue;
+            }
+            const body = try wire.parseEnvelope(a, try wire.encode(a, supported, protocol, req, false));
+            const actual = if (protocol == .responses) try wire.string(try wire.field(body, "reasoning"), "effort") else try wire.string(body, "reasoning_effort");
+            try t.expectEqualStrings(if (effort == .off) "none" else @tagName(effort), actual);
+        }
+        def.max_output_tokens = 1024;
+        req.options = .{ .max_output_tokens = 1025 };
+        try t.expectError(error.InvalidLimits, wire.encode(a, def, protocol, req, false));
+    }
+}
+
+test "sibling models use independent limits and image capability" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const provider: model.ProviderDefinition = .{ .id = "demo", .base_url = "https://example.invalid", .models = &.{
+        .{ .id = "small", .context_window = 1024, .max_output_tokens = 128 },
+        .{ .id = "large", .context_window = 64000, .max_output_tokens = 4096, .image_input = true },
+    } };
+    const raw = @embedFile("../codec/fixtures/red.png");
+    const img = (try @import("../env/image.zig").Image.inspect(raw)).?;
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.Blake3.hash(raw, &digest, .{});
+    var hex = std.fmt.bytesToHex(digest, .lower);
+    const loader = struct {
+        fn load(_: *anyopaque, _: []const u8) ![]const u8 {
+            return raw;
+        }
+    };
+    for ([_]bool{ false, true, false }) |large| {
+        const ref = try model.ModelRef.parse(if (large) "demo/large" else "demo/small");
+        const def = try provider.resolve(ref);
+        var req: stream.Request = .{ .model = ref, .ticket = .{ .id = @fromBackingInt(2) }, .cutoff = @fromBackingInt(1), .instructions = "test", .items = &.{} };
+        const plain = try wire.parseEnvelope(a, try wire.encode(a, def, .responses, req, false));
+        try t.expectEqual(@as(i64, if (large) 4096 else 128), (try wire.field(plain, "max_output_tokens")).integer);
+        const text: [5000]u8 = @splat('a');
+        req.items = &.{.{ .user = .{ .content = &.{.{ .text = .{ .text = &text } }} } }};
+        if (large) _ = try wire.encode(a, def, .responses, req, false) else try t.expectError(error.ContextOverflow, wire.encode(a, def, .responses, req, false));
+        req.items = &.{.{ .user = .{ .content = &.{.{ .image = .{ .blob = &hex, .width = img.width, .height = img.height, .mime_type = "image/png" } }} } }};
+        const body = wire.encodeWithImages(a, def, .responses, req, false, .{ .context = &hex, .load = loader.load });
+        if (large) try t.expect(std.mem.find(u8, try body, "image/png") != null) else try t.expectError(error.ImageUnavailable, body);
+    }
+}

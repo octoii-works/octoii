@@ -11,6 +11,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Limits = struct {
     context_window: ?u32 = null,
+    max_output_tokens: ?u32 = null,
     reserve_tokens: u32 = 16384,
     keep_recent_tokens: u32 = 20000,
 
@@ -91,17 +92,21 @@ fn fit(th: anytype, change: *Change, system: ctx.System, all: []const msg.Messag
         if (full > hard) before = full;
     }
     if (before <= hard) return before;
+    // The request arena can already own a source-filtered view. Trial
+    // previews must not invalidate it when the budget needs another pass.
+    var trial = std.heap.ArenaAllocator.init(th.gpa);
+    defer trial.deinit();
     var cap: u32 = @intCast(@min(largest, preview.maximum));
     while (cap > preview.minimum) {
         cap = @max(preview.minimum, cap / 2);
-        const projected = try projectTools(th.request_arena.allocator(), all, cap);
+        const projected = try projectTools(trial.allocator(), all, cap);
         const after = try estimate(th, system, projected, null);
         if (after <= hard) {
             change.preview_bytes = cap;
-            change.request_items = projected;
+            change.request_items = try projectTools(th.request_arena.allocator(), all, cap);
             return after;
         }
-        _ = th.request_arena.reset(.free_all);
+        _ = trial.reset(.free_all);
     }
     return before;
 }
@@ -113,12 +118,12 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
     if (change.next == null and !(ended and requested != null)) return;
     const budget = th.limits.budget(th.model_options.max_output_tokens);
     if (budget == null and requested == null) return;
-    const all = try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
+    const all = change.request_items orelse try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
     const system = change.system orelse th.system;
     const hard = if (budget) |b| hardLimit(b) else std.math.maxInt(u64);
-    const measured = recentMeasurement(th, change.*);
+    const measured = if (change.request_items != null) null else recentMeasurement(th, change.*);
     const before = if (requested == null) try fit(th, change, system, all, measured, hard) else try estimate(th, system, all, measured);
-    if (change.request_items != null) return;
+    if (change.preview_bytes != null) return;
     if (requested == null and (!budget.?.needsCompaction(before) or th.control.low_returns >= 3 or before < th.control.pause_until)) {
         if (before > hard) return error.ContextOverflow;
         return;
@@ -226,7 +231,7 @@ pub fn feedback(th: anytype, job: storage.SummaryJob, change: *Change) !void {
 pub fn verifyContinuation(th: anytype, scratch: Allocator, change: *Change) !void {
     if (change.next == null or th.preparing == null) return;
     const budget = th.limits.budget(th.model_options.max_output_tokens) orelse return;
-    const items = if (change.window != null) change.items else try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
+    const items = change.request_items orelse if (change.window != null) change.items else try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
     const input = try fit(th, change, change.system orelse th.system, items, null, hardLimit(budget));
     if (input > hardLimit(budget)) return error.ContextOverflow;
 }
@@ -284,6 +289,7 @@ fn project(a: Allocator, images: model.ImageInput, item: msg.Message) !msg.Messa
         .system => return error.InvalidMessage,
         .user => |*user| user.content = try content(a, user.content, images != .none),
         .assistant => |*assistant| {
+            assistant.source = null;
             assistant.usage = null;
             var parts: std.ArrayList(msg.AssistantContent) = .empty;
             for (assistant.content) |part| switch (part) {

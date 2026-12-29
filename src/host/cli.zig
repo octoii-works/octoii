@@ -9,8 +9,9 @@ pub const help =
     \\Octoii — coding agent
     \\
     \\Usage: octoii [-p [--json]] [-m provider/model] [-c | -r [id]] [--shell] [--project-mcp] [prompt]
-    \\       octoii --check-config | --help | --version
+    \\       octoii --list-providers | --check-config | --help | --version
     \\
+    \\  --list-providers  List built-in connection presets offline.
     \\  --check-config  Validate user and project JSON files offline, including MCP.
     \\
     \\  -p           Run one task and print the final answer. Accepts piped input.

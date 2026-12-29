@@ -19,6 +19,7 @@ pub const Change = struct {
     code_store: ?[]const u8 = null,
     launch: []const @import("../tools.zig").Frame = &.{},
     entries: []const storage.Entry = &.{},
+    public_entries: []const storage.Entry = &.{},
     items: []const msg.Message = &.{},
     tool: ?@import("../tools.zig").Frame = null,
     reads: ?@import("../tools.zig").Reads = null,

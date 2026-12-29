@@ -49,6 +49,7 @@ pub const SystemMessage = struct {
 pub const UserMessage = struct { content: []const Content };
 
 pub const AssistantMessage = struct {
+    source: ?[]const u8 = null,
     model: model.ModelRef,
     content: []const AssistantContent,
     stop_reason: enum { stop, tool_calls, length, refusal },

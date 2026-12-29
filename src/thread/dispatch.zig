@@ -132,7 +132,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
         try rows.append(a, entry);
         try items.append(a, entry.data.message);
         if (active.assistant == null) try notices.append(a, .{ .message_start = .{ .id = entry.id, .ticket = active.ticket, .role = .assistant } });
-        try notices.append(a, .{ .message_end = .{ .id = entry.id, .ticket = active.ticket, .message = entry.data.message } });
+        try notices.append(a, .{ .message_end = .{ .id = entry.id, .ticket = active.ticket, .message = try @import("continuation.zig").publicMessage(a, entry.data.message) } });
     }
     if (active.reads != null or (action == .start and reads.eligible(th.available(), blocks))) {
         const update = try reads.advance(th, a, seq, blocks, action, &system, &notices);

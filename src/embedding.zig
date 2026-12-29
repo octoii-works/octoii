@@ -57,6 +57,7 @@ const Options = struct {
     images: model.ImageInput = .all,
     compaction_model: ?model.Binding = null,
     context_window: ?u32 = null,
+    max_output_tokens: ?u32 = null,
     reserve_tokens: u32 = 16384,
     keep_recent_tokens: u32 = 20000,
     retry_policy: model.RetryPolicy = .{},

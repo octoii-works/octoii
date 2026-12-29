@@ -30,6 +30,8 @@ To exercise OAuth on macOS or Linux, run `zig build oauth-bin` and `python3 prob
 
 Build on macOS or Linux with `zig build -Doptimize=ReleaseSafe`. The executable is `zig-out/bin/octoii`. For development, `zig build run -- --help` forwards arguments to the same entry point.
 
+Run `octoii --list-providers` to print the built-in connection presets as tab-separated provider IDs, protocols and base URLs. It works offline before configuration and lists no model IDs or capacities.
+
 Run `octoii --check-config` to validate both user and project settings offline. This also checks project MCP declarations without enabling them. The check uses the CLI parsers, verifies the selected model if present and checks the combined server limit. It does not read credentials, contact a provider, start commands or create a Thread. Invalid settings return exit status 2 with a file label and a schema path when available.
 
 A native install includes four [Draft 2020-12 schemas](docs/config.schema.json) under `share/octoii/`. Keep the files together for relative references. Set the optional `$schema` field to the appropriate file URI in your editor. Octoii treats this field as an editor hint and never fetches it.
@@ -204,6 +206,12 @@ The host can implement [Provider.generate](src/model/provider.zig) directly or u
 2. For a model effect, call the provider once with the request and a per-attempt arena. Supply an optional text observer for transient display. Feed the returned ModelResponse back as one finished model event. Keep the response alive until step returns. An observer should never re-enter the Thread.
 3. Treat timer effects as absolute Unix millisecond deadlines. Send wake with the matching ticket at or after the deadline. The default policy retries transient failures up to five times with delays of 2, 4, 8, 16 and 32 seconds. Server minimum waits above 60 seconds stop the attempt. Restarting during backoff preserves the deadline, cutoff, attempt and options.
 4. Set image_input and provide an ImageResolver for multimodal input. The adapter checks the digest, MIME type and dimensions before encoding. Chat Completions tool results currently require text. Unsupported projections fail before the HTTP request.
+
+Pass a known model output capacity as `ThreadOptions.max_output_tokens` and keep it on each `ModelBinding.max_output_tokens` when switching models. Set the requested generation limit separately in `ThreadOptions.model_options.max_output_tokens` or `ModelBinding.options.max_output_tokens`. The kernel rejects an explicit limit above a declared capacity. The HTTP encoder checks the final wire budget. Messages currently rejects explicit reasoning levels. Supported Responses and Completions models encode `off` as `none`.
+
+External providers can attach opaque `providerData` to reasoning or tool-call blocks in the final snapshot. Use a stable, non-secret `source` fingerprint that distinguishes endpoints, protocols and implementations. Octoii retains this data only for a bound source and projects it only to a matching model and source. Ordinary events and summaries omit it. Raw history and storage commits contain the original data. Treat them as private. The built-in HTTP encoders never forward arbitrary provider JSON.
+
+Run `python3 probes/messages_retry.py` against the installed CLI to test interrupted streams, replay after a model switch, and usage accounting on a local Messages endpoint.
 
 ### Host credential sources
 
