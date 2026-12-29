@@ -8,7 +8,7 @@ const stdin = Io.File.stdin;
 const stdout = Io.File.stdout;
 const native = @import("builtin").os.tag == .macos or @import("builtin").os.tag == .linux;
 const limit = 1024 * 1024;
-const commands = [_][]const u8{ "/new", "/resume", "/fork", "/model", "/compact", "/context", "/unprocessed", "/mcp", "/login", "/logout", "/reload", "/help", "/exit" };
+const commands = [_][]const u8{ "/new", "/resume", "/fork", "/gc", "/model", "/compact", "/context", "/unprocessed", "/mcp", "/login", "/logout", "/reload", "/help", "/exit" };
 pub const Raw = struct {
     saved: if (native) std.posix.termios else void,
     pub fn start(io: Io) !Raw {

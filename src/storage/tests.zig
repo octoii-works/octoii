@@ -967,3 +967,111 @@ test "automatic compaction restores the reduced first chunk under the summary bu
     try t.expectEqualStrings("<summary>\nfull\n</summary>", conversation.items[0].user.content[0].text.text);
     try t.expectEqualStrings("current", conversation.items[1].user.content[0].text.text);
 }
+
+fn outputRow(a: std.mem.Allocator, file: s.Attachment, number: u64, days: ?u32) !s.Entry {
+    const hex = std.fmt.bytesToHex(file.digest, .lower);
+    const data = try std.json.Stringify.valueAlloc(a, .{ .blob = &hex, .size = file.bytes.len, .markerIndex = 0, .truncated = true }, .{});
+    var r: @import("../message.zig").ToolResultMessage = .{
+        .call_id = @fromBackingInt(number + 10),
+        .name = "execute",
+        .content = try a.dupe(@import("../message.zig").Content, &.{.{ .text = .{ .text = "\n[Output omitted. No file path available.]\n" } }}),
+        .details = try std.json.parseFromSliceLeaky(std.json.Value, a, data, .{}),
+        .status = .completed,
+    };
+    try s.outputs.stamp(a, &r, 42, days);
+    return .{ .id = @fromBackingInt(number), .turn = @fromBackingInt(1), .timestamp = 42, .data = .{ .message = .{ .tool_result = r } } };
+}
+
+test "fork relocates only the managed marker and expiry drops the file dependency" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const file = s.Attachment.init(.output, "fixture");
+    const row = try outputRow(a, file, 2, 1);
+    var imports: s.outputs.Imports = .empty;
+    var m = row.data.message;
+    const deadline = 42 + std.time.ms_per_day;
+    try s.outputs.inherit(a, &imports, &m, null, "/first", deadline - 1);
+    try t.expectEqual(1, imports.count());
+    const ref = (try s.outputs.managed(m.tool_result)).?;
+    try t.expectEqual(deadline, ref.expires.?);
+    try t.expect(std.mem.startsWith(u8, ref.path.?, "/first/"));
+    try t.expectError(error.InvalidPath, s.outputs.inherit(a, &imports, &m, "/wrong", "/next", deadline - 1));
+    imports.clearRetainingCapacity();
+    try s.outputs.inherit(a, &imports, &m, "/first", "/next", deadline);
+    try t.expectEqual(0, imports.count());
+    try t.expectEqualStrings("\n[Output omitted. Output expired.]\n", m.tool_result.content[0].text.text);
+    try t.expect(m.tool_result.details.?.object.get("expired").?.bool);
+    try t.expect(!m.tool_result.details.?.object.contains("fullOutputPath"));
+    try t.expect(!m.tool_result.details.?.object.contains("blob"));
+}
+
+test "idle output collection respects the committed cut, shared blobs, readers and retention" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var disk = try Disk.open(io, tmp.dir, id);
+    defer disk.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const files = [_]s.Attachment{ s.Attachment.init(.output, "old"), s.Attachment.init(.output, "shared"), s.Attachment.init(.output, "permanent"), s.Attachment.init(.output, "unknown"), s.Attachment.init(.output, "in summary") };
+    const first = try outputRow(a, files[0], 2, 1);
+    const shared = try outputRow(a, files[1], 3, 1);
+    const forever = try outputRow(a, files[2], 4, null);
+    const last = try outputRow(a, files[1], 5, 1);
+    const mentioned = try outputRow(a, files[4], 7, 1);
+    const summary = try std.fmt.allocPrint(a, "Use outputs/{s}", .{&std.fmt.bytesToHex(files[4].digest, .lower)});
+    const start = try (s.Position{}).advance(&.{ first, shared, forever, mentioned });
+    const end = try start.advance(&.{last});
+    const rows = [_]s.Entry{ first, shared, forever, mentioned, last, .{ .timestamp = 43, .id = @fromBackingInt(6), .turn = null, .data = .{ .compaction = .{ .summary = summary, .from = .{ .offset = start.offset } } } } };
+    const pos = try (s.Position{}).advance(&rows);
+    const state: s.State = .{ .id = id, .position = pos, .next_id = 20, .updated_at = 43, .usage = .{}, .execution = null, .compaction = .{ .offset = end.offset } };
+    const c: s.Commit = .{ .id = id, .ticket = .{ .id = @fromBackingInt(19) }, .expected = null, .position = pos, .history = try s.codec.historyBytes(a, &rows), .state = try s.codec.stateBytes(a, state), .attachments = &files };
+    disk.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, disk.commit(a, c));
+    const deadline = 42 + std.time.ms_per_day;
+    try t.expectError(error.Busy, disk.collectOutputs(t.allocator, pos, deadline));
+    _ = try disk.load(a, .{ .ticket = c.ticket, .id = id, .verify = c });
+    try t.expectError(error.Conflict, disk.collectOutputs(t.allocator, .{}, deadline));
+    try t.expectEqual(0, try disk.collectOutputs(t.allocator, pos, deadline - 1));
+    const key = std.fmt.bytesToHex(files[0].digest, .lower);
+    {
+        const reader = try disk.dir.openFile(io, "outputs/" ++ key, .{ .lock = .shared });
+        defer reader.close(io);
+        try t.expectEqual(0, try disk.collectOutputs(t.allocator, pos, deadline));
+    }
+    try t.expectEqual(1, try disk.collectOutputs(t.allocator, pos, deadline));
+    try t.expectEqual(0, try disk.collectOutputs(t.allocator, pos, deadline));
+    try t.expectError(error.FileNotFound, disk.readAttachment(a, .output, &key));
+    for (files[1..]) |item| try t.expectEqualStrings(item.bytes, try disk.readAttachment(a, .output, &std.fmt.bytesToHex(item.digest, .lower)));
+}
+
+test "missing or damaged imports block both fork publication and lost receipt recovery" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var parent = try Disk.open(io, tmp.dir, ids.ThreadId.init(12, 8));
+    defer parent.deinit();
+    var child = try Disk.open(io, tmp.dir, id);
+    defer child.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var th = try init();
+    defer th.deinit();
+    var c = (try prompt(&th, "key", "text"))[0].effect.commit;
+    const image = s.Attachment.init(.image, "image bytes");
+    c.imports = &.{.{ .kind = .image, .digest = image.digest }};
+    try t.expectError(error.FileNotFound, child.copyImports(&parent, c));
+    try t.expectError(error.FileNotFound, child.commit(a, c));
+    try parent.saveImage(a, image.bytes);
+    try child.copyImports(&parent, c);
+    try child.copyImports(&parent, c);
+    child.interrupt = .after_rename;
+    try t.expectError(error.OutcomeUnknown, child.commit(a, c));
+    const path = "images/" ++ std.fmt.bytesToHex(image.digest, .lower);
+    try child.dir.writeFile(io, .{ .sub_path = path, .data = "image wrong" });
+    try t.expectError(error.Corrupt, child.load(a, .{ .ticket = c.ticket, .id = id, .verify = c }));
+    try t.expectEqualStrings(image.bytes, try parent.readAttachment(a, .image, &std.fmt.bytesToHex(image.digest, .lower)));
+}

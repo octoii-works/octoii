@@ -74,6 +74,7 @@ pub const Choice = struct {
 
 pub const Config = struct {
     choices: []const Choice,
+    output_retention_days: ?u32 = null,
     oauth_background_refresh: bool = false,
     selected: ?Text,
     compaction_model: ?model.ModelRef = null,
@@ -220,7 +221,7 @@ pub fn parseChecked(a: A, user: Text, project: Text, path: *Text) !Config {
         }
     }
     path.* = "";
-    return .{ .compaction_model = compaction_model, .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
+    return .{ .output_retention_days = original.shellLogRetentionDays, .compaction_model = compaction_model, .oauth_background_refresh = original.oauthBackgroundRefresh, .choices = choices.items, .selected = file.model, .reasoning = file.reasoning, .disabled = disabled, .reserve = file.compaction.reserveTokens, .keep = file.compaction.keepRecentTokens };
 }
 
 pub fn readOptional(a: A, io: std.Io, dir: std.Io.Dir, path: Text) !Text {

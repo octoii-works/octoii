@@ -93,7 +93,7 @@ pub fn project(th: anytype, a: Allocator, script: cm.Script, out: cm.Result) !Pr
         const hex = std.fmt.bytesToHex(file.digest, .lower);
         if (th.output_directory) |dir| file.path = try std.fs.path.join(a, &.{ dir, &hex });
         try list.append(a, file);
-        marker = if (file.path) |path| try std.fmt.allocPrint(a, "\n[Output omitted. Full output: {s}]\n", .{path}) else "\n[Output omitted. No file path available.]\n";
+        marker = try @import("../storage/outputs.zig").marker(a, file.path, "No file path available.");
         const half = (cap - marker.?.len) / 2;
         head = prefix(raw, half);
         tail = suffix(raw, half);
@@ -124,6 +124,7 @@ pub fn project(th: anytype, a: Allocator, script: cm.Script, out: cm.Result) !Pr
             const end = offset + text.len;
             if (offset < head) try push(a, &content, text[0..@min(text.len, head - offset)]);
             if (marker != null and end >= head) {
+                try details.?.object.put(a, "markerIndex", .{ .integer = @intCast(content.items.len) });
                 try push(a, &content, marker.?);
                 marker = null;
             }

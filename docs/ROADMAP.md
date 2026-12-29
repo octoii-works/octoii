@@ -52,7 +52,7 @@ Phase 5 已接入 AGENTS.md 发现及 SKILL.md 单行元数据索引，技能正
 
 在本机 macOS arm64 ReleaseSafe 测量 320 轮合成任务，共 84,016,198 字节、11 段。最近窗口 262,796 字节。构建结束后以五个独立进程分别测量，从打开磁盘 Store 到恢复完成的中位耗时 1.64 ms，范围 1.24–3.12 ms，进程最大 RSS 3,194,880 字节。并发构建期间另测五次，最长 28.40 ms。以上结果包含本机文件系统缓存影响。复现命令见 [README](../README.md#context-and-forks)。
 
-宿主传入 ThreadOptions.context_window 后启用自动触发。已验证低收益保护、压缩后硬预算、输入溢出后单次强制压缩和分块中断恢复。重新发现会检查同一文件系统下最多 128 个保留文件路径。摘要默认跟随当前模型，也可通过 compaction.model 或 ThreadOptions.compaction_model 独立指定。跨提交分叉和附件独立复制仍待接入。新版本不迁移旧版运行中的 execution 快照。
+宿主传入 ThreadOptions.context_window 后启用自动触发。已验证低收益保护、压缩后硬预算、输入溢出后单次强制压缩和分块中断恢复。重新发现会检查同一文件系统下最多 128 个保留文件路径。摘要默认跟随当前模型，也可通过 compaction.model 或 ThreadOptions.compaction_model 独立指定。原生分叉按当前窗口复制图片、顶层 Shell 和 execute 长输出、独立的脚本 Store 与显式模型偏好。已用 DeepSeek 验证移走父目录后重载子会话并读回脚本数据。超过单次提交上限的分叉仍待接入。新版本不迁移旧版运行中的 execution 快照。
 
 [摘要调度](../src/thread/schedule.zig) 按摘要目标重新投影并按完整步骤分块。服务报告超限时缩小当前块，保留此前候选。已验证对话模型切换、来源变更拒绝恢复、缩小首块后重启、独立预算和用量归属。CLI 离线测试使用独立的 Responses 与 Messages 服务，DeepSeek 实测通过同一模型的两个 Provider 绑定完成压缩和跨轮回忆。
 
@@ -60,7 +60,7 @@ Phase 6 通过 ThreadOptions.code_mode 或 external_tools 启用 execute。Nativ
 
 同一次 execute 在子调用之间复用 QuickJS-ng 实例。重启或 VM 丢弃后从已确认前缀重建。replaceExternalTools 原子替换宿主的完整就绪目录，当前脚本与重放使用启动时的发现快照。新派发和中断恢复重新核对当前工具契约。命名空间未变时不追加重复系统声明。旧版运行中脚本缺少目录快照，无法恢复。
 
-[脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。崩溃遗留文件清理、输出过期策略和跨宿主附件复制仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
+[脚本输出](../src/codemode/output.zig) 已支持图片句柄、内联图片块和 Base64 数据 URL。超长文本保留首尾，完整文本和内联图片随提交交付。原生宿主将附件保存到 outputs/ 和 images/，核实新状态后才尝试删除上一份 Store Blob。用户可用 shellLogRetentionDays 指定新输出期限，空闲时用 /gc 回收已压缩且不再引用的过期输出。崩溃遗留文件清理、脚本内嵌套 Shell 日志和跨宿主附件复制仍待补齐。详见 [Code Mode 宿主说明](../README.md#code-mode)。
 
 Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交互和 -p 共用 [NativeDriver](../src/native/driver.zig)，支持 JSONL、管道输入、按工作目录继续最近 Thread、精确恢复、分叉、压缩、模型切换及配置重载。默认关闭 Shell。凭据支持绑定端点的用户级 API Key 和可信预设环境变量。DeepSeek V4.1 Flash 1214 已通过真实 CLI 验证文件读取、编辑、回读、跨进程继续，以及通过 Code Mode 调用本地 MCP 工具并交付结构化结果。
 

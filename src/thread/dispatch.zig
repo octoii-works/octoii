@@ -140,7 +140,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
 
     while (true) {
         if (final) |result| {
-            const m: msg.Message = .{ .tool_result = result };
+            var m: msg.Message = .{ .tool_result = result };
+            try storage.outputs.stamp(a, &m.tool_result, timestamp, th.output_retention_days);
             const entry: storage.Entry = .{ .turn = active.turn, .timestamp = timestamp, .id = try seq.take(ids.EntryId), .data = .{ .message = m } };
             try rows.append(a, entry);
             try items.append(a, m);

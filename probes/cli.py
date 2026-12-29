@@ -388,7 +388,7 @@ def run(*args, stdin="", status=0):
 
 def interactive():
     master, slave = pty.openpty()
-    process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+    process = subprocess.Popen([binary, "--shell"], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
     os.close(slave)
 
     def prompt(command=None):
@@ -413,7 +413,9 @@ def interactive():
         assert "Model selected" in prompt("/model default")
         assert "32768" in prompt("/context")
         assert original in prompt("/reload")
-        fork = re.search(r"[0-9a-f]{32}", prompt("/fork")).group()
+        reply = prompt("/fork")
+        assert "Thread " in reply, reply
+        fork = re.search(r"[0-9a-f]{32}", reply).group()
         assert fork != original
         answers.append("handoff")
         assert "History summarized" in prompt("/compact")
@@ -421,6 +423,55 @@ def interactive():
         assert "Thread " in prompt("/new")
         assert "No completed" in prompt("/compact")
         assert "Thread " in prompt("/resume " + fork)
+        # Set retention for the parent only. Forking must preserve its deadlines.
+        config = settings / "config.json"
+        previous = config.read_text()
+        config.write_text(json.dumps({**json.loads(previous), "shellLogRetentionDays": 1}))
+        try:
+            assert "Thread " in prompt("/new")
+        finally:
+            config.write_text(previous)
+        # Keep the output small in bytes but exceed both tools' line limits.
+        assert "Model selected" in prompt("/model local/alternate")
+        original = re.search(r"[0-9a-f]{32}", prompt("/context")).group()
+        parent = settings / "threads" / original
+        answers.extend([call("shell", command="awk 'BEGIN {for(i=0;i<2100;i++)print 7}'"),
+                        call("execute", code="store('fork', 73); image('data:image/png;base64," + png +
+                             "'); text('x\\n'.repeat(2101))"), "files ready"])
+        result = prompt("make managed outputs")
+        assert "files ready" in result, result[-300:]
+        files = list((parent / "outputs").iterdir())
+        assert len(files) == 2, files
+        shell = next(f for f in files if f.name.startswith("shell-"))
+        data = shell.read_bytes()
+        shell.write_bytes(b"!" + data[1:])
+        assert "Corrupt" in prompt("/fork")
+        assert original in prompt("/context")
+        shell.write_bytes(data)
+        child_id = re.search(r"[0-9a-f]{32}", prompt("/fork")).group()
+        child = settings / "threads" / child_id
+        assert "49152" in prompt("/context")
+        state = json.loads((child / "state.json").read_text())
+        assert state["config"]["model"] == "local/alternate"
+        files.extend([next((parent / "images").iterdir()), parent / state["codeStore"]["blob"]])
+        for src in files:
+            dest = child / src.relative_to(parent)
+            assert dest.read_bytes() == src.read_bytes() and not src.samefile(dest)
+        history = (child / "history" / "000001.jsonl").read_text()
+        assert original not in history and child_id in history
+        managed = [row for row in map(json.loads, history.splitlines())
+                   if row.get("message", {}).get("role") == "tool_result"]
+        assert len(managed) == 2
+        for row in managed:
+            details = row["message"]["details"]
+            assert details["expiresAt"] == row["timestamp"] + 86_400_000
+            assert Path(details["fullOutputPath"]).parent.samefile(child / "outputs")
+        parent.rename(settings / "offline")
+        assert child_id in prompt("/reload")
+        answers.extend([call("execute", code="return load('fork')"), "independent"])
+        assert "independent" in prompt("verify store")
+        assert "73" in requests[-1]["input"][-1]["output"]
+        assert "Removed 0" in prompt("/gc")
         os.write(master, b"/exit\n")
         assert process.wait(timeout=5) == 0
     finally:
@@ -1065,7 +1116,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
         "providers": {"local": {"baseUrl": f"http://127.0.0.1:{server.server_port}/v1",
                                 "protocol": "responses", "auth": "none", "stream": False,
                                 "models": {"fixture": {"contextWindow": 32768, "input": ["text", "image"]},
-                                           "alternate": {"contextWindow": 49152},
+                                           "alternate": {"contextWindow": 49152, "input": ["text", "image"]},
                                            "plain": {"contextWindow": 32768, "tools": False}}},
                       "oauth": {"baseUrl": "https://example.invalid/v1", "protocol": "responses",
                                 "auth": "oauth", "oauth": {"issuer": "https://id.invalid", "clientId": "demo"},
@@ -1176,4 +1227,4 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     project_mcp()
     assert not answers
     server.shutdown()
-    print("CLI PASS: terminal, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")
+    print("CLI PASS: terminal, independent fork, retention, summary model, steering, cancellation, edit, JSONL, resume, shell, Code Mode, MCP transports, lifecycle, idle notifications, resources, images, session and stateless elicitation, project MCP")

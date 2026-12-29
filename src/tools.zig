@@ -191,6 +191,12 @@ fn run(e: env.ExecutionEnv, io: Io, a: Allocator, call: Invocation, r: *ToolResu
             try value.object.put(a, "exitCode", if (result.exit_code) |n| .{ .integer = n } else .null);
             r.structured_output = value;
             r.details = try structured(a, .{ .durationMs = result.duration_ms, .totalBytes = result.total_bytes, .totalLines = result.total_lines, .signal = result.signal, .termination = result.termination });
+            if (result.saved) |file| {
+                const details = &r.details.?.object;
+                try details.put(a, "shellId", .{ .string = try a.dupe(u8, &std.fmt.bytesToHex(file.id, .lower)) });
+                try details.put(a, "blob", .{ .string = try a.dupe(u8, &std.fmt.bytesToHex(file.digest, .lower)) });
+                try details.put(a, "fullOutputPath", .{ .string = result.full_output_path orelse return error.InvalidOutput });
+            }
             if (result.output_error) |err| r.diagnostics = try a.dupe(msg.Diagnostic, &.{.{ .severity = .warn, .message = err }});
         },
     }

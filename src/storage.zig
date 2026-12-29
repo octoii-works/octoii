@@ -216,7 +216,10 @@ pub const Attachment = struct {
     }
 };
 
+pub const outputs = @import("storage/outputs.zig");
 pub const Commit = struct {
+    /// Copy these dependencies from the parent before publishing a fork.
+    imports: []const outputs.Import = &.{},
     attachments: []const Attachment = &.{},
     execution_log: ?Append = null,
     code_store: ?[]const u8 = null,

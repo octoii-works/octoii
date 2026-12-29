@@ -61,7 +61,7 @@ zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
 
 File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
 
-The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/context`, `/compact`, `/unprocessed`, `/reload`, `/help` and `/exit`. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
+The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/gc`, `/context`, `/compact`, `/unprocessed`, `/reload`, `/help` and `/exit`. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
 
 Press Enter during a model request, retry delay or tool call to add guidance. The [native driver](src/native/driver.zig) confirms acceptance after the storage commit. The current request stays frozen and the next model step receives the guidance. During standalone compaction, the first submission starts a turn that waits for the summary. Further submissions steer that turn. Use `/compact` while busy to request compaction at a step boundary.
 
@@ -275,7 +275,11 @@ The kernel keeps the beginning and end of text over 50 KiB or 2,000 lines. A ful
 
 DiskStore writes content-addressed files under `images/` and `outputs/`. Use `disk.readAttachment(arena, kind, hex_digest)` to verify and retrieve one. If the execution environment can read the native store directory, set `ThreadOptions.output_directory` to `try disk.outputDirectory(arena)`. This enables a verified absolute `fullOutputPath`. Without this option the preview carries no path. The host still supplies the provider's image resolver and owns attachments received from external tools.
 
-After confirming a new state, DiskStore checks and retires the superseded script Store blob. Cleanup is best effort. A crash before verification can leave orphan files. There is no directory-wide garbage collection or automatic expiry of output files.
+After confirming a new state, DiskStore checks and retires the superseded script Store blob. Cleanup is best effort. A crash before verification can leave orphan files.
+
+The native CLI keeps long outputs indefinitely by default. Set `shellLogRetentionDays` in your user config to 1–36500 to give new top-level Shell and execute output files an expiry date. Changing the setting leaves existing deadlines intact. Shell discards its temporary capture when the entire result fits in the preview.
+
+Run `/gc` on an idle Thread to remove expired files from summarized history. It scans published segments on demand, keeping active references, shared files with any unexpired reference, names mentioned in the current window or script Store, and files locked by readers. It verifies file identity, size and BLAKE3 before deletion. It never sweeps untracked files or images. A scan exceeding 100,000 distinct managed outputs stops before deletion.
 
 ## Durable Thread
 
@@ -317,7 +321,7 @@ Submit `.compact = .{ .timestamp = now_ms, .keep_recent_tokens = 20000 }` to req
 
 Keep accepting prompts between commits. The first prompt during a standalone summary starts a turn. Further guidance stays in execution state until the next conversation request. To stop only the standalone summary, send `cancel_compaction` with the original ID from `compaction_start` and a timestamp. Cancelling the turn stops both. On restart an unpublished standalone summary is abandoned, while accepted work resumes. An in-turn summary retries the interrupted chunk with a new attempt. A provider input overflow permits one forced compaction and resend per turn.
 
-Call `child.forkFrom(&parent, now_ms)` with a fresh child and an idle parent. Initialize the child with the desired execution environment and model. Drive the returned commit for a durable child. The copied conversation retains entry and call IDs. Only the latest summary and visible messages are copied. Receipts, system declarations, terminal rows and cumulative usage stay with the parent. The host must make referenced attachments available to the child. A durable fork currently has to fit in one commit.
+Call `child.forkFrom(&parent, now_ms)` with a fresh child and an idle parent. Initialize the child with the desired execution environment and model. Drive the returned commit for a durable child. The copied conversation retains entry and call IDs. Only the latest summary and visible messages are copied. Receipts, system declarations, terminal rows and cumulative usage stay with the parent. The child inherits the explicit model preference and a private script Store. For native storage call `child_disk.copyImports(&parent_disk, candidate)` before committing. Custom hosts must transfer the dependencies in `candidate.imports`. The native CLI copies images and live top-level output files, rewrites only generated preview markers and paths, and verifies the copies before publication and on receipt recovery. Expired output retains its preview and expiry information. Paths in arbitrary text or script values remain literal. A durable fork currently has to fit in one commit.
 
 The current storage codec requires the new execution fields for active threads. There is no migration for snapshots of earlier in-flight requests. Idle snapshots keep their existing format.
 

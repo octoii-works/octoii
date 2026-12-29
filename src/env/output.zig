@@ -39,6 +39,7 @@ pub const Capture = struct {
     line_limit: usize = max_lines,
     boundary: bool = true,
     finished: bool = false,
+    keep_inline: bool = true,
 
     pub fn init(gpa: Allocator, io: Io, dir: Io.Dir, limit: u64) !Capture {
         var self: Capture = .{ .limit = @min(limit, default_file_limit) };
@@ -112,14 +113,6 @@ pub const Capture = struct {
     pub fn finish(self: *Capture, gpa: Allocator, io: Io, code: ?u8) !Output {
         if (self.finished) return error.CaptureFinished;
         self.finished = true;
-        if (self.file) |file| {
-            if (self.failure == null) self.seal(io, file) catch |err| {
-                try io.checkCancel();
-                self.failure = err;
-            };
-            file.close(io);
-            self.file = null;
-        }
         const n: usize = @intCast(@min(self.bytes, max_bytes));
         const data = self.tail[0..n];
         if (self.bytes >= max_bytes) std.mem.rotate(u8, data, self.end);
@@ -149,8 +142,22 @@ pub const Capture = struct {
         const preview = data[start..];
         const binary = !std.unicode.utf8ValidateSlice(preview) or std.mem.findScalar(u8, preview, 0) != null;
         const truncated = self.bytes > preview.len or binary;
+        if (self.file) |file| {
+            if (self.failure == null) self.seal(io, file) catch |err| {
+                try io.checkCancel();
+                self.failure = err;
+            };
+            if (!truncated and !self.keep_inline and self.failure == null) {
+                Io.Dir.cwd().deleteFile(io, self.path.?) catch |err| {
+                    try io.checkCancel();
+                    self.failure = err;
+                };
+            }
+            file.close(io);
+            self.file = null;
+        }
         const text = try gpa.dupe(u8, if (binary) "[Binary output omitted]" else preview);
-        const path = if (self.failure == null) self.path else null;
+        const path = if (self.failure == null and (truncated or self.keep_inline)) self.path else null;
         if (path != null) self.path = null;
         var digest: [32]u8 = undefined;
         self.hash.final(&digest);

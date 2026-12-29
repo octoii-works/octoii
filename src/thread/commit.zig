@@ -12,6 +12,7 @@ pub const Change = struct {
     timestamp: u64,
     binding: ?model.Binding = null,
     config: ?storage.ThreadConfig = null,
+    imports: []const storage.outputs.Import = &.{},
     attachments: []const storage.Attachment = &.{},
     code_store: ?[]const u8 = null,
     launch: []const @import("../tools.zig").Frame = &.{},

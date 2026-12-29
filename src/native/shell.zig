@@ -70,6 +70,7 @@ pub const NativeShell = struct {
         for (argv) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.InvalidCommand;
         var capture = try Capture.init(a, io, self.log_dir, options.max_file_bytes);
         defer capture.deinit(a, io);
+        capture.keep_inline = false;
         capture.byte_limit = @min(options.max_output_bytes, 50 * 1024);
         capture.line_limit = @min(options.max_output_lines, 2000);
         const start = Io.Clock.Timestamp.now(io, .awake);
@@ -152,6 +153,7 @@ pub const NativeShell = struct {
             .exit_code = if (code) |n| n else null,
             .output = saved.text,
             .truncated = saved.truncated,
+            .saved = if (saved.truncated and saved.path != null) .{ .id = saved.id, .digest = saved.digest } else null,
             .full_output_path = if (saved.truncated) saved.path else null,
             .output_error = if (saved.save_error) |e| @errorName(e) else null,
             .total_bytes = saved.total_bytes,

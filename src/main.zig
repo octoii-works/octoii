@@ -233,7 +233,7 @@ const Session = struct {
         try refreshTools(self);
     }
 
-    fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*Session) !void {
+    fn open(self: *Session, app: *App, id: oct.ThreadId, resuming: bool, existing: ?*Session, inherited: ?oct.ModelRef) !void {
         const io = app.init.io;
         const gpa = app.init.gpa;
         self.app = app;
@@ -264,7 +264,7 @@ const Session = struct {
             self.disk.deinit();
             gpa.destroy(self.disk);
         };
-        var preference: ?oct.ModelRef = null;
+        var preference: ?oct.ModelRef = inherited;
         var frozen: ?oct.ModelRef = null;
         var frozen_summary: ?oct.ModelBinding = null;
         if (resuming) {
@@ -336,6 +336,7 @@ const Session = struct {
             .compaction_model = frozen_summary orelse self.next_compaction,
             .env = env,
             .durable = true,
+            .output_retention_days = config.output_retention_days,
             .output_directory = outputs,
             .reserve_tokens = config.reserve,
             .keep_recent_tokens = config.keep,
@@ -423,23 +424,12 @@ fn changeSession(slot: **Session, line: Text, reader: *Io.Reader) !void {
     const next = try gpa.create(Session);
     errdefer gpa.destroy(next);
     const restoring = if (reload) old.thread.position.revision != 0 else !fork and !eq(u8, line, "/new");
-    try next.open(app, id, restoring, if (reload) old else null);
+    try next.open(app, id, restoring, if (reload) old else null, if (fork) old.thread.config.model else null);
     errdefer next.close(!reload);
     if (fork) {
-        for (old.thread.context.items) |item| {
-            const content: []const oct.Content = switch (item) {
-                .user => |m| m.content,
-                .tool_result => |m| m.content,
-                else => continue,
-            };
-            for (content) |block| if (block == .image) {
-                var scratch = std.heap.ArenaAllocator.init(gpa);
-                defer scratch.deinit();
-                const a = scratch.allocator();
-                try next.disk.saveImage(a, try old.disk.readAttachment(a, .image, block.image.blob));
-            };
-        }
-        try next.driver.drive(&next.thread, try next.thread.forkFrom(&old.thread, now(init.io)), null);
+        const out = try next.thread.forkFrom(&old.thread, now(init.io));
+        try next.disk.copyImports(old.disk, out[0].effect.commit);
+        try next.driver.drive(&next.thread, out, null);
     } else if (restoring) try next.run(true, null);
     old.close(!reload);
     gpa.destroy(old);
@@ -557,7 +547,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
     var session = try init.gpa.create(Session);
     {
         errdefer init.gpa.destroy(session);
-        try session.open(&app, id, resume_existing, null);
+        try session.open(&app, id, resume_existing, null, null);
     }
     defer {
         session.close(true);
@@ -584,7 +574,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -669,6 +659,14 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 continue;
             };
             try cli.write(io, try std.fmt.allocPrint(temp, "Thread {s}\n", .{&session.thread.id.hex()}));
+            continue;
+        }
+        if (eq(u8, line, "/gc")) {
+            const removed = session.disk.collectOutputs(init.gpa, session.thread.position, now(io)) catch |err| {
+                _ = try report.fail(err);
+                continue;
+            };
+            try cli.write(io, try std.fmt.allocPrint(temp, "Removed {d} expired output files.\n", .{removed}));
             continue;
         }
         if (eq(u8, line, "/compact")) {

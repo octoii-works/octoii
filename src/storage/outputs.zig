@@ -1,0 +1,130 @@
+//! Managed files are identified by structured tool metadata, never by scanning prose.
+const std = @import("std");
+const msg = @import("../message.zig");
+const A = std.mem.Allocator;
+const Text = []const u8;
+const eq = std.mem.eql;
+const Json = std.json.Value;
+
+pub const Imports = std.array_hash_map.Auto(Import, void);
+
+pub const Import = struct {
+    kind: enum { image, output, shell },
+    digest: [32]u8,
+    shell_id: [16]u8 = @splat(0),
+    size: ?u64 = null,
+
+    pub fn filename(self: Import, buf: *[64]u8) Text {
+        if (self.kind == .shell) {
+            const name = "shell-" ++ std.fmt.bytesToHex(self.shell_id, .lower) ++ ".out";
+            @memcpy(buf[0..name.len], name);
+            return buf[0..name.len];
+        }
+        buf.* = std.fmt.bytesToHex(self.digest, .lower);
+        return buf;
+    }
+};
+
+fn hex(comptime n: usize, str: Text) ![n]u8 {
+    var result: [n]u8 = undefined;
+    if (str.len != 2 * n) return error.InvalidDigest;
+    _ = std.fmt.hexToBytes(&result, str) catch return error.InvalidDigest;
+    if (!eq(u8, str, &std.fmt.bytesToHex(result, .lower))) return error.InvalidDigest;
+    return result;
+}
+
+fn number(value: Json) !u64 {
+    if (value == .number_string) return std.fmt.parseUnsigned(u64, value.number_string, 10) catch error.InvalidOutput;
+    if (value != .integer or value.integer < 0) return error.InvalidOutput;
+    return @intCast(value.integer);
+}
+
+pub const Managed = struct {
+    file: Import,
+    path: ?Text,
+    expires: ?u64,
+};
+
+pub fn managed(r: msg.ToolResultMessage) !?Managed {
+    const shell = eq(u8, r.name, "shell");
+    if (!shell and !eq(u8, r.name, "execute")) return null;
+    const d = r.details orelse return null;
+    if (d != .object or d.object.contains("expired")) return null;
+    const blob = d.object.get("blob") orelse return null;
+    if (blob != .string) return error.InvalidOutput;
+    const size = try number(d.object.get(if (shell) "totalBytes" else "size") orelse return error.InvalidOutput);
+    if (size > (if (shell) @as(u64, 64) else 16) * 1024 * 1024) return error.InvalidOutput;
+    const path = d.object.get("fullOutputPath");
+    if (path != null and path.? != .string) return error.InvalidPath;
+    var file = Import{ .kind = if (shell) .shell else .output, .digest = try hex(32, blob.string), .size = size };
+    if (shell) {
+        const id = d.object.get("shellId") orelse return error.InvalidOutput;
+        if (id != .string or path == null) return error.InvalidOutput;
+        file.shell_id = try hex(16, id.string);
+    }
+    return .{ .file = file, .path = if (path) |p| p.string else null, .expires = if (d.object.get("expiresAt")) |v| try number(v) else null };
+}
+
+pub fn stamp(a: A, r: *msg.ToolResultMessage, timestamp: u64, days: ?u32) !void {
+    const ttl = days orelse return;
+    const ref = try managed(r.*) orelse return;
+    if (ref.expires != null) return;
+    const deadline = timestamp +| @as(u64, ttl) * std.time.ms_per_day;
+    if (deadline > std.math.maxInt(i64)) return;
+    try r.details.?.object.put(a, "expiresAt", .{ .integer = @intCast(deadline) });
+}
+
+pub fn checkPath(a: A, ref: Managed, root: ?Text) !void {
+    const path = ref.path orelse return;
+    var buf: [64]u8 = undefined;
+    const expected = try std.fs.path.join(a, &.{ root orelse return error.InvalidPath, ref.file.filename(&buf) });
+    if (!eq(u8, path, expected)) return error.InvalidPath;
+}
+
+pub fn inherit(a: A, list: *Imports, m: *msg.Message, source: ?Text, target: ?Text, timestamp: u64) !void {
+    const content = switch (m.*) {
+        .user => |u| u.content,
+        .tool_result => |r| r.content,
+        else => return,
+    };
+    for (content) |part| if (part == .image) {
+        try list.put(a, .{ .kind = .image, .digest = try hex(32, part.image.blob) }, {});
+    };
+    if (m.* != .tool_result) return;
+    const r = &m.tool_result;
+    const ref = try managed(r.*) orelse return;
+    try checkPath(a, ref, source);
+    const expired = if (ref.expires) |deadline| timestamp >= deadline else false;
+    var buf: [64]u8 = undefined;
+    const path = if (!expired and target != null) try std.fs.path.join(a, &.{ target.?, ref.file.filename(&buf) }) else null;
+    if (!expired) try list.put(a, ref.file, {});
+    const details = &r.details.?.object;
+    _ = details.orderedRemove("fullOutputPath");
+    if (path) |p| try details.put(a, "fullOutputPath", .{ .string = p });
+    if (expired) {
+        _ = details.orderedRemove("blob");
+        _ = details.orderedRemove("shellId");
+        try details.put(a, "expired", .{ .bool = true });
+    }
+    const blocks = try a.dupe(msg.Content, content);
+    r.content = blocks;
+    const unavailable = if (expired) "Output expired." else "No file path available.";
+    if (ref.file.kind == .shell) {
+        if (blocks.len != 1 or blocks[0] != .text) return error.InvalidOutput;
+        const suffix = try std.mem.concat(a, u8, &.{ " ", ref.path.? });
+        const text = blocks[0].text.text;
+        if (!std.mem.endsWith(u8, text, suffix)) return error.InvalidOutput;
+        blocks[0].text.text = try std.fmt.allocPrint(a, "{s} {s}", .{ text[0 .. text.len - suffix.len], path orelse unavailable });
+    } else {
+        const index = try number(details.get("markerIndex") orelse return error.InvalidOutput);
+        if (index >= blocks.len or blocks[@intCast(index)] != .text) return error.InvalidOutput;
+        const block = &blocks[@intCast(index)].text;
+        if (!eq(u8, block.text, try marker(a, ref.path, "No file path available."))) return error.InvalidOutput;
+        block.text = try marker(a, path, unavailable);
+    }
+}
+
+pub fn marker(a: A, path: ?Text, unavailable: Text) !Text {
+    if (path) |p| return std.fmt.allocPrint(a, "\n[Output omitted. Full output: {s}]\n", .{p});
+    return std.fmt.allocPrint(a, "\n[Output omitted. {s}]\n", .{unavailable});
+}

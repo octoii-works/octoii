@@ -16,6 +16,7 @@ pub const ExecResult = struct {
     signal: ?[]const u8 = null,
     output: []const u8,
     truncated: bool = false,
+    saved: ?struct { id: [16]u8, digest: [32]u8 } = null,
     full_output_path: ?[]const u8 = null,
     output_error: ?[]const u8 = null,
     total_bytes: u64,

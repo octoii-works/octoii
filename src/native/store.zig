@@ -3,14 +3,12 @@ const std = @import("std");
 const ids = @import("../ids.zig");
 const storage = @import("../storage.zig");
 const codec = storage.codec;
+const files = @import("attachments.zig");
 const Io = std.Io;
 const Dir = Io.Dir;
 const Allocator = std.mem.Allocator;
 
-fn syncDir(dir: Dir, io: Io) !void {
-    const f: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
-    try f.sync(io);
-}
+const syncDir = files.syncDir;
 
 fn name(buf: *[32]u8, n: u32) []const u8 {
     return std.fmt.bufPrint(buf, "{d:0>6}.jsonl", .{n}) catch unreachable;
@@ -203,13 +201,95 @@ pub const DiskStore = struct {
         for (hex) |ch| if (!std.ascii.isHex(ch) or std.ascii.isUpper(ch)) return error.InvalidDigest;
         const dir = try self.dir.openDir(self.io, storage.Attachment.directory(kind), .{ .follow_symlinks = false });
         defer dir.close(self.io);
-        const file = try dir.openFile(self.io, hex, .{ .follow_symlinks = false });
+        const file = try dir.openFile(self.io, hex, .{ .follow_symlinks = false, .lock = .shared, .lock_nonblocking = true });
         defer file.close(self.io);
         const stat = try file.stat(self.io);
         if (stat.kind != .file or stat.nlink != 1 or stat.size > 16 * 1024 * 1024) return error.Corrupt;
         const bytes = try a.alloc(u8, @intCast(stat.size));
         if (try file.readPositionalAll(self.io, bytes, 0) != bytes.len or !std.mem.eql(u8, hex, &std.fmt.bytesToHex(digest(bytes), .lower))) return error.Corrupt;
         return bytes;
+    }
+
+    /// Explicit maintenance only. Walk committed rows, including the active
+    /// suffix, before unlinking anything. Unreferenced files are not evidence.
+    pub fn collectOutputs(self: *DiskStore, gpa: Allocator, position: storage.Position, timestamp: u64) !usize {
+        try self.checkWriter();
+        if (self.retiring != null) return error.Busy;
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const published = try self.current(a) orelse return 0;
+        try self.checkBase(published, position);
+        const state = try codec.decodeState(a, published.bytes);
+        if (state.execution != null or state.summary != null or state.preparation != null) return error.Busy;
+        const from = try self.windowStart(a, published);
+        if (std.meta.eql(from, storage.Location{})) return 0;
+        const dir = try self.dir.openDir(self.io, "outputs", .{ .follow_symlinks = false });
+        defer dir.close(self.io);
+        const root = try dir.realPathFileAlloc(self.io, ".", a);
+        const store = if (state.code_store) |ref| try self.readBlob(a, ref) else "";
+        var candidates: files.Candidates = .empty;
+        defer candidates.deinit(gpa);
+        const buffer = try gpa.alloc(u8, codec.max_segment);
+        defer gpa.free(buffer);
+        var row_arena = std.heap.ArenaAllocator.init(gpa);
+        defer row_arena.deinit();
+        const scratch = row_arena.allocator();
+        for (1..position.segment + 1) |n| {
+            const file = try self.segment(@intCast(n), false);
+            defer file.close(self.io);
+            const end = if (n == position.segment) position.offset else try file.length(self.io);
+            if (end == 0 or end > buffer.len or (n == from.segment and from.offset > end)) return error.Corrupt;
+            if (n == from.segment) try self.checkBoundary(file, from.offset);
+            const data = buffer[0..@intCast(end)];
+            if (try file.readPositionalAll(self.io, data, 0) != end or data[data.len - 1] != '\n') return error.Corrupt;
+            var lines = std.mem.splitScalar(u8, data[0 .. data.len - 1], '\n');
+            while (lines.next()) |line| {
+                defer _ = row_arena.reset(.{ .retain_with_limit = 128 * 1024 });
+                const loc: storage.Location = .{ .segment = @intCast(n), .offset = @intFromPtr(line.ptr) - @intFromPtr(data.ptr) };
+                if (!loc.before(from)) files.pinMentions(&candidates, line);
+                const row = try codec.decodeLine(scratch, line);
+                if (row.data != .message or row.data.message != .tool_result) continue;
+                const ref = try storage.outputs.managed(row.data.message.tool_result) orelse continue;
+                try storage.outputs.checkPath(scratch, ref, root);
+                var buf: [64]u8 = undefined;
+                const key = ref.file.filename(&buf);
+                const keep = !loc.before(from) or ref.expires == null or ref.expires.? > timestamp;
+                if (candidates.getPtr(key)) |prior| {
+                    if (!std.meta.eql(prior.file, ref.file)) return error.Corrupt;
+                    prior.keep = prior.keep or keep;
+                } else {
+                    if (candidates.count() >= codec.max_rows) return error.HistoryLimit;
+                    try candidates.put(gpa, try a.dupe(u8, key), .{ .file = ref.file, .keep = keep });
+                }
+            }
+        }
+        try self.checkWriter();
+        try self.checkBase(try self.current(a), position);
+        var total: usize = 0;
+        files.pinMentions(&candidates, store);
+        var it = candidates.iterator();
+        while (it.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (entry.value_ptr.keep) continue;
+            const file = files.checked(dir, self.io, entry.value_ptr.file, null, true) catch |err| switch (err) {
+                error.FileNotFound, error.WouldBlock => continue,
+                else => return err,
+            };
+            defer file.close(self.io);
+            try dir.deleteFile(self.io, key);
+            total += 1;
+        }
+        if (total != 0) try syncDir(dir, self.io);
+        return total;
+    }
+
+    pub fn copyImports(self: *DiskStore, parent: *DiskStore, c: storage.Commit) !void {
+        if (c.id != self.id or self.id == parent.id or self.head != null or c.expected != null) return error.InvalidCommit;
+        try parent.checkWriter();
+        try self.checkWriter();
+        if (self.dir.statFile(self.io, "state.json", .{ .follow_symlinks = false })) |_| return error.Conflict else |err| if (err != error.FileNotFound) return err;
+        try files.copy(parent.dir, parent.io, self.dir, self.io, c.imports);
     }
 
     pub fn saveImage(self: *DiskStore, a: Allocator, data: []const u8) !void {
@@ -280,6 +360,7 @@ pub const DiskStore = struct {
                     const data = try self.readLog(arena, cursor);
                     if (cursor.parent != append.parent or append.offset > data.len or !std.mem.eql(u8, data[append.offset..], append.bytes)) return error.Conflict;
                 }
+                try files.verify(self.dir, self.io, c.imports);
                 try self.attachments(arena, c.attachments, false);
                 if (published.code_store) |ref| _ = try self.readBlob(arena, ref);
                 const file = try self.segment(c.position.segment, true);
@@ -409,6 +490,7 @@ pub const DiskStore = struct {
 
         const prior_log = if (old) |head| head.log else null;
         const next_log = Cursor.of(candidate);
+        try files.verify(self.dir, self.io, c.imports);
         try self.attachments(arena, c.attachments, true);
         try self.appendLog(prior_log, next_log, c.execution_log);
         if (c.code_store) |data| {

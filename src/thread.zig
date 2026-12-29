@@ -43,6 +43,7 @@ pub const Options = struct {
     hooks: tools.Hooks = .{},
     code_mode: bool = false,
     disabled_tools: []const []const u8 = &.{},
+    output_retention_days: ?u32 = null,
     output_directory: ?[]const u8 = null,
     external_tools: []const tools.ToolDefinition = &.{},
 };
@@ -110,6 +111,7 @@ pub const Thread = struct {
     catalog: tools.Catalog,
     disabled_tools: []const []const u8,
     attachment_arena: Arena,
+    output_retention_days: ?u32,
     output_directory: ?[]const u8,
     code_store: []const u8 = "{}",
     env: ?@import("env.zig").ExecutionEnv,
@@ -171,6 +173,7 @@ pub const Thread = struct {
         const a = arena.allocator();
         const requested: model.Binding = .{ .ref = options.model, .options = options.model_options, .source = options.source, .context_window = options.context_window };
         const bound = try requested.clone(a);
+        if (options.output_retention_days) |days| if (days == 0 or days > 36500) return error.InvalidLimits;
         if (options.output_directory) |dir| if (!options.durable or dir.len == 0 or dir.len > 4096 or !std.unicode.utf8ValidateSlice(dir) or std.mem.findScalar(u8, dir, 0) != null) return error.InvalidPath;
         if (options.disabled_tools.len > 1024) return error.InvalidTools;
         const disabled_names = try a.alloc([]const u8, options.disabled_tools.len);
@@ -181,6 +184,7 @@ pub const Thread = struct {
         var self: Thread = .{
             .disabled_tools = disabled_names,
             .attachment_arena = Arena.init(gpa),
+            .output_retention_days = options.output_retention_days,
             .output_directory = if (options.output_directory) |dir| try a.dupe(u8, dir) else null,
             .gpa = gpa,
             .source = bound.source,
@@ -332,6 +336,7 @@ pub const Thread = struct {
             .retry_policy = self.retry_policy,
             .env = self.env,
             .hooks = self.hooks,
+            .output_retention_days = self.output_retention_days,
             .output_directory = self.output_directory,
             .disabled_tools = self.disabled_tools,
             .code_mode = self.catalog.code_prompt != null,
@@ -564,6 +569,10 @@ pub const Thread = struct {
         errdefer arena.deinit();
         const a = arena.allocator();
         var seq = parent.sequence;
+        var imports: storage.outputs.Imports = .empty;
+        var config = parent.config;
+        config.revision = @intFromBool(config.model != null);
+        if (config.model) |ref| config.model = try ref.clone(a);
         var rows: std.ArrayList(Entry) = .empty;
         var text: ?[]const u8 = null;
         for (parent.history(), 0..) |row, i| {
@@ -571,6 +580,7 @@ pub const Thread = struct {
             if (!window.visible(parent.history(), i)) continue;
             var item = try window.clone(a, row);
             item.request_id = null;
+            try storage.outputs.inherit(a, &imports, &item.data.message, parent.output_directory, self.output_directory, timestamp);
             try rows.append(a, item);
         }
         if (text) |summary| {
@@ -578,7 +588,7 @@ pub const Thread = struct {
             try rows.append(a, .{ .timestamp = timestamp, .id = try seq.take(ids.EntryId), .turn = null, .data = .{ .compaction = .{ .summary = text.?, .from = .{} } } });
         }
         if (rows.items.len == 0) return error.EmptyContext;
-        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows.items, .items = try window.project(a, rows.items, text), .fork = true, .code_store = try a.dupe(u8, parent.code_store) });
+        return self.submit(&arena, seq, .{ .timestamp = timestamp, .entries = rows.items, .items = try window.project(a, rows.items, text), .fork = true, .imports = imports.keys(), .config = config, .code_store = try a.dupe(u8, parent.code_store) });
     }
 
     fn compact(self: *Thread, timestamp: u64, keep: u32) ![]const Output {
@@ -1048,6 +1058,7 @@ pub const Thread = struct {
         saved.notices = try a.dupe(event.Event, change.notices);
         var candidate = try changes.encode(a, base, state, store_ticket, change.entries);
         candidate.execution_log = log;
+        candidate.imports = change.imports;
         candidate.attachments = change.attachments;
         if (change.code_store) |bytes| if (state.code_store != null and !std.mem.eql(u8, bytes, self.code_store)) {
             candidate.code_store = bytes;
