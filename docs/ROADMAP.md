@@ -16,6 +16,7 @@
 | `env.zig` | ExecutionEnv、FileSystem、Path、Shell、输出捕获及指令与技能发现 |
 | `storage.zig` | State、Entry、History、Commit、Blob 与 Store 契约 |
 | `native.zig` | 基于 std.Io 的文件、进程、HTTP、磁盘存储和凭据实现 |
+| `embedding.zig`、`abi.zig` | 版本化 JSON 驱动、C 与 WASI 句柄和缓冲区边界 |
 | `mcp.zig` | 宿主使用的 MCP 客户端、连接管理与工具适配 |
 
 共享身份与消息分别定义在 `ids.zig` 和 `message.zig`。模块直接导入所用定义，避免通过 root.zig 或 Thread 转发内部类型。模型、工具、上下文和存储模块只接收所需数据，不持有 Thread。工具负责解读模型参数，环境负责执行，例如 `tools/shell.zig` 调用 `env/shell.zig` 提供的接口。
@@ -36,7 +37,9 @@ CLI 和 C ABI/Wasm 是库的消费入口。高级 SDK 与低层宿主都通过�
 | [x] 5 · 长对话 | [指令与技能](../probes/kernel.zig)、[独立压缩、恢复与分叉](../src/storage/tests.zig)、[长历史启动测量](../probes/window.zig)和 [DeepSeek 摘要回忆](../probes/live.zig) |
 | [x] 6 · Code Mode | [QuickJS-ng](../src/codemode.zig)、[子调用调度](../src/thread/script.zig)、[执行日志](../src/codemode/log.zig)及[外部注册、乱序交付、恢复和原子提交验收](../probes/kernel.zig) |
 | [x] 7 · 默认宿主 | [CLI 与默认驱动](../src/main.zig)、[离线终端和 MCP 测试](../probes/cli.py)、OpenRouter 实测编辑与恢复 |
-| 8 · 跨宿主验收 | 在 Native、C ABI 和 Wasm 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对工具派发次数、恢复结果和最终文件 |
+| [x] 8 · 跨宿主验收 | [共享验收驱动](../probes/embed.mjs) 在 Zig、独立 C 程序与 WASI 上对照[同一任务](rfcs/0000-architecture.md#一条贯穿全系列的验收任务)，核对完整输出序列、派发次数和最终文件 |
+
+[嵌入接口](EMBEDDING.md) 使用 ABI 3、JSON 2 和存储格式 1。11 个场景覆盖无存储对话、直接与脚本编辑、前置钩子中断恢复、确认丢失和并发修改。另验证二进制附件、内存增长、非法输入和分配失败重试。该阶段的首要验收使用固定模型与内存存储，其他跨宿主条款分别验收。
 
 [Thread](../src/thread.zig) 支持内存与持久化两种对话路径。启用 durable 后由宿主在 step 外执行 [Store](../src/storage.zig) 的 load 和 commit，原生宿主可使用 [DiskStore](../src/native/store.zig)。提交前保留候选字节，确认丢失后核实原字节。只有确认成功才交付受理、模型派发及终态。恢复时核对已发布的原始系统说明和在途模型，未完成的对话请求在重新提交后以新 attempt 继续，最多重试五次。
 
@@ -144,9 +147,9 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 ### 待讨论
 
 - 单条 Entry 超出 read 的行限制或正文外置时，如何让普通文件工具读取完整历史文本。
-- 细化 Input 与 Output 的 wire 载荷，以及 SDK 和 ABI 的错误编码。
+- 补齐每种 Input、Output 的独立协议向量及完整跨宿主故障矩阵。
 - Shell 和 Code Mode 输出的过期处置元数据如何编码。
-- 新版 JSON、C ABI 与存储版本号，以及最终字段和资源上限。先确定语义，再生成固定向量和跨宿主验收样例。
+- 复核嵌入接口的大窗口资源上限，以及浏览器宿主与低内存环境下的恢复代价。
 
 ---
 

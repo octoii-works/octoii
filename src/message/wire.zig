@@ -41,7 +41,7 @@ pub fn decode(comptime T: type, gpa: Allocator, bytes: []const u8) !json.Parsed(
     return .{ .arena = tree.arena, .value = value };
 }
 
-fn key(comptime name: []const u8) []const u8 {
+pub fn key(comptime name: []const u8) []const u8 {
     if (std.mem.findScalar(u8, name, '_')) |i|
         return name[0..i] ++ [_]u8{std.ascii.toUpper(name[i + 1])} ++ key(name[i + 2 ..]);
     return name;
@@ -59,8 +59,20 @@ pub fn tagged(comptime T: type, arena: Allocator, value: Json, discriminator: []
     const tag = try string(value.object.get(discriminator) orelse return error.MissingField);
     const info = @typeInfo(T).@"union";
     inline for (info.field_names, info.field_types) |name, Payload| {
-        if (std.mem.eql(u8, name, tag))
-            return @unionInit(T, name, try fields(Payload, arena, value, 1));
+        if (std.mem.eql(u8, name, tag)) {
+            if (Payload == void) {
+                if (value.object.count() != 1) return error.UnknownField;
+                return @unionInit(T, name, {});
+            }
+            if (@typeInfo(Payload) == .@"struct")
+                return @unionInit(T, name, try fields(Payload, arena, value, 1));
+            if (Payload == ?Json and value.object.count() == 1)
+                return @unionInit(T, name, null);
+            const body = value.object.get("value") orelse return error.MissingField;
+            if (value.object.count() != 2) return error.UnknownField;
+            if (Payload == ?Json and body == .null) return @unionInit(T, name, null);
+            return @unionInit(T, name, try read(Payload, arena, body));
+        }
     }
     return error.InvalidMessage;
 }
@@ -82,11 +94,31 @@ fn fields(comptime T: type, arena: Allocator, value: Json, tag_count: usize) Dec
     return result;
 }
 
+fn decimal(value: Json, name: []const u8) DecodeError!u64 {
+    const raw = try string(value.object.get(name) orelse return error.MissingField);
+    if (raw.len == 0 or raw.len > 20 or (raw.len > 1 and raw[0] == '0')) return error.InvalidMessage;
+    for (raw) |c| if (!std.ascii.isDigit(c)) return error.InvalidMessage;
+    return std.fmt.parseInt(u64, raw, 10) catch error.InvalidMessage;
+}
+
 pub fn read(comptime T: type, arena: Allocator, value: Json) DecodeError!T {
     if (T == Json or T == ?Json) return value;
     if (T == []const u8) return string(value);
     if (T == ModelRef) return ModelRef.parse(try string(value));
-    if (T == CallId) return CallId.parse(try string(value));
+    const ids = @import("../ids.zig");
+    const storage = @import("../storage.zig");
+    if (T == CallId or T == ids.EntryId) return T.parse(try string(value));
+    if (T == ids.ThreadId) return ids.ThreadId.parse(try string(value)) catch error.InvalidId;
+    if (T == storage.Position or T == storage.Location) {
+        if (value != .object or value.object.count() != (if (T == storage.Position) @as(usize, 3) else 2)) return error.InvalidMessage;
+        var loc = T{
+            .segment = try read(u32, arena, value.object.get("segment") orelse return error.MissingField),
+            .offset = try decimal(value, "offset"),
+        };
+        if (loc.segment == 0 or loc.offset > storage.codec.max_segment) return error.InvalidMessage;
+        if (T == storage.Position) loc.revision = try decimal(value, "revision");
+        return loc;
+    }
     switch (@typeInfo(T)) {
         .optional => |opt| return if (value == .null) null else try read(opt.child, arena, value),
         .@"union" => return tagged(T, arena, value, "type"),

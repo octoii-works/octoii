@@ -23,9 +23,15 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/quickjs.zig probes/live.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
+      - name: Compare native Zig, independent C and WASI hosts
+        run: |
+          zig build embed -Doptimize=ReleaseSafe
+          zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
+          cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
+          node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
       - name: Check native CLI, recovery and MCP against offline fixtures
         run: python3 probes/cli.py
       - name: Compare installed schemas with offline CLI validation

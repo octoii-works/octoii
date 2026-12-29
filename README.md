@@ -2,7 +2,7 @@
 
 Octoii is a portable coding agent kernel in Zig. The [RFCs](docs/rfcs/0000-architecture.md) define the target behavior. The [roadmap](docs/ROADMAP.md) tracks implementation and acceptance.
 
-Phase 7 adds the native CLI, a reusable driver and MCP tool connections. The C ABI is scheduled for a later phase. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
+The native CLI, Zig library, [C ABI and WASI reactor](docs/EMBEDDING.md) drive the same Thread kernel. The [previous runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1) remains available at the Git tag `archive/agent-runtime-v1`.
 
 ## Build and verify
 
@@ -15,6 +15,9 @@ zig build test -Doptimize=ReleaseSafe
 zig build -Doptimize=ReleaseSafe
 zig build test -Dtarget=wasm32-wasi
 zig build probe -Dquickjs-probe=true
+zig build embed -Doptimize=ReleaseSafe
+zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
+node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/octoii-c-probe zig-out/bin/octoii-reactor.wasm
 ```
 
 The [public consumer test](probes/kernel.zig) imports `octoii` through the build module. The core tests include [image handling](src/env/image.zig) and [pattern matching](src/tools/pattern.zig). The [QuickJS-ng probe](probes/quickjs.zig) checks fixed scripts on native and WASI. Other probes that depend on the previous runtime remain as migration fixtures.

@@ -32,11 +32,13 @@ test {
     _ = ids;
     _ = message;
     _ = thread;
+    _ = embedding;
     _ = @import("tools.zig");
     _ = @import("storage.zig");
 }
 
 const thread = @import("thread.zig");
+pub const embedding = @import("embedding.zig");
 pub const Thread = thread.Thread;
 pub const ThreadOptions = thread.Options;
 pub const ThreadStatus = thread.ThreadStatus;

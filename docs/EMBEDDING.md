@@ -1,86 +1,83 @@
 # Embedding Octoii
 
-> Historical reference for the [archived runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1). See the [roadmap](ROADMAP.md) for current coverage.
+The [public C header](../include/octoii.h), [WASI reactor](../src/abi.zig) and [Zig session](../src/embedding.zig) drive a single Thread per handle. The caller owns model transport, discovery, tools, clocks and storage. The kernel runs QuickJS-ng and schedules tool requests. There is no background worker or implicit filesystem access during a step.
 
-> This guide describes the existing ABI v2 at `0d31a773`. The [host RFC](rfcs/0006-host.md) describes the target behavior. Its new wire format is pending.
+## Build and run
 
-The native static library (`liboctoii.a`) and the WASI Preview 1 reactor (`octoii-reactor.wasm`) share the exact same [C interface](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/include/octoii.h). **ABI v2** exposes 20 exported C functions (plus Wasm `_initialize` and `memory`), using **UTF-8 JSON** for all structured control/event/batch exchange and dedicated bounded byte buffers for binary attachments (no CBOR).
-
-- `octoii_abi_version()` -> `OCTOII_ABI` (`2`)
-- `octoii_wire_version()` -> `OCTOII_WIRE` (`1`)
-- `octoii_journal_version()` -> `OCTOII_JOURNAL` (`1`)
-
-## Build and exercise
+Use Zig 0.17.1 and Node.js 24 or newer for the acceptance driver. Run these commands from the repository root.
 
 ```sh
-zig build embed native-probe -Doptimize=ReleaseSafe
-cc -O2 -Wall -Wextra -Iinclude probes/embed.c zig-out/lib/liboctoii.a -o zig-out/bin/octoii-c-probe
+zig build embed -Doptimize=ReleaseSafe
 zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
-node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/octoii-c-probe zig-out/bin/octoii-reactor.wasm
+cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
+node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
 ```
 
-The C fixture and WASI reactor implement an in-memory JSONL batch store driving the incremental `commit` -> `committed` loop. The native reference uses a real temporary file and `Disk` journal (`journal/000001.jsonl` + `checkpoint.json`). The Node.js driver supplies identical model replies, timestamps, seed and 32-hex `FileVersion`s to all three hosts and asserts deep trace equality across Native, C, and WASI for:
+The native build also installs a Zig-linked C consumer named `octoii-c-probe`. The separate compiler command checks that an ordinary C project can link the installed archive. The Wasm target uses WASI Preview 1 reactor initialization. No preopened directories, credentials, model service or JSPI are needed for the fixture.
 
-- Direct and QuickJS-ng scripted `read` -> conditional `edit` -> verification (success, concurrent modification conflict, cancellation after mutation dispatch, reconciliation on restart).
-- Retry timer backoff, stale response rejection and queued guidance preservation.
-- Offline before-hook recovery and explicit tool policy revocation.
-- Simulated authorized `shell` dispatch and post-cancel reconciliation across restarts.
-- Parallel reads with out-of-order completion, steering commit boundary, `TurnId == InputId`, and single-slot retry on restart.
-- `after_tool_call` hook cancellation and nested `history://<seq>` script transformations.
-- 128-job QuickJS-ng slice yielding, stale timer rejection, recovery and cancellation.
-- Fragment retransmission, repeated text at distinct sequence numbers and identical serial edits across a hook restart.
-- Deferred model switch (`Model` with `ProviderBinding`), frozen retry, and cross-provider encrypted reasoning isolation.
+## First turn
 
-## Platform requirements
-
-Use Zig 0.17.1 and a matching target for host and library. Native clients need a C11 compiler and libc. The WASI reactor requires wasm32 linear memory and WASI Preview 1 `_initialize`, with no JSPI and no preopened directories. Only `_initialize`, `memory`, and the 20 `octoii_*` ABI symbols are exported.
-
-## Drive one Thread
-
-1. Call `octoii_create(OCTOII_ABI, setup_json, len, &handle)`. `setup_json` is UTF-8 JSON with `v: 1`, 32-char lowercase hex `threadId`, `model` (with `provider` and `capabilities`), optional `workspace` (`null` for pure chat), `durable` (`true` for incremental Store commits, `false` for immediate in-memory confirmation), hook scopes (`beforeToolCall`, `afterToolCall`), `tools`, and optional external tool `bindings`.
-2. Call `octoii_step(handle, OCTOII_WIRE, delivery_json, len)` with a `StepInput` (`{ "v": 1, "delivery": { "now_ms": ..., "data": { "command": ... } | { "result": ... } } }`). Read the resulting `BatchOutput` JSON via `octoii_data(handle, OCTOII_BATCH)` / `octoii_size(handle, OCTOII_BATCH)`. Copy any needed bytes before the next call.
-3. In durable mode (`durable: true`), when `effects` contains a `commit` effect:
-   - Read any binary blobs attached to this commit via `octoii_blob_count`, `octoii_blob_digest`, `octoii_blob_data`, and `octoii_blob_size` and persist them first.
-   - Persist `commit.jsonl` atomically at `expected_seq` -> `end_seq` under single-writer exclusion.
-   - Deliver `{ "result": { "committed": { "ticket", "expected_seq", "end_seq", "digest" } } }` to `octoii_step` (or `commit_failed` with `outcome: "unpublished" | "unknown"` on failure; on `"unknown"`, answer the subsequent `load: { target: "head" }` effect).
-   - Execute dependent operational effects (`model`, `tool`, `hook`, `timer`, `cancel`, `emit`) only after confirmation.
-4. Optionally call `octoii_checkpoint(handle)` while no commit is pending to export a rebuildable `checkpoint.json` cache via `octoii_data(handle, OCTOII_CHECKPOINT)` / `octoii_size(handle, OCTOII_CHECKPOINT)`.
-5. To restore on a fresh handle: load any referenced binary blobs with `octoii_put_blob(handle, bytes, len, digest_hex64_out)`, then call `octoii_restore(handle, OCTOII_WIRE, restore_json, len)` with `{ "v": 1, "checkpoint": optional_json_string, "checkpointPrefix": trusted_hex_prefix, "batches": [jsonl_line, ...] }`. Corrupt or stale checkpoints are rejected (or discarded when authoritative `batches` cover from Seq 1). Drive any resumed effects (including `tool` with `reconcile: true` on the original ticket for uncertain mutations).
-6. Call `octoii_destroy(handle)` once after stopping callbacks.
-
-A checkpoint is eligible only with an independently retained prefix at its boundary. Start with 32 zero bytes. For each confirmed batch, hash the concatenated raw prefix and raw batch digest using BLAKE3 to produce the next 32-byte prefix. Supply the 64-character lowercase hex prefix with a checkpoint or provide complete batches from Seq 1. For an unknown commit, return the actual last batch digest with the end Seq. A response at the old head requires the previous prefix. The host must never derive the expected prefix from the checkpoint being checked. See [storage](STORAGE-AUDIT.md) for the chain calculation.
-
-Normalized `model_stream` deliveries carry a Ticket, a zero-based `sequence` per attempt and an `event`. Retransmissions are ignored. A gap interrupts that attempt before emitting its text. A final serialization allocation failure preserves the previous output buffers. Retry the identical input bytes before sending a different event.
-
-## Identity & Wire examples
-
-- `ThreadId`: 32-character lowercase hex (`u128`), e.g. `"00000000000000000000000000000007"`.
-- `InputId`, `TurnId`, `OperationId`, `Seq`: unsigned 64-bit integers encoded as decimal strings (`"1"`, `"2"`). `TurnId` equals the `InputId` that opened the Turn.
-- `Ticket`: `{ "thread": "<32-hex>", "operation": "<decimal>", "attempt": 1 }` (no `turn` field).
-- `FileVersion`: 32-character lowercase hex (`16` opaque bytes). `write` specifies `"condition": "missing" | "any" | "version"`.
-
-Setup example (pure chat without Workspace or Store):
+Check `octoii_abi_version()` against `OCTOII_ABI` (3) before creating a handle. Call `octoii_create` with that version, the bytes and length of a UTF-8 JSON document and an output pointer. Every input and response identifies both the JSON wire version (2) and storage format (1). A failed creation clears the output pointer.
 
 ```json
-{"v":1,"threadId":"00000000000000000000000000000007","model":{"name":"local/chat","provider":{"name":"local","version":1,"protocol":"external"}},"workspace":null,"durable":false}
+{"wire":2,"storage":1,"options":{"id":"00000000000070008000000000000001","model":"demo/one"}}
 ```
 
-Step examples:
+Supply a fresh UUIDv7 as 32 lowercase hexadecimal digits for new Threads. Use the original identity for recovery. Options mirror [Thread options](../src/thread.zig) with camelCase field names. Omit `env` for a conversation without file tools. For a writable virtual workspace use an environment descriptor such as the following.
 
-```jsonl
-{"v":1,"delivery":{"now_ms":1,"data":{"command":{"prompt":{"id":"1","text":"Hello"}}}}}
-{"v":1,"delivery":{"now_ms":2,"data":{"result":{"model_response":{"ticket":{"thread":"00000000000000000000000000000007","operation":"1","attempt":1},"value":{"text":"Hello!"}}}}}}
+```json
+{"id":"mem","cwd":"/project","writable":true,"pathStyle":"posix","platform":"linux"}
 ```
 
-## Reactor measurements
+The descriptor also accepts `root`, `home` and a `shell` object containing `name` and `binding`. It advertises host capabilities. The host performs actual I/O in response to effects. Keep these identifiers stable across a restart. Enable scripts with `codeMode` and hooks with `hooks.beforeToolCall` and `hooks.afterToolCall`.
 
-Earlier measurements before prefix and location tracking on macOS arm64 with Zig 0.17.1 `ReleaseSafe` and Node.js 26.15.1 via `OCTOII_MEASURE=1 node probes/embed.mjs ...`:
+Call `octoii_step` once per input. For the first example, send the following prompt.
 
-| Scenario | Startup | JSONL restore | Linear memory | Peak JSON checkpoint |
-| --- | ---: | ---: | ---: | ---: |
-| Direct edit | ~4.4–5.3 ms | 0.14–1.83 ms | 5,177,344 bytes | 1,828–1,842 bytes |
-| QuickJS-ng script | ~5.9–9.2 ms | 1.42–3.44 ms | 5,636,096–5,701,632 bytes | 7,515–7,529 bytes |
+```json
+{"wire":2,"storage":1,"input":{"type":"prompt","timestamp":1,"requestId":"one","content":[{"type":"text","text":"Hello"}]}}
+```
 
-## Browser fixture
+Read slot zero via `octoii_data(handle, 0)` and `octoii_len(handle, 0)`. There is no trailing NUL. Consume every item in `outputs` in order. A stale result may yield an empty array. Each element has one key, either `event` or `effect`, with a `type` discriminator inside. A scalar payload uses `value`. Messages use `role`, and content blocks use `type`. Keep entry and call IDs as decimal strings. Timestamps are Unix milliseconds supplied by the host.
 
-Build `zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe` and run `python3 probes/browser.py`. It serves [browser.html](../probes/browser.html) and `octoii-reactor.wasm` over loopback in headless Chrome/Chromium without Node.js or JSPI, driving a QuickJS-ng scripted `read` + conditional `edit`, incremental JSONL commits, memory growth, instance teardown, and fresh-instance JSONL restore.
+For a model effect, send the model's normalized reply using the actual ticket. The following example assumes ticket 3, attempt 1. Model-supplied tool call IDs are local placeholders. Use the ticket from the eventual tool effect when returning a result.
+
+```json
+{"wire":2,"storage":1,"input":{"type":"model_event","timestamp":2,"ticket":{"id":"3","attempt":1},"data":{"type":"finished","content":[{"type":"text","text":"Hello!"}]}}}
+```
+
+[The host contract](rfcs/0006-host.md) maps effects to their corresponding inputs. See [the executable driver](../probes/embed.mjs) for discovery, hook resolution, result transformation and tool execution. A host-supplied image must be persisted separately and referenced by digest. Inline `tool_result.imageBytes` is rejected.
+
+## Durability
+
+- Enable `durable` when creating the session. A commit supplies the original state and history as strings. Preserve their UTF-8 bytes exactly. Append the history to the indicated segment at the expected boundary. Offsets and revisions in positions are decimal strings. Publish execution log appends, script Store data and attachments before publishing the new state.
+- Return a `committed` input with `ticket`, `expected` (null for first publication) and `position`. On uncertain publication return `commit_failed` with `kind` set to `unknown`. Reconcile the verification load against the stored bytes. A verified result uses `{"type":"verified","ticket":...,"expected":...,"position":...}`. An unpublished result uses `{"type":"unpublished"}`.
+- Create a fresh handle to resume. Send `{"wire":2,"storage":1,"input":{"type":"restore","timestamp":9}}`. Respond to the load using `loaded` with the returned ticket and a `result` of type `snapshot`. Supply `state`, `segments` and, where applicable, `start`, `executionLog` and `codeStore`. A lookup load expects `{"type":"lookup","value":...}` with the original line or null.
+- `octoii_fork` takes a fresh child and an idle parent. Read the resulting child outputs as for a successful step. Follow [the segmented publication and attachment rules](../README.md#context-and-forks). The host owns dependency transfer.
+
+## Ownership and failures
+
+Only one caller may drive a handle at a time. Inputs are borrowed for the call. Output pointers are borrowed until the next mutating call or destruction. Copy the entire response and any needed attachment bytes before reentering the kernel. Each attachment has a zero-based `index`, `size`, `kind` and hexadecimal `digest`. Read its body from slot `index + 1`. Slots are local to this response. Never free a borrowed slot.
+
+In Wasm, allocate input buffers with `octoii_alloc` and release them with `octoii_free` using the original byte length. Read the new handle through a four-byte output cell. Refresh memory views after every allocating call and check offsets and lengths before slicing. A live handle and valid allocation provenance are caller obligations. Destroy each handle once via `octoii_destroy`.
+
+| Code | Meaning | Caller action |
+|---|---|---|
+| 0 | Success | Consume ordered outputs |
+| 1 | Invalid argument or no pending output | Correct the call |
+| 2 | Unsupported version | Check all three versions |
+| 3 | Invalid frame or operation | Correct the input |
+| 4 | Busy | Retain the undelivered input until the pending operation completes |
+| 5 | Allocation failure | Resolve memory pressure before continuing |
+| 6 | Resource limit | Reduce the input or loaded window |
+| 7 | Accepted input, output encoding pending | Call `octoii_retry_output` without resending the input |
+| 8 | Storage conflict or corruption | Stop dispatch and reconcile the store |
+
+The creation frame limit is 4 MiB. Step and output frames are bounded at 192 MiB. JSON input is checked before building a tree, with depth 32 and 524,288 tokens. Individual messages and storage segments have tighter limits. Encoding retries retain the original output sequence. A frame exceeding the output cap cannot be recovered by allocating more memory. Tool failures and terminal turn failures travel in the ordered response.
+
+## Acceptance scope
+
+The driver compares complete ordered outputs for 11 scenarios. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
+
+On macOS arm64 with Zig 0.17.1 ReleaseSafe and Node.js 26.15.1, three separate runs produced a 9,472,065-byte module and a linear memory high-water mark of 6,750,208 bytes. The medians for eight restores per run were 1.74, 1.79 and 1.59 ms. These measurements apply to this fixture. The separate live DeepSeek check used the native CLI for nested Shell output, fork and recovery with the parent offline. The shared host driver uses fixed model responses.
+
+The printed restore time includes handle creation, the restore request and snapshot delivery. It excludes module instantiation, external storage latency and subsequent commits. The memory figure is the high-water size of linear memory, including a forced page growth. It does not measure process RSS. The [archived ABI v2 guide](https://github.com/octoii-works/octoii/blob/archive/agent-runtime-v1/docs/EMBEDDING.md) describes the previous runtime.

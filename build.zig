@@ -59,13 +59,44 @@ pub fn build(b: *std.Build) void {
         b.step("live-bin", "Build the opt-in DeepSeek integration probe").dependOn(&b.addInstallArtifact(live, .{}).step);
         b.step("live-deepseek", "Run paid DeepSeek checks against an isolated fixture").dependOn(&b.addRunArtifact(live).step);
     }
-    const library = b.addLibrary(.{
-        .name = "octoii",
-        .linkage = .static,
-        .root_module = core,
+    const embed = b.step("embed", "Install the native embedding probes or WASI reactor");
+    const abi = b.createModule(.{
+        .root_source_file = b.path("src/abi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{.{ .name = "octoii", .module = core }},
     });
-    b.installArtifact(library);
-
+    const library = b.addLibrary(.{ .name = "octoii", .linkage = .static, .root_module = abi });
+    library.bundle_compiler_rt = true;
+    library.bundle_ubsan_rt = optimize == .debug or optimize == .safe;
+    library.installHeader(b.path("include/octoii.h"), "octoii.h");
+    const install_lib = b.addInstallArtifact(library, .{});
+    b.getInstallStep().dependOn(&install_lib.step);
+    if (target.result.os.tag == .wasi) {
+        abi.export_symbol_names = &.{ "octoii_abi_version", "octoii_wire_version", "octoii_storage_version", "octoii_create", "octoii_step", "octoii_retry_output", "octoii_fork", "octoii_data", "octoii_len", "octoii_alloc", "octoii_free", "octoii_destroy" };
+        const reactor = b.addExecutable(.{ .name = "octoii-reactor", .root_module = abi });
+        reactor.entry = .disabled;
+        reactor.wasi_exec_model = .reactor;
+        reactor.stack_size = 4 * 1024 * 1024;
+        const install = b.addInstallArtifact(reactor, .{});
+        embed.dependOn(&install.step);
+        b.getInstallStep().dependOn(&install.step);
+    } else {
+        embed.dependOn(&install_lib.step);
+        const reference = b.addExecutable(.{ .name = "octoii-native-probe", .root_module = b.createModule(.{
+            .root_source_file = b.path("probes/native.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "octoii", .module = core }},
+        }) });
+        embed.dependOn(&b.addInstallArtifact(reference, .{}).step);
+        const harness = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        harness.addCSourceFile(.{ .file = b.path("probes/embed.c"), .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" } });
+        harness.linkLibrary(library);
+        const c_host = b.addExecutable(.{ .name = "octoii-c-probe", .root_module = harness });
+        embed.dependOn(&b.addInstallArtifact(c_host, .{}).step);
+    }
     const bins = b.step("test-bins", "Install tests for a separate target machine");
     const consumer = b.createModule(.{
         .root_source_file = b.path("probes/kernel.zig"),
