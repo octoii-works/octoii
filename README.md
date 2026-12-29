@@ -62,7 +62,7 @@ zig-out/bin/octoii -c
 zig-out/bin/octoii -p -r THREAD_ID "Check the earlier change."
 ```
 
-File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
+File tools run with the current user's permissions and can change files without confirmation. Shell is off by default. Pass `--shell` to enable it. Use `-m provider/model` to select a configured model. In print mode stdout carries the final answer, or versioned JSONL with a single final `result` when using `--json`. Failures return exit status 2. If a tool is temporarily offline before dispatch, print mode can exit with status 3 and a resumable Thread ID. JSONL reports `status: waiting`, `code: ToolBindingUnavailable`, the tool name in `text`, `threadId` and `turnId`. Run `octoii -p -r <id>` after restoring the connection. The CLI stores threads under `~/.octoii/threads/<id>/`. Both resume options check the working directory.
 
 The line-oriented terminal supports `/new`, `/resume [id]`, `/fork`, `/gc`, `/context`, `/compact`, `/unprocessed`, `/reload`, `/help` and `/exit`. Use Tab for command completion, Up and Down for input history, and Shift+Enter for a newline on terminals that report it. Bracketed paste is treated as prompt text, even when it begins with a slash.
 
@@ -145,6 +145,8 @@ Two optional settings on each server control workspace sharing and logging. Both
 SDK hosts set `McpClient.workspace_root` to an absolute POSIX path before connecting and keep it alive until client deinit. `McpClient.log_sink` optionally receives structured `McpClient.Log` values on transport workers. Callbacks can overlap and must copy borrowed fields before returning. Treat messages as untrusted. The client skips payloads over 16 KiB and forwards up to 32 messages per second per connection. The aggregate count includes messages suppressed by that rate limit.
 
 Each stdio connection has a single reader. Tool calls, resource reads and subscriptions keep separate request identities.
+
+If a script needs a previously declared tool that went offline, the CLI tries to reconnect once before waiting. Use `/mcp reconnect` to continue, `/mcp disable NAME` to reject the pending call, or `/cancel` to end the turn. Checking `/mcp` alone does not dispatch a waiting call.
 
 Use `/mcp` for status, `/mcp disable NAME` or `/mcp enable NAME` to change the current session, and `/mcp reconnect` to retry disconnected servers. The next task also retries unavailable servers. Healthy connections stay open. Within the current session, `/reload` reuses unchanged connections, including their enabled state, and rebuilds changed declarations. Invalid configuration leaves the previous session intact. Each call has a 30-second deadline including user interaction. The CLI displays numeric progress when available. Cancellation closes the response stream for stateless HTTP. Other transports send a best-effort cancellation notification. The client retires the interrupted connection. The host never retries an uncertain operation automatically.
 

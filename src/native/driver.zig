@@ -90,6 +90,7 @@ pub const HookHandlers = struct {
 };
 
 pub const External = struct {
+    reconnect: ?*const fn (*anyopaque) anyerror!void = null,
     refresh: ?*const fn (*anyopaque) anyerror!void = null,
     context: *anyopaque,
     call: *const fn (*anyopaque, Io, A, tools.Invocation, u64) anyerror!tools.ToolResult,
@@ -627,6 +628,7 @@ pub const Driver = struct {
         try jobs.ensureTotalCapacity(self.gpa, 16);
         var out = initial;
         var extra = additional;
+        var retried_binding = false;
         var compact_failure: ?anyerror = null;
         self.last_failure = null;
         while (true) {
@@ -709,6 +711,16 @@ pub const Driver = struct {
                 extra = null;
                 out = try th.step(.{ .prompt = p });
             } else {
+                if (th.pendingBinding()) |missing| {
+                    if (th.isOffline(missing.name) and !retried_binding) {
+                        retried_binding = true;
+                        if (self.external) |ext| if (ext.reconnect) |reconnect| try reconnect(ext.context);
+                    }
+                    const current = th.pendingBinding() orelse return error.MissingAction;
+                    if (th.isOffline(current.name)) return error.ToolBindingUnavailable;
+                    out = try th.step(.{ .resume_binding = .{ .ticket = current.ticket, .timestamp = now(self.io) } });
+                    continue;
+                }
                 if (th.status() != .idle) return error.MissingAction;
                 if (compact_failure) |failure| {
                     if (th.history().len > 0 and th.history()[th.history().len - 1].data == .usage) return failure;

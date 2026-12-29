@@ -68,6 +68,7 @@ const Options = struct {
     output_retention_days: ?u32 = null,
     output_directory: ?Text = null,
     external_tools: []const tools.ToolDefinition = &.{},
+    offline_namespaces: []const Text = &.{},
 
     fn options(o: Options, fs: *MemoryFS) kernel.Options {
         var result: kernel.Options = undefined;
@@ -129,6 +130,10 @@ pub const Session = struct {
         if (std.mem.eql(u8, tag.string, "restore")) {
             const data = try wire.read(struct { type: Text, timestamp: u64 }, a, item);
             try self.accept(try self.thread.restore(data.timestamp));
+        } else if (std.mem.eql(u8, tag.string, "replace_bindings")) {
+            const data = try wire.read(struct { type: Text, external_tools: []const tools.ToolDefinition, offline_namespaces: []const Text = &.{} }, a, item);
+            try self.thread.replaceBindings(data.external_tools, data.offline_namespaces);
+            try self.accept(&.{});
         } else if (std.mem.eql(u8, tag.string, "replace_env")) {
             const data = try wire.read(struct { type: Text, env: ?Environment }, a, item);
             try self.accept(try self.thread.replaceEnv(if (data.env) |e| e.describe(&self.fs) else null));

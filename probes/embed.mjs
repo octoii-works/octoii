@@ -312,6 +312,36 @@ async function configuredStream(host) {
   return trace;
 }
 
+async function offlineBinding(host) {
+  const externalTools = [{ name: "demo.find", description: "Find", inputSchema: { type: "object" } }];
+  await host.send(encode({ options: { id, model: "demo/one", externalTools, hooks: { beforeToolCall: true } } }));
+  const trace = [];
+  const step = async input => {
+    const result = await host.send(encode({ input }));
+    assert.equal(result.error, undefined, input.type);
+    trace.push(result.outputs);
+    return result.outputs;
+  };
+  const model = (await step(prompt)).at(-1).effect;
+  const content = [call({ name: "execute", arguments: { code: "return await tools.demo.find({})" } }, 0)];
+  const parent = (await step({ type: "model_event", ticket: model.ticket, timestamp: 2,
+    data: { type: "finished", content } })).at(-1).effect;
+  const child = (await step({ type: "hook_resolved", timestamp: 3, ticket: parent.call.ticket,
+    action: { type: "proceed" } })).at(-1).effect;
+  const { ticket } = child.call;
+  assert.deepEqual(await step({ type: "replace_bindings", externalTools: [], offlineNamespaces: ["demo"] }), []);
+  const waiting = await step({ type: "hook_resolved", timestamp: 4, ticket, action: { type: "proceed", value: { id: 42 } } });
+  assert.deepEqual(waiting.at(-1).event, { type: "binding_required", name: "demo.find", ticket });
+  assert(!waiting.some(row => row.effect || row.event.type === "turn_end"));
+  assert.deepEqual(await step({ type: "resume_binding", ticket, timestamp: 5 }), []);
+  assert.deepEqual(await step({ type: "replace_bindings", externalTools }), []);
+  const resumed = await step({ type: "resume_binding", ticket, timestamp: 6 });
+  assert.deepEqual(resumed.filter(row => row.effect), [{ effect: { type: "tool", name: "demo.find", arguments: { id: 42 }, ticket } }]);
+  assert.deepEqual(await step({ type: "resume_binding", ticket, timestamp: 7 }), []);
+  await host.send("");
+  return trace;
+}
+
 async function environment(host) {
   await host.send(encode({ options: { id, model: "demo/one" } }));
   const step = input => host.send(encode({ input }));
@@ -378,6 +408,8 @@ try {
   assert.deepEqual(await environment(hosts[1]), await environment(hosts[2]));
   const configured = await configuredStream(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await configuredStream(host), configured);
+  const rebound = await offlineBinding(hosts[0]);
+  for (const host of hosts.slice(1)) assert.deepEqual(await offlineBinding(host), rebound);
   const times = [];
   const tasks = [["chat", false, original, original]];
   for (const mode of ["direct", "script"]) {
@@ -393,7 +425,7 @@ try {
   times.sort((a, b) => a - b);
   const mid = Math.floor(times.length / 2);
   const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
-  console.log("PASS", tasks.length + 1, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
+  console.log("PASS", tasks.length + 2, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
 } finally {
   await Promise.all(hosts.map(h => h.finish()));
 }

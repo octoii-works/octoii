@@ -17,6 +17,23 @@ pub const Candidate = struct {
     ticket: ids.Ticket,
 };
 
+pub fn copyOffline(a: A, namespaces: []const Text, defs: []const tools.ToolDefinition) ![]const Text {
+    if (namespaces.len > 1024) return error.InvalidTools;
+    const owned = try a.alloc(Text, namespaces.len);
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    for (namespaces, owned) |name, *copy| {
+        if (name.len == 0 or name.len > 254 or !std.unicode.utf8ValidateSlice(name) or
+            std.mem.findScalar(u8, name, '.') != null or std.meta.stringToEnum(tools.Builtin, name) != null or
+            std.mem.eql(u8, name, "execute") or (try seen.getOrPut(a, name)).found_existing) return error.InvalidTools;
+        copy.* = try a.dupe(u8, name);
+    }
+    for (defs) |def| {
+        const dot = std.mem.findScalar(u8, def.name, '.') orelse return error.InvalidToolName;
+        if (seen.contains(def.name[0..dot])) return error.InvalidTools;
+    }
+    return owned;
+}
+
 pub fn externalFor(th: anytype, a: A, defs: []const tools.ToolDefinition) ![]const tools.ToolDefinition {
     if (defs.len > 1024) return error.DirectoryLimit;
     if (th.disabled_tools.len == 0) return defs;
@@ -69,6 +86,7 @@ pub fn filter(a: A, base: tools.Catalog, config: @import("../storage.zig").Threa
 
 pub fn install(th: anytype, candidate: *Candidate, materials: discovery.Materials) !void {
     const a = candidate.arena.allocator();
+    const offline = try copyOffline(a, th.offline_namespaces, candidate.catalog.external);
     const filtered = try filter(a, candidate.catalog, th.config);
     const visible = filtered orelse candidate.catalog;
     var system = if (candidate.env) |e| try projection.System.initial(a, e, visible, materials) else projection.System{ .codemode = visible.code_prompt };
@@ -77,6 +95,7 @@ pub fn install(th: anytype, candidate: *Candidate, materials: discovery.Material
     th.registry = null;
     th.environment_arena.deinit();
     th.environment_arena = candidate.arena;
+    th.offline_namespaces = offline;
     th.catalog = candidate.catalog;
     th.filtered = filtered;
     th.env = candidate.env;

@@ -82,6 +82,32 @@ For a streamed response, begin each item once. Send deltas by item `index` and c
 
 Wrap each of those objects in `model_event.data` with the request ticket and timestamp on `model_event`. Tool argument fragments never produce a display update. A successful `finished` is required for dispatch. If `finished.content` is supplied, flatten it in item and block order. Its text, names and decoded arguments must match the stream. A snapshot-only provider may send just `finished`.
 
+## Offline tools and reconnects
+
+Publish complete directories at a serial boundary. Mark only namespaces expected to return as offline. Supply the same fields at creation when restoring a durable Thread. New scripts see only ready tools. An existing script can wait for a tool in its frozen directory. A committed `binding_required` event carries its name and ticket. The host can wait outside the kernel or release the handle and restore later.
+
+The following inner inputs take a namespace offline, restore its original definition and resume the waiting ticket. Use the actual definition, ticket and timestamp.
+
+```jsonl
+{"type":"replace_bindings","externalTools":[],"offlineNamespaces":["demo"]}
+{"type":"replace_bindings","externalTools":[{"name":"demo.find","description":"Find","inputSchema":{"type":"object"}}],"offlineNamespaces":[]}
+{"type":"resume_binding","ticket":{"id":"9","attempt":1},"timestamp":20}
+```
+
+Replacing the directory produces no dispatch. Omitting a namespace from both lists withdraws it. Resume then rejects the pending call with `unavailable`. Already dispatched calls use normal interruption rules. A completed pre-call hook keeps its final arguments across restart.
+
+Native Zig hosts can share one fresh, noninteractive client within a single workspace and credential scope. Use one binding per Thread with Code Mode enabled.
+
+```zig
+var shared = try oct.McpClient.Shared.init(&client, io, environ);
+var binding = shared.bind(&thread);
+defer binding.deinit();
+try binding.connect();
+driver.external = binding.external();
+```
+
+Keep these values at stable addresses. The host owns the client and must close it after all bindings stop. Use only the adapter to access the client while drivers are active. Concurrent reconnects share one attempt. Each driver receives its own catalog snapshot. Calls on this transport are serialized. Use separate clients for per-session progress or elicitation callbacks.
+
 ## Switching environments
 
 Send `{"type":"replace_env","env":{"id":"project-b","cwd":"/work","writable":true}}` inside the normal input envelope on an idle handle. Use the same descriptor format as creation. Validate the directory and run discovery against the candidate environment. Return `discovered` with the original ticket and binding. A successful response with no outputs completes the switch. A failed discovery returns an error and retains the old capabilities. New prompts are busy during discovery. To withdraw the request send `{"type":"cancel_env_change","ticket":{"id":"9","attempt":1}}` using the actual discovery ticket. A stale reply cannot complete another switch. An explicit `"env":null` removes the environment without discovery.
@@ -120,7 +146,7 @@ The creation frame limit is 4 MiB. Step and output frames are bounded at 192 MiB
 
 Run `python3 probes/acceptance.py zig-out/bin/c-host` to check the independent C consumer against offline fixtures. This includes cancelled and failed transformations, contradictory model responses, ambiguous commit acknowledgements, interrupted requests, timer recovery and receipt lookup failures.
 
-The driver compares complete ordered outputs for 12 scenarios, including a configuration change during a multi-block streamed reply. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
+The driver compares complete ordered outputs for 13 scenarios, including a disconnect after a pre-call hook and a configuration change during a multi-block streamed reply. The Zig reference executes the real built-ins on a memory filesystem. The C and Wasm consumers use independent virtual tool results supplied by the JavaScript host. The fixtures cover a plain conversation, direct and scripted editing, a restart at the edit hook, missing or ambiguous targets, unrelated concurrent changes and a lost post-edit commit receipt. Every editing case requires exactly two reads and one edit. The driver also checks invalid frames, binary output, Wasm memory growth and a Wasm fork.
 
 On macOS arm64 with Zig 0.17.1 ReleaseSafe and Node.js 26.15.1, three separate runs produced a 9,472,065-byte module and a linear memory high-water mark of 6,750,208 bytes. The medians for eight restores per run were 1.74, 1.79 and 1.59 ms. These measurements apply to this fixture. The separate live DeepSeek check used the native CLI for nested Shell output, fork and recovery with the parent offline. The shared host driver uses fixed model responses.
 

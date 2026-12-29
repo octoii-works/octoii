@@ -109,6 +109,8 @@ def mcp_reply(request, transport="stdio"):
 
 
 if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
+    if "--disconnect" in sys.argv and Path("offline").exists():
+        sys.exit(0)
     if "--project-test" in sys.argv:
         assert os.environ.get("OCTOII_SOURCE") == "project"
         assert "OCTOII_USER_ONLY" not in os.environ
@@ -144,6 +146,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "--mcp":
                 response = json.loads(sys.stdin.readline())
                 assert response == {"jsonrpc": "2.0", "id": "root",
                                     "result": {"roots": [{"uri": Path.cwd().as_uri()}]}}
+        if "--disconnect" in sys.argv and body.get("method") == "tools/call":
+            number = body["params"]["arguments"]["id"]
+            with Path("sent").open("a") as log:
+                print(number, file=log)
+            if number == 16:
+                Path("offline").touch()
+                sys.exit(0)
         if body.get("id") == "idle-ping":
             assert body == {"jsonrpc": "2.0", "id": "idle-ping", "result": {}}
             Path("stdio-pong").touch()
@@ -387,11 +396,75 @@ def run(*args, stdin="", status=0):
     assert [e["seq"] for e in events] == [str(i + 1) for i in range(len(events))]
     assert sum(e["type"] == "result" for e in events) == 1
     assert events[-1]["type"] == "result"
-    assert events[-1]["status"] == ("completed" if status == 0 else "failed")
+    assert events[-1]["status"] == ({0: "completed", 3: "waiting"}.get(status, "failed"))
     if not status:
         assert events[0]["type"] == "started"
         assert events[0]["turnId"] == events[-1]["turnId"]
     return events[-1]
+
+
+def waiting_binding():
+    (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
+        "demo": {"command": sys.executable,
+                 "args": [str(Path(__file__).resolve()), "--mcp", "--disconnect"]},
+    }}))
+    script = call("execute", code="try {await tools.demo['issue.get']({id:16})} catch(e) {} "
+                  "try {return await tools.demo['issue.get']({id:17})} catch(e) {return e.code}")
+    answers.append(script)
+    result = run("-p", "--json", "disconnect", status=3)
+    assert result["code"] == "ToolBindingUnavailable" and "demo.issue.get" in result["text"]
+    thread, turn = result["threadId"], result["turnId"]
+    count = len(requests)
+    again = run("-p", "--json", "-r", thread, status=3)
+    assert again["threadId"] == thread and again["turnId"] == turn
+    assert len(requests) == count and (workspace / "sent").read_text().splitlines() == ["16"]
+    (workspace / "offline").unlink()
+    answers.append("resumed")
+    done = run("-p", "--json", "-r", thread)
+    assert done["turnId"] == turn and len(requests) == count + 1
+    assert (workspace / "sent").read_text().splitlines() == ["16", "17"]
+    assert json.loads(requests[-1]["input"][-1]["output"]) == {"id": 17}
+
+    for command in ("cancel", "disable", "reconnect"):
+        (workspace / "sent").unlink()
+        answers.append(script)
+        master, slave = pty.openpty()
+        process = subprocess.Popen([binary], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
+        os.close(slave)
+
+        def prompt(line=None):
+            if line:
+                os.write(master, (line + "\n").encode())
+            output = b""
+            while not output.endswith(b"> "):
+                assert select.select([master], [], [], 15)[0], output
+                output += os.read(master, 32768)
+            return output
+
+        try:
+            prompt()
+            assert b"Waiting for demo.issue.get" in prompt("disconnect")
+            marker = workspace / "offline"
+            if command == "cancel":
+                assert b"Turn cancelled" in prompt("/cancel")
+                marker.unlink()
+            elif command == "disable":
+                answers.append("withdrawn")
+                assert b"withdrawn" in prompt("/mcp disable demo")
+                assert "unavailable" in requests[-1]["input"][-1]["output"]
+                marker.unlink()
+            else:
+                marker.unlink()
+                answers.append("reconnected")
+                assert b"reconnected" in prompt("/mcp reconnect")
+            assert (workspace / "sent").read_text().splitlines() == (["16", "17"] if command == "reconnect" else ["16"])
+            os.write(master, b"/exit\n")
+            assert process.wait(timeout=5) == 0
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
 
 
 def streamed_output():
@@ -1274,6 +1347,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     interactive()
     summary_model()
     crash_after_ack()
+    waiting_binding()
     (settings / "mcp.json").write_text(json.dumps({"mcpServers": {
         "stdio": {"command": sys.executable, "args": [str(Path(__file__).resolve()), "--mcp"]},
         "private": {"url": "https://example.invalid/mcp",

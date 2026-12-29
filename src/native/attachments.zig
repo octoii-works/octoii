@@ -6,8 +6,22 @@ const Io = std.Io;
 const Dir = Io.Dir;
 
 pub fn syncDir(dir: Dir, io: Io) !void {
-    const f: Io.File = .{ .handle = dir.handle, .flags = .{ .nonblocking = false } };
+    // Linux lookup-only handles use O_PATH and cannot be passed to fsync.
+    const opened = try dir.openDir(io, ".", .{ .iterate = true });
+    defer opened.close(io);
+    const f: Io.File = .{ .handle = opened.handle, .flags = .{ .nonblocking = false } };
     try f.sync(io);
+}
+
+test "publication sync accepts a lookup-only directory and leaves it open" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.openDir(io, ".", .{});
+    defer dir.close(io);
+    try syncDir(dir, io);
+    try dir.createDir(io, "after", .default_dir);
 }
 
 const Sink = *@import("../storage/outputs.zig").Stream;

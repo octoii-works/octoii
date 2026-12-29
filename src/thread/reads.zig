@@ -32,7 +32,7 @@ pub fn advance(th: anytype, a: A, seq: *ids.IdSequence, blocks: []const msg.Assi
     const ticket: ?ids.Ticket = switch (action) {
         inline .before, .result, .discovered, .after => |r| r.ticket,
         .cancel, .recover, .start, .restrict => null,
-        .run_script => unreachable,
+        .run_script, .rebind => unreachable,
     };
     var slots: std.ArrayList(Reads.Slot) = .empty;
     var launch: std.ArrayList(tools.Frame) = .empty;

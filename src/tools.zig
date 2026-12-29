@@ -245,7 +245,7 @@ pub const Reads = struct {
     }
 };
 
-pub const Stage = enum { before, checking, running, reading, after, script };
+pub const Stage = enum { binding_before, binding, before, checking, running, reading, after, script };
 pub const Frame = struct {
     ticket: ids.Ticket,
     name: []const u8,
@@ -258,6 +258,10 @@ pub const Frame = struct {
     replay: Replay,
     result: ?msg.ToolResultMessage = null,
     structured_output: ?Json = null,
+
+    pub fn waitingBinding(self: Frame) bool {
+        return self.stage == .binding_before or self.stage == .binding;
+    }
 
     pub fn hook(self: Frame, parent: ?ids.CallId) Hook {
         return .{

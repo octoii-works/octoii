@@ -23,7 +23,7 @@ Octoii 是一个可持久恢复的 Coding Agent 内核。目标是让同一套 A
 | Location | 段号与字节偏移，分别定位摘要记录与对话后缀起点 | [0004](0004-storage.md#窗口定位) |
 | Context | 按当前系统声明、可选摘要和连续的近期对话构建模型输入 | [0005](0005-context.md) |
 
-当前代码与目标规范的差异见[实施路线图](../ROADMAP.md)。本文档中的类型描述语义，示例不冻结下一版字节布局。[Thread.step](0001-thread.md#input-与-output) 接收一个 Input（14 种），原子返回有序的 Output 数组。每项为 Event（17 种）或 Effect（8 种）。高级 SDK 按输出顺序分发事件，具体 ABI 编码见[宿主契约](0006-host.md)及后续版本定义。
+当前代码与目标规范的差异见[实施路线图](../ROADMAP.md)。本文档中的类型描述语义，示例不冻结下一版字节布局。[Thread.step](0001-thread.md#input-与-output) 接收一个 Input（15 种语义操作），原子返回有序的 Output 数组。每项为 Event（18 种）或 Effect（8 种）。高级 SDK 按输出顺序分发事件，具体 ABI 编码见[宿主契约](0006-host.md)及后续版本定义。
 
 ## 阅读顺序
 

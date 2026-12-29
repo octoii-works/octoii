@@ -1,5 +1,15 @@
 # Octoii 验收审计
 
+## 第五轮离线绑定与重连复验
+
+本轮在 `b0888d5d` 之后验证以下行为。原始矩阵保留审计时的结论。
+
+- [恢复测试](../probes/kernel.zig)在前置钩子完成前后分别断开工具，连续恢复两次。原 Ticket 保持不变，已确认的改参不会丢失或重复请求。撤销、停用、来源变化和取消均不会派发等待中的调用。已发出但无法确认原绑定的调用按 interrupted 收尾。
+- [CLI 测试](../probes/cli.py)让 stdio 服务在收到第一次调用后退出。首次等待和再次离线恢复都返回退出码 3 和相同的 ThreadId、turnId。恢复连接后服务只收到第二次调用。伪终端分别验证 /cancel、/mcp disable 和 /mcp reconnect。
+- [共享客户端](../src/mcp/shared.zig)由同一非交互宿主显式创建。[并发测试](../src/mcp.zig)用两个 Thread、相同的调用 Ticket 和一个真实 stdio 测试进程。初次连接和模拟掉线后各启动一个进程，两份目录都完成撤下和恢复。共享客户端串行发送请求。进度和交互回调仍需独立客户端。
+- macOS arm64 上 Debug 和 ReleaseSafe 各通过 226 项。WASI 通过 133 项，跳过 39 项。系统 cc 与 Zig 构建的两个 C 消费程序各通过 62 项，输出一致。Zig、C、WASI 的 13 条轨迹一致，包含等待期间完成钩子改参。[十万行历史恢复](../probes/history_window.py)仅载入 4 行共 514 字节，三个无效指针均被拒绝。原生 CLI、81 项配置对照和 DeepSeek 的 native、responses、snapshot、completions、code、compact 六组实测通过。
+- [上一轮 CI](https://github.com/octoii-works/octoii/actions/runs/52493263696) 的 Windows 嵌入任务通过。Ubuntu 的 8 项测试在同步目录时触发 BADF，macOS 任务被取消。本轮[目录同步](../src/native/attachments.zig)使用可读取的目录句柄，保留 fsync 并增加回归测试。Linux musl 测试程序和 Windows GNU 嵌入产物已交叉编译，当前改动仍待目标系统复验。
+
 ## 第四轮工具停用与原生流复验
 
 本轮在 `bcd5e866` 之后验证以下行为。原始矩阵继续保留基线判定。

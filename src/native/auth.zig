@@ -80,10 +80,7 @@ pub const Store = struct {
         try tmp.file.writePositionalAll(io, data, 0);
         try tmp.file.sync(io);
         try tmp.replace(io);
-        const handle = try self.dir.openDir(io, ".", .{ .iterate = true });
-        defer handle.close(io);
-        const directory: Io.File = .{ .handle = handle.handle, .flags = .{ .nonblocking = false } };
-        try directory.sync(io);
+        try @import("attachments.zig").syncDir(self.dir, io);
     }
 
     fn update(self: Store, a: A, id: Text, mcp: bool, value: ?V) !void {

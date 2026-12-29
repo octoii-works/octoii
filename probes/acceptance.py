@@ -129,6 +129,37 @@ def check(program):
         print("PASS" if ok else "GAP", label, json.dumps(detail, ensure_ascii=True))
 
     env = dict(id="fixture", cwd="/project", writable=True)
+    external = [dict(name="demo.find", description="Find", inputSchema={"type": "object"})]
+    for mode in ("resume", "disable", "withdraw"):
+        h = Host(program, hooks={"beforeToolCall": True}, externalTools=external)
+        try:
+            script = call("execute", code="try {return await tools.demo.find({})} catch(e) {return e.code}")
+            parent = find(h.finish(h.start(), content=[script]), "hook")
+            proceed = dict(type="proceed")
+            ticket = find(h.step("hook_resolved", ticket=parent["call"]["ticket"], action=proceed), "hook")["call"]["ticket"]
+            change = dict(type="replace_bindings", externalTools=[], offlineNamespaces=["demo"])
+            assert not h.send(input=change)["outputs"]
+            rows = h.step("hook_resolved", ticket=ticket, action=dict(type="proceed", value={"id": 42}))
+            assert find(rows, "binding_required")["ticket"] == ticket
+            assert not any(row["type"] in ("tool", "model", "turn_end") for row in rows)
+            assert not h.step("resume_binding", ticket=ticket)
+            if mode == "disable":
+                rows = h.step("configure", disabledTools=["demo.find"])
+            else:
+                change.update(externalTools=external if mode == "resume" else [], offlineNamespaces=[])
+                assert not h.send(input=change)["outputs"]
+                rows = h.step("resume_binding", ticket=ticket)
+            if mode == "resume":
+                assert not any(row["type"] == "hook" for row in rows)
+                tool = find(rows, "tool")
+                assert tool["ticket"] == ticket and tool["arguments"] == {"id": 42}
+            else:
+                assert "unavailable" in json.dumps(find(rows, "model")["items"][-1])
+            assert not h.step("resume_binding", ticket=ticket)
+            record("binding-" + mode, True, "no duplicate dispatch")
+        finally:
+            h.close()
+
     for mode in ("direct", "nested", "discovery", "external", "execute"):
         h = Host(program, env=env, hooks={"beforeToolCall": True},
                  externalTools=[dict(name="demo.find", description="Find", inputSchema={"type": "object"})])

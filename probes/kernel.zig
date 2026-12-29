@@ -2164,3 +2164,82 @@ test "native controls revoke a waiting write hook only after configuration publi
     try t.expectEqual(.idle, th.status());
     try t.expectError(error.FileNotFound, th.env.?.fs.readAll(t.io, a, "/file", 100));
 }
+
+test "offline namespaces park only undispatched calls and restore the frozen contract" {
+    const t = std.testing;
+    const Case = enum { reconnect, transformed, replaced, withdrawn, dispatched, cancel };
+    for (std.meta.tags(Case)) |mode| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var fixture: FixtureStore = .{ .owner = a };
+        const store = octoii.Store.init(&fixture);
+        var opts: octoii.ThreadOptions = .{ .id = octoii.ThreadId.init(92, 4), .model = try octoii.ModelRef.parse("demo/one"), .external_tools = &.{api}, .durable = true, .hooks = .{ .before_tool_call = true } };
+        const child = blk: {
+            var th = try octoii.Thread.init(t.allocator, opts);
+            defer th.deinit();
+            try t.expectError(error.InvalidTools, th.replaceBindings(&.{api}, &.{"my-api"}));
+            const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+            var out = try flushScript(&th, store, a, try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+                \\try {return await tools["my-api"]["issue.get"]({})} catch(e) {return e.code}
+            )}));
+            const parent = out[out.len - 1].effect.hook.call.ticket;
+            out = try flushScript(&th, store, a, try th.step(.{ .hook_resolved = .{ .ticket = parent, .timestamp = 4, .action = .{ .proceed = null } } }));
+            const ticket = out[out.len - 1].effect.hook.call.ticket;
+            if (mode == .transformed) {
+                try th.replaceBindings(&.{}, &.{"my-api"});
+                const changed = try std.json.parseFromSliceLeaky(std.json.Value, a, "{\"id\":42}", .{ .parse_numbers = false });
+                out = try flushScript(&th, store, a, try th.step(.{ .hook_resolved = .{ .ticket = ticket, .timestamp = 5, .action = .{ .proceed = changed } } }));
+                try t.expectEqual(ticket, out[out.len - 1].event.binding_required.ticket);
+            } else if (mode == .dispatched) {
+                out = try flushScript(&th, store, a, try th.step(.{ .hook_resolved = .{ .ticket = ticket, .timestamp = 5, .action = .{ .proceed = null } } }));
+                try t.expectEqual(ticket, out[out.len - 1].effect.tool.ticket);
+            }
+            break :blk ticket;
+        };
+        opts.external_tools = &.{};
+        opts.offline_namespaces = &.{"my-api"};
+        const rebind: octoii.Input = .{ .resume_binding = .{ .timestamp = 11, .ticket = child } };
+        {
+            var th = try octoii.Thread.init(t.allocator, opts);
+            defer th.deinit();
+            const out = try flushScript(&th, store, a, try recover(&th, store, a));
+            if (mode == .dispatched) {
+                try t.expectEqualStrings("interrupted", out[out.len - 1].effect.model.items[2].tool_result.content[0].text.text);
+                continue;
+            }
+            try t.expectEqual(.waiting, th.status());
+            try t.expectEqual(child, out[out.len - 1].event.binding_required.ticket);
+            try t.expectEqual(0, (try th.step(rebind)).len);
+            try t.expectEqual(0, (try th.step(childReply(child, 9))).len);
+        }
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        var out = try flushScript(&th, store, a, try recover(&th, store, a));
+        try t.expectEqual(child, th.pendingBinding().?.ticket);
+        if (mode == .cancel) {
+            _ = try flushScript(&th, store, a, try th.step(.{ .cancel = .{ .turn = th.currentTurn().?, .timestamp = 12 } }));
+            try t.expectEqual(.idle, th.status());
+            continue;
+        }
+        var current = api;
+        if (mode == .replaced) current.source = "different-host";
+        try th.replaceExternalTools(if (mode == .withdrawn) &.{} else &.{current});
+        out = try flushScript(&th, store, a, try th.step(rebind));
+        try t.expect(th.pendingBinding() == null);
+        if (mode == .reconnect) {
+            try t.expectEqual(child, out[out.len - 1].effect.hook.call.ticket);
+            out = try flushScript(&th, store, a, try th.step(.{ .hook_resolved = .{ .ticket = child, .timestamp = 12, .action = .{ .proceed = null } } }));
+        }
+        if (mode == .transformed or mode == .reconnect) {
+            try t.expectEqual(child, out[out.len - 1].effect.tool.ticket);
+            if (mode == .transformed) {
+                const args = out[out.len - 1].effect.tool.arguments;
+                try t.expectEqualStrings("{\"id\":42}", try std.json.Stringify.valueAlloc(a, args, .{}));
+            }
+            try t.expectEqual(0, (try th.step(rebind)).len);
+            out = try flushScript(&th, store, a, try th.step(childReply(child, 9)));
+        }
+        try t.expectEqualStrings(if (mode == .reconnect or mode == .transformed) "9" else "unavailable", out[out.len - 1].effect.model.items[2].tool_result.content[0].text.text);
+    }
+}

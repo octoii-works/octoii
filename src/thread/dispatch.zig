@@ -18,6 +18,7 @@ pub const Action = union(enum) {
     start: storage.Entry,
     run_script,
     restrict,
+    rebind: ids.Ticket,
     before: tools.HookResolution,
     result: tools.ToolResult,
     discovered: @import("../env/discovery.zig").Discovery,
@@ -52,7 +53,7 @@ fn revokeWaiting(a: Allocator, frame: Frame) ![]const ids.Ticket {
 }
 
 pub fn withdrawn(config: storage.ThreadConfig, f: Frame, nested: bool) bool {
-    return (f.stage == .before or f.stage == .checking) and (config.disabled(f.name) or (nested and config.disabled("execute")));
+    return (f.waitingBinding() or f.stage == .before or f.stage == .checking) and (config.disabled(f.name) or (nested and config.disabled("execute")));
 }
 
 pub fn revocations(th: anytype, a: Allocator, config: storage.ThreadConfig) ![]const ids.Ticket {
@@ -252,7 +253,7 @@ pub fn transition(th: anytype, a: Allocator, seq: *ids.IdSequence, f: *Frame, ac
         (withdrawn(th.config, f.*, false) or (f.stage == .running and f.replay == .safe and th.config.disabled(f.name)))))
         return try diagnostic(a, f.*, .failed, "unavailable", "Tool disabled before dispatch.");
     switch (action) {
-        .start, .run_script, .restrict => unreachable,
+        .start, .run_script, .restrict, .rebind => unreachable,
         .before => |decision| switch (decision.action) {
             .proceed => |replacement| {
                 if (replacement) |value| {

@@ -88,6 +88,8 @@ pub const Reporter = struct {
     turn: ?oct.EntryId = null,
     seq: u64 = 0,
     terminal: bool = false,
+    waiting: [384]u8 = undefined,
+    waiting_len: usize = 0,
     unprocessed: [128]oct.EntryId = undefined,
     unprocessed_count: usize = 0,
     tools: ?*Display = null,
@@ -188,6 +190,19 @@ pub const Reporter = struct {
         try write(self.io, text);
         if (!std.mem.endsWith(u8, text, "\n")) try write(self.io, "\n");
     }
+    pub fn waitingFor(self: *Reporter, name: Text) !Text {
+        // The Thread can be destroyed before the CLI renders its final result.
+        if (name.len > 256) return error.InvalidToolName;
+        var n: usize = 0;
+        for (name) |byte| if (byte >= 32 and byte != 127) {
+            self.waiting[n] = byte;
+            n += 1;
+        };
+        const message = try std.fmt.bufPrint(self.waiting[n..], " is offline. Restore its connection and resume this thread.", .{});
+        self.waiting_len = n + message.len;
+        return self.waiting[0..n];
+    }
+
     pub fn fail(self: *Reporter, err: anyerror) !u8 {
         const message: Text = switch (err) {
             error.InteractiveTerminalRequired => "Interactive mode requires a terminal. Use -p for a single task.",
@@ -217,19 +232,24 @@ pub const Reporter = struct {
             error.UnknownField => "Unknown configuration field. Check the schema for this file.",
             error.InvalidMcpConfig => "Check mcp.json server names, transports and the 16-server limit.",
             error.UntrustedProvider => "Project configuration cannot override provider endpoints or authentication.",
+            error.ToolBindingUnavailable => self.waiting[0..self.waiting_len],
             error.TurnFailed => "The model did not complete this turn.",
             error.InsecureAuthFile => "Restrict the credential file to its owner.",
             else => "Octoii could not complete the request.",
         };
         const cancelled = err == error.TurnCancelled;
+        const waiting = err == error.ToolBindingUnavailable and self.thread != null and self.turn != null;
         if (self.json) {
-            if (!self.terminal) try self.line("result", if (cancelled) "cancelled" else "failed", @errorName(err), message);
+            if (!self.terminal) try self.line("result", if (waiting) "waiting" else if (cancelled) "cancelled" else "failed", @errorName(err), message);
         } else {
-            const text = try std.fmt.allocPrint(self.gpa, "{s}: {s}\n", .{ @errorName(err), message });
+            const text = if (waiting)
+                try std.fmt.allocPrint(self.gpa, "{s}\nResume with octoii -r {s}\n", .{ message, &self.thread.?.hex() })
+            else
+                try std.fmt.allocPrint(self.gpa, "{s}: {s}\n", .{ @errorName(err), message });
             defer self.gpa.free(text);
             try Io.File.stderr().writeStreamingAll(self.io, text);
         }
-        return if (cancelled) 130 else 2;
+        return if (waiting) 3 else if (cancelled) 130 else 2;
     }
 };
 

@@ -48,6 +48,7 @@ pub const Options = struct {
     output_retention_days: ?u32 = null,
     output_directory: ?[]const u8 = null,
     external_tools: []const tools.ToolDefinition = &.{},
+    offline_namespaces: []const []const u8 = &.{},
 };
 
 const input_data = @import("thread/prompt.zig");
@@ -91,6 +92,7 @@ pub const ConfigPatch = struct {
 
 pub const Input = union(enum) {
     configure: ConfigPatch,
+    resume_binding: struct { timestamp: u64, ticket: Ticket },
     wake: struct { ticket: Ticket, timestamp: u64 },
     loaded: storage.Loaded,
     committed: storage.Receipt,
@@ -151,6 +153,7 @@ pub const Thread = struct {
     durable: bool,
     hooks: tools.Hooks,
     catalog: tools.Catalog,
+    offline_namespaces: []const []const u8 = &.{},
     filtered: ?tools.Catalog = null,
     revoking: bool = false,
     disabled_tools: []const []const u8,
@@ -259,7 +262,8 @@ pub const Thread = struct {
             .model = bound.ref,
             .instructions = try a.dupe(u8, options.instructions),
         };
-        self.catalog = try environment.catalogFor(&self, env_arena.allocator(), self.env, options.code_mode or options.external_tools.len != 0, options.external_tools);
+        self.catalog = try environment.catalogFor(&self, env_arena.allocator(), self.env, options.code_mode or options.external_tools.len != 0 or options.offline_namespaces.len != 0, options.external_tools);
+        self.offline_namespaces = try environment.copyOffline(env_arena.allocator(), options.offline_namespaces, self.catalog.external);
         self.environment_arena = env_arena;
         if (self.catalog.code_prompt) |prompt_text| self.system.codemode = try a.dupe(u8, prompt_text);
         try self.owners.append(gpa, arena);
@@ -325,6 +329,12 @@ pub const Thread = struct {
     /// Atomically replace the host's ready external directory. Existing
     /// executions keep their own discovery snapshot. No host I/O runs here.
     pub fn replaceExternalTools(self: *Thread, defs: []const tools.ToolDefinition) !void {
+        return self.replaceBindings(defs, &.{});
+    }
+
+    /// Missing tools are withdrawn unless their namespace is explicitly offline.
+    /// Only previously declared script calls can wait. No placeholder is exposed.
+    pub fn replaceBindings(self: *Thread, defs: []const tools.ToolDefinition, offline: []const []const u8) !void {
         if (self.catalog.code_prompt == null) return error.CodeModeDisabled;
         if (self.candidate != null or self.pending != null or self.loading != null or self.pump != null) return error.Busy;
         var arena = Arena.init(self.gpa);
@@ -332,13 +342,37 @@ pub const Thread = struct {
         var next: tools.Catalog = .{ .definitions = self.catalog.definitions[0 .. self.catalog.definitions.len - 1] };
         try @import("codemode/catalog.zig").enable(&next, arena.allocator(), try environment.externalFor(self, arena.allocator(), defs));
         next.binding = self.catalog.binding;
+        const namespaces = try environment.copyOffline(arena.allocator(), offline, next.external);
         const filtered = try environment.filter(arena.allocator(), next, self.config);
         if (self.registry) |*owner| owner.deinit();
         self.registry = arena;
+        self.offline_namespaces = namespaces;
         self.filtered = filtered;
         self.catalog.directory = next.directory;
         self.catalog.external = next.external;
         self.catalog.code_prompt = next.code_prompt;
+    }
+
+    pub fn isOffline(self: *const Thread, name: []const u8) bool {
+        if (self.available().code_prompt == null or self.config.disabled(name)) return false;
+        const dot = std.mem.findScalar(u8, name, '.') orelse return false;
+        for (self.disabled_tools) |disabled| if (std.mem.eql(u8, disabled, name)) return false;
+        for (self.offline_namespaces) |ns| if (std.mem.eql(u8, ns, name[0..dot])) return true;
+        return false;
+    }
+
+    pub fn pendingBinding(self: *const Thread) ?@FieldType(event.Event, "binding_required") {
+        const active = self.active orelse return null;
+        const tool = active.tool orelse return null;
+        const script = tool.script orelse return null;
+        var missing: ?@FieldType(event.Event, "binding_required") = null;
+        for (script.slots) |slot| {
+            const f = slot.frame;
+            if (!f.waitingBinding()) continue;
+            if (!self.isOffline(f.name)) return .{ .ticket = f.ticket, .name = f.name };
+            if (missing == null) missing = .{ .ticket = f.ticket, .name = f.name };
+        }
+        return missing;
     }
 
     pub fn status(self: *const Thread) ThreadStatus {
@@ -348,7 +382,7 @@ pub const Thread = struct {
             if (active.tool) |f| {
                 if (f.stage == .before or f.stage == .after) return .waiting;
                 if (f.script) |script| for (script.slots) |slot| {
-                    if (slot.frame.stage == .before or slot.frame.stage == .after) return .waiting;
+                    if (slot.frame.waitingBinding() or slot.frame.stage == .before or slot.frame.stage == .after) return .waiting;
                 };
             }
             if (active.reads) |reads| for (reads.slots) |slot| {
@@ -431,6 +465,7 @@ pub const Thread = struct {
             .disabled_tools = self.disabled_tools,
             .code_mode = self.catalog.code_prompt != null,
             .external_tools = self.catalog.external,
+            .offline_namespaces = self.offline_namespaces,
         });
         errdefer fresh.deinit();
         const active = try @import("thread/recovery.zig").load(&fresh, loaded.result.snapshot);
@@ -617,7 +652,7 @@ pub const Thread = struct {
         const parent = if (self.active) |active| active.tool else null;
         const reads = if (self.active) |active| active.reads else null;
         const frame = switch (input) {
-            inline .discovered, .tool_progress, .tool_result, .hook_resolved, .transformed => |r| if (reads) |batch|
+            inline .discovered, .tool_progress, .tool_result, .hook_resolved, .transformed, .resume_binding => |r| if (reads) |batch|
                 batch.target(r.ticket)
             else if (parent) |f|
                 @import("thread/script.zig").target(f, r.ticket)
@@ -627,6 +662,11 @@ pub const Thread = struct {
         };
         switch (input) {
             .configure => unreachable,
+            .resume_binding => |r| {
+                const f = frame orelse return &.{};
+                if (!f.waitingBinding() or !std.meta.eql(f.ticket, r.ticket) or self.isOffline(f.name)) return &.{};
+                return self.toolStep(r.timestamp, .{ .rebind = r.ticket });
+            },
             .compact => |c| return self.compact(c.timestamp, c.keep_recent_tokens),
             .cancel_compaction => return &.{},
             .discovered => |response| {
@@ -1351,6 +1391,8 @@ pub const Thread = struct {
             } else if (child.discovery) |ticket| {
                 self.child_paths[n][0] = child.arguments.object.get("path").?.string;
                 self.outputs[i] = .{ .effect = .{ .discover = .{ .ticket = ticket, .binding = self.catalog.binding.?, .query = .{ .paths = &self.child_paths[n] } } } };
+            } else if (child.waitingBinding()) {
+                self.outputs[i] = .{ .event = .{ .binding_required = .{ .name = child.name, .ticket = child.ticket } } };
             } else if (child.stage == .running) {
                 self.outputs[i] = .{ .event = .{ .tool_start = child.ticket } };
                 i += 1;

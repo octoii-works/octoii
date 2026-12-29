@@ -246,8 +246,14 @@ const Session = struct {
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         defer visible.deinit(self.app.init.gpa);
         for (self.mcp.definitions) |tool| if (self.config.enabled(tool.name)) try visible.append(self.app.init.gpa, tool);
-        try self.thread.replaceExternalTools(visible.items);
+        var offline: [16]Text = undefined;
+        try self.thread.replaceBindings(visible.items, self.mcp.offlineNamespaces(&offline));
         self.mcp.changed = false;
+    }
+
+    fn reconnectBinding(ctx: *anyopaque) !void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        try self.reconnect();
     }
 
     fn reconnect(self: *Session) !void {
@@ -352,7 +358,9 @@ const Session = struct {
         self.mcp.changed = false;
         var visible: std.ArrayList(oct.ToolDefinition) = .empty;
         for (self.mcp.definitions) |tool| if (config.enabled(tool.name)) try visible.append(a, tool);
+        var offline: [16]Text = undefined;
         self.thread = try oct.Thread.init(gpa, .{
+            .offline_namespaces = self.mcp.offlineNamespaces(&offline),
             .id = id,
             .model = choice.ref,
             .context_window = choice.def.context_window,
@@ -384,7 +392,7 @@ const Session = struct {
         }
         self.refresh = .{ .store = .{ .dir = app.user, .io = io }, .watches = watches.items };
         try self.refresh.start(gpa);
-        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools, .reconnect = reconnectBinding }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
         if (app.editor) |editor| editor.update = null;
         app.reporter.thread = id;
     }
@@ -449,7 +457,23 @@ const Session = struct {
         if (self.attempted and !restore) try self.reconnect() else if (!restore) try refreshTools(self);
         self.attempted = true;
         const initial = if (restore) try self.thread.restoreWithModels(now(self.app.init.io), self.next_binding, self.next_compaction) else if (prompt) |p| try self.thread.step(.{ .prompt = p }) else return;
-        self.driver.drive(&self.thread, initial, if (restore) prompt else null) catch |err| {
+        try self.drive(initial, if (restore) prompt else null);
+    }
+
+    fn drive(self: *Session, initial: []const oct.Output, additional: ?oct.Prompt) !void {
+        const report = self.app.reporter;
+        self.driver.drive(&self.thread, initial, additional) catch |err| {
+            if (err == error.ToolBindingUnavailable) {
+                const turn = self.thread.currentTurn() orelse return error.MissingAction;
+                try report.start(turn);
+                const missing = self.thread.pendingBinding() orelse return error.MissingAction;
+                const name = try report.waitingFor(missing.name);
+                if (self.app.editor == null) return err;
+                const label = try std.fmt.allocPrint(self.app.init.gpa, "Waiting for {s}. Use /mcp reconnect, /mcp disable NAME or /cancel.\n", .{name});
+                defer self.app.init.gpa.free(label);
+                try cli.write(self.app.init.io, label);
+                return;
+            }
             if (self.app.editor != null and self.thread.status() == .idle and err == error.TurnCancelled) {
                 try cli.write(self.app.init.io, "Turn cancelled.\n");
                 if (report.unprocessed_count != 0) try cli.write(self.app.init.io, "Unused guidance is listed in /unprocessed.\n");
@@ -634,7 +658,7 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
         }
         if (eq(u8, line, "/exit") or eq(u8, line, "/quit")) break;
         if (eq(u8, line, "/help")) {
-            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /reasoning [level|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /login [provider]  /logout [provider]  /reload  /unprocessed [next|ID]  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
+            try cli.write(io, "/new  /resume [id]  /fork  /gc  /context  /compact  /model [provider/model|default]  /reasoning [level|default]  /mcp [reconnect|enable NAME|disable NAME|login NAME|logout NAME]  /cancel  /login [provider]  /logout [provider]  /reload  /unprocessed [next|ID]  /exit\nEnter sends or steers, Shift+Enter inserts a newline, Esc cancels. Ctrl+C clears first, Ctrl+D exits, Ctrl+O toggles tool details.\n");
             continue;
         }
         var scratch = std.heap.ArenaAllocator.init(init.gpa);
@@ -645,6 +669,14 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
             session.auth(temp, login, std.mem.trim(u8, line[if (login) @as(usize, 6) else 7..], " ")) catch |err| {
                 _ = try report.fail(err);
             };
+            continue;
+        }
+        if (eq(u8, line, "/cancel")) {
+            if (session.thread.pendingBinding() == null) {
+                try cli.write(io, "No waiting tool.\n");
+                continue;
+            }
+            try session.drive(try session.thread.step(.{ .cancel = .{ .turn = session.thread.currentTurn().?, .timestamp = now(io) } }), null);
             continue;
         }
         if (eq(u8, line, "/mcp") or std.mem.startsWith(u8, line, "/mcp ")) {
@@ -670,6 +702,9 @@ fn run(init: std.process.Init, args: []const Text, report: *cli.Reporter) !void 
                 continue;
             }
             try Session.idle(session);
+            if (session.thread.pendingBinding()) |binding| {
+                if (!eq(u8, line, "/mcp") and !session.thread.isOffline(binding.name)) try session.drive(&.{}, null);
+            }
             if (session.mcp.servers.len == 0) try cli.write(io, "No MCP servers configured.\n");
             for (session.mcp.servers) |s| {
                 const status: Text = if (!s.enabled) "disabled" else if (s.connected) "connected" else if (s.pending != null) "connecting" else if (s.needsAuth()) "needs_auth" else if (s.failure != null) "failed" else "disconnected";

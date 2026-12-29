@@ -45,6 +45,7 @@ pub const Input = union(enum) {
     committed: CommitReceipt,
     commit_failed: CommitError,
     wake: Ticket,
+    resume_binding: Ticket,
 };
 
 pub const Output = union(enum) {
@@ -68,11 +69,12 @@ pub fn step(self: *Thread, input: Input) ![]const Output
 | Step | step_start、step_end | 以本次对话模型 CallId 关联。覆盖完整响应及其工具批次，重试按 attempt 区分 |
 | Message | message_start、message_update、message_end | 创建时预分配 EntryId。开始时提供角色，更新仅传增量，结束时交付完整消息的公开投影。未形成 Entry 可跳号 |
 | Tool | tool_start、tool_update、tool_end | 以 CallId 和尝试身份关联。嵌套调用提供父 CallId。开始、进度、实际结束与模型结果消息分别表达 |
+| Binding | binding_required | 宿主声明工具暂时离线。确认等待状态后报告工具全名和原 Ticket，恢复时可以再次报告 |
 | Compaction | compaction_start、compaction_end | 以首次摘要请求的 CallId 关联整次压缩，跨分块和重试保持不变。成功须等摘要发布确认，未成功须说明原因 |
 | Retry | retry_start、retry_end | 关联原 CallId 与尝试身份，区分等待、重试完成及失败 |
 | Commit | committed | 一次确认发布一份 Position 和本批公开 Entry，详见下文 |
 
-共 17 种，无独立 EventId。模型流式增量还要关联尝试和分片位置，避免把旧尝试拼入新消息。工具进度按 [0003](0003-tools.md) 独立处理，允许省略。旧尝试、已失效或已结束调用的进度直接忽略。消息、工具的结束只表示运行时完成，不能据此推断已经落盘。并行工具可按实际完成顺序报告 tool_end，顶层结果消息仍按声明顺序排列。
+共 18 种，无独立 EventId。模型流式增量还要关联尝试和分片位置，避免把旧尝试拼入新消息。工具进度按 [0003](0003-tools.md) 独立处理，允许省略。旧尝试、已失效或已结束调用的进度直接忽略。消息、工具的结束只表示运行时完成，不能据此推断已经落盘。并行工具可按实际完成顺序报告 tool_end，顶层结果消息仍按声明顺序排列。
 
 含工具调用的 AssistantMessage 也要在 message_end 交付已知 Usage。订阅者按消息与尝试身份计量，收到同一 Entry 的 committed 时不重复计费。未产生 AssistantMessage 的模型尝试通过 committed.entries 中的 [usage Entry](0004-storage.md#非消息用量) 交付，不新增 Event。公开消息过滤不透明续传材料及凭据。
 
@@ -154,6 +156,8 @@ State.execution 保存完整恢复入口，可引用已提交的系统声明、�
 ## Turn 如何推进
 
 [执行环境绑定](0004-storage.md#执行环境绑定)在一次执行期间固定，model 和 tools 共享。只有在 idle 且没有待确认提交时，宿主才可[替换 env](0006-host.md#替换执行环境)。首次发现期间、等待钩子、退避和独立压缩期间都不得切换。恢复时可以重建同一目标的资源。替换环境不属于 Thread 偏好，也不新增 Input、Effect 或 Entry 类型。
+
+原生接口将上述 cancel 拆为 cancel 和 cancel_compaction 两个标签，共 16 个 Input 标签。resume_binding 使用原 Ticket 和宿主时间。它只推进对应的等待槽位，重复、过期或绑定仍离线时不产生输出。绑定目录由宿主独立更新，更新目录本身不会派发工具。
 
 ThreadStatus 只有 idle、running、waiting。进行中的指令发现、模型请求、普通工具执行、压缩和退避都属于 running。压缩沿用 model 分支的摘要用途，结束后若有用户任务再继续对话，不启动后台压缩任务。需要等待工具钩子回执、恢复尚未执行的调用所需的绑定或核实存储提交时为 waiting。单凭外部操作结果未知不得进入 waiting。waiting 不冻结整个 Thread，仍可接收匹配的结果。若有不依赖该钩子的并行操作，它们可以结束并保存结果。提交期间遵守上一节的顺序。
 

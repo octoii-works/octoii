@@ -106,6 +106,7 @@ pub const Progress = struct {
 };
 
 pub const Client = struct {
+    pub const Shared = @import("mcp/shared.zig");
     pub const Log = host.Message;
     pub const LogSink = host.Sink;
     pub const LogLevel = host.Level;
@@ -225,6 +226,17 @@ pub const Client = struct {
             if (server.reloading) server.reloading = false else server.close();
         }
     }
+    /// Only enabled but absent services may hold a previously declared call.
+    /// Removed services and missing tools on a ready server are withdrawals.
+    pub fn offlineNamespaces(self: *const Client, buffer: *[16]Text) []const Text {
+        var n: usize = 0;
+        for (self.servers) |s| if (s.enabled and !s.connected) {
+            buffer[n] = s.name;
+            n += 1;
+        };
+        return buffer[0..n];
+    }
+
     pub fn disconnected(self: *const Client) bool {
         for (self.servers) |s| if (s.enabled and !s.connected) return true;
         return false;
@@ -338,6 +350,7 @@ pub const Client = struct {
     /// All new attempts share one foreground grace period. Existing attempts
     /// continue in the background without charging a second startup delay.
     pub fn connect(self: *Client, io: Io, base: *const std.process.Environ.Map) !void {
+        try self.poll();
         return self.launch(io, base, null);
     }
 
@@ -384,6 +397,7 @@ pub const Client = struct {
             started[count] = s;
             count += 1;
         }
+        if (count != 0) self.changed = true;
         for (started[0..count]) |s| s.ready.waitTimeout(io, deadline) catch |err| switch (err) {
             error.Timeout => break,
             else => return err,
@@ -1428,4 +1442,76 @@ test "reload never moves roots or logging callbacks to another workspace" {
     try t.expectError(error.InvalidMcpConfig, Client.init(a, t.allocator, t.io,
         \\{"mcpServers":{"a":{"command":"test","logLevel":"trace"}}}
     ));
+}
+
+test "two native Threads share a reconnect and independently receive the new directory" {
+    if (@import("builtin").os.tag == .windows or @import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const script =
+        \\echo launch >> launches
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown method"}}'
+        \\read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"demo","version":"1"}}}'
+        \\read -r line && read -r line || exit
+        \\echo '{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}'
+        \\for id in 4 5; do
+        \\  read -r line || exit
+        \\  echo '{"jsonrpc":"2.0","id":'$id',"result":{"content":[{"type":"text","text":"ok"}]}}'
+        \\done
+        \\read -r line
+    ;
+    const config = try json.Stringify.valueAlloc(a, .{ .mcpServers = .{ .demo = .{ .command = "/bin/sh", .args = &[_]Text{ "-c", script }, .cwd = try tmp.dir.realPathFileAlloc(io, ".", a) } } }, .{});
+    var client = try Client.init(a, t.allocator, io, config);
+    defer client.deinit();
+    var base: std.process.Environ.Map = .init(a);
+    var shared = try Client.Shared.init(&client, io, &base);
+    const Thread = @import("thread.zig").Thread;
+    const model = try @import("model.zig").ModelRef.parse("demo/model");
+    var one = try Thread.init(t.allocator, .{ .id = .init(1, 1), .model = model, .code_mode = true });
+    defer one.deinit();
+    var two = try Thread.init(t.allocator, .{ .id = .init(1, 2), .model = model, .code_mode = true });
+    defer two.deinit();
+    var first = shared.bind(&one);
+    defer first.deinit();
+    var second = shared.bind(&two);
+    defer second.deinit();
+    const b = second.external();
+    for (0..2) |round| {
+        if (round == 1) {
+            client.servers[0].lost.set(io);
+            for ([_]@TypeOf(b){ first.external(), b }) |ext| try ext.refresh.?(ext.context);
+            try t.expect(one.isOffline("demo.echo") and two.isOffline("demo.echo"));
+        }
+        var connected = try io.concurrent(Client.Shared.Binding.connect, .{&first});
+        defer connected.cancel(io) catch {};
+        try b.reconnect.?(b.context);
+        try connected.await(io);
+        try t.expect(one.catalog.lookup("demo.echo", true) != null and two.catalog.lookup("demo.echo", true) != null);
+        try t.expect(!one.isOffline("demo.echo") and !two.isOffline("demo.echo"));
+    }
+    try t.expectEqualStrings("launch\nlaunch\n", try tmp.dir.readFileAlloc(io, "launches", a, .limited(256)));
+    const invoke: tools.Invocation = .{ .ticket = .{ .id = @fromBackingInt(1) }, .name = "demo.echo", .arguments = .{ .object = .empty } };
+    var other = std.heap.ArenaAllocator.init(t.allocator);
+    defer other.deinit();
+    const x = first.external();
+    const task = struct {
+        fn run(ext: @TypeOf(x), alloc: A, request: tools.Invocation) !tools.ToolResult {
+            return ext.call(ext.context, std.testing.io, alloc, request, 11);
+        }
+    };
+    var future = try io.concurrent(task.run, .{ x, other.allocator(), invoke });
+    defer _ = future.cancel(io) catch {};
+    const result = try b.call(b.context, io, a, invoke, 12);
+    const earlier = try future.await(io);
+    try t.expectEqual(.completed, earlier.status);
+    try t.expectEqual(.completed, result.status);
+    try t.expectEqual(11, earlier.timestamp);
+    try t.expectEqual(12, result.timestamp);
 }

@@ -268,7 +268,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                             .before => if (bound and !thread.hooks.before_tool_call) return error.Corrupt,
                             .after => if (bound and !thread.hooks.after_tool_call) return error.Corrupt,
                             .reading => if (kind != .read or f.result.?.status != .completed) return error.Corrupt,
-                            .checking, .script => return error.Corrupt,
+                            .checking, .script, .binding_before, .binding => return error.Corrupt,
                         }
                         if (f.discovery) |d| if (d.id == ex.ticket.id or d.attempt == 0 or @backingInt(d.id) >= state.next_id or
                             (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(d.id)))).found_existing) return error.Corrupt;
@@ -285,6 +285,7 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
             const limit = @import("../tools.zig").Reads.limit;
             if (live == 0 or live > limit or (batch.slots.len < declared and live != limit)) return error.Corrupt;
         } else if (ex.tool) |tool| {
+            if (tool.waitingBinding()) return error.Corrupt;
             if (paired >= declared or tool.ticket.attempt == 0 or tool.ticket.id != calls[paired].id or
                 !std.mem.eql(u8, tool.name, calls[paired].name) or (tool.stage == .after or tool.stage == .reading) != (tool.result != null) or tool.cancelling != ex.cancelling) return error.Corrupt;
             if ((tool.stage == .checking or tool.stage == .reading) != (tool.discovery != null)) return error.Corrupt;
@@ -303,8 +304,10 @@ pub fn load(thread: anytype, snapshot: storage.Snapshot) !?storage.Execution {
                     if (slot.call.index >= 128 or used[slot.call.index] or !std.mem.eql(u8, slot.call.name, f.name) or f.script != null or f.stage == .script or f.ticket.attempt == 0 or @backingInt(f.ticket.id) >= state.next_id or (try index.seen.getOrPut(gpa, @fromBackingInt(@backingInt(f.ticket.id)))).found_existing) return error.Corrupt;
                     used[slot.call.index] = true;
                     if ((f.stage == .after or f.stage == .reading) != (f.result != null) or (f.stage == .checking or f.stage == .reading) != (f.discovery != null)) return error.Corrupt;
+                    if (bound and f.stage == .binding_before and !thread.hooks.before_tool_call) return error.Corrupt;
+                    if (f.waitingBinding() and (f.ticket.attempt != 1 or f.cancelling or f.arguments != .object or std.mem.findScalar(u8, f.name, '.') == null)) return error.Corrupt;
                     if (bound) {
-                        if (try @import("../codemode/catalog.zig").compatible(gpa, thread.catalog, script.directory.?, f.name)) {
+                        if (!f.waitingBinding() and try @import("../codemode/catalog.zig").compatible(gpa, thread.catalog, script.directory.?, f.name)) {
                             const d = thread.catalog.lookup(f.name, true) orelse return error.BindingMismatch;
                             if (d.replay != f.replay or slot.serial != (d.execution_mode == .sequential) or slot.structured != (d.output_schema != null or thread.catalog.find(d.name) != null)) return error.Corrupt;
                         }

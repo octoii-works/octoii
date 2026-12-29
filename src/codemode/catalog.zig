@@ -117,6 +117,14 @@ fn fingerprint(a: Allocator, d: tools.ToolDefinition) !Text {
     return a.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
 }
 
+pub fn declared(gpa: Allocator, directory: Text, name: Text) !bool {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const metadata = try std.json.parseFromSliceLeaky([]const struct { name: Text }, scratch.allocator(), directory, .{ .ignore_unknown_fields = true });
+    for (metadata) |item| if (eql(u8, item.name, name)) return true;
+    return false;
+}
+
 // A changed description affects discovery in the next script only. Dispatch
 // still requires the original source, input/output contract and execution policy.
 pub fn compatible(gpa: Allocator, c: tools.Catalog, directory: Text, name: Text) !bool {
