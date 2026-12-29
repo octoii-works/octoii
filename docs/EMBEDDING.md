@@ -132,6 +132,8 @@ Send `{"type":"replace_env","env":{"id":"project-b","cwd":"/work","writable":tru
 
 Only one caller may drive a handle at a time. Inputs are borrowed for the call. Output pointers are borrowed until the next mutating call or destruction. Copy the entire response and any needed attachment bytes before reentering the kernel. Each attachment has a zero-based `index`, `size`, `kind` and hexadecimal `digest`. Read its body from slot `index + 1`. Slots are local to this response. Never free a borrowed slot.
 
+Bind asynchronous callbacks to the individual handle lifetime. A restored hook can have the same Thread ID, ticket and phase as an old request. Retire the old callback target before destroying its handle. Never pass a freed pointer to the ABI. The [browser host](../probes/browser.html) invalidates the old instance and tests delivery of an already resolved promise after the replacement reissues the hook.
+
 In Wasm, allocate input buffers with `octoii_alloc` and release them with `octoii_free` using the original byte length. Read the new handle through a four-byte output cell. Refresh memory views after every allocating call and check offsets and lengths before slicing. A live handle and valid allocation provenance are caller obligations. Destroy each handle once via `octoii_destroy`.
 
 | Code | Meaning | Caller action |
@@ -156,6 +158,6 @@ The driver compares complete ordered outputs for 17 scenarios, including a disco
 
 Four durable hook cases restart after the final read result has been committed and before transformation. They check that the modified arguments and original ticket survive recovery, a late pre-call decision is ignored and the read runs once. A replacement can give the model one text value and the script a different structured value. A failed transformation withholds the original output and rejects the nested promise with `hook_failed`.
 
-The browser run compares 596 frames across 31 fresh Wasm instances, including 12 restores. The Node runner also measures median restore time and peak linear memory. Results depend on the build and host. The shared driver uses fixed model responses. The separate [native HTTP probe](../probes/credentials.zig) exercises recovery and credential selection against a loopback HTTPS server.
+The browser run compares 596 frames across 31 fresh Wasm instances, including 12 restores and 12 discarded late hook replies. The Node runner also measures median restore time and peak linear memory. Results depend on the build and host. The shared driver uses fixed model responses. The separate [native HTTP probe](../probes/credentials.zig) exercises recovery and credential selection against a loopback HTTPS server.
 
 The printed restore time includes handle creation, the restore request and snapshot delivery. It excludes module instantiation, external storage latency and subsequent commits. The memory figure is the high-water size of linear memory, including a forced page growth. It does not measure process RSS. The [archived ABI v2 guide](https://github.com/octoii-works/octoii/blob/archive/agent-runtime-v1/docs/EMBEDDING.md) describes the previous runtime.

@@ -15,9 +15,13 @@ pub const FileReader = struct {
 
     pub fn read(self: FileReader, io: Io, offset: u64, buf: []u8) !usize {
         _ = try std.math.add(u64, offset, buf.len);
+        try io.checkCancel();
         var n: usize = 0;
         while (n < buf.len) {
             const got = try self.read_fn(self.context, io, offset + n, buf[n..]);
+            // A backend may defer cancellation until it releases the buffer.
+            // Observe it even if this transfer reached EOF.
+            try io.checkCancel();
             if (got == 0) break;
             if (got > buf.len - n) return error.InvalidRead;
             n += got;
@@ -35,7 +39,10 @@ pub const DirReader = struct {
     close_fn: *const fn (*anyopaque, Io) void,
 
     pub fn next(self: DirReader, io: Io) !?DirEntry {
-        return self.next_fn(self.context, io);
+        try io.checkCancel();
+        const entry = try self.next_fn(self.context, io);
+        try io.checkCancel();
+        return entry;
     }
     pub fn close(self: DirReader, io: Io) void {
         self.close_fn(self.context, io);
@@ -55,9 +62,11 @@ pub const FileSystem = struct {
     realpath: *const fn (*anyopaque, Io, []const u8, []u8) anyerror![]const u8,
 
     pub fn openFile(self: FileSystem, io: Io, arena: Allocator, path: []const u8) !FileReader {
+        try io.checkCancel();
         return self.open_file(self.context, io, arena, path);
     }
     pub fn openDir(self: FileSystem, io: Io, arena: Allocator, path: []const u8) !DirReader {
+        try io.checkCancel();
         return self.open_dir(self.context, io, arena, path);
     }
     pub fn readAll(self: FileSystem, io: Io, arena: Allocator, path: []const u8, limit: usize) ![]const u8 {

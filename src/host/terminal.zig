@@ -366,7 +366,7 @@ pub const Editor = struct {
     }
 
     pub fn controls(self: *Editor) core.native_driver.Controls {
-        return .{ .context = self, .wait = wait, .notice = notice, .progress = emitProgress };
+        return .{ .context = self, .wait = wait, .poll = poll, .notice = notice, .progress = emitProgress };
     }
 
     fn notice(ctx: *anyopaque, message: []const u8) !void {
@@ -377,8 +377,18 @@ pub const Editor = struct {
 
     fn wait(ctx: *anyopaque, done: *const Io.Event) !?core.native_driver.Control {
         const self: *Editor = @ptrCast(@alignCast(ctx));
-        while (!done.isSet()) {
-            const action = try self.read("Working | Esc cancels  ", done);
+        return self.readControl(done);
+    }
+
+    fn poll(ctx: *anyopaque) !?core.native_driver.Control {
+        const self: *Editor = @ptrCast(@alignCast(ctx));
+        if (!try ready(self.reader, 0)) return null;
+        return self.readControl(null);
+    }
+
+    fn readControl(self: *Editor, done: ?*const Io.Event) !?core.native_driver.Control {
+        while (done == null or !done.?.isSet()) {
+            const action = try self.read("Working | Esc cancels  ", done, done == null);
             switch (action) {
                 .exit, .cancel => return .cancel,
                 .edit => return null,
@@ -386,11 +396,15 @@ pub const Editor = struct {
                 .submit => {
                     const line = try self.take();
                     const text = std.mem.trim(u8, line.text, " \t\r");
-                    if (text.len == 0) continue;
+                    if (text.len == 0) {
+                        if (done == null) return null;
+                        continue;
+                    }
                     if (!line.pasted and text[0] == '/') {
                         if (std.mem.startsWith(u8, text, "/model ")) return .{ .model = std.mem.trim(u8, text[7..], " ") };
                         if (std.mem.eql(u8, text, "/compact")) return .compact;
-                        try notice(ctx, "Busy. Enter adds guidance, /compact requests a summary, Esc cancels.");
+                        try notice(self, "Busy. Enter adds guidance, /compact requests a summary, Esc cancels.");
+                        if (done == null) return null;
                         continue;
                     }
                     return .{ .prompt = text };
@@ -402,7 +416,7 @@ pub const Editor = struct {
 
     pub fn readLine(self: *Editor, prefix: []const u8) !?Line {
         if (self.exiting) return null;
-        return switch (try self.read(prefix, null)) {
+        return switch (try self.read(prefix, null, false)) {
             .exit => null,
             .submit => try self.take(),
             else => unreachable,
@@ -412,7 +426,7 @@ pub const Editor = struct {
     pub fn response(self: *Editor, prefix: []const u8, stop: *const Io.Event) !?[]const u8 {
         self.reset();
         if (stop.isSet()) return null;
-        if (try self.read(prefix, stop) != .submit or stop.isSet()) return null;
+        if (try self.read(prefix, stop, false) != .submit or stop.isSet()) return null;
         return std.mem.trim(u8, self.text.items, " \t\r");
     }
 
@@ -423,7 +437,8 @@ pub const Editor = struct {
         pending.answer = try interaction.present(&form, pending);
     }
 
-    fn read(self: *Editor, prefix: []const u8, done: ?*const Io.Event) !Action {
+    fn read(self: *Editor, prefix: []const u8, done: ?*const Io.Event, polling: bool) !Action {
+        var budget: usize = 256;
         try self.draw(prefix);
         var cols = columns();
         while (true) {
@@ -442,7 +457,13 @@ pub const Editor = struct {
                     continue;
                 }
             }
-            if (!try ready(self.reader, if (done != null) 20 else 150)) {
+            if (polling) {
+                if (budget == 0 or !try ready(self.reader, 0)) {
+                    try stdout().writeStreamingAll(self.io, "\r\x1b[2K");
+                    return .edit;
+                }
+                budget -= 1;
+            } else if (!try ready(self.reader, if (done != null) 20 else 150)) {
                 if (done == null) {
                     if (self.idle) |idle| try idle.tick(idle.context);
                 }
@@ -474,7 +495,7 @@ pub const Editor = struct {
                     return .exit;
                 },
                 .cancel => {
-                    if (done != null) {
+                    if (polling or done != null) {
                         try stdout().writeStreamingAll(self.io, "\r\x1b[2K");
                         return .cancel;
                     }

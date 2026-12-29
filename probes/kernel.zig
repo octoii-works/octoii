@@ -2,6 +2,10 @@
 const std = @import("std");
 const octoii = @import("octoii");
 
+test {
+    _ = @import("readers.zig");
+}
+
 test "a host can pair a tool result with an assistant call after restoring nextId" {
     const gpa = std.testing.allocator;
     var ids: octoii.IdSequence = .{};
@@ -2267,5 +2271,165 @@ test "offline namespaces park only undispatched calls and restore the frozen con
             out = try flushScript(&th, store, a, try th.step(childReply(child, 9)));
         }
         try t.expectEqualStrings(if (mode == .reconnect or mode == .transformed) "9" else "unavailable", out[out.len - 1].effect.model.items[2].tool_result.content[0].text.text);
+    }
+}
+
+test "full model feed admits one control, verifies a lost receipt and joins before returning" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    const Io = std.Io;
+    const Mode = enum { steer, tail, cancel, detach, immediate };
+    const Host = struct {
+        mode: Mode,
+        fixture: FixtureStore,
+        thread: *octoii.Thread,
+        driver: *octoii.NativeDriver = undefined,
+        full: Io.Event = .unset,
+        joined: Io.Event = .unset,
+        ticket: ?octoii.Ticket = null,
+        queued: bool = false,
+        verified: usize = 0,
+        accepted: usize = 0,
+        updates: usize = 0,
+        requests: usize = 0,
+        ends: usize = 0,
+
+        pub fn commit(self: *@This(), a: std.mem.Allocator, c: octoii.Commit) !octoii.CommitReceipt {
+            const receipt = try self.fixture.commit(a, c);
+            if (c.position.revision == 2) {
+                try t.expect(self.full.isSet() and self.joined.isSet() == (self.mode == .tail));
+                return error.OutcomeUnknown;
+            }
+            return receipt;
+        }
+        pub fn load(self: *@This(), a: std.mem.Allocator, q: octoii.Load) !octoii.Loaded {
+            try t.expect(q.verify != null and self.joined.isSet() == (self.mode == .tail));
+            self.verified += 1;
+            return self.fixture.load(a, q);
+        }
+        fn generate(ctx: *anyopaque, _: std.mem.Allocator, req: octoii.ModelRequest, sink: ?octoii.TextObserver) !octoii.ModelResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.requests += 1;
+            if (self.requests == 2) {
+                try t.expectEqualStrings(&@as([64]u8, @splat(120)), req.items[1].assistant.content[0].text.text);
+                try t.expectEqualStrings("follow", req.items[2].user.content[0].text.text);
+                return .{ .content = &.{.{ .text = .{ .text = "done" } }} };
+            }
+            defer self.joined.set(t.io);
+            const obs = sink.?;
+            if (self.mode == .immediate) {
+                try obs.text(obs.context, "old");
+                return .{ .content = &.{.{ .text = .{ .text = "old" } }} };
+            }
+            for (0..64) |i| {
+                try obs.text(obs.context, "x");
+                // One begin plus 31 deltas. The foreground pauses at item
+                // 16, so the next put cannot complete until it drains again.
+                if (i == 30) self.full.set(t.io);
+            }
+            return .{ .content = &.{.{ .text = .{ .text = &@as([64]u8, @splat(120)) } }} };
+        }
+        fn observe(ctx: *anyopaque, ev: octoii.Event) !void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (ev) {
+                .step_start => |ticket| if (self.ticket == null) {
+                    self.ticket = ticket;
+                },
+                .message_start => if (self.mode == .immediate) {
+                    try self.joined.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+                    return error.HostDetached;
+                },
+                .message_update => |m| {
+                    if (!std.meta.eql(m.ticket, self.ticket.?)) return;
+                    try t.expectEqualStrings("x", m.delta.text);
+                    self.updates += 1;
+                    if (self.updates == @as(usize, if (self.mode == .tail) 64 else 1)) {
+                        try t.expectError(error.Busy, self.driver.drive(self.thread, &.{}, null));
+                        try t.expectError(error.Busy, self.driver.configure(self.thread, .{ .timestamp = 1, .reserve_tokens = 100 }));
+                        self.queued = true;
+                    }
+                },
+                .input_accepted => {
+                    if (self.accepted == 1) {
+                        try t.expectEqual(1, self.verified);
+                        try t.expectEqual(if (self.mode == .tail) @as(usize, 64) else 15, self.updates);
+                        try t.expectEqual(self.mode == .tail, self.joined.isSet());
+                    }
+                    self.accepted += 1;
+                },
+                .turn_end => self.ends += 1,
+                else => {},
+            }
+        }
+        fn poll(ctx: *anyopaque) !?octoii.native_driver.Control {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!self.queued) return null;
+            self.queued = false;
+            try self.full.waitTimeout(t.io, .{ .duration = .{ .clock = .awake, .raw = .fromSeconds(5) } });
+            return switch (self.mode) {
+                .steer, .tail => .{ .prompt = "follow" },
+                .cancel => .cancel,
+                .detach, .immediate => error.HostDetached,
+            };
+        }
+        fn wait(_: *anyopaque, _: *const Io.Event) !?octoii.native_driver.Control {
+            return null;
+        }
+        fn notice(_: *anyopaque, _: []const u8) !void {}
+    };
+    for (std.meta.tags(Mode)) |mode| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const options: octoii.ThreadOptions = .{ .id = .init(47, 1), .model = try octoii.ModelRef.parse("demo/one"), .durable = true };
+        var fixture: FixtureStore = .{ .owner = a };
+        var stale: octoii.Ticket = undefined;
+        {
+            var th = try octoii.Thread.init(t.allocator, options);
+            defer th.deinit();
+            var host: Host = .{ .mode = mode, .fixture = fixture, .thread = &th };
+            var driver: octoii.NativeDriver = .{
+                .io = t.io,
+                .gpa = t.allocator,
+                .store = octoii.Store.init(&host),
+                .model = .{ .id = "demo", .context = &host, .generate_fn = Host.generate },
+                .controls = .{ .context = &host, .wait = Host.wait, .notice = Host.notice, .poll = Host.poll },
+                .observer = .{ .context = &host, .event = Host.observe },
+            };
+            host.driver = &driver;
+            const run = driver.drive(&th, try th.step(start_input), null);
+            switch (mode) {
+                .steer, .tail => try run,
+                .cancel => try t.expectError(error.TurnCancelled, run),
+                .detach, .immediate => try t.expectError(error.HostDetached, run),
+            }
+            try t.expect(host.joined.isSet());
+            const updates: usize = switch (mode) {
+                .steer, .tail => 64,
+                .immediate => 0,
+                else => 15,
+            };
+            try t.expectEqual(updates, host.updates);
+            try t.expectEqual(if (mode == .steer or mode == .tail) @as(usize, 2) else 1, host.requests);
+            try t.expectEqual(host.requests, host.accepted);
+            try t.expectEqual(@intFromBool(mode == .steer or mode == .tail or mode == .cancel), host.verified);
+            try t.expectEqual(host.verified, host.ends);
+            stale = host.ticket.?;
+            fixture = host.fixture;
+        }
+        var fresh = try octoii.Thread.init(t.allocator, options);
+        defer fresh.deinit();
+        const store = octoii.Store.init(&fixture);
+        const restored = try publish(&fresh, store, a, try recover(&fresh, store, a));
+        if (mode == .detach or mode == .immediate) {
+            const next = restored[restored.len - 1].effect.model.ticket;
+            try t.expectEqual(try stale.retry(), next);
+            try t.expectEqual(0, (try sendCalls(&fresh, stale, &.{.{ .text = .{ .text = "late" } }})).len);
+            _ = try publish(&fresh, store, a, try sendCalls(&fresh, next, &.{.{ .text = .{ .text = "resumed" } }}));
+            try t.expect(std.mem.find(u8, fixture.segment, "late") == null);
+            try t.expect(std.mem.find(u8, fixture.segment, "old") == null);
+            try t.expect(std.mem.find(u8, fixture.segment, "resumed") != null);
+        } else try t.expectEqual(0, restored.len);
+        try t.expectEqual(.idle, fresh.status());
     }
 }

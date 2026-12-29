@@ -28,7 +28,7 @@ async function open(module) {
   };
   imports.clock_time_get = (_clock, _precision, ptr) => time(ptr, 0n);
   imports.clock_res_get = (_clock, ptr) => time(ptr, 1000000n);
-  const {exports:api} = await WebAssembly.instantiate(module, {wasi_snapshot_preview1:imports});
+  let {exports:api} = await WebAssembly.instantiate(module, {wasi_snapshot_preview1:imports});
   api._initialize();
   check(api.octoii_abi_version() === 3 && api.octoii_wire_version() === 2 &&
         api.octoii_storage_version() === 1, "Version mismatch");
@@ -44,6 +44,9 @@ async function open(module) {
   return {
     get memoryBytes() { return api.memory.buffer.byteLength; },
     send(line) {
+      // A completion belongs to this instance even if a replacement has
+      // restored the same Thread ID, hook phase and ticket.
+      if (!api) return undefined;
       const bytes = encoder.encode(line);
       const p = api.octoii_alloc(bytes.length);
       check(p, "Allocation failed");
@@ -75,8 +78,11 @@ async function open(module) {
       }
     },
     close() {
+      if (!api) return;
       if (handle) api.octoii_destroy(handle);
       api.octoii_free(slot, 4);
+      handle = 0;
+      api = null;
     },
   };
 }
@@ -86,6 +92,7 @@ async function run() {
     WebAssembly.compileStreaming(fetch("/reactor.wasm")),
     fetch("/frames.json").then(response => response.json()),
   ]);
+  let stale, discarded = 0;
   let host, attachment = false, restores = 0, instances = 0, peak = 0;
   try {
     for (const [i, [line, expected]] of frames.entries()) {
@@ -104,12 +111,30 @@ async function run() {
       }
       const actual = host.send(line);
       check(actual === expected, "C output mismatch at frame " + i);
+      const hook = JSON.parse(actual)?.outputs?.find(row => row.effect?.type === "hook")?.effect;
+      if (hook && stale) {
+        check(stale.phase === hook.phase && stale.ticket === JSON.stringify(hook.call.ticket),
+              "Expected the original hook identity after restore");
+        check(await stale.reply.then(stale.send) === undefined, "Retired host accepted a late reply");
+        discarded++;
+        stale = undefined;
+      }
+      if (hook && frames[i + 1]?.[0] === "") {
+        // The reply is ready immediately but delivery is delayed until the
+        // next instance has restored and reissued the pending hook.
+        const ticket = hook.call.ticket;
+        const input = hook.phase === "before"
+          ? {type: "hook_resolved", ticket, timestamp: 100, action: {type: "skip", value: "stale"}}
+          : {type: "transformed", ticket, timestamp: 100, patch: null};
+        stale = {phase: hook.phase, ticket: JSON.stringify(ticket), send: host.send.bind(host),
+                 reply: Promise.resolve(JSON.stringify({wire: 2, storage: 1, input}))};
+      }
       peak = Math.max(peak, host.memoryBytes);
       if (line.includes('"type":"restore"')) restores++;
     }
-    check(!host && attachment && restores === 12, "Incomplete browser coverage");
+    check(!host && !stale && attachment && restores === 12 && discarded === restores, "Incomplete browser coverage");
     result.textContent = "Browser reactor OK " + frames.length + " frames, " +
-      instances + " instances, " + restores + " restores, " + peak + " peak linear bytes";
+      instances + " instances, " + restores + " restores, " + discarded + " stale replies dropped, " + peak + " peak linear bytes";
   } finally {
     host?.close();
   }

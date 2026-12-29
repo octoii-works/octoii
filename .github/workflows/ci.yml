@@ -34,7 +34,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
+      - run: zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/readers.zig probes/native.zig probes/quickjs.zig probes/live.zig probes/oauth.zig probes/credentials.zig
       - run: zig build test --summary all
       - run: zig build -Doptimize=ReleaseSafe
       - name: Compare native Zig, independent C and WASI hosts
