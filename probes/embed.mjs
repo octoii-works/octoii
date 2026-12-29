@@ -409,6 +409,97 @@ async function environment(host) {
   return [first, second];
 }
 
+// Close the handle after the summary is durable but before the next reply.
+// Only the saved suffix, summary pointer and Code Mode store survive the restart.
+async function compactedTurn(host) {
+  const start = () => host.send(encode({ options: { id, model: "demo/one", durable: true,
+    env: { id: "mem", cwd: "/project", writable: true }, codeMode: true } }));
+  const trace = [];
+  let state, codeStore, history = "", timestamp = 0;
+  async function drive(input) {
+    for (let n = 0; n < 20; n++) {
+      const frame = await host.send(encode({ input }));
+      assert.equal(frame.error, undefined, input.type);
+      trace.push(frame.outputs);
+      const effects = frame.outputs.filter(row => row.effect);
+      if (!effects.length) return;
+      assert.equal(effects.length, 1);
+      const action = effects[0].effect;
+      const { ticket, binding, position, expected } = action;
+      switch (action.type) {
+        case "discover":
+          input = { type: "discovered", ticket, timestamp: ++timestamp, binding, result: { type: "found" } };
+          break;
+        case "commit":
+          history += action.history;
+          assert.equal(Buffer.byteLength(history), Number(position.offset));
+          state = action.state;
+          if (action.codeStore) codeStore = action.codeStore;
+          input = { type: "committed", ticket, expected: expected ?? null, position };
+          break;
+        case "load": {
+          const bytes = Buffer.from(history);
+          const pointer = JSON.parse(state).compaction;
+          const marker = JSON.parse(bytes.subarray(Number(pointer.offset)).toString().split("\n")[0]);
+          assert.equal(marker.type, "compaction");
+          assert.equal(marker.from.segment, 1);
+          assert(Number(marker.from.offset) > 0 && Number(marker.from.offset) < Number(pointer.offset));
+          const suffix = bytes.subarray(Number(marker.from.offset)).toString();
+          assert(!suffix.includes(prompt.content[0].text));
+          input = { type: "loaded", ticket, result: { type: "snapshot", state, start: marker.from,
+            segments: [suffix], codeStore } };
+          break;
+        }
+        default:
+          return action;
+      }
+    }
+    assert.fail("unexpected commit loop");
+  }
+  const answer = (model, block) => drive({ type: "model_event", ticket: model.ticket, timestamp: ++timestamp,
+    data: { type: "finished", content: [block] } });
+  const execute = code => call({ name: "execute", arguments: { code } }, 0);
+  await start();
+  const first = await drive({ ...prompt, timestamp: ++timestamp });
+  const second = await answer(first, execute("store('saved','fixture'); return 'stored'"));
+  assert.deepEqual(second.items.at(-1).content, [text("stored")]);
+  const { type, ...tool } = await answer(second, call(read, 0));
+  assert.equal(type, "tool");
+  assert.equal(tool.name, "read");
+  assert.equal(await drive({ type: "compact", keepRecentTokens: 1, timestamp: ++timestamp }), undefined);
+  assert.equal(await drive({ type: "prompt", content: [text("verify")], timestamp: ++timestamp }), undefined);
+  const { output, file, ...result } = await host.tool(original, tool);
+  assert.equal(file, original);
+  const summary = await drive({ type: "tool_result", ticket: tool.ticket, timestamp: ++timestamp,
+    ...result, output: [text(output)] });
+  assert.equal(summary.purpose, "summary");
+  assert.deepEqual(summary.items.map(m => m.role), ["user", "assistant", "tool_result"]);
+  assert.equal(summary.items.at(-1).name, "execute");
+  const before = await answer(summary, text("stored a value"));
+  assert(JSON.parse(state).compaction && JSON.parse(state).codeStore);
+  assert.equal(JSON.parse(codeStore).saved, "fixture");
+  assert.deepEqual(before.items.map(m => m.role), ["user", "assistant", "tool_result", "user"]);
+  assert.deepEqual(before.items[0].content, [text("<summary>\nstored a value\n</summary>")]);
+  assert.equal(before.items[1].content[0].id, before.items[2].callId);
+  assert.deepEqual(before.items[2].content, [text(original)]);
+  assert.deepEqual(before.items[3].content, [text("verify")]);
+  await host.send("");
+  await start();
+  const after = await drive({ type: "restore", timestamp: ++timestamp });
+  assert.deepEqual(after.items, before.items);
+  assert.equal(after.instructions, before.instructions);
+  assert.deepEqual(after.tools, before.tools);
+  assert.equal(after.cutoff, before.cutoff);
+  assert.deepEqual(after.ticket, { ...before.ticket, attempt: before.ticket.attempt + 1 });
+  const final = await answer(after, execute("return load('saved')"));
+  assert.deepEqual(final.items.at(-1).content, [text("fixture")]);
+  await answer(final, text("done"));
+  assert.equal(JSON.parse(state).execution, null);
+  assert.equal(trace.flat().filter(row => row.event?.type === "compaction_end").length, 1);
+  await host.send("");
+  return trace;
+}
+
 async function bounds(host) {
   await host.send(encode({ options: { id, model: "demo/one", codeMode: true } }));
   assert.deepEqual(await host.send(encode({ storage: 9, input: prompt })), { error: 2 });
@@ -443,6 +534,8 @@ try {
   for (const host of hosts.slice(1)) assert.deepEqual(await configuredStream(host), configured);
   const rebound = await offlineBinding(hosts[0]);
   for (const host of hosts.slice(1)) assert.deepEqual(await offlineBinding(host), rebound);
+  const compacted = await compactedTurn(hosts[0]);
+  for (const host of hosts.slice(1)) assert.deepEqual(await compactedTurn(host), compacted);
   const times = [];
   const tasks = [["chat", false, original, original]];
   for (const mode of ["direct", "script"]) {
@@ -458,7 +551,7 @@ try {
   times.sort((a, b) => a - b);
   const mid = Math.floor(times.length / 2);
   const median = times.length % 2 ? times[mid] : (times[mid - 1] + times[mid]) / 2;
-  console.log("PASS", tasks.length + 2, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
+  console.log("PASS", tasks.length + 3, "matching Zig, C and WASI traces. WASI restore median ms", median.toFixed(2));
 } finally {
   await Promise.all(hosts.map(h => h.finish()));
 }

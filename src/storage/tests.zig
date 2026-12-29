@@ -1604,3 +1604,44 @@ test "one hundred steps keep only the last ten and a summary on restart and fork
     _ = try restore(&child_disk, &reopened);
     try expectLastTen(&reopened);
 }
+
+test "a delayed writer cannot publish under another owner's lock on the same inode" {
+    if (@import("builtin").os.tag == .wasi or @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var owner = std.heap.ArenaAllocator.init(t.allocator);
+    defer owner.deinit();
+    const a = owner.allocator();
+    var old = try Disk.open(io, tmp.dir, id);
+    defer old.deinit();
+    var th = try init();
+    defer th.deinit();
+    const model = (try ack(&old, &th, (try prompt(&th, null, "task"))[0].effect.commit))[4].effect.model;
+    const late = try answer(&th, model.ticket, "stale reply");
+    old.lock.unlock(io);
+    var current = try Disk.open(io, tmp.dir, id);
+    defer current.deinit();
+    const request: s.Load = .{ .id = id, .ticket = late.ticket };
+    const before = (try current.load(a, request)).result.snapshot;
+    try t.expectError(error.StaleWriter, old.commit(a, late));
+    try t.expectError(error.StaleWriter, old.load(a, try uncertain(&th, late)));
+    try t.expectEqual(0, (try th.step(.{ .committed = late.receipt() })).len);
+    const after = (try current.load(a, request)).result.snapshot;
+    try t.expectEqualStrings(before.state, after.state);
+    try t.expectEqualStrings(before.segments[0], after.segments[0]);
+    var fresh = try init();
+    defer fresh.deinit();
+    const resumed = try restore(&current, &fresh);
+    const out = try ack(&current, &fresh, resumed[0].effect.commit);
+    const next = out[out.len - 1].effect.model;
+    const end = try ack(&current, &fresh, try answer(&fresh, next.ticket, "accepted reply"));
+    try t.expectEqual(.completed, end[end.len - 1].event.turn_end.status);
+    try t.expectError(error.StaleWriter, old.commit(a, late));
+    const final = (try current.load(a, request)).result.snapshot;
+    try t.expect(std.mem.find(u8, final.segments[0], "stale reply") == null);
+    try t.expectEqual(1, std.mem.count(u8, final.segments[0], "accepted reply"));
+}
+
+test {
+    _ = @import("faults.zig");
+}

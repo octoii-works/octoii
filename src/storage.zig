@@ -57,6 +57,8 @@ pub const Control = struct {
     overflow: bool = false,
     low_returns: u8 = 0,
     pause_until: u64 = 0,
+
+    pub const low_return_limit = 3;
 };
 pub const Reason = enum { standalone, manual, automatic, overflow };
 pub const SummaryJob = struct {

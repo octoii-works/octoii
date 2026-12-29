@@ -124,7 +124,7 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
     const measured = if (change.request_items != null) null else recentMeasurement(th, change.*);
     const before = if (requested == null) try fit(th, change, system, all, measured, hard) else try estimate(th, system, all, measured);
     if (change.preview_bytes != null) return;
-    if (requested == null and (!budget.?.needsCompaction(before) or th.control.low_returns >= 3 or before < th.control.pause_until)) {
+    if (requested == null and (!budget.?.needsCompaction(before) or th.control.low_returns >= storage.Control.low_return_limit or before < th.control.pause_until)) {
         if (before > hard) return error.ContextOverflow;
         return;
     }

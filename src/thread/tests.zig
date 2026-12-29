@@ -487,7 +487,7 @@ test "chunk candidates remain private and cancellation uses the original call ID
     }
 }
 
-test "a low-return summary suppresses soft triggering while the hard limit remains binding" {
+test "a low-return summary suppresses soft triggering until sufficient growth" {
     var th = try init(t.allocator);
     defer th.deinit();
     th.limits.context_window = 1000;
@@ -503,12 +503,6 @@ test "a low-return summary suppresses soft triggering while the hard limit remai
     _ = try prompt(&th, null, "guidance");
     const out = try send(&th, ticket, .{ .finished = .{ .content = &.{.{ .text = .{ .text = "answer" } }}, .usage = .{ .total = 780, .output = 20 } } });
     try t.expectEqual(.conversation, out[out.len - 1].effect.model.purpose);
-    const follow = out[out.len - 1].effect.model.ticket;
-    _ = try prompt(&th, null, "more");
-    th.control.low_returns = 3;
-    const stop = try send(&th, follow, .{ .finished = .{ .content = &.{.{ .text = .{ .text = "stop" } }}, .usage = .{ .total = 1000, .output = 40 } } });
-    try t.expectEqual(.failed, stop[stop.len - 1].event.turn_end.status);
-    try t.expectEqual(1, stop[stop.len - 1].event.turn_end.unprocessed.len);
 }
 
 test "model selection during backoff preserves the frozen retry and attributes both replies" {
@@ -698,4 +692,91 @@ test "streamed tool arguments stay private until a matching terminal response" {
         }
         try t.expectEqual(0, (try send(&th, ticket, .{ .finished = .{} })).len);
     }
+}
+
+test "default retention counts complete steps and yields to the required suffix at 32k" {
+    const ctx = @import("../context.zig");
+    const wire = @import("../message/wire.zig");
+    const msg = @import("../message.zig");
+    for ([_]bool{ false, true }) |pressure| {
+        var th = try Thread.init(t.allocator, .{
+            .id = .init(7, 1),
+            .model = .{ .provider = "example", .id = "test" },
+            .context_window = 32000,
+        });
+        defer th.deinit();
+        const budget = th.limits.budget(null).?;
+        try t.expectEqual(20000, th.limits.keep_recent_tokens);
+        try t.expect(!budget.needsCompaction(24000));
+        try t.expect(budget.needsCompaction(24001));
+        const empty: msg.Message = .{ .assistant = .{ .model = th.model, .stop_reason = .stop, .content = &.{.{ .text = .{ .text = "" } }} } };
+        const overhead = try wire.encodedSize(empty);
+        // Account for the wire envelope and round each message separately.
+        for ([_]usize{ 5000, 12000, 8000 }, [_][]const u8{ "oldest", "middle", "recent" }) |target, name| {
+            const req = (try prompt(&th, null, name))[4].effect.model;
+            const user = try ctx.tokens(req.items[req.items.len - 1]);
+            const body = try t.allocator.alloc(u8, @intCast((target - user) * 4 - overhead));
+            defer t.allocator.free(body);
+            @memset(body, 'x');
+            _ = try send(&th, req.ticket, .{ .finished = .{ .content = &.{.{ .text = .{ .text = body } }} } });
+            try t.expectEqual(target, user + try ctx.tokens(th.context.items[th.context.items.len - 1]));
+        }
+        try t.expectEqual(2, try ctx.cut(th.context.items, false, th.limits.keep_recent_tokens));
+        const required = try t.allocator.alloc(u8, if (pressure) 48000 else 16);
+        defer t.allocator.free(required);
+        @memset(required, 'q');
+        const launch = try prompt(&th, null, required);
+        const summary = launch[launch.len - 1].effect.model;
+        try t.expectEqual(.summary, summary.purpose);
+        try t.expectEqual(@as(usize, if (pressure) 4 else 2), summary.items.len);
+        try t.expectEqualStrings("oldest", summary.items[0].user.content[0].text.text);
+        if (pressure) try t.expectEqualStrings("middle", summary.items[2].user.content[0].text.text);
+        const resumed = try answer(&th, summary.ticket, "recap");
+        const next = resumed[resumed.len - 1].effect.model;
+        try t.expectEqual(.conversation, next.purpose);
+        try t.expectEqual(@as(usize, if (pressure) 4 else 6), next.items.len);
+        if (!pressure) try t.expectEqualStrings("middle", next.items[1].user.content[0].text.text);
+        try t.expectEqualStrings("recent", next.items[next.items.len - 3].user.content[0].text.text);
+        try t.expectEqualStrings(required, next.items[next.items.len - 1].user.content[0].text.text);
+    }
+}
+
+test "three low-return summaries stop automatic compaction but never waive the hard limit" {
+    var th = try Thread.init(t.allocator, .{
+        .id = .init(8, 1),
+        .model = .{ .provider = "example", .id = "test" },
+        .context_window = 3200,
+        .keep_recent_tokens = 0,
+    });
+    defer th.deinit();
+    var ticket = (try prompt(&th, null, "start"))[4].effect.model.ticket;
+    for (0..4) |i| {
+        _ = try prompt(&th, null, "more");
+        const batch = try send(&th, ticket, .{ .finished = .{
+            .content = &.{.{ .text = .{ .text = "reply" } }},
+            .usage = .{ .total = 2550, .output = 5 },
+        } });
+        const req = batch[batch.len - 1].effect.model;
+        if (i == 3) {
+            try t.expectEqual(.conversation, req.purpose);
+            for (batch) |item| if (item == .event) try t.expect(item.event != .compaction_start);
+            ticket = req.ticket;
+            break;
+        }
+        try t.expectEqual(.summary, req.purpose);
+        const body: [1650]u8 = @splat('s');
+        const next = try answer(&th, req.ticket, body[0 .. (i + 1) * 550]);
+        try t.expectEqual(i + 1, th.control.low_returns);
+        try t.expect(th.control.pause_until < 2550);
+        ticket = next[next.len - 1].effect.model.ticket;
+    }
+    _ = try prompt(&th, null, "last");
+    const stop = try send(&th, ticket, .{ .finished = .{
+        .content = &.{.{ .text = .{ .text = "stop" } }},
+        .usage = .{ .total = 3500, .output = 5 },
+    } });
+    for (stop) |item| try t.expect(item == .event);
+    try t.expectEqual(.failed, stop[stop.len - 1].event.turn_end.status);
+    try t.expectEqual(1, stop[stop.len - 1].event.turn_end.unprocessed.len);
+    try t.expectEqual(.idle, th.status());
 }

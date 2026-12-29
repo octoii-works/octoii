@@ -31,6 +31,10 @@ pub const Import = struct {
     shell_id: [16]u8 = @splat(0),
     size: ?u64 = null,
 
+    pub fn image(blob: Text) !Import {
+        return .{ .kind = .image, .digest = try hex(32, blob) };
+    }
+
     /// Publish the destination only after success. Discard it on any error.
     pub fn copyTo(self: Import, source: anytype, writer: *std.Io.Writer) !void {
         const limit: u64 = if (self.kind == .shell) 64 * 1024 * 1024 else 16 * 1024 * 1024;
@@ -145,15 +149,19 @@ fn relocate(a: A, list: *Imports, details: *Json, ref: Managed, source: ?Text, t
     return path;
 }
 
+pub fn collectImages(a: A, list: *Imports, content: []const msg.Content) !void {
+    for (content) |part| if (part == .image) {
+        try list.put(a, try Import.image(part.image.blob), {});
+    };
+}
+
 pub fn inherit(a: A, list: *Imports, m: *msg.Message, source: ?Text, target: ?Text, timestamp: u64) !void {
     const content = switch (m.*) {
         .user => |u| u.content,
         .tool_result => |r| r.content,
         else => return,
     };
-    for (content) |part| if (part == .image) {
-        try list.put(a, .{ .kind = .image, .digest = try hex(32, part.image.blob) }, {});
-    };
+    try collectImages(a, list, content);
     if (m.* != .tool_result) return;
     const r = &m.tool_result;
     for (try nested(r.*)) |*meta| {

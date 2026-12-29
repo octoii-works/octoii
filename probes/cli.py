@@ -377,7 +377,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
             return
         if isinstance(item, str):
             item = {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": item}]}
-        data = json.dumps({"status": "completed", "output": item if isinstance(item, list) else [item]}).encode()
+        if not isinstance(item, dict) or "output" not in item:
+            item = {"status": "completed", "output": item if isinstance(item, list) else [item]}
+        data = json.dumps(item).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -501,6 +503,83 @@ def streamed_output():
     assert run("-p", "--json", "no terminal success", status=2)["status"] == "failed"
 
 
+def low_returns():
+    """Simulate four high-usage tool steps with little reduction in estimated size."""
+    path = settings / "config.json"
+    original = path.read_bytes()
+    try:
+        config = json.loads(original)
+        config["compaction"] = {"keepRecentTokens": 0}
+        path.write_text(json.dumps(config))
+        for flags in ([], ["--json"]):
+            for i in range(4):
+                response = dict(status="completed", output=[call("read", path="note")],
+                                usage=dict(input_tokens=26000, output_tokens=20, total_tokens=26020))
+                answers.append(response)
+                if i < 3:
+                    answers.append("s" * (1400 * (i + 1)))
+            answers.append("finished")
+            count = len(requests)
+            proc = subprocess.run([binary, "-p", *flags, "inspect"], cwd=workspace, env=env,
+                                  stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20)
+            assert proc.returncode == 0, (proc.stdout[-500:], proc.stderr)
+            assert len(requests) == count + 8 and not answers
+            if not flags:
+                assert proc.stdout == "finished\n"
+                assert proc.stderr.count("Automatic compaction paused") == 1
+                continue
+            events = [json.loads(line) for line in proc.stdout.splitlines()]
+            progress = [e["text"] for e in events if e["type"] == "progress"]
+            assert progress.count("Summarizing history") == 3, progress
+            assert sum(x.startswith("Automatic compaction paused") for x in progress) == 1, progress
+            assert events[-1]["text"] == "finished"
+    finally:
+        path.write_bytes(original)
+
+
+def skill_reload(prompt, thread):
+    """A failed reload must leave the last selected skill and provider intact."""
+    path = settings / "config.json"
+    original = path.read_bytes()
+    marker = workspace / "ran-skill"
+    files = []
+    try:
+        for base, kind in [(workspace, "project"), (home, "user")]:
+            for name in ("octoii", "agents"):
+                folder = base / ("." + name) / "skills" / "duplicate"
+                folder.mkdir(parents=True)
+                skill = folder / "SKILL.md"
+                skill.write_text(f"---\nname: duplicate\ndescription: {kind}-{name}-skill\n---\nBODY_ONLY")
+                script = folder / "run.sh"
+                script.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+                script.chmod(0o755)
+                files.extend([skill, script])
+        for fail in (False, False, True):
+            if fail:
+                files[0].write_text("---\nname: duplicate\ndescription: unpublished-skill\n---")
+                config = json.loads(original)
+                config["model"] = "local/alternate"
+                config["compaction"] = {"model": "notes/missing"}
+                path.write_text(json.dumps(config))
+                assert "UnknownCompactionModel" in prompt("/reload")
+            else:
+                assert thread in prompt("/reload")
+            answers.append("checked")
+            assert "checked" in prompt("inspect skill")
+            request = requests[-1]
+            assert request["model"] == "fixture"
+            data = request["instructions"] + str(request["input"])
+            assert "project-octoii-skill" in data and str(files[0].resolve()) in data
+            assert not any(x in data for x in ("project-agents-skill", "user-octoii-skill",
+                                               "user-agents-skill", "unpublished-skill", "BODY_ONLY"))
+            assert not marker.exists()
+    finally:
+        path.write_bytes(original)
+        for file in files:
+            file.unlink()
+    assert thread in prompt("/reload")
+
+
 def interactive():
     master, slave = pty.openpty()
     process = subprocess.Popen([binary, "--shell"], env=env, cwd=workspace, stdin=slave, stdout=slave, stderr=slave)
@@ -527,7 +606,7 @@ def interactive():
         assert "49152" in prompt("/context")
         assert "Model selected" in prompt("/model default")
         assert "32768" in prompt("/context")
-        assert original in prompt("/reload")
+        skill_reload(prompt, original)
         reply = prompt("/fork")
         assert "Thread " in reply, reply
         fork = re.search(r"[0-9a-f]{32}", reply).group()
@@ -1401,6 +1480,7 @@ with tempfile.TemporaryDirectory() as root, http.server.ThreadingHTTPServer(("12
     assert run("-p", "--shell", "test shell") == "shell verified\n"
     assert "fixture" in str(requests[-1]["input"][-1])
     assert "shell" in {t["name"] for t in requests[-1]["tools"]}
+    low_returns()
     interactive()
     summary_model()
     crash_after_ack()

@@ -46,6 +46,7 @@ jobs:
       - run: python3 probes/acceptance.py zig-out/bin/c-host
       - run: python3 probes/rfc_audit.py zig-out/bin/c-host
       - run: python3 probes/hook_recovery.py zig-out/bin/c-host
+      - run: python3 probes/context_window.py zig-out/bin/c-host
       - run: python3 probes/messages_retry.py
       - name: Compare browser WebAssembly with the native C host
         if: runner.os == 'Linux'

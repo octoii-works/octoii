@@ -104,6 +104,70 @@ pub fn inspect(dir: Dir, io: Io, name: []const u8, size: ?u64, sink: ?Sink, excl
     return file;
 }
 
+/// A native snapshot owns image and Code Mode transcript blobs. Shell paths
+/// may belong to a remote execution environment and are not local blob names.
+pub fn verifyWindow(dir: Dir, io: Io, a: std.mem.Allocator, state: storage.State, segments: []const []const u8, log: ?[]const u8) !void {
+    var refs: storage.outputs.Imports = .empty;
+    defer refs.deinit(a);
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (segments) |segment| {
+        var lines = std.mem.tokenizeScalar(u8, segment, '\n');
+        while (lines.next()) |line| {
+            // Only the typed fields below authorize a file lookup. Skip decoding
+            // ordinary text twice unless an escaped field name is possible.
+            if (!mayReferenceBlob(line)) continue;
+            defer _ = scratch.reset(.retain_capacity);
+            try collectEntry(a, &refs, try storage.codec.decodeLine(scratch.allocator(), line));
+        }
+    }
+    if (state.preparation) |prep| for (prep.steering) |row| try collectEntry(a, &refs, row);
+    if (state.execution) |ex| {
+        for (ex.steering) |row| try collectEntry(a, &refs, row);
+        if (ex.reads) |reads| for (reads.slots) |slot| switch (slot) {
+            .open => |frame| if (frame.result) |result| try collectResult(a, &refs, result),
+            .done => |result| try collectResult(a, &refs, result),
+        };
+        if (ex.tool) |frame| {
+            if (frame.result) |result| try collectResult(a, &refs, result);
+            if (frame.script) |script| for (script.slots) |slot| {
+                if (slot.frame.result) |result| try collectResult(a, &refs, result);
+            };
+        }
+    }
+    if (log) |bytes| if (mayReferenceBlob(bytes)) {
+        var replay = state;
+        try @import("../codemode/log.zig").restore(scratch.allocator(), &replay, bytes);
+        for (replay.execution.?.tool.?.script.?.deliveries) |delivery| {
+            if (delivery.image) |image| try refs.put(a, try Import.image(image.blob), {});
+        }
+    };
+    try verify(dir, io, refs.keys());
+}
+
+const storage = @import("../storage.zig");
+const msg = @import("../message.zig");
+
+fn mayReferenceBlob(bytes: []const u8) bool {
+    return std.mem.find(u8, bytes, "\"blob\"") != null or std.mem.find(u8, bytes, "\\u") != null;
+}
+
+fn collectEntry(a: std.mem.Allocator, refs: *storage.outputs.Imports, entry: storage.Entry) !void {
+    if (entry.data != .message) return;
+    switch (entry.data.message) {
+        .user => |user| try storage.outputs.collectImages(a, refs, user.content),
+        .tool_result => |result| try collectResult(a, refs, result),
+        else => {},
+    }
+}
+
+fn collectResult(a: std.mem.Allocator, refs: *storage.outputs.Imports, result: msg.ToolResultMessage) !void {
+    try storage.outputs.collectImages(a, refs, result.content);
+    if (std.mem.eql(u8, result.name, "execute")) {
+        if (try storage.outputs.managed(result)) |ref| try refs.put(a, ref.file, {});
+    }
+}
+
 pub fn verify(dir: Dir, io: Io, items: []const Import) !void {
     for (items) |item| {
         const sub = try dir.openDir(io, if (item.kind == .image) "images" else "outputs", .{ .follow_symlinks = false });

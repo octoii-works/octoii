@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 RFC-0002 剩余 14 条显式验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，196 条已验证、63 条部分覆盖。完整验收仍待补证。
+[本轮审计](ACCEPTANCE.md)补齐 RFC-0004 剩余 6 条、RFC-0005 剩余 12 条显式验收场景，以及 RFC-0006 的跨宿主多步恢复。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，215 条已验证、44 条部分覆盖。
 
-下一轮优先验证上下文压缩的混合工具批次、摘要中断和小窗口边界。Provider 断流和重启对照见 [messages_retry.py](../probes/messages_retry.py)。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
+下一轮优先验证 CLI 核实提交失败后的退出行为，以及脚本与并行变更遇到内存分配失败时的回滚。[持久化测试](../src/storage/faults.zig)覆盖写满、同步失败与损坏边界。[上下文探针](../probes/context_window.py)覆盖摘要失败和冷启动，[三端对照](../probes/embed.mjs#L414)验证仅加载后缀的跨步骤恢复。真实十分钟 Shell 测试单独执行 python3 probes/long_shell.py。
 
 ## 新版代码组织
 
@@ -101,16 +101,16 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 |---|---|---|
 | [x] 基础身份与消息 | [0001](rfcs/0001-thread.md)、[0002](rfcs/0002-model.md) | [共享分配器与 UUIDv7](../src/ids.zig)、[四种角色与内容块](../src/message.zig)、[独立调用方](../probes/kernel.zig)。原生 Debug、ReleaseSafe 和 WASI 均通过往返与分配失败测试 |
 | [ ] 身份与持久记录 | [0004](rfcs/0004-storage.md#entry) | 持久化 nextId、可选 RequestId、四类 Entry 的 id、timestamp、type，验证嵌套 Message、显式 turn 归属、跨段去重与分叉引用 |
-| [ ] 追加指导的持久化 | [0001](rfcs/0001-thread.md#追加指导steering)、[0004](rfcs/0004-storage.md#追加指导的持久化) | 受理时提交 execution.steering，注入时原子移入段。验证跨阶段去重、确认丢失、压缩期间追加、失败与取消收尾、恢复和分叉后的消息顺序 |
+| [x] 追加指导的持久化 | [0001](rfcs/0001-thread.md#追加指导steering)、[0004](rfcs/0004-storage.md#追加指导的持久化) | 受理时提交 execution.steering，注入时原子移入段。验证跨阶段去重、确认丢失、压缩期间追加、失败与取消收尾、恢复和分叉后的消息顺序 |
 | [ ] 最小 State 与轮次终态 | [0004](rfcs/0004-storage.md#state) | 验证十字段 State、State.config 显式偏好与版本、独立的提交版本、每轮唯一 turn_end、未处理指导跨段查询与分叉隔离 |
-| [ ] 按大小分段的 History | [0004](rfcs/0004-storage.md#物理分段) | history/ 每行一条 Entry，按 8 MiB 目标整批换段，state.json 为唯一发布点。验证跨段窗口、超大单批、两类日志尾部与确认丢失 |
-| [ ] 摘要与系统基线 | [0004](rfcs/0004-storage.md#窗口定位)、[0002](rfcs/0002-model.md#systemmessage) | State.compaction 定位摘要，from 定位连续后缀。压缩不复制消息，首次对话请求建立完整基线，验证旧差量过滤、跨段重试和分叉位置重建 |
+| [x] 按大小分段的 History | [0004](rfcs/0004-storage.md#物理分段) | history/ 每行一条 Entry，按 8 MiB 目标整批换段，state.json 为唯一发布点。验证跨段窗口、超大单批、两类日志尾部与确认丢失 |
+| [x] 摘要与系统基线 | [0004](rfcs/0004-storage.md#窗口定位)、[0002](rfcs/0002-model.md#systemmessage) | State.compaction 定位摘要，from 定位连续后缀。压缩不复制消息，首次对话请求建立完整基线，验证旧差量过滤、跨段重试和分叉位置重建 |
 | [ ] 工具中断恢复 | [0004](rfcs/0004-storage.md#哪些操作可以继续)、[0003](rfcs/0003-tools.md#重放协议) | 移除通用外部副作用核实流程，保留 Store 提交核实。验证双重 safe、interrupted、第五次连续中断停止、取消收尾和脚本拒绝重放 |
 | [ ] 用最新 Execution 恢复 | [0001](rfcs/0001-thread.md)、[0003](rfcs/0003-tools.md) | model 与 tools 两个分支，逆序结果、重试、取消及嵌套脚本恢复不重复副作用 |
-| [ ] 同步上下文压缩 | [0005](rfcs/0005-context.md#预算与触发)、[0006](rfcs/0006-host.md#配置) | 用 reserveTokens 和 keepRecentTokens 替换百分比与轮数配置。验证单一切点、连续后缀、长轮次起始任务进入摘要、未获回复的输入、小窗口与 SDK 输出预算，不启动后台摘要 |
+| [x] 同步上下文压缩 | [0005](rfcs/0005-context.md#预算与触发)、[0006](rfcs/0006-host.md#配置) | 用 reserveTokens 和 keepRecentTokens 替换百分比与轮数配置。验证单一切点、连续后缀、长轮次起始任务进入摘要、未获回复的输入、小窗口与 SDK 输出预算，不启动后台摘要 |
 | [x] 独立压缩与任务受理 | [0001](rfcs/0001-thread.md#独立压缩期间的输入)、[0004](rfcs/0004-storage.md#独立压缩的恢复)、[0005](rfcs/0005-context.md#压缩调度) | 验证手动请求合并、压缩优先于指导注入、首条输入启动 Turn、独立取消、摘要发布和崩溃后继续用户任务且不重发独立摘要 |
 | [x] Markdown 压缩摘要 | [0005](rfcs/0005-context.md#生成与发布摘要)、[0004](rfcs/0004-storage.md#压缩与分叉) | 用文本替换固定字段解析和逐条来源校验。验证无标题文本、分块失败、增量替换、JSONL 往返及恢复后单次投影 |
-| [ ] 统一上下文投影 | [0005](rfcs/0005-context.md) | Native、Zig、C 和 Wasm 按相同的 cutoff 重建 SystemMessage、配对工具调用与结果，验证请求裁剪不会改写历史或分叉继承的消息 |
+| [x] 统一上下文投影 | [0005](rfcs/0005-context.md) | Native、Zig、C 和 Wasm 按相同的 cutoff 重建 SystemMessage、配对工具调用与结果，验证请求裁剪不会改写历史或分叉继承的消息 |
 | [ ] 统一模型定义与 HTTP 传输 | [0002](rfcs/0002-model.md)、[0006](rfcs/0006-host.md) | 模型由配置或宿主提供，支持逐模型协议覆盖，验证默认 HTTP、外部注册、端点变化和原样重试 |
 | [ ] 统一 Usage 与 Cost | [0002](rfcs/0002-model.md#usage-与-cost)、[0004](rfcs/0004-storage.md) | 验证缓存拆分、推理去重、实报优先、缺价和零费用、usage Entry 与助手消息互斥、重试及手动压缩计量、换段恢复与分叉清零 |
 | [ ] 统一模型重试 | [0002](rfcs/0002-model.md#modelerror-与-retrypolicy)、[0004](rfcs/0004-storage.md) | 验证默认退避和 SDK 覆盖、限流与配额分类、断流、退避重启、取消后迟到唤醒、溢出恢复不重置预算 |
@@ -122,7 +122,7 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 执行环境生命周期 | [0004](rfcs/0004-storage.md#执行环境绑定)、[0006](rfcs/0006-host.md#替换执行环境) | 验证共享实现、独立目录、空闲替换、失败回滚、分叉与恢复。共享文件系统不能代替 Shell 目标验证 |
 | [ ] 目标路径规则 | [0003](rfcs/0003-tools.md#文件系统与目录) | 覆盖 POSIX 和 Windows 跨平台路径、home 展开、符号链接、大小写别名及新建文件协调 |
 | [ ] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
-| [ ] 指令与技能发现 | [0005](rfcs/0005-context.md#发现协议)、[0006](rfcs/0006-host.md#executionenv-驱动) | 通过 discover 和 discovered 验证初始加载、最终路径检查、重启、压缩后重新发现、过期回执和原子重载 |
+| [x] 指令与技能发现 | [0005](rfcs/0005-context.md#发现协议)、[0006](rfcs/0006-host.md#executionenv-驱动) | 通过 discover 和 discovered 验证初始加载、最终路径检查、重启、压缩后重新发现、过期回执和原子重载 |
 | [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
 | [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
 | [ ] Shell 输出捕获 | [0003](rfcs/0003-tools.md#输出捕获) | 验证本地与远端就地落盘、尾部预览、进度阻塞、日志失败、管道排空和同一环境内的路径回读 |

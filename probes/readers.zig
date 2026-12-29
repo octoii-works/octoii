@@ -370,3 +370,121 @@ test "case aliases and an edit on an existing path share one write lock" {
     try t.expectEqualStrings("second", host.memory.files.get("/work/new").?);
     try t.expectEqualStrings("updated", host.memory.files.get("/work/existing").?);
 }
+
+const first_prompt: oct.Input = .{ .prompt = .{ .timestamp = 1, .content = &.{.{ .text = .{ .text = "begin" } }} } };
+
+test "missing home, empty working directory and a host without an execution environment" {
+    var host: Host = .{};
+    defer host.fs.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    for ([_]?oct.ExecutionEnv{ null, host.view("/") }) |env| {
+        var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
+        defer th.deinit();
+        var out = try th.step(first_prompt);
+        if (env) |e| {
+            const query = out[0].effect.discover;
+            try t.expect(query.query == .initial);
+            const reply = try oct.discover(e, t.io, arena.allocator(), query, 2);
+            const found = reply.result.found;
+            try t.expectEqual(0, found.diagnostics.len);
+            try t.expectEqual(0, found.skills.len);
+            try t.expectEqual(1, found.instructions.len);
+            try t.expectEqualStrings("/AGENTS.md", found.instructions[0].path);
+            try t.expectEqual(null, found.instructions[0].content);
+            out = try th.step(.{ .discovered = reply });
+        }
+        for (out) |row| if (row == .effect) try t.expect(row.effect == .model);
+        try t.expectEqual(.conversation, out[out.len - 1].effect.model.purpose);
+    }
+}
+
+test "cancelling replacement skill discovery keeps the previously installed index" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var host: Host = .{};
+    defer host.fs.deinit();
+    const path = "/root/.octoii/skills/demo/SKILL.md";
+    try host.write(path, "---\nname: demo\ndescription: Original skill\n---\n");
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: oct.ExecutionEnv = .{ .fs = host.fs.interface("shared"), .cwd = "/root" };
+    var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
+    defer th.deinit();
+    const initial = (try th.step(first_prompt))[0].effect.discover;
+    const ready = try th.step(.{ .discovered = try oct.discover(env, t.io, a, initial, 2) });
+    const model = ready[ready.len - 1].effect.model;
+    try t.expect(std.mem.find(u8, model.instructions, "Original skill") != null);
+    _ = try th.step(.{ .model_event = .{ .ticket = model.ticket, .timestamp = 3, .data = .{ .finished = .{
+        .content = &.{.{ .text = .{ .text = "done" } }},
+    } } } });
+    try host.write(path, "---\nname: demo\ndescription: Replacement skill\n---\n");
+    host.dir.release.set(t.io);
+    const next = host.view("/root");
+    const query = (try th.replaceEnv(next))[0].effect.discover;
+    var worker = try t.io.concurrent(oct.discover, .{ next, t.io, a, query, 4 });
+    defer _ = worker.cancel(t.io) catch {};
+    try host.file.blocked.waitTimeout(t.io, timeout);
+    try t.expectError(error.Canceled, worker.cancel(t.io));
+    th.cancelEnvChange(query.ticket);
+    try host.file.check(2);
+    try host.dir.check(2);
+    const out = try th.step(.{ .prompt = .{ .timestamp = 5, .content = &.{.{ .text = .{ .text = "again" } }} } });
+    const continued = out[out.len - 1].effect.model;
+    try t.expect(std.mem.find(u8, continued.instructions, "Original skill") != null);
+    try t.expect(std.mem.find(u8, continued.instructions, "Replacement skill") == null);
+}
+
+test "search hits do not discover scopes and paths only refresh content versions" {
+    var host: Host = .{};
+    defer host.fs.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const env: oct.ExecutionEnv = .{ .fs = host.fs.interface("shared"), .cwd = "/root" };
+    try host.write("/root/.octoii/skills/demo/SKILL.md", "---\nname: demo\ndescription: Known skill\n---\n");
+    for (0..96) |i| {
+        try host.write(try std.fmt.allocPrint(a, "/root/d{d}/data.txt", .{i}), "needle");
+        try host.write(try std.fmt.allocPrint(a, "/root/d{d}/AGENTS.md", .{i}), "Rule A");
+    }
+    var th = try oct.Thread.init(t.allocator, .{ .id = .init(1, 1), .model = try oct.ModelRef.parse("demo/one"), .env = env });
+    defer th.deinit();
+    const initial = (try th.step(first_prompt))[0].effect.discover;
+    const ready = try th.step(.{ .discovered = try oct.discover(env, t.io, a, initial, 2) });
+    var req = ready[ready.len - 1].effect.model;
+    for ([_]Text{ "grep", "glob" }, 0..) |name, i| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .pattern = if (i == 0) "needle" else "**/*.txt", .limit = 100 }, .{});
+        const part: oct.AssistantContent = .{ .tool_call = .{
+            .id = try oct.CallId.parse("101"),
+            .name = name,
+            .arguments = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}),
+        } };
+        const run = try th.step(.{ .model_event = .{ .ticket = req.ticket, .timestamp = 3 + i * 2, .data = .{ .finished = .{ .content = &.{part} } } } });
+        const result = try oct.executeTool(env, t.io, a, run[run.len - 1].effect.tool, 4 + i * 2);
+        try t.expectEqual(.completed, result.status);
+        try t.expectEqual(96, result.structured_output.?.object.get(if (i == 0) "matches" else "paths").?.array.items.len);
+        const next = try th.step(.{ .tool_result = result });
+        for (next) |row| if (row == .effect) try t.expect(row.effect != .discover);
+        req = next[next.len - 1].effect.model;
+        try t.expect(std.mem.find(u8, req.instructions, "Rule A") == null);
+        try t.expect(std.mem.find(u8, req.instructions, "Known skill") != null);
+    }
+    host.file.release.set(t.io);
+    host.dir.release.set(t.io);
+    var versions: [2][32]u8 = undefined;
+    for ([_]Text{ "Rule A", "Rule B" }, &versions) |body, *version| {
+        try host.write("/root/d0/AGENTS.md", body);
+        const response = try oct.discover(host.view("/root"), t.io, a, .{
+            .binding = "shared",
+            .ticket = .{ .id = @fromBackingInt(2) },
+            .query = .{ .paths = &.{"d0/data.txt"} },
+        }, 8);
+        const found = response.result.found;
+        try t.expectEqual(0, found.skills.len);
+        try t.expectEqual(0, host.dir.opened);
+        const rule = found.instructions[found.instructions.len - 1];
+        try t.expectEqualStrings(body, rule.content.?);
+        version.* = rule.version().?;
+    }
+    try t.expect(!std.mem.eql(u8, &versions[0], &versions[1]));
+}

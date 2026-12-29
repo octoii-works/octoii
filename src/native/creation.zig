@@ -70,7 +70,7 @@ fn allowed(folder: Folder, leaf: Text) bool {
     return leaf.len == 36 and eq(u8, leaf[32..], ".tmp") and isHex(leaf[0..32], 32);
 }
 
-fn regular(io: Io, dir: Dir, leaf: Text, file: Io.File) !void {
+pub fn regular(io: Io, dir: Dir, leaf: Text, file: Io.File) !void {
     const held = try file.stat(io);
     const named = try dir.statFile(io, leaf, .{ .follow_symlinks = false });
     if (held.kind != .file or held.nlink != 1 or named.kind != .file or named.nlink != 1 or named.inode != held.inode) return error.UnsafeEntry;

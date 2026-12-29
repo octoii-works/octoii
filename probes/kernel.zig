@@ -3022,3 +3022,244 @@ test "Messages closed tool blocks never reach hooks until a successful message_s
         try t.expectEqual(0, (try th.step(terminal)).len);
     }
 }
+
+test "a single script survives interruptions before and after publication without repeating its child" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = octoii.ThreadOptions{ .id = .init(80, 21), .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .external_tools = &.{api} };
+    var path: []const u8 = undefined;
+    var saved: []const u8 = undefined;
+    for (0..3) |phase| {
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        defer disk.deinit();
+        const store = octoii.Store.init(&disk);
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        var out: []const octoii.Output = undefined;
+        if (phase == 0) {
+            const req = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+            const start = try sendCalls(&th, req.ticket, &.{try scriptBlock(a,
+                \\const value = await tools["my-api"]["issue.get"]({});
+                \\store("value", value); return value;
+            )});
+            const log = start[0].effect.commit.execution_log.?;
+            path = try std.fmt.allocPrint(a, "executions/{d}.jsonl", .{@backingInt(log.parent)});
+            const run = try flushScript(&th, store, a, start);
+            out = try th.step(childReply(run[run.len - 1].effect.tool.ticket, 73));
+        } else {
+            try t.expectEqualStrings(saved, try disk.dir.readFileAlloc(t.io, path, a, .limited(65536)));
+            out = try recover(&th, store, a);
+        }
+        if (phase == 2) {
+            try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, path, .{}));
+            try t.expectError(error.FileNotFound, disk.dir.statFile(t.io, "retire.json", .{}));
+            const ready = try flushScript(&th, store, a, out);
+            const model = ready[ready.len - 1].effect.model;
+            try t.expectEqual(3, model.items.len);
+            try t.expectEqualStrings("73", model.items[2].tool_result.content[0].text.text);
+            try t.expectEqualStrings("{\"value\":73}", th.code_store);
+            const history = try disk.history.readFileAlloc(t.io, "000001.jsonl", a, .limited(65536));
+            try t.expectEqual(1, std.mem.count(u8, history, "\"role\":\"tool_result\""));
+            continue;
+        }
+        for (0..8) |_| {
+            for (out) |row| if (row == .effect) try t.expect(row.effect == .commit);
+            const c = out[out.len - 1].effect.commit;
+            if (c.code_store != null) {
+                saved = try disk.dir.readFileAlloc(t.io, path, a, .limited(65536));
+                try t.expect(std.mem.find(u8, saved, "\"delivery\"") != null);
+                disk.interrupt = if (phase == 0) .after_history else .after_rename;
+                try t.expectError(error.OutcomeUnknown, disk.commit(a, c));
+                try t.expectEqualStrings(saved, try disk.dir.readFileAlloc(t.io, path, a, .limited(65536)));
+                break;
+            }
+            out = try th.step(.{ .committed = try store.commit(a, c) });
+        } else return error.MissingScriptCommit;
+    }
+}
+
+test "an idle fork discovers its own read-only project while the parent refreshes independently" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var worker_arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer worker_arena.deinit();
+    const a = arena.allocator();
+    var left = octoii.MemoryFS{ .gpa = t.allocator };
+    defer left.deinit();
+    var right = octoii.MemoryFS{ .gpa = t.allocator };
+    defer right.deinit();
+    const project: octoii.ExecutionEnv = .{ .fs = left.interface("left"), .cwd = "/original" };
+    var other: octoii.ExecutionEnv = .{ .fs = right.interface("right"), .cwd = "/fork" };
+    try project.fs.write.?(project.fs.context, t.io, "/original/AGENTS.md", "Original rules");
+    try project.fs.write.?(project.fs.context, t.io, "/original/local", "not shared");
+    try other.fs.write.?(other.fs.context, t.io, "/fork/AGENTS.md", "Independent rules");
+    other.fs.write = null;
+    var parent = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 1), .model = try octoii.ModelRef.parse("demo/one"), .env = project, .durable = true });
+    defer parent.deinit();
+    var child = try octoii.Thread.init(t.allocator, .{ .id = .init(81, 2), .model = parent.model, .env = other, .durable = true });
+    defer child.deinit();
+    var source = try octoii.DiskStore.open(t.io, tmp.dir, parent.id);
+    defer source.deinit();
+    var dest = try octoii.DiskStore.open(t.io, tmp.dir, child.id);
+    defer dest.deinit();
+    const lhs = octoii.Store.init(&source);
+    const rhs = octoii.Store.init(&dest);
+    const start = try publish(&parent, lhs, a, try driveDiscovery(&parent, try parent.step(start_input)));
+    const req = start[start.len - 1].effect.model;
+    const binding = try a.dupe(u8, parent.catalog.binding.?);
+    _ = try publish(&parent, lhs, a, try sendCalls(&parent, req.ticket, &.{.{ .text = .{ .text = "shared answer" } }}));
+    _ = try publish(&child, rhs, a, try child.forkFrom(&parent, 8));
+    const parent_query = (try parent.replaceEnv(project))[0].effect.discover;
+    const child_query = (try child.step(start_input))[0].effect.discover;
+    var worker = try t.io.concurrent(octoii.discover, .{ other, t.io, worker_arena.allocator(), child_query, 9 });
+    defer _ = worker.cancel(t.io) catch {};
+    const parent_reply = try octoii.discover(project, t.io, a, parent_query, 10);
+    const child_reply = try worker.await(t.io);
+    const c = try publish(&child, rhs, a, try child.step(.{ .discovered = child_reply }));
+    _ = try parent.step(.{ .discovered = parent_reply });
+    const p = try publish(&parent, lhs, a, try parent.step(start_input));
+    for ([_]octoii.ModelRequest{ p[p.len - 1].effect.model, c[c.len - 1].effect.model }, 0..) |model, i| {
+        try t.expectEqualStrings("shared answer", model.items[1].assistant.content[0].text.text);
+        try t.expectEqual(i == 0, std.mem.find(u8, model.instructions, "Original rules") != null);
+        try t.expectEqual(i == 1, std.mem.find(u8, model.instructions, "Independent rules") != null);
+        var writable = false;
+        for (model.tools) |def| if (std.mem.eql(u8, def.name, "write")) {
+            writable = true;
+        };
+        try t.expectEqual(i == 0, writable);
+    }
+    try t.expectEqualStrings(binding, parent.catalog.binding.?);
+    try t.expect(!std.mem.eql(u8, binding, child.catalog.binding.?));
+    try t.expectEqual(1, right.files.count());
+    try t.expectEqualStrings("not shared", left.files.get("/original/local").?);
+}
+
+test "duplicate script transcripts and images are stored once and required on restore" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const id = octoii.ThreadId.init(85, 3);
+    var opts = octoii.ThreadOptions{ .id = id, .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .code_mode = true };
+    var names: [2][]const u8 = undefined;
+    {
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+        defer disk.deinit();
+        opts.output_directory = try disk.outputDirectory(a);
+        const store = octoii.Store.init(&disk);
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        var model = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const block = try scriptBlock(a, "image('data:image/png;base64," ++ tiny_png ++ "'); text('begin'+'x'.repeat(80000)+'end')");
+        for (0..2) |i| {
+            const batch = try flushScript(&th, store, a, try sendCalls(&th, model.ticket, &.{block}));
+            model = batch[batch.len - 1].effect.model;
+            const result = model.items[model.items.len - 1].tool_result;
+            try t.expectEqual(.completed, result.status);
+            const keys = [_][]const u8{ result.content[0].image.blob, result.details.?.object.get("blob").?.string };
+            for (keys, &names) |key, *name| {
+                if (i == 0) name.* = try a.dupe(u8, key) else try t.expectEqualStrings(name.*, key);
+            }
+        }
+    }
+    var disk = try octoii.DiskStore.open(t.io, tmp.dir, id);
+    defer disk.deinit();
+    const store = octoii.Store.init(&disk);
+    for ([_]octoii.Attachment.Kind{ .image, .output }, names, [_]usize{ 68, 80008 }) |kind, name, size| {
+        const dir = try disk.dir.openDir(t.io, octoii.Attachment.directory(kind), .{ .iterate = true });
+        defer dir.close(t.io);
+        var it = dir.iterate();
+        try t.expectEqualStrings(name, (try it.next(t.io)).?.name);
+        try t.expectEqual(null, try it.next(t.io));
+        const bytes = try disk.readAttachment(a, kind, name);
+        try t.expectEqual(size, bytes.len);
+        try dir.deleteFile(t.io, name);
+        for ([_]anyerror{ error.FileNotFound, error.Corrupt }) |expected| {
+            if (expected == error.Corrupt) {
+                const changed = try a.dupe(u8, bytes);
+                changed[bytes.len / 2] ^= 1;
+                try dir.writeFile(t.io, .{ .sub_path = name, .data = changed });
+            }
+            var invalid = try octoii.Thread.init(t.allocator, opts);
+            defer invalid.deinit();
+            try t.expectError(expected, recover(&invalid, store, a));
+            try t.expectEqual(0, invalid.history().len);
+        }
+        try dir.writeFile(t.io, .{ .sub_path = name, .data = bytes });
+    }
+    var valid = try octoii.Thread.init(t.allocator, opts);
+    defer valid.deinit();
+    const done = try flushScript(&valid, store, a, try recover(&valid, store, a));
+    const items = done[done.len - 1].effect.model.items;
+    try t.expectEqual(5, items.len);
+    for ([_]usize{ 2, 4 }) |i| {
+        const result = items[i].tool_result;
+        try t.expectEqualStrings(names[0], result.content[0].image.blob);
+        try t.expectEqualStrings(names[1], result.details.?.object.get("blob").?.string);
+    }
+}
+
+test "an image held only by a pending script delivery must exist before replay" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const opts = octoii.ThreadOptions{ .id = .init(85, 4), .model = try octoii.ModelRef.parse("demo/one"), .durable = true, .external_tools = &.{api} };
+    const decoder = std.base64.standard.Decoder;
+    var bytes: [try decoder.calcSizeForSlice(tiny_png)]u8 = undefined;
+    try decoder.decode(&bytes, tiny_png);
+    const blob = std.fmt.bytesToHex(octoii.Attachment.init(.image, &bytes).digest, .lower);
+    {
+        var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+        defer disk.deinit();
+        const store = octoii.Store.init(&disk);
+        var th = try octoii.Thread.init(t.allocator, opts);
+        defer th.deinit();
+        const first = (try flushScript(&th, store, a, try th.step(start_input)))[4].effect.model;
+        const block = try scriptBlock(a, "image(await tools['my-api']['issue.get']({}));");
+        const run = try flushScript(&th, store, a, try sendCalls(&th, first.ticket, &.{block}));
+        try disk.saveImage(a, &bytes);
+        const out = try th.step(.{ .tool_result = .{
+            .ticket = run[run.len - 1].effect.tool.ticket,
+            .timestamp = 6,
+            .status = .completed,
+            .output = &.{.{ .image = .{ .mime_type = "image/png", .width = 1, .height = 1, .blob = &blob } }},
+        } });
+        const pending = out[0].effect.commit;
+        try t.expect(std.mem.find(u8, pending.execution_log.?.bytes, &blob) != null);
+        try t.expect(std.mem.find(u8, pending.state, &blob) == null);
+        _ = try disk.commit(a, pending);
+    }
+    var disk = try octoii.DiskStore.open(t.io, tmp.dir, opts.id);
+    defer disk.deinit();
+    const store = octoii.Store.init(&disk);
+    try disk.dir.deleteFile(t.io, "images/" ++ blob);
+    {
+        var blocked = try octoii.Thread.init(t.allocator, opts);
+        defer blocked.deinit();
+        try t.expectError(error.FileNotFound, recover(&blocked, store, a));
+        try t.expectEqual(0, blocked.history().len);
+    }
+    try disk.saveImage(a, &bytes);
+    var fresh = try octoii.Thread.init(t.allocator, opts);
+    defer fresh.deinit();
+    const batch = try flushScript(&fresh, store, a, try recover(&fresh, store, a));
+    const restored = batch[batch.len - 1].effect.model.items[2].tool_result;
+    try t.expectEqual(.completed, restored.status);
+    try t.expectEqualStrings(&blob, restored.content[0].image.blob);
+}

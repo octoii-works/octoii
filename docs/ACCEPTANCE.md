@@ -1,10 +1,10 @@
 # Octoii 全量 RFC 验收审计
 
-2026-12-29 · 基准 [4f6eef3b](https://github.com/octoii-works/octoii/commit/4f6eef3b7a97fef81baa639856eb36f6d3734073) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
+2026-12-29 · 基准 [2449c5b7](https://github.com/octoii-works/octoii/commit/2449c5b79acb56030587b32e3425ca689f8830df) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
 
-**RFC-0002 的 30 条显式场景已逐项验证。** 本轮新增 14 条完整证据。[逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 条，196 条已验证，63 条部分覆盖。完整验收仍待补证。
+**RFC-0004 的 43 条与 RFC-0005 的 31 条显式场景已逐项验证。** 相比基准新增 19 条完整证据，含 RFC-0006 的跨宿主多步恢复。[逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 条，215 条已验证，44 条部分覆盖。
 
-[上一轮报告](https://github.com/octoii-works/octoii/blob/4f6eef3b7a97fef81baa639856eb36f6d3734073/docs/ACCEPTANCE.md)保留钩子、外部调用和取消恢复验证记录。
+[上一轮报告](https://github.com/octoii-works/octoii/blob/2449c5b79acb56030587b32e3425ca689f8830df/docs/ACCEPTANCE.md)保留模型与 Provider 的验证记录。
 
 ## 验收口径
 
@@ -16,52 +16,67 @@
 | [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 18 | 1 | 0 | 0 | 19 |
 | [0002](ACCEPTANCE-MATRIX.md#rfc-0002) | 30 | 0 | 0 | 0 | 30 |
 | [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 59 | 25 | 0 | 0 | 84 |
-| [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 37 | 6 | 0 | 0 | 43 |
-| [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 19 | 12 | 0 | 0 | 31 |
-| [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 20 | 18 | 0 | 0 | 38 |
-| 全部 | 196 | 63 | 0 | 0 | 259 |
+| [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 43 | 0 | 0 | 0 | 43 |
+| [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 31 | 0 | 0 | 0 | 31 |
+| [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 21 | 17 | 0 | 0 | 38 |
+| 全部 | 215 | 44 | 0 | 0 | 259 |
 
 ## 本轮复验
 
-1. **来源隔离。** [A→B→A](../probes/rfc_audit.py#L323)使用固定的外部 Provider 签名和不透明字段。此前首次组装消息时会丢失这些字段。现在按来源、提供方和模型三者匹配，保留原始历史，在预算计算前排除其他目标无权使用的数据。小窗口同时测试私有字段过滤与超长工具文本裁剪。普通事件和摘要均排除专属字段。持久化宿主能接触原始历史，仍需妥善保管。
-2. **流和工具配对。** [分片对照](../src/model/tests.zig#L372)覆盖 UTF-8 跨字节和跨事件边界。[内存 Provider 与三种协议](../probes/kernel.zig#L2850)覆盖缺失及重复调用 ID、逆序返回和新指导，核对内部身份及后续请求体。[Messages 终态](../probes/kernel.zig#L2938)在完整成功前不放行任何钩子或工具。
-3. **重试与计量。** [本地 HTTP 服务](../probes/messages_retry.py)在工具块结束后分别断流、报错、截断或完成。只有最后一种情况执行了一次 Shell。断流后在退避期终止 CLI，更换端点时恢复被拒绝。恢复原端点并切换默认模型后，重试与初始 HTTP 请求体逐字节一致，max_tokens 保持 2048，新一轮使用 4096。核对两次尝试的输入、输出、缓存读写合计。另用 [10、20、20 累计值](../src/model/tests.zig#L397)验证单次计量。
-4. **模型能力。** [SDK](../probes/kernel.zig#L2830)将模型容量与单次上限分开，在初始化和切换时验证。已声明推理能力的 Responses、Completions 可显式关闭推理。Messages 当前不支持显式推理等级，传入任何等级会报错。[同一提供方下的模型](../src/model/tests.zig#L458)分别验证窗口、输出容量及图片输入。`octoii --list-providers` 可在没有配置时离线列出连接预设。
+1. **压缩边界。** [固定预算样本](../src/thread/tests.zig#L697)在 32000 窗口下逐项核对 5000、12000、8000 Token 的完整步骤。尾部输入增加时让出较早的完整步骤，保留全部必要原文。[低收益测试](../probes/context_window.py#L169)每次发布后重启。三次低收益后，本轮暂停自动尝试，硬上限继续生效，新一轮清零。[命令行](../probes/cli.py#L506)在普通模式向 stderr 提示一次，JSON 模式输出一条对应的 progress。
+2. **配对与恢复。** [混合批次](../probes/context_window.py#L20)连续执行两批并行读取和一批脚本内并行读取。结果逆序完成，压缩后仍保留完整的脚本调用和结果。[三端对照](../probes/embed.mjs#L414)在提交摘要并发出下一次请求后销毁实例，从 State.compaction 取得 from，只加载后缀和脚本存储。恢复前后的指令、工具目录、消息及 cutoff 一致，下一步脚本能读回原值。
+3. **摘要发布。** [小窗口摘要模型](../probes/context_window.py#L92)分三次处理，前两块完成后分别测试继续、取消和切换模型。七类失败候选不移动指针，重启仍可使用旧摘要和原文。输入溢出最多强制压缩并重发一次，输出截断不启动压缩。
+4. **指令与技能。** [执行环境测试](../probes/readers.zig#L376)覆盖无 home、空目录、等长替换和取消扫描。两种搜索各命中 96 个子目录，没有触发额外发现。[交互式重载](../probes/cli.py#L540)对照四个同名技能源，确认失败后仍使用原模型和已选技能，脚本未运行。
+
+### 持久化与恢复
+
+- **写权交接。** [两个磁盘实例](../src/storage/tests.zig#L1608)复现了同一锁文件被新写者取得后，旧写者仍能在原位置提交的问题。现在重新打开时写入独立的持锁标识，校验文件身份、标识和独占状态。失去写权的实例不能发布或释放未确认动作。
+- **发布边界。** [故障注入](../src/storage/faults.zig#L68)只替换测试实例的 I/O 表。临时文件实际写入一半后报告空间不足，另对历史文件、历史目录、临时状态文件、状态目录的同步和改名逐点注错。状态改名后的目录同步失败按结果未知处理，先核实再允许继续。[UTF-8 矩阵](../src/storage/faults.zig#L132)验证确认边界内外不同的处理方式。
+- **同一执行连续中断。** [脚本恢复](../probes/kernel.zig#L3026)在发布前保留交付日志，发布后回收孤立日志。两次重启只产生一份脚本结果。[父子发现](../probes/kernel.zig#L3086)并行核对两个项目的指令、工具与绑定。
+- **大结果与图片。** [本地快照校验](../src/native/attachments.zig#L109)只访问活跃后缀及待处理执行引用的图片和 Code Mode 全文。按内容引用去重，使用有界缓冲校验文件。缺失、等长替换及仅由[执行日志](../probes/kernel.zig#L3214)持有的图片都有冷启动测试。远端 Shell 路径由原执行环境管理。
 
 ## 正文边界和待补证据
 
-- **Thread 与持久化。** 丢失终态确认、旧回执排队、取消 Shell 后两次重启、配置连续提交已有新增断言。仍需注入真实 CLI 核实失败、磁盘写满及过期写者延迟提交。恢复测试中的模拟进程退出不等同于物理断电。
-- **Provider 与上下文。** 签名隔离使用外部 Provider 的规范化响应。内置 HTTP 适配器没有承诺转发任意厂商字段。仍需覆盖长轮次混合并行和脚本调用、多块压缩途中取消或切换绑定等场景。
+- **Thread 与持久化。** 磁盘写满由本地 I/O 注错模拟，未实际占满磁盘或断电。还需验证真实 CLI 在提交核实失败时的退出行为，以及脚本与并行变更的逐分配点失败回滚。
+- **Provider 与上下文。** 签名隔离使用外部 Provider 的规范化响应。内置 HTTP 适配器没有承诺转发任意厂商字段。精确边界样本按内核估算规则构造，真实供应商计量单独验证。
 - **执行环境。** 已验证原生句柄换名后仍读取原对象，悬空链接、跨链接父目录、UTF-8 分页和不同 cwd 共享文件系统的独立取消。仍缺完整的双向异构宿主测试。真实访问必须保留链接后的父目录语义，不能只检查字符串拼接。
-- **宿主与交互。** 驱动对照使用固定脚本，仍需跨 Zig、C 和 Wasm 核对压缩后多步恢复的事件与窗口。还需补齐断开的 stdout、旧连接迟到目录更新、交互式 URL 导航和跨会话路由。浏览器回放与本地 HTTPS 签发服务没有验证第三方账号登录。
+- **宿主与交互。** 三端驱动对照使用固定脚本。还需补齐断开的 stdout、旧连接迟到目录更新、交互式 URL 导航和跨会话路由。浏览器回放与本地 HTTPS 签发服务没有验证第三方账号登录。
 
 ## 本轮执行记录
 
 | 验证面 | 结果 |
 |---|---|
-| 原生测试 | Debug 和 ReleaseSafe 各 262 项通过，含 184 项内核、68 项消费端及 10 项 CLI 测试 |
-| 本地 HTTP | Messages 的断流、报错、截断和成功四组通过。测试仅使用临时目录和回环服务 |
-| 嵌入与宿主 | WASI 通过 147 项、跳过 50 项。Zig、C、WASI 的 17 条执行轨迹一致。两种 C 宿主的 62 项嵌入验收、22 组 RFC 探针和 16 组恢复测试输出一致。CLI、84 项配置对照和 OAuth 回归通过 |
-| 实际模型 | 通过 OpenRouter 使用 DeepSeek V4.1 Flash 1214，native、responses、snapshot、completions、code、compact 六组通过。Anthropic Messages 使用本地模拟服务 |
-| 范围 | [远端 CI](https://github.com/octoii-works/octoii/actions/runs/52528177122)对应上轮提交，本轮修复在本机复验 |
+| 原生测试 | Debug 和 ReleaseSafe 各 276 项通过，含 191 项内核、75 项消费端及 10 项 CLI 测试。ReleaseSafe 构建通过 |
+| 长线程 | 保留十万条已压缩记录或移走最旧段时，均读取 514 字节、4 条活跃记录。另验证三个非法指针报错且保留状态 |
+| CLI | 本地 Responses 和 Messages 服务、交互式重载、普通输出、JSON 事件、恢复及 MCP 回归通过 |
+| 嵌入与宿主 | WASI 通过 152 项、跳过 59 项。Zig、C、WASI 的 18 条执行轨迹一致。两种 C 宿主的 62 项嵌入验收、22 组 RFC 探针、16 组恢复测试及 5 组上下文测试输出一致 |
+| 实际模型 | OpenRouter 上的 DeepSeek V4.1 Flash 1214 通过 compact 场景，在隔离样本中完成读取、编辑、复查、摘要发布和下一轮无工具回忆 |
+| 范围 | 本轮在本机复验。跨宿主对照使用 WASI，未重跑浏览器及其他操作系统的原生任务 |
 
 ## 复现
 
 在仓库根目录运行。冷启动探针使用本地 stdio MCP 测试服务，无需外部账号。跨平台嵌入对照和其他宿主测试详见 [CI 工作流](../.github/workflows/ci.yml)。
 
 ```sh
-zig fmt --check build.zig src probes/kernel.zig
+zig fmt --check build.zig src probes/kernel.zig probes/readers.zig
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build -Doptimize=ReleaseSafe
 zig build test -Dtarget=wasm32-wasi --summary all
-python3 probes/messages_retry.py
+zig build window-bin
+python3 probes/history_window.py
 python3 probes/cli.py
+python3 probes/messages_retry.py
 zig build embed
+zig build embed -Dtarget=wasm32-wasi
 cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
+node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
 python3 probes/rfc_audit.py zig-out/bin/c-host
 python3 probes/rfc_audit.py zig-out/bin/octoii-c-probe
 python3 probes/acceptance.py zig-out/bin/c-host
+python3 probes/acceptance.py zig-out/bin/octoii-c-probe
 python3 probes/hook_recovery.py zig-out/bin/c-host
 python3 probes/hook_recovery.py zig-out/bin/octoii-c-probe
+python3 probes/context_window.py zig-out/bin/c-host
+python3 probes/context_window.py zig-out/bin/octoii-c-probe
 ```

@@ -136,6 +136,16 @@ pub const Reporter = struct {
         self.turn = turn;
         if (self.json) try self.line("started", null, null, null);
     }
+
+    pub fn notice(self: *Reporter, label: Text) !void {
+        if (self.json) {
+            if (self.turn != null) try self.line("progress", null, null, label);
+        } else {
+            try Io.File.stderr().writeStreamingAll(self.io, label);
+            try Io.File.stderr().writeStreamingAll(self.io, "\n");
+        }
+    }
+
     pub fn event(ctx: *anyopaque, e: oct.Event) !void {
         const self: *Reporter = @ptrCast(@alignCast(ctx));
         if (!self.json and (self.verbose or self.interactive)) switch (e) {
@@ -165,13 +175,8 @@ pub const Reporter = struct {
                     try self.line("progress", null, null, update.delta.text);
             },
             .tool_start => if (self.json and self.turn != null) try self.line("progress", null, null, "Running tool"),
-            .retry_start, .compaction_start => {
-                const label: Text = if (e == .retry_start) "Retrying model" else "Summarizing history";
-                if (self.json and self.turn != null) try self.line("progress", null, null, label) else if (self.verbose or self.interactive) {
-                    try Io.File.stderr().writeStreamingAll(self.io, label);
-                    try Io.File.stderr().writeStreamingAll(self.io, "\n");
-                }
-            },
+            .retry_start, .compaction_start => if (self.json or self.verbose or self.interactive)
+                try self.notice(if (e == .retry_start) "Retrying model" else "Summarizing history"),
             else => {},
         }
     }

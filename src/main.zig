@@ -110,6 +110,14 @@ const Session = struct {
     attempted: bool,
     refresh: oct.CredentialRefresh,
 
+    fn observe(ctx: *anyopaque, e: oct.Event) !void {
+        const self: *Session = @ptrCast(@alignCast(ctx));
+        try cli.Reporter.event(self.app.reporter, e);
+        const control = self.thread.control;
+        if (e == .compaction_end and e.compaction_end == .completed and control.low_returns == @TypeOf(control).low_return_limit)
+            try self.app.reporter.notice("Automatic compaction paused for this turn. The last three summaries saved too little space.");
+    }
+
     fn loadImage(ctx: *anyopaque, hex: Text) !Text {
         const self: *Session = @ptrCast(@alignCast(ctx));
         return self.disk.readAttachment(self.images.allocator(), .image, hex);
@@ -397,7 +405,7 @@ const Session = struct {
         }
         self.refresh = .{ .store = .{ .dir = app.user, .io = io }, .watches = watches.items };
         try self.refresh.start(gpa);
-        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools, .reconnect = reconnectBinding }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = app.reporter, .event = cli.Reporter.event } };
+        self.driver = .{ .controls = if (app.editor) |e| e.controls() else null, .external = .{ .context = self, .call = external, .refresh = refreshTools, .reconnect = reconnectBinding }, .io = io, .gpa = gpa, .store = oct.Store.init(self.disk), .disk = self.disk, .models = .{ .context = self, .resolve = resolve, .select = selectModel }, .observer = .{ .context = self, .event = observe } };
         if (app.editor) |editor| editor.update = null;
         app.reporter.thread = id;
     }
