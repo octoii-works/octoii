@@ -11,11 +11,13 @@ const Trace = struct {
     opened: usize = 0,
     closed: usize = 0,
     calls: usize = 0,
+    fail_at: ?usize = null,
     blocked: Io.Event = .unset,
     release: Io.Event = .unset,
 
     fn progress(self: *Trace, io: Io) !void {
         self.calls += 1;
+        if (self.fail_at == self.calls) return error.InputOutput;
         if (self.calls != 2) return;
         self.blocked.set(io);
         // A remote reader may finish a partial transfer before returning
@@ -487,4 +489,218 @@ test "search hits do not discover scopes and paths only refresh content versions
         version.* = rule.version().?;
     }
     try t.expect(!std.mem.eql(u8, &versions[0], &versions[1]));
+}
+
+test "oversized lines advance once and a final omission has no continuation" {
+    var memory = oct.MemoryFS{ .gpa = t.allocator };
+    defer memory.deinit();
+    const env: oct.ExecutionEnv = .{ .fs = memory.interface("pages"), .cwd = "/root" };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try a.alloc(u8, 64 * 1024);
+    @memset(line, 'x');
+    for ([_]Text{ "", "\n", "\r\n", "\nnext\n" }) |ending| {
+        const bytes = try std.mem.concat(a, u8, &.{ "kept\n", line, ending });
+        try env.fs.write.?(env.fs.context, t.io, "/root/page", bytes);
+        const first = try invoke(a, env, "read", .{ .path = "page" });
+        try t.expectEqual(.completed, first.status);
+        try t.expectEqual(0, first.diagnostics.len);
+        const page = first.structured_output.?.object;
+        try t.expectEqualStrings("kept\n", page.get("text").?.string);
+        try t.expectEqual(2, page.get("nextOffset").?.integer);
+        const second = try invoke(a, env, "read", .{ .path = "page", .offset = 2 });
+        try t.expectEqual(.completed, second.status);
+        try t.expectEqual(1, second.diagnostics.len);
+        const more = std.mem.endsWith(u8, ending, "next\n");
+        const size = line.len + (if (more) @as(usize, 1) else ending.len);
+        try t.expectEqualStrings(try std.fmt.allocPrint(a, "Line 2 omitted ({d} bytes).", .{size}), second.diagnostics[0].message);
+        const omitted = second.structured_output.?.object;
+        try t.expectEqualStrings("", omitted.get("text").?.string);
+        try t.expectEqual(more, omitted.contains("nextOffset"));
+        try t.expectEqual(more, std.mem.find(u8, second.output[0].text.text, "nextOffset") != null);
+        if (more) {
+            try t.expectEqual(3, omitted.get("nextOffset").?.integer);
+            const third = try invoke(a, env, "read", .{ .path = "page", .offset = 3 });
+            try t.expectEqualStrings("next\n", third.output[0].text.text);
+            try t.expect(!third.structured_output.?.object.contains("nextOffset"));
+        }
+    }
+}
+
+test "joined paths account for the inserted separator in the target byte limit" {
+    var memory = oct.MemoryFS{ .gpa = t.allocator };
+    defer memory.deinit();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const leaf: [4096]u8 = @splat('x');
+    for ([_]Text{ "/root", "/root/", "C:\\root", "C:\\root\\", "\\\\host\\share" }) |base| {
+        var fs = memory.interface("target");
+        if (base[0] != '/') fs.path_style = .windows;
+        const env: oct.ExecutionEnv = .{ .fs = fs, .cwd = base };
+        const max = 4096 - base.len - @as(usize, @intFromBool(!std.mem.endsWith(u8, base, "/") and !std.mem.endsWith(u8, base, "\\")));
+        try t.expectEqual(4096, (try env.resolve(a, leaf[0..max])).len);
+        try t.expectError(error.InvalidPath, env.resolve(a, leaf[0 .. max + 1]));
+    }
+}
+
+const Listing = struct {
+    memory: oct.MemoryFS = .{ .gpa = t.allocator },
+    count: usize,
+    trace: Trace = .{},
+
+    fn env(self: *Listing) oct.ExecutionEnv {
+        var fs = self.memory.interface("generated");
+        fs.open_dir = open;
+        return .{ .fs = fs, .cwd = "/" };
+    }
+
+    fn open(ctx: *anyopaque, _: Io, a: A, path: Text) !oct.DirReader {
+        const memory: *oct.MemoryFS = @ptrCast(@alignCast(ctx));
+        const self: *Listing = @fieldParentPtr("memory", memory);
+        if (!std.mem.eql(u8, path, "/")) return error.FileNotFound;
+        const cursor = try a.create(Cursor);
+        cursor.* = .{ .listing = self };
+        self.trace.opened += 1;
+        return .{ .context = cursor, .next_fn = Cursor.next, .close_fn = Cursor.close };
+    }
+
+    const Cursor = struct {
+        listing: *Listing,
+        index: usize = 0,
+        buffer: [32]u8 = undefined,
+
+        fn next(ctx: *anyopaque, io: Io) !?oct.DirEntry {
+            const self: *Cursor = @ptrCast(@alignCast(ctx));
+            try self.listing.trace.progress(io);
+            @memset(&self.buffer, '!');
+            if (self.index == self.listing.count) return null;
+            self.index += 1;
+            const name = try std.fmt.bufPrint(&self.buffer, "item-{d:0>5}", .{self.listing.count - self.index});
+            return .{ .kind = .file, .name = name };
+        }
+
+        fn close(ctx: *anyopaque, _: Io) void {
+            const self: *Cursor = @ptrCast(@alignCast(ctx));
+            @memset(&self.buffer, '?');
+            self.listing.trace.closed += 1;
+        }
+    };
+};
+
+test "empty and large listings paginate in sorted order despite a reused name buffer" {
+    for ([_]usize{ 0, 1025 }) |count| {
+        var listing: Listing = .{ .count = count };
+        defer listing.memory.deinit();
+        listing.trace.release.set(t.io);
+        var offset: usize = 0;
+        var pages: usize = 0;
+        while (true) {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const result = try invoke(arena.allocator(), listing.env(), "glob", .{ .pattern = "*", .limit = 200, .offset = offset });
+            try t.expectEqual(.completed, result.status);
+            pages += 1;
+            try t.expectEqual(pages, listing.trace.opened);
+            try t.expectEqual(pages, listing.trace.closed);
+            try t.expectEqual(pages * (count + 1), listing.trace.calls);
+            const data = result.structured_output.?.object;
+            const paths = data.get("paths").?.array.items;
+            try t.expectEqual(@min(200, count - offset), paths.len);
+            for (paths) |path| {
+                var buf: [32]u8 = undefined;
+                try t.expectEqualStrings(try std.fmt.bufPrint(&buf, "/item-{d:0>5}", .{offset}), path.string);
+                offset += 1;
+            }
+            if (offset == count) {
+                try t.expect(!data.contains("nextOffset"));
+                break;
+            }
+            try t.expectEqual(@as(i64, @intCast(offset)), data.get("nextOffset").?.integer);
+        }
+    }
+}
+
+test "file and directory errors and early limits close each reader exactly once" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]bool{ true, false }) |fail| {
+        var host: Host = .{};
+        defer host.fs.deinit();
+        const body: [18000]u8 = @splat('x');
+        try host.write("/root/data", "first\n" ++ body);
+        host.file.release.set(t.io);
+        var listing: Listing = .{ .count = 16390 };
+        defer listing.memory.deinit();
+        listing.trace.release.set(t.io);
+        if (fail) {
+            host.file.fail_at = 2;
+            listing.trace.fail_at = 2;
+        }
+        const file = try invoke(a, host.view("/root"), "read", .{ .path = "data", .limit = 1 });
+        if (fail) {
+            try t.expectEqual(.failed, file.status);
+            try t.expectEqualStrings("InputOutput", file.diagnostics[0].message);
+        } else {
+            try t.expectEqual(.completed, file.status);
+            try t.expectEqualStrings("first\n", file.structured_output.?.object.get("text").?.string);
+            try t.expectEqual(2, file.structured_output.?.object.get("nextOffset").?.integer);
+        }
+        try host.file.check(if (fail) 2 else 16384);
+        const dir = try invoke(a, listing.env(), "glob", .{ .pattern = "absent" });
+        try t.expectEqual(.failed, dir.status);
+        try t.expectEqualStrings(if (fail) "InputOutput" else "SearchBudgetExceeded", dir.diagnostics[0].message);
+        try t.expect(dir.structured_output == null);
+        try listing.trace.check(if (fail) 2 else 16385);
+    }
+}
+
+fn editAt(env: oct.ExecutionEnv, path: Text, old: Text, new: Text, ready: ?*Io.Event, done: ?*Io.Event) !void {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    if (ready) |event| event.set(t.io);
+    const result = try invoke(arena.allocator(), env, "edit", .{ .path = path, .edits = &.{.{ .old = old, .new = new }} });
+    try t.expectEqual(.completed, result.status);
+    if (done) |event| event.set(t.io);
+}
+
+test "edits through cwd aliases serialize but an independent namespace can finish first" {
+    if (@import("builtin").os.tag == .wasi) return error.SkipZigTest;
+    var shared: Host = .{};
+    defer shared.fs.deinit();
+    var separate: Host = .{};
+    defer separate.fs.deinit();
+    try shared.write("/work/target", "left right");
+    try shared.write("/work/sub/file", "local");
+    try separate.write("/work/target", "left right");
+    const first_env = shared.view("/work");
+    const second_env = shared.view("/work/sub");
+    var other_env = separate.view("/work");
+    other_env.fs.id = "independent";
+    separate.file.release.set(t.io);
+    var first = try t.io.concurrent(editAt, .{ first_env, "target", "left", "first", null, null });
+    defer first.cancel(t.io) catch {};
+    try shared.file.blocked.waitTimeout(t.io, timeout);
+    defer shared.file.release.set(t.io);
+    try t.expect(!first_env.fs.mutex.tryLock());
+    var ready: Io.Event = .unset;
+    var finished: Io.Event = .unset;
+    var alias = try t.io.concurrent(editAt, .{ second_env, "../target", "right", "second", &ready, &finished });
+    defer alias.cancel(t.io) catch {};
+    try ready.waitTimeout(t.io, timeout);
+    var independent_done: Io.Event = .unset;
+    var other = try t.io.concurrent(editAt, .{ other_env, "target", "left", "independent", null, &independent_done });
+    defer other.cancel(t.io) catch {};
+    try independent_done.waitTimeout(t.io, timeout);
+    try other.await(t.io);
+    try t.expect(!finished.isSet());
+    try t.expectEqualStrings("independent right", separate.fs.files.get("/work/target").?);
+    shared.file.release.set(t.io);
+    try first.await(t.io);
+    try alias.await(t.io);
+    try t.expectEqualStrings("first second", shared.fs.files.get("/work/target").?);
+    try t.expectEqual(2, shared.file.opened);
+    try t.expectEqual(2, shared.file.closed);
 }

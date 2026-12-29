@@ -3398,3 +3398,160 @@ test "a rejected additional prompt does not strand the model task already in fli
         try t.expectEqual(1, std.mem.count(u8, host.fixture.segment, "finished original"));
     }
 }
+
+const EditFixture = struct {
+    memory: octoii.MemoryFS = .{ .gpa = std.testing.allocator },
+    writes: usize = 0,
+
+    fn put(self: *@This(), bytes: []const u8) !void {
+        const fs = self.memory.interface("project");
+        try fs.write.?(fs.context, std.testing.io, "/work/file", bytes);
+    }
+
+    fn write(ctx: *anyopaque, io: std.Io, path: []const u8, data: []const u8) !void {
+        const fs: *octoii.MemoryFS = @ptrCast(@alignCast(ctx));
+        const self: *EditFixture = @fieldParentPtr("memory", fs);
+        self.writes += 1;
+        try fs.interface("project").write.?(ctx, io, path, data);
+    }
+
+    fn environment(self: *@This()) octoii.ExecutionEnv {
+        var fs = self.memory.interface("project");
+        fs.write = write;
+        return .{ .fs = fs, .cwd = "/work" };
+    }
+
+    fn expectBytes(self: *EditFixture, count: usize, expected: []const u8) !void {
+        try std.testing.expectEqual(count, self.writes);
+        try std.testing.expectEqualStrings(expected, self.memory.files.get("/work/file").?);
+    }
+};
+
+// Enter through the model and let the kernel perform admission and discovery.
+// Count actual writes independently of model calls and script promises.
+fn editThroughThread(env: octoii.ExecutionEnv, args: []const u8, scripted: bool, expected: ?usize) !void {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var th = try octoii.Thread.init(t.allocator, .{ .id = .init(79, 1), .env = env, .model = try octoii.ModelRef.parse("demo/one"), .code_mode = true });
+    defer th.deinit();
+    const initial = try driveDiscovery(&th, try th.step(start_input));
+    const req = initial[initial.len - 1].effect.model;
+    const block = if (scripted)
+        try scriptBlock(a, try std.mem.concat(a, u8, &.{ "return await tools.edit(", args, ")" }))
+    else
+        try callBlock(a, "edit", args);
+    var out = try driveDiscovery(&th, try sendCalls(&th, req.ticket, &.{block}));
+    const last = out[out.len - 1];
+    if (last == .effect and last.effect == .tool) {
+        const invocation = last.effect.tool;
+        try t.expectEqualStrings("edit", invocation.name);
+        const reply = try octoii.executeTool(env, t.io, a, invocation, 5);
+        if (expected) |count| {
+            try t.expectEqual(.completed, reply.status);
+            try t.expectEqual(@as(i64, @intCast(count)), reply.structured_output.?.integer);
+        } else try t.expectEqual(.failed, reply.status);
+        out = try driveDiscovery(&th, try th.step(.{ .tool_result = reply }));
+    }
+    const next = out[out.len - 1].effect.model;
+    const result = next.items[next.items.len - 1].tool_result;
+    try t.expectEqualStrings(if (scripted) "execute" else "edit", result.name);
+    if (expected) |count| {
+        try t.expectEqual(.completed, result.status);
+        const message = if (scripted) try std.fmt.allocPrint(a, "{d}", .{count}) else try std.fmt.allocPrint(a, "Applied {d} edits.", .{count});
+        try t.expectEqualStrings(message, result.content[0].text.text);
+    } else try t.expectEqual(.failed, result.status);
+}
+
+test "adjacent edits use original coordinates and local line endings in either order" {
+    const first =
+        \\{"old":"alpha\n","new":"A\nA2\n"}
+    ;
+    const second =
+        \\{"old":"beta\n","new":"B\r\nB2\r\n"}
+    ;
+    const prefix = "{\"path\":\"file\",\"edits\":[";
+    for ([_]bool{ false, true }) |scripted| {
+        for ([_][]const u8{ prefix ++ first ++ "," ++ second ++ "]}", prefix ++ second ++ "," ++ first ++ "]}" }) |args| {
+            var fixture: EditFixture = .{};
+            defer fixture.memory.deinit();
+            try fixture.put("\xef\xbb\xbfalpha\r\nbeta\nlast");
+            try editThroughThread(fixture.environment(), args, scripted, 2);
+            try fixture.expectBytes(1, "\xef\xbb\xbfA\r\nA2\r\nB\nB2\nlast");
+        }
+        var fixture: EditFixture = .{};
+        defer fixture.memory.deinit();
+        try fixture.put("top\nleft\nmiddle\r\nright\r\nend");
+        try editThroughThread(fixture.environment(),
+            \\{"path":"file","edits":[{"old":"end","new":"end\nlast"},{"old":"left","new":"l1\nl2"},{"old":"right","new":"r1\nr2"}]}
+        , scripted, 3);
+        try fixture.expectBytes(1, "top\nl1\nl2\nmiddle\r\nr1\r\nr2\r\nend\r\nlast");
+    }
+}
+
+test "edit reports the original failing index and never writes a rejected batch" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const original = "same\r\nsame\n  indented\nunique";
+    var fixture: EditFixture = .{};
+    defer fixture.memory.deinit();
+    try fixture.put(original);
+    const Case = struct { args: []const u8, reason: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .args =
+        \\{"path":"file","edits":[]}
+        },
+        .{ .args =
+        \\{"path":"file","old":"unique","new":"x"}
+        },
+        .{ .args =
+        \\{"path":"file","edits":[{"old":"unique","new":"x"},{"old":"same\n","new":"y"}]}
+        , .reason = "edits[1] matched 2 times" },
+        .{ .args =
+        \\{"path":"file","edits":[{"old":"unique","new":"x"},{"old":"    indented","new":"y"}]}
+        , .reason = "edits[1] not found" },
+        .{ .args =
+        \\{"path":"file","edits":[{"old":"unique","new":"x"},{"old":"unique","new":"y"}]}
+        , .reason = "overlaps" },
+        .{ .args =
+        \\{"path":"file","edits":[{"old":"ique","new":"x"},{"old":"uni","new":"y"}]}
+        , .reason = "edits[1] overlaps edits[0]" },
+        .{ .args =
+        \\{"path":"file","edits":[{"old":"unique","new":"created"},{"old":"created","new":"y"}]}
+        , .reason = "edits[1] not found" },
+    }) |case| {
+        const env = fixture.environment();
+        const result = try tool(arena.allocator(), env, "edit", case.args);
+        try t.expectEqual(.failed, result.status);
+        try t.expect(result.structured_output == null);
+        if (case.reason) |reason| try t.expect(std.mem.find(u8, result.diagnostics[0].message, reason) != null);
+        for ([_]bool{ false, true }) |scripted| try editThroughThread(env, case.args, scripted, null);
+        try fixture.expectBytes(0, original);
+    }
+}
+
+test "grep alone supplies the unique edit target after an unrelated external change" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fixture: EditFixture = .{};
+    defer fixture.memory.deinit();
+    try fixture.put("header\noption=old\nfooter");
+    const env = fixture.environment();
+    const grep = try tool(a, env, "grep",
+        \\{"pattern":"^option="}
+    );
+    const matches = grep.structured_output.?.object.get("matches").?.array.items;
+    try t.expectEqual(1, matches.len);
+    const hit = matches[0].object;
+    try fixture.put("new header\ninserted\noption=old\nfooter");
+    const args = try std.json.Stringify.valueAlloc(a, .{
+        .path = hit.get("path").?.string,
+        .edits = &.{.{ .old = hit.get("text").?.string, .new = "option=new" }},
+    }, .{});
+    try editThroughThread(env, args, false, 1);
+    try fixture.expectBytes(1, "new header\ninserted\noption=new\nfooter");
+}

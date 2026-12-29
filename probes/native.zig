@@ -5,9 +5,16 @@ const api = @import("octoii");
 const Session = api.embedding.Session;
 const Text = []const u8;
 
+// Keep the probe hermetic while exercising the built-in Shell result encoder.
+fn fixtureShell(_: *anyopaque, _: std.Io, _: std.mem.Allocator, cmd: api.Command, options: api.ExecOptions, _: ?api.ShellProgress) !api.ExecResult {
+    if (cmd != .shell or !std.mem.eql(u8, cmd.shell, "printf fixture") or !std.mem.eql(u8, options.cwd, "/project")) return error.UnexpectedCommand;
+    return .{ .termination = .exited, .exit_code = 0, .output = "fixture", .duration_ms = 1, .total_bytes = 7, .total_lines = 1 };
+}
+
 fn tool(io: std.Io, a: std.mem.Allocator, s: *Session, line: Text) !Text {
     const data = try std.json.parseFromSliceLeaky(struct { file: Text, call: api.Invocation }, a, line, .{});
-    const e = s.thread.env.?;
+    var e = s.thread.env.?;
+    if (e.shell) |*shell| shell.exec_fn = fixtureShell;
     const path = "/project/config";
     try e.fs.write.?(e.fs.context, io, path, data.file);
     const result = try api.executeTool(e, io, a, data.call, 0);

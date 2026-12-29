@@ -1,6 +1,6 @@
 # 七份 RFC 逐项验收矩阵
 
-在 [ab72662c](https://github.com/octoii-works/octoii/commit/ab72662c1f781111dfb90c58c18bdb5d3438e3a5) 基础上复验提交核实、内存分配失败和追加输入拒绝。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
+在 [a4d48bf7](https://github.com/octoii-works/octoii/commit/a4d48bf7562ff1c6665a2007bf516ecba91f0473) 基础上复验文件工具及内置工具两种入口的一致性。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
 
 ## RFC-0000
 
@@ -85,26 +85,26 @@
 | 原文 | 场景 | 结论 | 证据 | 判定依据或待补条件 |
 |---|---|---|---|---|
 | [L664](rfcs/0003-tools.md#L664) | 只读 FileSystem，无 Shell | 已验证 | [hook_recovery.py L468](../probes/hook_recovery.py#L468) · [kernel.zig L502](../probes/kernel.zig#L502) | 只读虚拟环境既可发现指令又可读取文件。模型和脚本枚举均有 read、grep、glob，无 write、edit、shell |
-| [L665](rfcs/0003-tools.md#L665) | 文件打开后改名，在原路径创建另一个文件 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) | 原句柄仍读到旧字节，新句柄读到替换内容 |
-| [L666](rfcs/0003-tools.md#L666) | 底层多次短读、跨块 UTF-8、末尾与越界偏移 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) · [kernel.zig L471](../probes/kernel.zig#L471) | 短读、UTF-8 跨块、越过末尾和偏移加法溢出都有断言 |
-| [L667](rfcs/0003-tools.md#L667) | 空目录、大目录、重复使用名称缓冲区 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [readers.zig L190](../probes/readers.zig#L190) | 实测了目录内容及释放，缺空目录、大目录、复用名称缓冲区的联合断言 |
-| [L668](rfcs/0003-tools.md#L668) | 符号链接指向文件、目录或缺失目标 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) | 文件、目录和悬空链接均报告 symlink，打开跟随目标，悬空时 FileNotFound |
-| [L669](rfcs/0003-tools.md#L669) | 文件与目录读取中取消、发生错误或提前达到预算 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [readers.zig L161](../probes/readers.zig#L161) · [kernel.zig L471](../probes/kernel.zig#L471) | 普通完成、延迟取消及末尾取消均只关闭一次，缺普通错误和预算提前退出时的关闭计数 |
-| [L670](rfcs/0003-tools.md#L670) | POSIX 宿主操作 Windows 目标，Windows 宿主操作 POSIX 目标 | 部分 | [kernel.zig L2110](../probes/kernel.zig#L2110) | macOS 和 WASI 使用 Windows 目标路径，缺真实 Windows 驱动 POSIX 文件系统 |
-| [L671](rfcs/0003-tools.md#L671) | 路径含 `~`、`$HOME` 或符号链接后的 `..` | 已验证 | [readers.zig L190](../probes/readers.zig#L190) · [kernel.zig L2110](../probes/kernel.zig#L2110) | 验证 home 展开、缺少 home、变量字面量及链接后父目录的真实访问 |
-| [L672](rfcs/0003-tools.md#L672) | 并发创建大小写别名，同时有普通 edit | 已验证 | [readers.zig L288](../probes/readers.zig#L288) | 模拟不区分大小写的后端。首次创建阻塞时发起别名创建和已有文件编辑，核对共享锁、互斥回调和最终内容 |
-| [L673](rfcs/0003-tools.md#L673) | 两个 ExecutionEnv 使用同一文件系统的不同 cwd，经别名修改同一文件 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [tools.zig L167](../src/tools.zig#L167) | 不同 cwd 共享实现的并发读取通过，缺经别名同时编辑及独立命名空间写入互不阻塞 |
-| [L674](rfcs/0003-tools.md#L674) | 新文件位于缺失的多级目录 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) | 新建多级父目录并写入，再次打开逐字节核对 |
-| [L675](rfcs/0003-tools.md#L675) | read 遇到超限单行后还有正文 | 部分 | [kernel.zig L471](../probes/kernel.zig#L471) | 首行超长后能继续，未验证最后一行超长 |
-| [L676](rfcs/0003-tools.md#L676) | grep、glob 提前达到字节上限 | 已验证 | [readers.zig L242](../probes/readers.zig#L242) | 140 个长路径，条数上限为 200，按 nextOffset 逐页核对排序、无遗漏和无重复 |
+| [L665](rfcs/0003-tools.md#L665) | 文件打开后改名，在原路径创建另一个文件 | 已验证 | [readers.zig L192](../probes/readers.zig#L192) | 原句柄仍读到旧字节，新句柄读到替换内容 |
+| [L666](rfcs/0003-tools.md#L666) | 底层多次短读、跨块 UTF-8、末尾与越界偏移 | 已验证 | [readers.zig L192](../probes/readers.zig#L192) · [kernel.zig L471](../probes/kernel.zig#L471) | 短读、UTF-8 跨块、越过末尾和偏移加法溢出都有断言 |
+| [L667](rfcs/0003-tools.md#L667) | 空目录、大目录、重复使用名称缓冲区 | 已验证 | [readers.zig L592](../probes/readers.zig#L592) | 空目录首次 next 返回 null。1025 项倒序生成且反复改写同一缓冲区，六页逐项核对排序、数量与唯一性 |
+| [L668](rfcs/0003-tools.md#L668) | 符号链接指向文件、目录或缺失目标 | 已验证 | [readers.zig L192](../probes/readers.zig#L192) | 文件、目录和悬空链接均报告 symlink，打开跟随目标，悬空时 FileNotFound |
+| [L669](rfcs/0003-tools.md#L669) | 文件与目录读取中取消、发生错误或提前达到预算 | 已验证 | [readers.zig L133](../probes/readers.zig#L133) · [readers.zig L625](../probes/readers.zig#L625) | 取消、第二次读取时发生 I/O 错误、文件提前满足行数上限和目录超出扫描预算时，每个打开的 Reader 都只关闭一次。错误没有转成正常末尾 |
+| [L670](rfcs/0003-tools.md#L670) | POSIX 宿主操作 Windows 目标，Windows 宿主操作 POSIX 目标 | 部分 | [builtin_tools.py L24](../probes/builtin_tools.py#L24) · [builtin_tools.py L41](../probes/builtin_tools.py#L41) · [readers.zig L531](../probes/readers.zig#L531) | macOS 已驱动 POSIX、Windows 路径样本，核对盘符、UNC、相对路径、分隔符和同名前缀目录。Windows x64 已交叉编译，待 Windows CI 实跑反向用例 |
+| [L671](rfcs/0003-tools.md#L671) | 路径含 `~`、`$HOME` 或符号链接后的 `..` | 已验证 | [readers.zig L192](../probes/readers.zig#L192) · [kernel.zig L2110](../probes/kernel.zig#L2110) | 验证 home 展开、缺少 home、变量字面量及链接后父目录的真实访问 |
+| [L672](rfcs/0003-tools.md#L672) | 并发创建大小写别名，同时有普通 edit | 已验证 | [readers.zig L290](../probes/readers.zig#L290) | 模拟不区分大小写的后端。首次创建阻塞时发起别名创建和已有文件编辑，核对共享锁、互斥回调和最终内容 |
+| [L673](rfcs/0003-tools.md#L673) | 两个 ExecutionEnv 使用同一文件系统的不同 cwd，经别名修改同一文件 | 已验证 | [readers.zig L669](../probes/readers.zig#L669) | 两个 cwd 通过 target 和 ../target 进入同一文件。暂停第一次编辑后，独立命名空间先完成，同一文件上的第二次编辑在解锁后保留两处变更 |
+| [L674](rfcs/0003-tools.md#L674) | 新文件位于缺失的多级目录 | 已验证 | [readers.zig L192](../probes/readers.zig#L192) | 新建多级父目录并写入，再次打开逐字节核对 |
+| [L675](rfcs/0003-tools.md#L675) | read 遇到超限单行后还有正文 | 已验证 | [readers.zig L494](../probes/readers.zig#L494) · [kernel.zig L471](../probes/kernel.zig#L471) | 超长行位于首行、中间和末尾，测试无换行、LF 与 CRLF。核对省略字节数、空正文和下一行偏移，末页没有 nextOffset |
+| [L676](rfcs/0003-tools.md#L676) | grep、glob 提前达到字节上限 | 已验证 | [readers.zig L244](../probes/readers.zig#L244) | 140 个长路径，条数上限为 200，按 nextOffset 逐页核对排序、无遗漏和无重复 |
 | [L677](rfcs/0003-tools.md#L677) | grep 返回超长匹配行且无后续结果 | 已验证 | [rfc_audit.py L223](../probes/rfc_audit.py#L223) · [search.zig L91](../src/tools/search.zig#L91) | 四种字符宽度的长行末尾均保留完整命中，预览不超过 512 字节，末页无继续偏移 |
-| [L678](rfcs/0003-tools.md#L678) | 直接和脚本 edit 以不同顺序替换两处相邻原文 | 部分 | [kernel.zig L201](../probes/kernel.zig#L201) · [embed.mjs L303](../probes/embed.mjs#L303) | 多处替换与脚本编辑分别验证，缺相邻片段反序对照 |
+| [L678](rfcs/0003-tools.md#L678) | 直接和脚本 edit 以不同顺序替换两处相邻原文 | 已验证 | [kernel.zig L3467](../probes/kernel.zig#L3467) | 两种入口均测试原序与反序。两处相邻原文的替换结果逐字节一致，计数器确认每批一次实际写入 |
 | [L679](rfcs/0003-tools.md#L679) | UTF-8 BOM 与 CRLF 文件用 LF 匹配首段 | 已验证 | [kernel.zig L201](../probes/kernel.zig#L201) · [kernel.zig L206](../probes/kernel.zig#L206) | 同一向量验证 BOM、换行及末行 |
-| [L680](rfcs/0003-tools.md#L680) | 同一批次分别编辑混合换行文件中的 LF 行和 CRLF 行 | 部分 | [kernel.zig L201](../probes/kernel.zig#L201) · [tools/edit.zig L50](../src/tools/edit.zig#L50) | 混合换行输入已测，缺两处同时插入多行 |
-| [L681](rfcs/0003-tools.md#L681) | 两处候选仅换行风格不同，或 old 的缩进不符 | 部分 | [embed.mjs L303](../probes/embed.mjs#L303) · [tools/edit.zig L23](../src/tools/edit.zig#L23) | 已测多候选，缺只差换行与缩进的组合 |
-| [L682](rfcs/0003-tools.md#L682) | 空数组、顶层 old/new、重复或重叠匹配、仅在替换后才能匹配 | 部分 | [kernel.zig L201](../probes/kernel.zig#L201) · [tools.zig L96](../src/tools.zig#L96) | 已测重叠原子失败，缺全组无效输入对照 |
-| [L683](rfcs/0003-tools.md#L683) | 仅通过 grep 获取唯一目标片段，执行 edit 前其他行被修改 | 部分 | [embed.mjs L303](../probes/embed.mjs#L303) · [tools/edit.zig L24](../src/tools/edit.zig#L24) | 保留无关改动已测，未走仅 grep 的路径 |
-| [L684](rfcs/0003-tools.md#L684) | write 使用相同路径先后写入两次 | 已验证 | [readers.zig L190](../probes/readers.zig#L190) | 同一路径先写 prior 再写 x，无旧尾 |
+| [L680](rfcs/0003-tools.md#L680) | 同一批次分别编辑混合换行文件中的 LF 行和 CRLF 行 | 已验证 | [kernel.zig L3467](../probes/kernel.zig#L3467) | 分别替换带结束符和不带结束符的片段。新增行沿用目标行的局部风格，末行使用前一行的 CRLF，保留 BOM 和无尾换行状态 |
+| [L681](rfcs/0003-tools.md#L681) | 两处候选仅换行风格不同，或 old 的缩进不符 | 已验证 | [kernel.zig L3493](../probes/kernel.zig#L3493) | 仅换行风格不同的两处命中报告 edits[1] 及匹配数 2。缩进不符报告同一下标未找到，均无写入 |
+| [L682](rfcs/0003-tools.md#L682) | 空数组、顶层 old/new、重复或重叠匹配、仅在替换后才能匹配 | 已验证 | [kernel.zig L3493](../probes/kernel.zig#L3493) | 空数组、顶层 old/new、同一位置重复、逆序重叠和仅匹配替换结果均失败。工具实现、模型直调和脚本路径核对原文件与零写入 |
+| [L683](rfcs/0003-tools.md#L683) | 仅通过 grep 获取唯一目标片段，执行 edit 前其他行被修改 | 已验证 | [kernel.zig L3535](../probes/kernel.zig#L3535) | 从唯一 grep 命中构造 edit 参数。外部改写首行并插入新行后，未调用 read 即成功替换，新增行保留 |
+| [L684](rfcs/0003-tools.md#L684) | write 使用相同路径先后写入两次 | 已验证 | [readers.zig L192](../probes/readers.zig#L192) | 同一路径先写 prior 再写 x，无旧尾 |
 | [L685](rfcs/0003-tools.md#L685) | 基线不变，同一非空命名空间增加工具、改变 Schema 或调整注册顺序 | 已验证 | [rfc_audit.py L396](../probes/rfc_audit.py#L396) · [rfc_audit.py L433](../probes/rfc_audit.py#L433) | 可见说明不变时，重排、Schema 修改和增删不追加声明，重放看到原签名，下一次脚本可查到新增工具和新签名 |
 | [L686](rfcs/0003-tools.md#L686) | 新增命名空间、修改其描述或移除最后一个可见工具 | 已验证 | [rfc_audit.py L396](../probes/rfc_audit.py#L396) · [catalog.zig L82](../src/codemode/catalog.zig#L82) | 命名空间增删和描述变更只更新 codemode，同描述的增删、重排和 Schema 更新无额外声明，外部工具未暴露 |
 | [L687](rfcs/0003-tools.md#L687) | 禁用 execute 或构造摘要请求 | 已验证 | [hook_recovery.py L423](../probes/hook_recovery.py#L423) | 有外部目录时对照普通请求、摘要请求及停用 execute 的新请求，后两者均无工具和 Code Mode 区块 |
@@ -158,7 +158,7 @@
 | [L735](rfcs/0003-tools.md#L735) | 无限循环、微任务持续增长、内存耗尽或日志过量 | 部分 | [codemode.zig L302](../src/codemode.zig#L302) · [kernel.zig L1298](../probes/kernel.zig#L1298) | 同步和异步死循环、长日志已测，缺真实堆耗尽恢复 |
 | [L736](rfcs/0003-tools.md#L736) | shell 非零退出且返回合规结构化值 | 已验证 | [hook_recovery.py L384](../probes/hook_recovery.py#L384) · [kernel.zig L412](../probes/kernel.zig#L412) | Shell 返回非零退出码和结构化值，记录 failed。重启后脚本取到退出码 7，诊断未混入值 |
 | [L737](rfcs/0003-tools.md#L737) | 外部定义与内置工具重名 | 已验证 | [kernel.zig L1015](../probes/kernel.zig#L1015) | 注册碰撞被拒绝 |
-| [L738](rfcs/0003-tools.md#L738) | 同一内置工具经直接调用与脚本调用 | 部分 | [embed.mjs L154](../probes/embed.mjs#L154) · [kernel.zig L940](../probes/kernel.zig#L940) | 读改回读已对照，未逐个比较六个内置工具 |
+| [L738](rfcs/0003-tools.md#L738) | 同一内置工具经直接调用与脚本调用 | 已验证 | [builtin_tools.py L83](../probes/builtin_tools.py#L83) · [builtin_tools.py L111](../probes/builtin_tools.py#L111) · [native.zig L8](../probes/native.zig#L8) | 六个内置工具逐项比较无效入参、两次并发请求的派发数、返回声明、实际结构化值及变更结果。冷启动后仅安全读取尝试递增，写入、编辑与 Shell 均中断，旧回执无效 |
 | [L739](rfcs/0003-tools.md#L739) | 并发工具声明 unsafe，恢复时改为 safe | 已验证 | [hook_recovery.py L408](../probes/hook_recovery.py#L408) | 同批并发调用中原 unsafe 改为 safe，恢复仅重试另一项原有的 safe 调用 |
 | [L740](rfcs/0003-tools.md#L740) | 默认值、必填可空值、越界整数和未知字段 | 部分 | [acceptance.py L427](../probes/acceptance.py#L427) · [rfc_audit.py L203](../probes/rfc_audit.py#L203) | 页限制、显式 null、未知字段均验证。缺必填可空字段与默认值联合向量 |
 | [L741](rfcs/0003-tools.md#L741) | Provider 简化了可见 Schema | 部分 | [acceptance.py L451](../probes/acceptance.py#L451) · [rfc_audit.py L203](../probes/rfc_audit.py#L203) | 最终非法参数不派发，未从实际简化 Schema 的 Provider 发起同一用例 |
@@ -241,10 +241,10 @@
 | [L244](rfcs/0005-context.md#L244) | 摘要提到已取消的指导或结果未知的操作 | 已验证 | [rfc_audit.py L313](../probes/rfc_audit.py#L313) | 摘要中写入取消任务和未知 Shell 结果，未启动任务，重启仍空闲 |
 | [L245](rfcs/0005-context.md#L245) | 摘要记录及指针发布后确认丢失 | 已验证 | [storage/tests.zig L510](../src/storage/tests.zig#L510) | 发布后失确认再核对，仅出现一份摘要 |
 | [L246](rfcs/0005-context.md#L246) | 连续低收益、供应商再次溢出 | 已验证 | [tests.zig L744](../src/thread/tests.zig#L744) · [context_window.py L169](../probes/context_window.py#L169) · [context_window.py L62](../probes/context_window.py#L62) · [cli.py L506](../probes/cli.py#L506) | 三次真实低收益后本轮暂停，重启不重放提示，新轮次清零。复验硬预算、二次溢出有界停止和输出截断。CLI 普通模式与 JSON 各提示一次 |
-| [L247](rfcs/0005-context.md#L247) | 首次发现、空目录、无 home 或无 ExecutionEnv | 已验证 | [readers.zig L376](../probes/readers.zig#L376) | 空根目录、无 home 时只核对根指令，缺失时正常启动。无执行环境时首次输入直接产生模型请求 |
-| [L248](rfcs/0005-context.md#L248) | 指令文件被等长文本替换，技能扫描中途取消 | 已验证 | [readers.zig L402](../probes/readers.zig#L402) · [readers.zig L438](../probes/readers.zig#L438) · [kernel.zig L581](../probes/kernel.zig#L581) | 等长替换改变内容版本。取消第二次技能扫描后，文件和目录 Reader 各关闭一次，下一轮仍使用首次确认的技能索引 |
+| [L247](rfcs/0005-context.md#L247) | 首次发现、空目录、无 home 或无 ExecutionEnv | 已验证 | [readers.zig L378](../probes/readers.zig#L378) | 空根目录、无 home 时只核对根指令，缺失时正常启动。无执行环境时首次输入直接产生模型请求 |
+| [L248](rfcs/0005-context.md#L248) | 指令文件被等长文本替换，技能扫描中途取消 | 已验证 | [readers.zig L404](../probes/readers.zig#L404) · [readers.zig L440](../probes/readers.zig#L440) · [kernel.zig L581](../probes/kernel.zig#L581) | 等长替换改变内容版本。取消第二次技能扫描后，文件和目录 Reader 各关闭一次，下一轮仍使用首次确认的技能索引 |
 | [L249](rfcs/0005-context.md#L249) | read 后发现子目录指令，再次读取或压缩后访问 | 已验证 | [kernel.zig L635](../probes/kernel.zig#L635) · [kernel.zig L735](../probes/kernel.zig#L735) | 重新发现已保留文件，未改变来源不重复注入 |
-| [L250](rfcs/0005-context.md#L250) | grep、glob 命中大量子目录 | 已验证 | [readers.zig L438](../probes/readers.zig#L438) | grep 和 glob 各命中 96 个带独立指令的目录，均直接继续模型调用。paths 只核对目标祖先，没有打开技能目录 |
+| [L250](rfcs/0005-context.md#L250) | grep、glob 命中大量子目录 | 已验证 | [readers.zig L440](../probes/readers.zig#L440) | grep 和 glob 各命中 96 个带独立指令的目录，均直接继续模型调用。paths 只核对目标祖先，没有打开技能目录 |
 | [L251](rfcs/0005-context.md#L251) | 写入检查失败、取消后收到旧回执 | 已验证 | [acceptance.py L351](../probes/acceptance.py#L351) · [kernel.zig L581](../probes/kernel.zig#L581) | 写前发现失败和取消均不写入，过期回执无动作 |
 | [L252](rfcs/0005-context.md#L252) | 父子目录指令冲突，脚本首次写入子目录或前置钩子将写入改到该目录 | 已验证 | [kernel.zig L581](../probes/kernel.zig#L581) · [kernel.zig L940](../probes/kernel.zig#L940) | 新路径有未见指令时阻止写入并更新作用域 |
 | [L253](rfcs/0005-context.md#L253) | 同名技能及失败的 /reload | 已验证 | [cli.py L540](../probes/cli.py#L540) | 四个来源提供同名技能，两次成功重载均选择项目 .octoii。随后同时更改模型和元数据并使配置失效，原选择仍生效，未读入正文或运行脚本 |
@@ -258,7 +258,7 @@
 | 原文 | 场景 | 结论 | 证据 | 判定依据或待补条件 |
 |---|---|---|---|---|
 | [L389](rfcs/0006-host.md#L389) | Native、Embedded、WASM 驱动相同模型事件 | 已验证 | [embed.mjs L511](../probes/embed.mjs#L511) · [browser.html L87](../probes/browser.html#L87) | Zig、C、Node WASI 回放一致，Chrome 核对 C 的原始帧 |
-| [L390](rfcs/0006-host.md#L390) | 两个 Thread 共享实现但 cwd 不同，释放其中一个 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [mcp.zig L1448](../src/mcp.zig#L1448) | 共享文件系统、独立 cwd 和一方释放均有实测。缺同时在途命令与共享连接的释放对照 |
+| [L390](rfcs/0006-host.md#L390) | 两个 Thread 共享实现但 cwd 不同，释放其中一个 | 部分 | [readers.zig L133](../probes/readers.zig#L133) · [mcp.zig L1448](../src/mcp.zig#L1448) | 共享文件系统、独立 cwd 和一方释放均有实测。缺同时在途命令与共享连接的释放对照 |
 | [L391](rfcs/0006-host.md#L391) | 首次发现、活跃 Turn、独立压缩或提交待确认时替换 env | 已验证 | [hook_recovery.py L445](../probes/hook_recovery.py#L445) | 初始发现、模型在途、结束提交待确认和独立压缩期间均拒绝替换，后续发现沿用原绑定 |
 | [L392](rfcs/0006-host.md#L392) | 空闲切换，候选发现失败后收到迟到回执 | 已验证 | [kernel.zig L1812](../probes/kernel.zig#L1812) · [embed.mjs L377](../probes/embed.mjs#L377) | 候选撤回和发现失败不更换来源，迟到回执无效，通过后指令和工具整体更新 |
 | [L393](rfcs/0006-host.md#L393) | 显式解释器不可用，或远程执行不提供 Shell | 部分 | [native/shell.zig L26](../src/native/shell.zig#L26) · [kernel.zig L502](../probes/kernel.zig#L502) | 显式解释器会检查，未验证不可用和远端组合 |
@@ -291,7 +291,7 @@
 | [L420](rfcs/0006-host.md#L420) | 查询原回执失败或输入过大 | 已验证 | [kernel.zig L3310](../probes/kernel.zig#L3310) · [acceptance.py L511](../probes/acceptance.py#L511) · [tests.zig L216](../src/thread/tests.zig#L216) | 恢复原回执时查询失败及编码过大的输入各触发一次 input_rejected。原模型请求继续执行一次，正常结束并写入唯一回复，追加输入没有受理事件 |
 | [L421](rfcs/0006-host.md#L421) | 独立压缩期间提交输入，随后按原 CallId 取消压缩 | 已验证 | [thread/tests.zig L359](../src/thread/tests.zig#L359) · [thread/tests.zig L454](../src/thread/tests.zig#L454) | 按首个 ID 取消摘要，继续已受理的请求 |
 | [L422](rfcs/0006-host.md#L422) | 首次发现与写入前检查分别在 Native、C 和 Wasm 上完成 | 已验证 | [embed.mjs L170](../probes/embed.mjs#L170) | 三端逐项比较初始和写入前发现 |
-| [L423](rfcs/0006-host.md#L423) | 异步宿主分块读取与目录遍历，期间取消一个并行请求 | 部分 | [readers.zig L131](../probes/readers.zig#L131) · [kernel.zig L471](../probes/kernel.zig#L471) | 双向取消与 EOF 均只关闭目标操作，缺同一请求在不同块尺寸下的动作总数对照 |
+| [L423](rfcs/0006-host.md#L423) | 异步宿主分块读取与目录遍历，期间取消一个并行请求 | 部分 | [readers.zig L133](../probes/readers.zig#L133) · [kernel.zig L471](../probes/kernel.zig#L471) | 双向取消与 EOF 均只关闭目标操作，缺同一请求在不同块尺寸下的动作总数对照 |
 | [L424](rfcs/0006-host.md#L424) | 开启两个工具钩子，分别驱动直接调用和脚本子调用 | 已验证 | [kernel.zig L1722](../probes/kernel.zig#L1722) · [embed.mjs L249](../probes/embed.mjs#L249) · [rfc_audit.py L138](../probes/rfc_audit.py#L138) | 直接及嵌套钩子的身份、参数和双通道补丁、失败与迟到回执均有断言 |
 | [L425](rfcs/0006-host.md#L425) | 同一输入分别使用高级 API 与 step | 已验证 | [kernel.zig L2715](../probes/kernel.zig#L2715) | 同一外部调用经父子前后置钩子。逐一核对事件类型顺序、提交版本、回执、外部调用 Ticket、模型请求字节和执行次数 |
 | [L426](rfcs/0006-host.md#L426) | 空数组、仅事件、仅动作或交错的事件与动作 | 部分 | [embed.mjs L164](../probes/embed.mjs#L164) · [kernel.zig L2277](../probes/kernel.zig#L2277) · [browser.html L87](../probes/browser.html#L87) | 多宿主顺序、旧回调隔离及原生观察者重入分别覆盖，缺所有组合的一次性对照 |

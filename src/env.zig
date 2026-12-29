@@ -126,8 +126,10 @@ pub const ExecutionEnv = struct {
 };
 
 pub fn join(a: Allocator, style: PathStyle, base: []const u8, name: []const u8) ![]const u8 {
-    if (base.len == 0 or base.len > 4096 or name.len > 4096 - base.len) return error.InvalidPath;
+    if (base.len == 0 or base.len > 4096) return error.InvalidPath;
     const last = base[base.len - 1];
     const sep: []const u8 = if (last == '/' or (style == .windows and last == '\\')) "" else if (style == .windows) "\\" else "/";
+    const prefix = base.len + sep.len;
+    if (prefix > 4096 or name.len > 4096 - prefix) return error.InvalidPath;
     return std.mem.concat(a, u8, &.{ base, sep, name });
 }

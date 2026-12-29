@@ -1,10 +1,10 @@
 # Octoii 全量 RFC 验收审计
 
-2026-12-29 · 基准 [ab72662c](https://github.com/octoii-works/octoii/commit/ab72662c1f781111dfb90c58c18bdb5d3438e3a5) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
+2026-12-29 · 基准 [a4d48bf7](https://github.com/octoii-works/octoii/commit/a4d48bf7562ff1c6665a2007bf516ecba91f0473) · `refactor/kernel` · macOS arm64 · Zig 0.17.1
 
-**RFC-0000 的 14 项和 RFC-0001 的 19 项显式验收场景已全部验证。** 本轮补齐两项，并补齐 RFC-0006 的追加输入拒绝场景。[逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 项，218 项已验证，41 项部分覆盖。
+**RFC-0003 本轮新增 10 项完整证据。** [逐项矩阵](ACCEPTANCE-MATRIX.md)共 259 项，228 项已验证，31 项部分覆盖。文件工具场景仍需在 Windows 宿主实跑 POSIX 目标测试。
 
-[上一轮报告](https://github.com/octoii-works/octoii/blob/ab72662c1f781111dfb90c58c18bdb5d3438e3a5/docs/ACCEPTANCE.md)保留上下文管理、持久化和跨宿主恢复的验证记录。
+[上一轮报告](https://github.com/octoii-works/octoii/blob/a4d48bf7562ff1c6665a2007bf516ecba91f0473/docs/ACCEPTANCE.md)保留提交核实、内存分配失败及追加输入拒绝的验证记录。
 
 ## 验收口径
 
@@ -15,43 +15,52 @@
 | [0000](ACCEPTANCE-MATRIX.md#rfc-0000) | 14 | 0 | 0 | 0 | 14 |
 | [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 19 | 0 | 0 | 0 | 19 |
 | [0002](ACCEPTANCE-MATRIX.md#rfc-0002) | 30 | 0 | 0 | 0 | 30 |
-| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 59 | 25 | 0 | 0 | 84 |
+| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 69 | 15 | 0 | 0 | 84 |
 | [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 43 | 0 | 0 | 0 | 43 |
 | [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 31 | 0 | 0 | 0 | 31 |
 | [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 22 | 16 | 0 | 0 | 38 |
-| 全部 | 218 | 41 | 0 | 0 | 259 |
+| 全部 | 228 | 31 | 0 | 0 | 259 |
 
 ## 本轮复验
 
-1. **提交确认丢失。** [独立测试入口](../probes/publication.zig)直接调用原生 CLI，在第二次发布 state.json 后让目录同步返回空间不足。驱动重新打开状态并核对提交。核实成功时只派发一次写入。再次同步失败时，[普通输出、JSON 与伪终端](../probes/publication.py)均报告 CommitUnconfirmed，退出码为 2，目标文件未创建。另测 [Store 返回错误身份或无法确认](../probes/kernel.zig#L3267)时保持等待，迟到回执不生效。
-2. **内存分配失败。** [逐点测试](../src/thread/allocation_tests.zig)先记录正常执行的分配次数，再让每次运行中的一个分配点失败。覆盖逆序并行读取、后置转换、追加指导、两种存储模式下的脚本子调用和超长输出。重投同一输入后，比较每一批公开事件、动作、候选提交和附件字节。已确认的脚本前缀保留，续算成功后才交付输出。修复了[内存日志](../src/codemode/log.zig#L17)将分配失败报告为 WriteFailed 的问题。
-3. **输出编码。** [嵌入接口](../src/embedding.zig#L239)在 JSON 缓冲和附件表各注入一次失败。两次都未暴露部分数据，拒绝新输入，重试编码后交付一次完整结果。
-4. **拒绝追加输入。** [原生驱动](../probes/kernel.zig#L3310)之前在查询历史回执失败时提前返回，未执行已排队的模型请求。现在查询失败或输入过大都会立即通知一次拒绝，原任务正常完成后才向调用方返回 InputRejected。
+- **分页与资源释放。** [超长单行](../probes/readers.zig#L494)覆盖末行有无换行、LF 和 CRLF。目录测试复用同一名称缓冲区，按倒序生成 1025 项，再逐页验证顺序。另在文件和目录的第二次读取时注入错误，核对取消、出错和提前停止时的关闭次数。
+- **原子编辑。** [两种工具入口](../probes/kernel.zig#L3467)都在同一原文上正序与反序替换相邻片段。每批成功只写一次，失败不写。另测混合换行、BOM、末行无换行、缩进不符和歧义。只根据 grep 命中编辑时保留其他行的新改动。
+- **并发写入。** [别名对照](../probes/readers.zig#L669)在首次编辑读取期间暂停，让另一命名空间的同名目标完成写入。原命名空间中不同工作目录的两处修改都保留。
+- **路径长度。** [边界测试](../probes/readers.zig#L531)发现拼接过程中补入的分隔符未计入上限，导致 4097 字节路径被接受。[修复](../src/env.zig#L128)在分配前计入分隔符，保留恰好 4096 字节的合法结果。
+- **六个内置工具。** [原生消费端](../probes/builtin_tools.py)分别驱动直接调用和 Code Mode。逐一验证参数准入、并行与串行派发、结构化返回值和冷启动重放。文件操作使用内存文件系统，Shell 使用固定回调验证结果编码。独立的 CLI 测试执行实际 Shell 命令。
 
 ## 边界和待补证据
 
-故障注入使用测试进程独立的 I/O 表和本地模型服务，不占满真实磁盘。分配故障覆盖所列路径中由 Zig 分配器管理的分配点，未模拟 QuickJS-ng 内部的 C 堆耗尽。剩余 41 项分布在 RFC-0003 的工具行为（25 项）和 RFC-0006 的宿主集成（16 项）。
+本机为 macOS arm64。路径对照覆盖两种目标风格，Windows x64 嵌入程序通过交叉编译。Windows 原生运行仍待 [CI](../.github/workflows/ci.yml) 验证。剩余 31 项分布在 RFC-0003 的工具行为（15 项）和 RFC-0006 的宿主集成（16 项）。
 
 ## 本轮执行记录
 
 | 验证面 | 结果 |
 |---|---|
-| 原生测试 | Debug 和 ReleaseSafe 各 283 项通过，含 196 项内核、77 项消费端及 10 项 CLI 测试。ReleaseSafe 构建通过 |
-| 命令行 | 提交核实探针 5 项通过。CLI 全套离线回归和 Messages 断流、错误、截断、正常工具调用均通过 |
-| WASI | 157 项通过，61 项跳过。三组逐分配点重试测试均通过。原生磁盘和终端探针在 macOS 运行 |
+| 原生测试 | Debug 和 ReleaseSafe 各 291 项通过，含 196 项内核、85 项消费端及 10 项 CLI 测试。ReleaseSafe 构建和 CLI 离线回归通过 |
+| WASI | 164 项通过，62 项跳过。原生 Zig、C 和 WASI 的 18 条执行轨迹一致 |
+| 嵌入接口 | 两种 C 宿主的 62 项嵌入验收、22 组 RFC 探针、16 组恢复测试和 5 组上下文测试输出一致 |
 
 ## 复现
 
-在仓库根目录运行。所有服务均使用本地测试数据。
+在仓库根目录运行。Windows 任务使用对应的 .exe 文件。
 
 ```sh
-zig fmt --check build.zig src probes/kernel.zig probes/publication.zig
+zig fmt --check build.zig src probes/kernel.zig probes/readers.zig probes/native.zig
 zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all
 zig build -Doptimize=ReleaseSafe
 zig build test -Dtarget=wasm32-wasi --summary all
-zig build publication-bin
-python3 probes/publication.py
 python3 probes/cli.py
-python3 probes/messages_retry.py
+zig build embed
+python3 probes/builtin_tools.py zig-out/bin/octoii-native-probe
+zig build embed -Dtarget=wasm32-wasi
+cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
+node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
+for host in zig-out/bin/c-host zig-out/bin/octoii-c-probe; do
+    python3 probes/acceptance.py "$host"
+    python3 probes/rfc_audit.py "$host"
+    python3 probes/hook_recovery.py "$host"
+    python3 probes/context_window.py "$host"
+done
 ```

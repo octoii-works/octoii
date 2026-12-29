@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)补齐 RFC-0000 和 RFC-0001 的剩余场景，并验证 RFC-0006 的追加输入拒绝行为。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，218 条已验证、41 条部分覆盖。
+[本轮审计](ACCEPTANCE.md)补齐 RFC-0003 的 10 项验收场景。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，228 条已验证、31 条部分覆盖。
 
-下一轮优先验证 RFC-0003 的文件工具，包括超长行分页、相邻编辑、混合换行和并发修改。[CLI 核实测试](../probes/publication.py)与[逐分配点重试测试](../src/thread/allocation_tests.zig)在 CI 中运行。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
+[内置工具对照](../probes/builtin_tools.py)已接入 macOS、Linux 和 Windows CI。待 Windows 实跑确认 POSIX 目标路径。下一轮优先验证工具 Schema、Code Mode 输出及重放边界。真实十分钟 Shell 测试单独执行 `python3 probes/long_shell.py`。
 
 ## 新版代码组织
 
@@ -118,7 +118,7 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 原生 Anthropic Messages | [0002](rfcs/0002-model.md#anthropic-messages-适配器)、[0006](rfcs/0006-host.md#provider-预设与模型来源) | 验证 API Key 与版本头、system 和图文内容、工具配对、流式与非流式终态、缓存用量、max_tokens 预算及中断重试 |
 | [ ] 主流 Provider 预设 | [0006](rfcs/0006-host.md) | 逐项核验端点、认证、流式响应和工具调用往返。验证离线加载及自定义连接，不内置模型列表或自动联网刷新 |
 | [ ] 宿主管理 Provider 认证 | [0006](rfcs/0006-host.md#provider-认证与凭据) | 验证默认 auth.json 与替换存储、来源优先级、端点绑定、OAuth 并发刷新、退出与敏感信息隔离 |
-| [ ] ExecutionEnv 与 FileSystem | [0003](rfcs/0003-tools.md#文件系统与目录) | 共享六个内置工具实现，验证 openFile、openDir、可选 write、stat、realpath、可选 Shell 与跨 Thread 修改协调 |
+| [x] ExecutionEnv 与 FileSystem | [0003](rfcs/0003-tools.md#文件系统与目录) | 共享六个内置工具实现，验证 openFile、openDir、可选 write、stat、realpath、可选 Shell 与跨 Thread 修改协调 |
 | [ ] 执行环境生命周期 | [0004](rfcs/0004-storage.md#执行环境绑定)、[0006](rfcs/0006-host.md#替换执行环境) | 验证共享实现、独立目录、空闲替换、失败回滚、分叉与恢复。共享文件系统不能代替 Shell 目标验证 |
 | [ ] 目标路径规则 | [0003](rfcs/0003-tools.md#文件系统与目录) | 覆盖 POSIX 和 Windows 跨平台路径、home 展开、符号链接、大小写别名及新建文件协调 |
 | [ ] FileReader 与 DirReader | [0003](rfcs/0003-tools.md#reader-契约)、[0006](rfcs/0006-host.md#executionenv-驱动) | 验证分块短读、文件替换、符号链接、目录项借用和跨页排序。模拟异步取消、错误与提前退出，核对资源释放和 Thread 往返次数 |
@@ -126,8 +126,8 @@ Phase 7 首批验收已接入 macOS 和 Linux 的 octoii 可执行文件。交�
 | [ ] 组装系统提示词 | [0003](rfcs/0003-tools.md#tooldefinition)、[0005](rfcs/0005-context.md#系统提示词) | 验证工具建议顺序、去重、禁用与热更新、脚本工具隔离、区块差量及重试一致性 |
 | [ ] 统一 Shell 调用 | [0003](rfcs/0003-tools.md#shell-执行与输出)、[0006](rfcs/0006-host.md#原生-shell) | 直接与脚本入口共用 command、cwd 和可选 timeout。验证 SDK 的 argv、环境继承、解释器选择、默认无超时、毫秒时限、取消、回收与中断不重跑 |
 | [ ] Shell 输出捕获 | [0003](rfcs/0003-tools.md#输出捕获) | 验证本地与远端就地落盘、尾部预览、进度阻塞、日志失败、管道排空和同一环境内的路径回读 |
-| [ ] 统一读取和搜索分页 | [0003](rfcs/0003-tools.md#无状态分页) | 验证双重上限、超长单行、UTF-8 片段、稳定排序、nextOffset 推进与末页省略 |
-| [ ] 简化文件读写与批量 edit | [0003](rfcs/0003-tools.md#单文件批量编辑) | 移除文件版本及写入条件。验证 write 创建与覆盖、edit 无需预读、同文件串行、唯一匹配、拒绝重叠、保留 BOM 和局部换行、严格空白匹配与失败诊断 |
+| [x] 统一读取和搜索分页 | [0003](rfcs/0003-tools.md#无状态分页) | 验证双重上限、超长单行、UTF-8 片段、稳定排序、nextOffset 推进与末页省略 |
+| [x] 简化文件读写与批量 edit | [0003](rfcs/0003-tools.md#单文件批量编辑) | 移除文件版本及写入条件。验证 write 创建与覆盖、edit 无需预读、同文件串行、唯一匹配、拒绝重叠、保留 BOM 和局部换行、严格空白匹配与失败诊断 |
 | [ ] Code Mode 确定性重放 | [0003](rfcs/0003-tools.md#重放协议)、[0004](rfcs/0004-storage.md) | 在脚本启动、子调用派发、结果交付、处理确认和父结果提交处注入中断，验证逆序交付、调用数核对、Store 原子性及副作用去重。验证 executions/ 增量追加和终态后回收，测量并发读取的提交次数和磁盘增量 |
 | [ ] 简化 Code Mode 执行 | [0003](rfcs/0003-tools.md#执行与让出) | 移除脚本定时唤醒、微任务游标和固定任务数上限，验证计算预算、取消、并发排队、工具边界重放和资源释放 |
 | [ ] Code Mode Store | [0003](rfcs/0003-tools.md#code-mode-store)、[0004](rfcs/0004-storage.md#code-mode-store) | 验证不可变 JSON Blob 按变更写入，空值与删除、失败丢弃、分叉独立及旧引用回收 |

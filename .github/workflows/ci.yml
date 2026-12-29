@@ -19,6 +19,7 @@ jobs:
           version: 0.17.1
       - run: zig build embed -Doptimize=ReleaseSafe --summary all
       - run: python -X utf8 probes/acceptance.py zig-out/bin/octoii-c-probe.exe
+      - run: python -X utf8 probes/builtin_tools.py zig-out/bin/octoii-native-probe.exe
 
   verify:
     strategy:
@@ -44,6 +45,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
           node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
       - run: python3 probes/acceptance.py zig-out/bin/c-host
+      - run: python3 probes/builtin_tools.py zig-out/bin/octoii-native-probe
       - run: python3 probes/rfc_audit.py zig-out/bin/c-host
       - run: python3 probes/hook_recovery.py zig-out/bin/c-host
       - run: python3 probes/context_window.py zig-out/bin/c-host
