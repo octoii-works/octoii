@@ -37,7 +37,7 @@
         "roots": {"type": "boolean", "default": false},
         "logLevel": {"enum": ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"]},
         "enabled": {"type": "boolean", "default": true},
-        "description": {"type": ["string", "null"]},
+        "description": {"type": ["string", "null"], "maxLength": 512, "pattern": "^[^\\u0000-\\u001f\\u007f]*$", "description": "Single-line namespace label, at most 512 UTF-8 bytes."},
         "command": {"type": "string", "pattern": "^[^\\u0000]*$", "minLength": 1},
         "cwd": {"anyOf": [{"type": "string", "pattern": "^[^\\u0000]*$"}, {"type": "null"}]},
         "args": {"type": "array", "items": {"type": "string", "pattern": "^[^\\u0000]*$"}, "maxItems": 256},

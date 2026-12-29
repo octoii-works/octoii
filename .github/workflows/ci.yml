@@ -44,6 +44,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
           node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
       - run: python3 probes/acceptance.py zig-out/bin/c-host
+      - run: python3 probes/rfc_audit.py zig-out/bin/c-host
       - name: Compare browser WebAssembly with the native C host
         if: runner.os == 'Linux'
         run: python3 probes/browser.py

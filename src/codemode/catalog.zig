@@ -20,6 +20,8 @@ fn resultType(name: Text) Text {
 pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefinition) !void {
     if (external.len > 1024) return error.DirectoryLimit;
     const defs = try a.alloc(tools.ToolDefinition, external.len);
+    var labels: std.StringHashMapUnmanaged(Text) = .empty;
+    defer labels.deinit(a);
     var budget: usize = 1024 * 1024;
     for (external, defs) |d, *out| {
         const dot = std.mem.findScalar(u8, d.name, '.') orelse return error.InvalidToolName;
@@ -28,6 +30,17 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         for (d.name) |ch| if (ch < 32 or ch == 127) return error.InvalidToolName;
         if (d.input_schema != .object or (d.output_schema != null and d.output_schema.? != .object) or d.description.len > 32768 or !std.unicode.utf8ValidateSlice(d.description) or d.guidelines.len > 64) return error.InvalidToolDefinition;
         var n = d.name.len + d.description.len + try tools.jsonSize(d.input_schema);
+        if (d.namespace_description) |raw| {
+            if (!tools.validNamespaceDescription(raw)) return error.InvalidToolDefinition;
+            const label = std.mem.trim(u8, raw, " ");
+            if (label.len != 0) {
+                const entry = try labels.getOrPut(a, ns);
+                if (!entry.found_existing) {
+                    n += label.len;
+                    entry.value_ptr.* = try a.dupe(u8, label);
+                } else if (!eql(u8, entry.value_ptr.*, label)) return error.InvalidToolDefinition;
+            }
+        }
         if (d.source) |source| {
             if (source.len == 0 or source.len > 256 or !std.unicode.utf8ValidateSlice(source)) return error.InvalidToolDefinition;
             n += source.len;
@@ -50,6 +63,7 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
         if (d.output_schema) |s| out.output_schema = try tools.cloneJson(a, s);
     }
     std.mem.sort(tools.ToolDefinition, defs, {}, less);
+    for (defs) |*d| d.namespace_description = labels.get(d.name[0..std.mem.findScalar(u8, d.name, '.').?]);
     c.external = defs;
     const all = try std.mem.concat(a, tools.ToolDefinition, &.{ c.definitions, defs });
     std.mem.sort(tools.ToolDefinition, all, {}, less);
@@ -57,13 +71,23 @@ pub fn enable(c: *tools.Catalog, a: Allocator, external: []const tools.ToolDefin
     try prompt.appendSlice(a, "Run JavaScript with top-level await in execute. Call tools with await tools.name(args). Use search({namespace, query, offset, limit}) or search(query) to find signatures. External tools are available only inside execute. Use text(value), image(handle), console.log or return for output. Use store(key, value), load(key), keys() for shared JSON. Store undefined to delete.");
     var names: std.ArrayList(u8) = .empty;
     var last: Text = "";
+    var truncated = false;
     for (all, 0..) |item, i| {
         if (i != 0 and eql(u8, all[i - 1].name, item.name)) return error.DuplicateTool;
         if (std.mem.findScalar(u8, item.name, '.')) |dot| {
             const ns = item.name[0..dot];
             if (!eql(u8, ns, last)) {
-                try names.print(a, "\n- {s}", .{ns});
                 last = ns;
+                if (truncated) continue;
+                const label = item.namespace_description;
+                const bytes = 3 + ns.len + (if (label) |value| 2 + value.len else 0);
+                if (prompt.items.len + names.items.len + bytes + 128 > 384 * 1024) {
+                    try names.appendSlice(a, "\nUse search() to find more namespaces.");
+                    truncated = true;
+                    continue;
+                }
+                try names.print(a, "\n- {s}", .{ns});
+                if (label) |value| try names.print(a, ": {s}", .{value});
             }
         } else try prompt.print(a, "\n- tools.{s}(...) -> {s}", .{ item.name, resultType(item.name) });
     }

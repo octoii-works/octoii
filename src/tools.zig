@@ -8,6 +8,8 @@ pub const ToolStatus = enum { completed, failed, cancelled, interrupted };
 pub const ToolDefinition = struct {
     name: []const u8,
     description: []const u8,
+    /// Host-supplied label shared by all visible tools in this namespace.
+    namespace_description: ?[]const u8 = null,
     guidelines: []const []const u8 = &.{},
     input_schema: Json,
     output_schema: ?Json = null,
@@ -16,6 +18,12 @@ pub const ToolDefinition = struct {
     /// Opaque host identity for external dispatch. Excluded from discovery.
     source: ?[]const u8 = null,
 };
+
+pub fn validNamespaceDescription(label: []const u8) bool {
+    if (label.len > 512 or !std.unicode.utf8ValidateSlice(label)) return false;
+    for (label) |ch| if (ch < 32 or ch == 127) return false;
+    return true;
+}
 
 const std = @import("std");
 const env = @import("env.zig");

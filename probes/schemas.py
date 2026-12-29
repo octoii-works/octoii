@@ -54,7 +54,7 @@ positive = {
         {"tools": {"disabled": ["shell", "execute", "docs.lookup"]}},
     ],
     "project-config": [{}, {"compaction": {"model": "openrouter/team/test"}}, model(contextWindow=8192), model(tools=False), {"reasoning": "off"}],
-    "mcp": [{}, mcp(command="/bin/echo", args=["--stdio"], env={"APP": "x"}),
+    "mcp": [{}, mcp(command="x", description="a" * 512), mcp(command="/bin/echo", args=["--stdio"], env={"APP": "x"}),
             mcp(url=remote, oauth=oauth, logLevel="warning", roots=True), mcp(url=remote, headers={"X-Test": "ok"}),
             mcp(url="http://localhost:1234/mcp?test=1", enabled=False)],
     "project-mcp": [{}, mcp(command="/bin/sh", args=["-c", "touch must-not-run"]), mcp(url=remote)],
@@ -79,6 +79,7 @@ negative = {
     "mcp": [
         {"mcpServers": {"read": {"command": "x"}}}, {"mcpServers": {"a.b": {"command": "x"}}},
         {"mcpServers": {f"s{n}": {"command": "x"} for n in range(17)}},
+        mcp(command="x", description="a" * 513), mcp(command="x", description="line\nbreak"),
         mcp(), mcp(command=""), mcp(command="x", url=remote), mcp(command="x", oauth=oauth),
         mcp(url="http://example.invalid", headers={"X-Test": "x"}), mcp(url=remote, cwd="dir"),
         mcp(url=remote, headers={"mCP-pArAM-x": "x"}), mcp(url=remote, headers={"HOST": "x"}),

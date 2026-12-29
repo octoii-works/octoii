@@ -51,6 +51,10 @@ fn isHex(bytes: Text, len: usize) bool {
 
 const Folder = enum { root, history, images, outputs };
 
+pub fn outputName(leaf: Text) bool {
+    return isHex(leaf, 64) or (leaf.len == 42 and eq(u8, leaf[0..6], "shell-") and eq(u8, leaf[38..], ".out") and isHex(leaf[6..38], 32));
+}
+
 fn allowed(folder: Folder, leaf: Text) bool {
     if (folder == .history) {
         if (leaf.len != 12 or !eq(u8, leaf[6..], ".jsonl")) return false;
@@ -62,7 +66,7 @@ fn allowed(folder: Folder, leaf: Text) bool {
         for ([_]Text{ "workspace", "state.json", "state.tmp", "blob.tmp" }) |key| if (eq(u8, leaf, key)) return true;
         return false;
     }
-    if (folder == .outputs and leaf.len == 42 and eq(u8, leaf[0..6], "shell-") and eq(u8, leaf[38..], ".out")) return isHex(leaf[6..38], 32);
+    if (folder == .outputs and outputName(leaf)) return true;
     return leaf.len == 36 and eq(u8, leaf[32..], ".tmp") and isHex(leaf[0..32], 32);
 }
 

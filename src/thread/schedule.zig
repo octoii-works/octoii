@@ -55,6 +55,57 @@ pub fn hardLimit(b: ctx.Budget) u64 {
     return b.window -| @min(256, b.window / 64) -| (b.explicit orelse 1);
 }
 
+const preview = @import("preview.zig");
+
+fn projectTools(a: Allocator, items: []const msg.Message, cap: u32) ![]const msg.Message {
+    const copy = try a.dupe(msg.Message, items);
+    for (copy) |*item| {
+        if (item.* == .tool_result) try preview.limit(a, &item.tool_result, cap);
+    }
+    return copy;
+}
+
+// The cap belongs to the frozen request, even if configuration changed during backoff.
+pub fn replay(th: anytype, change: *Change) !void {
+    const cap = th.active.?.preview_bytes orelse return;
+    change.preview_bytes = cap;
+    if (change.retry_at == null) change.request_items = try projectTools(th.request_arena.allocator(), th.context.items, cap);
+}
+
+fn fit(th: anytype, change: *Change, system: ctx.System, all: []const msg.Message, measured: ?usize, hard: u64) !u64 {
+    var before = try estimate(th, system, all, measured);
+    var largest: usize = 0;
+    for (all) |item| {
+        if (item != .tool_result) continue;
+        var size: usize = 0;
+        for (item.tool_result.content) |block| {
+            if (block == .text) size += block.text.text.len;
+        }
+        largest = @max(largest, size);
+    }
+    if (largest <= preview.minimum) return before;
+    // A previous usage sample may describe a shortened prefix. Check the
+    // original messages before sending them with that sample.
+    if (measured != null and before <= hard) {
+        const full = try estimate(th, system, all, null);
+        if (full > hard) before = full;
+    }
+    if (before <= hard) return before;
+    var cap: u32 = @intCast(@min(largest, preview.maximum));
+    while (cap > preview.minimum) {
+        cap = @max(preview.minimum, cap / 2);
+        const projected = try projectTools(th.request_arena.allocator(), all, cap);
+        const after = try estimate(th, system, projected, null);
+        if (after <= hard) {
+            change.preview_bytes = cap;
+            change.request_items = projected;
+            return after;
+        }
+        _ = th.request_arena.reset(.free_all);
+    }
+    return before;
+}
+
 pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Change) !void {
     if (change.resuming or th.preparing != null or change.summary != null or change.summary_end != null) return;
     const ended = change.end != null and change.end.?.status == .completed;
@@ -64,8 +115,10 @@ pub fn plan(th: anytype, scratch: Allocator, seq: *ids.IdSequence, change: *Chan
     if (budget == null and requested == null) return;
     const all = try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
     const system = change.system orelse th.system;
-    const before = try estimate(th, system, all, recentMeasurement(th, change.*));
     const hard = if (budget) |b| hardLimit(b) else std.math.maxInt(u64);
+    const measured = recentMeasurement(th, change.*);
+    const before = if (requested == null) try fit(th, change, system, all, measured, hard) else try estimate(th, system, all, measured);
+    if (change.request_items != null) return;
     if (requested == null and (!budget.?.needsCompaction(before) or th.control.low_returns >= 3 or before < th.control.pause_until)) {
         if (before > hard) return error.ContextOverflow;
         return;
@@ -170,11 +223,11 @@ pub fn feedback(th: anytype, job: storage.SummaryJob, change: *Change) !void {
     change.control = control;
 }
 
-pub fn verifyContinuation(th: anytype, scratch: Allocator, change: Change) !void {
+pub fn verifyContinuation(th: anytype, scratch: Allocator, change: *Change) !void {
     if (change.next == null or th.preparing == null) return;
     const budget = th.limits.budget(th.model_options.max_output_tokens) orelse return;
     const items = if (change.window != null) change.items else try std.mem.concat(scratch, msg.Message, &.{ th.context.items, change.items });
-    const input = try estimate(th, change.system orelse th.system, items, null);
+    const input = try fit(th, change, change.system orelse th.system, items, null, hardLimit(budget));
     if (input > hardLimit(budget)) return error.ContextOverflow;
 }
 

@@ -220,6 +220,23 @@ test "real 8 MiB split rolls a whole commit and recovers the first receipt" {
     try t.expectEqual(28, th.history().len);
     try t.expectEqual(1, @backingInt((try prompt(&th, "first", text))[0].event.input_accepted.entry));
     try t.expectEqual(2, th.position.segment);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var fs: @import("../native/fs.zig").NativeFS = .{};
+    const root = try disk.history.realPathFileAlloc(io, ".", a);
+    const result = try @import("../tools.zig").execute(.{ .fs = fs.interface("disk"), .cwd = root }, io, a, .{
+        .name = "grep",
+        .ticket = .{ .id = @fromBackingInt(1) },
+        .arguments = try std.json.parseFromSliceLeaky(std.json.Value, a,
+            \\{"pattern":"first","literal":true,"path":"000001.jsonl"}
+        , .{}),
+    }, 0);
+    try t.expectEqual(.completed, result.status);
+    const matches = result.structured_output.?.object.get("matches").?.array.items;
+    try t.expectEqual(1, matches.len);
+    try t.expect(std.mem.containsAtLeast(u8, matches[0].object.get("text").?.string, 1, "\"requestId\":\"first\""));
 }
 
 test "lost acknowledgement checks bytes even for a same-size replacement" {
@@ -1101,6 +1118,22 @@ test "idle output collection respects the committed cut, shared blobs, readers a
     try t.expectEqual(0, try disk.collectOutputs(t.allocator, pos, deadline));
     try t.expectError(error.FileNotFound, disk.readAttachment(a, .output, &key));
     for (files[1..]) |item| try t.expectEqualStrings(item.bytes, try disk.readAttachment(a, .output, &std.fmt.bytesToHex(item.digest, .lower)));
+
+    const root = try disk.outputDirectory(a);
+    var fs: @import("../native/fs.zig").NativeFS = .{};
+    const missing = std.fmt.bytesToHex(files[3].digest, .lower);
+    try disk.dir.deleteFile(io, "outputs/" ++ missing);
+    for ([_][]const u8{ &key, &missing, "absent.txt" }, [_][]const u8{ "OutputExpired", "FileNotFound", "FileNotFound" }) |leaf, reason| {
+        const args = try std.json.Stringify.valueAlloc(a, .{ .path = try std.fs.path.join(a, &.{ root, leaf }) }, .{});
+        const result = try @import("../tools.zig").execute(.{ .fs = fs.interface("disk"), .cwd = root }, io, a, .{
+            .name = "read",
+            .ticket = c.ticket,
+            .arguments = try std.json.parseFromSliceLeaky(std.json.Value, a, args, .{}),
+        }, deadline);
+        try t.expectEqual(.failed, result.status);
+        try t.expectEqualStrings(reason, result.diagnostics[0].message);
+        try t.expectEqualStrings(reason, result.output[0].text.text);
+    }
 }
 
 test "missing or damaged imports block both fork publication and lost receipt recovery" {

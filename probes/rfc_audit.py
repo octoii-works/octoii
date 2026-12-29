@@ -130,6 +130,7 @@ def projection(program):
     for typed, patch, expected in [
         (True, {}, "original"),
         (True, dict(output=[text("changed")]), "original"),
+        (True, dict(output=[text("x" * 60000)]), "original"),
         (True, dict(structuredOutput=None), "null"),
         (True, dict(structuredOutput="patched"), "patched"),
         (False, dict(structuredOutput="ignored", output=[text("filtered")]), "filtered"),
@@ -213,7 +214,7 @@ def hook_admission(program):
 def grep_preview(native):
     # The probe-only @ command executes the real built-in against a memory file.
     with closing(Host(native, env=ENV)) as h:
-        for unit in ("a", "界"):
+        for unit in ("a", "界", "🌿", "é"):
             body = dict(file=unit * 1050 + "hit", call=dict(ticket=dict(id="9", attempt=1), name="grep",
                                                         arguments=dict(pattern="hit", path="config")))
             h.proc.stdin.write("@" + json.dumps(body) + "\n")
@@ -228,6 +229,7 @@ def grep_preview(native):
 def smaller_window(program):
     for size in (500, 50000):
         with closing(Host(program, env=ENV, contextWindow=200000)) as h:
+            h.finish(h.start("earlier"), content=[text("prior reply")])
             ticket = find(h.finish(h.start(), content=[call("read", path="test")]), "tool")["ticket"]
             h.step("configure", binding=dict(ref="demo/small", contextWindow=4096))
             payload = "HEAD" + "x" * (size - 8) + "TAIL"
@@ -238,8 +240,32 @@ def smaller_window(program):
                 effects.append(find(rows, "turn_end")["status"])
             assert "model" in effects, f"{size} bytes retained in history, no request or summary: {effects}"
             model = find(rows, "model")
-            if size == 50000 and model["purpose"] == "conversation":
-                assert payload not in json.dumps(model["items"]), "full result exceeds the new window"
+            assert model["purpose"] == "conversation"
+            result = model["items"][-1]
+            visible = result["content"][0]["text"]
+            assert result["status"] == "completed" and result["callId"] == model["items"][-2]["content"][0]["id"]
+            assert visible.startswith("HEAD") and visible.endswith("TAIL")
+            if size == 500:
+                assert visible == payload
+                continue
+            assert len(visible.encode()) < 4096 * 4 and payload not in json.dumps(model["items"])
+            h.options.update(model="demo/small", contextWindow=4096)
+            replay = find(h.restart(), "model")
+            assert replay["items"] == model["items"]
+            timer = find(h.finish(replay, **NETWORK), "timer")
+            h.step("configure", binding=dict(ref="demo/main", contextWindow=200000))
+            h.clock = timer["dueMs"]
+            retried = find(h.step("wake", ticket=timer["ticket"]), "model")
+            assert retried["items"] == model["items"] and retried["model"] == model["model"]
+            h.finish(retried, content=[text("done")])
+            summary = find(h.step("compact", keepRecentTokens=1000), "model")
+            assert summary["purpose"] == "summary" and payload not in json.dumps(summary["items"])
+            find(h.finish(summary, content=[text("prior summary")]), "compaction_end")
+            lookup = find(h.step("prompt", requestId="next", content=[text("next")]), "load")
+            expanded = find(h.step("loaded", ticket=lookup["ticket"], result=dict(type="lookup", value=None)), "model")["items"]
+            original, = [r for r in expanded if r.get("callId") == result["callId"]]
+            assert original["content"] == [text(payload)] and payload in h.history
+            assert "prior summary" in json.dumps(expanded)
 
 
 def lookup_queue(program):
@@ -306,17 +332,105 @@ def changed_provider(program):
 
 def transformed_preview(program):
     failures = []
-    for raw in ("x" * 60000, "x\n" * 2101):
+    for blocks in ([text("x" * 60000)], [text("x\n" * 2101)],
+                   [text("HEAD" + "界" * 10000), text("🌿" * 9000 + "TAIL")]):
         with closing(Host(program, env=ENV, hooks=dict(afterToolCall=True))) as h:
             req = h.start()
             ticket = find(h.finish(req, content=[call("read", path="test")]), "tool")["ticket"]
-            find(h.step("tool_result", ticket=ticket, status="completed", output=[text("small")]), "hook")
-            rows = h.step("transformed", ticket=ticket, patch=dict(output=[text(raw)]))
+            find(h.step("tool_result", ticket=ticket, status="completed", usage=dict(input=42), output=[text("RAW")]), "hook")
+            rows = h.step("transformed", ticket=ticket, patch=dict(output=blocks))
             result = find(rows, "model")["items"][-1]
             visible = "".join(block["text"] for block in result["content"])
+            assert "RAW" not in visible and result["status"] == "completed" and result["usage"]["input"] == 42
+            if len(blocks) > 1:
+                assert visible.startswith("HEAD") and visible.endswith("TAIL")
             if len(visible.encode()) > 50 * 1024 or len(visible.splitlines()) > 2000:
                 failures.append((len(visible.encode()), len(visible.splitlines())))
     assert not failures, f"oversized model previews (bytes, lines): {failures}"
+
+
+def namespace_delta(program):
+    def definition(name, label):
+        return dict(name="demo." + name, namespaceDescription=label,
+                    description="private tool description", inputSchema={"type": "object"})
+
+    with closing(Host(program, codeMode=True)) as h:
+        def check(index, tools, label, changed):
+            count = h.history.count('"role":"system"')
+            assert not h.send(input=dict(type="replace_bindings", externalTools=tools)).get("error")
+            model = h.start("step" + str(index))
+            systems = [row["message"] for row in entries(h) if row.get("message", {}).get("role") == "system"]
+            assert len(systems) == count + changed
+            if changed:
+                assert [section["name"] for section in systems[-1]["sections"]] == ["codemode"]
+                if count:
+                    assert set(systems[-1]) == {"role", "sections"}
+            prompt = model["instructions"]
+            assert prompt.count("- demo") == int(bool(tools))
+            if label:
+                assert "- demo: " + label in prompt
+            assert "private tool description" not in prompt and "demo.lookup" not in prompt
+            assert [tool["name"] for tool in model["tools"]] == ["execute"]
+            h.finish(model, content=[text("ok")])
+
+        first = definition("lookup", "First label")
+        second = definition("find", "New label")
+        check(1, [first], "First label", 1)
+        check(2, [dict(first, namespaceDescription="New label")], "New label", 1)
+        for invalid in ([first, second], [definition("find", "bad\nlabel")], [definition("find", "界" * 171)]):
+            assert "error" in h.send(input=dict(type="replace_bindings", externalTools=invalid))
+        check(3, [second, definition("lookup", "New label")], "New label", 0)
+        changed_schema = dict(second, inputSchema={"type": "object", "required": ["name"]})
+        check(4, [definition("lookup", "New label"), changed_schema], "New label", 0)
+        check(5, [second], "New label", 0)
+        check(6, [], None, 1)
+
+
+def namespace_replay(program):
+    class ScriptHost(Host):
+        log = ""
+
+        def send(self, **frame):
+            incoming = frame.get("input", {})
+            if incoming.get("type") == "loaded" and incoming["result"]["type"] == "snapshot":
+                incoming["result"]["executionLog"] = self.log
+            reply = super().send(**frame)
+            for output in (reply or {}).get("outputs", []):
+                append = output.get("effect", {}).get("executionLog")
+                if append:
+                    if append["offset"] == 0:
+                        self.log = ""
+                    assert len(self.log.encode()) == append["offset"]
+                    self.log += append["bytes"]
+            return reply
+
+    def tool(name):
+        return dict(name="demo." + name, namespaceDescription="Lookup", replay="safe",
+                    description="Find", inputSchema={"type": "object"})
+
+    old = [tool("find"), tool("lookup")]
+    changed = dict(old[1], inputSchema=dict(type="object", properties={"needle": {"type": "string"}}))
+    current = [changed, tool("alpha"), old[0]]
+    page = 'offset => search({namespace:"demo",offset,limit:1})'
+    code = f"const page={page}; const first=page(0); await tools.demo.find({{}}); return [first,page(first.nextOffset)]"
+    with closing(ScriptHost(program, externalTools=old)) as h:
+        model = h.start()
+        first = find(h.finish(model, content=[call("execute", code=code)]), "tool")
+        h.options["externalTools"] = current
+        retry = find(h.restart(), "tool")
+        assert retry["ticket"] == dict(first["ticket"], attempt=2)
+        next_model = find(h.step("tool_result", ticket=retry["ticket"], status="completed", output=[text("ok")]), "model")
+        assert model["instructions"] == next_model["instructions"] and h.history.count('"role":"system"') == 1
+        a, b = json.loads(next_model["items"][-1]["content"][0]["text"])
+        assert a["matches"][0]["name"] == "demo.find" and a["nextOffset"] == 1
+        assert b["matches"][0]["name"] == "demo.lookup" and "nextOffset" not in b
+        assert "needle" not in b["matches"][0]["signature"]
+        search = call("execute", code='return search({namespace:"demo"}).matches')
+        search["id"] = "101"
+        after = find(h.finish(next_model, content=[search]), "model")
+        matches = json.loads(after["items"][-1]["content"][0]["text"])
+        assert [m["name"] for m in matches] == ["demo.alpha", "demo.find", "demo.lookup"]
+        assert "needle" in matches[-1]["signature"] and h.history.count('"role":"system"') == 1
 
 
 if __name__ == "__main__":
@@ -325,7 +439,8 @@ if __name__ == "__main__":
     cases = (terminal_receipts, cancelled_shell, duplicate_prompt, summary_restart, state_only,
              no_retry, stale_terminal, projection, deterministic, parallel_script, hook_admission,
              lookup_queue, usage_attempts, misleading_summary, changed_provider,
-             grep_preview, smaller_window, transformed_preview)
+             grep_preview, smaller_window, transformed_preview, namespace_delta,
+             namespace_replay)
     failures = 0
     for case in cases:
         try:

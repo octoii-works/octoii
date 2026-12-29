@@ -1,5 +1,6 @@
 //! Each transition is prepared before dispatch, including
 //! hook boundaries and the real result required for a post-call transformation.
+const preview = @import("preview.zig");
 const std = @import("std");
 const tools = @import("../tools.zig");
 const ids = @import("../ids.zig");
@@ -148,7 +149,8 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
             .provisional = !cancel and action != .recover and !th.hooks.before_tool_call and !th.hooks.after_tool_call,
         };
         for (update.batch.slots) |slot| {
-            const m: msg.Message = .{ .tool_result = slot.done };
+            var m: msg.Message = .{ .tool_result = slot.done };
+            try preview.limit(a, &m.tool_result, preview.maximum);
             try rows.append(a, .{ .turn = active.turn, .timestamp = timestamp, .id = try seq.take(ids.EntryId), .data = .{ .message = m } });
             try items.append(a, m);
         }
@@ -194,6 +196,7 @@ pub fn prepare(th: anytype, a: Allocator, seq: *ids.IdSequence, timestamp: u64, 
     while (true) {
         if (final) |result| {
             var m: msg.Message = .{ .tool_result = result };
+            try preview.limit(a, &m.tool_result, preview.maximum);
             try storage.outputs.stamp(a, &m.tool_result, timestamp, th.output_retention_days);
             const entry: storage.Entry = .{ .turn = active.turn, .timestamp = timestamp, .id = try seq.take(ids.EntryId), .data = .{ .message = m } };
             try rows.append(a, entry);

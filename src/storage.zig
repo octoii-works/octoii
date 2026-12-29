@@ -155,6 +155,7 @@ pub const Entry = struct {
 };
 
 pub const Execution = struct {
+    preview_bytes: ?u32 = null,
     config_revision: u64 = 0,
     turn: ids.EntryId,
     ticket: ids.Ticket,

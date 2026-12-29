@@ -43,6 +43,8 @@ pub const Change = struct {
     end: ?storage.TurnEnd = null,
     retry_at: ?u64 = null,
     resuming: bool = false,
+    preview_bytes: ?u32 = null,
+    request_items: ?[]const msg.Message = null,
     notices: []const Event = &.{},
     cancel: ?ids.Ticket = null,
 };

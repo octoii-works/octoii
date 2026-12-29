@@ -90,13 +90,15 @@ Wrap each of those objects in `model_event.data` with the request ticket and tim
 
 ## Offline tools and reconnects
 
+An external tool can supply a single-line `namespaceDescription` of up to 512 UTF-8 bytes. All supplied nonempty labels for a namespace must agree. Updating a label changes the Code Mode section in the next conversation request. The script directory and dispatch contract remain independent of this label.
+
 Publish complete directories at a serial boundary. Mark only namespaces expected to return as offline. Supply the same fields at creation when restoring a durable Thread. New scripts see only ready tools. An existing script can wait for a tool in its frozen directory. A committed `binding_required` event carries its name and ticket. The host can wait outside the kernel or release the handle and restore later.
 
 The following inner inputs take a namespace offline, restore its original definition and resume the waiting ticket. Use the actual definition, ticket and timestamp.
 
 ```jsonl
 {"type":"replace_bindings","externalTools":[],"offlineNamespaces":["demo"]}
-{"type":"replace_bindings","externalTools":[{"name":"demo.find","description":"Find","inputSchema":{"type":"object"}}],"offlineNamespaces":[]}
+{"type":"replace_bindings","externalTools":[{"name":"demo.find","namespaceDescription":"Fixture data","description":"Find","inputSchema":{"type":"object"}}],"offlineNamespaces":[]}
 {"type":"resume_binding","ticket":{"id":"9","attempt":1},"timestamp":20}
 ```
 
@@ -125,6 +127,7 @@ Send `{"type":"replace_env","env":{"id":"project-b","cwd":"/work","writable":tru
 - If saving an optional execute text attachment fails before publication, send `commit_failed` with `kind` set to `output_unavailable`. Discard the old proposal and publish the returned replacement with its new ticket. It preserves the preview and required images, removes the failed file reference and reports a warning. Never use this for an uncertain commit or for missing required data.
 - Create a fresh handle to resume. Send `{"wire":2,"storage":1,"input":{"type":"restore","timestamp":9}}`. Respond to the load using `loaded` with the returned ticket and a `result` of type `snapshot`. Supply `state`, `segments` and, where applicable, `start`, `executionLog` and `codeStore`. A lookup load expects `{"type":"lookup","value":...}` with the original line or null. If the lookup could not be performed, send `{"type":"failed"}` as its result. The kernel rejects the prompt with a storage error. Only a successful lookup can establish that a key was absent.
 - For conversation and summary retries, deliver `wake` with the timer ticket and a timestamp at or after `dueMs`. Dispatch only a new model effect after confirmation. Recovery resumes a turn's timer at the saved deadline and abandons an unpublished standalone compaction. A reserved attempt does not consume usage.
+- A conversation that needs shorter tool text stores the optional `execution.previewBytes` limit in its state. Preserve it across retries. The original history remains available to later requests with a larger window.
 - Pending summary snapshots now require `retryPolicy`, `retryAt` and `invalidated` in `execution.summary`. Finish in-flight summaries before upgrading from a build that lacks these fields. No conversion is provided.
 - `octoii_fork` takes a fresh child and an idle parent. Read the resulting child outputs as for a successful step. Follow [the segmented publication and attachment rules](../README.md#context-and-forks). The host owns dependency transfer.
 

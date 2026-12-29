@@ -112,6 +112,7 @@ pub const Output = union(enum) { event: event.Event, effect: Effect };
 pub const ThreadStatus = enum { idle, running, waiting };
 
 const Active = struct {
+    preview_bytes: ?u32 = null,
     config_revision: u64,
     model: model.ModelRef,
     source: ?[]const u8,
@@ -158,6 +159,7 @@ pub const Thread = struct {
     revoking: bool = false,
     disabled_tools: []const []const u8,
     attachment_arena: Arena,
+    request_arena: Arena,
     output_retention_days: ?u32,
     output_directory: ?[]const u8,
     code_store: []const u8 = "{}",
@@ -241,6 +243,7 @@ pub const Thread = struct {
         var self: Thread = .{
             .disabled_tools = disabled_names,
             .attachment_arena = Arena.init(gpa),
+            .request_arena = Arena.init(gpa),
             .output_retention_days = options.output_retention_days,
             .output_directory = if (options.output_directory) |dir| try a.dupe(u8, dir) else null,
             .gpa = gpa,
@@ -311,6 +314,7 @@ pub const Thread = struct {
         self.vm.reset(self.gpa);
         if (self.registry) |*owner| owner.deinit();
         self.attachment_arena.deinit();
+        self.request_arena.deinit();
         self.archived.deinit(self.gpa);
         self.summary_stream.deinit(self.gpa);
         if (self.initial) |*initial| initial.arena.deinit();
@@ -508,7 +512,7 @@ pub const Thread = struct {
         } else if (preparing) {
             _ = try fresh.continuePreparation(timestamp, .start);
         } else if (active) |ex| {
-            fresh.active = .{ .config_revision = ex.config_revision, .model = ex.model, .source = ex.source, .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
+            fresh.active = .{ .preview_bytes = ex.preview_bytes, .config_revision = ex.config_revision, .model = ex.model, .source = ex.source, .turn = ex.turn, .ticket = ex.ticket, .retry_at = ex.retry_at, .policy = ex.retry_policy, .options = ex.options };
             fresh.loading = timestamp;
             if (ex.tool != null or ex.reads != null) {
                 fresh.active.?.tool = ex.tool;
@@ -1123,7 +1127,11 @@ pub const Thread = struct {
         if (change.next != null or (change.end != null and self.control.requested != null)) {
             var preview = Arena.init(self.gpa);
             defer preview.deinit();
-            const check = if (self.preparing != null) schedule.verifyContinuation(self, preview.allocator(), change) else schedule.plan(self, preview.allocator(), &seq, &change);
+            if (change.next != null) {
+                _ = self.request_arena.reset(.free_all);
+                if (change.resuming) try schedule.replay(self, &change);
+            }
+            const check = if (self.preparing != null) schedule.verifyContinuation(self, preview.allocator(), &change) else schedule.plan(self, preview.allocator(), &seq, &change);
             check catch |err| switch (err) {
                 error.ContextOverflow => {
                     if (self.currentTurn() == null) return err;
@@ -1254,6 +1262,7 @@ pub const Thread = struct {
         } else if (change.next) |ticket| {
             const cutoff = if (change.resuming) self.requestCutoff() else prepare.cutoff(change.entries) orelse self.requestCutoff();
             state.execution = .{
+                .preview_bytes = change.preview_bytes,
                 .ticket = ticket,
                 .turn = self.currentTurn() orelse change.entries[0].id,
                 .binding = self.catalog.binding,
@@ -1301,7 +1310,7 @@ pub const Thread = struct {
 
     fn activeSnapshot(self: *const Thread) storage.Execution {
         const active = self.active.?;
-        return .{ .config_revision = active.config_revision, .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = if (active.provisional) |row| row.id else self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
+        return .{ .preview_bytes = active.preview_bytes, .config_revision = active.config_revision, .ticket = active.ticket, .turn = active.turn, .model = active.model, .binding = self.catalog.binding, .tool = active.tool, .reads = active.reads, .cancelling = active.cancelling(), .cutoff = if (active.provisional) |row| row.id else self.requestCutoff(), .source = active.source, .options = active.options, .retry_policy = active.policy, .retry_at = active.retry_at, .steering = self.steering.items };
     }
 
     fn retryCommit(self: *Thread) ![]const Output {
@@ -1596,14 +1605,14 @@ pub const Thread = struct {
             self.outputs[i + 1] = .{ .event = .{ .turn_start = turn } };
             i += 2;
         }
-        if (change.next) |ticket| self.active = .{ .config_revision = revision, .model = ref, .source = source, .turn = turn, .ticket = ticket, .retry_at = change.retry_at, .policy = policy, .options = options };
+        if (change.next) |ticket| self.active = .{ .preview_bytes = change.preview_bytes, .config_revision = revision, .model = ref, .source = source, .turn = turn, .ticket = ticket, .retry_at = change.retry_at, .policy = policy, .options = options };
         if (change.retry_at) |due| {
             const next = change.next.?;
             self.outputs[i] = .{ .event = .{ .retry_start = .{ .ticket = next, .due_ms = due } } };
             self.outputs[i + 1] = .{ .effect = .{ .timer = .{ .ticket = next, .due_ms = due } } };
             return self.outputs[0 .. i + 2];
         }
-        if (change.next) |ticket| return self.request(ticket, i);
+        if (change.next) |ticket| return self.request(ticket, i, change.request_items);
         self.outputs[i] = .{ .event = .{ .turn_end = change.end.? } };
         return self.outputs[0 .. i + 1];
     }
@@ -1630,15 +1639,15 @@ pub const Thread = struct {
         return null;
     }
 
-    fn request(self: *Thread, ticket: Ticket, index: usize) []const Output {
+    fn request(self: *Thread, ticket: Ticket, index: usize, projected: ?[]const msg.Message) []const Output {
         self.outputs[index] = .{ .event = .{ .step_start = ticket } };
         self.outputs[index + 1] = .{ .effect = .{ .model = .{
             .ticket = ticket,
             .model = self.active.?.model,
             .config_revision = self.active.?.config_revision,
             .instructions = self.system.rendered orelse self.instructions,
-            .items = self.context.items,
-            .measured_after = self.measuredFor(self.active.?.model),
+            .items = projected orelse self.context.items,
+            .measured_after = if (projected != null) null else self.measuredFor(self.active.?.model),
             .tools = self.declared.frozen(),
             .cutoff = self.requestCutoff(),
             .source = self.active.?.source,

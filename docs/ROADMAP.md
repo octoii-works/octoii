@@ -2,9 +2,9 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
-[本轮审计](ACCEPTANCE.md)以 `65380dba` 为基准。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，117 条已验证、131 条部分覆盖、4 条有偏差、7 条未验证。另有一项正文要求未满足。暂不签署完整验收。
+[本轮审计](ACCEPTANCE.md)已复验五项问题。[259 条验收场景](ACCEPTANCE-MATRIX.md)中，123 条已验证、129 条部分覆盖、7 条未验证。暂不签署完整验收。
 
-优先修复小窗口重投影、后置钩子输出限额和 grep 匹配预览，再补齐命名空间描述及输出过期判定。使用 `python3 probes/rfc_audit.py` 复现三个运行时差异。此前八轮复验保留在[历史报告](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE.md)。
+下一轮优先验证三种协议的等价用量与工具准入、长轮次压缩后恢复和分叉、末段恰满时的追加边界。补充回归用 `python3 probes/rfc_audit.py` 运行。此前八轮复验保留在[历史报告](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE.md)。
 
 ## 新版代码组织
 

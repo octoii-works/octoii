@@ -155,6 +155,10 @@ pub fn stateBytes(arena: Allocator, state: s.State) ![]const u8 {
         try out.objectField("turn");
         try out.write(e.turn);
         try decimal(&out, "configRevision", e.config_revision);
+        if (e.preview_bytes) |cap| {
+            try out.objectField("previewBytes");
+            try out.write(cap);
+        }
         try out.objectField("model");
         try out.write(e.model);
         try out.objectField("ticket");
@@ -409,7 +413,9 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     }
     if (active != .object) return error.Corrupt;
     const reads = active.object.get("reads");
-    try object(active, if (reads == null) 14 else 15);
+    const cap = if (active.object.contains("previewBytes")) try integer(u32, active, "previewBytes") else null;
+    try object(active, 14 + @as(usize, @intFromBool(reads != null)) + @as(usize, @intFromBool(cap != null)));
+    if (cap) |n| if (n < 256 or n > 50 * 1024) return error.Corrupt;
     const config_revision = try number(active, "configRevision");
     if (config_revision > revision) return error.Corrupt;
     if (reads) |batch| {
@@ -424,6 +430,7 @@ pub fn decodeState(arena: Allocator, bytes: []const u8) !s.State {
     const steering = try readSteering(arena, active);
     state.execution = .{
         .config_revision = config_revision,
+        .preview_bytes = cap,
         .turn = try ids.EntryId.parse(try str(active, "turn")),
         .ticket = .{ .id = try ids.CallId.parse(try str(ticket, "id")), .attempt = try integer(u32, ticket, "attempt") },
         .cutoff = try ids.EntryId.parse(try str(active, "cutoff")),

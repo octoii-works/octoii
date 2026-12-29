@@ -121,7 +121,7 @@ The native host starts enabled servers from the user file `~/.octoii/mcp.json` w
 {
   "mcpServers": {
     "local": { "command": "/path/to/server", "args": ["--stdio"] },
-    "docs": { "url": "https://example.com/mcp" }
+    "docs": { "url": "https://example.com/mcp", "description": "Search product documentation" }
   }
 }
 ```
@@ -275,11 +275,12 @@ Successful reads can add scoped instructions to the next request. Write and edit
 
 ## Code Mode
 
-Set `ThreadOptions.code_mode = true` to expose `execute` alongside the available built-ins. Supplying `ThreadOptions.external_tools` also enables it. Initialize the Thread with the complete ready directory. The kernel copies the definitions. External names must have a namespace and a local name separated by a dot. The first dot separates the two, so `my-api.issue.get` is callable as `tools["my-api"]["issue.get"]`. The model sees namespace names and can use synchronous `search()` inside the script. It cannot invoke an external tool directly or nest another execute.
+Set `ThreadOptions.code_mode = true` to expose `execute` alongside the available built-ins. Supplying `ThreadOptions.external_tools` also enables it. Initialize the Thread with the complete ready directory. The kernel copies the definitions. External names must have a namespace and a local name separated by a dot. The first dot separates the two, so `my-api.issue.get` is callable as `tools["my-api"]["issue.get"]`. The model sees namespace names and optional single-line descriptions. Set `namespace_description` on a definition or `description` on an MCP server. Labels in one namespace must agree and fit in 512 UTF-8 bytes. The model can use synchronous `search()` inside the script. It cannot invoke an external tool directly or nest another execute.
 
 ```zig
 const lookup: octoii.ToolDefinition = .{
     .name = "fixture.lookup",
+    .namespace_description = "Look up fixture data.",
     .description = "Return a code as text.",
     .input_schema = .{ .object = .empty },
     .execution_mode = .parallel,
@@ -325,7 +326,7 @@ DiskStore writes a best-effort `retire.json` record before replacing script stor
 
 The native CLI keeps long outputs indefinitely by default. Set `shellLogRetentionDays` in your user config to 1–36500 to give new Shell and execute output files an expiry date. Nested `tools.shell` deliveries retain their original deadlines across replay and appear in `details.shellOutputs` on the parent execute result. Changing the setting leaves existing deadlines intact. Shell discards its temporary capture when the entire result fits in the preview.
 
-Run `/gc` on an idle Thread to remove expired files from summarized history. It scans published segments on demand, keeping active references, shared files with any unexpired reference, names mentioned in the current window or script Store, and files locked by readers. It verifies file identity, size and BLAKE3 before deletion. It preserves images and untracked files in published Threads. A scan exceeding 100,000 distinct managed outputs stops before deletion.
+Run `/gc` on an idle Thread to remove expired files from summarized history. It scans published segments on demand, keeping active references, shared files with any unexpired reference, names mentioned in the current window or script Store, and files locked by readers. It verifies file identity, size and BLAKE3 before deletion. It preserves images and untracked files in published Threads. A scan exceeding 100,000 distinct managed outputs stops before deletion. A collected file leaves an empty `.expired-<filename>` marker in the output directory. Native `read` reports `OutputExpired` for a missing output with that marker. Missing files without a marker still report `FileNotFound`.
 
 The same command checks for interrupted creations in the current workspace. A fresh Thread lives under `.pending-<id>` until its first durable publication. Closing an unpublished session normally removes that directory. After a process crash, `/gc` checks the creation marker, workspace, locks and directory layout before removal. Unknown entries, links, active writers and locked files prevent cleanup. No background scan runs at startup.
 

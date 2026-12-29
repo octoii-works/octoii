@@ -12,7 +12,10 @@ pub const NativeFS = struct {
 
     fn openFile(_: *anyopaque, io: Io, a: Allocator, path: []const u8) !env.FileReader {
         const file = try a.create(Io.File);
-        file.* = try Io.Dir.openFileAbsolute(io, path, .{});
+        file.* = Io.Dir.openFileAbsolute(io, path, .{}) catch |err| {
+            if (err == error.FileNotFound and @import("attachments.zig").expired(io, path)) return error.OutputExpired;
+            return err;
+        };
         errdefer file.close(io);
         switch ((try file.stat(io)).kind) {
             .file => {},

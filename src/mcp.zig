@@ -71,6 +71,7 @@ const Spec = struct {
     }
 
     fn validate(self: Spec) !void {
+        if (self.description) |label| if (!tools.validNamespaceDescription(label)) return error.InvalidMcpConfig;
         if ((self.command == null) == (self.url == null)) return error.InvalidMcpConfig;
         if (self.command) |command| {
             if (self.oauth != null or command.len == 0 or self.headers != null or self.args.len > 256) return error.InvalidMcpConfig;
@@ -734,7 +735,7 @@ const Server = struct {
                 budget -= size;
                 const name = try std.mem.concat(a, u8, &.{ s.name, ".", local });
                 for (list.items) |old| if (eq(u8, old.name, name)) return error.DuplicateTool;
-                try list.append(a, .{ .name = name, .source = &s.source, .description = desc, .input_schema = input, .output_schema = output });
+                try list.append(a, .{ .name = name, .source = &s.source, .namespace_description = s.spec.description, .description = desc, .input_schema = input, .output_schema = output });
             }
             if (!page.object.contains("nextCursor")) {
                 s.staged = .{ .arena = arena, .defs = list.items };

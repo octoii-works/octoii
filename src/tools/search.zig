@@ -91,8 +91,9 @@ fn less(_: void, a: []const u8, b: []const u8) bool {
 fn preview(line: []const u8, end: usize) []const u8 {
     if (line.len <= 512) return line;
     var start = @min(end -| 384, line.len - 512);
-    while (start > 0 and line[start] & 0xc0 == 0x80) start -= 1;
-    var stop = start + 512;
+    // Moving the start backwards can lose the end of a match at EOF.
+    while (start < line.len and line[start] & 0xc0 == 0x80) start += 1;
+    var stop = @min(line.len, start + 512);
     while (stop < line.len and line[stop] & 0xc0 == 0x80) stop -= 1;
     return line[start..stop];
 }

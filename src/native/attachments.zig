@@ -5,6 +5,49 @@ const Import = @import("../storage/outputs.zig").Import;
 const Io = std.Io;
 const Dir = Io.Dir;
 
+fn expiryName(buf: *[80]u8, key: []const u8) []const u8 {
+    return std.fmt.bufPrint(buf, ".expired-{s}", .{key}) catch unreachable;
+}
+
+// Only a verified collection can explain a missing output. A reader always
+// tries the live file first, including during publication and collection.
+pub fn expired(io: Io, path: []const u8) bool {
+    const parent = std.fs.path.dirname(path) orelse return false;
+    if (!std.mem.eql(u8, std.fs.path.basename(parent), "outputs")) return false;
+    const key = std.fs.path.basename(path);
+    if (!@import("creation.zig").outputName(key)) return false;
+    const dir = Dir.openDirAbsolute(io, parent, .{ .follow_symlinks = false }) catch return false;
+    defer dir.close(io);
+    var buf: [80]u8 = undefined;
+    const stat = dir.statFile(io, expiryName(&buf, key), .{ .follow_symlinks = false }) catch return false;
+    return stat.kind == .file and stat.size == 0 and stat.nlink == 1;
+}
+
+pub fn clearExpiry(dir: Dir, io: Io, key: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const marker = expiryName(&buf, key);
+    const stat = dir.statFile(io, marker, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind != .file or stat.size != 0 or stat.nlink != 1) return error.Conflict;
+    try dir.deleteFile(io, marker);
+    try syncDir(dir, io);
+}
+
+pub fn expire(dir: Dir, io: Io, key: []const u8) !void {
+    var buf: [80]u8 = undefined;
+    const marker = expiryName(&buf, key);
+    // A prior interruption can leave a marker next to an intact output.
+    try clearExpiry(dir, io, key);
+    const file = try dir.createFile(io, marker, .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    errdefer dir.deleteFile(io, marker) catch {};
+    defer file.close(io);
+    try file.sync(io);
+    try syncDir(dir, io);
+    try dir.deleteFile(io, key);
+}
+
 pub fn syncDir(dir: Dir, io: Io) !void {
     // Linux lookup-only handles use O_PATH and cannot be passed to fsync.
     const opened = try dir.openDir(io, ".", .{ .iterate = true });
@@ -90,6 +133,7 @@ pub fn copy(source: anytype, dest: Dir, io: Io, items: []const Import) !void {
         try item.copyTo(source, &writer.interface);
         try file.sync(io);
         var buf: [64]u8 = undefined;
+        if (item.kind != .image) try clearExpiry(to, io, item.filename(&buf));
         try to.renamePreserve(tmp, to, item.filename(&buf), io);
         try syncDir(to, io);
     }

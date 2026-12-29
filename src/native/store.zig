@@ -342,7 +342,7 @@ pub const DiskStore = struct {
                 else => return err,
             };
             defer file.close(self.io);
-            try dir.deleteFile(self.io, key);
+            try files.expire(dir, self.io, key);
             total += 1;
         }
         if (total != 0) try syncDir(dir, self.io);
@@ -410,6 +410,7 @@ pub const DiskStore = struct {
             errdefer dir.deleteFile(self.io, tmp) catch {};
             try file.writePositionalAll(self.io, item.bytes, 0);
             try file.sync(self.io);
+            if (item.kind == .output) try files.clearExpiry(dir, self.io, &hex);
             try dir.renamePreserve(tmp, dir, &hex, self.io);
         }
         try syncDir(dir, self.io);
