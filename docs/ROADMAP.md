@@ -2,6 +2,8 @@
 
 [七份已批准的 RFC](rfcs/0000-architecture.md) 定义产品行为。此处记录代码组织、实施进度和验收顺序。[验收审计](ACCEPTANCE.md) 按条款列出可运行证据和待补齐的行为。
 
+本轮[验收报告](ACCEPTANCE.md)和[逐项矩阵](ACCEPTANCE-MATRIX.md)以 `b889bc7d` 为基线。阶段主路径已贯通，完整验收仍未通过。优先处理后置钩子取消和外部模型终态准入，其他缺口按矩阵跟踪。
+
 ## 新版代码组织
 
 保留一个 Zig Package 和一个公共库。使用者通过 `@import("octoii")` 访问 `src/root.zig` 选定的公共 API。每个模块以 `src/<name>.zig` 为入口，子实现按需放入 `src/<name>/`。例如 `model.zig` 定义模型接口，`model/responses.zig` 实现协议适配。小模块只需一个文件。

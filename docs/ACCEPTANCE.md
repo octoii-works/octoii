@@ -1,58 +1,109 @@
-# Octoii acceptance audit
+# Octoii 验收审计
 
-> Historical reference for the [archived runtime](https://github.com/octoii-works/octoii/tree/archive/agent-runtime-v1). See the [roadmap](ROADMAP.md) for current coverage.
+审计基线为 [b889bc7d](https://github.com/octoii-works/octoii/commit/b889bc7df6ffdcfa82d3f903f7c1482498139245)，分支 `refactor/kernel`。2026-12-29 在 macOS arm64、Zig 0.17.1、Node.js 26.15.1 上执行。审计只增加证据和文档，未修改运行时代码或已批准的 RFC。
 
-These measurements and row numbers refer to the RFCs and implementation at [0d31a773](https://github.com/octoii-works/octoii/tree/0d31a773/docs/rfcs). The revised [RFC series](rfcs/0000-architecture.md) requires a new acceptance pass. The [roadmap](ROADMAP.md) tracks the outstanding cases.
+**结论为暂不签署完整验收。** Phase 0 至 8 的主要路径可以运行。现有测试全部通过，但后置转换被取消时原始内容会进入下一次请求，外部模型回送互相矛盾的终态也能触发写入派发。建议先解决这两项，再冻结嵌入协议和发布版本。
 
-## Verification record
+## 覆盖范围
 
-The [JSONL storage audit](STORAGE-AUDIT.md) covers the authoritative log, incremental host protocol, cache validation, fork provenance and limits. The [application interface](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/api.zig) tests input acceptance, steering, cancellation, fork and restore. The [model audit](MODEL-AUDIT.md) includes historical paid measurements from the previous storage format. These do not establish live-provider acceptance for this revision.
+[逐项矩阵](ACCEPTANCE-MATRIX.md) 逐行链接判据、测试或实现及缺少的证据。计入 RFC-0000 的 3 个贯穿步骤、11 个跨模块场景和 RFC-0001 至 0006 的所有验收条目。保留跨文档重叠，不把正文示例、类型字段和历史路线图重复计数。正文约束另列在下文。
 
-Debug and ReleaseSafe each passed 179 tests on macOS arm64. The [Linux ARM64](LINUX.md#jsonl-verification) Debug build passed the same 179 tests. WASI passed 150 and skipped 29 platform-specific cases. All twelve local Python suites passed, including 25 configuration schema cases. The shared native, C and WASI driver passed 44 runs on each platform. The Linux guest also ran five disk pressure scenarios. Headless Chrome completed a fresh-instance scripted edit on macOS.
+| RFC | 已验证 | 部分 | 偏差 | 未验证 | 合计 |
+|---|---:|---:|---:|---:|---:|
+| [0000](ACCEPTANCE-MATRIX.md#rfc-0000) | 5 | 6 | 3 | 0 | 14 |
+| [0001](ACCEPTANCE-MATRIX.md#rfc-0001) | 6 | 11 | 2 | 0 | 19 |
+| [0002](ACCEPTANCE-MATRIX.md#rfc-0002) | 9 | 20 | 0 | 1 | 30 |
+| [0003](ACCEPTANCE-MATRIX.md#rfc-0003) | 21 | 44 | 5 | 14 | 84 |
+| [0004](ACCEPTANCE-MATRIX.md#rfc-0004) | 11 | 28 | 2 | 2 | 43 |
+| [0005](ACCEPTANCE-MATRIX.md#rfc-0005) | 9 | 17 | 3 | 2 | 31 |
+| [0006](ACCEPTANCE-MATRIX.md#rfc-0006) | 9 | 21 | 4 | 4 | 38 |
+| 全部 | 70 | 147 | 19 | 23 | 259 |
 
-## Cross-module behavior
+- **已验证**表示本次运行有直接断言或可组合的等价证据。
+- **部分**表示只跑通子场景，或者尚缺指定组合、时序、计数或宿主对照。
+- **偏差**表示复现了相反行为，或当前实现与条款有明确差异。
+- **未验证**表示未执行对应条件。实现存在、编译通过和测试名称相近均不能代替场景验证。
 
-| RFC-0000 case | Evidence | Remaining work |
-| --- | --- | --- |
-| Shared task, steps 1–4 | [Shared host driver](../probes/embed.mjs) compares direct and scripted read, edit and verification. It restarts before the write hook, changes the file for the conflict case and interrupts after the write. | The C and Wasm workspaces are simulated. Only the native reference modifies a real file. |
-| 1. Missing receipt | [Recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig) tests a duplicate prompt during lookup and a historical input omitted from a compacted cache. | A recovered receipt must leave no new guidance queued. |
-| 2. Parallel work with guidance | The shared driver submits two identical reads, returns B first, queues guidance and restores. Only A gets a new attempt. A and B precede the guidance in history. | The race winner and Promise.all order are checked separately in [recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig). |
-| 3–4. Pending hooks | [Recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig) exercises a saved tool result, a nested hook, and revocation during restart. | Rebinding an offline third-party tool is host-specific. |
-| 5. Compaction and model changes | [Compaction tests](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/compaction.zig) exercise steering, changed baselines, smaller models and restart. | The callback switches to a smaller model and queues two inputs. The stale summary is discarded and both inputs retain their order. |
-| 6–7. Failed publication and Shell ambiguity | [Disk recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/disk.zig), [journal publication](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/journal.zig), [disk-full probe](../probes/disk_full.py) and the shared host driver cover publication uncertainty, repeated recovery and no repeated Shell execution. | A physical device losing power is outside these fixtures. |
+行数不能当作项目完成百分比。相同问题可能命中多行，正文约束也可能没有对应的验收行。例如 0002 的表内没有单列无用量的中断尝试。下方 10 个未满足的探针断言与表中 19 个偏差场景有交集，不应相加。
 
-## Per-RFC acceptance
+## 需要优先处理的复现结果
 
-| RFC and rows | Executable evidence | Scope |
-| --- | --- | --- |
-| 0001, 1–4 | [Memory](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/memory.zig), [terminal](../probes/terminal.py), [shared host driver](../probes/embed.mjs) | Deterministic turn IDs, steering, late packets, partial parallel cancellation and hook revocation. The terminal fixture flushes response.completed, withholds EOF, queues a final input and verifies one follow-up request with one copy of the input. |
-| 0001, 5–7 | [Journal](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/journal.zig), [compaction](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/compaction.zig), [retry](../probes/retry.py) | Receipt lookup across a moving head, duplicate failure notifications during publication checks, blocked model reissue, compaction steering and frozen retries. |
-| 0001, 8–10 | [Recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig), [embedding](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/embedding.zig), [memory](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/memory.zig), [Code Mode](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/codemode.zig) | Reverse completion, cancellation before and after checkpoint restoration, mutation reconciliation, output serialization failure and borrowed output. See [failure coverage](STORAGE-AUDIT.md#failure-coverage) for limits. |
-| 0002, 1–5 | [Stream](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/stream.zig), [HTTP fixture](../probes/stream.py) | Bytewise UTF-8, mixed blocks, missing IDs, malformed and incomplete attempts. |
-| 0002, tool dispatch boundary | [Provider correction](../probes/provider.py), [shared driver](../probes/embed.mjs), [memory](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/memory.zig) | A complete but schema-invalid call yields an error under its own ID. Valid siblings proceed. An invalid JSON fragment still invalidates the response. The provider probes inspect both outbound protocols before correcting the call. |
-| 0002, 6–9 | [Retry](../probes/retry.py), [projection](../probes/projection.py), [journal](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/journal.zig) | Duplicate and stale responses, durable calls, model-specific data and request identity. [Active switching](../probes/model_switch.py) checks retry bytes, restart on each side of activation and refusal of mismatched endpoints. |
-| 0002, 10–11 | [Provider](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/provider.zig), [stream](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/stream.zig), [registered host](../probes/registered.py) | Cumulative usage, explicit deltas, external adapters and ordered projection. |
-| 0003, 1–3 | [Memory](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/memory.zig), [registry](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/registry.zig) | External tools, recursive calls, revocation and argument rewrites with a new attempt. |
-| 0003, 4–6 | [Recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig), [shared host driver](../probes/embed.mjs) | Prior read results, edit conflicts, distinct tickets and race order. All three hosts restart between identical edits. The first ticket stays resolved and the second returns a version conflict. |
-| 0003, 7–12 | [Memory](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/memory.zig), [Code Mode](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/codemode.zig), [disk-full probe](../probes/disk_full.py) | Caught rejections, return values, replay conflicts, unacknowledged Shell execution, unsettled calls and bounded execution. Direct history reads run locally, including mixed batches and hook transformations. A script completes 32 sequential history reads in one step. |
-| 0004, 1–6 | [Disk](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/disk.zig), [storage](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/storage.zig), [disk-full probe](../probes/disk_full.py) | Publication interruptions, partial lines, writer handoff, disk pressure and damaged checkpoint recovery. |
-| 0004, 7–10 | [Journal](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/journal.zig), [recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig), [Shell logs](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/shell_log.zig) | Input conflicts, reverse delivery, unknown mutations and independent fork retention. |
-| 0004, 11–15 | [Scale](../probes/scale.zig), [events](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/events.zig), [recovery](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/recovery.zig), [commit gate](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/thread.zig) | 100,000 events followed by compaction, divergent caches at identical Seq, malformed records, reads and incomplete head confirmations. |
-| 0005, 1–5 | [Context](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/context.zig), [compaction](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/compaction.zig), [preparation](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/preparation.zig) | Thresholds, pinned tasks, complete batches and retained earlier inputs. |
-| 0005, 6–9 | [Compaction](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/compaction.zig), [CLI probe](../probes/compaction.py), [projection](../probes/projection.py) | Separate budgets, stale summaries, atomic replacement and bounded overflow handling. |
-| 0005, 10–12 | [Instructions](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/instructions.zig), [recovery probe](../probes/recovery.py), [history](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/history.zig) | Subtree checks, precedence, failed reload, stable pagination and expiry. The recovery probe discovers two levels of instructions on the first scripted write. The target stays absent and a sibling write succeeds. |
-| 0006, 1–6 | [Shared host driver](../probes/embed.mjs), [C fixture](../probes/embed.c), [embedding](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/embedding.zig) | Complete traces, stale results, memory growth, copied JSON, corrupt checkpoints, repeated text and identical edits interrupted between calls. |
-| 0006, 7–11 | [Config](https://github.com/octoii-works/octoii/blob/fe2673ec6f4c0f774f3d3f56a635d62ff6b5a304/src/config.zig), [schema](../probes/config.py), [provider](../probes/provider.py), [terminal](../probes/terminal.py), [recovery](../probes/recovery.py), [login](../probes/login.py) | Endpoint isolation, reload, CLI arguments, piping, edits, broken stdout, terminal input and state restoration. |
+[独立探针](../probes/acceptance.py) 只向真实 C 消费程序发送固定 JSON，使用合成内容及内存提交，不执行模型请求或文件工具。分别使用系统 cc 和 Zig 工具链构建 C 消费程序。两次输出逐字节一致，共 25 项断言，15 项通过，10 项发现差异。优先级是本次审计建议。
 
-## Storage interfaces and limits
+### 1. 先保护工具结果与动作边界
 
-- The low-level `thread.Thread` emits load and commit effects in durable mode. The application driver uses a Journal internally. The C and Wasm hosts use JSON control messages and dedicated binary buffers for attachments.
-- Normal execution and recovery share the single pure `Thread.apply(PersistedEvent)`. Uncommitted replayable reads execute in memory and replay on crash; side effects and recoverable hooks commit dependencies, script delivery prefixes, and `tool_intent`/`hook_requested` before dispatch; unknown outcomes probe `head` or emit `tool(reconcile: true)` on the original ticket. [Storage audit](STORAGE-AUDIT.md) documents the protocol and host responsibilities.
+| 探针 | 实际观察 | 影响和关闭条件 |
+|---|---|---|
+| [cancel-after-hook](../probes/acceptance.py#L127) | read 返回合成文本 RAW_FIXTURE，after 钩子等待期间取消。下一次模型请求仍含原文 | [取消分支](../src/thread/dispatch.zig#L281) 直接复用 f.result。若宿主依赖转换限制交付，取消会绕过转换。按 [结果交付规则](rfcs/0003-tools.md#L510) 保留真实状态和用量，只将安全的诊断或已确认转换值交付。增加直接、并行、嵌套、恢复后再发起新请求四组断言 |
+| [refusal-with-call](../probes/acceptance.py#L274) | 同一完成快照同时包含 refused=true 和 write，内核仍发出一次 write。对照组 incomplete 的派发次数为零。测试没有执行写入 | [HTTP 解码](../src/model/provider.zig#L435) 拒绝这种组合，[归一化入口](../src/thread.zig#L1440) 未做同等检查。外部 Provider 或嵌入者绕开 HTTP 时会出现差异。建议统一拒绝矛盾快照，确保零钩子、零工具派发，保留正常纯文本拒答 |
+| [cancel-before-hook](../probes/acceptance.py#L112) | 取消等待前置钩子的串行 write，只返回 step_end、committed 和 turn_end，未返回匹配 Ticket 的 cancel。迟到回执确实被忽略 | [串行路径](../src/thread/dispatch.zig#L281) 与 [并行撤销](../src/thread/reads.zig#L53) 不一致。宿主可能仍保留等待交互。按 [取消规则](rfcs/0001-thread.md#L199) 在意图确认后撤销未决钩子和发现请求，并核对仅撤销一次 |
 
-## Scale result
+这里的原文指已经交给 Thread 的数据。后置转换无法清除此前合法保存的执行快照，也不能替代宿主在工具回送前的敏感信息过滤。
 
-On macOS arm64 with Zig 0.17.1, `zig build test-scale -Doptimize=ReleaseSafe` wrote 100,000 events followed by one compaction. The ten-message window reopened from a 2,381-byte cache with one segment read (1,043,525 bytes) out of seven. These counters measure journal reads only. The restored Thread retained ten messages and ten locations for 50,000 historical messages. The probe then searches for a term present in 24,997 archived and recent inputs, follows the pagination cursor and reads the second hit. The probe saves the extra turn and 85 index points in a 20,896-byte checkpoint and reopens the Journal again. The first four reads after that restart, at positions 599, 600, 25,001 and 49,989, accessed four segments in total. The measurement excludes the earlier scan that built the index. The probe does not isolate peak memory during search.
+### 2. 修复压缩、计量和受理失败
 
-## Reproduction
+| 探针 | 实际观察 | 关闭条件 |
+|---|---|---|
+| [stale-summary](../probes/acceptance.py#L192) | 以 32768 窗口启动手动摘要，切到 8192 的另一个会话模型，未指定独立摘要模型。旧结果仍追加 compaction 并更新指针 | [发布流程](../src/thread.zig#L714) 应按 [基线规则](rfcs/0005-context.md#L118) 重新判断相关变更。仅受理新输入时继续，相关绑定失效时丢弃候选并保留已受理任务。另测独立摘要模型不受无关变更影响 |
+| [summary-backoff](../probes/acceptance.py#L189) | 独立摘要收到 network 错误后直接 committed、compaction_end，未产生 timer | [摘要分支](../src/thread.zig#L615) 只有分块和溢出缩小路径。区分同次模型请求的普通退避与重新启动整个手动压缩。补测原 ID 取消、退避间受理和重启不唤醒 |
+| [unknown-retry-usage、restore-usage、cancel-usage](../probes/acceptance.py#L160) | 未报告用量时，网络失败进入重试、在途模型重启和取消三种路径均无相应 usage 行。前两者为空追加，取消只追加 turn_end | [重试](../src/thread.zig#L1424)、[恢复](../src/thread.zig#L386)、[终态](../src/thread.zig#L1507) 应按 [存储规则](rfcs/0004-storage.md#L153) 对已派发尝试记录空用量和正确状态，标记不完整。未派发的等待项不得多算，重投确认不得再计 |
+| [lookup-failure](../probes/acceptance.py#L198) | 压缩后重投旧键得到 load.lookup。尝试回送失败时 ABI 返回 3，即无效输入。[Loaded](../src/storage.zig#L275) 无查询失败变体，[原生驱动](../src/native/driver.zig#L270) 直接上抛加载错误 | 为查询失败定义可表达的回执，解除等待并只发布一次 input_rejected(storage)。必须与查无记录区分，不能把查询失败解释为新任务。ABI 3 是本次调用的错误码，与 CLI waiting 退出码无关 |
+| [nullable-schema](../probes/acceptance.py#L143) | read.limit 的 inputSchema 只声明 integer，但显式传 null 仍得到 tool 动作 | [生成器](../src/tools.zig#L325) 展开可选类型时丢失可空语义。分别核对是否必填、可空、默认值、数值上限和运行时解码，保留前置钩子修复机会 |
 
-Run the build commands in the [engineering guide](../AGENTS.md), then `zig build test -Doptimize=ReleaseSafe` and `zig build test -Dtarget=wasm32-wasi`. The [Linux bundle](LINUX.md), [embedding driver](EMBEDDING.md), [storage audit](STORAGE-AUDIT.md) and [model probes](MODEL-AUDIT.md) describe their own prerequisites and limits. Live model probes require explicit credentials and incur charges.
+额外通过的对照包括旧轮次回送隔离、连续五次读恢复达到上限、skip 与 failed 的不同诊断、修复数字字符串与阶段隔离、摘要配额失败单独计费、2000 次微任务、null 与 undefined、循环对象拒绝、精确目录搜索、递归 execute 拒绝、外部工具直调拒绝、截断响应不派发。
+
+## 其他实现差异和验收风险
+
+以下来自源码与规范对照。没有动态故障注入证据的项目按静态发现处理。
+
+- **Thread 与宿主。** [输入联合与公开 API](../src/thread.zig#L54) 把取消轮次和摘要拆开，提供 select_model 和外部目录更新，尚无 [通用 configure](rfcs/0001-thread.md#L211) 及 [空闲环境切换事务](rfcs/0006-host.md#L54)。[状态](../src/thread.zig#L266) 把初始发现归为 waiting，规范定义为 running。NativeDriver 有观察回调，但 [遇到 hook 返回 HookUnsupported](../src/native/driver.zig#L463)。低层 step 的双钩子成功不代表高级 SDK 等价。
+- **Provider 与请求快照。** [公共流分片](../src/model/stream.zig#L18) 只有 text 和 reasoning，底层 SSE 的参数分片组装不能等同于 [公共规范化流](rfcs/0002-model.md#L115) 对 Item、块序号、refusal、summary 和 arguments 的要求。[Execution 编码](../src/storage/codec.zig#L140) 有来源、选项和重试策略，没有独立的 configRevision。HTTP 来源指纹包含模型定义，改变端点能阻止错误路由，但配置变化后重建旧请求仍需专项验证。
+- **工具与脚本。** [钩子载荷](../src/tools.zig#L205) 用结果是否存在推断阶段，缺少父调用身份及显式转换失败回送。[脚本目录](../src/codemode/catalog.zig#L56) 列命名空间名，未建模命名空间描述变更。[原生 Shell](../src/native/shell.zig#L141) 在排空管道时同步调用进度消费者。若消费者阻塞，后续读取会受到影响。[保存输出失败](../src/native/driver.zig#L270) 时没有完整的保留预览、撤回路径并报告降级的流程。
+- **存储与上下文。** [普通对话请求](../src/thread.zig#L1378) 直接传活动窗口，工具预览和摘要分块已有上限，缺同一历史结果随目标模型预算重新裁剪的证据。[普通读取](../src/tools/read.zig#L41) 对缺失路径没有消费过期元数据。[CLI](../src/main.zig#L632) 只枚举当前窗口的未处理指导，缺跨段按 ID 查询和分页。缺失状态的现场、过期清理和损坏不能混为一类。
+- **MCP、终端和跨平台。** [目录兼容检查](../src/thread/script.zig#L201) 遇到不可用工具时直接生成拒绝或中断，尚缺等待暂离线绑定与明确撤销的完整区分。多 Thread 同时断线重连、事件队列背压、Linux 原生执行、Windows 目标路径、跨进程真实 OAuth 和浏览器宿主均未在本次完整跑通。[CLI 终态](../src/host/cli.zig#L220) 当前只有成功、失败和取消路径，未见 waiting 输出路径。
+
+## 本次执行记录
+
+| 检查 | 结果 |
+|---|---|
+| 格式、Debug、ReleaseSafe | 格式通过。独立缓存重编译，Debug 和 ReleaseSafe 各 210/210。ReleaseSafe 安装 15/15。未报告泄漏。测试包含 fuzz 入口，本次未做长时间模糊测试 |
+| WASI、Linux、QuickJS-ng | WASI 128 通过、30 跳过、0 失败。Linux x86_64 musl 测试二进制交叉构建 9/9，未在 Linux 运行。QuickJS-ng 原生与 WASI 探针通过，两端退出时跟踪的活跃字节均为零 |
+| [共享验收](../probes/embed.mjs) | Zig、系统 cc 链接的 C 消费程序和 WASI 共 11 个固定场景，完整有序输出一致。模块 9,472,065 字节，线性内存高水位 6,750,208 字节，本轮驱动报告恢复中位 3.16 ms。Zig 执行真实内存文件工具，C 和 WASI 使用 JS 宿主模拟工具结果 |
+| [终端与 MCP](../probes/cli.py)、[配置](../probes/schemas.py) | 本地模拟服务及 PTY 通过，四份已安装 Schema 与 CLI 的 81 个案例一致。未使用真实第三方 MCP 服务 |
+| [真实模型](../probes/live.zig) | OpenRouter 上的 DeepSeek V4.1 Flash 1214，responses、snapshot、completions、code 首跑通过。compact 首跑第二次请求出现 TlsInitializationFailed，被映射为 protocol 并结束。独立重跑成功发布摘要、受理输入和指导并回忆正确。五类最终均通过，不据此认定传输稳定 |
+| [真实提交长窗口](../probes/window.zig) | 320 轮合成任务写入 84,016,198 字节、11 段。三次独立进程恢复均加载 262,796 字节、5 行，耗时 1638、2331、2109 微秒 |
+| [十万行边界](../probes/history_window.py) | 合成段文件，from 在上一段末尾。恢复加载 514 字节、4 行，进程峰值 RSS 2,818,048 字节。移走首段仍能恢复。指针落在非摘要行、行中或已发布边界之外均拒绝，保留原状态。活动字节指载入内核的历史正文，不等于系统调用总读取量 |
+| [增补审计](../probes/acceptance.py) | 15 通过、10 项差异。独立命令返回 1，未添加到默认 CI。原有测试通过不抵消差异 |
+
+## 复现
+
+从仓库根目录运行。Schema 探针依赖 README 说明的 jsonschema 环境。下列离线步骤不读取实际模型凭据。
+
+```sh
+zig fmt --check build.zig build.zig.zon src probes/kernel.zig probes/native.zig probes/quickjs.zig probes/live.zig
+zig build test --summary all
+zig build test -Doptimize=ReleaseSafe --summary all
+zig build -Doptimize=ReleaseSafe
+zig build embed -Doptimize=ReleaseSafe
+zig build embed -Dtarget=wasm32-wasi -Doptimize=ReleaseSafe
+cc -std=c11 -Wall -Wextra -Werror -Izig-out/include probes/embed.c zig-out/lib/liboctoii.a -lm -o zig-out/bin/c-host
+node probes/embed.mjs zig-out/bin/octoii-native-probe zig-out/bin/c-host zig-out/bin/octoii-reactor.wasm
+python3 probes/cli.py
+python3 probes/schemas.py zig-out/bin/octoii zig-out/share/octoii
+zig build probe -Dquickjs-probe=true
+zig build test -Dtarget=wasm32-wasi --summary all
+zig build test-bins -Dtarget=x86_64-linux-musl --prefix "$(mktemp -d)"
+zig build window-bin -Doptimize=ReleaseSafe
+python3 probes/history_window.py
+python3 probes/acceptance.py zig-out/bin/c-host
+```
+
+长窗口的 seed 与 restore 复现步骤见 [README](../README.md#context-and-forks)。付费测试仅用隔离文件和显式模型绑定，详见 [live.zig](../probes/live.zig)。构建 `zig build live-bin -Doptimize=ReleaseSafe` 后分别将 `OCTOII_LIVE_CASE` 设为 `responses`、`snapshot`、`completions`、`code`、`compact`，运行 `zig-out/bin/octoii-live`。
+
+## 关闭顺序
+
+1. 固化上述两种错误交付的回归断言，统一模型终态准入，修复取消、后置钩子和迟到回执。要求零额外动作，原文不进入下一请求。
+2. 修复摘要基线、退避、查询失败和记账。对发布前后、确认丢失、第二次重启使用同一组输入，逐次核对历史和费用。
+3. 补齐高级 SDK、环境替换、Schema、进度背压和输出降级，逐条补交矩阵中缺失的测试。只有对应断言通过后才修改验收结论。
+
+[先前版本的历史审计](https://github.com/octoii-works/octoii/blob/b889bc7df6ffdcfa82d3f903f7c1482498139245/docs/ACCEPTANCE.md) 单独保留，不计入本轮证据。
