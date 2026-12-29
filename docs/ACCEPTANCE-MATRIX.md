@@ -1,6 +1,6 @@
 # 七份 RFC 逐项验收矩阵
 
-在 [29fbbf3a](https://github.com/octoii-works/octoii/commit/29fbbf3a41bdfcfdc83de031e708a8a6eeb209ee) 基础上补验最后七条缺少运行证据的场景。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
+在 [8ba50b78](https://github.com/octoii-works/octoii/commit/8ba50b78ecc8a915265ec1d54e23222592cb36dd) 基础上复验 Thread 持久化、恢复和分叉。每个原文链接指向当前 RFC 中的完整判据。组合场景仍有条件未测时标为部分，未验证行中的实现链接只供定位。判据、复测命令及优先级见[验收报告](ACCEPTANCE.md)。[初次矩阵](https://github.com/octoii-works/octoii/blob/65380dbaae0833df7f3cd501b6046badb2fc9255/docs/ACCEPTANCE-MATRIX.md)保留历史判断。
 
 ## RFC-0000
 
@@ -16,7 +16,7 @@
 | [L106](rfcs/0000-architecture.md#L106) | 工具真实结果落盘后、输出转换前退出 | 已验证 | [kernel.zig L370](../probes/kernel.zig#L370) | 仅恢复转换，写入计数未增加 |
 | [L107](rfcs/0000-architecture.md#L107) | 工具钩子恢复后，原工具暂时离线，随后被明确停用 | 部分 | [kernel.zig L2198](../probes/kernel.zig#L2198) · [acceptance.py L132](../probes/acceptance.py#L132) · [acceptance.py L231](../probes/acceptance.py#L231) | 同 Ticket 离线恢复、等待时停用、已撤销回执分别通过。缺三者同一次跨进程轨迹 |
 | [L108](rfcs/0000-architecture.md#L108) | 独立压缩期间提交 A、B，A 的回执丢失后重启 | 已验证 | [rfc_audit.py L67](../probes/rfc_audit.py#L67) · [acceptance.py L537](../probes/acceptance.py#L537) · [storage/tests.zig L597](../src/storage/tests.zig#L597) | 核实丢失的确认，恢复后重投 A 得原回执，A、B 各一次，不再发独立摘要 |
-| [L109](rfcs/0000-architecture.md#L109) | 压缩后修改配置、重启、发起首次对话请求 | 部分 | [storage/tests.zig L1360](../src/storage/tests.zig#L1360) · [kernel.zig L735](../probes/kernel.zig#L735) · [acceptance.py L278](../probes/acceptance.py#L278) | 选项快照和基线分别通过，缺压缩后更换配置、重启及首次请求重试完整串联 |
+| [L109](rfcs/0000-architecture.md#L109) | 压缩后修改配置、重启、发起首次对话请求 | 已验证 | [recovery_tests.zig L170](../src/storage/recovery_tests.zig#L170) | 压缩后更新推理偏好并重启，使用新目录提交完整声明，模型派发前再次中断后沿用同一截止点和偏好 |
 | [L110](rfcs/0000-architecture.md#L110) | 压缩中追加指导并切换到更小的模型 | 已验证 | [acceptance.py L537](../probes/acceptance.py#L537) · [acceptance.py L490](../probes/acceptance.py#L490) · [thread/tests.zig L548](../src/thread/tests.zig#L548) | 退避期间受理两条输入并切到小模型，旧候选失效，原任务与指导进入新请求 |
 | [L111](rfcs/0000-architecture.md#L111) | 提交确认丢失时 CLI 必须退出 | 部分 | [kernel.zig L2277](../probes/kernel.zig#L2277) · [native/driver.zig L408](../src/native/driver.zig#L408) | 已模拟未知提交和核实成功，缺真实 CLI 在核实失败时的退出行为 |
 | [L112](rfcs/0000-architecture.md#L112) | 取消前 Shell 已派发，恢复时无可靠回执 | 已验证 | [rfc_audit.py L35](../probes/rfc_audit.py#L35) · [kernel.zig L514](../probes/kernel.zig#L514) | 命令仅派发一次，取消后连续两次打开，首次收尾为 interrupted 和 cancelled，迟到结果无效 |
@@ -35,13 +35,13 @@
 | [L236](rfcs/0001-thread.md#L236) | 同键异内容和回执查询失败各返回一次 input_rejected | 已验证 | [acceptance.py L505](../probes/acceptance.py#L505) · [rfc_audit.py L53](../probes/rfc_audit.py#L53) · [kernel.zig L2277](../probes/kernel.zig#L2277) | 查询失败与内容冲突分别拒绝，确认丢失核实后仅一次受理 |
 | [L237](rfcs/0001-thread.md#L237) | 独立压缩退避期间受理第一条新输入，分块或重试后用首次 CallId 取消压缩 | 已验证 | [acceptance.py L537](../probes/acceptance.py#L537) | 原摘要退避中启动任务，按首个 CallId 取消，重复取消无效 |
 | [L238](rfcs/0001-thread.md#L238) | 结束提交尚未确认时到达新输入，确认后只创建一个新 Turn | 已验证 | [rfc_audit.py L436](../probes/rfc_audit.py#L436) | 结束提交待确认时收到 Busy，宿主排队重投一次。确认前后重复投递均不重复启动轮次或派发模型 |
-| [L239](rfcs/0001-thread.md#L239) | 模型请求进行中受理指导，工具结果写入历史后注入 | 部分 | [kernel.zig L556](../probes/kernel.zig#L556) · [kernel.zig L1329](../probes/kernel.zig#L1329) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 序列和分叉分别覆盖，未做一次完整跨工具重启分叉 |
+| [L239](rfcs/0001-thread.md#L239) | 模型请求进行中受理指导，工具结果写入历史后注入 | 已验证 | [recovery_tests.zig L324](../src/storage/recovery_tests.zig#L324) | 请求在途时接受指导，确认工具结果在指导之前。压缩、恢复、分叉和重开子端后仍按原物理顺序投影 |
 | [L240](rfcs/0001-thread.md#L240) | 压缩期间追加两条指导，下一次请求按顺序各包含一次 | 已验证 | [rfc_audit.py L67](../probes/rfc_audit.py#L67) · [acceptance.py L537](../probes/acceptance.py#L537) | 两条输入只进入对话，恢复后原样重试，历史没有重复 RequestId |
 | [L241](rfcs/0001-thread.md#L241) | 两个读取逆序完成，分别在第一个结果提交前后重启 | 已验证 | [rfc_audit.py L462](../probes/rfc_audit.py#L462) | 在第二个读取结果首次入状态的提交前后分别重启，未发布时只重试未提交调用，已发布时只重试第一项。过期回送无效，历史与请求按声明顺序配对 |
 | [L242](rfcs/0001-thread.md#L242) | 外部调用已生效但回执丢失时取消并重启 | 部分 | [rfc_audit.py L35](../probes/rfc_audit.py#L35) · [kernel.zig L914](../probes/kernel.zig#L914) · [acceptance.py L382](../probes/acceptance.py#L382) | Shell 取消恢复与脚本 unsafe 已测，未用真实 MCP 计数确认外部生效后再崩溃 |
 | [L243](rfcs/0001-thread.md#L243) | 在构建候选状态和 Output 切片的各分配点注入失败，验证上一状态仍可用，宿主未收到部分事件或动作 | 部分 | [thread/tests.zig L190](../src/thread/tests.zig#L190) · [thread/tests.zig L195](../src/thread/tests.zig#L195) · [storage/tests.zig L347](../src/storage/tests.zig#L347) · [embedding.zig L193](../src/embedding.zig#L193) | 正常、取消、持久化和编码路径有故障注入，未覆盖所有脚本与并行变更点 |
 | [L244](rfcs/0001-thread.md#L244) | 同一提交先报告未知、再核实成功并收到迟到确认，只有一次 committed，且先于依赖它的终态和动作 | 已验证 | [kernel.zig L125](../probes/kernel.zig#L125) · [storage/tests.zig L74](../src/storage/tests.zig#L74) | 未知结果先核实，再发布终态，重复回执不推进 |
-| [L245](rfcs/0001-thread.md#L245) | 仅改变 Execution 或配置的提交产生空 entries 通知 | 部分 | [storage/tests.zig L857](../src/storage/tests.zig#L857) · [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 独立状态提交、换段、压缩均有用例，缺跨三个边界的统一计费断言 |
+| [L245](rfcs/0001-thread.md#L245) | 仅改变 Execution 或配置的提交产生空 entries 通知 | 已验证 | [recovery_tests.zig L541](../src/storage/recovery_tests.zig#L541) | 配置和读取中间状态仅发布空 entries。连续压缩核对新增用量和摘要，换段后重复确认无动作，恢复无事件且累计值相同 |
 | [L246](rfcs/0001-thread.md#L246) | 流式增量可只产生 Event | 已验证 | [kernel.zig L2277](../probes/kernel.zig#L2277) · [embed.mjs L164](../probes/embed.mjs#L164) · [thread/tests.zig L644](../src/thread/tests.zig#L644) | 流增量有序，观察者直接重入被拒绝，入队的输入只提交一次 |
 | [L247](rfcs/0001-thread.md#L247) | 同一 prompt 的提交确认重复到达时只发一次 input_accepted | 已验证 | [storage/tests.zig L48](../src/storage/tests.zig#L48) · [thread/tests.zig L37](../src/thread/tests.zig#L37) · [kernel.zig L125](../probes/kernel.zig#L125) | 重复确认与显式重投的不同语义已覆盖 |
 
@@ -60,8 +60,8 @@
 | [L228](rfcs/0002-model.md#L228) | reasoning 缺省、off 和不支持的等级 | 部分 | [model/provider.zig L157](../src/model/provider.zig#L157) · [host/config.zig L280](../src/host/config.zig#L280) | 有 off 和能力检查，缺三种协议逐级能力对照 |
 | [L229](rfcs/0002-model.md#L229) | SDK 请求上限高于已知模型上限 | 部分 | [model/provider.zig L283](../src/model/provider.zig#L283) · [context.zig L152](../src/context.zig#L152) | 编码前检查显式上限，Thread 绑定中没有独立 M，未证实在发出模型 Effect 之前拒绝 |
 | [L230](rfcs/0002-model.md#L230) | SDK 指定 maxOutputTokens 后修改配置并恢复 | 已验证 | [acceptance.py L278](../probes/acceptance.py#L278) · [storage/tests.zig L458](../src/storage/tests.zig#L458) · [storage/tests.zig L1360](../src/storage/tests.zig#L1360) | 已提交请求保留显式上限和推理参数，新偏好仅影响下一请求 |
-| [L231](rfcs/0002-model.md#L231) | 压缩后首次对话请求前更换工具集，保留区间内仍有旧 system 差量 | 部分 | [kernel.zig L735](../probes/kernel.zig#L735) · [kernel.zig L1102](../probes/kernel.zig#L1102) | 声明重建与目录变化分开测试 |
-| [L232](rfcs/0002-model.md#L232) | 基线随请求发布后、模型派发前中断 | 部分 | [storage/tests.zig L74](../src/storage/tests.zig#L74) · [storage/tests.zig L458](../src/storage/tests.zig#L458) | 有恢复和快照验证，缺中断在派发前时对系统记录条数的断言 |
+| [L231](rfcs/0002-model.md#L231) | 压缩后首次对话请求前更换工具集，保留区间内仍有旧 system 差量 | 已验证 | [recovery_tests.zig L170](../src/storage/recovery_tests.zig#L170) | 保留区间仍含旧目录差量。更换外部工具目录后只注入新目录，下一轮声明未变时不再追加 |
+| [L232](rfcs/0002-model.md#L232) | 基线随请求发布后、模型派发前中断 | 已验证 | [recovery_tests.zig L170](../src/storage/recovery_tests.zig#L170) | 只写入首次请求和完整系统声明，未派发模型即重启。重试保留 cutoff 与工具目录，不再写入系统记录 |
 | [L233](rfcs/0002-model.md#L233) | 在请求中途修改模型，随后发生原样重试 | 已验证 | [thread/tests.zig L514](../src/thread/tests.zig#L514) · [thread/tests.zig L259](../src/thread/tests.zig#L259) | 退避期间选择新模型，原重试沿用旧模型 |
 | [L234](rfcs/0002-model.md#L234) | 完整输入 10000，缓存读 8000、写 0，输出 1500 含推理 500 | 已验证 | [model/tests.zig L190](../src/model/tests.zig#L190) · [context.zig L209](../src/context.zig#L209) · [native/http.zig L71](../src/native/http.zig#L71) | 缓存扣除、四项合计及 0.022 USD 向量 |
 | [L235](rfcs/0002-model.md#L235) | 同一用量实报 0 USD，或无实报且缺缓存读单价 | 已验证 | [kernel.zig L2437](../probes/kernel.zig#L2437) · [model/tests.zig L190](../src/model/tests.zig#L190) | 缓存读缺价返回未知，实报零覆盖估价 |
@@ -174,20 +174,20 @@
 | 原文 | 场景 | 结论 | 证据 | 判定依据或待补条件 |
 |---|---|---|---|---|
 | [L336](rfcs/0004-storage.md#L336) | 成功、失败、取消后分别模拟终态确认丢失 | 已验证 | [rfc_audit.py L17](../probes/rfc_audit.py#L17) | 不同终态均在写入后丢确认，核实后各一条 turn_end，恢复无事件 |
-| [L337](rfcs/0004-storage.md#L337) | 仅受理带附件的指导后重启并重投相同 RequestId | 部分 | [storage/tests.zig L112](../src/storage/tests.zig#L112) · [message.zig L125](../src/message.zig#L125) | 指导恢复和图文引用分开验证，缺带图指导重投 |
-| [L338](rfcs/0004-storage.md#L338) | 指导已追加到文件，在 State 替换前后分别中断 | 部分 | [storage/tests.zig L112](../src/storage/tests.zig#L112) · [storage/tests.zig L597](../src/storage/tests.zig#L597) | 旧尾和新状态均有证据，未覆盖指导注入时全部边界 |
-| [L339](rfcs/0004-storage.md#L339) | 取消后又完成一轮并压缩 | 部分 | [storage/tests.zig L1428](../src/storage/tests.zig#L1428) · [cli.py L1096](../probes/cli.py#L1096) | 分页和按 ID 读取跨段未处理指导，CLI 取消后再完成并压缩。latestTurn 独立用例的最后终态是 cancelled |
+| [L337](rfcs/0004-storage.md#L337) | 仅受理带附件的指导后重启并重投相同 RequestId | 已验证 | [recovery_tests.zig L33](../src/storage/recovery_tests.zig#L33) | 附图指导仅推进版本。重新打开后读取相同图片字节，重投保留输入、轮次 ID 和提交位置 |
+| [L338](rfcs/0004-storage.md#L338) | 指导已追加到文件，在 State 替换前后分别中断 | 已验证 | [recovery_tests.zig L33](../src/storage/recovery_tests.zig#L33) | 分别在历史追加后、状态替换后中断。旧状态保留待注入指导，新状态直接复用原文，重试和再次恢复仅见一个原 ID |
+| [L339](rfcs/0004-storage.md#L339) | 取消后又完成一轮并压缩 | 已验证 | [recovery_tests.zig L113](../src/storage/recovery_tests.zig#L113) | 取消后完成下一轮并压缩。latestTurn 指向已完成轮次，原未处理指导可按 ID 查询且不进入后续请求 |
 | [L340](rfcs/0004-storage.md#L340) | 独立压缩中受理 A、B，摘要发布前后分别崩溃 | 已验证 | [storage/tests.zig L597](../src/storage/tests.zig#L597) | 摘要原子发布两侧均恢复原轮次及指导，不重发摘要 |
 | [L341](rfcs/0004-storage.md#L341) | 独立压缩退避时重启两次 | 已验证 | [acceptance.py L584](../probes/acceptance.py#L584) | 独立摘要退避重启两次，无旧计时器、补发受理或额外计费 |
 | [L342](rfcs/0004-storage.md#L342) | 空闲时手动压缩失败且有用量 | 已验证 | [acceptance.py L636](../probes/acceptance.py#L636) | 只有 usage，累计 input 123，无 turn_end |
-| [L343](rfcs/0004-storage.md#L343) | 摘要含换行、引号和代码片段 | 部分 | [storage/tests.zig L587](../src/storage/tests.zig#L587) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 行内换行和重载已测，缺引号及代码片段组合 |
-| [L344](rfcs/0004-storage.md#L344) | 分块摘要成功后发布确认丢失 | 部分 | [storage/tests.zig L806](../src/storage/tests.zig#L806) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 分块中断与单摘要丢确认分别验证，缺全链计费 |
-| [L345](rfcs/0004-storage.md#L345) | 同一轮追加指导后工具返回，随后压缩或分叉 | 部分 | [storage/tests.zig L510](../src/storage/tests.zig#L510) · [kernel.zig L1329](../probes/kernel.zig#L1329) | 位置、原键隔离与配对分别覆盖，未逐字段比对 |
-| [L346](rfcs/0004-storage.md#L346) | 长轮次的起始消息已进入摘要，随后恢复并追加指导 | 部分 | [storage/tests.zig L772](../src/storage/tests.zig#L772) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 已有轮次内切点和旧回执，缺同轮跨段恢复联合场景 |
-| [L347](rfcs/0004-storage.md#L347) | 时间戳相同或回拨 | 部分 | [history_window.py L16](../probes/history_window.py#L16) · [thread/recovery.zig L75](../src/thread/recovery.zig#L75) | 回拨样本可恢复，缺跨同时间戳的消息次序断言 |
+| [L343](rfcs/0004-storage.md#L343) | 摘要含换行、引号和代码片段 | 已验证 | [recovery_tests.zig L170](../src/storage/recovery_tests.zig#L170) | 含引号、换行和代码块的摘要在 JSONL 重新加载后逐字节一致，分叉后仅包装一次 |
+| [L344](rfcs/0004-storage.md#L344) | 分块摘要成功后发布确认丢失 | 已验证 | [recovery_tests.zig L375](../src/storage/recovery_tests.zig#L375) | 三块摘要最后一次确认丢失，核实后重复回执无动作。重启逐一核对尝试与用量，分叉统计为空 |
+| [L345](rfcs/0004-storage.md#L345) | 同一轮追加指导后工具返回，随后压缩或分叉 | 已验证 | [recovery_tests.zig L324](../src/storage/recovery_tests.zig#L324) | 逐行比较非系统消息的完整编码，保留原 turn、id、timestamp 和工具配对。父端仅用户记录有 RequestId，子端不继承 |
+| [L346](rfcs/0004-storage.md#L346) | 长轮次的起始消息已进入摘要，随后恢复并追加指导 | 已验证 | [recovery_tests.zig L436](../src/storage/recovery_tests.zig#L436) | 同一轮完成十次读取，压缩起始任务后恢复仅装载非零偏移开始的后缀。原键按需查询，追加指导后按原轮次完成 |
+| [L347](rfcs/0004-storage.md#L347) | 时间戳相同或回拨 | 已验证 | [recovery_tests.zig L324](../src/storage/recovery_tests.zig#L324) | 任务和工具声明同时间戳，指导时间回拨。物理顺序独立于时间和 ID，恢复与分叉逐行核对 |
 | [L348](rfcs/0004-storage.md#L348) | 连续两次纯状态提交 | 已验证 | [rfc_audit.py L88](../probes/rfc_audit.py#L88) · [storage/tests.zig L1360](../src/storage/tests.zig#L1360) | 两次配置只推进 revision，核实丢确认并忽略旧确认，历史不变 |
-| [L349](rfcs/0004-storage.md#L349) | 两类日志均已追加但 State 未发布 | 部分 | [storage/tests.zig L112](../src/storage/tests.zig#L112) · [kernel.zig L1681](../probes/kernel.zig#L1681) | 两类未发布记录分开验证 |
-| [L350](rfcs/0004-storage.md#L350) | Store 未变时连续提交 100 个子调用结果 | 部分 | [kernel.zig L840](../probes/kernel.zig#L840) · [codemode/log.zig L23](../src/codemode/log.zig#L23) | 按游标增量追加，未测连续 100 个结果的字节增长 |
+| [L349](rfcs/0004-storage.md#L349) | 两类日志均已追加但 State 未发布 | 已验证 | [recovery_tests.zig L662](../src/storage/recovery_tests.zig#L662) | 确认磁盘两种文件都已追加完整行后中断。只恢复原请求，不重放未发布脚本，重新执行后核对 Store 及历史 |
+| [L350](rfcs/0004-storage.md#L350) | Store 未变时连续提交 100 个子调用结果 | 已验证 | [recovery_tests.zig L707](../src/storage/recovery_tests.zig#L707) | 连续 100 次交付沿用同一 Store 引用，核对每次追加偏移、起始记录数和声明及交付数，状态不内联结果 |
 | [L351](rfcs/0004-storage.md#L351) | 终态发布前后中断日志清理 | 部分 | [kernel.zig L1252](../probes/kernel.zig#L1252) · [kernel.zig L1681](../probes/kernel.zig#L1681) · [storage/tests.zig L1326](../src/storage/tests.zig#L1326) | 发布两侧分别有清理证据，缺同一会话的完整切点注入 |
 | [L352](rfcs/0004-storage.md#L352) | 空闲、仅执行进度变化、普通两次提交 | 已验证 | [storage/tests.zig L112](../src/storage/tests.zig#L112) · [storage/tests.zig L857](../src/storage/tests.zig#L857) · [kernel.zig L125](../probes/kernel.zig#L125) | 空追加与终态清除均有恢复断言 |
 | [L353](rfcs/0004-storage.md#L353) | 追加、同步、改名前后中断或写满 | 部分 | [storage/tests.zig L74](../src/storage/tests.zig#L74) · [storage/tests.zig L1221](../src/storage/tests.zig#L1221) · [storage/tests.zig L1266](../src/storage/tests.zig#L1266) | 覆盖历史写完和改名后，缺磁盘写满与逐个同步点故障 |
@@ -206,14 +206,14 @@
 | [L366](rfcs/0004-storage.md#L366) | 空闲时分叉到不同 env | 部分 | [storage/tests.zig L510](../src/storage/tests.zig#L510) · [thread.zig L737](../src/thread.zig#L737) | 仅复制窗口，缺更换环境后父子并行发现 |
 | [L367](rfcs/0004-storage.md#L367) | 取消未决 Shell 后重启两次 | 已验证 | [rfc_audit.py L35](../probes/rfc_audit.py#L35) · [kernel.zig L514](../probes/kernel.zig#L514) | 仅一次派发，取消后首次恢复产生一条 interrupted 和一条 cancelled，第二次无重放 |
 | [L368](rfcs/0004-storage.md#L368) | 工具成功结果的 Store 确认丢失 | 已验证 | [embed.mjs L200](../probes/embed.mjs#L200) · [kernel.zig L1252](../probes/kernel.zig#L1252) | 工具结果提交后丢确认，核对字节并复用 |
-| [L369](rfcs/0004-storage.md#L369) | 物理换段时追加输入、确认丢失 | 部分 | [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L1168](../src/storage/tests.zig#L1168) | 物理换段与分叉分段有测试，缺普通指导跨段丢确认 |
+| [L369](rfcs/0004-storage.md#L369) | 物理换段时追加输入、确认丢失 | 已验证 | [recovery_tests.zig L541](../src/storage/recovery_tests.zig#L541) | 指导与结果一起换段，丢确认后核实、重复回执再重启。指导出现一次，旧段摘要值不变 |
 | [L370](rfcs/0004-storage.md#L370) | 十万条历史记录位于 from 之前 | 已验证 | [history_window.py L16](../probes/history_window.py#L16) | 十万条合成前缀，记录恢复用量和进程 RSS，移走首段复测 |
 | [L371](rfcs/0004-storage.md#L371) | 末段恰好达到 8 MiB，随后仅改配置，再提交两行 | 已验证 | [tests.zig L1480](../src/storage/tests.zig#L1480) | 实盘以完整用户消息填满首段，空历史配置提交未建第二段，回复与轮次终态一起换段，恢复后没有重复基线 |
-| [L372](rfcs/0004-storage.md#L372) | 压缩发布未换段，随后普通追加触发换段 | 部分 | [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L510](../src/storage/tests.zig#L510) · [storage/tests.zig L1168](../src/storage/tests.zig#L1168) | 跨段和压缩分别验证，缺工具调用与结果分居两段 |
-| [L373](rfcs/0004-storage.md#L373) | from 在旧段末尾，压缩期间又受理新任务 | 部分 | [history_window.py L16](../probes/history_window.py#L16) · [storage/tests.zig L597](../src/storage/tests.zig#L597) | 旧段末尾切点和压缩期间新任务分别覆盖 |
+| [L372](rfcs/0004-storage.md#L372) | 压缩发布未换段，随后普通追加触发换段 | 已验证 | [recovery_tests.zig L541](../src/storage/recovery_tests.zig#L541) | 连续两次压缩留在首段，后续工具结果和指导触发换段，重启后保留跨段配对且只投影最新摘要 |
+| [L373](rfcs/0004-storage.md#L373) | from 在旧段末尾，压缩期间又受理新任务 | 已验证 | [recovery_tests.zig L613](../src/storage/recovery_tests.zig#L613) | 压缩期间接受 32 KiB 任务引发换段。恢复从第一段末尾继续到第二段，摘要之前的任务只出现一次 |
 | [L374](rfcs/0004-storage.md#L374) | 摘要指针指向其他类型、行中间或未提交区域 | 已验证 | [history_window.py L89](../probes/history_window.py#L89) | 非摘要行、行中、已发布尾后均报 Corrupt，原状态字节不变 |
 | [L375](rfcs/0004-storage.md#L375) | 仅更新显式偏好后重启，重复确认同一提交 | 已验证 | [rfc_audit.py L88](../probes/rfc_audit.py#L88) · [storage/tests.zig L1360](../src/storage/tests.zig#L1360) | 只提交偏好，确认丢失后重启恢复原配置，历史偏移不变 |
-| [L376](rfcs/0004-storage.md#L376) | 脚本成功后确认丢失，随后压缩、分叉并在子端删键 | 部分 | [kernel.zig L840](../probes/kernel.zig#L840) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 子端删键不影响父端，未在同一场景先完成压缩 |
+| [L376](rfcs/0004-storage.md#L376) | 脚本成功后确认丢失，随后压缩、分叉并在子端删键 | 已验证 | [recovery_tests.zig L707](../src/storage/recovery_tests.zig#L707) | 写键成功后丢确认，核实后重开仅见一次写入。压缩后仅凭当前窗口分叉，子端删键不影响父端，双方重开验证 |
 | [L377](rfcs/0004-storage.md#L377) | 分叉后删除父 Thread | 已验证 | [cli.py L545](../probes/cli.py#L545) · [storage/tests.zig L1168](../src/storage/tests.zig#L1168) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 移走父目录后重载，验证副本、模型、Store、回执隔离 |
 | [L378](rfcs/0004-storage.md#L378) | 复用大型结果和图片 | 部分 | [kernel.zig L1218](../probes/kernel.zig#L1218) · [storage/tests.zig L1139](../src/storage/tests.zig#L1139) · [kernel.zig L1252](../probes/kernel.zig#L1252) | 已测图片引用去重与损坏，未覆盖任意大型结果和恢复依赖 |
 
@@ -227,7 +227,7 @@
 | [L230](rfcs/0005-context.md#L230) | 固定开销或必要原文超过 U | 已验证 | [context.zig L209](../src/context.zig#L209) · [thread/tests.zig L445](../src/thread/tests.zig#L445) | 最大整数、硬限制和必要输入失败 |
 | [L231](rfcs/0005-context.md#L231) | 最近完整步骤从新到旧分别为 8000、12000、5000 Token，空间充足 | 部分 | [context.zig L226](../src/context.zig#L226) · [context.zig L189](../src/context.zig#L189) | 完整步骤边界已测，缺 8000、12000、5000 精确向量 |
 | [L232](rfcs/0005-context.md#L232) | 接近触发点或压缩中收到新指导 | 已验证 | [thread/tests.zig L359](../src/thread/tests.zig#L359) · [thread/tests.zig L429](../src/thread/tests.zig#L429) | 不提前启动会话，压缩时接受输入 |
-| [L233](rfcs/0005-context.md#L233) | 工具执行中先后收到指导、两次 /compact 和另一条指导 | 部分 | [thread/tests.zig L403](../src/thread/tests.zig#L403) · [kernel.zig L692](../probes/kernel.zig#L692) | 手动请求合并与先配对后指导已测，缺两条指导穿插 |
+| [L233](rfcs/0005-context.md#L233) | 工具执行中先后收到指导、两次 /compact 和另一条指导 | 已验证 | [recovery_tests.zig L436](../src/storage/recovery_tests.zig#L436) | 第十个读取期间先后接受指导、两次手动压缩和第二条指导。仅配对后启动一次摘要，指导仅依次进入后续请求 |
 | [L234](rfcs/0005-context.md#L234) | 独立压缩中启动 Turn，摘要失败或基线失效 | 已验证 | [acceptance.py L537](../probes/acceptance.py#L537) · [thread/tests.zig L359](../src/thread/tests.zig#L359) | 基线失效或未完成摘要都保留原任务与指导，重新选择目标 |
 | [L235](rfcs/0005-context.md#L235) | 活跃 Turn 跨多个工具批次，含并行和脚本调用 | 部分 | [context.zig L226](../src/context.zig#L226) · [storage/tests.zig L772](../src/storage/tests.zig#L772) · [kernel.zig L692](../probes/kernel.zig#L692) | 有步骤与工具边界，缺并行及嵌套脚本跨多个批次 |
 | [L236](rfcs/0005-context.md#L236) | 压缩期间追加两条消息，随后重试请求 | 已验证 | [rfc_audit.py L67](../probes/rfc_audit.py#L67) · [acceptance.py L537](../probes/acceptance.py#L537) | 两条输入按受理顺序进入下一请求，原样重试无重复历史 |
@@ -249,8 +249,8 @@
 | [L252](rfcs/0005-context.md#L252) | 父子目录指令冲突，脚本首次写入子目录或前置钩子将写入改到该目录 | 已验证 | [kernel.zig L581](../probes/kernel.zig#L581) · [kernel.zig L940](../probes/kernel.zig#L940) | 新路径有未见指令时阻止写入并更新作用域 |
 | [L253](rfcs/0005-context.md#L253) | 同名技能及失败的 /reload | 部分 | [env/discovery.zig L189](../src/env/discovery.zig#L189) · [cli.py L617](../probes/cli.py#L617) | 存在重名选择与重载失败保护，缺技能脚本未执行的联测 |
 | [L254](rfcs/0005-context.md#L254) | 大型工具结果在请求中被裁剪，随后压缩或分叉时保留该步骤 | 已验证 | [rfc_audit.py L229](../probes/rfc_audit.py#L229) · [schedule.zig L75](../src/thread/schedule.zig#L75) | 小窗口保留配对和首尾，重启及改配置后重试预览一致，压缩旧步骤后切回大窗口恢复 50000 字节原文 |
-| [L255](rfcs/0005-context.md#L255) | 多次更新系统声明后压缩或分叉 | 部分 | [storage/tests.zig L510](../src/storage/tests.zig#L510) · [kernel.zig L735](../probes/kernel.zig#L735) | 首次新基线已测，缺连续声明更新后父子差量计数 |
-| [L256](rfcs/0005-context.md#L256) | 只有物理换段，声明未变化 | 部分 | [storage/tests.zig L198](../src/storage/tests.zig#L198) · [storage/tests.zig L510](../src/storage/tests.zig#L510) | 普通换段和连续摘要分测，未核对所有中间基线次数 |
+| [L255](rfcs/0005-context.md#L255) | 多次更新系统声明后压缩或分叉 | 已验证 | [recovery_tests.zig L170](../src/storage/recovery_tests.zig#L170) | 多次更换外部目录后压缩，新声明与首次请求同时发布。分叉后父端差量不进入子端，子端单独建立完整基线 |
+| [L256](rfcs/0005-context.md#L256) | 只有物理换段，声明未变化 | 已验证 | [recovery_tests.zig L541](../src/storage/recovery_tests.zig#L541) · [storage/tests.zig L1480](../src/storage/tests.zig#L1480) | 连续压缩未在中间写入系统声明，随后工具结果换段前后仅一条基线，不额外生成摘要 |
 | [L257](rfcs/0005-context.md#L257) | 搜索旧段和读取过期输出 | 已验证 | [tests.zig L198](../src/storage/tests.zig#L198) · [tests.zig L1082](../src/storage/tests.zig#L1082) · [fs.zig L13](../src/native/fs.zig#L13) | 内置 grep 查到封存段中的原请求，原生 read 区分已清理的输出、意外删除和普通缺失，核对正文与诊断 |
 
 ## RFC-0006

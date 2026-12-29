@@ -326,6 +326,7 @@ pub const codec = @import("storage/codec.zig");
 
 test {
     _ = @import("storage/tests.zig");
+    if (@import("builtin").os.tag != .wasi) _ = @import("storage/recovery_tests.zig");
 }
 
 /// Optional host-side dispatch interface. Low-level drivers may handle the

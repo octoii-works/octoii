@@ -1057,7 +1057,7 @@ pub const Thread = struct {
             return self.outputs[0..1];
         }
 
-        const system = if (found) |data| try projection.System.initial(a, self.env.?, self.available(), data) else if (self.ready_system) |ready| try environment.copySystem(a, ready) else if (self.refresh and self.env == null) projection.System{} else self.system;
+        const system = if (found) |data| try projection.System.initial(a, self.env.?, self.available(), data) else if (self.ready_system) |ready| try environment.copySystem(a, ready) else if (self.refresh and self.env == null) projection.System{ .codemode = self.available().code_prompt } else self.system;
         var entries: [2]Entry = undefined;
         entries[0] = user;
         const first = !self.baseline;

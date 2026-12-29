@@ -6,17 +6,17 @@ const Output = @import("../thread.zig").Output;
 const Disk = @import("../native/store.zig").DiskStore;
 const ids = @import("../ids.zig");
 const s = @import("../storage.zig");
-const id = ids.ThreadId.init(0x019b8a120000, 1);
+pub const id = ids.ThreadId.init(0x019b8a120000, 1);
 
-fn init() !Thread {
+pub fn init() !Thread {
     return Thread.init(t.allocator, .{ .id = id, .model = .{ .provider = "example", .id = "model" }, .durable = true });
 }
 
-fn prompt(th: *Thread, key: ?[]const u8, text: []const u8) ![]const Output {
+pub fn prompt(th: *Thread, key: ?[]const u8, text: []const u8) ![]const Output {
     return th.step(.{ .prompt = .{ .timestamp = 42, .request_id = key, .content = &.{.{ .text = .{ .text = text } }} } });
 }
 
-fn answer(th: *Thread, ticket: ids.Ticket, text: []const u8) !s.Commit {
+pub fn answer(th: *Thread, ticket: ids.Ticket, text: []const u8) !s.Commit {
     const batch = try th.step(.{ .model_event = .{ .ticket = ticket, .timestamp = 43, .data = .{ .finished = .{
         .content = &.{.{ .text = .{ .text = text } }},
         .usage = .{ .input = 2, .output = 1 },
@@ -24,23 +24,23 @@ fn answer(th: *Thread, ticket: ids.Ticket, text: []const u8) !s.Commit {
     return batch[0].effect.commit;
 }
 
-fn ack(disk: *Disk, th: *Thread, c: s.Commit) ![]const Output {
+pub fn ack(disk: *Disk, th: *Thread, c: s.Commit) ![]const Output {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     return th.step(.{ .committed = try disk.commit(arena.allocator(), c) });
 }
 
-fn load(disk: *Disk, th: *Thread, request: s.Load) ![]const Output {
+pub fn load(disk: *Disk, th: *Thread, request: s.Load) ![]const Output {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     return th.step(.{ .loaded = try disk.load(arena.allocator(), request) });
 }
 
-fn restore(disk: *Disk, th: *Thread) ![]const Output {
+pub fn restore(disk: *Disk, th: *Thread) ![]const Output {
     return load(disk, th, (try th.restore(70))[0].effect.load);
 }
 
-fn uncertain(th: *Thread, c: s.Commit) !s.Load {
+pub fn uncertain(th: *Thread, c: s.Commit) !s.Load {
     const outputs = try th.step(.{ .commit_failed = .{ .ticket = c.ticket, .kind = .unknown } });
     return outputs[0].effect.load;
 }
